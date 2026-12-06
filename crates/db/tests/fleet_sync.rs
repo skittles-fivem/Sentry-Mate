@@ -391,9 +391,10 @@ fn the_stats_count_the_fleet_commits_and_syncs() {
     let t = test_db(Options::default());
     let car = t.db.create_car(new_car("A", &["key-a"])).unwrap().id;
     let base = t.db.stats();
-    t.db.set_now(now(car, DAY0)).unwrap();
-    // an older Now is no change: nothing written
-    t.db.set_now(now(car, DAY0 - 1)).unwrap();
+    assert!(t.db.set_now(now(car, DAY0)).unwrap());
+    // an older Now is no change: nothing written; nor is the very Now kept
+    assert!(!t.db.set_now(now(car, DAY0 - 1)).unwrap());
+    assert!(!t.db.set_now(now(car, DAY0)).unwrap());
     let s = t.db.stats();
     assert_eq!((s.fleet_commits - base.fleet_commits, s.fleet_syncs - base.fleet_syncs), (1, 1));
     assert!(s.fleet_max_batch >= 1);

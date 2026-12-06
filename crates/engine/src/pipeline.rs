@@ -1098,12 +1098,12 @@ impl Engine {
     }
 
     /// [`Self::note_now_from`] for a log's newest values (the car's lane, or a worker, working on it): once its merge
-    /// stored the car's Now (not only into a rebuild's day holding it, which a stop drops unwritten), the car's
-    /// sending thread sends it at once ([`Engine::live_send_ask`]), as the live fast path's merge does. Not only after
-    /// the log's window is rebuilt: a rebuild of the car running holds that send back to one a
-    /// [`crate::Options::rebuild_now_gap_ms`], and a log the fast path did not read (its queue full, the log left to
-    /// the pipeline) would reach the page seconds after its Now was stored. Nobody listening (a full rebuild's
-    /// shadow): nothing to send.
+    /// changed what is stored of the car's Now (not only held by a rebuild's day, which a stop drops unwritten; the
+    /// fast path's merge of the same log, made first, leaves nothing new), the car's sending thread sends it at once
+    /// ([`Engine::live_send_ask`]), as the live fast path's merge does. Not only after the log's window is rebuilt: a
+    /// rebuild of the car running holds that send back to one a [`crate::Options::rebuild_now_gap_ms`], and a log the
+    /// fast path did not read (its queue full, the log left to the pipeline) would reach the page seconds after its
+    /// Now was stored. Nobody listening (a full rebuild's shadow): nothing to send.
     fn note_now_from_log(&self, car: CarId, samples: &[Sample]) -> Result<()> {
         if self.note_now_with(car, samples, Input::Smo, false)? && self.inner.events.receiver_count() > 0 {
             self.inner.live.note_sent_by_log();
@@ -1123,8 +1123,8 @@ impl Engine {
         self.note_now_with(car, samples, input, true).map(drop)
     }
 
-    /// The merge into the car's Now: whether it stored the Now ([`Db::set_now`]; `false`: nothing to merge, an older
-    /// log than the Now, or held by a rebuild's day).
+    /// The merge into the car's Now: whether it changed what is stored of it (the Now, [`Db::set_now`], or when and
+    /// from where its values came; `false`: nothing to merge, nothing changed, or held by a rebuild's day).
     fn note_now_with(&self, car: CarId, samples: &[Sample], input: Input, live: bool) -> Result<bool> {
         // (an API's fix merged: the newest known, should a merge not be able to read the store's)
         if input != Input::Smo {
@@ -1162,7 +1162,8 @@ impl Engine {
     }
 
     /// The merge into the car's Now, under its Now lock: `None` (nothing written) when it needs the API's newest fix
-    /// and `fix` has not read it yet, else whether the Now was stored ([`Self::note_now_with`]).
+    /// and `fix` has not read it yet, else whether what is stored of the Now changed
+    /// ([`Self::note_now_with`]).
     fn note_now_locked(
         &self,
         car: CarId,
@@ -1344,18 +1345,20 @@ impl Engine {
             place,
         };
         let newer = kept.as_ref().is_none_or(|k| k.at_ms <= now.at_ms);
+        // (each record of the Now's times written only when it changed: [`records::put_now_at`])
+        let times_moved;
         if live {
             // (the fast path holds no lock of the car's: never only into a hold of its records, which a rebuild that
             // stops drops unwritten)
             let t = Instant::now();
-            records::put_now_times_through(db, car, &at, &from)?;
+            times_moved = records::put_now_times_through(db, car, &at, &from)?;
             self.inner.live.note_spent(Spend::NowTimes, t);
             if newer {
                 self.now_held_follows(&now);
             }
         } else {
-            records::put_now_at(db, car, &at)?;
-            records::put_now_from(db, car, &from)?;
+            let at_moved = records::put_now_at(db, car, &at)?;
+            times_moved = records::put_now_from(db, car, &from)? || at_moved;
             // a full rebuild's day of logs: held, written with the day's records (as `set_now`, the newer one kept)
             let mine = self.holds_for(car);
             if let Some(h) = lock(&self.inner.now_held).as_mut().filter(|_| mine) {
@@ -1367,13 +1370,14 @@ impl Engine {
         }
         let at_ms = now.at_ms;
         let t = Instant::now();
-        db.set_now(now)?;
+        // (the very Now stored already: nothing written to the fleet's journal, [`Db::set_now`])
+        let now_moved = db.set_now(now)?;
         if live {
             self.inner.live.note_spent(Spend::SetNow, t);
         }
         // the drive or charge going on, for the Now until the history has it
         self.inner.live.note_activity(car, input, samples, at_ms, now_gear, now_charging, now_doing);
-        Ok(Some(true))
+        Ok(Some(now_moved || times_moved))
     }
 
     /// Holds the cars' Now worked out from logs in memory (`on`) until [`Engine::now_write_held`] writes them;

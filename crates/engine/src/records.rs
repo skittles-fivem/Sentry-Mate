@@ -1013,43 +1013,73 @@ pub(crate) fn now_at(db: &Db, car: CarId) -> Result<BTreeMap<String, u64>> {
     Ok(get(db, NS, &key)?.unwrap_or_default())
 }
 
-pub(crate) fn put_now_at(db: &Db, car: CarId, m: &BTreeMap<String, u64>) -> Result<()> {
+/// Whether the car's record `key` is stored as `v` (`None`: no record, as a write of `now_from` with no input leaves
+/// it) and no hold of the db holds the car's records: a write of it would change nothing but cost a sealed file's and
+/// its folder's syncs (a merge into the car's Now whose values' times, or the inputs they came from, did not move:
+/// most merges leave `now_from` as it was). A hold of the car's records is left to write them as it does (what it
+/// holds may be newer than the store's). Nothing changes on disk: the record is as a write would have left it.
+fn stored_as<T: DeserializeOwned + PartialEq>(db: &Db, key: &str, v: Option<&T>) -> bool {
+    if holding(&mut held(), kv_of(db), key).is_some() {
+        return false;
+    }
+    // (one that does not read is written again, as before)
+    get::<T>(db, NS, key).is_ok_and(|stored| stored.as_ref() == v)
+}
+
+/// Whether it was held or written (`false`: stored as it is already, nothing written: [`stored_as`]).
+pub(crate) fn put_now_at(db: &Db, car: CarId, m: &BTreeMap<String, u64>) -> Result<bool> {
     let key = format!("car/{car}/now_at");
     if held_put(db, &key, Some(std::sync::Arc::new(NowAt(m.clone())))) {
-        return Ok(());
+        return Ok(true);
     }
-    put(db, NS, &key, m)
+    if stored_as(db, &key, Some(m)) {
+        return Ok(false);
+    }
+    put(db, NS, &key, m)?;
+    Ok(true)
 }
 
 /// [`put_now_at`] for the live fast path, which never takes the car's lock and so is no part of a hold: written to
 /// the db at once (a hold dropped unwritten, a rebuild stopped, never loses it), and the held copy, when the car's
-/// records are held, replaced too (so the hold's own write later writes this, never an older one).
-pub(crate) fn put_now_at_through(db: &Db, car: CarId, m: &BTreeMap<String, u64>) -> Result<()> {
+/// records are held, replaced too (so the hold's own write later writes this, never an older one). Whether it was
+/// written (`false`: no hold, and stored as it is already: [`stored_as`]).
+pub(crate) fn put_now_at_through(db: &Db, car: CarId, m: &BTreeMap<String, u64>) -> Result<bool> {
     let key = format!("car/{car}/now_at");
     let _through = through();
+    if stored_as(db, &key, Some(m)) {
+        return Ok(false);
+    }
     held_put(db, &key, Some(std::sync::Arc::new(NowAt(m.clone()))));
-    put(db, NS, &key, m)
+    put(db, NS, &key, m)?;
+    Ok(true)
 }
 
 /// [`put_now_from`] for the live fast path, as [`put_now_at_through`].
-pub(crate) fn put_now_from_through(db: &Db, car: CarId, m: &BTreeMap<String, model::Input>) -> Result<()> {
+pub(crate) fn put_now_from_through(db: &Db, car: CarId, m: &BTreeMap<String, model::Input>) -> Result<bool> {
     let key = format!("car/{car}/now_from");
     let _through = through();
+    if stored_as(db, &key, (!m.is_empty()).then_some(m)) {
+        return Ok(false);
+    }
     held_put(db, &key, (!m.is_empty()).then(|| std::sync::Arc::new(NowFrom(m.clone()))));
-    write_now_from(db, &key, m)
+    write_now_from(db, &key, m)?;
+    Ok(true)
 }
 
 /// [`put_now_at_through`] and [`put_now_from_through`] together, for a Now written straight to the store while the
 /// car's records may be held (the live path's): held, so the day's logs read them, and written at once too, so a run
 /// killed before the day's records are written does not leave the stored Now's newest values without their times.
+/// Each record is a file of its own, written only when it changed: a merge usually moves the times alone, one write
+/// (two would need one record of both, another format on disk). Whether either was written.
 pub(crate) fn put_now_times_through(
     db: &Db,
     car: CarId,
     at: &BTreeMap<String, u64>,
     from: &BTreeMap<String, model::Input>,
-) -> Result<()> {
-    put_now_at_through(db, car, at)?;
-    put_now_from_through(db, car, from)
+) -> Result<bool> {
+    let at = put_now_at_through(db, car, at)?;
+    let from = put_now_from_through(db, car, from)?;
+    Ok(at || from)
 }
 
 /// When each of a car's newest values was recorded, as held ([`Hold`]).
@@ -1244,12 +1274,17 @@ pub(crate) fn now_from(db: &Db, car: CarId) -> Result<BTreeMap<String, model::In
     Ok(get(db, NS, &key)?.unwrap_or_default())
 }
 
-pub(crate) fn put_now_from(db: &Db, car: CarId, m: &BTreeMap<String, model::Input>) -> Result<()> {
+/// As [`put_now_at`].
+pub(crate) fn put_now_from(db: &Db, car: CarId, m: &BTreeMap<String, model::Input>) -> Result<bool> {
     let key = format!("car/{car}/now_from");
     if held_put(db, &key, (!m.is_empty()).then(|| std::sync::Arc::new(NowFrom(m.clone())))) {
-        return Ok(());
+        return Ok(true);
     }
-    write_now_from(db, &key, m)
+    if stored_as(db, &key, (!m.is_empty()).then_some(m)) {
+        return Ok(false);
+    }
+    write_now_from(db, &key, m)?;
+    Ok(true)
 }
 
 fn write_now_from(db: &Db, key: &str, m: &BTreeMap<String, model::Input>) -> Result<()> {
@@ -1656,7 +1691,9 @@ mod tests {
             assert!(get::<BTreeMap<String, u64>>(&db, NS, &format!("car/{car}/now_at")).unwrap().is_none(), "held");
             let (d, at, from) = (db.clone(), new_at.clone(), new_from.clone());
             BETWEEN.with(|b| {
-                *b.borrow_mut() = Some(Box::new(move || put_now_times_through(&d, car, &at, &from).unwrap()));
+                *b.borrow_mut() = Some(Box::new(move || {
+                    put_now_times_through(&d, car, &at, &from).unwrap();
+                }));
             });
             hold.write().unwrap();
             assert_eq!(now_at(&db, car).unwrap(), new_at, "the held times are the live path's");
@@ -1869,6 +1906,34 @@ mod tests {
         let stored = get::<BTreeMap<String, u64>>(&db, NS, &format!("car/{CAR}/now_at")).unwrap();
         assert_eq!(stored, Some(at(2_000)), "the hold's older copy was written over the live one");
         assert_eq!(now_at(&db, CAR).unwrap(), at(2_000));
+    }
+
+    /// A Now's times as stored already are not written again (no hold): only what changed is; while a hold of the car's
+    /// records is on they are written as before, whatever the store has.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_now_s_times_as_stored_already_are_not_written_again() {
+        let (db, _dir) = test_db();
+        let car: CarId = 5;
+        let at = |ms: u64| BTreeMap::from([("speed".to_string(), ms)]);
+        let from = BTreeMap::from([("speed".to_string(), model::Input::TeslaApi)]);
+        let none = BTreeMap::new();
+        // (none stored reads as none: nothing to write)
+        assert!(!put_now_from_through(&db, car, &none).unwrap());
+        assert!(put_now_times_through(&db, car, &at(1_000), &from).unwrap());
+        assert!(!put_now_times_through(&db, car, &at(1_000), &from).unwrap());
+        // the times moved alone: they are written, the inputs are not
+        assert!(put_now_at_through(&db, car, &at(2_000)).unwrap());
+        assert!(!put_now_from_through(&db, car, &from).unwrap());
+        assert!(!put_now_at(&db, car, &at(2_000)).unwrap() && !put_now_from(&db, car, &from).unwrap());
+        assert_eq!((now_at(&db, car).unwrap(), now_from(&db, car).unwrap()), (at(2_000), from.clone()));
+        // a hold of the car's records: held and written through as before
+        let hold = Hold::of(&db, Some(car));
+        assert!(put_now_at_through(&db, car, &at(2_000)).unwrap());
+        assert!(put_now_from(&db, car, &from).unwrap());
+        drop(hold);
+        assert!(put_now_from_through(&db, car, &none).unwrap());
+        assert_eq!(now_from(&db, car).unwrap(), none);
     }
 
     #[test]

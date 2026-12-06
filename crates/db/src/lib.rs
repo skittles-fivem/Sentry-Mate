@@ -691,18 +691,24 @@ impl Db {
         Ok(true)
     }
 
-    /// Keeps a car's newest values (older ones than those kept are ignored).
-    pub fn set_now(&self, now: Now) -> Result<()> {
+    /// Keeps a car's newest values (older ones than those kept are ignored): whether that changed the car's summary.
+    /// The very Now kept already changes nothing and writes nothing to the fleet's journal (a commit every car's writes
+    /// share); it returns once what was kept is as safe as a write would have left it.
+    pub fn set_now(&self, now: Now) -> Result<bool> {
         check_storable(&now, "the car's Now")?;
         self.inner.fleet.write(&self.inner.ctx, u64::from(now.car), |f| {
             let old = f.get(now.car).ok_or(Error::NoSuchCar(now.car))?;
             if old.summary.now.as_ref().is_some_and(|n| n.at_ms > now.at_ms) {
-                return Ok((None, ()));
+                return Ok((None, false));
+            }
+            let activity = old.summary.last_activity_ms.max(Some(now.at_ms));
+            if old.summary.now.as_ref() == Some(&now) && old.summary.last_activity_ms == activity {
+                return Ok((None, false));
             }
             let mut e = old.clone();
-            e.summary.last_activity_ms = e.summary.last_activity_ms.max(Some(now.at_ms));
+            e.summary.last_activity_ms = activity;
             e.summary.now = Some(now);
-            Ok((Some(FleetOp::Put(Box::new(e))), ()))
+            Ok((Some(FleetOp::Put(Box::new(e))), true))
         })
     }
 

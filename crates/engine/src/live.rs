@@ -285,8 +285,8 @@ pub struct LiveBusy {
 pub struct LiveStats {
     /// Pieces of data the fast path sent on (logs, API samples, values).
     pub sent: u64,
-    /// Logs whose merge into the car's Now the pipeline stored (the car's lane, or a worker) and had sent at once by
-    /// the car's sending thread, not only after the log's window was rebuilt ([`Engine::live_send_ask`]).
+    /// Logs whose merge into the car's Now by the pipeline (the car's lane, or a worker) changed what is stored, sent
+    /// at once by the car's sending thread, not only after the log's window was rebuilt ([`Engine::live_send_ask`]).
     pub sent_by_log: u64,
     /// Logs read (decoded) by the fast path, and those it left to the pipeline (older than the car's Now, a newer
     /// one of the same key came first, the car unknown yet).
@@ -1685,6 +1685,25 @@ mod tests {
         // (the very same reading again: not kept, its time under the lock counted all the same)
         assert!(!e.put_off_can(Input::TeslafiApi, car, t, off).unwrap());
         assert_eq!(e.live_stats().merge.off_can.n, 2);
+    }
+
+    /// The same data merged again (the pipeline's merge of a log the fast path merged first, an input's data sent
+    /// twice) changes nothing stored, and writes nothing: no commit of the fleet, the Now as it was.
+    #[test]
+    fn a_merge_that_changes_nothing_writes_nothing() {
+        let (_dir, e, car) = kit();
+        let t = crate::now_ms() / 1_000 * 1_000 - 5_000;
+        e.note_now_live(car, &[reading(t, 1.0)], Input::TeslaApi).unwrap();
+        let (now, commits) = (e.db().entry(car).unwrap().unwrap().summary.now, e.db().stats().fleet_commits);
+        assert!(now.is_some());
+        e.note_now_live(car, &[reading(t, 1.0)], Input::TeslaApi).unwrap();
+        e.note_now_from(car, &[reading(t, 1.0)], Input::TeslaApi).unwrap();
+        assert_eq!(e.db().stats().fleet_commits, commits, "the very Now was written again");
+        assert_eq!(e.db().entry(car).unwrap().unwrap().summary.now, now);
+        // (newer data: written)
+        e.note_now_live(car, &[reading(t + 1_000, 1.0)], Input::TeslaApi).unwrap();
+        assert_eq!(e.db().stats().fleet_commits, commits + 1);
+        assert_eq!(now_at(&e, car), Some(t + 1_000));
     }
 
     #[test]

@@ -1837,3 +1837,33 @@ newest data far off; by hand three days of the owner's shape beside an import ba
 days and every API, five usual days beside them, seven alone), and `a_full_rebuild_gives_the_car_the_now_of_its_new_history`
 (a layout set and its own rebuild let go, then a full rebuild, against the layout's rebuild: the summary too). The
 comparisons of a GPS layout change and of the full rebuild by day pass with it.
+
+## The live fast path's merges at 64 cars and more
+
+**What was slow.** Under the soak's chaos at 64 cars and more, the cars' live values on the Overview were seconds
+behind. Each merge of the fast path into a car's Now holds the car's Now lock while it writes when and from where the
+Now's values came (`now_at`, `now_from`: two sealed records, each a file written, synced and renamed, its folder
+synced) and stores the Now (`Db::set_now`, a commit of the fleet's journal, which every car shares); an input's
+values no CAN message carries are kept under that lock too. A log the fast path did not read (its queue full) had
+its Now stored by the car's lane, but sent only after the log's window was rebuilt, and a rebuild of the car
+running holds that send back to one a second.
+
+**What changed.**
+
+- `/system/health`'s `engine.live.merge` counts where the merges' time goes (`{ n, total_us, max_us }` each): the Now
+  lock's wait, the Now's times written, the Now stored, off-CAN values kept (null, with the rest of `engine`, for an
+  account that does not see every car).
+- A record of the Now's times is written only when it changed: stored as it is already (and no hold of the car's
+  records on, whose own write is left as it is), nothing is written. Most merges move the times and not the inputs
+  they came from, so they write one record, not two. Both in one record would be one write always, but another
+  format on disk (an older server could not read it back after a downgrade), for little more: it is left out. The
+  very Now stored already is no commit of the fleet (`Db::set_now`; it returns once what is stored is as safe as a
+  write would have left it): the lane's merge of a log the fast path merged first writes nothing.
+- A Now the lane's (or a worker's) merge changed is sent at once by the car's sending thread, as the fast path's is
+  (`engine.live.sent_by_log`), not only after the window's rebuild.
+- Nothing is held in memory to be written later: a merge's Now and its times are on disk when it returns, as before.
+
+**Proven** (`crates/engine`): `the_fast_path_s_merges_count_where_their_time_went`,
+`a_now_s_times_as_stored_already_are_not_written_again`, `a_merge_that_changes_nothing_writes_nothing`,
+`a_now_the_lane_stored_is_sent_before_its_window_is_rebuilt`; `crates/db`:
+`the_stats_count_the_fleet_commits_and_syncs`.
