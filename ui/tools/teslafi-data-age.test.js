@@ -40,11 +40,15 @@ function devServer(pack) {
 }
 
 /** The inputs line's note on TeslaFi's data ('' when the page says none) for TeslaFi data `last` (its own time) that
- *  came at `came`, relative to the server's clock, with the car in `state`. */
-async function note(context, origin, nowMs, { last, came, state }) {
+ *  came at `came`, relative to the server's clock, with the car in `state`. `shown`: whether the page should say
+ *  something, so the note is waited for; for none, the line once painted from the Now is read after one more paint.
+ *  The Now the page reads is the only one it gets: the live stream is shut, as a `now` event's `inputs` would replace
+ *  the injected list whole (car.js merge) at any moment, and with the stream down the page reads the same endpoint. */
+async function note(context, origin, nowMs, { last, came, state, shown }) {
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
+  await page.route((u) => u.pathname === '/api/v1/events', (route) => route.abort());
   await page.route((u) => u.pathname === '/api/v1/cars/c3/now', async (route) => {
     const res = await route.fetch();
     const body = await res.json();
@@ -55,7 +59,8 @@ async function note(context, origin, nowMs, { last, came, state }) {
   });
   await page.goto(`${origin}/cars/c3`);
   await page.waitForSelector('.now-inputs .src', { timeout: 30000 });
-  await page.waitForTimeout(300);
+  if (shown) await page.waitForSelector('.now-inputs-data', { timeout: 30000 });
+  else await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
   const text = await page.evaluate(() => document.querySelector('.now-inputs-data')?.innerText || '');
   assert.deepEqual(errors, []);
   await page.close();
@@ -71,18 +76,18 @@ for (const pack of PACKS) {
       const nowMs = (await (await context.request.get(`${server.origin}/api/v1/integrations/overview`)).json()).read_ms;
 
       // nothing new for six hours: TeslaFi's side
-      const none = await note(context, server.origin, nowMs, { last: -6 * HOUR, came: -6 * HOUR + MIN, state: 'parked' });
+      const none = await note(context, server.origin, nowMs, { last: -6 * HOUR, came: -6 * HOUR + MIN, state: 'parked', shown: true });
       assert.match(none, /TeslaFi has had no new data from the car for 5 h 59 min/, `${pack}: ${none}`);
       assert.match(none, /problem is on TeslaFi's side/, none);
 
       // polls that come but are stamped six hours before they are read: the zone
-      const zone = await note(context, server.origin, nowMs, { last: -MIN - 6 * HOUR, came: -MIN, state: 'parked' });
+      const zone = await note(context, server.origin, nowMs, { last: -MIN - 6 * HOUR, came: -MIN, state: 'parked', shown: true });
       assert.match(zone, /stamped 6 h before the moment this server read it/, `${pack}: ${zone}`);
       assert.match(zone, /time zone/, zone);
 
       // a sleeping car is silent as expected; current data says nothing
-      assert.equal(await note(context, server.origin, nowMs, { last: -6 * HOUR, came: -6 * HOUR, state: 'asleep' }), '', `${pack}: asleep`);
-      assert.equal(await note(context, server.origin, nowMs, { last: -50_000, came: -45_000, state: 'parked' }), '', `${pack}: current`);
+      assert.equal(await note(context, server.origin, nowMs, { last: -6 * HOUR, came: -6 * HOUR, state: 'asleep', shown: false }), '', `${pack}: asleep`);
+      assert.equal(await note(context, server.origin, nowMs, { last: -50_000, came: -45_000, state: 'parked', shown: false }), '', `${pack}: current`);
       await context.close();
     } finally {
       await server.stop();

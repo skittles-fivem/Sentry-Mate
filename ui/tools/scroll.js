@@ -2,7 +2,7 @@
 // Scroll check: does a page keep drawing while it is scrolled on a 4K screen, also while a rebuild is running?
 //
 //   node ui/tools/scroll.js [--packs instrument|all] [--pages health,car,...] [--sizes 3840x2160@1,1920x1080@2]
-//        [--steps N] [--step-px N] [--step-ms N] [--max-frame-ms N] [--quiet-server] [--server-args "..."]
+//        [--steps N] [--step-px N] [--step-ms N] [--max-frame-ms N] [--again N] [--quiet-server] [--server-args "..."]
 //        [--trace DIR] [--add-style CSS] [--json]
 //
 // For each pack it starts the dev API server with a rebuild that never ends (--rebuild-running: Data health says
@@ -13,7 +13,9 @@
 // - long tasks: PerformanceObserver 'longtask' (main thread busy over 50 ms);
 // and from a Chrome DevTools Protocol trace of the same scroll (Tracing.start): the longest main-thread task with
 // what took its time (script, style, layout, paint), and the time spent painting and rastering.
-// A page fails when a frame takes over --max-frame-ms (50). Exit code 0 only when every page passes.
+// A page fails when a frame takes over --max-frame-ms (50), measured again --again times (1) and over it each time: a
+// real stall repeats, while one frame late once can be the machine (another process took the CPU). Exit code 0 only
+// when every page passes.
 // Sizes are a 4K screen by default: 3840x2160 CSS px at device scale 1, and 1920x1080 at device scale 2 (the same
 // screen at 200 %). --add-style adds CSS to each page before the scroll, to find which rule makes painting slow.
 // Made-up data only (the dev server's). Plain Node plus the installed Playwright.
@@ -38,7 +40,7 @@ const FRAME_SLACK_MS = 0.5;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function parseArgs(argv) {
-  const o = { packs: PACKS, pages: DEFAULT_PAGES, sizes: DEFAULT_SIZES, steps: 30, stepPx: 100, stepMs: 50, maxFrameMs: 50, rebuild: true, serverArgs: [], trace: null, addStyle: null, json: false };
+  const o = { packs: PACKS, pages: DEFAULT_PAGES, sizes: DEFAULT_SIZES, steps: 30, stepPx: 100, stepMs: 50, maxFrameMs: 50, again: 1, rebuild: true, serverArgs: [], trace: null, addStyle: null, json: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const val = () => { if (i + 1 >= argv.length) throw new Error(`${a} needs a value`); return argv[++i]; };
@@ -49,6 +51,7 @@ function parseArgs(argv) {
     else if (a === '--step-px') o.stepPx = +val();
     else if (a === '--step-ms') o.stepMs = +val();
     else if (a === '--max-frame-ms') o.maxFrameMs = +val();
+    else if (a === '--again') o.again = +val();
     else if (a === '--quiet-server') o.rebuild = false;
     else if (a === '--server-args') o.serverArgs = val().split(/\s+/).filter(Boolean);
     else if (a === '--trace') o.trace = val();
@@ -194,7 +197,15 @@ async function run(o) {
       try {
         for (const pageId of o.pages) {
           for (const size of o.sizes) {
-            const r = await scrollOne(browser, server, o, pack, pageId, size);
+            let r = await scrollOne(browser, server, o, pack, pageId, size);
+            // a frame over the bar (not an error): measured again, and failed only when it is over it every time
+            for (let n = 0; !r.ok && !r.error && n < o.again; n++) {
+              process.stderr.write(`${line(r)}  (measured again)
+`);
+              const before = [...(r.before || []), r.maxFrameMs];
+              r = await scrollOne(browser, server, o, pack, pageId, size);
+              r.before = before;
+            }
             results.push(r);
             process.stderr.write(`${line(r)}\n`);
           }
@@ -210,7 +221,8 @@ function line(r) {
   if (r.error) return `${head} ${r.error}`;
   const t = r.trace || {};
   const parts = Object.entries(t.longestParts || {}).map(([k, v]) => `${k} ${v}`).join(', ');
-  return `${head} frames ${String(r.frames).padStart(4)}  max ${String(r.maxFrameMs).padStart(6)} ms  p95 ${String(r.p95FrameMs).padStart(5)} ms  >50ms ${String(r.framesOver50).padStart(3)}  long tasks ${r.longTasks} (max ${r.maxLongTaskMs} ms)  task ${t.longestTaskMs} ms${parts ? ` [${parts}]` : ''}  paint ${t.paintMs} ms  raster ${t.rasterMs} ms  scroll ${r.scrollable} px  dom ${r.dom}`;
+  const again = r.before ? `  (measured again; before: max ${r.before.join(', ')} ms)` : '';
+  return `${head} frames ${String(r.frames).padStart(4)}  max ${String(r.maxFrameMs).padStart(6)} ms  p95 ${String(r.p95FrameMs).padStart(5)} ms  >50ms ${String(r.framesOver50).padStart(3)}  long tasks ${r.longTasks} (max ${r.maxLongTaskMs} ms)  task ${t.longestTaskMs} ms${parts ? ` [${parts}]` : ''}  paint ${t.paintMs} ms  raster ${t.rasterMs} ms  scroll ${r.scrollable} px  dom ${r.dom}${again}`;
 }
 
 const HELP = fs.readFileSync(__filename, 'utf8').split('\n').slice(1).filter((l) => l.startsWith('//')).map((l) => l.slice(3)).join('\n') + '\n';
