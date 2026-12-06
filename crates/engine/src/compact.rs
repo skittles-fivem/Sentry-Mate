@@ -42,7 +42,8 @@ const DAYS_A_TURN: usize = 16;
 const TURN_TIME: Duration = Duration::from_millis(200);
 #[cfg(test)]
 thread_local! {
-    /// Tests: the hold of a car's tables settled, on this thread, when not [`TURN_TIME`] (none: a table a turn).
+    /// Tests: how long a hold of a car's tables settled lasts on this thread (none: [`TURN_TIME`]; zero: a table
+    /// a turn).
     static SETTLE_TURN: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
 }
 
