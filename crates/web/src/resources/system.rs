@@ -308,20 +308,10 @@ async fn about(State(app): State<AppState>, v: Viewer, headers: axum::http::Head
     })))
 }
 
-/// Whether the car has an upload token that is not revoked.
+/// Whether the car has an upload token that is not revoked. (A page of every car reads
+/// [`q::keys::cars_with_live_token`] once instead.)
 pub(crate) fn uploads_enabled(e: &Engine, car: model::CarId) -> q::QResult<bool> {
-    let mut paging = q::Paging { limit: Some(q::MAX_LIMIT), after: None };
-    for _ in 0..100 {
-        let page = q::keys::car_tokens(e, car, &paging)?;
-        if page.body.items.iter().any(|t| !t.revoked) {
-            return Ok(true);
-        }
-        match page.body.next {
-            Some(n) => paging.after = Some(n),
-            None => break,
-        }
-    }
-    Ok(false)
+    q::keys::has_live_token(e, car)
 }
 
 async fn health(State(app): State<AppState>, v: Viewer, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
@@ -1203,9 +1193,14 @@ fn free_bytes(dir: &std::path::Path) -> Option<u64> {
 }
 
 /// A car's health as `/cars/{car}/health` gives it (its default period), for the live stream's `health` event.
-pub(crate) fn health_now(e: &Engine, car: model::CarId) -> q::QResult<Value> {
+/// `live_tokens`: the cars with an upload token in use ([`q::keys::cars_with_live_token`], read once for the round).
+pub(crate) fn health_now(
+    e: &Engine,
+    car: model::CarId,
+    live_tokens: &std::collections::BTreeSet<model::CarId>,
+) -> q::QResult<Value> {
     let mut h = q::system::health(e, car, &q::Period::new(None, None))?;
-    h.body.uploads_enabled = Some(uploads_enabled(e, car)?);
+    h.body.uploads_enabled = Some(live_tokens.contains(&car));
     Ok(serde_json::to_value(&h).unwrap_or(Value::Null))
 }
 

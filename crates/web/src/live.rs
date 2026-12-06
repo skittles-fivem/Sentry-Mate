@@ -144,8 +144,13 @@ impl Watcher {
         }
         if self.clock() >= self.due.health {
             let t0 = self.clock();
-            for car in q::all_cars(&e).unwrap_or_default() {
-                if let Ok(h) = crate::resources::system::health_now(&e, car) {
+            // (which cars have an upload token in use: read once for the round, not once for each car; not read, no
+            // car's health this round, as when each car's read failed)
+            let live_tokens = q::keys::cars_with_live_token(&e);
+            let cars = if live_tokens.is_ok() { q::all_cars(&e).unwrap_or_default() } else { Vec::new() };
+            let live_tokens = live_tokens.unwrap_or_default();
+            for car in cars {
+                if let Ok(h) = crate::resources::system::health_now(&e, car, &live_tokens) {
                     out.push((
                         Topic::Health(car),
                         ("health", Some(car), false, false, json!({ "car": ids::car(car), "health": h })),

@@ -44,6 +44,17 @@ async fn setup() -> Setup {
 
 /// `tokens`: the engine is given upload tokens (as a server's is), with one tied to the car's key.
 async fn setup_with(tokens: bool) -> Setup {
+    setup_cars(tokens, 1).await
+}
+
+/// The key of made-up car `i` (1 on).
+fn key_of(i: u32) -> String {
+    format!("k{i:016}")
+}
+
+/// [`setup_with`] with `cars` made-up cars (`c1` on), each with a CAN Bridge key that has sent nothing yet; only the
+/// first has a token.
+async fn setup_cars(tokens: bool, cars: u32) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
@@ -62,21 +73,23 @@ async fn setup_with(tokens: bool) -> Setup {
         None
     };
     engine.start().unwrap();
-    // a made-up car with a CAN Bridge key that has sent nothing yet
-    db.create_car(model::Car {
-        id: 0,
-        name: "Test car".into(),
-        vehicle_keys: vec!["k0000000000000001".into()],
-        preferred_key: None,
-        vin: None,
-        profile_setting: None,
-        time_zone: "UTC".into(),
-        time_zone_typed: Some(false),
-        efficiency_wh_km: None,
-        created_ms: 1,
-        inputs: model::Inputs::SMO,
-    })
-    .unwrap();
+    // made-up cars, each with a CAN Bridge key that has sent nothing yet
+    for i in 1..=cars {
+        db.create_car(model::Car {
+            id: 0,
+            name: if i == 1 { "Test car".into() } else { format!("Test car {i}") },
+            vehicle_keys: vec![key_of(i)],
+            preferred_key: None,
+            vin: None,
+            profile_setting: None,
+            time_zone: "UTC".into(),
+            time_zone_typed: Some(false),
+            efficiency_wh_km: None,
+            created_ms: 1,
+            inputs: model::Inputs::SMO,
+        })
+        .unwrap();
+    }
     let fake = Arc::new(FakeGitHub::default());
     let build = release::Build::from_parts("0.1.0", Some("12"), Some(THIS_BUILD), Some("2026-11-22T08:00:00Z"));
     let (e2, d2, f2) = (engine.clone(), db.clone(), fake.clone());
@@ -159,6 +172,61 @@ async fn a_can_bridge_s_last_contact_is_its_last_request() {
     let smo = conn(&overview(&mut admin2).await, "smo:c1");
     assert_eq!((smo["status"].clone(), smo["status_reason"].clone()), (json!("problem"), json!("quiet")), "{smo}");
     assert_eq!(smo["last_ok_ms"], json!(now - 47 * HOUR_MS));
+}
+
+/// The Overview of many cars reads the upload tokens once for all its rows (each token's file looked at once, none
+/// decrypted when none changed), not once for each car: at 256 cars with a token each that was 67 000 token reads
+/// and up to a minute for one answer. Each row still says whether its car has a token in use, as the car's health
+/// does.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_overview_of_many_cars_reads_each_upload_token_once() {
+    const CARS: u32 = 40;
+    let t = setup_cars(true, CARS).await;
+    let tokens = t.tokens.clone().unwrap();
+    // c1 has its token (from the setup); c2..c30 one each, c31..c35 one revoked, c36..c40 none; 10 for no car yet
+    for i in 2..=35 {
+        let (_, tok) = tokens.create(&format!("Test car {i}")).await.unwrap();
+        tokens.tie(&tok, &key_of(i)).await.unwrap();
+        if i > 30 {
+            assert!(tokens.revoke(&tok.id).await.unwrap());
+        }
+    }
+    for _ in 0..10 {
+        tokens.create("").await.unwrap();
+    }
+    let all = tokens.list().await.len() as u64;
+    assert_eq!(all, 45);
+    let mut admin = t.s.admin().await;
+    let before = tokens.reads();
+    let o = overview(&mut admin).await;
+    let first = tokens.reads();
+    let o2 = overview(&mut admin).await;
+    let second = tokens.reads();
+    // (with room for one other read beside it: the server's own upkeep)
+    for (a, b) in [(before, first), (first, second)] {
+        assert!(
+            b.opened - a.opened <= 2 * all,
+            "{} token files opened for one Overview of {CARS} cars",
+            b.opened - a.opened
+        );
+    }
+    assert_eq!(second.decrypted, first.decrypted, "nothing changed: no token decrypted again");
+    assert_eq!(o["connections"], o2["connections"]);
+    for i in 1..=CARS {
+        let row = conn(&o, &format!("smo:c{i}"));
+        let want = if i <= 30 { "no_upload_yet" } else { "uploads_off" };
+        assert_eq!(row["status_reason"], json!(want), "c{i}: {row}");
+    }
+    // the car's health says the same, one car at a time
+    for (car, enabled) in [("c1", true), ("c30", true), ("c31", false), ("c40", false)] {
+        let r = admin.get(&format!("/api/v1/cars/{car}/health")).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert_eq!(r.json()["uploads_enabled"], json!(enabled), "{car}");
+    }
+    // a token revoked while the server runs turns its car's row off at the next look
+    let c2 = tokens.list().await.into_iter().find(|x| x.vehicle_key.as_deref() == Some(key_of(2).as_str())).unwrap();
+    assert!(tokens.revoke(&c2.id).await.unwrap());
+    assert_eq!(conn(&overview(&mut admin).await, "smo:c2")["status_reason"], json!("uploads_off"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

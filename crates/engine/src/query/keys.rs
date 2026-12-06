@@ -240,8 +240,14 @@ pub struct NewToken {
 }
 
 /// Whether an upload token that is not revoked belongs to `car` (by its key, else as the car it was made for).
-pub(crate) fn has_live_token(e: &Engine, car: CarId) -> QResult<bool> {
-    Ok(tokens(e)?.iter().any(|(t, c)| !t.revoked && *c == Some(car)))
+pub fn has_live_token(e: &Engine, car: CarId) -> QResult<bool> {
+    Ok(cars_with_live_token(e)?.contains(&car))
+}
+
+/// The cars an upload token that is not revoked belongs to ([`has_live_token`] of every car at once): what a page of
+/// every car (the Overview's rows, the live stream's round of health) reads once, not once for each car. Blocking.
+pub fn cars_with_live_token(e: &Engine) -> QResult<std::collections::BTreeSet<CarId>> {
+    Ok(tokens(e)?.into_iter().filter(|(t, _)| !t.revoked).filter_map(|(_, c)| c).collect())
 }
 
 /// Every token, and the car it belongs to (by its key, else the car it was made for).

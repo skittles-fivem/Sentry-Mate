@@ -17,13 +17,20 @@
 //! Tokens in use are kept in memory (a bounded cache). Each request still opens its token's file and reads its first
 //! bytes: a sealed file starts with a random id that is new on every write, so a token revoked from the command line
 //! while the server runs stops working at its next request, with nothing decrypted when nothing changed.
+//!
+//! Every token is also kept in an index ([`Tokens::list`]), the same way: a list opens each token's file and reads its
+//! first bytes, and decrypts only the files written since it last read them (by this process or another), and each
+//! tie once, when the folder first has it. The pages that ask which cars have a token in use (every car's row on the
+//! Overview, every car's health) so cost a look at each file, not a decryption of every token for every car.
 
 use crate::cache::{KeyLocks, Lru};
 use crate::contacts::{self, Contacts};
 use base64::Engine;
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use vault::Vault;
 
@@ -84,6 +91,15 @@ struct Stamp {
     id: [u8; 16],
 }
 
+/// Token files opened (their first bytes read) and decrypted (a token's or a tie's) by the look-ups
+/// ([`Tokens::find`]) and the lists ([`Tokens::list`], [`Tokens::has_any`]) since the folder was opened
+/// ([`Tokens::reads`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reads {
+    pub opened: u64,
+    pub decrypted: u64,
+}
+
 pub struct Tokens {
     dir: PathBuf,
     /// The folder's name, the start of each file's label.
@@ -97,6 +113,12 @@ pub struct Tokens {
     claims: tokio::sync::Mutex<std::collections::HashMap<String, String>>,
     /// The last contact of each token and car key (read from the folder's contacts file when opened).
     contacts: Arc<Contacts>,
+    /// Every token as last read ([`Tokens::list`]): token hash → which write of its file that was, and the token (its
+    /// tie once read: a tie is written once and never changes). Not bounded: a token is a few bytes.
+    index: Mutex<HashMap<String, Cached>>,
+    /// [`Reads`].
+    opened: AtomicU64,
+    decrypted: AtomicU64,
 }
 
 const LEGACY_LABEL: &str = "tokens.json";
@@ -140,6 +162,9 @@ impl Tokens {
             cache: Mutex::new(Lru::new(CACHED_TOKENS)),
             locks: KeyLocks::new(),
             claims: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            index: Mutex::new(HashMap::new()),
+            opened: AtomicU64::new(0),
+            decrypted: AtomicU64::new(0),
         };
         t.migrate(&legacy)?;
         Ok(t)
@@ -166,6 +191,22 @@ impl Tokens {
     /// Tokens in memory now.
     pub fn cached(&self) -> usize {
         self.cache.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// Token files opened and decrypted so far (for the tests that hold a page to a look at each token, not a
+    /// decryption of each for each car).
+    pub fn reads(&self) -> Reads {
+        Reads { opened: self.opened.load(Ordering::Relaxed), decrypted: self.decrypted.load(Ordering::Relaxed) }
+    }
+
+    fn open_file(&self, file: &std::path::Path) -> std::io::Result<std::fs::File> {
+        let f = std::fs::File::open(file)?;
+        self.opened.fetch_add(1, Ordering::Relaxed);
+        Ok(f)
+    }
+
+    fn index(&self) -> std::sync::MutexGuard<'_, HashMap<String, Cached>> {
+        self.index.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn file_of(&self, hash: &str, ext: &str) -> (PathBuf, String) {
@@ -209,27 +250,63 @@ impl Tokens {
     fn read_tie(&self, hash: &str) -> std::io::Result<Option<String>> {
         let (file, label) = self.file_of(hash, "key");
         match self.vault.read_file(&file, &label).map_err(other)? {
-            Some(b) => Ok(Some(serde_json::from_slice::<Tie>(&b).map_err(other)?.vehicle_key)),
+            Some(b) => {
+                self.decrypted.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(serde_json::from_slice::<Tie>(&b).map_err(other)?.vehicle_key))
+            }
             None => Ok(None),
         }
     }
 
     /// The token stored under `hash`, read from its files.
     fn load(&self, hash: &str, f: &mut std::fs::File) -> std::io::Result<Token> {
+        let mut t = self.load_untied(hash, f)?;
+        t.vehicle_key = self.read_tie(hash)?;
+        Ok(t)
+    }
+
+    /// The token stored under `hash`, read from its own file only (its tie, in a file of its own, not read).
+    fn load_untied(&self, hash: &str, f: &mut std::fs::File) -> std::io::Result<Token> {
         let (_, label) = self.file_of(hash, "json");
         let mut bytes = Vec::new();
         f.rewind()?;
         f.read_to_end(&mut bytes)?;
         let s: Stored =
             serde_json::from_slice(&self.vault.open_sealed(&label, &bytes).map_err(other)?).map_err(other)?;
+        self.decrypted.fetch_add(1, Ordering::Relaxed);
         Ok(Token {
             id: s.id,
             car: s.car,
             hash: hash.to_string(),
-            vehicle_key: self.read_tie(hash)?,
+            vehicle_key: None,
             created_ms: s.created_ms,
             revoked: s.revoked,
         })
+    }
+
+    /// The token stored under `hash` (its file at `file`) as the index has it: its file opened and its first bytes
+    /// read, decrypted only when it was written since the index read it (by this process or another), and its tie
+    /// read once, when `tied` (the folder has its tie file) and none was read before.
+    fn indexed(&self, hash: &str, file: &std::path::Path, tied: impl FnOnce() -> bool) -> std::io::Result<Token> {
+        let mut f = self.open_file(file)?;
+        let stamp = stamp_of(&mut f)?;
+        let (same, tie) = match self.index().get(hash) {
+            Some(c) => ((c.stamp == stamp).then(|| c.token.clone()), c.token.vehicle_key.clone()),
+            None => (None, None),
+        };
+        let mut token = match same {
+            Some(t) => t,
+            None => {
+                let mut t = self.load_untied(hash, &mut f)?;
+                t.vehicle_key = tie;
+                t
+            }
+        };
+        if token.vehicle_key.is_none() && tied() {
+            token.vehicle_key = self.read_tie(hash)?;
+        }
+        self.index().insert(hash.to_string(), Cached { stamp, token: token.clone() });
+        Ok(token)
     }
 
     /// A new token for a car: returns it (shown once) and its record. There is no limit on how many. Its first upload
@@ -263,6 +340,7 @@ impl Tokens {
         may_take.dedup();
         let s = Stored { id: t.id.clone(), car: t.car.clone(), created_ms: t.created_ms, revoked: false, may_take };
         self.write(&file, &label, &s)?;
+        // (not in the index yet: the next list reads its file, as it reads one another process made)
         Ok((token, t))
     }
 
@@ -270,7 +348,7 @@ impl Tokens {
     pub async fn find(&self, token: &str) -> Option<Token> {
         let h = hash(token);
         let (file, _) = self.file_of(&h, "json");
-        let Ok(mut f) = std::fs::File::open(&file) else {
+        let Ok(mut f) = self.open_file(&file) else {
             self.cache.lock().unwrap_or_else(PoisonError::into_inner).remove(&h);
             return None;
         };
@@ -428,6 +506,10 @@ impl Tokens {
         if let Some(c) = self.cache.lock().unwrap_or_else(PoisonError::into_inner).get(&token.hash) {
             c.token.vehicle_key = Some(tied.clone());
         }
+        // (the tie has a file of its own, which the index's stamp doesn't cover: the token's own file is unchanged)
+        if let Some(c) = self.index().get_mut(&token.hash) {
+            c.token.vehicle_key = Some(tied.clone());
+        }
         Ok(tied)
     }
 
@@ -460,36 +542,50 @@ impl Tokens {
         let s = Stored { id: t.id, car: t.car, created_ms: t.created_ms, revoked: true, may_take };
         self.write(&file, &label, &s)?;
         self.cache.lock().unwrap_or_else(PoisonError::into_inner).remove(&t.hash);
+        // (the next list reads it again: its file's new stamp, read after this write, could be another process's
+        // write since)
+        self.index().remove(&t.hash);
         Ok(true)
     }
 
-    /// Every token, oldest first (reads them all: for the owner's list, not for a request).
+    /// Every token, oldest first. Opens each token's file and reads its first bytes; decrypts only those written
+    /// since the last list (by this process or another), and each tie once ([`Tokens::indexed`]).
     pub async fn list(&self) -> Vec<Token> {
-        let mut out = Vec::new();
+        let mut files = Vec::new();
+        let mut tied = HashSet::new();
         for e in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let name = e.file_name();
-            let Some(h) = name.to_str().and_then(|n| n.strip_suffix(".json")).filter(|h| valid_hash(h)) else {
-                continue;
-            };
-            let loaded = std::fs::File::open(e.path()).and_then(|mut f| self.load(h, &mut f));
-            match loaded {
+            let Some(n) = name.to_str() else { continue };
+            if let Some(h) = n.strip_suffix(".json").filter(|h| valid_hash(h)) {
+                files.push((h.to_string(), e.path()));
+            } else if let Some(h) = n.strip_suffix(".key").filter(|h| valid_hash(h)) {
+                tied.insert(h.to_string());
+            }
+        }
+        let mut out = Vec::with_capacity(files.len());
+        for (h, file) in &files {
+            match self.indexed(h, file, || tied.contains(h)) {
                 Ok(t) => out.push(t),
                 Err(err) => tracing::warn!("a token file can't be read: {err}"),
             }
         }
+        // a token whose file is gone is gone from the index too
+        let here: HashSet<&str> = files.iter().map(|(h, _)| h.as_str()).collect();
+        self.index().retain(|h, _| here.contains(h.as_str()));
         out.sort_by(|a, b| (a.created_ms, &a.id).cmp(&(b.created_ms, &b.id)));
         out
     }
 
     /// Whether any token is in use (made and not revoked), as the start-up hint "no upload token yet" needs. Stops
-    /// at the first one in use: only revoked ones before it are read.
+    /// at the first one in use: only revoked ones before it are read (through the index, so read once).
     pub async fn has_any(&self) -> bool {
         for e in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let name = e.file_name();
             let Some(h) = name.to_str().and_then(|n| n.strip_suffix(".json")).filter(|h| valid_hash(h)) else {
                 continue;
             };
-            if std::fs::File::open(e.path()).and_then(|mut f| self.load(h, &mut f)).is_ok_and(|t| !t.revoked) {
+            // (whether it is in use doesn't hang on its tie: a list reads that)
+            if self.indexed(h, &e.path(), || false).is_ok_and(|t| !t.revoked) {
                 return true;
             }
         }
@@ -541,6 +637,59 @@ mod tests {
         assert_eq!(list.iter().filter(|t| t.revoked).count(), 1);
         assert_eq!(list.iter().find(|t| t.id == made[4].1.id).unwrap().vehicle_key.as_deref(), Some("def"));
         assert!(cli.has_any().await);
+    }
+
+    #[tokio::test]
+    async fn a_list_decrypts_only_what_changed_and_stays_right_across_every_change() {
+        let (_d, v, data) = setup().await;
+        let open = || Tokens::open(data.join("tokens.json"), v.clone());
+        let server = open().await.unwrap();
+        let mut made = Vec::new();
+        for i in 0..20 {
+            made.push(server.create(&format!("car {i}")).await.unwrap().1);
+        }
+        let r0 = server.reads();
+        let first = server.list().await;
+        let r1 = server.reads();
+        assert_eq!(first.len(), 20);
+        assert_eq!((r1.opened - r0.opened, r1.decrypted - r0.decrypted), (20, 20), "each token read once");
+        assert_eq!(server.list().await, first);
+        let r2 = server.reads();
+        assert_eq!(r2.decrypted, r1.decrypted, "nothing changed: nothing decrypted");
+        assert_eq!(r2.opened - r1.opened, 20, "each file's first bytes looked at");
+        // made, revoked and claimed here
+        let (_, new) = server.create("car new").await.unwrap();
+        assert!(server.revoke(&made[0].id).await.unwrap());
+        assert_eq!(server.claim(&made[1], "key-one", false).await.unwrap().as_deref(), Some("key-one"));
+        // and in another process (the owner's commands): one revoked, one tied, one made
+        let cli = open().await.unwrap();
+        assert!(cli.revoke(&made[2].id).await.unwrap());
+        assert_eq!(cli.tie(&made[3], "key-three").await.unwrap(), "key-three");
+        let (_, elsewhere) = cli.create("car elsewhere").await.unwrap();
+        let before = server.reads();
+        let list = server.list().await;
+        let after = server.reads();
+        // the two revoked, the one made elsewhere, the tie made elsewhere (the one made here was read by the revoke's
+        // list, and the claim here was kept as it was made)
+        assert_eq!(after.decrypted - before.decrypted, 4);
+        assert_eq!(list.len(), 22);
+        let of = |id: &str| list.iter().find(|t| t.id == id).unwrap().clone();
+        assert!(of(&made[0].id).revoked && of(&made[2].id).revoked && !of(&made[4].id).revoked);
+        assert_eq!(of(&made[1].id).vehicle_key.as_deref(), Some("key-one"));
+        assert_eq!(of(&made[3].id).vehicle_key.as_deref(), Some("key-three"));
+        assert_eq!((of(&new.id), of(&elsewhere.id)), (new.clone(), elsewhere.clone()));
+        // a restart (a fresh open) lists the same, reading each token and tie once
+        let fresh = open().await.unwrap();
+        assert_eq!(fresh.list().await, list);
+        assert_eq!(fresh.reads().decrypted, 22 + 2);
+        assert_eq!(server.list().await, list);
+        assert_eq!(server.reads().decrypted, after.decrypted, "still nothing new");
+        // a token file gone is gone from the list and the index
+        std::fs::remove_file(server.file_of(&made[5].hash, "json").0).unwrap();
+        assert_eq!(server.list().await.len(), 21);
+        assert_eq!(server.index().len(), 21);
+        // what is in use, through the same index
+        assert!(server.has_any().await);
     }
 
     #[tokio::test]

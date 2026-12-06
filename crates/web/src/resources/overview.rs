@@ -451,6 +451,8 @@ fn collect(app: &AppState, now: u64) -> Vec<Row> {
 /// it: [`Tracker::observe`] ends the one a car had when it was sold, and a car marked not sold has its row again.)
 fn smo_rows(e: &Engine, now: u64) -> Vec<Row> {
     let Ok(cars) = engine::query::all_cars(e) else { return Vec::new() };
+    // the cars with an upload token in use, read once for every row (the tokens are listed once, not once per car)
+    let live_tokens = e.tokens().map(|_| engine::query::keys::cars_with_live_token(e).unwrap_or_default());
     let mut out = Vec::new();
     for id in cars {
         if engine::query::fleet::is_sold(e, id) {
@@ -458,10 +460,9 @@ fn smo_rows(e: &Engine, now: u64) -> Vec<Row> {
         }
         let Ok(Some(car)) = e.db().car(id) else { continue };
         let meta = engine::records::car_meta(e.db(), id).unwrap_or_default();
-        let uploads = if e.tokens().is_some() {
-            super::system::uploads_enabled(e, id).unwrap_or(false)
-        } else {
-            !car.vehicle_keys.is_empty()
+        let uploads = match &live_tokens {
+            Some(live) => live.contains(&id),
+            None => !car.vehicle_keys.is_empty(),
         };
         let mut r = Row::new(
             format!("smo:{}", ids::car(id)),
