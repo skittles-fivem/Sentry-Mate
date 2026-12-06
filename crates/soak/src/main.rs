@@ -772,7 +772,8 @@ struct Run {
     settle: Settle,
 }
 
-/// The heavy action kinds that must each end well at least once (a full rebuild still running at the end counts).
+/// The heavy action kinds that must each end well at least once (a full rebuild or an import still running at the end
+/// counts).
 const HEAVY: &[(&str, &[&str])] = &[
     ("full_rebuild", &["full_rebuild_all", "full_rebuild_car"]),
     ("period_rebuild", &["period_rebuild"]),
@@ -780,6 +781,22 @@ const HEAVY: &[(&str, &[&str])] = &[
     ("import_teslafi", &["import_teslafi"]),
     ("import_can", &["import_can"]),
 ];
+
+/// The [`HEAVY`] kinds that never ended well (nor were still running at the end): one failure line each.
+fn never_ended_well(actions: &std::collections::BTreeMap<String, state::ActionStats>) -> Vec<String> {
+    HEAVY
+        .iter()
+        .filter(|(_, names)| {
+            let ok: u64 = names.iter().filter_map(|n| actions.get(*n)).map(|a| a.ok).sum();
+            let at_end = names
+                .iter()
+                .filter_map(|n| actions.get(*n))
+                .any(|a| a.outcomes.keys().any(|k| k.starts_with("stopped:still running")));
+            ok == 0 && !at_end
+        })
+        .map(|(kind, _)| format!("{kind}: never ended well"))
+        .collect()
+}
 
 fn final_report(
     s: &S,
@@ -935,16 +952,7 @@ fn final_report(
             .collect::<serde_json::Map<String, Value>>()
             .into();
         if run.chaos {
-            for (kind, names) in HEAVY {
-                let ok: u64 = names.iter().filter_map(|n| sh.actions.get(*n)).map(|a| a.ok).sum();
-                let at_end = names
-                    .iter()
-                    .filter_map(|n| sh.actions.get(*n))
-                    .any(|a| a.outcomes.keys().any(|k| k.starts_with("stopped:still running")));
-                if ok == 0 && !at_end {
-                    failures.push(format!("{kind}: never ended well"));
-                }
-            }
+            failures.extend(never_ended_well(&sh.actions));
         }
         // an import refused as another held the server's one import slot: one left behind (the chaos runs one at a
         // time), whatever else ended well
@@ -1017,4 +1025,30 @@ fn final_report(
         });
         (report, code)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_import_still_running_at_the_end_counts_and_one_stopped_before_does_not() {
+        let s = state::shared();
+        with(&s, |sh| {
+            for (name, outcome) in [
+                ("full_rebuild_all", "ok"),
+                ("period_rebuild", "ok"),
+                // importing as the run ended: under way, as a full rebuild still running is
+                ("import_teslamate", "stopped:still running at the end"),
+                // stopped while it was uploading: not under way
+                ("import_teslafi", "stopped"),
+                ("import_can", "failed:upload made up"),
+            ] {
+                let id = sh.begin(name, String::new());
+                sh.end(id, outcome);
+            }
+        });
+        let got = with(&s, |sh| never_ended_well(&sh.actions));
+        assert_eq!(got, vec!["import_teslafi: never ended well", "import_can: never ended well"]);
+    }
 }

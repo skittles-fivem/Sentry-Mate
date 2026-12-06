@@ -178,10 +178,17 @@ impl Held {
         lk(&self.id).take();
     }
 
-    /// The job deleted now ([`setup::forget_import`]): what was done, or None when none was held.
+    /// The job deleted now ([`setup::forget_import`]): what was done, or None when none was held. Held until the
+    /// delete is through, so one cut off (the action's time limit, or the run ending) is deleted again, by the next
+    /// `forget` or on drop.
     async fn forget(&self) -> Option<String> {
-        let id = lk(&self.id).take()?;
-        Some(setup::forget_import(&self.web, &id).await)
+        let id = lk(&self.id).clone()?;
+        let gone = setup::forget_import(&self.web, &id).await;
+        let mut held = lk(&self.id);
+        if held.as_deref() == Some(id.as_str()) {
+            held.take();
+        }
+        Some(gone)
     }
 }
 
@@ -526,9 +533,60 @@ async fn leaked(c: &Chaos, name: &str) -> String {
     format!("{LEAKED_IMPORT} ({what})")
 }
 
+/// Why a chaos import was not made ([`make_import`]).
+#[derive(Debug, PartialEq)]
+enum NotMade {
+    /// The run stopped first.
+    Stopped,
+    /// `409 import_running`: another import holds the server's one import slot.
+    Running,
+    /// Its outcome (a failure).
+    Failed(String),
+}
+
+/// A chaos import made ([`setup::create_import`]), and the imports deleted on the way. A call that got no answer (a
+/// restart dropped the connection) may have made the import all the same: this action holds the import turn, so one
+/// holding the slot now is that one, deleted, and the import made again once it is gone (never two), within
+/// [`setup::IMPORT_DOWN_MAX`].
+async fn make_import(
+    w: &Web,
+    files: &[(String, PathBuf)],
+    stop: &Stop,
+) -> Result<(setup::Created, Vec<String>), NotMade> {
+    let t0 = std::time::Instant::now();
+    let mut cleared = Vec::new();
+    loop {
+        let e = match setup::create_import(w, files, stop).await {
+            Ok(m) => return Ok((m, cleared)),
+            Err(_) if stopped(stop) => return Err(NotMade::Stopped),
+            Err(e) if e.contains("import_running") => return Err(NotMade::Running),
+            Err(e) => e,
+        };
+        let left = setup::clear_unfinished(w).await;
+        if let Ok(v) = &left {
+            cleared.extend(v.iter().cloned());
+        }
+        if e.starts_with(setup::NO_ANSWER) && left.is_ok() && t0.elapsed() < setup::IMPORT_DOWN_MAX {
+            if stopped(stop) {
+                return Err(NotMade::Stopped);
+            }
+            tokio::time::sleep(setup::DOWN_RETRY).await;
+            continue;
+        }
+        let made =
+            if cleared.is_empty() { String::new() } else { format!(" (made all the same: {})", cleared.join("; ")) };
+        let unknown = match left {
+            Ok(_) => String::new(),
+            Err(x) => format!(" (whether it was made not known: {})", x.chars().take(80).collect::<String>()),
+        };
+        return Err(NotMade::Failed(format!("{}{made}{unknown}", failed(&format!("upload {e}"), 120))));
+    }
+}
+
 /// One import, as the Import page does it: made-up files made (removed however it ends), uploaded, checked, its cars
 /// matched and started, and waited for. Once the server made the job, the job holds its one import slot: an import
-/// given up on deletes it ([`Held`]), and the run stopping ends it as `stopped`.
+/// given up on deletes it ([`Held`]), and the run stopping ends it as `stopped` (`stopped:still running at the end`
+/// once it is importing).
 async fn import(c: &Chaos, name: &str, car: &str, held: &Held, stop: &mut Stop) -> Result<String, String> {
     let w = &*c.web;
     let mut scratch = Scratch::default();
@@ -586,20 +644,19 @@ async fn import(c: &Chaos, name: &str, car: &str, held: &Held, stop: &mut Stop) 
     if stopped(stop) {
         return Ok("stopped".into());
     }
-    let made = match setup::create_import(w, &files, stop).await {
-        Ok(m) => m,
-        Err(_) if stopped(stop) => return Ok("stopped".into()),
-        Err(e) if e.contains("import_running") => return Err(leaked(c, name).await),
-        Err(e) => {
-            // (the server may have made the import though its answer was lost to a restart: this action holds the
-            // turn, so one holding the slot now is that one, deleted)
-            let left = match setup::clear_unfinished(w).await {
-                Ok(v) if v.is_empty() => String::new(),
-                Ok(v) => format!(" (made all the same: {})", v.join("; ")),
-                Err(_) => String::new(),
-            };
-            return Err(format!("{}{left}", failed(&format!("upload {e}"), 120)));
+    let made = match make_import(w, &files, stop).await {
+        Ok((m, cleared)) => {
+            if !cleared.is_empty() {
+                let what = cleared.join("; ");
+                with(&c.s, |sh| {
+                    sh.note(format!("{name}: made again, its first lost to a restart and deleted ({what})"))
+                });
+            }
+            m
         }
+        Err(NotMade::Stopped) => return Ok("stopped".into()),
+        Err(NotMade::Running) => return Err(leaked(c, name).await),
+        Err(NotMade::Failed(o)) => return Err(o),
     };
     // From here the server holds this import's one slot until it is done or failed, so one given up on is deleted
     // (a job left uploading or ready holds the slot for 2 h and every later import is refused), and a call that got
@@ -651,10 +708,11 @@ async fn import(c: &Chaos, name: &str, car: &str, held: &Held, stop: &mut Stop) 
             held.release();
             Ok("ok".into())
         }
-        // (still importing as the run ends: left to the run's last stop, as an admin's would be)
+        // (still importing as the run ends: left to the run's last stop, as an admin's would be; under way, as a
+        // full rebuild still running at the end is, so the kind counts as having gone well)
         Err(e) if e == "stopped" => {
             held.release();
-            Ok("stopped".into())
+            Ok("stopped:still running at the end".into())
         }
         // (failed: it holds no slot; or given up: deleted by the wait)
         Err(e) => {
@@ -830,6 +888,46 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(deletes(&stub), (1, "gone"));
+    }
+
+    #[tokio::test]
+    async fn an_import_whose_delete_was_cut_off_is_still_held_and_deleted_next_time() {
+        // its DELETEs get no answer (the server down): the delete cut off (the action's time limit) leaves it held
+        let mut stub = ready();
+        stub.delete_fails = vec![0; 100_000];
+        let (stub, web) = stub_web(stub).await;
+        let held = Held { web: Arc::new(web), id: std::sync::Mutex::new(None) };
+        held.hold("i1");
+        assert!(tokio::time::timeout(Duration::from_millis(200), held.forget()).await.is_err());
+        assert_eq!(lk(&held.id).as_deref(), Some("i1"));
+        // the server back: the next forget deletes it, and it is held no more
+        lk(&stub).delete_fails.clear();
+        assert_eq!(held.forget().await.as_deref(), Some("deleted"));
+        assert_eq!(deletes(&stub).1, "gone");
+        assert!(lk(&held.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_import_made_whose_answer_was_lost_is_deleted_and_made_again() {
+        // the first POST makes the import but its answer is lost to a restart: the one made is deleted (it would
+        // hold the slot for 2 h), and the import made again, once
+        let mut stub = Stub::new(Told::Body);
+        stub.status = "gone";
+        stub.create_fails = vec![0];
+        let (stub, web) = stub_web(stub).await;
+        let p = std::env::temp_dir().join(format!("soak-make-{}.sql", std::process::id()));
+        std::fs::write(&p, b"made up").unwrap();
+        let _scratch = Scratch(vec![p.clone()]);
+        let (_tx, stop) = tokio::sync::watch::channel(false);
+        let got = make_import(&web, &[("made-up.sql".into(), p)], &stop).await;
+        let (made, cleared) = match got {
+            Ok(x) => x,
+            Err(e) => panic!("{e:?}"),
+        };
+        assert_eq!(made.id, "i1");
+        assert_eq!(cleared, vec!["i1 (uploading, made-up.sql): deleted".to_string()]);
+        let st = lk(&stub);
+        assert_eq!((st.creates, st.deletes, st.status), (2, 1, "uploading"));
     }
 
     #[test]

@@ -44,7 +44,7 @@ fn expect(r: &Resp, what: &str) -> Res<Value> {
 pub const IMPORT_DOWN_MAX: Duration = Duration::from_secs(180);
 
 /// How long the upload waits before a chunk that got no answer is sent again.
-const DOWN_RETRY: Duration = if cfg!(test) { Duration::from_millis(20) } else { Duration::from_secs(2) };
+pub(crate) const DOWN_RETRY: Duration = if cfg!(test) { Duration::from_millis(20) } else { Duration::from_secs(2) };
 
 /// The longest wait a `Retry-After` gets here (then the call is sent again).
 const RETRY_AFTER_MAX: Duration = Duration::from_secs(10);
@@ -84,19 +84,31 @@ pub async fn create_import(web: &Web, files: &[(String, PathBuf)], stop: &Stop) 
     let mut stop = stop.clone();
     loop {
         let sent = web.send("POST", "/api/v1/imports", body.clone()).await;
-        let wait = match &sent {
-            Err(e) if e.contains("Connection refused") => ANSWER_RETRY,
-            Ok(r) if r.status == 503 => r.retry_after().unwrap_or(DOWN_RETRY).min(RETRY_AFTER_MAX),
-            _ => Duration::ZERO,
+        let again = match &sent {
+            Err(e) if e.contains("Connection refused") => Some(ANSWER_RETRY),
+            Ok(r) if r.status == 503 => {
+                Some(r.retry_after().unwrap_or(DOWN_RETRY).clamp(ANSWER_RETRY, RETRY_AFTER_MAX))
+            }
+            _ => None,
         };
-        if wait.is_zero() || t0.elapsed() > IMPORT_DOWN_MAX || nap(&mut stop, wait).await {
-            let made = expect(&sent?, "making the import")?;
+        let give_up = match again {
+            None => true,
+            Some(wait) => t0.elapsed() > IMPORT_DOWN_MAX || nap(&mut stop, wait).await,
+        };
+        if give_up {
+            let r = sent
+                .map_err(|e| format!("{NO_ANSWER} making the import ({})", e.chars().take(80).collect::<String>()))?;
+            let made = expect(&r, "making the import")?;
             let id = made["id"].as_str().ok_or("the import has no id")?.to_string();
             let chunk = made["chunk_max_bytes"].as_u64().unwrap_or(900_000).clamp(64 * 1024, 4 << 20) as usize;
             return Ok(Created { id, chunk });
         }
     }
 }
+
+/// How [`create_import`]'s error starts when its call got no answer (the server may have made the import all the
+/// same).
+pub const NO_ANSWER: &str = "no answer";
 
 /// The files of an import made by [`create_import`] sent (`stopped` when the run stops first). The job is left as it
 /// is on an error.
@@ -187,8 +199,9 @@ pub fn failed_words(id: &str, j: &Value) -> String {
     format!("import {id} failed: {}", j["error"])
 }
 
-/// How many times one file's upload goes back to where the server has it (`409 wrong_offset`: a restart dropped a
-/// stored chunk's answer, or lost the end of what it had) before it is given up.
+/// How many times in a row one file's upload goes back to where the server has it (`409 wrong_offset`: a restart
+/// dropped a stored chunk's answer, or lost the end of what it had) without getting further than it ever was, before
+/// it is given up.
 const RESYNCS_MAX: u32 = 30;
 
 /// One file of an import sent in chunks (`index`: which of several, None: the only one), from where the server has
@@ -198,7 +211,8 @@ const RESYNCS_MAX: u32 = 30;
 /// names no offset, once the import has moved on) the file is done when the server has it whole and the import has
 /// gone on to be checked (the stored last chunk moved it on, its answer lost to a restart), else it is an error. A
 /// chunk or a read of the import with no answer (a restart) or busy (`503`, `429`) is waited out and the chunk sent
-/// again, whose 409 has the import read again: given up once nothing went in for [`IMPORT_DOWN_MAX`].
+/// again, whose 409 has the import read again, and a `401` is signed in again (a sign-in refused or busy waited out
+/// too): given up once nothing went in for [`IMPORT_DOWN_MAX`].
 async fn upload_file(web: &Web, id: &str, index: Option<usize>, path: &Path, chunk: usize, stop: &Stop) -> Res<()> {
     let url = match index {
         None => format!("/api/v1/imports/{id}"),
@@ -208,7 +222,10 @@ async fn upload_file(web: &Web, id: &str, index: Option<usize>, path: &Path, chu
     let total = f.metadata().map_err(|e| e.to_string())?.len();
     let mut off = 0u64;
     let mut buf = vec![0u8; chunk];
+    // (the times gone back since the upload was last further than it ever was: counted again from there, so a long
+    // upload through many restarts goes on, and one going round in circles ends)
     let mut resyncs = 0u32;
+    let mut furthest = 0u64;
     // since when nothing went in and no offset was learned (a restart, the server busy): given up after
     // IMPORT_DOWN_MAX of that
     let mut stuck: Option<Instant> = None;
@@ -237,6 +254,9 @@ async fn upload_file(web: &Web, id: &str, index: Option<usize>, path: &Path, chu
                 let sent = off + n as u64;
                 off = r.json()["offset"].as_u64().filter(|&at| at > off && at <= total).unwrap_or(sent);
                 stuck = None;
+                if off > furthest {
+                    (furthest, resyncs) = (off, 0);
+                }
             }
             Ok(r) if r.status == 429 || r.status == 503 => {
                 stuck_too_long(&mut stuck, off, &format!("{} {}", r.status, r.code()))?;
@@ -244,7 +264,12 @@ async fn upload_file(web: &Web, id: &str, index: Option<usize>, path: &Path, chu
             }
             Ok(r) if r.status == 401 => {
                 stuck_too_long(&mut stuck, off, "401 after signing in again")?;
-                web.sign_in().await?;
+                // (a sign-in refused or busy while the server starts again is waited out too)
+                if let Err(e) = web.sign_in().await {
+                    let what = format!("signing in again: {}", e.chars().take(80).collect::<String>());
+                    stuck_too_long(&mut stuck, off, &what)?;
+                    tokio::time::sleep(DOWN_RETRY).await;
+                }
             }
             Ok(r) if r.status == 409 && (r.code() == "wrong_offset" || r.code() == "not_uploading") => {
                 resyncs += 1;
@@ -273,6 +298,9 @@ async fn upload_file(web: &Web, id: &str, index: Option<usize>, path: &Path, chu
                 }
                 off = at;
                 stuck = None;
+                if off > furthest {
+                    (furthest, resyncs) = (off, 0);
+                }
             }
             Ok(r) => return Err(format!("import chunk at {off}: {} {} {}", r.status, r.code(), r.short())),
             // (the server restarting: the chunk is sent again, and a 409 says where the server is if it was stored)
@@ -743,6 +771,13 @@ pub(crate) mod tests {
         pub(crate) starts: Vec<(u16, &'static str)>,
         /// The other imports the list has.
         others: Vec<Value>,
+        /// The `POST /imports` sent, and the answers to the first: 0 makes the import but drops the connection (a
+        /// restart lost the answer), else that status with `Retry-After: 0`, nothing made. Then the import is made.
+        pub(crate) creates: u32,
+        pub(crate) create_fails: Vec<u16>,
+        /// The sign-ins sent, and the answers to the first (0 drops the connection, else that status). Then `200`.
+        pub(crate) sign_ins: u32,
+        pub(crate) sign_in_fails: Vec<u16>,
     }
 
     impl Stub {
@@ -766,6 +801,10 @@ pub(crate) mod tests {
                 delete_fails: Vec::new(),
                 starts: Vec::new(),
                 others: Vec::new(),
+                creates: 0,
+                create_fails: Vec::new(),
+                sign_ins: 0,
+                sign_in_fails: Vec::new(),
             }
         }
 
@@ -802,7 +841,27 @@ pub(crate) mod tests {
         let gone = json!({ "error": { "code": "not_found" } });
         match (method, path) {
             ("POST", "/api/v1/imports") => {
+                let n = st.creates as usize;
+                st.creates += 1;
+                let fail = st.create_fails.get(n).copied();
+                if let Some(s) = fail.filter(|&s| s != 0) {
+                    let e = json!({ "error": { "code": "restarting", "message": "Try again soon." } });
+                    return reply(s, "Retry-After: 0\r\n", &e);
+                }
+                (st.status, st.stored) = ("uploading", Vec::new());
+                if fail == Some(0) {
+                    return None;
+                }
                 reply(201, "", &json!({ "id": "i1", "status": "uploading", "chunk_max_bytes": CHUNK }))
+            }
+            ("POST", "/api/v1/session") => {
+                let n = st.sign_ins as usize;
+                st.sign_ins += 1;
+                match st.sign_in_fails.get(n) {
+                    Some(0) => None,
+                    Some(&s) => reply(s, "", &json!({ "error": { "code": "restarting", "message": "Made up." } })),
+                    None => reply(200, "", &json!({ "name": "made-up-admin" })),
+                }
             }
             ("GET", "/api/v1/imports?limit=200") => {
                 let mut items = st.others.clone();
@@ -1109,6 +1168,47 @@ pub(crate) mod tests {
         want.extend(std::iter::repeat_n((c, 0), 40));
         want.extend([(c, 200), (2 * c, 200)]);
         assert_eq!(st.patches, want);
+    }
+
+    #[tokio::test]
+    async fn an_upload_through_many_restarts_that_each_go_back_goes_on() {
+        // each of 35 chunks stored but its answer lost (more than the 30 times an upload may go back without getting
+        // further): each time the 409 says where the server is, further than ever, so the upload goes on
+        let mut stub = Stub::new(Told::Body);
+        stub.drop_answer = (0..35).map(|i| 2 * i).collect();
+        let (got, st, bytes) = upload_to(stub, "many", 36 * CHUNK).await;
+        assert_eq!(got.as_deref(), Ok("i1"));
+        assert!(st.stored == bytes, "the server has the file's bytes, in order");
+        let c = CHUNK as u64;
+        let mut want: Vec<(u64, u16)> = (0..35).flat_map(|i| [(i * c, 0), (i * c, 409)]).collect();
+        want.push((35 * c, 200));
+        assert_eq!(st.patches, want);
+    }
+
+    #[tokio::test]
+    async fn a_401_whose_sign_in_fails_while_the_server_starts_is_waited_out() {
+        // the second chunk answered 401 three times (the session lost to a restart); the sign-ins after the first
+        // two are answered 503 and not at all (the server still starting): waited out, and the upload goes on
+        let mut stub = Stub::new(Told::Body);
+        stub.chunk_fails = vec![(1, 401), (2, 401), (3, 401)];
+        stub.sign_in_fails = vec![503, 0];
+        let (got, st, bytes) = upload_to(stub, "signin", 2 * CHUNK).await;
+        assert_eq!(got.as_deref(), Ok("i1"));
+        assert!(st.stored == bytes, "the server has the file's bytes, in order");
+        let c = CHUNK as u64;
+        assert_eq!(st.patches, vec![(0, 200), (c, 401), (c, 401), (c, 401), (c, 200)]);
+        assert_eq!(st.sign_ins, 3);
+    }
+
+    #[tokio::test]
+    async fn a_503_with_no_wait_on_making_the_import_is_sent_again() {
+        // `Retry-After: 0` is still a 503 to wait out (the least wait), not an answer to give up on
+        let mut stub = Stub::new(Told::Body);
+        stub.create_fails = vec![503, 503];
+        let (got, st, bytes) = upload_to(stub, "made", CHUNK + 10).await;
+        assert_eq!(got.as_deref(), Ok("i1"));
+        assert!(st.stored == bytes, "the server has the file's bytes");
+        assert_eq!(st.creates, 3);
     }
 
     #[tokio::test]
