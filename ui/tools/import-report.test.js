@@ -8,7 +8,9 @@
 // stopped that it made no progress for 20 minutes; one the server could not start again after a restart that it could
 // not, never that it resumed; the list of imports says each in short; on a 390 px phone nothing runs off the side.
 // None of these endings blames the file: the page says to import the same file again, never to "upload a good file",
-// and for a TeslaMate import left unfinished (its job rewritten in the browser) never that nothing was stored. Also
+// and for a TeslaMate import left unfinished (its job rewritten in the browser) never that nothing was stored; a CAN
+// export left unfinished after its check says to wait for the import that took its place and that any logs it stored
+// stay, never that its logs were stored. Also
 // rewritten: a checked TeslaMate import the server could not store (`store_failed`) says what it stored stays and to
 // import the same file again; a CAN export whose check failed (`unreadable`) says nothing was stored, never that its
 // logs stay. One finishing (also rewritten) keeps its two counts apart.
@@ -234,6 +236,26 @@ for (const pack of BUILTIN_PACKS) {
       assert.ok(ending.progress.includes('Finishing') && ending.progress.includes('12,812 (1,204 not yet taken in)'), `${pack}: finishing: ${ending.progress}`);
       assert.deepEqual(ending.errors, []);
       await odd.close();
+      // im5 rewritten as a CAN export checked and left `ready`, then abandoned: a new import holds the slot, so it says
+      // to wait for that one, and never that logs were stored (most such exports stored none)
+      const leftCan = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      await leftCan.route((u) => /^\/api\/v1\/imports(\/im\d+)?$/.test(u.pathname), async (route) => {
+        if (route.request().method() !== 'GET') return route.continue();
+        const r = await route.fetch();
+        const body = await r.json();
+        const one = (j) => { if (j?.id === 'im5') Object.assign(j, { status: 'failed', resumes: 0, checked_ms: j.checked_ms || j.created_ms || 1764500000000,
+          error: { code: 'abandoned', message: 'Left unfinished for 2 hours; a new import took its place.' } }); };
+        if (Array.isArray(body.items)) body.items.forEach(one); else one(body);
+        await route.fulfill({ response: r, json: body });
+      });
+      const canLeft = await look(leftCan, '?import=im5');
+      for (const t of ['Left unfinished', 'It was left unfinished. Any logs it stored before stay',
+        'once the import that took its place has finished'])
+        assert.ok(canLeft.text.includes(t), `${pack}: CAN left: ${t}: ${canLeft.text.slice(0, 2000)}`);
+      assert.ok(!canLeft.text.includes('Logs stored before it stopped stay'), `${pack}: CAN left: no logs said stored`);
+      sameFile(canLeft, 'CAN left');
+      assert.deepEqual(canLeft.errors, []);
+      await leftCan.close();
       // the one under way, left open while it makes no progress: the server sends no event (nothing in it changes),
       // yet once 5 minutes went by, on the server and in the page alike, the page says so by itself
       const watch = await desk.newPage();

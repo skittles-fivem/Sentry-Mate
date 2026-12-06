@@ -73,10 +73,14 @@ const CAN_STATUS = {
 };
 // what a checked import that failed may have left: pass 2 stores in batches and keeps them whatever ends it
 const STORED_STAYS = 'Anything it stored before stays (running the same file again replaces it, not doubles it).';
+// the same of a CAN export left unfinished (`abandoned`): the server abandons one only while `ready`, so most never
+// stored a log; one a restart put back to `ready` may have
+const CAN_LEFT_STAYS = 'Any logs it stored before stay, checked and signed (a new import of the same zip skips them).';
 // a failed check (no `checked_ms`, a CAN export's too) stored nothing; a failed import may have stored rows, for any code
 function statusText(j) {
   if (j.status === 'failed') {
     if (!j.checked_ms) return STATUS.failed.text;
+    if (j.error?.code === 'abandoned') return `It was left unfinished. ${isCan(j) ? CAN_LEFT_STAYS : STORED_STAYS}`;
     return isCan(j) ? CAN_STATUS.failed : `The import stopped. ${STORED_STAYS}`;
   }
   return (isCan(j) && CAN_STATUS[j.status]) || STATUS[j.status]?.text || '';
@@ -197,8 +201,9 @@ const SAME_FILE = new Set([...NOT_THE_FILE, 'read_failed', 'store_failed', 'inte
 // an import may have stored rows whatever its code) and what to do now (by the code)
 function failTail(j) {
   const code = j.error?.code;
-  if (isCan(j) && j.checked_ms) return 'Logs stored before it stopped stay, checked and signed. Start a new import of the same zip to bring the rest: what is here is skipped.';
-  const kept = j.checked_ms ? STORED_STAYS : 'Nothing from this file was stored.';
+  // (a CAN export left unfinished goes on below: a new import holds the slot, so it waits for that one to finish)
+  if (isCan(j) && j.checked_ms && code !== 'abandoned') return 'Logs stored before it stopped stay, checked and signed. Start a new import of the same zip to bring the rest: what is here is skipped.';
+  const kept = !j.checked_ms ? 'Nothing from this file was stored.' : isCan(j) ? CAN_LEFT_STAYS : STORED_STAYS;
   if (SAME_FILE.has(code)) {
     // abandoned: a new import took the slot, and the server takes one import at a time
     const when = code === 'abandoned' ? ', once the import that took its place has finished' : '';
