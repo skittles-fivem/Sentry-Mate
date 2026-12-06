@@ -23,10 +23,12 @@
 //!   `again`: the plugin opens the next at once), or when the deck link stops working (event `gone`).
 //!
 //! While a car's live feed streams ([`super::live_link`]), its values are put over the Now by the Now's own rules
-//! ([`engine::query::now::with_live`], for [`stats::LIVE_FRESH_MS`] after its newest frame), and the answer says
-//! `live: true`. A live stream of answers looks again every [`LIVE_RECHECK_MS`] while its last answer was live, so the
-//! keys go back to the Now's values once the car's stream stops, and every [`LIVE_AGE_MS`] while it was not, so a
-//! value that stops coming ages on the keys (dimmed after 2 minutes, not LIVE, its foot) with no frame to carry its age.
+//! ([`engine::query::now::with_live`], for [`engine::Options::live_deck_fresh_ms`] after its newest frame, 15 s: the
+//! feed goes quiet for seconds while it still streams, [`live_of`]), and the answer says `live: true`. A feed turned
+//! off (or whose upload token is revoked, or whose car is gone) is not live from then on, at once. A live stream of
+//! answers looks again every [`LIVE_RECHECK_MS`] while its last answer was live, so the keys go back to the Now's
+//! values once the car's stream stops, and every [`LIVE_AGE_MS`] while it was not, so a value that stops coming ages
+//! on the keys (dimmed after 2 minutes, not LIVE, its foot) with no frame to carry its age.
 //!
 //! The token opens these routes and nothing else (the guard reads no session here, and no other route reads this
 //! token).
@@ -537,6 +539,17 @@ fn admit(app: &AppState, ip: IpAddr, token: Option<&str>, budget: Budget) -> Api
     Ok(link)
 }
 
+/// The car's live view while its values stand in for the Now's: its newest frame arrived in the last `fresh_ms`
+/// ([`engine::Options::live_deck_fresh_ms`], by the live view's own clock) and its live stream is on (`on`, asked only
+/// then: a stream turned off is not LIVE for the frames it sent before).
+pub fn live_of(
+    view: Option<engine::live_can::LiveCanNow>,
+    fresh_ms: u64,
+    on: impl FnOnce() -> bool,
+) -> Option<engine::live_can::LiveCanNow> {
+    view.filter(|l| l.age_ms <= fresh_ms).filter(|_| on())
+}
+
 /// A car's answer (from the last [`CACHE_MS`] when `cached`, else worked out from the engine's values as they are
 /// now, and kept; while its live feed streams, its Now (from the last [`CACHE_MS`] when `cached`) with the live
 /// values over it, every time). Blocking.
@@ -544,8 +557,8 @@ fn car_answer(app: &AppState, car: CarId, c: stats::Choice, cached: bool) -> Api
     let key = format!("{}|{}", ids::car(car), c.key());
     let now = app.now();
     let e = app.service::<Engine>()?;
-    // (its age by the live view's own clock)
-    let live = e.live_can_now(car).filter(|l| l.age_ms <= stats::LIVE_FRESH_MS);
+    let live =
+        live_of(e.live_can_now(car), e.options().live_deck_fresh_ms, || app.live_streams.stream_on(&ids::car(car)));
     if cached
         && live.is_none()
         && let Some((at, v)) = app.deck.mem().cache.get(&key)

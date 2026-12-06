@@ -109,6 +109,11 @@ async fn deck_with(grey: char) -> Deck {
 
 /// [`deck_with`]; `bare`: also a fourth car, Void (c4), that has sent nothing yet (no Now: its state is unknown).
 async fn deck_built(grey: char, bare: bool) -> Deck {
+    deck_opts(grey, bare, engine::Options::default()).await
+}
+
+/// [`deck_built`] with the engine's options.
+async fn deck_opts(grey: char, bare: bool, opts: engine::Options) -> Deck {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
@@ -125,7 +130,7 @@ async fn deck_built(grey: char, bare: bool) -> Deck {
     db.set_now(now_of(b.id, now - 60_000, State::Online, 41.0, true)).unwrap();
     db.set_now(now_of(c.id, now - 2 * 86_400_000, State::Asleep, 7.0, false)).unwrap();
     let store = ingest::Store::new(data.join("can"), v);
-    let engine = Engine::new(db, store, engine::Options::default());
+    let engine = Engine::new(db, store, opts);
     let ids: std::collections::HashSet<CarId> = [a.id, b.id, c.id].into_iter().chain(void).collect();
     let (e2, i2) = (engine.clone(), ids.clone());
     let s = TestServer::start_with(move |b| {
@@ -846,7 +851,7 @@ async fn a_live_feeds_frames_stand_in_for_the_now_and_the_live_stream_sends_each
     let a = d.read(READ, &token).await.json();
     assert_eq!((a["live"].clone(), a["stats"]["batteryInletTemp"]["text"].clone()), (json!(false), json!("19.4 °C")));
 
-    let feed = live_feed_of(&d, "c1");
+    let feed = live_feed_of(&d, &mut admin, "c1").await;
     let now_us = || (accounts::system_clock())() * 1000;
     assert!(feed.frames(&[inlet_frame(now_us(), 24.0)]));
     let a = d.read(READ, &token).await.json();
@@ -887,7 +892,7 @@ async fn the_live_stream_sends_at_most_one_frame_every_gap_however_fast_the_cars
     let d = deck().await;
     let mut admin = d.s.admin().await;
     let token = make(&mut admin, &["c2"]).await["token"].as_str().unwrap().to_string();
-    let feed = live_feed_of(&d, "c2");
+    let feed = live_feed_of(&d, &mut admin, "c2").await;
     assert!(feed.frames(&[inlet_frame(now_us(), 20.0)]));
     let auth = format!("Bearer {token}");
     let client = d.s.client();
@@ -920,7 +925,7 @@ fn can_frame(id: u32, values: &[(&str, f64)], time_us: u64) -> logfmt::Frame {
 }
 
 /// A car's live feed as the upload port's stream hands it frames (the engine's live view, opened as a stream opens it;
-/// the upload token and the car's live stream switch belong to the port, not to what the Stream Deck reads).
+/// the upload token belongs to the port, not to what the Stream Deck reads).
 struct Feed {
     engine: Engine,
     car: CarId,
@@ -932,8 +937,16 @@ impl Feed {
     }
 }
 
-/// The live feed of the car named `c1`, `c2`... (the cars in the order they were made).
-fn live_feed_of(d: &Deck, car: &str) -> Feed {
+/// The live feed of the car named `c1`, `c2`... (the cars in the order they were made), its live stream switched on
+/// by the admin (the deck shows a car's feed only while it is on).
+async fn live_feed_of(d: &Deck, admin: &mut Client, car: &str) -> Feed {
+    let r = admin
+        .patch(
+            &format!("/api/v1/integrations/live-links/{car}"),
+            json!({ "stream": true, "confirm_password": ADMIN_PASSWORD }),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
     let mut ids: Vec<CarId> = d.ids.iter().copied().collect();
     ids.sort();
     let n: usize = car.strip_prefix('c').unwrap().parse().unwrap();
@@ -995,7 +1008,7 @@ async fn a_charge_follows_the_live_stream_its_word_its_figures_and_its_end() {
         let (d, token) = (&d, token.clone());
         async move { d.read(&format!("{READ}?car={car}"), &token).await.json() }
     };
-    let red = live_feed_of(&d, "c2");
+    let red = live_feed_of(&d, &mut admin, "c2").await;
     // Red charges (its Now, a minute old): the stream says so, with the car's own figures
     let t = now_us();
     let charging = [
@@ -1049,7 +1062,7 @@ async fn a_charge_follows_the_live_stream_its_word_its_figures_and_its_end() {
     assert_eq!(read("c2").await["stats"]["batteryInletTemp"]["text"], "—", "not available: none");
 
     // a car asleep in its Now whose frames come is awake: charging, then parked
-    let grey = live_feed_of(&d, "c3");
+    let grey = live_feed_of(&d, &mut admin, "c3").await;
     assert_eq!(read("c3").await["stats"]["state"]["text"], "Asleep");
     assert!(grey.frames(&[can_frame(0x212, &[("BMS_uiChargeStatus", 3.0)], now_us())]));
     assert_eq!(read("c3").await["stats"]["state"]["text"], "Charging");
@@ -1061,28 +1074,118 @@ async fn a_charge_follows_the_live_stream_its_word_its_figures_and_its_end() {
     );
 }
 
+/// A live view whose newest frame arrived `age_ms` ago.
+fn live_view(age_ms: u64) -> Option<engine::live_can::LiveCanNow> {
+    Some(engine::live_can::LiveCanNow {
+        sample: Sample::default(),
+        arrived_ms: 1_790_000_000_000,
+        age_ms,
+        frames: 1,
+        seen: 0,
+        gear_held: None,
+        charging_held: None,
+        time_to_full_since_ms: None,
+        doing_since_ms: None,
+    })
+}
+
+/// The car's feed goes quiet for seconds while it still streams (the bridge opening its stream again, mobile data
+/// stalling, values sent only when they change): 10 s without a frame is still live, 16 s is not; a feed whose stream
+/// is turned off is not live however new its frame.
+#[test]
+fn the_decks_live_window_holds_a_10_s_gap_and_not_16_s() {
+    use web::resources::stream_deck::live_of;
+    let fresh = engine::Options::default().live_deck_fresh_ms;
+    assert_eq!(fresh, 15_000);
+    assert!(live_of(live_view(10_000), fresh, || true).is_some(), "a 10 s gap between frames");
+    assert!(live_of(live_view(16_000), fresh, || true).is_none(), "16 s without a frame");
+    assert!(live_of(live_view(0), fresh, || false).is_none(), "its stream turned off");
+    assert!(live_of(None, fresh, || true).is_none());
+    // (the switch is asked only for a view still fresh)
+    assert!(live_of(live_view(16_000), fresh, || panic!("asked")).is_none());
+}
+
+/// The deck's live window in the tests below (ms): short, so they wait seconds, not the server's 15 s.
+const FRESH_MS: u64 = 2_000;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn when_the_cars_stream_stops_the_live_stream_goes_back_to_the_now_by_itself() {
-    let d = deck().await;
+    use web::resources::stream_deck::LIVE_RECHECK_MS;
+    let d = deck_opts('S', false, engine::Options { live_deck_fresh_ms: FRESH_MS, ..engine::Options::default() }).await;
     let mut admin = d.s.admin().await;
     let token = make(&mut admin, &["c2"]).await["token"].as_str().unwrap().to_string();
-    let red = live_feed_of(&d, "c2");
+    let red = live_feed_of(&d, &mut admin, "c2").await;
     assert!(red.frames(&[inlet_frame(now_us(), 30.0)]));
     let auth = format!("Bearer {token}");
     let client = d.s.client();
     let mut st = client.open_stream("/api/v1/deck/live?car=c2", &[("Authorization", &auth)]).await;
     let first = web::testkit::read_until(&mut st, "30.0 \u{b0}C", 5_000).await;
     assert!(first.contains("\"live\":true"), "{first}");
-    // no more frames: within the freshness and a recheck, an answer that is not live, with the Now's value
+    // a pause shorter than the window, over a recheck: still live all through it
+    tokio::time::sleep(std::time::Duration::from_millis(FRESH_MS * 3 / 5)).await;
+    assert!(red.frames(&[inlet_frame(now_us(), 31.0)]));
+    let quiet = web::testkit::read_until(&mut st, "31.0 \u{b0}C", 5_000).await;
+    assert!(quiet.contains("31.0 \u{b0}C") && !quiet.contains("\"live\":false"), "{quiet}");
+    // no more frames: once the window is over, within a recheck, an answer that is not live, with the Now's value
     let began = std::time::Instant::now();
     let back = web::testkit::read_until(&mut st, "\"live\":false", 10_000).await;
     assert!(back.contains("\"live\":false"), "{back}");
     assert!(back.contains("19.4 \u{b0}C"), "the Now's battery inlet again: {back}");
     let took = began.elapsed().as_millis() as u64;
-    assert!(
-        took <= web::resources::stream_deck::stats::LIVE_FRESH_MS + 2 * web::resources::stream_deck::LIVE_RECHECK_MS,
-        "{took} ms"
-    );
+    assert!(took + 200 >= FRESH_MS && took <= FRESH_MS + 2 * LIVE_RECHECK_MS, "{took} ms");
+}
+
+/// A stream that ends for the bridge to open the next (its time ran out, the connection dropped) keeps the deck live:
+/// the view's freshness decides. Its live stream turned off, or its upload token revoked, it is not live at once,
+/// the deck's live stream woken for it, long before the window is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_feed_turned_off_is_not_live_at_once_and_one_the_bridge_opens_again_stays_live() {
+    use web::resources::stream_deck::LIVE_RECHECK_MS;
+    let d = deck().await;
+    let mut admin = d.s.admin().await;
+    let token = make(&mut admin, &["c2"]).await["token"].as_str().unwrap().to_string();
+    let red = live_feed_of(&d, &mut admin, "c2").await;
+    assert!(red.frames(&[inlet_frame(now_us(), 30.0)]));
+    let auth = format!("Bearer {token}");
+    let client = d.s.client();
+    let mut st = client.open_stream("/api/v1/deck/live?car=c2", &[("Authorization", &auth)]).await;
+    let first = web::testkit::read_until(&mut st, "30.0 \u{b0}C", 5_000).await;
+    assert!(first.contains("\"live\":true"), "{first}");
+    let read = || async { d.read(&format!("{READ}?car=c2"), &token).await.json() };
+
+    // the bridge's stream ends to open the next: the view kept, still live
+    let sink = web::resources::live_link::sink(&d.s.app);
+    for why in ["again", "idle", "done", "cut", "replaced"] {
+        sink.ended("c2:upload", why);
+        assert!(d.engine.live_can_now(red.car).is_some(), "{why}: the view kept");
+    }
+    assert_eq!(read().await["live"], true);
+    let kept = web::testkit::read_until(&mut st, "\"live\":false", 1_500).await;
+    assert!(!kept.contains("\"live\":false"), "{kept}");
+
+    // the car's live stream turned off: not live at once
+    let r = admin.patch("/api/v1/integrations/live-links/c2", json!({ "stream": false })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let began = std::time::Instant::now();
+    let off = web::testkit::read_until(&mut st, "\"live\":false", 5_000).await;
+    assert!(off.contains("\"live\":false") && off.contains("19.4 \u{b0}C"), "{off}");
+    let took = began.elapsed().as_millis() as u64;
+    assert!(took < 2 * LIVE_RECHECK_MS, "{took} ms");
+    assert!(d.engine.live_can_now(red.car).is_none(), "the view let go");
+    assert!(!red.frames(&[inlet_frame(now_us(), 33.0)]), "its frames not read until a stream opens it again");
+
+    // on again, streaming, and then its upload token revoked: the stream's end lets the view go, the deck told
+    let red = live_feed_of(&d, &mut admin, "c2").await;
+    assert!(red.frames(&[inlet_frame(now_us(), 34.0)]));
+    let back = web::testkit::read_until(&mut st, "34.0 \u{b0}C", 5_000).await;
+    assert!(back.contains("\"live\":true"), "{back}");
+    let mut rx = d.engine.live_can_subscribe();
+    sink.ended("c2:upload", "bad_token");
+    assert_eq!(rx.try_recv().ok(), Some(red.car), "the view's listeners told");
+    assert!(d.engine.live_can_now(red.car).is_none());
+    let gone = web::testkit::read_until(&mut st, "\"live\":false", 5_000).await;
+    assert!(gone.contains("\"live\":false"), "{gone}");
+    assert_eq!(read().await["live"], false);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1091,7 +1194,7 @@ async fn a_drive_follows_the_live_stream_into_driving_and_back_to_parked() {
     let mut admin = d.s.admin().await;
     let token = make(&mut admin, &["c3"]).await["token"].as_str().unwrap().to_string();
     let read = || async { d.read(&format!("{READ}?car=c3"), &token).await.json()["stats"].clone() };
-    let grey = live_feed_of(&d, "c3");
+    let grey = live_feed_of(&d, &mut admin, "c3").await;
     assert_eq!(read().await["state"]["text"], "Asleep");
     // (DI_gear 4: D)
     let t = now_us();
@@ -1119,7 +1222,7 @@ async fn parked_stays_parked_when_the_gear_goes_not_available_though_the_now_sti
     let mut admin = d.s.admin().await;
     let token = make(&mut admin, &["c1"]).await["token"].as_str().unwrap().to_string();
     let read = || async { d.read(&format!("{READ}?car=c1"), &token).await.json()["stats"].clone() };
-    let blue = live_feed_of(&d, "c1");
+    let blue = live_feed_of(&d, &mut admin, "c1").await;
     // Blue's Now (its last log) says driving; the stream says P
     assert_eq!(read().await["state"]["text"], "Driving");
     let t = now_us();
@@ -1141,7 +1244,7 @@ async fn frames_that_come_again_after_a_pause_blank_nothing_not_sent_again_yet()
     let mut admin = d.s.admin().await;
     let token = make(&mut admin, &["c2"]).await["token"].as_str().unwrap().to_string();
     let read = || async { d.read(&format!("{READ}?car=c2"), &token).await.json()["stats"].clone() };
-    let red = live_feed_of(&d, "c2");
+    let red = live_feed_of(&d, &mut admin, "c2").await;
     // the inlet 6 s ago, then a pause, then another message: the inlet has run out, but it is not "no longer given"
     assert!(red.frames(&[inlet_frame(now_us() - 6_000_000, 24.0)]));
     assert!(red.frames(&[can_frame(0x212, &[("BMS_uiChargeStatus", 3.0)], now_us())]));

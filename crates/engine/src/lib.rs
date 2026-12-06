@@ -202,6 +202,12 @@ pub struct Options {
     /// Its live values are over its Now while a frame arrived in the last this long (ms); after that the Now's own
     /// values are shown again (the stream has stopped: the bridge sends every message at least once a second).
     pub live_now_fresh_ms: u64,
+    /// The Stream Deck shows a car's live values over its Now while a frame arrived in the last this long (ms): the
+    /// feed goes quiet for seconds at a time while it still streams (the bridge opens its stream again every few
+    /// minutes, mobile data stalls, a value is sent only when it changes, the car wakes or falls asleep), and a
+    /// shorter window had the deck's LIVE come and go. A feed that may not come again (turned off, its token revoked,
+    /// the car gone) is let go at once ([`Engine::live_can_close`]), not after this.
+    pub live_deck_fresh_ms: u64,
 }
 
 impl Default for Options {
@@ -230,6 +236,7 @@ impl Default for Options {
             live_now: true,
             live_now_every_ms: 5_000,
             live_now_fresh_ms: 10_000,
+            live_deck_fresh_ms: 15_000,
         }
     }
 }

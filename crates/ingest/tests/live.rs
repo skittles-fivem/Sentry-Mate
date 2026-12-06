@@ -20,6 +20,19 @@ struct Fake {
     sold: Mutex<bool>,
     /// The upload token's car's live stream is on.
     on: Mutex<bool>,
+    /// The streams the sink was told ended, and why.
+    ended: Mutex<Vec<(String, String)>>,
+}
+
+impl Fake {
+    fn told_ended(&self) -> Vec<(String, String)> {
+        self.ended.lock().unwrap().clone()
+    }
+}
+
+/// The sink told that the car's stream ended for `why`.
+fn ended_for(why: &str) -> Vec<(String, String)> {
+    vec![(UPLOAD_STREAM.to_string(), why.to_string())]
 }
 
 const UPLOAD_STREAM: &str = "c1:upload";
@@ -42,6 +55,9 @@ impl LiveSink for Fake {
         let mut f = self.frames.lock().unwrap();
         f.extend(frames.iter().map(|x| (key.to_string(), x.id, x.time_us)));
         true
+    }
+    fn ended(&self, key: &str, why: &str) {
+        self.ended.lock().unwrap().push((key.to_string(), why.to_string()));
     }
 }
 
@@ -159,6 +175,8 @@ async fn an_upload_tokens_stream_ends_at_its_next_frames_once_its_cars_stream_is
     assert_eq!((s, b["ended"].as_str()), (StatusCode::OK, Some("live_off")), "{b}");
     assert_eq!(fake.frames.lock().unwrap().len(), 1, "nothing after it was turned off");
     assert_eq!(t.up.live_streams(), 0);
+    assert_eq!(fake.told_ended(), ended_for("live_off"), "the sink told: it may not come again");
+    assert!(ingest::live::ended_for_good("live_off"));
 }
 
 #[tokio::test]
@@ -197,6 +215,9 @@ async fn its_frames_reach_the_sink_as_they_come_and_nothing_is_stored() {
     );
     assert_eq!(t2.up.live_streams(), 0);
     assert_eq!(files(&t2.data), before, "a live stream stores nothing");
+    // (the bridge's own end: it opens the next)
+    assert_eq!(fake.told_ended(), ended_for("done"));
+    assert!(!ingest::live::ended_for_good("done"));
 }
 
 #[tokio::test]
@@ -226,4 +247,6 @@ async fn an_upload_tokens_stream_ends_once_the_token_is_revoked_while_its_car_st
     assert_eq!((s, b["ended"].as_str()), (StatusCode::OK, Some("bad_token")), "{b}");
     assert_eq!(fake.frames.lock().unwrap().len(), 1, "nothing after it was revoked");
     assert_eq!(t.up.live_streams(), 0);
+    assert_eq!(fake.told_ended(), ended_for("bad_token"));
+    assert!(ingest::live::ended_for_good("bad_token"));
 }

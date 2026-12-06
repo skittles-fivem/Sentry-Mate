@@ -161,14 +161,16 @@ async fn a_cars_upload_token_streams_live_only_while_its_cars_live_stream_is_on(
     let later = admin.get(BASE).await.json()["streams"][0]["age_ms"].as_u64().unwrap();
     assert!(later >= age + 50, "the age grows with the server's clock: {age} then {later}");
 
-    // turned off: the stream ends at its next frames, which are not read
+    // turned off: Blue's live view goes at once (the Stream Deck is not live for its last frames), Red's untouched;
+    // the stream ends at its next frames, which are not read
     let r = admin.patch(&on, json!({ "stream": false })).await;
     assert_eq!(r.status, 200, "{}", r.text());
     assert_eq!(streams(&r.json()), Vec::<String>::new());
+    assert!(p.engine.live_can_now(p.cars[0]).is_none(), "Blue's view let go");
     tx.send_data(format!("({:.6}) can0 321#A001000000000000\n", now_s()).into()).await.unwrap();
     let (s, b) = req.await.unwrap();
     assert_eq!((s, b["ended"].as_str()), (200, Some("live_off")), "{b}");
-    assert_eq!(p.engine.live_can_now(p.cars[0]).unwrap().frames, first.frames, "nothing read after it");
+    assert!(p.engine.live_can_now(p.cars[0]).is_none(), "nothing read after it");
     let (s, b) = call(&p, "GET", &blue, "".into()).await;
     assert_eq!((s, b["code"].as_str()), (404, Some("live_off")));
 

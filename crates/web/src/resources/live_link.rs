@@ -8,16 +8,20 @@
 //!   that polls this never compares `last_frame_ms` with its own clock; both `null` while nothing has arrived;
 //!   `overview`: the car's Overview shows the stream's values).
 //! - `PATCH /api/v1/integrations/live-links/{car}` `{ stream, confirm_password?, code? }` (admin; the password again
-//!   to turn it on): the car's live stream on or off. Off ends a stream of its upload tokens at its next frames, and
-//!   turns the Overview's switch off with it. Audited (`live-stream-enabled`, `live-stream-disabled`).
+//!   to turn it on): the car's live stream on or off. Off ends a stream of its upload tokens at its next frames, lets
+//!   the car's live view go at once (so the Stream Deck is not LIVE for its last frames), and turns the Overview's
+//!   switch off with it. Audited (`live-stream-enabled`, `live-stream-disabled`).
 //! - `PATCH /api/v1/integrations/live-links/{car}` `{ overview }` (admin): the car's Overview shows the stream's values
 //!   over its Now (about every 5 s) or not. Only while the stream is on (`409 live_off`), never for a sold car
 //!   (`409 car_sold`; selling a car turns it off, and marking it not sold turns one still on from before the sale off
 //!   first: `503 streams_unreadable` while the file can't be read). Audited (`live-overview-enabled`,
 //!   `live-overview-disabled`).
 //!
-//! What a car streams is kept in memory only ([`engine::live_can`]): never stored. The Stream Deck reads it, and the
-//! car's Overview shows it over the stored Now while its switch is on ([`engine::query::now::shown_view`]).
+//! What a car streams is kept in memory only ([`engine::live_can`]): never stored. The Stream Deck reads it while the
+//! car's stream is on, and the car's Overview shows it over the stored Now while its switch is on
+//! ([`engine::query::now::shown_view`]). A stream that ends and may not come again (turned off, its upload token
+//! revoked, the car gone or sold) lets the car's view go at once ([`engine::Engine::live_can_close`]); one the bridge
+//! opens again (its time ran out, the connection dropped) keeps it.
 
 use crate::ctx::{Admin, Viewer};
 use crate::{ApiError, ApiResult, AppState, JsonBody, ids};
@@ -219,7 +223,7 @@ impl LiveStreams {
     /// Whether the car's live stream is on (not when its file can't be read). Blocking the first time only, and then
     /// with no lock held across the file's read: a save meanwhile sets the set after its file, and a set read before
     /// it never replaces the saved one.
-    fn stream_on(&self, car: &str) -> bool {
+    pub(crate) fn stream_on(&self, car: &str) -> bool {
         if let Some(set) = self.on.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return set.contains(car);
         }
@@ -495,6 +499,13 @@ async fn switch(
             if overview_off.is_some() {
                 tell_engine(app);
             }
+            // (turned off: the car's live view goes now, not at its stream's next frames, which may never come)
+            if !on
+                && overview_off.is_some()
+                && let Ok(e) = app.service::<Engine>()
+            {
+                e.live_can_close(id);
+            }
             Ok(overview_off.map(|off| (app.car_name(id), off)))
         })
         .await?;
@@ -607,6 +618,20 @@ impl LiveSink for Sink {
         match (current, car) {
             (true, Some(car)) => app.service::<Engine>().is_ok_and(|e| e.live_can_frames(car, frames)),
             _ => false,
+        }
+    }
+
+    fn ended(&self, id: &str, why: &str) {
+        // (a stream that may not come again, turned off, its token revoked or its car gone, lets the car's live view go
+        // now, so the Stream Deck is not LIVE for its last frames; one the bridge opens again keeps it, and the view's
+        // freshness decides)
+        if !ingest::live::ended_for_good(why) {
+            return;
+        }
+        let Some(app) = self.app.upgrade() else { return };
+        let Some(car) = id.strip_suffix(UPLOAD_STREAM).and_then(ids::parse_car) else { return };
+        if let Ok(e) = app.service::<Engine>() {
+            e.live_can_close(car);
         }
     }
 }

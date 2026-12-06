@@ -31,8 +31,9 @@ stream switch): shown, never stored, falling back to the stored values 10 s afte
     figures, a state that follows the stream both ways, and a value the stream stops giving shown as none.
   - `GET /api/v1/deck/live` pushes the deck's answer each time a stat's text changes or what a key shows of its age
     does (its foot, a stat older than 2 minutes, `stale`), at most every 50 ms, and goes back to the Now within about
-    6 s of the stream stopping. While the answer is not live it looks again every 5 s, so a value that stops coming
-    dims on its key.
+    16 s of the stream stopping (15 s without a frame: the feed goes quiet for seconds while it still streams, and a
+    5 s window had LIVE come and go), at once when the car's live stream is turned off or its upload token revoked.
+    While the answer is not live it looks again every 5 s, so a value that stops coming dims on its key.
 - **Stream Deck plugin 1.3.1.0**: one `deck/live` stream for all car keys, a key redrawn only when its picture
   changes, and polling against an older server. It keeps its connections, asks again after 0.5 to 5 s (or the
   server's Retry-After) when the server is busy or out of reach, and draws a stat older than 2 minutes dimmed with its

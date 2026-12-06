@@ -4,7 +4,8 @@
 //!
 //! Kept in memory only, never written anywhere: no sample, no Now, no log, no record is made of it (the car's logs,
 //! uploaded as before, are its history). A server restart forgets it, and a value no frame repeated for
-//! [`timeline::SampleParams::hold_ms`] is gone from it, as from a log's second.
+//! [`timeline::SampleParams::hold_ms`] is gone from it, as from a log's second. A car whose stream ended and may not
+//! come again (turned off, its upload token revoked, the car gone) is let go at once ([`Engine::live_can_close`]).
 //!
 //! The values are made by the same table and rules a log's samples are ([`timeline::SampleBuilder`]); the bridge is
 //! asked only for the messages the live values are read from ([`timeline::live_message_ids`]: none carries a
@@ -249,7 +250,22 @@ impl Engine {
         })
     }
 
-    /// Told the car each time its live values change.
+    /// A car's live stream ended and may not come again (turned off, its upload token revoked, the car gone or sold):
+    /// its live view is let go now, not once its newest frame is old, and the view's listeners are told the car, so
+    /// the Stream Deck shows the Now again at once. Its frames are not read until a stream opens it again
+    /// ([`Engine::live_can_open`]). Memory only; quick.
+    pub fn live_can_close(&self, car: CarId) {
+        let had = {
+            let mut st = lock(&self.inner.live_can.state);
+            st.open.remove(&car);
+            st.cars.remove(&car).is_some()
+        };
+        if had {
+            let _ = self.inner.live_can.tx.send(car);
+        }
+    }
+
+    /// Told the car each time its live values change (or its view is let go: [`Engine::live_can_close`]).
     pub fn live_can_subscribe(&self) -> broadcast::Receiver<CarId> {
         self.inner.live_can.tx.subscribe()
     }
@@ -346,6 +362,30 @@ pub(crate) mod tests {
         assert_eq!(e.live_can_now(car).unwrap().sample.extra.battery_inlet_c, Some(21.5));
         // nothing of it in the car's Now
         assert_eq!(e.db().entry(car).unwrap().and_then(|x| x.summary.now), before);
+    }
+
+    #[test]
+    fn a_closed_cars_view_is_let_go_at_once_its_listeners_told_and_its_frames_not_read_until_opened_again() {
+        let (_dir, e, car) = kit();
+        let mut other = e.db().car(car).unwrap().unwrap();
+        other.name = "Other".into();
+        let other = e.db().create_car(other).unwrap().id;
+        let t = crate::now_ms() * 1000;
+        assert!(e.live_can_open(car).is_some() && e.live_can_open(other).is_some());
+        assert!(e.live_can_frames(car, &[inlet(t, 0, 20.0)]) && e.live_can_frames(other, &[inlet(t, 0, 22.0)]));
+        let mut rx = e.live_can_subscribe();
+        e.live_can_close(car);
+        assert_eq!(rx.try_recv().unwrap(), car, "its listeners told");
+        assert!(e.live_can_now(car).is_none());
+        assert_eq!(e.live_can_now(other).unwrap().sample.extra.battery_inlet_c, Some(22.0), "the other car's kept");
+        // nothing to let go: nobody told
+        e.live_can_close(car);
+        assert!(rx.try_recv().is_err());
+        assert!(!e.live_can_frames(car, &[inlet(t + 1_000, 0, 21.0)]), "open it again first");
+        assert!(e.live_can_now(car).is_none());
+        assert!(e.live_can_open(car).is_some());
+        assert!(e.live_can_frames(car, &[inlet(t + 2_000, 0, 21.0)]));
+        assert_eq!(e.live_can_now(car).unwrap().frames, 1, "a view of its own again");
     }
 
     #[test]

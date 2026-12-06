@@ -227,10 +227,6 @@ fn tyre(mapped: bool, kpa: Option<f64>) -> Option<f64> {
     kpa.filter(|_| mapped)
 }
 
-/// How long after its newest frame arrived the live stream's values stand in for the Now's (ms): past it the car's
-/// stream stopped (out of reach, asleep), and the Now's values, from the logs, are shown again.
-pub const LIVE_FRESH_MS: u64 = 5_000;
-
 /// Every stat of a car's Now, in `c`'s units: `{ <id>: { label, value, unit, text, at_ms } }`, each id of [`STATS`]
 /// (`at_ms`: when the car said that value, [`at_of`]).
 pub fn of(n: &NowView, c: Choice, now_ms: u64) -> Map<String, Value> {

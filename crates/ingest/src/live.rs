@@ -11,7 +11,8 @@
 //! [`MAX_STREAM`] (`"again"`: the bridge opens the next at once) or when nothing came for [`IDLE`] (the bridge sends an
 //! empty line every few seconds while the car is quiet), at its next frames once its car's live stream is turned off
 //! (`"live_off"`), and within [`TOKEN_RECHECK`] of the next data once its upload token is revoked (`"bad_token"`: the
-//! token is looked at again that often, not at each frame). `404 not_found` on a server without live
+//! token is looked at again that often, not at each frame). The sink is told how each stream ended
+//! ([`LiveSink::ended`]). `404 not_found` on a server without live
 //! streams; `401 bad_token` for a token that is not an upload token in use; `404 live_off` while its car's live
 //! stream is off; `409 no_car` while its car is gone or sold (or the upload token has no car yet).
 
@@ -52,6 +53,16 @@ pub trait LiveSink: Send + Sync {
     fn open_upload(&self, token: &crate::tokens::Token) -> Result<Opened, Refused>;
     /// Frames of an opened stream (its `id`): quick, memory only. `false`: open it again.
     fn frames(&self, id: &str, frames: &[logfmt::Frame]) -> bool;
+    /// An opened stream (its `id`) ended, and why (its answer's `ended`: [`ended_for_good`] says whether the bridge may
+    /// stream again). Not called for one a newer stream of its car replaced. Quick, memory only.
+    fn ended(&self, _id: &str, _why: &str) {}
+}
+
+/// Whether a stream that ended for `why` (its answer's `ended`) may not come again until something changes: its car's
+/// live stream turned off (`live_off`), its upload token revoked (`bad_token`), its car gone or sold (`no_car`). The
+/// others (`again`, `idle`, `done`, `cut`, `replaced`) end a stream the bridge opens again on its own.
+pub fn ended_for_good(why: &str) -> bool {
+    matches!(why, "live_off" | "bad_token" | "no_car")
 }
 
 /// The path of the live stream.
@@ -255,7 +266,12 @@ pub(crate) async fn stream(State(up): State<Arc<Uploads>>, req: Request) -> Resu
             }
         }
     };
+    // (the sink told only of a stream still its car's own: a newer one that began meanwhile has the car's view now)
+    let current = up.live_current(&key, generation);
     up.live_end(&key, generation);
+    if current {
+        sink.ended(&key, ended);
+    }
     Ok(Json(serde_json::json!({ "ok": true, "ended": ended, "frames": read })))
 }
 
