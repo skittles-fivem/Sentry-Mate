@@ -59,9 +59,10 @@ pub struct CarTrack {
     pub measured_from_ms: u64,
     pub marks: VecDeque<Mark>,
     pub marks_dropped: u64,
-    /// When each measured log of the car was due, in order (the newest 100 000 kept): a stall a restart excuses must
-    /// end before the car's next log is due ([`Shared::excused_too_late`]).
-    pub dues: Vec<u64>,
+    /// Each measured log of the car, in order (the newest 100 000 kept): when it was due, and when the server took it
+    /// (`None`: not yet). A stall a restart excuses whose log the stopped server had taken must end before the car's
+    /// next log is due ([`Shared::excused_too_late`]).
+    pub logs: Vec<(u64, Option<u64>)>,
     /// The car's Now as the live stream built it (its first `now` whole, then each delta merged in).
     pub now_doc: Value,
     /// The newest `now.at_ms` the live stream carried for the car (any input), and when it came.
@@ -445,10 +446,10 @@ impl Shared {
     pub fn mark(&mut self, car: &str, target_ms: u64, due_ms: u64, what: String) {
         let Some(t) = self.cars.get_mut(car) else { return };
         t.due += 1;
-        if t.dues.len() >= 100_000 {
-            t.dues.drain(..50_000);
+        if t.logs.len() >= 100_000 {
+            t.logs.drain(..50_000);
         }
-        t.dues.push(due_ms);
+        t.logs.push((due_ms, None));
         let m = Mark { target_ms, due_ms, accepted_ms: None, what, stall: None, streamed_ms: None };
         if t.page {
             if t.page_marks.len() >= MARKS_KEEP {
@@ -476,6 +477,9 @@ impl Shared {
             t.max_gap_end_ms = now;
         }
         t.last_ack_ms = now;
+        if let Some(l) = t.logs.iter_mut().rev().find(|l| l.0 == due_ms && l.1.is_none()) {
+            l.1 = Some(now);
+        }
         let up = ms32(now.saturating_sub(due_ms));
         keep(&mut t.upload_lat, up);
         if self.upload_lat_all.len() < LAT_KEEP {
@@ -544,28 +548,41 @@ impl Shared {
         t.marks.front().map(|m| (m.what.clone(), m.target_ms))
     }
 
-    /// The stalls a restart excused that ended only after their car's next log was due once the server was back: the
-    /// log the restart dropped was shown by the next one, not by the server's start (a start hands the logs a stop left
-    /// waiting back to their cars at once). The next log is the car's first due a threshold or more after the server
-    /// listened again (its start had that long to show the dropped one); a page stall has the page's slack more. One
-    /// line each, for the run's failures; none for a stall excused by a host freeze alone, or with no log due after.
+    /// The stalls a restart excused whose log the stopped server had taken that ended only after their car's next log
+    /// was due once the server was back: the log the restart left was shown by the next one, not by the server's start
+    /// (a start hands the logs a stop left waiting back to their cars at once). The restart judged is the one that left
+    /// the log: the first the server took it before listening again from, while the stall lasted. The next log is the
+    /// car's first due after the stalled one and a threshold or more after the server listened again (its start had
+    /// that long to show the left one); a page stall has the page's slack more. A stall whose log the server took only
+    /// once it was back (one due while it was down, sent again until it listened), or never took, left nothing and is
+    /// not judged: the restart's grace alone excuses it. One line each, for the run's failures; none for a stall
+    /// excused by a host freeze alone, or with no log due after.
     pub fn excused_too_late(&self) -> Vec<String> {
         let rules = &self.rules;
         let mut out = Vec::new();
         for st in &self.stalls {
-            let (Some(end), Some(i)) = (st.ended_ms, st.excused(&self.restarts, rules)) else { continue };
+            let Some(end) = st.ended_ms else { continue };
+            if st.excused(&self.restarts, rules).is_none() {
+                continue;
+            }
             let Some(t) = self.cars.get(&st.car) else { continue };
+            let taken = t.logs.iter().rev().find(|l| l.0 == st.due_ms).and_then(|l| l.1).or(st.accepted_ms);
+            let Some(taken) = taken else { continue };
+            let Some(i) = self.restarts.iter().position(|r| taken < r.back_ms() && r.at_ms <= end) else { continue };
             let back = self.restarts[i].back_ms();
-            let Some(next) = t.dues.iter().copied().filter(|&d| d >= back + rules.threshold_ms).min() else { continue };
+            let next = t.logs.iter().map(|l| l.0).filter(|&d| d > st.due_ms && d >= back + rules.threshold_ms).min();
+            let Some(next) = next else { continue };
             let slack = if st.kind == "page" { PAGE_SLACK_MS } else { 0 };
             if end > next + slack {
                 out.push(format!(
-                    "stall {} ({} {}, {}): excused by restart {} (back at {}) but ended at {}, after the car's next log \
-                     was due ({}): the server's start did not show the log the restart left",
+                    "stall {} ({} {}, {}): its log, taken at {}, was left by restart {} (back at {}), and the stall \
+                     ended at {}, after the car's next log was due ({}): the server's start did not show the log the \
+                     restart left",
                     st.n + 1,
                     st.car,
                     st.kind,
                     st.what,
+                    utc(taken),
                     i + 1,
                     utc(back),
                     utc(end),
@@ -955,11 +972,12 @@ mod tests {
     fn a_stall_a_restart_excuses_fails_the_run_when_it_ended_only_after_the_cars_next_log_was_due() {
         let rules = Rules { grace_ms: 90_000, threshold_ms: 5_000, restart_max_ms: 90_000 };
         let mut sh = Shared { rules, ..Shared::default() };
-        // down from 100 s to 130 s; the car's logs due every minute from 70 s: the next due 5 s or more after it was
-        // back is the one at 190 s
+        // down from 100 s to 130 s; the car's logs due every minute from 70 s, the one due at 96 s taken at 97 s, before
+        // the restart: the next due after it and 5 s or more after the server was back is the one at 190 s
         sh.restarts.push(restart(100_000, 30_000));
-        let dues = vec![70_000, 130_000, 190_000, 250_000];
-        sh.cars.insert("c1".into(), CarTrack { id: "c1".into(), dues, ..Default::default() });
+        let logs =
+            vec![(70_000, Some(70_300)), (96_000, Some(97_000)), (130_000, None), (190_000, None), (250_000, None)];
+        sh.cars.insert("c1".into(), CarTrack { id: "c1".into(), logs, ..Default::default() });
         let ended = |at| Stall { car: "c1".into(), what: "log-b".into(), ..stall(96_000, Some(at)) };
         // shown 8 s after the server was back: the start showed it
         sh.stalls.push(ended(138_000));
@@ -968,7 +986,8 @@ mod tests {
         sh.stalls.push(Stall { n: 1, ..ended(191_500) });
         let late = sh.excused_too_late();
         assert_eq!(late.len(), 1, "{late:?}");
-        assert!(late[0].starts_with("stall 2 (c1 data, log-b): excused by restart 1"), "{late:?}");
+        assert!(late[0].starts_with("stall 2 (c1 data, log-b): its log, taken at "), "{late:?}");
+        assert!(late[0].contains("was left by restart 1"), "{late:?}");
         // a page stall has the page's slack more
         sh.stalls[1].kind = "page";
         assert!(sh.excused_too_late().is_empty());
@@ -977,9 +996,60 @@ mod tests {
         // a stall the restart does not excuse is counted already, and one with no log due after is not judged
         sh.stalls[1] = Stall { n: 1, ..stall(10_000, Some(600_000)) };
         assert!(sh.excused_too_late().is_empty());
-        sh.cars.get_mut("c1").unwrap().dues.truncate(1);
+        sh.cars.get_mut("c1").unwrap().logs.truncate(2);
         sh.stalls[1] = Stall { n: 1, ..ended(200_000) };
         assert!(sh.excused_too_late().is_empty());
+    }
+
+    #[test]
+    fn a_stall_whose_log_the_server_took_only_once_it_was_back_is_left_to_the_restarts_grace() {
+        let rules = Rules { grace_ms: 90_000, threshold_ms: 5_000, restart_max_ms: 90_000 };
+        let mut sh = Shared { rules, ..Shared::default() };
+        // down from 100 s to 130 s; logs due at 80 s, 140 s and 200 s, the one at 140 s taken at 140.3 s, after the
+        // server was back, and shown at 150 s while the start still went through the cars: within the grace, not
+        // a log the restart left, though the car's first log due 5 s after the server was back is that one itself
+        sh.restarts.push(restart(100_000, 30_000));
+        let logs = vec![(80_000, Some(80_300)), (140_000, Some(140_300)), (200_000, None)];
+        sh.cars.insert("c1".into(), CarTrack { id: "c1".into(), logs, ..Default::default() });
+        sh.stalls.push(stall(140_000, Some(150_000)));
+        assert_eq!(sh.stalls[0].excused(&sh.restarts, &rules), Some(0));
+        assert!(sh.excused_too_late().is_empty());
+        // due while the server was down, sent again every second and taken 4 s after it was back, shown 2 s later,
+        // after the car's next log was due (5.5 s after it was back): it never waited in a lane the stop left
+        sh.cars.get_mut("c1").unwrap().logs = vec![(110_000, Some(134_000)), (135_500, Some(135_800))];
+        sh.stalls[0] = stall(110_000, Some(136_000));
+        assert_eq!(sh.stalls[0].excused(&sh.restarts, &rules), Some(0));
+        assert!(sh.excused_too_late().is_empty());
+        // never taken (no answer before the run ended): nothing left either
+        sh.cars.get_mut("c1").unwrap().logs = vec![(110_000, None), (135_500, None)];
+        assert!(sh.excused_too_late().is_empty());
+        // a log the restart left shown before the car's next log was due passes, and the next log's own stall (taken
+        // once the server was back) is not judged
+        sh.cars.get_mut("c1").unwrap().logs = vec![(96_000, Some(96_400)), (150_000, Some(150_200)), (210_000, None)];
+        sh.stalls[0] = stall(96_000, Some(140_000));
+        sh.stalls.push(Stall { n: 1, ..stall(150_000, Some(160_000)) });
+        assert!(sh.excused_too_late().is_empty());
+    }
+
+    #[test]
+    fn a_stall_over_two_restarts_is_judged_by_the_one_that_left_its_log() {
+        let rules = Rules { grace_ms: 90_000, threshold_ms: 5_000, restart_max_ms: 90_000 };
+        let mut sh = Shared { rules, ..Shared::default() };
+        // down from 100 s to 110 s, then from 150 s to 160 s; the log due at 145 s taken at 146 s, left by the second
+        sh.restarts.push(restart(100_000, 10_000));
+        sh.restarts.push(restart(150_000, 10_000));
+        let logs = vec![(85_000, Some(85_200)), (145_000, Some(146_000)), (205_000, None)];
+        sh.cars.insert("c1".into(), CarTrack { id: "c1".into(), logs, ..Default::default() });
+        // the first restart is the one that excuses it (the first that does), yet the start's hand-off after the
+        // second showed it 5 s after that one was back: before the car's next log, at 205 s
+        sh.stalls.push(stall(145_000, Some(165_000)));
+        assert_eq!(sh.stalls[0].excused(&sh.restarts, &rules), Some(0));
+        assert!(sh.excused_too_late().is_empty());
+        // shown only by the next log: named as the second restart's
+        sh.stalls[0].ended_ms = Some(206_000);
+        let late = sh.excused_too_late();
+        assert_eq!(late.len(), 1, "{late:?}");
+        assert!(late[0].contains("was left by restart 2"), "{late:?}");
     }
 
     #[test]

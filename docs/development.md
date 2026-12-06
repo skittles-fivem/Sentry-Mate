@@ -241,9 +241,10 @@ It prints a summary a minute and writes `report.json`; it exits 1 when a car sta
 `host_freezes`), 3 when none did but another check failed, for example: the run measured too little (too few logs
 taken, too little full-rebuild work, the history not digested when it began), a car went too long with no log taken,
 the car back from days away (`--return-after-mins`) was not digested, a restart was too slow or needed the kill, a
-stall a restart excuses ended only after its car's next log was due (the first due 5 s, the threshold, or more after
-the server listened again; a page stall has 2 s more): the log the stop left was shown by the car's next upload, not by
-the server's start, a page threw, a heavy chaos kind never ended well, or the connections page fell behind a car's uploads (a row behind
+stall a restart excuses whose log the server took before it listened again ended only after its car's next log was due
+(the first due after that log and 5 s, the threshold, or more after the server listened again from the restart that left
+it; a page stall has 2 s more): the log the stop left was shown by the car's next upload, not by the server's start (a
+stall whose log was taken only once the server was back, or never, left nothing in a lane and is the grace's alone), a page threw, a heavy chaos kind never ended well, or the connections page fell behind a car's uploads (a row behind
 after a kill that began after the car's last upload is excused until the kill's grace ends: a kill loses the bridge
 contacts the server had not saved yet, and the car's next upload puts the row right; a graceful restart saves them as
 it stops, so a row behind after one is behind). `report.json`'s
