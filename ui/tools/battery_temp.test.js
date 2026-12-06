@@ -111,6 +111,15 @@ function devServer() {
   });
 }
 
+// for a route's catch: an error from a page or context that is closed is let go, any other one is thrown again
+function ignoreClosed(page) {
+  return (e) => {
+    // (Playwright's own words for a closed page, nothing looser: a real failure of a read still fails the test)
+    if (page.isClosed() || String(e?.message).includes('Target page, context or browser has been closed')) return;
+    throw e;
+  };
+}
+
 // the Overview of c1 with its Now's battery temperature, preconditioning and charge kind set, and (for the cold
 // cases) the battery's lowest temperatures: 20 °C until `coldFrom` (a bucket start), 5 °C from then on
 // `live`: { values: [°C], gate: a promise } sends those battery readings as live updates once the gate opens (else no
@@ -125,17 +134,25 @@ async function overview(browser, server, { batteryC, pre = false, dc = false, co
     if (!live) return route.abort();
     await live.gate;
     const body = live.values.map((v) => `event: now\ndata: ${JSON.stringify({ car: 'c1', now: { battery_c: { value: v, at_ms: Date.now() } } })}\n\n`).join('');
-    await route.fulfill({ status: 200, headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' }, body });
+    // (the page may be closed by now)
+    await route.fulfill({ status: 200, headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' }, body }).catch(ignoreClosed(page));
   });
   const reads = { series: 0 };
   await page.route('**/api/v1/cars/c1/now*', async (route) => {
-    const r = await route.fetch();
-    const n = await r.json();
+    // the page reads /now again each time its stream opens (and this one ends after its body, so it opens again and
+    // again), with the If-None-Match of the answer it has: the dev server's 304 has no body, so it goes through as it
+    // is and the page keeps the answer it has, this test's. Only a page closed meanwhile is let go.
+    let r, n;
+    try {
+      r = await route.fetch();
+      if (r.status() === 304) return await route.fulfill({ response: r });
+      n = await r.json();
+    } catch (e) { return ignoreClosed(page)(e); }
     const w = (v) => ({ ...(n.battery_c || {}), value: v });
     n.battery_c = w(batteryC);
     n.flags = { ...(n.flags || {}), battery_preconditioning: { ...(n.flags?.battery_preconditioning || {}), value: pre }, reduced_range: { ...(n.flags?.reduced_range || {}), value: false } };
     if (dc) n.charge = { ...(n.charge || {}), kind: { ...(n.charge?.kind || {}), value: 'dc' } };
-    await route.fulfill({ response: r, json: n });
+    await route.fulfill({ response: r, json: n }).catch(ignoreClosed(page));
   });
   await page.route('**/api/v1/cars/c1/series?*', async (route) => {
     const u = new URL(route.request().url());
