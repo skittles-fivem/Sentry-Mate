@@ -98,6 +98,8 @@ pub struct CarTrack {
     pub page_exceptions: u64,
     /// The watcher's own trouble (a page sent away, reloading): noted only.
     pub watch_errors: Vec<String>,
+    /// The watcher's lines of the car it could not read (each also a watch error).
+    pub watch_unread: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -373,6 +375,8 @@ pub struct Shared {
     pub live_frames: u64,
     pub live_ended: BTreeMap<String, u64>,
     pub overview_behind: u64,
+    /// Lines of the browser watcher read as none of its kinds (each also a watch error of its car): a check fails.
+    pub browser_unread: u64,
     pub overview_reads: u64,
     pub full: FullSeen,
     pub mqtt: BTreeMap<String, u64>,

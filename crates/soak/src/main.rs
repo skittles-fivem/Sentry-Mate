@@ -898,7 +898,7 @@ fn final_report(
                     "page": t.page.then(|| json!({ "draws": t.page_draws, "drawn_smo_at_ms": t.page_at_ms,
                         "p50_ms": quantile(&mut p, 0.5), "p99_ms": quantile(&mut p, 0.99), "max_ms": p.iter().max(),
                         "waiting": t.page_marks.len(), "exceptions": t.page_exceptions, "errors": t.page_errors,
-                        "watch_errors": t.watch_errors })),
+                        "watch_errors": t.watch_errors, "unread_lines": t.watch_unread })),
                 })
             })
             .collect();
@@ -929,6 +929,10 @@ fn final_report(
         if sh.overview_behind > 0 {
             failures.push(format!("the connections page was behind a car's uploads {} times", sh.overview_behind));
         }
+        if sh.browser_unread > 0 {
+            // (a line it could not read may have been a draw: the page's measure is not to be trusted)
+            failures.push(format!("the browser watcher could not read {} of its lines", sh.browser_unread));
+        }
         let working_min = sh.full.working_ms as f64 / 60_000.0;
         if working_min < o.min_full_rebuild_mins {
             failures.push(format!(
@@ -957,7 +961,7 @@ fn final_report(
             "host_freezes": sh.freezes.iter().map(|&(a, b)| json!({ "from_ms": a, "to_ms": b, "ms": b - a })).collect::<Vec<_>>(),
             "stalls_still_open": sh.stalls.iter().filter(|x| x.ended_ms.is_none()).count(),
             "restarts": sh.restarts.len(), "stream_drops": sh.sse.drops, "stream_silent_drops": sh.sse.silent_drops,
-            "overview_rows_behind": sh.overview_behind,
+            "overview_rows_behind": sh.overview_behind, "browser_unread_lines": sh.browser_unread,
             "full_rebuild": { "running_min": sh.full.running_ms as f64 / 60_000.0, "working_min": working_min,
                               "longest_working_min": sh.full.longest_working_ms as f64 / 60_000.0,
                               "phases_min": sh.full.phases_ms.iter().map(|(k, v)| (k.clone(), json!(*v as f64 / 60_000.0))).collect::<serde_json::Map<String, Value>>(),

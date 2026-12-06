@@ -228,7 +228,10 @@ its own page), then:
   report of its own is written at once (`stalls/stall-NNNN-<car>.json`: `/system/health` with what holds each car
   and the live stats, the car's REST Now and health, the full rebuild, the chaos running, the server's log), again
   every minute while it lasts. Its `verdict` says whether the REST Now had the data (the live stream did not carry
-  it) or was behind too.
+  it) or was behind too; the stream's state is read before the REST reads and after them, and a stream that caught
+  up while they were out is named in the verdict (which came first is then not known). With `--browser`, a line of
+  the browser watcher it cannot read is kept as a watch error of its car and fails the run, as a page exception
+  does.
 
 It prints a summary a minute and writes `report.json`; it exits 1 when a car stalled outside a restart's grace
 (`--restart-grace-secs`) and outside a host freeze (a watcher tick over 5 s, with 30 s of lead; see `report.json`'s
