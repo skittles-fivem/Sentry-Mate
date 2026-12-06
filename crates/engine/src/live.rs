@@ -613,7 +613,6 @@ fn doing_of(s: &Sample, gear: Option<model::Gear>, charging: Option<bool>) -> Op
 }
 
 impl Live {
-    /// The reading of a log the fast path made, when it has one (taken: the pipeline uses it once).
     /// What the car's lane decoded of the log, when it was decoded with this DBC set and GPS layout
     /// ([`Engine::live_keep_lane_read`]).
     fn take_lane_read(&self, name: &str, profile: &str, gps: Option<&model::gps::GpsLayout>) -> Option<LaneRead> {
@@ -622,6 +621,7 @@ impl Live {
         kept.remove(i).filter(|k| k.profile == profile && k.gps.as_ref() == gps)
     }
 
+    /// The reading of a log the fast path made, when it has one (taken: the pipeline uses it once).
     pub(crate) fn take_reading(&self, name: &str) -> Option<crate::ahead::Read> {
         let mut r = lock(&self.readings);
         let i = r.iter().position(|(n, _)| n == name)?;
