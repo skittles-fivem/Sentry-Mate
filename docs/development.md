@@ -235,6 +235,17 @@ its own page), then:
   log the stall waits on as the capture begins (`waits_on`): a stall goes on with the car's next log while that one
   is late too, and is `ended` only once the run saw it end. With `--browser`, a line of the browser watcher it
   cannot read is kept as a watch error of its car and fails the run, as a page exception does.
+- the captures take 16 slots at most, and one car's at a time (a car's next waits its turn; a stall wanted again
+  while its capture waits is still one capture). A capture is written once `/system/health` and the car's REST Now
+  answered; the car's health and the full rebuild get 5 s, and the connections row it shows (`overview_row`, with
+  `overview_row_read_ms`) is the one the 15 s look at `/integrations/overview` read, never a read of the whole page
+  of its own. None starts while the server is being restarted. One the server did not answer at all (refused, or no
+  answer in time) while it was down for a restart is that restart's (`down: ...` verdict, never `unknown`) and is
+  taken again once it is back; no answer outside a restart is still `unknown`. A capture whose stall ended before it
+  began is left out (the stall's verdict, if it had none yet, is `ended ... (none taken)`), and one that waited over
+  30 s for its slot is late: a repeat is left out (the next minute's comes), a stall's first is taken all the same,
+  marked `late` with `waited_for_slot_ms`. `report.json`'s `summary.captures` counts them (`late`, `late_left_out`,
+  `ended_left_out`, `server_down`), and each minute's line the late ones.
 
 It prints a summary a minute and writes `report.json`; it exits 1 when a car stalled outside a restart's grace
 (`--restart-grace-secs`) and outside a host freeze (a watcher tick over 5 s, with 30 s of lead; see `report.json`'s

@@ -6,12 +6,14 @@
 //! top-level `at_ms` moves with any of them) at the log's newest sample. A car whose oldest waiting log was due longer
 //! ago than the threshold is a stall: what the server was doing is captured at once into a report of its own (by a
 //! client of its own, unpaced and from its own address, never waiting for the run's hold on the server), and again
-//! every minute while it lasts.
+//! every minute while it lasts: one capture of a car at a time, none while the server is being restarted, and none
+//! of a stall that ended before its capture could begin.
 
 use crate::http::{Item, Web, sse};
 use crate::state::{PAGE_SLACK_MS, S, STALL_MS, with};
 use crate::util::{Res, Stop, nap, now_ms, stopped, utc};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -19,8 +21,16 @@ use std::time::Duration;
 
 /// A stream that sent nothing (not even its 15 s keep-alive) for this long is taken as dead and opened again.
 const SILENT: Duration = Duration::from_secs(40);
-/// Captures at once at most.
-const CAPTURES_AT_ONCE: usize = 4;
+/// Captures at once at most (at most one of each car: [`Queue`]).
+const CAPTURES_AT_ONCE: usize = 16;
+/// A capture that waited longer than this for its slot is late: a repeat is left out (the stall's next minute's
+/// comes), a stall's first is taken all the same and named late (`report.json`'s `captures`).
+const LATE_MS: u64 = 30_000;
+/// How long a capture waits for its reads beside `/now` and `/system/health` (the car's health, the full rebuild):
+/// it is written once those two answered, with what the others said by then.
+const EXTRA_WAIT: Duration = Duration::from_secs(5);
+/// A read that got no answer this soon after a restart's server listened again is still that restart's.
+const DOWN_SLACK_MS: u64 = 2_000;
 
 /// Merges a `now` delta into the car's Now as the page does: a key set to null is gone, an object merged key by key,
 /// but a value read from the car (`{ value, at_ms, sources }`) and anything else replaced whole.
@@ -199,10 +209,81 @@ pub struct Capture {
     pub dir: PathBuf,
 }
 
-/// Looks for stalls 5 times a second; captures each (and again every minute while it lasts, up to 5 times).
+/// The stall captures to take: at most one of each car queued or under way at a time (a car's next waits its turn,
+/// once each: a stall wanted again while it waits is still one capture), in the order they were wanted.
+#[derive(Debug, Default)]
+struct Queue {
+    wanted: Vec<usize>,
+    busy: BTreeSet<String>,
+}
+
+impl Queue {
+    /// Stall `i` wants a capture.
+    fn want(&mut self, i: usize) {
+        if !self.wanted.contains(&i) {
+            self.wanted.push(i);
+        }
+    }
+
+    /// The captures to start now (stall, car): each wanted one whose car has none under way (`car_of`: a stall's car;
+    /// none, a stall unknown, is dropped). Their cars are busy until [`Queue::done`].
+    fn take(&mut self, car_of: impl Fn(usize) -> Option<String>) -> Vec<(usize, String)> {
+        let mut out = Vec::new();
+        let busy = &mut self.busy;
+        self.wanted.retain(|&i| {
+            let Some(car) = car_of(i) else { return false };
+            if !busy.insert(car.clone()) {
+                return true;
+            }
+            out.push((i, car));
+            false
+        });
+        out
+    }
+
+    /// A capture of `car` ended: its next may start.
+    fn done(&mut self, car: &str) {
+        self.busy.remove(car);
+    }
+}
+
+/// Why a capture is left out as it gets its slot: its stall had ended (nothing of it is left to see), or it is a
+/// repeat (`repeat`) that waited over [`LATE_MS`] for the slot (`late`; the stall's next minute's comes). A stall's
+/// first capture, late or not, is taken while the stall lasts.
+fn left_out(ended: bool, repeat: bool, late: bool) -> Option<&'static str> {
+    if ended {
+        Some("ended")
+    } else if repeat && late {
+        Some("late")
+    } else {
+        None
+    }
+}
+
+/// What a capture's reads did when they got no answer at all (`{ "error": ... }`: refused, closed, or no answer in
+/// time; an HTTP answer, even an error, is an answer).
+fn no_answer(v: &Value) -> bool {
+    v.as_object().is_some_and(|m| m.len() == 1 && m.contains_key("error"))
+}
+
+/// The restart (its number, 1 on) the server was down for while a capture's reads were out (`from` to `to`): a recorded
+/// one whose down window (until it listened again, and [`DOWN_SLACK_MS`]) overlaps them, else the one under way
+/// (`open`: begun then) when it began before they ended. None: the server was not known to be down.
+pub fn down_for(restarts: &[crate::state::Restart], open: Option<u64>, from: u64, to: u64) -> Option<usize> {
+    if let Some(i) = restarts.iter().rposition(|r| r.at_ms <= to && from <= r.back_ms() + DOWN_SLACK_MS) {
+        return Some(i + 1);
+    }
+    open.filter(|&at| at <= to).map(|_| restarts.len() + 1)
+}
+
+/// Looks for stalls 5 times a second; captures each (and again every minute while it lasts, up to 5 times), at most
+/// one of each car at a time ([`Queue`]); none starts while the server is being restarted (its captures wait until
+/// it listens again), and one the server did not answer while it was down for a restart is taken again after.
 pub async fn stalls(c: Arc<Capture>, mut stop: Stop) {
     let slots = Arc::new(tokio::sync::Semaphore::new(CAPTURES_AT_ONCE));
-    let mut work = tokio::task::JoinSet::new();
+    // (each capture gives back its car, and its stall when it is to be taken again)
+    let mut work: tokio::task::JoinSet<(String, Option<usize>)> = tokio::task::JoinSet::new();
+    let mut queue = Queue::default();
     let threshold = STALL_MS.load(Ordering::Relaxed);
     let mut last_tick = now_ms();
     while !nap(&mut stop, Duration::from_millis(200)).await {
@@ -289,16 +370,37 @@ pub async fn stalls(c: Arc<Capture>, mut stop: Stop) {
                 }
             }
         });
+        while let Some(r) = work.try_join_next() {
+            if let Ok((car, again)) = r {
+                queue.done(&car);
+                if let Some(i) = again {
+                    queue.want(i);
+                }
+            }
+        }
         for i in todo {
-            let (c2, slots) = (c.clone(), slots.clone());
+            queue.want(i);
+        }
+        // (none starts while the server is being restarted: it would get no answer)
+        let start = with(&c.s, |sh| {
+            if sh.down_since.is_some() {
+                return Vec::new();
+            }
+            queue.take(|i| sh.stalls.get(i).map(|st| st.car.clone()))
+        });
+        for (i, car) in start {
+            let (c2, slots, queued) = (c.clone(), slots.clone(), now_ms());
             work.spawn(async move {
-                let Ok(_slot) = slots.acquire().await else { return };
-                if let Err(e) = capture(&c2, i).await {
-                    with(&c2.s, |sh| sh.note(format!("stall {i}: capture failed: {e}")));
+                let Ok(_slot) = slots.acquire().await else { return (car, None) };
+                match capture(&c2, i, queued).await {
+                    Ok(again) => (car, again),
+                    Err(e) => {
+                        with(&c2.s, |sh| sh.note(format!("stall {i}: capture failed: {e}")));
+                        (car, None)
+                    }
                 }
             });
         }
-        while work.try_join_next().is_some() {}
     }
     let _ = tokio::time::timeout(Duration::from_secs(60), async { while work.join_next().await.is_some() {} }).await;
     work.abort_all();
@@ -324,10 +426,17 @@ fn host_free_mb() -> u64 {
 }
 
 async fn read(web: &Web, path: &str) -> Value {
-    match web.call("GET", path, None, Duration::from_secs(30)).await {
-        Ok(r) if r.ok() => r.json(),
-        Ok(r) => json!({ "status": r.status, "code": r.code(), "body": r.short() }),
-        Err(e) => json!({ "error": e }),
+    read_within(web, path, Duration::from_secs(30)).await
+}
+
+/// A capture's read: its answer, an HTTP error's status and code, or `{ "error" }` when there was no answer within
+/// `wait` ([`no_answer`]).
+async fn read_within(web: &Web, path: &str, wait: Duration) -> Value {
+    match tokio::time::timeout(wait, web.call("GET", path, None, wait)).await {
+        Ok(Ok(r)) if r.ok() => r.json(),
+        Ok(Ok(r)) => json!({ "status": r.status, "code": r.code(), "body": r.short() }),
+        Ok(Err(e)) => json!({ "error": e }),
+        Err(_) => json!({ "error": format!("GET {path}: no answer in {} s", wait.as_secs()) }),
     }
 }
 
@@ -425,7 +534,32 @@ fn data_verdict(rest_smo: Option<u64>, stream: Stream, held: &str) -> String {
     }
 }
 
-async fn capture(c: &Capture, i: usize) -> Res<()> {
+/// A capture of stall `i` gets its slot after `waited` ms (`ended`: the log it waited on was shown already): counted
+/// late when that was over [`LATE_MS`], and left out ([`left_out`], why returned) when its stall ended (a stall with
+/// no verdict yet then gets `ended`) or it is a late repeat.
+fn begin_capture(sh: &mut crate::state::Shared, i: usize, ended: bool, waited: u64) -> Option<&'static str> {
+    let st = sh.stalls.get_mut(i)?;
+    let late = waited > LATE_MS;
+    let why = left_out(ended || st.ended_ms.is_some(), st.captures > 0, late);
+    if why == Some("ended") && st.verdict.is_empty() {
+        st.verdict = format!(
+            "ended: {} before its capture began (none taken)",
+            if st.kind == "page" { "the page drew the log" } else { "the live stream had carried the stall's logs" }
+        );
+    }
+    let cs = &mut sh.capture_stats;
+    cs.late += u64::from(late);
+    match why {
+        Some("late") => cs.late_left_out += 1,
+        Some(_) => cs.ended_left_out += 1,
+        None => {}
+    }
+    why
+}
+
+/// Captures stall `i` (its capture queued at `queued_ms`). Returns the stall again when the server did not answer
+/// because it was down for a restart: it is captured again once the server is back.
+async fn capture(c: &Capture, i: usize, queued_ms: u64) -> Res<Option<usize>> {
     // (what the live stream had shown of the car before the REST reads: read only after them, a stream that caught up
     // meanwhile would make a REST Now read before it look ahead of the stream; and the log the stall waited on then)
     let Some((st, stream_t0, waits_on)) = with(&c.s, |sh| {
@@ -433,30 +567,37 @@ async fn capture(c: &Capture, i: usize) -> Res<()> {
         let stream_t0 = sh.cars.get(&st.car).map_or(0, |t| t.smo_at_ms);
         Some((st, stream_t0, sh.waits_on(i)))
     }) else {
-        return Ok(());
+        return Ok(None);
     };
     let car = st.car.clone();
     let t0 = now_ms();
     let ended = st.kind == "data" && waits_on.is_none();
+    let waited = t0.saturating_sub(queued_ms);
+    let late = waited > LATE_MS;
+    if with(&c.s, |sh| begin_capture(sh, i, ended, waited)).is_some() {
+        return Ok(None);
+    }
     let (what, target) = waits_on.clone().unwrap_or_else(|| (st.what.clone(), st.target_ms));
     // (the log's tail first: it is the server's state now, whatever answers)
     let log = log_tail(&c.log, 400);
     let (now_path, health_path) = (format!("/api/v1/cars/{car}/now"), format!("/api/v1/cars/{car}/health"));
-    let (health, rest_now, car_health, full, overview) = tokio::join!(
+    // written once `/system/health` and the car's Now answered, with what the other two said by then; the
+    // connections page's row is the 15 s look's (the whole page is no read of a capture's)
+    let (health, rest_now, car_health, full) = tokio::join!(
         read(&c.web, "/api/v1/system/health"),
         read(&c.web, &now_path),
-        read(&c.web, &health_path),
-        read(&c.web, "/api/v1/system/full-rebuild"),
-        read(&c.web, "/api/v1/integrations/overview"),
+        read_within(&c.web, &health_path, EXTRA_WAIT),
+        read_within(&c.web, "/api/v1/system/full-rebuild", EXTRA_WAIT),
     );
     let answered = now_ms();
-    let row = overview["connections"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|r| r["id"] == format!("smo:{car}"))
-        .cloned()
-        .unwrap_or(Value::Null);
+    let (row, row_read_ms) =
+        with(&c.s, |sh| sh.cars.get(&car).map_or((Value::Null, 0), |t| (t.overview_row.clone(), t.overview_read_ms)));
+    // no answer while the server was down for a restart: the restart's, never `unknown`; taken again once it is back
+    let down = if no_answer(&rest_now) || no_answer(&health) {
+        with(&c.s, |sh| down_for(&sh.restarts, sh.open_restart.as_ref().map(|o| o.at_ms), t0, answered))
+    } else {
+        None
+    };
     let rest_smo = Some(smo_at(&rest_now)).filter(|t| *t > 0);
     let held = held_by(&health, &car);
     let (track, sse, running, done, restarts, upload, accepted, to_send, stream_after) = with(&c.s, |sh| {
@@ -490,7 +631,13 @@ async fn capture(c: &Capture, i: usize) -> Res<()> {
         (track, sse, sh.running_names(), done, restarts, upload, accepted, to_send, stream_after)
     });
     let stream = Stream { at_t0: stream_t0, after: stream_after, target, ended };
-    let verdict = if st.kind == "page" {
+    let held = match down {
+        Some(n) => format!("nothing: the server was down for restart {n}"),
+        None => held,
+    };
+    let verdict = if let Some(n) = down {
+        down_verdict(n)
+    } else if st.kind == "page" {
         "page: the live stream carried the log's values, the browser's Overview did not draw them".to_string()
     } else if accepted.is_none() {
         match upload.as_ref() {
@@ -517,11 +664,13 @@ async fn capture(c: &Capture, i: usize) -> Res<()> {
                               "caught_up_during_capture": stream.caught_up_during() },
         "waits_on": waits_on.map(|(what, target_ms)| json!({ "what": what, "target_ms": target_ms })),
         "found_to_capture_ms": t0.saturating_sub(st.detected_ms),
+        "waited_for_slot_ms": waited, "late": late,
         "verdict": verdict, "held_by": held, "rest_now_smo_at_ms": rest_smo, "rest_now_at_ms": rest_now["at_ms"],
         "rest_now_received_ms": rest_now["received_ms"], "rest_now_state": rest_now["state"],
         "rest_now_inputs": rest_now["inputs"], "car": track, "upload": upload.map(|u| json!({ "what": u.what, "due_ms": u.due_ms, "tries": u.tries, "last": u.last })),
         "sse": sse, "chaos_running": running, "chaos_recent": done, "restarts": restarts,
         "system_health": health, "car_health": car_health, "full_rebuild": full, "overview_row": row,
+        "overview_row_read_ms": row_read_ms,
         "server_log_tail": log.lines().collect::<Vec<_>>(),
         "host": { "load": host_load(), "mem_available_mb": host_free_mb() },
     });
@@ -538,23 +687,37 @@ async fn capture(c: &Capture, i: usize) -> Res<()> {
     doc["stall"] = doc_stall;
     std::fs::write(&file, serde_json::to_vec_pretty(&doc).unwrap_or_default()).map_err(|e| e.to_string())?;
     with(&c.s, |sh| {
+        sh.capture_stats.server_down += u64::from(down.is_some());
         if let Some(s) = sh.stalls.get_mut(i) {
-            if s.verdict.is_empty() {
+            // (a capture the server was down for names the stall's verdict only until one it answered)
+            if s.verdict.is_empty() || (down.is_none() && s.verdict.starts_with(DOWN)) {
                 s.verdict = verdict.clone();
                 s.held_by = held.clone();
-                s.capture_delay_ms = Some(t0.saturating_sub(s.detected_ms));
             }
             s.report = file.display().to_string();
-            s.captures += 1;
+            if down.is_none() {
+                s.capture_delay_ms.get_or_insert(t0.saturating_sub(s.detected_ms));
+                s.captures += 1;
+            }
             s.last_capture_ms = now_ms();
         }
     });
-    Ok(())
+    Ok(down.map(|_| i))
+}
+
+/// How a verdict the server was down for begins ([`down_verdict`]).
+const DOWN: &str = "down: ";
+
+/// The verdict of a capture the server did not answer while it was down for restart `n` (1 on): the restart's, and
+/// the stall is captured again once the server is back.
+fn down_verdict(n: usize) -> String {
+    format!("{DOWN}no answer while the server was down for restart {n} (captured again once it was back)")
 }
 
 /// Reads the Overview's connections every 15 s: a car's CAN Bridge row whose `last_ok_ms` is far behind its last
 /// accepted upload is counted (the connections page is behind, not the car's Overview), unless a kill since that
-/// upload explains it ([`crate::state::overview_behind`]).
+/// upload explains it ([`crate::state::overview_behind`]). Each car's row is kept for its stall captures, which never
+/// read the whole page themselves.
 pub async fn overview(web: Arc<Web>, s: S, mut stop: Stop) {
     while !nap(&mut stop, Duration::from_secs(15)).await {
         let Ok(r) = web.get("/api/v1/integrations/overview").await else { continue };
@@ -562,22 +725,28 @@ pub async fn overview(web: Arc<Web>, s: S, mut stop: Stop) {
             continue;
         }
         let j = r.json();
-        let read = j["read_ms"].as_u64().unwrap_or_else(now_ms);
-        with(&s, |sh| {
-            sh.overview_reads += 1;
-            let mut behind = 0;
-            for row in j["connections"].as_array().into_iter().flatten() {
-                let Some(car) = row["id"].as_str().and_then(|i| i.strip_prefix("smo:")) else { continue };
-                let Some(t) = sh.cars.get_mut(car) else { continue };
-                let ok = row["last_ok_ms"].as_u64();
-                t.overview_last_ok_ms = ok;
-                if crate::state::overview_behind(t.last_ack_ms, ok, read, &sh.restarts, &sh.rules) {
-                    behind += 1;
-                }
-            }
-            sh.overview_behind += behind;
-        });
+        with(&s, |sh| overview_read(sh, &j));
     }
+}
+
+/// What a read of the Overview's connections (`j`) says of each car: its row kept, and whether it was behind.
+pub fn overview_read(sh: &mut crate::state::Shared, j: &Value) {
+    let read = j["read_ms"].as_u64().unwrap_or_else(now_ms);
+    sh.overview_reads += 1;
+    let mut behind = 0;
+    for row in j["connections"].as_array().into_iter().flatten() {
+        let Some(car) = row["id"].as_str().and_then(|i| i.strip_prefix("smo:")) else { continue };
+        let Some(t) = sh.cars.get_mut(car) else { continue };
+        let ok = row["last_ok_ms"].as_u64();
+        t.overview_last_ok_ms = ok;
+        // (what a stall capture shows of the page)
+        t.overview_row = row.clone();
+        t.overview_read_ms = read;
+        if crate::state::overview_behind(t.last_ack_ms, ok, read, &sh.restarts, &sh.rules) {
+            behind += 1;
+        }
+    }
+    sh.overview_behind += behind;
 }
 
 /// Looks at the full rebuild every 5 s: how long one was running, and working (running and not paused or put off),
@@ -684,6 +853,134 @@ mod tests {
         sh.shown("c3", due + 60_000, None);
         rest_now_shown(&mut sh, "c3", &rest);
         assert_eq!(sh.cars["c3"].smo_at_ms, due + 60_000);
+    }
+
+    fn stall(n: usize, car: &str) -> crate::state::Stall {
+        crate::state::Stall {
+            n,
+            car: car.into(),
+            kind: "data",
+            what: format!("log-{n}"),
+            target_ms: 1_000,
+            due_ms: 1_000,
+            accepted_ms: Some(1_500),
+            detected_ms: 7_000,
+            ended_ms: None,
+            chaos_running: Vec::new(),
+            full_rebuild: String::new(),
+            report: String::new(),
+            verdict: String::new(),
+            held_by: String::new(),
+            capture_delay_ms: None,
+            captures: 0,
+            last_capture_ms: 7_000,
+        }
+    }
+
+    fn restart(at_ms: u64, down_ms: u64) -> crate::state::Restart {
+        crate::state::Restart {
+            kind: "kill",
+            why: "chaos",
+            at_ms,
+            stop_ms: 10,
+            down_ms,
+            needed_kill: false,
+            failed: false,
+        }
+    }
+
+    #[test]
+    fn a_capture_the_server_was_down_for_is_the_restarts_never_unknown() {
+        // refused, closed, or no answer in time: no answer; an HTTP error is an answer
+        assert!(no_answer(&json!({ "error": "GET /api/v1/cars/c1/now: connection refused" })));
+        assert!(!no_answer(&json!({ "status": 503, "code": "starting", "body": "" })));
+        assert!(!no_answer(&json!({ "at_ms": 5, "error": "a field of the answer" })));
+        // restarts down from 100 s to 130 s and from 300 s to 310 s
+        let r = [restart(100_000, 30_000), restart(300_000, 10_000)];
+        assert_eq!(down_for(&r, None, 120_000, 150_000), Some(1), "reads out while it was down");
+        assert_eq!(down_for(&r, None, 90_000, 101_000), Some(1), "it went down while they were out");
+        assert_eq!(down_for(&r, None, 131_000, 135_000), Some(1), "refused just as it came back");
+        assert_eq!(down_for(&r, None, 305_000, 340_000), Some(2), "the later restart");
+        assert_eq!(down_for(&r, None, 140_000, 170_000), None, "the server was up: unknown, as before");
+        // the restart under way, not recorded yet
+        assert_eq!(down_for(&r, Some(400_000), 401_000, 431_000), Some(3));
+        assert_eq!(down_for(&r, Some(500_000), 401_000, 431_000), None, "begun after the reads ended");
+        let v = down_verdict(2);
+        assert!(v.starts_with(DOWN) && v.contains("restart 2") && !v.contains("unknown"), "{v}");
+    }
+
+    #[test]
+    fn one_capture_of_a_car_at_a_time_each_stall_once() {
+        let cars = ["c1", "c1", "c2", "c1"];
+        let car_of = |i: usize| cars.get(i).map(|c| c.to_string());
+        let mut q = Queue::default();
+        for i in [0, 1, 2, 0, 3, 9] {
+            q.want(i);
+        }
+        assert_eq!(q.wanted, [0, 1, 2, 3, 9], "a stall wanted again while it waits is one capture");
+        assert_eq!(q.take(car_of), [(0, "c1".to_string()), (2, "c2".to_string())]);
+        assert_eq!(q.wanted, [1, 3], "c1's others wait for its capture; an unknown stall is dropped");
+        assert!(q.take(car_of).is_empty(), "c1 still busy");
+        q.want(2);
+        assert!(q.take(car_of).is_empty(), "c2's again waits for its capture under way");
+        q.done("c1");
+        assert_eq!(q.take(car_of), [(1, "c1".to_string())]);
+        q.done("c2");
+        assert_eq!(q.take(car_of), [(2, "c2".to_string())]);
+        q.done("c1");
+        assert_eq!(q.take(car_of), [(3, "c1".to_string())]);
+        assert!(q.wanted.is_empty());
+    }
+
+    #[test]
+    fn a_capture_of_a_stall_that_ended_or_a_late_repeat_is_left_out_and_counted() {
+        assert_eq!(left_out(true, false, false), Some("ended"));
+        assert_eq!(left_out(false, true, true), Some("late"));
+        assert_eq!(left_out(false, false, true), None, "a stall's first capture is taken, late or not");
+        assert_eq!(left_out(false, true, false), None);
+        let mut sh = crate::state::Shared {
+            stalls: vec![stall(0, "c1"), stall(1, "c2"), stall(2, "c3"), stall(3, "c4")],
+            ..Default::default()
+        };
+        sh.stalls[1].ended_ms = Some(9_000);
+        sh.stalls[2].captures = 1;
+        sh.stalls[3].captures = 1;
+        sh.stalls[3].ended_ms = Some(9_000);
+        sh.stalls[3].verdict = "data: GET /cars/{car}/now is behind too".into();
+        // a first capture, 40 s after it was queued: taken, and late
+        assert_eq!(begin_capture(&mut sh, 0, false, 40_000), None);
+        // one whose stall ended (by the run, or as the log it waited on was shown), and a late repeat
+        assert_eq!(begin_capture(&mut sh, 1, false, 1_000), Some("ended"));
+        assert!(sh.stalls[1].verdict.starts_with("ended: ") && sh.stalls[1].verdict.contains("none taken"));
+        assert_eq!(begin_capture(&mut sh, 0, true, 1_000), Some("ended"));
+        assert_eq!(begin_capture(&mut sh, 2, false, LATE_MS + 1), Some("late"));
+        assert_eq!(begin_capture(&mut sh, 2, false, LATE_MS), None, "on time");
+        // an ended stall keeps the verdict its capture gave it
+        assert_eq!(begin_capture(&mut sh, 3, false, 1_000), Some("ended"));
+        assert!(sh.stalls[3].verdict.starts_with("data: "));
+        let cs = sh.capture_stats;
+        assert_eq!((cs.late, cs.late_left_out, cs.ended_left_out, cs.server_down), (2, 1, 3, 0));
+        assert_eq!(sh.capture_stats.json()["late"], 2);
+        const { assert!(CAPTURES_AT_ONCE >= 16) };
+    }
+
+    #[test]
+    fn a_capture_shows_the_connections_row_of_the_last_look_and_never_reads_the_page() {
+        let mut sh = crate::state::Shared::default();
+        sh.cars.insert("c1".into(), crate::state::CarTrack { id: "c1".into(), ..Default::default() });
+        let page = json!({ "read_ms": 50_000, "connections": [
+            { "id": "smo:c1", "last_ok_ms": 49_000, "status": "live" },
+            { "id": "smo:c9", "last_ok_ms": 1 },
+            { "id": "mqtt", "status": "off" } ] });
+        overview_read(&mut sh, &page);
+        let t = &sh.cars["c1"];
+        assert_eq!((t.overview_row["status"].clone(), t.overview_read_ms), (json!("live"), 50_000));
+        assert_eq!(t.overview_last_ok_ms, Some(49_000));
+        assert_eq!(sh.overview_reads, 1);
+        // the capture's own reads: the server's health, the car's Now, its health and the full rebuild, never the page
+        let src = include_str!("watch.rs");
+        let body = &src[src.find("async fn capture(").unwrap()..src.find("fn down_verdict(").unwrap()];
+        assert!(!body.contains(concat!("/integrations", "/overview")), "a capture reads the whole connections page");
     }
 
     #[test]

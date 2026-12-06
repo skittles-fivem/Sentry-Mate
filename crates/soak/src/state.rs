@@ -90,6 +90,10 @@ pub struct CarTrack {
     pub logger_stopped_ms: Option<u64>,
     /// The Overview's connections row (`smo:<car>`): its `last_ok_ms` at the last look.
     pub overview_last_ok_ms: Option<u64>,
+    /// That row whole as the last look read it, and the answer's `read_ms` (what a stall capture shows of the
+    /// connections page: it never asks for the whole page itself).
+    pub overview_row: Value,
+    pub overview_read_ms: u64,
     /// The browser's Overview page of the car (with `--browser`): marks waiting for the page to draw them, its
     /// latencies (due to drawn) and the newest SMO time it drew.
     pub page: bool,
@@ -283,6 +287,26 @@ impl Stall {
     }
 }
 
+/// The stall captures that did not go as planned (`report.json`'s `captures`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureStats {
+    /// Captures that waited over their limit for a slot (a first one is taken all the same, named late).
+    pub late: u64,
+    /// Of those, the repeats left out (the stall's next minute's comes).
+    pub late_left_out: u64,
+    /// Captures left out because their stall had ended before they began.
+    pub ended_left_out: u64,
+    /// Captures the server did not answer while it was down for a restart (taken again once it was back).
+    pub server_down: u64,
+}
+
+impl CaptureStats {
+    pub fn json(&self) -> Value {
+        json!({ "late": self.late, "late_left_out": self.late_left_out, "ended_left_out": self.ended_left_out,
+                "server_down": self.server_down })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Running {
     pub name: String,
@@ -402,6 +426,8 @@ pub struct Shared {
     pub last_up_ms: u64,
     pub sse: SseStats,
     pub stalls: Vec<Stall>,
+    /// How the stall captures went (late, left out, the server down).
+    pub capture_stats: CaptureStats,
     /// Host freezes: spans (from, to) over which the watcher's 200 ms tick took more than [`FREEZE_MS`] (the machine
     /// itself stood still: memory pressure, a paused VM); a stall overlapping one is excused as a restart's is.
     pub freezes: Vec<(u64, u64)>,

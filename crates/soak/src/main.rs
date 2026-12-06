@@ -739,7 +739,7 @@ fn minute_line(s: &S, web: &http::Web, minute: u64) -> String {
         let failed: u64 = sh.actions.values().map(|a| a.failed).sum();
         let mut up = sh.upload_lat_all.clone();
         format!(
-            "min {minute}: taken {posted} (total {}), shown {} p50 {} ms p99 {} ms max {} ms, upload p99 {} ms, waiting {waiting}, stalls {} ({counted} counted, {open} open), full rebuild {} (working {:.1} min), chaos running {} ok {ok} failed {failed}, restarts {}, stream drops {}, mqtt {}, throttled {}",
+            "min {minute}: taken {posted} (total {}), shown {} p50 {} ms p99 {} ms max {} ms, upload p99 {} ms, waiting {waiting}, stalls {} ({counted} counted, {open} open, {} late captures), full rebuild {} (working {:.1} min), chaos running {} ok {ok} failed {failed}, restarts {}, stream drops {}, mqtt {}, throttled {}",
             sh.posted,
             m.len(),
             quantile(&mut m, 0.5),
@@ -747,6 +747,7 @@ fn minute_line(s: &S, web: &http::Web, minute: u64) -> String {
             m.iter().max().copied().unwrap_or(0),
             quantile(&mut up, 0.99),
             sh.stalls.len(),
+            sh.capture_stats.late,
             sh.full_words(),
             sh.full.working_ms as f64 / 60_000.0,
             sh.running.len(),
@@ -975,7 +976,7 @@ fn final_report(
             "upload_ms (due to taken)": { "p50": quantile(&mut up_all, 0.5), "p99": quantile(&mut up_all, 0.99), "max": up_all.iter().max() },
             "upload_ms outside restarts (due to taken)": up_outside,
             "page_ms (due to drawn)": { "n": page_all.len(), "p50": quantile(&mut page_all, 0.5), "p99": quantile(&mut page_all, 0.99), "max": page_all.iter().max() },
-            "stalls": sh.stalls.len(), "stalls_counted": counted,
+            "stalls": sh.stalls.len(), "stalls_counted": counted, "captures": sh.capture_stats.json(),
             "host_freezes": sh.freezes.iter().map(|&(a, b)| json!({ "from_ms": a, "to_ms": b, "ms": b - a })).collect::<Vec<_>>(),
             "stalls_still_open": sh.stalls.iter().filter(|x| x.ended_ms.is_none()).count(),
             "restarts": sh.restarts.len(), "stream_drops": sh.sse.drops, "stream_silent_drops": sh.sse.silent_drops,
