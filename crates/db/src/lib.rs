@@ -547,6 +547,13 @@ impl Db {
         self.inner.ctx.set_copy_pause(u64::try_from(per_file.as_millis()).unwrap_or(u64::MAX));
     }
 
+    /// Makes every sealed file written whole (a record of the key/value store and the like) wait this long once it is
+    /// synced, before it takes its place, as a slow disk would (tests only; zero: no wait).
+    #[doc(hidden)]
+    pub fn pause_writes(&self, per_file: std::time::Duration) {
+        self.inner.ctx.set_write_pause(u64::try_from(per_file.as_millis()).unwrap_or(u64::MAX));
+    }
+
     /// Runs `hook` before each write of the fleet's journal, outside every lock, as part of the write (an error
     /// fails it); `None` removes it (tests only: to park, slow or fail the fleet's syncs).
     #[doc(hidden)]

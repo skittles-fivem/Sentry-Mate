@@ -104,6 +104,9 @@ pub(crate) struct Ctx {
     crash: Mutex<Option<Crash>>,
     /// A pause before each file a switch copies (tests: a slow disk), in milliseconds.
     copy_pause_ms: std::sync::atomic::AtomicU64,
+    /// A pause in each sealed file written whole ([`Ctx::write_atomic`]: a record of the key/value store and the
+    /// like) once it is synced (tests: a slow disk), in milliseconds.
+    write_pause_ms: std::sync::atomic::AtomicU64,
     pub opts: crate::Options,
     /// Day snapshots read last, opened and unpacked.
     pub plain: crate::plain::PlainCache,
@@ -119,6 +122,7 @@ impl Ctx {
             data,
             crash: Mutex::new(None),
             copy_pause_ms: Default::default(),
+            write_pause_ms: Default::default(),
             opts,
             plain,
             packs: Default::default(),
@@ -149,6 +153,10 @@ impl Ctx {
         }
     }
 
+    pub(crate) fn set_write_pause(&self, ms: u64) {
+        self.write_pause_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Stops here, once, if a test asked for a crash at this point.
     pub(crate) fn crash_point(&self, at: Crash) -> Result<()> {
         let mut c = self.crash.lock().map_err(|_| Error::invalid("crash lock"))?;
@@ -171,6 +179,10 @@ impl Ctx {
             let mut f = private_create(&tmp)?;
             f.write_all(&sealed)?;
             f.sync_all()?;
+        }
+        let ms = self.write_pause_ms.load(std::sync::atomic::Ordering::Relaxed);
+        if ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
         }
         self.crash_point(Crash::BeforeRename)?;
         std::fs::rename(&tmp, file)?;

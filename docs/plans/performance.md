@@ -1880,3 +1880,31 @@ running holds that send back to one a second.
 `the_fast_path_behind_the_lane_merges_what_the_lane_read`;
 `crates/db`:
 `the_stats_count_the_fleet_commits_and_syncs`.
+
+## The live fast path's merges at 256 cars
+
+**What was slow.** At 256 cars the soak's live values were 8 to 14 s behind and falling further: a merge's write of
+the Now's times took 2 to 4 s on average and up to 20 s (347 ms at 64 cars), the machine's CPU mostly idle. Every
+car's write of those records (`now_at`, `now_from`), and a rebuild's write of them from its hold, took one lock of
+the whole process, held through the look at what is stored and the write with its two syncs: each car's merge waited
+for every other car's syncs, one after the other.
+
+**What changed.**
+
+- That lock is one per record: 64 locks, a record's chosen by a hash of its store and its key. What it keeps is as
+  before, per record: the live path's look at what is stored and its write are one, and a hold's write of a record
+  and the live path's write of it never cross (the hold writes only what it still holds, under the record's lock).
+  Nothing ever held two of these locks at once (a merge writes its two records one after the other, a hold its
+  records one by one), so they need no order.
+- The live path's write of a record the store has as it is already is left out while a hold of the car's records is
+  on too: the held copy is replaced as before, nothing is written (the hold writes it later as it holds it).
+- `engine.live.merge.through_wait` counts, of `now_times`, the wait for those locks: what is left is the look at
+  what is stored and the writes.
+
+**Proven** (`crates/engine`): `many_cars_now_times_are_written_through_at_once` (64 cars' writes on a disk slowed to
+100 ms a write take under a third of the 6.4 s they would one after the other),
+`a_holds_write_and_a_live_write_of_the_same_record_never_cross`,
+`a_now_s_times_as_stored_already_are_not_written_again`,
+`a_holds_write_never_puts_an_older_now_over_the_live_one`,
+`the_live_paths_now_times_written_during_a_holds_last_write_are_kept`,
+`the_fast_path_s_merges_count_where_their_time_went`.

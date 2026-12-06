@@ -433,6 +433,9 @@ pub struct MergeSpent {
     /// Writing when and from where the Now's values came (the car's lock not held: written to the store at once),
     /// under the Now lock.
     pub now_times: Spent,
+    /// Of `now_times`, the wait for those records' locks (a full rebuild's write of the same record, or a write of
+    /// another car's record that shares the lock): the rest is the look at what is stored and the write.
+    pub through_wait: Spent,
     /// Storing the Now (a commit of the fleet's journal, which every car shares), under the Now lock.
     pub set_now: Spent,
     /// Keeping an input's values no CAN message carries, under the Now lock (the fast path's and the pipeline's).
@@ -460,6 +463,7 @@ impl Spent {
 pub(crate) enum Spend {
     LockWait,
     NowTimes,
+    ThroughWait,
     SetNow,
     OffCan,
 }
@@ -745,12 +749,21 @@ impl Live {
 
     /// A part of a merge took `us` µs since `t` ([`LiveStats::merge`]).
     pub(crate) fn note_spent(&self, what: Spend, t: Instant) {
-        let us = us_since(t);
+        self.note_us(what, us_since(t));
+    }
+
+    /// A part of a merge took `took` ([`LiveStats::merge`]).
+    pub(crate) fn note_waited(&self, what: Spend, took: std::time::Duration) {
+        self.note_us(what, u64::try_from(took.as_micros()).unwrap_or(u64::MAX));
+    }
+
+    fn note_us(&self, what: Spend, us: u64) {
         let mut s = lock(&self.stats);
         let m = &mut s.merge;
         match what {
             Spend::LockWait => m.lock_wait.add(us),
             Spend::NowTimes => m.now_times.add(us),
+            Spend::ThroughWait => m.through_wait.add(us),
             Spend::SetNow => m.set_now.add(us),
             Spend::OffCan => m.off_can.add(us),
         }
@@ -1830,8 +1843,9 @@ mod tests {
         true
     }
 
-    /// Each part of a fast path's merge is counted with its time: the Now lock's wait, the Now's times written, the
-    /// Now stored; and an input's off-CAN values kept under that lock. The pipeline's own merges are not counted.
+    /// Each part of a fast path's merge is counted with its time: the Now lock's wait, the Now's times written (and of
+    /// that, the wait for their records' locks), the Now stored; and an input's off-CAN values kept under that lock.
+    /// The pipeline's own merges are not counted.
     #[test]
     fn the_fast_path_s_merges_count_where_their_time_went() {
         let (_dir, e, car) = kit();
@@ -1842,9 +1856,12 @@ mod tests {
         e.note_now_live(car, &[reading(t + 1_000, 2.0)], Input::TeslaApi).unwrap();
         let m = e.live_stats().merge;
         assert_eq!((m.lock_wait.n, m.now_times.n, m.set_now.n, m.off_can.n), (2, 2, 2, 0), "{m:?}");
-        for s in [m.lock_wait, m.now_times, m.set_now] {
+        for s in [m.lock_wait, m.now_times, m.set_now, m.through_wait] {
             assert!(s.max_us <= s.total_us, "{m:?}");
         }
+        // (the wait for the Now times' records' locks, counted with each merge's write of them, is part of it)
+        assert_eq!(m.through_wait.n, 2, "{m:?}");
+        assert!(m.through_wait.total_us <= m.now_times.total_us, "{m:?}");
         let off = model::OffCan { locked: Some(true), ..model::OffCan::default() };
         assert!(e.put_off_can(Input::TeslafiApi, car, t, off.clone()).unwrap());
         // (the very same reading again: not kept, its time under the lock counted all the same)

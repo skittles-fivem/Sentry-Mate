@@ -743,7 +743,7 @@ async fn an_admin_of_some_cars_sees_only_their_cars_tesla_accounts_and_vehicles(
     assert!(hj["engine"].as_object().unwrap().values().all(Value::is_null), "{hj}");
     assert!(!h["db"].is_null() && !h["engine"]["queued"].is_null(), "{h}");
     // (the fast path's merges, where their time went: for an account that sees every car, nulled with `live` above)
-    for part in ["lock_wait", "now_times", "set_now", "off_can"] {
+    for part in ["lock_wait", "now_times", "through_wait", "set_now", "off_can"] {
         let p = &h["engine"]["live"]["merge"][part];
         assert!(["n", "total_us", "max_us"].iter().all(|k| p[k].is_u64()), "{part}: {h}");
     }

@@ -1376,8 +1376,10 @@ impl Engine {
             // (the fast path holds no lock of the car's: never only into a hold of its records, which a rebuild that
             // stops drops unwritten)
             let t = Instant::now();
-            times_moved = records::put_now_times_through(db, car, &at, &from)?;
+            let put = records::put_now_times_through(db, car, &at, &from)?;
+            times_moved = put.written;
             self.inner.live.note_spent(Spend::NowTimes, t);
+            self.inner.live.note_waited(Spend::ThroughWait, put.waited);
             if newer {
                 self.now_held_follows(&now);
             }
