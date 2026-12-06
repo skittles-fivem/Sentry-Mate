@@ -68,6 +68,9 @@ pub(crate) struct LiveTick {
     /// The thread, once started (it wakes early when unparked).
     thread: Mutex<Option<std::thread::Thread>>,
     started: AtomicBool,
+    /// Tests: called in a tick just before it reads a car's stream.
+    #[cfg(test)]
+    before_view: Mutex<Option<Box<dyn Fn() + std::marker::Send>>>,
 }
 
 /// A car's slot in the time between its Nows (ms): its id spread over `every_ms`.
@@ -206,7 +209,15 @@ impl Engine {
         }
         let (every, fresh) = (self.inner.opts.live_now_every_ms, self.inner.opts.live_now_fresh_ms);
         for car in cars {
+            #[cfg(test)]
+            if let Some(f) = lock(&t.before_view).as_ref() {
+                f();
+            }
             let view = self.live_can_now(car).map(|v| (v.arrived_ms, v.age_ms));
+            // (who listens read after the car's stream, not once at the tick's start: a page that listened before a
+            // frame this read sees gets the Now it brings, never remembered as sent to nobody, which held the stream's
+            // first Now back until the car's next slot, seconds later)
+            let listening = self.listeners() > 0;
             let last = lock(&t.pushed).get(&car).copied();
             let Some(send) = due(car, view, last, now, every, fresh) else { continue };
             let arrived = view.map_or(0, |(a, _)| a);
@@ -550,6 +561,31 @@ mod unheard_tests {
             // (remembered as stopped while nobody listened: the page's /now said so, nothing more goes until it leaves)
             assert_eq!(got, ["none"], "a tick between: {tick_between}");
         }
+    }
+
+    /// A page that listens as a car's stream starts, while a tick is under way (begun before the page listened, it
+    /// reads the car's stream after the first frame): the stream's first Now goes to it at once, not remembered as
+    /// sent to nobody (it would then wait for the car's next slot, seconds later).
+    #[test]
+    fn a_page_that_listens_while_a_tick_runs_gets_the_streams_first_now_at_once() {
+        let (_dir, e, car) = kit(10_000);
+        *lock(&e.inner.live_tick.cars) = HashSet::from([car]);
+        assert!(e.live_can_open(car).is_some());
+        let rx = Arc::new(Mutex::new(None));
+        let (page, rx2) = (e.clone(), rx.clone());
+        *lock(&e.inner.live_tick.before_view) = Some(Box::new(move || {
+            let mut rx = lock(&rx2);
+            if rx.is_none() {
+                *rx = Some(page.subscribe());
+                assert!(page.live_can_frames(car, &[frame(crate::now_ms())]));
+            }
+        }));
+        e.live_tick_once(crate::now_ms());
+        // (the hook holds an engine: let go)
+        *lock(&e.inner.live_tick.before_view) = None;
+        let mut rx = lock(&rx).take().expect("the tick read no car's stream");
+        assert_eq!(nows(&mut rx), ["live"]);
+        assert_eq!(e.live_now_stats().pushed, 1);
     }
 }
 
