@@ -244,8 +244,8 @@ mod tests {
         // what each waiting car costs while the broker is away (`limits.max_pending_cars` of them at most)
         let size = std::mem::size_of::<NowItem>();
         eprintln!("a waiting state: {size} bytes plus the car's name and place");
-        // (about 1.5 kB since the Vehicle view's readings (the tyres' temperatures, the motors' and inverters'
-        // temperatures, the coolant inlets), the signal times and the pack's bricks joined the sample's extra values,
+        // (about 1.5 kB since the CAN-only temperatures (the tyres', the motors' and inverters', the coolant
+        // inlets), the signal times and the pack's bricks joined the sample's extra values,
         // from about 1.2 kB)
         assert!(size < 1600, "{size}");
     }

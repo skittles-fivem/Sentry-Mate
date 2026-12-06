@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// Whole days kept at most: a window's first ones.
 const MAX_DAYS: u64 = 3;
 /// Bytes of samples kept of one car at most: a whole day of a sample a second (a car awake around the clock, about
-/// 110 MB since a sample carries the Vehicle view's readings, the power state and the pack's bricks) with room to
+/// 110 MB since a sample carries the CAN-only temperatures, the power state and the pack's bricks) with room to
 /// spare; a window's days beyond that are read from the db as before.
 const CAR_BYTES: usize = 128 << 20;
 /// Bytes of samples kept of all cars together at most: beyond it the days of the cars used least recently are let

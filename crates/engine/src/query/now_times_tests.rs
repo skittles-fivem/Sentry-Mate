@@ -320,8 +320,8 @@ fn a_car_that_never_sent_bricks_has_null_bricks() {
     assert!(now_view(&k.e, k.car).unwrap().bricks.is_none());
 }
 
-/// The CAN-only readings of the Vehicle view that are one value each (the magnets, the inverters, the charge port's
-/// pins, the climate set points), by name.
+/// The CAN-only readings of the Overview's Temperatures card that are one value each (the magnets, the inverters, the
+/// charge port's pins, the climate set points), by name.
 const VEHICLE_READINGS: [&str; 9] = [
     "rear_magnet_c",
     "front_magnet_c",
@@ -334,8 +334,8 @@ const VEHICLE_READINGS: [&str; 9] = [
     "setpoint_right_c",
 ];
 
-/// A CAN sample at `t_ms` whose Vehicle view readings were last sent at `sent_ms`: with `on`, readings; without, an
-/// SNA (each signal said it has no reading).
+/// A CAN sample at `t_ms` whose Temperatures card readings were last sent at `sent_ms`: with `on`, readings; without,
+/// an SNA (each signal said it has no reading).
 fn vehicle_frame(t_ms: u64, sent_ms: u64, on: bool) -> Sample {
     let mut s = pack_frame(t_ms);
     let x = &mut s.extra;

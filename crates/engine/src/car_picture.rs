@@ -11,8 +11,8 @@
 //! (so `EXIF`, `XMP ` and `ICCP` go, and the flags that said they were there). No crate is used: the
 //! three walkers are a few lines each, and the PNG chunks' checksums are checked with a small CRC-32.
 //!
-//! The crop box ([`Crop`]) says which part of the picture the Vehicle view's drawing (viewBox 0 0 260 560, so 13 wide
-//! to 28 high) shows, as fractions of the picture; the same rules are kept in the mock server and the page
+//! The crop box ([`Crop`]) says which part of the picture the car's drawing on Settings: Cars (viewBox 0 0 260 560, so
+//! 13 wide to 28 high) shows, as fractions of the picture; the same rules are kept in the mock server and the page
 //! (`pages/car-picture-math.js`).
 
 use serde::{Deserialize, Serialize};

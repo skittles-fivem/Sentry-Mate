@@ -355,7 +355,7 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     (F::SpeedLimit, "UI_mppSpeedLimit", Number(Q::Plain, 5.0, 150.0)),
     // each drive unit's rotor magnet temperature estimate (multiplexed debug pages 47 of 0x7D5 and 0x757; raw 0, -40
     // °C, is no reading, so the range starts above it) and its inverter's IGBT junction temperature (0x5D5, 0x556;
-    // raw 255, 215 °C, is no reading). The Vehicle view shows each only when the car sends it
+    // raw 255, 215 °C, is no reading). The Overview's Temperatures card shows each only when the car sends it
     (F::RearMagnetTemp, "DIR_magnetTempEst", Number(Q::Temperature, -39.0, 180.0)),
     (F::FrontMagnetTemp, "DIF_magnetTempEst", Number(Q::Temperature, -39.0, 180.0)),
     (F::RearInverterTemp, "DI_IGBTJunctTemp", Number(Q::Temperature, -40.0, 200.0)),

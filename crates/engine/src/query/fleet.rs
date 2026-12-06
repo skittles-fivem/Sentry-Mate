@@ -487,7 +487,7 @@ pub struct PictureInfo {
     pub etag: String,
     pub width: u32,
     pub height: u32,
-    /// The part of the picture the Vehicle view's drawing shows, in fractions of the picture.
+    /// The part of the picture the car's drawing on Settings: Cars shows, in fractions of the picture.
     pub crop: Crop,
     pub updated_ms: u64,
 }
