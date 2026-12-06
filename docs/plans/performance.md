@@ -1861,9 +1861,18 @@ running holds that send back to one a second.
   write would have left it): the lane's merge of a log the fast path merged first writes nothing.
 - A Now the lane's (or a worker's) merge changed is sent at once by the car's sending thread, as the fast path's is
   (`engine.live.sent_by_log`), not only after the window's rebuild.
+- Of an input's value sets waiting in the fast path's queue (values beside its samples, values no CAN message
+  carries), those a newer set of the same input makes no difference to are passed over
+  (`engine.live.items_passed_over`), by the rule the pipeline's queue keeps them by: each set is kept whole by its
+  merge, so the newest stands, save for the first and the last set of a run naming the same software version, whose
+  times are noted. An input's samples are never passed over: their merge keeps the newest value of each field it
+  has, and an input that sends one value at a time (local TeslaMate) has each value in one piece only, and what the
+  Now does (driving, charging) is worked out after each merge.
 - Nothing is held in memory to be written later: a merge's Now and its times are on disk when it returns, as before.
 
 **Proven** (`crates/engine`): `the_fast_path_s_merges_count_where_their_time_went`,
 `a_now_s_times_as_stored_already_are_not_written_again`, `a_merge_that_changes_nothing_writes_nothing`,
-`a_now_the_lane_stored_is_sent_before_its_window_is_rebuilt`; `crates/db`:
+`a_now_the_lane_stored_is_sent_before_its_window_is_rebuilt`,
+`a_value_set_a_newer_one_waiting_stands_for_is_passed_over`, `value_sets_passed_over_store_what_merging_each_would`;
+`crates/db`:
 `the_stats_count_the_fleet_commits_and_syncs`.

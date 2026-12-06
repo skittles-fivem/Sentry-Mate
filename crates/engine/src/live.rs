@@ -194,6 +194,7 @@ const API_SAMPLES: usize = 600;
 pub(crate) const ITEMS_KEPT: usize = 256;
 
 /// One piece of data for the fast path.
+#[derive(Clone)]
 enum Item {
     /// An API input's samples (the Tesla API's, TeslaFi's, local TeslaMate's).
     Points { input: Input, car: CarId, samples: Vec<Sample> },
@@ -209,6 +210,74 @@ impl Item {
             Item::Points { car, .. } | Item::OffCan { car, .. } | Item::Meta { car, .. } => *car,
         }
     }
+
+    /// Whether the two are value sets of the same kind from the same input of the same car (each one all the input's
+    /// values of that kind then, kept whole: [`queue_item`]). Samples never are: their merge is no set kept whole.
+    fn same_set(&self, other: &Item) -> bool {
+        match (self, other) {
+            (Item::OffCan { input: a, car: x, .. }, Item::OffCan { input: b, car: y, .. })
+            | (Item::Meta { input: a, car: x, .. }, Item::Meta { input: b, car: y, .. }) => a == b && x == y,
+            _ => false,
+        }
+    }
+
+    /// When the set was read (`0`: samples).
+    fn at_ms(&self) -> u64 {
+        match self {
+            Item::OffCan { at_ms, .. } => *at_ms,
+            Item::Meta { meta, .. } => meta.at_ms,
+            Item::Points { .. } => 0,
+        }
+    }
+
+    /// The software version values no CAN message carries name (noted when they are kept).
+    fn version(&self) -> Option<&str> {
+        match self {
+            Item::OffCan { values, .. } => values.version.as_deref(),
+            Item::Points { .. } | Item::Meta { .. } => None,
+        }
+    }
+}
+
+/// Queues an input's piece of data for its car (oldest first), passing over the value sets whose merge makes no
+/// difference once the newer ones waiting are merged: how many pieces were passed over (the new one, or some
+/// waiting). Each set is kept whole by its merge, so of one input's sets the newest stands:
+///
+/// - values beside an API's samples ([`Engine::put_api_meta_values`]: kept when read later than those kept, else
+///   left): only the one read last waits; of two read at the same time, the first, as its merge keeps it;
+/// - values no CAN message carries ([`Engine::put_off_can`]: kept unless read before those kept, or the very same,
+///   the software version they name noted when they are kept): as the pipeline's queue keeps them
+///   ([`crate::tesla_in::wait_values`]), the first and the last of a run naming the same version wait, a set naming
+///   none only while it is the newest, and one read before the newest waiting is passed over.
+///
+/// An input's samples are always queued: their merge is no newest set winning (an input that sends one value at a
+/// time, as local TeslaMate does, has each value in one piece only; and what the Now does is worked out after each
+/// merge). The sets kept stay in the places of those waiting before (the one added last at the end): they are merged
+/// no later than the sets they stand for would have been.
+fn queue_item(items: &mut VecDeque<Item>, item: Item) -> usize {
+    let at: Vec<usize> = items.iter().enumerate().filter(|(_, i)| i.same_set(&item)).map(|(n, _)| n).collect();
+    let Some(&last) = at.last() else {
+        items.push_back(item);
+        return 0;
+    };
+    if let Item::Meta { .. } = item {
+        if item.at_ms() > items[last].at_ms() {
+            items[last] = item;
+        }
+        return 1;
+    }
+    let mut sets: Vec<Item> = at.iter().rev().filter_map(|&n| items.remove(n)).collect();
+    sets.reverse();
+    let before = sets.len() + 1;
+    crate::tesla_in::wait_values(&mut sets, item, Item::at_ms, Item::version);
+    let passed = before - sets.len();
+    for (k, s) in sets.into_iter().enumerate() {
+        match at.get(k) {
+            Some(&n) => items.insert(n, s),
+            None => items.push_back(s),
+        }
+    }
+    passed
 }
 
 #[derive(Default)]
@@ -294,6 +363,9 @@ pub struct LiveStats {
     pub logs_skipped: u64,
     /// Inputs' pieces of data left to the pipeline because the queue was full ([`ITEMS_KEPT`]).
     pub items_dropped: u64,
+    /// Inputs' value sets passed over in the queue: a newer set of the same input waiting made their merge no
+    /// difference ([`queue_item`]).
+    pub items_passed_over: u64,
     /// Pieces of data whose work failed or panicked (the fast path goes on with the next).
     pub failed: u64,
     /// From a log's arrival to its Now on the live stream (ms): the last, and the most since the server started.
@@ -998,11 +1070,12 @@ impl Engine {
         }
         self.inner.outstanding.fetch_add(1, Ordering::SeqCst);
         let car = item.car();
-        let dropped = {
+        let (dropped, passed) = {
             let mut g = lock(&self.inner.live.queue);
             let q = &mut *g;
-            q.cars.entry(car).or_default().items.push_back(item);
-            q.items += 1;
+            // (a value set whose merge a newer one waiting makes no difference to: passed over, [`queue_item`])
+            let passed = queue_item(&mut q.cars.entry(car).or_default().items, item);
+            q.items = (q.items + 1).saturating_sub(passed);
             // past [`ITEMS_KEPT`] of every car's, the oldest of the car with the most waiting goes to the pipeline
             let mut dropped = 0;
             while q.items > ITEMS_KEPT {
@@ -1013,11 +1086,13 @@ impl Engine {
                 q.items -= 1;
                 dropped += 1;
             }
-            dropped
+            (dropped, passed as u64)
         };
-        if dropped > 0 {
-            self.inner.outstanding.fetch_sub(dropped, Ordering::SeqCst);
-            lock(&self.inner.live.stats).items_dropped += dropped;
+        if dropped + passed > 0 {
+            self.inner.outstanding.fetch_sub(dropped + passed, Ordering::SeqCst);
+            let mut s = lock(&self.inner.live.stats);
+            s.items_dropped += dropped;
+            s.items_passed_over += passed;
         }
         self.live_car_start(car);
     }
@@ -1685,6 +1760,114 @@ mod tests {
         // (the very same reading again: not kept, its time under the lock counted all the same)
         assert!(!e.put_off_can(Input::TeslafiApi, car, t, off).unwrap());
         assert_eq!(e.live_stats().merge.off_can.n, 2);
+    }
+
+    fn off(input: Input, car: CarId, at_ms: u64, version: Option<&str>, locked: bool) -> Item {
+        let values = model::OffCan { version: version.map(str::to_string), locked: Some(locked), ..Default::default() };
+        Item::OffCan { input, car, at_ms, values: Box::new(values) }
+    }
+
+    fn meta(input: Input, car: CarId, at_ms: u64, name: &str) -> Item {
+        let meta = tesla::ApiMeta { at_ms, display_name: Some(name.into()), ..Default::default() };
+        Item::Meta { input, car, meta: Box::new(meta) }
+    }
+
+    /// What the queue holds, in order: each piece's kind, input and time.
+    fn queued(items: &VecDeque<Item>) -> Vec<(char, Input, u64)> {
+        items
+            .iter()
+            .map(|i| match i {
+                Item::Points { input, samples, .. } => ('p', *input, samples[0].t_ms),
+                Item::OffCan { input, at_ms, .. } => ('o', *input, *at_ms),
+                Item::Meta { input, meta, .. } => ('m', *input, meta.at_ms),
+            })
+            .collect()
+    }
+
+    /// Of one input's value sets waiting, those whose merge a newer one makes no difference to are passed over (the
+    /// sets kept in the places of those waiting before); samples, and another input's sets, never are.
+    #[test]
+    fn a_value_set_a_newer_one_waiting_stands_for_is_passed_over() {
+        use Input::{TeslaApi as T, TeslafiApi as F};
+        let mut q = VecDeque::new();
+        let points = |t| Item::Points { input: T, car: 1, samples: vec![reading(t, 1.0)] };
+        assert_eq!(queue_item(&mut q, points(1)), 0);
+        assert_eq!(queue_item(&mut q, off(F, 1, 10, None, true)), 0);
+        assert_eq!(queue_item(&mut q, meta(T, 1, 10, "a")), 0);
+        assert_eq!(queue_item(&mut q, points(2)), 0);
+        // (no version named: the newer set takes the older one's place)
+        assert_eq!(queue_item(&mut q, off(F, 1, 20, None, false)), 1);
+        assert_eq!(queue_item(&mut q, meta(T, 1, 20, "b")), 1);
+        // (another input's: queued)
+        assert_eq!(queue_item(&mut q, off(T, 1, 15, None, true)), 0);
+        assert_eq!(queued(&q), vec![('p', T, 1), ('o', F, 20), ('m', T, 20), ('p', T, 2), ('o', T, 15)]);
+        // read before the newest waiting, or (values beside the samples) at the same time: passed over
+        assert_eq!(queue_item(&mut q, off(F, 1, 19, Some("v1"), true)), 1);
+        assert_eq!(queue_item(&mut q, meta(T, 1, 20, "c")), 1);
+        assert_eq!(queue_item(&mut q, meta(T, 1, 5, "d")), 1);
+        assert!(matches!(&q[2], Item::Meta { meta, .. } if meta.display_name.as_deref() == Some("b")));
+        // a version named: the first and the last set of a run naming it wait
+        assert_eq!(queue_item(&mut q, off(F, 1, 30, Some("v1"), true)), 1);
+        assert_eq!(queue_item(&mut q, off(F, 1, 40, Some("v1"), false)), 0);
+        assert_eq!(queue_item(&mut q, off(F, 1, 50, Some("v1"), true)), 1);
+        assert_eq!(queue_item(&mut q, off(F, 1, 60, Some("v2"), true)), 0);
+        assert_eq!(
+            queued(&q),
+            vec![('p', T, 1), ('o', F, 30), ('m', T, 20), ('p', T, 2), ('o', T, 15), ('o', F, 50), ('o', F, 60)]
+        );
+    }
+
+    /// Value sets passed over in the queue leave what their merges store as it would be with every set merged in
+    /// turn: the values kept, and when each software version named was first and last seen.
+    #[test]
+    fn value_sets_passed_over_store_what_merging_each_would() {
+        use Input::TeslafiApi as F;
+        let (_d1, every, car) = kit();
+        let (_d2, passed, car_b) = kit();
+        assert_eq!(car, car_b);
+        let t = crate::now_ms() / 1_000 * 1_000 - 600_000;
+        let sets = vec![
+            off(F, car, t, Some("v1"), true),
+            off(F, car, t + 10_000, None, false),
+            off(F, car, t + 20_000, Some("v1"), true),
+            off(F, car, t + 30_000, Some("v1"), false),
+            off(F, car, t + 25_000, Some("v0"), true),
+            off(F, car, t + 40_000, Some("v1"), true),
+            off(F, car, t + 40_000, Some("v1"), false),
+            off(F, car, t + 50_000, Some("v2"), true),
+            off(F, car, t + 60_000, None, true),
+            off(F, car, t + 70_000, Some("v2"), false),
+            off(F, car, t + 80_000, Some("v1"), true),
+            meta(Input::TeslaApi, car, t, "a"),
+            meta(Input::TeslaApi, car, t + 10_000, "b"),
+            meta(Input::TeslaApi, car, t + 10_000, "c"),
+            meta(Input::TeslaApi, car, t + 5_000, "d"),
+        ];
+        let merge = |e: &Engine, i: Item| match i {
+            Item::OffCan { input, car, at_ms, values } => e.put_off_can(input, car, at_ms, *values).map(drop),
+            Item::Meta { input, car, meta } => e.put_api_meta_values(input, car, *meta).map(drop),
+            Item::Points { .. } => Ok(()),
+        };
+        let mut q = VecDeque::new();
+        let mut n = 0;
+        for i in sets {
+            n += queue_item(&mut q, i.clone());
+            merge(&every, i).unwrap();
+        }
+        assert!(n >= 6, "{n} passed over");
+        for i in q {
+            merge(&passed, i).unwrap();
+        }
+        let stored = |e: &Engine| {
+            let db = &e.inner.db;
+            (
+                records::off_can_of(db, car, F).unwrap(),
+                records::input_versions(db, car).unwrap(),
+                records::api_meta(db, car, Input::TeslaApi).unwrap(),
+            )
+        };
+        assert_eq!(stored(&passed), stored(&every));
+        assert_eq!(stored(&every).2.meta.display_name.as_deref(), Some("b"));
     }
 
     /// The same data merged again (the pipeline's merge of a log the fast path merged first, an input's data sent

@@ -390,7 +390,12 @@ fn named_version(v: Option<&str>) -> Option<&str> {
 /// [`records::note_input_version`]), so the first and the last set of a run naming the same version both wait, and
 /// a set naming no version waits only while it is the newest. One read before the newest waiting, sent late, is
 /// passed over as its work would pass it over once the newest is kept.
-fn wait_values<T>(waiting: &mut Vec<T>, new: T, at: impl Fn(&T) -> u64, version: impl Fn(&T) -> Option<&str>) -> bool {
+pub(crate) fn wait_values<T>(
+    waiting: &mut Vec<T>,
+    new: T,
+    at: impl Fn(&T) -> u64,
+    version: impl Fn(&T) -> Option<&str>,
+) -> bool {
     let Some(last) = waiting.last() else {
         waiting.push(new);
         return true;
