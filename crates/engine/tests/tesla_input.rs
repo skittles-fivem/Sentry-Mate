@@ -88,11 +88,20 @@ fn smo_minute(i: u64, trip: Trip) -> (String, Vec<u8>, Vec<u8>) {
 
 /// [`smo_minute`] with its longitude off by `shift` degrees (a decode mistake).
 fn smo_minute_shifted(i: u64, trip: Trip, shift: f64) -> (String, Vec<u8>, Vec<u8>) {
-    let start = T0 + i * 60_000;
+    smo_minute_based(T0, i, trip, shift)
+}
+
+/// [`smo_minute`] of a trip whose seconds count from `t0` (ms) instead of T0, named by its time.
+fn smo_minute_from(t0: u64, i: u64, trip: Trip) -> (String, Vec<u8>, Vec<u8>) {
+    smo_minute_based(t0, i, trip, 0.0)
+}
+
+fn smo_minute_based(t0: u64, i: u64, trip: Trip, shift: f64) -> (String, Vec<u8>, Vec<u8>) {
+    let start = t0 + i * 60_000;
     let mut log = String::from("# canbridge v1 app=test\n");
     for k in 0..600u64 {
         let t = start + 10 + k * 100;
-        let s = (t - T0) / 1000;
+        let s = (t - t0) / 1000;
         let moving = trip.moving(s);
         log += &frame(t, &[("DI_gear", if moving { 4.0 } else { 1.0 })]);
         log += &frame(t + 1, &[("DI_vehicleSpeed", if moving { 36.0 } else { 0.0 })]);
@@ -108,7 +117,12 @@ fn smo_minute_shifted(i: u64, trip: Trip, shift: f64) -> (String, Vec<u8>, Vec<u
             );
         }
     }
-    let name = format!("{KEY}_20260101T00{i:02}00Z_{}.log.xz", i + 1);
+    let name = if t0 == T0 {
+        format!("{KEY}_20260101T00{i:02}00Z_{}.log.xz", i + 1)
+    } else {
+        let at = chrono::DateTime::from_timestamp_millis(start as i64).unwrap();
+        format!("{KEY}_{}Z_{}.log.xz", at.format("%Y%m%dT%H%M%S"), i + 1)
+    };
     let mut xz = Vec::new();
     lzma_rs::xz_compress(&mut log.as_bytes(), &mut xz).unwrap();
     let side = serde_json::json!({
@@ -192,7 +206,12 @@ async fn upload(k: &Kit, name: &str, bytes: &[u8]) {
 }
 
 async fn send_smo(k: &Kit, i: u64, trip: Trip) {
-    let (name, log, side) = smo_minute(i, trip);
+    send_smo_from(k, T0, i, trip).await;
+}
+
+/// [`send_smo`] of a trip whose seconds count from `t0` (ms, [`smo_minute_from`]).
+async fn send_smo_from(k: &Kit, t0: u64, i: u64, trip: Trip) {
+    let (name, log, side) = smo_minute_from(t0, i, trip);
     upload(k, &name, &log).await;
     upload(k, &format!("{name}.json"), &side).await;
 }
@@ -1512,8 +1531,13 @@ fn start_id(car: u32, trip: Trip) -> String {
 /// one log per hold), the minutes `then` in that order: they wait together, and the lane works on them newest first,
 /// a hold each, whatever their order of coming. The car.
 async fn send_while_the_lane_works(k: &Kit, trip: Trip, then: &[u64]) -> u32 {
+    send_while_the_lane_works_from(k, T0, trip, then).await
+}
+
+/// [`send_while_the_lane_works`] of a trip whose seconds count from `t0` (ms, [`smo_minute_from`]).
+async fn send_while_the_lane_works_from(k: &Kit, t0: u64, trip: Trip, then: &[u64]) -> u32 {
     k.engine.lane_log_pause_for_tests(1500);
-    send_smo(k, 0, trip).await;
+    send_smo_from(k, t0, 0, trip).await;
     // (the lane's hold of minute 0 under way: decoded, the car held)
     for _ in 0..6000 {
         if k.engine.stats().logs_decoded >= 1 {
@@ -1522,7 +1546,7 @@ async fn send_while_the_lane_works(k: &Kit, trip: Trip, then: &[u64]) -> u32 {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     for &i in then {
-        send_smo(k, i, trip).await;
+        send_smo_from(k, t0, i, trip).await;
     }
     assert_eq!(k.engine.stats().logs_decoded, 1, "the minutes came while the lane worked on minute 0");
     k.db.car_for_key(KEY).unwrap().unwrap()
@@ -1531,10 +1555,15 @@ async fn send_while_the_lane_works(k: &Kit, trip: Trip, then: &[u64]) -> u32 {
 /// A hook that counts the lane's holds and calls `at_second` after the second (the hold of the newest of the minutes
 /// that waited together, [`send_while_the_lane_works`]).
 fn on_second_hold(at_second: impl Fn() + Send + Sync + 'static) -> engine::CarHook {
+    on_hold(2, at_second)
+}
+
+/// A hook that counts the lane's holds and calls `at` after hold number `n`.
+fn on_hold(n: u32, at: impl Fn() + Send + Sync + 'static) -> engine::CarHook {
     let holds = Arc::new(std::sync::atomic::AtomicU32::new(0));
     Arc::new(move |_| {
-        if holds.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == 2 {
-            at_second();
+        if holds.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == n {
+            at();
         }
     })
 }
@@ -1542,14 +1571,130 @@ fn on_second_hold(at_second: impl Fn() + Send + Sync + 'static) -> engine::CarHo
 /// The drive of minutes 1 and 2 (minute 0 has none), its history as a whole rebuild of the car makes it, ids
 /// included, and no row noted unsettled.
 async fn the_drive_as_a_whole_rebuild_makes_it(k: &Kit, car: u32, trip: Trip) {
+    the_drive_from_as_a_whole_rebuild_makes_it(k, car, T0, trip, 3).await;
+}
+
+/// [`the_drive_as_a_whole_rebuild_makes_it`] of a trip whose seconds count from `t0` (ms, [`smo_minute_from`]), the
+/// car's history made of `logs` logs.
+async fn the_drive_from_as_a_whole_rebuild_makes_it(k: &Kit, car: u32, t0: u64, trip: Trip, logs: u64) {
     let ds = drives(k, car);
     assert_eq!(ds.len(), 1, "one drive: {ds:?}");
-    assert_eq!(ds[0].id, start_id(car, trip), "the id of the drive's start, as one hold of both minutes gives it");
+    let start = ((u64::from(car) << 32) | ((t0 + trip.a * 1000) / 1000)).to_string();
+    assert_eq!(ds[0].id, start, "the id of the drive's start, as one hold of all its minutes gives it");
     assert_eq!(k.engine.unsettled_for_tests(car).unwrap(), vec![], "no row waits for a log");
     let live = history(k, car);
     let whole = k.engine.rebuild(engine::Scope::car(car)).unwrap();
-    assert_eq!(job_done(k, whole.id).await.done, 3);
+    assert_eq!(job_done(k, whole.id).await.done, logs);
     assert_eq!(history(k, car), live, "a whole rebuild gives the same history, ids included");
+}
+
+/// The clock less `back_ms`, to the second (ms).
+fn clock_less(back_ms: u64) -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    (now - back_ms) / 1000 * 1000
+}
+
+/// Holds the car's lock until the sender returned is dropped and the thread joined; returns once the lock is held.
+fn hold_car(e: &Engine, car: u32) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (held, is_held) = std::sync::mpsc::channel::<()>();
+    let e = e.clone();
+    let thread = std::thread::spawn(move || {
+        e.hold_car_lock_while_for_tests(car, move || {
+            held.send(()).unwrap();
+            let _ = wait.recv();
+        });
+    });
+    tokio::task::block_in_place(|| is_held.recv()).expect("the car's lock was never held");
+    (go, thread)
+}
+
+/// Waits until the engine decoded `n` logs and the car's lane is done.
+async fn lane_done(k: &Kit, car: u32, n: u64) {
+    for _ in 0..6000 {
+        if k.engine.stats().logs_decoded >= n && !k.engine.lane_busy_for_tests(car) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("the lane did not decode {n} logs: {}", k.engine.stats().logs_decoded);
+}
+
+/// A drive's minutes 1 to 8 wait in the car's lane, none of them worked on, when the server stops; 1 to 4 began over
+/// five minutes before the next start, 5 to 8 within them. The start hands the lane 5 to 8 before its look at the car
+/// (held here): the lane builds a piece of the drive from them while 1 to 4, which the look works on later, wait. The
+/// piece waits for them as for the lane's live logs, and the drive gets the id of its start, as with no stop (and as a
+/// whole rebuild gives it): never the one of where the five minutes before the start fell.
+#[test]
+fn a_drive_whose_new_logs_a_start_hands_its_lane_before_the_look_gets_the_id_of_its_start() {
+    rt().block_on(async {
+        let k = kit();
+        // (the car, from a log long before)
+        send_smo(&k, 0, Trip { a: 70, b: 250 }).await;
+        k.engine.idle().await;
+        let car = k.db.car_for_key(KEY).unwrap().unwrap();
+        let t0 = clock_less(9 * 60_000 + 50_000);
+        let trip = Trip { a: 70, b: 510 };
+        // (the car held: its lane takes none of the minutes, and the stop then takes them out of it)
+        let (go, thread) = hold_car(&k.engine, car);
+        for i in 1..=8 {
+            send_smo_from(&k, t0, i, trip).await;
+        }
+        k.engine.stop_writers_quietly(std::time::Duration::ZERO);
+        drop(go);
+        tokio::task::block_in_place(|| thread.join().unwrap());
+        assert!(k.engine.stop_writers(std::time::Duration::from_secs(60)), "the lane ended");
+        assert_eq!(k.engine.stats().logs_decoded, 1, "the stop left minutes 1 to 8 in the lane");
+
+        let k = restarted_with(k, true);
+        lane_done(&k, car, 4).await;
+        assert_eq!(k.engine.stats().logs_decoded, 4, "the start handed the lane minutes 5 to 8 alone");
+        k.engine.look_pass_hold_for_tests(false);
+        k.engine.idle().await;
+        assert_eq!(k.engine.stats().logs_decoded, 8);
+        the_drive_from_as_a_whole_rebuild_makes_it(&k, car, t0, trip, 9).await;
+    });
+}
+
+/// The lane worked on minutes 4 and 3 of a drive, newest first, when the server stopped: their piece waits for minutes
+/// 1 and 2, kept with the car's records. Minute 1 began over five minutes before the next start, 2 within them: the start
+/// hands the lane minute 2 before its look at the car (held here), and the piece gives way to it. The new piece still
+/// waits for minute 1, which the look works on later, and the drive gets the id of its start, as with no stop.
+#[test]
+fn a_piece_that_gives_way_to_a_log_a_start_hands_its_lane_before_the_look_still_waits_for_the_older_one() {
+    rt().block_on(async {
+        let k = kit();
+        let t0 = clock_less(6 * 60_000 + 50_000);
+        let trip = Trip { a: 70, b: 250 };
+        let e = k.engine.clone();
+        k.engine.lane_hold_hook_for_tests(Some(on_hold(3, move || e.stopping())));
+        let car = send_while_the_lane_works_from(&k, t0, trip, &[1, 2, 3, 4]).await;
+        for _ in 0..6000 {
+            if k.engine.is_stopping() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(k.engine.stop_writers(std::time::Duration::from_secs(60)), "the lane ended");
+        k.engine.lane_hold_hook_for_tests(None);
+        assert_eq!(k.engine.stats().logs_decoded, 3, "minutes 1 and 2 were not begun");
+        let (one, _, _) = smo_minute_from(t0, 1, trip);
+        let (two, _, _) = smo_minute_from(t0, 2, trip);
+        let noted = k.engine.unsettled_for_tests(car).unwrap();
+        assert_eq!(noted.len(), 1, "the piece of minutes 3 and 4 waits: {noted:?}");
+        assert_eq!(noted[0].1, vec![one.clone(), two], "{noted:?}");
+
+        let k = restarted_with(k, true);
+        lane_done(&k, car, 1).await;
+        assert_eq!(k.engine.stats().logs_decoded, 1, "the start handed the lane minute 2 alone");
+        let noted = k.engine.unsettled_for_tests(car).unwrap();
+        assert_eq!(noted.len(), 1, "the new piece waits for minute 1: {noted:?}");
+        assert_eq!(noted[0].1, vec![one], "{noted:?}");
+        k.engine.look_pass_hold_for_tests(false);
+        k.engine.idle().await;
+        assert_eq!(k.engine.stats().logs_decoded, 2);
+        the_drive_from_as_a_whole_rebuild_makes_it(&k, car, t0, trip, 5).await;
+    });
 }
 
 /// Minute 2 of a drive comes, then minute 1, while the lane is busy: worked on newest first, a hold each, minute 2's
@@ -2034,11 +2179,18 @@ fn a_late_log_whose_window_and_an_older_one_s_are_long_together_leaves_a_charge_
 
 /// The server started again on the kit's folders (nothing kept in memory from before).
 fn restarted(k: Kit) -> Kit {
+    restarted_with(k, false)
+}
+
+/// [`restarted`], the look at every car held after the start's hand-off of the cars' new logs when `look_held`
+/// ([`Engine::look_pass_hold_for_tests`]).
+fn restarted_with(k: Kit, look_held: bool) -> Kit {
     let Kit { _dir, store, judge, engine, db, vault } = k;
     drop((engine, db));
     let db = db::Db::open(&_dir.path().join("data"), vault.clone(), db::Options::default()).unwrap();
     let opts = Options { workers: 2, api_rebuild_ms: 0, rebuild_settle_ms: 200, ..Options::default() };
     let engine = Engine::new(db.clone(), store.clone(), opts);
+    engine.look_pass_hold_for_tests(look_held);
     engine.start().unwrap();
     Kit { _dir, store, judge, engine, db, vault }
 }

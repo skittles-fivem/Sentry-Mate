@@ -2609,6 +2609,9 @@ impl Engine {
         // what only a look of no job does: asked for again, never lost)
         let mut owed = false;
         let r = self.look_at_car(car, job, &mut owed);
+        // (the older logs a stop left, waiting since the start handed the car's new ones to its lane, wait no more:
+        // the look worked on them, as it does on every log with no record, or it failed and asks for another)
+        self.start_waits_done(car);
         if owed && (r.is_err() || job.is_some()) {
             self.reconcile(Some(car));
         }

@@ -163,6 +163,9 @@ pub(crate) struct Lanes {
     /// The logs each look at a car under way will work on and has not yet, by look ([`Engine::look_waits`]): their
     /// starts and names. They wait as the lane's live logs do ([`Engine::ids_waits_for`]).
     looks: Mutex<HashMap<u64, (CarId, LookLogs)>>,
+    /// The look ([`Lanes::looks`]) each car's older logs a stop left wait under from the start's quick hand-off of its
+    /// new ones until a look at the car ends ([`Engine::lane_fresh_of`], [`Engine::start_waits_done`]).
+    start_waits: Mutex<HashMap<CarId, u64>>,
     /// The logs a lane panicked on, and how many times.
     panicked: Mutex<HashMap<String, u32>>,
     /// The cars whose look is tried again after a failure ([`Engine::reconcile_later`]): one waiting at most, and the
@@ -560,7 +563,10 @@ impl Engine {
     /// each works on it under the car's lock and passes over a log recorded the same way already
     /// ([`Engine::log_read_noted`]). The lane does with these what it does with a log just uploaded, a car held for a
     /// full rebuild or with a rebuild under way alike: it gives way to the full rebuild's copy and switch and to live
-    /// work, and takes no lock here.
+    /// work, and takes no lock here. A car handed some has its older logs the stop left (no record) noted waiting
+    /// first, as a look notes the logs it will work on, until the look at the car ends ([`Engine::start_waits_done`]):
+    /// a row the lane makes from the new ones before then waits for those that may move its start (one read of the
+    /// car's logs and of their days' records more, only for a car with new logs a stop left).
     ///
     /// Then each car's stored Now goes to the live stream once ([`Engine::send_now`]): a Now the stop kept from going
     /// out reaches the pages that are open by then.
@@ -609,9 +615,48 @@ impl Engine {
                 todo.push((start, key.clone(), name));
             }
         }
-        todo.sort();
+        let hand = self.unrecorded(car, todo)?;
+        if hand.is_empty() {
+            return Ok(0);
+        }
+        // The car's older logs the stop left (no record either) wait, as a look's do, until the look at the car ends:
+        // the lane builds rows from the new ones before that look comes to the car and notes them waiting
+        // ([`Engine::look_waits`]), so a row made now is noted against those that may move its start
+        // ([`Engine::ids_waits_for`], [`Unsettled`]), and a row noted before the stop that gives way to a new one keeps
+        // waiting for them: a drive or charge gets the id it has with no stop, wherever the line of the new ones falls.
+        // Noted before the new ones are handed (the lane's thread starts on them at once).
+        let mut older: Vec<(u64, String, String)> = Vec::new();
+        for key in &c.vehicle_keys {
+            for (name, r) in self.inner.judge.book_here(key).logs {
+                if r.status == ingest::judge::Status::Waiting || waiting.contains(&name) {
+                    continue;
+                }
+                let Some(start) = records::name_start_ms(&name).filter(|&s| s < since) else { continue };
+                older.push((start, key.clone(), name));
+            }
+        }
+        older.sort();
+        let older = self.unrecorded(car, older)?;
+        self.start_waits_done(car);
+        if !older.is_empty() {
+            let look = self.looks_add(car, older.iter().map(|(_, n)| n));
+            lock(&self.inner.lanes.start_waits).insert(car, look);
+        }
+        let handed = hand.len();
+        for (key, name) in hand {
+            // (counted as work sent, as a log told is)
+            self.inner.outstanding.fetch_add(1, Ordering::SeqCst);
+            self.lane_push(car, key, name, false);
+        }
+        Ok(handed)
+    }
+
+    /// The car's logs of `todo` (their starts, keys and names, in time order) with no record in their day's history,
+    /// and not panicked on too often: their keys and names (one read of the day's records a day).
+    fn unrecorded(&self, car: CarId, todo: Vec<(u64, String, String)>) -> Result<Vec<(String, String)>> {
+        let db = &self.inner.db;
         let mut day: Option<(u32, std::sync::Arc<records::DayRec>)> = None;
-        let mut handed = 0;
+        let mut out = Vec::new();
         for (start, key, name) in todo {
             let d = records::day_of(start);
             if day.as_ref().is_none_or(|(x, _)| *x != d) {
@@ -623,12 +668,9 @@ impl Engine {
             if lock(&self.inner.lanes.panicked).get(&name).is_some_and(|&n| n >= PANICS_MAX) {
                 continue;
             }
-            // (counted as work sent, as a log told is)
-            self.inner.outstanding.fetch_add(1, Ordering::SeqCst);
-            self.lane_push(car, key, name, false);
-            handed += 1;
+            out.push((key, name));
         }
-        Ok(handed)
+        Ok(out)
     }
 
     /// The lane's thread: takes the car's waiting logs (live first) until none is left, the windows noted left to
@@ -944,13 +986,26 @@ impl Engine {
     /// against those that may move its start, as against the lane's live logs ([`Unsettled`]). A log worked on waits
     /// no more ([`Engine::ids_log_worked`]).
     pub(crate) fn look_waits<'a>(&self, car: CarId, names: impl Iterator<Item = &'a String>) -> LookWaits<'_> {
+        LookWaits { e: self, look: self.looks_add(car, names) }
+    }
+
+    /// Notes the car's logs `names` as waiting for a look ([`Lanes::looks`]), under a new look's number, returned.
+    fn looks_add<'a>(&self, car: CarId, names: impl Iterator<Item = &'a String>) -> u64 {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let look = NEXT.fetch_add(1, Ordering::SeqCst);
         let logs: LookLogs = names.filter_map(|n| Some((records::name_start_ms(n)?, n.clone()))).collect();
         if !logs.is_empty() {
             lock(&self.inner.lanes.looks).insert(look, (car, logs));
         }
-        LookWaits { e: self, look }
+        look
+    }
+
+    /// A look at the car ended ([`Engine::reconcile_car`]): the older logs a stop left, which waited for it since the
+    /// start's hand-off of the car's new ones ([`Engine::lane_fresh_of`]), wait no more: the look worked on them (or
+    /// failed, and asks for another), as with the logs of its own [`Engine::look_waits`].
+    pub(crate) fn start_waits_done(&self, car: CarId) {
+        let Some(look) = lock(&self.inner.lanes.start_waits).remove(&car) else { return };
+        lock(&self.inner.lanes.looks).remove(&look);
     }
 
     /// The names of the logs waiting that may move the start of a row of the car from `start` to `end` ([`Unsettled`]):
