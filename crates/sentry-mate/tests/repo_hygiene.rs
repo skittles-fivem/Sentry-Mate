@@ -9,6 +9,7 @@
 //! - example addresses are from the documentation range (192.0.2.x), never a private home range, except where the
 //!   code that sorts addresses into home and outside is tested or described.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 fn repo() -> PathBuf {
@@ -173,6 +174,116 @@ fn the_image_takes_its_binary_from_one_stage_the_workflow_replaces() {
     let builds = flow.matches("uses: docker/build-push-action@").count();
     let given = flow.matches("build-contexts: binary=${{ runner.temp }}/binary").count();
     assert!(builds > 0 && builds == given, "{given} of {builds} image builds get the binary built before");
+}
+
+/// The entries of the image workflow's tests matrix, each as its keys and values (`part`, `packages`, `cache`,
+/// `split`, `minutes`; a folded `>-` value joined with spaces).
+fn tests_matrix(flow: &str) -> Vec<BTreeMap<String, String>> {
+    let job = flow.split_once("\n  tests:\n").map(|(_, s)| s).expect("no tests job in image.yml");
+    let job = job.split_once("\n    steps:").map(|(s, _)| s).expect("no steps in the tests job");
+    let mut entries: Vec<BTreeMap<String, String>> = Vec::new();
+    let mut folded: Option<String> = None;
+    for line in job.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if let Some(part) = t.strip_prefix("- part:") {
+            entries.push(BTreeMap::from([("part".to_string(), part.trim().to_string())]));
+            folded = None;
+            continue;
+        }
+        let Some(entry) = entries.last_mut() else { continue };
+        match t.split_once(':') {
+            Some((k, v)) if !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') => {
+                let v = v.trim();
+                folded = (v == ">-").then(|| k.to_string());
+                entry.insert(k.to_string(), if v == ">-" { String::new() } else { v.to_string() });
+            }
+            _ => {
+                if let Some(value) = folded.as_ref().and_then(|k| entry.get_mut(k)) {
+                    if !value.is_empty() {
+                        value.push(' ');
+                    }
+                    value.push_str(t);
+                }
+            }
+        }
+    }
+    entries
+}
+
+/// The value after `flag` in a `split:`, if the flag is there.
+fn flag_value<'a>(split: &'a str, flag: &str) -> Option<&'a str> {
+    let words: Vec<&str> = split.split_whitespace().collect();
+    words.iter().position(|w| *w == flag).and_then(|i| words.get(i + 1)).copied()
+}
+
+/// The parts of the tests matrix that test the same packages run every test of them once between them, none twice:
+/// - the `--part K/N` ones (run-tests.py deals the test binaries, or a `--by-test` binary's tests, out to N machines)
+///   are N entries, K = 1 to N, with the same packages, cache and everything else in `split:` (`--slow`,
+///   `--by-test`), so each machine deals the same way and takes its own share;
+/// - the `--only` ones name targets no other one names, and the one entry beside them without `--only` skips
+///   exactly those (`--skip`).
+#[test]
+fn the_tests_parts_run_each_test_once() {
+    let flow = std::fs::read_to_string(repo().join(".github/workflows/image.yml")).unwrap();
+    let entries = tests_matrix(&flow);
+    assert!(entries.len() > 3, "{entries:?}");
+    let get = |e: &BTreeMap<String, String>, k: &str| e.get(k).cloned().unwrap_or_default();
+    let names = |s: &str| s.split(',').filter(|x| !x.is_empty()).map(str::to_string).collect::<BTreeSet<String>>();
+    let mut bad = Vec::new();
+
+    // the dealt parts: (packages, cache, split with `--part */N`) -> the K of each entry
+    let mut dealt: BTreeMap<(String, String, String), Vec<(u32, String)>> = BTreeMap::new();
+    for e in &entries {
+        let split = get(e, "split");
+        let Some(kn) = flag_value(&split, "--part") else { continue };
+        let Some((k, n)) = kn.split_once('/').and_then(|(k, n)| Some((k.parse::<u32>().ok()?, n))) else {
+            bad.push(format!("{}: --part {kn} is not K/N", get(e, "part")));
+            continue;
+        };
+        let rest = split.replacen(&format!("--part {kn}"), &format!("--part */{n}"), 1);
+        dealt.entry((get(e, "packages"), get(e, "cache"), rest)).or_default().push((k, get(e, "part")));
+    }
+    assert!(!dealt.is_empty(), "no --part entries found");
+    for ((packages, _, rest), mut ks) in dealt {
+        let n: u32 = rest.split_once("--part */").and_then(|(_, s)| s.split_whitespace().next()?.parse().ok()).unwrap();
+        ks.sort();
+        let got: Vec<u32> = ks.iter().map(|(k, _)| *k).collect();
+        if got != (1..=n).collect::<Vec<u32>>() {
+            let parts: Vec<&str> = ks.iter().map(|(_, p)| p.as_str()).collect();
+            bad.push(format!("{packages} ({rest}): parts {got:?} of {n} ({parts:?}), each of 1 to {n} exactly once"));
+        }
+    }
+
+    // the parts by name: (packages) -> the --only sets, and the --skip set of the others
+    type Names = Vec<BTreeSet<String>>;
+    let mut by_name: BTreeMap<String, (Names, Names)> = BTreeMap::new();
+    for e in &entries {
+        let split = get(e, "split");
+        if flag_value(&split, "--part").is_some() {
+            continue;
+        }
+        let (onlys, others) = by_name.entry(get(e, "packages")).or_default();
+        match flag_value(&split, "--only") {
+            Some(only) => onlys.push(names(only)),
+            None => others.push(names(flag_value(&split, "--skip").unwrap_or(""))),
+        }
+    }
+    for (packages, (onlys, others)) in by_name {
+        if onlys.is_empty() && others.len() == 1 && others[0].is_empty() {
+            continue;
+        }
+        let all: BTreeSet<String> = onlys.iter().flatten().cloned().collect();
+        if all.len() != onlys.iter().map(BTreeSet::len).sum::<usize>() {
+            bad.push(format!("{packages}: a target is named by two --only parts: {onlys:?}"));
+        }
+        if others != [all.clone()] {
+            bad.push(format!("{packages}: one part must --skip exactly the --only parts' {all:?}, found {others:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "the tests matrix:\n{}", bad.join("\n"));
 }
 
 #[test]

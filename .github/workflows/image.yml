@@ -32,7 +32,8 @@ name: Image
 # (docs/development.md has what the runs so far measured; check the job times
 # on a run's page).
 #   - tests runs the fast set (cargo test --workspace --locked, split in
-#     parts on several machines at once (web on two, engine on three), each running its test binaries
+#     parts on several machines at once (web on two, engine and sentry-mate
+#     on three), each running its test binaries
 #     several at a time, those with wall-clock bars alone): every unit test and the quick
 #     integration tests, which still take each main
 #     feature end to end once (upload, check, decode, a drive and a charge on
@@ -129,16 +130,21 @@ jobs:
             echo "build=$GITHUB_RUN_NUMBER"
           } >> "$GITHUB_OUTPUT"
 
-  # The fast set, in four parts on five machines at once (web on two), parted
-  # by the time each crate's tests took in run 24: web alone; synth, engine and moving;
-  # import, places, the binary, accounts and timeline; every other crate (a
-  # new crate lands there by itself). Each part builds its test binaries once
+  # The fast set, in five parts on ten machines at once (web on two, engine on
+  # three, sentry-mate on three), parted by the time each crate's tests took:
+  # web alone; synth, engine and moving; import, places and timeline; the
+  # binary and accounts; every other crate (a new crate lands there by
+  # itself). Each part builds its test binaries once
   # with its dependencies from the cache (web: about 2 minutes), then
   # .github/run-tests.py runs them as many at a time as the machine has
   # cores, where cargo test runs one at a time and most of them wait more
   # than they work (web took 3 minutes of tests that way in run 79, its
   # slowest binary 46 s). web's binaries are dealt out to two machines by
   # the times they took (--slow): both build them all, each runs half.
+  # sentry-mate's own binary is dealt out to three machines test by test
+  # (--by-test): its rebuild proofs took 22 minutes on one (run 47596715308).
+  # A part never runs a test another part runs (repo_hygiene.rs checks the
+  # matrix, run-tests.py each binary's count).
   # The binaries whose tests hold the engine to a wall-clock bar (a car's
   # Now within 2 s while a full rebuild works) run alone, after the others (run-tests.py's ALONE),
   # and engine's two rebuild binaries each on a machine of its own (--only;
@@ -183,11 +189,25 @@ jobs:
             minutes: 25
           - part: import
             packages: -p import -p places -p timeline
-          # (sentry-mate's own tests: the rebuild proofs need a machine of their own; accounts beside it, as a
-          # binary alone has no doc tests to run)
-          - part: sentry-mate
+          # (sentry-mate's own tests on three machines: its one binary held 22 minutes of tests in run 47596715308,
+          # nearly all of it the window_batch rebuild proofs, so its tests are dealt out one by one (--by-test) by
+          # the times they took (run-tests.py's TEST_SECS), with accounts' binaries beside them, as a binary
+          # alone has no doc tests to run; each part builds them all and runs its share)
+          - part: sentry-mate 1
             packages: -p sentry-mate -p accounts
-            minutes: 45
+            cache: sentry-mate
+            split: --part 1/3 --by-test sentry-mate
+            minutes: 20
+          - part: sentry-mate 2
+            packages: -p sentry-mate -p accounts
+            cache: sentry-mate
+            split: --part 2/3 --by-test sentry-mate
+            minutes: 20
+          - part: sentry-mate 3
+            packages: -p sentry-mate -p accounts
+            cache: sentry-mate
+            split: --part 3/3 --by-test sentry-mate
+            minutes: 20
           - part: rest
             packages: >-
               --workspace --exclude web --exclude synth --exclude engine --exclude moving
@@ -200,11 +220,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
           toolchain: stable
-      # (the dependencies only; main writes it, a branch run by hand only reads)
+      # (the dependencies only; main writes it, a branch run by hand only reads. main writes it when a test
+      # failed too: a failed test leaves the compiled dependencies as good as a passed one)
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: tests-${{ matrix.cache || matrix.part }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       # (several test binaries at once: .github/run-tests.py)
       - run: .github/run-tests.py ${{ matrix.split }} -- --locked ${{ matrix.packages }}
 

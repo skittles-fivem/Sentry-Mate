@@ -80,15 +80,24 @@ light day).
 CI is [`.github/workflows/image.yml`](../.github/workflows/image.yml). It runs on a push to `main` that changes code
 (a push that changes only `README.md`, `docs/` or `truenas/` runs nothing), and by hand (*Actions → Image → Run
 workflow*). The owner's limit is 5 minutes for the whole run.
-First the gates (above), once: the fast set in its parts (on several machines: `web` on two, `engine` on three), and
-`cargo fmt` with clippy (both commands) beside them on a machine of its own. Each part builds its test binaries once and
+First the gates (above), once: the fast set in its parts (on several machines: `web` on two, `engine` and `sentry-mate`
+on three), and `cargo fmt` with clippy (both commands) beside them on a machine of its own. Each part builds its test
+binaries once and
 [`.github/run-tests.py`](../.github/run-tests.py) runs them as many at a time as the machine has cores, with the doc
 tests beside them; the log ends with the slowest binaries. The binaries whose tests hold the engine to a wall-clock bar
 (`live_during_rebuild`, `full_rebuild_stops`, `pipeline`: a car's Now within 2 s while a full rebuild works, a car lock
 the test holds that must outlast the logs it sends) never run beside others: they run alone after them, and the two
 rebuild ones each on a machine of their own (`--only`, `--skip`). Beside three other binaries on 4 cores
 `live_during_rebuild` took 548 s and its bars failed one by one (run 47462181843); alone on 4 cores it takes 120 to
-170 s. The bars are the same as on a developer's machine.
+170 s. The bars are the same as on a developer's machine. `sentry-mate`'s own test binary took 22 minutes on its one
+machine (run 47596715308, almost all of it the `window_batch` rebuild proofs), so its tests are dealt out one by one
+to three (`--part K/3 --by-test sentry-mate`, by the times in run-tests.py's `TEST_SECS`), with `accounts` beside
+them. No test is left out or run twice: each part runs the binary once with its own tests by their whole names and
+fails when its summary counts other than those, and `crates/sentry-mate/tests/repo_hygiene.rs` checks that the
+matrix has every part of each split once, with the same arguments, and that the `--only` parts and the `--skip` part
+beside them name the same binaries. The parts that test the same packages share one compile cache
+(`Swatinem/rust-cache`), which runs on `main` write, also when a test failed (a failed test does not spoil the
+compiled dependencies); a branch run by hand only reads it.
 
 What is known about that limit, from the Image workflow's runs (ubuntu-latest, 4 cores):
 
