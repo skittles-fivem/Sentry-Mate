@@ -66,6 +66,8 @@ export const title = (ctx) => (ctx.car ? 'Data health and storage' : 'Server and
 const enc = encodeURIComponent;
 const iso = (ms) => (ms == null ? '' : new Date(ms).toISOString());
 const bytes = (v) => format(v, 'bytes');
+// the held cars and the pieces of work listed under "Work now", each; only their cars are looked up by name
+const WORK_SHOWN = 5;
 // the period for resources that fall back to a short window without from_ms (health 30 days, signals 1 hour):
 // All time sends from_ms 0, so their figures cover the same window as the gaps list
 const fullPeriod = (params) => ({ ...params, from_ms: params?.from_ms ?? 0 });
@@ -915,12 +917,13 @@ async function mountSystem(ctx) {
       throw e;
     }
     if (!ctx.alive()) return;
-    // the names of the cars the engine's work names (none for an account that does not see every car: its `engine`
-    // is null, so no other car is ever named here)
+    // the names of the cars the engine's work shows (none for an account that does not see every car: its `engine`
+    // is null, so no other car is ever named here): only those of the held cars and the work listed, and the busy one
     const names = new Map();
     const eng = sh.engine?.holds ? sh.engine : null;
-    const named = new Set([...(eng?.holds.cars || []).map((x) => x.car), ...(eng?.holds.working || []).map((x) => x.car), eng?.live?.busy?.car].filter(Boolean));
-    await Promise.all([...named].slice(0, 12).map((id) => ctx.api.get(`cars/${enc(id)}`).then((c) => { if (c?.name) names.set(id, c.name); }, () => {})));
+    const named = new Set([...(eng?.holds.cars || []).slice(0, WORK_SHOWN).map((x) => x.car),
+      ...(eng?.holds.working || []).slice(0, WORK_SHOWN).map((x) => x.car), eng?.live?.busy?.car].filter(Boolean));
+    await Promise.all([...named].map((id) => ctx.api.get(`cars/${enc(id)}`).then((c) => { if (c?.name) names.set(id, c.name); }, () => {})));
     if (!ctx.alive()) return;
     const v = sh.versions || {};
     const mem = sh.ingest?.memory || {};
@@ -1025,8 +1028,8 @@ async function mountSystem(ctx) {
       : 'Held and Freed are address space the allocator took and freed, not RAM: they stay the same when memory is given back.',
     m.resident_bytes == null ? null : ' In RAM is the RAM the server’s own memory takes, freed memory not yet given back included.')];
   }
-  // what holds each car's store now and the work running (of every car: null for an account that does not see every
-  // car, and then left out)
+  // what holds each car's store now and the work running, the first WORK_SHOWN of each (of every car: null for an
+  // account that does not see every car, and then left out)
   function workBlock(e, names) {
     if (!e) return null;
     const now = ctx.api.now();
@@ -1040,10 +1043,10 @@ async function mountSystem(ctx) {
     const liveText = !live ? null : [live.busy ? `Busy with ${name(live.busy.car)}: ${live.busy.stage === 'send' ? 'sending' : 'merging'} for ${lasted(live.busy.since_ms)}` : 'Keeping up',
       live.waiting ? ` · ${formatNumber(live.waiting)} waiting` : ''].join('');
     const items = [
-      ...cars.slice(0, 5).map((c) => h('li', null, h('b', null, name(c.car)), `: held by ${c.what}`, h('span', { class: 'faint' }, ` · ${lasted(c.since_ms)}`),
+      ...cars.slice(0, WORK_SHOWN).map((c) => h('li', null, h('b', null, name(c.car)), `: held by ${c.what}`, h('span', { class: 'faint' }, ` · ${lasted(c.since_ms)}`),
         c.live_waiting ? h('span', { class: 'warn' }, ' · its live values wait') : null)),
       // work the server names no car for (`car` null: a log being decoded, the places' prices) says only what it is
-      ...working.slice(0, 5).map((w) => h('li', null, w.car ? [h('b', null, name(w.car)), `: ${w.what}`] : upFirst(w.what), h('span', { class: 'faint' }, ` · running ${lasted(w.since_ms)}`))),
+      ...working.slice(0, WORK_SHOWN).map((w) => h('li', null, w.car ? [h('b', null, name(w.car)), `: ${w.what}`] : upFirst(w.what), h('span', { class: 'faint' }, ` · running ${lasted(w.since_ms)}`))),
     ];
     return [h('h3', { class: 'hl-sub hl-sub-next' }, 'Work now'),
       kv([
