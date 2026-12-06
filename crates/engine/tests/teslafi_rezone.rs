@@ -840,7 +840,13 @@ fn a_stop_during_a_re_dating_waits_for_it_and_the_next_start_carries_it_on_to_th
                 let t = std::time::Instant::now();
                 (e2.stop_writers(Duration::from_secs(20)), t.elapsed())
             });
-            // (the gap takes a while: the stop waits for it)
+            // (the gap takes a while once the stop began, its clock running: the stop waits for it. A loaded machine
+            // may start the stop's thread late; the gap waits for it, so the stop's wait is the gap's)
+            let began = std::time::Instant::now();
+            while !e.is_stopping() {
+                assert!(began.elapsed() < Duration::from_secs(20), "the stop never began");
+                std::thread::sleep(Duration::from_millis(1));
+            }
             std::thread::sleep(Duration::from_millis(300));
             *s.lock().unwrap() = Some((seen, h));
         })));

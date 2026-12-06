@@ -43,6 +43,9 @@ pub(crate) struct Queue {
     max_events: usize,
     pub states_dropped: u64,
     pub events_dropped: u64,
+    /// How many times a forget went to the back of the line ([`Queue::drop_oldest_state`]): the work dropping costs.
+    #[cfg(test)]
+    forgets_moved: u64,
 }
 
 impl Queue {
@@ -56,6 +59,8 @@ impl Queue {
             max_events: max_events.max(1),
             states_dropped: 0,
             events_dropped: 0,
+            #[cfg(test)]
+            forgets_moved: 0,
         }
     }
 
@@ -86,7 +91,13 @@ impl Queue {
     fn drop_oldest_state(&mut self) {
         while let Some(oldest) = self.order.pop_front() {
             match self.states.get(&oldest) {
-                Some(Pending::Forget) => self.order.push_back(oldest),
+                Some(Pending::Forget) => {
+                    self.order.push_back(oldest);
+                    #[cfg(test)]
+                    {
+                        self.forgets_moved += 1;
+                    }
+                }
                 Some(Pending::Now(_)) => {
                     self.states.remove(&oldest);
                     self.states_dropped += 1;
@@ -340,8 +351,10 @@ mod tests {
         let left = drain(&mut q);
         assert_eq!(left.iter().filter(|(_, f)| *f).count(), 20_000, "every forget is still there");
         assert!(left.iter().filter(|(_, f)| !f).all(|(car, _)| *car >= 49_000), "the newest values are kept");
-        eprintln!("30,000 cars past the bound with 20,000 forgets waiting: {took:?}");
-        assert!(took.as_millis() < 2_000, "{took:?}");
+        eprintln!("30,000 cars past the bound with 20,000 forgets waiting: {took:?}, {} moves", q.forgets_moved);
+        // the work counted, not the time (a loaded runner): each forget moves once per 1,000 cars dropped, about 29
+        // times each; one moved again on every drop would be 29,000 times each (580 million moves)
+        assert!(q.forgets_moved <= 20_000 * (29_000 / 1_000 + 1), "{} moves", q.forgets_moved);
     }
 
     #[test]

@@ -180,15 +180,20 @@ fn an_opted_in_cars_now_goes_at_once_then_every_few_seconds_then_once_when_its_s
             assert!(k.engine.live_can_frames(other, &[inlet(t, 20.0)]));
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+        let last_frame = began.elapsed().as_millis();
         let got = seen.lock().unwrap().clone();
         assert!(got.iter().all(|(_, s)| *s == "live"), "a car not opted in gets no Now of live values: {got:?}");
         assert!(got[0].0 <= 2_500, "the first at once (a loaded runner builds it cold): {got:?}");
         // at most one a slot: none closer than half the time between them (the engine's own floor, less a little for
         // the way from the tick to this task and a cold first build), and about every 2 s
         assert!(got.windows(2).all(|w| w[1].0 - w[0].0 + 250 >= u128::from(every / 2)), "{got:?}");
-        assert!((3..=5).contains(&got.len()), "{got:?}");
+        // about every 2 s for as long as the frames came (7 s unloaded; a loaded runner's 70 sleeps of 100 ms take
+        // longer, and more Nows go in that time): the first at once, then one every 2 to 3 s, and maybe one more of the
+        // last frames
+        let every = u128::from(every);
+        let (least, most) = (1 + last_frame / (every + every / 2), 2 + last_frame / every);
+        assert!((least..=most).contains(&(got.len() as u128)), "{least}..={most} in {last_frame} ms: {got:?}");
         // the stream stops: once, as stopped, within the fresh window and a tick
-        let last_frame = began.elapsed().as_millis();
         let before = got.len();
         while began.elapsed().as_millis() < last_frame + u128::from(fresh) + 2_500 {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;

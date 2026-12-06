@@ -226,25 +226,38 @@ fn absurd_totals_wrap_instead_of_panicking_and_stay_exact() {
     assert_eq!((s.can.drives, s.can.distance_m), (1, 12_500));
 }
 
-#[test]
-fn large_rebuilds_cost_in_proportion_to_their_size() {
+/// The time a full rebuild of `n` minute-long state spans takes (replaced whole, then deleted by id), in a db of its
+/// own.
+fn rebuild_of(n: u64) -> std::time::Duration {
     // nothing folds, so the time is the rebuild's own
     let t = test_db(Options { fold_min_bytes: 1 << 30, ..Options::default() });
     let car = t.db.create_car(new_car("Model Y", &[])).unwrap().id;
-    // a full rebuild of a car with a month of state spans a minute long: every deleted row was compared with
-    // every new one, and every deleted id with every other
-    const N: u64 = 40_000;
-    let rows: Vec<StateRow> = (0..N)
+    let rows: Vec<StateRow> = (0..n)
         .map(|i| state(car, i, DAY0 + i * 60_000, DAY0 + (i + 1) * 60_000, State::Online, Source::Live))
         .collect();
     t.db.upsert(car, &rows).unwrap();
     let start = std::time::Instant::now();
     assert_eq!(t.db.replace_window(car, 0, u64::MAX, &rows).unwrap(), 0);
-    let ids: Vec<u64> = (0..N).collect();
-    assert_eq!(t.db.delete::<StateRow>(car, &ids).unwrap(), N as usize);
+    let ids: Vec<u64> = (0..n).collect();
+    assert_eq!(t.db.delete::<StateRow>(car, &ids).unwrap(), n as usize);
     let took = start.elapsed();
     assert_eq!(t.db.count::<StateRow>(car).unwrap(), 0);
     assert_eq!(t.db.entry(car).unwrap().unwrap().summary.tally.states, 0);
-    // about 2 s in a debug build now, 16 s before
-    assert!(took.as_secs() < 8, "{took:?}");
+    took
+}
+
+#[test]
+fn large_rebuilds_cost_in_proportion_to_their_size() {
+    // a full rebuild of a car with a month of state spans a minute long (40,000) against one an eighth its size, timed
+    // in the same run so a loaded runner slows both: every deleted row was once compared with every new one, and
+    // every deleted id with every other, so eight times the rows took up to 64 times as long (about 2 s in a debug
+    // build now for the large one, 16 s before). In proportion: about 8 times; 24 leaves room for load that falls on
+    // the large one alone. The small one is timed before and after, its slower taken.
+    const N: u64 = 40_000;
+    let small = rebuild_of(N / 8);
+    let large = rebuild_of(N);
+    let small = small.max(rebuild_of(N / 8));
+    let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-3);
+    eprintln!("{N} spans: {large:?}; {}: {small:?}; {ratio:.1} times", N / 8);
+    assert!(ratio < 24.0, "{N} spans took {large:?}, {} took {small:?}: {ratio:.1} times", N / 8);
 }
