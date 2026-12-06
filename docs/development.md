@@ -223,8 +223,10 @@ its own page), then:
   keys assigned, moved and taken away, a key made preferred, the source order and the server's time zone changed,
   years of made-up TeslaMate history and TeslaFi months imported into a car, Sentry Six Manager CAN exports imported,
   the storage compacted, the heavy reads; and the server is restarted now and then (SIGTERM or SIGKILL);
-- it reads `/api/v1/events` as the Overview page does. A log is shown once a `now` of its car carries an `at_ms` at
-  its newest values; a car whose oldest unshown data is older than `--threshold-secs` (5 s) is a **stall**, and a
+- it reads `/api/v1/events` as the Overview page does, and as the page does each time that stream opens (again,
+  after a restart say) it reads every car's `GET /api/v1/cars/{car}/now` once, 8 at a time (the stream sends a car's
+  Now only with the car's next change; `report.json`'s `stream.rest_nows`). A log is shown once a `now` of its car, on
+  the stream or from that read, carries an `at_ms` at its newest values; a car whose oldest unshown data is older than `--threshold-secs` (5 s) is a **stall**, and a
   report of its own is written at once (`stalls/stall-NNNN-<car>.json`: `/system/health` with what holds each car
   and the live stats, the car's REST Now and health, the full rebuild, the chaos running, the server's log), again
   every minute while it lasts. Its `verdict` says whether the REST Now had the data (the live stream did not carry
@@ -239,11 +241,17 @@ It prints a summary a minute and writes `report.json`; it exits 1 when a car sta
 `host_freezes`), 3 when none did but another check failed, for example: the run measured too little (too few logs
 taken, too little full-rebuild work, the history not digested when it began), a car went too long with no log taken,
 the car back from days away (`--return-after-mins`) was not digested, a restart was too slow or needed the kill, a
-page threw, a heavy chaos kind never ended well, or the connections page fell behind a car's uploads (a row behind
+stall a restart excuses ended only after its car's next log was due (the first due 5 s, the threshold, or more after
+the server listened again; a page stall has 2 s more): the log the stop left was shown by the car's next upload, not by
+the server's start, a page threw, a heavy chaos kind never ended well, or the connections page fell behind a car's uploads (a row behind
 after a kill that began after the car's last upload is excused until the kill's grace ends: a kill loses the bridge
 contacts the server had not saved yet, and the car's next upload puts the row right; a graceful restart saves them as
 it stops, so a row behind after one is behind). `report.json`'s
-`checks.failures` names each one. It exits 0 when none of that, 2 when the run failed. The same `--seed` makes the same cars, logs and
+`checks.failures` names each one. It exits 0 when none of that, 2 when the run failed. Upload latency (a log due to
+taken) is given whole (`upload_ms (due to taken)`), for the logs whose upload overlapped no restart
+(`upload_ms outside restarts (due to taken)`), and for each restart from when the server listened again
+(`restarts[].uploads_after_back_ms`): a bridge tries an unreachable server again every second, so a log due while it
+was down waits out the down window, which is not the server queueing it. The same `--seed` makes the same cars, logs and
 chaos choices. Build both in release (the server's speed is what is measured) and run it in WSL with a memory cap:
 
 ```bash

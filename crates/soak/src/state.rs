@@ -6,7 +6,7 @@
 //! its clock starts then: a server that is slow to take the log, or refuses it, shows as a stall the same as one
 //! that took it and did not show it.
 
-use crate::util::{lk, now_ms};
+use crate::util::{lk, now_ms, utc};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -59,6 +59,9 @@ pub struct CarTrack {
     pub measured_from_ms: u64,
     pub marks: VecDeque<Mark>,
     pub marks_dropped: u64,
+    /// When each measured log of the car was due, in order (the newest 100 000 kept): a stall a restart excuses must
+    /// end before the car's next log is due ([`Shared::excused_too_late`]).
+    pub dues: Vec<u64>,
     /// The car's Now as the live stream built it (its first `now` whole, then each delta merged in).
     pub now_doc: Value,
     /// The newest `now.at_ms` the live stream carried for the car (any input), and when it came.
@@ -190,6 +193,35 @@ pub fn excused_span(restarts: &[Restart], rules: &Rules, from: u64, allowed: u64
     })
 }
 
+/// The measured logs' upload latencies told apart from the restarts: a log due or under way while the server was down
+/// is sent again every second until it listens again (the bridge's retry of an unreachable server), so its time from
+/// due to accepted is mostly the down window, not the server queueing it.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct UploadSplit {
+    /// Due to accepted, ms, of the logs whose upload overlapped no restart.
+    pub outside: Vec<u32>,
+    /// For each restart, of the logs whose upload overlapped it (the last one begun before it was accepted, when it
+    /// overlapped more): from when the server listened again (or the log was due, when later) to accepted, ms.
+    pub after_back: Vec<Vec<u32>>,
+}
+
+/// [`UploadSplit`] of `uploads` (each a log's due and accepted times).
+pub fn upload_split(uploads: &[(u64, u64)], restarts: &[Restart]) -> UploadSplit {
+    let mut out = UploadSplit { outside: Vec::new(), after_back: vec![Vec::new(); restarts.len()] };
+    for &(due, accepted) in uploads {
+        let hit = restarts
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.at_ms <= accepted && due <= r.back_ms())
+            .max_by_key(|(_, r)| r.at_ms);
+        match hit {
+            Some((i, r)) => out.after_back[i].push(ms32(accepted.saturating_sub(due.max(r.back_ms())))),
+            None => out.outside.push(ms32(accepted.saturating_sub(due))),
+        }
+    }
+    out
+}
+
 /// How far a car's CAN Bridge row on the connections page may lag its last accepted upload, and how old that upload
 /// must be at the read, before the row is behind.
 pub const OVERVIEW_LAG_MS: u64 = 30_000;
@@ -280,6 +312,10 @@ pub struct SseStats {
     pub last_byte_ms: u64,
     pub events: u64,
     pub now_events: u64,
+    /// The cars' Nows read over REST as the stream opened (again), as the page does: their answers, and the reads that
+    /// got none.
+    pub rest_nows: u64,
+    pub rest_now_errors: u64,
     pub last_error: String,
 }
 
@@ -299,6 +335,11 @@ pub struct Restart {
 }
 
 impl Restart {
+    /// When the server listened again.
+    pub fn back_ms(&self) -> u64 {
+        self.at_ms + self.down_ms
+    }
+
     /// Too long (start to listening over `max_ms`), a graceful stop that needed the kill, or no server after it: a
     /// failure of its own, excusing nothing.
     pub fn bad(&self, max_ms: u64) -> bool {
@@ -366,6 +407,9 @@ pub struct Shared {
     pub lat_all: Vec<u32>,
     pub lat_minute: Vec<u32>,
     pub upload_lat_all: Vec<u32>,
+    /// Each measured log's due and accepted times (the first [`LAT_KEEP`]): its upload latency told apart from the
+    /// restarts' down windows ([`upload_split`]).
+    pub uploads: Vec<(u64, u64)>,
     pub page_lat_all: Vec<u32>,
     pub posted_minute: u64,
     pub posted: u64,
@@ -401,6 +445,10 @@ impl Shared {
     pub fn mark(&mut self, car: &str, target_ms: u64, due_ms: u64, what: String) {
         let Some(t) = self.cars.get_mut(car) else { return };
         t.due += 1;
+        if t.dues.len() >= 100_000 {
+            t.dues.drain(..50_000);
+        }
+        t.dues.push(due_ms);
         let m = Mark { target_ms, due_ms, accepted_ms: None, what, stall: None, streamed_ms: None };
         if t.page {
             if t.page_marks.len() >= MARKS_KEEP {
@@ -432,6 +480,7 @@ impl Shared {
         keep(&mut t.upload_lat, up);
         if self.upload_lat_all.len() < LAT_KEEP {
             self.upload_lat_all.push(up);
+            self.uploads.push((due_ms, now));
         }
         for m in t.marks.iter_mut().chain(t.page_marks.iter_mut()) {
             if m.what == what {
@@ -493,6 +542,38 @@ impl Shared {
         let t = self.cars.get(&st.car).filter(|t| t.open_stall == Some(i))?;
         // (the front carries the stall, or does from the next look once an older mark was dropped)
         t.marks.front().map(|m| (m.what.clone(), m.target_ms))
+    }
+
+    /// The stalls a restart excused that ended only after their car's next log was due once the server was back: the
+    /// log the restart dropped was shown by the next one, not by the server's start (a start hands the logs a stop left
+    /// waiting back to their cars at once). The next log is the car's first due a threshold or more after the server
+    /// listened again (its start had that long to show the dropped one); a page stall has the page's slack more. One
+    /// line each, for the run's failures; none for a stall excused by a host freeze alone, or with no log due after.
+    pub fn excused_too_late(&self) -> Vec<String> {
+        let rules = &self.rules;
+        let mut out = Vec::new();
+        for st in &self.stalls {
+            let (Some(end), Some(i)) = (st.ended_ms, st.excused(&self.restarts, rules)) else { continue };
+            let Some(t) = self.cars.get(&st.car) else { continue };
+            let back = self.restarts[i].back_ms();
+            let Some(next) = t.dues.iter().copied().filter(|&d| d >= back + rules.threshold_ms).min() else { continue };
+            let slack = if st.kind == "page" { PAGE_SLACK_MS } else { 0 };
+            if end > next + slack {
+                out.push(format!(
+                    "stall {} ({} {}, {}): excused by restart {} (back at {}) but ended at {}, after the car's next log \
+                     was due ({}): the server's start did not show the log the restart left",
+                    st.n + 1,
+                    st.car,
+                    st.kind,
+                    st.what,
+                    i + 1,
+                    utc(back),
+                    utc(end),
+                    utc(next)
+                ));
+            }
+        }
+        out
     }
 
     /// The browser's page of `car` drew its live values at `drawn_ms`, its newest SMO time then `smo_at`.
@@ -868,6 +949,60 @@ mod tests {
         // a later good restart still excuses what it began, beside the bad one
         let both = [k, restart(400_000, 10_000)];
         assert_eq!(stall(405_000, Some(450_000)).excused(&both, &rules), Some(1));
+    }
+
+    #[test]
+    fn a_stall_a_restart_excuses_fails_the_run_when_it_ended_only_after_the_cars_next_log_was_due() {
+        let rules = Rules { grace_ms: 90_000, threshold_ms: 5_000, restart_max_ms: 90_000 };
+        let mut sh = Shared { rules, ..Shared::default() };
+        // down from 100 s to 130 s; the car's logs due every minute from 70 s: the next due 5 s or more after it was
+        // back is the one at 190 s
+        sh.restarts.push(restart(100_000, 30_000));
+        let dues = vec![70_000, 130_000, 190_000, 250_000];
+        sh.cars.insert("c1".into(), CarTrack { id: "c1".into(), dues, ..Default::default() });
+        let ended = |at| Stall { car: "c1".into(), what: "log-b".into(), ..stall(96_000, Some(at)) };
+        // shown 8 s after the server was back: the start showed it
+        sh.stalls.push(ended(138_000));
+        assert!(sh.excused_too_late().is_empty());
+        // shown only once the next log came: excused, but the run fails, naming it
+        sh.stalls.push(Stall { n: 1, ..ended(191_500) });
+        let late = sh.excused_too_late();
+        assert_eq!(late.len(), 1, "{late:?}");
+        assert!(late[0].starts_with("stall 2 (c1 data, log-b): excused by restart 1"), "{late:?}");
+        // a page stall has the page's slack more
+        sh.stalls[1].kind = "page";
+        assert!(sh.excused_too_late().is_empty());
+        sh.stalls[1].ended_ms = Some(190_000 + PAGE_SLACK_MS + 1);
+        assert_eq!(sh.excused_too_late().len(), 1);
+        // a stall the restart does not excuse is counted already, and one with no log due after is not judged
+        sh.stalls[1] = Stall { n: 1, ..stall(10_000, Some(600_000)) };
+        assert!(sh.excused_too_late().is_empty());
+        sh.cars.get_mut("c1").unwrap().dues.truncate(1);
+        sh.stalls[1] = Stall { n: 1, ..ended(200_000) };
+        assert!(sh.excused_too_late().is_empty());
+    }
+
+    #[test]
+    fn upload_latency_over_a_restart_counts_from_when_the_server_was_back() {
+        // down from 100 s to 130 s, then from 400 s to 410 s
+        let r = [restart(100_000, 30_000), restart(400_000, 10_000)];
+        let uploads = [
+            // outside both: due to accepted
+            (10_000, 10_400),
+            // due while down, retried every second, taken 1.2 s after the server was back
+            (110_000, 131_200),
+            // in flight as the server went down
+            (99_500, 130_300),
+            // due after the first was back
+            (200_000, 200_250),
+            // due in the second
+            (405_000, 412_000),
+        ];
+        let split = upload_split(&uploads, &r);
+        assert_eq!(split.outside, vec![400, 250]);
+        assert_eq!(split.after_back, vec![vec![1_200, 300], vec![2_000]]);
+        // no restart: everything outside
+        assert_eq!(upload_split(&uploads, &[]).outside.len(), uploads.len());
     }
 
     #[test]

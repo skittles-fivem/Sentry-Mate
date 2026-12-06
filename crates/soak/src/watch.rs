@@ -104,6 +104,8 @@ pub async fn events(web: Arc<Web>, s: S, mut stop: Stop) {
                 t.now_doc = Value::Null;
             }
         });
+        // the page reads each car's Now as its stream opens: the stream sends a car's Now only with its next change
+        let rest = tokio::spawn(rest_nows(web.clone(), s.clone()));
         let why = loop {
             let next = tokio::select! {
                 r = tokio::time::timeout(SILENT, stream.next()) => r,
@@ -140,6 +142,7 @@ pub async fn events(web: Arc<Web>, s: S, mut stop: Stop) {
                 }
             }
         };
+        rest.abort();
         with(&s, |sh| {
             sh.sse.connected = false;
             if why != "stopped" {
@@ -150,6 +153,40 @@ pub async fn events(web: Arc<Web>, s: S, mut stop: Stop) {
         // the pages' EventSource opens it again after `retry: 3000`
         nap(&mut stop, Duration::from_secs(3)).await;
     }
+}
+
+/// The cars' Nows read at once at most as a stream opens ([`rest_nows`]).
+const REST_NOWS_AT_ONCE: usize = 8;
+
+/// Reads each measured car's Now over REST (`GET /cars/{car}/now`) as the live stream opened (again), as the Overview
+/// does when its stream reconnects, and shows what it carries ([`rest_now_shown`]): the stream sends a car's Now only
+/// with the car's next change, so a log the server showed while the stream was down (a restart) is shown by this read,
+/// not by the car's next log.
+async fn rest_nows(web: Arc<Web>, s: S) {
+    let cars: Vec<String> = with(&s, |sh| sh.cars.keys().cloned().collect());
+    let slots = Arc::new(tokio::sync::Semaphore::new(REST_NOWS_AT_ONCE));
+    let mut reads = tokio::task::JoinSet::new();
+    for car in cars {
+        let (web, s, slots) = (web.clone(), s.clone(), slots.clone());
+        reads.spawn(async move {
+            let Ok(_slot) = slots.acquire().await else { return };
+            match web.get(&format!("/api/v1/cars/{car}/now")).await {
+                Ok(r) if r.ok() => {
+                    let now = r.json();
+                    with(&s, |sh| rest_now_shown(sh, &car, &now));
+                }
+                _ => with(&s, |sh| sh.sse.rest_now_errors += 1),
+            }
+        });
+    }
+    while reads.join_next().await.is_some() {}
+}
+
+/// A car's Now read over REST (`now`, as `GET /cars/{car}/now` answers it) shown as the page shows it: by its newest
+/// value read from the car ([`smo_at`]), as a `now` on the stream is.
+pub fn rest_now_shown(sh: &mut crate::state::Shared, car: &str, now: &Value) {
+    sh.sse.rest_nows += 1;
+    sh.shown(car, smo_at(now), now["at_ms"].as_u64());
 }
 
 /// What a stall capture needs.
@@ -627,6 +664,26 @@ mod tests {
         assert!(data_verdict(Some(100), ended, "h").starts_with("ended: ") && !ended.caught_up_during());
         assert!(data_verdict(None, s(50, 60), "h").starts_with("unknown: "));
         assert!(s(50, 100).caught_up_during() && !s(50, 99).caught_up_during() && !s(100, 120).caught_up_during());
+    }
+
+    #[test]
+    fn a_rest_now_read_as_the_stream_opens_shows_what_the_stream_has_not_sent() {
+        let mut sh = crate::state::Shared::default();
+        sh.cars.insert("c3".into(), crate::state::CarTrack { id: "c3".into(), ..Default::default() });
+        let due = now_ms() - 20_000;
+        sh.mark("c3", due - 2_000, due, "log-a".into());
+        // the server showed the log while the stream was down; the new stream sends nothing of the car yet
+        let rest = json!({ "at_ms": due, "soc_pct": v(due, "teslamate_local") });
+        rest_now_shown(&mut sh, "c3", &rest);
+        assert_eq!(sh.cars["c3"].marks.len(), 1, "an API value alone shows no log");
+        let rest = json!({ "at_ms": due, "pack_v": v(due - 2_000, "smo") });
+        rest_now_shown(&mut sh, "c3", &rest);
+        assert!(sh.cars["c3"].marks.is_empty() && sh.cars["c3"].shown == 1);
+        assert_eq!(sh.sse.rest_nows, 2);
+        // an older Now read after the stream moved on takes nothing back
+        sh.shown("c3", due + 60_000, None);
+        rest_now_shown(&mut sh, "c3", &rest);
+        assert_eq!(sh.cars["c3"].smo_at_ms, due + 60_000);
     }
 
     #[test]

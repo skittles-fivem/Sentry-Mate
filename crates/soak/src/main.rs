@@ -793,6 +793,21 @@ fn final_report(
         let mut all = sh.lat_all.clone();
         let mut up_all = sh.upload_lat_all.clone();
         let mut page_all = sh.page_lat_all.clone();
+        // (upload latency apart from the restarts' down windows, where the bridge's retry every second waits for the
+        // server to listen again; over each restart from when it was back)
+        let mut split = state::upload_split(&sh.uploads, &sh.restarts);
+        let lat_json = |v: &mut Vec<u32>| json!({ "n": v.len(), "p50": quantile(v, 0.5), "p99": quantile(v, 0.99), "max": v.iter().max() });
+        let up_outside = lat_json(&mut split.outside);
+        let restarts_json: Vec<Value> = sh
+            .restarts
+            .iter()
+            .zip(split.after_back.iter_mut())
+            .map(|(r, after)| {
+                let mut j = r.json(rules.restart_max_ms);
+                j["uploads_after_back_ms"] = lat_json(after);
+                j
+            })
+            .collect();
         let stalls: Vec<Value> = sh.stalls.iter().map(|x| x.json(&sh.restarts, &sh.freezes, &rules)).collect();
         let counted = sh.stalls.iter().filter(|x| x.counted(&sh.restarts, &sh.freezes, &rules)).count();
         let mut failures: Vec<String> = Vec::new();
@@ -826,6 +841,8 @@ fn final_report(
                 ));
             }
         }
+        // a stall a restart excuses whose log waited for the car's next one: the start did not show what the stop left
+        failures.extend(sh.excused_too_late());
         if !run.settle.settled {
             failures.push(format!(
                 "the run began before the server digested the history: {} still queued after {:.0} s ({:.1} logs \
@@ -956,6 +973,7 @@ fn final_report(
             "live_frames": sh.live_frames, "shown": all.len(),
             "latency_ms (due to shown)": { "p50": quantile(&mut all, 0.5), "p90": quantile(&mut all, 0.9), "p99": quantile(&mut all, 0.99), "max": all.iter().max() },
             "upload_ms (due to taken)": { "p50": quantile(&mut up_all, 0.5), "p99": quantile(&mut up_all, 0.99), "max": up_all.iter().max() },
+            "upload_ms outside restarts (due to taken)": up_outside,
             "page_ms (due to drawn)": { "n": page_all.len(), "p50": quantile(&mut page_all, 0.5), "p99": quantile(&mut page_all, 0.99), "max": page_all.iter().max() },
             "stalls": sh.stalls.len(), "stalls_counted": counted,
             "host_freezes": sh.freezes.iter().map(|&(a, b)| json!({ "from_ms": a, "to_ms": b, "ms": b - a })).collect::<Vec<_>>(),
@@ -979,12 +997,13 @@ fn final_report(
             "stalls": stalls,
             "cars": per_car,
             "actions": actions,
-            "restarts": sh.restarts.iter().map(|r| r.json(rules.restart_max_ms)).collect::<Vec<_>>(),
+            "restarts": restarts_json,
             "final_stop": { "ms": run.final_stop_ms, "needed_kill": run.final_stop_needed_kill },
             "returning_car": sh.returning,
             "stream": { "connects": sh.sse.connects, "drops": sh.sse.drops, "silent_drops": sh.sse.silent_drops,
                         "refused": sh.sse.refused.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<String, Value>>(),
-                        "events": sh.sse.events, "now_events": sh.sse.now_events, "last_error": sh.sse.last_error },
+                        "events": sh.sse.events, "now_events": sh.sse.now_events, "rest_nows": sh.sse.rest_nows,
+                        "rest_now_errors": sh.sse.rest_now_errors, "last_error": sh.sse.last_error },
             "upload_errors": sh.upload_errors,
             "live_ended": sh.live_ended,
             "notes": sh.notes,
