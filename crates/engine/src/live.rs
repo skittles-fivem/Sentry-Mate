@@ -1886,21 +1886,26 @@ mod tests {
         assert!(e.db().kv().get(records::NS, "car/0/now_at").unwrap().is_none());
         let slow = Duration::from_millis(100);
         e.db().pause_writes(slow);
+        let start = Instant::now();
         std::thread::scope(|s| {
             for &car in &cars {
                 let e = &e;
                 s.spawn(move || e.note_now_live(car, &[reading(t, 1.0)], Input::TeslaApi).unwrap());
             }
         });
+        let took = start.elapsed();
         e.db().pause_writes(Duration::ZERO);
         let m = e.live_stats().merge;
         assert_eq!((m.now_times.n, m.through_wait.n), (u64::from(CARS), u64::from(CARS)), "{m:?}");
         // what the merges waited for their times' records' locks, not the time they took (which a busy machine
-        // stretches): one lock for all, each merge waits for the writes queued before its own, every one slow at
-        // least (CARS × slow, 3.2 s, on average); at once, only the few cars whose records share a lock wait, for a
-        // write or two
+        // stretches): one lock for all, the k-th merge to take it waits for the k - 1 slow writes before its own
+        // ((CARS - 1) / 2 × slow at least, 1.55 s, on average); at once, only the few cars whose records share a lock
+        // wait, for a write or two
         let mean = Duration::from_micros(m.through_wait.total_us / m.through_wait.n);
         assert!(mean < slow * CARS / 4, "{mean:?} waited on average for {CARS} cars, {slow:?} a write: {m:?}");
+        // (and the time all took, loosely: merges kept one after the other by a lock the waits above do not count
+        // take CARS × slow at least, 3.2 s; at once, a few writes' time, far under this even on a busy machine)
+        assert!(took < slow * CARS * 3 / 4, "{took:?} for {CARS} cars, {slow:?} a write: {m:?}");
         for &car in &cars {
             assert_eq!(now_at(&e, car), Some(t));
         }

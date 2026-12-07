@@ -1992,6 +1992,7 @@ mod tests {
         let slow = std::time::Duration::from_millis(100);
         db.pause_writes(slow);
         let at = |car: CarId| BTreeMap::from([("speed".to_string(), 1_000 + u64::from(car))]);
+        let t = std::time::Instant::now();
         let waited: Vec<std::time::Duration> = std::thread::scope(|s| {
             let cars: Vec<_> = (1..=CARS)
                 .map(|car| {
@@ -2006,10 +2007,14 @@ mod tests {
                 .collect();
             cars.into_iter().map(|c| c.join().unwrap()).collect()
         });
+        let took = t.elapsed();
         // what each write waited for its record's lock, not the time all took (which a busy machine stretches): one
         // after the other, every car but the first waits for another's write, slow at least; at once, most cars'
         // records have a lock of their own and wait for none (those that share one wait for each other)
         assert!(waited.iter().filter(|w| **w < slow / 2).count() > CARS as usize / 4, "{waited:?}");
+        // (and the time all took, loosely: writes kept one after the other by a lock the waits above do not count
+        // take CARS × slow at least, 6.4 s; at once, a few writes' time, far under this even on a busy machine)
+        assert!(took < slow * CARS / 2, "{took:?} for {CARS} cars, {slow:?} each; waited {waited:?}");
         for car in 1..=CARS {
             assert_eq!(now_at(&db, car).unwrap(), at(car));
         }

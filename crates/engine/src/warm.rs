@@ -324,7 +324,8 @@ mod tests {
         // the start's own work done first, each of its threads that write the data folder gone (the look at every
         // car's logs, the invoice prices, the re-dating's look, the pack's first round of fills, which begins once the
         // queue is empty, as the pass does): the warm thread is then the only one, whatever the machine's load
-        e.idle().await;
+        let idle = tokio::time::timeout(std::time::Duration::from_secs(60), e.idle()).await;
+        assert!(idle.is_ok(), "the start's work never ended");
         let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while crate::query::pack_logs::passes_done(&e) == 0 {
             assert!(std::time::Instant::now() < until, "the pack's first round never came");
