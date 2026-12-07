@@ -227,6 +227,36 @@ mod tests {
         assert!(h.turn(2).await.is_ok(), "free once the work ended");
     }
 
+    /// A query with no turn (a list over the cars) whose request goes away sees its cancel flag set at once, with no
+    /// turn held meanwhile: another such query runs whatever the server's log-decoding turns are doing.
+    #[tokio::test]
+    async fn a_dropped_list_request_stops_its_work_without_a_turn() {
+        let h = Heavy::new(1, Duration::from_millis(50));
+        // (every log-decoding turn taken: a list does not wait for one)
+        let _all = h.turn(1).await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (began_tx, began) = std::sync::mpsc::channel();
+        let req = tokio::spawn(cancellable(None, move || {
+            began_tx.send(()).unwrap();
+            // a long loop over the cars: it looks at the flag before each car
+            let t = Instant::now();
+            while !cancelled() && t.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            tx.send(cancelled()).unwrap();
+            Ok(())
+        }));
+        let began = tokio::task::spawn_blocking(move || began.recv_timeout(Duration::from_secs(20))).await.unwrap();
+        assert_eq!(began, Ok(()), "the list never ran while every turn was taken");
+        // the client goes away: its future is dropped
+        req.abort();
+        let _ = req.await;
+        let seen = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(20))).await.unwrap();
+        assert_eq!(seen, Ok(true), "the list never saw its request go");
+        // and one still wanted answers
+        assert!(!cancellable(None, || Ok(cancelled())).await.unwrap());
+    }
+
     /// A long decode under a writer of the history whose request is still there (the web side answers on while the
     /// history stops for a move) is cancelled once the history is stopping: the stop waits for its writer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

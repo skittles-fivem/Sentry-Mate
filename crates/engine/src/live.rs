@@ -2255,6 +2255,54 @@ mod tests {
         store.join().unwrap();
     }
 
+    /// The list of cars while long work holds a car's store, the car's Now with no position (its zone is then its
+    /// newest drive's, a read of the store): it waits a Now's short wait at most, and the zone last found for the car
+    /// stands in. Once the store is let go, the drive is read (none here): the server's default zone.
+    #[test]
+    fn the_list_of_cars_waits_only_briefly_for_a_held_store_and_keeps_the_zone_last_found() {
+        let (_dir, e, car) = kit();
+        let list = move |e: &Engine| {
+            let page = crate::query::fleet::cars(e, &[car], &Default::default(), &Default::default()).unwrap();
+            let i = page.items.into_iter().next().expect("the car in the list");
+            (i.time_zone, i.time_zone_source)
+        };
+        // the car's zone follows its position (none typed)
+        let mut c = e.db().entry(car).unwrap().unwrap().car;
+        c.time_zone_typed = Some(false);
+        e.db().update_car(c).unwrap();
+        // (a made-up position whose zone is not the server's default)
+        let zone = crate::tz::zone_at(52.0, 5.0).expect("a zone at the made-up position");
+        assert_ne!(zone, e.inner.default_zone());
+        let t = crate::now_ms() / 1_000 * 1_000 - 5_000;
+        e.note_now_live(car, &[reading(t, 1.0)], Input::TeslaApi).unwrap();
+        let mut n = e.db().entry(car).unwrap().and_then(|x| x.summary.now).unwrap();
+        n.sample.lat = Some(52.0);
+        n.sample.lon = Some(5.0);
+        e.db().set_now(n.clone()).unwrap();
+        assert_eq!(list(&e), (zone.to_string(), "position"));
+        // a newer Now with no position: the zone is the newest drive's, and the store is held
+        n.at_ms = t + 1_000;
+        n.sample.lat = None;
+        n.sample.lon = None;
+        e.db().set_now(n).unwrap();
+        let (go, store) = hold_store(&e, car);
+        let began = std::time::Instant::now();
+        // (the store is held until the test lets it go: a list that waited for the hold would never answer)
+        let held = {
+            let e = e.clone();
+            on_thread(Duration::from_secs(20), move || list(&e))
+        };
+        let took = began.elapsed();
+        let got = held.unwrap_or_else(|| panic!("the list of cars waited for the car's store"));
+        assert_eq!(got, (zone.to_string(), "position"), "the zone last found stands in");
+        // (a few of its short waits, LIVE_STORE_WAIT at most each, however busy the machine: not a long one)
+        assert!(took < Duration::from_secs(10), "the list of cars took {took:?}");
+        drop(go);
+        store.join().unwrap();
+        // the store let go: no drive, no position, the server's default
+        assert_eq!(list(&e), (e.inner.default_zone(), "default"));
+    }
+
     /// A read for the car's Now made in a live maker: `v` from the store (a list of the car's updates read to get it).
     fn read_v(e: &Engine, car: CarId, read_for: ReadFor, v: u64) -> (u64, bool) {
         let (r, kept) = live_reads(|| {

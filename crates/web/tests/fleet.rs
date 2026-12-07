@@ -851,3 +851,98 @@ async fn picking_a_wheel_sets_its_size_and_the_placard_follows() {
     let n = admin.get("/api/v1/cars/c2/now").await.json();
     assert_eq!(n["tyre_recommended_wheel_in"], json!(18), "{n}");
 }
+
+/// The lists over the cars give an account the cars it sees and nothing of the others (no id, no item, no count),
+/// whatever each car's figures; an admin of some cars gets its cars' tyre figures (the car's own values: no figure of
+/// the server's engine is in a list).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_lists_over_the_cars_keep_to_the_cars_an_account_sees() {
+    let f = fleet().await;
+    let mut admin = f.s.admin().await;
+    // typed pressures: c1's tyres (2.9 bar) are low against 340 kPa, c3's rear left (2.0 bar) against 290
+    for (car, kpa) in [("c1", 340), ("c3", 290)] {
+        let body = json!({ "version": 1, "config": { "tyre_pressure_front_kpa": kpa, "tyre_pressure_rear_kpa": kpa } });
+        let r = admin.patch(&format!("/api/v1/cars/{car}"), body).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+    }
+    let a = admin.get("/api/v1/fleet/attention").await.json();
+    let mut low: Vec<&str> = a["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["code"] == json!("tyre_low"))
+        .map(|i| i["car"].as_str().unwrap())
+        .collect();
+    low.sort_unstable();
+    assert_eq!(low, ["c1", "c3"], "{a}");
+
+    let mut watch = f.s.watch(&mut admin, &[3]).await;
+    let mut limited = f.s.admin_of(&mut admin, &[1]).await;
+    for (c, mine, kpa) in [(&mut watch, "c3", (200.0, 290.0)), (&mut limited, "c1", (290.0, 340.0))] {
+        let cars = c.get("/api/v1/cars").await;
+        assert_eq!(cars.status, 200, "{}", cars.text());
+        assert_eq!(ids(&cars.json()), [mine]);
+        assert_eq!(cars.json()["total"], json!(1));
+        let a = c.get("/api/v1/fleet/attention").await;
+        assert_eq!(a.status, 200, "{}", a.text());
+        let items = a.json()["items"].as_array().cloned().unwrap();
+        assert!(items.iter().all(|i| i["car"] == json!(mine)), "{items:?}");
+        let low = items.iter().find(|i| i["code"] == json!("tyre_low")).cloned().unwrap();
+        let d = &low["detail"];
+        assert_eq!((d["pressure_kpa"].as_f64(), d["recommended_kpa"].as_f64()), (Some(kpa.0), Some(kpa.1)), "{low}");
+        assert_eq!(d["source"], json!("owner"));
+        let s = c.get("/api/v1/fleet/summary").await;
+        assert_eq!(s.status, 200, "{}", s.text());
+        assert_eq!((s.json()["cars"].clone(), s.json()["sold"].clone()), (json!(1), json!(0)), "{}", s.text());
+        // nothing of the other cars anywhere in the answers
+        for r in [&cars, &a, &s] {
+            for other in ["c1", "c2", "c3"].into_iter().filter(|o| *o != mine) {
+                assert!(!r.text().contains(&format!("\"{other}\"")), "{other} in {}", r.text());
+            }
+            for name in ["Blue", "Red", "Grey"] {
+                let own = (mine == "c1" && name == "Blue") || (mine == "c3" && name == "Grey");
+                assert!(own || !r.text().contains(name), "{name} in {}", r.text());
+            }
+        }
+    }
+}
+
+/// A list of the cars whose request goes away (the page asked again as the person typed, or was closed) stops at its
+/// next car: its cancel flag is set as the request's future is dropped, with no log-decoding turn involved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_of_the_cars_whose_request_goes_away_stops() {
+    let f = fleet().await;
+    let mut admin = f.s.admin().await;
+    // the list's first car waits (20 s at most) for the request to go, then says whether it went
+    let (entered_tx, entered) = std::sync::mpsc::channel::<()>();
+    let (seen_tx, seen) = std::sync::mpsc::channel::<bool>();
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let hooks = std::sync::Mutex::new((entered_tx, seen_tx));
+    f.engine.fleet_car_hook_for_tests(Some(Arc::new(move |_: CarId| {
+        if !first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let tell = hooks.lock().unwrap().clone();
+        tell.0.send(()).unwrap();
+        let t = std::time::Instant::now();
+        while !engine::query::decoding::cancelled() && t.elapsed() < std::time::Duration::from_secs(20) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = tell.1.send(engine::query::decoding::cancelled());
+    })));
+    let mut client = admin.clone();
+    let req = tokio::spawn(async move { client.get("/api/v1/cars").await });
+    let wait = std::time::Duration::from_secs(30);
+    let began = tokio::task::spawn_blocking(move || entered.recv_timeout(wait)).await.unwrap();
+    assert_eq!(began, Ok(()), "the list never reached its first car");
+    // the client goes away mid-list: its connection closes, the server drops the request
+    req.abort();
+    let _ = req.await;
+    let got = tokio::task::spawn_blocking(move || seen.recv_timeout(wait)).await.unwrap();
+    assert_eq!(got, Ok(true), "the list never saw its request go");
+    // and a list still wanted answers
+    f.engine.fleet_car_hook_for_tests(None);
+    let r = admin.get("/api/v1/cars").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(ids(&r.json()), ["c1", "c2", "c3"]);
+}
