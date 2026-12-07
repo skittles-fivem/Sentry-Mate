@@ -1529,13 +1529,34 @@ fn start_id(car: u32, trip: Trip) -> String {
 
 /// Sends minute 0, then, while the car's lane works on it (each log's work holding the car past the lane's budget:
 /// one log per hold), the minutes `then` in that order: they wait together, and the lane works on them newest first,
-/// a hold each, whatever their order of coming. The car.
-async fn send_while_the_lane_works(k: &Kit, trip: Trip, then: &[u64]) -> u32 {
-    send_while_the_lane_works_from(k, T0, trip, then).await
+/// a hold each, whatever their order of coming. `hook` is told of each of the lane's holds, as one set with
+/// [`Engine::lane_hold_hook_for_tests`] is; minute 0's hold ends only once the minutes are all in the lane, however
+/// slow the machine. The car.
+async fn send_while_the_lane_works(k: &Kit, trip: Trip, then: &[u64], hook: Option<engine::CarHook>) -> u32 {
+    send_while_the_lane_works_from(k, T0, trip, then, hook).await
 }
 
 /// [`send_while_the_lane_works`] of a trip whose seconds count from `t0` (ms, [`smo_minute_from`]).
-async fn send_while_the_lane_works_from(k: &Kit, t0: u64, trip: Trip, then: &[u64]) -> u32 {
+async fn send_while_the_lane_works_from(
+    k: &Kit,
+    t0: u64,
+    trip: Trip,
+    then: &[u64],
+    hook: Option<engine::CarHook>,
+) -> u32 {
+    // (the lane's first hold, minute 0's, waits at its end, the car held, until the minutes are in the lane; every
+    // hold is then told to `hook`)
+    let (sent, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(Some(wait));
+    k.engine.lane_hold_hook_for_tests(Some(Arc::new(move |car: u32| {
+        let first = wait.lock().unwrap().take();
+        if let Some(rx) = first {
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(60));
+        }
+        if let Some(h) = &hook {
+            h(car);
+        }
+    })));
     k.engine.lane_log_pause_for_tests(1500);
     send_smo_from(k, t0, 0, trip).await;
     // (the lane's hold of minute 0 under way: decoded, the car held)
@@ -1545,10 +1566,17 @@ async fn send_while_the_lane_works_from(k: &Kit, t0: u64, trip: Trip, then: &[u6
         }
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
+    k.engine.lane_order_keep_for_tests(true);
     for &i in then {
         send_smo_from(k, t0, i, trip).await;
     }
+    for &i in then {
+        handed_to_the_lane(k, &smo_minute_from(t0, i, trip).0).await;
+    }
+    k.engine.lane_order_keep_for_tests(false);
     assert_eq!(k.engine.stats().logs_decoded, 1, "the minutes came while the lane worked on minute 0");
+    // (minute 0's hold ends)
+    drop(sent);
     k.db.car_for_key(KEY).unwrap().unwrap()
 }
 
@@ -1667,8 +1695,8 @@ fn a_piece_that_gives_way_to_a_log_a_start_hands_its_lane_before_the_look_still_
         let t0 = clock_less(6 * 60_000 + 50_000);
         let trip = Trip { a: 70, b: 250 };
         let e = k.engine.clone();
-        k.engine.lane_hold_hook_for_tests(Some(on_hold(3, move || e.stopping())));
-        let car = send_while_the_lane_works_from(&k, t0, trip, &[1, 2, 3, 4]).await;
+        let hook = on_hold(3, move || e.stopping());
+        let car = send_while_the_lane_works_from(&k, t0, trip, &[1, 2, 3, 4], Some(hook)).await;
         for _ in 0..6000 {
             if k.engine.is_stopping() {
                 break;
@@ -1706,7 +1734,7 @@ fn logs_that_come_out_of_order_while_the_lane_works_give_a_drive_the_id_of_its_s
     rt().block_on(async {
         let k = kit();
         let trip = Trip { a: 70, b: 250 };
-        let car = send_while_the_lane_works(&k, trip, &[2, 1]).await;
+        let car = send_while_the_lane_works(&k, trip, &[2, 1], None).await;
         k.engine.idle().await;
         k.engine.lane_log_pause_for_tests(0);
         assert_eq!(k.engine.stats().logs_decoded, 3);
@@ -1723,8 +1751,7 @@ fn logs_that_come_while_the_lane_works_give_a_drive_the_id_of_its_start_across_a
         let k = kit();
         let trip = Trip { a: 70, b: 250 };
         let e = k.engine.clone();
-        k.engine.lane_hold_hook_for_tests(Some(on_second_hold(move || e.stopping())));
-        let car = send_while_the_lane_works(&k, trip, &[1, 2]).await;
+        let car = send_while_the_lane_works(&k, trip, &[1, 2], Some(on_second_hold(move || e.stopping()))).await;
         for _ in 0..6000 {
             if k.engine.is_stopping() {
                 break;
@@ -1754,8 +1781,8 @@ fn logs_that_come_while_the_lane_works_give_a_drive_the_id_of_its_start_after_a_
         let k = kit();
         let trip = Trip { a: 70, b: 250 };
         let e = k.engine.clone();
-        k.engine.lane_hold_hook_for_tests(Some(on_second_hold(move || e.lane_rebuild_fail_once_for_tests())));
-        let car = send_while_the_lane_works(&k, trip, &[1, 2]).await;
+        let hook = on_second_hold(move || e.lane_rebuild_fail_once_for_tests());
+        let car = send_while_the_lane_works(&k, trip, &[1, 2], Some(hook)).await;
         k.engine.idle().await;
         k.engine.lane_hold_hook_for_tests(None);
         k.engine.lane_log_pause_for_tests(0);
@@ -1783,7 +1810,7 @@ fn logs_that_come_while_the_lane_works_give_a_drive_the_id_of_its_start_across_a
     rt().block_on(async {
         let k = kit();
         let trip = Trip { a: 70, b: 250 };
-        let car = send_while_the_lane_works(&k, trip, &[1, 2]).await;
+        let car = send_while_the_lane_works(&k, trip, &[1, 2], None).await;
         // (minute 2 worked on, the lane's pause after it under way)
         decoded_at_least(&k, 2).await;
         k.engine.stopping();
