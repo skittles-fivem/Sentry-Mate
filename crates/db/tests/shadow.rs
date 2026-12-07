@@ -142,7 +142,9 @@ fn the_car_is_read_and_written_while_a_switch_copies_its_api_series() {
             let t0 = Instant::now();
             let n = api(&t.db);
             let read = t0.elapsed();
-            if !sent && read < Duration::from_millis(50) {
+            // (on the first read, which no part of the switch can hold up: the copy takes the car's lock not at all
+            // and lasts over a second, so the write lands while it copies however slow the runner)
+            if !sent {
                 assert_eq!(n, 210, "the history in use, read while the switch copies");
                 let t1 = DAY0 + 30 * DAY_MS;
                 t.db.write_points(car, Stream::TeslaApi, t1, t1 + H, &samples(t1, 5)).unwrap();
