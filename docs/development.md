@@ -419,8 +419,13 @@ measured) and run it in WSL with a memory cap:
 
 ```bash
 cargo build --release -p sentry-mate -p soak
-TZ=UTC systemd-run --scope -p MemoryMax=10G -p MemorySwapMax=0   target/release/soak --cars 16 --minutes 120 --seed 1 --out /root/soak-runs/s1
+TZ=UTC crates/soak/run-soak.sh /root/soak-runs/s1.out \
+  systemd-run --scope -p MemoryMax=10G -p MemorySwapMax=0 target/release/soak --cars 16 --minutes 120 --seed 1 --out /root/soak-runs/s1
 ```
+
+`run-soak.sh` shows the soak's output, keeps it in the log file it is given and exits with the soak's own code (a plain
+`soak ... | tee file` exits 0 whatever the soak gave): launch soaks through it so a failed or stalled run is not read
+as a pass.
 
 `--cars 64` or `256` for a bigger fleet (the bridges share at most 16 upload connections: the upload port takes 32
 per address), `--no-chaos`, `--no-restarts`, `--restart-every-mins`, `--chaos-every-secs`, `--import-days` (730),

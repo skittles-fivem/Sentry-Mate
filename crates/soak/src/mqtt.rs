@@ -8,7 +8,7 @@
 //! is working (the heaviest then). A car's values: online, parked in the made-up town in the open sea (0.30 N, 0.20
 //! E) or driving near it, its battery going down and charging again, its odometer going up.
 
-use crate::http::Web;
+use crate::http::{Resp, Web};
 use crate::state::{S, with};
 use crate::util::{Res, Rng, Stop, nap, now_ms};
 use serde_json::{Value, json};
@@ -257,9 +257,62 @@ pub async fn feed(b: Arc<Broker>, cars: u32, s: S, mut rng: Rng, mut stop: Stop)
     }
 }
 
+/// The most PUTs of the cars' match [`add`] sends (each `409 stale_version` answered by a fresh GET), and the wait
+/// between two.
+pub const PUT_TRIES: u32 = 20;
+pub const PUT_GAP: Duration = Duration::from_millis(500);
+
+/// How long [`add`] waits, once the server has seen every car, for the listing's `version` to hold still and every car
+/// to have its display name: the server bumps the version for each new car and for each display name it saves, and
+/// the names keep arriving after the cars are all seen.
+const SETTLE_LIMIT: Duration = Duration::from_secs(120);
+
+/// How the cars' match went: the PUTs it took and whether the listing held still before the first.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Added {
+    pub put_tries: u32,
+    pub settled: bool,
+}
+
+/// Every car of the listing (`GET /integrations/teslamate/cars`), at least `n` of them, has a display name.
+fn all_named(listing: &Value, n: usize) -> bool {
+    let items = listing["items"].as_array().map_or(&[][..], Vec::as_slice);
+    items.len() >= n && items.iter().all(|i| i["display_name"].as_str().is_some_and(|s| !s.trim().is_empty()))
+}
+
+/// Sends the cars' match until the server takes it: `put` gets the newest listing `get` gave (its `version`) and
+/// sends the match with it. A `409 stale_version` (the version moved on since the GET: a car seen or a display name
+/// saved) GETs again and PUTs again, at most `tries` PUTs `gap` apart; any other answer or error fails at once. Ok is
+/// the PUTs it took.
+pub async fn put_with_retry<G, GF, P, PF>(mut get: G, mut put: P, tries: u32, gap: Duration) -> Res<u32>
+where
+    G: FnMut() -> GF,
+    GF: Future<Output = Res<Value>>,
+    P: FnMut(Value) -> PF,
+    PF: Future<Output = Res<Resp>>,
+{
+    let mut last = String::new();
+    for n in 1..=tries {
+        let listing = get().await?;
+        let r = put(listing).await?;
+        if r.ok() {
+            return Ok(n);
+        }
+        if r.status != 409 || r.code() != "stale_version" {
+            return Err(format!("matching the TeslaMate cars: {} {} {}", r.status, r.code(), r.short()));
+        }
+        last = r.short();
+        if n < tries {
+            tokio::time::sleep(gap).await;
+        }
+    }
+    Err(format!("matching the TeslaMate cars: still 409 stale_version after {tries} tries: {last}"))
+}
+
 /// The local TeslaMate added on the server (the broker on 127.0.0.1, plain TCP, no password: nothing to seal) and
-/// TeslaMate car `k` matched to `cars[k - 1]`, once the server has seen them all.
-pub async fn add(web: &Web, port: u16, cars: &[String], stop: &mut Stop) -> Res<()> {
+/// TeslaMate car `k` matched to `cars[k - 1]`, once the server has seen them all and (for at most [`SETTLE_LIMIT`])
+/// its listing holds still with every car named; a version that still moves is met by [`put_with_retry`].
+pub async fn add(web: &Web, port: u16, cars: &[String], stop: &mut Stop) -> Res<Added> {
     let body = json!({
         "version": 0,
         "mqtt": { "host": "127.0.0.1", "port": port, "tls": false, "prefix": PREFIX },
@@ -270,8 +323,9 @@ pub async fn add(web: &Web, port: u16, cars: &[String], stop: &mut Stop) -> Res<
         return Err(format!("adding the local TeslaMate: {} {} {}", r.status, r.code(), r.short()));
     }
     let t0 = tokio::time::Instant::now();
-    let seen = loop {
-        let j = web.get("/api/v1/integrations/teslamate/cars").await?.json();
+    const CARS: &str = "/api/v1/integrations/teslamate/cars";
+    let mut seen = loop {
+        let j = web.get(CARS).await?.json();
         let n = j["items"].as_array().map_or(0, Vec::len);
         if n >= cars.len() {
             break j;
@@ -283,15 +337,40 @@ pub async fn add(web: &Web, port: u16, cars: &[String], stop: &mut Stop) -> Res<
             return Err("stopped".into());
         }
     };
+    // (two looks a second apart with the same version and every car named: the names have arrived)
+    let t1 = tokio::time::Instant::now();
+    let settled = loop {
+        if nap(stop, Duration::from_secs(1)).await {
+            return Err("stopped".into());
+        }
+        let j = web.get(CARS).await?.json();
+        let still = j["version"] == seen["version"] && all_named(&j, cars.len());
+        seen = j;
+        if still {
+            break true;
+        }
+        if t1.elapsed() > SETTLE_LIMIT {
+            break false;
+        }
+    };
     let items: Vec<Value> =
         cars.iter().enumerate().map(|(i, car)| json!({ "teslamate_car": (i + 1).to_string(), "match": car })).collect();
-    let r = web
-        .send("PUT", "/api/v1/integrations/teslamate/cars", json!({ "version": seen["version"], "items": items }))
-        .await?;
-    if !r.ok() {
-        return Err(format!("matching the TeslaMate cars: {} {} {}", r.status, r.code(), r.short()));
-    }
-    Ok(())
+    let mut first = Some(seen);
+    let get = || {
+        let fresh = first.take();
+        async move {
+            match fresh {
+                Some(j) => Ok(j),
+                None => Ok(web.get(CARS).await?.json()),
+            }
+        }
+    };
+    let put = |listing: Value| {
+        let body = json!({ "version": listing["version"], "items": items.clone() });
+        async move { web.send("PUT", CARS, body).await }
+    };
+    let put_tries = put_with_retry(get, put, PUT_TRIES, PUT_GAP).await?;
+    Ok(Added { put_tries, settled })
 }
 
 #[cfg(test)]
@@ -307,5 +386,72 @@ mod tests {
         assert_eq!(len, p.len() - 3);
         let short = publish_packet("t", "1");
         assert_eq!(short, vec![0x30, 4, 0, 1, b't', b'1']);
+    }
+
+    fn answer(status: u16, code: &str) -> Resp {
+        let body = if code.is_empty() { json!({ "items": [] }) } else { json!({ "error": { "code": code } }) };
+        Resp { status, headers: Vec::new(), body: body.to_string().into_bytes() }
+    }
+
+    /// A stubbed client: each GET's listing has the next version; the PUTs answer `answers` in turn. Returns what
+    /// `put_with_retry` gave, the GETs, and the versions the PUTs were sent with.
+    async fn stubbed(answers: Vec<Resp>, tries: u32) -> (Res<u32>, u32, Vec<Value>) {
+        let gets = std::cell::Cell::new(0u32);
+        let sent = std::cell::RefCell::new(Vec::new());
+        let answers = std::cell::RefCell::new(answers.into_iter());
+        let get = || {
+            gets.set(gets.get() + 1);
+            let v = gets.get();
+            async move { Ok(json!({ "version": v, "items": [] })) }
+        };
+        let put = |listing: Value| {
+            sent.borrow_mut().push(listing["version"].clone());
+            let r = answers.borrow_mut().next().ok_or_else(|| "no answer left".to_string());
+            async move { r }
+        };
+        let got = put_with_retry(get, put, tries, Duration::ZERO).await;
+        (got, gets.get(), sent.into_inner())
+    }
+
+    #[tokio::test]
+    async fn a_stale_version_gets_the_listing_again_and_puts_with_the_new_version() {
+        let (got, gets, sent) =
+            stubbed(vec![answer(409, "stale_version"), answer(409, "stale_version"), answer(200, "")], PUT_TRIES).await;
+        assert_eq!(got, Ok(3));
+        assert_eq!(gets, 3);
+        assert_eq!(sent, vec![json!(1), json!(2), json!(3)]);
+    }
+
+    #[tokio::test]
+    async fn a_version_that_never_holds_still_fails_after_the_last_try() {
+        let all_stale = (0..PUT_TRIES).map(|_| answer(409, "stale_version")).collect();
+        let (got, gets, sent) = stubbed(all_stale, PUT_TRIES).await;
+        let e = got.unwrap_err();
+        assert!(e.contains("still 409 stale_version after 20 tries"), "{e}");
+        assert_eq!((gets, sent.len()), (PUT_TRIES, PUT_TRIES as usize));
+    }
+
+    #[tokio::test]
+    async fn any_other_refusal_fails_at_once_without_a_retry() {
+        let (got, gets, sent) = stubbed(vec![answer(500, "internal"), answer(200, "")], PUT_TRIES).await;
+        let e = got.unwrap_err();
+        assert!(e.starts_with("matching the TeslaMate cars: 500 internal"), "{e}");
+        assert_eq!((gets, sent.len()), (1, 1));
+        // (a 409 of another kind is no stale version either)
+        let (got, gets, _) = stubbed(vec![answer(409, "conflict"), answer(200, "")], PUT_TRIES).await;
+        assert!(got.is_err());
+        assert_eq!(gets, 1);
+    }
+
+    #[test]
+    fn the_listing_holds_still_only_with_every_car_named() {
+        let l = |names: &[Option<&str>]| {
+            let items: Vec<Value> = names.iter().map(|n| json!({ "display_name": n })).collect();
+            json!({ "version": 4, "items": items })
+        };
+        assert!(all_named(&l(&[Some("Made-up car 1"), Some("Made-up car 2")]), 2));
+        assert!(!all_named(&l(&[Some("Made-up car 1"), None]), 2));
+        assert!(!all_named(&l(&[Some("Made-up car 1"), Some(" ")]), 2));
+        assert!(!all_named(&l(&[Some("Made-up car 1")]), 2));
     }
 }

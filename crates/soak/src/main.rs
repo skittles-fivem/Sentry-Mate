@@ -52,8 +52,10 @@
 //! server digested the history (a note instead when `--settle-mins` is under its default and the digest time), a read
 //! of the lists probe over 2 s, unanswered or failed outside a restart's window or a host freeze, a cold page load
 //! over `--max-page-load-ms`, failed or timed out outside one, no page load or no page draw measured at all), 2 when
-//! the run itself failed, 0 otherwise. The same `--seed` makes the same cars, logs and chaos choices (the timing
-//! is the machine's), so a stall can be played again.
+//! the run itself failed (its setup: `report.json` then holds `setup_failed`, the reason; only a `--out` that is not
+//! empty gets no report, as it is another run's), 0 otherwise. Run it through `run-soak.sh` (beside `Cargo.toml`) to
+//! keep its output in a file and still exit with its code. The same `--seed` makes the same cars, logs and chaos
+//! choices (the timing is the machine's), so a stall can be played again.
 //!
 //! Everything is made up: the cars, VINs, keys, positions (open sea) and accounts.
 
@@ -238,23 +240,56 @@ const SETTLE_MINS: u64 = 30;
 
 fn main() -> ExitCode {
     let o = Opts::parse();
+    let out = o.out.clone().unwrap_or_else(|| PathBuf::from(format!("soak-{}-{}", o.seed, now_ms() / 1000)));
+    // (another run's folder: said, and nothing written into it)
+    if out.exists() && std::fs::read_dir(&out).map(|mut d| d.next().is_some()).unwrap_or(true) {
+        eprintln!("soak: {} is not empty: give a fresh --out", out.display());
+        return ExitCode::from(2);
+    }
     // (the bridges, the watcher and the chaos are many tasks: the threads grow with the cars)
     let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
     let threads = (o.cars as usize / 4).clamp(4, cpus.max(4));
-    let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build() {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("soak: {e}");
-            return ExitCode::from(2);
-        }
+    let r = match tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build() {
+        Ok(rt) => rt.block_on(run(o, out.clone())),
+        Err(e) => Err(e.to_string()),
     };
-    match rt.block_on(run(o)) {
-        Ok(code) => ExitCode::from(code),
+    ExitCode::from(finish(&out, r))
+}
+
+/// The exit code of a run that gave `r`: its own when it ran to its report, else 2 with `report.json` in `out`
+/// holding `setup_failed` (the reason), so a run that failed is never one without a report.
+fn finish(out: &std::path::Path, r: Res<u8>) -> u8 {
+    match r {
+        Ok(code) => code,
         Err(e) => {
             eprintln!("soak: {e}");
-            ExitCode::from(2)
+            match setup_failed_report(out, &e) {
+                Ok(file) => eprintln!("soak: report: {}", file.display()),
+                Err(why) => eprintln!("soak: no report written: {why}"),
+            }
+            2
         }
     }
+}
+
+/// `report.json` of a run that failed before its report: `{ setup_failed: <reason>, exit_code: 2 }`. A report
+/// already written is kept.
+fn setup_failed_report(out: &std::path::Path, reason: &str) -> Res<PathBuf> {
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let file = out.join("report.json");
+    let report = json!({
+        "setup_failed": reason,
+        "summary": { "exit_code": 2, "setup_failed": reason },
+        "out": out.display().to_string(),
+    });
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file)
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(&report).unwrap_or_default())
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(file)
 }
 
 fn free_port() -> Res<u16> {
@@ -270,7 +305,7 @@ fn minute_floor(ms: u64) -> u64 {
     ms - ms % 60_000
 }
 
-async fn run(o: Opts) -> Res<u8> {
+async fn run(o: Opts, out: PathBuf) -> Res<u8> {
     let bin = match &o.bin {
         Some(b) => b.clone(),
         None => std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("sentry-mate"),
@@ -282,10 +317,6 @@ async fn run(o: Opts) -> Res<u8> {
         && (m == 0 || m >= o.minutes)
     {
         return Err(format!("--return-after-mins {m} must be at least 1 and under --minutes {}", o.minutes));
-    }
-    let out = o.out.clone().unwrap_or_else(|| PathBuf::from(format!("soak-{}-{}", o.seed, now_ms() / 1000)));
-    if out.exists() && std::fs::read_dir(&out).map(|mut d| d.next().is_some()).unwrap_or(true) {
-        return Err(format!("{} is not empty: give a fresh --out", out.display()));
     }
     let made = out.join("made-up");
     let stall_dir = out.join("stalls");
@@ -367,11 +398,20 @@ async fn run(o: Opts) -> Res<u8> {
     if n_tm > 0 {
         let broker = mqtt::Broker::start(s.clone()).await?;
         tasks.spawn(mqtt::feed(broker.clone(), n_tm, s.clone(), rng.fork(3), stop.clone()));
-        mqtt::add(&web, broker.port, &cars[..n_tm as usize], &mut stop_setup).await?;
+        let added = mqtt::add(&web, broker.port, &cars[..n_tm as usize], &mut stop_setup).await?;
         say(&format!(
-            "local TeslaMate added (a made-up broker on 127.0.0.1:{}), {n_tm} of its cars matched to ours",
-            broker.port
+            "local TeslaMate added (a made-up broker on 127.0.0.1:{}), {n_tm} of its cars matched to ours ({} of at \
+             most {} tries; {})",
+            broker.port,
+            added.put_tries,
+            mqtt::PUT_TRIES,
+            if added.settled {
+                "its listing held still with every car named first"
+            } else {
+                "its listing still moving after 120 s"
+            }
         ));
+        with(&s, |sh| *sh.mqtt.entry("match_put_tries".into()).or_default() += u64::from(added.put_tries));
     }
 
     // the bridges: each car's scenario from its history's start, its history sent now
@@ -1327,6 +1367,73 @@ mod tests {
         // the minutes' words
         assert_eq!(backlog_words(Some(812)), "history backlog 812 queued");
         assert_eq!(backlog_words(None), "history backlog (queue not read)");
+    }
+
+    /// A fresh folder of its own under the system's temp folder.
+    fn fresh_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("soak-test-{name}-{}-{}", std::process::id(), now_ms()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn a_setup_failure_exits_2_with_a_report_that_says_why() {
+        let out = fresh_dir("setup-failed");
+        let why = "matching the TeslaMate cars: still 409 stale_version after 20 tries: {}";
+        assert_eq!(finish(&out, Err(why.into())), 2);
+        let r: Value = serde_json::from_slice(&std::fs::read(out.join("report.json")).unwrap()).unwrap();
+        assert_eq!(r["setup_failed"], why);
+        assert_eq!(r["summary"]["exit_code"], 2);
+        // a report already there is kept
+        assert_eq!(finish(&out, Err("later".into())), 2);
+        let again: Value = serde_json::from_slice(&std::fs::read(out.join("report.json")).unwrap()).unwrap();
+        assert_eq!(again["setup_failed"], why);
+        // a run that reached its report keeps its own code and writes nothing more
+        let done = fresh_dir("done");
+        assert_eq!(finish(&done, Ok(3)), 3);
+        assert!(!done.exists());
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn the_runner_script_exits_with_the_soaks_code_through_its_tee() {
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("run-soak.sh");
+        let dir = fresh_dir("runner");
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("s.out");
+        let run = |code: &str| {
+            std::process::Command::new("bash")
+                .arg(&script)
+                .arg(&log)
+                .args(["bash", "-c", &format!("echo made-up line; exit {code}")])
+                .output()
+        };
+        let Ok(o) = run("2") else { return }; // (no bash here)
+        assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+        let kept = std::fs::read_to_string(&log).unwrap();
+        assert!(kept.contains("made-up line") && kept.contains("soak exit 2"), "{kept}");
+        assert_eq!(run("0").unwrap().status.code(), Some(0));
+        assert_eq!(run("3").unwrap().status.code(), Some(3));
+        // a log in a folder not made yet is made, and the code still comes through
+        let deep = dir.join("not-yet").join("s.out");
+        let o = std::process::Command::new("bash")
+            .arg(&script)
+            .arg(&deep)
+            .args(["bash", "-c", "echo made-up line; exit 3"])
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(3));
+        assert!(std::fs::read_to_string(&deep).unwrap().contains("soak exit 3"));
+        // a log that cannot be opened fails at once with 2, before the command runs
+        let blocked = log.join("s.out"); // under a file, not a folder
+        let o = std::process::Command::new("bash")
+            .arg(&script)
+            .arg(&blocked)
+            .args(["bash", "-c", "exit 0"])
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(2));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
