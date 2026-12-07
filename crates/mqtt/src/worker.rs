@@ -39,6 +39,12 @@ pub(crate) struct Shared {
     pub connected: AtomicBool,
     pub connects: AtomicU64,
     pub delivered: AtomicU64,
+    /// Asked for by [`crate::Mqtt::rediscover`]: the connection forgets what it sent, so every car goes again in full.
+    pub rediscover: AtomicBool,
+    /// Told the same, for the caller that hands every car over again ([`crate::Mqtt::rediscover_wanted`]).
+    pub rediscover_wanted: Notify,
+    /// When the last [`crate::Mqtt::rediscover`] was taken, for the gap between two.
+    last_rediscover: Mutex<Option<Instant>>,
     /// Why the last connection failed or dropped: the page's code (as [`crate::probe`] gives it) and the words.
     last_error: Mutex<Option<(&'static str, String)>>,
 }
@@ -51,6 +57,9 @@ impl Shared {
             connected: AtomicBool::new(false),
             connects: AtomicU64::new(0),
             delivered: AtomicU64::new(0),
+            rediscover: AtomicBool::new(false),
+            rediscover_wanted: Notify::new(),
+            last_rediscover: Mutex::new(None),
             last_error: Mutex::new(None),
         }
     }
@@ -58,6 +67,10 @@ impl Shared {
     /// The queue; a panic elsewhere while it was held leaves it usable (it is consistent after every operation).
     pub fn queue(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn last_rediscover(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.last_rediscover.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn last_error(&self) -> MutexGuard<'_, Option<(&'static str, String)>> {
@@ -252,7 +265,9 @@ async fn publish(
             r = stop.changed() => if r.is_err() { return },
         }
     }
+    // (a new connection sends everything anyway: a rediscover asked for while the link was down is done by this)
     cache.clear();
+    shared.rediscover.store(false, Ordering::SeqCst);
     let mut seq = 0u64;
     let status = layout.topics.status();
     send(client, &mut seq, Message { topic: status.clone(), payload: "online".into(), retain: true, car: None }).await;
@@ -269,6 +284,18 @@ async fn publish(
         if since_yield >= ITEMS_PER_YIELD {
             since_yield = 0;
             tokio::task::yield_now().await;
+        }
+        if shared.rediscover.swap(false, Ordering::SeqCst) {
+            // an admin asked for everything again (the broker lost its retained messages, or devices were deleted in
+            // Home Assistant): what this connection sent is forgotten, so each car's configs and values go out in
+            // full with its next state, and `online` again, as on a new connection but without dropping this one
+            cache.clear();
+            send(
+                client,
+                &mut seq,
+                Message { topic: status.clone(), payload: "online".into(), retain: true, car: None },
+            )
+            .await;
         }
         flight.confirm(conn.acked.load(Ordering::SeqCst));
         let next = shared.queue().take();

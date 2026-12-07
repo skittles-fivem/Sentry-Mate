@@ -101,6 +101,7 @@ const BY_GROUP = {
   },
   integrations: {
     'mqtt-changed': 'Changed MQTT',
+    'mqtt-rediscovered': 'Sent MQTT again',
     'mqtt-tested': 'Tested MQTT',
     'tesla-account-added': 'Added a Tesla account',
     'tesla-account-removed': 'Removed a Tesla account',

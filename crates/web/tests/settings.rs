@@ -3,7 +3,7 @@
 //! only the parts that change, the frame's preference defaults and tile origins following it, field errors, stale
 //! versions, the car order per account), `/settings/mqtt` (write-only password, the TLS rules, versions),
 //! `/settings/mqtt/status`, `/preview` (the topics and Home Assistant entities a broker would get, in the server's
-//! units), `/test`, `/network`, and the publisher really connecting once MQTT is on. Roles (a watch account reads
+//! units), `/test`, `/rediscover`, `/network`, and the publisher really connecting once MQTT is on. Roles (a watch account reads
 //! what it may and changes nothing, a hidden car answers like an unknown one) and CSRF. Over an engine that decoded
 //! two made-up cars' day of logs (synth: made-up VINs, a made-up town in the open sea, public signing seeds).
 
@@ -588,6 +588,8 @@ async fn only_an_admin_who_sees_every_car_reads_changes_or_tests_the_mqtt_link()
     assert_eq!((r.status, r.code().as_deref()), (403, Some("not_allowed")), "{}", r.text());
     let r = some.post("/api/v1/settings/mqtt/test", json!({})).await;
     assert_eq!((r.status, r.code().as_deref()), (403, Some("not_allowed")), "{}", r.text());
+    let r = some.post("/api/v1/settings/mqtt/rediscover", json!({})).await;
+    assert_eq!((r.status, r.code().as_deref()), (403, Some("not_allowed")), "{}", r.text());
     // nothing saved, nothing recorded
     assert_eq!(ok(&mut admin, "/api/v1/settings/mqtt").await, before);
     assert_eq!(audit(&ok(&mut admin, "/api/v1/audit?limit=500").await), rows);
@@ -595,9 +597,12 @@ async fn only_an_admin_who_sees_every_car_reads_changes_or_tests_the_mqtt_link()
     let st = ok(&mut some, "/api/v1/settings/mqtt/status").await;
     assert_eq!(st["delivered"], Value::Null);
 
-    // the admin of every car: all three (the test before a host is saved, so it goes nowhere)
+    // the admin of every car: all of them (the test before a host is saved, so it goes nowhere; with nothing
+    // publishing there is nothing to send again)
     let r = admin.post("/api/v1/settings/mqtt/test", json!({})).await;
     assert_eq!((r.status, r.json()["error"].clone()), (200, json!("no_host")), "{}", r.text());
+    let r = admin.post("/api/v1/settings/mqtt/rediscover", json!({})).await;
+    assert_eq!((r.status, r.code().as_deref()), (409, Some("mqtt_off")), "{}", r.text());
     let r = admin.put("/api/v1/settings/mqtt", mqtt_body(v)).await;
     assert_eq!(r.status, 200, "{}", r.text());
     assert_eq!(ok(&mut admin, "/api/v1/settings/mqtt").await["host"], "broker.example");
@@ -908,6 +913,40 @@ async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
     }
 }
 
+/// "Send to Home Assistant again": the running publisher sends everything again on its own connection (no reconnect),
+/// `online` first, answers `{ ok, at_ms }` and is recorded; it takes no body. (No car here: the slow test
+/// `the_publisher_sends_events_and_clears_old_layouts` sees a car's configs and values go again.)
+#[tokio::test(flavor = "multi_thread")]
+async fn rediscover_sends_again_on_the_running_connection() {
+    let t = bare().await;
+    let task = web::resources::mqtt::spawn(t.s.app.clone());
+    let mut admin = t.s.admin().await;
+    let broker = Broker::start().await;
+    let m = ok(&mut admin, "/api/v1/settings/mqtt").await;
+    let r = admin.put("/api/v1/settings/mqtt", on_body(m["version"].as_u64().unwrap(), broker.port, "sm", true)).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let online = |b: &Broker| b.got().iter().filter(|g| g.topic == "sm/status" && g.payload == "online").count();
+    wait_until("the publisher's online", || online(&broker) == 1).await;
+
+    let r = admin.post("/api/v1/settings/mqtt/rediscover", json!({ "car": "c1" })).await;
+    assert_eq!((r.status, r.code().as_deref()), (400, Some("bad_input")), "{}", r.text());
+    let r = admin.post("/api/v1/settings/mqtt/rediscover", json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(r.json()["ok"] == json!(true) && r.json()["at_ms"].is_u64(), "{}", r.text());
+    wait_until("online again", || online(&broker) == 2).await;
+    assert_eq!(broker.clients().len(), 1, "on the same connection");
+    // one more at once starts nothing over: refused with a wait, and not recorded
+    let r = admin.post("/api/v1/settings/mqtt/rediscover", json!({})).await;
+    assert_eq!((r.status, r.code().as_deref()), (429, Some("throttled")), "{}", r.text());
+    assert!(r.header("retry-after").is_some(), "no Retry-After: {:?}", r.headers);
+    let a = ok(&mut admin, "/api/v1/audit").await;
+    let rows: Vec<&Value> =
+        a["items"].as_array().unwrap().iter().filter(|r| r["action"] == "mqtt-rediscovered").collect();
+    assert_eq!(rows.len(), 1, "{a}");
+    assert_eq!(rows[0]["target"], "settings:mqtt");
+    task.abort();
+}
+
 /// The MQTT setting for the test broker: on, plain MQTT (the owner allowed it), no password.
 fn on_body(version: u64, port: u16, namespace: &str, discovery: bool) -> Value {
     let mut b = mqtt_body(version);
@@ -1005,6 +1044,18 @@ async fn the_publisher_sends_events_and_clears_old_layouts() {
     let config = format!("homeassistant/event/sm_{c}/event/config");
     let cfg = all.iter().find(|g| g.topic == config).unwrap();
     assert_eq!(serde_json::from_str::<Value>(&cfg.payload).unwrap()["state_topic"], json!(topic));
+
+    // "Send to Home Assistant again" (the broker lost its retained messages): the car's configs and values go out
+    // again on the same connection, the events do not
+    let soc = format!("sm/cars/{c}/soc");
+    let count = |b: &Broker, t: &str| b.got().iter().filter(|g| g.topic == t && !g.payload.is_empty()).count();
+    let (socs, configs) = (count(&broker, &soc), count(&broker, &config));
+    let r = admin.post("/api/v1/settings/mqtt/rediscover", json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    wait_until("the car again", || count(&broker, &soc) > socs && count(&broker, &config) > configs).await;
+    assert_eq!(broker.clients().len(), 1, "no reconnect");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(events(&broker).len(), want.len(), "no event sent again");
 
     // discovery off: the old configs are removed (by a connection of its own), the events are not sent again
     let m = ok(&mut admin, "/api/v1/settings/mqtt").await;

@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import re
 
-from ..errors import ApiError, bad_input, invalid, not_allowed
+from ..errors import ApiError, bad_input, conflict, invalid, not_allowed, throttled
 from ..live import now_object
 from ..util import h01, iso_utc
 from . import tesla, teslafi, teslamate, wall_connector
@@ -513,6 +513,27 @@ def test(req):
     return res
 
 
+REDISCOVER_GAP_MS = 10_000  # the server's mqtt::REDISCOVER_GAP
+
+
+def rediscover(req):
+    """POST /settings/mqtt/rediscover: the running publisher sends every car again; 409 mqtt_off while off."""
+    _every_car(req)
+    st = req.store
+    body = req.json(required=False)
+    if body:  # it takes no body
+        raise bad_input({k: "Unknown field (this takes no body)." for k in body})
+    if not st.mqtt["enabled"]:
+        raise conflict("mqtt_off", "MQTT publishing is off: turn it on first.")
+    last = getattr(st, "mqtt_rediscovered_ms", None)
+    if last is not None and req.now - last < REDISCOVER_GAP_MS:  # one round at a time, as the server
+        raise throttled(max(1, -(-(REDISCOVER_GAP_MS - (req.now - last)) // 1000)))
+    st.mqtt_rediscovered_ms = req.now
+    st.record(req.account, "mqtt-rediscovered", "settings:mqtt",
+              "Sent every car to the MQTT broker again (Home Assistant discovery and values).")
+    return {"ok": True, "at_ms": req.now}
+
+
 # ------------------------------------------------------------------ network
 
 
@@ -613,5 +634,6 @@ def register(router):
     router.add("/api/v1/settings/mqtt/status", GET=mqtt_status)
     router.add("/api/v1/settings/mqtt/preview", GET=preview)
     router.add("/api/v1/settings/mqtt/test", POST=test, admin=("POST",))
+    router.add("/api/v1/settings/mqtt/rediscover", POST=rediscover, admin=("POST",))
     router.add("/api/v1/network", GET=network, admin=("GET",))
     router.add("/api/v1/network/certificate", POST=post_certificate, admin=("POST",))

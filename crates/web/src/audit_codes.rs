@@ -103,6 +103,7 @@ pub const CODES: &[Code] = &[
     c("move-code-made", IMP, Some("move"), "Made a move code"),
     c("move-undone", IMP, Some("move"), "Undid the move"),
     c("mqtt-changed", INT, Some("settings"), "Changed the MQTT settings"),
+    c("mqtt-rediscovered", INT, Some("settings"), "Sent every car to the MQTT broker again"),
     c("mqtt-tested", INT, Some("settings"), "Tested the MQTT connection"),
     c("password-changed", A, Some("account"), "Changed a password"),
     c("place-changed", CARS, Some("place"), "Changed a place"),

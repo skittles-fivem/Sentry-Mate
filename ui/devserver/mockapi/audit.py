@@ -178,6 +178,7 @@ def seed(ds, now):
         (34 * DAY, "alex", "teslamate-local-added", "teslamate:local", None, "Added the local TeslaMate (MQTT 192.0.2.40:1883)."),
         (33 * DAY, "admin", "mqtt-changed", "settings:mqtt", None, "Changed the MQTT settings: publishing on, broker 192.0.2.40:1883."),
         (33 * DAY - MIN, "admin", "mqtt-tested", "settings:mqtt", None, "Tested the MQTT broker: connected."),
+        (33 * DAY - 2 * MIN, "admin", "mqtt-rediscovered", "settings:mqtt", None, "Sent every car to the MQTT broker again (Home Assistant discovery and values)."),
         (2 * DAY - 5 * HOUR, S, "can-logs-rechecked", "car:c2", "c2", "Checked 12 CAN logs of Maple that had failed their check again, by this version's rules: 9 verified now"),
         (2 * DAY - 3 * HOUR, "admin", "can-logs-unsigned-used", "car:c1", "c1", "Used 9 unsigned CAN logs of Comet that had failed their check only for being unsigned (6 from before the app signed logs, 1 with no sidecar, 1 the app said were not signed, 1 the app could not sign); bad and other-key logs are never used"),
         (2 * DAY - 2 * HOUR, "admin", "can-logs-unsigned-stopped", "car:c1", "c1", "Stopped using 9 unsigned CAN logs of Comet (6 from before the app signed logs, 1 with no sidecar, 1 the app said were not signed, 1 the app could not sign)"),

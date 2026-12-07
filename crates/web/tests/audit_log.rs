@@ -142,6 +142,7 @@ const ROUTES: &[(&str, &str, Case)] = &[
     ("POST", "/api/v1/import-holds/{hold}", Elsewhere("imports_teslafi.rs")),
     ("PUT", "/api/v1/settings/mqtt", Elsewhere("settings.rs")),
     ("POST", "/api/v1/settings/mqtt/test", Elsewhere("settings.rs")),
+    ("POST", "/api/v1/settings/mqtt/rediscover", Elsewhere("settings.rs")),
     ("PATCH", "/api/v1/me/preferences", Walk),
     ("POST", "/api/v1/integrations/stream-deck", Elsewhere("stream_deck.rs")),
     ("DELETE", "/api/v1/integrations/stream-deck", Elsewhere("stream_deck.rs")),

@@ -366,6 +366,68 @@ async fn publishes_over_pinned_tls() {
     assert_eq!(log.disconnects, 1, "a clean disconnect");
 }
 
+/// "Send to Home Assistant again": after the broker lost its retained messages, every car's configs and values go out
+/// again in full, once, on the same connection (no reconnect), with `online` first; nothing more after that.
+#[tokio::test]
+async fn rediscover_sends_every_car_again_once_on_the_same_connection() {
+    let b = Broker::start(Tls::V13, None).await;
+    let m = Mqtt::start(&settings(&b)).unwrap().unwrap();
+    let cars = [(1, info("Car 1"), now(1, 80.0)), (2, info("Car 2"), now(2, 55.0))];
+    for (_, i, n) in &cars {
+        m.publish_now(i, n, None);
+    }
+    wait_for("both cars", || b.latest().contains_key("sentry-mate/cars/c2/soc")).await;
+    wait_for("acknowledgements", || m.stats().delivered as usize == b.got().len()).await;
+    let first = b.got();
+    // what a car's first full send was: its configs and values (the topic of each, in order)
+    let of = |got: &[Got], car: u32| -> Vec<String> {
+        let (node, values) = (format!("/sentry-mate_c{car}/"), format!("sentry-mate/cars/c{car}/"));
+        got.iter()
+            .filter(|g| g.topic.contains(&node) || g.topic.starts_with(&values))
+            .map(|g| g.topic.clone())
+            .collect()
+    };
+    assert!(of(&first, 1).iter().any(|t| t.starts_with("homeassistant/")), "configs the first time");
+
+    // the same values again: nothing goes out, until a rediscover
+    let before = b.got().len();
+    for (_, i, n) in &cars {
+        m.publish_now(i, n, None);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(b.got().len(), before, "nothing new, nothing sent");
+
+    m.rediscover().expect("the first ask is taken");
+    let wait = m.rediscover().expect_err("one more at once is refused");
+    assert!(wait > Duration::ZERO && wait <= mqtt::REDISCOVER_GAP, "{wait:?}");
+    tokio::time::timeout(Duration::from_secs(5), m.rediscover_wanted().notified())
+        .await
+        .expect("the caller is told to hand every car over again");
+    for (_, i, n) in &cars {
+        m.publish_now(i, n, None);
+    }
+    wait_for("both cars again", || of(&b.got()[before..], 2).len() == of(&first, 2).len()).await;
+    let again = b.got()[before..].to_vec();
+    assert_eq!((again[0].topic.as_str(), again[0].payload.as_str()), ("sentry-mate/status", "online"));
+    for (car, ..) in &cars {
+        assert_eq!(of(&again, *car), of(&first, *car), "car {car}: every config and value again, once");
+    }
+    assert!(again.iter().all(|g| g.conn == 0), "on the same connection");
+    assert_eq!((b.hellos().len(), m.stats().connects), (1, 1), "no reconnect");
+
+    // and after it only changes again
+    let before = b.got().len();
+    for (_, i, n) in &cars {
+        m.publish_now(i, n, None);
+    }
+    m.publish_now(&cars[0].1, &now(1, 79.0), None);
+    wait_for("the changed value", || b.latest()["sentry-mate/cars/c1/soc"] == "79").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let after: Vec<_> = b.got()[before..].iter().map(|g| g.topic.clone()).collect();
+    assert_eq!(after, ["sentry-mate/cars/c1/soc"], "only what changed");
+    m.stop().await;
+}
+
 #[tokio::test]
 async fn wrong_pin_is_refused() {
     let b = Broker::start(Tls::V13, None).await;

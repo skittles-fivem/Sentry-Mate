@@ -625,6 +625,29 @@ export async function mount(ctx) {
         if (e?.fields) urlF.setError(e.fields['ha_discovery.url'] || null);
       });
     }
+    // "Send to Home Assistant again": every car's device and values once more on the running connection (an admin
+    // who sees every car only, as the server allows; it answers 409 while publishing is off). Only with discovery on
+    // too: without it no device goes to Home Assistant. After a send it stays off for the server's gap (10 s), in
+    // which the server refuses another round.
+    const canResend = () => !!(cfg?.enabled && cfg?.ha_discovery?.enabled);
+    const resendOut = h('div', { class: 'si-test', 'aria-live': 'polite' });
+    const resendBtn = ro ? null : h('button', {
+      class: 'btn', type: 'button', disabled: !canResend(), onclick: async () => {
+        resendBtn.disabled = true;
+        let hold = 0;
+        try {
+          await ctx.api.post('settings/mqtt/rediscover');
+          if (!ctx.alive()) return;
+          hold = 10_000;
+          replace(resendOut, h('p', { class: 'si-test-line ok' }, icon('check', 'ico--sm'), ' Sent: every car’s device and values are on their way to Home Assistant again.'));
+        } catch (e) {
+          if (e.name !== 'AbortError') replace(resendOut, h('p', { class: 'si-test-line warn' }, icon('warn', 'ico--sm'), ' ', errText(e)));
+        } finally {
+          if (hold) setTimeout(() => { if (ctx.alive()) resendBtn.disabled = !canResend(); }, hold);
+          else resendBtn.disabled = !canResend();
+        }
+      },
+    }, icon('home', 'ico--sm'), 'Send to Home Assistant again');
     const d = pv?.device;
     const ents = pv?.ha_entities || [];
     const node = d?.identifiers?.[0] || `${ns().replace(/[^A-Za-z0-9_-]/g, '_')}_${carId || 'c1'}`;
@@ -637,6 +660,7 @@ export async function mount(ctx) {
           setting('Discovery', 'On: each car appears in Home Assistant by itself, with every sensor, and no YAML to write. Needs publishing on.', [onSw.el, ro ? h('p', { class: 'setting-note' }, 'An admin who sees every car changes this.') : null], 'ha.discovery.enable'),
           setting('Prefix', 'Where the discovery messages go.', prefixF.el, 'ha.discovery.prefix'),
           setting('Device link', 'Optional.', urlF.el, 'ha.discovery.url'),
+          resendBtn ? setting('Send again', 'When Home Assistant lost the devices (a broker that keeps no saved messages restarted, or devices deleted there): every car’s device and values go out again now, with no restart. Needs publishing and discovery on.', [resendBtn, resendOut]) : null,
           h('div', { class: 'si-rules si-rules--one' },
             h('div', { class: 'si-rule', cover: 'ha.discovery.removed-car-cleanup' }, h('h3', null, 'A car deleted or renamed'), h('p', null, 'Deleting a car (or taking it off publishing) removes its device and every entity from Home Assistant at once. A rename re-sends the device at once with the new name; entity ids stay put.')),
             h('div', { class: 'si-rule', cover: 'ha.discovery.disabled-cleanup' }, h('h3', null, 'Discovery turned off'), h('p', null, 'Every car’s device and entities are removed from Home Assistant the moment you save, not at the next restart. The plain topics stay.')),

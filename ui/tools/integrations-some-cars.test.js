@@ -6,7 +6,8 @@
 // still has all of it. And the Stream Deck section: of a link that reads a car they do not see, an admin of some cars sees
 // their own cars alone, not when it was made, and no New link or Turn off (the server answers 403), with why; and no MQTT
 // publishing figures (delivered, waiting, dropped, the last error: every car's), with why. The broker settings (the
-// link publishes every car) are never asked for: the read-only view says why, and offers no change or test.
+// link publishes every car) are never asked for: the read-only view says why, and offers no change, test or "Send to
+// Home Assistant again".
 // Run: node --test ui/tools/integrations-some-cars.test.js. `PACKS=a,b` runs only those. Skipped when Playwright is
 // not installed.
 'use strict';
@@ -102,6 +103,8 @@ for (const pack of PACKS) {
         for (const b of ['Add a TeslaFi token', 'Pause', 'Replace token', 'Re-date stored data', 'Remove', 'Gentle']) assert.ok(f.buttons.some((x) => x.includes(b)), `${pack}: every car, TeslaFi: ${b} in ${f.buttons}`);
         const m = await offers(page, 'teslamate');
         for (const b of ['Pause', 'Remove', 'Test']) assert.ok(m.buttons.some((x) => x.includes(b)), `${pack}: every car, TeslaMate: ${b} in ${m.buttons}`);
+        const ha = await offers(page, 'si-ha');
+        assert.ok(ha.buttons.includes('Send to Home Assistant again'), `${pack}: every car: Home Assistant can be sent again: ${ha.buttons}`);
         assert.deepEqual(errors, []);
         await page.close();
       }
@@ -116,6 +119,8 @@ for (const pack of PACKS) {
         assert.ok(broker.text.includes('Only an admin who sees every car can change this, because it publishes every car.'), `${pack}: some cars: the broker says why`);
         assert.ok(!broker.buttons.some((b) => /Save|Test/.test(b)), `${pack}: some cars: no broker change or test: ${broker.buttons}`);
         assert.equal(await page.$('#si-broker #si-enabled'), null, `${pack}: some cars: no publishing switch`);
+        const ha = await offers(page, 'si-ha');
+        assert.ok(!ha.buttons.some((b) => b.includes('again')), `${pack}: some cars: nothing to send again (the server answers 403): ${ha.buttons}`);
         const mine = ['Comet'];
         for (const id of SECTIONS) {
           const o = await offers(page, id);

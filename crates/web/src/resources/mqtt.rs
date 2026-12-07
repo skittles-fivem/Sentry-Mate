@@ -1,6 +1,6 @@
 //! Integrations: `/settings/mqtt` (GET, PUT), `/settings/mqtt/status`, `/settings/mqtt/preview`,
-//! `/settings/mqtt/test` and `/network` (docs/ui-api.md, "Integrations"), and the publisher that sends the cars'
-//! newest values to the broker ([`spawn`]).
+//! `/settings/mqtt/test`, `/settings/mqtt/rediscover` and `/network` (docs/ui-api.md, "Integrations"), and the
+//! publisher that sends the cars' newest values to the broker ([`spawn`]).
 //!
 //! - **Stored** in the history's database (sealed with the vault) under the `mqtt` setting, as the mqtt crate's
 //!   [`mqtt::Settings`] plus what only the pages use (Home Assistant's address, the place text for "at no saved
@@ -20,6 +20,8 @@
 //!   `timeout`, `invalid_settings`, `no_host`), `last_error_message` the words.
 //! - **The test** connects with the saved settings, publishes one message on `<prefix>/test` and disconnects; it
 //!   never touches the running connection.
+//! - **Rediscover** ("Send to Home Assistant again") has the running connection send every car's discovery configs
+//!   and values again in full, as at start, without a reconnect: for a broker that lost its retained messages.
 
 use super::settings::{self as server, CHANGES};
 use crate::ctx::target;
@@ -180,6 +182,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/settings/mqtt/status", get(status))
         .route("/api/v1/settings/mqtt/preview", get(preview))
         .route("/api/v1/settings/mqtt/test", post(test))
+        .route("/api/v1/settings/mqtt/rediscover", post(rediscover))
         .route("/api/v1/network", get(network))
 }
 
@@ -276,7 +279,7 @@ fn view(s: &Stored) -> Value {
 /// The MQTT link publishes every car, so its settings, a change and a test are for an admin who sees every car only:
 /// an admin of some cars could otherwise point the feed at a broker of their own and read the other cars' values.
 const EVERY_CAR: &str =
-    "Only an admin who sees every car can read, change or test the MQTT link: it publishes every car.";
+    "Only an admin who sees every car can read, change, test or resend the MQTT link: it publishes every car.";
 
 async fn read(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value>> {
     v.every_car(EVERY_CAR)?;
@@ -777,6 +780,50 @@ async fn test(State(app): State<AppState>, v: Viewer, body: JsonBody) -> ApiResu
     })))
 }
 
+// ---- rediscover
+
+/// `POST /settings/mqtt/rediscover` (an admin who sees every car, no body): the running publisher sends every car's
+/// Home Assistant configs and values again in full on its connection, as at start (the loop in [`spawn`] hands the
+/// cars over again). `{ ok: true, at_ms }`; `409 mqtt_off` while nothing publishes (MQTT off, or settings it could
+/// not start with); `429 throttled` within [`mqtt::REDISCOVER_GAP`] of the last one (nothing sent, nothing recorded).
+async fn rediscover(State(app): State<AppState>, v: Viewer, body: JsonBody) -> ApiResult<Json<Value>> {
+    v.every_car(EVERY_CAR)?;
+    if !body.0.is_empty() {
+        let mut f = Fields::new();
+        for k in body.0.keys() {
+            f.add(k, "Unknown field (this takes no body).");
+        }
+        f.bad_input()?;
+    }
+    let Some(m) = app.service::<Publisher>().ok().and_then(|p| p.running()) else {
+        return Err(ApiError::conflict("mqtt_off", "MQTT publishing is off: turn it on first."));
+    };
+    let taken = m.rediscover();
+    drop(m);
+    if let Err(wait) = taken {
+        // one round of every car at a time: a second would start the one under way over
+        let s = (wait.as_secs_f64().ceil() as u64).max(1);
+        return Err(ApiError::new(
+            429,
+            "throttled",
+            format!("Every car is being sent again already: try again in {s} s."),
+        )
+        .header(http::header::RETRY_AFTER, &s.to_string()));
+    }
+    let at_ms = app.now();
+    let summary = "Sent every car to the MQTT broker again (Home Assistant discovery and values).";
+    v.audit(&app, "mqtt-rediscovered", Some(&target("settings", None, "mqtt")), summary).await?;
+    Ok(Json(json!({ "ok": true, "at_ms": at_ms })))
+}
+
+/// Waits for the running publisher's [`mqtt::Mqtt::rediscover_wanted`]; never, while none runs.
+async fn rediscover_wanted(m: Option<&Arc<mqtt::Mqtt>>) {
+    match m {
+        Some(m) => m.rediscover_wanted().notified().await,
+        None => std::future::pending().await,
+    }
+}
+
 // ---- network
 
 async fn network(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value>> {
@@ -1132,6 +1179,12 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
             loop {
                 tokio::select! {
                     () = p.restart.notified() => break,
+                    // "Send to Home Assistant again": the connection forgot what it sent; every car again, in full
+                    () = rediscover_wanted(running.as_ref()) => {
+                        if let Some(m) = &running {
+                            publish_all(&e, m, &no_place, &mut due).await;
+                        }
+                    }
                     () = moved_away(&mut moved) => {
                         gone = true;
                         break;

@@ -5,7 +5,8 @@
 //! ([`model::Now`]) and its drive and charge events; they never wait on the network. Behind them a bounded queue keeps
 //! one state per car (the newest) while the broker is away or busy, and the events, up to a bound. Per car, only the
 //! values that changed since they were last sent on this connection go out again (a bounded cache of recent cars
-//! remembers what was sent; a car that fell out of it is just sent in full).
+//! remembers what was sent; a car that fell out of it is just sent in full). [`Mqtt::rediscover`] sends everything
+//! again on the same connection, for a broker that lost its retained messages.
 //!
 //! On the wire: `<prefix>/cars/c<n>/<field>` (the car as the API names it), retained, QoS 1; events on
 //! `<prefix>/cars/c<n>/event`; `<prefix>/status` is `online`, with `offline` as the last will. Home Assistant discovery
@@ -48,9 +49,12 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use worker::Shared;
+
+/// The least time between two [`Mqtt::rediscover`]s: one round of every car goes out before another may start.
+pub const REDISCOVER_GAP: Duration = Duration::from_secs(10);
 
 /// Largest message either way (discovery configs and events are a few hundred bytes).
 const MAX_PACKET: usize = 256 * 1024;
@@ -177,6 +181,36 @@ impl Mqtt {
     pub fn forget_car(&self, car: CarId) {
         self.shared.queue().put_state(car, Pending::Forget);
         self.shared.wake.notify_one();
+    }
+
+    /// Sends everything again on the running connection, without dropping it: for a broker that lost its retained
+    /// messages, or devices deleted in Home Assistant. What was sent is forgotten, so each car's next state goes out
+    /// in full (its discovery configs and every value it has), and `online` once more. Returns at once; the caller
+    /// hands every car's newest values over again when [`Mqtt::rediscover_wanted`] says so. Several asks before the
+    /// connection gets to it are one. One more within [`REDISCOVER_GAP`] of the last is refused (`Err` with how long
+    /// to wait): every car in full is a lot of messages, and a second round would start the first one over.
+    pub fn rediscover(&self) -> Result<(), Duration> {
+        {
+            let mut last = self.shared.last_rediscover();
+            let now = std::time::Instant::now();
+            if let Some(at) = *last {
+                let since = now.saturating_duration_since(at);
+                if since < REDISCOVER_GAP {
+                    return Err(REDISCOVER_GAP - since);
+                }
+            }
+            *last = Some(now);
+        }
+        self.shared.rediscover.store(true, Ordering::SeqCst);
+        self.shared.wake.notify_one();
+        self.shared.rediscover_wanted.notify_one();
+        Ok(())
+    }
+
+    /// Notified once after [`Mqtt::rediscover`] (a permit is kept if nobody waits yet): then hand over every car's
+    /// newest values with [`Mqtt::publish_now`], as at start.
+    pub fn rediscover_wanted(&self) -> &Notify {
+        &self.shared.rediscover_wanted
     }
 
     pub fn stats(&self) -> Stats {

@@ -115,6 +115,26 @@ class Mqtt(ServerCase):
         self.assertFalse(net["mqtt"]["enabled"])
         self.assertIsNone(net["mqtt"]["last_used_ms"])
 
+    def test_4b_rediscover(self):
+        """Send to Home Assistant again: ok and recorded while publishing; 409 mqtt_off while off; no body."""
+        was = self.c.get("/api/v1/settings/mqtt")["enabled"]
+        self.put(enabled=False)
+        self.c.error("POST", "/api/v1/settings/mqtt/rediscover", 409, "mqtt_off")
+        self.put(enabled=True)
+        self.c.error("POST", "/api/v1/settings/mqtt/rediscover", 400, "bad_input", body={"car": "c1"})
+        r = self.c.json("POST", "/api/v1/settings/mqtt/rediscover")
+        self.assertTrue(r["ok"])
+        self.assertIsInstance(r["at_ms"], int)
+        audit = self.c.get("/api/v1/audit?limit=10")["items"]
+        self.assertEqual(audit[0]["action"], "mqtt-rediscovered")
+        self.assertEqual(audit[0]["target"], "settings:mqtt")
+        # one more at once: refused with a wait, not recorded
+        self.c.error("POST", "/api/v1/settings/mqtt/rediscover", 429, "throttled")
+        again = self.c.get("/api/v1/audit?limit=10")["items"]
+        self.assertEqual(sum(a["action"] == "mqtt-rediscovered" for a in again),
+                         sum(a["action"] == "mqtt-rediscovered" for a in audit))
+        self.put(enabled=was)
+
     def test_5_network(self):
         net = self.c.get("/api/v1/network")
         out = {x["purpose"]: x for x in net["outbound"]}
@@ -196,6 +216,7 @@ class SomeCarsIntegrations(ServerCase):
         body = {k: v for k, v in before.items() if k not in ("password", "password_set")}
         some.error("PUT", "/api/v1/settings/mqtt", 403, "not_allowed", body=dict(body, host="broker2.example"))
         some.error("POST", "/api/v1/settings/mqtt/test", 403, "not_allowed")
+        some.error("POST", "/api/v1/settings/mqtt/rediscover", 403, "not_allowed")
         self.assertEqual(self.c.get("/api/v1/settings/mqtt"), before)
         self.assertEqual([a for a in self.c.get("/api/v1/audit?limit=200")["items"]
                           if a.get("target") == "settings:mqtt"], audit)
@@ -214,6 +235,7 @@ class WatchIntegrations(ServerCase):
         self.c.error("GET", "/api/v1/settings/mqtt", 403, "not_allowed")
         self.c.error("PUT", "/api/v1/settings/mqtt", 403, "not_allowed", body={})
         self.c.error("POST", "/api/v1/settings/mqtt/test", 403, "not_allowed")
+        self.c.error("POST", "/api/v1/settings/mqtt/rediscover", 403, "not_allowed")
         self.c.error("GET", "/api/v1/network", 403, "not_allowed")
         self.c.error("POST", "/api/v1/network/certificate", 403, "not_allowed", body={"password": "sentry-mate-dev"})
         self.assertIn("connected", self.c.get("/api/v1/settings/mqtt/status"))

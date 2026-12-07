@@ -361,6 +361,7 @@ class Contract(ServerCase):
             ("PUT", "/api/v1/settings/mqtt", lambda: (None, {k: v for k, v in c.get("/api/v1/settings/mqtt").items()
                                                              if k not in ("password", "password_set")}, None)),
             ("POST", "/api/v1/settings/mqtt/test", lambda: (None, None, None)),
+            ("POST", "/api/v1/settings/mqtt/rediscover", lambda: (None, None, None)),
             ("PATCH", "/api/v1/settings", lambda: (None, {"version": c.get("/api/v1/settings")["version"],
                                                           "range": "car"}, None)),
             ("POST", "/api/v1/release/check", lambda: (None, {}, None) if c.json("PATCH", "/api/v1/settings", {
@@ -580,7 +581,8 @@ class Contract(ServerCase):
         for want in ("account-created", "account-removed", "token-created", "token-revoked",
                      "car-picture-changed", "car-picture-removed",
                      "drive-purpose-set", "purpose-rule-created", "trip-saved", "charge-cost-entered", "update-version",
-                     "place-created", "place-changed", "place-deleted", "mqtt-changed", "settings-changed",
+                     "place-created", "place-changed", "place-deleted", "mqtt-changed", "mqtt-rediscovered",
+                     "settings-changed",
                      "car-rebuild", "car-overlap", "import-created", "import-started", "import-discarded",
                      "export-made", "export-removed", "move-code-made", "move-undone", "recovery-key-new",
                      "recovery-key-shown", "recovery-key-saved",

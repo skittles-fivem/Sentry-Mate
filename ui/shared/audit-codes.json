@@ -51,6 +51,7 @@
   {"code":"move-code-made","group":"imports","item":"move"},
   {"code":"move-undone","group":"imports","item":"move"},
   {"code":"mqtt-changed","group":"integrations","item":"settings"},
+  {"code":"mqtt-rediscovered","group":"integrations","item":"settings"},
   {"code":"mqtt-tested","group":"integrations","item":"settings"},
   {"code":"password-changed","group":"accounts","item":"account"},
   {"code":"place-changed","group":"cars","item":"place"},
