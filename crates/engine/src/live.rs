@@ -61,6 +61,9 @@ use std::time::{Duration, Instant};
 const LINGER: Duration = Duration::from_secs(3);
 /// A thread waiting for more looks this often whether the engine is stopping or gone.
 const LOOK_EVERY: Duration = Duration::from_millis(100);
+/// A lane waiting for its car's live merge or send to go first ([`Live::wait_not_busy`]) looks this often at what
+/// does not wake it (other work waiting for the car as live work does, the engine stopping).
+const LANE_LOOK_EVERY: Duration = Duration::from_millis(50);
 
 /// How long a read of a car's store for its Now on the live stream or a page waits for other work that holds the
 /// store (a long build writing or reading it): past it, what the read last gave is used, or nothing
@@ -613,9 +616,14 @@ pub(crate) struct Live {
     pub(crate) decode_limit: AtomicU64,
     pub(crate) decode_pause_ms: AtomicU64,
     /// Per car, the live merges and sends of its Now (and pages' reads of it) that wait now for its store or its Now
-    /// lock, or read the store ([`Live::waiting_on_car`]): the car's lane begins no run or hold meanwhile
-    /// ([`Engine::live_busy`]).
+    /// lock, or read the store ([`Live::waiting_on_car`]): the car's lane begins no run meanwhile
+    /// ([`Live::wait_not_busy`]).
     waiting_on: Mutex<HashMap<CarId, usize>>,
+    /// Woken as a car's last such wait ends ([`Live::waiting_on`]), while a lane waits for one
+    /// ([`Live::lanes_waiting`]).
+    waiting_on_ended: Condvar,
+    /// The cars' lanes waiting now for their car's live merge or send to go first ([`Live::wait_not_busy`]).
+    pub(crate) lanes_waiting: std::sync::atomic::AtomicUsize,
 }
 
 /// A live merge's or send's wait for (or read of) the car's store or Now lock, counted while it lasts
@@ -629,6 +637,10 @@ impl Drop for WaitingOn<'_> {
             *n = n.saturating_sub(1);
             if *n == 0 {
                 m.remove(&self.1);
+                drop(m);
+                if self.0.lanes_waiting.load(Ordering::SeqCst) > 0 {
+                    self.0.waiting_on_ended.notify_all();
+                }
             }
         }
     }
@@ -727,6 +739,44 @@ impl Live {
     pub(crate) fn waiting_on_car(&self, car: CarId) -> WaitingOn<'_> {
         *lock(&self.waiting_on).entry(car).or_default() += 1;
         WaitingOn(self, car)
+    }
+
+    /// Waits until no live merge or send of the car (nor a page's read of its Now) waits for its store or Now lock
+    /// ([`Live::waiting_on`]), nor `also()` says to wait, or until `until` passes or `stop()` says so: woken at once as
+    /// the last of those waits ends, `also` and `stop` looked at every [`LANE_LOOK_EVERY`]. Whether it waited at all.
+    pub(crate) fn wait_not_busy(
+        &self,
+        car: CarId,
+        until: Instant,
+        also: impl Fn() -> bool,
+        stop: impl Fn() -> bool,
+    ) -> bool {
+        struct Counted<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Counted<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.lanes_waiting.fetch_add(1, Ordering::SeqCst);
+        let _counted = Counted(&self.lanes_waiting);
+        let mut waited = false;
+        let mut m = lock(&self.waiting_on);
+        loop {
+            let busy = m.get(&car).is_some_and(|n| *n > 0);
+            if !busy && !also() {
+                return waited;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() || stop() {
+                return waited;
+            }
+            waited = true;
+            m = self
+                .waiting_on_ended
+                .wait_timeout(m, left.min(LANE_LOOK_EVERY))
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
     }
 
     /// A read of the car's store (`f`) made outside [`Engine::live_read`], with nothing kept of it: on a thread that
@@ -1106,12 +1156,6 @@ impl Engine {
     #[doc(hidden)]
     pub fn live_decode_held_for_tests(&self) -> DecodeHeldForTests<'_> {
         DecodeHeldForTests { _slot: self.inner.live.decode_slot() }
-    }
-
-    /// Whether a live merge or send of the car's Now (or a page's read of it) waits now for the car's store or its
-    /// Now lock, or reads the store ([`Live::waiting_on`]): the car's lane lets it go first ([`crate::lane`]).
-    pub(crate) fn live_busy(&self, car: CarId) -> bool {
-        lock(&self.inner.live.waiting_on).get(&car).is_some_and(|n| *n > 0)
     }
 
     /// How quickly new data reached the live stream.

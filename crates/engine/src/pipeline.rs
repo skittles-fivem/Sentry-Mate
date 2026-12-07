@@ -1150,7 +1150,7 @@ impl Engine {
                 let l = self.now_lock(car);
                 let waited = Instant::now();
                 // (a live merge waiting for the Now lock: the car's lane, which takes it under the car's lock, begins
-                // no hold meanwhile, [`Engine::live_busy`])
+                // no run meanwhile, [`crate::live::Live::wait_not_busy`])
                 let waiting = live.then(|| self.inner.live.waiting_on_car(car));
                 let _now = lock(&l);
                 drop(waiting);

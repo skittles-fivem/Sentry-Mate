@@ -208,6 +208,9 @@ pub struct Options {
     /// shorter window had the deck's LIVE come and go. A feed turned off is let go at once
     /// ([`Engine::live_can_close`]), not after this.
     pub live_deck_fresh_ms: u64,
+    /// Runs of the cars' lanes of new logs going at once at most ([`lane`]'s places; 2 at least): by default half the
+    /// machine's cores, the rest left to the live merges and sends and the pages.
+    pub lane_runs: usize,
 }
 
 impl Default for Options {
@@ -237,6 +240,7 @@ impl Default for Options {
             live_now_every_ms: 5_000,
             live_now_fresh_ms: 10_000,
             live_deck_fresh_ms: 15_000,
+            lane_runs: (cores / 2).max(2),
         }
     }
 }
@@ -962,7 +966,7 @@ impl Engine {
                 rx: Mutex::new(Some(rx)),
                 car_locks: Mutex::new(HashMap::new()),
                 car_waiting: Mutex::new(HashMap::new()),
-                lanes: lane::Lanes::default(),
+                lanes: lane::Lanes::with_runs(opts.lane_runs),
                 now_locks: Mutex::new(HashMap::new()),
                 live: live::Live::default(),
                 live_can: live_can::LiveCan::default(),
