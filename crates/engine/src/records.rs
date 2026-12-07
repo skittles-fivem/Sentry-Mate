@@ -452,43 +452,167 @@ pub(crate) fn day(db: &Db, car: CarId, d: u32) -> Result<DayRec> {
 /// reading a day of the car, for its live inputs or a GPS fit, while the full rebuild read the same day), so that
 /// each of the rebuild's logs read its day before into a [`DayRec`] again.
 struct DayCache {
-    kept: Vec<(usize, String, Vec<u8>, std::sync::Arc<DayRec>)>,
+    /// By data folder and key.
+    kept: BTreeMap<(usize, String), DayKept>,
+    /// The keys by when each was last used, the least recently used first.
+    used: BTreeMap<u64, (usize, String)>,
+    tick: u64,
+    /// What the records kept cost, as [`day_cost`] counts it.
+    bytes: usize,
 }
 
-/// Day records kept at most (a window's days and the newest days, of the cars being worked on).
-const DAYS_KEPT: usize = 24;
+/// A day record kept: the stored bytes, the record they read as, and when it was last used.
+type DayKept = (Vec<u8>, std::sync::Arc<DayRec>, u64);
 
-static DAY_CACHE: std::sync::Mutex<DayCache> = std::sync::Mutex::new(DayCache { kept: Vec::new() });
+/// What day records may cost at most, together ([`day_cost`]): the newest days of a few hundred cars (the lists over
+/// the cars read each car's newest days, and the live inputs and windows of the cars worked on read theirs), so
+/// that a list over every car neither reads each one into a [`DayRec`] again nor puts out the days being worked on.
+const DAYS_KEPT_BYTES: usize = 32 << 20;
+
+/// What a day record costs kept: its stored bytes, and [`DAY_READ_TIMES`] as much for the record they read as.
+fn day_cost(key: &str, bytes: &[u8]) -> usize {
+    key.len() + (1 + DAY_READ_TIMES) * bytes.len()
+}
+
+/// About how many times its stored bytes a day record read into a [`DayRec`] costs in memory (a map of entries, each
+/// with several strings of its own, every one its own allocation): counted high, so that the bound holds.
+const DAY_READ_TIMES: usize = 4;
+
+impl DayCache {
+    /// The record kept of `key` in data folder `kv`, when it was read of these `bytes` (marked used now).
+    fn hit(&mut self, kv: usize, key: &str, bytes: &[u8]) -> Option<std::sync::Arc<DayRec>> {
+        let at = (kv, key.to_string());
+        let (b, rec, used) = self.kept.get_mut(&at)?;
+        if b.as_slice() != bytes {
+            return None;
+        }
+        let rec = rec.clone();
+        self.tick += 1;
+        let was = std::mem::replace(used, self.tick);
+        self.used.remove(&was);
+        self.used.insert(self.tick, at);
+        Some(rec)
+    }
+
+    /// Keeps `rec`, read of (or written as) `bytes`, for `key` of data folder `kv` (one record per key and data
+    /// folder: an older one of the same key goes), the least recently used going once past [`DAYS_KEPT_BYTES`]
+    /// (the newest is kept whatever it costs). The records that went are given back, to be let go of once the
+    /// cache is no longer locked (a big record takes a while to free).
+    #[must_use]
+    fn keep(&mut self, kv: usize, key: String, bytes: Vec<u8>, rec: std::sync::Arc<DayRec>) -> Vec<DayKept> {
+        let cost = day_cost(&key, &bytes);
+        self.tick += 1;
+        let at = (kv, key);
+        let mut gone = Vec::new();
+        if let Some(was) = self.kept.insert(at.clone(), (bytes, rec, self.tick)) {
+            self.used.remove(&was.2);
+            self.bytes -= day_cost(&at.1, &was.0);
+            gone.push(was);
+        }
+        self.used.insert(self.tick, at);
+        self.bytes += cost;
+        while self.bytes > DAYS_KEPT_BYTES && self.kept.len() > 1 {
+            let Some((_, oldest)) = self.used.pop_first() else { break };
+            if let Some(was) = self.kept.remove(&oldest) {
+                self.bytes -= day_cost(&oldest.1, &was.0);
+                gone.push(was);
+            }
+        }
+        gone
+    }
+}
+
+static DAY_CACHE: std::sync::Mutex<DayCache> =
+    std::sync::Mutex::new(DayCache { kept: BTreeMap::new(), used: BTreeMap::new(), tick: 0, bytes: 0 });
 
 /// [`day`] to read from only (not copied).
 pub(crate) fn day_shared(db: &Db, car: CarId, d: u32) -> Result<std::sync::Arc<DayRec>> {
+    day_stored(db, car, d)?.read(db)
+}
+
+/// A day's record as stored, its bytes read from the db but not yet read into a [`DayRec`] ([`day_stored`]).
+pub(crate) struct DayStored {
+    key: String,
+    is: Stored,
+}
+
+enum Stored {
+    /// Held in memory ([`Hold`]): no stored bytes stand for it.
+    Held(std::sync::Arc<DayRec>),
+    Absent,
+    Bytes(Vec<u8>),
+}
+
+/// What a day's record is stored as: nothing, or bytes of this length and SHA-256. The same stamp is the same
+/// record, whatever wrote it and whether or not it is still kept read in memory ([`DAY_CACHE`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DayStamp {
+    Absent,
+    Bytes(usize, [u8; 32]),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Day records read into a [`DayRec`] on this thread (not found kept read: [`DAY_CACHE`]).
+    pub(crate) static DAYS_READ_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Forgets the day's record kept read in memory, if it is ([`DAY_CACHE`]), as many other reads would put it out.
+#[cfg(test)]
+pub(crate) fn forget_kept_day(db: &Db, car: CarId, d: u32) {
+    let at = (kv_of(db), format!("car/{car}/day/{d}"));
+    let mut c = DAY_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((b, _, used)) = c.kept.remove(&at) {
+        c.used.remove(&used);
+        c.bytes -= day_cost(&at.1, &b);
+    }
+}
+
+/// A day's record of the car as stored ([`DayStored::read`] reads it as [`day_shared`] does).
+pub(crate) fn day_stored(db: &Db, car: CarId, d: u32) -> Result<DayStored> {
     let key = format!("car/{car}/day/{d}");
     if let Some(r) = held_get::<DayRec>(db, &key) {
-        return Ok(r.unwrap_or_default());
+        return Ok(DayStored { key, is: Stored::Held(r.unwrap_or_default()) });
     }
-    let Some(bytes) = db.kv().get(NS, &key)? else { return Ok(std::sync::Arc::new(DayRec::default())) };
-    let kv = kv_of(db);
-    {
-        let mut c = DAY_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(i) = c.kept.iter().position(|(f, k, b, _)| *f == kv && *k == key && *b == bytes) {
-            // the most recently used last
-            let hit = c.kept.remove(i);
-            let rec = hit.3.clone();
-            c.kept.push(hit);
-            return Ok(rec);
+    let is = match db.kv().get(NS, &key)? {
+        Some(bytes) => Stored::Bytes(bytes),
+        None => Stored::Absent,
+    };
+    Ok(DayStored { key, is })
+}
+
+impl DayStored {
+    /// What the record is stored as. `None` while it is held in memory (it has no stored bytes yet).
+    pub(crate) fn stamp(&self) -> Option<DayStamp> {
+        use sha2::Digest;
+        match &self.is {
+            Stored::Held(_) => None,
+            Stored::Absent => Some(DayStamp::Absent),
+            Stored::Bytes(b) => Some(DayStamp::Bytes(b.len(), sha2::Sha256::digest(b).into())),
         }
     }
-    let rec: DayRec = serde_json::from_slice(&bytes).map_err(|e| crate::Error::Damaged(format!("{key}: {e}")))?;
-    let rec = std::sync::Arc::new(rec);
-    let mut c = DAY_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    // one record per key and data folder is enough: an older reading of the same key goes first
-    if let Some(i) = c.kept.iter().position(|(f, k, _, _)| *f == kv && *k == key) {
-        c.kept.remove(i);
-    } else if c.kept.len() >= DAYS_KEPT {
-        c.kept.remove(0);
+
+    /// The record (kept read in memory: [`DAY_CACHE`]).
+    pub(crate) fn read(self, db: &Db) -> Result<std::sync::Arc<DayRec>> {
+        let key = self.key;
+        let bytes = match self.is {
+            Stored::Held(r) => return Ok(r),
+            Stored::Absent => return Ok(std::sync::Arc::new(DayRec::default())),
+            Stored::Bytes(b) => b,
+        };
+        let kv = kv_of(db);
+        if let Some(rec) = DAY_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).hit(kv, &key, &bytes) {
+            return Ok(rec);
+        }
+        let rec: DayRec = serde_json::from_slice(&bytes).map_err(|e| crate::Error::Damaged(format!("{key}: {e}")))?;
+        #[cfg(test)]
+        DAYS_READ_HERE.set(DAYS_READ_HERE.get() + 1);
+        let rec = std::sync::Arc::new(rec);
+        let gone =
+            DAY_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keep(kv, key, bytes, rec.clone());
+        drop(gone);
+        Ok(rec)
     }
-    c.kept.push((kv, key, bytes, rec.clone()));
-    Ok(rec)
 }
 
 pub(crate) fn put_day(db: &Db, car: CarId, d: u32, rec: &DayRec) -> Result<()> {
@@ -534,14 +658,8 @@ fn write_day(db: &Db, key: &str, rec: &DayRec) -> Result<()> {
     // the record as written is what reading these bytes gives (`a_day_record_reads_back_as_it_was_written`): kept,
     // so the next read of the day (the log's window, the next log) does not read it into a DayRec again
     let rec = std::sync::Arc::new(rec.clone());
-    let kv = kv_of(db);
-    let mut c = DAY_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(i) = c.kept.iter().position(|(f, k, _, _)| *f == kv && *k == key) {
-        c.kept.remove(i);
-    } else if c.kept.len() >= DAYS_KEPT {
-        c.kept.remove(0);
-    }
-    c.kept.push((kv, key, bytes, rec));
+    let gone = DAY_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keep(kv_of(db), key, bytes, rec);
+    drop(gone);
     Ok(())
 }
 
@@ -655,7 +773,7 @@ fn holding<'h>(h: &'h mut [Held], kv: usize, key: &str) -> Option<&'h mut BTreeM
     h.iter_mut().find(|x| x.kv == kv).filter(|x| x.car.is_none_or(|c| of_car(c, key))).map(|x| &mut x.vals)
 }
 
-fn kv_of(db: &Db) -> usize {
+pub(crate) fn kv_of(db: &Db) -> usize {
     std::ptr::from_ref(db.kv()) as usize
 }
 
@@ -1735,6 +1853,53 @@ mod tests {
         }
         assert_eq!(get::<BTreeMap<String, u64>>(&db, NS, &format!("car/{car}/now_at")).unwrap(), Some(new_at));
         assert_eq!(now_from(&db, car).unwrap(), new_from);
+    }
+
+    /// The day records kept are bounded by what they cost, not by how many: the newest days of hundreds of cars stay
+    /// (a list over every car read each one into a record again when only 24 were kept), a record of other bytes is
+    /// read again, and the least recently used go first once past the bound.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn day_records_kept_are_bounded_by_what_they_cost() {
+        let mut c = DayCache { kept: BTreeMap::new(), used: BTreeMap::new(), tick: 0, bytes: 0 };
+        let rec = || std::sync::Arc::new(DayRec::default());
+        let counted = |c: &DayCache| c.kept.iter().map(|((_, k), (b, _, _))| day_cost(k, b)).sum::<usize>();
+        for car in 0..300 {
+            assert!(c.keep(1, format!("car/{car}/day/20454"), vec![b'x'; 1000], rec()).is_empty());
+        }
+        assert_eq!(c.kept.len(), 300);
+        assert!(c.hit(1, "car/0/day/20454", &[b'x'; 1000]).is_some());
+        assert!(c.hit(1, "car/1/day/20454", &[b'y'; 1000]).is_none(), "other bytes are read again");
+        assert!(c.hit(2, "car/1/day/20454", &[b'x'; 1000]).is_none(), "another data folder's");
+        // the same key again: one record of it, its cost counted once
+        let again = rec();
+        assert_eq!(
+            c.keep(1, "car/5/day/20454".into(), vec![b'z'; 10], again.clone()).len(),
+            1,
+            "the older one given back"
+        );
+        assert_eq!(c.kept.len(), 300);
+        assert!(std::sync::Arc::ptr_eq(&c.hit(1, "car/5/day/20454", b"zzzzzzzzzz").unwrap(), &again));
+        assert_eq!(c.bytes, counted(&c));
+        // big days, about 150 small ones short of the bound together, put the least recently used out (car 0 was
+        // used last of the small ones but car 5: it outlives car 1), and the cost stays under the bound
+        let small = day_cost("car/100/day/20454", &[b'x'; 1000]);
+        let big = (DAYS_KEPT_BYTES - 150 * small) / (3 * (1 + DAY_READ_TIMES));
+        let mut gone = 0;
+        for d in 0..3 {
+            gone += c.keep(1, format!("car/900/day/{d}"), vec![b'b'; big], rec()).len();
+        }
+        assert_eq!(c.kept.len(), 303 - gone);
+        assert!(c.kept.len() > 100, "{}", c.kept.len());
+        assert!(c.bytes <= DAYS_KEPT_BYTES && c.bytes == counted(&c), "{} of {DAYS_KEPT_BYTES}", c.bytes);
+        assert!(c.hit(1, "car/1/day/20454", &[b'x'; 1000]).is_none());
+        assert!(c.hit(1, "car/0/day/20454", &[b'x'; 1000]).is_some());
+        assert_eq!(c.kept.len(), c.used.len());
+        // one record past the bound alone is still kept (the newest)
+        let left = c.kept.len();
+        assert_eq!(c.keep(1, "car/901/day/0".into(), vec![b'b'; DAYS_KEPT_BYTES], rec()).len(), left);
+        assert_eq!(c.kept.len(), 1);
+        assert!(c.hit(1, "car/901/day/0", &vec![b'b'; DAYS_KEPT_BYTES]).is_some());
     }
 
     /// Why a log was left out, by what its check and its decoding said; the counts follow a log that is worked on

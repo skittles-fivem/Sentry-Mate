@@ -98,9 +98,36 @@ pub struct Noted {
 
 /// The newest log of the car whose check has been done (not waiting): its start, what the check said and why. Read
 /// from the newest day that has one (the db's small key/value records, not the car's store).
-fn last_judged(e: &Engine, car: CarId, meta: &records::CarMeta) -> QResult<Option<(u64, String, Option<String>)>> {
-    for &d in meta.days.iter().rev() {
-        let rec = records::day_shared(e.db(), car, d)?;
+///
+/// What a car's newest days gave is kept ([`JUDGED`]), with what each day's record was stored as then (its bytes'
+/// length and SHA-256, [`records::DayStamp`]): a day whose stored bytes are the same is neither read into a record
+/// nor looked through again, whether or not its record is still kept read in memory (other bytes, by any writer, or
+/// another day, are looked through again; so is a day held in memory and not yet written, every time).
+fn last_judged(e: &Engine, car: CarId, meta: &records::CarMeta) -> QResult<Option<Judged>> {
+    let at = (records::kv_of(e.db()), car);
+    let memo = crate::lock(&JUDGED).get(&at).cloned();
+    // the days read, newest first, while they are the ones the memo was made of (each one before its last held no
+    // judged log, so it is not looked through again)
+    let mut same = memo.as_ref();
+    let mut walked: Vec<(u32, Option<records::DayStamp>)> = Vec::new();
+    let mut found = None;
+    for (i, &d) in meta.days.iter().rev().enumerate() {
+        let stored = records::day_stored(e.db(), car, d)?;
+        let stamp = stored.stamp();
+        walked.push((d, stamp));
+        if let Some(m) = same
+            && stamp.is_some()
+            && m.days.get(i) == Some(&(d, stamp))
+        {
+            if i + 1 == m.days.len()
+                && let Some(j) = &m.judged
+            {
+                return Ok(Some(j.clone()));
+            }
+            continue;
+        }
+        same = None;
+        let rec = stored.read(e.db())?;
         let newest = rec
             .logs
             .iter()
@@ -108,11 +135,36 @@ fn last_judged(e: &Engine, car: CarId, meta: &records::CarMeta) -> QResult<Optio
             .filter_map(|(n, en)| records::name_start_ms(n).map(|t| (t, n, en)))
             .max_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)));
         if let Some((t, _, en)) = newest {
-            return Ok(Some((t, en.status.clone(), en.reason.clone())));
+            found = Some((t, en.status.clone(), en.reason.clone()));
+            break;
         }
     }
-    Ok(None)
+    let mut kept = crate::lock(&JUDGED);
+    if kept.len() >= JUDGED_KEPT && !kept.contains_key(&at) {
+        kept.clear();
+    }
+    kept.insert(at, JudgedMemo { days: walked, judged: found.clone() });
+    Ok(found)
 }
+
+/// A log's start, what its check said and why ([`last_judged`]).
+type Judged = (u64, String, Option<String>);
+
+/// What [`last_judged`] gave of a car: the days it read, newest first, each with what its record was stored as
+/// (`None`: held in memory, never taken as the same again), and the newest judged log, of the last of those days
+/// (`None`: none of them has one).
+#[derive(Clone)]
+struct JudgedMemo {
+    days: Vec<(u32, Option<records::DayStamp>)>,
+    judged: Option<Judged>,
+}
+
+/// [`JudgedMemo`]s by data folder (its key/value store's address) and car.
+static JUDGED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(usize, CarId), JudgedMemo>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Cars kept in [`JUDGED`] at most (all are forgotten at once past it).
+const JUDGED_KEPT: usize = 8192;
 
 /// What a car's people should look at (`stopped_mid_drive`, `stopped_mid_charge`, `upload_silence`, `trust_failed`,
 /// `low_battery`), from its fleet entry and its log records. `upload_silence` and `trust_failed` follow the rules of
@@ -124,9 +176,14 @@ fn last_judged(e: &Engine, car: CarId, meta: &records::CarMeta) -> QResult<Optio
 /// recommended_kpa, source }` for the lowest, the placard's read from the car's build as kept ([`BuildRead::Kept`]:
 /// nothing decoded or written here). Not said yet: `door_open_asleep` (the Now keeps no doors).
 pub fn attention_of(e: &Engine, x: &FleetEntry, meta: &records::CarMeta, now: u64) -> QResult<Vec<Noted>> {
+    attention_with(e, x, meta, &owner(e, x.car.id)?, now)
+}
+
+/// [`attention_of`] with the car's owner record `o` as read (by the list, once for the car).
+fn attention_with(e: &Engine, x: &FleetEntry, meta: &records::CarMeta, o: &Owner, now: u64) -> QResult<Vec<Noted>> {
     let mut out = Vec::new();
     // a sold car is not watched any more
-    if owner(e, x.car.id)?.sold {
+    if o.sold {
         return Ok(out);
     }
     if let Some(n) = &x.summary.now {
@@ -139,7 +196,9 @@ pub fn attention_of(e: &Engine, x: &FleetEntry, meta: &records::CarMeta, now: u6
         }
     }
     if let Some(n) = &x.summary.now
-        && let Some(t) = super::now::tyres_judged(e, x.car.id, &n.sample, BuildRead::Kept)?
+        && let Some(t) = super::now::tyres_judged_by(&n.sample, BuildRead::Kept, |can| {
+            tyre_recommended_of(e, x.car.id, o, Some(meta), can, BuildRead::Kept)
+        })?
         && let Some(i) = t.lowest_low()
     {
         out.push(Noted {
@@ -294,10 +353,14 @@ fn cars_of(
     needle: Option<String>,
 ) -> QResult<List<CarItem>> {
     let mut items: Vec<CarItem> = Vec::with_capacity(all.len());
+    // (each car's owner record read once: the page's cars use it again)
+    let mut owners: std::collections::HashMap<CarId, Owner> = std::collections::HashMap::with_capacity(all.len());
     for x in all {
         next_car(e, x.car.id)?;
         let mut i = item(e, x, now);
-        typed_over(&mut i, &owner(e, x.car.id)?);
+        let o = owner(e, x.car.id)?;
+        typed_over(&mut i, &o);
+        owners.insert(x.car.id, o);
         items.push(i);
     }
     let items: Vec<CarItem> = items
@@ -319,8 +382,10 @@ fn cars_of(
     let mut page = cars_sorted(items, q, sort, &sig, paging, cheap_total)?;
     for i in &mut page.items {
         next_car(e, i.id.0)?;
-        if let Some(x) = all.iter().find(|x| x.car.id == i.id.0) {
-            fill_page(e, x, i, now)?;
+        if let Some(x) = all.iter().find(|x| x.car.id == i.id.0)
+            && let Some(o) = owners.get(&x.car.id)
+        {
+            fill_page(e, x, o, i, now)?;
         }
     }
     Ok(page)
@@ -444,23 +509,84 @@ pub struct Attention {
     pub detail: serde_json::Value,
 }
 
+/// Cars from which the attention list's loop over them is shared out ([`ATTENTION_PARTS`]).
+const ATTENTION_SPLIT_FROM: usize = 32;
+/// Threads the attention list's loop over many cars is shared out to (each car's reads are its own).
+const ATTENTION_PARTS: usize = 4;
+
+/// Attention lists shared out to threads at once at most ([`attention_items`]: another one past these is worked out
+/// on its own thread, so that many lists at once do not start threads without end).
+const ATTENTION_SPLITS_AT_ONCE: usize = 2;
+
+/// Attention lists being shared out to threads now ([`ATTENTION_SPLITS_AT_ONCE`]).
+static ATTENTION_SPLITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The attention items of the cars `all`, in their order: from [`ATTENTION_SPLIT_FROM`] cars on (while fewer than
+/// [`ATTENTION_SPLITS_AT_ONCE`] other lists are), worked out by [`ATTENTION_PARTS`] threads ([`in_parts`]).
+fn attention_items(e: &Engine, all: &[FleetEntry], now: u64) -> QResult<Vec<Attention>> {
+    use std::sync::atomic::Ordering;
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            ATTENTION_SPLITS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    let one = || crate::live::live_reads(|| attention_part(e, all, now)).0;
+    if all.len() < ATTENTION_SPLIT_FROM {
+        return one();
+    }
+    let _done = Done;
+    if ATTENTION_SPLITS.fetch_add(1, Ordering::Relaxed) >= ATTENTION_SPLITS_AT_ONCE {
+        return one();
+    }
+    in_parts(all, ATTENTION_PARTS, |part| attention_part(e, part, now))
+}
+
+/// What `f` gives of `all` in `parts` parts, each worked out on its own thread over its part in order, under the
+/// request's cancel flag and as the list's reads ([`crate::live::live_reads`], what they gave noted for this thread
+/// as well), and put back together in the order of `all` (the first part's error is the one said, as one thread
+/// would have met it first).
+fn in_parts<X: Sync, T: Send>(all: &[X], parts: usize, f: impl Fn(&[X]) -> QResult<Vec<T>> + Sync) -> QResult<Vec<T>> {
+    let flag = super::decoding::flag();
+    let f = &f;
+    let done: Vec<_> = std::thread::scope(|s| {
+        let running: Vec<_> = all
+            .chunks(all.len().div_ceil(parts.max(1)).max(1))
+            .map(|part| {
+                let flag = flag.clone();
+                s.spawn(move || super::decoding::carried(flag, || crate::live::live_reads_blanks(|| f(part))))
+            })
+            .collect();
+        running.into_iter().map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).collect()
+    });
+    // (the parts after an error's are not noted: one thread would not have come to them)
+    let mut items = Vec::new();
+    for (r, kept, blanks) in done {
+        crate::live::reads_made_for_this_thread(kept, blanks);
+        items.extend(r?);
+    }
+    Ok(items)
+}
+
+/// The attention items of the cars `part`, in order (as the list reads them: no car's store waited for long).
+fn attention_part(e: &Engine, part: &[FleetEntry], now: u64) -> QResult<Vec<Attention>> {
+    let mut items = Vec::new();
+    for x in part {
+        next_car(e, x.car.id)?;
+        let meta = records::meta(e.db(), x.car.id)?;
+        for a in attention_of(e, x, &meta, now)? {
+            items.push(Attention { car: CarRef(x.car.id), code: a.code, since_ms: a.since_ms, detail: a.detail });
+        }
+    }
+    Ok(items)
+}
+
 /// `/fleet/attention`.
 pub fn attention(e: &Engine, visible: &[CarId], paging: &Paging) -> QResult<List<Attention>> {
     let now = now_ms();
     let all = entries(e, visible)?;
     // (as the list of cars: no car's store waited for long, no build decoded or written, [`attention_of`])
-    let items = crate::live::live_reads(|| -> QResult<Vec<Attention>> {
-        let mut items = Vec::new();
-        for x in &all {
-            next_car(e, x.car.id)?;
-            let meta = records::meta(e.db(), x.car.id)?;
-            for a in attention_of(e, x, &meta, now)? {
-                items.push(Attention { car: CarRef(x.car.id), code: a.code, since_ms: a.since_ms, detail: a.detail });
-            }
-        }
-        Ok(items)
-    })
-    .0?;
+    let items = attention_items(e, &all, now)?;
     paginate(
         items,
         |a| (a.since_ms.unwrap_or(0) as f64, format!("{}:{}", a.car.0, a.code)),
@@ -633,11 +759,11 @@ fn put_owner(e: &Engine, car: CarId, o: &Owner) -> QResult<()> {
 /// What the cars of one page add to their list item, from the db's small per-car records (no car store is opened,
 /// but for a car with no key, no token and no history of its own, whose import is read waiting no longer than a Now's
 /// read, [`attention_of`]): when their newest state began, when their newest log arrived, and their attention codes.
-fn fill_page(e: &Engine, x: &FleetEntry, i: &mut CarItem, now: u64) -> QResult<()> {
+fn fill_page(e: &Engine, x: &FleetEntry, o: &Owner, i: &mut CarItem, now: u64) -> QResult<()> {
     let meta = records::meta(e.db(), i.id.0)?;
     i.now.since_ms = meta.state_since_ms;
     i.now.received_ms = super::now::received_of(e, &x.car, &meta);
-    i.attention = attention_of(e, x, &meta, now)?.into_iter().map(|a| a.code).collect();
+    i.attention = attention_with(e, x, &meta, o, now)?.into_iter().map(|a| a.code).collect();
     Ok(())
 }
 
@@ -765,7 +891,19 @@ pub(crate) fn tyre_recommended(
     can: [Option<f64>; 2],
     read: BuildRead,
 ) -> QResult<Option<TyreRecommended>> {
-    let o = owner(e, car)?;
+    tyre_recommended_of(e, car, &owner(e, car)?, None, can, read)
+}
+
+/// [`tyre_recommended`] with the car's owner record `o` as read, and its meta record `meta` when read too (the build
+/// as kept is read of the days it names: [`super::vehicle::can_build_kept_of`]).
+fn tyre_recommended_of(
+    e: &Engine,
+    car: CarId,
+    o: &Owner,
+    meta: Option<&records::CarMeta>,
+    can: [Option<f64>; 2],
+    read: BuildRead,
+) -> QResult<Option<TyreRecommended>> {
     let typed = |k: &str| o.config.get(k).and_then(serde_json::Value::as_f64).filter(|x| x.is_finite() && *x > 0.0);
     if let (f, r) = (typed("tyre_pressure_front_kpa"), typed("tyre_pressure_rear_kpa"))
         && let Some(front) = f.or(r)
@@ -792,7 +930,10 @@ pub(crate) fn tyre_recommended(
         }));
     }
     let c = car_of(e, car)?;
-    let v = vehicle_as(e, &c, &o, read)?;
+    let v = match (read, meta) {
+        (BuildRead::Kept, Some(m)) => vehicle_from(e, &c, o, super::vehicle::can_build_kept_of(e, &c, m)?)?,
+        _ => vehicle_as(e, &c, o, read)?,
+    };
     Ok(model::vehicle::placard_pressure(&v).map(|p| TyreRecommended {
         front_kpa: p.front_kpa,
         rear_kpa: p.rear_kpa,
@@ -935,7 +1076,7 @@ pub fn car(e: &Engine, car: CarId) -> QResult<CarDetail> {
     if let Some(t) = shown_trim(&vehicle) {
         it.trim = Some(t);
     }
-    fill_page(e, &x, &mut it, now_ms())?;
+    fill_page(e, &x, &o, &mut it, now_ms())?;
     let picture = o.picture.as_ref().map(PictureMeta::info);
     Ok(CarDetail { item: it, config, vehicle, version: o.car_changes + 1, created_ms: c.created_ms, picture })
 }
@@ -1932,6 +2073,81 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use serde_json::json;
+
+    /// The newest judged log of a car is kept by what its days are stored as, not by the record read of them still
+    /// being kept in memory: a day put out of the day records kept (as a list over hundreds of cars with big days
+    /// does) is not read into a record again while its bytes are the same, and other bytes are.
+    #[test]
+    fn the_newest_judged_log_is_kept_by_its_days_stored_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = std::sync::Arc::new(v);
+        let store = ingest::Store::new(data.join("can"), v.clone());
+        let e = Engine::new(db::Db::open(&data, v, db::Options::default()).unwrap(), store, crate::Options::default());
+        let (car, d): (CarId, u32) = (7, 20454);
+        let put = |status: &str| {
+            let mut rec = records::DayRec::default();
+            for (n, s) in [(100, status), (101, "waiting")] {
+                let entry = records::LogEntry {
+                    key: "0dd1000000a4".into(),
+                    outcome: records::Outcome::Hole { from_ms: 0, to_ms: 1, reason: "failed_check".into() },
+                    profile: "tesla-3y".into(),
+                    rules: 1,
+                    usable: s != "failed",
+                    status: s.into(),
+                    reason: (s == "failed").then(|| "made-up bad signature".into()),
+                    done_ms: 1,
+                    internal_gps: None,
+                };
+                rec.logs.insert(format!("0dd1000000a4_20260101T0{}0000Z_{n}.log.xz", n - 92), entry);
+            }
+            e.db().kv().put("engine", &format!("car/{car}/day/{d}"), &serde_json::to_vec(&rec).unwrap()).unwrap();
+        };
+        let meta = records::CarMeta { days: [d].into(), ..records::CarMeta::default() };
+        let read = || records::DAYS_READ_HERE.get();
+        put("failed");
+        let first = last_judged(&e, car, &meta).unwrap();
+        assert_eq!(first.as_ref().map(|j| j.1.as_str()), Some("failed"));
+        let n = read();
+        records::forget_kept_day(e.db(), car, d);
+        assert_eq!(last_judged(&e, car, &meta).unwrap(), first);
+        assert_eq!(read(), n, "not read into a record again");
+        // other bytes: read again, and what they say
+        put("verified");
+        records::forget_kept_day(e.db(), car, d);
+        assert_eq!(last_judged(&e, car, &meta).unwrap().map(|j| j.1), Some("verified".to_string()));
+        assert_eq!(read(), n + 1);
+    }
+
+    /// A loop shared out to threads gives its items in the order of what it loops over, not in the order the parts
+    /// end in (the first part ends last here), and the first part's error, not the first to happen.
+    #[test]
+    fn parts_put_back_in_order() {
+        let all: Vec<usize> = (0..40).collect();
+        let slow_first = |part: &[usize]| -> QResult<Vec<(usize, usize)>> {
+            if part.first() == Some(&0) {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Ok(part.iter().flat_map(|&i| [(i, 0), (i, 1)]).collect())
+        };
+        let want: Vec<(usize, usize)> = all.iter().flat_map(|&i| [(i, 0), (i, 1)]).collect();
+        assert_eq!(in_parts(&all, 4, slow_first).unwrap(), want);
+        assert_eq!(in_parts(&all[..3], 4, slow_first).unwrap(), want[..6]);
+        assert!(in_parts(&all[..0], 4, slow_first).unwrap().is_empty());
+        let errs = |part: &[usize]| -> QResult<Vec<usize>> {
+            match part.first() {
+                Some(10) => {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    Err(QueryError::NotFound("second"))
+                }
+                Some(20) => Err(QueryError::NotFound("third")),
+                _ => Ok(part.to_vec()),
+            }
+        };
+        assert!(matches!(in_parts(&all, 4, errs), Err(QueryError::NotFound("second"))));
+    }
 
     #[test]
     fn software_versions_and_dates() {

@@ -350,6 +350,19 @@ pub(crate) fn live_reads_blanks<R>(f: impl FnOnce() -> R) -> (R, bool, Vec<&'sta
     (r, kept, blanks)
 }
 
+/// Notes, for the [`live_reads`] this thread is in (none: nothing to note), what reads made for it on another thread
+/// gave ([`live_reads_blanks`] there): whether one gave what was kept, and the names of those that gave nothing, as
+/// if they had been made here.
+pub(crate) fn reads_made_for_this_thread(kept: bool, blanks: Vec<&'static str>) {
+    if LIVE_READS.get().is_none() {
+        return;
+    }
+    if kept {
+        KEPT_USED.set(true);
+    }
+    BLANKS.with_borrow_mut(|b| b.extend(blanks));
+}
+
 /// What a read of a car's store for its Now is made for besides the car ([`Engine::live_read`]): a value kept from a
 /// read made for something else never stands in for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

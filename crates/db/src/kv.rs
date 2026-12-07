@@ -119,6 +119,8 @@ pub struct Kv {
     /// One compaction at a time.
     compacting: Mutex<()>,
     bundles: Mutex<Bundles>,
+    /// Reads of a key so far ([`Kv::reads`]).
+    reads: std::sync::atomic::AtomicU64,
 }
 
 fn text(r: &mut Reader<'_>) -> Result<String> {
@@ -188,7 +190,14 @@ impl Kv {
             gate: RwLock::new(()),
             compacting: Mutex::new(()),
             bundles: Mutex::default(),
+            reads: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// How many reads of a key ([`Kv::get`]) this store has had since it was opened: a count for tests and figures
+    /// of how many records a request reads.
+    pub fn reads(&self) -> u64 {
+        self.reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn name_key(&self) -> Result<&[u8; 32]> {
@@ -367,6 +376,7 @@ impl Kv {
     }
 
     pub fn get(&self, ns: &str, key: &str) -> Result<Option<Vec<u8>>> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (file, hash, _) = self.file(ns, key)?;
         match self.loose(&file, ns, key)? {
             Some(Loose::Value(v)) => Ok(Some(v)),

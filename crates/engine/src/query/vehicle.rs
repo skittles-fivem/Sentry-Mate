@@ -134,7 +134,11 @@ const KEPT_LOOK_DAYS: usize = 3 * DAYS;
 /// since gives what it gave then), and the message its VIN came in. Nothing is decoded or written, the wheel setting's
 /// record is left as it is and no look-back starts: the car's own pages bring them up to date ([`can_build`]).
 pub(crate) fn can_build_kept(e: &Engine, c: &Car) -> QResult<CanBuild> {
-    let meta = records::meta(e.db(), c.id)?;
+    can_build_kept_of(e, c, &records::meta(e.db(), c.id)?)
+}
+
+/// [`can_build_kept`] with the car's meta record as read (by a list, once for the car).
+pub(crate) fn can_build_kept_of(e: &Engine, c: &Car, meta: &records::CarMeta) -> QResult<CanBuild> {
     let mut can = CanBuild::default();
     let mut read = 0;
     for &d in meta.days.iter().rev().take(KEPT_LOOK_DAYS) {

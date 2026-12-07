@@ -1,0 +1,738 @@
+{
+  "answers": {
+    "attention": {
+      "items": [
+        {
+          "car": "c6",
+          "code": "upload_silence",
+          "detail": {
+            "last_upload_ms": 1767510060000
+          },
+          "since_ms": 1767510000000
+        },
+        {
+          "car": "c7",
+          "code": "upload_silence",
+          "detail": {
+            "last_upload_ms": 1767506460000
+          },
+          "since_ms": 1767506400000
+        },
+        {
+          "car": "c8",
+          "code": "upload_silence",
+          "detail": {
+            "last_upload_ms": 1767502860000
+          },
+          "since_ms": 1767502800000
+        },
+        {
+          "car": "c8",
+          "code": "stopped_mid_drive",
+          "detail": {
+            "last_data_ms": 1767484800000
+          },
+          "since_ms": 1767484800000
+        },
+        {
+          "car": "c7",
+          "code": "tyre_low",
+          "detail": {
+            "pressure_kpa": 200.0,
+            "recommended_kpa": 290.0,
+            "source": "can",
+            "tyre": "rl"
+          },
+          "since_ms": 1767484800000
+        },
+        {
+          "car": "c6",
+          "code": "tyre_low",
+          "detail": {
+            "pressure_kpa": 200.0,
+            "recommended_kpa": 330.0,
+            "source": "owner",
+            "tyre": null
+          },
+          "since_ms": 1767484800000
+        },
+        {
+          "car": "c3",
+          "code": "upload_silence",
+          "detail": {
+            "last_upload_ms": 1767441660000
+          },
+          "since_ms": 1767441600000
+        },
+        {
+          "car": "c2",
+          "code": "upload_silence",
+          "detail": {
+            "last_upload_ms": 1767438060000
+          },
+          "since_ms": 1767438000000
+        },
+        {
+          "car": "c4",
+          "code": "upload_silence",
+          "detail": {
+            "last_upload_ms": 1767427260000
+          },
+          "since_ms": 1767427200000
+        },
+        {
+          "car": "c2",
+          "code": "tyre_low",
+          "detail": {
+            "pressure_kpa": 200.0,
+            "recommended_kpa": 290.0,
+            "source": "placard",
+            "tyre": null
+          },
+          "since_ms": 1767398400000
+        },
+        {
+          "car": "c4",
+          "code": "trust_failed",
+          "detail": {
+            "log_start_ms": 1767258000000,
+            "reason": "made-up bad signature"
+          },
+          "since_ms": 1767258000000
+        },
+        {
+          "car": "c8",
+          "code": "low_battery",
+          "detail": {
+            "soc_pct": 6.0
+          },
+          "since_ms": null
+        },
+        {
+          "car": "c5",
+          "code": "upload_silence",
+          "detail": {
+            "last_upload_ms": null
+          },
+          "since_ms": null
+        }
+      ],
+      "next": null
+    },
+    "cars": {
+      "items": [
+        {
+          "attention": [
+            "stopped_mid_drive",
+            "upload_silence",
+            "low_battery"
+          ],
+          "id": "c8",
+          "last_activity_ms": 1767484800000,
+          "model": "Model Y",
+          "name": "Low",
+          "now": {
+            "at_ms": 1767484800000,
+            "charge_power_kw": null,
+            "ideal_range_km": null,
+            "place": null,
+            "plugged": false,
+            "range_km": 27.0,
+            "received_ms": 1767502860000,
+            "since_ms": 1767502800000,
+            "soc_pct": 6.0,
+            "stale": true,
+            "state": "driving"
+          },
+          "profile": "tesla-3y",
+          "sold": false,
+          "sold_date": null,
+          "source_label": "Data from SMO",
+          "sources": [
+            {
+              "kind": "smo",
+              "label": "Data from SMO"
+            }
+          ],
+          "time_zone": "Europe/Amsterdam",
+          "time_zone_source": "owner",
+          "trim": null,
+          "vin_prefix": "5YJYGCEK0HF",
+          "year": 2025
+        },
+        {
+          "attention": [
+            "tyre_low",
+            "upload_silence"
+          ],
+          "id": "c7",
+          "last_activity_ms": 1767484800000,
+          "model": "Model 3",
+          "name": "Car pressure",
+          "now": {
+            "at_ms": 1767484800000,
+            "charge_power_kw": null,
+            "ideal_range_km": null,
+            "place": null,
+            "plugged": null,
+            "range_km": 180.0,
+            "received_ms": 1767506460000,
+            "since_ms": 1767506400000,
+            "soc_pct": 40.0,
+            "stale": true,
+            "state": "parked"
+          },
+          "profile": "tesla-3y",
+          "sold": false,
+          "sold_date": null,
+          "source_label": "Data from SMO",
+          "sources": [
+            {
+              "kind": "smo",
+              "label": "Data from SMO"
+            }
+          ],
+          "time_zone": "Europe/Amsterdam",
+          "time_zone_source": "owner",
+          "trim": null,
+          "vin_prefix": "5YJ3E1EA7GF",
+          "year": 2023
+        },
+        {
+          "attention": [
+            "tyre_low",
+            "upload_silence"
+          ],
+          "id": "c6",
+          "last_activity_ms": 1767484800000,
+          "model": "Model Y",
+          "name": "Typed tyres",
+          "now": {
+            "at_ms": 1767484800000,
+            "charge_power_kw": null,
+            "ideal_range_km": null,
+            "place": null,
+            "plugged": null,
+            "range_km": 360.0,
+            "received_ms": 1767510060000,
+            "since_ms": 1767510000000,
+            "soc_pct": 80.0,
+            "stale": true,
+            "state": "parked"
+          },
+          "profile": "tesla-3y",
+          "sold": false,
+          "sold_date": null,
+          "source_label": "Data from SMO",
+          "sources": [
+            {
+              "kind": "smo",
+              "label": "Data from SMO"
+            }
+          ],
+          "time_zone": "Europe/Amsterdam",
+          "time_zone_source": "owner",
+          "trim": null,
+          "vin_prefix": "5YJYGCEK0FF",
+          "year": 2024
+        },
+        {
+          "attention": [
+            "upload_silence",
+            "trust_failed"
+          ],
+          "id": "c4",
+          "last_activity_ms": 1767398400000,
+          "model": "Model 3",
+          "name": "Failed",
+          "now": {
+            "at_ms": 1767398400000,
+            "charge_power_kw": null,
+            "ideal_range_km": null,
+            "place": null,
+            "plugged": null,
+            "range_km": 225.0,
+            "received_ms": 1767427260000,
+            "since_ms": 1767427200000,
+            "soc_pct": 50.0,
+            "stale": true,
+            "state": "parked"
+          },
+          "profile": "tesla-3y",
+          "sold": false,
+          "sold_date": null,
+          "source_label": "Data from SMO",
+          "sources": [
+            {
+              "kind": "smo",
+              "label": "Data from SMO"
+            }
+          ],
+          "time_zone": "Europe/Amsterdam",
+          "time_zone_source": "owner",
+          "trim": null,
+          "vin_prefix": "5YJ3E1EA7DF",
+          "year": 2021
+        },
+        {
+          "attention": [
+            "upload_silence"
+          ],
+          "id": "c3",
+          "last_activity_ms": 1767398400000,
+          "model": "Model 3",
+          "name": "Placard",
+          "now": {
+            "at_ms": 1767398400000,
+            "charge_power_kw": null,
+            "ideal_range_km": null,
+            "place": null,
+            "plugged": null,
+            "range_km": 315.0,
+            "received_ms": 1767441660000,
+            "since_ms": 1767441600000,
+            "soc_pct": 70.0,
+            "stale": true,
+            "state": "parked"
+          },
+          "profile": "tesla-3y",
+          "sold": false,
+          "sold_date": null,
+          "source_label": "Data from SMO",
+          "sources": [
+            {
+              "kind": "smo",
+              "label": "Data from SMO"
+            }
+          ],
+          "time_zone": "Europe/Amsterdam",
+          "time_zone_source": "owner",
+          "trim": null,
+          "vin_prefix": "5YJ3E1EA7CF",
+          "year": 2022
+        },
+        {
+          "attention": [
+            "tyre_low",
+            "upload_silence"
+          ],
+          "id": "c2",
+          "last_activity_ms": 1767398400000,
+          "model": "Model 3",
+          "name": "Typed",
+          "now": {
+            "at_ms": 1767398400000,
+            "charge_power_kw": null,
+            "ideal_range_km": null,
+            "place": null,
+            "plugged": null,
+            "range_km": 270.0,
+            "received_ms": 1767438060000,
+            "since_ms": 1767438000000,
+            "soc_pct": 60.0,
+            "stale": true,
+            "state": "parked"
+          },
+          "profile": "tesla-3y",
+          "sold": false,
+          "sold_date": null,
+          "source_label": "Data from SMO",
+          "sources": [
+            {
+              "kind": "smo",
+              "label": "Data from SMO"
+            }
+          ],
+          "time_zone": "Europe/Amsterdam",
+          "time_zone_source": "owner",
+          "trim": null,
+          "vin_prefix": "5YJYGCEK0BF",
+          "year": 2022
+        },
+        {
+          "attention": [],
+          "id": "c1",
+          "last_activity_ms": 1767312000000,
+          "model": "Model Y",
+          "name": "Sold one",
+          "now": {
+            "at_ms": 1767312000000,
+            "charge_power_kw": null,
+            "ideal_range_km": null,
+            "place": null,
+            "plugged": null,
+            "range_km": 22.5,
+            "received_ms": 1767348060000,
+            "since_ms": 1767348000000,
+            "soc_pct": 5.0,
+            "stale": true,
+            "state": "parked"
+          },
+          "profile": "tesla-3y",
+          "sold": true,
+          "sold_date": "2026-03-14",
+          "source_label": "Data from SMO",
+          "sources": [
+            {
+              "kind": "smo",
+              "label": "Data from SMO"
+            }
+          ],
+          "time_zone": "Europe/Amsterdam",
+          "time_zone_source": "owner",
+          "trim": null,
+          "vin_prefix": "5YJYGCEK0AF",
+          "year": 2024
+        },
+        {
+          "attention": [
+            "upload_silence"
+          ],
+          "id": "c5",
+          "last_activity_ms": null,
+          "model": "Model S",
+          "name": "Never",
+          "now": {
+            "at_ms": null,
+            "charge_power_kw": null,
+            "ideal_range_km": null,
+            "place": null,
+            "plugged": null,
+            "range_km": null,
+            "received_ms": null,
+            "since_ms": null,
+            "soc_pct": null,
+            "stale": true,
+            "state": "unknown"
+          },
+          "profile": "tesla-sx-legacy",
+          "sold": false,
+          "sold_date": null,
+          "source_label": "No data yet",
+          "sources": [],
+          "time_zone": "Europe/Amsterdam",
+          "time_zone_source": "owner",
+          "trim": null,
+          "vin_prefix": "5YJSA1E26EF",
+          "year": 2023
+        }
+      ],
+      "next": null,
+      "total": 8
+    },
+    "cars_by_name": {
+      "items": [
+        {
+          "attention": [
+            "tyre_low",
+            "upload_silence"
+          ],
+          "id": "c7",
+          "last_activity_ms": 1767484800000,
+          "model": "Model 3",
+          "name": "Car pressure",
+          "now": {
+            "at_ms": 1767484800000,
+            "charge_power_kw": null,
+            "ideal_range_km": null,
+            "place": null,
+            "plugged": null,
+            "range_km": 180.0,
+            "received_ms": 1767506460000,
+            "since_ms": 1767506400000,
+            "soc_pct": 40.0,
+            "stale": true,
+            "state": "parked"
+          },
+          "profile": "tesla-3y",
+          "sold": false,
+          "sold_date": null,
+          "source_label": "Data from SMO",
+          "sources": [
+            {
+              "kind": "smo",
+              "label": "Data from SMO"
+            }
+          ],
+          "time_zone": "Europe/Amsterdam",
+          "time_zone_source": "owner",
+          "trim": null,
+          "vin_prefix": "5YJ3E1EA7GF",
+          "year": 2023
+        },
+        {
+          "attention": [
+            "upload_silence",
+            "trust_failed"
+          ],
+          "id": "c4",
+          "last_activity_ms": 1767398400000,
+          "model": "Model 3",
+          "name": "Failed",
+          "now": {
+            "at_ms": 1767398400000,
+            "charge_power_kw": null,
+            "ideal_range_km": null,
+            "place": null,
+            "plugged": null,
+            "range_km": 225.0,
+            "received_ms": 1767427260000,
+            "since_ms": 1767427200000,
+            "soc_pct": 50.0,
+            "stale": true,
+            "state": "parked"
+          },
+          "profile": "tesla-3y",
+          "sold": false,
+          "sold_date": null,
+          "source_label": "Data from SMO",
+          "sources": [
+            {
+              "kind": "smo",
+              "label": "Data from SMO"
+            }
+          ],
+          "time_zone": "Europe/Amsterdam",
+          "time_zone_source": "owner",
+          "trim": null,
+          "vin_prefix": "5YJ3E1EA7DF",
+          "year": 2021
+        },
+        {
+          "attention": [
+            "stopped_mid_drive",
+            "upload_silence",
+            "low_battery"
+          ],
+          "id": "c8",
+          "last_activity_ms": 1767484800000,
+          "model": "Model Y",
+          "name": "Low",
+          "now": {
+            "at_ms": 1767484800000,
+            "charge_power_kw": null,
+            "ideal_range_km": null,
+            "place": null,
+            "plugged": false,
+            "range_km": 27.0,
+            "received_ms": 1767502860000,
+            "since_ms": 1767502800000,
+            "soc_pct": 6.0,
+            "stale": true,
+            "state": "driving"
+          },
+          "profile": "tesla-3y",
+          "sold": false,
+          "sold_date": null,
+          "source_label": "Data from SMO",
+          "sources": [
+            {
+              "kind": "smo",
+              "label": "Data from SMO"
+            }
+          ],
+          "time_zone": "Europe/Amsterdam",
+          "time_zone_source": "owner",
+          "trim": null,
+          "vin_prefix": "5YJYGCEK0HF",
+          "year": 2025
+        },
+        {
+          "attention": [
+            "upload_silence"
+          ],
+          "id": "c5",
+          "last_activity_ms": null,
+          "model": "Model S",
+          "name": "Never",
+          "now": {
+            "at_ms": null,
+            "charge_power_kw": null,
+            "ideal_range_km": null,
+            "place": null,
+            "plugged": null,
+            "range_km": null,
+            "received_ms": null,
+            "since_ms": null,
+            "soc_pct": null,
+            "stale": true,
+            "state": "unknown"
+          },
+          "profile": "tesla-sx-legacy",
+          "sold": false,
+          "sold_date": null,
+          "source_label": "No data yet",
+          "sources": [],
+          "time_zone": "Europe/Amsterdam",
+          "time_zone_source": "owner",
+          "trim": null,
+          "vin_prefix": "5YJSA1E26EF",
+          "year": 2023
+        },
+        {
+          "attention": [
+            "upload_silence"
+          ],
+          "id": "c3",
+          "last_activity_ms": 1767398400000,
+          "model": "Model 3",
+          "name": "Placard",
+          "now": {
+            "at_ms": 1767398400000,
+            "charge_power_kw": null,
+            "ideal_range_km": null,
+            "place": null,
+            "plugged": null,
+            "range_km": 315.0,
+            "received_ms": 1767441660000,
+            "since_ms": 1767441600000,
+            "soc_pct": 70.0,
+            "stale": true,
+            "state": "parked"
+          },
+          "profile": "tesla-3y",
+          "sold": false,
+          "sold_date": null,
+          "source_label": "Data from SMO",
+          "sources": [
+            {
+              "kind": "smo",
+              "label": "Data from SMO"
+            }
+          ],
+          "time_zone": "Europe/Amsterdam",
+          "time_zone_source": "owner",
+          "trim": null,
+          "vin_prefix": "5YJ3E1EA7CF",
+          "year": 2022
+        },
+        {
+          "attention": [],
+          "id": "c1",
+          "last_activity_ms": 1767312000000,
+          "model": "Model Y",
+          "name": "Sold one",
+          "now": {
+            "at_ms": 1767312000000,
+            "charge_power_kw": null,
+            "ideal_range_km": null,
+            "place": null,
+            "plugged": null,
+            "range_km": 22.5,
+            "received_ms": 1767348060000,
+            "since_ms": 1767348000000,
+            "soc_pct": 5.0,
+            "stale": true,
+            "state": "parked"
+          },
+          "profile": "tesla-3y",
+          "sold": true,
+          "sold_date": "2026-03-14",
+          "source_label": "Data from SMO",
+          "sources": [
+            {
+              "kind": "smo",
+              "label": "Data from SMO"
+            }
+          ],
+          "time_zone": "Europe/Amsterdam",
+          "time_zone_source": "owner",
+          "trim": null,
+          "vin_prefix": "5YJYGCEK0AF",
+          "year": 2024
+        },
+        {
+          "attention": [
+            "tyre_low",
+            "upload_silence"
+          ],
+          "id": "c2",
+          "last_activity_ms": 1767398400000,
+          "model": "Model 3",
+          "name": "Typed",
+          "now": {
+            "at_ms": 1767398400000,
+            "charge_power_kw": null,
+            "ideal_range_km": null,
+            "place": null,
+            "plugged": null,
+            "range_km": 270.0,
+            "received_ms": 1767438060000,
+            "since_ms": 1767438000000,
+            "soc_pct": 60.0,
+            "stale": true,
+            "state": "parked"
+          },
+          "profile": "tesla-3y",
+          "sold": false,
+          "sold_date": null,
+          "source_label": "Data from SMO",
+          "sources": [
+            {
+              "kind": "smo",
+              "label": "Data from SMO"
+            }
+          ],
+          "time_zone": "Europe/Amsterdam",
+          "time_zone_source": "owner",
+          "trim": null,
+          "vin_prefix": "5YJYGCEK0BF",
+          "year": 2022
+        },
+        {
+          "attention": [
+            "tyre_low",
+            "upload_silence"
+          ],
+          "id": "c6",
+          "last_activity_ms": 1767484800000,
+          "model": "Model Y",
+          "name": "Typed tyres",
+          "now": {
+            "at_ms": 1767484800000,
+            "charge_power_kw": null,
+            "ideal_range_km": null,
+            "place": null,
+            "plugged": null,
+            "range_km": 360.0,
+            "received_ms": 1767510060000,
+            "since_ms": 1767510000000,
+            "soc_pct": 80.0,
+            "stale": true,
+            "state": "parked"
+          },
+          "profile": "tesla-3y",
+          "sold": false,
+          "sold_date": null,
+          "source_label": "Data from SMO",
+          "sources": [
+            {
+              "kind": "smo",
+              "label": "Data from SMO"
+            }
+          ],
+          "time_zone": "Europe/Amsterdam",
+          "time_zone_source": "owner",
+          "trim": null,
+          "vin_prefix": "5YJYGCEK0FF",
+          "year": 2024
+        }
+      ],
+      "next": null,
+      "total": 8
+    },
+    "summary": {
+      "by_state": {
+        "asleep": 0,
+        "charging": 0,
+        "driving": 1,
+        "parked": 5,
+        "unknown": 1
+      },
+      "cars": 7,
+      "sold": 1,
+      "stale": 7
+    }
+  },
+  "attention_reads": 47
+}

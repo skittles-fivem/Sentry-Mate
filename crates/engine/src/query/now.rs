@@ -462,11 +462,21 @@ pub(crate) fn tyres_judged(
     s: &Sample,
     read: super::vehicle::BuildRead,
 ) -> QResult<Option<TyresJudged>> {
+    tyres_judged_by(s, read, |can| super::fleet::tyre_recommended(e, car, can, read))
+}
+
+/// [`tyres_judged`] with the car's recommended pressures from `recommended` (given what the car sends, kPa: front
+/// and rear), asked only when a tyre is judged (a list's: of the records it read of the car already).
+pub(crate) fn tyres_judged_by(
+    s: &Sample,
+    read: super::vehicle::BuildRead,
+    recommended: impl FnOnce([Option<f64>; 2]) -> QResult<Option<super::fleet::TyreRecommended>>,
+) -> QResult<Option<TyresJudged>> {
     if read == super::vehicle::BuildRead::Kept && s.tpms_bar.iter().all(Option::is_none) {
         return Ok(None);
     }
     let can = [s.extra.tire_recommended_front_bar, s.extra.tire_recommended_rear_bar].map(kpa);
-    let Some(rec) = super::fleet::tyre_recommended(e, car, can, read)? else { return Ok(None) };
+    let Some(rec) = recommended(can)? else { return Ok(None) };
     let kpa = s.tpms_bar.map(kpa);
     let mapped = s.extra.tires_mapped == Some(true);
     let recommended = [Some(rec.front_kpa), Some(rec.rear_kpa)];
