@@ -111,7 +111,16 @@ impl Ahead {
     }
 
     fn worker(&self, e: &Engine, car: CarId) {
+        // (the burst of the fast path's this thread last waited out, and how long)
+        let mut held = (0, std::time::Duration::ZERO);
         loop {
+            // (the fast path in a burst: no log taken until it ends, [`crate::live::BURST_HOLD_MAX`] at most per burst,
+            // the car's own work reading in place meanwhile the logs no thread took; the run ending, cancelled or not,
+            // or the server stopping ends the wait)
+            e.inner
+                .live
+                .burst
+                .wait_out(&mut held, crate::live::BURST_HOLD_MAX, || lock(&self.state).stop || e.is_stopping());
             let i = {
                 let mut st = lock(&self.state);
                 loop {

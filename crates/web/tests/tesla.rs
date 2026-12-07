@@ -790,6 +790,9 @@ async fn an_admin_of_some_cars_sees_only_their_cars_tesla_accounts_and_vehicles(
     assert!(lanes["slot_wait"]["n"].is_u64() && lanes["live_first_wait"]["max_us"].is_u64(), "{h}");
     assert!(lanes["idle_limit"].as_u64().is_some_and(|n| n >= 2), "{h}");
     assert!(lanes["long_work_wait"]["n"].is_u64() && lanes["send_yield"]["max_us"].is_u64(), "{h}");
+    // (the fast path's bursts and the places then, those given back, and background work's waits for them)
+    assert!(lanes["burst"].is_boolean() && lanes["bursts"].is_u64() && lanes["given_back"].is_u64(), "{h}");
+    assert!(lanes["burst_limit"].as_u64().is_some_and(|n| n >= 2) && lanes["burst_held_ms"].is_u64(), "{h}");
     // the full rebuild's status names their cars alone, idle with nothing counted
     let r = some.get("/api/v1/system/full-rebuild").await;
     assert_eq!(r.status, 200, "{}", r.text());

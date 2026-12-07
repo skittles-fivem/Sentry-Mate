@@ -258,6 +258,8 @@ struct Turns<'a> {
     /// An automatic pass: pauses, and gives way to logs waiting.
     polite: bool,
     stop: &'a dyn Fn() -> bool,
+    /// The burst of the fast path's last waited out before a unit, and how long ([`crate::live::Burst::wait_out`]).
+    burst_held: RefCell<(u64, Duration)>,
 }
 
 impl Turns<'_> {
@@ -270,6 +272,17 @@ impl Turns<'_> {
     fn next(&self) -> bool {
         *self.pass.borrow_mut() = None;
         if self.stop_asked() {
+            return true;
+        }
+        // (the fast path in a burst: no unit started until it ends, [`crate::live::BURST_COMPACT_MAX`] at most, the
+        // gate not held meanwhile; a stop asked for ends the wait)
+        let waited =
+            self.e
+                .inner
+                .live
+                .burst
+                .wait_out(&mut self.burst_held.borrow_mut(), crate::live::BURST_COMPACT_MAX, || self.stop_asked());
+        if waited && self.stop_asked() {
             return true;
         }
         if self.polite {
@@ -400,8 +413,15 @@ impl Engine {
             Some(d) => Some(gate::Gate::open(d).map_err(|e| crate::Error::Store(format!("the write gate: {e}")))?),
             None => None,
         };
-        let turns =
-            Turns { e: self, gate, pass: RefCell::new(None), worked_since: RefCell::new(Instant::now()), polite, stop };
+        let turns = Turns {
+            e: self,
+            gate,
+            pass: RefCell::new(None),
+            worked_since: RefCell::new(Instant::now()),
+            polite,
+            stop,
+            burst_held: RefCell::new((0, Duration::ZERO)),
+        };
         let mut out = Compacted::default();
         let before_ms = now_ms().saturating_sub(FINISHED_AFTER_MS);
         if turns.next() {
@@ -797,6 +817,36 @@ mod tests {
             e.db().kv().put("day-parts", &format!("car/{car}/series-day/{d}"), &[d as u8; 300]).unwrap();
         }
         car
+    }
+
+    /// A pass asked for while the fast path is in a burst starts no unit until the burst ends, then runs whole.
+    #[test]
+    fn a_pass_waits_out_a_burst_and_runs_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let e = open(&data, &v);
+        let car = made_up(&e);
+        let want = read(&e, car);
+        e.live_burst_for_tests(Some(true));
+        let held = e.lane_stats().burst_held_ms;
+        std::thread::scope(|s| {
+            let pass = s.spawn(|| e.compact(&|| false, false));
+            // (it waits: the bursts' waits count up)
+            let until = Instant::now() + Duration::from_secs(20);
+            while e.lane_stats().burst_held_ms < held + 300 {
+                assert!(Instant::now() < until, "the pass never waited");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!pass.is_finished(), "the pass ran in the burst");
+            assert_eq!(lock(&e.inner.compaction).step, None, "a step began in the burst");
+            e.live_burst_for_tests(None);
+            let done = pass.join().unwrap().unwrap();
+            assert!(!done.stopped && done.days > 0, "{done:?}");
+        });
+        assert_eq!(read(&e, car), want);
     }
 
     #[test]

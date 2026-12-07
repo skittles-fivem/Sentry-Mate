@@ -2769,6 +2769,78 @@ fn live_backlog_is_counted_down_and_lets_a_new_log_in_between_runs() {
     });
 }
 
+/// A burst of the fast path's lands while the car's lane is in the middle of a run of its backlog, more lanes going
+/// than the burst's places: the lane's hold ends after the log under way and it gives its place back, the logs it did
+/// not begin back in its lane and still counted, and it waits its turn; once the burst is over it takes them up again,
+/// and every log of the backlog is in the history with nothing left counted.
+#[test]
+fn a_lane_run_over_the_burst_s_places_gives_its_place_back_mid_run_and_loses_no_log() {
+    const BACKLOG: u64 = 40;
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        let logs: Vec<_> = (0..BACKLOG).map(|i| small_minute(N + 10 + i)).collect();
+        let names: Vec<String> = logs.iter().map(|l| l.0.clone()).collect();
+        // (the logs the lane works on, counted on its thread)
+        let worked = Arc::new(AtomicU64::new(0));
+        {
+            let worked = worked.clone();
+            e.lane_log_hook_for_tests(Some(Arc::new(move |_| {
+                worked.fetch_add(1, Ordering::SeqCst);
+            })));
+        }
+        // 8 places while the fast path is quiet, 2 in a burst, both held by other runs: the car's lane is a third
+        e.lane_slots_for_tests(8);
+        let places = e.lane_places_held_for_tests(2);
+        e.lane_log_pause_for_tests(20);
+        e.lane_hold_budget_for_tests(100);
+        let held = hold_car(&e, car);
+        for log in logs {
+            send(&k, log).await;
+        }
+        held.release();
+        // the lane in the middle of its run: a burst lands
+        let began = Instant::now();
+        while worked.load(Ordering::SeqCst) < 2 {
+            assert!(began.elapsed() < Duration::from_secs(60), "the lane never began: {:?}", e.lane_stats());
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        e.live_burst_for_tests(Some(true));
+        let began = Instant::now();
+        loop {
+            let st = e.lane_stats();
+            if st.given_back >= 1 && st.waiting >= 1 {
+                assert_eq!((st.running, st.burst), (2, true), "{st:?}");
+                break;
+            }
+            assert!(began.elapsed() < Duration::from_secs(60), "the lane never gave its place back: {st:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // while the burst lasts the lane begins no further log, and those it did not begin are still counted
+        let done = worked.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(worked.load(Ordering::SeqCst), done, "the lane went on in the burst");
+        assert!(done < BACKLOG, "the lane did its whole run before the burst");
+        assert!(e.queued() >= BACKLOG - done, "{} counted of {} logs left", e.queued(), BACKLOG - done);
+        // the burst over: the lane takes them up again
+        e.live_burst_for_tests(None);
+        e.lane_log_pause_for_tests(0);
+        e.lane_hold_budget_for_tests(0);
+        e.idle().await;
+        e.lane_log_hook_for_tests(None);
+        assert_eq!(e.stats().failures, 0);
+        assert_eq!(e.queued(), 0);
+        for (i, name) in names.iter().enumerate() {
+            assert!(has_decoded(&e, car, name, N + 10 + i as u64), "the backlog's log {name} is not in the history");
+        }
+        assert_eq!(e.lane_stats().running, 2);
+        drop(places);
+        assert_eq!(e.lane_stats().running, 0, "a place counted off twice or never");
+    });
+}
+
 /// A backlog streaming in while the lane works (a logger's history uploaded log by log, faster than the lane takes
 /// it), the car's new log sent in the middle of the stream: it is decoded within one run of the lane, not behind the
 /// backlog that came before it (split into runs or not yet) nor the backlog that comes after it.

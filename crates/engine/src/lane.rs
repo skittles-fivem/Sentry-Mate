@@ -242,9 +242,14 @@ impl Drop for BuildFreshTurn {
 
 impl Lanes {
     /// Places for `runs` runs of lanes at once while the fast path has a merge or send under way (`live_active`), up
-    /// to the machine's cores while it has none ([`LaneSlots`]).
-    pub(crate) fn with_runs(runs: usize, live_active: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Lanes {
-        Lanes { slots: LaneSlots::with_runs(runs, live_active), ..Lanes::default() }
+    /// to the machine's cores while it has none, and a quarter of `runs` while it is in a burst (`burst`)
+    /// ([`LaneSlots`]).
+    pub(crate) fn with_runs(
+        runs: usize,
+        live_active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        burst: std::sync::Arc<crate::live::Burst>,
+    ) -> Lanes {
+        Lanes { slots: LaneSlots::with_runs(runs, live_active, burst), ..Lanes::default() }
     }
 }
 
@@ -271,7 +276,9 @@ const SLOT_LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(50
 /// place holding nothing of its car (neither its lock nor its store): every car's lane taking its turn at once at the
 /// top of a minute never has them all decoding and rebuilding together, each holding its car's store for seconds while
 /// the live sends wait on it; and between those bursts a backlog has the machine's cores. Only the first in line is
-/// woken when a place may be free (each waiting run has a wake of its own).
+/// woken when a place may be free (each waiting run has a wake of its own). While the fast path is in a burst
+/// ([`crate::live::Burst`]) the places are a quarter of [`crate::Options::lane_runs`], 2 at least, and the runs that
+/// took theirs before it and are now over give them back at their next hold or piece ([`LaneSlots::give_back_if_over`]).
 #[derive(Default)]
 pub(crate) struct LaneSlots {
     state: Mutex<SlotState>,
@@ -280,6 +287,8 @@ pub(crate) struct LaneSlots {
     idle_limit: std::sync::atomic::AtomicU64,
     /// The fast path's merges and sends under way ([`crate::live::Live::active`]).
     live_active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Whether the fast path is in a burst ([`crate::live::Live::burst`]).
+    burst: std::sync::Arc<crate::live::Burst>,
 }
 
 #[derive(Default)]
@@ -290,6 +299,8 @@ struct SlotState {
     queue: VecDeque<(u64, std::sync::Arc<std::sync::Condvar>)>,
     next: u64,
     max_running: usize,
+    /// Places given back by runs over the places in a burst ([`LaneSlots::give_back_if_over`]).
+    given_back: u64,
     /// Runs that waited for a place, and how long.
     slot_wait: crate::live::Spent,
     /// Runs that waited for their car's live merge or send to end first ([`LIVE_FIRST_MAX`]).
@@ -301,15 +312,29 @@ struct SlotState {
     send_yield: crate::live::Spent,
 }
 
-/// A place among the runs going at once ([`LaneSlots::take`]): given back as it drops (a panic's too).
-pub(crate) struct LaneSlot<'a>(&'a LaneSlots);
+/// A place among the runs going at once ([`LaneSlots::take`]): given back as it drops (a panic's too), unless the
+/// run gave it back already ([`LaneSlots::give_back_if_over`]).
+pub(crate) struct LaneSlot<'a> {
+    slots: &'a LaneSlots,
+    given_back: Cell<bool>,
+}
 
 impl Drop for LaneSlot<'_> {
     fn drop(&mut self) {
-        let mut s = lock(&self.0.state);
+        // (given back already: not counted off twice)
+        if self.given_back.get() {
+            return;
+        }
+        let mut s = lock(&self.slots.state);
         s.running = s.running.saturating_sub(1);
-        self.0.wake_first(&s);
+        self.slots.wake_first(&s);
     }
+}
+
+/// Tests: places among the runs of the lanes going at once, held until it drops ([`Engine::lane_places_held_for_tests`]).
+#[doc(hidden)]
+pub struct LanePlacesHeld<'a> {
+    _held: Vec<LaneSlot<'a>>,
 }
 
 /// How the cars' lanes take turns ([`Engine::lane_stats`]; `/system/health`'s `engine.lanes`).
@@ -322,6 +347,15 @@ pub struct LaneStats {
     pub running: u64,
     pub waiting: u64,
     pub max_running: u64,
+    /// Whether the fast path is in a burst now, the bursts since the start, and the places then
+    /// ([`crate::live::Burst`]).
+    pub burst: bool,
+    pub bursts: u64,
+    pub burst_limit: u64,
+    /// The places given back since the start by runs over the places in a burst.
+    pub given_back: u64,
+    /// How long background work (compaction, a full rebuild's decoding ahead) waited out bursts, ms in all.
+    pub burst_held_ms: u64,
     /// The runs that waited for a place since the start, and how long (µs).
     pub slot_wait: crate::live::Spent,
     /// The runs of a car that waited for its live merge or send to end first, and how long (µs).
@@ -336,8 +370,12 @@ pub struct LaneStats {
 impl LaneSlots {
     /// Places for `runs` runs at once (2 at least) while the fast path has work under way (`live_active`), up to the
     /// machine's cores while it has none.
-    fn with_runs(runs: usize, live_active: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> LaneSlots {
-        let s = LaneSlots { live_active, ..LaneSlots::default() };
+    fn with_runs(
+        runs: usize,
+        live_active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        burst: std::sync::Arc<crate::live::Burst>,
+    ) -> LaneSlots {
+        let s = LaneSlots { live_active, burst, ..LaneSlots::default() };
         let runs = runs.max(2);
         let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
         s.limit.store(runs as u64, Ordering::SeqCst);
@@ -346,12 +384,15 @@ impl LaneSlots {
     }
 
     /// The runs going at once at most now ([`crate::Options::lane_runs`] while the fast path has a merge or send under
-    /// way, else the cores; tests may set another).
+    /// way, a quarter of that, 2 at least, while it is in a burst, else the cores; tests may set another).
     fn limit(&self) -> usize {
         let cap = match self.limit.load(Ordering::Relaxed) {
             0 => 2,
             n => usize::try_from(n).unwrap_or(usize::MAX),
         };
+        if self.burst.is_on() {
+            return (cap / 4).max(2);
+        }
         if self.live_active.load(Ordering::Relaxed) > 0 {
             return cap;
         }
@@ -406,7 +447,31 @@ impl LaneSlots {
         }
         // (the next in line may go too)
         self.wake_first(&s);
-        Some(LaneSlot(self))
+        Some(LaneSlot { slots: self, given_back: Cell::new(false) })
+    }
+
+    /// A run gives its place back when more go than the places now ([`LaneSlots::limit`]: fewer once the fast path is
+    /// in a burst than when it took it): only as many as are over, each once (its place not given back again as it
+    /// drops). Whether it gave it back (now or before): the run then ends as on its budget, what it did not begin
+    /// left in its lane, still counted, and it waits its turn again behind those waiting.
+    pub(crate) fn give_back_if_over(&self, slot: &LaneSlot<'_>) -> bool {
+        if slot.given_back.get() {
+            return true;
+        }
+        let mut s = lock(&self.state);
+        if s.running <= self.limit() {
+            return false;
+        }
+        s.running -= 1;
+        s.given_back += 1;
+        slot.given_back.set(true);
+        self.wake_first(&s);
+        true
+    }
+
+    /// Whether more runs go now than the places allow (the fast path went into a burst since they took theirs).
+    fn over(&self) -> bool {
+        lock(&self.state).running > self.limit()
     }
 
     fn note_live_first(&self, us: u64) {
@@ -433,6 +498,11 @@ impl LaneSlots {
             running: s.running as u64,
             waiting: s.queue.len() as u64,
             max_running: s.max_running as u64,
+            burst: self.burst.is_on(),
+            bursts: self.burst.entered(),
+            burst_limit: (cap / 4).max(2),
+            given_back: s.given_back,
+            burst_held_ms: self.burst.held_ms(),
             slot_wait: s.slot_wait,
             live_first_wait: s.live_first_wait,
             long_work_wait: s.long_work_wait,
@@ -1019,7 +1089,7 @@ impl Engine {
             // yet: the next start's)
             self.lane_lets_live_go_first(car);
             self.lane_waits_out_long_work(car);
-            let Some(_slot) = self.inner.lanes.slots.take(|| self.is_stopping()) else {
+            let Some(slot) = self.inner.lanes.slots.take(|| self.is_stopping()) else {
                 self.lane_let_go(car);
                 return;
             };
@@ -1066,7 +1136,7 @@ impl Engine {
                 }
             };
             if batch.is_empty() {
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.lane_dirty(car)));
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.lane_dirty(car, &slot)));
                 match r {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => {
@@ -1082,7 +1152,7 @@ impl Engine {
             }
             let (started, changed) = (Cell::new(0), Cell::new(false));
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.lane_batch(car, &batch, run, &started, &changed)
+                self.lane_batch(car, &batch, run, &started, &changed, &slot)
             }));
             self.lane_rest(car, &[]);
             // (a day of the car's changed: its build brought up to date on a thread of its own, never in a send of its
@@ -1132,9 +1202,12 @@ impl Engine {
     /// live work [`crate::pipeline::NOTED_LIVE_TRIES`] times running (counted in the lane, across its turns) is built
     /// to its end the next time (else a car whose logs come faster than the piece would never have it done); for a
     /// full rebuild's wait always (its switch makes the car again).
-    fn lane_dirty(&self, car: CarId) -> Result<()> {
+    /// Its turn ends too between two pieces once the run is over the places in a burst of the fast path's: its place
+    /// given back ([`LaneSlots::give_back_if_over`]), the rest asked for again.
+    fn lane_dirty(&self, car: CarId, slot: &LaneSlot<'_>) -> Result<()> {
         let _hot = crate::hot::Keep::new(self, car);
-        self.rebuild_noted_by(car, crate::pipeline::Noted::Logs, NotedBy::Lane)?;
+        let give_back = || self.inner.lanes.slots.give_back_if_over(slot);
+        self.rebuild_noted_by(car, crate::pipeline::Noted::Logs, NotedBy::Lane, &give_back)?;
         self.ids_settle(car)?;
         if !records::dirty(&self.inner.db, car)?.is_empty() {
             self.lane_dirty_soon(car);
@@ -1292,7 +1365,9 @@ impl Engine {
     /// waits ([`is_fresh`]): a new log waits for one hold at most. A log whose key moved to another car
     /// meanwhile goes to that car's lane. `started`: how many of the run's logs it began on (the rest go back to the
     /// lane should it panic). `changed`: set once a log of the run was recorded in its day. How many of the run's logs
-    /// it took: the rest are back in the lane, still counted.
+    /// it took: the rest are back in the lane, still counted. Once the fast path is in a burst and more runs go than its
+    /// places, the hold ends after the log under way and the run gives its place (`slot`) back before the next hold
+    /// ([`LaneSlots::give_back_if_over`]), the rest back in the lane as on a stop.
     fn lane_batch(
         &self,
         car: CarId,
@@ -1300,6 +1375,7 @@ impl Engine {
         run: Run,
         started: &Cell<usize>,
         changed: &Cell<bool>,
+        slot: &LaneSlot<'_>,
     ) -> Result<usize> {
         let db = &self.inner.db;
         let bulk = run.bulk();
@@ -1315,12 +1391,13 @@ impl Engine {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             // (a live log came meanwhile: before the rest of these bulk ones; a fresh one: before the rest of these;
-            // the engine stopping: the rest given back, for the next start)
+            // the engine stopping: the rest given back, for the next start; the run over the places of a burst of the
+            // fast path's: the rest given back, still counted, and its place too)
             let yields = match run {
                 Run::Bulk => self.lane_has_live(car),
                 Run::Live | Run::Later => self.lane_has_fresh(car),
             };
-            if self.is_stopping() || (i > 0 && yields) {
+            if self.is_stopping() || (i > 0 && (yields || self.inner.lanes.slots.give_back_if_over(slot))) {
                 self.lane_unshift(car, batch[i..].to_vec(), run);
                 break;
             }
@@ -1412,8 +1489,13 @@ impl Engine {
                     h(car);
                 }
                 // (the hold ends early for live work waiting for the car's lock, or a live merge or send of the car
-                // under way: it may wait for the car's store or Now lock, which the hold has)
-                if since.elapsed() >= budget || self.live_waiting(car) || self.inner.live.is_busy(car) {
+                // under way: it may wait for the car's store or Now lock, which the hold has; and once more runs go
+                // than the places of a burst of the fast path's: one of them is this one's to give back)
+                if since.elapsed() >= budget
+                    || self.live_waiting(car)
+                    || self.inner.live.is_busy(car)
+                    || self.inner.lanes.slots.over()
+                {
                     break;
                 }
             }
@@ -1539,6 +1621,12 @@ impl Engine {
         slots.limit.store(limit.max(2), Ordering::SeqCst);
         slots.idle_limit.store(limit.max(2), Ordering::SeqCst);
         slots.wake_first(&lock(&slots.state));
+    }
+
+    /// Tests: `n` places among the runs of the lanes going at once, each waited for in turn, held until it drops.
+    #[doc(hidden)]
+    pub fn lane_places_held_for_tests(&self, n: usize) -> LanePlacesHeld<'_> {
+        LanePlacesHeld { _held: (0..n).filter_map(|_| self.inner.lanes.slots.take(|| false)).collect() }
     }
 
     /// Tests: `hook` is told of each run of a car's lane once it has its place, before it begins (on the lane's
@@ -2054,6 +2142,45 @@ mod tests {
         assert!(st.slot_wait.n >= 3, "{st:?}");
     }
 
+    /// Once the fast path is in a burst the runs going over its places give theirs back as they look: only as many as
+    /// are over, each once; a place given back is not counted off again as its run ends, and a run asked for meanwhile
+    /// waits for one of those still going.
+    #[test]
+    fn lane_runs_over_the_burst_limit_give_back_their_place() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let burst = Arc::new(crate::live::Burst::default());
+        let slots = LaneSlots::with_runs(8, Arc::new(AtomicUsize::new(0)), burst.clone());
+        slots.idle_limit.store(8, Ordering::SeqCst);
+        let held: Vec<_> = (0..8).map(|_| slots.take(|| false).expect("a place")).collect();
+        assert!(held.iter().all(|p| !slots.give_back_if_over(p)), "given back with no burst");
+        burst.at.store(4, Ordering::SeqCst);
+        burst.note(4);
+        assert_eq!(slots.limit(), 2);
+        assert_eq!(held.iter().filter(|p| slots.give_back_if_over(p)).count(), 6);
+        // (asked again: those that gave theirs back say so, the two others go on)
+        assert_eq!(held.iter().filter(|p| slots.give_back_if_over(p)).count(), 6);
+        let st = slots.stats();
+        assert_eq!((st.running, st.given_back, st.burst, st.burst_limit), (2, 6, true, 2), "{st:?}");
+        let (gave, kept): (Vec<_>, Vec<_>) = held.into_iter().partition(|p| p.given_back.get());
+        let slots = &slots;
+        std::thread::scope(|s| {
+            let waiter = s.spawn(move || slots.take(|| false).is_some());
+            assert!(within(|| slots.stats().waiting == 1));
+            // the runs that gave their place back end: nothing counted off twice, no place freed
+            drop(gave);
+            std::thread::sleep(Duration::from_millis(100));
+            let st = slots.stats();
+            assert_eq!((st.running, st.waiting), (2, 1), "{st:?}");
+            // one of the two still going ends: the run waiting has its place
+            let mut kept = kept;
+            drop(kept.pop());
+            assert!(waiter.join().unwrap());
+            drop(kept);
+        });
+        assert_eq!(slots.stats().running, 0);
+    }
+
     /// An engine with `n` cars, its background work on a runtime of its own (not started: the lanes alone run).
     fn cars_kit(n: usize) -> (tempfile::TempDir, crate::Engine, Vec<CarId>, tokio::runtime::Runtime) {
         let dir = tempfile::tempdir().unwrap();
@@ -2158,7 +2285,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         let active = Arc::new(AtomicUsize::new(0));
-        let slots = LaneSlots::with_runs(2, active.clone());
+        let slots = LaneSlots::with_runs(2, active.clone(), Arc::default());
         slots.idle_limit.store(3, Ordering::SeqCst);
         let held: Vec<_> = (0..3).map(|_| slots.take(|| false).expect("a place while idle")).collect();
         assert_eq!(slots.stats().running, 3);

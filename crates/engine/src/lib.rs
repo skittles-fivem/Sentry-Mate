@@ -1022,7 +1022,7 @@ impl Engine {
         let (tx, rx) = mpsc::unbounded_channel();
         // (the lanes take more places while the fast path has no merge or send under way)
         let live = live::Live::default();
-        let lanes = lane::Lanes::with_runs(opts.lane_runs, live.active.clone());
+        let lanes = lane::Lanes::with_runs(opts.lane_runs, live.active.clone(), live.burst.clone());
         Engine {
             inner: Arc::new(Inner {
                 outstanding: Arc::new(AtomicU64::new(0)),

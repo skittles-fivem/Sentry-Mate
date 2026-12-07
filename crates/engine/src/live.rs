@@ -388,8 +388,173 @@ impl ReadFor {
 
 /// A log that starts this much before the car's Now is not read for it (a backlog arriving: the pipeline has it).
 pub(crate) const OLD_LOG_MS: u64 = 10 * 60_000;
-/// Readings kept for the pipeline at most (a minute's log is about a megabyte packed).
-const READINGS_KEPT: usize = 4;
+/// Readings kept for the pipeline at most: twice the machine's cores, 64 at least, so the lanes that work on a burst
+/// of every car's logs after the fast path find its readings rather than decode each log again (a minute's log is
+/// about a megabyte packed); and never more than [`READINGS_BYTES_MAX`] of them, the oldest let go first.
+fn readings_kept() -> usize {
+    (2 * cores()).max(64)
+}
+
+/// The machine's cores, looked up once: on Linux each lookup reads the process's cgroup files, and the burst's mark
+/// and the readings kept are asked for with the live queue's or the readings' lock held.
+fn cores() -> usize {
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
+}
+/// The readings kept for the pipeline hold this many bytes at most ([`readings_kept`]).
+const READINGS_BYTES_MAX: usize = 128 << 20;
+
+/// About the memory a reading kept holds: its stored bytes and its samples.
+fn reading_bytes(read: &crate::ahead::Read) -> usize {
+    let stored = match &read.stored {
+        Ok(Some((bytes, _))) => bytes.len(),
+        _ => 0,
+    };
+    let samples = match &read.decoded {
+        Some(Ok(r)) => std::mem::size_of_val(r.samples.as_slice()),
+        _ => 0,
+    };
+    stored + samples + 256
+}
+
+/// The logs read by the fast path kept for the pipeline ([`Live::take_reading`]): oldest first, each with its size
+/// ([`reading_bytes`]), and the sizes' sum.
+#[derive(Default)]
+struct Readings {
+    kept: VecDeque<(String, crate::ahead::Read, usize)>,
+    bytes: usize,
+}
+
+/// The live pieces ready or running at once from which the fast path is in a burst ([`Burst`]): a quarter of the
+/// machine's cores, 8 at least, so the API inputs' steady trickle of data never makes one.
+fn burst_at() -> usize {
+    (cores() / 4).max(8)
+}
+/// A burst ends once the live pieces stayed at a quarter of [`burst_at`] or fewer this long.
+const BURST_LEAVE: Duration = Duration::from_millis(250);
+/// Background work waiting out a burst looks again this often ([`Burst::wait_out`]).
+const BURST_STEP: Duration = Duration::from_millis(20);
+/// The full rebuild's decoding ahead waits out one burst this long at most ([`crate::ahead`]).
+pub(crate) const BURST_HOLD_MAX: Duration = Duration::from_secs(2);
+/// Compaction waits out one burst this long at most before a unit ([`crate::compact`]): a burst that seems never to
+/// end (live pieces that never get few) never stops it for good.
+pub(crate) const BURST_COMPACT_MAX: Duration = Duration::from_secs(60);
+
+/// Milliseconds on a clock that never goes back, from its first use (never 0).
+fn mono_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX).saturating_add(1)
+}
+
+fn ms_of(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Whether the fast path is in a burst: every car's logs of the minute at once, its live pieces ready or running
+/// ([`Live::note_pieces`]) at [`burst_at`] or more. Entered at once, left once they stayed at a quarter of that or
+/// fewer for [`BURST_LEAVE`]. Meanwhile the cars' lanes run fewer at once, and those over give their place back
+/// ([`crate::lane::LaneSlots`]), compaction starts no unit and the full rebuild's decoding ahead waits
+/// ([`Burst::wait_out`]): every background write makes every live sync slower.
+#[derive(Default)]
+pub(crate) struct Burst {
+    on: AtomicBool,
+    /// Since when the live pieces are few ([`mono_ms`]; `0`: not few now).
+    few_since: AtomicU64,
+    /// The bursts entered since the start.
+    entered: AtomicU64,
+    /// How long background work waited out bursts, ms in all.
+    held_ms: AtomicU64,
+    /// Tests: the live pieces from which it is a burst (`0`: [`burst_at`]).
+    pub(crate) at: AtomicU64,
+    /// Tests: a burst whatever the pieces (`1`), none (`2`), or as they say (`0`).
+    forced: AtomicU64,
+}
+
+impl Burst {
+    fn at(&self) -> usize {
+        match self.at.load(Ordering::SeqCst) {
+            0 => burst_at(),
+            n => usize::try_from(n).unwrap_or(usize::MAX),
+        }
+    }
+
+    /// The live pieces ready or running now: a burst entered once they reach [`Burst::at`], and whether they are few.
+    pub(crate) fn note(&self, pieces: usize) {
+        let at = self.at();
+        if pieces >= at && !self.on.swap(true, Ordering::SeqCst) {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+        }
+        if pieces <= at / 4 {
+            // (few since the first time they were seen few, not since the last)
+            let _ = self.few_since.compare_exchange(0, mono_ms(), Ordering::SeqCst, Ordering::SeqCst);
+        } else {
+            self.few_since.store(0, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether the fast path is in a burst now (left here once the pieces stayed few for [`BURST_LEAVE`]).
+    pub(crate) fn is_on(&self) -> bool {
+        match self.forced.load(Ordering::SeqCst) {
+            1 => return true,
+            2 => return false,
+            _ => {}
+        }
+        if !self.on.load(Ordering::SeqCst) {
+            return false;
+        }
+        let few = self.few_since.load(Ordering::SeqCst);
+        if few != 0 && mono_ms().saturating_sub(few) >= ms_of(BURST_LEAVE) {
+            self.on.store(false, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    /// The bursts entered since the start.
+    pub(crate) fn entered(&self) -> u64 {
+        self.entered.load(Ordering::SeqCst)
+    }
+
+    /// How long background work waited out bursts, ms in all.
+    pub(crate) fn held_ms(&self) -> u64 {
+        self.held_ms.load(Ordering::Relaxed)
+    }
+
+    /// Background work's wait before its next step while the fast path is in a burst: in [`BURST_STEP`] steps, until
+    /// the burst ends, `stop()` says so, or the caller waited this burst out `most` in all (`held`: the caller's own,
+    /// the burst it last waited for and how long, so a burst that goes on past it is not waited for again). Whether
+    /// it waited.
+    pub(crate) fn wait_out(&self, held: &mut (u64, Duration), most: Duration, stop: impl Fn() -> bool) -> bool {
+        let mut waited = false;
+        while self.is_on() && !stop() {
+            let id = self.entered();
+            if held.0 != id {
+                *held = (id, Duration::ZERO);
+            }
+            if held.1 >= most {
+                break;
+            }
+            std::thread::sleep(BURST_STEP);
+            held.1 += BURST_STEP;
+            self.held_ms.fetch_add(ms_of(BURST_STEP), Ordering::Relaxed);
+            waited = true;
+        }
+        waited
+    }
+
+    /// Tests: a burst (`Some(true)`, entered as a new one), none (`Some(false)`), or as the live pieces say (`None`).
+    pub(crate) fn force(&self, on: Option<bool>) {
+        if on == Some(true) {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+        }
+        let v = match on {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        };
+        self.forced.store(v, Ordering::SeqCst);
+    }
+}
 /// Logs a lane decoded kept for the fast path at most: their samples alone (a minute's are tens of KB).
 const LANE_READS_KEPT: usize = 32;
 
@@ -653,6 +818,11 @@ impl CarQueue {
 }
 
 impl Queue {
+    /// The live pieces waiting: the logs told not given to their car yet, and each car's logs and data waiting.
+    fn waiting(&self) -> usize {
+        self.logs.len() + self.items + self.cars.values().map(|c| c.logs.len()).sum::<usize>()
+    }
+
     /// Forgets the car's queue once nothing of it waits or runs.
     fn tidy(&mut self, car: CarId) {
         if self.cars.get(&car).is_some_and(CarQueue::idle) {
@@ -960,7 +1130,7 @@ pub(crate) struct Live {
     /// later): the Now's `received_ms` and its inputs' times.
     arrived: Mutex<HashMap<(CarId, Input), u64>>,
     /// Logs read here, for the pipeline ([`Live::take_reading`]).
-    readings: Mutex<VecDeque<(String, crate::ahead::Read)>>,
+    readings: Mutex<Readings>,
     /// Logs the cars' lanes decoded before the fast path read them, for it ([`Engine::live_keep_lane_read`]).
     lane_reads: Mutex<VecDeque<LaneRead>>,
     stats: Mutex<LiveStats>,
@@ -1007,6 +1177,8 @@ pub(crate) struct Live {
     /// The fast path's merges and sends under way now, of every car ([`Live::active`]): while none is, the cars'
     /// lanes may take more places ([`crate::lane::LaneSlots`]).
     pub(crate) active: Arc<std::sync::atomic::AtomicUsize>,
+    /// Whether the fast path is in a burst ([`Burst`]): shared with the cars' lanes.
+    pub(crate) burst: Arc<Burst>,
 }
 
 /// One car's live work under way ([`Live::waiting_on`]): how many, the car's lanes waiting for it to end, their wake.
@@ -1148,6 +1320,11 @@ impl Live {
         lock(&self.waiting_on).get(&car).is_some_and(|b| b.n > 0)
     }
 
+    /// The live pieces waiting (`q`, the queue's lock held) and running now, for the burst ([`Burst::note`]).
+    fn note_pieces(&self, q: &Queue) {
+        self.burst.note(q.waiting() + self.active.load(Ordering::SeqCst));
+    }
+
     /// Counts a merge or send of the fast path under way until the guard drops ([`Live::active`]).
     pub(crate) fn active_piece(&self) -> Active {
         self.active.fetch_add(1, Ordering::SeqCst);
@@ -1260,17 +1437,27 @@ impl Live {
     /// The reading of a log the fast path made, when it has one (taken: the pipeline uses it once).
     pub(crate) fn take_reading(&self, name: &str) -> Option<crate::ahead::Read> {
         let mut r = lock(&self.readings);
-        let i = r.iter().position(|(n, _)| n == name)?;
-        r.remove(i).map(|(_, read)| read)
+        let i = r.kept.iter().position(|(n, _, _)| n == name)?;
+        let (_, read, bytes) = r.kept.remove(i)?;
+        r.bytes = r.bytes.saturating_sub(bytes);
+        Some(read)
     }
 
     fn keep_reading(&self, name: &str, read: crate::ahead::Read) {
+        let bytes = reading_bytes(&read);
         let mut r = lock(&self.readings);
-        r.retain(|(n, _)| n != name);
-        r.push_back((name.to_string(), read));
-        let mut evicted = 0;
-        while r.len() > READINGS_KEPT {
-            r.pop_front();
+        if let Some(i) = r.kept.iter().position(|(n, _, _)| n == name)
+            && let Some((_, _, b)) = r.kept.remove(i)
+        {
+            r.bytes = r.bytes.saturating_sub(b);
+        }
+        r.kept.push_back((name.to_string(), read, bytes));
+        r.bytes += bytes;
+        // (the oldest let go first, past the count or the bytes kept at most; the newest is kept whatever its size)
+        let (most, mut evicted) = (readings_kept(), 0);
+        while r.kept.len() > most || (r.bytes > READINGS_BYTES_MAX && r.kept.len() > 1) {
+            let Some((_, _, b)) = r.kept.pop_front() else { break };
+            r.bytes = r.bytes.saturating_sub(b);
             evicted += 1;
         }
         drop(r);
@@ -1527,7 +1714,12 @@ pub(crate) fn log_told(inner: &Weak<Inner>, key: &str, name: &str, arrived_ms: u
     }
     let e = Engine { inner, view_zone: None };
     // (a newer log of a key waiting keeps the key's place in line)
-    let told = lock(&e.inner.live.queue).logs.tell(key, name.to_string(), LogMark::told(arrived_ms));
+    let told = {
+        let mut q = lock(&e.inner.live.queue);
+        let told = q.logs.tell(key, name.to_string(), LogMark::told(arrived_ms));
+        e.inner.live.note_pieces(&q);
+        told
+    };
     match told {
         Telling::Older => return,
         Telling::Replaced => lock(&e.inner.live.stats).logs_skipped += 1,
@@ -1592,6 +1784,13 @@ impl Engine {
     #[doc(hidden)]
     pub fn live_decode_held_for_tests(&self) -> DecodeHeldForTests<'_> {
         DecodeHeldForTests { _slot: self.inner.live.decode_slot() }
+    }
+
+    /// Tests: the fast path in a burst (`Some(true)`, a new one), in none (`Some(false)`), or as its live pieces say
+    /// (`None`) ([`Burst`]).
+    #[doc(hidden)]
+    pub fn live_burst_for_tests(&self, on: Option<bool>) {
+        self.inner.live.burst.force(on);
     }
 
     /// How quickly new data reached the live stream.
@@ -1775,6 +1974,7 @@ impl Engine {
                 q.items -= 1;
                 dropped += 1;
             }
+            self.inner.live.note_pieces(q);
             (dropped, passed as u64)
         };
         if dropped + passed > 0 {
@@ -1838,7 +2038,10 @@ impl Engine {
         mark.drained = Some(Instant::now());
         let skipped = {
             let mut q = lock(&self.inner.live.queue);
-            q.cars.entry(car).or_default().logs.tell(&key, name, mark) != Telling::New
+            let skipped = q.cars.entry(car).or_default().logs.tell(&key, name, mark) != Telling::New;
+            // (one skipped is one live piece fewer: the burst may end on it)
+            self.inner.live.note_pieces(&q);
+            skipped
         };
         if skipped {
             lock(&self.inner.live.stats).logs_skipped += 1;
@@ -1880,6 +2083,7 @@ impl Engine {
         q.draining = false;
         let n = q.logs.len();
         q.logs.clear();
+        self.inner.live.note_pieces(&q);
         self.inner.outstanding.fetch_sub(n as u64, Ordering::SeqCst);
     }
 
@@ -2359,8 +2563,13 @@ fn car_merges(weak: &Weak<Inner>, queue: &Mutex<Queue>, stopping: &AtomicBool, c
             }
             s.turn_wall_us.merge.add(wall);
         }
-        if let Some(c) = lock(queue).cars.get_mut(&car) {
-            c.merge_since = None;
+        {
+            let mut q = lock(queue);
+            if let Some(c) = q.cars.get_mut(&car) {
+                c.merge_since = None;
+            }
+            // (the piece done: the burst may be ending)
+            e.inner.live.note_pieces(&q);
         }
         e.inner.outstanding.fetch_sub(pieces, Ordering::SeqCst);
         drop(writer);
@@ -2448,6 +2657,8 @@ fn car_sends(weak: &Weak<Inner>, queue: &Mutex<Queue>, stopping: &AtomicBool, ca
             Ok(())
         });
         drop(active);
+        // (the send done: the burst may be ending)
+        e.inner.live.note_pieces(&lock(queue));
         let (cpu, wall) = turn.took();
         let took = crate::now_ms().saturating_sub(began);
         {
@@ -2510,6 +2721,9 @@ fn drain(weak: &Weak<Inner>) {
                 } else {
                     lock(&e.inner.live.stats).logs_skipped += 1;
                 }
+                // (a log let go with no car to give it to is one live piece fewer: told to the burst, which would
+                // otherwise stay on with nothing live left until some later piece)
+                e.inner.live.note_pieces(&lock(&e.inner.live.queue));
                 e.inner.outstanding.fetch_sub(1, Ordering::SeqCst);
             }
         }
@@ -4078,7 +4292,7 @@ mod tests {
     fn readings_let_go_before_the_pipeline_took_them_are_counted() {
         let live = Live::default();
         let read = || crate::ahead::Read { stored: Ok(None), profile: String::new(), gps: None, decoded: None };
-        for i in 0..READINGS_KEPT {
+        for i in 0..readings_kept() {
             live.keep_reading(&format!("log-{i}"), read());
         }
         live.keep_reading("log-0", read());
@@ -4088,6 +4302,94 @@ mod tests {
             live.keep_reading(&format!("new-{i}"), read());
         }
         assert_eq!(lock(&live.stats).readings_evicted_unused, 2);
+    }
+
+    /// The readings of a burst's logs are all kept for the lanes behind it (none let go unused); past the bytes kept
+    /// at most the oldest goes first, the newest kept.
+    #[test]
+    fn a_burst_s_readings_are_kept_for_the_lanes_and_the_bytes_cap_lets_the_oldest_go() {
+        let live = Live::default();
+        let read = |len: usize| crate::ahead::Read {
+            stored: Ok(Some((zeroize::Zeroizing::new(vec![7u8; len]), serde_json::Value::Null))),
+            profile: String::new(),
+            gps: None,
+            decoded: None,
+        };
+        for i in 0..16 {
+            live.keep_reading(&format!("burst-{i}"), read(1 << 20));
+        }
+        assert_eq!(lock(&live.stats).readings_evicted_unused, 0);
+        for i in 0..16 {
+            assert!(live.take_reading(&format!("burst-{i}")).is_some(), "burst-{i} let go");
+        }
+        assert_eq!(lock(&live.readings).bytes, 0);
+        // (three of 50 MiB are past the 128 MiB kept at most: the first goes)
+        for i in 0..3 {
+            live.keep_reading(&format!("big-{i}"), read(50 << 20));
+        }
+        assert_eq!(lock(&live.stats).readings_evicted_unused, 1);
+        assert!(live.take_reading("big-0").is_none());
+        assert!(live.take_reading("big-2").is_some() && live.take_reading("big-1").is_some());
+    }
+
+    /// A burst is entered as the live pieces reach its mark and left only once they stayed few for [`BURST_LEAVE`];
+    /// background work waits it out in steps, at most as long as asked per burst, and a stop ends the wait at once.
+    #[test]
+    fn a_burst_is_left_only_once_the_pieces_stay_few_and_its_waits_are_bounded() {
+        let b = Burst::default();
+        b.at.store(8, Ordering::SeqCst);
+        b.note(7);
+        assert!(!b.is_on());
+        b.note(8);
+        assert!(b.is_on());
+        assert_eq!(b.entered(), 1);
+        // (few: at most a quarter of the mark; then more again, which starts the wait to leave again)
+        b.note(2);
+        assert!(b.is_on(), "left at once");
+        b.note(3);
+        std::thread::sleep(BURST_LEAVE + Duration::from_millis(50));
+        assert!(b.is_on(), "left while the pieces were not few");
+        b.note(0);
+        std::thread::sleep(BURST_LEAVE + Duration::from_millis(50));
+        assert!(!b.is_on(), "never left");
+        // a new burst: waited out as long as asked, then not again
+        b.note(9);
+        assert_eq!(b.entered(), 2);
+        let mut held = (0, Duration::ZERO);
+        let t = Instant::now();
+        assert!(b.wait_out(&mut held, Duration::from_millis(100), || false));
+        assert!(t.elapsed() >= Duration::from_millis(100) && t.elapsed() < Duration::from_secs(10));
+        assert!(!b.wait_out(&mut held, Duration::from_millis(100), || false), "the same burst waited out again");
+        assert!(b.held_ms() >= 100);
+        // a stop ends the wait at once, whatever is left of it
+        b.force(Some(true));
+        let t = Instant::now();
+        assert!(!b.wait_out(&mut held, Duration::from_secs(30), || true));
+        assert!(t.elapsed() < Duration::from_secs(1));
+        b.force(Some(false));
+        assert!(!b.is_on());
+        b.force(None);
+    }
+
+    /// Logs told of keys with no car yet make a burst, and are let go with no merge or send: the burst still ends
+    /// once they are gone, not at some later live piece.
+    #[test]
+    fn a_burst_of_logs_of_keys_with_no_car_ends_once_they_are_let_go() {
+        let (_dir, e, _car) = kit();
+        e.inner.live.burst.at.store(8, Ordering::SeqCst);
+        // (all told before the thread draining them starts: the burst sees the ten at once)
+        lock(&e.inner.live.queue).draining = true;
+        let weak = Arc::downgrade(&e.inner);
+        for i in 0..10 {
+            log_told(&weak, &format!("no-car-key-{i}"), &format!("log-{i}.bin"), crate::now_ms());
+        }
+        assert!(e.inner.live.burst.is_on(), "no burst of ten logs told");
+        lock(&e.inner.live.queue).draining = false;
+        e.live_drain();
+        assert!(drained(&e));
+        assert_eq!(lock(&e.inner.live.stats).logs_skipped, 10);
+        std::thread::sleep(BURST_LEAVE + Duration::from_millis(100));
+        assert!(!e.inner.live.burst.is_on(), "the burst stayed on with nothing live left");
     }
 
     /// The build's decodes and writes are counted only inside a send's count, and a count inside another adds to both.

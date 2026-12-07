@@ -2263,7 +2263,7 @@ impl Engine {
     /// Rebuilds the windows noted for `car` ([`Noted`]) as a job of the car does ([`NotedBy::Job`]): all of them, or
     /// until a full rebuild of the car is about to switch it.
     pub(crate) fn rebuild_noted(&self, car: CarId, which: Noted) -> Result<()> {
-        self.rebuild_noted_by(car, which, NotedBy::Job)
+        self.rebuild_noted_by(car, which, NotedBy::Job, &|| false)
     }
 
     /// Rebuilds the windows noted for `car` ([`Noted`]) a piece at a time, the car's lock taken for each piece and let go
@@ -2321,7 +2321,13 @@ impl Engine {
     /// its rest: each turn plans the window again over all of it from its start, over the car's data as it is then.
     /// The turn's budget is counted from once the window is planned (the planning lets go of the car between its
     /// stretches, never holding it), so one plan builds several slices a turn, not one.
-    pub(crate) fn rebuild_noted_by(&self, car: CarId, which: Noted, by: NotedBy) -> Result<()> {
+    pub(crate) fn rebuild_noted_by(
+        &self,
+        car: CarId,
+        which: Noted,
+        by: NotedBy,
+        give_back: &dyn Fn() -> bool,
+    ) -> Result<()> {
         let db = &self.inner.db;
         let (get, put): (SpansGet, SpansPut) = match which {
             Noted::Logs => (records::dirty, records::put_dirty),
@@ -2622,13 +2628,15 @@ impl Engine {
             // does, or the lane's own live logs, which only its thread takes: the rest waits for its next turn, its
             // new logs first; so does a piece built whole past live work, the next never also run past it; and once a
             // live merge or send of the car is under way, which may wait for its store or Now lock: the piece written,
-            // none given up for it)
+            // none given up for it; or once the lane's run is over the places of a burst of the fast path's, its place
+            // given back, `give_back`)
             if by == NotedBy::Lane
                 && (!live_ok
                     || began.elapsed() >= budget
                     || self.live_waiting(car)
                     || self.lane_has_live(car)
-                    || self.inner.live.is_busy(car))
+                    || self.inner.live.is_busy(car)
+                    || give_back())
             {
                 return Ok(());
             }
