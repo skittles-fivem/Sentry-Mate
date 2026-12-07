@@ -146,6 +146,34 @@ thread_local! {
     static WAIT_UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
     /// Whether a use of a car on this thread was refused ([`Error::Busy`]) since [`waiting_at_most`] began.
     static GAVE_UP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The time uses of a car on this thread waited for the car's store, and held it, since the thread began (µs):
+    /// what [`store_time`] tells apart.
+    static STORE_WAITED_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static STORE_HELD_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How long the uses of cars' stores made by a piece of work waited for the stores and held them ([`store_time`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreTime {
+    pub waited_us: u64,
+    pub held_us: u64,
+}
+
+/// Runs `f`, and how long the uses of cars' stores it made on this thread waited for them (another use holding the
+/// car) and held them, in all. A refused use ([`waiting_at_most`]) counts its wait. Nested, the outer one counts the
+/// inner one's too.
+pub fn store_time<R>(f: impl FnOnce() -> R) -> (R, StoreTime) {
+    let (w0, h0) = (STORE_WAITED_US.get(), STORE_HELD_US.get());
+    let r = f();
+    let t = StoreTime {
+        waited_us: STORE_WAITED_US.get().saturating_sub(w0),
+        held_us: STORE_HELD_US.get().saturating_sub(h0),
+    };
+    (r, t)
+}
+
+fn us_of(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
 }
 
 /// A use of a car that holds it this long is logged, with what it was (a long hold keeps every other use waiting).
@@ -804,17 +832,20 @@ impl Db {
         f: impl FnOnce(&Db, &mut CarData, &Path) -> Result<R>,
     ) -> Result<R> {
         let slot = self.inner.cars.get(car);
+        let asked = std::time::Instant::now();
         let mut data = match WAIT_UNTIL.get() {
             None => slot.lock(),
             Some(until) => match slot.lock_until(until) {
                 Some(d) => d,
                 None => {
+                    STORE_WAITED_US.set(STORE_WAITED_US.get().saturating_add(us_of(asked.elapsed())));
                     GAVE_UP.set(true);
                     return Err(Error::Busy(car));
                 }
             },
         };
         let began = std::time::Instant::now();
+        STORE_WAITED_US.set(STORE_WAITED_US.get().saturating_add(us_of(began - asked)));
         if data.removed {
             return Err(Error::NoSuchCar(car));
         }
@@ -843,8 +874,16 @@ impl Db {
         }
         drop(slot);
         let held = began.elapsed();
+        STORE_HELD_US.set(STORE_HELD_US.get().saturating_add(us_of(held)));
         if held >= long_hold() {
-            tracing::warn!("car {car}: {} held its store for {} ms", what(), held.as_millis());
+            // (which thread: a car's lane, a send of its Now, a page, a step of a rebuild)
+            let thread = std::thread::current();
+            tracing::warn!(
+                "car {car}: {} held its store for {} ms (thread {})",
+                what(),
+                held.as_millis(),
+                thread.name().unwrap_or("unnamed")
+            );
         }
         self.inner.cars.trim();
         r
@@ -1627,5 +1666,10 @@ mod tests {
             assert!(m.starts_with(&format!("car {car}: a step of storage compaction (")), "{m}");
         }
         assert!(held[3].starts_with(&format!("car {car}: a use held its store")), "{}", held[3]);
+        // each names the thread that held the store
+        let me = std::thread::current().name().unwrap_or("unnamed").to_string();
+        for m in &held {
+            assert!(m.ends_with(&format!("(thread {me})")), "{m}");
+        }
     }
 }

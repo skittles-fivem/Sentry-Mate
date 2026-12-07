@@ -101,6 +101,15 @@ pub enum Event {
 #[derive(Clone)]
 pub struct Events {
     tx: broadcast::Sender<Arc<Event>>,
+    /// The engine's events the server's forwarding to this broadcast fell behind on ([`Events::note_missed`]).
+    missed: Arc<Missed>,
+}
+
+/// How often the forwarding of the engine's events fell behind, and how many it missed ([`Events::missed`]).
+#[derive(Debug, Default)]
+struct Missed {
+    times: std::sync::atomic::AtomicU64,
+    events: std::sync::atomic::AtomicU64,
 }
 
 impl Default for Events {
@@ -112,7 +121,21 @@ impl Default for Events {
 impl Events {
     pub fn new() -> Events {
         let (tx, _) = broadcast::channel(LAG_LIMIT);
-        Events { tx }
+        Events { tx, missed: Arc::default() }
+    }
+
+    /// The forwarding of the engine's events into this broadcast fell `n` behind (they were missed: the next `now` of
+    /// each car goes whole). Shown in `/system/health` (`engine.forward`).
+    pub fn note_missed(&self, n: u64) {
+        use std::sync::atomic::Ordering;
+        self.missed.times.fetch_add(1, Ordering::Relaxed);
+        self.missed.events.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// How many times the forwarding fell behind since the server started, and the events it missed in all.
+    pub fn missed(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering;
+        (self.missed.times.load(Ordering::Relaxed), self.missed.events.load(Ordering::Relaxed))
     }
 
     /// Sends an event to every open stream (nothing happens when none is open).
@@ -274,7 +297,9 @@ impl St {
                 }
                 let first = self.whole_sent.insert(*car);
                 let now = if first { whole } else { delta };
-                let data = json!({ "car": ids::car(*car), "now": now.as_ref() });
+                // (`sent_ms`: when the server put it on this stream, to tell the stream's delivery from the server's
+                // own lag; the pages read `car` and `now` alone)
+                let data = json!({ "car": ids::car(*car), "now": now.as_ref(), "sent_ms": self.app.now() });
                 vec![frame("now", self.next_id(), &data)]
             }
             Event::Rows { car, kinds, from_ms, to_ms } if self.access.allows(*car) => {

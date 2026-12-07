@@ -1332,6 +1332,8 @@ async fn system_health(State(app): State<AppState>, v: crate::Viewer, p: Params)
         live["busy"]["car"] = json!(c);
     }
     let streams = app.events.streams();
+    // (the forwarding of the engine's events to the live streams falling behind: their next `now` of each car whole)
+    let (lagged, missed) = app.events.missed();
     let mut versions = sh.versions.clone();
     if let Value::Object(m) = &mut versions {
         m.insert("server".into(), json!(SERVER_VERSION));
@@ -1373,6 +1375,7 @@ async fn system_health(State(app): State<AppState>, v: crate::Viewer, p: Params)
             // (the live fast path: what it works on longest now, the longest a merge and a send took, what waits)
             "live": live,
             "event_streams": streams,
+            "forward": { "lagged": lagged, "missed_events": missed },
         },
         "geocoder": geocode.map(|m| json!({ "mode": m, "cache_size": null, "hits_pct": null })),
         "tesla": every.then(|| super::tesla::health(&app)),

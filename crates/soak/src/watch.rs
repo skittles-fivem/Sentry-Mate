@@ -198,6 +198,10 @@ pub async fn events(web: Arc<Web>, s: S, mut stop: Stop) {
                             return;
                         }
                         sh.sse.now_events += 1;
+                        // (the server's send time, when it says it: the stream's delivery apart from its lag)
+                        if let Some(sent) = j["sent_ms"].as_u64() {
+                            sh.delivered(sent, now);
+                        }
                         let Some(car) = j["car"].as_str() else { return };
                         stream_now(sh, car, &j["now"]);
                     });

@@ -519,6 +519,8 @@ pub fn forward(engine: &engine::Engine, events: web::Events) -> tokio::task::Joi
                 Ok(e) => e,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                     tracing::debug!("live stream: {n} engine event(s) missed");
+                    // (counted for `/system/health`'s `engine.forward`)
+                    events.note_missed(n);
                     last.clear();
                     continue;
                 }

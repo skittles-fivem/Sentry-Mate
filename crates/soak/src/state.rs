@@ -446,6 +446,12 @@ pub struct Shared {
     pub freezes: Vec<(u64, u64)>,
     pub lat_all: Vec<u32>,
     pub lat_minute: Vec<u32>,
+    /// From the server's send of each `now` on the live stream (its `sent_ms`, when the server sends one) to its
+    /// arrival here (ms): the stream's delivery alone, apart from the server's lag that `lat_*` include
+    /// ([`Shared::delivered`]). The run's (the first [`LAT_KEEP`]), this minute's, and each minute's figures so far.
+    pub delivery_all: Vec<u32>,
+    pub delivery_minute: Vec<u32>,
+    pub delivery_minutes: Vec<Value>,
     pub upload_lat_all: Vec<u32>,
     /// Each measured log's due and accepted times (the first [`LAT_KEEP`]): its upload latency told apart from the
     /// restarts' down windows ([`upload_split`]).
@@ -532,6 +538,25 @@ impl Shared {
                 m.accepted_ms = Some(now);
             }
         }
+    }
+
+    /// A `now` on the live stream the server sent at `sent_ms` (its `sent_ms`) came at `seen_ms`: its delivery.
+    pub fn delivered(&mut self, sent_ms: u64, seen_ms: u64) {
+        let d = ms32(seen_ms.saturating_sub(sent_ms));
+        if self.delivery_all.len() < LAT_KEEP {
+            self.delivery_all.push(d);
+        }
+        self.delivery_minute.push(d);
+    }
+
+    /// The minute's deliveries ([`Shared::delivered`]) ended: kept for `report.json` (`delivery_minutes`), and their
+    /// words for its `summary.log` line (`delivery n 0` when the server sent no `sent_ms`).
+    pub fn delivery_minute_done(&mut self, minute: u64) -> String {
+        let mut d = std::mem::take(&mut self.delivery_minute);
+        let (p50, p99, max) =
+            (crate::util::quantile(&mut d, 0.5), crate::util::quantile(&mut d, 0.99), d.iter().max().copied());
+        self.delivery_minutes.push(json!({ "minute": minute, "n": d.len(), "p50": p50, "p99": p99, "max": max }));
+        format!("delivery n {} p50 {p50} ms p99 {p99} ms max {} ms", d.len(), max.unwrap_or(0))
     }
 
     /// A `now` of `car` (on the live stream, or read over REST as it opened); `smo_at` the newest time of a value read
@@ -1213,6 +1238,27 @@ mod tests {
             sh.shown("c1", due - 2_000, None);
             assert!(sh.cars["c1"].marks.is_empty());
             assert!(sh.lat_all[0] >= 9_000, "{:?}", sh.lat_all);
+        });
+    }
+
+    /// The stream's delivery (the server's `sent_ms` to the `now`'s arrival) is kept apart from the marks' latency,
+    /// per minute: a minute's words and figures, then the next minute's from nothing.
+    #[test]
+    fn the_streams_delivery_is_reported_per_minute_apart_from_the_latency() {
+        let s = shared();
+        with(&s, |sh| {
+            for d in [10, 20, 30, 4_000] {
+                sh.delivered(1_000_000, 1_000_000 + d);
+            }
+            // (a server clock a moment ahead of this one's: no delivery under nothing)
+            sh.delivered(2_000_000, 1_999_990);
+            assert!(sh.lat_all.is_empty() && sh.lat_minute.is_empty());
+            let line = sh.delivery_minute_done(1);
+            assert_eq!(line, "delivery n 5 p50 20 ms p99 4000 ms max 4000 ms");
+            assert_eq!(sh.delivery_minute_done(2), "delivery n 0 p50 0 ms p99 0 ms max 0 ms");
+            assert_eq!(sh.delivery_minutes[0], json!({ "minute": 1, "n": 5, "p50": 20, "p99": 4000, "max": 4000 }));
+            assert_eq!(sh.delivery_minutes[1]["n"], 0);
+            assert_eq!(sh.delivery_all.len(), 5);
         });
     }
 }

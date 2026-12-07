@@ -112,6 +112,10 @@ thread_local! {
     static KEPT_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The reads on this thread that gave nothing (nothing kept answered them) since [`live_reads`] began, by name.
     static BLANKS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// While a send of a car's Now is measured on this thread ([`Engine::live_emit`]): how long each of its reads
+    /// ([`Engine::live_read`]) held the car's store, by name (µs).
+    static READS_HELD: std::cell::RefCell<Option<BTreeMap<&'static str, u64>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Runs `f` as the maker of a car's Now for the live stream or a page: its reads of a car's store go through
@@ -421,6 +425,25 @@ pub struct LiveStats {
     pub tick_unwaited: u64,
     /// Where the time of the fast path's merges into the cars' Nows went since the server started.
     pub merge: MergeSpent,
+    /// Where the time of the fast path's sends of the cars' Nows went since the server started.
+    pub send: SendSpent,
+}
+
+/// Where the time of the fast path's sends of the cars' Nows went ([`LiveStats::send`]), each send counted once in
+/// each part: what keeps a Now merged from reaching the live stream.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct SendSpent {
+    /// Waiting for the car's store (other work holding it), all the send's reads together.
+    pub store_wait: Spent,
+    /// Holding the car's store (the reads themselves), all the send's reads together.
+    pub store_held: Spent,
+    /// Of `store_held`, per read of the car's store for its Now ([`Engine::live_read`]'s names): each send that made
+    /// the read counted once.
+    pub store_held_by_read: BTreeMap<&'static str, Spent>,
+    /// Making the Now sent ([`crate::query::now::shown_view`]: the store's waits and holds included).
+    pub view: Spent,
+    /// Putting it on the live stream (and what follows a stored Now's send: when its state word changes next).
+    pub emit: Spent,
 }
 
 /// Where the time of the fast path's merges into the cars' Nows went ([`LiveStats::merge`]), each part counted on its
@@ -1057,7 +1080,13 @@ impl Engine {
             lock(&live.stats).tick_unwaited += 1;
         }
         let (full, short) = maker.waits();
-        let (r, busy) = db::waiting_at_most(if held { short } else { full }, &f);
+        let ((r, busy), spent) = db::store_time(|| db::waiting_at_most(if held { short } else { full }, &f));
+        READS_HELD.with_borrow_mut(|m| {
+            if let Some(m) = m {
+                let h = m.entry(what).or_default();
+                *h = h.saturating_add(spent.held_us);
+            }
+        });
         if !busy {
             if let Ok(v) = &r {
                 lock(&live.kept).insert((car, what), (read_for, Arc::new(v.clone())));
@@ -1473,7 +1502,34 @@ impl Engine {
             n.last_ms = Some((self.inner.opts.clock)());
             n.held = false;
         }
-        let ((), kept) = live_reads(|| self.emit_now_with(car, || again && KEPT_USED.get()));
+        // (each part timed: [`LiveStats::send`])
+        let (mut view_us, mut emit_us) = (0, None);
+        let outer = READS_HELD.replace(Some(BTreeMap::new()));
+        let (((), kept), store) = db::store_time(|| {
+            live_reads(|| {
+                let t = Instant::now();
+                let view = crate::query::now::shown_view(self, car);
+                view_us = us_since(t);
+                if let Ok(now) = view {
+                    let again = again && KEPT_USED.get();
+                    let t = Instant::now();
+                    self.emit(crate::Event::Now { car, now: Box::new(now), shown_only: false, again });
+                    emit_us = Some(us_since(t));
+                }
+            })
+        });
+        let reads = READS_HELD.replace(outer).unwrap_or_default();
+        let mut s = lock(&self.inner.live.stats);
+        let send = &mut s.send;
+        send.store_wait.add(store.waited_us);
+        send.store_held.add(store.held_us);
+        for (what, us) in reads {
+            send.store_held_by_read.entry(what).or_default().add(us);
+        }
+        send.view.add(view_us);
+        if let Some(us) = emit_us {
+            send.emit.add(us);
+        }
         kept
     }
 }

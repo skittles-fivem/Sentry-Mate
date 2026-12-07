@@ -329,6 +329,38 @@ async fn roles_and_hidden_cars() {
     assert_eq!(r.code().as_deref(), Some("bad_input"), "a cursor belongs to its filters");
 }
 
+/// Each `now` on the live stream carries when the server sent it (`sent_ms`, the server's clock), beside `car` and
+/// `now`: what tells the stream's delivery apart from the server's own lag.
+#[tokio::test]
+async fn each_now_event_carries_the_server_send_time() {
+    let s = server().await;
+    let mut admin = s.admin().await;
+    let sent_at = s.clock_ms.load(std::sync::atomic::Ordering::Relaxed) + 12_345;
+    s.clock_ms.store(sent_at, std::sync::atomic::Ordering::Relaxed);
+    let events = s.app.events.clone();
+    let publish = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        for _ in 0..2 {
+            let whole = Arc::new(json!({ "state": "parked", "soc_pct": { "value": 50, "at_ms": 1 } }));
+            let delta = Arc::new(json!({ "soc_pct": { "value": 49, "at_ms": 2 } }));
+            events.publish(Event::Now { car: 1, whole, delta });
+        }
+    });
+    let text = admin.events_for(1500).await;
+    publish.await.unwrap();
+    let nows: Vec<Value> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .filter(|v| v["car"] == "c1")
+        .collect();
+    assert_eq!(nows.len(), 2, "{text}");
+    for n in &nows {
+        assert_eq!(n["sent_ms"].as_u64(), Some(sent_at), "{n}");
+        assert!(n["now"].is_object(), "{n}");
+    }
+}
+
 #[tokio::test]
 async fn the_live_stream_is_filtered() {
     let s = server().await;

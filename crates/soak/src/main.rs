@@ -748,8 +748,10 @@ fn minute_line(s: &S, web: &http::Web, minute: u64) -> String {
         let ok: u64 = sh.actions.values().map(|a| a.ok).sum();
         let failed: u64 = sh.actions.values().map(|a| a.failed).sum();
         let mut up = sh.upload_lat_all.clone();
+        // (the stream's delivery alone: from the server's send of each `now` to its arrival)
+        let delivery = sh.delivery_minute_done(minute);
         format!(
-            "min {minute}: taken {posted} (total {}), shown {} p50 {} ms p99 {} ms max {} ms, upload p99 {} ms, waiting {waiting}, stalls {} ({counted} counted, {open} open, {} late captures), full rebuild {} (working {:.1} min), chaos running {} ok {ok} failed {failed}, restarts {}, stream drops {}, mqtt {}, throttled {}",
+            "min {minute}: taken {posted} (total {}), shown {} p50 {} ms p99 {} ms max {} ms, {delivery}, upload p99 {} ms, waiting {waiting}, stalls {} ({counted} counted, {open} open, {} late captures), full rebuild {} (working {:.1} min), chaos running {} ok {ok} failed {failed}, restarts {}, stream drops {}, mqtt {}, throttled {}",
             sh.posted,
             m.len(),
             quantile(&mut m, 0.5),
@@ -821,6 +823,7 @@ fn final_report(
         let mut all = sh.lat_all.clone();
         let mut up_all = sh.upload_lat_all.clone();
         let mut page_all = sh.page_lat_all.clone();
+        let mut delivery_all = sh.delivery_all.clone();
         // (upload latency apart from the restarts' down windows, where the bridge's retry every second waits for the
         // server to listen again; over each restart from when it was back)
         let mut split = state::upload_split(&sh.uploads, &sh.restarts);
@@ -997,6 +1000,7 @@ fn final_report(
             "logs_taken": sh.posted, "history_logs": sh.history_posted, "backlog_logs": sh.backlog_posted,
             "live_frames": sh.live_frames, "shown": all.len(),
             "latency_ms (due to shown)": { "p50": quantile(&mut all, 0.5), "p90": quantile(&mut all, 0.9), "p99": quantile(&mut all, 0.99), "max": all.iter().max() },
+            "delivery_ms (server sent to seen)": { "n": delivery_all.len(), "p50": quantile(&mut delivery_all, 0.5), "p99": quantile(&mut delivery_all, 0.99), "max": delivery_all.iter().max() },
             "upload_ms (due to taken)": { "p50": quantile(&mut up_all, 0.5), "p99": quantile(&mut up_all, 0.99), "max": up_all.iter().max() },
             "upload_ms outside restarts (due to taken)": up_outside,
             "page_ms (due to drawn)": { "n": page_all.len(), "p50": quantile(&mut page_all, 0.5), "p99": quantile(&mut page_all, 0.99), "max": page_all.iter().max() },
@@ -1027,6 +1031,7 @@ fn final_report(
             "final_stop": { "ms": run.final_stop_ms, "needed_kill": run.final_stop_needed_kill },
             "returning_car": sh.returning,
             "lists": lists,
+            "delivery_minutes": sh.delivery_minutes,
             "stream": { "connects": sh.sse.connects, "drops": sh.sse.drops, "silent_drops": sh.sse.silent_drops,
                         "refused": sh.sse.refused.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<String, Value>>(),
                         "events": sh.sse.events, "now_events": sh.sse.now_events, "rest_nows": sh.sse.rest_nows,

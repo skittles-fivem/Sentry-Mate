@@ -306,7 +306,13 @@ it stops, so a row behind after one is behind). `report.json`'s
 taken) is given whole (`upload_ms (due to taken)`), for the logs whose upload overlapped no restart
 (`upload_ms outside restarts (due to taken)`), and for each restart from when the server listened again
 (`restarts[].uploads_after_back_ms`): a bridge tries an unreachable server again every second, so a log due while it
-was down waits out the down window, which is not the server queueing it. The same `--seed` makes the same cars, logs and
+was down waits out the down window, which is not the server queueing it. The stream's delivery is measured apart
+from the server's lag: each `now` on the live stream says when the server sent it (`sent_ms`), and the time from
+that to its arrival here (the soak runs on the server's machine: one clock) goes to each minute's line in
+`summary.log` (`delivery n ... p50 ... ms p99 ... ms max ... ms`; `n 0` against a server that sends no `sent_ms`) and
+to `report.json` (`summary."delivery_ms (server sent to seen)"` for the run, `delivery_minutes` `[{ minute, n, p50,
+p99, max }]` for each minute). A log's latency (due to shown) less its upload and that delivery is the server's own
+time from taking the log to sending its Now. The same `--seed` makes the same cars, logs and
 chaos choices. Build both in release (the server's speed is what is measured) and run it in WSL with a memory cap:
 
 ```bash

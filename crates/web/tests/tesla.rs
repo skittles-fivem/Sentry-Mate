@@ -747,6 +747,13 @@ async fn an_admin_of_some_cars_sees_only_their_cars_tesla_accounts_and_vehicles(
         let p = &h["engine"]["live"]["merge"][part];
         assert!(["n", "total_us", "max_us"].iter().all(|k| p[k].is_u64()), "{part}: {h}");
     }
+    // (and its sends', and the forwarding of the engine's events: nulled with the rest of `engine` above)
+    for part in ["store_wait", "store_held", "view", "emit"] {
+        let p = &h["engine"]["live"]["send"][part];
+        assert!(["n", "total_us", "max_us"].iter().all(|k| p[k].is_u64()), "{part}: {h}");
+    }
+    assert!(h["engine"]["live"]["send"]["store_held_by_read"].is_object(), "{h}");
+    assert!(h["engine"]["forward"]["lagged"].is_u64() && h["engine"]["forward"]["missed_events"].is_u64(), "{h}");
     // the full rebuild's status names their cars alone, idle with nothing counted
     let r = some.get("/api/v1/system/full-rebuild").await;
     assert_eq!(r.status, 200, "{}", r.text());
