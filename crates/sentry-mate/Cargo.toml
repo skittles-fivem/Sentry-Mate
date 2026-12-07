@@ -17,6 +17,11 @@ path = "src/main.rs"
 # The hidden `dev seed` command (made-up cars for development). Off in the image and every release build: a server
 # built with it can be filled with made-up cars whose signing keys come from a public seed.
 dev-seed = ["dep:synth", "dep:import"]
+# An experiment, off by default: mimalloc as the server's allocator in place of the C library's malloc. The image's
+# binary is static, built with musl, whose malloc serialises every allocation behind one lock; mimalloc keeps a heap
+# per thread. A plain `docker build` turns it on with `--build-arg MIMALLOC=1`. It stays only if a soak shows it
+# helps (fix set C, W9).
+mimalloc = ["dep:mimalloc"]
 
 [dependencies]
 accounts = { path = "../accounts" }
@@ -26,6 +31,7 @@ engine = { path = "../engine" }
 gate = { path = "../gate" }
 heap = { path = "../heap" }
 import = { path = "../import", optional = true }
+mimalloc = { version = "0.1", default-features = false, optional = true }
 moving = { path = "../moving" }
 ingest = { path = "../ingest" }
 logfmt = { path = "../logfmt" }

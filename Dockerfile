@@ -36,7 +36,12 @@ FROM rust:1.100.1-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098
 RUN apk info -e musl-dev >/dev/null || apk add --no-cache musl-dev
 WORKDIR /src
 COPY --from=manifests /src ./
-RUN cargo build --release --locked -p sentry-mate
+# MIMALLOC=1: the server built with the `mimalloc` feature (an experiment: mimalloc in
+# place of musl's malloc). Off by default, and the Image workflow's binary
+# (.github/build-binary.sh) is built without it.
+ARG MIMALLOC=0
+RUN if [ "$MIMALLOC" = 1 ]; then f="--features mimalloc"; else f=""; fi \
+ && cargo build --release --locked -p sentry-mate $f
 COPY . .
 # Set by the release build (.github/workflows/image.yml): the build number
 # (the Image workflow's run number), the commit and the date. They show in
@@ -46,8 +51,9 @@ ARG GIT_SHA=""
 ARG BUILD_DATE=""
 # (touched: the copied sources are older than the empty ones built above)
 RUN find crates -name '*.rs' -exec touch {} + \
+ && if [ "$MIMALLOC" = 1 ]; then f="--features mimalloc"; else f=""; fi \
  && SENTRY_MATE_BUILD="$BUILD_NUMBER" SENTRY_MATE_COMMIT="$GIT_SHA" SENTRY_MATE_DATE="$BUILD_DATE" \
-    cargo build --release --locked -p sentry-mate \
+    cargo build --release --locked -p sentry-mate $f \
  && ./target/release/sentry-mate --version \
  && mkdir -p /out/data /out/keys \
  && chmod 700 /out/data /out/keys

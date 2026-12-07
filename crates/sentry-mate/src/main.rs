@@ -417,6 +417,13 @@ pub(crate) fn this_build() -> release::Build {
 /// logs with what it recorded).
 const EXIT_WAIT: Duration = Duration::from_secs(3);
 
+/// With the `mimalloc` feature: every allocation of the process from mimalloc, not the C library's malloc (musl's, in
+/// the image, takes one lock for every allocation of every thread). The `heap` crate's arena cap, trimmer and figures
+/// are about glibc's malloc, which then holds almost nothing: its figures no longer say what the server holds.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> ExitCode {
     // (before any thread: glibc's arenas capped, so the threads of the jobs do not each keep freed memory of their own)
     heap::cap_arenas();
