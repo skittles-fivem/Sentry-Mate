@@ -733,6 +733,8 @@ async fn preview(State(app): State<AppState>, v: Viewer, p: Params) -> ApiResult
                     let state = c.get("state_topic").or_else(|| c.get("json_attributes_topic")).cloned();
                     ent.insert("state_topic".into(), state.unwrap_or(Value::Null));
                     ent.insert("config_topic".into(), m.topic.clone().into());
+                    // the entity id Home Assistant is asked for: the page's dashboard cards and automation use it
+                    ent.insert("entity_id".into(), c.get("default_entity_id").cloned().unwrap_or(Value::Null));
                     if let Some(t) = c.get("event_types") {
                         ent.insert("event_types".into(), t.clone());
                     }

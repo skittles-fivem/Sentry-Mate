@@ -514,6 +514,15 @@ async fn mqtt_settings_status_preview_and_test() {
     let soc = ents.iter().find(|e| e["state_topic"] == topic("soc")).unwrap();
     assert_eq!(soc["unit"], "%");
     assert!(soc["config_topic"].as_str().unwrap().starts_with("homeassistant/sensor/"), "{soc}");
+    // each entity's id as Home Assistant is asked for it (the cards on the page use it): the component of its
+    // discovery topic, then the unique id folded to lowercase letters, digits and single underscores
+    for e in ents {
+        let id = e["entity_id"].as_str().unwrap_or_else(|| panic!("no entity id: {e}"));
+        let component = e["config_topic"].as_str().unwrap().split('/').nth(1).unwrap();
+        let unique = e["id"].as_str().unwrap().to_ascii_lowercase().replace('-', "_");
+        assert_eq!(id, format!("{component}.{unique}"), "{e}");
+    }
+    assert_eq!(soc["entity_id"], format!("sensor.{}", soc["id"].as_str().unwrap().to_ascii_lowercase()), "{soc}");
     assert!(pv["device"]["identifiers"].is_array(), "{pv}");
     // the link is Home Assistant's address from the MQTT settings, which this account may not read: none
     assert_eq!(pv["device"].get("configuration_url"), None, "{pv}");

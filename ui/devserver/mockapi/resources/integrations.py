@@ -139,7 +139,7 @@ def put_mqtt(req):
         cur["pin_sha256"] = cur["pin_sha256"].strip() if cur["pin_sha256"] else None
         cur["version"] += 1
         stt = cur["status"]
-        stt["connected"] = bool(cur["enabled"]) and not cur["host"].startswith("fail")
+        stt["connected"] = bool(cur["enabled"]) and not cur["host"].startswith(("fail", "auth", "slow"))
         if not cur["enabled"]:
             stt["waiting"] = 0
     what = "on" if body["enabled"] else "off"
@@ -373,6 +373,12 @@ def _off_can_values(n, u):
     return vals, srcs
 
 
+def _entity_id(component, node, key):
+    """The entity id the server asks Home Assistant for (`default_entity_id`, crates/mqtt/src/discovery.rs), e.g.
+    sensor.sentrymate_c1_soc: lowercase letters, digits and single underscores, none at either end."""
+    return f"{component}." + re.sub(r"[^a-z0-9]+", "_", f"{node}_{key}".lower()).strip("_")
+
+
 def preview(req):
     st = req.store
     m = st.mqtt
@@ -478,10 +484,16 @@ def preview(req):
                      "state_topic": f"{ns}/cars/{car}/event",
                      "config_topic": f"{m['ha_discovery']['prefix']}/event/{node}/event/config",
                      "event_types": ["drive_started", "drive_ended", "charge_started", "charge_ended"]})
+        for e in ents:  # <prefix>/<component>/<node>/<key>/config, and the prefix may have several levels
+            e["entity_id"] = _entity_id(e["config_topic"].split("/")[-4], node, e["state_topic"].rsplit("/", 1)[1])
+    device = {"name": meta["name"], "model": f"{meta['model']} {meta['year']}", "identifiers": [node]}
+    url = m["ha_discovery"]["url"]
+    if url and tesla.every_car(req):
+        # Home Assistant's "Visit": the car's overview on that address, for the accounts that may read the setting
+        device["configuration_url"] = re.match(r"https://[^/]+", url).group(0).lower() + f"/cars/{car}"
     inputs = [{"kind": i["kind"], "label": i["label"]} for i in n.get("inputs") or []]
     return {"car": car, "name": meta["name"], "units": u, "messages": msgs, "ha_entities": ents,
-            "inputs": inputs, "sources": sources,
-            "device": {"name": meta["name"], "model": f"{meta['model']} {meta['year']}", "identifiers": [node]}}
+            "inputs": inputs, "sources": sources, "device": device}
 
 
 def test(req):
@@ -495,11 +507,14 @@ def test(req):
     t0 = req.now
     if not host:
         res = {"ok": False, "error": "no_host", "message": "Set a broker host first.", "latency_ms": None}
-    elif host.startswith("fail") or host.endswith(".invalid"):
-        res = {"ok": False, "error": "connection_refused",
-               "message": f"{host}:{m['port']} refused the connection.", "latency_ms": None}
+    elif host.startswith(("fail", "auth", "slow")) or host.endswith(".invalid"):
+        # made-up hosts that fail: fail... refuses, auth... refuses the user, slow... never answers
+        code, words = (("auth_failed", "refused the user name or password") if host.startswith("auth") else
+                       ("timeout", "did not answer in time") if host.startswith("slow") else
+                       ("connection_refused", "refused the connection"))
+        res = {"ok": False, "error": code, "message": f"{host}:{m['port']} {words}.", "latency_ms": None}
         with st.lock:
-            m["status"]["last_error"] = "connection_refused"
+            m["status"]["last_error"] = code
             m["status"]["last_error_message"] = res["message"]
             m["status"]["last_error_ms"] = t0
     elif m["tls"] and m["pin_sha256"] and m["pin_sha256"].lower().startswith("00"):

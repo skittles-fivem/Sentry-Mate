@@ -152,6 +152,76 @@ class Mqtt(ServerCase):
         self.assertEqual((out["geocoding"]["host"], out["geocoding"]["enabled"]), ("geo.example", True))
 
 
+class HomeAssistantSetup(ServerCase):
+    """The setup checklist's data: the exact entity id of each entity (as the server's default_entity_id), the
+    device link for an admin who sees every car only, every test error code the page explains, and an admin of
+    some cars seeing their own car's ids alone."""
+
+    def put(self, **change):
+        cur = self.c.get("/api/v1/settings/mqtt")
+        body = {k: v for k, v in cur.items() if k not in ("password", "password_set")}
+        body.update(change)
+        return self.c.json("PUT", "/api/v1/settings/mqtt", body)
+
+    def test_1_entity_ids(self):
+        ents = self.c.get("/api/v1/settings/mqtt/preview?car=c1")["ha_entities"]
+        self.assertTrue(ents, "discovery is on in the dev data")
+        ids = {e["state_topic"].rsplit("/", 1)[1]: e["entity_id"] for e in ents}
+        self.assertEqual(ids["soc"], "sensor.sentrymate_c1_soc")
+        self.assertEqual(ids["doors_open"], "binary_sensor.sentrymate_c1_doors_open")
+        self.assertEqual(ids["event"], "event.sentrymate_c1_event")
+        for e in ents:
+            self.assertRegex(e["entity_id"], r"^[a-z_]+\.[a-z0-9_]+$", e)
+            self.assertEqual(e["entity_id"].split(".")[0], e["config_topic"].split("/")[-4], e)
+        # a prefix with capitals, a dash and levels folds into the id; the unique id keeps it
+        cur = self.c.get("/api/v1/settings/mqtt")
+        self.put(namespace="Garage-Tesla/one", publish_location=True)
+        try:
+            ents = {e["state_topic"].rsplit("/", 1)[1]: e for e in self.c.get("/api/v1/settings/mqtt/preview?car=c1")["ha_entities"]}
+            self.assertEqual(ents["soc"]["id"], "Garage-Tesla_one_c1_soc")
+            self.assertEqual(ents["soc"]["entity_id"], "sensor.garage_tesla_one_c1_soc")
+            self.assertEqual(ents["location"]["entity_id"], "device_tracker.garage_tesla_one_c1_location")
+        finally:
+            self.put(namespace=cur["namespace"], publish_location=cur["publish_location"])
+
+    def test_2_device_link(self):
+        cur = self.c.get("/api/v1/settings/mqtt")
+        self.assertNotIn("configuration_url", self.c.get("/api/v1/settings/mqtt/preview?car=c1")["device"])
+        self.put(ha_discovery=dict(cur["ha_discovery"], url="https://HA.example:8123/some/path"))
+        try:
+            d = self.c.get("/api/v1/settings/mqtt/preview?car=c1")["device"]
+            self.assertEqual(d["configuration_url"], "https://ha.example:8123/cars/c1")
+            some = self.limited_admin(name="ha-link", cars=("c1",))
+            self.assertNotIn("configuration_url", some.get("/api/v1/settings/mqtt/preview?car=c1")["device"])
+        finally:
+            self.put(ha_discovery=cur["ha_discovery"])
+
+    def test_3_test_error_codes(self):
+        cur = self.c.get("/api/v1/settings/mqtt")
+        try:
+            for host, code in (("fail.example", "connection_refused"), ("auth.example", "auth_failed"),
+                               ("slow.example", "timeout")):
+                self.put(host=host)
+                r = self.c.json("POST", "/api/v1/settings/mqtt/test")
+                self.assertEqual((r["ok"], r["error"]), (False, code))
+                self.assertIsInstance(r["at_ms"], int)
+                self.assertEqual(self.c.get("/api/v1/settings/mqtt/status")["last_error"], code)
+            self.put(host="broker.local")
+            r = self.c.json("POST", "/api/v1/settings/mqtt/test")
+            self.assertTrue(r["ok"])
+            self.assertIsInstance(r["at_ms"], int)
+        finally:
+            self.put(host=cur["host"])
+
+    def test_4_some_cars_admin(self):
+        some = self.limited_admin(name="ha-fleet", cars=("c1",))
+        p = some.get("/api/v1/settings/mqtt/preview")
+        self.assertEqual(p["car"], "c1")
+        self.assertTrue(all("_c1_" in e["entity_id"] for e in p["ha_entities"]), p["ha_entities"])
+        some.error("GET", "/api/v1/settings/mqtt/preview?car=c2", 404, "no_such_car")
+        some.error("POST", "/api/v1/settings/mqtt/test", 403, "not_allowed")
+
+
 class NewCertificate(ServerCase):
     """POST /network/certificate: the password again, the saved host names in it, a new SHA-256 in /network,
     refused while a move code waits and with the owner's own certificate, recorded in the audit log."""

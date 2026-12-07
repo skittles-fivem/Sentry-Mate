@@ -1,7 +1,8 @@
 // Settings: Integrations (/settings/integrations): send the cars' live values to other systems, if the
 // owner wants to. The MQTT broker (with a test and live status), the topic layout and its rules, every
 // value Sentry Mate publishes (previewed for a chosen car, each with its unit, source and status),
-// Home Assistant discovery and the entities it gets, the events automations listen to, the read API, the
+// Home Assistant discovery (with a setup checklist and snippets to copy) and the entities it gets, the events
+// automations listen to, the read API, the
 // Stream Deck link (pages/stream-deck.js),
 // every network connection the server makes, and notes on tools that use the published values.
 //
@@ -142,9 +143,9 @@ const VALUES = [
   ['mqtt.scheduled-charging-start-time', 'scheduled_charge_start', 'Scheduled charge start', 'ISO time, UTC', 'api', 'The charge schedule the Tesla API / TeslaFi reads', 'CAN only has the schedule on/off flags. Not sent while no start is set.'],
   [null, 'scheduled_departure', 'Scheduled departure', 'ISO time, UTC', 'api', 'The departure the Tesla API / TeslaFi reads', 'The time set for off-peak charging and preconditioning to be done by.'],
   ['mqtt.time-to-full-charge', 'time_to_full', 'Time to full', 'min', 'published', 'Time remaining (0x132)', ''],
-  ['mqtt.tpms-pressure', ['tire_pressure_fl', 'tire_pressure_fr', 'tire_pressure_rl', 'tire_pressure_rr'], 'Tyre pressures', 'pressure', 'published', 'Tyre sensors (0x219)', 'Front left, front right, rear left, rear right.'],
+  ['mqtt.tpms-pressure', ['tire_pressure_fl', 'tire_pressure_fr', 'tire_pressure_rl', 'tire_pressure_rr'], 'Tyre pressures', 'pressure', 'published', 'Tyre sensors (0x219)', 'Front left, front right, rear left, rear right. Only when the car says which wheel each sensor is on; nothing is sent before.'],
   ['mqtt.tpms-soft-warning', 'tire_low', 'Tyre pressure low', 'true / false', 'published', 'Pressure against the recommended pressure (0x219 page 4)', ''],
-  ['mqtt.active-route', ['route_destination', 'route_distance', 'route_minutes', 'route_traffic_delay'], 'Route (destination, distance, minutes, traffic)', 'distance, min', 'api', 'The active route the Tesla API / TeslaFi reads', 'While navigating: destination, distance left (server units), minutes left and minutes lost to traffic. Navigating and the energy at the destination come from CAN.'],
+  ['mqtt.active-route', ['route_destination', 'route_distance', 'route_minutes', 'route_traffic_delay'], 'Route (destination, distance, minutes, traffic)', 'distance, min', 'api', 'The active route the Tesla API / TeslaFi reads', 'While navigating: destination, distance left (server units), minutes left and minutes lost to traffic. The destination only with the position published (it says where the car is going). Navigating and the energy at the destination come from CAN.'],
   ['mqtt.active-route-payload-routing', 'energy_at_destination', 'Energy at destination', 'kWh', 'published', 'Trip planning (0x082 UI_energyAtDestination)', 'While navigating; destination and minutes are not on CAN.'],
   ['mqtt.active-route-payload-idle', 'navigating', 'Navigating', 'true / false', 'published', 'Trip planning (0x082), map data (0x238)', 'A plain false with no destination, not an error text.'],
   ['mqtt.center-display-state', 'display_mode', 'Display mode', null, 'published', 'Display on (0x00C), modes (0x284), keep climate (0x2F3)', 'Named modes: off, on, sentry, dog, camp. Not bare numbers.'],
@@ -172,8 +173,8 @@ const ENTITY_GROUPS = [
   ['ha.entity.range-sensors', 'Range sensors', 'Odometer, rated, ideal and estimated range', 'odometer, range, range_ideal, range_estimated', 'published', 'Estimated range is Sentry Mate’s own, labelled as such.'],
   ['ha.entity.charging-sensors', 'Charging sensors', 'Battery, Usable level, Charge status, Limit, Charge power, Charger type, Current, Voltage, Phases, Current asked for, Current limit, Time to full, Energy remaining', 'soc, soc_usable, charge_status, charge_limit, charge_power, charge_kind, charger_*, charge_current_*, time_to_full, energy_remaining', 'published', 'Current, voltage, phases and time to full are sent while charging.'],
   ['ha.entity.charge-energy-added.counter', 'Energy added counter', 'A running total for Home Assistant’s Energy view', 'charge_energy_added', 'published', 'Sent as the pack’s lifetime counter (total_increasing), which never resets, rather than a per-charge value that does.'],
-  ['ha.entity.tpms-sensors', 'Tyre sensors', 'Four tyre pressures, Pressure low', 'tire_pressure_fl … rr, tire_low', 'published', 'Which sensor is which wheel is still to be confirmed on new firmware.'],
-  ['ha.entity.active-route-destination', 'Route destination', 'Destination name', 'route_destination', 'api', 'Not on CAN.'],
+  ['ha.entity.tpms-sensors', 'Tyre sensors', 'Four tyre pressures, Pressure low', 'tire_pressure_fl … rr, tire_low', 'published', 'The four pressures only when the car says which wheel each sensor is on: until then they stay unknown rather than show on the wrong wheel.'],
+  ['ha.entity.active-route-destination', 'Route destination', 'Destination name', 'route_destination', 'api', 'Not on CAN. Only with the position published: it says where the car is going.'],
   ['ha.entity.active-route-energy', 'Route energy', 'Navigating, Battery expected on arrival', 'navigating, energy_at_destination', 'published', 'Shown as a real 0; unavailable while not navigating.'],
   ['ha.entity.active-route-distance', 'Route distance', 'Distance left', 'route_distance', 'api', 'Not on CAN.'],
   ['ha.entity.active-route-minutes', 'Route minutes', 'Minutes left', 'route_minutes', 'api', 'Not on CAN.'],
@@ -196,6 +197,17 @@ const EVENTS = [
   ['user_present', 'Someone is seen in the car', 'the time and place'],
 ];
 const EVENT_TYPES = EVENTS.map((e) => e[0]);
+
+// every error code of the broker test and the publisher (crates/mqtt/src/probe.rs): in words, and the first thing to try
+const PROBE_HELP = {
+  no_host: ['no broker host set', 'Type the broker’s host name or address in Host, and save the connection.'],
+  invalid_settings: ['the saved settings do not go together', 'Check the port, the TLS switch and the pin: a pin or a password needs TLS on.'],
+  connection_refused: ['the broker refused the connection', 'Check the host and the port, and that the broker listens there (8883 with TLS, 1883 without).'],
+  auth_failed: ['user name or password refused', 'Check the user name and password, and that the broker’s ACL lets this user write its topics (the ACL to copy below).'],
+  tls_failed: ['TLS failed', 'The broker needs TLS 1.3 and a certificate valid for the host; for its own (self-signed) certificate, paste its SHA-256 as the pin.'],
+  pin_mismatch: ['the certificate did not match the pin', 'The broker’s certificate changed: paste the new SHA-256 as the pin.'],
+  timeout: ['the broker did not answer in time', 'Check that this server reaches the broker (firewall, VPN, the right address), then test again.'],
+};
 
 /* ---------------------------------------------------------------------- small pieces */
 
@@ -280,6 +292,8 @@ export async function mount(ctx) {
     return;
   }
   let pv = null;
+  // the last broker test of this visit (the test answer, with its at_ms), for the setup checklist
+  let lastTest = null;
   async function loadPreview() {
     if (!carId) { pv = null; return; }
     try { pv = await ctx.api.get('settings/mqtt/preview', { car: carId }); } catch (e) { if (e.name === 'AbortError') throw e; pv = { error: e, messages: [], ha_entities: [] }; }
@@ -301,6 +315,8 @@ export async function mount(ctx) {
   async function save(patch, what) {
     try {
       cfg = await ctx.api.put('settings/mqtt', body(patch));
+      // a new password is a new connection: the last test no longer says it works
+      if ('password' in patch) lastTest = null;
       flash(`${what} saved.`);
       await refreshAll();
       return null;
@@ -308,6 +324,7 @@ export async function mount(ctx) {
       if (e?.name === 'AbortError') return e;
       if (e.status === 409) {
         cfg = await ctx.api.get('settings/mqtt');
+        lastTest = null;
         flash('Someone else changed these settings; this page shows theirs now.', { kind: 'info' });
         await refreshAll();
         return e;
@@ -323,7 +340,7 @@ export async function mount(ctx) {
     ]);
     await loadPreview();
     if (!ctx.alive()) return;
-    paintHead(); paintBroker(); paintStatus(); paintTopics(); paintValues(); paintHa(); paintEntities(); paintNetwork(); paintEventTopic(); paintEvents();
+    paintHead(); paintBroker(); paintStatus(); paintTopics(); paintValues(); paintSetup(); paintHa(); paintEntities(); paintNetwork(); paintEventTopic(); paintEvents();
   }
 
   /* ---------- the head */
@@ -368,17 +385,19 @@ export async function mount(ctx) {
     const nsF = field({ label: 'Topic prefix', name: 'namespace', value: cfg.namespace, hint: 'Every topic starts with this. Two servers on one broker use different prefixes. Levels with /, no + or #, not starting with $.', attrs: { autocomplete: 'off', spellcheck: 'false' } });
     const testOut = h('div', { class: 'si-test', 'aria-live': 'polite' });
     const testBtn = h('button', {
-      class: 'btn', type: 'button', onclick: async () => {
+      class: 'btn', type: 'button', id: 'si-test-btn', onclick: async () => {
         testBtn.disabled = true;
         replace(testOut, h('p', { class: 'note' }, 'Connecting…'));
         try {
           const r = await ctx.api.post('settings/mqtt/test');
           if (!ctx.alive()) return;
+          lastTest = r;
           replace(testOut, h('p', { class: ['si-test-line', r.ok ? 'ok' : 'warn'] }, icon(r.ok ? 'check' : 'warn', 'ico--sm'), ' ', r.message,
             r.ok && r.latency_ms != null ? ` ${num(r.latency_ms)} ms.` : '', r.ok && r.topic ? [' Topic ', code(r.topic), '.'] : '',
-            h('span', { class: 'faint' }, ` ${dateTime(r.at_ms, ctx.tz)}`)));
+            h('span', { class: 'faint' }, ` ${dateTime(r.at_ms, ctx.tz)}`)),
+          !r.ok && PROBE_HELP[r.error] ? h('p', { class: 'setting-note si-test-fix' }, PROBE_HELP[r.error][1]) : null);
           status = await ctx.api.get('settings/mqtt/status').catch(() => status);
-          paintStatus(); paintHead(); paintLog();
+          paintStatus(); paintHead(); paintLog(); paintSetup();
         } catch (e) { if (e.name !== 'AbortError') replace(testOut, h('p', { class: 'si-test-line warn' }, icon('warn', 'ico--sm'), ' ', errText(e))); } finally { testBtn.disabled = false; }
       },
     }, icon('pulse', 'ico--sm'), 'Test the saved settings');
@@ -404,9 +423,11 @@ export async function mount(ctx) {
         try {
           cfg = await ctx.api.put('settings/mqtt', body(patch));
         } catch (e) {
-          if (e.status === 409) { cfg = await ctx.api.get('settings/mqtt'); flash('Someone else changed these settings; this page shows theirs now.', { kind: 'info' }); await refreshAll(); return; }
+          if (e.status === 409) { cfg = await ctx.api.get('settings/mqtt'); lastTest = null; flash('Someone else changed these settings; this page shows theirs now.', { kind: 'info' }); await refreshAll(); return; }
           throw e;
         }
+        // the last test reached the connection before this save, not this one
+        lastTest = null;
         flash('Connection saved. Test it to see the broker answer.');
         await refreshAll();
       },
@@ -427,7 +448,7 @@ export async function mount(ctx) {
       h('div', { class: 'si-status-top' },
         !s.enabled ? pill('Publishing off', { lg: true }) : s.connected ? pill('Connected', { tone: 'live', lg: true }) : pill('Not connected', { tone: 'warm', lg: true }),
         h('span', { class: 'faint' }, s.broker ? [s.broker, s.tls ? ' · TLS' : ' · no TLS'] : 'No broker set'),
-        h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: async () => { status = await ctx.api.get('settings/mqtt/status').catch(() => status); if (ctx.alive()) { paintStatus(); paintHead(); } } }, icon('reset', 'ico--sm'), 'Refresh')),
+        h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: async () => { status = await ctx.api.get('settings/mqtt/status').catch(() => status); if (ctx.alive()) { paintStatus(); paintHead(); paintSetup(); } } }, icon('reset', 'ico--sm'), 'Refresh')),
       // (the counters and the last error move as any car's values go out: the server gives them only to an account
       // that sees every car, null to another)
       s.delivered == null ? note(icon('lock', 'ico--sm'), ' What was delivered, waits or was dropped, and the last error, are shown to an account that sees every car.') : [
@@ -439,7 +460,7 @@ export async function mount(ctx) {
         h('p', { class: ['si-last-error', s.last_error ? 'warn' : 'faint'] }, icon(s.last_error ? 'warn' : 'check', 'ico--sm'),
           s.last_error ? [' Last error: ', h('b', null, ERROR_WORDS[s.last_error] || s.last_error), ', ', dateTime(s.last_error_ms, ctx.tz), ` (${ago(s.last_error_ms)}).`] : ' No error since the server started.')]);
   }
-  const ERROR_WORDS = { connection_refused: 'the broker refused the connection', pin_mismatch: 'the certificate did not match the pin', no_host: 'no broker host set', tls_failed: 'TLS failed', auth_failed: 'user name or password refused' };
+  const ERROR_WORDS = Object.fromEntries(Object.entries(PROBE_HELP).map(([k, [words]]) => [k, words]));
 
   const logSlot = h('div', { class: 'si-log' });
   let logBox = null;   // the broker log's box of the last paint
@@ -530,7 +551,7 @@ export async function mount(ctx) {
     ctx.setQuery({ car: carId });
     await loadPreview();
     if (!ctx.alive()) return;
-    paintTopics(); paintValues(); paintHa(); paintEntities(); paintEventTopic(); paintEvents();
+    paintTopics(); paintValues(); paintSetup(); paintHa(); paintEntities(); paintEventTopic(); paintEvents();
     await eventsTable?.ready;
   }
   const carNoteSlot = h('div', { class: 'si-car-note' }, carMissing ? note(icon('info', 'ico--sm'), ` The car “${carMissing}” in the address does not exist or is not visible to this account, so the preview shows ${extraCar?.name || 'another car'}.`) : null);
@@ -601,6 +622,123 @@ export async function mount(ctx) {
     h('dl', { class: 'si-legend' }, STATUS_ORDER.map((k) => h('div', null, h('dt', null, statusTag(k)), h('dd', null, STATUS[k][2])))),
     valuesSlot);
 
+  /* ---------- Home Assistant: the node of the previewed car, and the entity id Home Assistant is asked for */
+  const nodeOf = () => pv?.device?.identifiers?.[0] || `${ns().replace(/[^A-Za-z0-9_-]/g, '_')}_${carId || 'c1'}`;
+  // the preview's own id (the server's default_entity_id); worked out the same way for a preview without it
+  const eidOf = (e) => e.entity_id || entityId(haDomainOf(e.config_topic) || 'sensor', nodeOf(), String(e.state_topic || '').split('/').pop());
+
+  /* ---------- setting up Home Assistant: a checklist from what this page already read, and snippets to copy */
+  const setupSlot = h('div', { class: 'si-setup', id: 'si-ha-setup' });
+  // a step's field: scrolled to and focused
+  const goTo = (sel) => () => {
+    const el = ctx.view.querySelector(sel);
+    if (!el) return;
+    scrollToEl(el);
+    el.focus?.({ preventScroll: true });
+  };
+  // the steps, each done, to do, failed (the test) or optional; only an admin who sees every car has the settings
+  function setupSteps() {
+    const ha = cfg.ha_discovery;
+    const t = lastTest;
+    return [
+      { key: 'broker', title: 'Broker saved', state: cfg.host ? 'done' : 'todo', go: '#si-broker input[name="host"]', field: 'Host',
+        text: cfg.host ? ['Host ', code(`${cfg.host}:${cfg.port}`), cfg.tls ? ', over TLS.' : ', without TLS.'] : 'Type the broker’s host and save the connection.' },
+      { key: 'test', title: 'Test passed', state: !t ? 'todo' : t.ok ? 'done' : 'fail', go: '#si-test-btn', field: 'Test',
+        text: !t ? 'Not tested since this page opened or the connection was saved: one message to the broker, not retained.'
+          : t.ok ? `Passed ${dateTime(t.at_ms, ctx.tz)}.` : [`Failed ${dateTime(t.at_ms, ctx.tz)}: `, PROBE_HELP[t.error]?.[1] || t.message] },
+      { key: 'connected', title: 'Connected', state: status?.enabled && status?.connected ? 'done' : 'todo', go: '#si-enabled', field: 'Publishing',
+        text: !status ? 'The status could not be read.' : !status.enabled ? 'Turn publishing on.'
+          : status.connected ? `Publishing to ${status.broker}.` : 'Publishing is on, but the broker is not connected: test the settings to see why.' },
+      { key: 'discovery', title: 'Discovery on', state: ha.enabled ? 'done' : 'todo', go: '#si-ha-on', field: 'Discovery',
+        text: ha.enabled ? ['Each car’s device goes to ', code(`${ha.prefix}/`), '.'] : 'Turn discovery on: each car then appears in Home Assistant by itself.' },
+      { key: 'link', title: 'Device link set', optional: true, state: ha.url ? 'done' : 'optional', go: '#si-ha input[name="ha_url"]', field: 'Device link',
+        text: ha.url ? '“Visit” on each device opens its car here.' : 'Optional: this server’s https address, so “Visit” on a device opens its car here.' },
+      { key: 'position', title: 'Position published', optional: true, state: cfg.publish_location ? 'done' : 'optional', go: '#si-loc', field: 'Location',
+        text: cfg.publish_location ? 'On: anyone who may read the broker or Home Assistant can follow where each car is.'
+          : 'Optional and off by default: the map, zones and Distance to home need it. Anyone who may read the broker then sees where each car is.' },
+    ];
+  }
+  const STEP = { done: ['check', 'Done', 'live'], todo: ['warn', 'To do', 'warm'], fail: ['warn', 'Failed', 'warm'], optional: ['info', 'Optional', 'plain'] };
+  // a snippet to copy: its title, why, the text (empty: the missing text instead)
+  const snippet = (titleText, text, body, missingText, key) => h('div', { class: 'si-card', 'data-snippet': key },
+    h('div', { class: 'si-card-head' }, h('h3', null, titleText), body ? copyButton(() => body) : null),
+    h('p', { class: 'setting-note' }, text),
+    body ? h('pre', { class: 'si-pre' }, body) : h('p', { class: 'si-pre si-pre--empty' }, missingText));
+  // one automation on the car's event entity, for a drive that ended
+  function automationYaml() {
+    const ev = (pv?.ha_entities || []).find((e) => haDomainOf(e.config_topic) === 'event');
+    if (!ev) return '';
+    const car = pv?.name || 'The car';
+    return [
+      `alias: ${JSON.stringify(`${car}: drive ended`)}`,
+      'triggers:',
+      '  - trigger: state',
+      `    entity_id: ${eidOf(ev)}`,
+      // Home Assistant brings the entity back with its last event after a restart or a lost broker: not a new one
+      '    not_from:',
+      '      - unavailable',
+      '      - unknown',
+      'conditions:',
+      '  - condition: template',
+      '    value_template: "{{ trigger.to_state.attributes.event_type == \'drive_ended\' }}"',
+      'actions:',
+      '  - action: notify.notify',
+      '    data:',
+      `      message: ${JSON.stringify(`${car} finished a drive.`)}`,
+    ].join('\n');
+  }
+  const automationCard = () => snippet('Automation: a drive ended', 'For Home Assistant’s automation editor (Edit in YAML). It fires once per event. Home Assistant keeps the entity’s last event and shows it again when the entity comes back after a restart of Sentry Mate, the broker or Home Assistant; not_from skips that, so no old drive is sent twice.',
+    automationYaml(), 'Turn discovery on to get the event entity this needs.', 'automation');
+  function paintSetup() {
+    if (!cfg) {
+      replace(setupSlot,
+        note(icon('lock', 'ico--sm'), ' An admin who sees every car sets up the link to Home Assistant. The entities, dashboard cards and events of your cars are yours to use.'),
+        h('div', { class: 'si-cards' }, automationCard()));
+      return;
+    }
+    const steps = setupSteps();
+    const needed = steps.filter((x) => !x.optional);
+    const done = needed.filter((x) => x.state === 'done').length;
+    const prefix = cfg.ha_discovery.prefix;
+    const n = ns();
+    const acl = [
+      '# Mosquitto acl_file. The user names are examples: use your own.',
+      '# Sentry Mate publishes its topics and the discovery messages',
+      'user sentry-mate',
+      `topic write ${n}/#`,
+      `topic write ${prefix}/#`,
+      `topic read ${prefix}/status`,
+      '',
+      '# Home Assistant reads the topics; discovery is its own',
+      'user homeassistant',
+      `topic read ${n}/#`,
+      `topic readwrite ${prefix}/#`,
+    ].join('\n');
+    const haSteps = [
+      '1. In Home Assistant: Settings > Devices and services > Add integration > MQTT.',
+      `2. Broker: ${cfg.host || 'broker.example'}, port ${cfg.port}${cfg.tls ? ', with TLS (in the MQTT options)' : ''}. Give Home Assistant its own broker user, not Sentry Mate's.`,
+      `3. In the MQTT options keep discovery on, with the prefix ${prefix}.`,
+      '4. Here: turn discovery on. Each car then appears in Settings > Devices and services > MQTT, under its name here.',
+    ].join('\n');
+    replace(setupSlot,
+      h('div', { class: 'si-setup-head' }, h('h3', null, 'Set up Home Assistant'),
+        h('span', { class: 'faint', 'data-steps-done': `${done}/${needed.length}` }, done === needed.length ? 'Every step done: the cars are in Home Assistant.' : `${done} of ${needed.length} steps done`)),
+      h('ol', { class: 'si-steps', 'aria-label': 'Steps to set up Home Assistant' }, steps.map((x) => {
+        const [ic, word, tone] = STEP[x.state];
+        return h('li', { class: ['si-step', `si-step--${x.state}`], 'data-step': x.key, 'data-state': x.state },
+          icon(ic, 'ico--sm'),
+          h('div', { class: 'si-step-body' }, h('b', null, x.title), h('span', { class: 'si-step-text' }, x.text)),
+          tag(word, tone),
+          h('button', { class: 'btn btn--sm btn--ghost', type: 'button', 'aria-label': `Go to ${x.field}`, onclick: goTo(x.go) }, x.field, icon('chev-r', 'ico--sm')));
+      })),
+      h('details', { class: 'si-fold si-codes-fold' }, h('summary', null, 'When the test fails: every error and its fix'),
+        h('dl', { class: 'si-codes' }, Object.entries(PROBE_HELP).map(([k, [words, fix]]) => h('div', { 'data-code': k }, h('dt', null, code(k)), h('dd', null, h('b', null, words), '. ', fix))))),
+      h('div', { class: 'si-cards' },
+        snippet('Broker ACL', 'For a Mosquitto broker with an ACL file: Sentry Mate’s user writes its topics, Home Assistant’s reads them.', acl, '', 'acl'),
+        snippet('Home Assistant’s side', 'The MQTT integration is set up in Home Assistant’s screens, not in YAML.', haSteps, '', 'ha-steps'),
+        automationCard()));
+  }
+
   /* ---------- Home Assistant discovery */
   const haSlot = h('div');
   function paintHa() {
@@ -650,7 +788,8 @@ export async function mount(ctx) {
     }, icon('home', 'ico--sm'), 'Send to Home Assistant again');
     const d = pv?.device;
     const ents = pv?.ha_entities || [];
-    const node = d?.identifiers?.[0] || `${ns().replace(/[^A-Za-z0-9_-]/g, '_')}_${carId || 'c1'}`;
+    const node = nodeOf();
+    const socId = (() => { const e = ents.find((x) => x.state_topic.endsWith('/soc')); return e ? eidOf(e) : entityId('sensor', node, 'soc'); })();
     const publishedKeys = new Set((pv?.messages || []).filter((m) => m.payload !== '').map((m) => m.topic.split('/').pop()).filter((k) => k !== 'status' && !['latitude', 'longitude'].includes(k)));
     const withEntity = new Set(ents.map((e) => e.state_topic.split('/').pop()));
     const missing = [...publishedKeys].filter((k) => !withEntity.has(k));
@@ -669,15 +808,16 @@ export async function mount(ctx) {
           h('div', { class: 'si-device', cover: ['ha.discovery.device-payload', 'ha.device.identity'] },
             h('h3', null, 'The device Home Assistant gets'),
             kv([['Name', d?.name || pv?.name || '—', { icon: 'car' }], ['Maker', 'Tesla', { icon: 'info' }], ['Model', d?.model || '—', { icon: 'chip' }], ['Identifier', code(node), { icon: 'pin' }],
-              ['Link', ha.url ? code(`${ha.url.replace(/\/$/, '')}/cars/${carId}`) : h('span', { class: 'faint' }, 'none'), { icon: 'ext' }], ['Entities', `${ents.length}`, { icon: 'signals' }]]),
+              ['Link', d?.configuration_url ? code(d.configuration_url) : ha.url ? code(`${ha.url.replace(/\/$/, '')}/cars/${carId}`) : h('span', { class: 'faint' }, 'none'), { icon: 'ext' }], ['Entities', `${ents.length}`, { icon: 'signals' }]]),
             h('p', { class: 'setting-note' }, 'One device per car, holding all of its entities. Two servers with different topic prefixes on one broker never share a device.')),
           h('div', { class: 'si-rule', cover: 'ha.entity.id-scheme' }, h('h3', null, 'Entity ids'),
-            h('p', null, 'Each entity’s hidden unique id is the identifier and the value: ', code(`${node}_soc`), '. Home Assistant names the visible id after the device: ', code(`sensor.${slug(d?.name || pv?.name || 'car')}_battery`), '. Several cars never clash, and ids stay the same across versions.')),
+            h('p', null, 'Each entity’s hidden unique id is the identifier and the value: ', code(`${node}_soc`), '. Sentry Mate asks Home Assistant for a visible id made the same way, never from a name: ', code(socId), '. A rename leaves it alone, several cars never clash, and ids stay the same across versions.'),
+            h('p', { class: 'setting-note' }, 'Set up before this version? Home Assistant keeps the ids it made then, from the device’s and the entity’s names; find them in Settings > Devices and services > Entities.')),
           h('div', { class: ['si-rule', missing.length ? 'si-rule--warn' : null], cover: 'ha.discovery.coverage-gap' }, h('h3', null, 'An entity for every value'),
             h('p', null, ents.length ? (missing.length ? `${withEntity.size} of the ${publishedKeys.size} values published for this car have an entity; missing: ${missing.join(', ')}.` : `All ${publishedKeys.size} values published for this car have an entity (position values through the device tracker).`) : 'Discovery is off, so Home Assistant gets no entities; the topics are still published.'),
             h('p', { class: 'setting-note' }, 'The rule: every value topic gets an entity. A value is only missing in Home Assistant when it is missing from MQTT too.')))));
   }
-  const haPanel = panel({ title: 'Home Assistant discovery', icon: 'home', id: 'si-ha' }, haSlot);
+  const haPanel = panel({ title: 'Home Assistant discovery', icon: 'home', id: 'si-ha' }, setupSlot, haSlot);
 
   /* ---------- Home Assistant entities */
   const entSlot = h('div', { class: 'si-ents' });
@@ -701,6 +841,7 @@ export async function mount(ctx) {
       sort: { key: 'name', dir: 'asc' },
       columns: [
         { key: 'name', label: 'Name', sort: true, render: (r) => h('b', null, r.name) },
+        { key: 'entity_id', label: 'Entity id', sort: true, value: (r) => eidOf(r), render: (r) => codeLong(eidOf(r)), csv: (r) => eidOf(r) },
         { key: 'id', label: 'Unique id', sort: true, render: (r) => codeLong(r.id) },
         { key: 'unit', label: 'Unit', render: (r) => r.unit || h('span', { class: 'faint' }, '—') },
         { key: 'device_class', label: 'Kind', sort: true, render: (r) => r.device_class || h('span', { class: 'faint' }, '—') },
@@ -710,17 +851,17 @@ export async function mount(ctx) {
     });
     replace(entSlot, groups.el, list.el, cards(ents));
   }
+  // the cards use the entity ids Sentry Mate asks Home Assistant for (the preview's), not ids guessed from names
   function cards(ents) {
-    const name = slug(pv?.name || 'car');
-    const eid = (key, domain = 'sensor') => {
+    const eid = (key) => {
       const e = ents.find((x) => x.state_topic.endsWith(`/${key}`));
-      return e ? `${haDomainOf(e.config_topic) || domain}.${name}_${slug(e.name)}` : null;
+      return e ? eidOf(e) : null;
     };
     const glance = ['soc', 'state', 'charging', 'plugged_in', 'gear', 'speed', 'range', 'sentry_mode', 'doors_open', 'inside_temp', 'updated'].map((k) => eid(k)).filter(Boolean);
-    const all = ents.filter((e) => !['event', 'device_tracker'].includes(haDomainOf(e.config_topic))).map((e) => `${haDomainOf(e.config_topic) || 'sensor'}.${name}_${slug(e.name)}`);
+    const all = ents.filter((e) => !['event', 'device_tracker'].includes(haDomainOf(e.config_topic))).map(eidOf);
     const tracker = ents.find((e) => haDomainOf(e.config_topic) === 'device_tracker');
     const yGlance = ['type: glance', `title: ${pv?.name || 'Car'}`, 'entities:', ...glance.map((x) => `  - ${x}`)].join('\n');
-    const yMap = tracker ? ['type: map', 'dark_mode: true', 'hours_to_show: 24', 'entities:', `  - device_tracker.${name}_location`].join('\n') : '';
+    const yMap = tracker ? ['type: map', 'dark_mode: true', 'hours_to_show: 24', 'entities:', `  - ${eidOf(tracker)}`].join('\n') : '';
     const yList = ['type: entities', `title: ${pv?.name || 'Car'}`, 'entities:', ...all.map((x) => `  - ${x}`), ...(tracker ? ['  - entity: proximity.home', '    name: Distance to home'] : [])].join('\n');
     const card = (titleText, text, yaml, cid, missingText) => h('div', { class: 'si-card', cover: cid },
       h('div', { class: 'si-card-head' }, h('h3', null, titleText), yaml ? copyButton(() => yaml) : null),
@@ -728,7 +869,7 @@ export async function mount(ctx) {
       yaml ? h('pre', { class: 'si-pre' }, yaml) : h('p', { class: 'si-pre si-pre--empty' }, missingText));
     return h('div', { class: 'si-cards-wrap' },
       h('h3', { class: 'si-h3' }, 'Dashboard cards to paste'),
-      h('p', { class: 'note' }, 'Made from the entities above, for a Home Assistant dashboard (Edit dashboard, Add card, Manual). The visible ids follow the car’s name; if you renamed an entity in Home Assistant, change it here too.'),
+      h('p', { class: 'note', 'data-ids-hint': '' }, 'Made from the entities above, for a Home Assistant dashboard (Edit dashboard, Add card, Manual), with the exact entity ids Sentry Mate asks Home Assistant for. Set up before this version? Home Assistant kept the ids it made then, from the names: look yours up in Settings > Devices and services > Entities and change them here, as for an entity you renamed there.'),
       h('div', { class: 'si-cards' },
         card('At a glance', 'The facts checked most, including plugged in, Sentry mode and doors; windows and lock are not on CAN.', ents.length ? yGlance : '', 'ha.lovelace.glance', 'Turn discovery on to get this card.'),
         card('Map', 'Where the car is, on Home Assistant’s map.', yMap, 'ha.lovelace.map', 'Needs location publishing on (Topics and rules above).'),
@@ -774,7 +915,7 @@ export async function mount(ctx) {
     return [
       h('div', { class: 'si-two' },
         h('div', { cover: 'nr.overview' },
-          h('p', null, 'Automations should react to what happened, not to a value changing. Sentry Mate sends one message per event on ', eventTopicSlot, '. It is never retained, so a restart of the server, the broker or Home Assistant never fires an automation again. Home Assistant gets them as one event entity per car.'),
+          h('p', null, 'Automations should react to what happened, not to a value changing. Sentry Mate sends one message per event on ', eventTopicSlot, '. It is never retained, so a restart of the server, the broker or Home Assistant never sends an old event again. Home Assistant gets them as one event entity per car, and shows its last event again when the entity comes back; an automation skips that with not_from unavailable, as the one below does.'),
           h('p', { class: 'setting-note' }, 'Any tool that reads MQTT can use them: Home Assistant, Node-RED, a script. Sentry Mate only publishes; it never takes commands, and nothing here can control the car.'),
           h('div', { class: 'tbl-scroll' }, h('table', { class: 'tbl si-evt-types', 'aria-label': 'Event types' },
             h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Event'), h('th', { scope: 'col' }, 'When'), h('th', { scope: 'col' }, 'Carries'))),
@@ -972,7 +1113,7 @@ export async function mount(ctx) {
   }
   // the router scrolls to an element with the hash's id itself; an alias (#mqtt) is scrolled to here
   if (hashEl && hashEl.id !== hash) aliasScroll = hashEl;
-  paintHead(); paintBroker(); paintStatus(); paintTopics(); paintValues(); paintHa(); paintEntities();
+  paintHead(); paintBroker(); paintStatus(); paintTopics(); paintValues(); paintSetup(); paintHa(); paintEntities();
   eventsPanel.append(...eventsBody());
   paintEvents(); paintNetwork();
   await Promise.all([valuesTable?.ready, eventsTable?.ready, paintLog(), tesla.load(), teslafi.load(), teslamate.load(), deck.load(), wallConnector.load(), overview?.load(), conn?.view.load()].filter(Boolean));
@@ -1004,6 +1145,8 @@ export async function mount(ctx) {
 function haDomainOf(topic) { const p = String(topic || '').split('/'); return p.length >= 5 ? p[p.length - 4] : null; }
 function haPrefixOf(topic) { const p = String(topic || '').split('/'); return p.length >= 5 ? p.slice(0, -4).join('/') : null; }
 
-function slug(s) {
-  return String(s || '').toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'car';
+// the entity id Sentry Mate asks Home Assistant for (entity_id in crates/mqtt/src/discovery.rs), e.g.
+// sensor.sentrymate_c7_soc: lowercase letters, digits and single underscores, none at either end
+function entityId(component, node, key) {
+  return `${component}.${`${node}_${key}`.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')}`;
 }
