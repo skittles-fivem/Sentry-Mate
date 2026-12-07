@@ -173,7 +173,7 @@ ENTITIES = [  # key, name, unit kind, device class
     ("charging", "Charging", None, "battery_charging"), ("place", "Place", None, None),
     ("soc", "Battery", "%", "battery"), ("range", "Range", "distance", "distance"),
     ("speed", "Speed", "speed", "speed"), ("power", "Power", "kW", "power"),
-    ("charge_power", "Charge power", "kW", "power"), ("charge_kind", "Charger", None, "enum"),
+    ("charge_power", "Charge power", "kW", "power"), ("charge_kind", "Charger type", None, "enum"),
     ("energy_remaining", "Energy remaining", "kWh", "energy_storage"),
     ("battery_temp", "Battery temperature", "temperature", "temperature"),
     # CAN only: the coolant at the battery's and the powertrain's inlets, the drive units' stator end windings
@@ -194,7 +194,7 @@ ENTITIES = [  # key, name, unit kind, device class
     ("roof", "Roof", None, None),
     # motion and status
     ("heading", "Heading", "°", None), ("elevation", "Elevation", "elevation", "distance"),
-    ("in_park", "In park", None, None), ("display_mode", "Screen mode", None, "enum"),
+    ("in_park", "In park", None, None), ("display_mode", "Display mode", None, "enum"),
     ("sentry_mode", "Sentry mode", None, None), ("service_mode", "Service mode", None, None),
     ("installing", "Update installing", None, "update"), ("healthy", "Logger healthy", None, None),
     # openings and people

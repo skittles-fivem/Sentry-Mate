@@ -2,6 +2,10 @@
 //! location publishing on) and an event entity for drives and charges. Configs are retained, so Home Assistant finds
 //! them again after a restart without the server listening for it; each car's are sent once per connection (again
 //! only if its name changes or it was out of the recent-car cache).
+//!
+//! Every config is read-only: sensors, binary sensors, a tracker and an event, never a command topic. Each one names
+//! the entity id Home Assistant should give a new entity (`sensor.sentry_mate_c7_soc`), so dashboards and automations
+//! don't depend on the car's name; entities made before keep theirs, because the unique id never changes.
 
 use crate::render::{CHARGE_STATUSES, DISPLAY_MODES, Event, Field, Layout, MAX_NAME, Message, STATES, clip};
 use model::CarId;
@@ -35,7 +39,20 @@ struct Entity {
     icon: Option<&'static str>,
     /// The values an `enum` sensor can take.
     options: &'static [&'static str],
+    /// Decimals Home Assistant shows by default (the value itself may carry more). Tyre pressures take theirs from
+    /// the unit instead, see [`precision`].
+    precision: Option<u8>,
     diagnostic: bool,
+}
+
+impl Entity {
+    const fn digits(self, decimals: u8) -> Entity {
+        Entity { precision: Some(decimals), ..self }
+    }
+
+    const fn icon(self, icon: &'static str) -> Entity {
+        Entity { icon: Some(icon), ..self }
+    }
 }
 
 const fn sensor(field: Field, name: &'static str, device_class: &'static str, unit: Unit) -> Entity {
@@ -48,6 +65,7 @@ const fn sensor(field: Field, name: &'static str, device_class: &'static str, un
         unit,
         icon: None,
         options: &[],
+        precision: None,
         diagnostic: false,
     }
 }
@@ -62,6 +80,7 @@ const fn text(field: Field, name: &'static str, icon: &'static str, options: &'s
         unit: Unit::None,
         icon: Some(icon),
         options,
+        precision: None,
         diagnostic: false,
     }
 }
@@ -86,9 +105,12 @@ const fn binary(field: Field, name: &'static str, device_class: &'static str) ->
         unit: Unit::None,
         icon: None,
         options: &[],
+        precision: None,
         diagnostic: false,
     }
 }
+
+const TIRE: &str = "mdi:car-tire-alert";
 
 /// Every value topic but the position ones, which the device tracker covers.
 const ENTITIES: &[Entity] = &[
@@ -96,36 +118,38 @@ const ENTITIES: &[Entity] = &[
     binary(Field::Driving, "Driving", "moving"),
     binary(Field::Charging, "Charging", "battery_charging"),
     text(Field::Place, "Place", "mdi:map-marker", &[]),
-    sensor(Field::Soc, "Battery", "battery", Unit::Percent),
-    sensor(Field::Range, "Range", "distance", Unit::Distance),
-    sensor(Field::Speed, "Speed", "speed", Unit::Speed),
-    sensor(Field::Power, "Power", "power", Unit::Power),
-    sensor(Field::ChargePower, "Charge power", "power", Unit::Power),
-    text(Field::ChargeKind, "Charger", "mdi:ev-plug-type2", &["ac", "dc"]),
-    sensor(Field::EnergyRemaining, "Energy remaining", "energy_storage", Unit::Energy),
-    sensor(Field::BatteryTemp, "Battery temperature", "temperature", Unit::Temperature),
-    sensor(Field::BatteryInletTemp, "Battery inlet temperature", "temperature", Unit::Temperature),
-    sensor(Field::PowertrainInletTemp, "Powertrain inlet temperature", "temperature", Unit::Temperature),
-    sensor(Field::RearMotorTemp, "Rear motor temperature", "temperature", Unit::Temperature),
-    sensor(Field::FrontMotorTemp, "Front motor temperature", "temperature", Unit::Temperature),
-    sensor(Field::OutsideTemp, "Outside temperature", "temperature", Unit::Temperature),
-    sensor(Field::InsideTemp, "Inside temperature", "temperature", Unit::Temperature),
-    sensor(Field::TireFrontLeft, "Tire pressure front left", "pressure", Unit::Pressure),
-    sensor(Field::TireFrontRight, "Tire pressure front right", "pressure", Unit::Pressure),
-    sensor(Field::TireRearLeft, "Tire pressure rear left", "pressure", Unit::Pressure),
-    sensor(Field::TireRearRight, "Tire pressure rear right", "pressure", Unit::Pressure),
-    Entity { state_class: Some("total_increasing"), ..sensor(Field::Odometer, "Odometer", "distance", Unit::Distance) },
+    sensor(Field::Soc, "Battery", "battery", Unit::Percent).digits(0),
+    sensor(Field::Range, "Range", "distance", Unit::Distance).digits(0).icon("mdi:map-marker-distance"),
+    sensor(Field::Speed, "Speed", "speed", Unit::Speed).digits(0),
+    sensor(Field::Power, "Power", "power", Unit::Power).digits(1),
+    sensor(Field::ChargePower, "Charge power", "power", Unit::Power).digits(1),
+    text(Field::ChargeKind, "Charger type", "mdi:ev-plug-type2", &["ac", "dc"]),
+    sensor(Field::EnergyRemaining, "Energy remaining", "energy_storage", Unit::Energy).digits(1),
+    sensor(Field::BatteryTemp, "Battery temperature", "temperature", Unit::Temperature).digits(1),
+    sensor(Field::BatteryInletTemp, "Battery inlet temperature", "temperature", Unit::Temperature).digits(1),
+    sensor(Field::PowertrainInletTemp, "Powertrain inlet temperature", "temperature", Unit::Temperature).digits(1),
+    sensor(Field::RearMotorTemp, "Rear motor temperature", "temperature", Unit::Temperature).digits(1),
+    sensor(Field::FrontMotorTemp, "Front motor temperature", "temperature", Unit::Temperature).digits(1),
+    sensor(Field::OutsideTemp, "Outside temperature", "temperature", Unit::Temperature).digits(1),
+    sensor(Field::InsideTemp, "Inside temperature", "temperature", Unit::Temperature).digits(1),
+    sensor(Field::TireFrontLeft, "Tire pressure front left", "pressure", Unit::Pressure).icon(TIRE),
+    sensor(Field::TireFrontRight, "Tire pressure front right", "pressure", Unit::Pressure).icon(TIRE),
+    sensor(Field::TireRearLeft, "Tire pressure rear left", "pressure", Unit::Pressure).icon(TIRE),
+    sensor(Field::TireRearRight, "Tire pressure rear right", "pressure", Unit::Pressure).icon(TIRE),
+    Entity { state_class: Some("total_increasing"), ..sensor(Field::Odometer, "Odometer", "distance", Unit::Distance) }
+        .digits(0)
+        .icon("mdi:counter"),
     text(Field::Gear, "Gear", "mdi:car-shift-pattern", &["P", "R", "N", "D"]),
-    Entity { diagnostic: true, ..sensor(Field::LvVoltage, "12 V battery", "voltage", Unit::Volt) },
+    Entity { diagnostic: true, ..sensor(Field::LvVoltage, "12 V battery", "voltage", Unit::Volt) }.digits(1),
     Entity { diagnostic: true, ..text(Field::Paint, "Paint", "mdi:palette", &[]) },
     Entity { diagnostic: true, ..text(Field::Wheels, "Wheels", "mdi:tire", &[]) },
     Entity { diagnostic: true, ..text(Field::Spoiler, "Spoiler", "mdi:car-sports", &[]) },
     Entity { diagnostic: true, ..text(Field::Roof, "Roof", "mdi:car-select", &[]) },
-    number(Field::Heading, "Heading", "mdi:compass", Unit::Degree),
-    sensor(Field::Elevation, "Elevation", "distance", Unit::Elevation),
+    number(Field::Heading, "Heading", "mdi:compass", Unit::Degree).digits(0),
+    sensor(Field::Elevation, "Elevation", "distance", Unit::Elevation).digits(0),
     flag(Field::SentryMode, "Sentry mode", "mdi:cctv"),
     Entity { diagnostic: true, ..flag(Field::ServiceMode, "Service mode", "mdi:wrench") },
-    text(Field::DisplayMode, "Display", "mdi:monitor", &DISPLAY_MODES),
+    text(Field::DisplayMode, "Display mode", "mdi:monitor", &DISPLAY_MODES),
     binary(Field::DoorsOpen, "Doors", "door"),
     binary(Field::DoorFrontLeft, "Door front left", "door"),
     binary(Field::DoorFrontRight, "Door front right", "door"),
@@ -137,35 +161,39 @@ const ENTITIES: &[Entity] = &[
     flag(Field::ClimateOn, "Climate", "mdi:fan"),
     flag(Field::PreconditioningCabin, "Preconditioning cabin", "mdi:car-defrost-front"),
     flag(Field::PreconditioningBattery, "Preconditioning battery", "mdi:battery-heart-variant"),
-    sensor(Field::RangeIdeal, "Ideal range", "distance", Unit::Distance),
-    sensor(Field::RangeEstimated, "Estimated range", "distance", Unit::Distance),
-    sensor(Field::SocUsable, "Usable battery", "battery", Unit::Percent),
+    sensor(Field::RangeIdeal, "Ideal range", "distance", Unit::Distance).digits(0).icon("mdi:map-marker-distance"),
+    sensor(Field::RangeEstimated, "Estimated range", "distance", Unit::Distance)
+        .digits(0)
+        .icon("mdi:map-marker-distance"),
+    sensor(Field::SocUsable, "Usable battery", "battery", Unit::Percent).digits(0),
     binary(Field::PluggedIn, "Plugged in", "plug"),
     text(Field::ChargeStatus, "Charge status", "mdi:ev-station", &CHARGE_STATUSES),
     Entity {
         state_class: Some("total_increasing"),
         ..sensor(Field::ChargeEnergyAdded, "Energy charged (lifetime)", "energy", Unit::Energy)
-    },
+    }
+    .digits(1),
     Entity {
         icon: Some("mdi:battery-lock"),
         device_class: None,
         ..sensor(Field::ChargeLimit, "Charge limit", "", Unit::Percent)
-    },
+    }
+    .digits(0),
     binary(Field::ChargePortOpen, "Charge port", "opening"),
-    sensor(Field::ChargerCurrent, "Charger current", "current", Unit::Amp),
-    sensor(Field::ChargerVoltage, "Charger voltage", "voltage", Unit::Volt),
+    sensor(Field::ChargerCurrent, "Charger current", "current", Unit::Amp).digits(1),
+    sensor(Field::ChargerVoltage, "Charger voltage", "voltage", Unit::Volt).digits(0),
     number(Field::ChargerPhases, "Charger phases", "mdi:sine-wave", Unit::None),
-    sensor(Field::ChargeCurrentRequest, "Charge current requested", "current", Unit::Amp),
-    sensor(Field::ChargeCurrentLimit, "Charge current limit", "current", Unit::Amp),
-    sensor(Field::TimeToFull, "Time to full", "duration", Unit::Minutes),
+    sensor(Field::ChargeCurrentRequest, "Charge current requested", "current", Unit::Amp).digits(1),
+    sensor(Field::ChargeCurrentLimit, "Charge current limit", "current", Unit::Amp).digits(1),
+    sensor(Field::TimeToFull, "Time to full", "duration", Unit::Minutes).digits(0),
     binary(Field::TireLow, "Tire pressure low", "problem"),
-    sensor(Field::EnergyAtDestination, "Energy at destination", "energy_storage", Unit::Energy),
+    sensor(Field::EnergyAtDestination, "Energy at destination", "energy_storage", Unit::Energy).digits(1),
     flag(Field::Navigating, "Navigating", "mdi:navigation"),
     binary(Field::Installing, "Software installing", "update"),
     Entity { diagnostic: true, ..text(Field::Version, "Software version", "mdi:package-variant", &[]) },
     binary(Field::UpdateAvailable, "Software update", "update"),
     Entity { diagnostic: true, ..text(Field::UpdateVersion, "Update version", "mdi:package-up", &[]) },
-    number(Field::UpdateDownload, "Update downloaded", "mdi:download", Unit::Percent),
+    number(Field::UpdateDownload, "Update downloaded", "mdi:download", Unit::Percent).digits(0),
     binary(Field::Locked, "Lock", "lock"),
     binary(Field::WindowsOpen, "Windows", "window"),
     binary(Field::WindowDriverFront, "Window driver front", "window"),
@@ -173,7 +201,7 @@ const ENTITIES: &[Entity] = &[
     binary(Field::WindowDriverRear, "Window driver rear", "window"),
     binary(Field::WindowPassengerRear, "Window passenger rear", "window"),
     text(Field::SunroofState, "Sunroof", "mdi:car-select", &[]),
-    number(Field::SunroofOpen, "Sunroof open", "mdi:car-select", Unit::Percent),
+    number(Field::SunroofOpen, "Sunroof open", "mdi:car-select", Unit::Percent).digits(0),
     Entity {
         device_class: Some("timestamp"),
         state_class: None,
@@ -185,14 +213,15 @@ const ENTITIES: &[Entity] = &[
         ..sensor(Field::ScheduledDeparture, "Scheduled departure", "timestamp", Unit::None)
     },
     text(Field::RouteDestination, "Route destination", "mdi:map-marker-path", &[]),
-    sensor(Field::RouteDistance, "Route distance", "distance", Unit::Distance),
-    sensor(Field::RouteMinutes, "Route time left", "duration", Unit::Minutes),
-    sensor(Field::RouteTrafficDelay, "Route traffic delay", "duration", Unit::Minutes),
+    sensor(Field::RouteDistance, "Route distance", "distance", Unit::Distance).digits(0),
+    sensor(Field::RouteMinutes, "Route time left", "duration", Unit::Minutes).digits(0),
+    sensor(Field::RouteTrafficDelay, "Route traffic delay", "duration", Unit::Minutes).digits(0),
     Entity {
         device_class: Some("timestamp"),
         state_class: None,
         ..sensor(Field::Since, "State since", "timestamp", Unit::None)
-    },
+    }
+    .icon("mdi:clock-start"),
     Entity { diagnostic: true, ..text(Field::Trim, "Trim", "mdi:car-info", &[]) },
     Entity { diagnostic: true, ..flag(Field::Healthy, "Data healthy", "mdi:heart-pulse") },
     flag(Field::InPark, "In park", "mdi:alpha-p-box"),
@@ -238,8 +267,41 @@ fn unit_text(layout: &Layout, unit: Unit) -> Option<&'static str> {
     }
 }
 
+/// The decimals Home Assistant shows: a pressure's follow its unit (2.85 bar, 41.3 psi), as the value does.
+fn precision(layout: &Layout, e: &Entity) -> Option<u8> {
+    match e.unit {
+        Unit::Pressure => u8::try_from(layout.units.pressure_decimals()).ok(),
+        _ => e.precision,
+    }
+}
+
+/// The entity id a new entity gets, e.g. `sensor.sentry_mate_c7_soc`. Home Assistant takes only lowercase letters,
+/// digits and single underscores, none at either end, so the rest of the node id is folded into one underscore.
+fn entity_id(component: &str, node: &str, object: &str) -> String {
+    let mut id = String::with_capacity(node.len() + object.len() + 1);
+    for c in node.chars().chain(['_']).chain(object.chars()) {
+        let c = c.to_ascii_lowercase();
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            id.push(c);
+        } else if !id.is_empty() && !id.ends_with('_') {
+            id.push('_');
+        }
+    }
+    while id.ends_with('_') {
+        id.pop();
+    }
+    format!("{component}.{id}")
+}
+
 /// What every entity of a car shares: its device, availability (the connection's status topic) and origin.
-fn base(layout: &Layout, car: CarId, info: &crate::CarInfo, name: &str, object: &str) -> Map<String, Value> {
+fn base(
+    layout: &Layout,
+    car: CarId,
+    info: &crate::CarInfo,
+    component: &str,
+    name: &str,
+    object: &str,
+) -> Map<String, Value> {
     let t = &layout.topics;
     let node = t.node_id(car);
     let mut device = Map::new();
@@ -254,6 +316,7 @@ fn base(layout: &Layout, car: CarId, info: &crate::CarInfo, name: &str, object: 
     let mut o = Map::new();
     o.insert("name".into(), name.into());
     o.insert("unique_id".into(), format!("{node}_{object}").into());
+    o.insert("default_entity_id".into(), entity_id(component, &node, object).into());
     o.insert("availability_topic".into(), t.status().into());
     o.insert("payload_available".into(), "online".into());
     o.insert("payload_not_available".into(), "offline".into());
@@ -270,7 +333,7 @@ pub fn configs(layout: &Layout, car: CarId, info: &crate::CarInfo) -> Vec<Messag
     let mut out = Vec::with_capacity(ENTITIES.len() + 2);
     for e in ENTITIES {
         let key = e.field.key();
-        let mut o = base(layout, car, info, e.name, key);
+        let mut o = base(layout, car, info, e.component, e.name, key);
         o.insert("state_topic".into(), t.field(car, key).into());
         if let Some(c) = e.device_class {
             o.insert("device_class".into(), c.into());
@@ -280,6 +343,9 @@ pub fn configs(layout: &Layout, car: CarId, info: &crate::CarInfo) -> Vec<Messag
         }
         if let Some(u) = unit_text(layout, e.unit) {
             o.insert("unit_of_measurement".into(), u.into());
+        }
+        if let Some(p) = precision(layout, e) {
+            o.insert("suggested_display_precision".into(), p.into());
         }
         if let Some(i) = e.icon {
             o.insert("icon".into(), i.into());
@@ -305,7 +371,7 @@ pub fn configs(layout: &Layout, car: CarId, info: &crate::CarInfo) -> Vec<Messag
     }
     let tracker = t.discovery("device_tracker", car, Field::Location.key());
     let payload = if layout.location {
-        let mut o = base(layout, car, info, "Location", Field::Location.key());
+        let mut o = base(layout, car, info, "device_tracker", "Location", Field::Location.key());
         o.insert("json_attributes_topic".into(), t.field(car, Field::Location.key()).into());
         o.insert("source_type".into(), "gps".into());
         Value::Object(o).to_string()
@@ -313,7 +379,7 @@ pub fn configs(layout: &Layout, car: CarId, info: &crate::CarInfo) -> Vec<Messag
         String::new()
     };
     out.push(Message { topic: tracker, payload, retain: true, car: Some(car) });
-    let mut o = base(layout, car, info, "Events", "event");
+    let mut o = base(layout, car, info, "event", "Events", "event");
     o.insert("state_topic".into(), t.event(car).into());
     o.insert("event_types".into(), json!(Event::TYPES));
     o.insert("icon".into(), "mdi:car-clock".into());
@@ -371,6 +437,7 @@ mod tests {
             json!({
                 "name": "Battery",
                 "unique_id": "sentry-mate_c7_soc",
+                "default_entity_id": "sensor.sentry_mate_c7_soc",
                 "state_topic": "sentry-mate/cars/c7/soc",
                 "availability_topic": "sentry-mate/status",
                 "payload_available": "online",
@@ -379,6 +446,7 @@ mod tests {
                 "device_class": "battery",
                 "state_class": "measurement",
                 "unit_of_measurement": "%",
+                "suggested_display_precision": 0,
                 "device": {
                     "identifiers": ["sentry-mate_c7"],
                     "name": "Model Y",
@@ -498,5 +566,197 @@ mod tests {
             configs(&layout(true, Units::default()), 3, &CarInfo::default()).into_iter().map(|m| m.topic).collect();
         assert_eq!(gone.len(), made.len());
         assert!(gone.iter().all(|m| m.payload.is_empty() && m.retain && made.contains(&m.topic)));
+    }
+
+    /// Home Assistant's own rule for an entity id: `<domain>.<object>`, lowercase letters, digits and underscores,
+    /// no double underscore and none at either end of either part.
+    fn valid_entity_id(id: &str) -> bool {
+        let Some((domain, object)) = id.split_once('.') else { return false };
+        let part = |p: &str, digits: bool| {
+            !p.is_empty()
+                && p.chars().all(|c| c.is_ascii_lowercase() || c == '_' || (digits && c.is_ascii_digit()))
+                && !p.starts_with('_')
+                && !p.ends_with('_')
+                && !p.contains("__")
+        };
+        part(domain, false) && part(object, true)
+    }
+
+    #[test]
+    fn stable_entity_ids() {
+        let msgs = configs(&layout(true, Units::default()), 1, &info());
+        let id = |topic: &str| json_of(find(&msgs, topic))["default_entity_id"].as_str().map(String::from);
+        assert_eq!(id("homeassistant/sensor/sentry-mate_c1/soc/config").as_deref(), Some("sensor.sentry_mate_c1_soc"));
+        assert_eq!(
+            id("homeassistant/binary_sensor/sentry-mate_c1/doors_open/config").as_deref(),
+            Some("binary_sensor.sentry_mate_c1_doors_open")
+        );
+        assert_eq!(
+            id("homeassistant/device_tracker/sentry-mate_c1/location/config").as_deref(),
+            Some("device_tracker.sentry_mate_c1_location")
+        );
+        assert_eq!(
+            id("homeassistant/event/sentry-mate_c1/event/config").as_deref(),
+            Some("event.sentry_mate_c1_event")
+        );
+        for prefix in ["sentry-mate", "home/garage.cars", "-Odd--Prefix_", "Sentry Mate", "_"] {
+            let l = Layout { topics: Topics::new(prefix, "homeassistant"), ..layout(true, Units::default()) };
+            let mut ids = HashSet::new();
+            for car in [1, 4_000_000_000] {
+                for m in configs(&l, car, &info()) {
+                    let v = json_of(&m);
+                    let id = v["default_entity_id"].as_str().unwrap_or_else(|| panic!("{}: no entity id", m.topic));
+                    assert!(valid_entity_id(id), "{prefix:?}: {id}");
+                    // the id's domain is the component the config is sent as
+                    assert_eq!(Some(id.split('.').next().unwrap()), m.topic.split('/').nth(1), "{id}");
+                    assert!(ids.insert(id.to_string()), "{prefix:?}: {id} twice");
+                    // the deprecated way of naming it is not sent
+                    assert!(v.get("object_id").is_none());
+                }
+            }
+        }
+        assert_eq!(entity_id("sensor", "_Odd--Prefix__c1", "soc"), "sensor.odd_prefix_c1_soc");
+    }
+
+    /// What a renamed entity keeps: its unique id, so Home Assistant keeps the entity and its history.
+    #[test]
+    fn renames_keep_unique_ids() {
+        let msgs = configs(&layout(false, Units::default()), 7, &info());
+        let kind = json_of(find(&msgs, "homeassistant/sensor/sentry-mate_c7/charge_kind/config"));
+        assert_eq!(
+            (kind["name"].as_str(), kind["unique_id"].as_str()),
+            (Some("Charger type"), Some("sentry-mate_c7_charge_kind"))
+        );
+        let display = json_of(find(&msgs, "homeassistant/sensor/sentry-mate_c7/display_mode/config"));
+        assert_eq!(
+            (display["name"].as_str(), display["unique_id"].as_str()),
+            (Some("Display mode"), Some("sentry-mate_c7_display_mode"))
+        );
+    }
+
+    #[test]
+    fn precision_and_icons() {
+        for (units, tire) in [
+            (Units::default(), 2),
+            (Units { pressure: PressureUnit::Psi, ..Units::default() }, 1),
+            (Units { distance: DistanceUnit::Mi, temperature: TemperatureUnit::F, pressure: PressureUnit::Psi }, 1),
+        ] {
+            let msgs = configs(&layout(true, units), 7, &info());
+            for m in &msgs {
+                let v = json_of_or_empty(m);
+                // a number with a unit always says how many decimals to show
+                if v.get("unit_of_measurement").is_some() {
+                    assert!(v["suggested_display_precision"].is_u64(), "{} has no precision", m.topic);
+                }
+            }
+            let get = |key: &str| {
+                let m = msgs.iter().find(|m| m.topic.ends_with(&format!("/{key}/config"))).unwrap();
+                json_of(m)
+            };
+            assert_eq!(get("tire_pressure_fl")["suggested_display_precision"], tire);
+            assert_eq!(get("tire_pressure_rr")["icon"], "mdi:car-tire-alert");
+            assert_eq!(get("soc")["suggested_display_precision"], 0);
+            assert_eq!(get("outside_temp")["suggested_display_precision"], 1);
+            assert_eq!(get("odometer")["icon"], "mdi:counter");
+            assert_eq!(get("range_estimated")["icon"], "mdi:map-marker-distance");
+            assert_eq!(get("charger_phases")["icon"], "mdi:sine-wave");
+            assert_eq!(get("since")["icon"], "mdi:clock-start");
+            assert!(get("updated").get("suggested_display_precision").is_none());
+        }
+    }
+
+    fn json_of_or_empty(m: &Message) -> Value {
+        if m.payload.is_empty() { json!({}) } else { json_of(m) }
+    }
+
+    /// Home Assistant marks an enum sensor's state an error when it is not one of the options, so every word render
+    /// can publish for one has to be listed.
+    #[test]
+    fn enum_options_cover_every_rendered_value() {
+        use crate::render::field_payload;
+        use model::{ChargeKind, Gear, State};
+        // a new variant fails to build here, which brings it into the lists below
+        let every_state = |s: State| match s {
+            State::Online | State::Asleep | State::Unknown => (),
+        };
+        let every_gear = |g: Gear| match g {
+            Gear::P | Gear::R | Gear::N | Gear::D => (),
+        };
+        let every_kind = |k: ChargeKind| match k {
+            ChargeKind::Ac | ChargeKind::Dc => (),
+        };
+        let states = [None, Some(State::Online), Some(State::Asleep), Some(State::Unknown)];
+        let gears = [None, Some(Gear::P), Some(Gear::R), Some(Gear::N), Some(Gear::D)];
+        let kinds = [None, Some(ChargeKind::Ac), Some(ChargeKind::Dc)];
+        states.iter().flatten().for_each(|s| every_state(*s));
+        gears.iter().flatten().for_each(|g| every_gear(*g));
+        kinds.iter().flatten().for_each(|k| every_kind(*k));
+        let flags = [None, Some(false), Some(true)];
+        let climates = [None, Some("dog"), Some("camp"), Some("off"), Some("other")];
+        let statuses: Vec<Option<&str>> = [None, Some(""), Some("unplugged"), Some("Charging")]
+            .into_iter()
+            .chain(CHARGE_STATUSES.map(Some))
+            .collect();
+
+        let mut cars = Vec::new();
+        for state in states {
+            for driving in [false, true] {
+                for charging in flags {
+                    for gear in gears {
+                        let mut n = crate::render::tests::parked(1);
+                        (n.state, n.driving, n.sample.charging, n.sample.gear) = (state, driving, charging, gear);
+                        cars.push(n);
+                    }
+                }
+            }
+        }
+        for kind in kinds {
+            let mut n = crate::render::tests::parked(1);
+            n.sample.charge_kind = kind;
+            cars.push(n);
+        }
+        for display in flags {
+            for sentry in flags {
+                for climate in climates {
+                    let mut n = crate::render::tests::parked(1);
+                    let x = &mut n.sample.extra;
+                    (x.display_on, x.sentry_mode, x.keep_climate) = (display, sentry, climate.map(String::from));
+                    cars.push(n);
+                }
+            }
+        }
+        for status in &statuses {
+            let mut n = crate::render::tests::parked(1);
+            n.sample.extra.charge_status = status.map(String::from);
+            cars.push(n);
+        }
+
+        let l = layout(true, Units::default());
+        let enums: Vec<&Entity> = ENTITIES.iter().filter(|e| !e.options.is_empty()).collect();
+        let keys: HashSet<_> = enums.iter().map(|e| e.field.key()).collect();
+        assert_eq!(keys, HashSet::from(["state", "charge_kind", "gear", "display_mode", "charge_status"]));
+        for e in enums {
+            assert_eq!(e.device_class, Some("enum"), "{}", e.field.key());
+            let seen: HashSet<String> = cars.iter().filter_map(|n| field_payload(&l, e.field, n, None)).collect();
+            let options: HashSet<String> = e.options.iter().map(|o| o.to_string()).collect();
+            // nothing published outside the options, and no option that can never be published
+            assert_eq!(seen, options, "{}", e.field.key());
+        }
+    }
+
+    /// The link only ever reports: no entity Home Assistant could use to send something back.
+    #[test]
+    fn read_only_entities() {
+        let msgs = configs(&layout(true, Units::default()), 7, &info());
+        let read_only = ["sensor", "binary_sensor", "device_tracker", "event"];
+        assert!(ENTITIES.iter().all(|e| read_only.contains(&e.component)));
+        for m in msgs.iter().chain(&removals(&layout(true, Units::default()), 7)) {
+            let component = m.topic.split('/').nth(1).unwrap();
+            assert!(read_only.contains(&component), "{}", m.topic);
+            assert!(!m.payload.contains("command_topic"), "{}", m.topic);
+            if let Value::Object(o) = json_of_or_empty(m) {
+                assert!(o.keys().all(|k| !k.contains("command")), "{}", m.topic);
+            }
+        }
     }
 }
