@@ -134,7 +134,99 @@ thread_local! {
     /// While a send of cars' Nows runs on this thread ([`tails_after`]): the cars whose read of when their state word
     /// changes next waits for its end.
     static TAILS: std::cell::RefCell<Option<Vec<CarId>>> = const { std::cell::RefCell::new(None) };
+    /// While a send of a car's Now is measured on this thread ([`Engine::live_emit`]): the logs it decoded for the
+    /// car's build, and the build's day records it wrote ([`SendSpent::build_decoded`]).
+    static BUILD_IN_SEND: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
 }
+
+/// A log decoded for the car's build ([`crate::query::vehicle`]): counted when it is done inside a send of a car's Now
+/// ([`SendSpent::build_decoded`]), else nothing.
+pub(crate) fn note_build_decoded() {
+    BUILD_IN_SEND.with(|c| {
+        if let Some((d, w)) = c.get() {
+            c.set(Some((d + 1, w)));
+        }
+    });
+}
+
+/// A build's day record written ([`crate::query::vehicle`]): counted when it is done inside a send of a car's Now
+/// ([`SendSpent::build_written`]), else nothing.
+pub(crate) fn note_build_written() {
+    BUILD_IN_SEND.with(|c| {
+        if let Some((d, w)) = c.get() {
+            c.set(Some((d, w + 1)));
+        }
+    });
+}
+
+/// `f`, counting the build's decodes and writes it makes on this thread ([`note_build_decoded`],
+/// [`note_build_written`]): what it gave, and those counts. The thread's count from before is put back even when `f`
+/// panics (a piece's panic is caught and its thread goes on: [`run_piece`]).
+fn counting_build<R>(f: impl FnOnce() -> R) -> (R, (u64, u64)) {
+    struct Back(Option<(u64, u64)>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            let counts = BUILD_IN_SEND.replace(self.0).unwrap_or_default();
+            if let Some((d, w)) = self.0 {
+                BUILD_IN_SEND.set(Some((d + counts.0, w + counts.1)));
+            }
+        }
+    }
+    let back = Back(BUILD_IN_SEND.replace(Some((0, 0))));
+    let r = f();
+    let counts = BUILD_IN_SEND.get().unwrap_or_default();
+    drop(back);
+    (r, counts)
+}
+
+/// The CPU time this thread has used (µs; `None` where the system does not say).
+pub(crate) fn thread_cpu_us() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+        let us = u64::try_from(t.tv_sec).ok()?.saturating_mul(1_000_000) + u64::try_from(t.tv_nsec).ok()? / 1_000;
+        Some(us)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// When a log told reached each step of the fast path ([`LogStages`]): carried with it from the upload judge to the
+/// send that puts its values on the live stream.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LogMark {
+    /// When it arrived (ms), and when the upload judge told the fast path of it (ms, and the same moment as an
+    /// instant: the steps after are timed from it).
+    arrived_ms: u64,
+    told_ms: u64,
+    told: Instant,
+    drained: Option<Instant>,
+    merge_started: Option<Instant>,
+    decode_started: Option<Instant>,
+    decoded: Option<Instant>,
+    merged: Option<Instant>,
+}
+
+impl LogMark {
+    fn told(arrived_ms: u64) -> LogMark {
+        LogMark {
+            arrived_ms,
+            told_ms: crate::now_ms(),
+            told: Instant::now(),
+            drained: None,
+            merge_started: None,
+            decode_started: None,
+            decoded: None,
+            merged: None,
+        }
+    }
+}
+
+/// The logs a car's merged values came from, waiting for the next send of its Now at most: past it the oldest is not
+/// timed ([`LiveStats::log_stages`]).
+const MARKS_KEPT: usize = 16;
 
 /// [`live_reads`] for one send of a car's Now: all its reads' waits for the car's store (held by other work) end by
 /// `deadline` together. A read waits for the store only until then; once it has passed, a read takes the store only
@@ -391,8 +483,8 @@ fn queue_item(items: &mut VecDeque<Item>, item: Item) -> usize {
 
 #[derive(Default)]
 struct Queue {
-    /// Per CAN key, the newest log told and not given to its car yet, and when it arrived.
-    logs: BTreeMap<String, (String, u64)>,
+    /// Per CAN key, the newest log told and not given to its car yet, and when it arrived (and was told).
+    logs: BTreeMap<String, (String, LogMark)>,
     /// A thread gives the logs told to their cars now.
     draining: bool,
     /// Per car, what waits for its Now, and the car's threads.
@@ -404,8 +496,11 @@ struct Queue {
 /// What waits for one car's Now ([`Queue::cars`]).
 #[derive(Default)]
 struct CarQueue {
-    /// Per CAN key, the newest log of the car not read yet, and when it arrived.
-    logs: BTreeMap<String, (String, u64)>,
+    /// Per CAN key, the newest log of the car not read yet, and when it arrived (and reached each step so far).
+    logs: BTreeMap<String, (String, LogMark)>,
+    /// The logs whose values were merged into the car's Now since its last send began: timed to the end of the next
+    /// ([`LiveStats::log_stages`]; [`MARKS_KEPT`] at most).
+    marks: Vec<LogMark>,
     items: VecDeque<Item>,
     /// A thread of the car's merges its data now; since when it works on a piece (`None` between pieces).
     merging: bool,
@@ -489,9 +584,15 @@ pub struct LiveStats {
     pub items_passed_over: u64,
     /// Pieces of data whose work failed or panicked (the fast path goes on with the next).
     pub failed: u64,
-    /// From a log's arrival to its Now on the live stream (ms): the last, and the most since the server started.
+    /// From a log's arrival to its Now on the live stream (ms): the last, and the most since the server started. Timed
+    /// to the end of the send that put the log's values on the stream (its Now made and emitted), as
+    /// [`LogStages::total`] is.
     pub last_log_ms: Option<u64>,
     pub max_log_ms: u64,
+    /// Logs merged into a car's Now whose time to the live stream was not taken: the send after them put no Now out
+    /// (no page watching the stream, or the Now could not be made), or more than [`MARKS_KEPT`] of the car's logs were
+    /// merged before its next send began (the oldest let go). Not in [`LogStages`] nor `last_log_ms` / `max_log_ms`.
+    pub logs_untimed: u64,
     /// From an API input's data handed over to its Now on the live stream (ms): the last.
     pub last_api_ms: Option<u64>,
     /// The piece of work under way longest now (`None`: none): which car, what, since when.
@@ -531,6 +632,96 @@ pub struct LiveStats {
     pub merge: MergeSpent,
     /// Where the time of the fast path's sends of the cars' Nows went since the server started.
     pub send: SendSpent,
+    /// How long the logs the fast path put on the live stream took from each step to the next since the server
+    /// started, each log counted once in each step it went through.
+    pub log_stages: LogStages,
+    /// The CPU time the fast path's threads used for each piece of work (a merge of a piece of data, a send of a Now),
+    /// and the wall time each took (µs): CPU near the wall time is work that waits for the processor, far below it work
+    /// that waits for the disk or a lock. No CPU time is counted where the system does not tell it.
+    pub turn_cpu_us: TurnSpent,
+    pub turn_wall_us: TurnSpent,
+    /// Readings of logs the fast path kept for the pipeline that were let go, [`READINGS_KEPT`] newer ones kept,
+    /// before the pipeline took them ([`Live::take_reading`]): the pipeline decodes each of those logs again.
+    pub readings_evicted_unused: u64,
+}
+
+/// The fast path's pieces of work ([`LiveStats::turn_cpu_us`], [`LiveStats::turn_wall_us`]): merges of the cars' data
+/// into their Nows, and sends of their Nows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct TurnSpent {
+    pub merge: Spent,
+    pub send: Spent,
+}
+
+/// From each step of a log on the fast path to the next ([`LiveStats::log_stages`]), for the logs whose values went
+/// out on the live stream: told by the upload judge after it arrived, given to its car, taken by the car's merging
+/// thread, its decode begun (a place among the decodes taken) and done, merged into the car's Now (stored), the send
+/// that carried it begun, the Now made, emitted. A log whose decode the car's lane made ([`LiveStats::logs_reused`])
+/// has no decode steps: its merge is timed from when it was taken. `total` is from its arrival to the emit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct LogStages {
+    pub told: Stage,
+    pub drained: Stage,
+    pub merge_started: Stage,
+    pub decode_started: Stage,
+    pub decoded: Stage,
+    pub merged: Stage,
+    pub send_started: Stage,
+    pub view: Stage,
+    pub emitted: Stage,
+    pub total: Stage,
+}
+
+/// Places of [`Stage::hist`].
+pub const STAGE_BUCKETS: usize = 16;
+
+/// A step's times ([`LogStages`]): how many, in all and at most (µs), and how many took each length: the first place
+/// under 1 ms, place `k` from 2^(k-1) up to 2^k ms, the last 2^14 ms (about 16 s) and more.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Stage {
+    pub n: u64,
+    pub total_us: u64,
+    pub max_us: u64,
+    pub hist: [u64; STAGE_BUCKETS],
+}
+
+impl Stage {
+    pub(crate) fn add(&mut self, us: u64) {
+        self.n += 1;
+        self.total_us = self.total_us.saturating_add(us);
+        self.max_us = self.max_us.max(us);
+        let ms = us / 1_000;
+        let k = if ms == 0 { 0 } else { (u64::BITS - ms.leading_zeros()) as usize };
+        self.hist[k.min(STAGE_BUCKETS - 1)] += 1;
+    }
+}
+
+impl LogStages {
+    /// The steps of a log whose values went out on the live stream in a send begun at `send_started`, its Now made at
+    /// `view` and emitted at `emitted`, each step it went through: its total, from its arrival to the emit (µs).
+    fn add(&mut self, m: &LogMark, send_started: Instant, view: Instant, emitted: Instant) -> u64 {
+        let us = |a: Instant, b: Instant| u64::try_from(b.saturating_duration_since(a).as_micros()).unwrap_or(u64::MAX);
+        let told_us = m.told_ms.saturating_sub(m.arrived_ms).saturating_mul(1_000);
+        self.told.add(told_us);
+        let mut last = m.told;
+        let mut step = |s: &mut Stage, at: Option<Instant>| {
+            if let Some(at) = at {
+                s.add(us(last, at));
+                last = at;
+            }
+        };
+        step(&mut self.drained, m.drained);
+        step(&mut self.merge_started, m.merge_started);
+        step(&mut self.decode_started, m.decode_started);
+        step(&mut self.decoded, m.decoded);
+        step(&mut self.merged, m.merged);
+        step(&mut self.send_started, Some(send_started));
+        step(&mut self.view, Some(view));
+        step(&mut self.emitted, Some(emitted));
+        let total = told_us.saturating_add(us(m.told, emitted));
+        self.total.add(total);
+        total
+    }
 }
 
 /// Where the time of the fast path's sends of the cars' Nows went ([`LiveStats::send`]), each send counted once in
@@ -549,6 +740,10 @@ pub struct SendSpent {
     /// Putting it on the live stream (when the car's state word changes next is read after the send, in none of
     /// these: [`Engine::state_timers`]).
     pub emit: Spent,
+    /// Logs decoded for the car's build while making the Now sent, and the build's day records written then
+    /// ([`crate::query::vehicle`]): work a send would better leave to the car's lane.
+    pub build_decoded: u64,
+    pub build_written: u64,
 }
 
 /// Where the time of the fast path's merges into the cars' Nows went ([`LiveStats::merge`]), each part counted on its
@@ -600,6 +795,24 @@ pub(crate) enum Spend {
 /// The µs since `t`.
 pub(crate) fn us_since(t: Instant) -> u64 {
     u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+/// A piece of the fast path's work on this thread, timed in CPU and wall time ([`LiveStats::turn_cpu_us`]).
+struct Turn {
+    cpu_us: Option<u64>,
+    wall: Instant,
+}
+
+impl Turn {
+    fn begin() -> Turn {
+        Turn { cpu_us: thread_cpu_us(), wall: Instant::now() }
+    }
+
+    /// The CPU time this thread used since it began (`None`: not told), and the wall time (µs).
+    fn took(&self) -> (Option<u64>, u64) {
+        let cpu = self.cpu_us.zip(thread_cpu_us()).map(|(a, b)| b.saturating_sub(a));
+        (cpu, us_since(self.wall))
+    }
 }
 
 /// The fast path's state ([`Inner::live`]).
@@ -928,8 +1141,14 @@ impl Live {
         let mut r = lock(&self.readings);
         r.retain(|(n, _)| n != name);
         r.push_back((name.to_string(), read));
+        let mut evicted = 0;
         while r.len() > READINGS_KEPT {
             r.pop_front();
+            evicted += 1;
+        }
+        drop(r);
+        if evicted > 0 {
+            lock(&self.stats).readings_evicted_unused += evicted;
         }
     }
 
@@ -1186,7 +1405,7 @@ pub(crate) fn log_told(inner: &Weak<Inner>, key: &str, name: &str, arrived_ms: u
         if !newer {
             return;
         }
-        q.logs.insert(key.to_string(), (name.to_string(), arrived_ms)).is_some()
+        q.logs.insert(key.to_string(), (name.to_string(), LogMark::told(arrived_ms))).is_some()
     };
     if replaced {
         lock(&e.inner.live.stats).logs_skipped += 1;
@@ -1492,13 +1711,14 @@ impl Engine {
 
     /// A log told of a CAN key given to the key's car (by the thread draining the logs told): one waiting of the
     /// same key that is older goes (counted skipped), or this one if it is the older.
-    fn live_give_log(&self, car: CarId, key: String, name: String, arrived_ms: u64) {
+    fn live_give_log(&self, car: CarId, key: String, name: String, mut mark: LogMark) {
+        mark.drained = Some(Instant::now());
         let skipped = {
             let mut q = lock(&self.inner.live.queue);
             let c = q.cars.entry(car).or_default();
             let newer =
                 c.logs.get(&key).is_none_or(|(n, _)| records::name_start_ms(n) <= records::name_start_ms(&name));
-            if newer { c.logs.insert(key, (name, arrived_ms)).is_some() } else { true }
+            if newer { c.logs.insert(key, (name, mark)).is_some() } else { true }
         };
         if skipped {
             lock(&self.inner.live.stats).logs_skipped += 1;
@@ -1544,7 +1764,7 @@ impl Engine {
     }
 
     /// A log's newest values into the car's Now and the Now on the live stream.
-    fn live_log(&self, car: CarId, name: &str, arrived_ms: u64) -> Result<()> {
+    fn live_log(&self, car: CarId, name: &str, mut mark: LogMark) -> Result<()> {
         let db = &self.inner.db;
         let skip = || lock(&self.inner.live.stats).logs_skipped += 1;
         let Some(c) = db.car(car)? else {
@@ -1577,6 +1797,7 @@ impl Engine {
             }
             reused = lane_read();
             if reused.is_none() {
+                mark.decode_started = Some(Instant::now());
                 let stored = self.read_stored(name)?;
                 let Some((bytes, side)) = &stored else { return Ok(()) };
                 let decoded = timeline::read_log_with(
@@ -1586,13 +1807,14 @@ impl Engine {
                     self.inner.opts.sample,
                     gps,
                 );
+                mark.decoded = Some(Instant::now());
                 read = Some((stored, decoded));
             }
         }
         if let Some(r) = reused {
             lock(&self.inner.live.stats).logs_reused += 1;
             if !crate::pipeline::other_vin(&c, r.vin.as_ref()) && !r.samples.is_empty() {
-                self.live_log_merge(car, &r.samples, arrived_ms)?;
+                self.live_log_merge(car, &r.samples, mark)?;
             }
             // (the lane is done with the log: nothing kept for it)
             return Ok(());
@@ -1604,7 +1826,7 @@ impl Engine {
             Err(_) => false,
         };
         if usable && let Ok(r) = &decoded {
-            self.live_log_merge(car, &r.samples, arrived_ms)?;
+            self.live_log_merge(car, &r.samples, mark)?;
         }
         self.inner
             .live
@@ -1613,14 +1835,28 @@ impl Engine {
     }
 
     /// A log's samples into the car's Now, and the Now on the live stream.
-    fn live_log_merge(&self, car: CarId, samples: &[Sample], arrived_ms: u64) -> Result<()> {
+    /// The log's time to the live stream is noted once the send that carries its values has emitted the Now
+    /// ([`Engine::live_emit`]).
+    fn live_log_merge(&self, car: CarId, samples: &[Sample], mut mark: LogMark) -> Result<()> {
         self.note_now_live(car, samples, Input::Smo)?;
-        self.inner.live.note_arrived(car, Input::Smo, arrived_ms);
+        self.inner.live.note_arrived(car, Input::Smo, mark.arrived_ms);
+        mark.merged = Some(Instant::now());
+        let dropped = {
+            // (before the send is asked for: the send that takes it began after the merge, its Now has the values)
+            let mut q = lock(&self.inner.live.queue);
+            let marks = &mut q.cars.entry(car).or_default().marks;
+            marks.push(mark);
+            let dropped = marks.len() > MARKS_KEPT;
+            if dropped {
+                marks.remove(0);
+            }
+            dropped
+        };
+        if dropped {
+            // (the queue's lock let go first)
+            lock(&self.inner.live.stats).logs_untimed += 1;
+        }
         self.live_send(car);
-        let took = crate::now_ms().saturating_sub(arrived_ms);
-        let mut s = lock(&self.inner.live.stats);
-        s.last_log_ms = Some(took);
-        s.max_log_ms = s.max_log_ms.max(took);
         Ok(())
     }
 
@@ -1756,8 +1992,13 @@ impl Engine {
     /// last: it goes out as such ([`crate::Event::Now`]'s `again`), so MQTT does not publish it again (its own reads
     /// of the store would wait for the hold too) nor is a new time the car's state word changes at worked out from
     /// the old spans.
-    fn live_emit(&self, car: CarId, again: bool) -> bool {
+    ///
+    /// `marks`: the logs whose values were merged before this send (begun at `began`) was taken, timed to its emit
+    /// ([`LiveStats::log_stages`]).
+    fn live_emit(&self, car: CarId, again: bool, marks: &[LogMark], began: Instant) -> bool {
         if self.inner.events.receiver_count() == 0 {
+            // (no Now goes out: the logs it would have carried have no time to the stream)
+            lock(&self.inner.live.stats).logs_untimed += marks.len() as u64;
             return false;
         }
         if let Some(n) = lock(&self.inner.now_sent).get_mut(&car) {
@@ -1766,6 +2007,8 @@ impl Engine {
         }
         // (each part timed: [`LiveStats::send`])
         let (mut view_us, mut emit_us) = (0, None);
+        let mut emitted_at = None;
+        let mut build = (0, 0);
         let outer = READS_HELD.replace(Some(BTreeMap::new()));
         // (all its reads of the car's store within one deadline: [`SEND_DEADLINE`]; the send counted whole as the
         // car's live work under way, its lane beginning no run between two of its reads, [`Live::wait_not_busy`])
@@ -1775,13 +2018,16 @@ impl Engine {
             db::store_time(|| {
                 live_reads_until(deadline, || {
                     let t = Instant::now();
-                    let view = crate::query::now::shown_view(self, car);
+                    let view;
+                    (view, build) = counting_build(|| crate::query::now::shown_view(self, car));
+                    let viewed = Instant::now();
                     view_us = us_since(t);
                     if let Ok(now) = view {
                         let again = again && KEPT_USED.get();
                         let t = Instant::now();
                         self.emit(crate::Event::Now { car, now: Arc::new(now), shown_only: false, again, seq: 0 });
                         emit_us = Some(us_since(t));
+                        emitted_at = Some((viewed, Instant::now()));
                     }
                 })
             })
@@ -1801,6 +2047,17 @@ impl Engine {
         send.view.add(view_us);
         if let Some(us) = emit_us {
             send.emit.add(us);
+        }
+        send.build_decoded += build.0;
+        send.build_written += build.1;
+        if let Some((viewed, emitted)) = emitted_at {
+            for m in marks {
+                let took = s.log_stages.add(m, began, viewed, emitted) / 1_000;
+                s.last_log_ms = Some(took);
+                s.max_log_ms = s.max_log_ms.max(took);
+            }
+        } else {
+            s.logs_untimed += marks.len() as u64;
         }
         kept
     }
@@ -1913,7 +2170,10 @@ fn car_merges(weak: &Weak<Inner>, queue: &Mutex<Queue>, stopping: &AtomicBool, c
                     return;
                 }
                 let next = if let Some(key) = c.logs.keys().next().cloned() {
-                    c.logs.remove(&key).map(|(name, at)| (Some((name, at)), None))
+                    c.logs.remove(&key).map(|(name, mut mark)| {
+                        mark.merge_started = Some(Instant::now());
+                        (Some((name, mark)), None)
+                    })
                 } else {
                     c.items.pop_front().map(|item| (None, Some(item)))
                 };
@@ -1945,20 +2205,26 @@ fn car_merges(weak: &Weak<Inner>, queue: &Mutex<Queue>, stopping: &AtomicBool, c
             return;
         };
         let active = e.inner.live.active_piece();
+        let turn = Turn::begin();
         run_piece(&e, || {
             // (its reads of the car's store wait for long work only so long: [`Engine::live_read`])
             live_reads(|| match (log, item) {
-                (Some((name, at)), _) => e.live_log(car, &name, at),
+                (Some((name, mark)), _) => e.live_log(car, &name, mark),
                 (None, Some(item)) => e.live_item(item),
                 (None, None) => Ok(()),
             })
             .0
         });
         drop(active);
+        let (cpu, wall) = turn.took();
         let took = crate::now_ms().saturating_sub(began);
         {
             let mut s = lock(&e.inner.live.stats);
             s.max_merge_ms = s.max_merge_ms.max(took);
+            if let Some(us) = cpu {
+                s.turn_cpu_us.merge.add(us);
+            }
+            s.turn_wall_us.merge.add(wall);
         }
         if let Some(c) = lock(queue).cars.get_mut(&car) {
             c.merge_since = None;
@@ -1993,7 +2259,7 @@ fn car_sends(weak: &Weak<Inner>, queue: &Mutex<Queue>, stopping: &AtomicBool, ca
     // (the store was held at the last send: the same Now again then, unless a newer send comes first)
     let mut again_at: Option<Instant> = None;
     loop {
-        let (again, began) = {
+        let (again, began, marks) = {
             let mut g = lock(queue);
             let idle_until = Instant::now() + linger;
             loop {
@@ -2027,7 +2293,9 @@ fn car_sends(weak: &Weak<Inner>, queue: &Mutex<Queue>, stopping: &AtomicBool, ca
                     c.send = false;
                     let began = crate::now_ms();
                     c.send_since = Some(began);
-                    break (asked.replace(c.asked) == Some(c.asked), began);
+                    // (the logs merged so far: this send's Now has their values)
+                    let marks = std::mem::take(&mut c.marks);
+                    break (asked.replace(c.asked) == Some(c.asked), began, marks);
                 }
                 let wake = c.wake.clone();
                 g = wait_for_more(g, &wake, again_at.unwrap_or(idle_until));
@@ -2037,19 +2305,25 @@ fn car_sends(weak: &Weak<Inner>, queue: &Mutex<Queue>, stopping: &AtomicBool, ca
         let e = Engine { inner, view_zone: None };
         let mut kept = false;
         let active = e.inner.live.active_piece();
+        let turn = Turn::begin();
         run_piece(&e, || {
             let hook = lock(&e.inner.live.send_hook).clone();
             if let Some(h) = hook {
                 h(&e, car);
             }
-            kept = e.live_emit(car, again);
+            kept = e.live_emit(car, again, &marks, turn.wall);
             Ok(())
         });
         drop(active);
+        let (cpu, wall) = turn.took();
         let took = crate::now_ms().saturating_sub(began);
         {
             let mut s = lock(&e.inner.live.stats);
             s.max_send_ms = s.max_send_ms.max(took);
+            if let Some(us) = cpu {
+                s.turn_cpu_us.send.add(us);
+            }
+            s.turn_wall_us.send.add(wall);
         }
         if let Some(c) = lock(queue).cars.get_mut(&car) {
             c.send_since = None;
@@ -3452,5 +3726,99 @@ mod tests {
         live.api_fix_read(car, api(t - 30_000), b);
         live.api_fix_read(car, api(t - 90_000), a);
         assert_eq!(known(), Some(t - 30_000));
+    }
+
+    /// A reading kept for the pipeline that newer ones push out before the pipeline took it is counted; one taken, or
+    /// one replaced by the same log's newer reading, is not.
+    #[test]
+    fn readings_let_go_before_the_pipeline_took_them_are_counted() {
+        let live = Live::default();
+        let read = || crate::ahead::Read { stored: Ok(None), profile: String::new(), gps: None, decoded: None };
+        for i in 0..READINGS_KEPT {
+            live.keep_reading(&format!("log-{i}"), read());
+        }
+        live.keep_reading("log-0", read());
+        assert!(live.take_reading("log-1").is_some());
+        assert_eq!(lock(&live.stats).readings_evicted_unused, 0);
+        for i in 0..3 {
+            live.keep_reading(&format!("new-{i}"), read());
+        }
+        assert_eq!(lock(&live.stats).readings_evicted_unused, 2);
+    }
+
+    /// The build's decodes and writes are counted only inside a send's count, and a count inside another adds to both.
+    #[test]
+    fn the_build_s_work_is_counted_only_inside_a_send() {
+        note_build_decoded();
+        note_build_written();
+        let ((), counts) = counting_build(|| {
+            note_build_decoded();
+            let ((), inner) = counting_build(|| {
+                note_build_decoded();
+                note_build_written();
+            });
+            assert_eq!(inner, (1, 1));
+        });
+        assert_eq!(counts, (2, 1));
+        let ((), none) = counting_build(|| ());
+        assert_eq!(none, (0, 0));
+        // (a count whose work panics puts the thread's count from before back: none outside a send)
+        let panicked = std::panic::catch_unwind(|| {
+            counting_build(|| {
+                note_build_decoded();
+                panic!("the build failed");
+            })
+        });
+        assert!(panicked.is_err());
+        assert_eq!(BUILD_IN_SEND.get(), None);
+        // (and inside one, the panicked work's count added to it)
+        let ((), outer) = counting_build(|| {
+            let _ = std::panic::catch_unwind(|| {
+                counting_build(|| {
+                    note_build_written();
+                    panic!("the build failed");
+                })
+            });
+            assert_eq!(BUILD_IN_SEND.get(), Some((0, 1)));
+        });
+        assert_eq!(outer, (0, 1));
+    }
+
+    /// A step's time falls in the place of its length: under 1 ms, then doubling, the last open-ended.
+    #[test]
+    fn a_step_s_time_goes_in_the_place_of_its_length() {
+        let mut s = Stage::default();
+        for us in [0, 999, 1_000, 1_999, 2_000, 3_999, 4_000, 16_383_999, 16_384_000, u64::MAX / 2] {
+            s.add(us);
+        }
+        let mut want = [0; STAGE_BUCKETS];
+        want[0] = 2;
+        want[1] = 2;
+        want[2] = 2;
+        want[3] = 1;
+        want[14] = 1;
+        want[15] = 2;
+        assert_eq!(s.hist, want);
+        assert_eq!((s.n, s.max_us), (10, u64::MAX / 2));
+    }
+
+    /// A piece of work's CPU time is never more than its wall time, and work that spins counts CPU time.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_turn_counts_the_thread_s_cpu_time() {
+        let t = Turn::begin();
+        let until = Instant::now() + Duration::from_millis(30);
+        let mut x = 0u64;
+        while Instant::now() < until {
+            x = std::hint::black_box(x.wrapping_add(1));
+        }
+        let (cpu, wall) = t.took();
+        let cpu = cpu.unwrap();
+        assert!(cpu > 5_000 && cpu <= wall + 1_000, "cpu {cpu} µs, wall {wall} µs");
+        // (asleep: next to none)
+        let t = Turn::begin();
+        std::thread::sleep(Duration::from_millis(30));
+        let (cpu, wall) = t.took();
+        assert!(cpu.unwrap() < wall / 2, "cpu {cpu:?} µs, wall {wall} µs");
     }
 }

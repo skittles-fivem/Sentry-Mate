@@ -1373,7 +1373,9 @@ async fn system_health(State(app): State<AppState>, v: crate::Viewer, p: Params)
             "failures": sh.engine.failures,
             "last_error": sh.engine.last_error,
             "holds": holds,
-            // (the live fast path: what it works on longest now, the longest a merge and a send took, what waits)
+            // (the live fast path: what it works on longest now, the longest a merge and a send took, what waits; each
+            // step of a log to the live stream, its time counted to the emit; each piece's thread CPU and wall time;
+            // the build's work inside its sends; the logs' readings let go before the pipeline took them)
             "live": live,
             // (the cars' lanes taking turns: how many go at once, wait for a place, wait for a car's live send)
             "lanes": serde_json::to_value(&lanes).unwrap_or(Value::Null),

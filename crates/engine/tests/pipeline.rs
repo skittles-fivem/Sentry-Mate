@@ -2677,6 +2677,80 @@ fn a_new_log_reaches_the_now_at_once_while_long_work_holds_the_car() {
     });
 }
 
+/// The live fast path times each step of a log on its way to the live stream: one log read by it is counted once in
+/// every step, the steps follow each other (together they make its whole time), and its time to the stream is
+/// counted at the emit. Each piece of its work counts its thread's CPU time, never more than its wall time.
+#[test]
+fn a_live_log_is_timed_at_each_step_to_the_emit() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send(&k, 0).await;
+        k.engine.idle().await;
+        let car = the_car(&k);
+        let before = k.engine.live_stats();
+        let mut events = k.engine.subscribe();
+        // (the car's lane kept out while the fast path reads the log: it decodes it itself)
+        let e = k.engine.clone();
+        let hold = std::thread::spawn(move || e.hold_car_lock_for_tests(car, std::time::Duration::from_secs(4)));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        send(&k, 1).await;
+        let began = std::time::Instant::now();
+        loop {
+            let left = std::time::Duration::from_secs(10).saturating_sub(began.elapsed());
+            match tokio::time::timeout(left, events.recv()).await {
+                Ok(Ok(engine::Event::Now { car: c, now, .. })) if c == car && now.at_ms >= Some(T0_MS + 60_000) => {
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => panic!("no Now with the new log on the live stream within 10 s"),
+            }
+        }
+        // (noted just after the emit: a moment later on a slow machine)
+        let waited = std::time::Instant::now();
+        let s = loop {
+            let s = k.engine.live_stats();
+            if s.log_stages.total.n > before.log_stages.total.n || waited.elapsed() > std::time::Duration::from_secs(5)
+            {
+                break s;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        let st = &s.log_stages;
+        let b = &before.log_stages;
+        let steps = [
+            (&st.told, &b.told),
+            (&st.drained, &b.drained),
+            (&st.merge_started, &b.merge_started),
+            (&st.decode_started, &b.decode_started),
+            (&st.decoded, &b.decoded),
+            (&st.merged, &b.merged),
+            (&st.send_started, &b.send_started),
+            (&st.view, &b.view),
+            (&st.emitted, &b.emitted),
+            (&st.total, &b.total),
+        ];
+        for (i, (now, was)) in steps.iter().enumerate() {
+            assert_eq!(now.n - was.n, 1, "step {i}: {st:?}");
+            assert_eq!(now.hist.iter().sum::<u64>(), now.n, "step {i}: {st:?}");
+        }
+        // (in order: the steps together are the whole, short of a µs's rounding each)
+        let parts: u64 = steps[..9].iter().map(|(now, was)| now.total_us - was.total_us).sum();
+        let total = st.total.total_us - b.total.total_us;
+        assert!(parts <= total && total - parts <= 10, "steps {parts} µs, whole {total} µs: {st:?}");
+        assert_eq!(s.last_log_ms, Some(total / 1_000), "{s:?}");
+        assert!(s.max_log_ms >= total / 1_000, "{s:?}");
+        // (thread CPU per piece: a merge and a send counted, CPU within the wall time)
+        for (cpu, wall) in [(s.turn_cpu_us.merge, s.turn_wall_us.merge), (s.turn_cpu_us.send, s.turn_wall_us.send)] {
+            assert!(wall.n >= 1 && cpu.n == wall.n, "{s:?}");
+            assert!(cpu.total_us <= wall.total_us + 1_000 * wall.n, "{s:?}");
+        }
+        tokio::task::block_in_place(|| hold.join().unwrap());
+        k.engine.idle().await;
+        assert_eq!(k.engine.stats().failures, 0, "{:?}", k.engine.stats().last_error);
+    });
+}
+
 /// An API input's newest values reach the Now while long work holds the car's lock.
 #[test]
 fn an_api_reading_reaches_the_now_at_once_while_long_work_holds_the_car() {

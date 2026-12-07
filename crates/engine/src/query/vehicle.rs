@@ -89,6 +89,7 @@ fn day_build(e: &Engine, c: &Car, d: u32) -> QResult<Option<CanBuild>> {
         let b = match e.stamped::<Option<CanBuild>>(c.id, "vehicle-build-log", log, at) {
             Some(b) => b,
             None => {
+                crate::live::note_build_decoded();
                 let b = std::sync::Arc::new(decode_build(e, profile, n)?);
                 e.keep_stamped(c.id, "vehicle-build-log", log, at, b.clone());
                 b
@@ -100,6 +101,7 @@ fn day_build(e: &Engine, c: &Car, d: u32) -> QResult<Option<CanBuild>> {
     }
     // (a query cancelled meanwhile, or the engine stopping under a look-back: nothing written)
     decoding::go_on()?;
+    crate::live::note_build_written();
     records::put(e.db(), NS, &key, &BuildDay { stamp, can: can.clone() })?;
     Ok(Some(can))
 }

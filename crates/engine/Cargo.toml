@@ -39,7 +39,7 @@ tzf-rs = { version = "2.3", default-features = false, features = ["bundled"] }
 zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["process", "time"] }
 
 [dev-dependencies]
 lzma-rs = "0.3"

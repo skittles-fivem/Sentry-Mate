@@ -753,6 +753,34 @@ async fn an_admin_of_some_cars_sees_only_their_cars_tesla_accounts_and_vehicles(
         assert!(["n", "total_us", "max_us"].iter().all(|k| p[k].is_u64()), "{part}: {h}");
     }
     assert!(h["engine"]["live"]["send"]["store_held_by_read"].is_object(), "{h}");
+    // (the build's work inside the sends, each step of a log to the live stream, the CPU and wall time of each piece
+    // of the fast path's work, the readings let go unused: every car's, nulled with `live` above)
+    let live = &h["engine"]["live"];
+    assert!(live["send"]["build_decoded"].is_u64() && live["send"]["build_written"].is_u64(), "{h}");
+    for step in [
+        "told",
+        "drained",
+        "merge_started",
+        "decode_started",
+        "decoded",
+        "merged",
+        "send_started",
+        "view",
+        "emitted",
+        "total",
+    ] {
+        let p = &live["log_stages"][step];
+        assert!(["n", "total_us", "max_us"].iter().all(|k| p[k].is_u64()), "{step}: {h}");
+        assert_eq!(p["hist"].as_array().map(Vec::len), Some(16), "{step}: {h}");
+    }
+    for turn in ["turn_cpu_us", "turn_wall_us"] {
+        for piece in ["merge", "send"] {
+            assert!(live[turn][piece]["n"].is_u64() && live[turn][piece]["total_us"].is_u64(), "{turn}: {h}");
+        }
+    }
+    assert!(live["readings_evicted_unused"].is_u64() && live["logs_untimed"].is_u64(), "{h}");
+    // (and for the account that does not see every car, none of it: `engine.live` and `engine.lanes` null whole)
+    assert_eq!((hj["engine"]["live"].clone(), hj["engine"]["lanes"].clone()), (Value::Null, Value::Null), "{hj}");
     assert!(h["engine"]["forward"]["lagged"].is_u64() && h["engine"]["forward"]["missed_events"].is_u64(), "{h}");
     // (the cars' lanes taking turns, every car's: nulled too)
     let lanes = &h["engine"]["lanes"];
