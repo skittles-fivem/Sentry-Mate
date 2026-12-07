@@ -846,6 +846,11 @@ impl Engine {
             // (the car's last activity from its samples' writes: one commit of the fleet per hold)
             let bumps = db.hold_bumps(car);
             let since = std::time::Instant::now();
+            // (tests may set another budget)
+            let budget = match self.inner.lane_hold_budget_ms.load(Ordering::SeqCst) {
+                0 => crate::LOCK_BUDGET,
+                ms => std::time::Duration::from_millis(ms),
+            };
             let mut spans = Vec::new();
             while let Some(t) = batch.get(i) {
                 // (the engine stopping: no further log begun, the one under way worked on to its end; one not begun has
@@ -907,7 +912,7 @@ impl Engine {
                 if pause > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(pause));
                 }
-                if since.elapsed() >= crate::LOCK_BUDGET || self.live_waiting(car) {
+                if since.elapsed() >= budget || self.live_waiting(car) {
                     break;
                 }
             }

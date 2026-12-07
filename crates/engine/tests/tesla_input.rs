@@ -2002,6 +2002,9 @@ async fn a_late_log_after_a_piece_with(
     // (stopped: a short wait after each log, so the hold's logs are all worked on and the stop comes after its last,
     // before its windows are rebuilt)
     k.engine.lane_log_pause_for_tests(if ends == HoldEnds::Stopped { 150 } else { 0 });
+    // (the next run's logs, `older`'s and `late`'s, worked on in one hold however slow the machine: the hold is not cut
+    // at the lane's budget)
+    k.engine.lane_hold_budget_for_tests(60_000);
     send_log(k, late).await;
     handed_to_the_lane(k, &late.0).await;
     if ends == HoldEnds::Failed {
@@ -2023,6 +2026,7 @@ async fn a_late_log_after_a_piece_with(
     } else {
         k.engine.idle().await;
         k.engine.lane_hold_hook_for_tests(None);
+        k.engine.lane_hold_budget_for_tests(0);
         assert_eq!(k.engine.stats().logs_decoded, decoded);
         let pieces = k.engine.noted_spans_for_tests() - pieces;
         (kit, pieces)
