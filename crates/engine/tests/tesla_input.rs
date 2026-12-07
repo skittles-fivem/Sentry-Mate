@@ -1544,13 +1544,23 @@ async fn send_while_the_lane_works_from(
     then: &[u64],
     hook: Option<engine::CarHook>,
 ) -> u32 {
-    // (the lane's first hold, minute 0's, waits at its end, the car held, until the minutes are in the lane; every
-    // hold is then told to `hook`)
+    let then: Vec<Log> = then.iter().map(|&i| smo_minute_from(t0, i, trip)).collect();
+    logs_while_the_lane_works(k, &smo_minute_from(t0, 0, trip), &then, hook).await
+}
+
+/// Sends `first`, then, while the car's lane works on it (each log's work holding the car past the lane's budget: one
+/// log per hold), the logs `then` in that order: they wait together, and the lane works on the fresh ones newest
+/// first, a hold each, whatever their order of coming. `hook` is told of each of the lane's holds, as one set with
+/// [`Engine::lane_hold_hook_for_tests`] is; `first`'s hold ends only once the logs are all in the lane, however slow
+/// the machine. The car.
+async fn logs_while_the_lane_works(k: &Kit, first: &Log, then: &[Log], hook: Option<engine::CarHook>) -> u32 {
+    // (the lane's first hold, `first`'s, waits at its end, the car held, until the logs are in the lane; every hold is
+    // then told to `hook`)
     let (sent, wait) = std::sync::mpsc::channel::<()>();
     let wait = std::sync::Mutex::new(Some(wait));
     k.engine.lane_hold_hook_for_tests(Some(Arc::new(move |car: u32| {
-        let first = wait.lock().unwrap().take();
-        if let Some(rx) = first {
+        let held = wait.lock().unwrap().take();
+        if let Some(rx) = held {
             let _ = rx.recv_timeout(std::time::Duration::from_secs(60));
         }
         if let Some(h) = &hook {
@@ -1558,24 +1568,20 @@ async fn send_while_the_lane_works_from(
         }
     })));
     k.engine.lane_log_pause_for_tests(1500);
-    send_smo_from(k, t0, 0, trip).await;
-    // (the lane's hold of minute 0 under way: decoded, the car held)
-    for _ in 0..6000 {
-        if k.engine.stats().logs_decoded >= 1 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    let base = k.engine.stats().logs_decoded;
+    send_log(k, first).await;
+    // (the lane's hold of `first` under way: decoded, the car held)
+    decoded_at_least(k, base + 1).await;
     k.engine.lane_order_keep_for_tests(true);
-    for &i in then {
-        send_smo_from(k, t0, i, trip).await;
+    for log in then {
+        send_log(k, log).await;
     }
-    for &i in then {
-        handed_to_the_lane(k, &smo_minute_from(t0, i, trip).0).await;
+    for log in then {
+        handed_to_the_lane(k, &log.0).await;
     }
     k.engine.lane_order_keep_for_tests(false);
-    assert_eq!(k.engine.stats().logs_decoded, 1, "the minutes came while the lane worked on minute 0");
-    // (minute 0's hold ends)
+    assert_eq!(k.engine.stats().logs_decoded, base + 1, "the logs came while the lane worked on the first");
+    // (the first hold ends)
     drop(sent);
     k.db.car_for_key(KEY).unwrap().unwrap()
 }
@@ -1586,7 +1592,7 @@ fn on_second_hold(at_second: impl Fn() + Send + Sync + 'static) -> engine::CarHo
     on_hold(2, at_second)
 }
 
-/// A hook that counts the lane's holds and calls `at` after hold number `n`.
+/// A hook that counts its calls (the lane's holds, or the logs it works on) and calls `at` at call number `n`.
 fn on_hold(n: u32, at: impl Fn() + Send + Sync + 'static) -> engine::CarHook {
     let holds = Arc::new(std::sync::atomic::AtomicU32::new(0));
     Arc::new(move |_| {
@@ -1661,7 +1667,8 @@ fn a_drive_whose_new_logs_a_start_hands_its_lane_before_the_look_gets_the_id_of_
         send_smo(&k, 0, Trip { a: 70, b: 250 }).await;
         k.engine.idle().await;
         let car = k.db.car_for_key(KEY).unwrap().unwrap();
-        let t0 = clock_less(9 * 60_000 + 50_000);
+        // (minute 4 began five minutes before now, 5 four: a start within a minute hands the lane 5 to 8 alone)
+        let t0 = clock_less(9 * 60_000);
         let trip = Trip { a: 70, b: 510 };
         // (the car held: its lane takes none of the minutes, and the stop then takes them out of it)
         let (go, thread) = hold_car(&k.engine, car);
@@ -1692,7 +1699,8 @@ fn a_drive_whose_new_logs_a_start_hands_its_lane_before_the_look_gets_the_id_of_
 fn a_piece_that_gives_way_to_a_log_a_start_hands_its_lane_before_the_look_still_waits_for_the_older_one() {
     rt().block_on(async {
         let k = kit();
-        let t0 = clock_less(6 * 60_000 + 50_000);
+        // (minute 1 began five minutes before now, 2 four: a start within a minute hands the lane 2 alone)
+        let t0 = clock_less(6 * 60_000);
         let trip = Trip { a: 70, b: 250 };
         let e = k.engine.clone();
         let hook = on_hold(3, move || e.stopping());
@@ -1802,6 +1810,17 @@ async fn decoded_at_least(k: &Kit, n: u64) {
     panic!("{n} logs were not decoded");
 }
 
+/// Waits until the engine is stopping ([`Engine::stopping`], called by a test's hook on the lane's thread).
+async fn stopping_seen(k: &Kit) {
+    for _ in 0..6000 {
+        if k.engine.is_stopping() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("the engine was not told to stop");
+}
+
 /// The engine stops while the lane works on minute 2 (before that hold's windows are rebuilt: the stop leaves them
 /// noted), minute 1 not begun: the next start's look rebuilds those windows before it works on minute 1, and the piece
 /// of the drive they make waits for minute 1 as one the lane makes does.
@@ -1810,11 +1829,14 @@ fn logs_that_come_while_the_lane_works_give_a_drive_the_id_of_its_start_across_a
     rt().block_on(async {
         let k = kit();
         let trip = Trip { a: 70, b: 250 };
+        // (the engine stopping once the lane worked on minute 2, its second log (minute 0 its first, then 2 and 1
+        // newest first), before that hold's windows are rebuilt)
+        let e = k.engine.clone();
+        k.engine.lane_log_hook_for_tests(Some(on_hold(2, move || e.stopping())));
         let car = send_while_the_lane_works(&k, trip, &[1, 2], None).await;
-        // (minute 2 worked on, the lane's pause after it under way)
-        decoded_at_least(&k, 2).await;
-        k.engine.stopping();
+        stopping_seen(&k).await;
         assert!(k.engine.stop_writers(std::time::Duration::from_secs(60)), "the lane ended");
+        k.engine.lane_log_hook_for_tests(None);
         assert_eq!(k.engine.stats().logs_decoded, 2, "minute 1 was not begun");
         assert_eq!(k.engine.unsettled_for_tests(car).unwrap(), vec![], "minute 2's windows were not rebuilt");
 
@@ -1869,20 +1891,14 @@ fn smo_says_charging_closed(m: u64, to_full_min: f64, closed: &str) -> (String, 
 fn a_charge_an_older_waiting_log_moves_back_hours_gets_the_id_of_its_start() {
     rt().block_on(async {
         let k = kit();
-        // each log's work holds the car past the lane's budget: one log per hold
-        k.engine.lane_log_pause_for_tests(1500);
-        send_smo(&k, 0, Trip { a: 0, b: 0 }).await;
-        decoded_at_least(&k, 1).await;
-        for (m, to_full) in [(60, 300.0), (210, 150.0)] {
-            let (name, log, side) = smo_says_charging(m, to_full);
-            upload(&k, &name, &log).await;
-            upload(&k, &format!("{name}.json"), &side).await;
-        }
-        assert_eq!(k.engine.stats().logs_decoded, 1, "the charge's logs came while the lane worked on minute 0");
+        // the charge's logs come while the lane works on minute 0 (each log's work holds the car past the lane's
+        // budget: one log per hold)
+        let charge = [smo_says_charging(60, 300.0), smo_says_charging(210, 150.0)];
+        let car = logs_while_the_lane_works(&k, &smo_minute(0, Trip { a: 0, b: 0 }), &charge, None).await;
         k.engine.idle().await;
+        k.engine.lane_hold_hook_for_tests(None);
         k.engine.lane_log_pause_for_tests(0);
         assert_eq!(k.engine.stats().logs_decoded, 3);
-        let car = k.db.car_for_key(KEY).unwrap().unwrap();
         let cs = query::charges::car_charges(&k.engine, car, &Default::default(), &Paging::default()).unwrap().items;
         assert_eq!(cs.len(), 1, "one charge across the quiet: {cs:#?}");
         assert_eq!(k.engine.unsettled_for_tests(car).unwrap(), vec![], "no row waits for a log");
@@ -1999,9 +2015,7 @@ async fn a_late_log_after_a_piece_with(
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     assert!(at_second.load(Ordering::SeqCst), "the piece's hold ended");
-    // (stopped: a short wait after each log, so the hold's logs are all worked on and the stop comes after its last,
-    // before its windows are rebuilt)
-    k.engine.lane_log_pause_for_tests(if ends == HoldEnds::Stopped { 150 } else { 0 });
+    k.engine.lane_log_pause_for_tests(0);
     // (the next run's logs, `older`'s and `late`'s, worked on in one hold however slow the machine: the hold is not cut
     // at the lane's budget)
     k.engine.lane_hold_budget_for_tests(60_000);
@@ -2010,15 +2024,22 @@ async fn a_late_log_after_a_piece_with(
     if ends == HoldEnds::Failed {
         k.engine.lane_rebuild_fail_once_for_tests();
     }
+    // (stopped: the engine stops once the hold's last log is worked on, before its windows are rebuilt)
+    if ends == HoldEnds::Stopped {
+        let e = k.engine.clone();
+        let last = if older.is_some() { 2 } else { 1 };
+        k.engine.lane_log_hook_for_tests(Some(on_hold(last, move || e.stopping())));
+    }
     let pieces = k.engine.noted_spans_for_tests();
     go.store(true, Ordering::SeqCst);
     let decoded = base + if older.is_some() { 4 } else { 3 };
     let car = k.db.car_for_key(KEY).unwrap().unwrap();
     let (kit, pieces) = if ends == HoldEnds::Stopped {
         decoded_at_least(k, decoded).await;
-        k.engine.lane_hold_hook_for_tests(None);
-        k.engine.stopping();
+        stopping_seen(k).await;
         assert!(k.engine.stop_writers(std::time::Duration::from_secs(60)));
+        k.engine.lane_hold_hook_for_tests(None);
+        k.engine.lane_log_hook_for_tests(None);
         let kit = restarted(kit);
         kit.engine.idle().await;
         assert!(kit.engine.noted_spans_for_tests() > 0, "the stop left the hold's windows to the next start's look");

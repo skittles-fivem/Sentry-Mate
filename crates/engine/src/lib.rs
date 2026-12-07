@@ -442,6 +442,9 @@ pub(crate) struct Inner {
     /// Tests: how long a hold of a car's lane over its logs lasts at most in ms, in place of [`LOCK_BUDGET`] (`0`:
     /// [`LOCK_BUDGET`]).
     pub(crate) lane_hold_budget_ms: AtomicU64,
+    /// Tests: what is called after each log a lane works on (after its pause), the car held, before the hold's windows
+    /// are rebuilt.
+    pub(crate) lane_log_hook: Mutex<Option<CarHook>>,
     /// Tests: how many more of a CAN import's bulk logs the lanes may take (`u64::MAX`: no limit).
     pub(crate) lane_bulk_permits: AtomicU64,
     /// Tests: what is called after each hold of a car's lane, its windows rebuilt.
@@ -958,6 +961,7 @@ impl Engine {
                 lane_panic_on: Mutex::new(None),
                 lane_log_pause_ms: AtomicU64::new(0),
                 lane_hold_budget_ms: AtomicU64::new(0),
+                lane_log_hook: Mutex::new(None),
                 lane_bulk_permits: AtomicU64::new(u64::MAX),
                 lane_hold_hook: Mutex::new(None),
                 lane_rebuild_fail: std::sync::atomic::AtomicBool::new(false),

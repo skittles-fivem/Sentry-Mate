@@ -912,6 +912,11 @@ impl Engine {
                 if pause > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(pause));
                 }
+                // (tests: told of the log, the car held, before the hold's windows are rebuilt)
+                let log_hook = lock(&self.inner.lane_log_hook).clone();
+                if let Some(h) = log_hook {
+                    h(car);
+                }
                 if since.elapsed() >= budget || self.live_waiting(car) {
                     break;
                 }
@@ -1289,6 +1294,14 @@ impl Engine {
     #[doc(hidden)]
     pub fn lane_hold_hook_for_tests(&self, hook: Option<crate::CarHook>) {
         *lock(&self.inner.lane_hold_hook) = hook;
+    }
+
+    /// Sets what is called after each log a car's lane works on (after [`Engine::lane_log_pause_for_tests`]'s wait),
+    /// the car still held, before the hold's windows are rebuilt (tests: what comes there told by the order of the
+    /// work, not by how fast the machine is).
+    #[doc(hidden)]
+    pub fn lane_log_hook_for_tests(&self, hook: Option<crate::CarHook>) {
+        *lock(&self.inner.lane_log_hook) = hook;
     }
 
     /// Makes the next rebuild of a lane's hold's windows fail, as a damaged record would (tests).
