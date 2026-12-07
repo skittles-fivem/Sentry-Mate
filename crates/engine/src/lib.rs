@@ -1318,12 +1318,15 @@ impl Engine {
         }
         // (all its reads of the car's store within one deadline, as the car's sending thread's, the send counted
         // whole as the car's live work under way; when its state word changes next read after it)
+        // (and counted as a send under way, so lanes keep to their places for while live work runs)
         let deadline = std::time::Instant::now() + live::SEND_DEADLINE;
         let waiting = self.inner.live.waiting_on_car(car);
+        let active = self.inner.live.active_piece();
         let (((), kept), tails) =
             live::tails_after(|| live::live_reads_until(deadline, || self.emit_now_with(car, || false)));
-        drop(waiting);
         self.state_timers(tails, kept);
+        drop(active);
+        drop(waiting);
         if kept {
             self.live_send_again_ask(car);
         }

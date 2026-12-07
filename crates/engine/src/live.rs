@@ -1786,10 +1786,11 @@ impl Engine {
                 })
             })
         });
-        drop(waiting);
         let reads = READS_HELD.replace(outer).unwrap_or_default();
-        // (when the car's state word changes next, read once the Now is out: not in the send's time nor its deadline)
+        // (when the car's state word changes next, read once the Now is out: not in the send's time nor its deadline,
+        // but still as the car's live work, so its lane, woken by the end of it, does not take the store first)
         self.state_timers(tails, kept);
+        drop(waiting);
         let mut s = lock(&self.inner.live.stats);
         let send = &mut s.send;
         send.store_wait.add(store.waited_us);
