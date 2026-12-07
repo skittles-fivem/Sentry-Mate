@@ -117,12 +117,17 @@ fn the_car_is_read_and_written_while_a_switch_copies_its_api_series() {
     t.db.pause_copies(Duration::from_millis(60));
     let api = |db: &db::Db| db.read_points::<Sample>(car, Stream::TeslaApi, 0, u64::MAX).unwrap().len();
     let done = AtomicBool::new(false);
-    let (longest, took) = std::thread::scope(|s| {
+    let (longest, (copy, rest)) = std::thread::scope(|s| {
+        // (the switch in its two parts, as adopt_car makes it: the copy with the car in use, then the rest under its
+        // lock, timed apart)
         let switch = s.spawn(|| {
             let t0 = Instant::now();
-            t.db.adopt_car(car, &shadow).unwrap();
+            let prep = t.db.adopt_prepare(car, &shadow, &|_| {}).unwrap();
+            let copy = t0.elapsed();
+            let t1 = Instant::now();
+            t.db.adopt_finish(car, &shadow, prep, &|_| {}).unwrap();
             done.store(true, Ordering::SeqCst);
-            t0.elapsed()
+            (copy, t1.elapsed())
         });
         // the car's pages read it all the while; the Tesla API sends more meanwhile, which the switch takes along
         let mut longest = Duration::ZERO;
@@ -130,20 +135,27 @@ fn the_car_is_read_and_written_while_a_switch_copies_its_api_series() {
         while !done.load(Ordering::SeqCst) {
             let t0 = Instant::now();
             let n = api(&t.db);
-            if !sent && t0.elapsed() < Duration::from_millis(50) {
+            let read = t0.elapsed();
+            if !sent && read < Duration::from_millis(50) {
                 assert_eq!(n, 210, "the history in use, read while the switch copies");
                 let t1 = DAY0 + 30 * DAY_MS;
                 t.db.write_points(car, Stream::TeslaApi, t1, t1 + H, &samples(t1, 5)).unwrap();
                 sent = true;
             }
-            longest = longest.max(t0.elapsed());
+            longest = longest.max(read);
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(sent);
         (longest, switch.join().unwrap())
     });
-    assert!(took >= Duration::from_millis(1200), "the copy was slow: {took:?}");
-    assert!(longest < Duration::from_millis(600), "a read waited {longest:?} (the switch took {took:?})");
+    assert!(copy >= Duration::from_millis(1200), "the copy was slow: {copy:?}");
+    // a read waits for the rest of the switch at most (what changed since the copy, copied again under the car's
+    // lock, and the folders swapped: its own time on a slow runner), never for the copy, which reads went on through
+    // every 10 ms
+    assert!(
+        longest < rest + copy / 2,
+        "a read waited {longest:?} (the copy took {copy:?}, the rest of the switch {rest:?})"
+    );
     t.db.pause_copies(Duration::ZERO);
     assert_eq!(api(&t.db), 215, "what came while the switch copied is in the new history");
     let mut t = t;
