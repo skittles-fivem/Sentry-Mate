@@ -292,3 +292,61 @@ async fn a_stream_opened_right_after_a_start_gets_every_cars_now_before_nows_com
     let (peak, bound) = k.engine.start_nows_peak_for_tests();
     assert_eq!(peak, bound, "side by side, {bound} at once and no more");
 }
+
+/// A car's live Nows that come while a stream opens, after the car's opening Now went (a start's lanes and looks send
+/// a car's again within seconds): the opening carries each car once, then the `nows` event, then the newest of those
+/// alone, whole (the one between never went). Told by the order of the frames, the start's builds held at a gate
+/// while the newer ones come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_opening_carries_each_car_once_and_a_newer_now_follows_its_nows_event() {
+    const CARS: usize = 6;
+    let names: Vec<String> = (0..CARS).map(|i| format!("Made-up {i}")).collect();
+    let k = kit_of(&names, false).await;
+    let admin = k.s.admin().await;
+    let car = k.cars[0];
+    k.engine.hold_start_nows_for_tests(true);
+    k.engine.start().unwrap();
+    let seed = k.engine.seed_latest_nows().unwrap();
+    let mut s = open(&admin).await;
+    let began = std::time::Instant::now();
+    while k.s.app.events.opening() < 1 {
+        assert!(began.elapsed() < std::time::Duration::from_secs(60), "the stream never queued its opening");
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    let events = k.s.app.events.clone();
+    let whole = |soc: f64| Arc::new(json!({ "state": "parked", "soc_pct": { "value": soc, "at_ms": 1 } }));
+    let delta = |soc: f64| Arc::new(json!({ "soc_pct": { "value": soc, "at_ms": 1 } }));
+    // the car's first live Now goes at once, as its opening one
+    events.publish(Event::Now { car, whole: whole(40.5), delta: whole(40.5), seq: 1000, base: None });
+    let mut text = read_until(&mut s, "\"value\":40.5", 60_000).await;
+    // two newer ones while the stream still waits for the other cars' (each taken by the stream before they come)
+    events.publish(Event::Now { car, whole: whole(41.5), delta: delta(41.5), seq: 1001, base: Some(1000) });
+    events.publish(Event::Now { car, whole: whole(42.5), delta: delta(42.5), seq: 1002, base: Some(1001) });
+    while events.unread() > 0 {
+        assert!(began.elapsed() < std::time::Duration::from_secs(60), "the stream never took the newer Nows");
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert!(!text.contains("event: nows"), "still waiting for the other cars' Nows: {text}");
+    k.engine.hold_start_nows_for_tests(false);
+    read_on(&mut s, &mut text, |t| whole_event(t, "event: nows")).await;
+    read_on(&mut s, &mut text, |t| whole_event(t, "\"value\":42.5")).await;
+    let opening = nows(&text);
+    let mut got: Vec<String> = opening.iter().map(|(c, _)| c.clone()).collect();
+    got.sort();
+    let mut every: Vec<String> = k.cars.iter().map(|c| format!("c{c}")).collect();
+    every.sort();
+    assert_eq!(got, every, "each car once before `nows`: {text}");
+    assert_eq!(opening.iter().find(|(c, _)| *c == format!("c{car}")).unwrap().1, *whole(40.5), "{text}");
+    assert_eq!(nows_end(&text), json!({ "complete": true }), "{text}");
+    let after = &text[text.find("event: nows").unwrap()..];
+    let later: Vec<Value> = after
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .filter(|v| v["now"].is_object())
+        .map(|v| v["now"].clone())
+        .collect();
+    assert_eq!(later, vec![(*whole(42.5)).clone()], "the newest alone, whole, after `nows`: {text}");
+    assert!(!text.contains("\"value\":41.5"), "the one between never went: {text}");
+    assert_eq!(tokio::task::spawn_blocking(move || seed.join().unwrap()).await.unwrap(), 0, "none left to read");
+}

@@ -490,6 +490,10 @@ pub(crate) struct Inner {
     /// Tests: the start's look at the stored keys no car claims and its listing of the fleet ([`Work::Reconcile`] of no
     /// car) wait, after the quick hand-off of the cars' new logs, while this is set.
     pub(crate) keys_pass_held: std::sync::atomic::AtomicBool,
+    /// Tests: the start's quick hand-off of the new logs a stop left waits after each car it handed some to while this
+    /// is set ([`Engine::lane_hand_fresh`]), and says so in `hand_back_waiting` while it waits.
+    pub(crate) hand_back_held: std::sync::atomic::AtomicBool,
+    pub(crate) hand_back_waiting: std::sync::atomic::AtomicBool,
     /// The start's quick hand-off sent (and kept, [`Engine::latest_nows`]) each car's stored Now, or ended without
     /// ([`Engine::lane_hand_fresh`]): [`Engine::seed_latest_nows`] reads only the cars it left.
     pub(crate) fresh_sent: std::sync::atomic::AtomicBool,
@@ -1051,6 +1055,8 @@ impl Engine {
                 lane_rebuild_fail: std::sync::atomic::AtomicBool::new(false),
                 look_pass_held: std::sync::atomic::AtomicBool::new(false),
                 keys_pass_held: std::sync::atomic::AtomicBool::new(false),
+                hand_back_held: std::sync::atomic::AtomicBool::new(false),
+                hand_back_waiting: std::sync::atomic::AtomicBool::new(false),
                 fresh_sent: std::sync::atomic::AtomicBool::new(false),
                 start_nows_running: std::sync::atomic::AtomicUsize::new(0),
                 start_nows_peak: std::sync::atomic::AtomicUsize::new(0),
@@ -2555,6 +2561,19 @@ impl Engine {
     #[doc(hidden)]
     pub fn keys_pass_hold_for_tests(&self, held: bool) {
         self.inner.keys_pass_held.store(held, Ordering::SeqCst);
+    }
+
+    /// Holds the start's quick hand-off of the new logs a stop left after each car it handed some to (their lane
+    /// under way), until called with `false` (tests: a hand-off that takes a while under load).
+    #[doc(hidden)]
+    pub fn hold_hand_back_for_tests(&self, held: bool) {
+        self.inner.hand_back_held.store(held, Ordering::SeqCst);
+    }
+
+    /// Whether the start's quick hand-off waits now, held by [`Engine::hold_hand_back_for_tests`] (tests).
+    #[doc(hidden)]
+    pub fn hand_back_waiting_for_tests(&self) -> bool {
+        self.inner.hand_back_waiting.load(Ordering::SeqCst)
     }
 
     /// Makes each rebuild job (not a full rebuild's) wait `ms` after each log it works on (tests: a decoding that takes

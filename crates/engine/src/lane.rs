@@ -908,10 +908,37 @@ impl Engine {
     /// a row the lane makes from the new ones before then waits for those that may move its start (one read of the
     /// car's logs and of their days' records more, only for a car with new logs a stop left).
     ///
-    /// Then each car's stored Now goes to the live stream once, a few cars at once
+    /// Beside it, from its first moment, each car's stored Now goes to the live stream once, a few cars at once
     /// ([`Engine::send_nows_kept_at_start`]): a Now the stop kept from going out reaches the pages that are open by
-    /// then, and is kept for those that open later.
+    /// then, and is kept for those that open later. Never after the hand-off: with many new logs a stop left it takes
+    /// seconds a car under the start's load (its reads of each car's records wait for the same store as the lanes'
+    /// work it starts), and a stream that opened right after the start waited out its hold for Nows that waited only
+    /// for its turn. A Now needs none of the new logs (it reads the car's build as kept, and the car's lane sends the
+    /// car's again once it worked on them). Once the sends end, the reading of the stored Nows goes on with the cars
+    /// they left ([`crate::Inner::fresh_sent`], [`Engine::seed_latest_nows`]), the hand-off done or not; this returns
+    /// once both are.
     pub(crate) fn lane_hand_fresh(&self, cars: &[CarId]) {
+        // (made and kept even before anyone listens: the server's forwarding listens only once its web side is up,
+        // and the streams that open are sent it, [`Engine::latest_nows`])
+        let send = || {
+            self.send_nows_kept_at_start(cars);
+            self.inner.fresh_sent.store(true, Ordering::SeqCst);
+        };
+        std::thread::scope(|s| {
+            let spawned = std::thread::Builder::new().name("engine-start-nows".into()).spawn_scoped(s, || {
+                // (as on the shared worker: the engine stopping stops any decoding under the Nows' reads)
+                crate::query::decoding::with_cancel(self.inner.stopping.clone(), send);
+            });
+            self.hand_fresh_logs(cars);
+            // (no thread: sent here, after the hand-off)
+            if spawned.is_err() {
+                send();
+            }
+        });
+    }
+
+    /// [`Engine::lane_hand_fresh`]'s hand-off of the new logs a stop left, a car after another.
+    fn hand_fresh_logs(&self, cars: &[CarId]) {
         let since = crate::now_ms().saturating_sub(FRESH_WITHIN_MS);
         let mut handed = 0;
         for &car in cars {
@@ -920,16 +947,21 @@ impl Engine {
                 return;
             }
             match self.lane_fresh_of(car, since) {
-                Ok(n) => handed += n,
+                Ok(n) => {
+                    handed += n;
+                    // (tests: the hand-off held after a car it handed some to, its lane under way)
+                    while n > 0 && self.inner.hand_back_held.load(Ordering::SeqCst) && !self.is_stopping() {
+                        self.inner.hand_back_waiting.store(true, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    self.inner.hand_back_waiting.store(false, Ordering::SeqCst);
+                }
                 Err(err) => self.failed(&err),
             }
         }
         if handed > 0 {
             tracing::info!("{handed} new logs a stop left in the cars' lanes, back to their lanes");
         }
-        // (made and kept even before anyone listens: the server's forwarding listens only once its web side is up,
-        // and the streams that open are sent it, [`Engine::latest_nows`])
-        self.send_nows_kept_at_start(cars);
     }
 
     /// The start's sends of each car's stored Now ([`Engine::send_now_kept`]), on a few threads at once

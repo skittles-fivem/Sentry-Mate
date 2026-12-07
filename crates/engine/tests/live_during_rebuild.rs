@@ -4182,3 +4182,79 @@ fn the_fast_path_behind_the_lane_merges_what_the_lane_read() {
         assert_eq!(s.failed, 0, "{s:?}");
     });
 }
+
+/// A made-up car with no logs.
+fn made_up_car(name: &str) -> model::Car {
+    model::Car {
+        id: 0,
+        name: name.into(),
+        vehicle_keys: Vec::new(),
+        preferred_key: None,
+        vin: None,
+        profile_setting: None,
+        time_zone: "UTC".into(),
+        time_zone_typed: Some(true),
+        efficiency_wh_km: None,
+        created_ms: 1_790_000_000_000,
+        inputs: Default::default(),
+    }
+}
+
+/// A restart that hands back new logs a stop left: every car's stored Now is kept, and the reading of the stored Nows
+/// complete, while the hand-back is still held after the car it gave a log to, that car's lane working on it slowly. A
+/// stream that opens right after the start (it waits 8 s at most for every car's Now) gets every car's, never waiting
+/// for the hand-back nor its lanes' work. Told by the order of the work (complete while the hand-back is held); the
+/// time given is half the stream's wait, with room for a loaded machine (unloaded, a few cars' Nows take tens of ms).
+#[test]
+fn a_restart_with_logs_to_hand_back_has_every_cars_now_ready_before_the_hand_back_ends() {
+    const READY_WITHIN: Duration = Duration::from_secs(4);
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let others: Vec<u32> =
+            (0..3).map(|i| k.db.create_car(made_up_car(&format!("Made-up {i}"))).unwrap().id).collect();
+        let e = k.engine.clone();
+        // (the car held: its lane takes none of the logs that come now, and the stop then takes them out of it)
+        let held = hold_car(&e, car);
+        let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let start = clock / 60_000 * 60_000 - 60_000;
+        let new = send(&k, minute_at(KEY, VIN, start, N, Minute::Parked)).await;
+        e.stop_writers_quietly(Duration::ZERO);
+        drop(held);
+        let again = Engine::new(k.db.clone(), k.store.clone(), Options { workers: 2, ..Options::default() });
+        // (the hand-back held after the car it gave the log to, and that car's lane slow, the car held meanwhile)
+        again.hold_hand_back_for_tests(true);
+        again.lane_log_pause_for_tests(2_000);
+        let began = Instant::now();
+        // (as the server starts: the engine, then the reading of the stored Nows the forwarding starts)
+        again.start().unwrap();
+        let seed = again.seed_latest_nows().unwrap();
+        while !again.latest_nows().1 {
+            assert!(
+                began.elapsed() <= READY_WITHIN,
+                "not every car's Now ready while the hand-back runs ({:?}, {} kept)",
+                began.elapsed(),
+                again.latest_nows().0.len()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let ready = began.elapsed();
+        // (the hand-back gave the car its log, and is still held there)
+        while !again.hand_back_waiting_for_tests() {
+            assert!(began.elapsed() <= Duration::from_secs(60), "the hand-back never gave the car its log");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut want = vec![car];
+        want.extend(&others);
+        want.sort_unstable();
+        let kept: Vec<u32> = again.latest_nows().0.iter().map(|(c, _, _)| *c).collect();
+        assert_eq!(kept, want, "every car's Now, once, ready after {ready:?}");
+        again.hold_hand_back_for_tests(false);
+        again.lane_log_pause_for_tests(0);
+        again.idle().await;
+        assert_eq!(tokio::task::block_in_place(|| seed.join().unwrap()), 0, "none left to read");
+        let names = decoded_names(&again, car);
+        assert_eq!(names.iter().filter(|x| **x == new).count(), 1, "{new} in the history once: {names:?}");
+    });
+}

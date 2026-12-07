@@ -13,8 +13,10 @@
 //!   as the live ones, between the live events (never all of them before the first live one is read), then one
 //!   `nows` event (`complete`: every car's Now was there to send): a page that reconnects has every car's values,
 //!   and reads `/now` only for a car none came of. A stream that opens while the cars' stored Nows are still being
-//!   read (a start) holds its `nows` back until every car's came, [`OPEN_WAITS_FOR_NOWS`] at most. A car given back to
-//!   the account (or a car list changed) gets its newest Now the same way.
+//!   read (a start) holds its `nows` back until every car's came, [`OPEN_WAITS_FOR_NOWS`] at most. The opening sends
+//!   each car once: a car's live Now that comes after the car's opening one went, before the `nows` event, follows
+//!   that event (the newest of them alone; a start's lanes and looks send a car's again within seconds). A car given
+//!   back to the account (or a car list changed) gets its newest Now the same way.
 //! - When an admin changes an account's car list ([`Event::AccountCars`]), that account's streams get `fleet`
 //!   `added` / `removed` per car (or one `list_changed` with `car: null` when more than 100 changed, or when the
 //!   list was or becomes "every car"), then a `prefs` event.
@@ -245,6 +247,10 @@ struct St {
     open_wait: Option<tokio::time::Instant>,
     /// Counted in [`Events::opening`] while `latest` or `latest_end` is due ([`Opening`]).
     opening: Opening,
+    /// Each car's newest Now that came while the stream opens, after the car's opening Now went ([`St::hold_back`]),
+    /// sent right after the `nows` event; and whether it goes whole (a queued one, or one that took the place of
+    /// another held: its delta is against the one held before it, which never went).
+    held_nows: HashMap<CarId, (Arc<Event>, bool)>,
 }
 
 /// A stream counted in [`Events::opening`] while it has the cars' newest Nows to send; let go when it ends.
@@ -407,6 +413,63 @@ impl St {
         }
     }
 
+    /// Whether the stream opens still: its `nows` event is still to go.
+    fn opens(&self) -> bool {
+        self.latest_end.is_some() || self.open_wait.is_some()
+    }
+
+    /// Holds back a live Now (`true`) that comes while the stream opens, its `nows` event still to go, for a car whose
+    /// opening Now went already (the car's first one goes at once, as its opening one, and a queued one not as new is
+    /// then passed over; a newer queued one is held the same way, [`St::next_latest`]): the newest held of each car
+    /// goes right after the `nows` event, so the opening carries each car once. Any other event goes on as it comes.
+    fn hold_back(&mut self, e: &Arc<Event>) -> bool {
+        let Event::Now { car, seq, .. } = &**e else { return false };
+        if !self.opens() || !self.access.allows(*car) {
+            return false;
+        }
+        let Some(&sent) = self.whole_sent.get(car) else { return false };
+        // (this Now, or a newer one, went already: nothing to hold)
+        if *seq > 0 && sent >= *seq {
+            return false;
+        }
+        self.hold(*car, *seq, e.clone(), false);
+        true
+    }
+
+    /// Keeps `e`, a Now of `car` numbered `seq`, as the car's held one ([`St::hold_back`]), unless the one held is as
+    /// new (a queued one can be newer than a live one that comes after it: this one is passed over). `whole`: it goes
+    /// whole (a queued one), as does one that took the place of another (its delta is against one that never went).
+    fn hold(&mut self, car: CarId, seq: u64, e: Arc<Event>, whole: bool) {
+        let held_seq = self.held_nows.get(&car).map(|(h, _)| match &**h {
+            Event::Now { seq, .. } => *seq,
+            _ => 0,
+        });
+        match held_seq {
+            Some(h) if seq > 0 && h >= seq => {}
+            Some(_) => {
+                self.held_nows.insert(car, (e, true));
+            }
+            None => {
+                self.held_nows.insert(car, (e, whole));
+            }
+        }
+    }
+
+    /// The Nows held back while the stream opened ([`St::hold_back`]), by car: each through [`St::frames`] (the
+    /// account's cars as they are now), whole when held so.
+    async fn held_frames(&mut self) -> Vec<Bytes> {
+        let mut held: Vec<(CarId, (Arc<Event>, bool))> = self.held_nows.drain().collect();
+        held.sort_by_key(|(car, _)| *car);
+        let mut out = Vec::new();
+        for (car, (e, whole)) in held {
+            if whole {
+                self.whole_sent.remove(&car);
+            }
+            out.extend(self.frames(&e).await.unwrap_or_default());
+        }
+        out
+    }
+
     /// Whether a queued Now (or the `nows` event) is still to go.
     fn latest_due(&self) -> bool {
         !self.latest.is_empty() || self.latest_end.is_some()
@@ -417,25 +480,38 @@ impl St {
     /// event.
     async fn next_latest(&mut self) -> Vec<Bytes> {
         while let Some((car, seq, now)) = self.latest.pop_front() {
-            match self.whole_sent.get(&car) {
+            let newer = match self.whole_sent.get(&car) {
                 // (0: read from the store, never sent: any the stream sent of the car is newer)
                 Some(s) if seq == 0 || *s >= seq => continue,
-                // (whole, whatever the stream sent of the car before)
-                Some(_) => {
-                    self.whole_sent.remove(&car);
-                }
-                None => {}
-            }
+                Some(_) => true,
+                None => false,
+            };
             let Ok(whole) = serde_json::to_value(&*now) else { continue };
             let whole = Arc::new(whole);
             let ev = Event::Now { car, whole: whole.clone(), delta: whole, seq, base: None };
+            if newer {
+                // (the car's opening Now went already, a live one: this newer one follows the `nows` event, as a
+                // newer live one would, so the opening carries the car once)
+                if self.opens() {
+                    if self.access.allows(car) {
+                        self.hold(car, seq, Arc::new(ev), true);
+                    }
+                    continue;
+                }
+                // (whole, whatever the stream sent of the car before)
+                self.whole_sent.remove(&car);
+            }
             match self.frames(&ev).await {
                 Ok(f) if !f.is_empty() => return f,
                 _ => continue,
             }
         }
         match self.latest_end.take() {
-            Some(complete) => vec![frame("nows", self.next_id(), &json!({ "complete": complete }))],
+            Some(complete) => {
+                let mut out = vec![frame("nows", self.next_id(), &json!({ "complete": complete }))];
+                out.extend(self.held_frames().await);
+                out
+            }
             None => vec![],
         }
     }
@@ -493,6 +569,7 @@ impl St {
             Event::Fleet { car, change, name } if self.access.allows(*car) => {
                 if *change == FleetChange::Removed {
                     self.whole_sent.remove(car);
+                    self.held_nows.remove(car);
                 }
                 let data = json!({ "car": ids::car(*car), "change": change, "name": name });
                 vec![frame("fleet", self.next_id(), &data)]
@@ -557,6 +634,7 @@ impl St {
                         && let Some(car) = car
                     {
                         self.whole_sent.remove(&car);
+                        self.held_nows.remove(&car);
                     }
                     if change == FleetChange::Added
                         && let Some(car) = car
@@ -565,6 +643,7 @@ impl St {
                     }
                     if change == FleetChange::ListChanged {
                         self.whole_sent.clear();
+                        self.held_nows.clear();
                         all = true;
                     }
                     let data = json!({ "car": car.map(ids::car), "change": change, "name": Value::Null });
@@ -586,6 +665,7 @@ impl St {
                     self.set_access(next);
                     if changed {
                         self.whole_sent.clear();
+                        self.held_nows.clear();
                         self.queue_latest(None, false);
                     }
                     vec![]
@@ -640,6 +720,7 @@ async fn run(app: AppState, v: Viewer, mut rx: broadcast::Receiver<Arc<Event>>, 
         latest_end: None,
         open_wait: None,
         opening: Opening { count: app_opening, counted: false },
+        held_nows: HashMap::new(),
     };
     if tx.send(Bytes::from_static(b"retry: 3000\n: connected\n\n")).await.is_err() {
         return;
@@ -669,6 +750,10 @@ async fn run(app: AppState, v: Viewer, mut rx: broadcast::Receiver<Arc<Event>>, 
             }
             r = rx.recv() => match r {
                 Ok(e) => {
+                    // (a car's newer Now while the stream opens: after its `nows` event)
+                    if st.hold_back(&e) {
+                        continue;
+                    }
                     let Ok(frames) = st.frames(&e).await else { break };
                     for f in frames {
                         if tx.send(f).await.is_err() {
@@ -686,6 +771,7 @@ async fn run(app: AppState, v: Viewer, mut rx: broadcast::Receiver<Arc<Event>>, 
                         // a change the stream didn't hear of: start again from whole objects
                         st.set_access(next);
                         st.whole_sent.clear();
+                        st.held_nows.clear();
                         st.queue_latest(None, false);
                     }
                     None => break,

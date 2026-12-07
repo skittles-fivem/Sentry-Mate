@@ -2171,7 +2171,8 @@ impl Engine {
                 if let Ok(known) = &known {
                     self.lane_hand_fresh(known);
                 }
-                // (done, or ended: the reading of the stored Nows goes on with the cars it left)
+                // (done, or ended: the reading of the stored Nows goes on with the cars it left; set already once the
+                // sends of the stored Nows ended, beside the hand-off, and here too when there was no fleet to read)
                 self.inner.fresh_sent.store(true, Ordering::SeqCst);
                 known?;
                 // (tests: the start held here, after its quick hand-off)
