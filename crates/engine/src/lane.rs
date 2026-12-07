@@ -212,7 +212,32 @@ pub(crate) struct Lanes {
 #[derive(Default)]
 struct BuildFresh {
     cars: BTreeSet<CarId>,
+    /// The cars whose build readings another reader brought up to date and changed ([`Engine::build_fresh_owed`]):
+    /// their Now is sent at their turn even though the build is then the one kept.
+    owed: BTreeSet<CarId>,
     running: bool,
+}
+
+/// The turn of [`Engine::build_fresh_soon`]'s thread, counted as work sent ([`Engine::idle`]) until it is dropped:
+/// however the turn ends (all cars done, a panic, its job dropped unrun) the count is given back, and a turn that did
+/// not end by itself lets the next ask start one again (nothing left marked as running).
+struct BuildFreshTurn {
+    e: Engine,
+    done: bool,
+}
+
+impl Drop for BuildFreshTurn {
+    fn drop(&mut self) {
+        if !self.done {
+            let mut q = lock(&self.e.inner.lanes.build_fresh);
+            q.running = false;
+            if self.e.is_stopping() {
+                q.cars.clear();
+                q.owed.clear();
+            }
+        }
+        self.e.inner.outstanding.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Lanes {
@@ -1139,10 +1164,12 @@ impl Engine {
             q.running = true;
         }
         self.inner.outstanding.fetch_add(1, Ordering::SeqCst);
+        let turn = BuildFreshTurn { e: self.clone(), done: false };
         let e = self.clone();
         // (the engine stopping stops a decoding under way, and the thread at its next car)
         let run = move || {
-            crate::query::decoding::with_cancel(e.inner.stopping.clone(), || e.build_fresh_run());
+            let mut turn = turn;
+            crate::query::decoding::with_cancel(e.inner.stopping.clone(), || e.build_fresh_run(&mut turn));
         };
         // (it writes the data folder by itself: none starts once the engine is stopping, and a stop waits for one
         // under way, [`Engine::stop_writers`])
@@ -1153,58 +1180,78 @@ impl Engine {
                 let _writer = writer;
                 run();
             }
-            (None, _) => {
-                let mut q = lock(&self.inner.lanes.build_fresh);
-                q.cars.clear();
-                q.running = false;
-                drop(q);
-                self.inner.outstanding.fetch_sub(1, Ordering::SeqCst);
-            }
+            // (the turn dropped unrun: the engine is stopping, nothing left asked for)
+            (None, _) => drop(run),
         }
     }
 
-    /// The thread of [`Engine::build_fresh_soon`]: the cars asked for, one at a time, until none is left.
-    fn build_fresh_run(&self) {
+    /// [`Engine::build_fresh_soon`] for a car whose build readings another reader brought up to date and changed (a
+    /// car's own pages, MQTT: [`crate::query::vehicle::can_build`]), which leaves the thread nothing to change: the
+    /// car's Now is sent at its turn all the same, so the stream never keeps a Now with the build from before while
+    /// `/now` shows the new one. Only on a started engine (one not started has no stream).
+    pub(crate) fn build_fresh_owed(&self, car: CarId) {
+        if self.is_stopping() || self.is_moved_away() || self.handle().is_err() {
+            return;
+        }
+        lock(&self.inner.lanes.build_fresh).owed.insert(car);
+        self.build_fresh_soon(car);
+    }
+
+    /// The thread of [`Engine::build_fresh_soon`]: the cars asked for, one at a time, until none is left (a car's
+    /// panic caught, the next one done all the same); `turn` marked as ended by itself as the thread stops running.
+    fn build_fresh_run(&self, turn: &mut BuildFreshTurn) {
         loop {
             let car = {
                 let mut q = lock(&self.inner.lanes.build_fresh);
                 let next = if self.is_stopping() { None } else { q.cars.pop_first() };
                 let Some(car) = next else {
                     q.cars.clear();
+                    q.owed.clear();
                     q.running = false;
+                    turn.done = true;
                     break;
                 };
                 car
             };
-            self.build_fresh_car(car);
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.build_fresh_car(car))).is_err() {
+                tracing::warn!("car {car}: bringing its build up to date or sending its Now panicked");
+            }
         }
-        self.inner.outstanding.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// The car's build readings brought up to date ([`crate::query::vehicle::can_build_days`]: a day whose logs
     /// changed decoded again and its readings kept; the wheel setting's record and its look-back left to the car's
-    /// own pages), the car let go. When the build changed the car's Now is sent ([`Engine::send_now_kept`]), so a new
-    /// car's tyre placard shows within one lane run. Nothing while the engine stops, nor on an engine whose data moved
-    /// away (looked at here, just before the days are read and written); a failure is logged and left for the next
-    /// time it is asked for (or the car's own pages).
+    /// own pages), the car let go. When the build changed, or another reader changed it since the car's last Now
+    /// ([`Engine::build_fresh_owed`]), the car's Now is sent ([`Engine::send_now_kept`]), so a new car's tyre placard
+    /// shows within one lane run. Nothing while the engine stops, nor on an engine whose data moved away (looked at
+    /// here, just before the days are read and written); a failure is logged and left for the next time it is asked
+    /// for (or the car's own pages).
     fn build_fresh_car(&self, car: CarId) {
         if self.is_stopping() || self.is_moved_away() {
             return;
         }
+        // (taken before the build is read: another reader's change after it asks for the car again)
+        let owed = lock(&self.inner.lanes.build_fresh).owed.remove(&car);
         let fresh = || -> crate::query::QResult<bool> {
             let Some(c) = self.inner.db.car(car)? else { return Ok(false) };
             let before = crate::query::vehicle::can_build_kept(self, &c)?;
             let after = crate::query::vehicle::can_build_days(self, &c)?;
             Ok(after != before)
         };
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(fresh)) {
-            Ok(Ok(true)) => {
-                self.inner.lanes.build_fresh_sent.fetch_add(1, Ordering::Relaxed);
-                self.send_now_kept(car);
+        let changed = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(fresh)) {
+            Ok(Ok(changed)) => changed,
+            Ok(Err(err)) => {
+                tracing::warn!("car {car}: its build not brought up to date: {err}");
+                false
             }
-            Ok(Ok(false)) => {}
-            Ok(Err(err)) => tracing::warn!("car {car}: its build not brought up to date: {err}"),
-            Err(_) => tracing::warn!("car {car}: bringing its build up to date panicked"),
+            Err(_) => {
+                tracing::warn!("car {car}: bringing its build up to date panicked");
+                false
+            }
+        };
+        if (changed || owed) && !self.is_stopping() {
+            self.inner.lanes.build_fresh_sent.fetch_add(1, Ordering::Relaxed);
+            self.send_now_kept(car);
         }
     }
 

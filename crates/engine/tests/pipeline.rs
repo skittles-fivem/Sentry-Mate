@@ -2718,7 +2718,12 @@ fn a_live_log_is_timed_at_each_step_to_the_emit() {
         // (the car's lane kept out while the fast path reads the log: it decodes it itself)
         let e = k.engine.clone();
         let hold = std::thread::spawn(move || e.hold_car_lock_for_tests(car, std::time::Duration::from_secs(4)));
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // (the hold under way before the log is sent: looked at, not a time waited)
+        let held_by = std::time::Instant::now();
+        while !k.engine.car_lock_held_for_tests(car) {
+            assert!(held_by.elapsed() < std::time::Duration::from_secs(10), "the test's hold never took the car");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         send(&k, 1).await;
         let began = std::time::Instant::now();
         loop {

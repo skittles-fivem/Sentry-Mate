@@ -216,6 +216,24 @@ fn a_send_never_decodes_or_writes_the_build_and_the_lane_brings_a_new_car_s_plac
         let sent = newest_sent(&mut rx, car).expect("the stream carried the car's Now");
         assert_eq!(placard(&sent), placard(&shown));
 
+        // the stream's last Now has no placard (sent while the day's readings were not kept) and the car's own page,
+        // which reads the build fresh, keeps them before the thread that brings the build up to date comes to the
+        // car: that thread finds nothing to change, and sends the car's Now all the same, so the stream and `/now`
+        // agree again
+        db.kv().delete(VEHICLE_NS, &key).unwrap();
+        let bare = tokio::task::block_in_place(|| query::now::shown_view_live(&engine, car)).unwrap();
+        assert_eq!(placard(&bare), (None, None), "{:?}", bare.tyre_recommended_kpa);
+        engine.emit_for_tests(Event::Now { car, now: Arc::new(bare), shown_only: false, again: false, seq: 0 });
+        assert_eq!(newest_sent(&mut rx, car).map(|n| placard(&n)), Some((None, None)));
+        let built = engine.build_fresh_sent_for_tests();
+        tokio::task::block_in_place(|| query::fleet::car(&engine, car)).unwrap();
+        assert!(stamp_of(&db, car, day0).is_some(), "the car's page left its day's readings unkept");
+        engine.idle().await;
+        assert_eq!(engine.stats().failures, 0, "{:?}", engine.stats().last_error);
+        assert!(engine.build_fresh_sent_for_tests() > built, "no Now sent for the build the page changed");
+        let sent = newest_sent(&mut rx, car).expect("the stream carried the car's Now");
+        assert_eq!(placard(&sent), (Some(290.0), Some("placard")));
+
         // what brings them up to date writes them (here, on this thread) and, on an engine whose data moved away,
         // writes nothing
         db.kv().delete(VEHICLE_NS, &key).unwrap();

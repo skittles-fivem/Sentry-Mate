@@ -2665,8 +2665,9 @@ impl Engine {
             self.reconcile(Some(car));
         }
         // (the logs it worked on, or none: the car's build readings brought up to date soon, so the Now, which reads
-        // them as kept, has the car's placard; not a full rebuild's, whose engine is its own)
-        if r.is_ok() && job.is_none_or(|j| !j.full) {
+        // them as kept, has the car's placard, also when the look failed, as the logs already recorded have their
+        // placard then; not a full rebuild's, whose engine is its own)
+        if job.is_none_or(|j| !j.full) {
             self.build_fresh_soon(car);
         }
         r
