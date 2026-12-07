@@ -2141,9 +2141,11 @@ fn live_log_goes_before_the_rest_of_a_bulk_run() {
     });
 }
 
-/// An admin takes from the car a key with a long history (here twelve logs three hours apart, each window's rebuild
-/// taking a second, the car held): what the key gave the car is rebuilt a piece at a time, and a new log of the car's
-/// other key shows meanwhile, not after the whole of it.
+/// An admin takes from the car a key with a long history (here twelve logs five days apart, each its own window: logs
+/// a few hours apart are one window, one piece): what the key gave the car is rebuilt a piece at a time, and a new log
+/// of the car's other key shows meanwhile, not after the whole of it. The taking is held after its first piece, the
+/// car let go and the rest of its windows still noted, until the log has shown (a test's hold, never one of a set time
+/// that runs out on a loaded machine before the log shows): the log must show while it is under way.
 #[test]
 fn log_shows_while_a_key_is_taken_from_its_car() {
     rt().block_on(async {
@@ -2152,22 +2154,51 @@ fn log_shows_while_a_key_is_taken_from_its_car() {
         let car = the_car(&k);
         let e = k.engine.clone();
         const LOGS: u64 = 12;
-        let mins: Vec<u64> = (1..=LOGS).map(|j| j * 180).collect();
+        let mins: Vec<u64> = (1..=LOGS).map(|j| j * 5 * 1_440).collect();
         second_key(&k, car, &mins).await;
         assert_eq!(decoded(&e, car), (N + LOGS) as usize);
-        e.noted_spans_pause_for_tests(1_000);
+        let pieces = e.noted_spans_for_tests();
+        // (the taking's own thread held after its first piece, the car let go, until the test lets it go; any other
+        // build of noted windows, the lane's, goes on)
+        let taker: Arc<std::sync::Mutex<Option<std::thread::ThreadId>>> = Arc::default();
+        let (at_piece, go) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        e.noted_piece_hook_for_tests(Some(Arc::new({
+            let (taker, at_piece, go) = (taker.clone(), at_piece.clone(), go.clone());
+            move |_| {
+                let mine = *taker.lock().unwrap() == Some(std::thread::current().id());
+                if !mine || at_piece.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let waited = Instant::now();
+                while !go.load(Ordering::SeqCst) && waited.elapsed() < Duration::from_secs(120) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        })));
         let done = Arc::new(AtomicBool::new(false));
         let taken = {
-            let (e, done) = (e.clone(), done.clone());
+            let (e, done, taker) = (e.clone(), done.clone(), taker.clone());
             std::thread::spawn(move || {
+                *taker.lock().unwrap() = Some(std::thread::current().id());
                 let r = e.unassign_key(KEY_B);
                 done.store(true, Ordering::SeqCst);
                 r
             })
         };
+        let began = Instant::now();
+        while !at_piece.load(Ordering::SeqCst) {
+            assert!(!done.load(Ordering::SeqCst), "the key was taken without a piece of its windows rebuilt");
+            assert!(began.elapsed() < Duration::from_secs(60), "the taken key's windows were never built");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!noted_left(&k, car).0.is_empty(), "the key's windows were all rebuilt before the new log came");
         let took = sends_and_shows(&k, car, N, &|| !done.load(Ordering::SeqCst)).await;
-        eprintln!("the log showed {took:?} after it came, the key's windows still being rebuilt");
-        e.noted_spans_pause_for_tests(0);
+        eprintln!(
+            "the log showed {took:?} after it came, the key's windows still being rebuilt ({} of their pieces built)",
+            e.noted_spans_for_tests() - pieces
+        );
+        e.noted_piece_hook_for_tests(None);
+        go.store(true, Ordering::SeqCst);
         tokio::task::block_in_place(|| taken.join().unwrap()).unwrap();
         e.idle().await;
         assert_eq!(k.db.car_for_key(KEY_B).unwrap(), None);
