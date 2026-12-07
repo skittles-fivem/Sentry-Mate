@@ -211,7 +211,7 @@ const PROBE_HELP = {
   no_host: ['no broker host set', 'Type the broker’s host name or address in Host, and save the connection.'],
   invalid_settings: ['the saved settings do not go together', 'Check the port, the TLS switch and the pin: a pin or a password needs TLS on.'],
   connection_refused: ['the broker refused the connection', 'Check the host and the port, and that the broker listens there (8883 with TLS, 1883 without).'],
-  auth_failed: ['user name or password refused', 'Check the user name and password, and that the broker’s ACL lets this user write its topics (the ACL to copy below).'],
+  auth_failed: ['user name or password refused', 'Check the user name and password of Sentry Mate’s broker user (on Mosquitto, the one in its password file). The broker’s ACL never refuses the connection.'],
   tls_failed: ['TLS failed', 'The broker needs TLS 1.3 and a certificate valid for the host; for its own (self-signed) certificate, paste its SHA-256 as the pin.'],
   pin_mismatch: ['the certificate did not match the pin', 'The broker’s certificate changed: paste the new SHA-256 as the pin.'],
   timeout: ['the broker did not answer in time', 'Check that this server reaches the broker (firewall, VPN, the right address), then test again.'],
@@ -582,7 +582,7 @@ export async function mount(ctx) {
     replace(carsPubSlot,
       h('div', { class: 'si-cars-modes', role: 'radiogroup', 'aria-label': 'Which cars publish' }, allMode, someMode),
       h('p', { class: 'setting-note' }, some
-        ? 'A car added later is not published until it is ticked here. A car taken off the list is cleared from the broker and from Home Assistant (its values and its device) when the cars are saved, or, while publishing is off, once it is turned on again.'
+        ? 'A car added later is not published until it is ticked here. A car taken off the list is cleared from the broker and from Home Assistant (its values and its device) when the cars are saved, or, while publishing is off, once it is turned on again (a restart of the server in between forgets it: take a car off with publishing on). If the broker can’t be reached then, it is tried again every 5 minutes.'
         : 'Every car on this server publishes, and a car added later too.'),
       countSlot,
       some ? [search, h('div', { class: 'si-cars-list', role: 'group', 'aria-label': 'Cars published' }, listed.map(box)),
@@ -854,7 +854,7 @@ export async function mount(ctx) {
       });
       urlF.input.addEventListener('change', async () => {
         const v = urlF.input.value.trim();
-        if (v && !/^https:\/\/[^\s/]+(\/\S*)?$/.test(v)) { urlF.setError('An https:// address, or empty.'); return; }
+        if (v && !deviceOriginOk(v)) { urlF.setError('An https:// address of a host name, with a port from 1 to 65535 if any, or empty.'); return; }
         const e = await save({ ha_discovery: { url: v || null } }, 'Device link');
         if (e?.fields) urlF.setError(e.fields['ha_discovery.url'] || null);
       });
@@ -1237,12 +1237,19 @@ export async function mount(ctx) {
   };
 }
 
+// the server's rule for the device link (device_origin in crates/mqtt/src/render.rs): https, a host name or an
+// [IPv6] address, a port from 1 to 65535 if any, then any path; Home Assistant refuses every config with anything else
+function deviceOriginOk(v) {
+  const m = /^https:\/\/(\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*\]|[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)(?::([0-9]{1,5}))?(?:[/?#]\S*)?$/.exec(v);
+  return !!m && (m[2] === undefined || (Number(m[2]) >= 1 && Number(m[2]) <= 65535));
+}
+
 // a discovery topic is <prefix>/<domain>/<node>/<key>/config, and the prefix may have several levels
 function haDomainOf(topic) { const p = String(topic || '').split('/'); return p.length >= 5 ? p[p.length - 4] : null; }
 function haPrefixOf(topic) { const p = String(topic || '').split('/'); return p.length >= 5 ? p.slice(0, -4).join('/') : null; }
 
 // the entity id Sentry Mate asks Home Assistant for (entity_id in crates/mqtt/src/discovery.rs), e.g.
-// sensor.sentrymate_c7_soc: lowercase letters, digits and single underscores, none at either end
+// sensor.sentry_mate_c7_soc: lowercase letters, digits and single underscores, none at either end
 function entityId(component, node, key) {
   return `${component}.${`${node}_${key}`.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')}`;
 }

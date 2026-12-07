@@ -47,9 +47,8 @@ The host names, addresses and car below are made up: `broker.example`, `https://
   and so on. Subscribe to `sentry-mate/cars/+/#` for every car. `sentry-mate` is the default topic prefix.
 
 Values go out only when they change. A value the car did not send is not published, so the broker keeps the last
-one it had. A value that stops being known is published empty, and with discovery on a number or on/off value first
-gets the text `None` (not retained) on the same topic, so a flow that reads numbers should skip `None` and empty
-messages ([Unavailable and unknown](#unavailable-and-unknown)).
+one it had. A value that stops being known is published empty, and with discovery on it first gets the text `None`
+(not retained) on the same topic, so a flow should skip `None` and empty messages ([Unavailable and unknown](#unavailable-and-unknown)).
 
 ## Set it up
 
@@ -202,9 +201,11 @@ grey every night. To see whether a car's data is fresh, use `state` (`asleep`), 
 **Unknown is a value that stopped being known.** A value Sentry Mate published and no longer knows (the energy at the
 destination once the route ended, the while-charging values once the car stops sending them, an API value gone
 stale) is published empty, which clears the broker's copy. Home Assistant ignores an empty message and would keep
-the last value. So with discovery on, a number or on/off value first gets `None` (not retained), which Home
-Assistant shows as **unknown**. A text, choice or time value gets only the empty message: Home Assistant would show
-`None` as a word, or refuse it. Such an entity keeps showing its last value until a new one comes.
+the last value (a choice refuses it, a time logs it as invalid). So with discovery on, the value first gets `None`
+(not retained), which Home Assistant shows as **unknown** on any sensor. The place is the one exception: empty there
+means at no saved place, a value of its own. A value that went unknown while the link was down is cleared once
+Sentry Mate is connected again; one that went unknown while Sentry Mate itself was stopped stays until the car sends
+it again.
 
 ## When Home Assistant restarts
 
@@ -235,7 +236,9 @@ are not sent again.
 - A car taken off the list is cleared from the broker before the new settings publish: each of its value topics
   gets an empty retained message, and with discovery on its configs do too, so Home Assistant removes its device.
   The other cars, and the shared `sentry-mate/status`, are left alone. While publishing is off, the clearing waits
-  until it is turned on again on the same broker.
+  until it is turned on again on the same broker, but a restart of the server in between forgets it, so take a car
+  off with publishing on. A clearing that fails (the broker away) shows in the status and is tried again every 5
+  minutes while publishing, and at the next save; a restart forgets that too.
 - **Deleting a device in Home Assistant** only lasts until Sentry Mate sends discovery again (a reconnect, a restart,
   Home Assistant's birth message or **Send to Home Assistant again**). To keep a car out of Home Assistant, take it
   off **Cars published**.
@@ -260,7 +263,7 @@ The test, and the running publisher's `last_error` in the MQTT status, give one 
 | `no_host` | No broker host is set. | Type the broker's host name or address in **Host**, and save the connection. |
 | `invalid_settings` | The saved settings don't go together. | Check the port, the TLS switch and the pin: a pin or a password needs TLS on. |
 | `connection_refused` | The broker refused the connection, or nothing listens there. | Check the host and the port, and that the broker listens there (8883 with TLS, 1883 without). |
-| `auth_failed` | The user name or password was refused. | Check the user name and password, and that the broker's ACL lets this user write its topics ([The broker's ACL](#the-brokers-acl)). |
+| `auth_failed` | The user name or password was refused. | Check Sentry Mate's broker user and its password (on Mosquitto, the user in its password file). An ACL never refuses the connection: a missing write there fails silently, see below. |
 | `tls_failed` | TLS failed. | The broker needs TLS 1.3 and a certificate valid for the host. For its own (self-signed) certificate, paste its SHA-256 as the pin. |
 | `pin_mismatch` | The certificate didn't match the pin. | The broker's certificate changed: paste the new SHA-256 as the pin. |
 | `timeout` | The broker didn't answer in time. | Check that this server reaches the broker (firewall, VPN, the right address), then test again. |
@@ -273,13 +276,14 @@ Two more show only in the MQTT connection's log, while publishing goes on:
 
 Other things to check:
 
-- **The test passes but no device appears.** Discovery must be on in both places, with the same prefix, and Home
-  Assistant's broker user needs read access to `sentry-mate/#` and `homeassistant/#`. Then press **Send to Home
-  Assistant again**.
+- **The test passes but no device appears.** Discovery must be on in both places, with the same prefix. Sentry
+  Mate's broker user needs write access to `sentry-mate/#` and `homeassistant/#`, and Home Assistant's read access
+  to them ([The broker's ACL](#the-brokers-acl)): a broker drops a publish its ACL refuses without a word, so the
+  test still passes. Then press **Send to Home Assistant again**.
 - **Every entity is unavailable.** Sentry Mate is not connected (see its status), or Home Assistant is on another
   broker.
-- **An entity is missing.** A value only gets an entity when it is published. Tyre pressures wait until the car says
-  which sensor is on which wheel. The while-charging and while-navigating values come and go with those. The page's
+- **An entity is missing.** A value only gets an entity when it is published. Tyre pressures are unknown until the car
+  says which sensor is on which wheel. The while-charging and while-navigating values come and go with those. The page's
   "An entity for every value" line names any value published without an entity.
 - **Ids differ from this guide.** Entities made before this version kept their name-based ids (see
   [What you get](#what-you-get)).
@@ -388,7 +392,7 @@ the position), and `location` is the tracker's JSON.
 
 | Entity id (car `c1`) | Name | Kind | Unit | Notes |
 |---|---|---|---|---|
-| `sensor.sentry_mate_c1_tire_pressure_fl` | Tire pressure front left | number (pressure) | bar or psi | Not published while the car says its sensors are not matched to the wheels yet. |
+| `sensor.sentry_mate_c1_tire_pressure_fl` | Tire pressure front left | number (pressure) | bar or psi | Unknown while the car says its sensors are not matched to the wheels yet. |
 | `sensor.sentry_mate_c1_tire_pressure_fr` | Tire pressure front right | number (pressure) | bar or psi | As front left. |
 | `sensor.sentry_mate_c1_tire_pressure_rl` | Tire pressure rear left | number (pressure) | bar or psi | As front left. |
 | `sensor.sentry_mate_c1_tire_pressure_rr` | Tire pressure rear right | number (pressure) | bar or psi | As front left. |

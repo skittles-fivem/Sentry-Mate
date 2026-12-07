@@ -64,7 +64,8 @@ const AGAIN: Duration = Duration::from_secs(1);
 pub struct Stored {
     #[serde(flatten)]
     pub settings: mqtt::Settings,
-    /// Home Assistant's own address (`https://`), for links from the pages.
+    /// This server's address as Home Assistant's users reach it (`https://host[:port]`): each car's device links to
+    /// its Car overview there.
     pub ha_url: Option<String>,
     /// Published as the place of a car at no saved place (empty: an empty place).
     pub no_place_text: String,
@@ -511,7 +512,10 @@ fn replaced(cur: &Stored, body: &JsonBody, all: &[CarId]) -> ApiResult<Stored> {
     if let Some(u) = &ha_url
         && mqtt::device_origin(u).is_none()
     {
-        rule.add("ha_discovery.url", "An https:// address without a user name, password or spaces, or null.");
+        rule.add(
+            "ha_discovery.url",
+            "An https:// address of a host name or [IPv6] address, with a port from 1 to 65535 if any, without a user name, password or spaces, or null.",
+        );
     }
     if no_place_text.chars().count() > MAX_NO_PLACE_TEXT || no_place_text.chars().any(char::is_control) {
         rule.add("no_place_text", &format!("At most {MAX_NO_PLACE_TEXT} characters, no control characters."));
@@ -1153,29 +1157,83 @@ impl LastPublished {
     }
 }
 
+/// How long after a clean-up failed it is tried again, while publishing.
+const OWED_RETRY: Duration = Duration::from_secs(5 * 60);
+
+/// At most this many failed clean-ups are kept to try again (the oldest goes first).
+const MAX_OWED: usize = 8;
+
+/// Clean-ups that failed (the broker away or too slow at the time): the settings published before each, so what they
+/// left (a car taken out of the set, an old prefix) is cleared against the settings in use then, at every later start
+/// and every [`OWED_RETRY`] while publishing, until it goes through. Compared with the settings in use, a car ticked
+/// again meanwhile is not cleared, and nothing is on another broker. Only in memory, as [`LastPublished`].
+#[derive(Default)]
+struct Owed {
+    from: Vec<mqtt::Settings>,
+    next: Option<std::time::Instant>,
+}
+
+impl Owed {
+    /// A clean-up from `old` failed.
+    fn add(&mut self, old: mqtt::Settings, now: std::time::Instant) {
+        if !self.from.contains(&old) {
+            if self.from.len() >= MAX_OWED {
+                self.from.remove(0);
+            }
+            self.from.push(old);
+        }
+        self.next = Some(now + OWED_RETRY);
+    }
+
+    /// Whether to try again now.
+    fn due(&self, now: std::time::Instant) -> bool {
+        !self.from.is_empty() && self.next.is_none_or(|at| now >= at)
+    }
+}
+
+/// Tries the failed clean-ups again against `new`; those that fail again stay. Not while publishing is off: they wait
+/// until it is on again, as the clearing of a save made while it is off.
+async fn settle(app: &AppState, e: &Engine, p: &Publisher, owed: &mut Owed, new: &mqtt::Settings) {
+    if !new.enabled || owed.from.is_empty() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    owed.next = Some(now + OWED_RETRY);
+    for old in std::mem::take(&mut owed.from) {
+        if !clean_up(app, e, p, &old, new).await {
+            owed.add(old, now);
+        }
+    }
+}
+
 /// Clears what publishing with `old` left on the broker that `new` doesn't take over (Home Assistant discovery
 /// turned off, a prefix changed, cars taken out of the set that publishes), before the new publisher starts. A
-/// failure is the publisher's last error, so the status says it.
-async fn clean_up(app: &AppState, e: &Engine, p: &Publisher, old: &mqtt::Settings, new: &mqtt::Settings) {
+/// failure is the publisher's last error, so the status says it; false then, so it is tried again ([`Owed`]).
+async fn clean_up(app: &AppState, e: &Engine, p: &Publisher, old: &mqtt::Settings, new: &mqtt::Settings) -> bool {
     if !may_leave_any(old, new) {
-        return;
+        return true;
     }
     let cars = cars_of(e).await;
     let msgs = match mqtt::cleanup::after_change(old, new, &cars) {
         Ok(m) => m,
         Err(err) => {
+            // (a layout that can't be made: trying again would not change that)
             tracing::warn!("MQTT: the old topics can't be cleared: {err}");
-            return;
+            return true;
         }
     };
     if msgs.is_empty() {
-        return;
+        return true;
     }
     match mqtt::cleanup::clear(old, msgs).await {
-        Ok(n) => tracing::info!("MQTT: cleared {n} retained topics the earlier settings left"),
+        Ok(n) => {
+            tracing::info!("MQTT: cleared {n} retained topics the earlier settings left");
+            true
+        }
         Err((code, why)) => {
-            tracing::warn!("MQTT: the old topics were not cleared: {why}");
+            tracing::warn!("MQTT: the old topics were not cleared (tried again later): {why}");
             p.error(code, format!("Clearing what the earlier settings left: {why}"), app.now());
+            false
         }
     }
 }
@@ -1222,6 +1280,7 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
         }
         let mut rx = e.subscribe();
         let mut published = LastPublished::default();
+        let mut owed = Owed::default();
         loop {
             let e2 = e.clone();
             let loaded = tokio::task::spawn_blocking(move || -> ApiResult<Stored> {
@@ -1234,8 +1293,11 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
                 Ok(Ok(s)) => s,
                 _ => Stored::default(),
             };
-            if let Some(old) = published.before() {
-                clean_up(&app, &e, &p, old, &stored.settings).await;
+            settle(&app, &e, &p, &mut owed, &stored.settings).await;
+            if let Some(old) = published.before()
+                && !clean_up(&app, &e, &p, old, &stored.settings).await
+            {
+                owed.add(old.clone(), std::time::Instant::now());
             }
             let no_place: Arc<str> = Arc::from(stored.no_place_text.as_str());
             // a change of Home Assistant's link restarts this too, so the configs go out again with it
@@ -1282,6 +1344,9 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
                     }
                     _ = tick.tick() => {
                         p.observe(app.now());
+                        if running.is_some() && owed.due(std::time::Instant::now()) {
+                            settle(&app, &e, &p, &mut owed, &stored.settings).await;
+                        }
                         if let Some(m) = &running
                             && !dirty.is_empty()
                             && (e.queued() == 0 || dirty_since.elapsed() >= EVENTS_WAIT)
@@ -1421,6 +1486,39 @@ mod tests {
         last.ran(&on);
         let moved = mqtt::Settings { broker: "mqtts://broker2.example".into(), ..only2.clone() };
         assert!(cleared(last.before().unwrap(), &moved).is_empty());
+    }
+
+    /// A clean-up that failed is tried again against the settings in use then: a car still out is cleared, one ticked
+    /// again meanwhile is not, and none on another broker; the same settings are owed once, the oldest go first.
+    #[test]
+    fn a_failed_clean_up_is_owed_until_it_goes_through() {
+        let on = mqtt::Settings {
+            enabled: true,
+            broker: "mqtts://broker.example".into(),
+            discovery: true,
+            ..mqtt::Settings::default()
+        };
+        let only2 = mqtt::Settings { cars: Some([2].into_iter().collect()), ..on.clone() };
+        let cleared = |old: &mqtt::Settings, new: &mqtt::Settings| -> Vec<String> {
+            mqtt::cleanup::after_change(old, new, &[1, 2]).unwrap().into_iter().map(|m| m.topic).collect()
+        };
+        let t0 = std::time::Instant::now();
+        let mut owed = Owed::default();
+        assert!(!owed.due(t0), "nothing owed");
+        owed.add(on.clone(), t0);
+        owed.add(on.clone(), t0);
+        assert_eq!(owed.from.len(), 1, "once");
+        assert!(!owed.due(t0) && owed.due(t0 + OWED_RETRY), "tried again after a while");
+        // against the settings in use: car 1 still out, then ticked again, then another broker
+        assert!(cleared(&owed.from[0], &only2).contains(&"sentry-mate/cars/c1/soc".to_string()));
+        assert!(cleared(&owed.from[0], &on).is_empty(), "ticked again: kept");
+        let moved = mqtt::Settings { broker: "mqtts://broker2.example".into(), ..only2.clone() };
+        assert!(cleared(&owed.from[0], &moved).is_empty(), "the old broker is not touched");
+        for n in 0..MAX_OWED {
+            owed.add(mqtt::Settings { prefix: format!("p{n}"), ..on.clone() }, t0);
+        }
+        assert_eq!(owed.from.len(), MAX_OWED);
+        assert_eq!(owed.from[0].prefix, "p0", "the oldest went first");
     }
 
     /// While long work holds a car's store, what its history gives (the range estimate, since when its state holds)

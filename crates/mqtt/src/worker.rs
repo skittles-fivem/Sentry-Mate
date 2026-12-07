@@ -587,12 +587,14 @@ fn changed(layout: &Layout, car: CarId, n: &NowItem, sent: &mut Sent) -> Vec<Mes
         }
     }
     for f in Field::ALL {
+        let left = sent.left_on(f);
         let slot = &mut sent.fields[f.index()];
         // a value that was sent and is no longer known (the route ended, the charge stopped) is cleared on the
-        // broker with an empty retained message, once; one never sent stays unpublished
+        // broker with an empty retained message, once, also when it was sent on an earlier connection of this run
+        // (it went unknown while the link was down); one never sent stays unpublished
         let payload = match render::field_payload(layout, f, &n.now, n.place.as_deref()) {
             Some(p) => p,
-            None if *slot != 0 => String::new(),
+            None if *slot != 0 || left => String::new(),
             None => continue,
         };
         let h = fingerprint(&payload);
@@ -600,11 +602,11 @@ fn changed(layout: &Layout, car: CarId, n: &NowItem, sent: &mut Sent) -> Vec<Mes
             *slot = h;
             let topic = layout.topics.field(car, f.key());
             if payload.is_empty() && layout.discovery && discovery::takes_none(f) {
-                // Home Assistant ignores an empty message on a number or binary sensor and keeps showing the last
-                // value; its `None` makes the entity unknown (only there: a text, enum or timestamp sensor would take
-                // the word itself, see `discovery::takes_none`). Not retained, so the broker keeps nothing of it: the
-                // empty retained message right after clears the broker's copy, as without discovery (where a plain
-                // subscriber gets only that one)
+                // Home Assistant ignores an empty message on a number or binary sensor, and an enum refuses it, so
+                // the entity would keep showing the last value; its `None` makes any sensor unknown (see
+                // `discovery::takes_none`). Not retained, so the broker keeps nothing of it: the empty retained
+                // message right after clears the broker's copy, as without discovery (where a plain subscriber gets
+                // only that one)
                 out.push(Message { topic: topic.clone(), payload: NONE.into(), retain: false, car: Some(car) });
             }
             out.push(Message { topic, payload, retain: true, car: Some(car) });
@@ -695,6 +697,27 @@ mod tests {
         assert_eq!(of(&changed(&l, 7, &route, &mut sent)), Some(("42".to_string(), true)));
     }
 
+    #[test]
+    fn a_value_that_went_unknown_while_the_link_was_down_is_cleared_on_the_next_connection() {
+        let l = layout(false, Units::default());
+        let mut cache = SentCache::new(4);
+        let topic = "sentry-mate/cars/c7/energy_at_destination";
+        let mut route = item(80.0);
+        route.now.sample.extra.navigating = Some(true);
+        route.now.sample.extra.energy_at_destination_kwh = Some(42.0);
+        let state = |it: &NowItem| Item::State(7, Pending::Now(Box::new(it.clone())));
+        assert_eq!(on(&messages_for(&l, &state(&route), &mut cache), topic), [("42".to_string(), true)]);
+        // the link drops, the route ends meanwhile: the next connection clears it, once
+        cache.clear();
+        let ended = item(80.0);
+        let clear = [(NONE.to_string(), false), (String::new(), true)];
+        assert_eq!(on(&messages_for(&l, &state(&ended), &mut cache), topic), clear);
+        assert_eq!(on(&messages_for(&l, &state(&ended), &mut cache), topic), []);
+        // and the one after has nothing left to clear
+        cache.clear();
+        assert_eq!(on(&messages_for(&l, &state(&ended), &mut cache), topic), []);
+    }
+
     /// Every message on `topic`, as (payload, retained), in the order they go out.
     fn on(msgs: &[Message], topic: &str) -> Vec<(String, bool)> {
         msgs.iter().filter(|m| m.topic == topic).map(|m| (m.payload.clone(), m.retain)).collect()
@@ -750,8 +773,8 @@ mod tests {
     }
 
     #[test]
-    fn a_text_value_no_longer_known_gets_only_the_clear() {
-        // Home Assistant would show `None` on a text sensor as the word itself
+    fn at_no_saved_place_gets_only_the_empty_text() {
+        // the place's empty text is a value (at no saved place), not an unknown one: no `None`
         let l = layout(false, Units::default());
         assert!(l.discovery);
         let mut sent = Sent::default();
@@ -762,7 +785,22 @@ mod tests {
         assert_eq!(on(&changed(&l, 7, &at_home, &mut sent), topic), [("Home".to_string(), true)]);
         let msgs = changed(&l, 7, &away, &mut sent);
         assert_eq!(on(&msgs, topic), [(String::new(), true)]);
-        assert!(msgs.iter().all(|m| m.retain), "no None for a text sensor");
+        assert!(msgs.iter().all(|m| m.retain), "no None for the place");
+    }
+
+    #[test]
+    fn an_enum_value_no_longer_known_turns_unknown_too() {
+        // Home Assistant refuses an empty message on an enum sensor (not one of its options) and keeps the last one
+        let l = layout(false, Units::default());
+        let mut sent = Sent::default();
+        let mut charging = item(80.0);
+        charging.now.sample.charge_kind = Some(model::ChargeKind::Dc);
+        let topic = "sentry-mate/cars/c7/charge_kind";
+        assert_eq!(on(&changed(&l, 7, &charging, &mut sent), topic), [("dc".to_string(), true)]);
+        assert_eq!(
+            on(&changed(&l, 7, &item(80.0), &mut sent), topic),
+            [(NONE.to_string(), false), (String::new(), true)]
+        );
     }
 
     #[test]
@@ -780,7 +818,7 @@ mod tests {
         let mut f = Flight::default();
         f.push(first.len() as u64, state.clone());
         assert_eq!(f.unconfirmed(i as u64 + 1), vec![state.clone()], "the None alone acknowledged: not confirmed");
-        // a new connection starts with an empty cache (worker.rs `cache.clear()`): the same messages, in order
+        // a new connection starts with nothing sent on it (worker.rs `cache.clear()`): the same messages, in order
         cache.clear();
         let again = messages_for(&l, &state, &mut cache);
         let pairs = |m: &[Message]| on(m, "sentry-mate/cars/c7/locked");

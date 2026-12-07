@@ -79,15 +79,40 @@ impl Layout {
     }
 }
 
-/// `https://host[:port]` of an https address, lowercased; `None` for any other address, or one that carries a user
-/// name or password, a space or a control character. The settings' check for the link is this too, so a link that
-/// saves is one the devices get.
+/// `https://host[:port]` of an https address, lowercased; `None` for any other address. The host is a name (letters,
+/// digits, `-` and `_` between the dots) or an IPv6 address in brackets, and a port is 1 to 65535: Home Assistant
+/// refuses a device link with anything else there, and with it every config of every car, so a user name or password,
+/// a space, an empty host or a mistyped port gives no link. The settings' check for the link is this too, so a link
+/// that saves is one the devices get.
 pub fn device_origin(url: &str) -> Option<String> {
     let rest = url.trim().strip_prefix("https://")?;
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let host = &rest[..end];
-    let fine = !host.is_empty() && !host.contains('@') && !host.chars().any(|c| c.is_whitespace() || c.is_control());
-    fine.then(|| format!("https://{}", host.to_ascii_lowercase()))
+    let authority = &rest[..end];
+    let (host, after) = if let Some(v6) = authority.strip_prefix('[') {
+        let close = v6.find(']')?;
+        let inner = &v6[..close];
+        if !inner.contains(':') || !inner.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.') {
+            return None;
+        }
+        authority.split_at(close + 2)
+    } else {
+        let at = authority.find(':').unwrap_or(authority.len());
+        let (host, after) = authority.split_at(at);
+        let label = |l: &str| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !host.split('.').all(label) {
+            return None;
+        }
+        (host, after)
+    };
+    let host = host.to_ascii_lowercase();
+    match after.strip_prefix(':') {
+        None if after.is_empty() => Some(format!("https://{host}")),
+        Some(p) if !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()) => {
+            let port: u32 = p.parse().ok()?;
+            (1..=65_535).contains(&port).then(|| format!("https://{host}:{port}"))
+        }
+        _ => None,
+    }
 }
 
 /// A car's published values, one retained topic each (`<prefix>/cars/<id>/<key>`).
@@ -515,8 +540,9 @@ fn valid_position(lat: Option<f64>, lon: Option<f64>) -> Option<(f64, f64)> {
     }
 }
 
-/// The text `field` is published as. `None`: not known, so nothing is published. With location publishing off, the
-/// position fields are `Some("")`: an empty retained message, which clears the broker's copy.
+/// The text `field` is published as. `None`: not known, so nothing is published (one this server sent before is
+/// cleared, see `worker::changed`). With location publishing off, the position fields are `Some("")`: an empty
+/// retained message, which clears the broker's copy; so are the tyre slots while they are not the wheels.
 pub fn field_payload(layout: &Layout, field: Field, now: &Now, place: Option<&str>) -> Option<String> {
     let (s, u) = (&now.sample, &layout.units);
     if field.is_location() && !layout.location {
@@ -526,11 +552,12 @@ pub fn field_payload(layout: &Layout, field: Field, now: &Now, place: Option<&st
     let o = &now.off_can;
     let name = |v: &Option<String>| v.as_deref().map(|t| clip(t, MAX_NAME).to_string());
     // the four slots are the wheels (front left, front right, rear left, rear right) unless the car says they are not
-    // mapped yet: then a slot's pressure is no particular wheel's, and none is published (one sent before is cleared).
-    // A car that never says either way keeps its four
+    // mapped yet: then a slot's pressure is no particular wheel's, and each is published empty (as the position with
+    // location off), which clears what the broker has, one an older build or an earlier run sent included. A car that
+    // never says either way keeps its four
     let tire = |i: usize| {
         if x.tires_mapped == Some(false) {
-            return None;
+            return Some(String::new());
         }
         text(s.tpms_bar[i].map(|v| u.pressure(v)), u.pressure_decimals())
     };
@@ -1104,7 +1131,7 @@ pub(crate) mod tests {
         n.sample.extra.tires_mapped = Some(false);
         let msgs = now_messages(&l, &n, None);
         for k in corners {
-            assert_eq!(payload(&msgs, k), None, "{k}: not mapped, no wheel's");
+            assert_eq!(payload(&msgs, k).as_deref(), Some(""), "{k}: not mapped, no wheel's: cleared");
         }
         assert_eq!(payload(&msgs, "tire_low").as_deref(), Some("true"), "the low flag is the car's, mapped or not");
     }

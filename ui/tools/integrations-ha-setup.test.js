@@ -121,8 +121,8 @@ for (const pack of PACKS) {
         const s = await steps(page);
         assert.deepEqual(s, { broker: 'done', test: 'fail', connected: 'todo', discovery: 'todo', link: 'done', position: 'done' }, `${pack}: after the changes`);
         const failed = await page.$eval('#si-ha-setup li[data-step="test"]', (el) => el.textContent || '');
-        assert.ok(failed.includes('ACL'), `${pack}: auth_failed says to check the user and the ACL: ${failed}`);
-        assert.ok((await page.$eval('#si-broker .si-test', (el) => el.textContent || '')).includes('ACL'), `${pack}: the test answer says the fix too`);
+        assert.ok(failed.includes('password'), `${pack}: auth_failed says to check the user and the password: ${failed}`);
+        assert.ok((await page.$eval('#si-broker .si-test', (el) => el.textContent || '')).includes('password file'), `${pack}: the test answer says the fix too`);
         assert.equal(await snippet(page, 'automation'), null, `${pack}: no automation without discovery`);
         assert.deepEqual(errors, []);
         await page.close();

@@ -418,7 +418,16 @@ async fn mqtt_settings_status_preview_and_test() {
     b["host"] = json!("");
     assert!(fields(&admin.put("/api/v1/settings/mqtt", b).await).get("host").is_some(), "on needs a host");
     // a Home Assistant address that would give the devices no link is refused, not saved
-    for url in ["https://ha .example", "https://ha\texample", "https://user:made-up@ha.example", "https://"] {
+    for url in [
+        "https://ha .example",
+        "https://ha\texample",
+        "https://user:made-up@ha.example",
+        "https://",
+        // Home Assistant would refuse every config with these as the device link
+        "https://sm.example:84x3",
+        "https://sm.example:99999",
+        "https://:443",
+    ] {
         let mut b = mqtt_body(v1);
         b["ha_discovery"]["url"] = json!(url);
         let r = admin.put("/api/v1/settings/mqtt", b).await;

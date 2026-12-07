@@ -247,19 +247,15 @@ const ENTITIES: &[Entity] = &[
     },
 ];
 
-/// Whether Home Assistant reads `None` on this field's topic as unknown: a binary sensor, or a sensor it expects a
-/// number from (a unit or a state class, and not an enum or a timestamp). A text sensor would show the word itself,
-/// an enum one refuses it (not one of its options), a timestamp one logs it as invalid, and the position topics only
-/// feed the tracker's attributes: those get only the empty retained message.
+/// Whether a value of this field that stops being known gets Home Assistant's `None` first: every sensor and binary
+/// sensor. Home Assistant's MQTT sensor checks for `None` before anything else, so a number, text, enum or timestamp
+/// sensor turns unknown with it; the empty message alone would be ignored by a number, refused by an enum (not one of
+/// its options) and logged as invalid by a timestamp, and the entity would keep its last value. Not the place: its
+/// empty text is a value (at no saved place), not an unknown one. The position topics only feed the tracker's
+/// attributes: those get only the empty retained message.
 pub(crate) fn takes_none(field: Field) -> bool {
-    ENTITIES.iter().find(|e| e.field == field).is_some_and(|e| match e.component {
-        "binary_sensor" => true,
-        "sensor" => {
-            !matches!(e.device_class, Some("enum" | "timestamp"))
-                && (e.state_class.is_some() || !matches!(e.unit, Unit::None))
-        }
-        _ => false,
-    })
+    field != Field::Place
+        && ENTITIES.iter().any(|e| e.field == field && matches!(e.component, "sensor" | "binary_sensor"))
 }
 
 fn unit_text(layout: &Layout, unit: Unit) -> Option<&'static str> {
@@ -483,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn none_only_where_home_assistant_reads_it_as_unknown() {
+    fn none_for_every_sensor_home_assistant_reads_it_on() {
         // numbers (with a device class or without, with a unit or only a state class) and binary sensors
         for f in [Field::Soc, Field::EnergyAtDestination, Field::Heading, Field::ChargerPhases, Field::TimeToFull] {
             assert!(takes_none(f), "{f:?}");
@@ -502,17 +498,19 @@ mod tests {
         ] {
             assert!(takes_none(f), "{f:?}");
         }
-        // text, enum and timestamp sensors, and the position topics (no entity of their own, or the tracker's)
-        for f in [Field::Place, Field::RouteDestination, Field::Version, Field::SunroofState, Field::Trim] {
-            assert!(!takes_none(f), "{f:?}");
+        // text, enum and timestamp sensors too: Home Assistant reads `None` first on every sensor (an enum would
+        // refuse the empty message and keep its last option)
+        for f in [Field::RouteDestination, Field::Version, Field::SunroofState, Field::Trim] {
+            assert!(takes_none(f), "{f:?}");
         }
         for f in [Field::ChargeKind, Field::ChargeStatus, Field::Gear, Field::DisplayMode, Field::State] {
-            assert!(!takes_none(f), "{f:?}");
+            assert!(takes_none(f), "{f:?}");
         }
         for f in [Field::ScheduledChargeStart, Field::ScheduledDeparture, Field::Since, Field::Updated] {
-            assert!(!takes_none(f), "{f:?}");
+            assert!(takes_none(f), "{f:?}");
         }
-        for f in [Field::Latitude, Field::Longitude, Field::Location] {
+        // not the place (empty is a value there), nor the position topics (no entity of their own, or the tracker's)
+        for f in [Field::Place, Field::Latitude, Field::Longitude, Field::Location] {
             assert!(!takes_none(f), "{f:?}");
         }
     }
@@ -721,6 +719,13 @@ mod tests {
             device_link(&l.clone().with_device_url(Some("https://192.0.2.10:8443"))).as_deref(),
             Some("https://192.0.2.10:8443/cars/c7")
         );
+        for (url, want) in [
+            ("https://[2001:DB8::10]:8443/", "https://[2001:db8::10]:8443/cars/c7"),
+            ("https://sm-1.example:08443", "https://sm-1.example:8443/cars/c7"),
+            ("https://sm.example:65535", "https://sm.example:65535/cars/c7"),
+        ] {
+            assert_eq!(device_link(&l.clone().with_device_url(Some(url))).as_deref(), Some(want), "{url:?}");
+        }
         // never a user name or password, never a plain or odd address
         for url in [
             "https://user:made-up@sm.example",
@@ -730,6 +735,17 @@ mod tests {
             "https://",
             "https://sm .example",
             "",
+            // Home Assistant refuses these as a device link, and with it the whole config: no link instead
+            "https://sm.example:84x3",
+            "https://sm.example:99999",
+            "https://sm.example:0",
+            "https://sm.example:",
+            "https://:443",
+            "https://sm..example",
+            "https://[]:443",
+            "https://[sm.example]",
+            "https://[2001:db8::10]x",
+            "https://sm.example:8443:1",
         ] {
             let linked = l.clone().with_device_url(Some(url));
             assert_eq!(device_link(&linked), None, "{url:?}");

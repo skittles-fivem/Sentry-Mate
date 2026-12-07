@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import time
 
 from ..errors import ApiError, bad_input, conflict, invalid, not_allowed, throttled
 from ..live import now_object
@@ -145,8 +146,9 @@ def put_mqtt(req):
         why = _check_prefix(v)
         if why:
             rule[k] = why
-    if ha["url"] is not None and not re.fullmatch(r"https://[^\s/]+(/\S*)?", ha["url"]):
-        rule["ha_discovery.url"] = "An https:// address, or null."
+    if ha["url"] is not None and _device_origin(ha["url"]) is None:
+        rule["ha_discovery.url"] = ("An https:// address of a host name or [IPv6] address, with a port from 1 to 65535 "
+                                    "if any, without a user name, password or spaces, or null.")
     if len(body["no_place_text"]) > 40:
         rule["no_place_text"] = "At most 40 characters."
     if body["username"] is not None and not 1 <= len(body["username"]) <= 128:
@@ -522,7 +524,7 @@ def preview(req):
     url = m["ha_discovery"]["url"]
     if url and tesla.every_car(req):
         # Home Assistant's "Visit": the car's overview on that address, for the accounts that may read the setting
-        device["configuration_url"] = re.match(r"https://[^/]+", url).group(0).lower() + f"/cars/{car}"
+        device["configuration_url"] = _device_origin(url) + f"/cars/{car}"
     inputs = [{"kind": i["kind"], "label": i["label"]} for i in n.get("inputs") or []]
     return {"car": car, "name": meta["name"], "units": u, "messages": msgs, "ha_entities": ents,
             "inputs": inputs, "sources": sources, "device": device}
@@ -565,6 +567,15 @@ def test(req):
 REDISCOVER_GAP_MS = 10_000  # the server's mqtt::REDISCOVER_GAP
 
 
+def _device_origin(url):
+    """The server's device_origin (crates/mqtt/src/render.rs): https://host[:port], lowercased, or None."""
+    m = re.fullmatch(r"https://(\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*\]|[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)"
+                     r"(?::([0-9]{1,5}))?(?:[/?#].*)?", url.strip(), re.S)
+    if not m or (m.group(2) is not None and not 1 <= int(m.group(2)) <= 65535):
+        return None
+    return "https://" + m.group(1).lower() + (f":{int(m.group(2))}" if m.group(2) else "")
+
+
 def rediscover(req):
     """POST /settings/mqtt/rediscover: the running publisher sends every car again; 409 mqtt_off while off."""
     _every_car(req)
@@ -574,10 +585,12 @@ def rediscover(req):
         raise bad_input({k: "Unknown field (this takes no body)." for k in body})
     if not st.mqtt["enabled"]:
         raise conflict("mqtt_off", "MQTT publishing is off: turn it on first.")
-    last = getattr(st, "mqtt_rediscovered_ms", None)
-    if last is not None and req.now - last < REDISCOVER_GAP_MS:  # one round at a time, as the server
-        raise throttled(max(1, -(-(REDISCOVER_GAP_MS - (req.now - last)) // 1000)))
-    st.mqtt_rediscovered_ms = req.now
+    # one round at a time, as the server: on real time (its Instant), not the virtual clock, which --freeze-clock holds
+    mono = int(time.monotonic() * 1000)
+    last = getattr(st, "mqtt_rediscovered_mono_ms", None)
+    if last is not None and mono - last < REDISCOVER_GAP_MS:
+        raise throttled(max(1, -(-(REDISCOVER_GAP_MS - (mono - last)) // 1000)))
+    st.mqtt_rediscovered_mono_ms = mono
     st.record(req.account, "mqtt-rediscovered", "settings:mqtt",
               "Sent every car to the MQTT broker again (Home Assistant discovery and values).")
     return {"ok": True, "at_ms": req.now}

@@ -47,6 +47,8 @@ struct Log {
     subscribes: Vec<(usize, String, QoS)>,
     disconnects: usize,
     tls_failures: usize,
+    /// The client's acknowledgements of QoS 1 messages handed to it.
+    pubacks: usize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -150,6 +152,23 @@ impl Broker {
         senders.last().unwrap().send(Packet::Publish(p)).unwrap();
     }
 
+    /// As [`Broker::inject`], not retained and at QoS 1: the client acknowledges it once it has read it
+    /// ([`Broker::pubacks`]).
+    fn inject_acked(&self, topic: &str, payload: &[u8]) {
+        let mut p = Publish::new(topic, QoS::AtLeastOnce, payload.to_vec());
+        p.pkid = 1;
+        self.inject.lock().unwrap().last().unwrap().send(Packet::Publish(p)).unwrap();
+    }
+
+    fn pubacks(&self) -> usize {
+        self.log.lock().unwrap().pubacks
+    }
+
+    /// Closes the newest connection from the broker's side, after what was handed to it before.
+    fn drop_connection(&self) {
+        self.inject.lock().unwrap().last().unwrap().send(Packet::Disconnect).unwrap();
+    }
+
     fn got(&self) -> Vec<Got> {
         self.log.lock().unwrap().got.clone()
     }
@@ -230,6 +249,10 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     Some(Packet::SubAck(SubAck::new(sub.pkid, codes)))
                 }
+                Packet::PubAck(_) => {
+                    log.lock().unwrap().pubacks += 1;
+                    None
+                }
                 Packet::PingReq => Some(Packet::PingResp),
                 Packet::Disconnect => {
                     log.lock().unwrap().disconnects += 1;
@@ -248,7 +271,14 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 Ok(0) | Err(_) => return,
                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
             },
-            Some(p) = inject.recv() => if !write(&mut s, p).await { return },
+            // (a DISCONNECT handed over is the test's way to close the connection from the broker's side)
+            Some(p) = inject.recv() => match p {
+                Packet::Disconnect => {
+                    let _ = s.shutdown().await;
+                    return;
+                }
+                p => if !write(&mut s, p).await { return },
+            },
         }
     }
 }
@@ -383,7 +413,7 @@ async fn publishes_over_pinned_tls() {
         if g.retain {
             continue;
         }
-        // only Home Assistant's `None` for a number or binary sensor whose value became empty, and the empty
+        // only Home Assistant's `None` for a sensor or binary sensor whose value became empty, and the empty
         // retained message that clears the broker's copy comes right after it
         assert_eq!(g.payload, "None", "{} is retained", g.topic);
         let next = values[i + 1];
@@ -638,15 +668,16 @@ async fn a_birth_round_outlives_a_lost_connection() {
     s.limits.rediscover_jitter_ms = 3_000;
     let m = Mqtt::start(&s).unwrap().unwrap();
     let _cars = two_cars_sent(&b, &m).await;
-    b.inject("homeassistant/status", b"online", false);
-    // then, once the client has taken it (a broken packet read with it would lose it with the connection), a big
-    // packet: the test broker's way to drop the connection during the wait (up to 3 s, so the round is most likely
-    // still due when the next connection is up)
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    b.inject("homeassistant/status", &[b'o'; 2048], false);
+    // the birth at QoS 1, whose acknowledgement says the client has read it (a drop that came in the same read would
+    // lose it with the connection, however slow the machine), then the connection closed from the broker's side
+    // during the round's wait (up to 3 s: it is still on but for a few milliseconds' worth)
+    b.inject_acked("homeassistant/status", b"online");
+    wait_for("the birth read", || b.pubacks() == 1).await;
+    b.drop_connection();
     tokio::time::timeout(Duration::from_secs(5), m.rediscover_wanted().notified())
         .await
         .expect("the round is not lost with the connection");
+    wait_for("the next connection", || m.stats().connects == 2).await;
     assert_eq!(m.stats().rediscoveries, 1);
     m.stop().await;
 }

@@ -98,7 +98,8 @@
     [home-assistant.md](home-assistant.md)). It publishes every car, or only the
     cars that admin ticks in "Cars published" (a car added later then stays off it until ticked; a car taken off is
     cleared from the broker and from Home Assistant, at once or, while publishing is off, when it is turned on again
-    on the same broker). Because it chooses for every car, an admin of some cars may not
+    on the same broker, unless the server restarts in between; a clearing that fails is tried again every 5 minutes
+    while publishing, until a restart). Because it chooses for every car, an admin of some cars may not
     read, change or test its settings. They still see where the broker is (host, port and TLS, in its status, the
     network list and the audit log), not its login.
     With Home Assistant discovery on, it subscribes to exactly `<discovery_prefix>/status` (QoS 0, no wildcard) and

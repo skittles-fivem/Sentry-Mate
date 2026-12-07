@@ -16,11 +16,35 @@ pub(crate) struct Sent {
     /// Of the car's name and model, when its discovery configs were sent.
     pub discovery: u64,
     pub fields: [u64; Field::COUNT],
+    /// The fields an earlier connection of this run left a value on (a bit by [`Field::index`]): one no longer known
+    /// on this connection is cleared, as on the one that sent it, though nothing was sent on this one yet.
+    pub left: u128,
 }
+
+const _: () = assert!(Field::COUNT <= 128, "Sent::left has a bit for each field");
 
 impl Default for Sent {
     fn default() -> Sent {
-        Sent { discovery: 0, fields: [0; Field::COUNT] }
+        Sent { discovery: 0, fields: [0; Field::COUNT], left: 0 }
+    }
+}
+
+impl Sent {
+    /// Whether an earlier connection left a value on `field`'s topic.
+    pub fn left_on(&self, field: Field) -> bool {
+        self.left >> field.index() & 1 == 1
+    }
+
+    /// The record a new connection starts with: nothing sent on it, and the values the old ones left (what was sent
+    /// last and not empty, and what was left before and not sent since).
+    fn carried_over(&self) -> Sent {
+        let empty = fingerprint(&"");
+        let mut left = 0u128;
+        for (i, &h) in self.fields.iter().enumerate() {
+            let on = if h == 0 { self.left >> i & 1 == 1 } else { h != empty };
+            left |= u128::from(on) << i;
+        }
+        Sent { left, ..Sent::default() }
     }
 }
 
@@ -62,10 +86,13 @@ impl SentCache {
         self.cold.remove(&car);
     }
 
-    /// A new connection: nothing is known to be on the broker until sent again.
+    /// A new connection (or a round of everything again): nothing counts as sent on it, so every value goes out again,
+    /// but the cars keep which values the earlier ones left, so one that went unknown meanwhile (the link was down
+    /// when the charge ended) is still cleared. A car that fell out of the cache has lost that too.
     pub fn clear(&mut self) {
-        self.hot = HashMap::new();
-        self.cold = HashMap::new();
+        for s in self.hot.values_mut().chain(self.cold.values_mut()) {
+            *s = s.carried_over();
+        }
     }
 
     #[cfg(test)]
@@ -92,8 +119,28 @@ mod tests {
         assert_eq!(c.entry(2).fields[0], 0, "fell out: sent in full again");
         c.forget(5);
         c.clear();
-        assert_eq!(c.len(), 0);
-        assert_eq!(c.entry(1).fields[0], 0);
+        assert_eq!(c.entry(1).fields[0], 0, "nothing sent on the new connection");
+    }
+
+    #[test]
+    fn a_new_connection_keeps_what_the_old_ones_left() {
+        let mut c = SentCache::new(4);
+        let (soc, power, kind) = (Field::Soc.index(), Field::Power.index(), Field::ChargeKind.index());
+        c.entry(1).fields[soc] = fingerprint(&"80");
+        c.entry(1).fields[power] = fingerprint(&"");
+        c.clear();
+        let s = c.entry(1);
+        assert_eq!(s.fields, [0; Field::COUNT]);
+        assert!(s.left_on(Field::Soc), "a value was left");
+        assert!(!s.left_on(Field::Power) && !s.left_on(Field::ChargeKind), "cleared, or never sent");
+        // a connection that sends nothing of it keeps it, one that sends it empty clears it
+        s.fields[kind] = fingerprint(&"dc");
+        c.clear();
+        let s = c.entry(1);
+        assert!(s.left_on(Field::Soc) && s.left_on(Field::ChargeKind));
+        s.fields[soc] = fingerprint(&"");
+        c.clear();
+        assert!(!c.entry(1).left_on(Field::Soc) && c.entry(1).left_on(Field::ChargeKind));
     }
 
     #[test]
