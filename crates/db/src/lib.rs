@@ -999,6 +999,16 @@ impl Db {
         (holds.began.load(Ordering::SeqCst), holds.ended.load(Ordering::SeqCst))
     }
 
+    /// [`Db::with_car_store_held_for_tests`], `waiting` run once the use counts as waiting for the store (as every use
+    /// does, [`Db::car_store_wanted`]), before it has it (tests: the holds by compaction under way then, and begun
+    /// since, [`Db::compaction_holds_for_tests`]).
+    #[doc(hidden)]
+    pub fn with_car_store_waited_for_tests<R>(&self, car: CarId, waiting: impl FnOnce(), f: impl FnOnce() -> R) -> R {
+        let slot = self.inner.cars.get(car);
+        let _data = slot.lock_noting(waiting);
+        f()
+    }
+
     /// Tests: the next `uses` uses of `car`'s store made within a deadline ([`waiting_at_most_by`]: a send of the car's
     /// Now) each hold it `slow` longer once they have it, as a read of a big day would.
     #[doc(hidden)]

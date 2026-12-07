@@ -900,13 +900,20 @@ mod tests {
     }
 
     /// "Compact now" on a car whose store other work uses a little at a time meanwhile (its new data stored: a few
-    /// uses one after the other): no such round of uses goes on across more than two holds of the pass (the one
-    /// under way as it begins, or that it waits for, and the next), which lets the waiting uses in after each, and
-    /// the uses right after theirs; a month's days packed together are compressed with the store let go. Counted,
-    /// not timed: how long a hold lasts is the machine's (a hold ends after the piece of work it is on once its turn
-    /// is over, the test below).
+    /// uses one after the other): a use that waits for the store as a hold of the pass ends has had it, and let it
+    /// go, before the pass goes on to its next turn; and it has it before a fourth hold of the pass begins. After a
+    /// hold the pass gives way to every use that waits for the store or holds it, and takes it again without giving
+    /// way only within a step of its series (the days it has to do counted, a turn of days, a month's days packed
+    /// together written: a month is compressed with the store let go); the store's lock is not fair, so each of
+    /// those may begin before a waiting use has it, but no more. Seen in order, not timed: from the pass's side
+    /// between two turns, and per use from when it counts as waiting to when it has the store, so neither how long
+    /// a hold lasts (the machine's, the test below) nor when the user's thread runs counts, as long as a use let in
+    /// is done within the pass's longest wait for it ([`GIVE_WAY`]). (How many holds a whole round of uses goes on
+    /// across is not looked at: the pass waits only [`GIVE_WAY_QUIET`] for the next use of a round, which a loaded
+    /// machine may not run as soon.)
     #[test]
     fn a_pass_lets_short_uses_of_the_car_in_between_its_holds() {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
         let dir = tempfile::tempdir().unwrap();
         let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
         std::fs::create_dir_all(&data).unwrap();
@@ -916,38 +923,70 @@ mod tests {
         let e = Engine::new(db::Db::open(&data, v, db::Options::default()).unwrap(), store, crate::Options::default());
         let car = made_up(&e);
         let today = now_ms() / DAY * DAY;
-        let done = std::sync::atomic::AtomicBool::new(false);
+        let done = AtomicBool::new(false);
+        // a use that began to wait while a hold of the pass was under way, and is not done with the store yet
+        let held_up = AtomicBool::new(false);
+        // turns of the pass that went on while such a use was not done
+        let passed_by = AtomicU64::new(0);
         // the pass's holds of the car counted from here on
         e.db().compaction_holds_for_tests();
-        let (most, rounds) = std::thread::scope(|s| {
+        let (most, waited, rounds) = std::thread::scope(|s| {
             let pass = s.spawn(|| {
-                let r = e.compact(&|| false, false);
+                // (between two turns: after the pass gave way, holding nothing)
+                let between = || {
+                    if held_up.load(Ordering::SeqCst) {
+                        passed_by.fetch_add(1, Ordering::SeqCst);
+                    }
+                    false
+                };
+                let r = e.compact(&between, false);
                 done.store(true, Ordering::SeqCst);
                 r
             });
-            let (mut most, mut rounds) = (0u64, 0u64);
+            let (mut most, mut waited, mut rounds) = (0u64, 0u64, 0u64);
             while !done.load(Ordering::SeqCst) {
+                // a use that holds the store a little (as a read of a big day would), counting as waiting from the
+                // first: the pass's holds under way, and begun, by then; and begun by the time it has the store
+                let mut at_wait = (0, 0);
+                let began = e.db().with_car_store_waited_for_tests(
+                    car,
+                    || {
+                        at_wait = e.db().compaction_holds_for_tests();
+                        // (a hold under way: it ends, and the pass gives way, with this use waiting)
+                        if at_wait.0 > at_wait.1 {
+                            held_up.store(true, Ordering::SeqCst);
+                        }
+                    },
+                    || {
+                        let began = e.db().compaction_holds_for_tests().0;
+                        std::thread::sleep(Duration::from_millis(10));
+                        // (still holding the store: the pass gives way until it is let go)
+                        held_up.store(false, Ordering::SeqCst);
+                        began
+                    },
+                );
+                waited += u64::from(at_wait.0 > at_wait.1);
+                most = most.max(began - at_wait.0);
                 // as a sample is stored: the days looked up, the day read, the points written, the days again
-                let (_, ended) = e.db().compaction_holds_for_tests();
                 let at = today + (rounds % 1000) * 1000;
                 e.db().days::<Sample>(car, Source::Live).unwrap();
                 e.db().read_points::<Sample>(car, Source::Live, at, at + 1000).unwrap();
                 let pt = Sample { t_ms: at, soc: Some(60.0), ..Sample::default() };
                 e.db().write_points(car, Source::Live, at, at + 1000, &[pt]).unwrap();
                 e.db().days::<Sample>(car, Source::Live).unwrap();
-                // the holds that began before the round's end and had not ended at its start
-                let (began, _) = e.db().compaction_holds_for_tests();
-                most = most.max(began.saturating_sub(ended));
                 rounds += 1;
                 std::thread::sleep(Duration::from_millis(10));
             }
             let c = pass.join().unwrap().unwrap();
             assert!(c.days > 0 && !c.stopped, "{c:?}");
-            (most, rounds)
+            (most, waited, rounds)
         });
         assert!(rounds >= 10, "the pass was over before the uses began: {rounds}");
         assert!(e.db().compaction_holds_for_tests().0 > 0, "the pass never held the car");
-        assert!(most <= 2, "a round of uses of the car went on across {most} holds of the pass");
+        assert!(waited > 0, "no use waited for a hold of the pass ({rounds} rounds)");
+        let passed_by = passed_by.load(Ordering::SeqCst);
+        assert_eq!(passed_by, 0, "the pass went on {passed_by} times past a use it held up ({waited} held up)");
+        assert!(most <= 3, "a use of the car waited while {most} holds of the pass began");
         // every month packed together by the pass: a second one has nothing left of the series
         let again = e.compact(&|| false, false).unwrap();
         assert_eq!(again.days, 0, "{again:?}");

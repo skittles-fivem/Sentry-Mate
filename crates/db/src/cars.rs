@@ -145,6 +145,18 @@ impl CarSlot {
         }
     }
 
+    /// [`CarSlot::lock`], `waiting` run once the use counts as waiting for the car (tests: what had happened by
+    /// then, [`crate::Db::with_car_store_waited_for_tests`]).
+    pub(crate) fn lock_noting(&self, waiting: impl FnOnce()) -> MutexGuard<'_, CarData> {
+        let _waiting = Waiting::new(&self.waiting);
+        waiting();
+        self.data.lock().unwrap_or_else(|p| {
+            let mut g = p.into_inner();
+            g.unload();
+            g
+        })
+    }
+
     /// [`CarSlot::lock`] tried until `until` at most: `None` while another use still holds the car then.
     pub(crate) fn lock_until(&self, until: std::time::Instant) -> Option<MutexGuard<'_, CarData>> {
         let _waiting = Waiting::new(&self.waiting);
