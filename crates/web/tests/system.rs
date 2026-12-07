@@ -377,6 +377,9 @@ async fn health_storage_and_the_servers_figures() {
             "tables_read",
             "cars_opened_last_min",
             "tables_read_last_min",
+            "max_open_cars",
+            "open_files",
+            "open_files_limit",
             "cache_bytes",
             "cache_entries",
             "cache_limit_bytes",
@@ -392,6 +395,9 @@ async fn health_storage_and_the_servers_figures() {
     // (the last minute's openings and reads are among those since the start)
     assert!(cache("cars_opened_last_min") <= cache("cars_opened"), "{sh}");
     assert!(cache("tables_read_last_min") <= cache("tables_read"), "{sh}");
+    assert!(cache("max_open_cars") >= 1, "{sh}");
+    // (this test's own files are open)
+    assert!(cache("open_files") >= 1, "{sh}");
     let from = sh["db"]["cache_limit_from"].as_str().unwrap_or_default();
     assert!(["host", "container", "cap", "unknown"].contains(&from), "{sh}");
     assert_eq!(sh["db"]["cars"], json!(1));

@@ -633,3 +633,19 @@ pub fn harden_process() {
     let none = rustix::process::Rlimit { current: Some(0), maximum: Some(0) };
     let _ = rustix::process::setrlimit(rustix::process::Resource::Core, none);
 }
+
+/// Raises the process's soft limit of open files to its hard limit (a service's soft limit is often 1024, too few
+/// for a fleet's open tables, live streams and uploads). Returns the soft limit now (`None`: no limit).
+pub fn raise_open_files_limit() -> Option<u64> {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+    let l = getrlimit(Resource::Nofile);
+    if l.current != l.maximum {
+        let _ = setrlimit(Resource::Nofile, rustix::process::Rlimit { current: l.maximum, maximum: l.maximum });
+    }
+    open_files_limit()
+}
+
+/// The process's soft limit of open files (`None`: no limit).
+pub fn open_files_limit() -> Option<u64> {
+    rustix::process::getrlimit(rustix::process::Resource::Nofile).current
+}

@@ -7,7 +7,8 @@
 //! There is no limit on cars, and thousands must run on a modest server, so:
 //!
 //! - **A folder per car** (`db/cars/<id>/`), opened when used and kept in a bounded cache of recently used cars
-//!   (at most 256 MiB of open tables, and 1024 cars: room for a whole fleet, so the bytes are the limit that counts):
+//!   (at most 256 MiB of open tables, and 1024 cars: room for a whole fleet, so the bytes are the limit that counts;
+//!   fewer cars when the process's limit of open files is low, as each open table keeps its journal open):
 //!   nothing loads all cars, and a request about one car reads only that car's files, only the ones it needs. A
 //!   table read again checks the car's summary against the fleet as the disk holds it, writing (and waiting for a
 //!   write of) the fleet only when they differ; `/system/health` counts the cars opened and tables read in the last
@@ -279,7 +280,9 @@ pub struct Options {
     /// Cars kept open at most (a car in use is never dropped, so a few more can be open for a moment). By default
     /// room for a whole fleet (1024): [`Options::max_open_bytes`] is the limit that counts. A count below the fleet
     /// had every car's lane, send and tick open a car another had just dropped (with 256 cars and 64 open: about
-    /// 1850 car openings and 3700 tables read again a minute, each a check of the car's summary).
+    /// 1850 car openings and 3700 tables read again a minute, each a check of the car's summary). Fewer when the
+    /// process may not open enough files for that many cars' journals ([`open_cars_for`]; the server raises its soft
+    /// limit to the hard one at start).
     pub max_open_cars: usize,
     /// Bytes of open tables at most, across the open cars (a car's tables are about 120 KB).
     pub max_open_bytes: u64,
@@ -340,6 +343,9 @@ pub struct Stats {
     /// Tables read whose check of the car's summary agreed with the fleet as the disk holds it, so it wrote nothing
     /// and waited for no write of the fleet ([`Db::table`]).
     pub table_checks_unwritten: u64,
+    /// Cars kept open at most: [`Options::max_open_cars`], fewer when the process's limit of open files
+    /// ([`open_cars_for`]) leaves too few for that many cars' journals.
+    pub max_open_cars: usize,
     /// The days of the time series kept in memory as read last (the cache of unpacked day snapshots): their bytes,
     /// how many, what the cache may hold now (a share of the memory free, at most the cap), which bound set that
     /// (`"host"`: the machine's available memory, `"container"`: the process's memory cgroup leaves less, `"cap"`,
@@ -588,12 +594,23 @@ fn check_storable<T: serde::Serialize + serde::de::DeserializeOwned + PartialEq>
     }
 }
 
+/// Cars kept open at most, given the process's soft limit of open files (`None`: no limit): an open car's tables hold
+/// a file each for their journals (up to 4), and the live streams, uploads and the rest need files too, so at most an
+/// eighth of the limit (never fewer than 16) and never more than `wanted`. A server under a service's default limit
+/// of 1024 that could not raise it keeps 128 cars open, not 1024 cars' 4096 journals.
+pub fn open_cars_for(wanted: usize, files_limit: Option<u64>) -> usize {
+    match files_limit {
+        Some(l) => wanted.min(usize::try_from(l / 8).unwrap_or(usize::MAX).max(16)),
+        None => wanted,
+    }
+}
+
 impl Db {
     /// Opens (or starts) the db in `<data>/db`.
     pub fn open(data: &Path, vault: Arc<Vault>, opts: Options) -> Result<Db> {
         let dir = data.join("db");
         std::fs::create_dir_all(dir.join("cars"))?;
-        let cars = OpenCars::new(opts.max_open_cars, opts.max_open_bytes);
+        let cars = OpenCars::new(open_cars_for(opts.max_open_cars, vault::open_files_limit()), opts.max_open_bytes);
         let ctx = Arc::new(Ctx::new(vault, data.to_path_buf(), opts));
         // a switch to a shadow's car a crash cut off (before the trash goes: the old folder waits there)
         shadow::finish_adopt(&ctx, &dir)?;
@@ -686,6 +703,7 @@ impl Db {
             cars_opened_last_min,
             tables_read_last_min,
             table_checks_unwritten: self.inner.table_checks_unwritten.load(Ordering::Relaxed),
+            max_open_cars: self.inner.cars.max_cars(),
             cache_bytes: cache.bytes,
             cache_entries: cache.entries,
             cache_limit_bytes: cache.limit,

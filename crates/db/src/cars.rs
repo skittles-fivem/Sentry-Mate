@@ -105,7 +105,11 @@ impl CarData {
 
 pub(crate) struct CarSlot {
     data: Mutex<CarData>,
-    weight: AtomicU64,
+    /// The bytes of the car's open tables, and whether they are counted in the open cars' running total (`total`):
+    /// from its opening until it is dropped from the cache. Changed together under this lock, so a weight set while
+    /// the car is dropped is never added to the total after its removal took it out.
+    weight: Mutex<(u64, bool)>,
+    total: Arc<AtomicU64>,
     /// Uses waiting for the car's lock now: long work that takes it turn after turn (compaction) lets them in
     /// between its turns ([`crate::Db::car_store_wanted`]), as the lock is not fair.
     waiting: AtomicUsize,
@@ -163,7 +167,25 @@ impl CarSlot {
     }
 
     pub(crate) fn set_weight(&self, w: u64) {
-        self.weight.store(w, Ordering::Relaxed);
+        let mut g = self.weight.lock().unwrap_or_else(|p| p.into_inner());
+        let old = std::mem::replace(&mut g.0, w);
+        if g.1 && old != w {
+            // (added before taken off: the total never goes below what is counted)
+            self.total.fetch_add(w, Ordering::Relaxed);
+            self.total.fetch_sub(old, Ordering::Relaxed);
+        }
+    }
+
+    fn weight(&self) -> u64 {
+        self.weight.lock().unwrap_or_else(|p| p.into_inner()).0
+    }
+
+    /// Takes the car's bytes out of the running total, once: it is no longer in the cache.
+    fn uncount(&self) {
+        let mut g = self.weight.lock().unwrap_or_else(|p| p.into_inner());
+        if std::mem::replace(&mut g.1, false) {
+            self.total.fetch_sub(g.0, Ordering::Relaxed);
+        }
     }
 }
 
@@ -217,6 +239,9 @@ pub(crate) struct OpenCars {
     lru: Mutex<Lru>,
     max_cars: usize,
     max_bytes: u64,
+    /// The bytes of the open cars' tables, kept as they change ([`CarSlot::set_weight`]), so a use of a car checks the
+    /// limit without adding up every open car under the cache's lock.
+    total: Arc<AtomicU64>,
     opened: AtomicU64,
     opened_min: PerMinute,
 }
@@ -227,9 +252,15 @@ impl OpenCars {
             lru: Mutex::new(Lru { map: HashMap::new(), tick: 0 }),
             max_cars: max_cars.max(1),
             max_bytes,
+            total: Arc::new(AtomicU64::new(0)),
             opened: AtomicU64::new(0),
             opened_min: PerMinute::new(),
         }
+    }
+
+    /// Cars kept open at most.
+    pub(crate) fn max_cars(&self) -> usize {
+        self.max_cars
     }
 
     fn lru(&self) -> MutexGuard<'_, Lru> {
@@ -250,7 +281,8 @@ impl OpenCars {
             None => {
                 let s = Arc::new(CarSlot {
                     data: Mutex::new(CarData::default()),
-                    weight: AtomicU64::new(0),
+                    weight: Mutex::new((0, true)),
+                    total: self.total.clone(),
                     waiting: AtomicUsize::new(0),
                 });
                 l.map.insert(id, (s.clone(), tick));
@@ -266,8 +298,8 @@ impl OpenCars {
     /// Drops the least recently used cars that nobody is using until within both limits.
     fn evict(&self, l: &mut Lru, keep: CarId) {
         loop {
-            let bytes: u64 = l.map.values().map(|(s, _)| s.weight.load(Ordering::Relaxed)).sum();
-            if l.map.len() <= self.max_cars && bytes <= self.max_bytes {
+            // (the running total, not a sum over the open cars: a use of a car within the limits costs no scan)
+            if l.map.len() <= self.max_cars && self.total.load(Ordering::Relaxed) <= self.max_bytes {
                 return;
             }
             // only the map holds an unused slot, and new users get one only under this lock
@@ -279,7 +311,10 @@ impl OpenCars {
                 .map(|(id, _)| *id);
             match victim {
                 Some(id) => {
-                    l.map.remove(&id);
+                    if let Some((s, _)) = l.map.remove(&id) {
+                        // (its tables, and their open journals, go with its last user)
+                        s.uncount();
+                    }
                 }
                 None => return,
             }
@@ -306,7 +341,9 @@ impl OpenCars {
     }
 
     pub(crate) fn forget(&self, id: CarId) {
-        self.lru().map.remove(&id);
+        if let Some((s, _)) = self.lru().map.remove(&id) {
+            s.uncount();
+        }
     }
 
     /// (cars open, bytes they hold, cars opened since start, cars opened in the last minute)
@@ -315,7 +352,7 @@ impl OpenCars {
         let last_min = self.opened_min.last_minute();
         let (n, bytes) = {
             let l = self.lru();
-            (l.map.len(), l.map.values().map(|(s, _)| s.weight.load(Ordering::Relaxed)).sum())
+            (l.map.len(), l.map.values().map(|(s, _)| s.weight()).sum())
         };
         (n, bytes, self.opened.load(Ordering::Relaxed), last_min)
     }
@@ -323,7 +360,52 @@ impl OpenCars {
 
 #[cfg(test)]
 mod tests {
-    use super::PerMinute;
+    use super::{OpenCars, PerMinute};
+    use std::sync::atomic::Ordering;
+
+    fn summed(c: &OpenCars) -> u64 {
+        c.lru().map.values().map(|(s, _)| s.weight()).sum()
+    }
+
+    /// The open cars' running total of bytes is the sum of the cars in the cache as weights change, cars are dropped
+    /// for the count or the bytes, forgotten, or given a weight after they were dropped while in use.
+    #[test]
+    fn the_running_total_is_the_open_cars_bytes() {
+        let c = OpenCars::new(3, 1000);
+        for id in 1..=3 {
+            c.get(id).set_weight(100 * id as u64);
+        }
+        assert_eq!(c.total.load(Ordering::Relaxed), 600);
+        assert_eq!(c.total.load(Ordering::Relaxed), summed(&c));
+        // a fourth car pushes the least recently used out (by count)
+        c.get(4).set_weight(50);
+        assert_eq!(c.lru().map.len(), 3);
+        assert_eq!(c.total.load(Ordering::Relaxed), summed(&c));
+        // a car that grows past the bytes pushes others out
+        let held = c.get(4);
+        held.set_weight(900);
+        c.trim();
+        assert_eq!(c.lru().map.len(), 1, "only the car in use is left");
+        assert_eq!(c.total.load(Ordering::Relaxed), 900);
+        // forgotten while in use: a weight set after does not count
+        c.forget(4);
+        held.set_weight(5);
+        assert_eq!(c.total.load(Ordering::Relaxed), 0);
+        assert_eq!(c.total.load(Ordering::Relaxed), summed(&c));
+        c.get(7).set_weight(10);
+        assert_eq!(c.total.load(Ordering::Relaxed), 10);
+    }
+
+    /// Cars kept open at most: as many as wanted, unless the limit of open files leaves fewer than 8 files a car
+    /// (never fewer than 16 cars).
+    #[test]
+    fn open_cars_fit_the_open_files_limit() {
+        assert_eq!(crate::open_cars_for(1024, None), 1024);
+        assert_eq!(crate::open_cars_for(1024, Some(1 << 20)), 1024);
+        assert_eq!(crate::open_cars_for(1024, Some(1024)), 128);
+        assert_eq!(crate::open_cars_for(1024, Some(20)), 16);
+        assert_eq!(crate::open_cars_for(2, Some(1024)), 2);
+    }
 
     /// The count of the last minute: each second's own, a slot reused a minute later starting again from none.
     #[test]

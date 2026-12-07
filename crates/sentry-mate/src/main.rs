@@ -440,6 +440,9 @@ async fn main_async() -> ExitCode {
         .with_writer(std::io::stderr)
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .init();
+    // (each open car's tables keep their journals open: the db keeps fewer cars open under a low limit)
+    let files = vault::raise_open_files_limit();
+    tracing::debug!("open files allowed: {files:?}");
     let cli = Cli::parse();
     if let Cmd::Keys { cmd: None, key: None } = cli.cmd {
         // (not clap's own message: its usage line shows --data and --keys as if they had to be given)

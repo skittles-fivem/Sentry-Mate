@@ -1822,6 +1822,11 @@ pub struct SystemHealth {
     pub timings_ms: serde_json::Value,
 }
 
+/// The files (and sockets) the process has open now (`None` where `/proc/self/fd` can't be read).
+fn open_files() -> Option<u64> {
+    std::fs::read_dir("/proc/self/fd").ok().map(|d| d.count() as u64)
+}
+
 pub fn system_health(e: &Engine) -> SystemHealth {
     let s = e.stats();
     let d = e.db().stats();
@@ -1841,6 +1846,7 @@ pub fn system_health(e: &Engine) -> SystemHealth {
             "cars": d.cars, "fleet_bytes": d.fleet_bytes, "open_cars": d.open_cars, "open_bytes": d.open_bytes,
             "cars_opened": d.cars_opened, "tables_read": d.tables_read,
             "cars_opened_last_min": d.cars_opened_last_min, "tables_read_last_min": d.tables_read_last_min,
+            "max_open_cars": d.max_open_cars, "open_files": open_files(), "open_files_limit": vault::open_files_limit(),
             "cache_bytes": d.cache_bytes,
             "cache_entries": d.cache_entries, "cache_limit_bytes": d.cache_limit_bytes,
             "cache_limit_from": d.cache_limit_from, "cache_cap_bytes": d.cache_cap_bytes,
