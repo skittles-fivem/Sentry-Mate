@@ -87,7 +87,10 @@ binaries once and
 tests beside them; the log ends with the slowest binaries. The binaries whose tests hold the engine to a wall-clock bar
 (`live_during_rebuild`, `full_rebuild_stops`, `pipeline`: a car's Now within 2 s while a full rebuild works, a car lock
 the test holds that must outlast the logs it sends) never run beside others: they run alone after them, and the two
-rebuild ones each on a machine of their own (`--only`, `--skip`). Beside three other binaries on 4 cores
+rebuild ones each on a machine of their own (`--only`, `--skip`). The `engine` part also runs `engine`'s own unit tests
+and `tesla_input` alone (`--alone pipeline,engine,tesla_input`): beside three other binaries, 16 test threads on 4
+cores, their timing tests failed one by one (runs 47724134647, 47732042696, 47737957046). Beside three other
+binaries on 4 cores
 `live_during_rebuild` took 548 s and its bars failed one by one (run 47462181843); alone on 4 cores it takes 120 to
 170 s. The bars are the same as on a developer's machine. `sentry-mate`'s own test binary took 22 minutes on its one
 machine (run 47596715308, almost all of it the `window_batch` rebuild proofs), so its tests are dealt out one by one

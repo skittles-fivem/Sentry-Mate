@@ -146,7 +146,8 @@ jobs:
   # A part never runs a test another part runs (repo_hygiene.rs checks the
   # matrix, run-tests.py each binary's count).
   # The binaries whose tests hold the engine to a wall-clock bar (a car's
-  # Now within 2 s while a full rebuild works) run alone, after the others (run-tests.py's ALONE),
+  # Now within 2 s while a full rebuild works) run alone, after the others (run-tests.py's ALONE;
+  # the engine part names its own with --alone: pipeline, engine's unit tests and tesla_input),
   # and engine's two rebuild binaries each on a machine of its own (--only;
   # --skip on the engine part): beside three other binaries on 4 cores
   # live_during_rebuild took 548 s and its bars failed one by one (run
@@ -172,10 +173,13 @@ jobs:
             split: --part 2/2 --slow audit_log=60,charges=45,now_timeline=25,missing_logs=23,system=16,log_queries=15,long_series=11,drives_checks=9,auth_attacks=8,imports_teslafi=8
           # (engine's two rebuild binaries each on a machine of its own, every core theirs: their wall-clock bars;
           # 25 minutes, as the binaries run alone take two tests at a time on CI: run-tests.py's ALONE_THREADS)
+          # (engine's unit tests and tesla_input run alone after the others too, with pipeline: beside three other
+          # binaries, 16 test threads on 4 cores, their timing tests failed one by one: runs 47724134647,
+          # 47732042696, 47737957046)
           - part: engine
             packages: -p synth -p engine -p moving
             cache: engine
-            split: --skip live_during_rebuild,full_rebuild_stops
+            split: --skip live_during_rebuild,full_rebuild_stops --alone pipeline,engine,tesla_input
             minutes: 25
           - part: engine live
             packages: -p synth -p engine -p moving
