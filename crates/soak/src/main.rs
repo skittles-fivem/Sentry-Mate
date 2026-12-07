@@ -1240,6 +1240,7 @@ fn final_report(
             "delivery_minutes": sh.delivery_minutes,
             "cpu_minutes": sh.cpu_minutes,
             "rest_sweeps": sh.sweeps.iter().map(|w| w.json(&sh.restarts)).collect::<Vec<_>>(),
+            "stream_reopens": crate::state::reopens_json(&sh.reopens),
             "stream": { "connects": sh.sse.connects, "drops": sh.sse.drops, "silent_drops": sh.sse.silent_drops,
                         "refused": sh.sse.refused.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<String, Value>>(),
                         "events": sh.sse.events, "now_events": sh.sse.now_events, "rest_nows": sh.sse.rest_nows,

@@ -369,6 +369,61 @@ impl Sweep {
     }
 }
 
+/// How the live stream's opening (again) brought each car's Now ([`crate::watch::events`]): the server's opening
+/// `now` events up to its `nows` event, then a REST read only of the cars not among them (`nows_complete`), or the
+/// REST sweep of every car (`sweep`: the `nows` said not complete, or none came in time).
+#[derive(Debug, Clone, Default)]
+pub struct Reopen {
+    pub opened_ms: u64,
+    /// The `now` events before the `nows` event (or before the wait for it ended).
+    pub opening_nows: u64,
+    /// When the `nows` event came (`None`: none in time).
+    pub nows_ms: Option<u64>,
+    /// `nows_complete` or `sweep`; empty while it waits for the `nows` event.
+    pub how: &'static str,
+    /// For a sweep: `nows_incomplete` or `no_nows`.
+    pub why: &'static str,
+    /// The cars read over REST ([`Reopen::sweep`]): all of them for a sweep, those not received for `nows_complete`.
+    pub rest_cars: usize,
+    /// The REST reads' sweep ([`Shared::sweeps`]), when any went out.
+    pub sweep: Option<usize>,
+    /// When every car's Now was in (`None`: cut off, the stream dropped again or the run ended first).
+    pub ended_ms: Option<u64>,
+}
+
+impl Reopen {
+    pub fn json(&self) -> Value {
+        json!({
+            "opened_ms": self.opened_ms, "opened": utc(self.opened_ms),
+            "how": if self.how.is_empty() { Value::Null } else { json!(self.how) },
+            "why": if self.why.is_empty() { Value::Null } else { json!(self.why) },
+            "opening_nows": self.opening_nows,
+            "nows_after_ms": self.nows_ms.map(|t| t.saturating_sub(self.opened_ms)),
+            "rest_cars": self.rest_cars, "rest_sweep": self.sweep,
+            "took_ms": self.ended_ms.map(|e| e.saturating_sub(self.opened_ms)), "cut_off": self.ended_ms.is_none(),
+        })
+    }
+}
+
+/// `report.json`'s `stream_reopens`: each reopen ([`Reopen`]) and how many recovered each way.
+pub fn reopens_json(reopens: &[Reopen]) -> Value {
+    let n = |how: &str| reopens.iter().filter(|r| r.how == how).count();
+    let took = |how: &str| {
+        let mut t: Vec<u32> = reopens
+            .iter()
+            .filter(|r| r.how == how)
+            .filter_map(|r| r.ended_ms.map(|e| ms32(e.saturating_sub(r.opened_ms))))
+            .collect();
+        json!({ "p50": crate::util::quantile(&mut t, 0.5), "max": t.iter().max() })
+    };
+    json!({
+        "nows_complete": n("nows_complete"), "sweep": n("sweep"),
+        "cut_off": reopens.iter().filter(|r| r.ended_ms.is_none()).count(),
+        "took_ms": { "nows_complete": took("nows_complete"), "sweep": took("sweep") },
+        "each": reopens.iter().map(Reopen::json).collect::<Vec<_>>(),
+    })
+}
+
 /// The stall captures that did not go as planned (`report.json`'s `captures`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureStats {
@@ -555,6 +610,8 @@ pub struct Shared {
     pub page_load_sign_out_failed: u64,
     /// The REST sweeps as the live stream opened (again) ([`Sweep`]).
     pub sweeps: Vec<Sweep>,
+    /// How each opening (again) of the live stream brought the cars' Nows ([`Reopen`]).
+    pub reopens: Vec<Reopen>,
     /// When the server's process now running was started (this run's spawn of it; 0: not yet).
     pub server_started_ms: u64,
     /// Each minute's CPU of the soak itself and of its browsers beside the latency (`crate::cpu`).
@@ -938,6 +995,42 @@ impl Shared {
     pub fn sweep_end(&mut self, i: usize) {
         if let Some(w) = self.sweeps.get_mut(i) {
             w.ended_ms = Some(now_ms());
+        }
+    }
+
+    /// The live stream opened (again) now: its reopen's index ([`Reopen`]).
+    pub fn reopen_begin(&mut self) -> usize {
+        self.reopens.push(Reopen { opened_ms: now_ms(), ..Reopen::default() });
+        self.reopens.len() - 1
+    }
+
+    /// A `now` event of reopen `i` before its `nows` event was decided on.
+    pub fn reopen_now(&mut self, i: usize) {
+        if let Some(r) = self.reopens.get_mut(i) {
+            r.opening_nows += 1;
+        }
+    }
+
+    /// Reopen `i` recovers `how` (`why`, for a sweep), its `nows` event come at `nows_ms`, reading `rest_cars` over
+    /// REST in `sweep`.
+    pub fn reopen_decided(
+        &mut self,
+        i: usize,
+        how: &'static str,
+        why: &'static str,
+        nows_ms: Option<u64>,
+        rest_cars: usize,
+        sweep: Option<usize>,
+    ) {
+        if let Some(r) = self.reopens.get_mut(i) {
+            (r.how, r.why, r.nows_ms, r.rest_cars, r.sweep) = (how, why, nows_ms, rest_cars, sweep);
+        }
+    }
+
+    /// Reopen `i` has every car's Now (the `nows` event's, and the REST reads it needed back).
+    pub fn reopen_end(&mut self, i: usize) {
+        if let Some(r) = self.reopens.get_mut(i) {
+            r.ended_ms = Some(now_ms());
         }
     }
 
