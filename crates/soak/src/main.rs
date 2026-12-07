@@ -32,7 +32,8 @@
 //! - with `--return-after-mins N`, one more car comes back from days away N minutes into the run: its bridge sends
 //!   its `--history-days` of logs all at once while every other car is measured, and the report says how long the
 //!   server took to digest them (`returning_car`; see `returning`);
-//! - with `--browser`, headless Chromium has the Overview of a few cars open and the page's drawing is measured too;
+//! - headless Chromium (unless `--no-browser`) has the Overview of a few cars open and the page's drawing is measured
+//!   too (see `browser`);
 //! - the lists probe times the list of cars (`/api/v1/cars?limit=50`) and the attention list every 10 s from an
 //!   address of its own, from the history's settle on (see `lists`): each minute's p50, p99 and max in `summary.log`.
 //!
@@ -43,7 +44,8 @@
 //! upload; a graceful restart saves the contacts as it stops and excuses nothing: see `state::overview_behind`), no
 //! full rebuild working for `--min-full-rebuild-mins`, a restart longer than `--restart-max-secs` or a SIGTERM that
 //! needed the kill, an exception in a watched page, a run that began before the server digested the history, a read
-//! of the lists probe over 2 s, unanswered or failed outside a restart's window or a host freeze), 2 when
+//! of the lists probe over 2 s, unanswered or failed outside a restart's window or a host freeze, no page draw
+//! measured at all), 2 when
 //! the run itself failed, 0 otherwise. The same `--seed` makes the same cars, logs and chaos choices (the timing
 //! is the machine's), so a stall can be played again.
 //!
@@ -56,6 +58,7 @@ mod http;
 mod lists;
 mod live;
 mod mqtt;
+mod relay;
 mod returning;
 mod server;
 mod setup;
@@ -181,10 +184,14 @@ struct Opts {
     /// The web requests a second at most (the server allows 1200 a minute per address).
     #[arg(long, default_value_t = 8.0)]
     web_rate: f64,
-    /// Watch the Overview of some cars in headless Chromium too (node and Playwright needed).
-    #[arg(long)]
+    /// Watch the Overview of some cars in headless Chromium too: the default now (node and Playwright needed; the run
+    /// checks for them before it starts). Kept for older command lines.
+    #[arg(long, conflicts_with = "no_browser")]
     browser: bool,
-    /// Cars whose Overview the browser has open.
+    /// No headless Chromium: no browser watcher (`page_ms`).
+    #[arg(long)]
+    no_browser: bool,
+    /// Cars whose Overview the browser has open (the first ones, at any number of cars).
     #[arg(long, default_value_t = 4)]
     browser_cars: u32,
     /// The server's RUST_LOG.
@@ -194,6 +201,13 @@ struct Opts {
     upload_port: u16,
     #[arg(long, default_value_t = 0)]
     web_port: u16,
+}
+
+impl Opts {
+    /// Headless Chromium runs (the browser watcher): unless `--no-browser`.
+    fn browsing(&self) -> bool {
+        !self.no_browser
+    }
 }
 
 fn main() -> ExitCode {
@@ -251,6 +265,10 @@ async fn run(o: Opts) -> Res<u8> {
     let stall_dir = out.join("stalls");
     for d in [&out, &made, &stall_dir] {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    // (without node and Playwright the browser would measure nothing: said now, not as an empty `page_ms` after hours)
+    if o.browsing() {
+        browser::check(&out).await.map_err(|e| format!("{e} (or run with --no-browser)"))?;
     }
     state::STALL_MS.store((o.threshold_secs * 1000.0) as u64, Ordering::Relaxed);
     let (up_port, web_port) = (
@@ -492,7 +510,7 @@ async fn run(o: Opts) -> Res<u8> {
     let cap =
         Arc::new(watch::Capture { web: capture_web.clone(), s: s.clone(), log: server_log, dir: stall_dir.clone() });
     tasks.spawn(watch::stalls(cap, stop.clone()));
-    if o.browser {
+    if o.browsing() {
         let watched: Vec<String> = cars.iter().take(o.browser_cars as usize).cloned().collect();
         tasks.spawn(browser::run(web.clone(), web_port, watched, out.clone(), s.clone(), stop.clone()));
     }
@@ -971,6 +989,13 @@ fn final_report(
         // a list of the cars or the attention list slow (over 2 s), unanswered or failed outside a restart's window
         let (lists, lists_failed) = lists::report(&sh.lists, &sh.restarts, &sh.freezes, &rules);
         failures.extend(lists_failed);
+        if o.browsing() && o.browser_cars > 0 && o.minutes >= 5 && page_all.is_empty() {
+            // (a run that measured no page drawing says so: one once went by with `page_ms` n 0 and passed)
+            failures.push(
+                "the browser watcher measured no page draw (page_ms n 0): see the notes and each watched car's page"
+                    .to_string(),
+            );
+        }
         if sh.overview_behind > 0 {
             failures.push(format!("the connections page was behind a car's uploads {} times", sh.overview_behind));
         }

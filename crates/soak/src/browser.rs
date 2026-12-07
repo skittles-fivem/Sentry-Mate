@@ -10,10 +10,15 @@
 //! show as a page stall that never was.
 //!
 //! It needs `node` and Playwright's Chromium (`NODE_PATH=/usr/lib/node_modules`, browsers in
-//! `~/.cache/ms-playwright`). A page sent to the sign-in page (a restart that lost the session) is signed in again
-//! with the run's cookies.
+//! `~/.cache/ms-playwright`): the run checks for them before it starts ([`check`]) and is on unless `--no-browser`,
+//! so a run that measures no page says why at once (a 256-car run once went without `--browser`, then an opt-in, and
+//! its report said `page_ms` n 0). A page sent to the sign-in page (a restart that lost the session) is signed in
+//! again with the run's cookies. The pages connect from a loopback address of their own ([`SOURCE`], through a
+//! [`crate::relay::Relay`]): on 127.0.0.1 they shared the server's 32 connections per address with the run's own
+//! client, whose reads grow with the cars.
 
 use crate::http::Web;
+use crate::relay::Relay;
 use crate::state::{S, Shared, with};
 use crate::util::{Res, Stop, nap, now_ms, stopped};
 use serde_json::{Value, json};
@@ -85,13 +90,60 @@ function instrument() {
 })().catch((e) => { out({ fatal: String(e && e.stack || e).slice(0, 2000) }); process.exit(1); });
 "#;
 
-/// Runs the watcher for `cars` until the run stops (started again if it ends).
-pub async fn run(web: Arc<Web>, port: u16, cars: Vec<String>, dir: std::path::PathBuf, s: S, mut stop: Stop) {
+/// The watcher's own loopback address: not the run's (127.0.0.1), the captures' client's (127.0.0.2), the lists
+/// probe's (127.0.0.3), the page-load probe's (127.0.0.4), a capture slot's (127.0.0.10 on) or a bridge's (127.1.x.x).
+pub const SOURCE: std::net::Ipv4Addr = std::net::Ipv4Addr::new(127, 0, 0, 5);
+/// The watcher's connections at once at most (Chromium opens at most 6 to a server at once: one stream a page and the
+/// pages' reads).
+const AT_ONCE: usize = 16;
+const _: () = assert!(AT_ONCE <= crate::watch::SERVER_MAX_PER_ADDRESS);
+const _: () = assert!(SOURCE.octets()[3] > 2 && SOURCE.octets()[3] < crate::watch::CAPTURE_SRC_BASE);
+const _: () = assert!(SOURCE.octets()[3] != crate::lists::SOURCE.octets()[3]);
+
+/// `node` running `script`, with Playwright where it is installed (`NODE_PATH`, by default `/usr/lib/node_modules`).
+pub fn node(script: &Path) -> tokio::process::Command {
+    let node_path = std::env::var("NODE_PATH").unwrap_or_else(|_| "/usr/lib/node_modules".into());
+    let mut c = tokio::process::Command::new("node");
+    c.arg(script).env("NODE_PATH", node_path);
+    c
+}
+
+/// Whether `node` and Playwright are there (checked before the run starts: without them the browser watcher and the
+/// page-load probe would measure nothing).
+pub async fn check(dir: &Path) -> Res<()> {
+    let script = dir.join("browser-check.js");
+    std::fs::write(&script, "require('playwright'); process.stdout.write('ok');\n").map_err(|e| e.to_string())?;
+    let out = node(&script).stdin(Stdio::null()).kill_on_drop(true).output();
+    let out = tokio::time::timeout(Duration::from_secs(60), out)
+        .await
+        .map_err(|_| "node did not answer in 60 s".to_string())?
+        .map_err(|e| format!("starting node: {e}"))?;
+    let _ = std::fs::remove_file(&script);
+    if out.status.success() && out.stdout == b"ok" {
+        Ok(())
+    } else {
+        Err(format!(
+            "node could not load Playwright ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).lines().take(3).collect::<Vec<_>>().join(" ")
+        ))
+    }
+}
+
+/// Runs the watcher for `cars` until the run stops (started again if it ends); `port` is the server's web port.
+pub async fn run(web: Arc<Web>, port: u16, cars: Vec<String>, dir: std::path::PathBuf, s: S, stop: Stop) {
     let script = dir.join("browser-watch.js");
     if let Err(e) = std::fs::write(&script, SCRIPT) {
         with(&s, |sh| sh.note(format!("browser: {e}")));
         return;
     }
+    let relay = match Relay::bind().await {
+        Ok(r) => r,
+        Err(e) => {
+            with(&s, |sh| sh.note(format!("browser: {e}")));
+            return;
+        }
+    };
     with(&s, |sh| {
         for c in &cars {
             if let Some(t) = sh.cars.get_mut(c) {
@@ -99,11 +151,19 @@ pub async fn run(web: Arc<Web>, port: u16, cars: Vec<String>, dir: std::path::Pa
             }
         }
     });
-    while !stopped(&stop) {
-        if let Err(e) = once(&web, port, &cars, &script, &s, &mut stop).await {
-            with(&s, |sh| sh.note(format!("browser watcher ended: {e}")));
+    let origin = relay.origin();
+    let watch = async {
+        let mut stop = stop.clone();
+        while !stopped(&stop) {
+            if let Err(e) = once(&web, &origin, &cars, &script, &s, &mut stop).await {
+                with(&s, |sh| sh.note(format!("browser watcher ended: {e}")));
+            }
+            nap(&mut stop, Duration::from_secs(5)).await;
         }
-        nap(&mut stop, Duration::from_secs(5)).await;
+    };
+    tokio::select! {
+        () = relay.run(port, SOURCE, AT_ONCE, stop.clone()) => {}
+        () = watch => {}
     }
 }
 
@@ -111,14 +171,11 @@ fn cookies_json(web: &Web) -> String {
     serde_json::to_string(&web.cookies()).unwrap_or_else(|_| "[]".into())
 }
 
-async fn once(web: &Web, port: u16, cars: &[String], script: &Path, s: &S, stop: &mut Stop) -> Res<()> {
-    let node_path = std::env::var("NODE_PATH").unwrap_or_else(|_| "/usr/lib/node_modules".into());
-    let mut child = tokio::process::Command::new("node")
-        .arg(script)
-        .arg(format!("https://localhost:{port}"))
+async fn once(web: &Web, origin: &str, cars: &[String], script: &Path, s: &S, stop: &mut Stop) -> Res<()> {
+    let mut child = node(script)
+        .arg(origin)
         .arg(cars.join(","))
         .arg(cookies_json(web))
-        .env("NODE_PATH", node_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

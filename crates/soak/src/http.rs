@@ -87,13 +87,8 @@ pub fn client() -> Res<(Tls, Arc<Pin>)> {
     Ok((Arc::new(cfg), pin))
 }
 
-pub async fn connect(tls: &Tls, port: u16) -> Res<TlsStream<TcpStream>> {
-    connect_from(tls, None, port).await
-}
-
-/// A connection to the server on 127.0.0.1 from `src` (another loopback address, `127.0.0.x`: the server counts
-/// its limits per client address, and a fleet's bridges come from many) or from 127.0.0.1.
-pub async fn connect_from(tls: &Tls, src: Option<std::net::Ipv4Addr>, port: u16) -> Res<TlsStream<TcpStream>> {
+/// A plain TCP connection to the server on 127.0.0.1 from `src` (None: 127.0.0.1), as [`connect_from`] makes.
+pub async fn tcp_from(src: Option<std::net::Ipv4Addr>, port: u16) -> Res<TcpStream> {
     let to = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let tcp = match src {
         None => TcpStream::connect(to).await,
@@ -105,6 +100,17 @@ pub async fn connect_from(tls: &Tls, src: Option<std::net::Ipv4Addr>, port: u16)
     }
     .map_err(|e| format!("connect to {port}: {e}"))?;
     let _ = tcp.set_nodelay(true);
+    Ok(tcp)
+}
+
+pub async fn connect(tls: &Tls, port: u16) -> Res<TlsStream<TcpStream>> {
+    connect_from(tls, None, port).await
+}
+
+/// A connection to the server on 127.0.0.1 from `src` (another loopback address, `127.0.0.x`: the server counts
+/// its limits per client address, and a fleet's bridges come from many) or from 127.0.0.1.
+pub async fn connect_from(tls: &Tls, src: Option<std::net::Ipv4Addr>, port: u16) -> Res<TlsStream<TcpStream>> {
+    let tcp = tcp_from(src, port).await?;
     let name = ServerName::try_from("localhost").map_err(|e| e.to_string())?;
     tokio_rustls::TlsConnector::from(tls.clone()).connect(name, tcp).await.map_err(|e| format!("TLS to {port}: {e}"))
 }
