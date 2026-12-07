@@ -1934,18 +1934,32 @@ about 1850 cars and read about 3700 tables again a minute.
   under way end, each sending the Now it stored (a car's sending thread makes a send asked for before it goes). The
   stop waits up to 5 s for them (`site::EngineRun::quiet`, `Engine::live_sends_end`), the forwarding then passes on
   what the engine sent and the streams take it (`site::Forward::finish`, up to 2 s), and only then does the web port
-  close. The engine's whole wait stays as long as before. What was not merged stays stored, and the next start
-  hands it back first.
+  close. The engine's whole wait stays as long as before, but for the forwarding's: it is given at least 250 ms
+  even when the engine's steps used the whole wait, so a stop can take up to that much longer. Every stop (a move's
+  and an import's switch too) now waits for the cars' Now sends asked for or under way as it waits for the engine's
+  writers, before the data folder may change: a car's sending thread makes a send asked for before it goes, and it
+  reads the car's store. During the quiet step, a request whose work needs the history's writer is
+  refused as `503 stopping` (with `Retry-After`), as writes are refused as `503 restarting`; plain reads still
+  answer. What was not merged stays stored, and the next start hands it back first.
 - The start hands the cars' new logs back, and sends each car's stored Now, first of all its work, over the fleet's
-  car ids read at once; the cars a look at the stored keys then makes get the same in a second pass.
+  car ids read at once; the cars that take keys no car claimed in the look at the stored keys then (made for them,
+  or already there: a token naming the car, the only car of the same VIN) get the same in a second pass.
 - The db keeps up to 1024 cars open by default (`max_open_cars`), so its 256 MiB of open tables (a car's about
   120 KB) is the limit that counts. A table read again checks the car's summary against the fleet as the disk holds
   it, and writes the fleet only when they differ (a table whose files are gone while the summary counts rows is
   still reported damaged, from that read). `/system/health` shows `db.cars_opened_last_min` and
   `db.tables_read_last_min` (for an account that sees every car, as the rest of `db`).
+- An open table keeps its journal file open, so 1024 open cars can hold up to 4096 files. The server raises its soft
+  limit of open files to the hard limit at start, and the db keeps at most an eighth of that limit in cars open (never
+  fewer than 16): under a service's default 1024 that it could not raise, 128 cars. Health shows `db.max_open_cars`,
+  `db.open_files` and `db.open_files_limit`.
+- The cache of open cars keeps a running total of its bytes, so a use of a car checks the limits without adding up
+  every open car under the cache's lock; it looks for a car to drop only when over a limit.
 
 **Proven**: `a_table_check_that_agrees_skips_a_pending_change_of_its_car` and
 `a_lost_table_is_damaged_without_a_write_of_the_fleet` (`crates/db/tests/fleet_sync.rs`),
-`per_minute_counts_the_last_sixty_seconds` (`crates/db`), `a_send_asked_for_before_a_stop_is_still_made`
+`per_minute_counts_the_last_sixty_seconds`, `the_running_total_is_the_open_cars_bytes` and
+`open_cars_fit_the_open_files_limit` (`crates/db`), `a_stop_passes_on_a_now_sent_while_the_engine_stops`
+(`crates/sentry-mate`, the stop's order end to end), `a_send_asked_for_before_a_stop_is_still_made`
 (`crates/engine`, the live fast path), `a_restart_hands_the_logs_in_flight_back_before_the_look_at_the_keys`
 (`crates/engine/tests/live_during_rebuild.rs`).

@@ -124,11 +124,8 @@ impl EngineRun {
         // within `wait` only: one waiting for the write gate the server's stop paused is the stop's to wait for)
         self.engine.compact_stop_soon();
         self.engine.stopping();
-        let ended = writers_end(&self.engine, until).await;
-        let e = self.engine.clone();
-        let left = until.saturating_duration_since(tokio::time::Instant::now());
-        let sent = tokio::task::spawn_blocking(move || e.live_sends_end(left)).await.unwrap_or(false);
-        ended && sent
+        // (the writers, then the sends: [`writers_end`] waits for both)
+        writers_end(&self.engine, until).await
     }
 
     /// Stops the background work, waiting at most `wait` in all for a log being decoded (what is left is picked up on
@@ -205,15 +202,23 @@ const WAIT_STEP: Duration = Duration::from_secs(1);
 /// The least time a stop looks for its runtime's end (ending at once when it has nothing under way).
 const RT_LOOK: Duration = Duration::from_millis(100);
 
-/// Waits until the engine's own threads that write the data folder ended, or `until`, in steps of [`WAIT_STEP`]:
-/// whether they ended.
+/// Waits until the engine's own threads that write the data folder ended, and then the cars' Now sends under way or
+/// asked for ([`engine::Engine::live_sends_end`]: a car's sending thread still makes a send asked for once the engine is
+/// stopping, and it reads the car's store, so nothing may switch the data folder under it either), or `until`, in
+/// steps of [`WAIT_STEP`]: whether they ended.
 async fn writers_end(e: &engine::Engine, until: tokio::time::Instant) -> bool {
     loop {
         let step = until.saturating_duration_since(tokio::time::Instant::now()).min(WAIT_STEP);
         let e = e.clone();
-        match tokio::task::spawn_blocking(move || e.stop_writers_quietly(step)).await {
-            Ok(0) => return true,
-            Ok(_) => {}
+        let ended = move || {
+            // (the step's one deadline for both waits: a wait given up holds its thread no longer than a step)
+            let step_until = std::time::Instant::now() + step;
+            e.stop_writers_quietly(step) == 0
+                && e.live_sends_end(step_until.saturating_duration_since(std::time::Instant::now()))
+        };
+        match tokio::task::spawn_blocking(ended).await {
+            Ok(true) => return true,
+            Ok(false) => {}
             // (the wait itself failed: looked at again after a while)
             Err(_) => tokio::time::sleep(step).await,
         }

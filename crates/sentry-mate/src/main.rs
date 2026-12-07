@@ -3733,6 +3733,98 @@ mod tests {
         assert!(t.elapsed() < Duration::from_millis(200), "the refusal waited");
     }
 
+    /// A stop passes on to the open event streams a car's Now that its send, asked for before the stop, makes during
+    /// it: the engine is told it is stopping and its sends are waited for while the forwarding still runs, and the
+    /// web port closes after. Told by the order of the work (the car's send held until the engine is stopping, then
+    /// let go), not by how fast the machine is: the time given only bounds how long a failure takes to show.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_passes_on_a_now_sent_while_the_engine_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let (nd, nk) = (dir.path().join("data"), dir.path().join("keys"));
+        std::fs::create_dir_all(&nd).unwrap();
+        std::fs::create_dir_all(&nk).unwrap();
+        let net = Net { bind: "127.0.0.1".into(), upload: 0, web: 0 };
+        let gate = gate::Gate::open(&nd).unwrap();
+        let claim = web::moving::ClaimKeep::default();
+        let hashing = accounts::Hashing::FAST_FOR_TESTS;
+        let mut inst = start(&nd, &nk, &gate, &net, &[], &MoveEnv::default(), hashing, &claim).await.unwrap();
+        inst.housekeeping.abort();
+        inst.ticker.abort();
+        let e = inst.side.engine.as_ref().unwrap().engine.clone();
+        e.idle().await;
+        let car = e
+            .db()
+            .create_car(model::Car {
+                id: 0,
+                name: "Stops".into(),
+                vehicle_keys: Vec::new(),
+                preferred_key: None,
+                vin: None,
+                profile_setting: None,
+                time_zone: "UTC".into(),
+                time_zone_typed: Some(true),
+                efficiency_wh_km: None,
+                created_ms: 0,
+                inputs: Default::default(),
+            })
+            .unwrap()
+            .id;
+        // a page's event stream (as the web side's streams read it)
+        let mut rx = inst.side.app.as_ref().unwrap().events.subscribe();
+        let long = Duration::from_secs(60);
+        let sends = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (go, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        {
+            let sends = sends.clone();
+            // the car's first send held until the test lets it go (or fails: its unwinding lets it go too)
+            e.live_send_hook_set(Some(Arc::new(move |_: &engine::Engine, c: model::CarId| {
+                if c == car && sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    let _ = held.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
+                }
+            })));
+        }
+        let at = engine::now_ms() / 1_000 * 1_000 - 5_000;
+        let reading = |t_ms: u64, c: f64| model::Sample { t_ms, outside_temp_c: Some(c), ..model::Sample::default() };
+        let asked = e.live_stats().sent;
+        e.api_points(car, vec![reading(at, 1.0)], Vec::new());
+        let began = std::time::Instant::now();
+        while sends.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(began.elapsed() <= long, "the car's first send never began");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // newer data merged while that send is held: its send is asked for, not made yet
+        e.api_points(car, vec![reading(at + 1_000, 2.0)], Vec::new());
+        while e.live_stats().sent < asked + 2 {
+            assert!(began.elapsed() <= long, "the newer data was never merged");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // the stop, and meanwhile: once the engine is told it is stopping, the held send let go
+        let nows = |rx: &mut tokio::sync::broadcast::Receiver<Arc<web::events::Event>>| {
+            let mut n = 0;
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(&*ev, web::events::Event::Now { car: c, .. } if *c == car) {
+                    n += 1;
+                }
+            }
+            n
+        };
+        let release = async {
+            while !e.is_stopping() {
+                assert!(began.elapsed() <= long, "the engine was never told it is stopping");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // (the Nows so far left out: the car's sending thread is held, none of its Nows went since)
+            nows(&mut rx);
+            drop(go);
+        };
+        tokio::join!(inst.side.stop(Duration::from_secs(30), IMPORTS_STOP), release);
+        assert!(sends.load(std::sync::atomic::Ordering::SeqCst) >= 2, "the send asked for before the stop was dropped");
+        let after = nows(&mut rx);
+        assert!(after >= 2, "the Nows sent while the engine stopped never reached the stream ({after})");
+        e.live_send_hook_set(None);
+    }
+
     /// A write of the web side to the data folder (held here inside its blocking work) still runs when a restart stops
     /// the web side: a write that would start then is refused at once, and the next start (which opens the same
     /// accounts and audit journals) waits for the one under way to end.
