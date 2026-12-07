@@ -1966,8 +1966,12 @@ fn start_can(app: &AppState, all: &Imports, e: Arc<Engine>, mut j: Job) -> ApiRe
         let _ = std::fs::remove_dir_all(spool_of(&app2, &id2));
         // stopped, or cut by the server stopping (its engine no longer stores nor decodes): the job stays `importing`,
         // which the next start starts again (or, once too often, fails). Stopped by the watchdog, it is `failed`
-        // (`stalled`) already. A run that ended before the stop came is saved `done` as any, unless it was discarded
-        let stopped = live.stop.load(Ordering::Relaxed) || e.is_stopping();
+        // (`stalled`) already. A run that ended before the stop came is saved `done` as any, unless it was discarded.
+        // The server closes the write gate (`restarting`) before it tells the imports to stop and the engine that it
+        // is stopping: a run waiting at the gate then ends at once with the gate's refusal, its own stop not yet set.
+        // A closed gate is the server going away all the same (a stop, a restart, a switch or a move): cut off too
+        let gate_closed = gate.as_ref().is_some_and(|g| g.closed().is_some());
+        let stopped = live.stop.load(Ordering::Relaxed) || e.is_stopping() || gate_closed;
         if let Err(x) = &r {
             tracing::info!("import {id2}: CAN import stopped: {x}");
         }

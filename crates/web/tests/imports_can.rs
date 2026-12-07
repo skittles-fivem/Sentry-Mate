@@ -318,6 +318,50 @@ async fn a_can_import_cut_by_a_restart_starts_again_by_itself_and_ends_done() {
     assert_eq!(r.status, 201, "{}", r.text());
 }
 
+/// The soak's import failed by a restart: the server closes the write gate (`restarting`) before it tells the imports
+/// to stop, and a run waiting at the gate ended at once with the gate's refusal (`stopped`), its own stop not yet set,
+/// so it was saved `failed` and not started again. Now a run the closed gate ends is cut off by the restart as any: it
+/// stays `importing`, starts again by itself at the next start and ends `done`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_can_import_ended_by_the_gate_closing_for_a_restart_starts_again_and_ends_done() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let (zip, names) = export(3, None);
+    let id = upload(&mut admin, "can-made-up.zip", &zip, 1 << 20).await;
+    wait_for(&mut admin, &id, "ready").await;
+    let pause = k.gate.pause(Duration::from_secs(5)).unwrap();
+    let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    at_the_gate(&mut admin, &id).await;
+    // the server's order: the gate closed first, the run ends at its refusal before any stop is told
+    k.gate.close(gate::Closed {
+        code: "restarting",
+        message: "This server is stopping or starting again; try again in a minute.".into(),
+        retry_after_s: 30,
+    });
+    for _ in 0..400 {
+        if k.imports.running() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(k.imports.running(), 0, "the run did not end at the closed gate");
+    let j = admin.get(&format!("/api/v1/imports/{id}")).await.json();
+    assert_eq!(j["status"], "importing", "cut off, not failed: {j}");
+    assert_eq!(j["error"], Value::Null, "{j}");
+    // the next start: the gate open again (its writes paused still, so the run waits where it was cut)
+    restart(&k).await;
+    k.gate.reopen();
+    let j = admin.get(&format!("/api/v1/imports/{id}")).await.json();
+    assert_eq!(j["status"], "importing", "started again by itself: {j}");
+    assert_eq!(j["resumes"], 1, "{j}");
+    at_the_gate(&mut admin, &id).await;
+    drop(pause);
+    let done = wait_for(&mut admin, &id, "done").await;
+    assert_eq!(done["report"]["logs"]["imported"], 3, "{done}");
+    assert!(names.iter().all(|n| k.store.exists(n)));
+}
+
 /// Cut off by restarts again and again, a CAN import starts again by itself at most MAX_RESUMES times; cut once more,
 /// it fails (`too_many_interruptions`) and the next import may start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

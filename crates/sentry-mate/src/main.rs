@@ -968,6 +968,7 @@ async fn serve(
             Next::Stop => {
                 // (the uploads and the judging and storing through the gate first: none writes once the history
                 // stopped; the process ends with the gate closed)
+                side.stop_imports();
                 let _quiet = quiet_writes(&gate, QUIET_STOP).await;
                 stop(&mut housekeeping);
                 side.stop(last_wait, IMPORTS_STOP).await;
@@ -977,6 +978,7 @@ async fn serve(
             Next::Restart => {
                 // (the uploads and the judging and storing through the gate first, as an import's switch pauses
                 // them: the next start opens the same data folder, its own judge beside none of this one's writes)
+                side.stop_imports();
                 let quiet = quiet_writes(&gate, QUIET_RESTART).await;
                 stop(&mut housekeeping);
                 // (the next start opens the same data folder: none of this engine's writes may come after. A short
@@ -1291,6 +1293,15 @@ impl Side {
     /// The imports' service of the web side, if it runs.
     fn imports(&self) -> Option<Arc<web::resources::imports::Imports>> {
         self.app.as_ref().and_then(|a| a.service::<web::resources::imports::Imports>().ok())
+    }
+
+    /// Tells the checks and imports under way to stop, before the write gate closes ([`quiet_writes`]): a CAN import
+    /// waiting at the gate then ends as cut off by the restart (and starts again at the next start), never as failed
+    /// by the gate's refusal. ([`Side::stop`] tells them again, with any started meanwhile.)
+    fn stop_imports(&self) {
+        if let Some(im) = self.imports() {
+            im.stop_all();
+        }
     }
 
     /// Stops the checks and imports under way (at their next read or batch of rows), the engine's taking of new work
