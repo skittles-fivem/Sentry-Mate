@@ -586,6 +586,9 @@ pub(crate) struct Inner {
     /// Tests: called before each stretch of a long window's planning is read ([`Engine::plan_window`]), the car's lock
     /// let go.
     pub(crate) plan_stretch_hook: Mutex<Option<CarHook>>,
+    /// Tests: called before each car of a list's loop over the cars (`/cars`, `/fleet/attention`, `/fleet/summary`),
+    /// once its cancel flag was looked at.
+    pub(crate) fleet_car_hook: Mutex<Option<CarHook>>,
     /// Tests: the next noted piece built stops the build after it, as a crash would, the rest noted.
     pub(crate) noted_stop_once: std::sync::atomic::AtomicBool,
     /// Tests: the last few long windows whose GPS fixes were planned ([`Engine::plan_window`]): car, from, to.
@@ -878,29 +881,38 @@ impl Inner {
         if let Some(z) = c.typed_zone() {
             return tz::pick(Some(z), None, "");
         }
-        let at = self.position_of(c.id);
-        let found = at.and_then(|(lat, lon)| {
-            let mut cache = lock(&self.zone_at);
-            match cache.get(&c.id) {
-                Some(&(a, b, z)) if (a - lat).abs() < ZONE_MOVE_DEG && (b - lon).abs() < ZONE_MOVE_DEG => z,
-                Some(_) | None => {
-                    let z = tz::zone_at(lat, lon);
-                    cache.insert(c.id, (lat, lon, z));
-                    z
+        let found = match self.position_of(c.id) {
+            Some(at) => at.and_then(|(lat, lon)| {
+                let mut cache = lock(&self.zone_at);
+                match cache.get(&c.id) {
+                    Some(&(a, b, z)) if (a - lat).abs() < ZONE_MOVE_DEG && (b - lon).abs() < ZONE_MOVE_DEG => z,
+                    Some(_) | None => {
+                        let z = tz::zone_at(lat, lon);
+                        cache.insert(c.id, (lat, lon, z));
+                        z
+                    }
                 }
-            }
-        });
+            }),
+            // (the car's store held past a page's short wait: the zone last found for the car stands in, else the
+            // server's default)
+            None => lock(&self.zone_at).get(&c.id).and_then(|&(_, _, z)| z),
+        };
         tz::pick(None, found, &self.default_zone())
     }
 
-    /// A car's newest known position.
-    fn position_of(&self, car: CarId) -> Option<(f64, f64)> {
+    /// A car's newest known position (`Some(None)`: none known): its Now's, else its newest drive's end (or start).
+    /// The drive is a read of the car's store: on a thread that makes a Now or a page that must not wait long
+    /// ([`live::live_reads`]: the lists over the cars too), it waits no longer than a Now's read does, and `None` is
+    /// the store held by other work past that ([`live::Live::read_unless_held`]). Elsewhere it waits as long as it
+    /// takes.
+    fn position_of(&self, car: CarId) -> Option<Option<(f64, f64)>> {
         let now = self.db.entry(car).ok().flatten().and_then(|x| x.summary.now);
         if let Some(p) = now.and_then(|n| n.sample.lat.zip(n.sample.lon)) {
-            return Some(p);
+            return Some(Some(p));
         }
-        let newest = self.db.list::<model::Drive>(car, &db::Query::default().limit(1)).ok()?.items.into_iter().next();
-        newest.and_then(|d| d.end.or(d.start)).map(|p| (p.lat, p.lon))
+        let newest = || self.db.list::<model::Drive>(car, &db::Query::default().limit(1));
+        let drive = self.live.read_unless_held(car, newest)?.ok().and_then(|page| page.items.into_iter().next());
+        Some(drive.and_then(|d| d.end.or(d.start)).map(|p| (p.lat, p.lon)))
     }
 
     /// A car with `time_zone` the zone it follows ([`Inner::car_zone`]); `time_zone_typed` is written out, so
@@ -1032,6 +1044,7 @@ impl Engine {
                 lane_turns: Mutex::new(HashMap::new()),
                 noted_piece_hook: Mutex::new(None),
                 plan_stretch_hook: Mutex::new(None),
+                fleet_car_hook: Mutex::new(None),
                 noted_stop_once: std::sync::atomic::AtomicBool::new(false),
                 window_plans: Mutex::new(Vec::new()),
                 fuse_read_most: AtomicU64::new(0),
@@ -2304,6 +2317,13 @@ impl Engine {
     #[doc(hidden)]
     pub fn plan_stretch_hook_for_tests(&self, hook: Option<CarHook>) {
         *lock(&self.inner.plan_stretch_hook) = hook;
+    }
+
+    /// Sets what is called before each car of a list's loop over the cars, once the list's cancel flag was looked at
+    /// (tests: a list that takes long, a request dropped meanwhile).
+    #[doc(hidden)]
+    pub fn fleet_car_hook_for_tests(&self, hook: Option<CarHook>) {
+        *lock(&self.inner.fleet_car_hook) = hook;
     }
 
     /// Makes the next noted piece built stop its build after it, as a crash would, the rest noted (tests).

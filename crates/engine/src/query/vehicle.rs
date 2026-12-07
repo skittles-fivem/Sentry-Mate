@@ -7,6 +7,10 @@
 //! logs, the newest [`DAYS`] record days with decoded logs (at most [`LOGS_PER_DAY`] logs each, newest first), and
 //! kept per day in the db's sealed key/value store ([`NS`]) with the logs they came from, so a day is decoded again
 //! only when its logs change. A newer day's value of a signal wins; an older day fills what it did not send.
+//!
+//! The lists over the cars (`/cars`, `/fleet/attention`) read the days' readings as kept, whatever logs they came from
+//! ([`can_build_kept`]): they decode nothing and write nothing, so a backlog of logs arriving (each one changing its
+//! day's logs) never has a list decode a car's newest log, or wait on the key/value store's writes, car after car.
 
 use super::{QResult, decoding};
 use crate::records::{self, Outcome};
@@ -98,6 +102,50 @@ fn day_build(e: &Engine, c: &Car, d: u32) -> QResult<Option<CanBuild>> {
     decoding::go_on()?;
     records::put(e.db(), NS, &key, &BuildDay { stamp, can: can.clone() })?;
     Ok(Some(can))
+}
+
+/// How a car's build is read from its frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuildRead {
+    /// As kept ([`can_build_kept`]): nothing decoded, nothing written, no look-back started. The list of cars and
+    /// the attention list, which go over every car of a page or of the fleet.
+    Kept,
+    /// Brought up to date ([`can_build`]): a day whose logs changed is decoded again and kept. A car's own pages (its
+    /// Now, its build, its settings) and MQTT.
+    Fresh,
+}
+
+/// [`can_build`] or [`can_build_kept`], as `read` says.
+pub(crate) fn can_build_as(e: &Engine, c: &Car, read: BuildRead) -> QResult<CanBuild> {
+    match read {
+        BuildRead::Kept => can_build_kept(e, c),
+        BuildRead::Fresh => can_build(e, c),
+    }
+}
+
+/// Record days looked at, newest first, for the readings kept ([`can_build_kept`]): a day whose readings were never
+/// kept (its logs came after the car's build was last asked for) is passed over.
+const KEPT_LOOK_DAYS: usize = 3 * DAYS;
+
+/// What the car's own frames report of its build as last kept: the readings kept of the newest [`DAYS`] record days
+/// that have some (among the newest [`KEPT_LOOK_DAYS`]), whatever logs they were read from (a day whose logs changed
+/// since gives what it gave then), and the message its VIN came in. Nothing is decoded or written, the wheel setting's
+/// record is left as it is and no look-back starts: the car's own pages bring them up to date ([`can_build`]).
+pub(crate) fn can_build_kept(e: &Engine, c: &Car) -> QResult<CanBuild> {
+    let meta = records::meta(e.db(), c.id)?;
+    let mut can = CanBuild::default();
+    let mut read = 0;
+    for &d in meta.days.iter().rev().take(KEPT_LOOK_DAYS) {
+        if read == DAYS {
+            break;
+        }
+        if let Some(kept) = records::kept::<BuildDay>(e.db(), NS, &format!("car/{}/day/{d}", c.id))? {
+            can.fill_from(&kept.can);
+            read += 1;
+        }
+    }
+    can.vin_via = c.vin.as_ref().map(|v| v.via).filter(|v| matches!(v, 0x405 | 0x508));
+    Ok(can)
 }
 
 /// What the car's own frames report of its build: the newest record days' readings, and the message its VIN came in.

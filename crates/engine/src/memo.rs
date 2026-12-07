@@ -157,8 +157,20 @@ impl Engine {
         slot.2.clone().downcast::<T>().ok()
     }
 
+    /// How many stamped parts named `name` are kept for `car` ([`Self::stamped`]; tests).
+    #[doc(hidden)]
+    pub fn stamped_kept_for_tests(&self, car: CarId, name: &str) -> usize {
+        let map = self.inner.memo.stamped.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.keys().filter(|(c, n, _)| *c == car && *n == name).count()
+    }
+
+    /// [`Self::forget_stamped`] (tests outside the engine: as a restart would).
+    #[doc(hidden)]
+    pub fn forget_stamped_for_tests(&self) {
+        self.forget_stamped();
+    }
+
     /// Forgets every stamped part, group of parts and answer kept in memory (as a restart would).
-    #[cfg(test)]
     pub(crate) fn forget_stamped(&self) {
         let m = &self.inner.memo;
         m.stamped.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();

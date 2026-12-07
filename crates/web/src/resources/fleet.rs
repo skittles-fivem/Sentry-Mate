@@ -56,6 +56,25 @@ async fn run<T: Serialize + Send + 'static>(
     .await
 }
 
+/// [`run`] for the lists over the cars (`/cars`, `/fleet/attention`, `/fleet/summary`): their loop over the cars
+/// stops at its next car once this request is gone (its cancel flag, [`crate::heavy::cancellable`]: a page that asked
+/// again as the person typed, or went away), with no log-decoding turn to wait for (they decode nothing). A list
+/// stopped by the history stopping answers `503 stopping`.
+async fn run_list<T: Serialize + Send + 'static>(
+    app: &AppState,
+    f: impl FnOnce(&Engine) -> q::QResult<T> + Send + 'static,
+) -> ApiResult<Value> {
+    let e = app.service::<Engine>()?;
+    // (a writer of the history and a place among the web side's writes, as [`run`] holds them)
+    let write = app.web_write()?;
+    crate::heavy::cancellable(app.history_writer()?, move || {
+        let _write = write;
+        let t = f(&e).map_err(super::now::failed)?;
+        serde_json::to_value(t).map_err(ApiError::server)
+    })
+    .await
+}
+
 /// Every car the account sees, in id order.
 fn visible(e: &Engine, access: &accounts::CarAccess) -> q::QResult<Vec<CarId>> {
     Ok(q::all_cars(e)?.into_iter().filter(|c| access.allows(*c)).collect())
@@ -112,7 +131,7 @@ async fn list(State(app): State<AppState>, v: Viewer, p: Params) -> ApiResult<Re
         query.order = ids_of(&prefs, "car_order");
     }
     let (pg, access, csv) = (paging(&p)?, v.cars().clone(), p.wants_csv()?);
-    let value = run(&app, move |e| {
+    let value = run_list(&app, move |e| {
         let cars = visible(e, &access)?;
         all_pages(pg, csv, |pg| q::fleet::cars(e, &cars, &query, pg))
     })
@@ -123,14 +142,14 @@ async fn list(State(app): State<AppState>, v: Viewer, p: Params) -> ApiResult<Re
 /// `/fleet/summary`.
 async fn summary(State(app): State<AppState>, v: Viewer, p: Params) -> ApiResult<Response> {
     let access = v.cars().clone();
-    let value = run(&app, move |e| q::fleet::summary(e, &visible(e, &access)?)).await?;
+    let value = run_list(&app, move |e| q::fleet::summary(e, &visible(e, &access)?)).await?;
     crate::csv::answer(&p, "fleet-summary", value)
 }
 
 /// `/fleet/attention?limit=&after=`.
 async fn attention(State(app): State<AppState>, v: Viewer, p: Params) -> ApiResult<Response> {
     let (pg, access, csv) = (paging(&p)?, v.cars().clone(), p.wants_csv()?);
-    let value = run(&app, move |e| {
+    let value = run_list(&app, move |e| {
         let cars = visible(e, &access)?;
         all_pages(pg, csv, |pg| q::fleet::attention(e, &cars, pg))
     })

@@ -8,6 +8,10 @@
 //! dropped, and a dropped request (the client went away, or the request timed out) sets the query's cancel flag
 //! ([`engine::query::decoding::with_cancel`]), which the decoders look at between logs and every few thousand
 //! lines.
+//!
+//! The lists over the cars (`/cars`, `/fleet/attention`, `/fleet/summary`) decode nothing and take no turn, but are
+//! stopped the same way once their request is gone ([`cancellable`]): their loop over the cars looks at the flag
+//! before each car.
 
 use crate::{ApiError, ApiResult};
 use accounts::AccountId;
@@ -109,10 +113,24 @@ pub(crate) async fn blocking<R: Send + 'static>(
     turn: Turn,
     f: impl FnOnce() -> ApiResult<R> + Send + 'static,
 ) -> ApiResult<R> {
+    cancellable(writer, move || {
+        let _turn = turn;
+        f()
+    })
+    .await
+}
+
+/// Runs `f` (an engine query) off the async threads with a cancel flag that is set once this future is dropped, as
+/// [`blocking`] does, but with no turn to wait for: for queries that decode no log yet go car by car over every car
+/// an account sees (the lists of cars, `/fleet/attention`, `/fleet/summary`), whose loop stops at its next car once
+/// the request is gone (a page that asked again as the person typed, or went away). `writer` as for [`blocking`].
+pub(crate) async fn cancellable<R: Send + 'static>(
+    writer: Option<engine::HeldWriter>,
+    f: impl FnOnce() -> ApiResult<R> + Send + 'static,
+) -> ApiResult<R> {
     let flag = Arc::new(AtomicBool::new(false));
     let _cancel = CancelOnDrop(flag.clone());
     tokio::task::spawn_blocking(move || {
-        let _turn = turn;
         // (under a writer it stops once the history is stopping too: the stop waits for the writer, and the web side
         // still answers while it stops, so a request still there would hold it back)
         match &writer {

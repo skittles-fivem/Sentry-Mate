@@ -4,8 +4,15 @@
 //! failed its check); the attention list reads the same for each car; no car's store is opened, and the summary
 //! reads nothing else. What an admin sets for a car (its name, time zone, typed build facts and settings) is kept in the db's
 //! sealed key/value store with a version each, so two changes sent with the same version can't both win.
+//!
+//! The lists over the cars (`/cars`, `/fleet/attention`, `/fleet/summary`) never decode a log or write anything: a
+//! car's build there is the one kept ([`BuildRead::Kept`]). The few reads of a car's store some cars need (the zone
+//! of a car whose Now has no position, whether a car with no upload has an import) wait no longer than a Now's do
+//! ([`crate::live::live_reads`]: what was read before, or nothing, while long work holds the store), and the loop
+//! over the cars stops at its next car once its request is gone ([`super::decoding::with_cancel`]).
 
 use super::now::{STALE_MS, state_word};
+use super::vehicle::BuildRead;
 use super::{CarRef, List, Paging, PlaceBrief, QResult, QueryError, Scoped, car_of, paginate, place_ref, r, scoped};
 use crate::car_picture::{self, Clean, Crop, Kind as PictureKind};
 use crate::{Engine, now_ms, records};
@@ -113,7 +120,8 @@ fn last_judged(e: &Engine, car: CarId, meta: &records::CarMeta) -> QResult<Optio
 /// newest judged log failed its check. `tyre_low`: a tyre of the Now more than 10 % under its recommended pressure (as the Now's
 /// `tyre_low`: typed, else the car's, else the door placard's; each tyre against the lower axle's while which wheel
 /// each sensor is is not known), with `{ tyre: "fl" | "fr" | "rl" | "rr" | null (not known), pressure_kpa,
-/// recommended_kpa, source }` for the lowest. Not said yet: `door_open_asleep` (the Now keeps no doors).
+/// recommended_kpa, source }` for the lowest, the placard's read from the car's build as kept ([`BuildRead::Kept`]:
+/// nothing decoded or written here). Not said yet: `door_open_asleep` (the Now keeps no doors).
 pub fn attention_of(e: &Engine, x: &FleetEntry, meta: &records::CarMeta, now: u64) -> QResult<Vec<Noted>> {
     let mut out = Vec::new();
     // a sold car is not watched any more
@@ -130,7 +138,7 @@ pub fn attention_of(e: &Engine, x: &FleetEntry, meta: &records::CarMeta, now: u6
         }
     }
     if let Some(n) = &x.summary.now
-        && let Some(t) = super::now::tyres_judged(e, x.car.id, &n.sample)?
+        && let Some(t) = super::now::tyres_judged(e, x.car.id, &n.sample, BuildRead::Kept)?
         && let Some(i) = t.lowest_low()
     {
         out.push(Noted {
@@ -270,8 +278,23 @@ pub fn cars(e: &Engine, visible: &[CarId], q: &CarsQuery, paging: &Paging) -> QR
         return Err(QueryError::bad("state", "driving, charging, parked, asleep or unknown"));
     }
     let all = entries(e, visible)?;
+    // (the cars' reads of their stores wait no longer than a Now's: a car whose store long work holds never holds the
+    // list back, nor the cars after it)
+    crate::live::live_reads(|| cars_of(e, &all, q, paging, now, needle)).0
+}
+
+/// [`cars`] over the fleet entries the caller may see (`all`), `needle` the search in lower case.
+fn cars_of(
+    e: &Engine,
+    all: &[FleetEntry],
+    q: &CarsQuery,
+    paging: &Paging,
+    now: u64,
+    needle: Option<String>,
+) -> QResult<List<CarItem>> {
     let mut items: Vec<CarItem> = Vec::with_capacity(all.len());
-    for x in &all {
+    for x in all {
+        next_car(e, x.car.id)?;
         let mut i = item(e, x, now);
         typed_over(&mut i, &owner(e, x.car.id)?);
         items.push(i);
@@ -294,11 +317,23 @@ pub fn cars(e: &Engine, visible: &[CarId], q: &CarsQuery, paging: &Paging) -> QR
     let sig = format!("cars|{:?}|{:?}|{sort}|{:?}|{custom}", q.search, q.state, q.dir);
     let mut page = cars_sorted(items, q, sort, &sig, paging, cheap_total)?;
     for i in &mut page.items {
+        next_car(e, i.id.0)?;
         if let Some(x) = all.iter().find(|x| x.car.id == i.id.0) {
             fill_page(e, x, i, now)?;
         }
     }
     Ok(page)
+}
+
+/// Before each car of a list's loop over the cars: the list stops once its request is gone (its cancel flag,
+/// [`super::decoding::go_on`]), and a test's hook ([`Engine::fleet_car_hook_for_tests`]) is called.
+fn next_car(e: &Engine, car: CarId) -> QResult<()> {
+    super::decoding::go_on()?;
+    let hook = crate::lock(&e.inner.fleet_car_hook).clone();
+    if let Some(h) = hook {
+        h(car);
+    }
+    Ok(())
 }
 
 fn cars_sorted(
@@ -370,14 +405,22 @@ pub struct FleetSummary {
 
 /// `/fleet/summary`.
 pub fn summary(e: &Engine, visible: &[CarId]) -> QResult<FleetSummary> {
+    let all = entries(e, visible)?;
+    // (as the list of cars: no car's store waited for long)
+    crate::live::live_reads(|| summary_of(e, &all)).0
+}
+
+/// [`summary`] over the fleet entries the caller may see.
+fn summary_of(e: &Engine, all: &[FleetEntry]) -> QResult<FleetSummary> {
     let now = now_ms();
     let mut s = FleetSummary { cars: 0, by_state: ByState::default(), stale: 0, sold: 0 };
-    for x in entries(e, visible)? {
+    for x in all {
+        next_car(e, x.car.id)?;
         if owner(e, x.car.id)?.sold {
             s.sold += 1;
             continue;
         }
-        let i = item(e, &x, now);
+        let i = item(e, x, now);
         s.cars += 1;
         s.stale += u64::from(i.now.stale);
         let b = &mut s.by_state;
@@ -403,13 +446,20 @@ pub struct Attention {
 /// `/fleet/attention`.
 pub fn attention(e: &Engine, visible: &[CarId], paging: &Paging) -> QResult<List<Attention>> {
     let now = now_ms();
-    let mut items = Vec::new();
-    for x in entries(e, visible)? {
-        let meta = records::meta(e.db(), x.car.id)?;
-        for a in attention_of(e, &x, &meta, now)? {
-            items.push(Attention { car: CarRef(x.car.id), code: a.code, since_ms: a.since_ms, detail: a.detail });
+    let all = entries(e, visible)?;
+    // (as the list of cars: no car's store waited for long, no build decoded or written, [`attention_of`])
+    let items = crate::live::live_reads(|| -> QResult<Vec<Attention>> {
+        let mut items = Vec::new();
+        for x in &all {
+            next_car(e, x.car.id)?;
+            let meta = records::meta(e.db(), x.car.id)?;
+            for a in attention_of(e, x, &meta, now)? {
+                items.push(Attention { car: CarRef(x.car.id), code: a.code, since_ms: a.since_ms, detail: a.detail });
+            }
         }
-    }
+        Ok(items)
+    })
+    .0?;
     paginate(
         items,
         |a| (a.since_ms.unwrap_or(0) as f64, format!("{}:{}", a.car.0, a.code)),
@@ -592,7 +642,12 @@ fn fill_page(e: &Engine, x: &FleetEntry, i: &mut CarItem, now: u64) -> QResult<(
 
 /// The car's build from everything that says something of it (no lookup: built-in tables only).
 fn vehicle_of(e: &Engine, c: &model::Car, o: &Owner) -> QResult<VehicleInfo> {
-    let can = super::vehicle::can_build(e, c)?;
+    vehicle_as(e, c, o, BuildRead::Fresh)
+}
+
+/// [`vehicle_of`] with the car's CAN build read as `read` says ([`BuildRead::Kept`]: nothing decoded or written).
+fn vehicle_as(e: &Engine, c: &model::Car, o: &Owner, read: BuildRead) -> QResult<VehicleInfo> {
+    let can = super::vehicle::can_build_as(e, c, read)?;
     vehicle_from(e, c, o, can)
 }
 
@@ -701,8 +756,14 @@ pub(crate) struct TyreRecommended {
 
 /// A car's recommended tyre pressures: what an admin typed (one alone is both axles'), else what the car sends
 /// (`can`, kPa: front and rear, both needed), else the door placard's for its build (its model, model year and
-/// wheel size all known; the build is only worked out when neither of the others is there).
-pub(crate) fn tyre_recommended(e: &Engine, car: CarId, can: [Option<f64>; 2]) -> QResult<Option<TyreRecommended>> {
+/// wheel size all known; the build is only worked out when neither of the others is there, its CAN readings as `read`
+/// says: [`BuildRead::Kept`] decodes and writes nothing).
+pub(crate) fn tyre_recommended(
+    e: &Engine,
+    car: CarId,
+    can: [Option<f64>; 2],
+    read: BuildRead,
+) -> QResult<Option<TyreRecommended>> {
     let o = owner(e, car)?;
     let typed = |k: &str| o.config.get(k).and_then(serde_json::Value::as_f64).filter(|x| x.is_finite() && *x > 0.0);
     if let (f, r) = (typed("tyre_pressure_front_kpa"), typed("tyre_pressure_rear_kpa"))
@@ -730,7 +791,7 @@ pub(crate) fn tyre_recommended(e: &Engine, car: CarId, can: [Option<f64>; 2]) ->
         }));
     }
     let c = car_of(e, car)?;
-    let v = vehicle_of(e, &c, &o)?;
+    let v = vehicle_as(e, &c, &o, read)?;
     Ok(model::vehicle::placard_pressure(&v).map(|p| TyreRecommended {
         front_kpa: p.front_kpa,
         rear_kpa: p.rear_kpa,

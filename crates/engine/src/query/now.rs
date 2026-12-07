@@ -449,10 +449,24 @@ impl TyresJudged {
 
 /// The tyres of a Now's sample judged against the car's recommended pressures (typed, else the car's, else the door
 /// placard's); `None` when none is known. The pressures are taken as in wheel order only when the input said so
-/// (`extra.tires_mapped`): a Now kept before it was noted is not mapped.
-pub(crate) fn tyres_judged(e: &Engine, car: CarId, s: &Sample) -> QResult<Option<TyresJudged>> {
+/// (`extra.tires_mapped`): a Now kept before it was noted is not mapped. The placard's are for the car's build read as
+/// `read` says ([`BuildRead::Kept`] for the lists over the cars: nothing decoded or written; these only judge, so a
+/// sample with no tyre pressure is `None` at once there, no build read). A car's Now shows the recommended pressures
+/// whether or not a tyre is read ([`BuildRead::Fresh`]).
+///
+/// [`BuildRead::Kept`]: super::vehicle::BuildRead::Kept
+/// [`BuildRead::Fresh`]: super::vehicle::BuildRead::Fresh
+pub(crate) fn tyres_judged(
+    e: &Engine,
+    car: CarId,
+    s: &Sample,
+    read: super::vehicle::BuildRead,
+) -> QResult<Option<TyresJudged>> {
+    if read == super::vehicle::BuildRead::Kept && s.tpms_bar.iter().all(Option::is_none) {
+        return Ok(None);
+    }
     let can = [s.extra.tire_recommended_front_bar, s.extra.tire_recommended_rear_bar].map(kpa);
-    let Some(rec) = super::fleet::tyre_recommended(e, car, can)? else { return Ok(None) };
+    let Some(rec) = super::fleet::tyre_recommended(e, car, can, read)? else { return Ok(None) };
     let kpa = s.tpms_bar.map(kpa);
     let mapped = s.extra.tires_mapped == Some(true);
     let recommended = [Some(rec.front_kpa), Some(rec.rear_kpa)];
@@ -655,7 +669,7 @@ pub fn published_now(e: &Engine, car: CarId) -> QResult<Option<Now>> {
     }
     n.off_can = Box::new(off_can_now(e, car, now_ms())?);
     // the tyre warning as the Now gives it: against the typed, the car's or the placard's pressures
-    if let Some(t) = tyres_judged(e, car, &n.sample).ok().flatten()
+    if let Some(t) = tyres_judged(e, car, &n.sample, super::vehicle::BuildRead::Fresh).ok().flatten()
         && t.low.is_some()
     {
         n.sample.extra.tire_low = t.low;
@@ -1366,7 +1380,7 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
     // card and the flags never disagree)
     let reasons = if wakes_in(state) { wake_reasons(&s.extra, m, charging) } else { Vec::new() };
     let est_range = estimated_range_km(e, car, &s, at)?;
-    let tyres = tyres_judged(e, car, &s)?;
+    let tyres = tyres_judged(e, car, &s, super::vehicle::BuildRead::Fresh)?;
     let recommended = |kpa: f64, field: &str| {
         let src = tyres.as_ref().map(|t| t.recommended.source);
         match src {

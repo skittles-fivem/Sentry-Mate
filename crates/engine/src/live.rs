@@ -619,6 +619,34 @@ fn doing_of(s: &Sample, gear: Option<model::Gear>, charging: Option<bool>) -> Op
 }
 
 impl Live {
+    /// A read of the car's store (`f`) made outside [`Engine::live_read`], with nothing kept of it: on a thread that
+    /// makes a Now or a page that must not wait long ([`live_reads`]), it waits for other work that holds the store as
+    /// such a read does ([`Maker`]; the store then counting as held as there), and is `None` when that work holds it
+    /// past the wait (the caller stands in for it with what it has: [`crate::Inner::car_zone`]'s zone last found).
+    /// Elsewhere `f` as it is.
+    pub(crate) fn read_unless_held<T>(&self, car: CarId, f: impl FnOnce() -> T) -> Option<T> {
+        let Some(maker) = LIVE_READS.get() else { return Some(f()) };
+        let now = std::time::Instant::now();
+        let tick_held = maker == Maker::Tick && lock(&self.tick_held).get(&car).is_some_and(|u| *u > now);
+        let held = KEPT_USED.get() || tick_held || lock(&self.store_held).get(&car).is_some_and(|u| *u > now);
+        let (full, short) = maker.waits();
+        let (r, busy) = db::waiting_at_most(if held { short } else { full }, f);
+        if !busy {
+            return Some(r);
+        }
+        match maker {
+            Maker::Now if !held => {
+                lock(&self.store_held).insert(car, std::time::Instant::now() + KEPT_SENT_AGAIN);
+            }
+            Maker::Tick if !held => {
+                lock(&self.tick_held).insert(car, std::time::Instant::now() + TICK_HELD);
+            }
+            Maker::Now | Maker::Tick => {}
+        }
+        KEPT_USED.set(true);
+        None
+    }
+
     /// What the car's lane decoded of the log, when it was decoded with this DBC set and GPS layout
     /// ([`Engine::live_keep_lane_read`]).
     fn take_lane_read(&self, name: &str, profile: &str, gps: Option<&model::gps::GpsLayout>) -> Option<LaneRead> {
