@@ -66,6 +66,9 @@ impl EngineRun {
             engine.set_tokens(t);
         }
         if !run {
+            // (nothing of its own builds a car's Now either: a Now built brings the car's build up to date, decoding
+            // a day whose logs changed and writing its record)
+            engine.set_moved_away();
             return Ok(EngineRun {
                 engine,
                 rt: None,

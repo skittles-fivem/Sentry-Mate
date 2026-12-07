@@ -591,7 +591,9 @@ fn copy_dir(from: &Path, to: &Path) {
 
 /// On a server whose data moved away, what runs by itself writes nothing and connects nowhere: the upkeep (the
 /// accounts' "last seen", the connections overview), the flush on a stop, the invoices' audit, the live figures,
-/// the full rebuild's watch, the imported rows' check and the MQTT publisher (which ends at once).
+/// the full rebuild's watch, the imported rows' check, the MQTT publisher (which ends at once), and the start's
+/// reading of the cars' stored Nows for the streams that open (the forwarding's, which reads none there: a car's Now
+/// built brings its build up to date, decoding days and writing their records).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn on_a_moved_server_nothing_that_runs_by_itself_writes() {
     let dir = tempfile::tempdir().unwrap();
@@ -600,6 +602,29 @@ async fn on_a_moved_server_nothing_that_runs_by_itself_writes() {
     let (bport, seen) = broker().await;
     old_data(&data, &keys, proxy, bport, ingest::store::now_ms()).await;
     let v = Arc::new(Vault::open(&data, &keys).unwrap());
+    // the server ran before its move: its car made and its logs decoded; its stop came after the day's newest log was
+    // recorded and before the car's build was brought up to date with it (the build's records of the days, kept as
+    // worked out from the day's logs, are gone: a Now built now decodes the day again and writes its record)
+    {
+        let store = Store::new(can_dir(&data), v.clone());
+        let mut run = site::EngineRun::open(&data, v.clone(), store, None, true).unwrap();
+        let t = Instant::now();
+        loop {
+            let s = run.engine.stats();
+            if !run.engine.db().car_ids().unwrap().is_empty() && s.logs_decoded > 0 && s.queued == 0 {
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(120), "the first start never decoded the logs: {s:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if let Some(l) = run.stop(Duration::from_secs(60)).await {
+            l.wait("test").await;
+        }
+        let kv = run.engine.db().kv();
+        for k in kv.keys("vehicle").unwrap().into_iter().filter(|k| k.contains("/day/")) {
+            kv.delete("vehicle", &k).unwrap();
+        }
+    }
     moving::old::mark_moved_for_tests(&data, &v, "192.0.2.30", true).unwrap();
     let id = Identity::load_or_create(&tls_dir(&data), &[], &v).unwrap();
     let (d, v2, fp) = (data.clone(), v.clone(), id.fingerprint());
@@ -646,6 +671,13 @@ async fn on_a_moved_server_nothing_that_runs_by_itself_writes() {
     ] {
         tokio::time::timeout(Duration::from_secs(10), t).await.expect("it ends at once").unwrap();
     }
+    // the reading of the stored Nows, waited for to its end (the forwarding starts one of its own as the server does)
+    let forward = site::forward(&engine.engine, app.events.clone());
+    let e = engine.engine.clone();
+    let read = tokio::task::spawn_blocking(move || e.seed_latest_nows().unwrap().join().unwrap()).await.unwrap();
+    assert_eq!(read, 0, "a moved server read its cars' stored Nows");
+    assert!(forward.finish(Duration::from_secs(10)).await, "the forwarding finished");
+    assert!(engine.engine.latest_nows().0.is_empty(), "no Now made on a moved server");
     assert_eq!(snapshot(&data), before, "a moved server wrote to its data folder");
     assert!(seen.lock().unwrap().is_empty(), "a moved server connected to the MQTT broker");
     assert!(proxied.lock().unwrap().is_empty());

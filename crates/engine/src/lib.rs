@@ -486,6 +486,9 @@ pub(crate) struct Inner {
     /// The start's quick hand-off sent (and kept, [`Engine::latest_nows`]) each car's stored Now, or ended without
     /// ([`Engine::lane_hand_fresh`]): [`Engine::seed_latest_nows`] reads only the cars it left.
     pub(crate) fresh_sent: std::sync::atomic::AtomicBool,
+    /// The engine of a server whose data moved away ([`Engine::set_moved_away`]): nothing of its own reads a car's Now
+    /// (a Now built brings the car's build up to date, which decodes and writes).
+    moved_away: std::sync::atomic::AtomicBool,
     /// What the API inputs told of each car and the background has not taken yet ([`tesla_in::Told`]): their data,
     /// in the order it came, taken all at once by the car's one queued [`Work::ApiData`] once it holds the car's lock,
     /// so data sent twice for the same second (a stream's second so far, then the whole second) is stored in that
@@ -1022,6 +1025,7 @@ impl Engine {
                 look_pass_held: std::sync::atomic::AtomicBool::new(false),
                 keys_pass_held: std::sync::atomic::AtomicBool::new(false),
                 fresh_sent: std::sync::atomic::AtomicBool::new(false),
+                moved_away: std::sync::atomic::AtomicBool::new(false),
                 api_told: Mutex::new(HashMap::new()),
                 job_log_pause_ms: AtomicU64::new(0),
                 wheel_look_back: Mutex::new(std::collections::HashSet::new()),
@@ -1303,6 +1307,19 @@ impl Engine {
         self.inner.events.subscribe()
     }
 
+    /// Marks this the engine of a server whose data moved away, before its forwarding or any page is there (it is
+    /// never started, [`Engine::start`]): it writes nothing to the data folder, so nothing of its own builds a car's
+    /// Now ([`Engine::seed_latest_nows`] reads none, [`Engine::send_now`] makes none), as a Now built brings the car's
+    /// build up to date, which decodes and writes.
+    pub fn set_moved_away(&self) {
+        self.inner.moved_away.store(true, Ordering::SeqCst);
+    }
+
+    /// [`Engine::set_moved_away`] was called.
+    pub fn is_moved_away(&self) -> bool {
+        self.inner.moved_away.load(Ordering::SeqCst)
+    }
+
     /// The rebuild jobs' progress ([`Event::Job`]) from now on: a broadcast of its own, apart from
     /// [`Engine::subscribe`]'s.
     pub fn subscribe_jobs(&self) -> broadcast::Receiver<Event> {
@@ -1337,14 +1354,19 @@ impl Engine {
     /// the cars that left, never a car twice at the start. A car it fills in has the change of its state word timed as
     /// a sent Now's ([`Engine::emit`]): a car that goes to sleep later is sent asleep, its kept Now with it. A car whose
     /// read failed leaves the reading not complete (the next start reads it again).
+    ///
+    /// On the engine of a server whose data moved away ([`Engine::set_moved_away`]) it reads no car and is not
+    /// complete: a car's Now built brings its build up to date (a day whose logs changed since is decoded again and its
+    /// record written), and that server writes nothing to its data folder.
     pub fn seed_latest_nows(&self) -> std::io::Result<std::thread::JoinHandle<usize>> {
         /// How long the reading of the stored Nows waits for the start's quick hand-off at most.
         const SEED_WAITS_FOR_START: std::time::Duration = std::time::Duration::from_secs(60);
         let weak = Arc::downgrade(&self.inner);
-        let cars = self.inner.db.car_ids().unwrap_or_default();
+        let moved = self.is_moved_away();
+        let cars = if moved { Vec::new() } else { self.inner.db.car_ids().unwrap_or_default() };
         std::thread::Builder::new().name("latest-nows".into()).spawn(move || {
             let mut n = 0;
-            let mut all = true;
+            let mut all = !moved;
             let began = std::time::Instant::now();
             loop {
                 let Some(inner) = weak.upgrade() else { return 0 };
@@ -1436,6 +1458,10 @@ impl Engine {
     /// for the streams that open later, its state word's next change timed as a sent one's. The start's quick hand-off
     /// sends so (the server's forwarding listens only once the web side is up), and the change of a state word timed.
     pub(crate) fn send_now_kept(&self, car: CarId) {
+        // (a server whose data moved away writes nothing: no Now built, [`Engine::set_moved_away`])
+        if self.is_moved_away() {
+            return;
+        }
         {
             let mut m = lock(&self.inner.now_sent);
             if let Some(n) = m.get_mut(&car).filter(|n| n.rebuilding > 0) {
@@ -3661,6 +3687,20 @@ mod latest_now_tests {
         assert!(e.latest_nows().0.is_empty(), "a plain send with no one listening makes nothing");
         e.lane_hand_fresh(&cars);
         assert_eq!(kept(&e), (vec![(cars[0], 1), (cars[1], 2)], false), "each car's, sent and kept");
+    }
+
+    /// The engine of a server whose data moved away builds no car's Now of its own (a Now built may decode and write):
+    /// the reading of the stored Nows reads none and is not complete, and a send, even the start's kept one, makes
+    /// none.
+    #[test]
+    fn a_moved_away_engine_builds_no_now_of_its_own() {
+        let (e, cars, _dir) = engine(2, 64);
+        e.set_moved_away();
+        let _rx = e.subscribe();
+        assert_eq!(e.seed_latest_nows().unwrap().join().unwrap(), 0, "no car read");
+        e.send_now(cars[0]);
+        e.lane_hand_fresh(&cars);
+        assert_eq!(kept(&e), (vec![], false), "none made, and the reading not complete");
     }
 
     /// The reading of the stored Nows is a writer while it reads a car (a read may write the car list): a stop
