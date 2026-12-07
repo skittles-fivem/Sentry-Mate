@@ -465,6 +465,8 @@ pub struct Shared {
     pub full: FullSeen,
     pub mqtt: BTreeMap<String, u64>,
     pub notes: VecDeque<String>,
+    /// The lists probe's timed reads of the list of cars and the attention list ([`crate::lists`]).
+    pub lists: Vec<crate::lists::Probe>,
 }
 
 pub type S = Arc<Mutex<Shared>>;

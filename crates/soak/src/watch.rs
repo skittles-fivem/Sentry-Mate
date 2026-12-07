@@ -29,10 +29,10 @@ const CAPTURES_AT_ONCE: usize = 16;
 const READS_PER_CAPTURE: usize = 4;
 /// The server's connections from one client address at most (`web::server::MAX_PER_ADDRESS`; the soak does not build
 /// the web crate: a test reads it from the server's source). It drops a connection beyond without a word.
-const SERVER_MAX_PER_ADDRESS: usize = 32;
+pub(crate) const SERVER_MAX_PER_ADDRESS: usize = 32;
 /// Capture slot `n`'s reads come from 127.0.0.<this + n> (the server is on loopback): 16 captures of 4 reads each
 /// from one address were over the server's limit, and the reads beyond it were reset, not answered.
-const CAPTURE_SRC_BASE: u8 = 10;
+pub(crate) const CAPTURE_SRC_BASE: u8 = 10;
 // (one slot on each address, [`Slots`]: an address has a capture's reads at most, under the server's limit while
 // neither changes)
 const _: () = assert!(READS_PER_CAPTURE <= SERVER_MAX_PER_ADDRESS);

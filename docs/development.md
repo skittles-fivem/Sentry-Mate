@@ -281,11 +281,19 @@ its own page), then:
   30 s for its slot is late: a repeat is left out (the next minute's comes), a stall's first is taken all the same,
   marked `late` with `waited_for_slot_ms`. `report.json`'s `summary.captures` counts them (`late`, `late_left_out`,
   `ended_left_out`, `server_down`), and each minute's line the late ones.
+- the lists probe reads the list of cars (`GET /api/v1/cars?limit=50`, the Cars page's first page) and the attention
+  list (`GET /api/v1/fleet/attention`) every 10 s, one read at a time from an address of its own (127.0.0.3, its own
+  session), from the history's settle on (a backlog of logs once left these lists unanswered for over a minute). Each
+  minute's p50, p99 and max go to `summary.log` (`lists ...` lines) and the whole run's to `report.json` (`lists`, by
+  path and by minute; `summary.lists_ms`). A read over 2 s, unanswered or not `2xx` fails the run (exit 3) unless it
+  overlapped a restart's window (from its start until `--restart-grace-secs` after the server listened again) or a
+  host freeze.
 
 It prints a summary a minute and writes `report.json`; it exits 1 when a car stalled outside a restart's grace
 (`--restart-grace-secs`) and outside a host freeze (a watcher tick over 5 s, with 30 s of lead; see `report.json`'s
 `host_freezes`), 3 when none did but another check failed, for example: the run measured too little (too few logs
 taken, too little full-rebuild work, the history not digested when it began), a car went too long with no log taken,
+the list of cars or the attention list was slow (the lists probe above),
 the car back from days away (`--return-after-mins`) was not digested, a restart was too slow or needed the kill, a
 stall a restart excuses whose log the server took before it listened again ended only after its car's next log was due
 (the first due after that log and 5 s, the threshold, or more after the server listened again from the restart that left

@@ -32,7 +32,9 @@
 //! - with `--return-after-mins N`, one more car comes back from days away N minutes into the run: its bridge sends
 //!   its `--history-days` of logs all at once while every other car is measured, and the report says how long the
 //!   server took to digest them (`returning_car`; see `returning`);
-//! - with `--browser`, headless Chromium has the Overview of a few cars open and the page's drawing is measured too.
+//! - with `--browser`, headless Chromium has the Overview of a few cars open and the page's drawing is measured too;
+//! - the lists probe times the list of cars (`/api/v1/cars?limit=50`) and the attention list every 10 s from an
+//!   address of its own, from the history's settle on (see `lists`): each minute's p50, p99 and max in `summary.log`.
 //!
 //! A summary is printed every minute; `report.json` is written at the end. The exit code is 1 when a stall counts
 //! (one a restart does not excuse: see `state::Stall::excused`), 3 when a check failed (a car with fewer than
@@ -40,7 +42,8 @@
 //! ended well, the connections page behind a car's uploads (outside a kill's grace when that kill began after the
 //! upload; a graceful restart saves the contacts as it stops and excuses nothing: see `state::overview_behind`), no
 //! full rebuild working for `--min-full-rebuild-mins`, a restart longer than `--restart-max-secs` or a SIGTERM that
-//! needed the kill, an exception in a watched page, a run that began before the server digested the history), 2 when
+//! needed the kill, an exception in a watched page, a run that began before the server digested the history, a read
+//! of the lists probe over 2 s, unanswered or failed outside a restart's window or a host freeze), 2 when
 //! the run itself failed, 0 otherwise. The same `--seed` makes the same cars, logs and chaos choices (the timing
 //! is the machine's), so a stall can be played again.
 //!
@@ -50,6 +53,7 @@ mod browser;
 mod chaos;
 mod feed;
 mod http;
+mod lists;
 mod live;
 mod mqtt;
 mod returning;
@@ -470,6 +474,10 @@ async fn run(o: Opts) -> Res<u8> {
             took as f64 / 1000.0
         ));
     }
+    // the lists probe: the list of cars and the attention list timed every 10 s from an address of its own (its own
+    // session, unpaced), from the history's settle on (a backlog of logs once left them unanswered for a minute)
+    let lists_web = Arc::new(http::Web::new(tls.clone(), web_port, name, password, 1000.0).with_source(lists::SOURCE));
+    tasks.spawn(lists::run(lists_web, s.clone(), out.join("summary.log"), stop.clone()));
     let settle = settle(&capture_web, Duration::from_secs(o.settle_mins * 60), o.cars, "the history", true).await;
 
     let live_from_ms = now_ms();
@@ -957,6 +965,9 @@ fn final_report(
         // an import refused as another held the server's one import slot: one left behind (the chaos runs one at a
         // time), whatever else ended well
         failures.extend(sh.leaked_imports());
+        // a list of the cars or the attention list slow (over 2 s), unanswered or failed outside a restart's window
+        let (lists, lists_failed) = lists::report(&sh.lists, &sh.restarts, &sh.freezes, &rules);
+        failures.extend(lists_failed);
         if sh.overview_behind > 0 {
             failures.push(format!("the connections page was behind a car's uploads {} times", sh.overview_behind));
         }
@@ -999,6 +1010,7 @@ fn final_report(
                               "phases_min": sh.full.phases_ms.iter().map(|(k, v)| (k.clone(), json!(*v as f64 / 60_000.0))).collect::<serde_json::Map<String, Value>>(),
                               "runs_seen": sh.full.runs_seen.len() },
             "mqtt": sh.mqtt,
+            "lists_ms": lists["paths"],
             "web_requests": web.requests.load(Ordering::Relaxed), "web_throttled": web.throttled.load(Ordering::Relaxed),
             "signed_in_again": web.signed_in_again.load(Ordering::Relaxed),
         });
@@ -1014,6 +1026,7 @@ fn final_report(
             "restarts": restarts_json,
             "final_stop": { "ms": run.final_stop_ms, "needed_kill": run.final_stop_needed_kill },
             "returning_car": sh.returning,
+            "lists": lists,
             "stream": { "connects": sh.sse.connects, "drops": sh.sse.drops, "silent_drops": sh.sse.silent_drops,
                         "refused": sh.sse.refused.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<String, Value>>(),
                         "events": sh.sse.events, "now_events": sh.sse.now_events, "rest_nows": sh.sse.rest_nows,
