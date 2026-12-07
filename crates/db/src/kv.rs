@@ -33,6 +33,15 @@
 //! place, and only then are the records' own files removed. A crash at any point leaves every record readable: from
 //! its own file, or from a bundle that holds the same bytes. Splitting further writes all the new bundles first,
 //! then `bundles` (the switch), then removes the old ones.
+//!
+//! # Observers
+//!
+//! What keeps values of the store in memory (the engine's lists) is told of every write and delete of a key
+//! ([`Kv::observe`], [`KvObserver`]), while the key's write lock is still held: it learns of the writes of one key in
+//! the order the disk took them. A writer may give a note with its value ([`Kv::put_noted`]: what the value is, in the
+//! writer's own words, made before the write), so the observer need not read or parse anything. A write that failed is
+//! told as [`Wrote::Unsure`]: the key may read as before or as written. A compaction is not told of: it never changes
+//! what a key reads as.
 
 use crate::codec;
 use crate::error::{Error, Result};
@@ -98,6 +107,32 @@ struct Bundles {
     tick: u64,
 }
 
+/// What a write of a key did, as told to the store's observers ([`Kv::observe`]).
+pub enum Wrote<'a> {
+    /// The value is on disk (synced and renamed into place); `Some`: the note its writer gave ([`Kv::put_noted`]).
+    Put(Option<&'a (dyn std::any::Any + Send + Sync)>),
+    /// The key is gone.
+    Deleted,
+    /// The write failed somewhere on the way: the key may read as it did before or as written.
+    Unsure,
+}
+
+/// Told of every write and delete of a key of the store ([`Kv::observe`]), under the key's write lock: it must not
+/// read or write the store, nor wait for anything that may (a lock of its own, held for a moment, at most).
+pub trait KvObserver: Send + Sync {
+    fn wrote(&self, ns: &str, key: &str, w: Wrote<'_>);
+}
+
+/// Called after each write of a key, before its observers are told, the key's write lock held (tests).
+pub type AfterWrite = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+/// Who is told of the store's writes ([`Kv::observe`]).
+#[derive(Default)]
+struct Watch {
+    observers: Vec<std::sync::Weak<dyn KvObserver>>,
+    after_write: Option<AfterWrite>,
+}
+
 /// A record's own file, read.
 enum Loose {
     Value(Vec<u8>),
@@ -121,6 +156,9 @@ pub struct Kv {
     bundles: Mutex<Bundles>,
     /// Reads of a key so far ([`Kv::reads`]).
     reads: std::sync::atomic::AtomicU64,
+    /// Who is told of each write ([`Kv::observe`]), and whether anyone is (so writers make no notes for no one).
+    watch: RwLock<Watch>,
+    watched: std::sync::atomic::AtomicBool,
 }
 
 fn text(r: &mut Reader<'_>) -> Result<String> {
@@ -191,6 +229,60 @@ impl Kv {
             compacting: Mutex::new(()),
             bundles: Mutex::default(),
             reads: std::sync::atomic::AtomicU64::new(0),
+            watch: RwLock::default(),
+            watched: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Tells `o` of every write and delete of a key from now on, while it lives ([`KvObserver`]). A store opened
+    /// again (another `Db` of the same folder, a shadow) has observers of its own.
+    pub fn observe(&self, o: std::sync::Weak<dyn KvObserver>) {
+        let mut w = self.watch.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        w.observers.retain(|x| x.strong_count() > 0);
+        w.observers.push(o);
+        self.watched.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether anything observes this store's writes ([`Kv::observe`]): a writer makes a note only then.
+    pub fn observed(&self) -> bool {
+        self.watched.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Sets what is called after each write of a key, before its observers are told, the key's write lock held
+    /// (tests: a writer stopped between its write and its note).
+    #[doc(hidden)]
+    pub fn after_write_for_tests(&self, hook: Option<AfterWrite>) {
+        self.watch.write().unwrap_or_else(std::sync::PoisonError::into_inner).after_write = hook;
+    }
+
+    /// Whether a write of `key` holds the key's write lock now (tests).
+    #[doc(hidden)]
+    pub fn write_locked_for_tests(&self, ns: &str, key: &str) -> Result<bool> {
+        let (_, _, stripe) = self.file(ns, key)?;
+        Ok(matches!(self.stripes[stripe].try_lock(), Err(std::sync::TryLockError::WouldBlock)))
+    }
+
+    /// Tells the observers what a write of `key` did, its write lock held (they learn of one key's writes in the
+    /// order the disk took them).
+    fn tell(&self, ns: &str, key: &str, w: Wrote<'_>) {
+        if !self.observed() {
+            return;
+        }
+        // (taken out of the lock first: a hook that waits never holds up an observer being added)
+        let (hook, observers): (Option<AfterWrite>, Vec<Arc<dyn KvObserver>>) = {
+            let g = self.watch.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (g.after_write.clone(), g.observers.iter().filter_map(std::sync::Weak::upgrade).collect())
+        };
+        if let Some(h) = hook {
+            h(ns, key);
+        }
+        for o in observers {
+            let w = match &w {
+                Wrote::Put(n) => Wrote::Put(*n),
+                Wrote::Deleted => Wrote::Deleted,
+                Wrote::Unsure => Wrote::Unsure,
+            };
+            o.wrote(ns, key, w);
         }
     }
 
@@ -399,6 +491,28 @@ impl Kv {
     /// [`Kv::put`], and how long it waited for the store's own locks (a compaction taking records into a bundle, a
     /// write of a key that shares its stripe), the rest of its time being the write.
     pub fn put_waited(&self, ns: &str, key: &str, value: &[u8]) -> Result<std::time::Duration> {
+        self.put_with(ns, key, value, None)
+    }
+
+    /// [`Kv::put_waited`] with a note for the store's observers ([`Kv::observe`]): what the value is, in the writer's
+    /// own words, made before the write (an observer neither reads nor parses the value).
+    pub fn put_noted(
+        &self,
+        ns: &str,
+        key: &str,
+        value: &[u8],
+        note: &(dyn std::any::Any + Send + Sync),
+    ) -> Result<std::time::Duration> {
+        self.put_with(ns, key, value, Some(note))
+    }
+
+    fn put_with(
+        &self,
+        ns: &str,
+        key: &str,
+        value: &[u8],
+        note: Option<&(dyn std::any::Any + Send + Sync)>,
+    ) -> Result<std::time::Duration> {
         if value.len() > MAX_VALUE {
             return Err(Error::invalid(format!("a value can be at most {MAX_VALUE} bytes")));
         }
@@ -412,7 +526,10 @@ impl Kv {
         let _shared = self.gate.read().map_err(|_| Error::invalid("kv lock"))?;
         let _one = self.stripes[stripe].lock().map_err(|_| Error::invalid("kv lock"))?;
         let waited = t.elapsed();
-        self.ctx.write_atomic(&file, &b)?;
+        let r = self.ctx.write_atomic(&file, &b);
+        // (a failure may come after the rename: what the key reads as is not known)
+        self.tell(ns, key, if r.is_ok() { Wrote::Put(note) } else { Wrote::Unsure });
+        r?;
         Ok(waited)
     }
 
@@ -444,7 +561,9 @@ impl Kv {
         b.extend_from_slice(value);
         let _shared = self.gate.read().map_err(|_| Error::invalid("kv lock"))?;
         let _one = self.stripes[stripe].lock().map_err(|_| Error::invalid("kv lock"))?;
-        self.ctx.write_atomic(&file, &b)
+        let r = self.ctx.write_atomic(&file, &b);
+        self.tell(ns, key, Wrote::Unsure);
+        r
     }
 
     /// Whether there was such a key.
@@ -459,24 +578,30 @@ impl Kv {
         let _shared = self.gate.read().map_err(|_| Error::invalid("kv lock"))?;
         let _one = self.stripes[stripe].lock().map_err(|_| Error::invalid("kv lock"))?;
         let waited = t.elapsed();
-        let own = self.loose(&file, ns, key)?;
-        let bundled = self.bundled(file.parent().unwrap_or(&self.dir), &hash, ns, key)?.is_some();
+        let r = self.delete_locked(&file, &hash, ns, key);
+        self.tell(ns, key, if r.is_ok() { Wrote::Deleted } else { Wrote::Unsure });
+        Ok((r?, waited))
+    }
+
+    /// [`Kv::delete_waited`] once the key's write lock is held.
+    fn delete_locked(&self, file: &Path, hash: &str, ns: &str, key: &str) -> Result<bool> {
+        let own = self.loose(file, ns, key)?;
+        let bundled = self.bundled(file.parent().unwrap_or(&self.dir), hash, ns, key)?.is_some();
         if bundled {
             // the bundle still holds it: a file that says it is gone, until the next compaction
             if !matches!(own, Some(Loose::Deleted)) {
                 let mut b = Kv::record(ns, key);
                 b.push(DELETED);
-                self.ctx.write_atomic(&file, &b)?;
+                self.ctx.write_atomic(file, &b)?;
             }
         } else {
-            remove_if_exists(&file)?;
+            remove_if_exists(file)?;
         }
-        let was = match own {
+        Ok(match own {
             Some(Loose::Value(_)) => true,
             Some(Loose::Deleted) => false,
             None => bundled,
-        };
-        Ok((was, waited))
+        })
     }
 
     /// The namespace's bundle files of the split in use.

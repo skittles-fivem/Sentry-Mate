@@ -401,6 +401,28 @@ pub(crate) fn put<T: Serialize>(db: &Db, ns: &str, key: &str, v: &T) -> Result<(
     put_waited(db, ns, key, v).map(drop)
 }
 
+/// [`put`] with a note for the lists' digest ([`crate::digest`]), made only when something observes the store.
+pub(crate) fn put_noted<T: Serialize>(
+    db: &Db,
+    ns: &str,
+    key: &str,
+    v: &T,
+    note: impl FnOnce() -> crate::digest::Note,
+) -> Result<()> {
+    let b = serde_json::to_vec(v).map_err(|e| crate::Error::Damaged(format!("{key}: {e}")))?;
+    if db.kv().observed() {
+        db.kv().put_noted(ns, key, &b, &note())?;
+    } else {
+        db.kv().put_waited(ns, key, &b)?;
+    }
+    Ok(())
+}
+
+/// The note of a car's meta record for the lists' digest.
+fn meta_note(m: &CarMeta) -> crate::digest::Note {
+    crate::digest::Note::Meta(std::sync::Arc::new(m.clone()))
+}
+
 /// [`put`], and how long it waited for the store's own locks ([`db::Kv::put_waited`]).
 fn put_waited<T: Serialize>(db: &Db, ns: &str, key: &str, v: &T) -> Result<std::time::Duration> {
     let b = serde_json::to_vec(v).map_err(|e| crate::Error::Damaged(format!("{key}: {e}")))?;
@@ -419,6 +441,12 @@ pub(crate) fn meta(db: &Db, car: CarId) -> Result<CarMeta> {
     Ok(get(db, NS, &key)?.unwrap_or_default())
 }
 
+/// A car's meta record as written, never what a hold keeps in memory before its write (the lists' digest:
+/// [`crate::digest`]).
+pub(crate) fn meta_stored(db: &Db, car: CarId) -> Result<CarMeta> {
+    Ok(get(db, NS, &car_key(car))?.unwrap_or_default())
+}
+
 /// A car's meta record (for readers outside the engine, such as the connections overview's upload counts): the
 /// defaults when the car has none yet.
 pub fn car_meta(db: &Db, car: CarId) -> Result<CarMeta> {
@@ -435,7 +463,7 @@ pub(crate) fn put_meta(db: &Db, car: CarId, m: &CarMeta) -> Result<()> {
     if held_put(db, &car_key(car), Some(std::sync::Arc::new(m.clone()))) {
         return Ok(());
     }
-    put(db, NS, &car_key(car), m)
+    put_noted(db, NS, &car_key(car), m, || meta_note(m))
 }
 
 pub(crate) fn day(db: &Db, car: CarId, d: u32) -> Result<DayRec> {
@@ -528,6 +556,17 @@ static DAY_CACHE: std::sync::Mutex<DayCache> =
 /// [`day`] to read from only (not copied).
 pub(crate) fn day_shared(db: &Db, car: CarId, d: u32) -> Result<std::sync::Arc<DayRec>> {
     day_stored(db, car, d)?.read(db)
+}
+
+/// A day's record of the car as written, never what a hold keeps in memory before its write (the lists' digest:
+/// [`crate::digest`]).
+pub(crate) fn day_written(db: &Db, car: CarId, d: u32) -> Result<std::sync::Arc<DayRec>> {
+    let key = format!("car/{car}/day/{d}");
+    let is = match db.kv().get(NS, &key)? {
+        Some(bytes) => Stored::Bytes(bytes),
+        None => Stored::Absent,
+    };
+    DayStored { key, is }.read(db)
 }
 
 /// A day's record as stored, its bytes read from the db but not yet read into a [`DayRec`] ([`day_stored`]).
@@ -654,7 +693,13 @@ fn write_day(db: &Db, key: &str, rec: &DayRec) -> Result<()> {
         return Ok(());
     }
     let bytes = serde_json::to_vec(rec).map_err(|e| crate::Error::Damaged(format!("{key}: {e}")))?;
-    db.kv().put(NS, &key, &bytes)?;
+    // (the lists' digest keeps the day's newest judged log, worked out here rather than read back)
+    if db.kv().observed() {
+        let note = crate::digest::Note::Day(crate::query::fleet::judged_of(rec));
+        db.kv().put_noted(NS, &key, &bytes, &note)?;
+    } else {
+        db.kv().put(NS, &key, &bytes)?;
+    }
     // the record as written is what reading these bytes gives (`a_day_record_reads_back_as_it_was_written`): kept,
     // so the next read of the day (the log's window, the next log) does not read it into a DayRec again
     let rec = std::sync::Arc::new(rec.clone());
@@ -725,7 +770,7 @@ impl Holdable for CarMeta {
     const RANK: u8 = 3;
     fn write(db: &Db, key: &str, v: Option<&Self>) -> Result<()> {
         match v {
-            Some(m) => put(db, NS, key, m),
+            Some(m) => put_noted(db, NS, key, m, || meta_note(m)),
             None => db.kv().delete(NS, key).map(|_| ()).map_err(Into::into),
         }
     }
@@ -874,7 +919,7 @@ impl Hold {
             todo.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
             for (key, _, v, write) in &todo {
                 #[cfg(test)]
-                if let Some(hook) = *BEFORE_WRITE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                if let Some(hook) = BEFORE_WRITE.get() {
                     hook(&self.db, key);
                 }
                 if !written_through(key) {
@@ -946,12 +991,16 @@ fn written_through(key: &str) -> bool {
     key.ends_with("/now_at") || key.ends_with("/now_from")
 }
 
-/// Called by [`Hold::write`] before each record it writes (tests: a live write that comes in between).
 #[cfg(test)]
-static BEFORE_WRITE: std::sync::Mutex<Option<BeforeWrite>> = std::sync::Mutex::new(None);
+thread_local! {
+    /// Called by [`Hold::write`] before each record it writes (tests: a live write that comes in between). One
+    /// thread's own, as the hold's write runs on the thread that asks it: tests that run side by side never call each
+    /// other's.
+    pub(crate) static BEFORE_WRITE: std::cell::Cell<Option<BeforeWrite>> = const { std::cell::Cell::new(None) };
+}
 
 #[cfg(test)]
-type BeforeWrite = fn(&Db, &str);
+pub(crate) type BeforeWrite = fn(&Db, &str);
 
 impl Drop for Hold {
     fn drop(&mut self) {
@@ -1710,6 +1759,10 @@ pub(crate) fn api_meta(db: &Db, car: CarId, input: model::Input) -> Result<ApiMe
 
 pub(crate) fn put_api_meta(db: &Db, car: CarId, input: model::Input, m: &ApiMetaRec) -> Result<()> {
     match api_meta_key(car, input) {
+        // (the Tesla API's build is one of what the door placard's pressures are worked out of: the lists' digest)
+        Some(k) if input == model::Input::TeslaApi => put_noted(db, NS, &k, m, || {
+            crate::digest::Note::Api(std::sync::Arc::new(crate::query::vehicle::from_api(&m.meta)))
+        }),
         Some(k) => put(db, NS, &k, m),
         None => Ok(()),
     }
@@ -2094,13 +2147,13 @@ mod tests {
         let hold = Hold::of(&db, Some(CAR));
         // (a rebuild's log, its Now held)
         put_now_at(&db, CAR, &at(1_000)).unwrap();
-        *BEFORE_WRITE.lock().unwrap() = Some(|db, key| {
+        BEFORE_WRITE.set(Some(|db, key| {
             if key == format!("car/{CAR}/now_at") && !FIRED.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 put_now_at_through(db, CAR, &BTreeMap::from([("speed".to_string(), 2_000)])).unwrap();
             }
-        });
+        }));
         hold.write().unwrap();
-        *BEFORE_WRITE.lock().unwrap() = None;
+        BEFORE_WRITE.set(None);
         assert!(FIRED.load(std::sync::atomic::Ordering::SeqCst), "the live write never came in between");
         drop(hold);
         let stored = get::<BTreeMap<String, u64>>(&db, NS, &format!("car/{CAR}/now_at")).unwrap();

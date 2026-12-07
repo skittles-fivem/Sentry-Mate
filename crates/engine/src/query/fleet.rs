@@ -11,6 +11,10 @@
 //! of a car whose Now has no position, whether a car with no upload has an import) wait no longer than a Now's do
 //! ([`crate::live::live_reads`]: what was read before, or nothing, while long work holds the store), and the loop
 //! over the cars stops at its next car once its request is gone ([`super::decoding::with_cancel`]).
+//!
+//! With the lists' digest on ([`crate::Options::list_digest`], [`crate::digest`]) the records the lists read of each
+//! car (its owner and meta records, its newest judged log, its door placard's pressures) come from memory once known,
+//! as they are on disk; a car's own pages read the store as always.
 
 use super::now::{STALE_MS, state_word};
 use super::vehicle::BuildRead;
@@ -128,14 +132,8 @@ fn last_judged(e: &Engine, car: CarId, meta: &records::CarMeta) -> QResult<Optio
         }
         same = None;
         let rec = stored.read(e.db())?;
-        let newest = rec
-            .logs
-            .iter()
-            .filter(|(_, en)| en.status != "waiting")
-            .filter_map(|(n, en)| records::name_start_ms(n).map(|t| (t, n, en)))
-            .max_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)));
-        if let Some((t, _, en)) = newest {
-            found = Some((t, en.status.clone(), en.reason.clone()));
+        if let Some(j) = judged_of(&rec) {
+            found = Some(j);
             break;
         }
     }
@@ -148,7 +146,105 @@ fn last_judged(e: &Engine, car: CarId, meta: &records::CarMeta) -> QResult<Optio
 }
 
 /// A log's start, what its check said and why ([`last_judged`]).
-type Judged = (u64, String, Option<String>);
+pub(crate) type Judged = (u64, String, Option<String>);
+
+/// The newest log of a day's record whose check has been done (not waiting): its start, what the check said and why.
+pub(crate) fn judged_of(rec: &records::DayRec) -> Option<Judged> {
+    rec.logs
+        .iter()
+        .filter(|(_, en)| en.status != "waiting")
+        .filter_map(|(n, en)| records::name_start_ms(n).map(|t| (t, n, en)))
+        .max_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)))
+        .map(|(t, _, en)| (t, en.status.clone(), en.reason.clone()))
+}
+
+/// The car's owner record as the lists read it: from the lists' digest when it is on ([`crate::digest`]), else from
+/// the store.
+fn listed_owner(e: &Engine, car: CarId) -> QResult<std::sync::Arc<Owner>> {
+    match e.list_digest() {
+        Some(d) => d.owner(car, || owner(e, car)),
+        None => Ok(std::sync::Arc::new(owner(e, car)?)),
+    }
+}
+
+/// The car's meta record as the lists read it: from the lists' digest when it is on (the record as written), else
+/// from the store (what a hold keeps, while one does).
+fn listed_meta(e: &Engine, car: CarId) -> QResult<std::sync::Arc<records::CarMeta>> {
+    match e.list_digest() {
+        Some(d) => d.meta(car, || Ok(records::meta_stored(e.db(), car)?)),
+        None => Ok(std::sync::Arc::new(records::meta(e.db(), car)?)),
+    }
+}
+
+/// [`last_judged`] as the lists read it: from the lists' digest when it is on (each day's as written).
+fn listed_last_judged(e: &Engine, car: CarId, meta: &records::CarMeta) -> QResult<Option<Judged>> {
+    match e.list_digest() {
+        Some(d) => d.last_judged(car, meta, |day| Ok(records::day_written(e.db(), car, day).map(|r| judged_of(&r))?)),
+        None => last_judged(e, car, meta),
+    }
+}
+
+/// Where a car's meta record, newest judged log and door placard's pressures are read from: by a list
+/// ([`Reads::Listed`]: through the lists' digest when it is on, the records as written), or by the car's own page
+/// ([`Reads::Stored`]: from the store as always, what a hold keeps while one does).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reads {
+    Listed,
+    Stored,
+}
+
+/// The car's meta record as `reads` says.
+fn meta_as(e: &Engine, car: CarId, reads: Reads) -> QResult<std::sync::Arc<records::CarMeta>> {
+    match reads {
+        Reads::Listed => listed_meta(e, car),
+        Reads::Stored => Ok(std::sync::Arc::new(records::meta(e.db(), car)?)),
+    }
+}
+
+/// Reads a car's records the lists read into the lists' digest, as a list would read them ([`crate::digest`]'s
+/// start): its owner and meta records, its newest judged log and its door placard's pressures.
+pub(crate) fn seed_listed(e: &Engine, car: CarId) -> QResult<()> {
+    let o = listed_owner(e, car)?;
+    let meta = listed_meta(e, car)?;
+    listed_last_judged(e, car, &meta)?;
+    tyre_recommended_of(e, car, &o, Some(&meta), [None, None], BuildRead::Kept, Reads::Listed)?;
+    Ok(())
+}
+
+/// Whether the lists' digest holds of the car what the store does (tests): its owner and meta records, each day's
+/// newest judged log, and the door placard's pressures it keeps.
+pub(crate) fn digest_agrees(e: &Engine, car: CarId) -> Result<(), String> {
+    let d = e.list_digest().ok_or("the lists' digest is off")?;
+    let s = d.snapshot(car);
+    let err = |x: QueryError| format!("{x:?}");
+    if let Some(o) = &s.owner
+        && **o != owner(e, car).map_err(err)?
+    {
+        return Err(format!("car {car}: owner {o:?}"));
+    }
+    if let Some(m) = &s.meta
+        && **m != records::meta_stored(e.db(), car).map_err(|x| x.to_string())?
+    {
+        return Err(format!("car {car}: meta {m:?}"));
+    }
+    for (day, j) in &s.judged {
+        let disk = records::day_written(e.db(), car, *day).map(|r| judged_of(&r)).map_err(|x| x.to_string())?;
+        if *j != disk {
+            return Err(format!("car {car}: day {day} judged {j:?}, on disk {disk:?}"));
+        }
+    }
+    if let Some((key, v)) = &s.placard {
+        let c = car_of(e, car).map_err(err)?;
+        let o = owner(e, car).map_err(err)?;
+        let m = records::meta_stored(e.db(), car).map_err(|x| x.to_string())?;
+        let can = super::vehicle::can_build_kept_of(e, &c, &m).map_err(err)?;
+        let disk = placard_tyres(&vehicle_from(e, &c, &o, can).map_err(err)?);
+        if *key != (c.vin.clone(), c.profile().dbc_name()) || *v != disk {
+            return Err(format!("car {car}: placard {v:?}, from the store {disk:?}"));
+        }
+    }
+    Ok(())
+}
 
 /// What [`last_judged`] gave of a car: the days it read, newest first, each with what its record was stored as
 /// (`None`: held in memory, never taken as the same again), and the newest judged log, of the last of those days
@@ -176,11 +272,19 @@ const JUDGED_KEPT: usize = 8192;
 /// recommended_kpa, source }` for the lowest, the placard's read from the car's build as kept ([`BuildRead::Kept`]:
 /// nothing decoded or written here). Not said yet: `door_open_asleep` (the Now keeps no doors).
 pub fn attention_of(e: &Engine, x: &FleetEntry, meta: &records::CarMeta, now: u64) -> QResult<Vec<Noted>> {
-    attention_with(e, x, meta, &owner(e, x.car.id)?, now)
+    attention_with(e, x, meta, &owner(e, x.car.id)?, now, Reads::Stored)
 }
 
-/// [`attention_of`] with the car's owner record `o` as read (by the list, once for the car).
-fn attention_with(e: &Engine, x: &FleetEntry, meta: &records::CarMeta, o: &Owner, now: u64) -> QResult<Vec<Noted>> {
+/// [`attention_of`] with the car's owner record `o` as read (by the list, once for the car), its other records read
+/// as `reads` says.
+fn attention_with(
+    e: &Engine,
+    x: &FleetEntry,
+    meta: &records::CarMeta,
+    o: &Owner,
+    now: u64,
+    reads: Reads,
+) -> QResult<Vec<Noted>> {
     let mut out = Vec::new();
     // a sold car is not watched any more
     if o.sold {
@@ -197,7 +301,7 @@ fn attention_with(e: &Engine, x: &FleetEntry, meta: &records::CarMeta, o: &Owner
     }
     if let Some(n) = &x.summary.now
         && let Some(t) = super::now::tyres_judged_by(&n.sample, BuildRead::Kept, |can| {
-            tyre_recommended_of(e, x.car.id, o, Some(meta), can, BuildRead::Kept)
+            tyre_recommended_of(e, x.car.id, o, Some(meta), can, BuildRead::Kept, reads)
         })?
         && let Some(i) = t.lowest_low()
     {
@@ -227,7 +331,11 @@ fn attention_with(e: &Engine, x: &FleetEntry, meta: &records::CarMeta, o: &Owner
             detail: serde_json::json!({ "last_upload_ms": meta.last_arrived_ms }),
         });
     }
-    if let Some((start, status, reason)) = last_judged(e, x.car.id, meta)?
+    let judged = match reads {
+        Reads::Listed => listed_last_judged(e, x.car.id, meta)?,
+        Reads::Stored => last_judged(e, x.car.id, meta)?,
+    };
+    if let Some((start, status, reason)) = judged
         && status == "failed"
     {
         out.push(Noted {
@@ -354,11 +462,12 @@ fn cars_of(
 ) -> QResult<List<CarItem>> {
     let mut items: Vec<CarItem> = Vec::with_capacity(all.len());
     // (each car's owner record read once: the page's cars use it again)
-    let mut owners: std::collections::HashMap<CarId, Owner> = std::collections::HashMap::with_capacity(all.len());
+    let mut owners: std::collections::HashMap<CarId, std::sync::Arc<Owner>> =
+        std::collections::HashMap::with_capacity(all.len());
     for x in all {
         next_car(e, x.car.id)?;
         let mut i = item(e, x, now);
-        let o = owner(e, x.car.id)?;
+        let o = listed_owner(e, x.car.id)?;
         typed_over(&mut i, &o);
         owners.insert(x.car.id, o);
         items.push(i);
@@ -385,7 +494,7 @@ fn cars_of(
         if let Some(x) = all.iter().find(|x| x.car.id == i.id.0)
             && let Some(o) = owners.get(&x.car.id)
         {
-            fill_page(e, x, o, i, now)?;
+            fill_page(e, x, o, i, now, Reads::Listed)?;
         }
     }
     Ok(page)
@@ -482,7 +591,7 @@ fn summary_of(e: &Engine, all: &[FleetEntry]) -> QResult<FleetSummary> {
     let mut s = FleetSummary { cars: 0, by_state: ByState::default(), stale: 0, sold: 0 };
     for x in all {
         next_car(e, x.car.id)?;
-        if owner(e, x.car.id)?.sold {
+        if listed_owner(e, x.car.id)?.sold {
             s.sold += 1;
             continue;
         }
@@ -573,8 +682,9 @@ fn attention_part(e: &Engine, part: &[FleetEntry], now: u64) -> QResult<Vec<Atte
     let mut items = Vec::new();
     for x in part {
         next_car(e, x.car.id)?;
-        let meta = records::meta(e.db(), x.car.id)?;
-        for a in attention_of(e, x, &meta, now)? {
+        let meta = listed_meta(e, x.car.id)?;
+        let o = listed_owner(e, x.car.id)?;
+        for a in attention_with(e, x, &meta, &o, now, Reads::Listed)? {
             items.push(Attention { car: CarRef(x.car.id), code: a.code, since_ms: a.since_ms, detail: a.detail });
         }
     }
@@ -703,7 +813,7 @@ impl PictureMeta {
 
 /// Where the owner's choices for a car are kept (the db's sealed key/value store), apart from the car's record that
 /// the engine also writes (its keys, its VIN).
-const NS: &str = "fleet";
+pub(crate) const NS: &str = "fleet";
 
 fn owner_key(car: CarId) -> String {
     format!("car/{car}/owner")
@@ -711,7 +821,7 @@ fn owner_key(car: CarId) -> String {
 
 /// What an admin set for a car.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-struct Owner {
+pub(crate) struct Owner {
     /// Changes made to the car (name, time zone, config): its `version` is one more.
     #[serde(default)]
     car_changes: u64,
@@ -753,17 +863,19 @@ fn owner(e: &Engine, car: CarId) -> QResult<Owner> {
 }
 
 fn put_owner(e: &Engine, car: CarId, o: &Owner) -> QResult<()> {
-    Ok(records::put(e.db(), NS, &owner_key(car), o)?)
+    let note = || crate::digest::Note::Owner(std::sync::Arc::new(o.clone()));
+    Ok(records::put_noted(e.db(), NS, &owner_key(car), o, note)?)
 }
 
 /// What the cars of one page add to their list item, from the db's small per-car records (no car store is opened,
 /// but for a car with no key, no token and no history of its own, whose import is read waiting no longer than a Now's
 /// read, [`attention_of`]): when their newest state began, when their newest log arrived, and their attention codes.
-fn fill_page(e: &Engine, x: &FleetEntry, o: &Owner, i: &mut CarItem, now: u64) -> QResult<()> {
-    let meta = records::meta(e.db(), i.id.0)?;
+/// A list reads them through its digest, the car's own page from the store ([`Reads`]).
+fn fill_page(e: &Engine, x: &FleetEntry, o: &Owner, i: &mut CarItem, now: u64, reads: Reads) -> QResult<()> {
+    let meta = meta_as(e, i.id.0, reads)?;
     i.now.since_ms = meta.state_since_ms;
     i.now.received_ms = super::now::received_of(e, &x.car, &meta);
-    i.attention = attention_with(e, x, &meta, o, now)?.into_iter().map(|a| a.code).collect();
+    i.attention = attention_with(e, x, &meta, o, now, reads)?.into_iter().map(|a| a.code).collect();
     Ok(())
 }
 
@@ -891,7 +1003,7 @@ pub(crate) fn tyre_recommended(
     can: [Option<f64>; 2],
     read: BuildRead,
 ) -> QResult<Option<TyreRecommended>> {
-    tyre_recommended_of(e, car, &owner(e, car)?, None, can, read)
+    tyre_recommended_of(e, car, &owner(e, car)?, None, can, read, Reads::Stored)
 }
 
 /// [`tyre_recommended`] with the car's owner record `o` as read, and its meta record `meta` when read too (the build
@@ -903,6 +1015,7 @@ fn tyre_recommended_of(
     meta: Option<&records::CarMeta>,
     can: [Option<f64>; 2],
     read: BuildRead,
+    reads: Reads,
 ) -> QResult<Option<TyreRecommended>> {
     let typed = |k: &str| o.config.get(k).and_then(serde_json::Value::as_f64).filter(|x| x.is_finite() && *x > 0.0);
     if let (f, r) = (typed("tyre_pressure_front_kpa"), typed("tyre_pressure_rear_kpa"))
@@ -930,18 +1043,33 @@ fn tyre_recommended_of(
         }));
     }
     let c = car_of(e, car)?;
+    if let (BuildRead::Kept, Some(_), Reads::Listed, Some(d)) = (read, meta, reads, e.list_digest()) {
+        // (a list: the placard's as kept while nothing it is worked out of changed; else worked out of the records
+        // as they are now, read through the digest too)
+        let key = (c.vin.clone(), c.profile().dbc_name());
+        return d.placard(car, key, || {
+            let o = listed_owner(e, car)?;
+            let m = listed_meta(e, car)?;
+            Ok(placard_tyres(&vehicle_from(e, &c, &o, super::vehicle::can_build_kept_of(e, &c, &m)?)?))
+        });
+    }
     let v = match (read, meta) {
         (BuildRead::Kept, Some(m)) => vehicle_from(e, &c, o, super::vehicle::can_build_kept_of(e, &c, m)?)?,
         _ => vehicle_as(e, &c, o, read)?,
     };
-    Ok(model::vehicle::placard_pressure(&v).map(|p| TyreRecommended {
+    Ok(placard_tyres(&v))
+}
+
+/// The door placard's pressures for the car's build `v` (its model, model year and wheel size all known).
+fn placard_tyres(v: &VehicleInfo) -> Option<TyreRecommended> {
+    model::vehicle::placard_pressure(v).map(|p| TyreRecommended {
         front_kpa: p.front_kpa,
         rear_kpa: p.rear_kpa,
         source: TyreSource::Placard,
         wheel_in: Some(p.wheel_in),
         wheel_from: p.wheel_from.map(model::vehicle::FactSource::word),
         wheel_guess: Some(p.wheel_guess),
-    }))
+    })
 }
 
 /// [`VehicleDefaults`] of one car.
@@ -1076,7 +1204,7 @@ pub fn car(e: &Engine, car: CarId) -> QResult<CarDetail> {
     if let Some(t) = shown_trim(&vehicle) {
         it.trim = Some(t);
     }
-    fill_page(e, &x, &o, &mut it, now_ms())?;
+    fill_page(e, &x, &o, &mut it, now_ms(), Reads::Stored)?;
     let picture = o.picture.as_ref().map(PictureMeta::info);
     Ok(CarDetail { item: it, config, vehicle, version: o.car_changes + 1, created_ms: c.created_ms, picture })
 }
@@ -2205,5 +2333,402 @@ mod tests {
             errs.rule.contains_key("free_supercharging.0.to_date")
                 && errs.rule.contains_key("free_supercharging.1.from_date")
         );
+    }
+}
+
+/// The lists' digest ([`crate::digest`]) against the store, writer by writer (made-up cars, VINs and keys only).
+#[cfg(test)]
+mod digest_tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+    use super::*;
+    use crate::records::{CarMeta, DayRec, LogEntry, Outcome};
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    /// 2026-01-01T00:00:00Z (record day 20454).
+    const T0_MS: u64 = 1_767_225_600_000;
+    const D0: u32 = 20_454;
+    const DAY_MS: u64 = 86_400_000;
+
+    fn engine() -> (Engine, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let store = ingest::Store::new(data.join("can"), v.clone());
+        let db = db::Db::open(&data, v, db::Options::default()).unwrap();
+        (Engine::new(db, store, crate::Options::default()), dir)
+    }
+
+    fn entry(status: &str) -> LogEntry {
+        LogEntry {
+            key: "0dd1000000b1".into(),
+            outcome: Outcome::Hole { from_ms: 0, to_ms: 1, reason: "failed_check".into() },
+            profile: "tesla-3y".into(),
+            rules: 1,
+            usable: status != "failed",
+            status: status.into(),
+            reason: (status == "failed").then(|| "made-up bad signature".into()),
+            done_ms: T0_MS,
+            internal_gps: None,
+        }
+    }
+
+    /// A day's record with logs at these hours.
+    fn day_of(d: u32, logs: &[(u32, &str)]) -> DayRec {
+        let mut rec = DayRec::default();
+        for (i, &(hour, status)) in logs.iter().enumerate() {
+            rec.logs.insert(format!("0dd1000000b1_202601{:02}T{hour:02}0000Z_{}.log.xz", d + 1, i + 1), entry(status));
+        }
+        rec
+    }
+
+    fn meta_of(days: &[u32]) -> CarMeta {
+        let newest = days.iter().max().map(|&d| T0_MS + u64::from(d) * DAY_MS);
+        CarMeta {
+            days: days.iter().map(|d| D0 + d).collect(),
+            first_ms: Some(T0_MS),
+            newest_ms: newest,
+            last_arrived_ms: newest,
+            state_since_ms: newest,
+            ..CarMeta::default()
+        }
+    }
+
+    fn patch(e: &Engine, car: CarId, body: serde_json::Value) {
+        let mut body = body.as_object().unwrap().clone();
+        body.insert("version".into(), json!(super::car(e, car).unwrap().version));
+        let Patched::Done(_) = patch_car(e, car, &body).unwrap() else { panic!("stale") };
+    }
+
+    /// Three cars: a Model 3 typed 2022 on 18-inch wheels whose rear left is under the door placard's, a car with a
+    /// failed log a day older than its waiting ones, and a car that never uploaded.
+    fn three(e: &Engine) -> Vec<CarId> {
+        let db = e.db();
+        let mut ids = Vec::new();
+        for (i, (name, serial, key)) in [
+            ("Placard", "E1EA7C", Some("0dd1000000b1")),
+            ("Failed", "E1EA7D", Some("0dd1000000b2")),
+            ("Never", "A1E26E", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let c = model::Car {
+                id: 0,
+                name: name.into(),
+                vehicle_keys: key.map(|k| vec![k.to_string()]).unwrap_or_default(),
+                preferred_key: None,
+                vin: Some(VinInfo {
+                    vin_prefix: format!("5YJ3{serial}F"),
+                    model: Some('3'),
+                    year: Some(2021 + i as u16),
+                    plant: Some('F'),
+                    via: 0x405,
+                }),
+                profile_setting: None,
+                time_zone: "Europe/Amsterdam".into(),
+                time_zone_typed: Some(true),
+                efficiency_wh_km: None,
+                created_ms: T0_MS,
+                inputs: Default::default(),
+            };
+            ids.push(db.create_car(c).unwrap().id);
+        }
+        patch(e, ids[0], json!({ "config": { "model": "Model 3", "model_year": 2022 } }));
+        for (car, days) in [
+            (ids[0], vec![(0, vec![(9, "verified")]), (1, vec![(9, "verified")])]),
+            (ids[1], vec![(0, vec![(8, "verified"), (9, "failed")]), (1, vec![(8, "waiting")])]),
+        ] {
+            for (d, logs) in &days {
+                records::put_day(db, car, D0 + d, &day_of(*d, logs)).unwrap();
+            }
+            records::put_meta(db, car, &meta_of(&days.iter().map(|(d, _)| *d).collect::<Vec<_>>())).unwrap();
+        }
+        for d in 0..2 {
+            let rec = json!({ "stamp": "made-up", "can": { "wheel_type": 0 } });
+            let key = format!("car/{}/day/{}", ids[0], D0 + d);
+            db.kv().put(super::super::vehicle::NS, &key, &serde_json::to_vec(&rec).unwrap()).unwrap();
+        }
+        let low = [Some(2.9), Some(2.9), Some(2.0), Some(2.9)];
+        for (car, tpms) in [(ids[0], low), (ids[1], [None; 4])] {
+            let sample = model::Sample {
+                t_ms: T0_MS + DAY_MS,
+                soc: Some(60.0),
+                charging: Some(false),
+                tpms_bar: tpms,
+                speed_kmh: Some(0.0),
+                ..model::Sample::default()
+            };
+            let n = model::Now {
+                car,
+                at_ms: T0_MS + DAY_MS,
+                state: Some(model::State::Online),
+                sample,
+                ..Default::default()
+            };
+            db.set_now(n).unwrap();
+        }
+        ids
+    }
+
+    /// The three lists over `cars`, the time they were asked left out.
+    fn lists(e: &Engine, cars: &[CarId]) -> serde_json::Value {
+        let whole = Paging { limit: Some(500), after: None };
+        let mut v = json!({
+            "attention": attention(e, cars, &whole).unwrap(),
+            "cars": super::cars(e, cars, &CarsQuery::default(), &whole).unwrap(),
+            "summary": summary(e, cars).unwrap(),
+        });
+        fn strip(v: &mut serde_json::Value) {
+            match v {
+                serde_json::Value::Object(m) => {
+                    m.remove("as_of_ms");
+                    m.values_mut().for_each(strip);
+                }
+                serde_json::Value::Array(a) => a.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        strip(&mut v);
+        v
+    }
+
+    /// The lists as the store gives them, the digest passed by (on this thread).
+    fn lists_from_disk(e: &Engine, cars: &[CarId]) -> serde_json::Value {
+        crate::digest_tests::BYPASS.set(true);
+        let v = lists(e, cars);
+        crate::digest_tests::BYPASS.set(false);
+        v
+    }
+
+    /// The lists with the digest answer as the store does, and what the digest holds of each car is the store's.
+    fn same(e: &Engine, cars: &[CarId], after: &str) {
+        let got = lists(e, cars);
+        assert_eq!(got, lists_from_disk(e, cars), "after {after}");
+        // (and again, from what the digest kept)
+        assert_eq!(lists(e, cars), got, "after {after}, asked again");
+        for &c in cars {
+            if let Err(why) = digest_agrees(e, c) {
+                panic!("after {after}: {why}");
+            }
+        }
+    }
+
+    /// Test 2: each writer of a record the lists read, in turn, leaves the digest as the store has it.
+    #[test]
+    fn every_writer_keeps_the_digest_equal_to_disk() {
+        let (e, _dir) = engine();
+        let ids = three(&e);
+        let (a, b) = (ids[0], ids[1]);
+        let db = e.db();
+        same(&e, &ids, "the start");
+        assert!(lists(&e, &ids)["attention"].to_string().contains("tyre_low"), "the placard's low tyre");
+        assert!(e.list_digest_known_for_tests(a).contains(&"placard".to_string()));
+        patch(&e, b, json!({ "config": { "model": "Model Y" } }));
+        same(&e, &ids, "patch_car");
+        let version = owner(&e, a).unwrap().settings_changes + 1;
+        let body = json!({ "version": version, "battery_chemistry": { "setting": "lfp" } });
+        let Patched::Done(_) = patch_settings(&e, a, body.as_object().unwrap()).unwrap() else { panic!("stale") };
+        same(&e, &ids, "patch_settings");
+        patch(&e, a, json!({ "config": { "model_year": 2020 } }));
+        same(&e, &ids, "a typed model year the placard follows");
+        records::put_day(db, b, D0 + 2, &day_of(2, &[(7, "failed")])).unwrap();
+        records::put_meta(db, b, &meta_of(&[0, 1, 2])).unwrap();
+        same(&e, &ids, "a log's day and meta (as the pipeline writes them)");
+        records::edit_day(db, b, D0 + 2, |r| r.logs.values_mut().for_each(|en| en.status = "verified".into())).unwrap();
+        same(&e, &ids, "edit_day");
+        records::put_day(db, b, D0 + 2, &DayRec::default()).unwrap();
+        same(&e, &ids, "a day emptied (removed)");
+        let mut api = records::ApiMetaRec::default();
+        api.meta.car_type = Some("model3".into());
+        api.meta.wheel_type = Some("Pinwheel18".into());
+        records::put_api_meta(db, a, model::Input::TeslaApi, &api).unwrap();
+        same(&e, &ids, "the Tesla API's values");
+        let build = model::vehicle::TextBuild { car_type: Some("model3".into()), ..Default::default() };
+        super::super::vehicle::put_imported(db, a, &build).unwrap();
+        same(&e, &ids, "an import's build");
+        let rec = json!({ "stamp": "made-up", "can": { "wheel_type": 3 } });
+        let key = format!("car/{a}/day/{}", D0 + 1);
+        db.kv().put(super::super::vehicle::NS, &key, &serde_json::to_vec(&rec).unwrap()).unwrap();
+        same(&e, &ids, "a day's build readings kept (another wheel)");
+        super::car(&e, a).unwrap();
+        same(&e, &ids, "the car's page (its build brought up to date)");
+        {
+            let hold = records::Hold::of(db, Some(b));
+            records::put_day(db, b, D0 + 3, &day_of(3, &[(6, "failed")])).unwrap();
+            records::put_meta(db, b, &meta_of(&[0, 1, 3])).unwrap();
+            hold.write().unwrap();
+        }
+        same(&e, &ids, "a day of logs held and written");
+        // a full rebuild's switch: the car's records removed and copied over straight in the store
+        db.kv().delete(records::NS, &format!("car/{b}")).unwrap();
+        db.kv().delete(records::NS, &format!("car/{b}/day/{}", D0 + 3)).unwrap();
+        same(&e, &ids, "records removed straight");
+        let m = serde_json::to_vec(&meta_of(&[0])).unwrap();
+        db.kv().put(records::NS, &format!("car/{b}"), &m).unwrap();
+        let d = serde_json::to_vec(&day_of(0, &[(5, "failed")])).unwrap();
+        db.kv().put(records::NS, &format!("car/{b}/day/{D0}"), &d).unwrap();
+        same(&e, &ids, "records copied straight");
+        db.kv().delete(NS, &owner_key(a)).unwrap();
+        same(&e, &ids, "the owner record removed");
+        db.kv().put(NS, &owner_key(a), br#"{"sold":true}"#).unwrap();
+        same(&e, &ids, "an owner record written straight");
+        let st = e.list_digest_stats().unwrap();
+        assert!(st.notes > 0 && st.unsure > 0, "{st:?}");
+    }
+
+    /// Test 3: the digest takes one key's writes in the order the disk did: a write stopped after its rename and before
+    /// its note holds the key's write lock, so a second write of the key cannot finish before it.
+    #[test]
+    fn notes_follow_write_order() {
+        let (e, _dir) = engine();
+        let car = three(&e)[0];
+        let key = owner_key(car);
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let once = Arc::new(Mutex::new(Some((parked_tx, go_rx))));
+        let k = key.clone();
+        e.db().kv().after_write_for_tests(Some(Arc::new(move |ns: &str, key: &str| {
+            if ns == NS && key == k {
+                let taken = crate::lock(&once).take();
+                if let Some((parked, go)) = taken {
+                    parked.send(()).unwrap();
+                    go.recv().unwrap();
+                }
+            }
+        })));
+        let o = |changes: u64| Owner { car_changes: changes, ..owner(&e, car).unwrap() };
+        let (oa, ob) = (o(100), o(200));
+        let ea = e.clone();
+        let a = std::thread::spawn(move || put_owner(&ea, car, &oa).unwrap());
+        parked_rx.recv().unwrap();
+        assert!(e.db().kv().write_locked_for_tests(NS, &key).unwrap());
+        let eb = e.clone();
+        let b = std::thread::spawn(move || put_owner(&eb, car, &ob).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!b.is_finished(), "the second write finished while the first held the key");
+        go_tx.send(()).unwrap();
+        a.join().unwrap();
+        b.join().unwrap();
+        e.db().kv().after_write_for_tests(None);
+        assert_eq!(owner(&e, car).unwrap().car_changes, 200);
+        assert_eq!(listed_owner(&e, car).unwrap().car_changes, 200);
+        digest_agrees(&e, car).unwrap();
+    }
+
+    /// Test 4: a value read from the store while a write of the car lands is not kept; the next read is the new one.
+    #[test]
+    fn fallback_never_installs_a_stale_value() {
+        let (e, _dir) = engine();
+        let car = three(&e)[1];
+        e.list_digest_forget_for_tests();
+        let was = owner(&e, car).unwrap().car_changes;
+        // a write with its note lands between the read and the keep
+        let ew = e.clone();
+        let once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let first = once.clone();
+        e.list_digest_install_hook_for_tests(Some(Arc::new(move |c| {
+            if c == car && first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let o = Owner { car_changes: 300, ..owner(&ew, c).unwrap() };
+                put_owner(&ew, c, &o).unwrap();
+            }
+        })));
+        assert_eq!(listed_owner(&e, car).unwrap().car_changes, was, "what it read");
+        let fallbacks = e.list_digest_stats().unwrap().fallbacks;
+        assert_eq!(listed_owner(&e, car).unwrap().car_changes, 300);
+        assert_eq!(e.list_digest_stats().unwrap().fallbacks, fallbacks, "the write's note, not a read");
+        // a write with no note lands between the read and the keep: unknown, read again
+        e.list_digest_forget_for_tests();
+        once.store(true, std::sync::atomic::Ordering::SeqCst);
+        let ew = e.clone();
+        let first = once.clone();
+        e.list_digest_install_hook_for_tests(Some(Arc::new(move |c| {
+            if c == car && first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                ew.db()
+                    .kv()
+                    .put(records::NS, &format!("car/{c}"), &serde_json::to_vec(&meta_of(&[5])).unwrap())
+                    .unwrap();
+            }
+        })));
+        assert_eq!(listed_meta(&e, car).unwrap().days.len(), 2, "what it read");
+        assert!(!e.list_digest_known_for_tests(car).contains(&"meta".to_string()));
+        assert_eq!(listed_meta(&e, car).unwrap().days, [D0 + 5].into());
+        e.list_digest_install_hook_for_tests(None);
+        digest_agrees(&e, car).unwrap();
+    }
+
+    /// The engine and car [`meta_before_write`] looks at, and the meta records' newest times it saw.
+    type HeldAt = (Engine, CarId, Vec<Option<u64>>);
+
+    thread_local! {
+        /// The engine whose digest [`meta_before_write`] looks at, and the meta records it saw there.
+        static HELD_AT: std::cell::RefCell<Option<HeldAt>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Before each record a hold writes: what the lists' digest says of the car's meta record then.
+    fn meta_before_write(_: &db::Db, key: &str) {
+        HELD_AT.with_borrow_mut(|h| {
+            if let Some((e, car, seen)) = h
+                && key == format!("car/{car}")
+            {
+                seen.push(listed_meta(e, *car).unwrap().newest_ms);
+            }
+        });
+    }
+
+    /// Test 8: a meta record held while a day of logs is worked through is not listed until the hold writes it.
+    #[test]
+    fn held_meta_not_listed_until_written() {
+        let (e, _dir) = engine();
+        let car = three(&e)[1];
+        let before = lists(&e, &[car]);
+        let was = listed_meta(&e, car).unwrap().newest_ms;
+        let hold = records::Hold::of(e.db(), Some(car));
+        let newer = meta_of(&[0, 1, 4]);
+        records::put_meta(e.db(), car, &newer).unwrap();
+        records::put_day(e.db(), car, D0 + 4, &day_of(4, &[(3, "failed")])).unwrap();
+        // held: the lists show the records as written
+        assert_eq!(listed_meta(&e, car).unwrap().newest_ms, was);
+        assert_eq!(lists(&e, &[car]), before);
+        HELD_AT.set(Some((e.clone(), car, Vec::new())));
+        records::BEFORE_WRITE.set(Some(meta_before_write));
+        hold.write().unwrap();
+        records::BEFORE_WRITE.set(None);
+        let seen = HELD_AT.take().map(|h| h.2).unwrap_or_default();
+        assert_eq!(seen, vec![was], "the meta record listed just before its write");
+        drop(hold);
+        let fallbacks = e.list_digest_stats().unwrap().fallbacks;
+        assert_eq!(listed_meta(&e, car).unwrap().newest_ms, newer.newest_ms);
+        assert_eq!(e.list_digest_stats().unwrap().fallbacks, fallbacks, "from the write's note");
+        same(&e, &[car], "the hold's write");
+        let codes = lists(&e, &[car])["attention"].to_string();
+        assert!(codes.contains("trust_failed"), "{codes}");
+    }
+
+    /// The car's own page ([`super::car`]) while a hold keeps a newer meta record and day: what the hold keeps, as
+    /// with the lists' digest off (only the lists read the records as written).
+    #[test]
+    fn car_page_reads_what_a_hold_keeps() {
+        let (e, _dir) = engine();
+        let car = three(&e)[1];
+        lists(&e, &[car]);
+        let hold = records::Hold::of(e.db(), Some(car));
+        let mut newer = meta_of(&[0, 1, 4]);
+        newer.last_arrived_ms = newer.newest_ms.map(|t| t + 60_000);
+        records::put_meta(e.db(), car, &newer).unwrap();
+        records::put_day(e.db(), car, D0 + 4, &day_of(4, &[(3, "failed")])).unwrap();
+        let page = super::car(&e, car).unwrap();
+        assert_eq!(page.item.now.since_ms, newer.state_since_ms, "the held meta's state");
+        crate::digest_tests::BYPASS.set(true);
+        let off = super::car(&e, car).unwrap();
+        crate::digest_tests::BYPASS.set(false);
+        assert_eq!(serde_json::to_value(&page).unwrap(), serde_json::to_value(&off).unwrap());
+        // (the lists still show the records as written until the hold writes them)
+        assert_ne!(listed_meta(&e, car).unwrap().newest_ms, newer.newest_ms);
+        hold.write().unwrap();
+        drop(hold);
+        same(&e, &[car], "the hold's write");
     }
 }

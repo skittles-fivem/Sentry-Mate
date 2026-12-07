@@ -6,6 +6,9 @@
 //! ones kept in `lists_same.json` (made before the lists read fewer records: the same answers, field for field), and
 //! an attention list reads fewer records than it did then (`attention_reads`). Made-up VINs, names and keys only.
 //!
+//! Each runs with the lists' digest off (the store read every time) and on ([`Options::list_digest`]), and the digest's
+//! own cases follow: a start not done yet, a failed write, a shadow's writes, an account that sees one car.
+//!
 //! `LISTS_SAME_WRITE=1` writes the answers to the file instead of comparing.
 
 use engine::query::{self, Paging};
@@ -112,8 +115,9 @@ fn patch(e: &Engine, car: CarId, body: Value) {
     let query::fleet::Patched::Done(_) = query::fleet::patch_car(e, car, &body).unwrap() else { panic!("stale") };
 }
 
-/// The eight cars (`copies` times over: each copy's names, VINs and keys its own), all visible.
-fn fleet(copies: u32) -> (Engine, Vec<CarId>, tempfile::TempDir) {
+/// The eight cars (`copies` times over: each copy's names, VINs and keys its own), all visible; the lists' digest on or
+/// off.
+fn fleet(copies: u32, digest: bool) -> (Engine, Vec<CarId>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
@@ -121,7 +125,7 @@ fn fleet(copies: u32) -> (Engine, Vec<CarId>, tempfile::TempDir) {
     let v = Arc::new(v);
     let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
     let store = ingest::Store::new(data.join("can"), v);
-    let e = Engine::new(db.clone(), store, Options::default());
+    let e = Engine::new(db.clone(), store, Options { list_digest: digest, ..Options::default() });
     let ids = (0..copies).flat_map(|n| eight(&e, n)).collect();
     (e, ids, dir)
 }
@@ -219,13 +223,26 @@ fn strip_now(v: &mut Value) {
 
 #[test]
 fn the_lists_answer_as_before_and_read_fewer_records() {
-    let (e, ids, _dir) = fleet(1);
+    lists_answer_as_before(false);
+}
+
+#[test]
+fn the_lists_answer_as_before_and_read_fewer_records_with_the_digest() {
+    lists_answer_as_before(true);
+}
+
+fn lists_answer_as_before(digest: bool) {
+    let (e, ids, _dir) = fleet(1, digest);
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/lists_same.json");
     let (first, read_cold) = answers(&e, &ids);
     // asked again (nothing changed): the same, and as many records read or fewer
     let (again, read) = answers(&e, &ids);
     assert_eq!(first, again);
     assert!(read <= read_cold, "{read} > {read_cold}");
+    if digest {
+        // (every car's records known after the first: nothing read)
+        assert_eq!(read, 0, "the attention list read {read} records again ({read_cold} the first time)");
+    }
     let got = json!({ "answers": first, "attention_reads": read });
     let kept: Option<Value> = std::fs::read_to_string(&path).ok().map(|t| serde_json::from_str(&t).unwrap());
     if std::env::var_os("LISTS_SAME_WRITE").is_some() {
@@ -244,7 +261,11 @@ fn the_lists_answer_as_before_and_read_fewer_records() {
         "the lists' answers changed:\n{}",
         serde_json::to_string_pretty(&got["answers"]).unwrap()
     );
-    println!("attention list: {read} records read (before: {})", want["attention_reads"]);
+    println!(
+        "attention list (digest {}): {read} records read, {read_cold} the first time (before: {})",
+        if digest { "on" } else { "off" },
+        want["attention_reads"]
+    );
     assert!(
         read < want["attention_reads"].as_u64().unwrap(),
         "the attention list reads {read} records, as many as before ({}) or more",
@@ -294,7 +315,16 @@ fn day_put(e: &Engine, car: CarId, d: u32, logs: &[(u32, &str)]) {
 /// the newest day's, an older day's, a day taken back to what it was, and a newer day.
 #[test]
 fn the_newest_judged_log_follows_every_change_of_its_days() {
-    let (e, ids, _dir) = fleet(1);
+    newest_judged_follows(false);
+}
+
+#[test]
+fn the_newest_judged_log_follows_every_change_of_its_days_with_the_digest() {
+    newest_judged_follows(true);
+}
+
+fn newest_judged_follows(digest: bool) {
+    let (e, ids, _dir) = fleet(1, digest);
     let car = ids[3];
     let failed = |e: &Engine| codes_of(e, car).contains(&"trust_failed");
     assert!(failed(&e) && failed(&e), "the failed log a day before the waiting ones");
@@ -327,7 +357,16 @@ fn the_newest_judged_log_follows_every_change_of_its_days() {
 /// (the list sorts them, so the order the parts are put back in is tested on its own: `parts_put_back_in_order`).
 #[test]
 fn many_cars_shared_out_give_each_cars_items() {
-    let (e, ids, _dir) = fleet(5);
+    many_cars_shared_out(false);
+}
+
+#[test]
+fn many_cars_shared_out_give_each_cars_items_with_the_digest() {
+    many_cars_shared_out(true);
+}
+
+fn many_cars_shared_out(digest: bool) {
+    let (e, ids, _dir) = fleet(5, digest);
     assert!(ids.len() >= 40);
     let all = query::fleet::attention(&e, &ids, &WHOLE).unwrap().items;
     let mut each: Vec<query::fleet::Attention> =
@@ -345,3 +384,185 @@ fn many_cars_shared_out_give_each_cars_items() {
 
 /// A page holding every item.
 const WHOLE: Paging = Paging { limit: Some(500), after: None };
+
+/// The answers kept in `lists_same.json` (made reading the store).
+fn kept_answers() -> Value {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/lists_same.json");
+    let kept: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    kept["answers"].clone()
+}
+
+/// The lists' answers as the store gives them now: an engine with the digest off, over the same data folder.
+fn from_disk(e: &Engine, visible: &[CarId]) -> Value {
+    let off = Engine::new(e.db().clone(), e.store().clone(), Options { list_digest: false, ..Options::default() });
+    answers(&off, visible).0
+}
+
+fn stats(e: &Engine) -> engine::DigestStats {
+    e.list_digest_stats().expect("the lists' digest is on")
+}
+
+fn agree(e: &Engine, ids: &[CarId]) {
+    for &c in ids {
+        if let Err(why) = e.list_digest_agrees_for_tests(c) {
+            panic!("{why}");
+        }
+    }
+}
+
+/// An account that sees one car: the lists answer of that car alone, and neither their loop over the cars nor the
+/// lists' digest ever looks up another.
+fn stay_within_visible(digest: bool) {
+    let (e, ids, _dir) = fleet(1, digest);
+    let looped = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+    let looked = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+    let l = looped.clone();
+    e.fleet_car_hook_for_tests(Some(Arc::new(move |c| {
+        l.lock().unwrap().insert(c);
+    })));
+    let l = looked.clone();
+    e.list_digest_lookup_hook_for_tests(Some(Arc::new(move |c| {
+        l.lock().unwrap().insert(c);
+    })));
+    let one = &ids[1..2];
+    for _ in 0..2 {
+        let (v, _) = answers(&e, one);
+        let text = v.to_string();
+        for other in ids.iter().filter(|&&c| c != ids[1]) {
+            assert!(!text.contains(&format!("\"c{other}\"")), "car {other} in {text}");
+        }
+        assert!(text.contains(&format!("\"c{}\"", ids[1])));
+    }
+    assert_eq!(*looped.lock().unwrap(), BTreeSet::from([ids[1]]));
+    let looked = looked.lock().unwrap().clone();
+    if digest {
+        assert_eq!(looked, BTreeSet::from([ids[1]]));
+    } else {
+        assert!(looked.is_empty(), "{looked:?}");
+    }
+}
+
+#[test]
+fn lists_stay_within_visible() {
+    stay_within_visible(false);
+}
+
+#[test]
+fn lists_stay_within_visible_with_the_digest() {
+    stay_within_visible(true);
+}
+
+/// Once every car was read in at start, the lists read nothing from the store, and answer as the store does.
+#[test]
+fn lists_read_nothing_from_disk_once_seeded() {
+    let (e, ids, _dir) = fleet(1, true);
+    e.list_digest_seed_for_tests();
+    assert!(e.list_digest_wait_seeded_for_tests());
+    assert_eq!(stats(&e).seeded, ids.len() as u64);
+    let fallbacks = stats(&e).fallbacks;
+    let before = e.db().kv().reads();
+    let (got, attention_reads) = answers(&e, &ids);
+    let read = e.db().kv().reads() - before;
+    println!("once read in: {read} records read by the three lists, {attention_reads} by the attention list");
+    assert_eq!(read, 0, "records read");
+    assert_eq!(stats(&e).fallbacks, fallbacks, "values read from the store");
+    assert_eq!(got, kept_answers());
+    assert_eq!(got, from_disk(&e, &ids));
+    agree(&e, &ids);
+}
+
+/// A write that fails (here before its rename) leaves the digest's value unknown: the lists read the store again and
+/// show what it holds, the value before.
+#[test]
+fn failed_write_is_unknown() {
+    let (e, ids, _dir) = fleet(1, true);
+    let (first, _) = answers(&e, &ids);
+    let car = ids[1];
+    assert!(e.list_digest_known_for_tests(car).contains(&"owner".to_string()));
+    let unsure = stats(&e).unsure;
+    let version = query::fleet::car(&e, car).unwrap().version;
+    let mut body = serde_json::Map::new();
+    body.insert("config".into(), json!({ "model": "Model Y" }));
+    body.insert("version".into(), json!(version));
+    e.db().crash_at(Some(db::Crash::BeforeRename));
+    assert!(query::fleet::patch_car(&e, car, &body).is_err());
+    e.db().crash_at(None);
+    assert!(stats(&e).unsure > unsure);
+    assert!(!e.list_digest_known_for_tests(car).contains(&"owner".to_string()));
+    let fallbacks = stats(&e).fallbacks;
+    let (after, _) = answers(&e, &ids);
+    assert!(stats(&e).fallbacks > fallbacks, "read from the store again");
+    assert_eq!(after, first, "the value before");
+    assert_eq!(after, from_disk(&e, &ids));
+    agree(&e, &ids);
+}
+
+/// A full rebuild's shadow writes to its own store: the digest is not told of them. The switch then removes the car's
+/// records and copies the shadow's over, straight in the store: the lists follow.
+#[test]
+fn shadow_writes_ignored() {
+    let (e, ids, _dir) = fleet(1, true);
+    let (first, _) = answers(&e, &ids);
+    let car = ids[3];
+    let (sdb, _) = e.db().shadow(".digest-shadow", car).unwrap();
+    let before = stats(&e);
+    let meta = CarMeta { days: [D0 + 1].into(), first_ms: Some(T0_MS), ..CarMeta::default() };
+    engine::records::put_car_meta(&sdb, car, &meta).unwrap();
+    sdb.kv().put("fleet", &format!("car/{car}/owner"), br#"{"sold":true}"#).unwrap();
+    let day: DayRec =
+        serde_json::from_slice(&e.db().kv().get("engine", &format!("car/{car}/day/{}", D0 + 1)).unwrap().unwrap())
+            .unwrap();
+    let mut day = day;
+    day.logs.values_mut().for_each(|en| en.status = "verified".into());
+    sdb.kv().put("engine", &format!("car/{car}/day/{}", D0 + 1), &serde_json::to_vec(&day).unwrap()).unwrap();
+    let after = stats(&e);
+    assert_eq!((after.notes, after.unsure), (before.notes, before.unsure), "told of the shadow's writes");
+    let (again, read) = answers(&e, &ids);
+    assert_eq!(again, first);
+    assert_eq!(read, 0);
+    // the switch
+    for key in e.db().kv().keys("engine").unwrap() {
+        if key == format!("car/{car}") || key.starts_with(&format!("car/{car}/day/")) {
+            e.db().kv().delete("engine", &key).unwrap();
+        }
+    }
+    for key in sdb.kv().keys("engine").unwrap() {
+        if key == format!("car/{car}") || key.starts_with(&format!("car/{car}/day/")) {
+            let v = sdb.kv().get("engine", &key).unwrap().unwrap();
+            e.db().kv().put("engine", &key, &v).unwrap();
+        }
+    }
+    let (switched, _) = answers(&e, &ids);
+    assert_ne!(switched, first, "the shadow's records listed");
+    assert_eq!(switched, from_disk(&e, &ids));
+    agree(&e, &ids);
+}
+
+/// After a restart the lists read the store until the cars are read in (here held back): they answer as before, from
+/// the store; once read in, they read nothing.
+#[test]
+fn restart_falls_back_until_seeded() {
+    let (e, ids, _dir) = fleet(1, true);
+    answers(&e, &ids);
+    let (db, store) = (e.db().clone(), e.store().clone());
+    drop(e);
+    let e = Engine::new(db, store, Options { list_digest: true, ..Options::default() });
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    e.list_digest_seed_hook_for_tests(Some(Arc::new(move |_| {
+        // (until the test lets it go: then every car at once)
+        let _ = wait.lock().unwrap().recv();
+    })));
+    e.list_digest_seed_for_tests();
+    let (got, _) = answers(&e, &ids);
+    let s = stats(&e);
+    assert!(s.fallbacks > 0 && s.seeded == 0 && !s.seed_done, "{s:?}");
+    assert_eq!(got, kept_answers());
+    drop(go);
+    assert!(e.list_digest_wait_seeded_for_tests());
+    let before = e.db().kv().reads();
+    let (again, _) = answers(&e, &ids);
+    assert_eq!(e.db().kv().reads() - before, 0);
+    assert_eq!(again, got);
+    agree(&e, &ids);
+}

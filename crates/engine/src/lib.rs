@@ -46,6 +46,7 @@ mod ahead;
 pub mod car_picture;
 pub mod compact;
 pub mod costs;
+mod digest;
 pub mod firmware;
 pub mod full;
 pub mod full_view;
@@ -82,6 +83,7 @@ mod warm;
 
 pub use tesla_in::{TeslaSink, TeslafiSink, TeslamateLocalSink};
 
+pub use digest::DigestStats;
 pub use jobs::{Job, JobStatus, Scope};
 pub use records::DECODE_VERSION;
 pub use speed::RebuildSpeed;
@@ -213,6 +215,10 @@ pub struct Options {
     /// and the pages. While it has none under way, the lanes may take up to the machine's cores (this, when more).
     /// `SENTRY_MATE_LANE_RUNS` sets it for the server.
     pub lane_runs: usize,
+    /// The lists over the cars (`/cars`, `/fleet/attention`, `/fleet/summary`) read the few records they read of each
+    /// car from the lists' digest in memory, kept as the store has them ([`digest`]); off, they read the store each
+    /// time. On by default.
+    pub list_digest: bool,
 }
 
 impl Default for Options {
@@ -243,6 +249,7 @@ impl Default for Options {
             live_now_fresh_ms: 10_000,
             live_deck_fresh_ms: 15_000,
             lane_runs: (cores / 2).max(2),
+            list_digest: true,
         }
     }
 }
@@ -641,6 +648,8 @@ pub(crate) struct Inner {
     /// Tests: called before each car of a list's loop over the cars (`/cars`, `/fleet/attention`, `/fleet/summary`),
     /// once its cancel flag was looked at.
     pub(crate) fleet_car_hook: Mutex<Option<CarHook>>,
+    /// The lists' digest of each car ([`digest`]): `None` while [`Options::list_digest`] is off.
+    pub(crate) digest: Option<Arc<digest::Digest>>,
     /// Tests: the next noted piece built stops the build after it, as a crash would, the rest noted.
     pub(crate) noted_stop_once: std::sync::atomic::AtomicBool,
     /// Tests: the last few long windows whose GPS fixes were planned ([`Engine::plan_window`]): car, from, to.
@@ -1001,6 +1010,13 @@ impl Engine {
     /// store (the judge's records are safe to share between judges and processes); give [`Engine::listener`] to the
     /// judge the uploads use, then call [`Engine::start`].
     pub fn new(db: Db, store: Store, opts: Options) -> Engine {
+        // (told of every write of the engine's own store; a shadow's store has no observer)
+        let digest = opts.list_digest.then(|| {
+            let d = Arc::new(digest::Digest::default());
+            let observer: Arc<dyn db::KvObserver> = d.clone();
+            db.kv().observe(Arc::downgrade(&observer));
+            d
+        });
         let (events, _) = broadcast::channel(opts.event_capacity.max(EVENT_CAPACITY_MIN));
         let (job_events, _) = broadcast::channel(opts.event_capacity.max(EVENT_CAPACITY_MIN));
         let (tx, rx) = mpsc::unbounded_channel();
@@ -1111,6 +1127,7 @@ impl Engine {
                 noted_piece_hook: Mutex::new(None),
                 plan_stretch_hook: Mutex::new(None),
                 fleet_car_hook: Mutex::new(None),
+                digest,
                 noted_stop_once: std::sync::atomic::AtomicBool::new(false),
                 window_plans: Mutex::new(Vec::new()),
                 fuse_read_most: AtomicU64::new(0),
@@ -1664,6 +1681,8 @@ impl Engine {
         // the runtime first: taking the receiver and then failing would leave every later start a no-op
         let handle = tokio::runtime::Handle::try_current().map_err(|_| Error::NotStarted)?;
         let Some(rx) = lock(&self.inner.rx).take() else { return Ok(()) };
+        // the lists' records of every car read into memory, before the lanes start
+        digest::seed_soon(self);
         *lock(&self.inner.handle) = Some(handle.clone());
         let engine = self.clone();
         handle.spawn(async move { engine.run(rx).await });
@@ -2629,6 +2648,90 @@ impl Engine {
         *lock(&self.inner.fleet_car_hook) = hook;
     }
 
+    /// The lists' digest ([`digest`]), while it is on.
+    pub(crate) fn list_digest(&self) -> Option<&digest::Digest> {
+        #[cfg(test)]
+        if digest_tests::BYPASS.get() {
+            return None;
+        }
+        self.inner.digest.as_deref()
+    }
+
+    /// The lists' digest's counts ([`DigestStats`]); `None` while it is off ([`Options::list_digest`]).
+    pub fn list_digest_stats(&self) -> Option<DigestStats> {
+        self.inner.digest.as_ref().map(|d| d.stats())
+    }
+
+    /// Reads every car's list records into the lists' digest on its thread, as [`Engine::start`] does (tests).
+    #[doc(hidden)]
+    pub fn list_digest_seed_for_tests(&self) {
+        digest::seed_soon(self);
+    }
+
+    /// Waits up to a minute until the cars were read into the lists' digest; whether they were (tests).
+    #[doc(hidden)]
+    pub fn list_digest_wait_seeded_for_tests(&self) -> bool {
+        self.inner.digest.as_ref().is_some_and(|d| d.wait_seeded(std::time::Duration::from_secs(60)))
+    }
+
+    /// Sets what is called on every lookup of a car in the lists' digest (tests: which cars a list looks up).
+    #[doc(hidden)]
+    pub fn list_digest_lookup_hook_for_tests(&self, hook: Option<CarHook>) {
+        if let Some(d) = &self.inner.digest {
+            d.set_hook(digest::HookOf::Lookup, hook);
+        }
+    }
+
+    /// Sets what is called after the lists' digest read a value from the store and before it keeps it (tests: a
+    /// write that lands in between).
+    #[doc(hidden)]
+    pub fn list_digest_install_hook_for_tests(&self, hook: Option<CarHook>) {
+        if let Some(d) = &self.inner.digest {
+            d.set_hook(digest::HookOf::Install, hook);
+        }
+    }
+
+    /// Sets what is called before each car is read into the lists' digest at start (tests: a start not done yet).
+    #[doc(hidden)]
+    pub fn list_digest_seed_hook_for_tests(&self, hook: Option<CarHook>) {
+        if let Some(d) = &self.inner.digest {
+            d.set_hook(digest::HookOf::Seed, hook);
+        }
+    }
+
+    /// Whether the lists' digest holds of the car what the store does: `Err` says what differs (tests).
+    #[doc(hidden)]
+    pub fn list_digest_agrees_for_tests(&self, car: CarId) -> std::result::Result<(), String> {
+        query::fleet::digest_agrees(self, car)
+    }
+
+    /// What the lists' digest knows of the car now (`owner`, `meta`, `day:{d}`, `placard`) (tests).
+    #[doc(hidden)]
+    pub fn list_digest_known_for_tests(&self, car: CarId) -> Vec<String> {
+        let Some(d) = &self.inner.digest else { return Vec::new() };
+        let s = d.snapshot(car);
+        let mut out = Vec::new();
+        if s.owner.is_some() {
+            out.push("owner".to_string());
+        }
+        if s.meta.is_some() {
+            out.push("meta".to_string());
+        }
+        out.extend(s.judged.iter().map(|(day, _)| format!("day:{day}")));
+        if s.placard.is_some() {
+            out.push("placard".to_string());
+        }
+        out
+    }
+
+    /// Forgets everything the lists' digest holds (tests; what a change of the store in place would call).
+    #[doc(hidden)]
+    pub fn list_digest_forget_for_tests(&self) {
+        if let Some(d) = &self.inner.digest {
+            d.forget_all();
+        }
+    }
+
     /// Makes the next noted piece built stop its build after it, as a crash would, the rest noted (tests).
     #[doc(hidden)]
     pub fn noted_stop_once_for_tests(&self) {
@@ -2819,6 +2922,14 @@ pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod digest_tests {
+    thread_local! {
+        /// The lists on this thread read the store as with the digest off ([`super::Engine::list_digest`]).
+        pub(crate) static BYPASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 }
 
 #[cfg(test)]

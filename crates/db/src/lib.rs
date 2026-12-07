@@ -119,7 +119,7 @@ pub use codec::Level;
 pub use error::{Error, Result};
 pub use file::{FORMAT_VERSION, allocated};
 pub use fleet::{FleetCursor, FleetEntry, FleetPage, FleetQuery, Summary};
-pub use kv::{BUNDLE_TARGET, Kv, KvCompacted, KvUsage, MAX_VALUE};
+pub use kv::{AfterWrite, BUNDLE_TARGET, Kv, KvCompacted, KvObserver, KvUsage, MAX_VALUE, Wrote};
 pub use readonly::{DayRead, Reader, TRIES as READ_TRIES};
 pub use rows::{Cursor, Item, MAX_PAGE, Order, Page, Query, StateRow, Table, Tally, Totals, UpdateRow};
 pub use salvage::{JournalPart, Salvage, SnapshotPart};
