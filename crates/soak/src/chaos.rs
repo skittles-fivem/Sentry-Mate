@@ -900,6 +900,16 @@ mod tests {
         held.hold("i1");
         assert!(tokio::time::timeout(Duration::from_millis(200), held.forget()).await.is_err());
         assert_eq!(lk(&held.id).as_deref(), Some("i1"));
+        // a DELETE sent just before the cut reaches the stub all the same: it fails as the others did, before the
+        // server is back (one that got through would leave the import gone already, which is right too, but then this
+        // forget would not be the one that deletes it)
+        for _ in 0..500 {
+            if lk(&stub).open == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(lk(&stub).open, 0, "the stub is still busy with a request");
         // the server back: the next forget deletes it, and it is held no more
         lk(&stub).delete_fails.clear();
         assert_eq!(held.forget().await.as_deref(), Some("deleted"));

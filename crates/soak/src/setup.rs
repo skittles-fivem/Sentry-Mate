@@ -778,6 +778,10 @@ pub(crate) mod tests {
         /// The sign-ins sent, and the answers to the first (0 drops the connection, else that status). Then `200`.
         pub(crate) sign_ins: u32,
         pub(crate) sign_in_fails: Vec<u16>,
+        /// The connections taken and not yet done with (answered, or dropped). A request a client gave up on is in
+        /// one of them, or never reached the stub (its TLS handshake needs the stub's part first): none open, none
+        /// is still on its way.
+        pub(crate) open: u32,
     }
 
     impl Stub {
@@ -805,6 +809,7 @@ pub(crate) mod tests {
                 create_fails: Vec::new(),
                 sign_ins: 0,
                 sign_in_fails: Vec::new(),
+                open: 0,
             }
         }
 
@@ -1027,14 +1032,19 @@ pub(crate) mod tests {
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
                 let (acceptor, stub) = (acceptor.clone(), stub.clone());
+                lk(&stub).open += 1;
                 tokio::spawn(async move {
-                    let Ok(mut s) = acceptor.accept(tcp).await else { return };
-                    let Some((method, path, headers, body)) = read_request(&mut s).await else { return };
-                    // (no answer: the connection is dropped, as a restart drops it)
-                    if let Some(a) = answer(&stub, &method, &path, &headers, &body) {
-                        let _ = s.write_all(a.as_bytes()).await;
-                        let _ = s.shutdown().await;
+                    async {
+                        let Ok(mut s) = acceptor.accept(tcp).await else { return };
+                        let Some((method, path, headers, body)) = read_request(&mut s).await else { return };
+                        // (no answer: the connection is dropped, as a restart drops it)
+                        if let Some(a) = answer(&stub, &method, &path, &headers, &body) {
+                            let _ = s.write_all(a.as_bytes()).await;
+                            let _ = s.shutdown().await;
+                        }
                     }
+                    .await;
+                    lk(&stub).open -= 1;
                 });
             }
         });
