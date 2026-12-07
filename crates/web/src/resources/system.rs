@@ -1301,7 +1301,7 @@ async fn system_health(State(app): State<AppState>, v: crate::Viewer, p: Params)
     let geocode = geocode.await?;
     // the allocator's figures lock each arena in turn while glibc walks its free chunks: read only for an account
     // that is shown them
-    let (sh, cached, mem, holds, live) = app
+    let (sh, cached, mem, holds, live, lanes) = app
         .blocking({
             let e = e.clone();
             move |_| {
@@ -1311,6 +1311,7 @@ async fn system_health(State(app): State<AppState>, v: crate::Viewer, p: Params)
                     every.then(heap::figures),
                     e.holds(),
                     e.live_stats(),
+                    e.lane_stats(),
                 ))
             }
         })
@@ -1374,6 +1375,8 @@ async fn system_health(State(app): State<AppState>, v: crate::Viewer, p: Params)
             "holds": holds,
             // (the live fast path: what it works on longest now, the longest a merge and a send took, what waits)
             "live": live,
+            // (the cars' lanes taking turns: how many go at once, wait for a place, wait for a car's live send)
+            "lanes": serde_json::to_value(&lanes).unwrap_or(Value::Null),
             "event_streams": streams,
             "forward": { "lagged": lagged, "missed_events": missed },
         },

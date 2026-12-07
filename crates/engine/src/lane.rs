@@ -9,6 +9,14 @@
 //! the windows they change once ([`Engine::rebuild_spans`], joined where they meet) and the pages hear of it
 //! (`Event::Rows`). A log the live fast path read is not decoded again ([`crate::live::Live::take_reading`]).
 //!
+//! The lanes take turns: a run of a lane (a run of its logs, or of its noted windows) holds one of a few places
+//! ([`LaneSlots`]: about a quarter of the machine's cores, 2 at least) while it goes, the others waiting first come,
+//! first served, with their logs still in their lanes and nothing of their cars held (a stop meanwhile lets them go
+//! as below: the next start hands them to the lanes again). And a lane lets its car's live merge or send that waits
+//! for the car's store or Now lock go first, before each run and each hold of the car
+//! ([`Engine::lane_lets_live_go_first`], up to [`LIVE_FIRST_MAX`]): with every car's log coming at the top of each
+//! minute, the lanes never all hold their cars' stores at once while the cars' live sends wait on them. `/system/health`'s `engine.lanes` shows the places in use and the waits.
+//!
 //! Logs a CAN import stores (`bulk`) wait behind the car's live ones: the lane takes its live logs first, and bulk
 //! ones a few at a time, giving the rest of a few back once a live log waits.
 //!
@@ -171,6 +179,137 @@ pub(crate) struct Lanes {
     /// The cars whose look is tried again after a failure ([`Engine::reconcile_later`]): one waiting at most, and the
     /// wait of the next one asked for.
     look_retries: Mutex<HashMap<CarId, LookRetry>>,
+    /// The runs of the lanes going at once ([`LaneSlots`]).
+    slots: LaneSlots,
+    /// Tests: told of each run of a lane once it has its place among those going at once, before it begins.
+    slot_hook: Mutex<Option<crate::CarHook>>,
+}
+
+/// How long a lane waits at most, before each of its runs and holds of its car, for the car's live merge or send
+/// waiting on its store or Now lock ([`Engine::lane_lets_live_go_first`]): they go first, and a lane is never kept
+/// waiting long by a car whose data keeps coming.
+const LIVE_FIRST_MAX: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A lane waiting for its place among those going at once ([`LaneSlots::take`]) looks this often whether the engine
+/// is stopping.
+const SLOT_LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The places of the runs of the cars' lanes going at once: at most [`LaneSlots::limit`] (about a quarter of the
+/// machine's cores, 2 at least), the others waiting their turn in the order they came (first come, first served).
+/// A run holds its place from before it takes its logs until it ends, and gives it back between runs, so a car with
+/// a backlog takes its turn again behind the others waiting. A lane waits for its place holding nothing of its car
+/// (neither its lock nor its store): every car's lane taking its turn at once at the top of a minute never has them
+/// all decoding and rebuilding together, each holding its car's store for seconds while the live sends wait on it.
+#[derive(Default)]
+pub(crate) struct LaneSlots {
+    state: Mutex<SlotState>,
+    turn: std::sync::Condvar,
+    /// Tests: places at most (`0`: [`LaneSlots::limit`]'s own).
+    limit_for_tests: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Default)]
+struct SlotState {
+    /// Runs going now.
+    running: usize,
+    /// The runs waiting, by their tickets, in the order they came.
+    queue: VecDeque<u64>,
+    next: u64,
+    max_running: usize,
+    /// Runs that waited for a place, and how long.
+    slot_wait: crate::live::Spent,
+    /// Runs and holds that waited for their car's live merge or send to end first ([`LIVE_FIRST_MAX`]).
+    live_first_wait: crate::live::Spent,
+}
+
+/// A place among the runs going at once ([`LaneSlots::take`]): given back as it drops (a panic's too).
+pub(crate) struct LaneSlot<'a>(&'a LaneSlots);
+
+impl Drop for LaneSlot<'_> {
+    fn drop(&mut self) {
+        let mut s = lock(&self.0.state);
+        s.running = s.running.saturating_sub(1);
+        drop(s);
+        self.0.turn.notify_all();
+    }
+}
+
+/// How the cars' lanes take turns ([`Engine::lane_stats`]; `/system/health`'s `engine.lanes`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct LaneStats {
+    /// Runs going at once at most, going now, waiting for a place now, and the most going at once since the start.
+    pub limit: u64,
+    pub running: u64,
+    pub waiting: u64,
+    pub max_running: u64,
+    /// The runs that waited for a place since the start, and how long (µs).
+    pub slot_wait: crate::live::Spent,
+    /// The runs and holds of a car that waited for its live merge or send to end first, and how long (µs).
+    pub live_first_wait: crate::live::Spent,
+}
+
+impl LaneSlots {
+    /// The runs going at once at most: about a quarter of the machine's cores, 2 at least (tests may set another).
+    fn limit(&self) -> usize {
+        match self.limit_for_tests.load(Ordering::SeqCst) {
+            0 => std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get).div_ceil(4).max(2),
+            n => usize::try_from(n).unwrap_or(usize::MAX),
+        }
+    }
+
+    /// A place for a run, waited for in turn (first come, first served) while all are taken; `None` once `stopping`
+    /// says so (looked at every [`SLOT_LOOK_EVERY`] while it waits): the run's logs stay in its lane for the stop.
+    pub(crate) fn take(&self, stopping: impl Fn() -> bool) -> Option<LaneSlot<'_>> {
+        let mut s = lock(&self.state);
+        let me = s.next;
+        s.next += 1;
+        s.queue.push_back(me);
+        let asked = std::time::Instant::now();
+        let mut waited = false;
+        loop {
+            if stopping() {
+                s.queue.retain(|t| *t != me);
+                drop(s);
+                // (the one behind may be first now)
+                self.turn.notify_all();
+                return None;
+            }
+            if s.queue.front() == Some(&me) && s.running < self.limit() {
+                break;
+            }
+            waited = true;
+            s = self.turn.wait_timeout(s, SLOT_LOOK_EVERY).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        }
+        s.queue.pop_front();
+        s.running += 1;
+        s.max_running = s.max_running.max(s.running);
+        if waited {
+            s.slot_wait.add(crate::live::us_since(asked));
+        }
+        let room = s.running < self.limit() && !s.queue.is_empty();
+        drop(s);
+        if room {
+            // (the next in line may go too)
+            self.turn.notify_all();
+        }
+        Some(LaneSlot(self))
+    }
+
+    fn note_live_first(&self, us: u64) {
+        lock(&self.state).live_first_wait.add(us);
+    }
+
+    fn stats(&self) -> LaneStats {
+        let s = lock(&self.state);
+        LaneStats {
+            limit: self.limit() as u64,
+            running: s.running as u64,
+            waiting: s.queue.len() as u64,
+            max_running: s.max_running as u64,
+            slot_wait: s.slot_wait,
+            live_first_wait: s.live_first_wait,
+        }
+    }
 }
 
 /// The drives and charges of a car made while live logs that may move their start still waited, stored beside the
@@ -685,6 +824,18 @@ impl Engine {
                 self.lane_let_go(car);
                 return;
             }
+            // the car's live merge or send under way first, then a place among the runs going at once, in turn,
+            // waited for with the car's logs still in its lane and nothing of the car held: the engine stopping
+            // meanwhile lets them go as above (in the store and the judge's book, no record yet: the next start's)
+            self.lane_lets_live_go_first(car);
+            let Some(_slot) = self.inner.lanes.slots.take(|| self.is_stopping()) else {
+                self.lane_let_go(car);
+                return;
+            };
+            let hook = lock(&self.inner.lanes.slot_hook).clone();
+            if let Some(h) = hook {
+                h(car);
+            }
             let (batch, run) = {
                 let mut m = lock(&self.inner.lanes.map);
                 let Some(lane) = m.get_mut(&car) else { return };
@@ -837,6 +988,8 @@ impl Engine {
                 self.lane_unshift(car, batch[i..].to_vec(), run);
                 break;
             }
+            // (the car's live merge or send under way first: the hold would keep the car's store from it)
+            self.lane_lets_live_go_first(car);
             // (what waits for the car as live work does, in first: the lane takes the lock again at once otherwise)
             self.let_live_in(car);
             // (counted as live work waiting: a long job of the car lets it in between its steps)
@@ -969,6 +1122,43 @@ impl Engine {
                 },
             }
         }
+    }
+
+    /// Before a run of the car's lane, and before each of its holds of the car: waits (up to [`LIVE_FIRST_MAX`], the
+    /// engine not stopping) while a live merge or send of the car's Now waits for (or reads) the car's store or waits
+    /// for its Now lock ([`Engine::live_busy`]), or other work waits for the car as live work does
+    /// ([`Engine::live_waiting`]: the hold already ends early for it). The lane so begins no hold of the car while its
+    /// live merge or send waits on what the hold would take.
+    fn lane_lets_live_go_first(&self, car: CarId) {
+        let began = std::time::Instant::now();
+        let mut waited = false;
+        while (self.live_busy(car) || self.live_waiting(car)) && began.elapsed() < LIVE_FIRST_MAX && !self.is_stopping()
+        {
+            waited = true;
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        if waited {
+            self.inner.lanes.slots.note_live_first(crate::live::us_since(began));
+        }
+    }
+
+    /// How the cars' lanes take turns ([`LaneSlots`]).
+    pub fn lane_stats(&self) -> LaneStats {
+        self.inner.lanes.slots.stats()
+    }
+
+    /// Tests: the runs of the cars' lanes going at once at most (`0`: about a quarter of the machine's cores).
+    #[doc(hidden)]
+    pub fn lane_slots_for_tests(&self, limit: u64) {
+        self.inner.lanes.slots.limit_for_tests.store(limit, Ordering::SeqCst);
+        self.inner.lanes.slots.turn.notify_all();
+    }
+
+    /// Tests: `hook` is told of each run of a car's lane once it has its place, before it begins (on the lane's
+    /// thread: it may hold the run).
+    #[doc(hidden)]
+    pub fn lane_slot_hook_for_tests(&self, hook: Option<crate::CarHook>) {
+        *lock(&self.inner.lanes.slot_hook) = hook;
     }
 
     /// Whether live logs wait in the car's lane (a backlog's too).
@@ -1321,7 +1511,10 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::{FRESH_WITHIN_MS, LIVE_RUN, LOOK_RETRY_MAX, Lane, Lanes, RETRY_AFTER, Run, Told, carry_unsettled};
+    use super::{
+        FRESH_WITHIN_MS, LIVE_RUN, LOOK_RETRY_MAX, Lane, LaneSlots, Lanes, RETRY_AFTER, Run, Told, carry_unsettled,
+    };
+    use model::CarId;
     use std::collections::{HashMap, HashSet};
     use std::time::Duration;
 
@@ -1418,5 +1611,153 @@ mod tests {
         assert_eq!(c.ids, vec![9 * h, 22]);
         assert_eq!(c.kept_from, vec![(22, 20 * h, 21 * h)]);
         assert_eq!(c.waits_again, HashSet::from([22]));
+    }
+
+    /// Waits up to 20 s for `f`.
+    fn within(f: impl Fn() -> bool) -> bool {
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while !f() {
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        true
+    }
+
+    /// The places of the lanes' runs go in the order they were asked for, one at a time with one place; a run
+    /// waiting as the engine stops gets none and leaves the line, and the next one asked for still gets one.
+    #[test]
+    fn lane_places_go_first_come_first_served_and_a_stop_ends_the_wait() {
+        let slots = LaneSlots::default();
+        slots.limit_for_tests.store(1, std::sync::atomic::Ordering::SeqCst);
+        let order = std::sync::Mutex::new(Vec::new());
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (slots, order, stop) = (&slots, &order, &stop);
+        std::thread::scope(|s| {
+            let held = slots.take(|| false).expect("a place free");
+            let mut runs = Vec::new();
+            for i in 0..3 {
+                runs.push(s.spawn(move || {
+                    let _p = slots.take(|| false).expect("its turn");
+                    order.lock().unwrap().push(i);
+                    std::thread::sleep(Duration::from_millis(5));
+                }));
+                // (each in line before the next asks)
+                assert!(within(|| slots.stats().waiting == i + 1), "{:?}", slots.stats());
+            }
+            assert_eq!(slots.stats().running, 1);
+            drop(held);
+            for r in runs {
+                r.join().unwrap();
+            }
+            assert_eq!(*order.lock().unwrap(), vec![0, 1, 2], "in the order they asked");
+            // a run waiting as the engine stops: none, and out of the line
+            let held = slots.take(|| false).expect("a place free");
+            let waiting = s.spawn(move || slots.take(|| stop.load(std::sync::atomic::Ordering::SeqCst)).is_none());
+            assert!(within(|| slots.stats().waiting == 1));
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(waiting.join().unwrap(), "a stop ends the wait with no place");
+            assert_eq!(slots.stats().waiting, 0);
+            drop(held);
+        });
+        assert!(slots.take(|| false).is_some());
+        let st = slots.stats();
+        assert_eq!((st.running, st.max_running, st.limit), (0, 1, 1));
+        assert!(st.slot_wait.n >= 3, "{st:?}");
+    }
+
+    /// An engine with `n` cars, its background work on a runtime of its own (not started: the lanes alone run).
+    fn cars_kit(n: usize) -> (tempfile::TempDir, crate::Engine, Vec<CarId>, tokio::runtime::Runtime) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = std::sync::Arc::new(v);
+        let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+        let cars = (0..n)
+            .map(|i| {
+                db.create_car(model::Car {
+                    id: 0,
+                    name: format!("Car {i}"),
+                    vehicle_keys: Vec::new(),
+                    preferred_key: None,
+                    vin: None,
+                    profile_setting: None,
+                    time_zone: "UTC".into(),
+                    time_zone_typed: Some(true),
+                    efficiency_wh_km: None,
+                    created_ms: 0,
+                    inputs: Default::default(),
+                })
+                .unwrap()
+                .id
+            })
+            .collect();
+        let e = crate::Engine::new(db, ingest::Store::new(data.join("can"), v), crate::Options::default());
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        *crate::lock(&e.inner.handle) = Some(rt.handle().clone());
+        (dir, e, cars, rt)
+    }
+
+    /// Three times as many cars' lanes as the places for them, all asked for at once: never more than the places run
+    /// at once, the others wait their turn, and every lane ends with its work done.
+    #[test]
+    fn no_more_lanes_than_their_places_run_at_once_and_every_one_ends() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_dir, e, cars, _rt) = cars_kit(6);
+        let cap = 2;
+        e.lane_slots_for_tests(cap);
+        let (now, most, runs) =
+            (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        {
+            let (now, most, runs) = (now.clone(), most.clone(), runs.clone());
+            e.lane_slot_hook_for_tests(Some(Arc::new(move |_| {
+                let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(n, Ordering::SeqCst);
+                runs.fetch_add(1, Ordering::SeqCst);
+                // (each run holds its place a while: the others are asked for meanwhile)
+                std::thread::sleep(Duration::from_millis(150));
+                now.fetch_sub(1, Ordering::SeqCst);
+            })));
+        }
+        for &car in &cars {
+            e.lane_dirty_soon(car);
+        }
+        assert!(within(|| cars.iter().all(|&c| !e.lane_busy_for_tests(c))), "every lane ends");
+        e.lane_slot_hook_for_tests(None);
+        assert_eq!(most.load(Ordering::SeqCst), cap as usize, "never more than the places at once");
+        // (each car's run of its windows, then the look that finds nothing more)
+        assert!(runs.load(Ordering::SeqCst) >= cars.len(), "{runs:?}");
+        assert_eq!(e.inner.outstanding.load(Ordering::SeqCst), 0, "every lane's work counted done");
+        let st = e.lane_stats();
+        assert_eq!((st.limit, st.running, st.waiting, st.max_running), (cap, 0, 0, cap), "{st:?}");
+        assert!(st.slot_wait.n >= 1, "the others waited their turn: {st:?}");
+    }
+
+    /// A car's lane begins no run while a live merge or send of the car waits for its store (or reads it): it goes
+    /// once that is done, and the wait is counted.
+    #[test]
+    fn a_lane_lets_its_cars_live_send_waiting_on_the_store_go_first() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (_dir, e, cars, _rt) = cars_kit(1);
+        let car = cars[0];
+        let began = Arc::new(AtomicBool::new(false));
+        {
+            let began = began.clone();
+            e.lane_slot_hook_for_tests(Some(Arc::new(move |_| began.store(true, Ordering::SeqCst))));
+        }
+        let waiting = e.inner.live.waiting_on_car(car);
+        e.lane_dirty_soon(car);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!began.load(Ordering::SeqCst), "the lane began while the car's live send waited on its store");
+        drop(waiting);
+        assert!(within(|| !e.lane_busy_for_tests(car)), "the lane ends");
+        assert!(began.load(Ordering::SeqCst));
+        e.lane_slot_hook_for_tests(None);
+        let st = e.lane_stats();
+        assert!(st.live_first_wait.n >= 1 && st.live_first_wait.max_us >= 250_000, "{st:?}");
     }
 }

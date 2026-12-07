@@ -475,7 +475,7 @@ pub struct Spent {
 }
 
 impl Spent {
-    fn add(&mut self, us: u64) {
+    pub(crate) fn add(&mut self, us: u64) {
         self.n += 1;
         self.total_us = self.total_us.saturating_add(us);
         self.max_us = self.max_us.max(us);
@@ -552,6 +552,26 @@ pub(crate) struct Live {
     /// Tests: logs decoded at once at most (`0`: the machine's cores), and how long each decode is held (ms).
     pub(crate) decode_limit: AtomicU64,
     pub(crate) decode_pause_ms: AtomicU64,
+    /// Per car, the live merges and sends of its Now (and pages' reads of it) that wait now for its store or its Now
+    /// lock, or read the store ([`Live::waiting_on_car`]): the car's lane begins no run or hold meanwhile
+    /// ([`Engine::live_busy`]).
+    waiting_on: Mutex<HashMap<CarId, usize>>,
+}
+
+/// A live merge's or send's wait for (or read of) the car's store or Now lock, counted while it lasts
+/// ([`Live::waiting_on_car`]).
+pub(crate) struct WaitingOn<'a>(&'a Live, CarId);
+
+impl Drop for WaitingOn<'_> {
+    fn drop(&mut self) {
+        let mut m = lock(&self.0.waiting_on);
+        if let Some(n) = m.get_mut(&self.1) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.1);
+            }
+        }
+    }
 }
 
 /// A place among the logs decoded at once ([`Live::decode_slot`]): let go when it drops (a panic's too).
@@ -642,6 +662,13 @@ fn doing_of(s: &Sample, gear: Option<model::Gear>, charging: Option<bool>) -> Op
 }
 
 impl Live {
+    /// Counts a live merge's or send's wait for (or read of) the car's store or Now lock until the guard drops
+    /// ([`Live::waiting_on`]).
+    pub(crate) fn waiting_on_car(&self, car: CarId) -> WaitingOn<'_> {
+        *lock(&self.waiting_on).entry(car).or_default() += 1;
+        WaitingOn(self, car)
+    }
+
     /// A read of the car's store (`f`) made outside [`Engine::live_read`], with nothing kept of it: on a thread that
     /// makes a Now or a page that must not wait long ([`live_reads`]), it waits for other work that holds the store as
     /// such a read does ([`Maker`]; the store then counting as held as there), and is `None` when that work holds it
@@ -653,7 +680,9 @@ impl Live {
         let tick_held = maker == Maker::Tick && lock(&self.tick_held).get(&car).is_some_and(|u| *u > now);
         let held = KEPT_USED.get() || tick_held || lock(&self.store_held).get(&car).is_some_and(|u| *u > now);
         let (full, short) = maker.waits();
+        let waiting = (maker == Maker::Now).then(|| self.waiting_on_car(car));
         let (r, busy) = db::waiting_at_most(if held { short } else { full }, f);
+        drop(waiting);
         if !busy {
             return Some(r);
         }
@@ -1013,6 +1042,12 @@ impl Engine {
         DecodeHeldForTests { _slot: self.inner.live.decode_slot() }
     }
 
+    /// Whether a live merge or send of the car's Now (or a page's read of it) waits now for the car's store or its
+    /// Now lock, or reads the store ([`Live::waiting_on`]): the car's lane lets it go first ([`crate::lane`]).
+    pub(crate) fn live_busy(&self, car: CarId) -> bool {
+        lock(&self.inner.live.waiting_on).get(&car).is_some_and(|n| *n > 0)
+    }
+
     /// How quickly new data reached the live stream.
     pub fn live_stats(&self) -> LiveStats {
         let (busy, waiting, threads) = {
@@ -1080,7 +1115,9 @@ impl Engine {
             lock(&live.stats).tick_unwaited += 1;
         }
         let (full, short) = maker.waits();
+        let waiting = (maker == Maker::Now).then(|| live.waiting_on_car(car));
         let ((r, busy), spent) = db::store_time(|| db::waiting_at_most(if held { short } else { full }, &f));
+        drop(waiting);
         READS_HELD.with_borrow_mut(|m| {
             if let Some(m) = m {
                 let h = m.entry(what).or_default();
@@ -1133,6 +1170,7 @@ impl Engine {
         let live = &self.inner.live;
         let held = lock(&live.store_held).get(&car).is_some_and(|u| *u > std::time::Instant::now());
         let (full, short) = Maker::Now.waits();
+        let _waiting = live.waiting_on_car(car);
         match db::waiting_at_most(if held { short } else { full }, f) {
             (r, false) => r.map(Some),
             (_, true) => {

@@ -754,6 +754,11 @@ async fn an_admin_of_some_cars_sees_only_their_cars_tesla_accounts_and_vehicles(
     }
     assert!(h["engine"]["live"]["send"]["store_held_by_read"].is_object(), "{h}");
     assert!(h["engine"]["forward"]["lagged"].is_u64() && h["engine"]["forward"]["missed_events"].is_u64(), "{h}");
+    // (the cars' lanes taking turns, every car's: nulled too)
+    let lanes = &h["engine"]["lanes"];
+    assert!(lanes["limit"].as_u64().is_some_and(|n| n >= 2), "{h}");
+    assert!(["running", "waiting", "max_running"].iter().all(|k| lanes[k].is_u64()), "{h}");
+    assert!(lanes["slot_wait"]["n"].is_u64() && lanes["live_first_wait"]["max_us"].is_u64(), "{h}");
     // the full rebuild's status names their cars alone, idle with nothing counted
     let r = some.get("/api/v1/system/full-rebuild").await;
     assert_eq!(r.status, 200, "{}", r.text());
