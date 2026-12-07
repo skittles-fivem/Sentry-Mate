@@ -45,12 +45,24 @@ thread_local! {
     /// Tests: how long a hold of a car's tables settled lasts on this thread (none: [`TURN_TIME`]; zero: a table
     /// a turn).
     static SETTLE_TURN: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    /// Tests: how long a hold of a car's series lasts on this thread (none: [`TURN_TIME`]; zero: a piece of work a
+    /// turn, a day folded, a month packed or its days written again).
+    static SERIES_TURN: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
 }
 
 /// How long a hold of a car's store settling its tables lasts ([`TURN_TIME`]).
 fn settle_turn() -> Duration {
     #[cfg(test)]
     if let Some(t) = SETTLE_TURN.with(std::cell::Cell::get) {
+        return t;
+    }
+    TURN_TIME
+}
+
+/// How long a hold of a car's store compacting its series lasts ([`TURN_TIME`]).
+fn series_turn() -> Duration {
+    #[cfg(test)]
+    if let Some(t) = SERIES_TURN.with(std::cell::Cell::get) {
         return t;
     }
     TURN_TIME
@@ -436,7 +448,7 @@ impl Engine {
                 let car_before = dir.as_deref().map_or(0, tree_disk);
                 out.before_bytes += car_before;
                 loop {
-                    let done = self.db().compact_series_for(car, before_ms, DAYS_A_TURN, Some(TURN_TIME));
+                    let done = self.db().compact_series_for(car, before_ms, DAYS_A_TURN, Some(series_turn()));
                     self.give_way(car);
                     let done = match done {
                         Ok(d) => d,
@@ -838,9 +850,11 @@ mod tests {
     }
 
     /// "Compact now" on a car whose store other work uses a little at a time meanwhile (its new data stored: a few
-    /// uses one after the other): no such round of uses waits longer than about one hold of the pass, which lets the
-    /// waiting uses in after each, and the uses right after theirs; a month's days packed together are compressed
-    /// with the store let go.
+    /// uses one after the other): no such round of uses goes on across more than two holds of the pass (the one
+    /// under way as it begins, or that it waits for, and the next), which lets the waiting uses in after each, and
+    /// the uses right after theirs; a month's days packed together are compressed with the store let go. Counted,
+    /// not timed: how long a hold lasts is the machine's (a hold ends after the piece of work it is on once its turn
+    /// is over, the test below).
     #[test]
     fn a_pass_lets_short_uses_of_the_car_in_between_its_holds() {
         let dir = tempfile::tempdir().unwrap();
@@ -853,35 +867,69 @@ mod tests {
         let car = made_up(&e);
         let today = now_ms() / DAY * DAY;
         let done = std::sync::atomic::AtomicBool::new(false);
-        let (worst, rounds) = std::thread::scope(|s| {
+        // the pass's holds of the car counted from here on
+        e.db().compaction_holds_for_tests();
+        let (most, rounds) = std::thread::scope(|s| {
             let pass = s.spawn(|| {
                 let r = e.compact(&|| false, false);
                 done.store(true, Ordering::SeqCst);
                 r
             });
-            let (mut worst, mut rounds) = (Duration::ZERO, 0u64);
+            let (mut most, mut rounds) = (0u64, 0u64);
             while !done.load(Ordering::SeqCst) {
                 // as a sample is stored: the days looked up, the day read, the points written, the days again
-                let t = Instant::now();
+                let (_, ended) = e.db().compaction_holds_for_tests();
                 let at = today + (rounds % 1000) * 1000;
                 e.db().days::<Sample>(car, Source::Live).unwrap();
                 e.db().read_points::<Sample>(car, Source::Live, at, at + 1000).unwrap();
                 let pt = Sample { t_ms: at, soc: Some(60.0), ..Sample::default() };
                 e.db().write_points(car, Source::Live, at, at + 1000, &[pt]).unwrap();
                 e.db().days::<Sample>(car, Source::Live).unwrap();
-                worst = worst.max(t.elapsed());
+                // the holds that began before the round's end and had not ended at its start
+                let (began, _) = e.db().compaction_holds_for_tests();
+                most = most.max(began.saturating_sub(ended));
                 rounds += 1;
                 std::thread::sleep(Duration::from_millis(10));
             }
             let c = pass.join().unwrap().unwrap();
             assert!(c.days > 0 && !c.stopped, "{c:?}");
-            (worst, rounds)
+            (most, rounds)
         });
         assert!(rounds >= 10, "the pass was over before the uses began: {rounds}");
-        assert!(worst < Duration::from_millis(300), "a round of uses of the car waited {worst:?} for the pass");
+        assert!(e.db().compaction_holds_for_tests().0 > 0, "the pass never held the car");
+        assert!(most <= 2, "a round of uses of the car went on across {most} holds of the pass");
         // every month packed together by the pass: a second one has nothing left of the series
         let again = e.compact(&|| false, false).unwrap();
         assert_eq!(again.days, 0, "{again:?}");
+    }
+
+    /// A hold of a car's series ends after the piece of work it is on once its turn is over: with no time a turn,
+    /// a step does one piece (a day folded) and says there is more, however fast the machine; a pass so carries on
+    /// a piece a turn to the end, every value as it was.
+    #[test]
+    fn a_hold_of_a_cars_series_ends_after_one_piece_once_its_turn_is_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let e = open(&data, &Arc::new(v));
+        let car = made_up(&e);
+        let want = read(&e, car);
+        let before_ms = now_ms().saturating_sub(FINISHED_AFTER_MS);
+        // the db's step by itself: the oldest day to fold, and more to do
+        let one = e.db().compact_series_for(car, before_ms, DAYS_A_TURN, Some(Duration::ZERO)).unwrap();
+        assert_eq!((one.days_folded, one.days_packed, one.days_recoded, one.more), (1, 0, 0, true), "{one:?}");
+        // a pass with no time a turn: its first turn of the series step is one piece too, then the stop
+        SERIES_TURN.with(|t| t.set(Some(Duration::ZERO)));
+        let first = e.compact(&|| lock(&e.inner.compaction).step == Some("series"), false).unwrap();
+        assert_eq!((first.days, first.stopped), (1, true), "{first:?}");
+        // a piece a turn to the end
+        let rest = e.compact(&|| false, false).unwrap();
+        assert!(rest.days > 1 && !rest.stopped, "{rest:?}");
+        SERIES_TURN.with(|t| t.set(None));
+        let again = e.compact(&|| false, false).unwrap();
+        assert_eq!(again.days, 0, "{again:?}");
+        assert_eq!(read(&e, car), want);
     }
 
     /// A car's tables settled in several turns (here a table a turn): a stop asked between two turns ends the pass

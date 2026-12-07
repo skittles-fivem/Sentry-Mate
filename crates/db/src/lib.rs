@@ -132,7 +132,7 @@ use logged::LoggedFile;
 use model::{Car, CarId, ChargePoint, Now, Place, PlaceId, Sample, Source, Stream};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use table::{Batch, TimeTable};
 use vault::Vault;
@@ -153,6 +153,15 @@ const LONG_HOLD: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// What a step of compaction says it is when it holds a car long ([`Db::compact_series_for`]).
 const COMPACTION_HOLD: &str = "a step of storage compaction";
+
+/// Holds of a car by a step of compaction ([`COMPACTION_HOLD`]) that began and that ended, counted once
+/// [`Db::compaction_holds_for_tests`] was first asked (tests only: what a use is, is not looked at otherwise).
+#[derive(Default)]
+struct HoldCount {
+    on: AtomicBool,
+    began: AtomicU64,
+    ended: AtomicU64,
+}
 
 #[cfg(test)]
 thread_local! {
@@ -393,6 +402,8 @@ struct Inner {
     /// The cars whose summary's last activity from their points' writes is held ([`Db::hold_bumps`]): how many
     /// hold it, and the newest activity held.
     bumps_held: Mutex<HashMap<CarId, (u32, Option<u64>)>>,
+    /// The cars' holds by compaction (tests only, [`Db::compaction_holds_for_tests`]).
+    compaction_holds: HoldCount,
 }
 
 /// A car's last activity from its points' writes held in memory ([`Db::hold_bumps`]), written by
@@ -546,6 +557,7 @@ impl Db {
                 tables_read: AtomicU64::new(0),
                 damaged: Mutex::new(BTreeMap::new()),
                 bumps_held: Mutex::new(HashMap::new()),
+                compaction_holds: HoldCount::default(),
             }),
         })
     }
@@ -788,7 +800,7 @@ impl Db {
     fn with_car_as<R>(
         &self,
         car: CarId,
-        what: impl FnOnce() -> String,
+        what: impl Fn() -> String,
         f: impl FnOnce(&Db, &mut CarData, &Path) -> Result<R>,
     ) -> Result<R> {
         let slot = self.inner.cars.get(car);
@@ -813,6 +825,12 @@ impl Db {
             data.known = true;
         }
         let dir = self.car_dir(car);
+        // (tests: a hold by compaction counted, [`Db::compaction_holds_for_tests`])
+        let holds = &self.inner.compaction_holds;
+        let counted = holds.on.load(Ordering::Relaxed) && what().starts_with(COMPACTION_HOLD);
+        if counted {
+            holds.began.fetch_add(1, Ordering::SeqCst);
+        }
         let r = f(self, &mut data, &dir);
         if let Err(e) = &r {
             data.unload();
@@ -820,6 +838,9 @@ impl Db {
         }
         slot.set_weight(data.weight());
         drop(data);
+        if counted {
+            holds.ended.fetch_add(1, Ordering::SeqCst);
+        }
         drop(slot);
         let held = began.elapsed();
         if held >= long_hold() {
@@ -834,6 +855,16 @@ impl Db {
     /// on to its next (a sample stored makes a few, one after the other).
     pub fn car_store_wanted(&self, car: CarId) -> bool {
         self.inner.cars.wanted(car)
+    }
+
+    /// How many holds of a car by a step of compaction began, and how many ended, counted from the first call on
+    /// (tests: a round of other uses of the car went on across as many holds as began by its end less those that
+    /// had ended at its start).
+    #[doc(hidden)]
+    pub fn compaction_holds_for_tests(&self) -> (u64, u64) {
+        let holds = &self.inner.compaction_holds;
+        holds.on.store(true, Ordering::SeqCst);
+        (holds.began.load(Ordering::SeqCst), holds.ended.load(Ordering::SeqCst))
     }
 
     /// Holds the car's store (as a use of it does) while `f` runs (tests: a long write or read of the car).
