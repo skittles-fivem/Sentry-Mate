@@ -395,6 +395,7 @@ a flag, except `SENTRY_MATE_TAG`, which goes in a `.env` file. The compose and T
 | `SENTRY_MATE_MOVE_CODE` | `--move-code` (`serve`) | none | A new server: the move code the old server showed. Not shown in `--help`. |
 | `SENTRY_MATE_OFFER_MOVE` | `--offer-move` (`serve`) | none | The old server: `yes` keeps a move code ready and prints it in its log (home network only); `anywhere` the same for a new server anywhere. For TrueNAS, with no shell. |
 | `SENTRY_MATE_REQUIRE_MOUNTS` | | not set (`1` in the image) | When set to anything but `0`, `false`, `no` or `off`: every command that uses the data and keys folders first checks, in `/proc/self/mountinfo`, that each is a mount of its own, and stops with the volume line to add if not. Leave it. |
+| `SENTRY_MATE_LANE_RUNS` | | half the cores, 2 at least | How many cars' new logs are worked on at once while live data is being merged and sent (up to the cores, or this when more, while none is). A whole number above 0; anything else is logged and the default used. Raise it on a small machine whose cars' history falls behind; leave it otherwise. |
 | `SENTRY_MATE_TAG` | | `latest` | Read by `docker-compose.yml`, not the program: the image tag to run, set in a `.env` file (for example `build-1001`). See [Updating](install.md#updating). |
 | `RUST_LOG` | | `info` | How much to log, for example `debug`, or `warn` for less. `warn` also hides the line with the certificate SHA-256; `fingerprint` still prints it. The log goes to standard error. |
 

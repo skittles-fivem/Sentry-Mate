@@ -208,8 +208,10 @@ pub struct Options {
     /// shorter window had the deck's LIVE come and go. A feed turned off is let go at once
     /// ([`Engine::live_can_close`]), not after this.
     pub live_deck_fresh_ms: u64,
-    /// Runs of the cars' lanes of new logs going at once at most ([`lane`]'s places; 2 at least): by default half the
-    /// machine's cores, the rest left to the live merges and sends and the pages.
+    /// Runs of the cars' lanes of new logs going at once at most while the fast path merges or sends a car's Now
+    /// ([`lane`]'s places; 2 at least): by default half the machine's cores, the rest left to the live merges and sends
+    /// and the pages. While it has none under way, the lanes may take up to the machine's cores (this, when more).
+    /// `SENTRY_MATE_LANE_RUNS` sets it for the server.
     pub lane_runs: usize,
 }
 
@@ -955,6 +957,9 @@ impl Engine {
     pub fn new(db: Db, store: Store, opts: Options) -> Engine {
         let (events, _) = broadcast::channel(opts.event_capacity.max(16));
         let (tx, rx) = mpsc::unbounded_channel();
+        // (the lanes take more places while the fast path has no merge or send under way)
+        let live = live::Live::default();
+        let lanes = lane::Lanes::with_runs(opts.lane_runs, live.active.clone());
         Engine {
             inner: Arc::new(Inner {
                 outstanding: Arc::new(AtomicU64::new(0)),
@@ -966,9 +971,9 @@ impl Engine {
                 rx: Mutex::new(Some(rx)),
                 car_locks: Mutex::new(HashMap::new()),
                 car_waiting: Mutex::new(HashMap::new()),
-                lanes: lane::Lanes::with_runs(opts.lane_runs),
+                lanes,
                 now_locks: Mutex::new(HashMap::new()),
-                live: live::Live::default(),
+                live,
                 live_can: live_can::LiveCan::default(),
                 live_tick: live_tick::LiveTick::default(),
                 told: Arc::default(),
@@ -1303,18 +1308,24 @@ impl Engine {
     /// sends it (an input's values kept, a rebuild's end, on one of the few background threads) never waits out long
     /// work that holds the store, nor sends a Now it made before such a wait after the newer ones the car's sending
     /// thread sent meanwhile. Where a read did not wait (what it gave before was used, or nothing), the car's sending
-    /// thread sends it again ([`Engine::live_send_ask`]), and again until the store answers.
+    /// thread sends it again ([`Engine::live_send_again_ask`]: as the same Now again, no send asked for, so MQTT
+    /// does not publish it twice), and again until the store answers.
     pub(crate) fn emit_now(&self, car: CarId) {
         if live::in_live_reads() {
             // (made by a maker of a Now already: its reads wait as that one's do, and it sends again itself)
             self.emit_now_with(car, || false);
             return;
         }
-        // (all its reads of the car's store within one deadline, as the car's sending thread's)
+        // (all its reads of the car's store within one deadline, as the car's sending thread's, the send counted
+        // whole as the car's live work under way; when its state word changes next read after it)
         let deadline = std::time::Instant::now() + live::SEND_DEADLINE;
-        let ((), kept) = live::live_reads_until(deadline, || self.emit_now_with(car, || false));
+        let waiting = self.inner.live.waiting_on_car(car);
+        let (((), kept), tails) =
+            live::tails_after(|| live::live_reads_until(deadline, || self.emit_now_with(car, || false)));
+        drop(waiting);
+        self.state_timers(tails, kept);
         if kept {
-            self.live_send_ask(car);
+            self.live_send_again_ask(car);
         }
     }
 
@@ -1337,9 +1348,11 @@ impl Engine {
         // (a Now of the live values alone changes nothing stored: no new time its state word changes at)
         let now_of = e.stored_now_of();
         let _ = self.inner.events.send(e);
-        if let Some(car) = now_of {
-            // (after the Now is sent: its read of the car's spans waits as a read for a Now does, not cut by what is
-            // left of the send's deadline, which making the Now may have spent)
+        // (after the Now is sent; within a send of the fast path once it is done, [`live::tails_after`]: its read of
+        // the car's spans never in the send's deadline, time or waits)
+        if let Some(car) = now_of
+            && !live::defer_tail(car)
+        {
             live::without_deadline(|| self.now_again_when_it_changes(car));
         }
     }

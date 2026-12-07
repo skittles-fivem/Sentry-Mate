@@ -455,7 +455,7 @@ struct Inner {
     /// Tests: the next uses of a car made within a deadline ([`waiting_at_most_by`]) hold the store this much longer
     /// ([`Db::slow_deadline_uses_for_tests`]): the car, how long, how many uses yet.
     slow_uses: Mutex<Option<(CarId, std::time::Duration, u32)>>,
-    /// Whether `slow_uses` was set with uses left (tests): a use takes its lock only then.
+    /// Whether `slow_uses` has uses left (tests): a use takes its lock only then.
     slow_armed: AtomicBool,
 }
 
@@ -886,6 +886,10 @@ impl Db {
                 match s.as_mut() {
                     Some((c, d, n)) if *c == car && *n > 0 => {
                         *n -= 1;
+                        if *n == 0 {
+                            // (the last: no further use takes the lock)
+                            self.inner.slow_armed.store(false, Ordering::SeqCst);
+                        }
                         Some(*d)
                     }
                     _ => None,

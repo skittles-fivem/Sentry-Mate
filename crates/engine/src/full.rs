@@ -1930,6 +1930,8 @@ impl Engine {
     /// its shadow kept) and the next start carries it on.
     pub fn stopping(&self) {
         self.inner.stopping.store(true, Ordering::SeqCst);
+        // (the cars' lanes waiting their turn, or for their car's live work, let go at once)
+        self.lanes_wake_all();
     }
 
     /// Whether the server is stopping ([`Engine::stopping`]): what runs by itself ends at its next step.

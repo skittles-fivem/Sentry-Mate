@@ -2598,9 +2598,15 @@ impl Engine {
             }
             // (the lane's turn is about a hold's budget, or ends once other work waits for the car as live work
             // does, or the lane's own live logs, which only its thread takes: the rest waits for its next turn, its
-            // new logs first; so does a piece built whole past live work, the next never also run past it)
+            // new logs first; so does a piece built whole past live work, the next never also run past it; and once a
+            // live merge or send of the car is under way, which may wait for its store or Now lock: the piece written,
+            // none given up for it)
             if by == NotedBy::Lane
-                && (!live_ok || began.elapsed() >= budget || self.live_waiting(car) || self.lane_has_live(car))
+                && (!live_ok
+                    || began.elapsed() >= budget
+                    || self.live_waiting(car)
+                    || self.lane_has_live(car)
+                    || self.inner.live.is_busy(car))
             {
                 return Ok(());
             }

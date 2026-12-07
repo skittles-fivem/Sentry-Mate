@@ -52,6 +52,10 @@ impl EngineRun {
         if let Some(tz) = std::env::var("TZ").ok().map(|s| s.trim().to_string()).filter(|s| engine::tz::is_zone(s)) {
             opts.default_time_zone = tz;
         }
+        // (the cars' lanes going at once while the live path is busy: an owner's number, when a whole one above 0)
+        if let Some(n) = lane_runs_of(std::env::var("SENTRY_MATE_LANE_RUNS").ok().as_deref()) {
+            opts.lane_runs = n;
+        }
         let workers = opts.workers;
         let engine = engine::Engine::new(db, store, opts);
         // the web side gives the way to read the imports' kept uploads once it is there, after the engine's work
@@ -602,11 +606,36 @@ fn delta(before: &serde_json::Value, after: &serde_json::Value) -> Option<serde_
     (!out.is_empty()).then_some(Value::Object(out))
 }
 
+/// `SENTRY_MATE_LANE_RUNS` ([`engine::Options::lane_runs`]): a whole number above 0, spaces around it dropped; else
+/// none (the default stands; a word that is not one is logged).
+fn lane_runs_of(v: Option<&str>) -> Option<usize> {
+    let v = v?.trim();
+    if v.is_empty() {
+        return None;
+    }
+    match v.parse::<usize>() {
+        Ok(n) if n > 0 => Some(n),
+        _ => {
+            tracing::warn!("SENTRY_MATE_LANE_RUNS {v:?} is not a whole number above 0: the default is used");
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_lanes_going_at_once_are_read_from_a_whole_number_only() {
+        assert_eq!(lane_runs_of(Some(" 12 ")), Some(12));
+        assert_eq!(lane_runs_of(Some("0")), None);
+        assert_eq!(lane_runs_of(Some("many")), None);
+        assert_eq!(lane_runs_of(Some("")), None);
+        assert_eq!(lane_runs_of(None), None);
+    }
 
     #[test]
     fn a_delta_names_only_what_changed() {
