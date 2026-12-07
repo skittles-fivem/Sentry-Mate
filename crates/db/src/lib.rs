@@ -146,6 +146,8 @@ thread_local! {
     static WAIT_UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
     /// Whether a use of a car on this thread was refused ([`Error::Busy`]) since [`waiting_at_most`] began.
     static GAVE_UP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`waiting_at_most_by`]: past this a use of a car on this thread is refused before it takes the car's store.
+    static HARD_UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
     /// The time uses of a car on this thread waited for the car's store, and held it, since the thread began (µs):
     /// what [`store_time`] tells apart.
     static STORE_WAITED_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -211,14 +213,32 @@ fn long_hold() -> std::time::Duration {
 /// For readers that must answer at once whatever long work holds the car (the car's Now on the live stream), and
 /// have something else to answer with.
 pub fn waiting_at_most<R>(wait: std::time::Duration, f: impl FnOnce() -> R) -> (R, bool) {
-    struct Back(Option<std::time::Instant>, bool);
+    // (within a [`waiting_at_most_by`], its deadline stands)
+    waiting_at_most_by(wait, HARD_UNTIL.get(), f)
+}
+
+/// [`waiting_at_most`], and once `deadline` has passed every further use of a car's store `f` makes is refused
+/// ([`Error::Busy`]) before it takes the store, even a free one: a read made of several uses (the days of a series,
+/// one hold of the car each) stops at the first one past it. A use under way when it passes runs to its end: one
+/// long hold (a big day read whole) is never cut short.
+pub fn waiting_at_most_by<R>(
+    wait: std::time::Duration,
+    deadline: Option<std::time::Instant>,
+    f: impl FnOnce() -> R,
+) -> (R, bool) {
+    struct Back(Option<std::time::Instant>, bool, Option<std::time::Instant>);
     impl Drop for Back {
         fn drop(&mut self) {
             WAIT_UNTIL.set(self.0);
             GAVE_UP.set(self.1);
+            HARD_UNTIL.set(self.2);
         }
     }
-    let _back = Back(WAIT_UNTIL.replace(Some(std::time::Instant::now() + wait)), GAVE_UP.replace(false));
+    let _back = Back(
+        WAIT_UNTIL.replace(Some(std::time::Instant::now() + wait)),
+        GAVE_UP.replace(false),
+        HARD_UNTIL.replace(deadline),
+    );
     let r = f();
     (r, GAVE_UP.get())
 }
@@ -432,6 +452,9 @@ struct Inner {
     bumps_held: Mutex<HashMap<CarId, (u32, Option<u64>)>>,
     /// The cars' holds by compaction (tests only, [`Db::compaction_holds_for_tests`]).
     compaction_holds: HoldCount,
+    /// Tests: the next uses of a car made within a deadline ([`waiting_at_most_by`]) hold the store this much longer
+    /// ([`Db::slow_deadline_uses_for_tests`]): the car, how long, how many uses yet.
+    slow_uses: Mutex<Option<(CarId, std::time::Duration, u32)>>,
 }
 
 /// A car's last activity from its points' writes held in memory ([`Db::hold_bumps`]), written by
@@ -586,6 +609,7 @@ impl Db {
                 damaged: Mutex::new(BTreeMap::new()),
                 bumps_held: Mutex::new(HashMap::new()),
                 compaction_holds: HoldCount::default(),
+                slow_uses: Mutex::new(None),
             }),
         })
     }
@@ -833,6 +857,11 @@ impl Db {
     ) -> Result<R> {
         let slot = self.inner.cars.get(car);
         let asked = std::time::Instant::now();
+        // (past the deadline of [`waiting_at_most_by`]: refused before the store is taken, free or not)
+        if WAIT_UNTIL.get().is_some() && HARD_UNTIL.get().is_some_and(|h| asked >= h) {
+            GAVE_UP.set(true);
+            return Err(Error::Busy(car));
+        }
         let mut data = match WAIT_UNTIL.get() {
             None => slot.lock(),
             Some(until) => match slot.lock_until(until) {
@@ -846,6 +875,22 @@ impl Db {
         };
         let began = std::time::Instant::now();
         STORE_WAITED_US.set(STORE_WAITED_US.get().saturating_add(us_of(began - asked)));
+        // (tests: a use within a deadline held longer, [`Db::slow_deadline_uses_for_tests`])
+        if HARD_UNTIL.get().is_some() {
+            let slow = {
+                let mut s = self.inner.slow_uses.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                match s.as_mut() {
+                    Some((c, d, n)) if *c == car && *n > 0 => {
+                        *n -= 1;
+                        Some(*d)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(d) = slow {
+                std::thread::sleep(d);
+            }
+        }
         if data.removed {
             return Err(Error::NoSuchCar(car));
         }
@@ -904,6 +949,13 @@ impl Db {
         let holds = &self.inner.compaction_holds;
         holds.on.store(true, Ordering::SeqCst);
         (holds.began.load(Ordering::SeqCst), holds.ended.load(Ordering::SeqCst))
+    }
+
+    /// Tests: the next `uses` uses of `car`'s store made within a deadline ([`waiting_at_most_by`]: a send of the car's
+    /// Now) each hold it `slow` longer once they have it, as a read of a big day would.
+    #[doc(hidden)]
+    pub fn slow_deadline_uses_for_tests(&self, car: CarId, slow: std::time::Duration, uses: u32) {
+        *self.inner.slow_uses.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((car, slow, uses));
     }
 
     /// Holds the car's store (as a use of it does) while `f` runs (tests: a long write or read of the car).

@@ -1306,7 +1306,9 @@ impl Engine {
             self.emit_now_with(car, || false);
             return;
         }
-        let ((), kept) = live::live_reads(|| self.emit_now_with(car, || false));
+        // (all its reads of the car's store within one deadline, as the car's sending thread's)
+        let deadline = std::time::Instant::now() + live::SEND_DEADLINE;
+        let ((), kept) = live::live_reads_until(deadline, || self.emit_now_with(car, || false));
         if kept {
             self.live_send_ask(car);
         }
