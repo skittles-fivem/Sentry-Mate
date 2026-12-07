@@ -610,7 +610,7 @@ export async function mount(ctx) {
       if (await save({ ha_discovery: { enabled: on } }, on ? 'Discovery on' : 'Discovery off')) input.checked = cfg.ha_discovery.enabled;
     }, ro);
     const prefixF = field({ label: 'Discovery prefix', name: 'ha_prefix', path: 'ha_discovery.prefix', value: ha.prefix, hint: 'Must match Home Assistant’s own MQTT discovery prefix; homeassistant unless you changed it there.', attrs: { disabled: ro, spellcheck: 'false', autocomplete: 'off' } });
-    const urlF = field({ label: 'Link on the device page (https)', name: 'ha_url', path: 'ha_discovery.url', value: ha.url || '', hint: 'This server’s address as Home Assistant users reach it. Each car’s device then links to its Car overview. Empty: no link.', attrs: { disabled: ro, placeholder: `https://${location.host}`, spellcheck: 'false', autocomplete: 'off' } });
+    const urlF = field({ label: 'Link on the device page (https)', name: 'ha_url', path: 'ha_discovery.url', value: ha.url || '', hint: 'This server’s address as Home Assistant users reach it. Each car’s device then links to its Car overview. Empty: new devices get no link; Home Assistant keeps the old link on a device it already has until that device is deleted there.', attrs: { disabled: ro, placeholder: `https://${location.host}`, spellcheck: 'false', autocomplete: 'off' } });
     if (!ro) {
       prefixF.input.addEventListener('change', async () => {
         const v = prefixF.input.value.trim();

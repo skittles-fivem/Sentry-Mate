@@ -50,6 +50,9 @@ pub struct Layout {
     pub units: Units,
     pub location: bool,
     pub discovery: bool,
+    /// This server's address (`https://host[:port]`), which each car's Home Assistant device links to: its Car
+    /// overview. `None`: the devices have no link.
+    pub device_url: Option<String>,
 }
 
 impl Layout {
@@ -62,8 +65,29 @@ impl Layout {
             units: settings.units,
             location: settings.publish_location,
             discovery: settings.discovery,
+            device_url: None,
         })
     }
+
+    /// Links each car's device to its Car overview on `url` (Settings → Integrations, "Link on the device page").
+    /// Only the `https://host[:port]` part is kept: the pages are served from the server's root, and a user name or
+    /// password in the address never reaches Home Assistant. Anything else gives no link.
+    #[must_use]
+    pub fn with_device_url(mut self, url: Option<&str>) -> Layout {
+        self.device_url = url.and_then(device_origin);
+        self
+    }
+}
+
+/// `https://host[:port]` of an https address, lowercased; `None` for any other address, or one that carries a user
+/// name or password, a space or a control character. The settings' check for the link is this too, so a link that
+/// saves is one the devices get.
+pub fn device_origin(url: &str) -> Option<String> {
+    let rest = url.trim().strip_prefix("https://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..end];
+    let fine = !host.is_empty() && !host.contains('@') && !host.chars().any(|c| c.is_whitespace() || c.is_control());
+    fine.then(|| format!("https://{}", host.to_ascii_lowercase()))
 }
 
 /// A car's published values, one retained topic each (`<prefix>/cars/<id>/<key>`).
@@ -880,7 +904,13 @@ pub(crate) mod tests {
     use model::Sample;
 
     pub(crate) fn layout(location: bool, units: Units) -> Layout {
-        Layout { topics: Topics::new("sentry-mate", "homeassistant"), units, location, discovery: true }
+        Layout {
+            topics: Topics::new("sentry-mate", "homeassistant"),
+            units,
+            location,
+            discovery: true,
+            device_url: None,
+        }
     }
 
     /// A synthetic parked car (made-up position, nowhere in particular).

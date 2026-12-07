@@ -291,7 +291,8 @@ fn info(name: &str) -> CarInfo {
 #[tokio::test]
 async fn publishes_over_pinned_tls() {
     let b = Broker::start(Tls::V13, None).await;
-    let m = Mqtt::start(&settings(&b)).unwrap().unwrap();
+    // each car's device links to its Car overview on the server's address (only its https://host[:port])
+    let m = Mqtt::start_linked(&settings(&b), Some("https://sm.example/old/path")).unwrap().unwrap();
     m.publish_now(&info("One"), &now(1, 80.5), Some("Home"));
     m.publish_now(&info("Two"), &now(2, 55.0), None);
     m.publish_event(Event::DriveEnded { drive: Box::new(drive(1)), start_place: Some("Home".into()), end_place: None });
@@ -339,6 +340,7 @@ async fn publishes_over_pinned_tls() {
     assert!(got.iter().all(|g| !g.payload.contains("1.234567") && !g.payload.contains("2.345678")), "no position");
     let config: serde_json::Value = serde_json::from_str(&l["homeassistant/sensor/sentry-mate_c2/soc/config"]).unwrap();
     assert_eq!(config["device"]["name"], "Two");
+    assert_eq!(config["device"]["configuration_url"], "https://sm.example/cars/c2");
     assert_eq!(l["homeassistant/device_tracker/sentry-mate_c1/location/config"], "");
 
     wait_for("acknowledgements", || m.stats().delivered as usize == b.got().len()).await;

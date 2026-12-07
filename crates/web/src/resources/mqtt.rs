@@ -465,10 +465,11 @@ fn replaced(cur: &Stored, body: &JsonBody) -> ApiResult<Stored> {
             rule.add(k, &why);
         }
     }
+    // the same check the devices' link goes by: an address that saves is one Home Assistant gets
     if let Some(u) = &ha_url
-        && server::origin_of(u).is_none()
+        && mqtt::device_origin(u).is_none()
     {
-        rule.add("ha_discovery.url", "An https:// address, or null.");
+        rule.add("ha_discovery.url", "An https:// address without a user name, password or spaces, or null.");
     }
     if no_place_text.chars().count() > MAX_NO_PLACE_TEXT || no_place_text.chars().any(char::is_control) {
         rule.add("no_place_text", &format!("At most {MAX_NO_PLACE_TEXT} characters, no control characters."));
@@ -661,7 +662,11 @@ async fn preview(State(app): State<AppState>, v: Viewer, p: Params) -> ApiResult
                 return Ok(json!({ "car": null, "name": null, "units": units, "device": null, "messages": [], "ha_entities": [], "inputs": [], "sources": {} }));
             };
             let info = car_info(&e, car)?.ok_or_else(ApiError::no_such_car)?;
-            let layout = mqtt::Layout::new(&settings).map_err(|err| ApiError::server(format!("the MQTT layout: {err}")))?;
+            // the link is Home Assistant's address from the MQTT settings: only for an account that may read them
+            let link = if v.sees_every_car() && v.is_admin() { s.ha_url.as_deref() } else { None };
+            let layout = mqtt::Layout::new(&settings)
+                .map_err(|err| ApiError::server(format!("the MQTT layout: {err}")))?
+                .with_device_url(link);
             let mut msgs = vec![mqtt::Message { topic: layout.topics.status(), payload: "online".into(), retain: true, car: None }];
             // where each value no CAN message carries came from
             let mut sources = Map::new();
@@ -1095,7 +1100,8 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
                 clean_up(&app, &e, &p, &old, &stored.settings).await;
             }
             let no_place: Arc<str> = Arc::from(stored.no_place_text.as_str());
-            let running = match mqtt::Mqtt::start(&stored.settings) {
+            // a change of Home Assistant's link restarts this too, so the configs go out again with it
+            let running = match mqtt::Mqtt::start_linked(&stored.settings, stored.ha_url.as_deref()) {
                 Ok(m) => m.map(Arc::new),
                 Err(err) => {
                     tracing::warn!("MQTT not started: {err}");

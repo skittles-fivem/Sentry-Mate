@@ -38,7 +38,7 @@ pub mod topics;
 mod worker;
 
 pub use error::Error;
-pub use render::{CarInfo, Event, Field, Layout, Message};
+pub use render::{CarInfo, Event, Field, Layout, Message, device_origin};
 pub use settings::{DistanceUnit, Limits, PressureUnit, Settings, TemperatureUnit, Units};
 
 use model::{CarId, Now};
@@ -95,12 +95,18 @@ impl Mqtt {
     /// MQTT is off; an error says what to change. Stop the previous publisher before starting one with new settings:
     /// two with the same client id would take the connection from each other.
     pub fn start(settings: &Settings) -> Result<Option<Mqtt>, Error> {
+        Mqtt::start_linked(settings, None)
+    }
+
+    /// As [`Mqtt::start`], with each car's Home Assistant device linking to its Car overview on `device_url` (see
+    /// [`Layout::with_device_url`]).
+    pub fn start_linked(settings: &Settings, device_url: Option<&str>) -> Result<Option<Mqtt>, Error> {
         if !settings.enabled {
             return Ok(None);
         }
         let checked = settings.checked()?;
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| Error::NoRuntime)?;
-        let layout = Layout::new(settings)?;
+        let layout = Layout::new(settings)?.with_device_url(device_url);
         let broker = &checked.broker;
         let mut options = MqttOptions::new(settings.client_id.clone(), broker.host.clone(), broker.port);
         let l = &settings.limits;

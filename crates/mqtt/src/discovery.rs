@@ -313,6 +313,10 @@ fn base(
     if let Some(m) = &info.model {
         device.insert("model".into(), clip(m, MAX_NAME).into());
     }
+    // Home Assistant's "Visit" on the device page: the car's overview (the page `car`, `/cars/c<n>`)
+    if let Some(url) = &layout.device_url {
+        device.insert("configuration_url".into(), format!("{url}/cars/c{car}").into());
+    }
     let mut o = Map::new();
     o.insert("name".into(), name.into());
     o.insert("unique_id".into(), format!("{node}_{object}").into());
@@ -412,7 +416,13 @@ mod tests {
     use std::collections::HashSet;
 
     fn layout(location: bool, units: Units) -> Layout {
-        Layout { topics: Topics::new("sentry-mate", "homeassistant"), units, location, discovery: true }
+        Layout {
+            topics: Topics::new("sentry-mate", "homeassistant"),
+            units,
+            location,
+            discovery: true,
+            device_url: None,
+        }
     }
 
     fn info() -> CarInfo {
@@ -580,6 +590,58 @@ mod tests {
                 && !p.contains("__")
         };
         part(domain, false) && part(object, true)
+    }
+
+    /// The link on each config's device, or `None` when a config has none; every config of the car agrees.
+    fn device_link(l: &Layout) -> Option<String> {
+        let links: HashSet<Option<String>> = configs(l, 7, &info())
+            .iter()
+            .filter(|m| !m.payload.is_empty())
+            .map(|m| json_of(m)["device"].get("configuration_url").map(|u| u.as_str().unwrap().to_string()))
+            .collect();
+        assert_eq!(links.len(), 1, "{links:?}");
+        links.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn device_links_to_the_car_overview() {
+        let l = layout(true, Units::default());
+        assert_eq!(device_link(&l), None, "no address: no link");
+        assert_eq!(device_link(&l.clone().with_device_url(None)), None);
+        // the car overview's route (`/cars/:car`), on the server's address only
+        for url in ["https://sm.example", "https://sm.example/", " https://SM.example/old/path?x=1#y "] {
+            assert_eq!(
+                device_link(&l.clone().with_device_url(Some(url))).as_deref(),
+                Some("https://sm.example/cars/c7"),
+                "{url:?}"
+            );
+        }
+        assert_eq!(
+            device_link(&l.clone().with_device_url(Some("https://192.0.2.10:8443"))).as_deref(),
+            Some("https://192.0.2.10:8443/cars/c7")
+        );
+        // never a user name or password, never a plain or odd address
+        for url in [
+            "https://user:made-up@sm.example",
+            "https://@sm.example",
+            "http://sm.example",
+            "sm.example",
+            "https://",
+            "https://sm .example",
+            "",
+        ] {
+            let linked = l.clone().with_device_url(Some(url));
+            assert_eq!(device_link(&linked), None, "{url:?}");
+            assert!(configs(&linked, 7, &info()).iter().all(|m| !m.payload.contains("made-up")), "{url:?}");
+        }
+        // an @ further on is not the host's: only the host is kept
+        let at = l.clone().with_device_url(Some("https://sm.example/a@b"));
+        assert_eq!(device_link(&at).as_deref(), Some("https://sm.example/cars/c7"));
+        // each car links to its own overview
+        let linked = l.with_device_url(Some("https://sm.example"));
+        let soc = json_of(find(&configs(&linked, 1, &info()), "homeassistant/sensor/sentry-mate_c1/soc/config"));
+        assert_eq!(soc["device"]["configuration_url"], "https://sm.example/cars/c1");
+        assert!(removals(&linked, 1).iter().all(|m| m.payload.is_empty()), "a removal stays empty");
     }
 
     #[test]

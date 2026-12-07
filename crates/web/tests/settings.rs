@@ -417,6 +417,14 @@ async fn mqtt_settings_status_preview_and_test() {
     b["enabled"] = json!(true);
     b["host"] = json!("");
     assert!(fields(&admin.put("/api/v1/settings/mqtt", b).await).get("host").is_some(), "on needs a host");
+    // a Home Assistant address that would give the devices no link is refused, not saved
+    for url in ["https://ha .example", "https://ha\texample", "https://user:made-up@ha.example", "https://"] {
+        let mut b = mqtt_body(v1);
+        b["ha_discovery"]["url"] = json!(url);
+        let r = admin.put("/api/v1/settings/mqtt", b).await;
+        assert_eq!((r.status, r.code().as_deref()), (422, Some("invalid")), "{url:?}: {}", r.text());
+        assert!(fields(&r).get("ha_discovery.url").is_some(), "{url:?}: {}", r.text());
+    }
 
     // saved: the password is write-only
     let r = admin.put("/api/v1/settings/mqtt", mqtt_body(v1)).await;
@@ -497,6 +505,11 @@ async fn mqtt_settings_status_preview_and_test() {
     assert_eq!(soc["unit"], "%");
     assert!(soc["config_topic"].as_str().unwrap().starts_with("homeassistant/sensor/"), "{soc}");
     assert!(pv["device"]["identifiers"].is_array(), "{pv}");
+    // the link is Home Assistant's address from the MQTT settings, which this account may not read: none
+    assert_eq!(pv["device"].get("configuration_url"), None, "{pv}");
+    // an admin who sees every car sees the device link to the car's overview on that address
+    let full = ok(&mut admin, &format!("/api/v1/settings/mqtt/preview?car={}", t.cars[0])).await;
+    assert_eq!(full["device"]["configuration_url"], format!("https://ha.example:8123/cars/{}", t.cars[0]), "{full}");
     // a hidden car answers like an unknown one
     for c in [t.cars[1].as_str(), "c999999"] {
         let r = watch.get(&format!("/api/v1/settings/mqtt/preview?car={c}")).await;
@@ -508,6 +521,7 @@ async fn mqtt_settings_status_preview_and_test() {
     assert_eq!(r.status, 200, "{}", r.text());
     let pv = ok(&mut admin, &format!("/api/v1/settings/mqtt/preview?car={}", t.cars[1])).await;
     assert_eq!(pv["car"], t.cars[1]);
+    assert_eq!(pv["device"]["configuration_url"], format!("https://ha.example:8123/cars/{}", t.cars[1]), "{pv}");
     assert_eq!(pv["units"]["distance"], "mi");
     let range = pv["ha_entities"].as_array().unwrap().iter().find(|e| e["unit"] == "mi").cloned();
     assert!(range.is_some(), "{pv}");
@@ -540,6 +554,14 @@ async fn mqtt_settings_status_preview_and_test() {
     let a = ok(&mut admin, "/api/v1/audit").await;
     let rows: Vec<&Value> = a["items"].as_array().unwrap().iter().filter(|r| r["target"] == "settings:mqtt").collect();
     assert!(rows.iter().any(|r| r["action"] == "mqtt-tested") && rows.iter().any(|r| r["action"] == "mqtt-changed"));
+
+    // no Home Assistant link: the device has none
+    let m = ok(&mut admin, "/api/v1/settings/mqtt").await;
+    let mut b = mqtt_body(m["version"].as_u64().unwrap());
+    b["ha_discovery"]["url"] = Value::Null;
+    assert_eq!(admin.put("/api/v1/settings/mqtt", b).await.status, 200);
+    let pv = ok(&mut admin, "/api/v1/settings/mqtt/preview").await;
+    assert!(pv["device"]["identifiers"].is_array() && pv["device"].get("configuration_url").is_none(), "{pv}");
 }
 
 /// The MQTT link publishes every car: an admin of some cars may not read its settings, change them or test the broker
