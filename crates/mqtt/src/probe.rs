@@ -15,11 +15,16 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// Every error code a test can give, for the page's help and the guide's troubleshooting table. A new code goes here
+/// too, and a test fails until docs/home-assistant.md has a row for it.
+pub const CODES: [&str; 7] =
+    ["no_host", "invalid_settings", "connection_refused", "auth_failed", "tls_failed", "pin_mismatch", "timeout"];
+
 /// How a test went.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Probe {
     pub ok: bool,
-    /// `no_host`, `invalid_settings`, `connection_refused`, `auth_failed`, `tls_failed`, `pin_mismatch` or `timeout`.
+    /// One of [`CODES`].
     pub error: Option<&'static str>,
     /// In words, for the page.
     pub message: String,
@@ -148,6 +153,33 @@ pub async fn probe(settings: &Settings) -> Probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_code_handed_out_is_in_the_list() {
+        // the codes this file gives (failed("…"), ("…", why, tls) and classify's arms), outside this test module:
+        // a new one that is not in CODES fails here, and then the guide's test wants a row for it
+        let src = include_str!("probe.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        let mut found = Vec::new();
+        for (at, _) in src.match_indices('"') {
+            let rest = &src[at + 1..];
+            let word: String = rest.chars().take_while(|c| c.is_ascii_lowercase() || *c == '_').collect();
+            let before = src[..at].trim_end();
+            // a whole quoted snake_case word (or `timeout`) that opens a call, a tuple or an arm's value
+            let whole = !word.is_empty() && rest[word.len()..].starts_with('"');
+            let opens = before.ends_with('(') || before.ends_with("=>") || before.ends_with('{');
+            if whole && opens && (word.contains('_') || word == "timeout") {
+                found.push(word);
+            }
+        }
+        assert!(found.len() >= CODES.len(), "{found:?}");
+        for code in &found {
+            assert!(CODES.contains(&code.as_str()), "{code} is handed out but not in probe::CODES");
+        }
+        for code in CODES {
+            assert!(found.iter().any(|f| f == code), "{code} is in probe::CODES but never handed out");
+        }
+    }
 
     #[test]
     fn the_test_topic_is_the_prefix_and_test() {

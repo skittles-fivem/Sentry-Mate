@@ -94,7 +94,8 @@
   instead, so the key file that opens your data is never replaced.
 - Nothing leaves the server unless an admin turns it on. These are all the outgoing connections the server makes,
   and the switch for each (Settings → Integrations lists them, `GET /api/v1/network`):
-  - **MQTT**: to the broker an admin who sees every car sets up, while MQTT is on. It publishes every car, or only the
+  - **MQTT**: to the broker an admin who sees every car sets up, while MQTT is on (setting it up for Home Assistant:
+    [home-assistant.md](home-assistant.md)). It publishes every car, or only the
     cars that admin ticks in "Cars published" (a car added later then stays off it until ticked; a car taken off is
     cleared from the broker and from Home Assistant, at once or, while publishing is off, when it is turned on again
     on the same broker). Because it chooses for every car, an admin of some cars may not

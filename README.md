@@ -57,6 +57,7 @@ the logs by itself and says so; the charts and history still come from the logs.
 | [Install](docs/install.md) | Compose, TrueNAS, updates, backups, restore, Tesla account, ports, when it won't start |
 | [Cars and the bridge](docs/cars-and-bridge.md) | Supported cars, the CAN Bridge app, imports from Sentry Six Manager |
 | [Moving](docs/moving.md) | Another server in one step: a move code or an export file |
+| [Home Assistant](docs/home-assistant.md) | Every car in Home Assistant over MQTT: setup, the broker's ACL, every entity, troubleshooting |
 | [Commands](docs/commands.md) | Every command, setting, port, limit and file |
 | [Security](docs/security.md) | Encryption at rest, accounts, what leaves the server |
 | [Rebuilds](docs/rebuilds.md) | What makes the server work its history out again, and why it never does so twice |

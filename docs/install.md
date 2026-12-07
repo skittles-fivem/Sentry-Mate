@@ -43,6 +43,8 @@ Every command is in [commands.md](commands.md). The bridge app in detail is in
   file. Internet is needed to pull the image and its updates. While it runs,
   Sentry Mate makes no outgoing connections unless an admin turns one on
   (MQTT, a Tesla account, a move: [security](security.md#security)).
+  Home Assistant through MQTT is set up from the web pages:
+  [home-assistant.md](home-assistant.md).
   Building the image yourself is
   optional ([development.md](development.md#running-your-own-build)).
 - Disk: the plan measured about 0.23 MB a minute parked and awake, and about
