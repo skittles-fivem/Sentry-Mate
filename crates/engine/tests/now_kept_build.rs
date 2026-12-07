@@ -189,8 +189,16 @@ fn a_send_never_decodes_or_writes_the_build_and_the_lane_brings_a_new_car_s_plac
         engine.idle().await;
         assert_eq!(engine.stats().failures, 0, "{:?}", engine.stats().last_error);
 
-        // (the live stream's own health counters: the logs a send decoded for the build, the day records it wrote)
-        let w = engine.live_stats().send;
+        // (the live stream's own health counters: the logs a send decoded for the build, the day records it wrote;
+        // the live send runs beside the engine's work, so looked at until it is counted, not a time waited)
+        let waited = std::time::Instant::now();
+        let w = loop {
+            let w = engine.live_stats().send;
+            if w.view.n > sent_before || waited.elapsed() > std::time::Duration::from_secs(10) {
+                break w;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
         assert!(w.view.n > sent_before, "no live send was made: {w:?}");
         assert_eq!((w.build_decoded, w.build_written), (0, 0), "a live send decoded or wrote: {w:?}");
         // the lane brought the changed day up to date after its run
