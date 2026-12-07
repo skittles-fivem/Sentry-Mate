@@ -35,6 +35,14 @@ const _: () = assert!(SOURCE.octets()[3] > 2 && SOURCE.octets()[3] < crate::watc
 /// Reads kept for the report at most (a run of a week reads 120 960).
 const KEEP: usize = 200_000;
 
+/// A probe's timed span from `from` to `to` (ms) overlapped a restart's window (from its start until the grace after
+/// the server listened again) or a host freeze (from [`FREEZE_LEAD_MS`] before it until the grace after it): a slow or
+/// failed answer in it is excused (the lists probe's and the page-load probe's alike).
+pub fn excused(from: u64, to: u64, restarts: &[Restart], freezes: &[(u64, u64)], rules: &Rules) -> bool {
+    restarts.iter().any(|r| r.at_ms <= to && from <= r.back_ms() + rules.grace_ms)
+        || freezes.iter().any(|&(a, b)| a.saturating_sub(FREEZE_LEAD_MS) <= to && from <= b + rules.grace_ms)
+}
+
 /// One timed read of a list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Probe {
@@ -58,9 +66,7 @@ impl Probe {
     /// The read overlapped a restart's window (from its start until the grace after the server listened again) or a
     /// host freeze (from [`FREEZE_LEAD_MS`] before it until the grace after it).
     pub fn excused(&self, restarts: &[Restart], freezes: &[(u64, u64)], rules: &Rules) -> bool {
-        let (from, to) = (self.at_ms, self.at_ms + self.ms);
-        restarts.iter().any(|r| r.at_ms <= to && from <= r.back_ms() + rules.grace_ms)
-            || freezes.iter().any(|&(a, b)| a.saturating_sub(FREEZE_LEAD_MS) <= to && from <= b + rules.grace_ms)
+        excused(self.at_ms, self.at_ms + self.ms, restarts, freezes, rules)
     }
 
     fn json(&self) -> Value {
@@ -122,7 +128,7 @@ async fn read(web: &Web, path: &'static str) -> Probe {
 }
 
 /// `line` appended to `summary.log` (and printed) with the time, as the run's minute lines are.
-fn append(summary: &Path, line: &str) {
+pub(crate) fn append(summary: &Path, line: &str) {
     let at = utc(now_ms());
     println!("[{at}] {line}");
     let _ = std::fs::OpenOptions::new()
@@ -132,11 +138,11 @@ fn append(summary: &Path, line: &str) {
         .and_then(|mut f| std::io::Write::write_all(&mut f, format!("{at} {line}\n").as_bytes()));
 }
 
-fn minute_of(ms: u64) -> u64 {
+pub(crate) fn minute_of(ms: u64) -> u64 {
     ms - ms % 60_000
 }
 
-fn ms32(ms: u64) -> u32 {
+pub(crate) fn ms32(ms: u64) -> u32 {
     u32::try_from(ms).unwrap_or(u32::MAX)
 }
 

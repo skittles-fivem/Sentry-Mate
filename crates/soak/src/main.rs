@@ -35,7 +35,11 @@
 //! - headless Chromium (unless `--no-browser`) has the Overview of a few cars open and the page's drawing is measured
 //!   too (see `browser`);
 //! - the lists probe times the list of cars (`/api/v1/cars?limit=50`) and the attention list every 10 s from an
-//!   address of its own, from the history's settle on (see `lists`): each minute's p50, p99 and max in `summary.log`.
+//!   address of its own, from the history's settle on (see `lists`): each minute's p50, p99 and max in `summary.log`;
+//! - the page-load probe (unless `--no-browser`) signs in on the sign-in page of a fresh browser every minute, from an
+//!   address of its own and from the history's settle on, and times the cold load of the All cars page, a car's
+//!   Overview and its Drives page until each is drawn (see `pageload`): each minute's p50, p99 and max in
+//!   `summary.log`.
 //!
 //! A summary is printed every minute; `report.json` is written at the end. The exit code is 1 when a stall counts
 //! (one a restart does not excuse: see `state::Stall::excused`), 3 when a check failed (a car with fewer than
@@ -44,8 +48,8 @@
 //! upload; a graceful restart saves the contacts as it stops and excuses nothing: see `state::overview_behind`), no
 //! full rebuild working for `--min-full-rebuild-mins`, a restart longer than `--restart-max-secs` or a SIGTERM that
 //! needed the kill, an exception in a watched page, a run that began before the server digested the history, a read
-//! of the lists probe over 2 s, unanswered or failed outside a restart's window or a host freeze, no page draw
-//! measured at all), 2 when
+//! of the lists probe over 2 s, unanswered or failed outside a restart's window or a host freeze, a cold page load
+//! over `--max-page-load-ms`, failed or timed out outside one, no page load or no page draw measured at all), 2 when
 //! the run itself failed, 0 otherwise. The same `--seed` makes the same cars, logs and chaos choices (the timing
 //! is the machine's), so a stall can be played again.
 //!
@@ -58,6 +62,7 @@ mod http;
 mod lists;
 mod live;
 mod mqtt;
+mod pageload;
 mod relay;
 mod returning;
 mod server;
@@ -188,12 +193,16 @@ struct Opts {
     /// checks for them before it starts). Kept for older command lines.
     #[arg(long, conflicts_with = "no_browser")]
     browser: bool,
-    /// No headless Chromium: no browser watcher (`page_ms`).
+    /// No headless Chromium: neither the browser watcher (`page_ms`) nor the cold page-load probe (`page_load`).
     #[arg(long)]
     no_browser: bool,
     /// Cars whose Overview the browser has open (the first ones, at any number of cars).
     #[arg(long, default_value_t = 4)]
     browser_cars: u32,
+    /// A cold page load (or sign-in) of the page-load probe slower than this fails the run (exit 3), as does one that
+    /// failed or timed out (60 s), outside a restart's window or a host freeze.
+    #[arg(long, default_value_t = 5000)]
+    max_page_load_ms: u64,
     /// The server's RUST_LOG.
     #[arg(long, default_value = "info")]
     server_log: String,
@@ -204,7 +213,7 @@ struct Opts {
 }
 
 impl Opts {
-    /// Headless Chromium runs (the browser watcher): unless `--no-browser`.
+    /// Headless Chromium runs (the browser watcher and the page-load probe): unless `--no-browser`.
     fn browsing(&self) -> bool {
         !self.no_browser
     }
@@ -496,6 +505,20 @@ async fn run(o: Opts) -> Res<u8> {
     // session, unpaced), from the history's settle on (a backlog of logs once left them unanswered for a minute)
     let lists_web = Arc::new(http::Web::new(tls.clone(), web_port, name, password, 1000.0).with_source(lists::SOURCE));
     tasks.spawn(lists::run(lists_web, s.clone(), out.join("summary.log"), stop.clone()));
+    // the page-load probe: a fresh browser signs in and opens the All cars page, a car's Overview and its Drives page
+    // every minute from an address of its own, from the history's settle on (the owner found pages slow to open)
+    if o.browsing() {
+        let probe = pageload::Probe {
+            name: name.into(),
+            password: password.into(),
+            server_port: web_port,
+            cars: cars.clone(),
+            dir: out.clone(),
+            summary: out.join("summary.log"),
+            max_ms: o.max_page_load_ms,
+        };
+        tasks.spawn(pageload::run(probe, s.clone(), stop.clone()));
+    }
     let settle = settle(&capture_web, Duration::from_secs(o.settle_mins * 60), o.cars, "the history", true).await;
 
     let live_from_ms = now_ms();
@@ -989,6 +1012,10 @@ fn final_report(
         // a list of the cars or the attention list slow (over 2 s), unanswered or failed outside a restart's window
         let (lists, lists_failed) = lists::report(&sh.lists, &sh.restarts, &sh.freezes, &rules);
         failures.extend(lists_failed);
+        // a cold page load slow (over --max-page-load-ms), failed or timed out outside a restart's window, or none made
+        let (page_load, page_load_failed) =
+            pageload::report(&sh.page_loads, &sh.restarts, &sh.freezes, &rules, o.max_page_load_ms, o.browsing());
+        failures.extend(page_load_failed);
         if o.browsing() && o.browser_cars > 0 && o.minutes >= 5 && page_all.is_empty() {
             // (a run that measured no page drawing says so: one once went by with `page_ms` n 0 and passed)
             failures.push(
@@ -1040,6 +1067,7 @@ fn final_report(
                               "runs_seen": sh.full.runs_seen.len() },
             "mqtt": sh.mqtt,
             "lists_ms": lists["paths"],
+            "page_load_ms": page_load["pages"],
             "web_requests": web.requests.load(Ordering::Relaxed), "web_throttled": web.throttled.load(Ordering::Relaxed),
             "signed_in_again": web.signed_in_again.load(Ordering::Relaxed),
         });
@@ -1056,6 +1084,7 @@ fn final_report(
             "final_stop": { "ms": run.final_stop_ms, "needed_kill": run.final_stop_needed_kill },
             "returning_car": sh.returning,
             "lists": lists,
+            "page_load": page_load,
             "delivery_minutes": sh.delivery_minutes,
             "stream": { "connects": sh.sse.connects, "drops": sh.sse.drops, "silent_drops": sh.sse.silent_drops,
                         "refused": sh.sse.refused.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<String, Value>>(),

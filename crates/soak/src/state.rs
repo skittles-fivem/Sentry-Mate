@@ -473,6 +473,8 @@ pub struct Shared {
     pub notes: VecDeque<String>,
     /// The lists probe's timed reads of the list of cars and the attention list ([`crate::lists`]).
     pub lists: Vec<crate::lists::Probe>,
+    /// The page-load probe's timed cold loads ([`crate::pageload`]).
+    pub page_loads: Vec<crate::pageload::Load>,
 }
 
 pub type S = Arc<Mutex<Shared>>;
