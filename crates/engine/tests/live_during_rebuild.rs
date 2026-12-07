@@ -1161,6 +1161,44 @@ fn new_log_a_stop_left_in_its_lane_shows_before_the_look_at_every_car() {
     });
 }
 
+/// The new logs a stop left in a car's lane go back to it first of all the start's work: before its look at the
+/// stored keys no car claims and its listing of the fleet (held here), which take seconds with many cars. Told by the
+/// order of the work (the log shows while the start is held there), not by how fast the machine is: the time given
+/// only bounds how long a failure takes to show.
+#[test]
+fn a_restart_hands_the_logs_in_flight_back_before_the_look_at_the_keys() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let e = k.engine.clone();
+        // (the car held: its lane takes none of the logs that come now, and the stop then takes them out of it)
+        let held = hold_car(&e, car);
+        let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let start = clock / 60_000 * 60_000 - 60_000;
+        let new = send(&k, minute_at(KEY, VIN, start, N, Minute::Parked)).await;
+        e.stop_writers_quietly(Duration::ZERO);
+        drop(held);
+        let again = Engine::new(k.db.clone(), k.store.clone(), Options { workers: 2, ..Options::default() });
+        again.keys_pass_hold_for_tests(true);
+        again.start().unwrap();
+        let began = Instant::now();
+        let failing_after = Duration::from_secs(60);
+        while !decoded_names(&again, car).contains(&new) {
+            assert!(
+                began.elapsed() <= failing_after,
+                "the log a stop left not handed back while the look at the keys was held ({:?})",
+                began.elapsed()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        again.keys_pass_hold_for_tests(false);
+        again.idle().await;
+        let names = decoded_names(&again, car);
+        assert_eq!(names.iter().filter(|x| **x == new).count(), 1, "{new} in the history once: {names:?}");
+    });
+}
+
 /// The start sends each car's stored Now to the live stream once, before the look at every car comes to it (held
 /// here): a Now a stop kept from going out reaches the pages open by then, not only with the car's next one.
 #[test]

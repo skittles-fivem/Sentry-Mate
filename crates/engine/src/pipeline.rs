@@ -2163,6 +2163,16 @@ impl Engine {
         let cars: Vec<CarId> = match car {
             Some(c) => vec![c],
             None => {
+                // first the new logs a stop left in the cars' lanes, and the cars' stored Now, over every car the fleet
+                // holds (its ids, at one read: no listing, no car's lock, no rebuild), before anything else of the
+                // start: the look at the stored keys below and the listing of the fleet take seconds with many cars,
+                // and the look at each car after them seconds a car
+                let known = db.car_ids()?;
+                self.lane_hand_fresh(&known);
+                // (tests: the start held here, after its quick hand-off)
+                while self.inner.keys_pass_held.load(Ordering::SeqCst) && !self.is_stopping() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
                 // keys with logs that no car claims yet (a car is made for them, or they wait)
                 for key in self.stored_keys()? {
                     if db.car_for_key(&key)?.is_none() {
@@ -2182,9 +2192,12 @@ impl Engine {
                         None => break,
                     }
                 }
-                // first the new logs a stop left in the cars' lanes, and the cars' stored Now, over every car at once
-                // (no car's lock, no rebuild): the look at each car below takes seconds a car
-                self.lane_hand_fresh(&out);
+                // then the same for the cars made just now for keys no car claimed (a second pass: those alone)
+                let known: std::collections::HashSet<CarId> = known.into_iter().collect();
+                let made: Vec<CarId> = out.iter().copied().filter(|c| !known.contains(c)).collect();
+                if !made.is_empty() {
+                    self.lane_hand_fresh(&made);
+                }
                 // (tests: the look at every car held here)
                 while self.inner.look_pass_held.load(Ordering::SeqCst) && !self.is_stopping() {
                     std::thread::sleep(std::time::Duration::from_millis(5));

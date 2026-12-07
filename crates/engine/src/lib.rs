@@ -459,6 +459,9 @@ pub(crate) struct Inner {
     pub(crate) lane_rebuild_fail: std::sync::atomic::AtomicBool,
     /// Tests: the look at every car ([`Work::Reconcile`] of no car) waits after its quick hand-off while this is set.
     pub(crate) look_pass_held: std::sync::atomic::AtomicBool,
+    /// Tests: the start's look at the stored keys no car claims and its listing of the fleet ([`Work::Reconcile`] of no
+    /// car) wait, after the quick hand-off of the cars' new logs, while this is set.
+    pub(crate) keys_pass_held: std::sync::atomic::AtomicBool,
     /// What the API inputs told of each car and the background has not taken yet ([`tesla_in::Told`]): their data,
     /// in the order it came, taken all at once by the car's one queued [`Work::ApiData`] once it holds the car's lock,
     /// so data sent twice for the same second (a stream's second so far, then the whole second) is stored in that
@@ -987,6 +990,7 @@ impl Engine {
                 lane_hold_hook: Mutex::new(None),
                 lane_rebuild_fail: std::sync::atomic::AtomicBool::new(false),
                 look_pass_held: std::sync::atomic::AtomicBool::new(false),
+                keys_pass_held: std::sync::atomic::AtomicBool::new(false),
                 api_told: Mutex::new(HashMap::new()),
                 job_log_pause_ms: AtomicU64::new(0),
                 wheel_look_back: Mutex::new(std::collections::HashSet::new()),
@@ -2257,6 +2261,14 @@ impl Engine {
     #[doc(hidden)]
     pub fn look_pass_hold_for_tests(&self, held: bool) {
         self.inner.look_pass_held.store(held, Ordering::SeqCst);
+    }
+
+    /// Holds the start's look at the stored keys no car claims, and its listing of the fleet ([`Engine::reconcile`] of
+    /// no car), after its quick hand-off of the cars' new logs, until called with `false` (tests: that hand-off comes
+    /// before them).
+    #[doc(hidden)]
+    pub fn keys_pass_hold_for_tests(&self, held: bool) {
+        self.inner.keys_pass_held.store(held, Ordering::SeqCst);
     }
 
     /// Makes each rebuild job (not a full rebuild's) wait `ms` after each log it works on (tests: a decoding that takes
