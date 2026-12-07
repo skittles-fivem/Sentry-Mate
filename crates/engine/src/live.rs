@@ -1817,6 +1817,24 @@ impl Engine {
         }
     }
 
+    /// Waits at most `wait` until no car's Now send is asked for or under way (the cars' sending threads, [`car_sends`]):
+    /// whether none is. A stop's first step ([`Engine::stopping`], then the wait for the writers, whose merges ask for
+    /// the sends) calls it while the live stream still reaches the pages, so a Now stored before the stop is sent
+    /// before the stream closes; a sending thread makes the send asked for and goes once the engine is stopping.
+    pub fn live_sends_end(&self, wait: Duration) -> bool {
+        let until = Instant::now() + wait;
+        loop {
+            let busy = lock(&self.inner.live.queue).cars.values().any(|c| c.send || c.send_since.is_some());
+            if !busy {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// [`Engine::emit_now`] made its Now with what reads of the held store gave before: the car's sending thread sends
     /// it again [`KEPT_SENT_AGAIN`] later as it does after a send of its own: no send is asked for, so that one goes as
     /// the same Now again ([`crate::Event::Now`]'s `again`, while it too reads what was kept, and no send was asked
@@ -1952,7 +1970,7 @@ fn car_merges(weak: &Weak<Inner>, queue: &Mutex<Queue>, stopping: &AtomicBool, c
 
 /// Sends one car's Now while a send is asked for (all asked for meanwhile are one), and once more a moment later
 /// when a read of its store gave what it gave before. Once none is asked for it waits [`LINGER`] for one, holding
-/// nothing of the engine, then goes; it goes at once when the engine is stopping.
+/// nothing of the engine, then goes; once the engine is stopping it makes the send asked for, if any, and goes.
 fn car_sends(weak: &Weak<Inner>, queue: &Mutex<Queue>, stopping: &AtomicBool, car: CarId, linger: Duration) {
     // (should the thread end by a panic all the same, the car's next send starts another; it lets go itself
     // otherwise, under the hold of the queue that saw nothing more to send)
@@ -1984,12 +2002,19 @@ fn car_sends(weak: &Weak<Inner>, queue: &Mutex<Queue>, stopping: &AtomicBool, ca
                 if let Some(t) = c.again_at.take() {
                     again_at = Some(again_at.map_or(t, |a| a.min(t)));
                 }
+                let stop = stopping.load(Ordering::SeqCst);
+                if stop {
+                    // (the same Now again is not sent once the engine is stopping: it holds nothing new)
+                    again_at = None;
+                }
                 let now = Instant::now();
                 if again_at.is_some_and(|t| now >= t) {
                     c.send = true;
                 }
                 let idle = !c.send && again_at.is_none() && now >= idle_until;
-                if idle || stopping.load(Ordering::SeqCst) || weak.strong_count() == 0 {
+                // the engine stopping, a send asked for is still made (its Now was stored before it was asked for:
+                // [`Engine::live_sends_end`] waits for it while the live stream still reaches the pages), then it goes
+                if idle || (stop && !c.send) || weak.strong_count() == 0 {
                     // (let go under this one hold of the queue: a send asked for after it starts another thread)
                     c.send = false;
                     c.sending = false;
@@ -2485,6 +2510,53 @@ mod tests {
         drop(go);
         assert!(within(long, || !lock(&e.inner.live.queue).cars.contains_key(&a)), "car A's send never ended");
         // the sends A's data asked for while one was under way are one
+        assert_eq!(sends.load(Ordering::SeqCst), 2);
+        e.live_send_hook_set(None);
+    }
+
+    /// A Now merged and stored before the engine is told it is stopping, its send asked for while the car's previous
+    /// send was still under way, is sent all the same, and [`Engine::live_sends_end`] waits for it: a stop's first
+    /// step keeps the live stream up until then, so the Now never goes to a stream already closed. Told by the order
+    /// of the work (the first send held until the stop is told), not by how fast the machine is.
+    #[test]
+    fn a_send_asked_for_before_a_stop_is_still_made() {
+        let (_dir, e, car) = kit();
+        let mut rx = e.subscribe();
+        let t = crate::now_ms() / 1_000 * 1_000 - 5_000;
+        let long = std::time::Duration::from_secs(20);
+        let sends = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        {
+            let sends = sends.clone();
+            // the car's first send held until the test lets it go (or fails: its unwinding lets it go too)
+            e.live_send_hook_set(Some(Arc::new(move |_: &Engine, c: CarId| {
+                if c == car && sends.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let _ = lock(&wait).recv();
+                }
+            })));
+        }
+        e.live_points(Input::TeslaApi, car, &[reading(t, 1.0)]);
+        assert!(within(long, || sends.load(Ordering::SeqCst) == 1), "the car's first send never began");
+        // newer data merged and stored while that send is held: its send is asked for, not made yet
+        e.live_points(Input::TeslaApi, car, &[reading(t + 1_000, 2.0)]);
+        assert!(drained(&e));
+        assert_eq!(now_at(&e, car), Some(t + 1_000));
+        // the stop is told, then the held send let go
+        e.stopping();
+        assert!(!e.live_sends_end(Duration::ZERO), "no send was waiting");
+        drop(go);
+        assert!(e.live_sends_end(long), "the send asked for before the stop was never made");
+        assert_eq!(sends.load(Ordering::SeqCst), 2, "the send asked for before the stop was dropped");
+        let mut nows = 0;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, crate::Event::Now { car: c, .. } if c == car) {
+                nows += 1;
+            }
+        }
+        assert_eq!(nows, 2, "both Nows went out");
+        // and the car's sending thread goes, sending nothing more
+        assert!(within(long, || !lock(&e.inner.live.queue).cars.contains_key(&car)), "the car's send never ended");
         assert_eq!(sends.load(Ordering::SeqCst), 2);
         e.live_send_hook_set(None);
     }

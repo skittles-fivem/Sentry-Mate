@@ -1175,7 +1175,9 @@ struct Side {
     /// before the data folder may change ([`web_writes_ended`]).
     web_writes: web::WebWrites,
     app: Option<web::AppState>,
-    /// What only reads: the engine's changes and the live figures onto the event stream.
+    /// The engine's changes onto the event stream ([`site::forward`]).
+    forward: Option<site::Forward>,
+    /// What only reads: the live figures onto the event stream.
     tasks: Vec<tokio::task::JoinHandle<()>>,
     /// What writes on its own (the upkeep, the missing logs' scan, the full rebuild's watch, the invoices' audit): none
     /// on a server whose data moved away, stopped when it moves.
@@ -1197,6 +1199,10 @@ struct Side {
 
 /// How long a move's stop waits for the imports under way to end, and for the MQTT publisher to clear its topics.
 const MOVE_STOP_WAIT: Duration = Duration::from_secs(20);
+/// How long a stop keeps the web port up at most for the engine's work under way that sends a car's Now
+/// ([`site::EngineRun::quiet`]), and then for the live stream to pass on and take what it sent.
+const STOP_QUIET_WAIT: Duration = Duration::from_secs(5);
+const STOP_FORWARD_WAIT: Duration = Duration::from_secs(2);
 
 impl Side {
     /// The data moved to another server: every input and everything that writes on its own stops here, the engine's
@@ -1281,9 +1287,10 @@ impl Side {
         self.app.as_ref().and_then(|a| a.service::<web::resources::imports::Imports>().ok())
     }
 
-    /// Stops the checks and imports under way (at their next read or batch of rows), the web port (its connections
-    /// end) and then the engine (waiting at most `wait` for a log under way); then waits at most `imports_wait` for
-    /// the imports to end. How many imports and checks still run after that (each writes nothing more once it sees
+    /// Stops the checks and imports under way (at their next read or batch of rows), the engine's taking of new work
+    /// while the web port still passes on the Nows its work under way stores ([`site::EngineRun::quiet`]), the web port
+    /// (its connections end) and then the engine (waiting at most `wait` in all for a log under way); then waits at
+    /// most `imports_wait` for the imports to end. How many imports and checks still run after that (each writes nothing more once it sees
     /// its stop; its job stays as saved, and the next start makes a cut import `ready`, interrupted), and `Some` when
     /// the engine's own threads that write the data folder still ran after `wait` ([`site::EngineRun::stop`]).
     async fn stop(&mut self, wait: Duration, imports_wait: Duration) -> (usize, Option<site::Lingering>) {
@@ -1320,12 +1327,12 @@ impl Side {
         imports_wait: Duration,
         keep: bool,
     ) -> (usize, Option<site::Lingering>) {
+        let began = tokio::time::Instant::now();
         // first: the imports' own threads are not the runtime's tasks, and nothing else tells them
         let imports = self.imports();
         if let Some(im) = &imports {
             im.stop_all();
         }
-        self.web = Box::pin(std::future::pending());
         // the web side's own writes to the data folder (a sign-in's session, an audit entry, a preference) that a
         // request under way had started go on (their blocking part outlives the web port): none starts from now on
         // (`503 restarting`), and a restart or an import's switch waits for those under way ([`web_writes_ended`])
@@ -1342,7 +1349,32 @@ impl Side {
         if let Some(t) = self.wall_connector.take() {
             t.stop();
         }
-        for t in self.tasks.drain(..).chain(self.writers.drain(..)).chain(self.mqtt.take()) {
+        for t in self.writers.drain(..) {
+            t.abort();
+        }
+        // The engine is told it is stopping while the web port still answers and its changes still reach the live
+        // stream: the live fast path takes and merges no new data, and the merges and logs under way end and send
+        // the Nows they stored, waited for a little; then the forwarding passes on what the engine sent and the
+        // streams take it. Only then does the web port close: a Now stored before the stop never goes to a stream
+        // already closed (the pages would see it only once they read each car again). What was not taken or merged
+        // stays stored, and the next start hands it back first of all ([`engine::Engine::reconcile`]).
+        if let Some(e) = &self.engine {
+            let quiet = wait.min(STOP_QUIET_WAIT);
+            if !e.quiet(quiet).await {
+                tracing::info!(
+                    "the history's work under way, or its Nows' sends, still ran {} s into the stop: the web port \
+                     closes now, the rest of the stop waits for them",
+                    quiet.as_secs()
+                );
+            }
+        }
+        if let Some(f) = self.forward.take() {
+            // (within the stop's wait, but never cut short to nothing: it is quick unless the streams fell behind)
+            let left = wait.saturating_sub(began.elapsed());
+            f.finish(STOP_FORWARD_WAIT.min(left).max(Duration::from_millis(250))).await;
+        }
+        self.web = Box::pin(std::future::pending());
+        for t in self.tasks.drain(..).chain(self.mqtt.take()) {
             t.abort();
         }
         // (the state is held until the engine is stopping: a repair of a drives table under way reads the imports'
@@ -1357,7 +1389,8 @@ impl Side {
             }
         }
         let lingering = match self.engine.take() {
-            Some(mut e) => e.stop(wait).await,
+            // (the engine's wait in all, its first step's included: a stop signal's stays within the time it is given)
+            Some(mut e) => e.stop(wait.saturating_sub(began.elapsed())).await,
             None => None,
         };
         drop(flushed);
@@ -2269,8 +2302,9 @@ async fn start_web(
         tokio::task::spawn_blocking(move || a2.announce_setup().map(|c| c.is_some()).map_err(|e| e.message))
             .await?
             .map_err(|e| format!("the setup code: {e}"))?;
+    // the engine's changes onto the live stream (finished, not cut, by a stop: [`Side::stop_then`])
+    let forward = site::forward(&engine.engine, app.events.clone());
     let tasks = vec![
-        site::forward(&engine.engine, app.events.clone()),
         // the live figures of the open pages (jobs, health, connections, storage) onto the live stream
         web::live::spawn(app.clone()),
     ];
@@ -2340,6 +2374,7 @@ async fn start_web(
         web,
         web_writes: app.web_writes.clone(),
         app: Some(app),
+        forward: Some(forward),
         tasks,
         writers,
         mqtt,

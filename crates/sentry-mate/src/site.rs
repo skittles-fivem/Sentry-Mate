@@ -111,6 +111,26 @@ impl EngineRun {
         std::thread::Builder::new().name("engine-stop".into()).spawn(f).map(drop)
     }
 
+    /// A stop's first step, taken while the web port still answers and the engine's changes still reach its live
+    /// stream ([`forward`]): the engine is told it is stopping ([`engine::Engine::stopping`]: the live fast path takes
+    /// and merges no new data, no lane takes a new log, the rest ends at its next step), and this waits at most `wait`
+    /// for its threads that write (a merge or a log under way, each of which sends the car's Now it stored) to end,
+    /// then for the Now sends they asked for to be made ([`engine::Engine::live_sends_end`]). So a Now stored before
+    /// the stop goes out before the streams close; what was not taken or merged stays stored for the next start. The
+    /// stop itself ([`EngineRun::stop`]) follows, once the web port closed. Whether all of it ended in time.
+    pub async fn quiet(&self, wait: Duration) -> bool {
+        let until = tokio::time::Instant::now() + wait;
+        // (a compaction pass is told to end at its next unit; it holds a writer, so it is waited for with the others,
+        // within `wait` only: one waiting for the write gate the server's stop paused is the stop's to wait for)
+        self.engine.compact_stop_soon();
+        self.engine.stopping();
+        let ended = writers_end(&self.engine, until).await;
+        let e = self.engine.clone();
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
+        let sent = tokio::task::spawn_blocking(move || e.live_sends_end(left)).await.unwrap_or(false);
+        ended && sent
+    }
+
     /// Stops the background work, waiting at most `wait` in all for a log being decoded (what is left is picked up on
     /// the next start: the engine compares every car's logs with what it recorded). `Some` when the engine's own
     /// threads that write the data folder, or its runtime's work under way, still ran after `wait`: the data folder
@@ -512,14 +532,63 @@ async fn flush_then(app: &web::AppState, retire: bool) {
     .await;
 }
 
+/// The forwarding of the engine's changes to the web server's live stream ([`forward`]).
+pub struct Forward {
+    handle: tokio::task::JoinHandle<()>,
+    /// Told: what the engine sent so far is passed on, and the forwarding ends.
+    finish: Arc<tokio::sync::Notify>,
+    events: web::Events,
+}
+
+impl Forward {
+    /// Passes on what the engine sent so far, then ends; waits at most `wait` for that, and for the open streams to
+    /// take it ([`web::Events::read_by_all`]): a stop's last step before the web port closes, once the engine's work
+    /// that sends a car's Now ended ([`EngineRun::quiet`]). Whether all of it was passed on and taken.
+    pub async fn finish(self, wait: Duration) -> bool {
+        let until = tokio::time::Instant::now() + wait;
+        self.finish.notify_one();
+        let abort = self.handle.abort_handle();
+        let ended = tokio::time::timeout_at(until, self.handle).await.is_ok();
+        if !ended {
+            abort.abort();
+        }
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
+        ended && self.events.read_by_all(left).await
+    }
+}
+
 /// Passes the engine's changes on to the web server's live stream. A `now` goes as the whole object and what
 /// changed since the last one of that car.
-pub fn forward(engine: &engine::Engine, events: web::Events) -> tokio::task::JoinHandle<()> {
+pub fn forward(engine: &engine::Engine, events: web::Events) -> Forward {
     let mut rx = engine.subscribe();
-    tokio::spawn(async move {
+    let finish = Arc::new(tokio::sync::Notify::new());
+    let told = finish.clone();
+    let out = events.clone();
+    let handle = tokio::spawn(async move {
         let mut last: std::collections::HashMap<model::CarId, serde_json::Value> = std::collections::HashMap::new();
+        let mut finishing = false;
         loop {
-            let e = match rx.recv().await {
+            let got = if finishing {
+                // (finishing: what was sent so far, then the end)
+                match rx.try_recv() {
+                    Ok(e) => Ok(e),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n))
+                    }
+                    Err(_) => return,
+                }
+            } else {
+                // (the finish looked at first: a stream of events that never pauses never keeps it off)
+                tokio::select! {
+                    biased;
+                    () = told.notified() => {
+                        finishing = true;
+                        continue;
+                    }
+                    r = rx.recv() => r,
+                }
+            };
+            let e = match got {
                 Ok(e) => e,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                     tracing::debug!("live stream: {n} engine event(s) missed");
@@ -534,7 +603,8 @@ pub fn forward(engine: &engine::Engine, events: web::Events) -> tokio::task::Joi
                 events.publish(w);
             }
         }
-    })
+    });
+    Forward { handle, finish, events: out }
 }
 
 /// One engine event as the web server's (`None`: nothing for the pages).

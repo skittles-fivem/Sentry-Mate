@@ -151,6 +151,24 @@ impl Events {
     pub fn streams(&self) -> usize {
         self.tx.receiver_count()
     }
+
+    /// Events published that an open stream has not taken yet (a stop waits for them before the web port closes).
+    pub fn unread(&self) -> usize {
+        self.tx.len()
+    }
+
+    /// Waits at most `wait` until every open stream took every event published ([`Events::unread`]): whether they
+    /// did.
+    pub async fn read_by_all(&self, wait: std::time::Duration) -> bool {
+        let until = tokio::time::Instant::now() + wait;
+        while self.unread() > 0 {
+            if tokio::time::Instant::now() >= until {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        true
+    }
 }
 
 pub fn routes() -> Router<AppState> {
