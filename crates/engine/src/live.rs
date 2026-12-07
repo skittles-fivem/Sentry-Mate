@@ -23,10 +23,11 @@
 //! A thread runs only while its car has something to do. And the Now sent ([`query::now::shown_view_live`]) never
 //! waits long for the car's store either: a read of it that long work keeps waiting past [`LIVE_STORE_WAIT`] gives
 //! what that read last gave for the same question, or nothing ([`Engine::live_read`]), and the Now is sent again
-//! once the store may answer. A send's reads share one deadline ([`SEND_DEADLINE`], [`live_reads_until`]): past it
-//! the reads left give what they gave before without trying the store, so a send that met a slow read of the store
-//! (one that had the store and read a big day whole: that one use is never cut short) goes out once that read ends,
-//! not a wait later for each read after it. The merge itself reads the car's store only before it takes the car's
+//! once the store may answer. A send's reads share one deadline for their waits ([`SEND_DEADLINE`],
+//! [`live_reads_until`]): past it a read takes the store only when it is free at once, and gives what it gave before
+//! only when other work holds it, so a send waits out held stores 300 ms in all, not a wait for each read. A free
+//! store is never refused: reads that are slow themselves (a big day read whole) are all made, the send takes as long
+//! as they do, and it is not sent again for them. The merge itself reads the car's store only before it takes the car's
 //! Now lock, never under it ([`Engine::note_now_from`]), and no other holder of that lock reads or writes the car's
 //! store under it: so long work that holds the store keeps no Now lock waiting.
 //!
@@ -79,8 +80,9 @@ pub(crate) const JOIN_GAP_MS: u64 = 120_000;
 /// A Now sent with what reads of the car's store last gave (the store was held) is sent again this long after.
 const KEPT_SENT_AGAIN: Duration = Duration::from_secs(1);
 /// One send of a car's Now ([`Engine::live_emit`], [`Engine::emit_now`]) gives all its reads of the car's store this
-/// long together ([`live_reads_until`]), not [`LIVE_STORE_WAIT`] each: past it the reads left give what they last
-/// gave (or nothing) at once, and the Now is sent again [`KEPT_SENT_AGAIN`] later. Its values are the durable Now's
+/// long together to wait for it ([`live_reads_until`]), not [`LIVE_STORE_WAIT`] each: past it a read of a store
+/// other work holds gives what it last gave (or nothing) at once, and the Now is sent again [`KEPT_SENT_AGAIN`] later
+/// (a free store is still read). Its values are the durable Now's
 /// (stored before the send: never stale); only what its history says (spans, a drive or charge going on) may lag.
 pub(crate) const SEND_DEADLINE: Duration = Duration::from_millis(300);
 /// Once a read of the Overview's tick waited all of [`TICK_STORE_WAIT`] for a car's store (a miss without waiting
@@ -128,11 +130,11 @@ thread_local! {
     static DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
-/// [`live_reads`] for one send of a car's Now: all its reads of the car's store end by `deadline` together. A read
-/// waits for the store only until then; once it has passed, a read gives what it last gave (or nothing) without
-/// trying the store, and a read made of several uses of the store stops at the first one past it
-/// ([`db::waiting_at_most_by`]). A use of the store under way at the deadline runs to its end (one long hold of the
-/// store, a big day read whole, is not cut short), so a send can still take longer, by that one use.
+/// [`live_reads`] for one send of a car's Now: all its reads' waits for the car's store (held by other work) end by
+/// `deadline` together. A read waits for the store only until then; once it has passed, a read takes the store only
+/// when it is free at once, and gives what it last gave (or nothing) only when other work holds it
+/// ([`db::waiting_at_most_by`]). A free store is never refused: a send whose reads are slow themselves (a big day
+/// read whole) makes every read all the same, takes as long as they do, and is not sent again for it.
 pub(crate) fn live_reads_until<R>(deadline: Instant, f: impl FnOnce() -> R) -> (R, bool) {
     struct Back(Option<Instant>);
     impl Drop for Back {
@@ -147,15 +149,30 @@ pub(crate) fn live_reads_until<R>(deadline: Instant, f: impl FnOnce() -> R) -> (
 }
 
 /// How long a read of the car's store for a Now may wait for it (`wait`: its maker's), cut to what is left of the
-/// send's deadline ([`live_reads_until`]): `None` once that has passed (the read is not made), and whether the wait
-/// was cut (a miss with a cut wait never makes the store count as held: it did not wait all of its maker's wait).
-fn wait_left(wait: Duration) -> Option<(Duration, bool)> {
-    let Some(d) = DEADLINE.get() else { return Some((wait, false)) };
+/// send's deadline ([`live_reads_until`]; none once that has passed: the store taken only when free at once), and
+/// whether the wait was cut (a miss with a cut wait never makes the store count as held: it did not wait all of its
+/// maker's wait).
+fn wait_left(wait: Duration) -> (Duration, bool) {
+    let Some(d) = DEADLINE.get() else { return (wait, false) };
     let left = d.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return None;
+    (wait.min(left), left < wait)
+}
+
+/// Whether the deadline of the send made on this thread has passed ([`live_reads_until`]).
+fn deadline_past() -> bool {
+    DEADLINE.get().is_some_and(|d| Instant::now() >= d)
+}
+
+/// Runs `f` with no send's deadline on this thread ([`live_reads_until`]): its reads wait as their maker's do.
+pub(crate) fn without_deadline<R>(f: impl FnOnce() -> R) -> R {
+    struct Back(Option<Instant>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            DEADLINE.set(self.0);
+        }
     }
-    Some((wait.min(left), left < wait))
+    let _back = Back(DEADLINE.replace(None));
+    f()
 }
 
 /// Runs `f` as the maker of a car's Now for the live stream or a page: its reads of a car's store go through
@@ -445,8 +462,8 @@ pub struct LiveStats {
     /// (no spans, no drive or charge going on: the Now is sent again once the store may answer).
     pub kept_reads: u64,
     pub blank_reads: u64,
-    /// Reads of a car's store a send of its Now did not make at all, all its reads' time being up
-    /// ([`SEND_DEADLINE`]): each also a kept or blank read, or a zone last found standing in.
+    /// Reads of a car's store by a send of its Now that missed the store (other work holding it) with their wait cut
+    /// by the send's deadline ([`SEND_DEADLINE`]): each also a kept or blank read, or a zone last found standing in.
     pub past_deadline: u64,
     /// Merges that could not read the API's newest fix, long work holding the car's store: the newest one an API sent
     /// as known here was used ([`Live::api_fix`]), else the Now's own where an API sent it, else the position step was
@@ -723,17 +740,17 @@ impl Live {
         let tick_held = maker == Maker::Tick && lock(&self.tick_held).get(&car).is_some_and(|u| *u > now);
         let held = KEPT_USED.get() || tick_held || lock(&self.store_held).get(&car).is_some_and(|u| *u > now);
         let (full, short) = maker.waits();
-        // (a send's deadline past: not made at all, as a miss of the store, [`live_reads_until`])
-        let Some((wait, cut)) = wait_left(if held { short } else { full }) else {
-            lock(&self.stats).past_deadline += 1;
-            KEPT_USED.set(true);
-            return None;
-        };
+        // (the wait cut to what is left of a send's deadline, [`live_reads_until`])
+        let (wait, cut) = wait_left(if held { short } else { full });
         let waiting = (maker == Maker::Now).then(|| self.waiting_on_car(car));
         let (r, busy) = db::waiting_at_most_by(wait, DEADLINE.get(), f);
         drop(waiting);
         if !busy {
             return Some(r);
+        }
+        let cut = cut || deadline_past();
+        if cut {
+            lock(&self.stats).past_deadline += 1;
         }
         match maker {
             Maker::Now if !held && !cut => {
@@ -1164,27 +1181,26 @@ impl Engine {
             lock(&live.stats).tick_unwaited += 1;
         }
         let (full, short) = maker.waits();
-        // (the send's deadline: the wait cut to what is left of it, and past it the read not made at all, as a miss
-        // of the store, [`live_reads_until`])
-        let left = wait_left(if held { short } else { full });
-        let cut = left.is_none_or(|(_, cut)| cut);
-        if let Some((wait, _)) = left {
-            let waiting = (maker == Maker::Now).then(|| live.waiting_on_car(car));
-            let ((r, busy), spent) = db::store_time(|| db::waiting_at_most_by(wait, DEADLINE.get(), &f));
-            drop(waiting);
-            READS_HELD.with_borrow_mut(|m| {
-                if let Some(m) = m {
-                    let h = m.entry(what).or_default();
-                    *h = h.saturating_add(spent.held_us);
-                }
-            });
-            if !busy {
-                if let Ok(v) = &r {
-                    lock(&live.kept).insert((car, what), (read_for, Arc::new(v.clone())));
-                }
-                return r.map(Some);
+        // (the send's deadline: the wait cut to what is left of it, and past it the store taken only when free at
+        // once, [`live_reads_until`])
+        let (wait, cut) = wait_left(if held { short } else { full });
+        let waiting = (maker == Maker::Now).then(|| live.waiting_on_car(car));
+        let ((r, busy), spent) = db::store_time(|| db::waiting_at_most_by(wait, DEADLINE.get(), &f));
+        drop(waiting);
+        READS_HELD.with_borrow_mut(|m| {
+            if let Some(m) = m {
+                let h = m.entry(what).or_default();
+                *h = h.saturating_add(spent.held_us);
             }
-        } else {
+        });
+        if !busy {
+            if let Ok(v) = &r {
+                lock(&live.kept).insert((car, what), (read_for, Arc::new(v.clone())));
+            }
+            return r.map(Some);
+        }
+        let cut = cut || deadline_past();
+        if cut {
             lock(&live.stats).past_deadline += 1;
         }
         match maker {
@@ -2586,10 +2602,11 @@ mod tests {
         None
     }
 
-    /// A new piece of data's Now while the car's store is held, and while a read of the send holds it long: either
-    /// way all the send's reads end by one deadline ([`SEND_DEADLINE`]), not a wait each, and the Now reaches the
-    /// stream then with its new values (the durable Now's `at_ms`), the history what reads gave before; a second later
-    /// it is sent again, every read made.
+    /// A new piece of data's Now while the car's store is held: all the send's waits for the store end by one deadline
+    /// ([`SEND_DEADLINE`]), not a wait each, and the Now reaches the stream then with its new values (the durable
+    /// Now's `at_ms`), the history what reads gave before; a second later it is sent again, every read made. And while
+    /// every read of the send is slow itself (the store free, a big day read whole each time), the deadline refuses
+    /// none of them: the Now goes out once with every read made, and is not sent again for it.
     #[test]
     fn a_send_gives_all_its_reads_one_deadline_and_sends_the_history_again_after() {
         let (_dir, e, car) = kit();
@@ -2600,7 +2617,7 @@ mod tests {
         e.emit_now(car);
         assert!(drained(&e));
         while rx.try_recv().is_ok() {}
-        // (the reads that did not ask the store, so far)
+        // (the reads that did not have the store, so far)
         let misses = |e: &Engine| {
             let s = e.live_stats();
             s.kept_reads + s.blank_reads + s.past_deadline
@@ -2615,12 +2632,14 @@ mod tests {
                 lock(&sends).push((Instant::now(), m));
             })));
         }
-        // the Nows of the car on the stream until none for a while (the sends again included)
-        let quiet = |rx: &mut tokio::sync::broadcast::Receiver<crate::Event>| {
+        // the Nows of the car on the stream until a send began at or after `from` and then none for a while (the
+        // sends again included: one under way at `from` may send again a second later)
+        let quiet = |rx: &mut tokio::sync::broadcast::Receiver<crate::Event>, from: Instant| {
             let mut got = Vec::new();
             let mut last = Instant::now();
             let until = last + Duration::from_secs(20);
-            while last.elapsed() < Duration::from_millis(1_500) && Instant::now() < until {
+            let begun = || lock(&sends).last().is_some_and(|(b, _)| *b >= from);
+            while (!begun() || last.elapsed() < Duration::from_millis(1_500)) && Instant::now() < until {
                 match rx.try_recv() {
                     Ok(crate::Event::Now { car: c, now, .. }) if c == car => {
                         got.push(now.at_ms);
@@ -2638,43 +2657,47 @@ mod tests {
         e.live_points(Input::TeslaApi, car, &[reading(t + 1_000, 2.0)]);
         let (_, came) = next_now_at(&mut rx, car, t + 1_000).expect("the new Now was never sent");
         let (began, before) = lock(&sends)[0];
-        // (the deadline, and a moment for the machine: a wait each of the send's reads would be several times it)
+        // (the hold lasts until the test lets it go: a send that waited it out would never have come; a generous
+        // bound for a loaded machine)
         let took = came - began;
-        assert!(took < SEND_DEADLINE + Duration::from_millis(250), "the send took {took:?}");
+        assert!(took < Duration::from_secs(5), "the send took {took:?}");
         assert!(misses(&e) > before, "the send's reads asked the held store: {:?}", e.live_stats());
+        // (the waits of a send for the held store, all its reads together: its first read's wait at least, the
+        // deadline at most and a little for the machine)
+        let spent = e.live_stats().send;
+        let most = u64::try_from((SEND_DEADLINE + Duration::from_millis(200)).as_micros()).unwrap();
+        assert!(spent.store_wait.max_us >= 190_000 && spent.store_wait.max_us < most, "{spent:?}");
         // the store let go: the same Now sent again a second later, every read made
         drop(go);
         store.join().unwrap();
         let released = Instant::now();
-        let again = quiet(&mut rx);
+        let again = quiet(&mut rx, released);
         assert!(!again.is_empty() && again.iter().all(|a| *a == Some(t + 1_000)), "{again:?}");
-        let (last, before) = *lock(&sends).last().unwrap();
+        let (_, before) = *lock(&sends).last().unwrap();
         assert_eq!(lock(&sends).len(), 1 + again.len(), "a Now for each send");
-        assert!(last >= released, "not sent again once the store was let go");
         assert_eq!(misses(&e), before, "the send again did not make every read: {:?}", e.live_stats());
         assert!(drained(&e));
-        // a read of the send holding the store long (a big day's read): the reads after it are not made, and the Now
-        // goes out once that one read ends, not after a wait more for each of the rest
-        let slow = Duration::from_millis(600);
-        e.db().slow_deadline_uses_for_tests(car, slow, 1);
-        let past = e.live_stats().past_deadline;
+        // every read of the send slow itself (the store free): every read made, none past the deadline refused, the
+        // Now sent once and not again
+        let slow = Duration::from_millis(150);
+        e.db().slow_deadline_uses_for_tests(car, slow, u32::MAX);
+        let (past, before) = (e.live_stats().past_deadline, misses(&e));
         let n = lock(&sends).len();
         e.live_points(Input::TeslaApi, car, &[reading(t + 2_000, 3.0)]);
-        let (_, came) = next_now_at(&mut rx, car, t + 2_000).expect("the new Now was never sent");
-        let (began, _) = lock(&sends)[n];
-        let took = came - began;
-        assert!(took >= slow && took < slow + Duration::from_millis(250), "the send took {took:?}");
-        assert!(e.live_stats().past_deadline > past, "the reads after the deadline were made: {:?}", e.live_stats());
-        // and sent again a second later, every read made
-        let again = quiet(&mut rx);
-        assert!(!again.is_empty() && again.iter().all(|a| *a == Some(t + 2_000)), "{again:?}");
-        assert_eq!(lock(&sends).len(), n + 1 + again.len(), "a Now for each send");
-        let (_, before) = *lock(&sends).last().unwrap();
-        assert_eq!(misses(&e), before, "the send again did not make every read: {:?}", e.live_stats());
+        next_now_at(&mut rx, car, t + 2_000).expect("the new Now was never sent");
+        // (a send again would begin a second after the Now: looked for well after that)
+        std::thread::sleep(KEPT_SENT_AGAIN + Duration::from_millis(1_500));
+        e.db().slow_deadline_uses_for_tests(car, Duration::ZERO, 0);
+        assert_eq!(lock(&sends).len(), n + 1, "the Now was sent again: its reads were refused");
+        assert_eq!(misses(&e), before, "a read of the free store was not made: {:?}", e.live_stats());
+        assert_eq!(e.live_stats().past_deadline, past, "{:?}", e.live_stats());
+        while let Ok(ev) = rx.try_recv() {
+            assert!(!matches!(ev, crate::Event::Now { car: c, .. } if c == car), "the Now was sent again");
+        }
         // (the sends' time measured, each part)
         let spent = e.live_stats().send;
-        assert!(spent.view.n >= 4 && spent.emit.n >= 4, "{spent:?}");
-        assert!(spent.store_held.max_us >= 600_000, "{spent:?}");
+        assert!(spent.view.n >= 3 && spent.emit.n >= 3, "{spent:?}");
+        assert!(spent.store_held.max_us >= 150_000, "{spent:?}");
         assert!(!spent.store_held_by_read.is_empty(), "{spent:?}");
         e.live_send_hook_set(None);
     }

@@ -146,7 +146,7 @@ thread_local! {
     static WAIT_UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
     /// Whether a use of a car on this thread was refused ([`Error::Busy`]) since [`waiting_at_most`] began.
     static GAVE_UP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// [`waiting_at_most_by`]: past this a use of a car on this thread is refused before it takes the car's store.
+    /// [`waiting_at_most_by`]: past this a use of a car on this thread waits for no other use of the car.
     static HARD_UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
     /// The time uses of a car on this thread waited for the car's store, and held it, since the thread began (µs):
     /// what [`store_time`] tells apart.
@@ -217,10 +217,10 @@ pub fn waiting_at_most<R>(wait: std::time::Duration, f: impl FnOnce() -> R) -> (
     waiting_at_most_by(wait, HARD_UNTIL.get(), f)
 }
 
-/// [`waiting_at_most`], and once `deadline` has passed every further use of a car's store `f` makes is refused
-/// ([`Error::Busy`]) before it takes the store, even a free one: a read made of several uses (the days of a series,
-/// one hold of the car each) stops at the first one past it. A use under way when it passes runs to its end: one
-/// long hold (a big day read whole) is never cut short.
+/// [`waiting_at_most`], every wait for a car's store also ending by `deadline`: once it has passed, a further use of
+/// a car's store `f` makes takes it only when it is free at once, and is refused ([`Error::Busy`]) when another use
+/// holds it. A free store is never refused: a read made of several uses (the days of a series, one hold of the car
+/// each) goes on to its end while nothing else holds the car. A use under way when it passes runs to its end too.
 pub fn waiting_at_most_by<R>(
     wait: std::time::Duration,
     deadline: Option<std::time::Instant>,
@@ -455,6 +455,8 @@ struct Inner {
     /// Tests: the next uses of a car made within a deadline ([`waiting_at_most_by`]) hold the store this much longer
     /// ([`Db::slow_deadline_uses_for_tests`]): the car, how long, how many uses yet.
     slow_uses: Mutex<Option<(CarId, std::time::Duration, u32)>>,
+    /// Whether `slow_uses` was set with uses left (tests): a use takes its lock only then.
+    slow_armed: AtomicBool,
 }
 
 /// A car's last activity from its points' writes held in memory ([`Db::hold_bumps`]), written by
@@ -610,6 +612,7 @@ impl Db {
                 bumps_held: Mutex::new(HashMap::new()),
                 compaction_holds: HoldCount::default(),
                 slow_uses: Mutex::new(None),
+                slow_armed: AtomicBool::new(false),
             }),
         })
     }
@@ -857,12 +860,13 @@ impl Db {
     ) -> Result<R> {
         let slot = self.inner.cars.get(car);
         let asked = std::time::Instant::now();
-        // (past the deadline of [`waiting_at_most_by`]: refused before the store is taken, free or not)
-        if WAIT_UNTIL.get().is_some() && HARD_UNTIL.get().is_some_and(|h| asked >= h) {
-            GAVE_UP.set(true);
-            return Err(Error::Busy(car));
-        }
-        let mut data = match WAIT_UNTIL.get() {
+        // (within [`waiting_at_most_by`], the wait ends by its deadline too: past it, the store is taken only when free
+        // at once)
+        let until = match (WAIT_UNTIL.get(), HARD_UNTIL.get()) {
+            (Some(w), Some(h)) => Some(w.min(h)),
+            (w, _) => w,
+        };
+        let mut data = match until {
             None => slot.lock(),
             Some(until) => match slot.lock_until(until) {
                 Some(d) => d,
@@ -876,7 +880,7 @@ impl Db {
         let began = std::time::Instant::now();
         STORE_WAITED_US.set(STORE_WAITED_US.get().saturating_add(us_of(began - asked)));
         // (tests: a use within a deadline held longer, [`Db::slow_deadline_uses_for_tests`])
-        if HARD_UNTIL.get().is_some() {
+        if HARD_UNTIL.get().is_some() && self.inner.slow_armed.load(Ordering::Relaxed) {
             let slow = {
                 let mut s = self.inner.slow_uses.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 match s.as_mut() {
@@ -956,6 +960,7 @@ impl Db {
     #[doc(hidden)]
     pub fn slow_deadline_uses_for_tests(&self, car: CarId, slow: std::time::Duration, uses: u32) {
         *self.inner.slow_uses.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((car, slow, uses));
+        self.inner.slow_armed.store(uses > 0, Ordering::SeqCst);
     }
 
     /// Holds the car's store (as a use of it does) while `f` runs (tests: a long write or read of the car).

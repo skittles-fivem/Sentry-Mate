@@ -1334,7 +1334,9 @@ impl Engine {
         let now_of = e.stored_now_of();
         let _ = self.inner.events.send(e);
         if let Some(car) = now_of {
-            self.now_again_when_it_changes(car);
+            // (after the Now is sent: its read of the car's spans waits as a read for a Now does, not cut by what is
+            // left of the send's deadline, which making the Now may have spent)
+            live::without_deadline(|| self.now_again_when_it_changes(car));
         }
     }
 
