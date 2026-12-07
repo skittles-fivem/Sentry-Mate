@@ -684,7 +684,13 @@ pub fn estimated_range_km(e: &Engine, car: CarId, s: &Sample, at: u64) -> QResul
 /// The car's stored Now with Sentry Mate's own figures filled in (the range estimate and the Data health verdict),
 /// as MQTT publishes it. `None` before the car sent anything.
 pub fn published_now(e: &Engine, car: CarId) -> QResult<Option<Now>> {
-    let Some(mut n) = e.db().entry(car)?.and_then(|x| x.summary.now) else { return Ok(None) };
+    Ok(published_now_read(e, car)?.0)
+}
+
+/// [`published_now`], and whether the software version could not be read (the newest update's read gave nothing,
+/// or failed): the version is then left out, not guessed ([`HeldReads::version_unread`]).
+fn published_now_read(e: &Engine, car: CarId) -> QResult<(Option<Now>, bool)> {
+    let Some(mut n) = e.db().entry(car)?.and_then(|x| x.summary.now) else { return Ok((None, false)) };
     n.sample.odometer_km = possible_odometer(n.sample.odometer_km);
     // (a figure that can't be worked out now is left out, not the whole Now)
     n.range_estimated_km = estimated_range_km(e, car, &n.sample, n.at_ms).ok().flatten();
@@ -694,12 +700,18 @@ pub fn published_now(e: &Engine, car: CarId) -> QResult<Option<Now>> {
         n.trim = super::fleet::trim_of(e, &c).ok().flatten();
     }
     let off_can = off_can_now(e, car, now_ms())?;
-    // the software version as the Now page shows it; a read of the update rows that gives nothing (long work holds
-    // the store, nothing kept) leaves the API input's, so the version is never cleared for a hold
-    n.software = match newest_update(e, car) {
-        Ok(Some(update)) => software_now(&off_can, update.as_ref()),
-        Ok(None) | Err(_) => off_can.version.as_ref().map(software_of_api),
+    // the software version as the Now page shows it. A read of the update rows that gives nothing (long work holds
+    // the store, nothing kept) or fails leaves it out and says so: the API input's reading alone could be older than
+    // an update that started since, and MQTT publishes the version it last had instead (`HeldReads::version_unread`)
+    let (software, version_unread) = match newest_update(e, car) {
+        Ok(Some(update)) => (software_now(&off_can, update.as_ref()), false),
+        Ok(None) => (None, true),
+        Err(err) => {
+            tracing::warn!("car {car}: the newest software update could not be read: {err}");
+            (None, true)
+        }
     };
+    n.software = software;
     n.off_can = Box::new(off_can);
     // the tyre warning as the Now gives it: against the typed, the car's or the placard's pressures
     if let Some(t) = tyres_judged(e, car, &n.sample, super::vehicle::BuildRead::Fresh).ok().flatten()
@@ -707,7 +719,7 @@ pub fn published_now(e: &Engine, car: CarId) -> QResult<Option<Now>> {
     {
         n.sample.extra.tire_low = t.low;
     }
-    Ok(Some(n))
+    Ok((Some(n), version_unread))
 }
 
 /// The car's newest update row's update (the software it runs), `None` outside when the read gave nothing (long work
@@ -768,14 +780,15 @@ pub(crate) fn software_now(off_can: &model::OffCanNow, update: Option<&model::Up
 /// nothing (the store was held): the car is then published again a moment later; and which of its figures the store's
 /// reads could not give ([`HeldReads`]).
 pub fn published_now_live(e: &Engine, car: CarId) -> QResult<(Option<Now>, HeldReads)> {
-    let (r, kept, blanks) = crate::live::live_reads_blanks(|| published_now(e, car));
-    let n = r?;
+    let (r, kept, blanks) = crate::live::live_reads_blanks(|| published_now_read(e, car));
+    let (n, version_unread) = r?;
     let blank = |what: &'static str| blanks.contains(&what);
     let reads = HeldReads {
         kept,
         range_unread: blank("recent consumption"),
         since_unread: n.as_ref().is_some_and(|n| n.since_ms.is_none())
             && ["newest spans", "newest drive", "newest charge"].into_iter().any(blank),
+        version_unread,
     };
     Ok((n, reads))
 }
@@ -790,6 +803,9 @@ pub struct HeldReads {
     pub range_unread: bool,
     /// No since when the car is in its state, because a read it needs gave nothing.
     pub since_unread: bool,
+    /// The newest software update's read gave nothing (or failed): the software version is not known now, which is
+    /// not "none" (a car no input or update row names a version of).
+    pub version_unread: bool,
 }
 
 /// The car's values no CAN message carries at `now_ms`: the Tesla API's newest reading's, TeslaFi's newest poll's and

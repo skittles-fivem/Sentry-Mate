@@ -4067,20 +4067,23 @@ mod tests {
             let e = e.clone();
             on_thread(Duration::from_secs(5), move || {
                 let (n, reads) = crate::query::now::published_now_live(&e, car).unwrap();
-                (n.and_then(|n| n.range_estimated_km), reads.kept, reads.range_unread)
+                let version = (n.as_ref().and_then(|n| n.software.clone()), reads.version_unread);
+                ((n.and_then(|n| n.range_estimated_km), reads.kept, reads.range_unread), version)
             })
             .expect("a Now waited for the car's store")
         };
-        // no energy figure: no range estimate whatever the store, and none unread
-        assert_eq!(published(&e), (None, true, false));
+        // no energy figure: no range estimate whatever the store, and none unread; the newest update's read gave
+        // nothing either: no version, said to be unread (MQTT keeps the one it last published), never the API
+        // input's alone
+        assert_eq!(published(&e), ((None, true, false), (None, true)));
         // the energy left known: its estimate needs the drives' consumption, unread
         let energy = Sample { t_ms: t + 1_000, energy_remaining_kwh: Some(50.0), ..Sample::default() };
         e.note_now_live(car, &[energy], Input::TeslaApi).unwrap();
-        assert_eq!(published(&e), (None, true, true));
+        assert_eq!(published(&e).0, (None, true, true));
         drop(go);
         store.join().unwrap();
-        // the store answers: nothing unread (no drives: no estimate, for a reason of its own)
-        assert_eq!(published(&e), (None, false, false));
+        // the store answers: nothing unread (no drives: no estimate, for a reason of its own; no version anywhere)
+        assert_eq!(published(&e), ((None, false, false), (None, false)));
     }
 
     /// The Overview's tick, which sends every car's Now in turn on one thread, waits for a car's held store once: its

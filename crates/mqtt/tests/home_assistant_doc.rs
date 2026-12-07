@@ -95,11 +95,35 @@ fn only_made_up_addresses() {
 #[test]
 fn the_guide_says_how_values_turn_unknown_and_what_a_finished_charge_leaves() {
     let doc = doc();
-    let templated = configs()
-        .iter()
-        .filter(|m| serde_json::from_str::<serde_json::Value>(&m.payload).unwrap().get("value_template").is_some())
-        .count();
-    assert!(templated > 0 && doc.contains("`value_template`"), "the guide does not name the value template");
+    // what the guide says: every text, choice or time sensor reads an empty message as None, the place excepted; a
+    // number or an on/off sensor needs no template
+    let unknown = doc
+        .split("\n\n")
+        .find(|p| p.starts_with("**Unknown is a value that stopped being known.**"))
+        .expect("the guide's paragraph on unknown values")
+        .replace('\n', " ");
+    for claim in [
+        "every text, choice or time sensor reads an empty message as `None` too (its `value_template`)",
+        "a number or an on/off sensor needs no template",
+        "The place is the one exception",
+    ] {
+        assert!(unknown.contains(claim), "the guide no longer says {claim:?}");
+    }
+    // and the configs so: a sensor has the template unless it is a number (a state class) or the place; a binary
+    // sensor never has one
+    let mut templated = 0;
+    for m in configs() {
+        let c: serde_json::Value = serde_json::from_str(&m.payload).unwrap();
+        let has = c.get("value_template").is_some();
+        templated += usize::from(has);
+        let place = m.topic.ends_with("/place/config");
+        if m.topic.starts_with("homeassistant/sensor/") {
+            assert_eq!(has, c.get("state_class").is_none() && !place, "{}", m.topic);
+        } else if m.topic.starts_with("homeassistant/binary_sensor/") {
+            assert!(!has, "{}", m.topic);
+        }
+    }
+    assert!(templated > 0);
     assert!(!doc.contains("Home Assistant ignores an empty message"), "a text sensor takes an empty message");
     for key in ["charger_current", "charger_voltage"] {
         let id = format!("`sensor.sentry_mate_c1_{key}`");

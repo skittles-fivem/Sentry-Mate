@@ -745,10 +745,12 @@ async fn preview(State(app): State<AppState>, v: Viewer, p: Params) -> ApiResult
                 for f in mqtt::render::Field::ALL {
                     if let Some((origin, at_ms, stale)) = mqtt::render::field_source(f, &now) {
                         let r = engine::query::SourceRef::from(origin);
-                        sources.insert(
-                            f.key().into(),
-                            json!({ "kind": r.kind, "label": r.label, "at_ms": at_ms, "stale": stale }),
-                        );
+                        let mut source = json!({ "kind": r.kind, "label": r.label, "at_ms": at_ms, "stale": stale });
+                        // an imported update row's version: which import
+                        if let Some(site) = r.site {
+                            source["site"] = site.into();
+                        }
+                        sources.insert(f.key().into(), source);
                     }
                 }
             }
@@ -959,13 +961,16 @@ async fn network(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value
 
 /// What a car's last published Now had from the car's store (its history), not from its newest values: published
 /// again as it was while long work holds the store and its reads give nothing ([`from_store_kept`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 struct FromStore {
     range_estimated_km: Option<f64>,
     since_ms: Option<u64>,
     /// The state published with it ([`mqtt::render::car_state`]): since when is carried on only while the car is in
     /// that state still (a car that parked since was not parked since its drive began).
     state: &'static str,
+    /// The software version published with it: a car whose version only an update row names would otherwise have it
+    /// cleared while the newest update's read gives nothing.
+    software: Option<model::SoftwareNow>,
 }
 
 /// The car's Now to publish, `reads` saying which of what its history gives a read of its store could not give (long
@@ -973,7 +978,7 @@ struct FromStore {
 /// the hold (Home Assistant would show it unknown until the store answers again). A figure that is none for a reason
 /// of its own (no energy figure, too few drives for an estimate) goes out as none, store held or not. Returns what
 /// this Now has from the store, to publish again so.
-fn from_store_kept(now: &mut model::Now, reads: HeldReads, last: Option<FromStore>) -> FromStore {
+fn from_store_kept(now: &mut model::Now, reads: HeldReads, last: Option<&FromStore>) -> FromStore {
     if let Some(last) = last {
         if reads.range_unread {
             now.range_estimated_km = now.range_estimated_km.or(last.range_estimated_km);
@@ -981,11 +986,15 @@ fn from_store_kept(now: &mut model::Now, reads: HeldReads, last: Option<FromStor
         if reads.since_unread && last.state == mqtt::render::car_state(now) {
             now.since_ms = now.since_ms.or(last.since_ms);
         }
+        if reads.version_unread && now.software.is_none() {
+            now.software.clone_from(&last.software);
+        }
     }
     FromStore {
         range_estimated_km: now.range_estimated_km,
         since_ms: now.since_ms,
         state: mqtt::render::car_state(now),
+        software: now.software.clone(),
     }
 }
 
@@ -1004,7 +1013,7 @@ async fn publish_car(
         let (now, reads) = car_now_live(&e, car)?;
         let kept = reads.kept;
         let (Some(mut now), Some(info)) = (now, car_info(&e, car)?) else { return Ok((false, None)) };
-        let from_store = from_store_kept(&mut now, reads, last);
+        let from_store = from_store_kept(&mut now, reads, last.as_ref());
         let place = place_name(&e, &now, &no_place);
         m.publish_now(&info, &model::Now { car, ..now }, place.as_deref());
         Ok((kept, Some(from_store)))
@@ -1059,7 +1068,7 @@ impl Due {
 
 /// Publishes `car`, again a moment later should its store have been held.
 async fn publish_car_due(e: &Engine, m: &Arc<mqtt::Mqtt>, car: CarId, no_place: &Arc<str>, due: &mut Due) {
-    let last = due.from_store.get(&car).copied();
+    let last = due.from_store.get(&car).cloned();
     let (again, from_store) = publish_car(e, m, car, no_place, last).await;
     if let Some(f) = from_store {
         due.from_store.insert(car, f);
@@ -1527,30 +1536,35 @@ mod tests {
     #[test]
     fn what_the_store_gives_is_published_as_before_while_it_is_held() {
         // (a blank Now: in no state known, as published)
-        let last = FromStore { range_estimated_km: Some(321.0), since_ms: Some(1_800_000_000_000), state: "unknown" };
+        let last = FromStore {
+            range_estimated_km: Some(321.0),
+            since_ms: Some(1_800_000_000_000),
+            state: "unknown",
+            software: None,
+        };
         let none = FromStore { state: "unknown", ..FromStore::default() };
         let blank = || model::Now { car: 1, at_ms: 1_800_000_060_000, ..model::Now::default() };
-        let unread = HeldReads { kept: true, range_unread: true, since_unread: true };
+        let unread = HeldReads { kept: true, range_unread: true, since_unread: true, ..HeldReads::default() };
         // held: the reads gave nothing, the values last published stand
         let mut n = blank();
-        assert_eq!(from_store_kept(&mut n, unread, Some(last)), last);
+        assert_eq!(from_store_kept(&mut n, unread, Some(&last)), last);
         assert_eq!((n.range_estimated_km, n.since_ms), (last.range_estimated_km, last.since_ms));
         // held, a value read all the same: it wins
         let mut n = model::Now { range_estimated_km: Some(300.0), ..blank() };
-        assert_eq!(from_store_kept(&mut n, unread, Some(last)).range_estimated_km, Some(300.0));
+        assert_eq!(from_store_kept(&mut n, unread, Some(&last)).range_estimated_km, Some(300.0));
         // held, but the range estimate none for a reason of its own (no energy figure: its read was never made), and
         // since when read: none goes out, the old estimate is not carried on
         let mut n = blank();
-        let reads = HeldReads { kept: true, range_unread: false, since_unread: false };
-        assert_eq!(from_store_kept(&mut n, reads, Some(last)), none);
+        let reads = HeldReads { kept: true, ..HeldReads::default() };
+        assert_eq!(from_store_kept(&mut n, reads, Some(&last)), none);
         assert_eq!((n.range_estimated_km, n.since_ms), (None, None));
         // held, only since when unread: only it carried on
         let mut n = blank();
-        let reads = HeldReads { kept: true, range_unread: false, since_unread: true };
-        assert_eq!(from_store_kept(&mut n, reads, Some(last)), FromStore { range_estimated_km: None, ..last });
+        let reads = HeldReads { kept: true, since_unread: true, ..HeldReads::default() };
+        assert_eq!(from_store_kept(&mut n, reads, Some(&last)), FromStore { range_estimated_km: None, ..last.clone() });
         // not held: what the store gives, nothing (a car with too few drives for an estimate) included
         let mut n = blank();
-        assert_eq!(from_store_kept(&mut n, HeldReads::default(), Some(last)), none);
+        assert_eq!(from_store_kept(&mut n, HeldReads::default(), Some(&last)), none);
         assert_eq!(n.range_estimated_km, None);
         // held, nothing published before: nothing
         let mut n = blank();
@@ -1558,19 +1572,48 @@ mod tests {
         // held through a change of state: published driving since the drive began, then the car parks (since when
         // unknown, the store's word of another state): since when is not carried on to the new state, the range
         // estimate is
-        let drove = FromStore { state: "driving", ..last };
+        let drove = FromStore { state: "driving", ..last.clone() };
         let parked = || model::Now { state: Some(model::State::Online), ..blank() };
         let mut n = parked();
-        let kept = from_store_kept(&mut n, unread, Some(drove));
-        assert_eq!(kept, FromStore { since_ms: None, state: "online", ..last });
+        let kept = from_store_kept(&mut n, unread, Some(&drove));
+        assert_eq!(kept, FromStore { since_ms: None, state: "online", ..last.clone() });
         assert_eq!((n.range_estimated_km, n.since_ms), (last.range_estimated_km, None));
         // the next publish, still held and parked: still unknown, never the drive's start
         let mut n = parked();
-        assert_eq!(from_store_kept(&mut n, unread, Some(kept)).since_ms, None);
+        assert_eq!(from_store_kept(&mut n, unread, Some(&kept)).since_ms, None);
         // and a since when the store gave of the parked state, still held after: carried on while parked
         let mut n = model::Now { since_ms: Some(1_800_000_050_000), ..parked() };
-        let read = from_store_kept(&mut n, HeldReads::default(), Some(kept));
+        let read = from_store_kept(&mut n, HeldReads::default(), Some(&kept));
         let mut n = parked();
-        assert_eq!(from_store_kept(&mut n, unread, Some(read)).since_ms, Some(1_800_000_050_000));
+        assert_eq!(from_store_kept(&mut n, unread, Some(&read)).since_ms, Some(1_800_000_050_000));
+    }
+
+    /// A car whose software version only an update row names: while the newest update's read gives nothing (or
+    /// fails) the version last published goes out again, never cleared (unknown in Home Assistant) for the hold; a
+    /// version read all the same wins, and once the read answers, what it gives goes out, none included.
+    #[test]
+    fn the_version_is_published_as_before_while_its_read_gives_nothing() {
+        let version = |v: &str| model::SoftwareNow {
+            version: v.into(),
+            origin: Some(model::Origin::Import(model::ImportSite::Teslafi)),
+            at_ms: 1_800_000_000_000,
+            stale: false,
+        };
+        let blank = || model::Now { car: 1, at_ms: 1_800_000_060_000, ..model::Now::default() };
+        let last = FromStore { software: Some(version("2026.2.3")), state: "unknown", ..FromStore::default() };
+        let unread = HeldReads { kept: true, version_unread: true, ..HeldReads::default() };
+        let mut n = blank();
+        assert_eq!(from_store_kept(&mut n, unread, Some(&last)), last);
+        assert_eq!(n.software, Some(version("2026.2.3")));
+        let mut n = model::Now { software: Some(version("2026.4.1")), ..blank() };
+        assert_eq!(from_store_kept(&mut n, unread, Some(&last)).software, Some(version("2026.4.1")));
+        // read: none is none (the version is not carried on for any other figure unread)
+        let mut n = blank();
+        let reads = HeldReads { kept: true, range_unread: true, since_unread: true, ..HeldReads::default() };
+        assert_eq!(from_store_kept(&mut n, reads, Some(&last)).software, None);
+        assert_eq!(n.software, None);
+        // nothing published before: nothing
+        let mut n = blank();
+        assert_eq!(from_store_kept(&mut n, unread, None).software, None);
     }
 }

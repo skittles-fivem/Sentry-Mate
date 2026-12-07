@@ -203,10 +203,11 @@ destination once the route ended, the while-charging values once the car stops s
 stale) is published empty, which clears the broker's copy. Home Assistant would not show that as unknown: a number
 or an on/off sensor ignores an empty message and keeps the last value, a choice refuses it, a time logs it as
 invalid, and a text sensor takes it as an empty text. So with discovery on, the value first gets `None` (not
-retained), which Home Assistant shows as **unknown** on any sensor, and every sensor that is not a number reads an
+retained), which Home Assistant shows as **unknown** on any sensor, and every text, choice or time sensor reads an
 empty message as `None` too (its `value_template`), so the empty message right after, or a retained one Home
-Assistant reads after a restart, leaves it unknown. The place is the one exception: empty there means at no saved
-place, a value of its own. A value that went unknown while the link was down is cleared once
+Assistant reads after a restart, leaves it unknown (a number or an on/off sensor needs no template: it ignores the
+empty message). The place is the one exception: empty there means at no saved place, a value of its own. Home
+Assistant trims what a template gives, so a text on such a sensor loses any spaces at either end. A value that went unknown while the link was down is cleared once
 Sentry Mate is connected again; one that went unknown while Sentry Mate itself was stopped stays until the car sends
 it again.
 
@@ -447,7 +448,7 @@ the position), and `location` is the tracker's JSON.
 
 | Entity id (car `c1`) | Name | Kind | Unit | Notes |
 |---|---|---|---|---|
-| `sensor.sentry_mate_c1_version` | Software version | text |  | The version the Now page shows: from an API input (the Tesla API, TeslaFi or local TeslaMate), else the newest software update Sentry Mate logged or imported. Not on CAN. Diagnostic. |
+| `sensor.sentry_mate_c1_version` | Software version | text |  | The version the Now page shows: from an API input (the Tesla API, TeslaFi or local TeslaMate), else the newest software update Sentry Mate logged or imported. Unknown while the API input's reading is stale (the Now page still shows it). Not on CAN. Diagnostic. |
 | `binary_sensor.sentry_mate_c1_update_available` | Software update | on/off (update) |  | An update is waiting (available, scheduled, downloading or installing). From an API input (the Tesla API, TeslaFi or local TeslaMate): not on CAN. |
 | `sensor.sentry_mate_c1_update_version` | Update version | text |  | The waiting update's version. From an API input (the Tesla API, TeslaFi or local TeslaMate): not on CAN. Diagnostic. |
 | `sensor.sentry_mate_c1_update_download` | Update downloaded | number | % | How much of the waiting update is downloaded. From an API input (the Tesla API, TeslaFi or local TeslaMate): not on CAN. |

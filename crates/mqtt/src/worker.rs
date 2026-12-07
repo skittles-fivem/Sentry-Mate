@@ -790,16 +790,18 @@ mod tests {
     }
 
     /// A text sensor's state as Home Assistant's MQTT sensor (`mqtt/sensor.py`) takes `msgs` on its topic: what the
-    /// config's value template renders (it knows only [`discovery::EMPTY_IS_UNKNOWN`]), `None` (unknown) for its
-    /// `PAYLOAD_NONE`, else the text, an empty one too.
+    /// config's value template renders, trimmed as Home Assistant trims it (the template's expression, `value if
+    /// value != '' else 'None'`, worked here: it knows only [`discovery::EMPTY_IS_UNKNOWN`]), `None` (unknown) for
+    /// its `PAYLOAD_NONE`, else the text, an empty one too.
     fn text_sensor_state(config: &Message, msgs: &[(String, bool)]) -> Option<String> {
         let config: serde_json::Value = serde_json::from_str(&config.payload).unwrap();
         let template = config.get("value_template").and_then(|t| t.as_str());
         assert!(template.is_none_or(|t| t == discovery::EMPTY_IS_UNKNOWN), "{template:?}");
+        let render = |value: &str| (if value.is_empty() { "None" } else { value }).trim().to_string();
         let mut state = Some("last".to_string());
         for (payload, _) in msgs {
-            let rendered = if template.is_some() && payload.is_empty() { NONE } else { payload.as_str() };
-            state = (rendered != NONE).then(|| rendered.to_string());
+            let rendered = if template.is_some() { render(payload) } else { payload.clone() };
+            state = (rendered != NONE).then_some(rendered);
         }
         state
     }
@@ -825,6 +827,8 @@ mod tests {
             assert_eq!(text_sensor_state(config(key), &clear), None, "{key}");
             assert_eq!(text_sensor_state(config(key), &[(String::new(), true)]), None, "{key}");
             assert_eq!(text_sensor_state(config(key), &[("2026.2.3".into(), true)]).as_deref(), Some("2026.2.3"));
+            // (what the template gives is trimmed: spaces at either end are dropped)
+            assert_eq!(text_sensor_state(config(key), &[(" 2026.2.3 ".into(), true)]).as_deref(), Some("2026.2.3"));
         }
         // the place: empty is a value of its own (at no saved place), sent alone
         let mut away = item(80.0);
