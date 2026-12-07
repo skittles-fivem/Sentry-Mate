@@ -797,6 +797,9 @@ async fn off_and_filtered() {
     wait_for("car 2", || b.latest().contains_key("sentry-mate/cars/c2/soc")).await;
     m.forget_car(1);
     wait_for("car 1 cleared", || b.latest().contains_key("sentry-mate/cars/c1/soc")).await;
+    // (its Home Assistant configs are cleared after its values: wait for those too)
+    wait_for("car 1's configs cleared", || b.latest().contains_key("homeassistant/sensor/sentry-mate_c1/soc/config"))
+        .await;
     let got = b.got();
     assert!(
         got.iter().filter(|g| g.topic.starts_with("sentry-mate/cars/c1/")).all(|g| g.payload.is_empty()),
