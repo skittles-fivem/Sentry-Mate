@@ -2167,8 +2167,13 @@ impl Engine {
                 // holds (its ids, at one read: no listing, no car's lock, no rebuild), before anything else of the
                 // start: the look at the stored keys below and the listing of the fleet take seconds with many cars,
                 // and the look at each car after them seconds a car
-                let known = db.car_ids()?;
-                self.lane_hand_fresh(&known);
+                let known = db.car_ids();
+                if let Ok(known) = &known {
+                    self.lane_hand_fresh(known);
+                }
+                // (done, or ended: the reading of the stored Nows goes on with the cars it left)
+                self.inner.fresh_sent.store(true, Ordering::SeqCst);
+                known?;
                 // (tests: the start held here, after its quick hand-off)
                 while self.inner.keys_pass_held.load(Ordering::SeqCst) && !self.is_stopping() {
                     std::thread::sleep(std::time::Duration::from_millis(5));

@@ -300,6 +300,10 @@ struct LatestNows {
     cars: HashMap<CarId, (u64, Arc<query::now::NowView>)>,
     /// [`Engine::seed_latest_nows`] went through every car: each car there was then has its Now kept.
     seeded: bool,
+    /// The cars removed (until one of the id is added again): a Now of one made before its removal and kept after it
+    /// (a send or a read of the stored Nows under way) is not kept, so [`Engine::latest_nows`] needs no look at the
+    /// fleet.
+    removed: std::collections::HashSet<CarId>,
 }
 
 /// How the engine is doing (for `/system/health`).
@@ -479,6 +483,9 @@ pub(crate) struct Inner {
     /// Tests: the start's look at the stored keys no car claims and its listing of the fleet ([`Work::Reconcile`] of no
     /// car) wait, after the quick hand-off of the cars' new logs, while this is set.
     pub(crate) keys_pass_held: std::sync::atomic::AtomicBool,
+    /// The start's quick hand-off sent (and kept, [`Engine::latest_nows`]) each car's stored Now, or ended without
+    /// ([`Engine::lane_hand_fresh`]): [`Engine::seed_latest_nows`] reads only the cars it left.
+    pub(crate) fresh_sent: std::sync::atomic::AtomicBool,
     /// What the API inputs told of each car and the background has not taken yet ([`tesla_in::Told`]): their data,
     /// in the order it came, taken all at once by the car's one queued [`Work::ApiData`] once it holds the car's lock,
     /// so data sent twice for the same second (a stream's second so far, then the whole second) is stored in that
@@ -1014,6 +1021,7 @@ impl Engine {
                 lane_rebuild_fail: std::sync::atomic::AtomicBool::new(false),
                 look_pass_held: std::sync::atomic::AtomicBool::new(false),
                 keys_pass_held: std::sync::atomic::AtomicBool::new(false),
+                fresh_sent: std::sync::atomic::AtomicBool::new(false),
                 api_told: Mutex::new(HashMap::new()),
                 job_log_pause_ms: AtomicU64::new(0),
                 wheel_look_back: Mutex::new(std::collections::HashSet::new()),
@@ -1305,14 +1313,13 @@ impl Engine {
     /// [`Engine::seed_latest_nows`], none sent since): what a page that opens its live stream is sent at once, and what
     /// a reader that fell behind sends again. A stored Now ([`Event::stored_now_of`]), or one of the live values over
     /// it (`shown_only`: the same stored Now, the newer live values sent over it); never one sent `again` (the one
-    /// before it, the same). Each was sent already: nothing here is new to the pages. Of the cars there are now, by
-    /// id; and whether every car there was when the stored Nows were read has one ([`Engine::seed_latest_nows`] went
-    /// through them all).
+    /// before it, the same). Each was sent already: nothing here is new to the pages. Of the cars there are now (a
+    /// car removed is let go as its removal is sent, and none of it is kept after), by id; and whether every car there
+    /// was when the stored Nows were read has one ([`Engine::seed_latest_nows`] went through them all). Reads no
+    /// store and takes no lock of the fleet: a stream's task calls it as it opens.
     pub fn latest_nows(&self) -> (Vec<(CarId, u64, Arc<query::now::NowView>)>, bool) {
-        let cars: std::collections::HashSet<CarId> = self.inner.db.car_ids().unwrap_or_default().into_iter().collect();
         let l = lock(&self.inner.latest_now);
-        let mut out: Vec<_> =
-            l.cars.iter().filter(|(c, _)| cars.contains(c)).map(|(c, (seq, n))| (*c, *seq, n.clone())).collect();
+        let mut out: Vec<_> = l.cars.iter().map(|(c, (seq, n))| (*c, *seq, n.clone())).collect();
         out.sort_by_key(|(c, _, _)| *c);
         (out, l.seeded)
     }
@@ -1324,12 +1331,34 @@ impl Engine {
     /// writer ([`Engine::hold_writer`]: a read may load a car's table again, and that writes the car list, so a stop
     /// waits for the car read under way before the data folder may change), and ends once the engine is stopping or
     /// gone; how many cars it filled in.
+    ///
+    /// On a started engine it first waits (a minute at most) for the start's quick hand-off to send each car's stored
+    /// Now ([`Engine::lane_hand_fresh`], which keeps them as sent, its state word's next change timed): it reads only
+    /// the cars that left, never a car twice at the start. A car it fills in has the change of its state word timed as
+    /// a sent Now's ([`Engine::emit`]): a car that goes to sleep later is sent asleep, its kept Now with it. A car whose
+    /// read failed leaves the reading not complete (the next start reads it again).
     pub fn seed_latest_nows(&self) -> std::io::Result<std::thread::JoinHandle<usize>> {
+        /// How long the reading of the stored Nows waits for the start's quick hand-off at most.
+        const SEED_WAITS_FOR_START: std::time::Duration = std::time::Duration::from_secs(60);
         let weak = Arc::downgrade(&self.inner);
         let cars = self.inner.db.car_ids().unwrap_or_default();
         std::thread::Builder::new().name("latest-nows".into()).spawn(move || {
             let mut n = 0;
             let mut all = true;
+            let began = std::time::Instant::now();
+            loop {
+                let Some(inner) = weak.upgrade() else { return 0 };
+                let e = Engine { inner, view_zone: None };
+                if e.inner.fresh_sent.load(Ordering::SeqCst)
+                    || lock(&e.inner.handle).is_none()
+                    || e.is_stopping()
+                    || began.elapsed() >= SEED_WAITS_FOR_START
+                {
+                    break;
+                }
+                drop(e);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
             for car in cars {
                 let Some(inner) = weak.upgrade() else {
                     all = false;
@@ -1344,14 +1373,29 @@ impl Engine {
                 if lock(&e.inner.latest_now).cars.contains_key(&car) {
                     continue;
                 }
-                let view = query::now::shown_view_live(&e, car);
-                drop(held);
-                let Ok(view) = view else { continue };
-                // (a Now sent meanwhile is newer: it stays)
-                if let std::collections::hash_map::Entry::Vacant(v) = lock(&e.inner.latest_now).cars.entry(car) {
-                    v.insert((0, Arc::new(view)));
+                let Ok(view) = query::now::shown_view_live(&e, car) else {
+                    all = false;
+                    continue;
+                };
+                // (a Now sent meanwhile is newer: it stays; a car removed meanwhile is not kept)
+                let kept = {
+                    let mut l = lock(&e.inner.latest_now);
+                    let removed = l.removed.contains(&car);
+                    match l.cars.entry(car) {
+                        std::collections::hash_map::Entry::Vacant(v) if !removed => {
+                            v.insert((0, Arc::new(view)));
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if kept {
                     n += 1;
+                    // (its state word's next change sends it again, as for a Now sent: still a writer, as its read
+                    // of the car's spans may load the car's table)
+                    e.now_again_when_it_changes(car);
                 }
+                drop(held);
             }
             if all && let Some(inner) = weak.upgrade() {
                 lock(&inner.latest_now).seeded = true;
@@ -1385,6 +1429,13 @@ impl Engine {
         if self.inner.events.receiver_count() == 0 {
             return;
         }
+        self.send_now_kept(car);
+    }
+
+    /// [`Engine::send_now`], made even while no one listens: kept as the car's newest Now ([`Engine::latest_nows`])
+    /// for the streams that open later, its state word's next change timed as a sent one's. The start's quick hand-off
+    /// sends so (the server's forwarding listens only once the web side is up), and the change of a state word timed.
+    pub(crate) fn send_now_kept(&self, car: CarId) {
         {
             let mut m = lock(&self.inner.now_sent);
             if let Some(n) = m.get_mut(&car).filter(|n| n.rebuilding > 0) {
@@ -1461,13 +1512,20 @@ impl Engine {
                 let mut l = lock(&self.inner.latest_now);
                 l.seq += 1;
                 let seq = l.seq;
-                if !again {
+                if !again && !l.removed.contains(&car) {
                     l.cars.insert(car, (seq, now.clone()));
                 }
                 let _ = self.inner.events.send(Event::Now { car, now, shown_only, again, seq });
             }
             Event::Fleet { car, change: "removed", .. } => {
-                lock(&self.inner.latest_now).cars.remove(&car);
+                let mut l = lock(&self.inner.latest_now);
+                l.cars.remove(&car);
+                l.removed.insert(car);
+                drop(l);
+                let _ = self.inner.events.send(e);
+            }
+            Event::Fleet { car, change: "added", .. } => {
+                lock(&self.inner.latest_now).removed.remove(&car);
                 let _ = self.inner.events.send(e);
             }
             e => {
@@ -1505,7 +1563,8 @@ impl Engine {
                 }
                 m.remove(&car);
             }
-            e.send_now(car);
+            // (made even with no one listening: the Now kept for the streams that open is the car's as it is now)
+            e.send_now_kept(car);
         });
     }
 
@@ -3582,6 +3641,26 @@ mod latest_now_tests {
         assert_eq!(kept(&e), (vec![(cars[0], 2), (cars[1], 3), (cars[2], 0)], true));
         e.emit(Event::Fleet { car: cars[1], change: "removed", name: None });
         assert!(e.latest_nows().0.iter().all(|(c, _, _)| *c != cars[1]), "a car removed is let go");
+        // a Now of it made before its removal and sent after, or the stored Nows read again: not kept
+        e.emit(now(&e, cars[1], false));
+        assert_eq!(e.seed_latest_nows().unwrap().join().unwrap(), 0, "the car removed is not read back in");
+        assert!(e.latest_nows().0.iter().all(|(c, _, _)| *c != cars[1]), "nor kept from a late send");
+        // one of the id added again is kept as any car
+        e.emit(Event::Fleet { car: cars[1], change: "added", name: None });
+        e.emit(now(&e, cars[1], false));
+        assert!(e.latest_nows().0.iter().any(|(c, _, _)| *c == cars[1]), "a car added again is kept");
+    }
+
+    /// The start's quick hand-off makes and keeps each car's stored Now though no one listens yet (the server's
+    /// forwarding listens once its web side is up): the streams that open later are sent it, numbered as sent.
+    #[test]
+    fn the_starts_own_nows_are_kept_with_no_one_listening() {
+        let (e, cars, _dir) = engine(2, 64);
+        assert_eq!(e.listeners(), 0);
+        e.send_now(cars[0]);
+        assert!(e.latest_nows().0.is_empty(), "a plain send with no one listening makes nothing");
+        e.lane_hand_fresh(&cars);
+        assert_eq!(kept(&e), (vec![(cars[0], 1), (cars[1], 2)], false), "each car's, sent and kept");
     }
 
     /// The reading of the stored Nows is a writer while it reads a car (a read may write the car list): a stop

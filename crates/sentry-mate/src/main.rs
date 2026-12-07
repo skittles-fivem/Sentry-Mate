@@ -1198,6 +1198,9 @@ struct Side {
     /// The web side's state once [`Side::stop_keeping`] stopped it, until its writes under way ended: its final flush
     /// comes after them ([`Side::retire`]), never before one of them changes what it would write.
     closing: Option<web::AppState>,
+    /// Whether the stop's finish of the forwarding passed on all the engine sent and the streams took it
+    /// ([`site::Forward::finish`]; `None`: not finished yet).
+    forward_finished: Option<bool>,
 }
 
 /// How long a move's stop waits for the imports under way to end, and for the MQTT publisher to clear its topics.
@@ -1374,7 +1377,16 @@ impl Side {
         if let Some(f) = self.forward.take() {
             // (within the stop's wait, but never cut short to nothing: it is quick unless the streams fell behind)
             let left = wait.saturating_sub(began.elapsed());
-            f.finish(STOP_FORWARD_WAIT.min(left).max(Duration::from_millis(250))).await;
+            let wait = STOP_FORWARD_WAIT.min(left).max(Duration::from_millis(250));
+            let done = f.finish(wait).await;
+            if !done {
+                // (a soak tells a Now cut off so from one lost)
+                tracing::info!(
+                    "the live stream's forwarding, or the streams' reading of it, still ran {} ms into its finish:                      the web port closes now, what the streams had not taken is not sent",
+                    wait.as_millis()
+                );
+            }
+            self.forward_finished = Some(done);
         }
         self.web = Box::pin(std::future::pending());
         for t in self.tasks.drain(..).chain(self.mqtt.take()) {
@@ -2386,6 +2398,7 @@ async fn start_web(
         teslamate_local,
         wall_connector,
         closing: None,
+        forward_finished: None,
     })
 }
 
@@ -3735,8 +3748,10 @@ mod tests {
 
     /// A stop passes on to the open event streams a car's Now that its send, asked for before the stop, makes during
     /// it: the engine is told it is stopping and its sends are waited for while the forwarding still runs, and the
-    /// web port closes after. Told by the order of the work (the car's send held until the engine is stopping, then
-    /// let go), not by how fast the machine is: the time given only bounds how long a failure takes to show.
+    /// web port closes after, once the stream took them (it reads on all through the stop, as a page's does). Told by
+    /// the order of the work (the car's send held until the engine is stopping, then let go); the one bound of time is
+    /// the stop's wait for the engine's sends ([`STOP_QUIET_WAIT`]), which the second send, made at once when let go,
+    /// keeps well within.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_stop_passes_on_a_now_sent_while_the_engine_stops() {
         let dir = tempfile::tempdir().unwrap();
@@ -3809,6 +3824,14 @@ mod tests {
             }
             n
         };
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        let stop = async {
+            let r = inst.side.stop(Duration::from_secs(30), IMPORTS_STOP).await;
+            stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+            r
+        };
+        // (read on as a page's stream does, all through the stop: the forwarding's finish waits for it to take what
+        // was sent)
         let release = async {
             while !e.is_stopping() {
                 assert!(began.elapsed() <= long, "the engine was never told it is stopping");
@@ -3817,11 +3840,17 @@ mod tests {
             // (the Nows so far left out: the car's sending thread is held, none of its Nows went since)
             nows(&mut rx);
             drop(go);
+            let mut after = 0;
+            while !stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                after += nows(&mut rx);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            after + nows(&mut rx)
         };
-        tokio::join!(inst.side.stop(Duration::from_secs(30), IMPORTS_STOP), release);
+        let (_, after) = tokio::join!(stop, release);
         assert!(sends.load(std::sync::atomic::Ordering::SeqCst) >= 2, "the send asked for before the stop was dropped");
-        let after = nows(&mut rx);
         assert!(after >= 2, "the Nows sent while the engine stopped never reached the stream ({after})");
+        assert_eq!(inst.side.forward_finished, Some(true), "the forwarding's finish passed it all on and saw it taken");
         e.live_send_hook_set(None);
     }
 

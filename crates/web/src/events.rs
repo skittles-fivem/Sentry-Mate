@@ -112,6 +112,9 @@ pub struct Events {
     tx: broadcast::Sender<Arc<Event>>,
     /// The engine's events the server's forwarding to this broadcast fell behind on ([`Events::note_missed`]).
     missed: Arc<Missed>,
+    /// The open streams with the cars' newest Nows still to send as they opened ([`St::queue_latest`]): a stop waits
+    /// for them too ([`Events::read_by_all`]).
+    opening: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// How often the forwarding of the engine's events fell behind, and how many it missed ([`Events::missed`]).
@@ -130,11 +133,12 @@ impl Default for Events {
 impl Events {
     pub fn new() -> Events {
         let (tx, _) = broadcast::channel(LAG_LIMIT);
-        Events { tx, missed: Arc::default() }
+        Events { tx, missed: Arc::default(), opening: Arc::default() }
     }
 
-    /// The forwarding of the engine's events into this broadcast fell `n` behind (they were missed: the next `now` of
-    /// each car goes whole). Shown in `/system/health` (`engine.forward`).
+    /// The forwarding of the engine's events into this broadcast fell `n` behind (they were missed: it sends each
+    /// car's newest Now again, what changed since the one it last passed on, whole only on a stream whose last `now`
+    /// of the car is another). Shown in `/system/health` (`engine.forward`).
     pub fn note_missed(&self, n: u64) {
         use std::sync::atomic::Ordering;
         self.missed.times.fetch_add(1, Ordering::Relaxed);
@@ -166,11 +170,17 @@ impl Events {
         self.tx.len()
     }
 
-    /// Waits at most `wait` until every open stream took every event published ([`Events::unread`]): whether they
-    /// did.
+    /// Open streams with the cars' newest Nows (or their `nows` event) still to send as they opened.
+    pub fn opening(&self) -> usize {
+        self.opening.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Waits at most `wait` until every open stream took every event published ([`Events::unread`]) and sent what it
+    /// sends as it opens ([`Events::opening`]): whether they did. (Frames a stream made and its page has not read yet
+    /// are not waited for.)
     pub async fn read_by_all(&self, wait: std::time::Duration) -> bool {
         let until = tokio::time::Instant::now() + wait;
-        while self.unread() > 0 {
+        while self.unread() > 0 || self.opening() > 0 {
             if tokio::time::Instant::now() >= until {
                 return false;
             }
@@ -223,6 +233,34 @@ struct St {
     latest: VecDeque<(CarId, u64, Arc<engine::query::now::NowView>)>,
     /// The `nows` event still to send once `latest` is out (`complete`: [`engine::Engine::latest_nows`]'s).
     latest_end: Option<bool>,
+    /// Counted in [`Events::opening`] while `latest` or `latest_end` is due ([`Opening`]).
+    opening: Opening,
+}
+
+/// A stream counted in [`Events::opening`] while it has the cars' newest Nows to send; let go when it ends.
+struct Opening {
+    count: Arc<std::sync::atomic::AtomicUsize>,
+    counted: bool,
+}
+
+impl Opening {
+    fn set(&mut self, due: bool) {
+        use std::sync::atomic::Ordering;
+        if due != self.counted {
+            self.counted = due;
+            if due {
+                self.count.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.count.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        self.set(false);
+    }
 }
 
 /// The live figures an admin of some cars was last sent, filtered, per topic: one that reads the same once filtered
@@ -300,12 +338,16 @@ impl St {
 
     /// Queues the newest Now of each car the account sees (of `only` of them, when given) to go whole
     /// ([`St::next_latest`]); `end`: then the `nows` event. A server with no engine has none (its `nows` says not
-    /// complete).
+    /// complete). Every car's (no `only`) takes the place of those still queued: they are among them, and a slow
+    /// page under repeated changes never piles up a fleet's worth again and again.
     fn queue_latest(&mut self, only: Option<&[CarId]>, end: bool) {
         let (nows, complete) = match self.app.service::<engine::Engine>() {
             Ok(e) => e.latest_nows(),
             Err(_) => (Vec::new(), false),
         };
+        if only.is_none() {
+            self.latest.clear();
+        }
         for n in nows {
             if self.access.allows(n.0) && only.is_none_or(|o| o.contains(&n.0)) {
                 self.latest.push_back(n);
@@ -534,6 +576,7 @@ fn changes(before: &CarAccess, after: &CarAccess) -> Vec<(Option<CarId>, FleetCh
 }
 
 async fn run(app: AppState, v: Viewer, mut rx: broadcast::Receiver<Arc<Event>>, tx: mpsc::Sender<Bytes>) {
+    let app_opening = app.events.opening.clone();
     let access = v.cars().clone();
     let admin = v.is_admin();
     let mut st = St {
@@ -546,6 +589,7 @@ async fn run(app: AppState, v: Viewer, mut rx: broadcast::Receiver<Arc<Event>>, 
         shown: Shown::default(),
         latest: VecDeque::new(),
         latest_end: None,
+        opening: Opening { count: app_opening, counted: false },
     };
     if tx.send(Bytes::from_static(b"retry: 3000\n: connected\n\n")).await.is_err() {
         return;
@@ -555,6 +599,8 @@ async fn run(app: AppState, v: Viewer, mut rx: broadcast::Receiver<Arc<Event>>, 
     let mut tick = tokio::time::interval(KEEP_ALIVE);
     tick.tick().await;
     loop {
+        let due = st.latest_due();
+        st.opening.set(due);
         tokio::select! {
             // (a frame at a time, between the live events: the live ones are read on, never left to pile up behind
             // a car list's worth of Nows to a slow page)

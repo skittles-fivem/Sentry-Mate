@@ -790,8 +790,8 @@ impl Engine {
     /// a row the lane makes from the new ones before then waits for those that may move its start (one read of the
     /// car's logs and of their days' records more, only for a car with new logs a stop left).
     ///
-    /// Then each car's stored Now goes to the live stream once ([`Engine::send_now`]): a Now the stop kept from going
-    /// out reaches the pages that are open by then.
+    /// Then each car's stored Now goes to the live stream once ([`Engine::send_now_kept`]): a Now the stop kept from
+    /// going out reaches the pages that are open by then, and is kept for those that open later.
     pub(crate) fn lane_hand_fresh(&self, cars: &[CarId]) {
         let since = crate::now_ms().saturating_sub(FRESH_WITHIN_MS);
         let mut handed = 0;
@@ -812,7 +812,9 @@ impl Engine {
             if self.is_stopping() {
                 return;
             }
-            self.send_now(car);
+            // (made and kept even before anyone listens: the server's forwarding listens only once its web side is
+            // up, and the streams that open are sent it, [`Engine::latest_nows`])
+            self.send_now_kept(car);
         }
     }
 

@@ -1949,8 +1949,9 @@ about 1850 cars and read about 3700 tables again a minute.
   it, and writes the fleet only when they differ (a table whose files are gone while the summary counts rows is
   still reported damaged, from that read). `/system/health` shows `db.cars_opened_last_min` and
   `db.tables_read_last_min` (for an account that sees every car, as the rest of `db`).
-- An open table keeps its journal file open, so 1024 open cars can hold up to 4096 files. The server raises its soft
-  limit of open files to the hard limit at start, and the db keeps at most an eighth of that limit in cars open (never
+- An open table keeps its journal file open, so 1024 open cars can hold up to 4096 files (4 journals a car). The
+  server raises its soft limit of open files to the hard limit at start, and the db keeps at most an eighth of that
+  limit in cars open, 8 files a car: twice the 4 a car's tables hold, the rest for sockets and logs (never
   fewer than 16): under a service's default 1024 that it could not raise, 128 cars. Health shows `db.max_open_cars`,
   `db.open_files` and `db.open_files_limit`.
 - The cache of open cars keeps a running total of its bytes, so a use of a car checks the limits without adding up

@@ -537,7 +537,8 @@ async fn flush_then(app: &web::AppState, retire: bool) {
     .await;
 }
 
-/// The forwarding of the engine's changes to the web server's live stream ([`forward`]).
+/// The forwarding of the engine's changes to the web server's live stream ([`forward`]). Dropped unfinished (a start
+/// that failed after it began), the forwarding ends: it holds the engine, which would never let it end by itself.
 pub struct Forward {
     handle: tokio::task::JoinHandle<()>,
     /// Told: what the engine sent so far is passed on, and the forwarding ends.
@@ -550,16 +551,22 @@ impl Forward {
     /// waits at most `wait` for that, and for the open streams to take it ([`web::Events::read_by_all`]): a stop's
     /// last step before the web port closes, once the engine's work that sends a car's Now ended
     /// ([`EngineRun::quiet`]). Whether all of it was passed on and taken.
-    pub async fn finish(self, wait: Duration) -> bool {
+    pub async fn finish(mut self, wait: Duration) -> bool {
         let until = tokio::time::Instant::now() + wait;
         self.finish.notify_one();
-        let abort = self.handle.abort_handle();
-        let ended = tokio::time::timeout_at(until, self.handle).await.is_ok();
+        let ended = tokio::time::timeout_at(until, &mut self.handle).await.is_ok();
         if !ended {
-            abort.abort();
+            self.handle.abort();
         }
         let left = until.saturating_duration_since(tokio::time::Instant::now());
         ended && self.events.read_by_all(left).await
+    }
+}
+
+impl Drop for Forward {
+    fn drop(&mut self) {
+        // (ended already once finished)
+        self.handle.abort();
     }
 }
 
@@ -617,10 +624,11 @@ async fn forward_from(
                 tracing::debug!("live stream: {n} engine event(s) missed");
                 // (counted for `/system/health`'s `engine.forward`)
                 events.note_missed(n);
-                // (a few at a time: the pages' streams read them as they go, not all of them on the broadcast at once)
+                // (a few at a time: the pages' streams read them as they go, not all of them on the broadcast at once,
+                // where more cars than it holds would make every stream fall behind and end)
                 for (i, w) in caught_up(&engine, &mut last).into_iter().enumerate() {
                     if i > 0 && i % CAUGHT_UP_STEP == 0 {
-                        tokio::task::yield_now().await;
+                        streams_read_on(&events).await;
                     }
                     events.publish(w);
                 }
@@ -636,6 +644,22 @@ async fn forward_from(
 
 /// How many Nows sent again after the forwarding fell behind go on the pages' broadcast before it lets them read.
 const CAUGHT_UP_STEP: usize = 32;
+/// The Nows sent again wait while the pages' broadcast holds more than this unread ([`streams_read_on`]): half of
+/// what a stream may fall behind before it ends.
+const CAUGHT_UP_UNREAD: usize = web::events::LAG_LIMIT / 2;
+/// How long the Nows sent again wait at most, each step, for the streams to read on (a page that reads nothing never
+/// holds the forwarding: its stream falls behind and ends, as it would anyway).
+const CAUGHT_UP_WAIT: Duration = Duration::from_millis(500);
+
+/// Lets the streams read: waits while the pages' broadcast holds more than [`CAUGHT_UP_UNREAD`] unread, for
+/// [`CAUGHT_UP_WAIT`] at most (a stop's finish cuts it short at its own deadline, [`Forward::finish`]).
+async fn streams_read_on(events: &web::Events) {
+    tokio::task::yield_now().await;
+    let until = tokio::time::Instant::now() + CAUGHT_UP_WAIT;
+    while events.unread() > CAUGHT_UP_UNREAD && tokio::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
 
 /// After the forwarding fell behind: each car's newest Now newer than the one last passed on of it (none read anew:
 /// those the engine keeps), as the whole object and what changed since that one (a stream that sent another goes
