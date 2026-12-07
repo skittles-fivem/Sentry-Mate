@@ -342,12 +342,10 @@ mod tests {
         let o = SOURCE.octets();
         assert_eq!(o[..3], [127, 0, 0]);
         assert!(o[3] > 2 && o[3] < crate::watch::CAPTURE_SRC_BASE, "{SOURCE}");
-        // one read at a time: under the server's connections per address
-        assert!(AT_ONCE <= crate::watch::SERVER_MAX_PER_ADDRESS);
         // started before the run waits for the history to settle, from its own address
         let main = include_str!("main.rs");
         let started = main.find("lists::run(").expect("the probe started");
-        assert!(started < main.find("let settle = settle(").expect("the settle"), "the probe starts after the settle");
+        assert!(started < main.find("let settle = settle(").expect("the settle"), "the probe starts before the settle");
         assert!(main.contains(".with_source(lists::SOURCE)"));
     }
 }

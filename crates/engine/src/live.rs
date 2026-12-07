@@ -2275,6 +2275,8 @@ mod tests {
         assert_ne!(zone, e.inner.default_zone());
         let t = crate::now_ms() / 1_000 * 1_000 - 5_000;
         e.note_now_live(car, &[reading(t, 1.0)], Input::TeslaApi).unwrap();
+        // (its fast path done: nothing left to write the Now again under the test)
+        assert!(drained(&e));
         let mut n = e.db().entry(car).unwrap().and_then(|x| x.summary.now).unwrap();
         n.sample.lat = Some(52.0);
         n.sample.lon = Some(5.0);
