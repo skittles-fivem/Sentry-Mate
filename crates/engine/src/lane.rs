@@ -771,7 +771,7 @@ impl Engine {
 
     /// The quick hand-off at start, first of all its work ([`Engine::work_reconcile`]: over the cars the fleet holds,
     /// before its look at the stored keys no car claims and its listing of the fleet, which take seconds with many
-    /// cars, then over the cars that look made; and before the look at every car, which takes seconds a car, the cars
+    /// cars, then over the cars that look gave keys no car claimed, made for them or already there; and before the look at every car, which takes seconds a car, the cars
     /// one at a time): the logs a stop or a crash took out of the cars' lanes (they are in memory) that
     /// began within [`FRESH_WITHIN_MS`] go back to their car's lane as live logs, so a car's new log uploaded and acked
     /// just before the stop shows within a turn of its lane after the start, not once the look comes to its car

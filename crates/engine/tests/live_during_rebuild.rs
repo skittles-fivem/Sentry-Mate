@@ -1199,6 +1199,63 @@ fn a_restart_hands_the_logs_in_flight_back_before_the_look_at_the_keys() {
     });
 }
 
+/// A CAN key no car claimed, with a new log, that a car already there takes at the start (the only car left: a new
+/// key goes to the only car) has that log handed back in the start's second quick pass, right after its look at the
+/// stored keys, not when the look at every car (held here) comes to the car. Told by the order of the work, not by how
+/// fast the machine is: the time given only bounds how long a failure takes to show.
+#[test]
+fn a_key_a_car_takes_at_the_start_has_its_new_logs_handed_back_before_the_look_at_every_car() {
+    rt().block_on(async {
+        let k = kit();
+        send_all(&k).await;
+        let car = the_car(&k);
+        let other =
+            k.db.create_car(model::Car {
+                id: 0,
+                name: "Other".into(),
+                vehicle_keys: Vec::new(),
+                preferred_key: None,
+                vin: None,
+                profile_setting: None,
+                time_zone: "UTC".into(),
+                time_zone_typed: Some(true),
+                efficiency_wh_km: None,
+                created_ms: 0,
+                inputs: Default::default(),
+            })
+            .unwrap()
+            .id;
+        // a new key's log while there are two cars: it waits for a car
+        let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let start = clock / 60_000 * 60_000 - 60_000;
+        let new = send(&k, minute_at(KEY_B, VIN_B, start, N, Minute::Parked)).await;
+        k.engine.idle().await;
+        assert_eq!(k.db.car_for_key(KEY_B).unwrap(), None, "the key waits while there are two cars");
+        k.db.remove_car(other).unwrap();
+        k.engine.stop_writers_quietly(Duration::ZERO);
+        let again = Engine::new(k.db.clone(), k.store.clone(), Options { workers: 2, ..Options::default() });
+        again.look_pass_hold_for_tests(true);
+        again.start().unwrap();
+        let began = Instant::now();
+        let failing_after = Duration::from_secs(60);
+        while !decoded_names(&again, car).contains(&new) {
+            assert!(
+                began.elapsed() <= failing_after,
+                "the log of the key the car took at the start not handed back while the look at every car was held \
+                 ({:?}; the key's car: {:?})",
+                began.elapsed(),
+                k.db.car_for_key(KEY_B).unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(k.db.car_for_key(KEY_B).unwrap(), Some(car));
+        again.look_pass_hold_for_tests(false);
+        again.idle().await;
+        let names = decoded_names(&again, car);
+        assert_eq!(names.iter().filter(|x| **x == new).count(), 1, "{new} in the history once: {names:?}");
+    });
+}
+
 /// The start sends each car's stored Now to the live stream once, before the look at every car comes to it (held
 /// here): a Now a stop kept from going out reaches the pages open by then, not only with the car's next one.
 #[test]

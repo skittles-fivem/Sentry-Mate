@@ -2173,12 +2173,17 @@ impl Engine {
                 while self.inner.keys_pass_held.load(Ordering::SeqCst) && !self.is_stopping() {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                // keys with logs that no car claims yet (a car is made for them, or they wait)
+                // keys with logs that no car claims yet (a car is made for them, a car already there takes them (a
+                // token naming it, the only car of the same VIN), or they wait)
+                let mut claimed: Vec<CarId> = Vec::new();
                 for key in self.stored_keys()? {
                     if db.car_for_key(&key)?.is_none() {
                         let book = self.inner.judge.book_here(&key);
-                        if book.logs.values().any(|r| r.status != ingest::judge::Status::Waiting) {
-                            self.car_of_key(&key)?;
+                        if book.logs.values().any(|r| r.status != ingest::judge::Status::Waiting)
+                            && let Some(id) = self.car_of_key(&key)?
+                            && !claimed.contains(&id)
+                        {
+                            claimed.push(id);
                         }
                     }
                 }
@@ -2192,11 +2197,10 @@ impl Engine {
                         None => break,
                     }
                 }
-                // then the same for the cars made just now for keys no car claimed (a second pass: those alone)
-                let known: std::collections::HashSet<CarId> = known.into_iter().collect();
-                let made: Vec<CarId> = out.iter().copied().filter(|c| !known.contains(c)).collect();
-                if !made.is_empty() {
-                    self.lane_hand_fresh(&made);
+                // then the same for the cars that took keys no car claimed just now, made for them or already there (a
+                // second pass: those alone; a log already waiting in its lane or recorded is not handed again)
+                if !claimed.is_empty() {
+                    self.lane_hand_fresh(&claimed);
                 }
                 // (tests: the look at every car held here)
                 while self.inner.look_pass_held.load(Ordering::SeqCst) && !self.is_stopping() {
