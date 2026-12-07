@@ -854,6 +854,70 @@ mod tests {
         assert!(times >= 1 && missed >= 1, "it fell behind: {times} {missed}");
     }
 
+    /// A forwarding told to finish (a stop's [`Forward::finish`]) after it fell behind, before it read anything, still
+    /// passes on each car's newest Now it sends again, and then ends by itself.
+    #[tokio::test]
+    async fn a_forwarding_told_to_finish_after_falling_behind_passes_on_each_cars_newest_now_then_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+        let cars: Vec<model::CarId> = (0..3)
+            .map(|i| {
+                let car = model::Car {
+                    id: 0,
+                    name: format!("Car {i}"),
+                    vehicle_keys: Vec::new(),
+                    preferred_key: None,
+                    vin: None,
+                    profile_setting: None,
+                    time_zone: "UTC".into(),
+                    time_zone_typed: Some(true),
+                    efficiency_wh_km: None,
+                    created_ms: 0,
+                    inputs: Default::default(),
+                };
+                db.create_car(car).unwrap().id
+            })
+            .collect();
+        let store = ingest::Store::new(data.join("can"), v);
+        let e = engine::Engine::new(db, store, engine::Options { event_capacity: 4, ..engine::Options::default() });
+        let events = web::Events::new();
+        let mut pages = events.subscribe();
+        let rx = e.subscribe();
+        for round in 0..5u64 {
+            for car in &cars {
+                let mut view = engine::query::now::shown_view(&e, *car).unwrap();
+                view.at_ms = Some(2_000 + round);
+                e.emit_for_tests(engine::Event::Now {
+                    car: *car,
+                    now: Arc::new(view),
+                    shown_only: false,
+                    again: false,
+                    seq: 0,
+                });
+            }
+        }
+        let finish = Arc::new(tokio::sync::Notify::new());
+        // (told before it runs: the finish is the first thing it sees)
+        finish.notify_one();
+        tokio::time::timeout(Duration::from_secs(60), forward_from(e.clone(), rx, events.clone(), finish))
+            .await
+            .expect("the forwarding told to finish never ended");
+        let mut newest: std::collections::HashMap<model::CarId, serde_json::Value> = Default::default();
+        while let Ok(ev) = pages.try_recv() {
+            if let web::Event::Now { car, whole, .. } = &*ev {
+                newest.insert(*car, (**whole).clone());
+            }
+        }
+        for c in &cars {
+            assert_eq!(newest.get(c).map(|n| n["at_ms"].clone()), Some(json!(2_004)), "car {c}'s newest Now");
+        }
+        assert!(events.missed().0 >= 1, "it fell behind");
+    }
+
     /// A delta merged as the pages merge it (a `{ value, at_ms }` pair whole; null: none).
     fn merge(to: &mut serde_json::Value, d: &serde_json::Value) {
         match (to, d) {
