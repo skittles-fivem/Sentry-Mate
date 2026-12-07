@@ -10,7 +10,7 @@ use model::{Drive, Gear, Now, Sample, Source, State};
 use mqtt::{CarInfo, Event, Limits, Mqtt, Settings};
 use rumqttc::mqttbytes::v4::{ConnAck, ConnectReturnCode, Packet, PubAck, Publish, SubAck, SubscribeReasonCode};
 use rumqttc::{LastWill, QoS};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -793,6 +793,51 @@ async fn location_when_turned_on() {
         serde_json::from_str(&l["homeassistant/device_tracker/sentry-mate_c1/location/config"]).unwrap();
     assert_eq!(tracker["json_attributes_topic"], "sentry-mate/cars/c1/location");
     m.stop().await;
+}
+
+/// Taking a car out of the set that publishes clears exactly its value topics and Home Assistant configs, on a
+/// connection of its own, and never the status topic: the cars still published stay available in Home Assistant.
+#[tokio::test]
+async fn narrowing_the_cars_clears_only_the_dropped_ones() {
+    let b = Broker::start(Tls::V13, None).await;
+    let old = settings(&b);
+    let m = Mqtt::start(&old).unwrap().unwrap();
+    m.publish_now(&info("One"), &now(1, 80.0), None);
+    m.publish_now(&info("Two"), &now(2, 60.0), None);
+    wait_for("both cars", || {
+        let l = b.latest();
+        ["sentry-mate/cars/c1/soc", "sentry-mate/cars/c2/soc", "homeassistant/sensor/sentry-mate_c2/soc/config"]
+            .iter()
+            .all(|t| l.contains_key(*t))
+    })
+    .await;
+    m.stop().await;
+    let new = Settings { cars: Some([2].into_iter().collect()), ..old.clone() };
+    let msgs = mqtt::cleanup::after_change(&old, &new, &[1, 2]).unwrap();
+    let n = mqtt::cleanup::clear(&old, msgs).await.unwrap();
+    // (what came on the clean-up's own connection, the last one)
+    let conn = b.hellos().len() - 1;
+    let got: Vec<Got> = b.got().into_iter().filter(|g| g.conn == conn).collect();
+    assert_eq!(n, got.len());
+    assert!(got.iter().all(|g| g.retain && g.payload.is_empty() && g.qos == QoS::AtLeastOnce), "{got:?}");
+    let layout = mqtt::Layout::new(&old).unwrap();
+    let want: BTreeSet<String> = mqtt::discovery::removals(&layout, 1)
+        .into_iter()
+        .chain(mqtt::render::clear_messages(&layout, 1))
+        .map(|m| m.topic)
+        .collect();
+    let topics: BTreeSet<String> = got.iter().map(|g| g.topic.clone()).collect();
+    assert_eq!(topics, want, "car 1's values and configs, nothing else");
+    assert_eq!(topics.len(), got.len(), "each once");
+    assert!(!topics.contains("sentry-mate/status"));
+    assert_eq!(b.hellos().last().unwrap().client_id, "sentry-mate-test-cleanup", "its own connection");
+    // what the broker keeps: car 2 as it was, nothing of car 1
+    let l = b.latest();
+    assert_eq!(l["sentry-mate/cars/c2/soc"], "60");
+    assert!(!l["homeassistant/sensor/sentry-mate_c2/soc/config"].is_empty());
+    assert!(l["sentry-mate/cars/c1/soc"].is_empty() && l["homeassistant/sensor/sentry-mate_c1/soc/config"].is_empty());
+    // widening back clears nothing (the publisher sends the car again in full)
+    assert!(mqtt::cleanup::after_change(&new, &old, &[1, 2]).unwrap().is_empty());
 }
 
 /// Every message on `topic`, as (connection, payload, retained), in the order the broker got them.

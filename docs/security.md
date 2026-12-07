@@ -94,9 +94,12 @@
   instead, so the key file that opens your data is never replaced.
 - Nothing leaves the server unless an admin turns it on. These are all the outgoing connections the server makes,
   and the switch for each (Settings → Integrations lists them, `GET /api/v1/network`):
-  - **MQTT**: to the broker an admin who sees every car sets up, while MQTT is on. It publishes every car, so an admin
-    of some cars may not read, change or test its settings. They still see where the broker is (host, port and TLS,
-    in its status, the network list and the audit log), not its login.
+  - **MQTT**: to the broker an admin who sees every car sets up, while MQTT is on. It publishes every car, or only the
+    cars that admin ticks in "Cars published" (a car added later then stays off it until ticked; a car taken off is
+    cleared from the broker and from Home Assistant, at once or, while publishing is off, when it is turned on again
+    on the same broker). Because it chooses for every car, an admin of some cars may not
+    read, change or test its settings. They still see where the broker is (host, port and TLS, in its status, the
+    network list and the audit log), not its login.
     With Home Assistant discovery on, it subscribes to exactly `<discovery_prefix>/status` (QoS 0, no wildcard) and
     acts only on `online` there, sent now (not a retained copy), by sending its own discovery and values again, at
     most once per `limits.rediscover_gap_s` (60 s) after a random wait of up to 5 s. It never takes commands: nothing

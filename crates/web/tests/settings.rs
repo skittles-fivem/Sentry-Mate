@@ -631,6 +631,100 @@ async fn only_an_admin_who_sees_every_car_reads_changes_or_tests_the_mqtt_link()
     assert!(!r.text().contains("broker.example") && !r.text().contains("made-up-password"), "{}", r.text());
 }
 
+/// A made-up car with no logs, added to the server's fleet.
+fn made_up_car(e: &Engine, name: &str) -> CarId {
+    e.db()
+        .create_car(model::Car {
+            id: 0,
+            name: name.into(),
+            vehicle_keys: Vec::new(),
+            preferred_key: None,
+            vin: None,
+            profile_setting: None,
+            time_zone: "UTC".into(),
+            time_zone_typed: None,
+            efficiency_wh_km: None,
+            created_ms: 1_790_000_000_000,
+            inputs: Default::default(),
+        })
+        .unwrap()
+        .id
+}
+
+/// Which cars publish (`cars`): null for every car, new ones included, or a list of the server's cars (an empty one
+/// publishes none). A car the server does not have, or anything else, is `400` on `cars` with nothing saved; a PUT
+/// that leaves it out keeps the choice. An admin of some cars may neither set it nor read it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cars_that_publish() {
+    let t = seeded_cars(0, |b, _, _| b).await;
+    let (one, two) = (made_up_car(&t._engine, "Car 1"), made_up_car(&t._engine, "Car 2"));
+    let (c1, c2) = (format!("c{one}"), format!("c{two}"));
+    let mut admin = t.s.admin().await;
+    let version = |m: &Value| m["version"].as_u64().unwrap();
+    let m = ok(&mut admin, "/api/v1/settings/mqtt").await;
+    assert_eq!(m["cars"], Value::Null, "every car until chosen");
+
+    // a list: those cars alone, in the answer and when read again
+    let mut b = mqtt_body(version(&m));
+    b["cars"] = json!([c2, c2]);
+    let r = admin.put("/api/v1/settings/mqtt", b).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json()["cars"], json!([c2]), "each once");
+    let m = ok(&mut admin, "/api/v1/settings/mqtt").await;
+    assert_eq!(m["cars"], json!([c2]));
+    // left out: kept
+    let r = admin.put("/api/v1/settings/mqtt", mqtt_body(version(&m))).await;
+    assert_eq!((r.status, r.json()["cars"].clone()), (200, json!([c2])), "{}", r.text());
+
+    // a car the server does not have, not a car id, not a list: 400 on cars, nothing saved
+    let m = ok(&mut admin, "/api/v1/settings/mqtt").await;
+    for bad in [json!([c1, "c999"]), json!(["Car 1"]), json!([1]), json!(c1), json!({ "c1": true })] {
+        let mut b = mqtt_body(version(&m));
+        b["cars"] = bad.clone();
+        let r = admin.put("/api/v1/settings/mqtt", b).await;
+        assert_eq!(r.status, 400, "{bad}: {}", r.text());
+        assert!(fields(&r).get("cars").is_some(), "{bad}: {}", r.text());
+    }
+    let mut b = mqtt_body(version(&m));
+    b["cars"] = json!(["c999"]);
+    let r = admin.put("/api/v1/settings/mqtt", b).await;
+    assert_eq!(fields(&r)["cars"], "No such car: c999.");
+    assert_eq!(ok(&mut admin, "/api/v1/settings/mqtt").await, m, "nothing saved");
+
+    // an empty list publishes no car; null is every car again, new ones included
+    let mut b = mqtt_body(version(&m));
+    b["cars"] = json!([]);
+    let r = admin.put("/api/v1/settings/mqtt", b).await;
+    assert_eq!((r.status, r.json()["cars"].clone()), (200, json!([])), "{}", r.text());
+    let mut b = mqtt_body(version(&r.json()));
+    b["cars"] = json!([c1, c2]);
+    let r = admin.put("/api/v1/settings/mqtt", b).await;
+    assert_eq!((r.status, r.json()["cars"].clone()), (200, json!([c1, c2])), "{}", r.text());
+    let a = ok(&mut admin, "/api/v1/audit?limit=500").await;
+    assert!(
+        a["items"].as_array().unwrap().iter().any(|r| r["summary"].as_str().unwrap_or("").contains("2 chosen cars")),
+        "the audit log says a list was chosen"
+    );
+
+    // an admin of some cars: may not set it (it would choose for cars they do not see), nor read it
+    let mut some = t.s.admin_of(&mut admin, &[one]).await;
+    let before = ok(&mut admin, "/api/v1/settings/mqtt").await;
+    let mut b = mqtt_body(version(&before));
+    b["cars"] = json!([c1]);
+    let r = some.put("/api/v1/settings/mqtt", b).await;
+    assert_eq!((r.status, r.code().as_deref()), (403, Some("not_allowed")), "{}", r.text());
+    let r = some.get("/api/v1/settings/mqtt").await;
+    assert_eq!(r.status, 403);
+    assert!(!r.text().contains(&c2), "{}", r.text());
+    assert_eq!(ok(&mut admin, "/api/v1/settings/mqtt").await, before, "nothing saved");
+
+    // null: every car
+    let mut b = mqtt_body(version(&before));
+    b["cars"] = Value::Null;
+    let r = admin.put("/api/v1/settings/mqtt", b).await;
+    assert_eq!((r.status, r.json()["cars"].clone()), (200, Value::Null), "{}", r.text());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn network() {
     let t = bare().await;

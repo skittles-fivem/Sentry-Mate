@@ -29,8 +29,35 @@ def mqtt_view(m):
     out["password"] = None  # write-only
     out["password_set"] = bool(m.get("password_set"))
     out["ha_discovery"] = dict(m["ha_discovery"])
+    # the cars that publish: None for every car (new ones included), else a list of those alone
+    out["cars"] = list(m["cars"]) if m.get("cars") is not None else None
     out["version"] = m["version"]
     return out
+
+
+def _car_number(car_id):
+    return int(car_id[1:]) if car_id[1:].isdigit() else 0
+
+
+def _cars_of_body(req, body, bad):
+    """PUT's `cars`: absent keeps the saved choice, null is every car, a list those cars alone (each once, in id
+    order). 400 on `cars` for anything else or a car the server does not have, as the server."""
+    if "cars" not in body:
+        return ...
+    v = body["cars"]
+    if v is None:
+        return None
+    if not isinstance(v, list):
+        bad["cars"] = 'Must be null (every car, new ones included) or a list of car ids, such as ["c1"].'
+        return ...
+    if not all(isinstance(c, str) and len(c) > 1 and c[0] == "c" and c[1:].isdigit() for c in v):
+        bad["cars"] = "Each must be a car id, such as c1."
+        return ...
+    unknown = [c for c in v if not req.store.ds.exists(c)]
+    if unknown:
+        bad["cars"] = f"No such car: {', '.join(unknown[:5])}."
+        return ...
+    return sorted(set(v), key=_car_number)
 
 
 # the MQTT link publishes every car (as the server): its settings, a change and a test are for an admin who sees every
@@ -71,7 +98,7 @@ def put_mqtt(req):
     req.version_check(cur["version"])
     bad, rule = {}, {}
     for k in body:
-        if k not in FIELDS + ("version",):
+        if k not in FIELDS + ("version", "cars"):
             bad[k] = "Unknown field."
     for k in FIELDS:
         if k not in body and k != "password":
@@ -101,6 +128,7 @@ def put_mqtt(req):
                 bad["ha_discovery.prefix"] = "Must be text."
             if ha.get("url") is not None and not isinstance(ha.get("url"), str):
                 bad["ha_discovery.url"] = "Must be text or null."
+    cars = _cars_of_body(req, body, bad)
     if bad:
         raise bad_input(bad)
     if body["enabled"] and not HOST_RX.fullmatch(body["host"] or ""):
@@ -136,6 +164,8 @@ def put_mqtt(req):
         if "password" in body:
             cur["password_set"] = bool(body["password"])
             cur["_password"] = body["password"]
+        if cars is not ...:
+            cur["cars"] = cars
         cur["pin_sha256"] = cur["pin_sha256"].strip() if cur["pin_sha256"] else None
         cur["version"] += 1
         stt = cur["status"]
@@ -143,8 +173,10 @@ def put_mqtt(req):
         if not cur["enabled"]:
             stt["waiting"] = 0
     what = "on" if body["enabled"] else "off"
+    chosen = cur.get("cars")
+    which = "" if chosen is None else (", 1 chosen car" if len(chosen) == 1 else f", {len(chosen)} chosen cars")
     st.record(req.account, "mqtt-changed", "settings:mqtt",
-              f"Changed the MQTT settings (publishing {what}, broker {body['host']}:{body['port']}).")
+              f"Changed the MQTT settings (publishing {what}, broker {body['host']}:{body['port']}{which}).")
     return mqtt_view(cur)
 
 

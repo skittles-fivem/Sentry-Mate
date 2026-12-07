@@ -14,8 +14,10 @@
 //!   ending on the event topic, once, as the engine records it ([`engine::query::published`]: those of the last
 //!   [`RECENT_MS`], so a late upload still gives its events, a restart or a rebuild of old days none again). A saved
 //!   change restarts it with the new settings; when that turns Home Assistant discovery off or changes a prefix, what
-//!   the old layout left on the broker (discovery configs, retained values) is cleared first ([`mqtt::cleanup`]). The
-//!   engine reports no car going away yet (no car can be deleted), so nothing is cleared for one. Its counters answer
+//!   the old layout left on the broker (discovery configs, retained values) is cleared first ([`mqtt::cleanup`]), and
+//!   so is each car taken out of the set that publishes (`cars`: its values and its Home Assistant device, never the
+//!   status topic the other cars share). The engine reports no car going away yet (no car can be deleted), so nothing
+//!   is cleared for one. Its counters answer
 //!   `/status`: `last_error` is always a code (`connection_refused`, `auth_failed`, `tls_failed`, `pin_mismatch`,
 //!   `timeout`, `invalid_settings`, `no_host`), `last_error_message` the words.
 //! - **The test** connects with the saved settings, publishes one message on `<prefix>/test` and disconnects; it
@@ -272,6 +274,8 @@ fn view(s: &Stored) -> Value {
         "publish_location": m.publish_location,
         "ha_discovery": { "enabled": m.discovery, "prefix": m.discovery_prefix, "url": s.ha_url },
         "no_place_text": s.no_place_text,
+        // the cars that publish: null for every car, new ones included; a list for those alone
+        "cars": m.cars.as_ref().map(|c| c.iter().map(|c| ids::car(*c)).collect::<Vec<_>>()),
         "version": s.version,
     })
 }
@@ -302,6 +306,7 @@ const FIELDS: &[&str] = &[
     "publish_location",
     "ha_discovery",
     "no_place_text",
+    "cars",
 ];
 
 /// `400` on the field when it is missing or not of its type.
@@ -377,8 +382,41 @@ fn same_broker(saved: &mqtt::Settings, host: &str, port: u16, tls: bool, pin: Op
         && norm(saved.cert_sha256.as_deref()) == norm(pin)
 }
 
-/// The new setting a PUT gives, every rule checked.
-fn replaced(cur: &Stored, body: &JsonBody) -> ApiResult<Stored> {
+/// The cars a PUT's `cars` names: absent keeps the saved choice (a client from before it), null is every car (new
+/// ones included), a list those alone. `400` on `cars` for anything else, or a car the server does not have (`all`).
+fn cars_of_body(body: &JsonBody, all: &[CarId], bad: &mut Fields) -> Option<Option<std::collections::BTreeSet<CarId>>> {
+    match body.get("cars") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::Array(list)) => {
+            let all: std::collections::BTreeSet<CarId> = all.iter().copied().collect();
+            let (mut set, mut unknown, mut not_ids) = (std::collections::BTreeSet::new(), Vec::new(), false);
+            for x in list {
+                match x.as_str().and_then(ids::parse_car) {
+                    Some(c) if all.contains(&c) => {
+                        set.insert(c);
+                    }
+                    Some(c) => unknown.push(ids::car(c)),
+                    None => not_ids = true,
+                }
+            }
+            if not_ids {
+                bad.add("cars", "Each must be a car id, such as c1.");
+            } else if !unknown.is_empty() {
+                unknown.truncate(5);
+                bad.add("cars", &format!("No such car: {}.", unknown.join(", ")));
+            }
+            Some(Some(set))
+        }
+        Some(_) => {
+            bad.add("cars", "Must be null (every car, new ones included) or a list of car ids, such as [\"c1\"].");
+            None
+        }
+    }
+}
+
+/// The new setting a PUT gives, every rule checked (`all`: the server's cars, for `cars`).
+fn replaced(cur: &Stored, body: &JsonBody, all: &[CarId]) -> ApiResult<Stored> {
     let mut known: Vec<&str> = FIELDS.to_vec();
     known.push("version");
     body.only(&known)?;
@@ -436,6 +474,7 @@ fn replaced(cur: &Stored, body: &JsonBody) -> ApiResult<Stored> {
         Some(_) => bad.add("ha_discovery", "Must be { enabled, prefix, url }."),
         None => {}
     }
+    let cars = cars_of_body(body, all, &mut bad);
     bad.bad_input()?;
     let mut rule = Fields::new();
     if enabled && host.is_empty() {
@@ -516,6 +555,9 @@ fn replaced(cur: &Stored, body: &JsonBody) -> ApiResult<Stored> {
     settings.publish_location = publish_location;
     settings.discovery = ha_enabled;
     settings.discovery_prefix = ha_prefix;
+    if let Some(cars) = cars {
+        settings.cars = cars;
+    }
     // the crate's own check of the whole, so a saved setting always starts (only when there is a broker to check)
     if !host.is_empty()
         && let Err(e) = settings.check()
@@ -535,7 +577,9 @@ async fn replace(State(app): State<AppState>, v: Viewer, body: JsonBody) -> ApiR
             if body.version()? != cur.version {
                 return Err(ApiError::stale_version(cur.version));
             }
-            let mut new = replaced(&cur, &body)?;
+            // (the cars the publisher goes through: `cars` may name these alone)
+            let all = engine::query::all_cars(&e).map_err(super::now::failed)?;
+            let mut new = replaced(&cur, &body, &all)?;
             // values go out in the server's units
             let units = server::load(&e, &[])?.units;
             new.settings.units = mqtt_units(units);
@@ -550,7 +594,12 @@ async fn replace(State(app): State<AppState>, v: Viewer, body: JsonBody) -> ApiR
     let (host, port, _) = broker_parts(&s.settings);
     let what = if s.settings.enabled { "on" } else { "off" };
     let broker = if host.is_empty() { "none".to_string() } else { format!("{host}:{port}") };
-    let summary = format!("Changed the MQTT settings (publishing {what}, broker {broker}).");
+    let cars = match &s.settings.cars {
+        None => String::new(),
+        Some(c) if c.len() == 1 => ", 1 chosen car".to_string(),
+        Some(c) => format!(", {} chosen cars", c.len()),
+    };
+    let summary = format!("Changed the MQTT settings (publishing {what}, broker {broker}{cars}).");
     v.audit(&app, "mqtt-changed", Some(&target("settings", None, "mqtt")), &summary).await?;
     Ok(Json(view(&s)))
 }
@@ -1080,18 +1129,48 @@ async fn cars_of(e: &Engine) -> Vec<CarId> {
     tokio::task::spawn_blocking(move || engine::query::all_cars(&e).unwrap_or_default()).await.unwrap_or_default()
 }
 
+/// Whether a saved change from `old` to `new` may leave anything on the broker to clear (else the cars are not even
+/// read): a change of the layout, or a list of cars that may have dropped one. Every car publishing now drops none.
+fn may_leave_any(old: &mqtt::Settings, new: &mqtt::Settings) -> bool {
+    mqtt::cleanup::leftovers(old, new).is_some() || new.cars.is_some()
+}
+
+/// The settings the last publisher ran with, for clearing what a later save leaves. Kept while publishing is off or
+/// could not start, so what a save in between took out (a car dropped from the set, an old prefix) is cleared once it
+/// publishes again. Only in memory: a restart of the server in between forgets it.
+#[derive(Default)]
+struct LastPublished(Option<mqtt::Settings>);
+
+impl LastPublished {
+    /// What to compare the next settings with, before they start (none: nothing published yet on this run).
+    fn before(&self) -> Option<&mqtt::Settings> {
+        self.0.as_ref()
+    }
+
+    /// A publisher started with `settings`.
+    fn ran(&mut self, settings: &mqtt::Settings) {
+        self.0 = Some(settings.clone());
+    }
+}
+
 /// Clears what publishing with `old` left on the broker that `new` doesn't take over (Home Assistant discovery
-/// turned off, a prefix changed), before the new publisher starts.
+/// turned off, a prefix changed, cars taken out of the set that publishes), before the new publisher starts. A
+/// failure is the publisher's last error, so the status says it.
 async fn clean_up(app: &AppState, e: &Engine, p: &Publisher, old: &mqtt::Settings, new: &mqtt::Settings) {
-    let Some(what) = mqtt::cleanup::leftovers(old, new) else { return };
+    if !may_leave_any(old, new) {
+        return;
+    }
     let cars = cars_of(e).await;
-    let msgs = match mqtt::cleanup::messages(old, &cars, what) {
+    let msgs = match mqtt::cleanup::after_change(old, new, &cars) {
         Ok(m) => m,
         Err(err) => {
             tracing::warn!("MQTT: the old topics can't be cleared: {err}");
             return;
         }
     };
+    if msgs.is_empty() {
+        return;
+    }
     match mqtt::cleanup::clear(old, msgs).await {
         Ok(n) => tracing::info!("MQTT: cleared {n} retained topics the earlier settings left"),
         Err((code, why)) => {
@@ -1142,8 +1221,7 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
             return;
         }
         let mut rx = e.subscribe();
-        // the settings the last publisher ran with
-        let mut prev: Option<mqtt::Settings> = None;
+        let mut published = LastPublished::default();
         loop {
             let e2 = e.clone();
             let loaded = tokio::task::spawn_blocking(move || -> ApiResult<Stored> {
@@ -1156,8 +1234,8 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
                 Ok(Ok(s)) => s,
                 _ => Stored::default(),
             };
-            if let Some(old) = prev.take() {
-                clean_up(&app, &e, &p, &old, &stored.settings).await;
+            if let Some(old) = published.before() {
+                clean_up(&app, &e, &p, old, &stored.settings).await;
             }
             let no_place: Arc<str> = Arc::from(stored.no_place_text.as_str());
             // a change of Home Assistant's link restarts this too, so the configs go out again with it
@@ -1179,7 +1257,7 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
             // of its Nows came while others were published
             let mut due = Due::default();
             if let Some(m) = &running {
-                prev = Some(stored.settings.clone());
+                published.ran(&stored.settings);
                 tracing::info!("MQTT publishing to {}", m.stats().broker);
                 publish_all(&e, m, &no_place, &mut due).await;
                 let now = app.now();
@@ -1293,6 +1371,57 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A car taken out of the set is cleared, whether the save that drops it runs with publishing on or while it is
+    /// off (then once it is turned on again); never by the save that turns it off, nor on another broker.
+    #[test]
+    fn a_car_taken_out_is_cleared_even_while_publishing_was_off() {
+        let on = mqtt::Settings {
+            enabled: true,
+            broker: "mqtts://broker.example".into(),
+            discovery: true,
+            ..mqtt::Settings::default()
+        };
+        let only2 = mqtt::Settings { cars: Some([2].into_iter().collect()), ..on.clone() };
+        let off = |s: &mqtt::Settings| mqtt::Settings { enabled: false, ..s.clone() };
+        let all = [1, 2];
+        let cleared = |old: &mqtt::Settings, new: &mqtt::Settings| -> Vec<String> {
+            if !may_leave_any(old, new) {
+                return Vec::new();
+            }
+            mqtt::cleanup::after_change(old, new, &all).unwrap().into_iter().map(|m| m.topic).collect()
+        };
+        let car1 = |t: &[String]| {
+            t.contains(&"sentry-mate/cars/c1/soc".to_string())
+                && t.contains(&"homeassistant/sensor/sentry-mate_c1/soc/config".to_string())
+                && !t.iter().any(|t| t.contains("c2") || t == "sentry-mate/status")
+        };
+
+        // narrowed while on: car 1 alone (the layout is the same, so only the list says to look)
+        assert!(may_leave_any(&on, &only2));
+        assert!(car1(&cleared(&on, &only2)), "{:?}", cleared(&on, &only2));
+        // every car still: nothing to look at
+        assert!(!may_leave_any(&on, &on));
+
+        // on with every car, then off, then narrowed while off, then on again
+        let mut last = LastPublished::default();
+        assert!(last.before().is_none(), "nothing published yet");
+        last.ran(&on);
+        for save in [off(&on), off(&only2)] {
+            // (publishing stays off: nothing starts, the last published settings stay)
+            assert!(cleared(last.before().unwrap(), &save).is_empty(), "nothing cleared while off");
+        }
+        let t = cleared(last.before().unwrap(), &only2);
+        assert!(car1(&t), "turned on again: car 1 goes: {t:?}");
+        last.ran(&only2);
+        assert!(cleared(last.before().unwrap(), &only2).is_empty(), "once");
+
+        // narrowed while off, then on with another broker: the old broker is not touched
+        let mut last = LastPublished::default();
+        last.ran(&on);
+        let moved = mqtt::Settings { broker: "mqtts://broker2.example".into(), ..only2.clone() };
+        assert!(cleared(last.before().unwrap(), &moved).is_empty());
+    }
 
     /// While long work holds a car's store, what its history gives (the range estimate, since when its state holds)
     /// and its reads could not give is published as it last was, never cleared on the broker; a figure that is none

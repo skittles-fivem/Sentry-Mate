@@ -7,7 +7,9 @@
 // every network connection the server makes, and notes on tools that use the published values.
 //
 // Reading and changing the broker settings, and its test, are for an admin who sees every car (the link publishes
-// every car); the network list and the broker log are for admins; anyone may read the
+// every car), and so is "Cars published", which chooses the cars that publish (every car, new ones included, or the
+// cars ticked; a car taken out is cleared from the broker and Home Assistant); the network list and the broker log
+// are for admins; anyone may read the
 // status, the preview and the events of the cars they see. Changes: the switches and single fields save
 // at once (PUT settings/mqtt with the whole setting and its version); the connection has a Save button,
 // because host, port, TLS, pin and password are checked together.
@@ -340,7 +342,7 @@ export async function mount(ctx) {
     ]);
     await loadPreview();
     if (!ctx.alive()) return;
-    paintHead(); paintBroker(); paintStatus(); paintTopics(); paintValues(); paintSetup(); paintHa(); paintEntities(); paintNetwork(); paintEventTopic(); paintEvents();
+    paintHead(); paintBroker(); paintStatus(); paintCarsPub(); paintTopics(); paintValues(); paintSetup(); paintHa(); paintEntities(); paintNetwork(); paintEventTopic(); paintEvents();
   }
 
   /* ---------- the head */
@@ -356,7 +358,7 @@ export async function mount(ctx) {
   const teslamate = teslamateSection(ctx, { cars: carList });
   const wallConnector = wallConnectorSection(ctx, { cars: carList });
   const deck = streamDeckSection(ctx, { cars: carList });
-  const jumps = [['tesla', 'Tesla account'], ['teslafi', 'TeslaFi'], ['teslamate', 'Local TeslaMate'], ['wall-connector', 'Wall Connector'], ['si-broker', 'Broker'], ['si-topics', 'Topics'], ['si-values', 'Values'], ['si-ha', 'Home Assistant'], ['si-events', 'Events'], ['si-api', 'API'], ['stream-deck', 'Stream Deck'], ['si-network', 'Network'], ['si-works', 'Works with']];
+  const jumps = [['tesla', 'Tesla account'], ['teslafi', 'TeslaFi'], ['teslamate', 'Local TeslaMate'], ['wall-connector', 'Wall Connector'], ['si-broker', 'Broker'], ...(cfg ? [['si-cars', 'Cars published']] : []), ['si-topics', 'Topics'], ['si-values', 'Values'], ['si-ha', 'Home Assistant'], ['si-events', 'Events'], ['si-api', 'API'], ['stream-deck', 'Stream Deck'], ['si-network', 'Network'], ['si-works', 'Works with']];
   const jumpNav = h('nav', { class: 'si-jump', 'aria-label': 'Sections of this page' },
     jumps.map(([target, label]) => h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => document.getElementById(target)?.scrollIntoView({ behavior: 'smooth', block: 'start' }) }, label)));
 
@@ -493,6 +495,94 @@ export async function mount(ctx) {
       h('div', { class: 'si-side' }, statusSlot, logSlot,
         h('div', { class: 'si-client', cover: 'nr.setup.mqtt' }, h('h3', null, 'Connect a client'),
           h('p', null, 'Node-RED, Home Assistant or any MQTT client uses this same broker. Subscribe to ', code(`${ns()}/cars/+/#`), ' for every car, or ', code(`${ns()}/cars/<car id>/#`), ' for one. Use TLS as here.')))));
+
+  /* ---------- the cars published: every car (new ones included), or the cars ticked (an admin who sees every car) */
+  const carsPubSlot = h('div', { class: 'si-cars-pub' });
+  // the cars ticked while the list is being changed (a Set; null: nothing changed since the last save)
+  let carsDraft = null;
+  // cars found by name beyond the first 100 (a server with more), and the words they were found by
+  let carsFound = [], carsQuery = '';
+  // every car, read in full when "Only the cars ticked" starts from every car on a server with more than the first 100:
+  // a list started from the first page alone would take out every car beyond it, unseen
+  let carsAll = null;
+  function paintCarsPub() {
+    if (!cfg) return;
+    const saved = Array.isArray(cfg.cars) ? cfg.cars : null;
+    const some = carsDraft !== null || saved !== null;
+    const ticked = carsDraft || new Set(saved || []);
+    // the first 100 by name, those found by a search, and a chosen car neither has (by its id)
+    const listed = [...(carsAll || carList)];
+    for (const c of carsFound) if (!listed.some((x) => x.id === c.id)) listed.push(c);
+    for (const id of saved || []) if (!listed.some((x) => x.id === id)) listed.push({ id, name: id });
+    const countSlot = h('p', { class: 'faint', 'data-cars-count': '' });
+    const paintCount = () => {
+      const n = (carsDraft || ticked).size;
+      replace(countSlot, some ? `${n} ${n === 1 ? 'car' : 'cars'} ticked.` : null);
+    };
+    paintCount();
+    const radio = (id, value, label, checked, onChange) => h('label', { class: 'si-cars-mode', for: id },
+      h('input', { type: 'radio', name: 'si-cars-mode', id, value, checked, onchange: onChange }), ' ', label);
+    const allMode = radio('si-cars-all', 'all', 'All cars, new ones included', !some, async () => {
+      carsDraft = null;
+      if (saved !== null) await save({ cars: null }, 'Cars published');
+      if (ctx.alive()) paintCarsPub();
+    });
+    const someMode = radio('si-cars-some', 'some', 'Only the cars ticked', some, async () => {
+      if (saved === null && cars?.next && !carsAll) {
+        try {
+          carsAll = await ctx.api.list('cars', { sort: 'name', limit: 500 }).all({ max: 100000 });
+        } catch (e) {
+          if (e?.name === 'AbortError' || !ctx.alive()) return;
+          flash(`Could not read every car: ${errText(e)}`, { kind: 'error' });
+          paintCarsPub();
+          return;
+        }
+        if (!ctx.alive()) return;
+      }
+      carsDraft = new Set(saved || (carsAll || carList).map((c) => c.id));
+      paintCarsPub();
+    });
+    const saveBtn = h('button', { class: 'btn btn--sm btn--primary', type: 'button', id: 'si-cars-save', disabled: carsDraft === null, onclick: async () => {
+      saveBtn.disabled = true;
+      const e = await save({ cars: [...carsDraft] }, 'Cars published');
+      if (!ctx.alive()) return;
+      if (!e) carsDraft = null;
+      paintCarsPub();
+    } }, 'Save the cars');
+    const cancelBtn = h('button', { class: 'btn btn--sm btn--ghost', type: 'button', id: 'si-cars-cancel', disabled: carsDraft === null, onclick: () => { carsDraft = null; paintCarsPub(); } }, 'Cancel');
+    const box = (c) => {
+      const id = `si-car-pub-${c.id}`;
+      const input = h('input', { type: 'checkbox', id, value: c.id, checked: ticked.has(c.id), onchange: () => {
+        if (carsDraft === null) carsDraft = new Set(ticked);
+        if (input.checked) carsDraft.add(c.id); else carsDraft.delete(c.id);
+        // (the list stays as it is, scrolled where it was)
+        saveBtn.disabled = false; cancelBtn.disabled = false;
+        paintCount();
+      } });
+      return h('label', { class: 'si-car-pub', for: id }, input, ' ', c.name || c.id, ' ', h('span', { class: 'faint' }, c.id));
+    };
+    const search = cars?.next ? h('input', { class: 'input si-car-search', type: 'search', placeholder: 'Find a car to tick', 'aria-label': 'Find a car to tick by name', value: carsQuery }) : null;
+    if (search) {
+      let gen = 0;
+      search.addEventListener('change', async () => {
+        const my = ++gen;
+        const q = search.value.trim();
+        try {
+          const r = q ? await ctx.api.get('cars', { search: q, sort: 'name', limit: 100 }) : { items: [] };
+          if (my === gen && ctx.alive()) { carsFound = r.items || []; carsQuery = q; paintCarsPub(); }
+        } catch { /* the list stays */ }
+      });
+    }
+    replace(carsPubSlot,
+      h('div', { class: 'si-cars-modes', role: 'radiogroup', 'aria-label': 'Which cars publish' }, allMode, someMode),
+      h('p', { class: 'setting-note' }, some
+        ? 'A car added later is not published until it is ticked here. A car taken off the list is cleared from the broker and from Home Assistant (its values and its device) when the cars are saved, or, while publishing is off, once it is turned on again.'
+        : 'Every car on this server publishes, and a car added later too.'),
+      countSlot,
+      some ? [search, h('div', { class: 'si-cars-list', role: 'group', 'aria-label': 'Cars published' }, listed.map(box)),
+        h('div', { class: 'si-cars-actions' }, saveBtn, cancelBtn)] : null);
+  }
+  const carsPanel = cfg ? panel({ title: 'Cars published', icon: 'fleet', id: 'si-cars', side: h('span', { class: 'faint' }, 'Admin') }, carsPubSlot) : null;
 
   /* ---------- MQTT topics and rules */
   const topicsSlot = h('div');
@@ -1008,7 +1098,7 @@ export async function mount(ctx) {
     jumpNav,
     h('div', { class: 'si-stack' },
       h('p', { class: 'note saving-note' }, icon('check', 'ico--sm'), ' Switches and single fields save at once and a short note confirms it; the broker connection saves with its button. Nothing leaves the server until publishing is on.'),
-      tesla.el, teslafi.el, teslamate.el, wallConnector.el, brokerPanel, topicsPanel, valuesPanel, haPanel, entitiesPanel, eventsPanel, apiPanel, deck.el, netPanel, worksPanel));
+      tesla.el, teslafi.el, teslamate.el, wallConnector.el, brokerPanel, carsPanel, topicsPanel, valuesPanel, haPanel, entitiesPanel, eventsPanel, apiPanel, deck.el, netPanel, worksPanel));
   const TABS = ['overview', 'details'];
   const tabOfQuery = (q) => (TABS.includes(q) ? q : 'overview');
   // where a link to a section lands: its own id, or the name the API gives it (#mqtt is the broker)
@@ -1113,7 +1203,7 @@ export async function mount(ctx) {
   }
   // the router scrolls to an element with the hash's id itself; an alias (#mqtt) is scrolled to here
   if (hashEl && hashEl.id !== hash) aliasScroll = hashEl;
-  paintHead(); paintBroker(); paintStatus(); paintTopics(); paintValues(); paintSetup(); paintHa(); paintEntities();
+  paintHead(); paintBroker(); paintStatus(); paintCarsPub(); paintTopics(); paintValues(); paintSetup(); paintHa(); paintEntities();
   eventsPanel.append(...eventsBody());
   paintEvents(); paintNetwork();
   await Promise.all([valuesTable?.ready, eventsTable?.ready, paintLog(), tesla.load(), teslafi.load(), teslamate.load(), deck.load(), wallConnector.load(), overview?.load(), conn?.view.load()].filter(Boolean));

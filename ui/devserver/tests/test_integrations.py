@@ -222,6 +222,40 @@ class HomeAssistantSetup(ServerCase):
         some.error("POST", "/api/v1/settings/mqtt/test", 403, "not_allowed")
 
 
+class CarsPublished(ServerCase):
+    """`cars` in settings/mqtt: null for every car (new ones included) or a list of the server's cars; an unknown
+    car is 400 on `cars` with nothing saved, a PUT without it keeps the choice, and an admin of some cars may not set
+    it."""
+
+    def put(self, **change):
+        cur = self.c.get("/api/v1/settings/mqtt")
+        body = {k: v for k, v in cur.items() if k not in ("password", "password_set")}
+        body.update(change)
+        return self.c.json("PUT", "/api/v1/settings/mqtt", body)
+
+    def test_cars(self):
+        cur = self.c.get("/api/v1/settings/mqtt")
+        self.assertIsNone(cur["cars"], "every car in the dev data")
+        try:
+            self.assertEqual(self.put(cars=["c2", "c1", "c2"])["cars"], ["c1", "c2"])
+            body = {k: v for k, v in self.c.get("/api/v1/settings/mqtt").items() if k not in ("password", "password_set", "cars")}
+            self.assertEqual(self.c.json("PUT", "/api/v1/settings/mqtt", body)["cars"], ["c1", "c2"], "left out: kept")
+            before = self.c.get("/api/v1/settings/mqtt")
+            for bad in (["c1", "c99999"], ["Car 1"], [1], "c1"):
+                e, _ = self.c.error("PUT", "/api/v1/settings/mqtt", 400, "bad_input",
+                                    body=dict({k: v for k, v in before.items() if k not in ("password", "password_set")}, cars=bad))
+                self.assertIn("cars", e["fields"], bad)
+            self.assertEqual(self.c.get("/api/v1/settings/mqtt"), before, "nothing saved")
+            self.assertEqual(self.put(cars=[])["cars"], [])
+            some = self.limited_admin(name="cars-pub", cars=("c1",))
+            body = {k: v for k, v in before.items() if k not in ("password", "password_set")}
+            some.error("PUT", "/api/v1/settings/mqtt", 403, "not_allowed", body=dict(body, cars=["c1"]))
+            some.error("GET", "/api/v1/settings/mqtt", 403, "not_allowed")
+        finally:
+            self.put(cars=None)
+        self.assertIsNone(self.c.get("/api/v1/settings/mqtt")["cars"])
+
+
 class NewCertificate(ServerCase):
     """POST /network/certificate: the password again, the saved host names in it, a new SHA-256 in /network,
     refused while a move code waits and with the owner's own certificate, recorded in the audit log."""

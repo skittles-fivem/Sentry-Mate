@@ -15,7 +15,8 @@
 //!
 //! On the wire: `<prefix>/cars/c<n>/<field>` (the car as the API names it), retained, QoS 1; events on
 //! `<prefix>/cars/c<n>/event`; `<prefix>/status` is `online`, with `offline` as the last will. Home Assistant discovery
-//! makes one device per car ([`cleanup`] clears what an earlier layout left).
+//! makes one device per car ([`cleanup`] clears what an earlier layout left, and the cars taken out of the set that
+//! publishes).
 //!
 //! Security, as SMO's `MqttSecurity.kt`: TLS (`mqtts://`) with rustls, the broker trusted by webpki roots and its
 //! host name or by a pinned SHA-256 (self-signed brokers); plain `mqtt://` refused unless the owner allows it, and

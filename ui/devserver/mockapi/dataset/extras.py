@@ -49,6 +49,7 @@ def mqtt(now):
         "version": 1, "enabled": True, "host": "broker.local", "port": 8883, "username": "sentry-mate",
         "password_set": True, "tls": True, "pin_sha256": None, "namespace": "sentrymate", "publish_location": False,
         "ha_discovery": {"enabled": True, "prefix": "homeassistant", "url": None}, "no_place_text": "away",
+        "cars": None,
         "status": {"connected": True, "delivered": 18_442, "waiting": 0, "dropped": 3, "last_error": None,
                    "last_error_ms": None},
     }
