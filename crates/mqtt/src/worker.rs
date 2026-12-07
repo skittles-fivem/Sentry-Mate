@@ -354,11 +354,23 @@ fn changed(layout: &Layout, car: CarId, n: &NowItem, sent: &mut Sent) -> Vec<Mes
         let h = fingerprint(&payload);
         if *slot != h {
             *slot = h;
-            out.push(Message { topic: layout.topics.field(car, f.key()), payload, retain: true, car: Some(car) });
+            let topic = layout.topics.field(car, f.key());
+            if payload.is_empty() && layout.discovery && discovery::takes_none(f) {
+                // Home Assistant ignores an empty message on a number or binary sensor and keeps showing the last
+                // value; its `None` makes the entity unknown (only there: a text, enum or timestamp sensor would take
+                // the word itself, see `discovery::takes_none`). Not retained, so the broker keeps nothing of it: the
+                // empty retained message right after clears the broker's copy, as without discovery (where a plain
+                // subscriber gets only that one)
+                out.push(Message { topic: topic.clone(), payload: NONE.into(), retain: false, car: Some(car) });
+            }
+            out.push(Message { topic, payload, retain: true, car: Some(car) });
         }
     }
     out
 }
+
+/// What Home Assistant's MQTT entities take as "unknown" (its `PAYLOAD_NONE`).
+pub(crate) const NONE: &str = "None";
 
 #[cfg(test)]
 mod tests {
@@ -418,7 +430,9 @@ mod tests {
 
     #[test]
     fn a_value_no_longer_known_is_cleared_once() {
-        let l = layout(false, Units::default());
+        // without discovery: the broker's copy alone (with it, Home Assistant's `None` goes first, below)
+        let mut l = layout(false, Units::default());
+        l.discovery = false;
         let mut sent = Sent::default();
         let topic = "sentry-mate/cars/c7/energy_at_destination";
         let of = |msgs: &[Message]| msgs.iter().find(|m| m.topic == topic).map(|m| (m.payload.clone(), m.retain));
@@ -435,6 +449,99 @@ mod tests {
         assert_eq!(of(&changed(&l, 7, &ended, &mut sent)), None, "cleared once, not again");
         // and a new route's figure is sent again, the same one too
         assert_eq!(of(&changed(&l, 7, &route, &mut sent)), Some(("42".to_string(), true)));
+    }
+
+    /// Every message on `topic`, as (payload, retained), in the order they go out.
+    fn on(msgs: &[Message], topic: &str) -> Vec<(String, bool)> {
+        msgs.iter().filter(|m| m.topic == topic).map(|m| (m.payload.clone(), m.retain)).collect()
+    }
+
+    #[test]
+    fn with_discovery_a_value_no_longer_known_turns_unknown_in_home_assistant_once() {
+        let topic = "sentry-mate/cars/c7/energy_at_destination";
+        let mut route = item(80.0);
+        route.now.sample.extra.navigating = Some(true);
+        route.now.sample.extra.energy_at_destination_kwh = Some(42.0);
+        let mut ended = item(80.0);
+        ended.now.sample.extra.navigating = Some(false);
+        let clear = vec![(NONE.to_string(), false), (String::new(), true)];
+
+        let mut l = layout(false, Units::default());
+        assert!(l.discovery);
+        let mut sent = Sent::default();
+        assert_eq!(on(&changed(&l, 7, &route, &mut sent), topic), [("42".to_string(), true)]);
+        // the route ended: Home Assistant's `None` (not retained) first, then the broker's copy is cleared
+        assert_eq!(on(&changed(&l, 7, &ended, &mut sent), topic), clear);
+        assert_eq!(on(&changed(&l, 7, &ended, &mut sent), topic), [], "once, not again");
+        assert_eq!(on(&changed(&l, 7, &route, &mut sent), topic), [("42".to_string(), true)]);
+
+        // without discovery a plain subscriber gets only the empty retained message, as before
+        l.discovery = false;
+        let mut sent = Sent::default();
+        let _ = changed(&l, 7, &route, &mut sent);
+        assert_eq!(on(&changed(&l, 7, &ended, &mut sent), topic), [(String::new(), true)]);
+        assert_eq!(on(&changed(&l, 7, &ended, &mut sent), topic), []);
+    }
+
+    #[test]
+    fn with_discovery_a_stale_value_turns_unknown_and_only_an_empty_one_is_sent_as_none() {
+        use model::{Input, Sourced};
+        let l = layout(false, Units::default());
+        let mut sent = Sent::default();
+        let mut it = item(80.0);
+        it.now.off_can.locked = Some(Sourced { value: true, at_ms: 1, input: Input::TeslaApi, stale: true });
+        let msgs = changed(&l, 7, &it, &mut sent);
+        assert_eq!(
+            on(&msgs, "sentry-mate/cars/c7/locked"),
+            [(NONE.to_string(), false), (String::new(), true)],
+            "stale: unknown, then cleared"
+        );
+        // only an empty value gets the `None` first, and it is the only message not retained
+        for (i, m) in msgs.iter().enumerate().filter(|(_, m)| !m.retain) {
+            assert_eq!(m.payload, NONE, "{}", m.topic);
+            let next = &msgs[i + 1];
+            assert_eq!((next.topic.as_str(), next.payload.as_str(), next.retain), (m.topic.as_str(), "", true));
+        }
+        assert!(on(&msgs, "sentry-mate/cars/c7/soc").iter().all(|(p, r)| p == "80" && *r));
+    }
+
+    #[test]
+    fn a_text_value_no_longer_known_gets_only_the_clear() {
+        // Home Assistant would show `None` on a text sensor as the word itself
+        let l = layout(false, Units::default());
+        assert!(l.discovery);
+        let mut sent = Sent::default();
+        let at_home = item(80.0);
+        let mut away = item(80.0);
+        away.place = None;
+        let topic = "sentry-mate/cars/c7/place";
+        assert_eq!(on(&changed(&l, 7, &at_home, &mut sent), topic), [("Home".to_string(), true)]);
+        let msgs = changed(&l, 7, &away, &mut sent);
+        assert_eq!(on(&msgs, topic), [(String::new(), true)]);
+        assert!(msgs.iter().all(|m| m.retain), "no None for a text sensor");
+    }
+
+    #[test]
+    fn an_items_none_and_clear_are_counted_together_so_a_drop_sends_both_again_in_order() {
+        // the flight counts every message of an item: a link that drops between the `None` and the clear leaves the
+        // item unconfirmed, and it goes back to the queue whole (its messages are made again, in the same order)
+        let l = layout(false, Units::default());
+        let mut cache = SentCache::new(4);
+        let mut it = item(80.0);
+        it.now.off_can.locked =
+            Some(model::Sourced { value: true, at_ms: 1, input: model::Input::TeslaApi, stale: true });
+        let state = Item::State(7, Pending::Now(Box::new(it)));
+        let first = messages_for(&l, &state, &mut cache);
+        let i = first.iter().position(|m| m.payload == NONE).unwrap();
+        let mut f = Flight::default();
+        f.push(first.len() as u64, state.clone());
+        assert_eq!(f.unconfirmed(i as u64 + 1), vec![state.clone()], "the None alone acknowledged: not confirmed");
+        // a new connection starts with an empty cache (worker.rs `cache.clear()`): the same messages, in order
+        cache.clear();
+        let again = messages_for(&l, &state, &mut cache);
+        let pairs = |m: &[Message]| on(m, "sentry-mate/cars/c7/locked");
+        assert_eq!(pairs(&again), pairs(&first));
+        assert_eq!(pairs(&again), [(NONE.to_string(), false), (String::new(), true)]);
     }
 
     /// What a car's newest values cost to turn into messages (docs/plans/performance.md, "MQTT"): by hand,

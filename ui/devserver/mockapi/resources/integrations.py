@@ -405,7 +405,8 @@ def preview(req):
         "online" if n["state"] in ("parked",) else n["state"])
     loc = n.get("location") or {}
     place = (loc.get("place") or {}).get("name")
-    tyres = n.get("tyres_kpa") or [None] * 4
+    # the four slots are no particular wheel's until the car has mapped them: nothing is published for them then
+    tyres = (n.get("tyres_kpa") or [None] * 4) if n.get("tyres_slots_mapped", True) else [None] * 4
     vals = {
         "state": state, "driving": "true" if n.get("driving") else "false",
         "charging": None if ch.get("status") is None else ("true" if charging else "false"),
@@ -449,6 +450,8 @@ def preview(req):
                             (_num(lat, 6), _num(lon, 6), f',"gps_accuracy":{round(acc)}' if acc is not None else ""))
     else:
         vals.update({"latitude": "", "longitude": "", "location": ""})
+    if not m["publish_location"]:
+        vals["route_destination"] = ""  # where the car is going: only with location publishing on
     ns = m["namespace"]
     msgs = [{"topic": f"{ns}/status", "payload": "online", "retained": True}]
     for k, p in vals.items():

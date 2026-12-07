@@ -319,8 +319,17 @@ async fn publishes_over_pinned_tls() {
     assert!(!event.retain, "events are moments, not retained");
     let v: serde_json::Value = serde_json::from_str(&event.payload).unwrap();
     assert_eq!((v["event_type"].as_str(), v["distance"].as_f64()), (Some("drive_ended"), Some(10.0)));
-    for g in got.iter().filter(|g| g.topic.starts_with("sentry-mate/cars/") && !g.topic.ends_with("/event")) {
-        assert!(g.retain, "{} is retained", g.topic);
+    let values: Vec<_> =
+        got.iter().filter(|g| g.topic.starts_with("sentry-mate/cars/") && !g.topic.ends_with("/event")).collect();
+    for (i, g) in values.iter().enumerate() {
+        if g.retain {
+            continue;
+        }
+        // only Home Assistant's `None` for a number or binary sensor whose value became empty, and the empty
+        // retained message that clears the broker's copy comes right after it
+        assert_eq!(g.payload, "None", "{} is retained", g.topic);
+        let next = values[i + 1];
+        assert_eq!((next.topic.as_str(), next.payload.as_str(), next.retain), (g.topic.as_str(), "", true));
     }
     let l = b.latest();
     assert_eq!(l["sentry-mate/cars/c1/soc"], "80.5");
@@ -445,6 +454,7 @@ async fn off_and_filtered() {
     );
     assert!(got.iter().any(|g| g.topic == "homeassistant/sensor/sentry-mate_c1/soc/config" && g.payload.is_empty()));
     assert!(!got.iter().any(|g| g.topic.starts_with("homeassistant/") && !g.payload.is_empty()), "discovery is off");
+    assert!(got.iter().all(|g| g.retain && g.payload != "None"), "without discovery, no Home Assistant None");
     m.stop().await;
 }
 
@@ -464,6 +474,67 @@ async fn location_when_turned_on() {
     let tracker: serde_json::Value =
         serde_json::from_str(&l["homeassistant/device_tracker/sentry-mate_c1/location/config"]).unwrap();
     assert_eq!(tracker["json_attributes_topic"], "sentry-mate/cars/c1/location");
+    m.stop().await;
+}
+
+/// Every message on `topic`, as (connection, payload, retained), in the order the broker got them.
+fn on_topic(b: &Broker, topic: &str) -> Vec<(usize, String, bool)> {
+    b.got().into_iter().filter(|g| g.topic == topic).map(|g| (g.conn, g.payload, g.retain)).collect()
+}
+
+#[tokio::test]
+async fn a_value_no_longer_known_turns_unknown_in_home_assistant_then_is_cleared() {
+    let b = Broker::start(Tls::V13, None).await;
+    let m = Mqtt::start(&settings(&b)).unwrap().unwrap();
+    let topic = "sentry-mate/cars/c1/energy_at_destination";
+    let mut route = now(1, 80.0);
+    route.sample.extra.navigating = Some(true);
+    route.sample.extra.energy_at_destination_kwh = Some(42.0);
+    m.publish_now(&info("One"), &route, None);
+    wait_for("the route's figure", || b.latest().get(topic).is_some_and(|p| p == "42")).await;
+    let mut ended = now(1, 80.0);
+    ended.sample.extra.navigating = Some(false);
+    m.publish_now(&info("One"), &ended, None);
+    wait_for("the clear", || on_topic(&b, topic).len() == 3).await;
+    assert_eq!(
+        on_topic(&b, topic),
+        [(0, "42".into(), true), (0, "None".into(), false), (0, String::new(), true)],
+        "Home Assistant's None (not retained), then the broker's copy cleared"
+    );
+    assert!(b.got().iter().all(|g| g.qos == QoS::AtLeastOnce));
+    m.stop().await;
+}
+
+#[tokio::test]
+async fn the_none_and_the_clear_stay_in_order_when_sent_again_after_a_drop() {
+    use model::{Input, Sourced};
+    let mut n = now(1, 80.0);
+    n.off_can.locked = Some(Sourced { value: true, at_ms: 1, input: Input::TeslaApi, stale: true });
+    let topic = "sentry-mate/cars/c1/locked";
+    // where the `None` falls on a connection ("online", the configs, then the values, always in the same order)
+    let at = {
+        let b = Broker::start(Tls::V13, None).await;
+        let m = Mqtt::start(&settings(&b)).unwrap().unwrap();
+        m.publish_now(&info("One"), &n, None);
+        wait_for("the clear", || on_topic(&b, topic).len() == 2).await;
+        m.stop().await;
+        b.got().iter().position(|g| g.topic == topic && g.payload == "None").unwrap()
+    };
+    // the first connection acknowledges everything before that `None` (so the client's in-flight window never
+    // fills), takes the `None` without acknowledging it, and drops before the clear
+    let cut = Cut { after: at + 1, acked: at, linger: Duration::from_millis(200), every: false };
+    let b = Broker::start(Tls::V13, Some(cut)).await;
+    let m = Mqtt::start(&settings(&b)).unwrap().unwrap();
+    m.publish_now(&info("One"), &n, None);
+    wait_for("the second connection's clear", || on_topic(&b, topic).iter().any(|(c, p, _)| *c == 1 && p.is_empty()))
+        .await;
+    let got = on_topic(&b, topic);
+    let of = |conn: usize| -> Vec<(String, bool)> {
+        got.iter().filter(|(c, ..)| *c == conn).map(|(_, p, r)| (p.clone(), *r)).collect()
+    };
+    assert_eq!(of(0), [("None".to_string(), false)], "the drop came between the None and the clear");
+    assert_eq!(of(1), [("None".to_string(), false), (String::new(), true)], "both again, in order");
+    assert_eq!(m.stats().connects, 2);
     m.stop().await;
 }
 

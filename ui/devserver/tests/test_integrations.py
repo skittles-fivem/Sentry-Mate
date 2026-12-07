@@ -276,7 +276,36 @@ class OffCanTopics(ServerCase):
         self.assertEqual([i["kind"] for i in p["inputs"]], ["smo"])
         self.assertEqual(p["sources"], {})
         for k in API_TOPICS:
+            if k == "route_destination":
+                # where the car is going is location: published empty (cleared) while location publishing is off
+                self.assertEqual(t[k], "")
+            else:
+                self.assertNotIn(k, t)
+
+    def _location_off(self):
+        cur = self.c.get("/api/v1/settings/mqtt")
+        body = {k: v for k, v in cur.items() if k not in ("password", "password_set")}
+        body["publish_location"] = False
+        self.c.json("PUT", "/api/v1/settings/mqtt", body)
+
+    def test_route_destination_and_tyres(self):
+        _, t = self.preview("c1")
+        self.assertEqual(t["route_destination"], "", "location publishing is off: cleared")
+        cur = self.c.get("/api/v1/settings/mqtt")
+        body = {k: v for k, v in cur.items() if k not in ("password", "password_set")}
+        body["publish_location"] = True
+        self.c.json("PUT", "/api/v1/settings/mqtt", body)
+        self.addCleanup(self._location_off)
+        _, t = self.preview("c1")
+        self.assertNotEqual(t["route_destination"], "")
+        _, t = self.preview("c0")
+        self.assertNotIn("route_destination", t, "no input gives it: not published")
+        # c2's tyre sensors are not mapped to the wheels: no corner is published for it
+        _, t = self.preview("c2")
+        for k in ("tire_pressure_fl", "tire_pressure_fr", "tire_pressure_rl", "tire_pressure_rr"):
             self.assertNotIn(k, t)
+        _, t = self.preview("c1")
+        self.assertIn("tire_pressure_fl", t)
 
     def test_home_assistant_entities(self):
         cur = self.c.get("/api/v1/settings/mqtt")

@@ -2,8 +2,9 @@
 //! functions of their inputs, so Settings → MQTT can preview exactly what a broker would get.
 //!
 //! Values are text (`80.5`, `true`, `driving`), in the owner's units; a value the car didn't send is not published
-//! (the broker keeps the last one), never sent as 0. Positions go out only when location publishing is on; while it is
-//! off, the position topics are published empty, which clears anything a broker kept from before.
+//! (the broker keeps the last one), never sent as 0. Positions, and the route's destination, go out only when
+//! location publishing is on; while it is off, those topics are published empty, which clears anything a broker kept
+//! from before.
 
 use crate::error::Error;
 use crate::settings::{Settings, Units};
@@ -388,9 +389,10 @@ impl Field {
         }
     }
 
-    /// Published only with location publishing on (and cleared while it is off).
+    /// Published only with location publishing on (and cleared while it is off): the position, and the route's
+    /// destination, which says where the car is going.
     pub fn is_location(self) -> bool {
-        matches!(self, Field::Latitude | Field::Longitude | Field::Location)
+        matches!(self, Field::Latitude | Field::Longitude | Field::Location | Field::RouteDestination)
     }
 
     pub(crate) fn index(self) -> usize {
@@ -471,7 +473,15 @@ pub fn field_payload(layout: &Layout, field: Field, now: &Now, place: Option<&st
     let x = &s.extra;
     let o = &now.off_can;
     let name = |v: &Option<String>| v.as_deref().map(|t| clip(t, MAX_NAME).to_string());
-    let tire = |i: usize| text(s.tpms_bar[i].map(|v| u.pressure(v)), u.pressure_decimals());
+    // the four slots are the wheels (front left, front right, rear left, rear right) unless the car says they are not
+    // mapped yet: then a slot's pressure is no particular wheel's, and none is published (one sent before is cleared).
+    // A car that never says either way keeps its four
+    let tire = |i: usize| {
+        if x.tires_mapped == Some(false) {
+            return None;
+        }
+        text(s.tpms_bar[i].map(|v| u.pressure(v)), u.pressure_decimals())
+    };
     match field {
         Field::State => Some(car_state(now).to_string()),
         Field::Driving => Some(bool_text(now.drives())),
@@ -976,6 +986,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn tyres_only_while_the_slots_are_the_wheels() {
+        let l = layout(false, Units::default());
+        let corners = ["tire_pressure_fl", "tire_pressure_fr", "tire_pressure_rl", "tire_pressure_rr"];
+        let mut n = parked(7);
+        n.sample.extra.tire_low = Some(true);
+        for mapped in [None, Some(true)] {
+            n.sample.extra.tires_mapped = mapped;
+            let msgs = now_messages(&l, &n, None);
+            let got: Vec<_> = corners.iter().map(|k| payload(&msgs, k)).collect();
+            assert_eq!(got, [Some("2.9".into()), Some("2.88".into()), None, Some("3".into())], "{mapped:?}");
+        }
+        n.sample.extra.tires_mapped = Some(false);
+        let msgs = now_messages(&l, &n, None);
+        for k in corners {
+            assert_eq!(payload(&msgs, k), None, "{k}: not mapped, no wheel's");
+        }
+        assert_eq!(payload(&msgs, "tire_low").as_deref(), Some("true"), "the low flag is the car's, mapped or not");
+    }
+
+    #[test]
+    fn the_route_destination_only_with_location_on() {
+        use model::{Input, Sourced};
+        let mut n = parked(7);
+        n.off_can.route_destination =
+            Some(Sourced { value: "Made-up Street 1".into(), at_ms: 1, input: Input::TeslaApi, stale: false });
+        n.off_can.route_km = Some(Sourced { value: 12.0, at_ms: 1, input: Input::TeslaApi, stale: false });
+        assert!(Field::RouteDestination.is_location());
+        let off = now_messages(&layout(false, Units::default()), &n, None);
+        assert_eq!(payload(&off, "route_destination").as_deref(), Some(""), "cleared while location is off");
+        assert!(off.iter().all(|m| !m.payload.contains("Made-up Street")), "where it goes does not leak");
+        assert_eq!(payload(&off, "route_distance").as_deref(), Some("12"), "how far is no place");
+        let on = now_messages(&layout(true, Units::default()), &n, None);
+        assert_eq!(payload(&on, "route_destination").as_deref(), Some("Made-up Street 1"));
+    }
+
+    #[test]
     fn units_as_chosen() {
         let us = Units { distance: DistanceUnit::Mi, temperature: TemperatureUnit::F, pressure: PressureUnit::Psi };
         let msgs = now_messages(&layout(false, us), &parked(7), None);
@@ -1016,8 +1062,8 @@ pub(crate) mod tests {
         let keys: Vec<_> = msgs.iter().map(|m| m.topic.rsplit('/').next().unwrap()).collect();
         assert_eq!(
             keys,
-            ["state", "driving", "place", "latitude", "longitude", "location"],
-            "nothing known, nothing made up"
+            ["state", "driving", "place", "route_destination", "latitude", "longitude", "location"],
+            "nothing known, nothing made up (the location ones are cleared while location publishing is off)"
         );
     }
 

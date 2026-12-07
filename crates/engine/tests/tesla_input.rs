@@ -818,7 +818,9 @@ fn teslafi_fixture(at_ms: u64) -> std::collections::BTreeMap<String, String> {
 }
 
 fn mqtt_topics(now: &model::Now) -> std::collections::BTreeMap<String, String> {
-    let layout = mqtt::render::Layout::new(&mqtt::Settings::default()).unwrap();
+    // location publishing on: the route's destination is published only with it
+    let layout =
+        mqtt::render::Layout::new(&mqtt::Settings { publish_location: true, ..mqtt::Settings::default() }).unwrap();
     let pre = layout.topics.field(now.car, "");
     mqtt::render::now_messages(&layout, now, None)
         .into_iter()

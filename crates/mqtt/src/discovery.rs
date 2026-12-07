@@ -204,6 +204,21 @@ const ENTITIES: &[Entity] = &[
     },
 ];
 
+/// Whether Home Assistant reads `None` on this field's topic as unknown: a binary sensor, or a sensor it expects a
+/// number from (a unit or a state class, and not an enum or a timestamp). A text sensor would show the word itself,
+/// an enum one refuses it (not one of its options), a timestamp one logs it as invalid, and the position topics only
+/// feed the tracker's attributes: those get only the empty retained message.
+pub(crate) fn takes_none(field: Field) -> bool {
+    ENTITIES.iter().find(|e| e.field == field).is_some_and(|e| match e.component {
+        "binary_sensor" => true,
+        "sensor" => {
+            !matches!(e.device_class, Some("enum" | "timestamp"))
+                && (e.state_class.is_some() || !matches!(e.unit, Unit::None))
+        }
+        _ => false,
+    })
+}
+
 fn unit_text(layout: &Layout, unit: Unit) -> Option<&'static str> {
     let u = &layout.units;
     match unit {
@@ -373,6 +388,30 @@ mod tests {
                 "origin": {"name": "Sentry Mate", "sw_version": env!("CARGO_PKG_VERSION")}
             })
         );
+    }
+
+    #[test]
+    fn none_only_where_home_assistant_reads_it_as_unknown() {
+        // numbers (with a device class or without, with a unit or only a state class) and binary sensors
+        for f in [Field::Soc, Field::EnergyAtDestination, Field::Heading, Field::ChargerPhases, Field::TimeToFull] {
+            assert!(takes_none(f), "{f:?}");
+        }
+        for f in [Field::Locked, Field::Driving, Field::SentryMode, Field::TireLow] {
+            assert!(takes_none(f), "{f:?}");
+        }
+        // text, enum and timestamp sensors, and the position topics (no entity of their own, or the tracker's)
+        for f in [Field::Place, Field::RouteDestination, Field::Version, Field::SunroofState, Field::Trim] {
+            assert!(!takes_none(f), "{f:?}");
+        }
+        for f in [Field::ChargeKind, Field::ChargeStatus, Field::Gear, Field::DisplayMode, Field::State] {
+            assert!(!takes_none(f), "{f:?}");
+        }
+        for f in [Field::ScheduledChargeStart, Field::ScheduledDeparture, Field::Since, Field::Updated] {
+            assert!(!takes_none(f), "{f:?}");
+        }
+        for f in [Field::Latitude, Field::Longitude, Field::Location] {
+            assert!(!takes_none(f), "{f:?}");
+        }
     }
 
     #[test]
