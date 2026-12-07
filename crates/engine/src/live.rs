@@ -495,10 +495,81 @@ fn queue_item(items: &mut VecDeque<Item>, item: Item) -> usize {
     passed
 }
 
+/// Logs waiting, the newest per CAN key, given on in the order their keys came ([`Queue::logs`], [`CarQueue::logs`]):
+/// a newer log of a key already waiting takes the older one's name and keeps its place in line, so no key waits
+/// behind keys that sort before it, nor goes to the back for a newer log.
+#[derive(Default)]
+struct Told {
+    /// Per CAN key, its ticket (its place in line), the newest log's name and when it arrived (and reached each step
+    /// so far).
+    logs: HashMap<String, (u64, String, LogMark)>,
+    /// The keys waiting, oldest first, each with its ticket.
+    order: VecDeque<(u64, String)>,
+    /// The next key's ticket.
+    ticket: u64,
+}
+
+/// What became of a log told ([`Told::tell`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Telling {
+    /// The key's first waiting: in line at the back.
+    New,
+    /// It took the place of the key's older log waiting (that one counts as skipped).
+    Replaced,
+    /// The key's log waiting is newer: this one is not kept.
+    Older,
+}
+
+impl Told {
+    /// The key's newest log: at the back of the line if none of the key's waits, else in the place of the one that
+    /// does, unless that one is the newer.
+    fn tell(&mut self, key: &str, name: String, mark: LogMark) -> Telling {
+        if let Some((_, waiting, at)) = self.logs.get_mut(key) {
+            if records::name_start_ms(waiting) > records::name_start_ms(&name) {
+                return Telling::Older;
+            }
+            *waiting = name;
+            *at = mark;
+            return Telling::Replaced;
+        }
+        let ticket = self.ticket;
+        self.ticket += 1;
+        self.logs.insert(key.to_string(), (ticket, name, mark));
+        self.order.push_back((ticket, key.to_string()));
+        Telling::New
+    }
+
+    /// The log first in line: its key, name and mark.
+    fn pop(&mut self) -> Option<(String, String, LogMark)> {
+        while let Some((ticket, key)) = self.order.pop_front() {
+            // (a place in line whose key no longer waits with that ticket is passed over)
+            if self.logs.get(&key).is_some_and(|w| w.0 == ticket)
+                && let Some((_, name, mark)) = self.logs.remove(&key)
+            {
+                return Some((key, name, mark));
+            }
+        }
+        None
+    }
+
+    fn len(&self) -> usize {
+        self.logs.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.logs.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.logs.clear();
+        self.order.clear();
+    }
+}
+
 #[derive(Default)]
 struct Queue {
-    /// Per CAN key, the newest log told and not given to its car yet, and when it arrived (and was told).
-    logs: BTreeMap<String, (String, LogMark)>,
+    /// The newest log told of each CAN key, not given to its car yet, in the order the keys came.
+    logs: Told,
     /// A thread gives the logs told to their cars now.
     draining: bool,
     /// Per car, what waits for its Now, and the car's threads.
@@ -510,8 +581,8 @@ struct Queue {
 /// What waits for one car's Now ([`Queue::cars`]).
 #[derive(Default)]
 struct CarQueue {
-    /// Per CAN key, the newest log of the car not read yet, and when it arrived (and reached each step so far).
-    logs: BTreeMap<String, (String, LogMark)>,
+    /// The newest log of each of the car's CAN keys, not read yet, in the order the keys came.
+    logs: Told,
     /// The logs whose values were merged into the car's Now since its last send began: timed to the end of the next
     /// ([`LiveStats::log_stages`]; [`MARKS_KEPT`] at most).
     marks: Vec<LogMark>,
@@ -1415,18 +1486,14 @@ pub(crate) fn log_told(inner: &Weak<Inner>, key: &str, name: &str, arrived_ms: u
         return;
     }
     let e = Engine { inner, view_zone: None };
-    let replaced = {
-        let mut q = lock(&e.inner.live.queue);
-        let newer = q.logs.get(key).is_none_or(|(n, _)| records::name_start_ms(n) <= records::name_start_ms(name));
-        if !newer {
-            return;
+    // (a newer log of a key waiting keeps the key's place in line)
+    let told = lock(&e.inner.live.queue).logs.tell(key, name.to_string(), LogMark::told(arrived_ms));
+    match told {
+        Telling::Older => return,
+        Telling::Replaced => lock(&e.inner.live.stats).logs_skipped += 1,
+        Telling::New => {
+            e.inner.outstanding.fetch_add(1, Ordering::SeqCst);
         }
-        q.logs.insert(key.to_string(), (name.to_string(), LogMark::told(arrived_ms))).is_some()
-    };
-    if replaced {
-        lock(&e.inner.live.stats).logs_skipped += 1;
-    } else {
-        e.inner.outstanding.fetch_add(1, Ordering::SeqCst);
     }
     e.live_drain();
 }
@@ -1731,10 +1798,7 @@ impl Engine {
         mark.drained = Some(Instant::now());
         let skipped = {
             let mut q = lock(&self.inner.live.queue);
-            let c = q.cars.entry(car).or_default();
-            let newer =
-                c.logs.get(&key).is_none_or(|(n, _)| records::name_start_ms(n) <= records::name_start_ms(&name));
-            if newer { c.logs.insert(key, (name, mark)).is_some() } else { true }
+            q.cars.entry(car).or_default().logs.tell(&key, name, mark) != Telling::New
         };
         if skipped {
             lock(&self.inner.live.stats).logs_skipped += 1;
@@ -2187,11 +2251,10 @@ fn car_merges(weak: &Weak<Inner>, queue: &Mutex<Queue>, stopping: &AtomicBool, c
                     }
                     return;
                 }
-                let next = if let Some(key) = c.logs.keys().next().cloned() {
-                    c.logs.remove(&key).map(|(name, mut mark)| {
-                        mark.merge_started = Some(Instant::now());
-                        (Some((name, mark)), None)
-                    })
+                // (the car's logs in the order their keys came, then the inputs' pieces)
+                let next = if let Some((_, name, mut mark)) = c.logs.pop() {
+                    mark.merge_started = Some(Instant::now());
+                    Some((Some((name, mark)), None))
                 } else {
                     c.items.pop_front().map(|item| (None, Some(item)))
                 };
@@ -2352,8 +2415,8 @@ fn car_sends(weak: &Weak<Inner>, queue: &Mutex<Queue>, stopping: &AtomicBool, ca
     }
 }
 
-/// Gives the logs told to their cars (a car's own thread reads each: [`car_merges`]), looking up only which car
-/// each key's is. The queue is never left marked as drained by a thread that is gone.
+/// Gives the logs told to their cars (a car's own thread reads each: [`car_merges`]) in the order their keys came,
+/// looking up only which car each key's is. The queue is never left marked as drained by a thread that is gone.
 fn drain(weak: &Weak<Inner>) {
     // (should the thread end by a panic all the same, the next piece of data starts another)
     struct Draining<'a>(&'a Weak<Inner>);
@@ -2377,7 +2440,8 @@ fn drain(weak: &Weak<Inner>) {
         }
         let next = {
             let mut q = lock(&e.inner.live.queue);
-            let next = q.logs.keys().next().cloned().and_then(|key| q.logs.remove(&key).map(|(n, at)| (key, n, at)));
+            // (in the order the keys came, not the order they sort in)
+            let next = q.logs.pop();
             if next.is_none() {
                 q.draining = false;
             }
@@ -2460,6 +2524,113 @@ mod tests {
         // (the car's threads go soon after their last piece: the tests see the car's queue let go)
         e.inner.live.linger_ms.store(20, Ordering::SeqCst);
         (dir, e, car)
+    }
+
+    /// A made-up log's name: the key's, started at the minute `m` of a fixed day.
+    fn log_name(key: &str, m: u32) -> String {
+        format!("{key}_20261108T14{m:02}00Z_1.log.xz")
+    }
+
+    #[test]
+    fn drain_is_fifo_and_a_newer_log_keeps_its_key_s_place() {
+        let mark = || LogMark::told(0);
+        let mut t = Told::default();
+        // keys in the order they come, not the order they sort in
+        for key in ["c", "a", "b"] {
+            assert_eq!(t.tell(key, log_name(key, 10), mark()), Telling::New);
+        }
+        // a newer log of a waiting key takes the older one's name and keeps the key's place; an older one is not kept
+        assert_eq!(t.tell("a", log_name("a", 20), mark()), Telling::Replaced);
+        assert_eq!(t.tell("c", log_name("c", 5), mark()), Telling::Older);
+        assert_eq!(t.tell("b", log_name("b", 10), mark()), Telling::Replaced);
+        assert_eq!(t.len(), 3);
+        let first = t.pop().map(|(k, n, _)| (k, n));
+        assert_eq!(first, Some(("c".to_string(), log_name("c", 10))));
+        // a key given on and told again goes to the back of the line
+        assert_eq!(t.tell("c", log_name("c", 30), mark()), Telling::New);
+        let rest: Vec<_> = std::iter::from_fn(|| t.pop()).map(|(k, n, _)| (k, n)).collect();
+        assert_eq!(
+            rest,
+            vec![
+                ("a".to_string(), log_name("a", 20)),
+                ("b".to_string(), log_name("b", 10)),
+                ("c".to_string(), log_name("c", 30))
+            ]
+        );
+        assert!(t.is_empty() && t.pop().is_none());
+        assert_eq!(t.tell("d", log_name("d", 1), mark()), Telling::New);
+        t.clear();
+        assert!(t.is_empty() && t.pop().is_none());
+    }
+
+    /// 8 cars whose keys sort the other way round from the order their logs are told, all told while the drain is held
+    /// and every car's merge held (so each log stays where the drain put it): the drain gives them to their cars in the
+    /// order told, and the pieces counted waiting are those let go.
+    #[test]
+    fn logs_of_cars_whose_keys_sort_backwards_reach_their_cars_in_the_order_told() {
+        let (_dir, e, _) = kit();
+        // (made-up loggers, a car each; told 0007 first, 0000 last)
+        let keys: Vec<String> = (0..8u32).map(|i| format!("cafe0000{:04}", 7 - i)).collect();
+        assert!(keys.windows(2).all(|w| w[0] > w[1]));
+        let cars: Vec<CarId> = keys
+            .iter()
+            .map(|key| {
+                e.db()
+                    .create_car(model::Car {
+                        id: 0,
+                        name: format!("Car {key}"),
+                        vehicle_keys: vec![key.clone()],
+                        preferred_key: None,
+                        vin: None,
+                        profile_setting: None,
+                        time_zone: "UTC".into(),
+                        time_zone_typed: Some(true),
+                        efficiency_wh_km: None,
+                        created_ms: 0,
+                        inputs: Default::default(),
+                    })
+                    .unwrap()
+                    .id
+            })
+            .collect();
+        let before = e.inner.outstanding.load(Ordering::SeqCst);
+        {
+            let mut q = lock(&e.inner.live.queue);
+            q.draining = true;
+            for &car in &cars {
+                q.cars.entry(car).or_default().merging = true;
+            }
+        }
+        let weak = Arc::downgrade(&e.inner);
+        for key in &keys {
+            log_told(&weak, key, &log_name(key, 10), crate::now_ms());
+        }
+        assert_eq!(lock(&e.inner.live.queue).logs.len(), keys.len());
+        lock(&e.inner.live.queue).draining = false;
+        e.live_drain();
+        let given = || {
+            let q = lock(&e.inner.live.queue);
+            cars.iter().all(|car| q.cars.get(car).is_some_and(|c| c.logs.len() == 1)) && !q.draining
+        };
+        assert!(within(std::time::Duration::from_secs(10), given), "the logs never reached their cars");
+        let mut drained: Vec<(Instant, CarId)> = {
+            let q = lock(&e.inner.live.queue);
+            cars.iter()
+                .map(|car| {
+                    let c = &q.cars[car];
+                    let (_, _, mark) = c.logs.logs.values().next().unwrap();
+                    (mark.drained.unwrap(), *car)
+                })
+                .collect()
+        };
+        drained.sort_by_key(|&(at, _)| at);
+        assert_eq!(drained.iter().map(|&(_, car)| car).collect::<Vec<_>>(), cars, "given in key order");
+        assert_eq!(e.inner.outstanding.load(Ordering::SeqCst), before + keys.len() as u64);
+        for &car in &cars {
+            e.live_car_let_go(car);
+        }
+        assert_eq!(e.inner.outstanding.load(Ordering::SeqCst), before);
+        assert!(lock(&e.inner.live.queue).cars.is_empty());
     }
 
     fn reading(t_ms: u64, outside: f64) -> Sample {
