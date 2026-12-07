@@ -1143,6 +1143,90 @@ async fn coalesces_2000_cars_while_the_broker_is_away() {
     m.stop().await;
 }
 
+/// What one reconnect costs at 256 cars with Home Assistant discovery on: the new connection forgets what was sent,
+/// so each car's next state sends its discovery configs and every known value again, once. Counted against the first
+/// connection, car by car; none of it is dropped on the way (256 cars is far under `max_pending_cars` and
+/// `cache_cars`), and the time it takes on this one thread is printed for docs/plans/performance.md.
+#[tokio::test]
+async fn reconnect_of_256_cars_sends_bounded_messages() {
+    let b = Broker::start(Tls::V13, None).await;
+    let m = Mqtt::start(&settings(&b)).unwrap().unwrap();
+    let cars: Vec<(CarInfo, Now)> = (1..=256u32).map(|c| (info(&format!("Car {c}")), now(c, 50.0))).collect();
+    let all_in = |conn: usize, want: usize| {
+        let got = b.got();
+        got.iter().filter(|g| g.conn == conn).count() >= want && m.stats().delivered as usize == got.len()
+    };
+    let t = Instant::now();
+    for (i, n) in &cars {
+        m.publish_now(i, n, None);
+    }
+    let last = "sentry-mate/cars/c256/soc";
+    wait_for("every car", || b.got().iter().any(|g| g.topic == last)).await;
+    let first = b.got();
+    // one car's share of a connection: its discovery configs, then its values; the same for every car
+    let configs = car_topics(&first, 1).iter().filter(|t| t.starts_with("homeassistant/")).count();
+    let values = car_topics(&first, 1).len() - configs;
+    assert!(configs > 0 && values > 0, "{configs} configs and {values} values");
+    // `online`, then each car's configs and values: the status topic is no car's
+    let per_connection = 1 + cars.len() * (configs + values);
+    wait_for("the first connection acknowledged", || all_in(0, per_connection)).await;
+    let first_took = t.elapsed();
+    let first = b.got();
+    assert_eq!(first.len(), per_connection, "the first connection: {configs} configs and {values} values a car");
+    let firsts: Vec<Vec<String>> = (1..=256).map(|c| car_topics(&first, c)).collect();
+    assert!(firsts.iter().all(|t| t.len() == configs + values), "every car the same");
+
+    // the link drops (a packet too big from the broker ends it) and comes back
+    b.inject("homeassistant/status", &[b'o'; 2048], false);
+    wait_for("the next connection", || m.stats().connects == 2 && m.stats().connected).await;
+    let t = Instant::now();
+    for (i, n) in &cars {
+        m.publish_now(i, n, None);
+    }
+    let queued = t.elapsed();
+    wait_for("every car again", || all_in(1, per_connection)).await;
+    let again_took = t.elapsed();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let got = b.got();
+    let again: Vec<Got> = got.iter().filter(|g| g.conn == 1).cloned().collect();
+    assert_eq!(again.len(), per_connection, "one full round, nothing more");
+    assert_eq!((again[0].topic.as_str(), again[0].payload.as_str()), ("sentry-mate/status", "online"));
+    for (c, before) in (1..=256).zip(&firsts) {
+        assert_eq!(&car_topics(&again, c), before, "car {c}: every config and value again, once, in order");
+    }
+    let st = m.stats();
+    assert_eq!((st.states_dropped, st.events_dropped), (0, 0), "nothing dropped: {st:?}");
+    assert_eq!((st.states_waiting, st.events_waiting), (0, 0), "nothing left waiting: {st:?}");
+    assert_eq!(st.delivered as usize, got.len(), "every message acknowledged");
+    assert_eq!(st.connects, 2, "{st:?}");
+    // the one thread is shared with the broker and the TLS on both ends: a generous bound, the figures are printed
+    assert!(queued < Duration::from_secs(1), "callers never wait: {queued:?}");
+    assert!(again_took < Duration::from_secs(15), "a reconnect's round at 256 cars took {again_took:?}");
+
+    // every car is still remembered: the same values again send nothing
+    for (i, n) in &cars {
+        m.publish_now(i, n, None);
+    }
+    wait_for("the queue to drain", || m.stats().states_waiting == 0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(b.got().len(), got.len(), "nothing new, nothing sent");
+
+    let bytes: usize = again.iter().map(|g| g.topic.len() + g.payload.len()).sum();
+    let config_bytes: usize =
+        again.iter().filter(|g| g.topic.starts_with("homeassistant/")).map(|g| g.topic.len() + g.payload.len()).sum();
+    eprintln!(
+        "256 cars, a reconnect: {} messages ({} configs and {} values a car, plus online), {:.1} MB ({:.1} MB of \
+         configs); first connection {first_took:?}, again after the reconnect {again_took:?} (handed over in \
+         {queued:?})",
+        again.len(),
+        configs,
+        values,
+        bytes as f64 / 1e6,
+        config_bytes as f64 / 1e6,
+    );
+    m.stop().await;
+}
+
 #[tokio::test]
 async fn the_test_button_publishes_one_message_and_says_why_not() {
     let b = Broker::start(Tls::V13, None).await;

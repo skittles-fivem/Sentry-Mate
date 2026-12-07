@@ -897,6 +897,36 @@ name or model did (or on a new connection), and a car's values waiting to be sen
 logs sends the last ones. What costs more than the publishing is working out the car's values for each event (2.4 ms
 after every log, above), which the live pages need too.
 
+### A reconnect at 256 cars
+
+**How it is measured.** `cargo test --release -p mqtt --test broker reconnect_of_256_cars_sends_bounded_messages --
+--nocapture`: 256 cars with Home Assistant discovery on, against the in-process test broker over TLS 1.3 on one
+thread (the broker, both ends' TLS and the publisher share it). The link is dropped once every car is in and
+acknowledged, and each car's next state goes out on the new connection. The test asserts the count exactly, car by
+car, that nothing is dropped or left waiting, and that every car is still remembered afterwards (the same values
+again send nothing).
+
+| | |
+|---|---:|
+| messages after a reconnect | 28,929: `online`, then 95 configs and 18 values a car |
+| bytes (topics and payloads) | 14.8 MB, of which 14.6 MB is discovery configs (about 600 bytes each) |
+| first connection, all 256 cars sent and acknowledged | 0.37 s (0.83 s in a debug build) |
+| again after the reconnect | 0.57 s (1.29 s in a debug build) |
+| handing the 256 states over | 0.2 ms: callers never wait |
+| states dropped, left waiting | 0, 0 |
+
+The test car sends 18 values (its position stays off, as by default); a car that sends everything sends up to 78
+more short values, so the configs are what a reconnect costs: 98% of the bytes. That is about 15 MB to the broker per
+reconnect at 256 cars, which a local broker takes in well under a second. Nothing needed changing. Keeping the
+discovery configs' fingerprints across reconnects (the broker keeps them retained) or one device-based discovery
+config a car would cut most of it, but only matters if reconnects are frequent; it stays a follow-up until a real
+broker shows that.
+
+One thing this shows about the link, not a cost: a new connection forgets what it sent, but nobody hands every car
+over at once. Each car goes out in full with its next state, so a parked car that sends nothing new keeps what the
+broker kept retained until it does. "Send to Home Assistant again" and Home Assistant's birth message are what send
+every car at once.
+
 ## The pages while they stay open
 
 **How it is measured.** `node ui/tools/perf/idle.js --pack horizon` (new): a pack's car page in Chromium on the dev
