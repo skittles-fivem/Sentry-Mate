@@ -108,11 +108,17 @@ pub fn node(script: &Path) -> tokio::process::Command {
     c
 }
 
-/// Whether `node` and Playwright are there (checked before the run starts: without them the browser watcher and the
-/// page-load probe would measure nothing).
+/// The check's script: Playwright loaded and its Chromium started and closed (the module alone passes on a host whose
+/// browsers were never installed, and every launch in the run would fail).
+const CHECK: &str = "require('playwright').chromium.launch()\n  .then((b) => b.close())\n  .then(() => \
+                     process.stdout.write('ok'), (e) => { process.stderr.write(String((e && e.message) || e)); \
+                     process.exit(1); });\n";
+
+/// Whether `node`, Playwright and its Chromium are there (checked before the run starts: without them the browser
+/// watcher and the page-load probe would measure nothing).
 pub async fn check(dir: &Path) -> Res<()> {
     let script = dir.join("browser-check.js");
-    std::fs::write(&script, "require('playwright'); process.stdout.write('ok');\n").map_err(|e| e.to_string())?;
+    std::fs::write(&script, CHECK).map_err(|e| e.to_string())?;
     let out = node(&script).stdin(Stdio::null()).kill_on_drop(true).output();
     let out = tokio::time::timeout(Duration::from_secs(60), out)
         .await
@@ -123,7 +129,7 @@ pub async fn check(dir: &Path) -> Res<()> {
         Ok(())
     } else {
         Err(format!(
-            "node could not load Playwright ({}): {}",
+            "node could not load Playwright or start its Chromium ({}): {}",
             out.status,
             String::from_utf8_lossy(&out.stderr).lines().take(3).collect::<Vec<_>>().join(" ")
         ))
@@ -314,6 +320,13 @@ mod tests {
             parse(r#"{"car":"c1","drawn_ms":5,"smo_at_ms":2.4}"#),
             Line::Drawn { car: "c1".into(), smo_at_ms: 2, drawn_ms: 5 }
         );
+    }
+
+    #[test]
+    fn the_check_starts_chromium_not_only_loads_playwright() {
+        assert!(CHECK.contains("require('playwright').chromium.launch()"));
+        assert!(CHECK.contains("b.close()") && CHECK.contains("process.exit(1)"));
+        assert!(CHECK.find("b.close()") < CHECK.find("write('ok')"), "ok only once Chromium closed");
     }
 
     #[test]
