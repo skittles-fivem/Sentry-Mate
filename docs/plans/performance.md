@@ -883,10 +883,14 @@ values turned into the messages to send, as the publisher does for every `now` t
 
 | | |
 |---|---:|
-| the first time on a connection | 84 Home Assistant discovery configs and 23 values, 41.8 kB |
-| a sample with nothing new | 2.4 µs, no message |
-| a sample with the charge level and the time new | 2.8 µs, 2 messages |
-| a renamed car (every discovery config again) | 301 µs |
+| the first time on a connection | 95 Home Assistant discovery configs and 25 values, 55.0 kB |
+| a sample with nothing new | 1.9 µs, no message |
+| a sample with the charge level and the time new | 2.1 µs, 2 messages |
+| a renamed car (every discovery config again) | 232 µs |
+
+Measured again with the parking brake, battery heating, energy to finish charging, battery capacity, the two
+recommended tyre pressures and the speed limit added (93 entities, so 95 configs a car, up from 88). The test car
+sends none of the seven, so the values stay 25; a car that sends all of them adds 7 short values.
 
 Nothing needed changing: values are sent only when their text changed, the discovery configs only when the car's
 name or model did (or on a new connection), and a car's values waiting to be sent replace each other, so a burst of

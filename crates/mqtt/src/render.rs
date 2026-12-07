@@ -208,6 +208,20 @@ pub enum Field {
     RouteMinutes,
     /// The traffic delay on the route, minutes.
     RouteTrafficDelay,
+    /// The electric parking brake engaged (the rear calipers' own state), apart from the gear.
+    ParkingBrake,
+    /// The car heating its battery.
+    BatteryHeating,
+    /// The energy the pack still takes to reach the charge limit, kWh; only while charging.
+    EnergyToCharge,
+    /// The pack's nominal full energy, kWh, as the Service mode's health test measures it.
+    BatteryCapacity,
+    /// The car's recommended (cold) tyre pressure, front axle.
+    TirePressureFrontRecommended,
+    /// The car's recommended (cold) tyre pressure, rear axle.
+    TirePressureRearRecommended,
+    /// The speed limit the car knows for the road it is on.
+    SpeedLimit,
     /// Since when the car is in its state (ISO 8601, UTC).
     Since,
     /// The trim, as Car settings shows it.
@@ -225,7 +239,7 @@ pub enum Field {
 }
 
 impl Field {
-    pub const COUNT: usize = 89;
+    pub const COUNT: usize = 96;
     pub const ALL: [Field; Field::COUNT] = [
         Field::State,
         Field::Driving,
@@ -308,6 +322,13 @@ impl Field {
         Field::RouteDistance,
         Field::RouteMinutes,
         Field::RouteTrafficDelay,
+        Field::ParkingBrake,
+        Field::BatteryHeating,
+        Field::EnergyToCharge,
+        Field::BatteryCapacity,
+        Field::TirePressureFrontRecommended,
+        Field::TirePressureRearRecommended,
+        Field::SpeedLimit,
         Field::Since,
         Field::Trim,
         Field::Healthy,
@@ -402,6 +423,13 @@ impl Field {
             Field::RouteDistance => "route_distance",
             Field::RouteMinutes => "route_minutes",
             Field::RouteTrafficDelay => "route_traffic_delay",
+            Field::ParkingBrake => "parking_brake",
+            Field::BatteryHeating => "battery_heating",
+            Field::EnergyToCharge => "energy_to_charge",
+            Field::BatteryCapacity => "battery_capacity",
+            Field::TirePressureFrontRecommended => "tire_pressure_front_recommended",
+            Field::TirePressureRearRecommended => "tire_pressure_rear_recommended",
+            Field::SpeedLimit => "speed_limit",
             Field::Since => "since",
             Field::Trim => "trim",
             Field::Healthy => "healthy",
@@ -597,6 +625,18 @@ pub fn field_payload(layout: &Layout, field: Field, now: &Now, place: Option<&st
         Field::RouteDistance => api(&o.route_km, |k| text(Some(u.distance(*k)), 1)),
         Field::RouteMinutes => api(&o.route_min, |m| text(Some(*m), 0)),
         Field::RouteTrafficDelay => api(&o.route_traffic_min, |m| text(Some(*m), 0)),
+        Field::ParkingBrake => x.parking_brake.map(bool_text),
+        Field::BatteryHeating => x.battery_heating_active.map(bool_text),
+        Field::EnergyToCharge => text(x.energy_to_charge_kwh, 2),
+        Field::BatteryCapacity => text(x.full_pack_kwh, 2),
+        // an axle's, not a wheel's: published whether or not the four slots are mapped
+        Field::TirePressureFrontRecommended => {
+            text(x.tire_recommended_front_bar.map(|v| u.pressure(v)), u.pressure_decimals())
+        }
+        Field::TirePressureRearRecommended => {
+            text(x.tire_recommended_rear_bar.map(|v| u.pressure(v)), u.pressure_decimals())
+        }
+        Field::SpeedLimit => text(x.speed_limit_kph.map(|v| u.speed(v)), 0),
         Field::Since => now.since_ms.filter(|t| *t > 0).map(iso_utc),
         Field::Trim => name(&now.trim),
         Field::Healthy => now.healthy.map(bool_text),
@@ -992,6 +1032,40 @@ pub(crate) mod tests {
             now_messages(&l, &parked(7), None).iter().find(|m| m.topic.ends_with("/place")).unwrap().payload,
             ""
         );
+
+        // the values from the car's own messages that came later (made-up readings)
+        let more = [
+            "parking_brake",
+            "battery_heating",
+            "energy_to_charge",
+            "battery_capacity",
+            "tire_pressure_front_recommended",
+            "tire_pressure_rear_recommended",
+            "speed_limit",
+        ];
+        for k in more {
+            assert_eq!(p(k), None, "{k}: not sent by the car, not published");
+        }
+        let mut n = parked(7);
+        let x = &mut n.sample.extra;
+        x.parking_brake = Some(true);
+        x.battery_heating_active = Some(false);
+        x.energy_to_charge_kwh = Some(12.346);
+        x.full_pack_kwh = Some(78.84);
+        x.tire_recommended_front_bar = Some(2.9);
+        x.tire_recommended_rear_bar = Some(3.1);
+        x.speed_limit_kph = Some(80.0);
+        // the recommended pressures are the axles', so an unmapped car still has them
+        x.tires_mapped = Some(false);
+        let msgs = now_messages(&l, &n, None);
+        let got: Vec<_> = more.iter().map(|k| payload(&msgs, k)).collect();
+        let want = ["true", "false", "12.35", "78.84", "2.9", "3.1", "80"];
+        assert_eq!(got, want.map(|w| Some(w.to_string())));
+        let us = Units { distance: DistanceUnit::Mi, temperature: TemperatureUnit::F, pressure: PressureUnit::Psi };
+        let msgs = now_messages(&layout(false, us), &n, None);
+        let got: Vec<_> = more[4..].iter().map(|k| payload(&msgs, k)).collect();
+        assert_eq!(got, [Some("42.1".into()), Some("45".into()), Some("50".into())], "psi and mph");
+        assert_eq!(payload(&msgs, "battery_capacity").as_deref(), Some("78.84"), "kWh in any units");
     }
 
     #[test]

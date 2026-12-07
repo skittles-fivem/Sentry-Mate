@@ -216,6 +216,20 @@ const ENTITIES: &[Entity] = &[
     sensor(Field::RouteDistance, "Route distance", "distance", Unit::Distance).digits(0),
     sensor(Field::RouteMinutes, "Route time left", "duration", Unit::Minutes).digits(0),
     sensor(Field::RouteTrafficDelay, "Route traffic delay", "duration", Unit::Minutes).digits(0),
+    flag(Field::ParkingBrake, "Parking brake", "mdi:car-brake-parking"),
+    flag(Field::BatteryHeating, "Battery heating", "mdi:heat-wave"),
+    sensor(Field::EnergyToCharge, "Energy to finish charging", "energy_storage", Unit::Energy).digits(1),
+    Entity { diagnostic: true, ..sensor(Field::BatteryCapacity, "Battery capacity", "energy_storage", Unit::Energy) }
+        .digits(1),
+    Entity {
+        diagnostic: true,
+        ..sensor(Field::TirePressureFrontRecommended, "Recommended front tire pressure", "pressure", Unit::Pressure)
+    },
+    Entity {
+        diagnostic: true,
+        ..sensor(Field::TirePressureRearRecommended, "Recommended rear tire pressure", "pressure", Unit::Pressure)
+    },
+    sensor(Field::SpeedLimit, "Speed limit", "speed", Unit::Speed).digits(0),
     Entity {
         device_class: Some("timestamp"),
         state_class: None,
@@ -477,6 +491,17 @@ mod tests {
         for f in [Field::Locked, Field::Driving, Field::SentryMode, Field::TireLow] {
             assert!(takes_none(f), "{f:?}");
         }
+        for f in [
+            Field::ParkingBrake,
+            Field::BatteryHeating,
+            Field::EnergyToCharge,
+            Field::BatteryCapacity,
+            Field::TirePressureFrontRecommended,
+            Field::TirePressureRearRecommended,
+            Field::SpeedLimit,
+        ] {
+            assert!(takes_none(f), "{f:?}");
+        }
         // text, enum and timestamp sensors, and the position topics (no entity of their own, or the tracker's)
         for f in [Field::Place, Field::RouteDestination, Field::Version, Field::SunroofState, Field::Trim] {
             assert!(!takes_none(f), "{f:?}");
@@ -563,6 +588,82 @@ mod tests {
         // every value topic but the positions has an entity
         let covered: HashSet<_> = ENTITIES.iter().map(|e| e.field).collect();
         assert!(Field::ALL.iter().all(|f| f.is_location() || covered.contains(f)));
+    }
+
+    /// How many configs a car has, and that every value topic is in `Field::ALL` at its own place.
+    #[test]
+    fn counts_per_car() {
+        assert_eq!(Field::COUNT, 96);
+        assert!(Field::ALL.iter().enumerate().all(|(i, f)| f.index() == i), "ALL is in the enum's order");
+        // every value topic but the three position ones has an entity; with the tracker and the event, 95 configs
+        assert_eq!(ENTITIES.len(), 93);
+        for l in [layout(true, Units::default()), layout(false, Units::default())] {
+            assert_eq!(configs(&l, 7, &info()).len(), 95);
+            assert_eq!(removals(&l, 7).len(), 95);
+            assert_eq!(crate::render::clear_messages(&l, 7).len(), Field::COUNT);
+        }
+    }
+
+    /// The entities from the car's own messages added later: what each one is in Home Assistant.
+    #[test]
+    fn brake_heating_charge_capacity_pressures_and_limit() {
+        let us = Units { distance: DistanceUnit::Mi, temperature: TemperatureUnit::F, pressure: PressureUnit::Psi };
+        for (units, pressure, speed, tire) in [(Units::default(), "bar", "km/h", 2), (us, "psi", "mph", 1)] {
+            let msgs = configs(&layout(false, units), 7, &info());
+            let get = |component: &str, key: &str| {
+                json_of(find(&msgs, &format!("homeassistant/{component}/sentry-mate_c7/{key}/config")))
+            };
+            let brake = get("binary_sensor", "parking_brake");
+            assert_eq!(
+                (brake["name"].as_str(), brake["icon"].as_str()),
+                (Some("Parking brake"), Some("mdi:car-brake-parking"))
+            );
+            assert!(brake.get("device_class").is_none() && brake.get("entity_category").is_none());
+            assert_eq!(brake["default_entity_id"], "binary_sensor.sentry_mate_c7_parking_brake");
+            let heating = get("binary_sensor", "battery_heating");
+            assert_eq!(
+                (heating["name"].as_str(), heating["icon"].as_str()),
+                (Some("Battery heating"), Some("mdi:heat-wave"))
+            );
+            assert!(heating.get("device_class").is_none());
+            for (key, name, diagnostic) in [
+                ("energy_to_charge", "Energy to finish charging", false),
+                ("battery_capacity", "Battery capacity", true),
+            ] {
+                let e = get("sensor", key);
+                assert_eq!(e["name"], name);
+                assert_eq!(
+                    (e["device_class"].as_str(), e["state_class"].as_str()),
+                    (Some("energy_storage"), Some("measurement"))
+                );
+                assert_eq!(
+                    (e["unit_of_measurement"].as_str(), e["suggested_display_precision"].as_u64()),
+                    (Some("kWh"), Some(1))
+                );
+                assert_eq!(e.get("entity_category").is_some(), diagnostic, "{key}");
+            }
+            for (key, name) in [
+                ("tire_pressure_front_recommended", "Recommended front tire pressure"),
+                ("tire_pressure_rear_recommended", "Recommended rear tire pressure"),
+            ] {
+                let e = get("sensor", key);
+                assert_eq!(e["name"], name);
+                assert_eq!(
+                    (e["device_class"].as_str(), e["state_class"].as_str()),
+                    (Some("pressure"), Some("measurement"))
+                );
+                assert_eq!(e["unit_of_measurement"], pressure);
+                assert_eq!(e["suggested_display_precision"], tire);
+                assert_eq!(e["entity_category"], "diagnostic");
+            }
+            let limit = get("sensor", "speed_limit");
+            assert_eq!((limit["name"].as_str(), limit["device_class"].as_str()), (Some("Speed limit"), Some("speed")));
+            assert_eq!(
+                (limit["unit_of_measurement"].as_str(), limit["suggested_display_precision"].as_u64()),
+                (Some(speed), Some(0))
+            );
+            assert!(limit.get("entity_category").is_none());
+        }
     }
 
     #[test]
