@@ -779,6 +779,7 @@ async fn an_admin_of_some_cars_sees_only_their_cars_tesla_accounts_and_vehicles(
         }
     }
     assert!(live["readings_evicted_unused"].is_u64() && live["logs_untimed"].is_u64(), "{h}");
+    assert!(live["items_batched"].is_u64(), "{h}");
     // (and for the account that does not see every car, none of it: `engine.live` and `engine.lanes` null whole)
     assert_eq!((hj["engine"]["live"].clone(), hj["engine"]["lanes"].clone()), (Value::Null, Value::Null), "{hj}");
     assert!(h["engine"]["forward"]["lagged"].is_u64() && h["engine"]["forward"]["missed_events"].is_u64(), "{h}");

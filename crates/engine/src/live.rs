@@ -566,6 +566,43 @@ impl Told {
     }
 }
 
+/// The samples of the pieces of the same input waiting right behind `first` (taken off the car's queue), to merge
+/// with it in one: up to [`API_SAMPLES`] in all, and never past a piece of another input or another kind (those keep
+/// their places between the pieces before and after them). The same as merging each piece in turn: the merge takes
+/// each value from the newest second that has it, and of the same input and second the one that came last
+/// ([`crate::rank::takes`]), so the pieces' samples in time order, those of one second in the order they came
+/// ([`joined`]), leave each value as the merges one after another would.
+fn points_behind(items: &mut VecDeque<Item>, first: &Item) -> Vec<Vec<Sample>> {
+    let Item::Points { input, car, samples } = first else { return Vec::new() };
+    let mut n = samples.len();
+    let mut more = Vec::new();
+    loop {
+        match items.front() {
+            Some(Item::Points { input: i, car: c, samples: s })
+                if i == input && c == car && n + s.len() <= API_SAMPLES =>
+            {
+                n += s.len();
+            }
+            _ => return more,
+        }
+        if let Some(Item::Points { samples, .. }) = items.pop_front() {
+            more.push(samples);
+        }
+    }
+}
+
+/// Pieces of one input's samples as one merge takes them ([`points_behind`]): each piece's seconds as its own merge
+/// would have them ([`crate::tesla_in::normalized`]: one sample a second, the piece's last of it), then all in time
+/// order, those of the same second in the order the pieces came. Pieces are never made one sample a second together:
+/// an input that sends one value at a time (local TeslaMate) has two values of one second in two pieces, and both
+/// stay.
+fn joined(parts: Vec<Vec<Sample>>) -> Vec<Sample> {
+    let mut out: Vec<Sample> = parts.into_iter().flat_map(crate::tesla_in::normalized).collect();
+    // (a stable sort: of one second, the piece that came later after the one before)
+    out.sort_by_key(|s| s.t_ms);
+    out
+}
+
 #[derive(Default)]
 struct Queue {
     /// The newest log told of each CAN key, not given to its car yet, in the order the keys came.
@@ -667,6 +704,9 @@ pub struct LiveStats {
     /// Inputs' value sets passed over in the queue: a newer set of the same input waiting made their merge no
     /// difference ([`queue_item`]).
     pub items_passed_over: u64,
+    /// Inputs' pieces of samples merged in one with the piece of the same input waiting right before them, each
+    /// piece joined counted ([`points_behind`]): one merge (one write of the Now's times, one of the Now) for them all.
+    pub items_batched: u64,
     /// Pieces of data whose work failed or panicked (the fast path goes on with the next).
     pub failed: u64,
     /// From a log's arrival to its Now on the live stream (ms): the last, and the most since the server started. Timed
@@ -1976,7 +2016,9 @@ impl Engine {
         Ok(())
     }
 
-    fn live_item(&self, item: Item) -> Result<()> {
+    /// Merges a piece of an input's data into its car's Now, with `more`: the samples of the pieces of the same input
+    /// waiting right behind a piece of samples, merged with it in one ([`points_behind`]).
+    fn live_item(&self, item: Item, more: Vec<Vec<Sample>>) -> Result<()> {
         let began = crate::now_ms();
         let car = match item {
             Item::Points { input, car, samples } => {
@@ -1985,12 +2027,15 @@ impl Engine {
                     self.inner.live.forget_car(car);
                     return Ok(());
                 }
-                let samples = crate::tesla_in::normalized(samples);
+                let batched = more.len() as u64;
+                let samples = joined(std::iter::once(samples).chain(more).collect());
                 if samples.is_empty() {
                     return Ok(());
                 }
                 self.note_now_live(car, &samples, input)?;
                 self.inner.live.note_arrived(car, input, began);
+                // (each piece joined sent on with the first: [`LiveStats::sent`] counts pieces)
+                lock(&self.inner.live.stats).sent += batched;
                 car
             }
             Item::OffCan { input, car, at_ms, values } => {
@@ -2220,7 +2265,8 @@ fn wait_for_more<'a>(
 }
 
 /// Merges one car's data waiting into its Now, one piece at a time in the order it came (its newest log of each key
-/// first), and asks for its Now to be sent after each. Once none waits it waits [`LINGER`] for more, holding neither
+/// first; an input's pieces of samples waiting one right behind another in one merge, [`points_behind`]), and asks
+/// for its Now to be sent after each. Once none waits it waits [`LINGER`] for more, holding neither
 /// the engine nor a writer's place, then goes; the engine stopping, what waits is let go (counted done) and it goes.
 fn car_merges(weak: &Weak<Inner>, queue: &Mutex<Queue>, stopping: &AtomicBool, car: CarId, linger: Duration) {
     // (should the thread end by a panic all the same, the car's next piece of data starts another)
@@ -2237,7 +2283,8 @@ fn car_merges(weak: &Weak<Inner>, queue: &Mutex<Queue>, stopping: &AtomicBool, c
     }
     let _merging = Merging(queue, car);
     loop {
-        let ((log, item), began) = {
+        // (`pieces`: how many pieces of data the merge takes, each counted done once it ends)
+        let ((log, item), began, pieces) = {
             let mut g = lock(queue);
             let idle_until = Instant::now() + linger;
             loop {
@@ -2256,15 +2303,19 @@ fn car_merges(weak: &Weak<Inner>, queue: &Mutex<Queue>, stopping: &AtomicBool, c
                     mark.merge_started = Some(Instant::now());
                     Some((Some((name, mark)), None))
                 } else {
-                    c.items.pop_front().map(|item| (None, Some(item)))
+                    c.items.pop_front().map(|item| {
+                        let more = points_behind(&mut c.items, &item);
+                        (None, Some((item, more)))
+                    })
                 };
                 if let Some(next) = next {
                     let began = crate::now_ms();
                     c.merge_since = Some(began);
+                    let pieces = next.1.as_ref().map_or(1, |(_, more)| 1 + more.len());
                     if next.1.is_some() {
-                        q.items = q.items.saturating_sub(1);
+                        q.items = q.items.saturating_sub(pieces);
                     }
-                    break (next, began);
+                    break (next, began, pieces as u64);
                 }
                 if Instant::now() >= idle_until {
                     // (let go under this one hold of the queue: a piece after it starts another thread)
@@ -2281,7 +2332,7 @@ fn car_merges(weak: &Weak<Inner>, queue: &Mutex<Queue>, stopping: &AtomicBool, c
         let e = Engine { inner, view_zone: None };
         // (it writes the car's Now: none once the engine is stopping, and a stop waits for the piece under way)
         let Some(writer) = e.writer() else {
-            e.inner.outstanding.fetch_sub(1, Ordering::SeqCst);
+            e.inner.outstanding.fetch_sub(pieces, Ordering::SeqCst);
             e.live_car_let_go(car);
             return;
         };
@@ -2291,7 +2342,7 @@ fn car_merges(weak: &Weak<Inner>, queue: &Mutex<Queue>, stopping: &AtomicBool, c
             // (its reads of the car's store wait for long work only so long: [`Engine::live_read`])
             live_reads(|| match (log, item) {
                 (Some((name, mark)), _) => e.live_log(car, &name, mark),
-                (None, Some(item)) => e.live_item(item),
+                (None, Some((item, more))) => e.live_item(item, more),
                 (None, None) => Ok(()),
             })
             .0
@@ -2302,6 +2353,7 @@ fn car_merges(weak: &Weak<Inner>, queue: &Mutex<Queue>, stopping: &AtomicBool, c
         {
             let mut s = lock(&e.inner.live.stats);
             s.max_merge_ms = s.max_merge_ms.max(took);
+            s.items_batched += pieces - 1;
             if let Some(us) = cpu {
                 s.turn_cpu_us.merge.add(us);
             }
@@ -2310,7 +2362,7 @@ fn car_merges(weak: &Weak<Inner>, queue: &Mutex<Queue>, stopping: &AtomicBool, c
         if let Some(c) = lock(queue).cars.get_mut(&car) {
             c.merge_since = None;
         }
-        e.inner.outstanding.fetch_sub(1, Ordering::SeqCst);
+        e.inner.outstanding.fetch_sub(pieces, Ordering::SeqCst);
         drop(writer);
     }
 }
@@ -2659,6 +2711,9 @@ mod tests {
         let t = crate::now_ms() / 1_000 * 1_000 - 5_000;
         e.inner.live.panic_next.store(1, Ordering::SeqCst);
         e.live_points(Input::TeslaApi, car, &[reading(t - 1_000, 1.0)]);
+        // (the next piece after that one's work ended: pieces of one input waiting one behind another are merged in
+        // one, [`points_behind`], and fail together)
+        assert!(drained(&e));
         e.live_points(Input::TeslaApi, car, &[reading(t, 2.0)]);
         assert!(drained(&e), "the fast path stopped: {} pieces wait", e.inner.outstanding.load(Ordering::SeqCst));
         // the thread counts its last piece done before it finds the queue empty and lets go of it: a moment later
@@ -2684,16 +2739,116 @@ mod tests {
             // the car's Now held (its merge waits): the data piles up
             let l = e.now_lock(car);
             let _held = lock(&l);
-            for i in 0..n {
+            // (the first piece taken by the car's merge, waiting for the Now, before the rest come)
+            e.live_points(Input::TeslaApi, car, &[reading(t, 0.0)]);
+            merge_waits(&e, car);
+            for i in 1..n {
                 e.live_points(Input::TeslaApi, car, &[reading(t + i * 1_000, i as f64)]);
             }
             assert!(lock(&e.inner.live.queue).items <= ITEMS_KEPT);
             assert!(e.inner.outstanding.load(Ordering::SeqCst) <= ITEMS_KEPT as u64 + 1);
-            assert!(e.live_stats().items_dropped >= 49, "{:?}", e.live_stats());
+            assert_eq!(e.live_stats().items_dropped, n - 1 - ITEMS_KEPT as u64, "{:?}", e.live_stats());
         }
         assert!(drained(&e));
         // the newest data is kept
         assert_eq!(now_at(&e, car), Some(t + (n - 1) * 1_000));
+        // and each piece was merged on its own, joined to the piece before it, or left to the pipeline: the pieces
+        // kept waiting are joined (one input's), never dropped for it
+        let s = e.live_stats();
+        assert_eq!(s.merge.now_times.n + s.items_batched + s.items_dropped, n, "{s:?}");
+        assert_eq!((s.merge.now_times.n, s.items_batched), (2, ITEMS_KEPT as u64 - 1), "{s:?}");
+    }
+
+    /// Waits until the car's merge waits for its held Now lock (it took the piece first queued off the queue).
+    fn merge_waits(e: &Engine, car: CarId) {
+        assert!(within(std::time::Duration::from_secs(20), || e.inner.live.is_busy(car)), "no merge waits");
+    }
+
+    /// An input's pieces of samples waiting one behind another are merged once: one write of the Now's times and one
+    /// Now, holding each newest value, as merging each in turn would (two values of one second in two pieces both
+    /// kept, as local TeslaMate sends them).
+    #[test]
+    fn points_waiting_of_one_input_merge_once() {
+        let (_dir, e, car) = kit();
+        let t = crate::now_ms() / 1_000 * 1_000 - 600_000;
+        {
+            let l = e.now_lock(car);
+            let _held = lock(&l);
+            // (a first piece taken by the car's merge, waiting for the Now: the rest wait behind it)
+            e.live_points(Input::TeslaApi, car, &[reading(t, 0.0)]);
+            merge_waits(&e, car);
+            for i in 1..=4 {
+                e.live_points(Input::TeslaApi, car, &[reading(t + i * 1_000, i as f64)]);
+            }
+            let inside = Sample { t_ms: t + 4_000, inside_temp_c: Some(20.0), ..Sample::default() };
+            e.live_points(Input::TeslaApi, car, &[inside]);
+            assert_eq!(lock(&e.inner.live.queue).items, 5);
+        }
+        assert!(drained(&e));
+        let s = e.live_stats();
+        // (the first piece's merge, then one for the five behind it)
+        assert_eq!((s.merge.now_times.n, s.merge.set_now.n, s.items_batched), (2, 2, 4), "{s:?}");
+        assert_eq!(s.sent, 6, "{s:?}");
+        let now = e.db().entry(car).unwrap().unwrap().summary.now.unwrap();
+        assert_eq!(now.at_ms, t + 4_000);
+        assert_eq!((now.sample.outside_temp_c, now.sample.inside_temp_c), (Some(4.0), Some(20.0)));
+        assert_eq!(e.inner.outstanding.load(Ordering::SeqCst), 0);
+    }
+
+    /// Pieces of different inputs are never joined, even waiting one behind another: only a run of one input's is.
+    #[test]
+    fn points_waiting_of_mixed_inputs_are_not_joined() {
+        use Input::{TeslaApi as T, TeslafiApi as F};
+        let (_dir, e, car) = kit();
+        let t = crate::now_ms() / 1_000 * 1_000 - 600_000;
+        {
+            let l = e.now_lock(car);
+            let _held = lock(&l);
+            e.live_points(T, car, &[reading(t, 0.0)]);
+            merge_waits(&e, car);
+            for (i, input) in [T, F, T, F, F].into_iter().enumerate() {
+                e.live_points(input, car, &[reading(t + (i as u64 + 1) * 1_000, i as f64 + 1.0)]);
+            }
+        }
+        assert!(drained(&e));
+        let s = e.live_stats();
+        // (the first piece; T, F, T each alone; the two of F last joined)
+        assert_eq!((s.merge.now_times.n, s.items_batched), (5, 1), "{s:?}");
+        assert_eq!(now_at(&e, car), Some(t + 5_000));
+    }
+
+    /// The pieces joined stop at another input's, another kind of piece, and [`API_SAMPLES`] in all; each piece's
+    /// own seconds stay as its merge alone would have them.
+    #[test]
+    fn points_behind_stop_at_another_input_or_kind_and_at_api_samples() {
+        use Input::{TeslaApi as T, TeslafiApi as F};
+        let piece = |input, t: u64, n: usize| Item::Points {
+            input,
+            car: 1,
+            samples: (0..n as u64).map(|k| reading(t + k * 1_000, 1.0)).collect(),
+        };
+        let mut q: VecDeque<Item> =
+            [piece(T, 1_000, 1), piece(T, 2_000, 1), piece(F, 3_000, 1), piece(T, 4_000, 1)].into();
+        let first = q.pop_front().unwrap();
+        assert_eq!(points_behind(&mut q, &first).len(), 1);
+        assert_eq!(queued(&q), vec![('p', F, 3_000), ('p', T, 4_000)]);
+        let mut q: VecDeque<Item> = [piece(T, 1_000, 1), off(T, 1, 5, None, true), piece(T, 2_000, 1)].into();
+        let first = q.pop_front().unwrap();
+        assert!(points_behind(&mut q, &first).is_empty());
+        assert_eq!(q.len(), 2);
+        let half = API_SAMPLES / 2;
+        let mut q: VecDeque<Item> = [piece(T, 0, half), piece(T, 1_000_000, half), piece(T, 2_000_000, 1)].into();
+        let first = q.pop_front().unwrap();
+        let more = points_behind(&mut q, &first);
+        assert_eq!((more.len(), q.len()), (1, 1));
+        let Item::Points { samples, .. } = first else { unreachable!() };
+        assert_eq!(joined(std::iter::once(samples).chain(more).collect()).len(), API_SAMPLES);
+        // (one piece's two samples of one second are one, the later; two pieces' are both kept, in the order they came)
+        let a = vec![reading(5_000, 1.0), reading(5_400, 2.0)];
+        let b = vec![Sample { t_ms: 5_200, inside_temp_c: Some(20.0), ..Sample::default() }];
+        let j = joined(vec![a, b]);
+        assert_eq!(j.len(), 2);
+        assert_eq!((j[0].outside_temp_c, j[1].inside_temp_c, j[1].t_ms), (Some(2.0), Some(20.0), 5_000));
     }
 
     /// A second car of the kit's engine.
