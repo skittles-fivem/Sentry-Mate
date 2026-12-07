@@ -37,9 +37,10 @@
 //! - the lists probe times the list of cars (`/api/v1/cars?limit=50`) and the attention list every 10 s from an
 //!   address of its own, from the history's settle on (see `lists`): each minute's p50, p99 and max in `summary.log`;
 //! - the page-load probe (unless `--no-browser`) signs in on the sign-in page of a fresh browser every minute, from an
-//!   address of its own and from the history's settle on, and times the cold load of the All cars page, a car's
-//!   Overview and its Drives page until each is drawn (see `pageload`): each minute's p50, p99 and max in
-//!   `summary.log`.
+//!   address of its own and from the history's settle on (reported apart), and times the cold load of the All cars
+//!   page, a click on from there to a car's Overview, and the cold load of a car's Overview and its Drives page until
+//!   each is drawn, each cold load in a fresh context with the session's cookie only (see `pageload`): each minute's
+//!   p50, p99 and max in `summary.log`.
 //!
 //! A summary is printed every minute; `report.json` is written at the end. The exit code is 1 when a stall counts
 //! (one a restart does not excuse: see `state::Stall::excused`), 3 when a check failed (a car with fewer than
@@ -199,8 +200,9 @@ struct Opts {
     /// Cars whose Overview the browser has open (the first ones, at any number of cars).
     #[arg(long, default_value_t = 4)]
     browser_cars: u32,
-    /// A cold page load (or sign-in) of the page-load probe slower than this fails the run (exit 3), as does one that
-    /// failed or timed out (60 s), outside a restart's window or a host freeze.
+    /// A page load (or sign-in) of the page-load probe in the measured run slower than this fails the run (exit 3), as
+    /// does one that failed or timed out (60 s), outside a restart's window or a host freeze (the settle's are
+    /// reported apart and fail nothing).
     #[arg(long, default_value_t = 5000)]
     max_page_load_ms: u64,
     /// The server's RUST_LOG.
@@ -516,6 +518,7 @@ async fn run(o: Opts) -> Res<u8> {
             dir: out.clone(),
             summary: out.join("summary.log"),
             max_ms: o.max_page_load_ms,
+            live_from: live_from.clone(),
         };
         tasks.spawn(pageload::run(probe, s.clone(), stop.clone()));
     }
@@ -1012,10 +1015,20 @@ fn final_report(
         // a list of the cars or the attention list slow (over 2 s), unanswered or failed outside a restart's window
         let (lists, lists_failed) = lists::report(&sh.lists, &sh.restarts, &sh.freezes, &rules);
         failures.extend(lists_failed);
-        // a cold page load slow (over --max-page-load-ms), failed or timed out outside a restart's window, or none made
-        let (page_load, page_load_failed) =
-            pageload::report(&sh.page_loads, &sh.restarts, &sh.freezes, &rules, o.max_page_load_ms, o.browsing());
+        // a cold page load of the measured run slow (over --max-page-load-ms), failed or timed out outside a restart's
+        // window, or none made in it (the settle's are reported apart)
+        let (mut page_load, page_load_failed) = pageload::report(
+            &sh.page_loads,
+            &sh.restarts,
+            &sh.freezes,
+            &rules,
+            o.max_page_load_ms,
+            o.browsing(),
+            o.browsing() && o.minutes >= 5,
+        );
         failures.extend(page_load_failed);
+        page_load["after_drawn"] = json!({ "n": sh.page_load_after_n, "first": sh.page_load_after });
+        page_load["sign_out_failed"] = json!(sh.page_load_sign_out_failed);
         if o.browsing() && o.browser_cars > 0 && o.minutes >= 5 && page_all.is_empty() {
             // (a run that measured no page drawing says so: one once went by with `page_ms` n 0 and passed)
             failures.push(
@@ -1077,6 +1090,8 @@ fn final_report(
             "out": out.display().to_string(),
             "certificate_sha256": fp,
             "options": format!("{o:?}"),
+            // (the browser is on unless --no-browser: the options' `browser` is only the old opt-in's flag)
+            "browsing": o.browsing(),
             "stalls": stalls,
             "cars": per_car,
             "actions": actions,

@@ -296,27 +296,41 @@ its own page), then:
   path and by minute; `summary.lists_ms`). A read over 2 s, unanswered or not `2xx` fails the run (exit 3) unless it
   overlapped a restart's window (from its start until `--restart-grace-secs` after the server listened again) or a
   host freeze.
-- the page-load probe (on unless `--no-browser`) times cold page loads as a person who just opened the site sees
-  them, every 60 s from the history's settle on (started before the run waits for it, ended and joined before the
-  server's last stop). Each round a fresh browser context (no cache, no cookies, service workers blocked, so no kept
-  answers) signs in on the real sign-in page as the run's admin, then opens in turn, each as a whole page load: the
-  All cars page (`/`), one car's Overview (`/cars/<car>`) and that car's Drives page (`/cars/<car>/drives`), the car
-  taken in turn from the run's cars. Its connections come through a relay from an address of its own (127.0.0.4, at
-  most 16 at once, under the server's 32). A page counts as **drawn** once `<html data-ready>` is its page id
-  (`fleet`, `car`, `drives`): the router sets it once the page called `ctx.ready()` after its first render with data
-  (All cars: the fleet summary, the attention list and the car list's first page; Overview: the car's Now and
-  settings, the period's charts and today; Drives: its list) and the fonts it uses are in; the Overview's map, set up
-  after that once in view, is not waited for. A page that says `error:<id>` or `sign-in` instead, or throws, is a
-  failed load. Sign-in is timed from the navigation to `/sign-in` until the app left it signed in (the form drawn,
-  filled and sent). Each is timed from its navigation's start, at most 60 s. Each minute's p50, p99 and max per page
-  go to `summary.log` (`page load <minute>: sign_in n ... p50 ... ms p99 ... ms max ... ms, k failed, all_cars ...,
-  overview ..., car_drives ...`) and the whole run's to `report.json`: `page_load` (`max_ms`, `drawn_when` for each
-  page, `pages.<page>` with `n`, `p50`, `p99`, `max`, `failed`, `failed_excused` and the first 100 `failed_counted`
-  loads, and `minutes`) and `summary.page_load_ms` (the `pages`). A load slower than `--max-page-load-ms` (5000),
-  failed or timed out fails the run (exit 3) unless it overlapped a restart's window or a host freeze, as a lists
-  read is excused; so does a run whose probe made no load at all. A round the browser did not finish (it ended, took
-  over 5 minutes or said a line not read) counts each page it did not report as a failed load; a sign-in that failed
-  leaves that round's pages unopened.
+- the page-load probe (on unless `--no-browser`) times page loads as a person who just opened the site sees them,
+  every 60 s from the history's settle on (started before the run waits for it, ended and joined before the server's
+  last stop). Each round signs in on the real sign-in page as the run's admin in a fresh browser context (no cache,
+  no cookies, service workers blocked), going on to a light page (Display and units) once signed in, not to All
+  cars. Then each page opens in a context of its own with only the session's cookie, so every one is fully cold (its
+  code, styles and fonts fetched as well as its reads): the All cars page (`/`), and there a click on to another
+  car's Overview (`overview_in_app`: an in-app step, the code in, the car's reads not), then one car's Overview
+  (`/cars/<car>`) and that car's Drives page (`/cars/<car>/drives`), the cars taken in turn from the run's cars (the
+  in-app step's half the cars on). The round's session is ended at its end (`DELETE /api/v1/session`): the server
+  keeps 50 sessions an account and ends the least recently used one for a new one, which would be the run's own
+  (the captures'); `page_load.sign_out_failed` counts those the server did not end. Its connections come through a
+  relay from an address of its own (127.0.0.4, at most 16 at once, under the server's 32). A page counts as **drawn**
+  once `<html data-ready>` is its page id (`fleet`, `car`, `drives`): the router sets it once the page called
+  `ctx.ready()` after its first render with data (All cars: the fleet summary, the attention list and the car list's
+  first page; Overview: the car's Now and settings, the period's charts and today; Drives: its list) and the fonts it
+  uses are in; the Overview's map, set up after that once in view, is not waited for. A page that says `error:<id>`
+  or `sign-in` instead is a failed load, and so is one drawn with a part it says "could not be loaded", an exception
+  in the page, an `/api/` answer of 400 or more (but a 401 before signing in) or a request of the site that failed
+  (not one cut off) while it is timed: a page draws its error panels and still says it is ready. What goes wrong in
+  the 2 s a page stays open after it was drawn is kept apart (`page_load.after_drawn`: `n` and the first 100) and
+  fails nothing. Sign-in is timed from the navigation to `/sign-in` until the app left it signed in (the form drawn,
+  filled and sent). Each is timed from its navigation's start (the in-app step's from its click), at most 60 s. Each
+  minute's p50, p99 and max per page go to `summary.log` (`page load <minute>: sign_in n ... p50 ... ms p99 ... ms
+  max ... ms, k failed, all_cars ..., overview_in_app ..., overview ..., car_drives ...`; the settle's minutes say
+  `page load <minute> (settle): ...`) and the whole run's to `report.json`: `page_load` (`max_ms`, `drawn_when` for
+  each page, `pages.<page>` of the measured run with `n`, `p50`, `p99`, `max`, `failed`, `failed_excused` and the
+  first 100 `failed_counted` loads, `settle_pages.<page>` of the settle with the first 20 failed as
+  `failed_first`, and `minutes`, each with its `phase`) and `summary.page_load_ms` (the `pages`). A load of the
+  measured run slower than `--max-page-load-ms` (5000), failed or timed out fails the run (exit 3) unless it
+  overlapped a restart's window or a host freeze, as a lists read is excused; so does a run of 5 minutes or more
+  whose probe made no load in its measured run. The settle's loads fail nothing: the history is being digested
+  then. A round the browser did not finish (it ended, took over 7 minutes or said a line not read) counts each page
+  it did not report as a failed load (the next round waits for it: a hung round is a gap of up to 7 minutes with one
+  failed load a page); a sign-in that failed leaves that round's pages unopened. `report.json`'s `browsing` says
+  whether the browser ran (its `options` show `browser`, the old opt-in, false on a default run).
 
 It prints a summary a minute and writes `report.json`; it exits 1 when a car stalled outside a restart's grace
 (`--restart-grace-secs`) and outside a host freeze (a watcher tick over 5 s, with 30 s of lead; see `report.json`'s

@@ -475,6 +475,11 @@ pub struct Shared {
     pub lists: Vec<crate::lists::Probe>,
     /// The page-load probe's timed cold loads ([`crate::pageload`]).
     pub page_loads: Vec<crate::pageload::Load>,
+    /// What went wrong in its pages after they were drawn: how often, and the first ones.
+    pub page_load_after_n: u64,
+    pub page_load_after: Vec<String>,
+    /// Its rounds whose session the server did not end.
+    pub page_load_sign_out_failed: u64,
 }
 
 pub type S = Arc<Mutex<Shared>>;
