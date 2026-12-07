@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import re
 
-from ..errors import ApiError, bad_input, invalid
+from ..errors import ApiError, bad_input, invalid, not_allowed
 from ..live import now_object
 from ..util import h01, iso_utc
 from . import tesla, teslafi, teslamate, wall_connector
@@ -33,7 +33,18 @@ def mqtt_view(m):
     return out
 
 
+# the MQTT link publishes every car (as the server): its settings, a change and a test are for an admin who sees every
+# car only, else an admin of some cars could point the feed at a broker of their own and read the other cars' values
+EVERY_CAR = "Only an admin who sees every car can read, change or test the MQTT link: it publishes every car."
+
+
+def _every_car(req):
+    if not tesla.every_car(req):
+        raise not_allowed(EVERY_CAR)
+
+
 def get_mqtt(req):
+    _every_car(req)
     return mqtt_view(req.store.mqtt)
 
 
@@ -53,6 +64,7 @@ def _check_prefix(v):
 
 
 def put_mqtt(req):
+    _every_car(req)
     st = req.store
     cur = st.mqtt
     body = req.json()
@@ -468,6 +480,7 @@ def preview(req):
 
 
 def test(req):
+    _every_car(req)
     st = req.store
     m = st.mqtt
     body = req.json(required=False)

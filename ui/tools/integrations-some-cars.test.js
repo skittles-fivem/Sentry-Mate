@@ -5,7 +5,8 @@
 // the TeslaMate forms) and no "A new car" in a match picker, with a short sentence saying why; the admin of every car
 // still has all of it. And the Stream Deck section: of a link that reads a car they do not see, an admin of some cars sees
 // their own cars alone, not when it was made, and no New link or Turn off (the server answers 403), with why; and no MQTT
-// publishing figures (delivered, waiting, dropped, the last error: every car's), with why.
+// publishing figures (delivered, waiting, dropped, the last error: every car's), with why. The broker settings (the
+// link publishes every car) are never asked for: the read-only view says why, and offers no change or test.
 // Run: node --test ui/tools/integrations-some-cars.test.js. `PACKS=a,b` runs only those. Skipped when Playwright is
 // not installed.
 'use strict';
@@ -48,11 +49,13 @@ function devServer(pack) {
 async function open(context, url) {
   const page = await context.newPage();
   const errors = [];
+  const asked = [];
   page.on('pageerror', (e) => errors.push(e.message));
+  page.on('request', (r) => asked.push(new URL(r.url()).pathname));
   await page.goto(url);
   await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-integrations', null, { timeout: 30000 });
   await page.waitForSelector('#tesla .ta-body > *', { state: 'attached', timeout: 20000 });
-  return { page, errors };
+  return { page, errors, asked };
 }
 
 /** What a section offers: its buttons, links and select options, and its text. */
@@ -86,7 +89,9 @@ for (const pack of PACKS) {
 
       // the admin of every car: the controls, "A new car", and the activity
       {
-        const { page, errors } = await open(every, `${server.origin}/settings/integrations?tab=details`);
+        const { page, errors, asked } = await open(every, `${server.origin}/settings/integrations?tab=details`);
+        assert.ok(asked.includes('/api/v1/settings/mqtt'), `${pack}: every car: the broker settings are read`);
+        assert.ok(await page.$('#si-broker #si-enabled'), `${pack}: every car: the broker form`);
         const t = await offers(page, 'tesla');
         for (const b of ['Sign in at Tesla', 'Paste a refresh token', 'Pause', 'Replace token', 'Rename', 'Remove', 'Change']) assert.ok(t.buttons.some((x) => x.includes(b)), `${pack}: every car, Tesla: ${b} in ${t.buttons}`);
         assert.ok(t.options.includes('A new car'), `${pack}: every car: A new car`);
@@ -103,8 +108,14 @@ for (const pack of PACKS) {
 
       // an admin of some cars
       {
-        const { page, errors } = await open(some, `${server.origin}/settings/integrations?tab=details`);
+        const { page, errors, asked } = await open(some, `${server.origin}/settings/integrations?tab=details`);
         await page.waitForSelector('#teslamate .ta-body > *', { state: 'attached', timeout: 20000 });
+        // the broker settings are every car's: never asked for (the server would answer 403), read-only with why
+        assert.ok(!asked.includes('/api/v1/settings/mqtt'), `${pack}: some cars: no broker settings request: ${asked}`);
+        const broker = await offers(page, 'si-broker');
+        assert.ok(broker.text.includes('Only an admin who sees every car can change this, because it publishes every car.'), `${pack}: some cars: the broker says why`);
+        assert.ok(!broker.buttons.some((b) => /Save|Test/.test(b)), `${pack}: some cars: no broker change or test: ${broker.buttons}`);
+        assert.equal(await page.$('#si-broker #si-enabled'), null, `${pack}: some cars: no publishing switch`);
         const mine = ['Comet'];
         for (const id of SECTIONS) {
           const o = await offers(page, id);

@@ -273,7 +273,13 @@ fn view(s: &Stored) -> Value {
     })
 }
 
-async fn read(State(app): State<AppState>, _v: Viewer) -> ApiResult<Json<Value>> {
+/// The MQTT link publishes every car, so its settings, a change and a test are for an admin who sees every car only:
+/// an admin of some cars could otherwise point the feed at a broker of their own and read the other cars' values.
+const EVERY_CAR: &str =
+    "Only an admin who sees every car can read, change or test the MQTT link: it publishes every car.";
+
+async fn read(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value>> {
+    v.every_car(EVERY_CAR)?;
     let e = app.service::<Engine>()?;
     let s = app.blocking(move |_| load(&e)).await?;
     Ok(Json(view(&s)))
@@ -516,6 +522,7 @@ fn replaced(cur: &Stored, body: &JsonBody) -> ApiResult<Stored> {
 }
 
 async fn replace(State(app): State<AppState>, v: Viewer, body: JsonBody) -> ApiResult<Json<Value>> {
+    v.every_car(EVERY_CAR)?;
     let e = app.service::<Engine>()?;
     let s = app
         .blocking(move |app| {
@@ -734,6 +741,7 @@ async fn preview(State(app): State<AppState>, v: Viewer, p: Params) -> ApiResult
 // ---- test
 
 async fn test(State(app): State<AppState>, v: Viewer, body: JsonBody) -> ApiResult<Json<Value>> {
+    v.every_car(EVERY_CAR)?;
     if !body.0.is_empty() {
         let mut f = Fields::new();
         for k in body.0.keys() {

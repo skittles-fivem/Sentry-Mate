@@ -49,7 +49,7 @@ async fn bare() -> Seeded {
     seeded_cars(0, |b, _, _| b).await
 }
 
-/// The same; `more` adds services (given the data folder and its vault).
+/// The same; `more` adds services (given the data folder and its vault), or other cars.
 async fn seeded_with(
     more: impl FnOnce(web::Builder, &std::path::Path, &Arc<vault::Vault>) -> web::Builder + Send + 'static,
 ) -> Seeded {
@@ -89,9 +89,9 @@ async fn seeded_cars(
     ingest::server::Identity::load_or_create(&tls, &["sentry-mate.test".to_string()], &v).unwrap();
     let (e2, d2, data2, v2) = (engine.clone(), db.clone(), data.clone(), v.clone());
     let s = TestServer::start_with(move |b| {
-        let b = more(b, &data2, &v2);
-        b.cars(Arc::new(EngineCars(d2)))
-            .service(Arc::new(e2))
+        // the engine's cars, unless `more` names others
+        let b = more(b.cars(Arc::new(EngineCars(d2))), &data2, &v2);
+        b.service(Arc::new(e2))
             .service(Arc::new(Publisher::new()))
             .service(Arc::new(Network { web_port: 10101, upload_port: 10100 }))
             .service(Arc::new(web::resources::notices::Sources {
@@ -540,6 +540,49 @@ async fn mqtt_settings_status_preview_and_test() {
     let a = ok(&mut admin, "/api/v1/audit").await;
     let rows: Vec<&Value> = a["items"].as_array().unwrap().iter().filter(|r| r["target"] == "settings:mqtt").collect();
     assert!(rows.iter().any(|r| r["action"] == "mqtt-tested") && rows.iter().any(|r| r["action"] == "mqtt-changed"));
+}
+
+/// The MQTT link publishes every car: an admin of some cars may not read its settings, change them or test the broker
+/// (else they could point the feed at a broker of their own and read the other cars' values). Nothing is saved and
+/// nothing is recorded for them; the admin of every car still has all three.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_an_admin_who_sees_every_car_reads_changes_or_tests_the_mqtt_link() {
+    // two cars the accounts may name, with no logs to decode
+    let t = seeded_cars(0, |b, _, _| b.cars(Arc::new(web::FixedCars([1, 2].into_iter().collect())))).await;
+    let mut admin = t.s.admin().await;
+    let mut some = t.s.admin_of(&mut admin, &[2]).await;
+    let before = ok(&mut admin, "/api/v1/settings/mqtt").await;
+    let v = before["version"].as_u64().unwrap();
+    let audit = |a: &Value| a["items"].as_array().unwrap().iter().filter(|r| r["target"] == "settings:mqtt").count();
+    let rows = audit(&ok(&mut admin, "/api/v1/audit?limit=500").await);
+
+    let r = some.get("/api/v1/settings/mqtt").await;
+    assert_eq!((r.status, r.code().as_deref()), (403, Some("not_allowed")), "{}", r.text());
+    assert!(r.text().contains("every car"), "{}", r.text());
+    assert!(!r.text().contains("broker.example"), "{}", r.text());
+    let mut b = mqtt_body(v);
+    b["host"] = json!("broker2.example");
+    let r = some.put("/api/v1/settings/mqtt", b).await;
+    assert_eq!((r.status, r.code().as_deref()), (403, Some("not_allowed")), "{}", r.text());
+    let r = some.post("/api/v1/settings/mqtt/test", json!({})).await;
+    assert_eq!((r.status, r.code().as_deref()), (403, Some("not_allowed")), "{}", r.text());
+    // nothing saved, nothing recorded
+    assert_eq!(ok(&mut admin, "/api/v1/settings/mqtt").await, before);
+    assert_eq!(audit(&ok(&mut admin, "/api/v1/audit?limit=500").await), rows);
+    // what anyone may read stays theirs: the status (without the publisher's figures)
+    let st = ok(&mut some, "/api/v1/settings/mqtt/status").await;
+    assert_eq!(st["delivered"], Value::Null);
+
+    // the admin of every car: all three (the test before a host is saved, so it goes nowhere)
+    let r = admin.post("/api/v1/settings/mqtt/test", json!({})).await;
+    assert_eq!((r.status, r.json()["error"].clone()), (200, json!("no_host")), "{}", r.text());
+    let r = admin.put("/api/v1/settings/mqtt", mqtt_body(v)).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(ok(&mut admin, "/api/v1/settings/mqtt").await["host"], "broker.example");
+    // and the admin of some cars still reads nothing of it
+    let r = some.get("/api/v1/settings/mqtt").await;
+    assert_eq!(r.status, 403);
+    assert!(!r.text().contains("broker.example") && !r.text().contains("made-up-password"), "{}", r.text());
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -5,7 +5,8 @@
 // Stream Deck link (pages/stream-deck.js),
 // every network connection the server makes, and notes on tools that use the published values.
 //
-// Reading the broker settings, the network list and the broker log is for admins; anyone may read the
+// Reading and changing the broker settings, and its test, are for an admin who sees every car (the link publishes
+// every car); the network list and the broker log are for admins; anyone may read the
 // status, the preview and the events of the cars they see. Changes: the switches and single fields save
 // at once (PUT settings/mqtt with the whole setting and its version); the connection has a Save button,
 // because host, port, TLS, pin and password are checked together.
@@ -223,8 +224,10 @@ function sw(idText, checked, labelText, onChange, disabled = false) {
 /* ====================================================================== the page */
 
 // The first reads; prefetch() warms the same ones when a link here is under the pointer.
+// (the broker settings only for an admin who sees every car: the server answers 403 to another account)
+const seesEveryCar = (ctx) => !!ctx.admin && ctx.me?.cars === 'all';
 const firstReads = (ctx) => [
-  ctx.admin ? ctx.api.get('settings/mqtt') : Promise.resolve(null),
+  seesEveryCar(ctx) ? ctx.api.get('settings/mqtt') : Promise.resolve(null),
   ctx.api.get('settings/mqtt/status'),
   ctx.admin ? ctx.api.get('network') : Promise.resolve(null),
   ctx.api.get('cars', { sort: 'name', limit: 100 }),
@@ -237,8 +240,9 @@ export async function mount(ctx) {
   let cfg = null, status = null, net = null, cars = null;
   try {
     const r = firstReads(ctx);
+    // (a 403 on the settings: this admin's cars were changed since the app loaded; the read-only view, not an error)
     [cfg, status, net, cars] = await Promise.all([
-      r[0], r[1].catch(() => null), r[2].catch(() => null), r[3],
+      r[0].catch((e) => (e.status === 403 ? null : Promise.reject(e))), r[1].catch(() => null), r[2].catch(() => null), r[3],
     ]);
   } catch (e) { if (!ctx.alive()) return; ctx.fail(e); return; }
   if (!ctx.alive()) return;
@@ -343,7 +347,7 @@ export async function mount(ctx) {
   const brokerSlot = h('div', { class: 'si-broker-form' });
   function paintBroker() {
     if (!cfg) {
-      replace(brokerSlot, note(icon('lock', 'ico--sm'), ' Only an admin sees and changes the broker settings. The status beside this, the preview and the events below are yours to read.'),
+      replace(brokerSlot, note(icon('lock', 'ico--sm'), ' Only an admin who sees every car can change this, because it publishes every car. The status beside this, the preview and the events below are yours to read.'),
         // the items are still what this page offers, read-only for this account
         h('ul', { class: 'si-list', cover: ['docs.env.mqtt.disable-mqtt', 'docs.env.mqtt.mqtt-host', 'docs.env.mqtt.mqtt-port', 'docs.env.mqtt.mqtt-username', 'docs.env.mqtt.mqtt-password', 'docs.env.mqtt.mqtt-tls', 'docs.env.mqtt.mqtt-tls-accept-invalid-certs', 'docs.env.mqtt.mqtt-ipv6', 'docs.env.mqtt.mqtt-namespace'] },
           h('li', null, 'Publishing: ', h('b', null, status?.enabled ? 'on' : 'off')),
@@ -463,7 +467,7 @@ export async function mount(ctx) {
       h('a', { class: 'panel-link', href: buildUrl('settings-server') }, 'Whole audit log in Server and access', icon('chev-r', 'ico--sm')));
   }
 
-  const brokerPanel = panel({ title: 'MQTT broker', icon: 'share', id: 'si-broker', cls: 'si-broker', side: h('span', { class: 'faint' }, admin ? 'Admin' : 'Read only') },
+  const brokerPanel = panel({ title: 'MQTT broker', icon: 'share', id: 'si-broker', cls: 'si-broker', side: h('span', { class: 'faint' }, cfg ? 'Admin' : 'Read only') },
     h('div', { class: 'si-two' }, brokerSlot,
       h('div', { class: 'si-side' }, statusSlot, logSlot,
         h('div', { class: 'si-client', cover: 'nr.setup.mqtt' }, h('h3', null, 'Connect a client'),
@@ -630,7 +634,7 @@ export async function mount(ctx) {
     replace(haSlot,
       h('div', { class: 'si-two' },
         h('div', null,
-          setting('Discovery', 'On: each car appears in Home Assistant by itself, with every sensor, and no YAML to write. Needs publishing on.', [onSw.el, ro ? h('p', { class: 'setting-note' }, 'An admin changes this.') : null], 'ha.discovery.enable'),
+          setting('Discovery', 'On: each car appears in Home Assistant by itself, with every sensor, and no YAML to write. Needs publishing on.', [onSw.el, ro ? h('p', { class: 'setting-note' }, 'An admin who sees every car changes this.') : null], 'ha.discovery.enable'),
           setting('Prefix', 'Where the discovery messages go.', prefixF.el, 'ha.discovery.prefix'),
           setting('Device link', 'Optional.', urlF.el, 'ha.discovery.url'),
           h('div', { class: 'si-rules si-rules--one' },

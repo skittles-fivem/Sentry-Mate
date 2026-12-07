@@ -94,7 +94,9 @@
   instead, so the key file that opens your data is never replaced.
 - Nothing leaves the server unless an admin turns it on. These are all the outgoing connections the server makes,
   and the switch for each (Settings → Integrations lists them, `GET /api/v1/network`):
-  - **MQTT**: to the broker an admin sets up, while MQTT is on.
+  - **MQTT**: to the broker an admin who sees every car sets up, while MQTT is on. It publishes every car, so an admin
+    of some cars may not read, change or test its settings. They still see where the broker is (host, port and TLS,
+    in its status, the network list and the audit log), not its login.
   - **The Tesla API**: to Tesla's own hosts only, once an admin adds a Tesla account. See
     [The Tesla API input](#the-tesla-api-input).
   - **TeslaFi**: to `www.teslafi.com` only, once an admin adds a TeslaFi token. See

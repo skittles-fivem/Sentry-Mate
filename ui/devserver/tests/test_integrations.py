@@ -183,6 +183,30 @@ class NewCertificate(ServerCase):
         self.c.json("POST", path, {"password": "sentry-mate-dev"})
 
 
+class SomeCarsIntegrations(ServerCase):
+    """The MQTT link publishes every car: an admin of some cars may not read its settings, change them or test the
+    broker; nothing is saved or recorded for them. The status (without the publisher's figures) stays theirs."""
+
+    def test_some_cars_admin(self):
+        some = self.limited_admin(name="mqtt-fleet", cars=("c1",))
+        before = self.c.get("/api/v1/settings/mqtt")
+        audit = [a for a in self.c.get("/api/v1/audit?limit=200")["items"] if a.get("target") == "settings:mqtt"]
+        e, _ = some.error("GET", "/api/v1/settings/mqtt", 403, "not_allowed")
+        self.assertIn("every car", e["message"])
+        body = {k: v for k, v in before.items() if k not in ("password", "password_set")}
+        some.error("PUT", "/api/v1/settings/mqtt", 403, "not_allowed", body=dict(body, host="broker2.example"))
+        some.error("POST", "/api/v1/settings/mqtt/test", 403, "not_allowed")
+        self.assertEqual(self.c.get("/api/v1/settings/mqtt"), before)
+        self.assertEqual([a for a in self.c.get("/api/v1/audit?limit=200")["items"]
+                          if a.get("target") == "settings:mqtt"], audit)
+        s = some.get("/api/v1/settings/mqtt/status")
+        self.assertIn("connected", s)
+        self.assertIsNone(s["delivered"])
+        # the admin of every car still has all three
+        self.assertEqual(self.c.get("/api/v1/settings/mqtt")["version"], before["version"])
+        self.assertIn("ok", self.c.json("POST", "/api/v1/settings/mqtt/test"))
+
+
 class WatchIntegrations(ServerCase):
     server_args = {"role": "watch"}
 
