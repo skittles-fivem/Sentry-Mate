@@ -1209,9 +1209,11 @@ export async function mount(ctx) {
   // connection) comes so: /now is read once the stream has opened only when the car's `now` was not in what it sent
   // as it opened (the server had none of it yet, just after its start), and shown unless a `now` of the car came
   // meanwhile (that one is newer). It is merged in as the stream's whole Now is (a copy: the answer read is shared
-  // and kept). Never read while the stream is open, nor every few seconds while it is down.
+  // and kept). Never read while the stream is open, nor every few seconds while it is down. Read all the same while
+  // the car is plugged in or charging: the Wall Connector's live block is in /now only, never on the stream.
   follow(ctx.api, {
     type: 'now', match: (d) => d?.car === cid && !!d.now, load: () => nowRead(ctx), initial: now, pollMs: () => null, settle: 'nows',
+    settleRead: () => now.state === 'charging' || !!val(now.charge?.plugged),
     onValue: (v, how) => { if (how === 'load' && v && ctx.alive()) takeNow(() => merge(now, JSON.parse(JSON.stringify(v)))); },
   });
   let rowsT = 0;

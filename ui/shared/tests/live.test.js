@@ -242,6 +242,37 @@ test('the Overview\'s Now with the stream\'s Nows as it opens: no read when the 
   assert.equal(t.pending(), 0, 'nothing left waiting');
 });
 
+test('`settleRead` reads once `nows` came even though its own now came first (more on the endpoint)', async () => {
+  const api = fakeApi('open');
+  const t = fakeTimers();
+  let loads = 0;
+  let plugged = true;
+  const seen = [];
+  const f = follow(api, {
+    type: 'now', match: (d) => d?.car === 'c1' && !!d.now, timers: t, initial: { soc: 50 }, pollMs: () => null,
+    settle: 'nows', settleMs: 10000, settleRead: () => plugged,
+    load: async () => { loads++; return { soc: 60 + loads, wall_connector: { amps: 16 } }; },
+    onValue: (v, how) => seen.push(how),
+  });
+  await tick();
+  api.setState('reconnecting');
+  api.setState('open');
+  api.fire('now', { car: 'c1', now: { soc: 70 } });
+  api.fire('nows', { complete: true });
+  await tick();
+  assert.equal(loads, 1, 'plugged in: read for what only the endpoint carries');
+  assert.deepEqual(seen, ['event', 'load']);
+  // unplugged: the car's now came, nothing read
+  plugged = false;
+  api.setState('reconnecting');
+  api.setState('open');
+  api.fire('now', { car: 'c1', now: { soc: 71 } });
+  api.fire('nows', { complete: true });
+  await t.advance(60000);
+  assert.equal(loads, 1, 'unplugged: no read');
+  f.stop();
+});
+
 test('status updates while still down keep the planned read', async () => {
   const api = fakeApi('connecting');
   const t = fakeTimers();

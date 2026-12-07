@@ -55,6 +55,8 @@ export const carOf = (car) => (d) => !!d && d.car === car;
  *            newest `now`): the read after the stream opens waits for it, and is left out when a matching event
  *            came on the new stream before it (that one is the newer word). Not heard within settleMs (default
  *            SETTLE_MS) of the stream opening, the read goes as without it
+ *   settleRead (value) -> whether to read once `settle` came even though a matching event came before it (the
+ *            endpoint carries more than the event: the car page's Wall Connector block while the car is plugged in)
  *   signal   stops following when aborted (a page scope's own is used by default)
  *   timers   { setTimeout, clearTimeout } (tests)
  * Returns { refresh(), stop(), live, value }.
@@ -112,10 +114,13 @@ export function follow(api, opts = {}) {
     schedule();
   }
   function unsettle() { if (settling) { clearT(settling); settling = null; } }
-  // what the stream sent as it opened is in: read unless the figure's own event came in it
+  // what the stream sent as it opened is in: read unless the figure's own event came in it (or `settleRead` asks)
   function settled() {
     unsettle();
-    if (!stopped && applied === openedAt) read();
+    if (stopped) return;
+    let more = false;
+    try { more = applied !== openedAt && !!opts.settleRead?.(value); } catch (e) { console.error(e); }
+    if (applied === openedAt || more) read();
   }
   function status(info) {
     const up = info?.state === 'open';
