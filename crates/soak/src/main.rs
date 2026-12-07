@@ -47,8 +47,9 @@
 //! `--coverage-pct` of its logs taken or a gap of more than 2 minutes and the threshold, a heavy action that never
 //! ended well, the connections page behind a car's uploads (outside a kill's grace when that kill began after the
 //! upload; a graceful restart saves the contacts as it stops and excuses nothing: see `state::overview_behind`), no
-//! full rebuild working for `--min-full-rebuild-mins`, a restart longer than `--restart-max-secs` or a SIGTERM that
-//! needed the kill, an exception in a watched page, a run that began before the server digested the history, a read
+//! full rebuild working for `--min-full-rebuild-mins` (default a third of the run, at most 10), a restart longer than
+//! `--restart-max-secs` or a SIGTERM that needed the kill, an exception in a watched page, a run that began before the
+//! server digested the history (a note instead when `--settle-mins` is under its default and the digest time), a read
 //! of the lists probe over 2 s, unanswered or failed outside a restart's window or a host freeze, a cold page load
 //! over `--max-page-load-ms`, failed or timed out outside one, no page load or no page draw measured at all), 2 when
 //! the run itself failed, 0 otherwise. The same `--seed` makes the same cars, logs and chaos choices (the timing
@@ -58,6 +59,7 @@
 
 mod browser;
 mod chaos;
+mod cpu;
 mod feed;
 mod http;
 mod lists;
@@ -140,8 +142,11 @@ struct Opts {
     /// run; 0: never).
     #[arg(long)]
     logger_stops_after_mins: Option<u64>,
-    /// After the history, wait at most this long for the server to have nothing queued before the run starts.
-    #[arg(long, default_value_t = 30)]
+    /// After the history, wait at most this long for the server to have nothing queued before the run starts. The
+    /// history still queued then fails the run, unless this is under the default and under the time the server's
+    /// pace says the history takes (a short leg's settle): then it is a note, and the early minutes say they are
+    /// measured with the backlog.
+    #[arg(long, default_value_t = SETTLE_MINS)]
     settle_mins: u64,
     /// TeslaMate cars on the made-up broker, matched to the first cars (default: every car, at most 32, the most
     /// the local TeslaMate input takes).
@@ -166,9 +171,10 @@ struct Opts {
     /// kill, the run's last stop included) fails the run (exit 3) and excuses no stall it overlapped.
     #[arg(long, default_value_t = 90)]
     restart_max_secs: u64,
-    /// The run fails (exit 3) unless a full rebuild was working (running, not paused or put off) at least this long.
-    #[arg(long, default_value_t = 10.0)]
-    min_full_rebuild_mins: f64,
+    /// The run fails (exit 3) unless a full rebuild was working (running, not paused or put off) at least this long
+    /// (default: a third of `--minutes`, at most 10).
+    #[arg(long)]
+    min_full_rebuild_mins: Option<f64>,
     /// The run fails (exit 3) when a car's logs taken are fewer than this share of its minutes.
     #[arg(long, default_value_t = 90.0)]
     coverage_pct: f64,
@@ -219,7 +225,16 @@ impl Opts {
     fn browsing(&self) -> bool {
         !self.no_browser
     }
+
+    /// The least full-rebuild work the run needs: `--min-full-rebuild-mins`, else a third of the run, at most 10
+    /// minutes (a 15-minute leg has the restarts and the chaos cut its rebuilds short).
+    fn min_full_rebuild(&self) -> f64 {
+        self.min_full_rebuild_mins.unwrap_or_else(|| (self.minutes as f64 / 3.0).min(10.0))
+    }
 }
+
+/// `--settle-mins`' default: a settle this long (or longer) that left the history queued fails the run.
+const SETTLE_MINS: u64 = 30;
 
 fn main() -> ExitCode {
     let o = Opts::parse();
@@ -294,7 +309,10 @@ async fn run(o: Opts) -> Res<u8> {
         o.seed
     ));
 
+    // (the server's process name, for the CPU meter: the soak's other children are its browsers)
+    let server_comm = bin.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut srv = server::Server::new(bin, &out.join("server"), up_port, web_port, &o.server_log);
+    let first_start_ms = now_ms();
     srv.start()?;
     let took = srv.wait_ready(Duration::from_secs(300)).await?;
     say(&format!("server listening after {:.1} s", took.as_secs_f64()));
@@ -319,6 +337,7 @@ async fn run(o: Opts) -> Res<u8> {
 
     let s: S = state::shared();
     with(&s, |sh| {
+        sh.server_started_ms = first_start_ms;
         sh.rules = state::Rules {
             grace_ms: o.restart_grace_secs * 1000,
             threshold_ms: (o.threshold_secs * 1000.0) as u64,
@@ -522,7 +541,19 @@ async fn run(o: Opts) -> Res<u8> {
         };
         tasks.spawn(pageload::run(probe, s.clone(), stop.clone()));
     }
-    let settle = settle(&capture_web, Duration::from_secs(o.settle_mins * 60), o.cars, "the history", true).await;
+    let settle = settle(&capture_web, &s, Duration::from_secs(o.settle_mins * 60), o.cars, "the history").await;
+    let settle_check = settle_check(&settle, o.settle_mins);
+    match &settle_check {
+        SettleCheck::Settled => {}
+        SettleCheck::Backlog(note) => {
+            say(&format!("{note}: starting all the same"));
+            with(&s, |sh| sh.note(note.clone()));
+        }
+        SettleCheck::Failed(_) => say("starting all the same, and the run fails its checks"),
+    }
+    // (a short settle's backlog: each minute says how much of the history is still queued, until none is)
+    let mut backlog = matches!(settle_check, SettleCheck::Backlog(_));
+    let (mut backlog_cleared_minute, mut backlog_minutes) = (None, Vec::new());
 
     let live_from_ms = now_ms();
     live_from.store(live_from_ms, std::sync::atomic::Ordering::Relaxed);
@@ -616,6 +647,9 @@ async fn run(o: Opts) -> Res<u8> {
         ));
     }
     with(&s, |sh| sh.last_up_ms = now_ms());
+    // the soak's own CPU and its browsers', beside each minute's latency (the bench shares the machine)
+    let meter = Arc::new(std::sync::Mutex::new(cpu::Meter::new(std::process::id(), &server_comm)));
+    tasks.spawn(cpu::run(meter.clone(), stop.clone()));
     say(&format!("running for {} min, stall threshold {:.1} s", o.minutes, o.threshold_secs));
 
     // the minutes: a summary each, until the duration is over (or Ctrl-C)
@@ -633,7 +667,19 @@ async fn run(o: Opts) -> Res<u8> {
             _ = tokio::signal::ctrl_c() => break true,
         }
         minute += 1;
-        let line = minute_line(&s, &web, minute);
+        let backlog_words = if backlog {
+            let queued = queued_now(&capture_web).await;
+            if queued.is_some_and(|q| q <= u64::from(o.cars / 16)) {
+                backlog = false;
+                backlog_cleared_minute = Some(minute);
+            }
+            backlog_minutes.push(json!({ "minute": minute, "queued": queued }));
+            Some(backlog_words(queued))
+        } else {
+            None
+        };
+        let used = util::lk(&meter).take();
+        let line = minute_line(&s, &web, minute, used, backlog_words.as_deref());
         say(&line);
         let _ = std::io::Write::write_all(&mut summary, format!("{} {line}\n", utc(now_ms())).as_bytes());
         // the server gone for good (a restart that did not come back) ends the run
@@ -671,7 +717,7 @@ async fn run(o: Opts) -> Res<u8> {
         chaos: !o.no_chaos,
         final_stop_ms: stop_took.as_millis() as u64,
         final_stop_needed_kill: stop_needed_kill,
-        settle,
+        settle: Settle { backlog_cleared_minute, backlog_minutes, ..settle },
     };
     let (report, code) = final_report(&s, &web, &o, &out, pin.fingerprint(), &cars, &run);
     let file = out.join("report.json");
@@ -692,6 +738,78 @@ struct Settle {
     /// Logs the engine decoded while waiting, and how many a second.
     decoded: u64,
     decoded_per_s: f64,
+    /// The server process its last `/system/health` came from ([`state::Shared::server_label`]).
+    server: Value,
+    /// A short settle's backlog ([`SettleCheck::Backlog`]): the measured minute whose look found the history digested,
+    /// and each minute's look (`{ minute, queued }`, `queued` null when not read).
+    backlog_cleared_minute: Option<u64>,
+    backlog_minutes: Vec<Value>,
+}
+
+/// About how long the server takes to digest the history in all (ms): the time the settle waited and what was still
+/// queued then at the pace it decoded meanwhile. None when it decoded nothing (not known).
+fn expected_digest_ms(st: &Settle) -> Option<u64> {
+    if st.settled {
+        return Some(st.took_ms);
+    }
+    (st.decoded_per_s > 0.0)
+        .then(|| st.took_ms + (queued_total(&st.queued) as f64 * 1000.0 / st.decoded_per_s).round() as u64)
+}
+
+/// How the settle before the run is judged.
+#[derive(Debug, Clone, PartialEq)]
+enum SettleCheck {
+    Settled,
+    /// The history still queued after a settle shorter than the default and than the time the server's pace says the
+    /// history takes ([`expected_digest_ms`]; not known counts as longer): a note, not a failure. The run's early
+    /// minutes are measured with the backlog.
+    Backlog(String),
+    /// The history still queued after a settle of the default or longer, or one long enough by the server's pace: a
+    /// failure of the run.
+    Failed(String),
+}
+
+fn settle_check(st: &Settle, settle_mins: u64) -> SettleCheck {
+    if st.settled {
+        return SettleCheck::Settled;
+    }
+    let expected = expected_digest_ms(st);
+    let queued = queued_total(&st.queued);
+    if settle_mins < SETTLE_MINS && expected.is_none_or(|e| e > settle_mins * 60_000) {
+        let pace = match expected {
+            Some(e) => format!("about {:.0} s to digest it all at its pace", e as f64 / 1000.0),
+            None => "nothing decoded yet: its digest time is not known".to_string(),
+        };
+        return SettleCheck::Backlog(format!(
+            "history still queued after {:.0} s ({queued} queued, {:.1} logs decoded a second, {pace}): --settle-mins \
+             {settle_mins} is under the expected digest time, so the early minutes are measured with a backlog (their \
+             lines say `history backlog`)",
+            st.took_ms as f64 / 1000.0,
+            st.decoded_per_s
+        ));
+    }
+    SettleCheck::Failed(format!(
+        "the run began before the server digested the history: {queued} still queued after {:.0} s ({:.1} logs \
+         decoded a second); its stalls may be the history's",
+        st.took_ms as f64 / 1000.0,
+        st.decoded_per_s
+    ))
+}
+
+/// The engine's queue in all now (`/system/health`), None when not read.
+async fn queued_now(web: &http::Web) -> Option<u64> {
+    match tokio::time::timeout(Duration::from_secs(10), web.get("/api/v1/system/health")).await {
+        Ok(Ok(r)) if r.ok() => Some(queued_total(&r.json()["engine"]["queued"])),
+        _ => None,
+    }
+}
+
+/// A measured minute's words of the history's backlog still queued (a short settle's).
+fn backlog_words(queued: Option<u64>) -> String {
+    match queued {
+        Some(q) => format!("history backlog {q} queued"),
+        None => "history backlog (queue not read)".to_string(),
+    }
 }
 
 /// The engine's queue in all (`engine.queued`, a number or one per kind).
@@ -705,8 +823,9 @@ fn queued_total(v: &Value) -> u64 {
 
 /// Waits (at most `limit`) for the server to have nothing queued twice in a row: the history digested. The cars
 /// send their logs as they come meanwhile, so a queue of a log per 16 cars is taken as nothing (their newest logs).
-/// `what` is what was sent (it says so in the log), `before_run` whether the measured run waits for it.
-async fn settle(web: &http::Web, limit: Duration, cars: u32, what: &str, before_run: bool) -> Settle {
+/// `what` is what was sent (it says so in the log). Each look's line names the server process it read (its uptime and
+/// the restarts before it).
+async fn settle(web: &http::Web, s: &S, limit: Duration, cars: u32, what: &str) -> Settle {
     let t0 = tokio::time::Instant::now();
     let idle_at = u64::from(cars / 16);
     let mut quiet = 0;
@@ -719,6 +838,8 @@ async fn settle(web: &http::Web, limit: Duration, cars: u32, what: &str, before_
         {
             let j = r.json();
             out.queued = j["engine"]["queued"].clone();
+            let (server, server_words) = with(s, |sh| (sh.server_label(now_ms(), &j), sh.server_words(now_ms())));
+            out.server = server;
             let decoded = j["engine"]["logs_decoded"].as_u64().unwrap_or(0);
             let first = *first_decoded.get_or_insert(decoded);
             out.decoded = decoded.saturating_sub(first);
@@ -743,7 +864,7 @@ async fn settle(web: &http::Web, limit: Duration, cars: u32, what: &str, before_
                     })
                     .collect();
                 say(&format!(
-                    "settling: {} queued, {} logs decoded ({:.1} a second), {} windows rebuilt; holding: {}",
+                    "settling ({server_words}): {} queued, {} logs decoded ({:.1} a second), {} windows rebuilt; holding: {}",
                     queued_total(&out.queued),
                     out.decoded,
                     out.decoded_per_s,
@@ -771,20 +892,30 @@ async fn settle(web: &http::Web, limit: Duration, cars: u32, what: &str, before_
         ));
     } else {
         say(&format!(
-            "the server still had {} queued after {} s ({} logs decoded meanwhile, {:.1} a second){}",
+            "the server still had {} queued after {} s ({} logs decoded meanwhile, {:.1} a second)",
             queued_total(&out.queued),
             limit.as_secs(),
             out.decoded,
             out.decoded_per_s,
-            if before_run { ": starting all the same, and the run fails its checks" } else { "" }
         ));
     }
     out
 }
 
-fn minute_line(s: &S, web: &http::Web, minute: u64) -> String {
+/// A measured minute's line: its latency and the run's state, the CPU the soak and its browsers used in it (`used`,
+/// kept for `report.json`'s `cpu_minutes` beside the minute's latency), and a short settle's backlog (`backlog`).
+fn minute_line(s: &S, web: &http::Web, minute: u64, used: cpu::Minute, backlog: Option<&str>) -> String {
     with(s, |sh| {
         let mut m = std::mem::take(&mut sh.lat_minute);
+        let (p50, p99) = (quantile(&mut m, 0.5), quantile(&mut m, 0.99));
+        sh.cpu_minutes.push(json!({ "minute": minute, "soak_cpu_pct": used.soak_pct,
+                                    "browsers_cpu_pct": used.browsers_pct, "browser_processes": used.browsers,
+                                    "shown": m.len(), "shown_p50_ms": p50, "shown_p99_ms": p99 }));
+        let cpu = format!(
+            "cpu soak {:.1} % browsers {:.1} % ({} processes)",
+            used.soak_pct, used.browsers_pct, used.browsers
+        );
+        let backlog = backlog.map(|b| format!(", {b}")).unwrap_or_default();
         let posted = std::mem::take(&mut sh.posted_minute);
         let open = sh.stalls.iter().filter(|x| x.ended_ms.is_none()).count();
         let counted = sh.stalls.iter().filter(|x| x.counted(&sh.restarts, &sh.freezes, &sh.rules)).count();
@@ -795,11 +926,9 @@ fn minute_line(s: &S, web: &http::Web, minute: u64) -> String {
         // (the stream's delivery alone: from the server's send of each `now` to its arrival)
         let delivery = sh.delivery_minute_done(minute);
         format!(
-            "min {minute}: taken {posted} (total {}), shown {} p50 {} ms p99 {} ms max {} ms, {delivery}, upload p99 {} ms, waiting {waiting}, stalls {} ({counted} counted, {open} open, {} late captures), full rebuild {} (working {:.1} min), chaos running {} ok {ok} failed {failed}, restarts {}, stream drops {}, mqtt {}, throttled {}",
+            "min {minute}: taken {posted} (total {}), shown {} p50 {p50} ms p99 {p99} ms max {} ms, {cpu}{backlog}, {delivery}, upload p99 {} ms, waiting {waiting}, stalls {} ({counted} counted, {open} open, {} late captures), full rebuild {} (working {:.1} min), chaos running {} ok {ok} failed {failed}, restarts {}, stream drops {}, mqtt {}, throttled {}",
             sh.posted,
             m.len(),
-            quantile(&mut m, 0.5),
-            quantile(&mut m, 0.99),
             m.iter().max().copied().unwrap_or(0),
             quantile(&mut up, 0.99),
             sh.stalls.len(),
@@ -918,14 +1047,10 @@ fn final_report(
         }
         // a stall a restart excuses whose log waited for the car's next one: the start did not show what the stop left
         failures.extend(sh.excused_too_late());
-        if !run.settle.settled {
-            failures.push(format!(
-                "the run began before the server digested the history: {} still queued after {:.0} s ({:.1} logs \
-                 decoded a second); its stalls may be the history's",
-                queued_total(&run.settle.queued),
-                run.settle.took_ms as f64 / 1000.0,
-                run.settle.decoded_per_s
-            ));
+        // (a short leg's settle that left the history queued is a note: its early minutes say they carry the backlog)
+        let settle_check = settle_check(&run.settle, o.settle_mins);
+        if let SettleCheck::Failed(f) = &settle_check {
+            failures.push(f.clone());
         }
         if let Some(f) = returning::failure(&sh.returning, o.return_after_mins.is_some()) {
             failures.push(f);
@@ -1044,11 +1169,9 @@ fn final_report(
             failures.push(format!("the browser watcher could not read {} of its lines", sh.browser_unread));
         }
         let working_min = sh.full.working_ms as f64 / 60_000.0;
-        if working_min < o.min_full_rebuild_mins {
-            failures.push(format!(
-                "a full rebuild was working {working_min:.1} min in all, under {} min",
-                o.min_full_rebuild_mins
-            ));
+        let min_full = o.min_full_rebuild();
+        if working_min < min_full {
+            failures.push(format!("a full rebuild was working {working_min:.1} min in all, under {min_full:.1} min"));
         }
         let code = if counted > 0 {
             1
@@ -1061,7 +1184,13 @@ fn final_report(
             "cars": cars.len(), "returned_car_digest": sh.returning["digest"], "minutes": o.minutes, "seed": o.seed, "threshold_ms": threshold,
             "exit_code": code,
             "settle": { "settled": run.settle.settled, "took_ms": run.settle.took_ms, "queued": run.settle.queued,
-                        "logs_decoded": run.settle.decoded, "decoded_per_s": (run.settle.decoded_per_s * 10.0).round() / 10.0 },
+                        "logs_decoded": run.settle.decoded, "decoded_per_s": (run.settle.decoded_per_s * 10.0).round() / 10.0,
+                        "expected_digest_ms": expected_digest_ms(&run.settle),
+                        "check": match &settle_check { SettleCheck::Settled => "settled", SettleCheck::Backlog(_) => "backlog (a note)", SettleCheck::Failed(_) => "failed" },
+                        "note": match &settle_check { SettleCheck::Backlog(n) => Some(n.as_str()), _ => None },
+                        "backlog_cleared_minute": run.settle.backlog_cleared_minute,
+                        "backlog_minutes": run.settle.backlog_minutes, "server": run.settle.server },
+            "min_full_rebuild_mins": min_full,
             "logs_taken": sh.posted, "history_logs": sh.history_posted, "backlog_logs": sh.backlog_posted,
             "live_frames": sh.live_frames, "shown": all.len(),
             "latency_ms (due to shown)": { "p50": quantile(&mut all, 0.5), "p90": quantile(&mut all, 0.9), "p99": quantile(&mut all, 0.99), "max": all.iter().max() },
@@ -1070,6 +1199,7 @@ fn final_report(
             "upload_ms outside restarts (due to taken)": up_outside,
             "page_ms (due to drawn)": { "n": page_all.len(), "p50": quantile(&mut page_all, 0.5), "p99": quantile(&mut page_all, 0.99), "max": page_all.iter().max() },
             "stalls": sh.stalls.len(), "stalls_counted": counted, "captures": sh.capture_stats.json(),
+            "restart_stalls_ended_by": state::restart_ends(&sh.stalls, &sh.restarts, &rules),
             "host_freezes": sh.freezes.iter().map(|&(a, b)| json!({ "from_ms": a, "to_ms": b, "ms": b - a })).collect::<Vec<_>>(),
             "stalls_still_open": sh.stalls.iter().filter(|x| x.ended_ms.is_none()).count(),
             "restarts": sh.restarts.len(), "stream_drops": sh.sse.drops, "stream_silent_drops": sh.sse.silent_drops,
@@ -1101,6 +1231,8 @@ fn final_report(
             "lists": lists,
             "page_load": page_load,
             "delivery_minutes": sh.delivery_minutes,
+            "cpu_minutes": sh.cpu_minutes,
+            "rest_sweeps": sh.sweeps.iter().map(|w| w.json(&sh.restarts)).collect::<Vec<_>>(),
             "stream": { "connects": sh.sse.connects, "drops": sh.sse.drops, "silent_drops": sh.sse.silent_drops,
                         "refused": sh.sse.refused.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<serde_json::Map<String, Value>>(),
                         "events": sh.sse.events, "now_events": sh.sse.now_events, "rest_nows": sh.sse.rest_nows,
@@ -1137,5 +1269,55 @@ mod tests {
         });
         let got = with(&s, |sh| never_ended_well(&sh.actions));
         assert_eq!(got, vec!["import_teslafi: never ended well", "import_can: never ended well"]);
+    }
+
+    fn unsettled(took_s: u64, queued: u64, per_s: f64) -> Settle {
+        Settle {
+            settled: false,
+            took_ms: took_s * 1000,
+            queued: json!({ "logs": queued }),
+            decoded: (took_s as f64 * per_s) as u64,
+            decoded_per_s: per_s,
+            ..Settle::default()
+        }
+    }
+
+    #[test]
+    fn a_short_settle_under_the_digest_time_is_a_note_and_a_long_one_still_fails() {
+        // the 256-car leg: --settle-mins 1, 11 688 queued after 60 s at 124.7 a second (about 154 s in all)
+        let st = unsettled(60, 11_688, 124.7);
+        assert_eq!(expected_digest_ms(&st), Some(60_000 + 93_729));
+        let SettleCheck::Backlog(note) = settle_check(&st, 1) else { panic!("{:?}", settle_check(&st, 1)) };
+        assert!(note.starts_with("history still queued after 60 s (11688 queued"), "{note}");
+        assert!(note.contains("the early minutes are measured with a backlog"), "{note}");
+        // a settle as long as the default (or longer) that left the history queued: a failure, however slow
+        assert!(matches!(settle_check(&unsettled(1_800, 500, 0.2), SETTLE_MINS), SettleCheck::Failed(_)));
+        assert!(matches!(settle_check(&unsettled(3_600, 5, 1.0), 60), SettleCheck::Failed(_)));
+        // a short settle the server's pace should have been through: a failure too
+        let quick = unsettled(300, 10, 100.0);
+        assert_eq!(expected_digest_ms(&quick), Some(300_100));
+        assert!(matches!(settle_check(&quick, 10), SettleCheck::Failed(_)));
+        // nothing decoded in a short settle: its digest time is not known, a note
+        let SettleCheck::Backlog(note) = settle_check(&unsettled(60, 300, 0.0), 1) else { panic!("not a note") };
+        assert!(note.contains("not known"), "{note}");
+        // settled: neither
+        let done = Settle { settled: true, took_ms: 40_000, ..Settle::default() };
+        assert_eq!(settle_check(&done, 1), SettleCheck::Settled);
+        assert_eq!(expected_digest_ms(&done), Some(40_000));
+        // the minutes' words
+        assert_eq!(backlog_words(Some(812)), "history backlog 812 queued");
+        assert_eq!(backlog_words(None), "history backlog (queue not read)");
+    }
+
+    #[test]
+    fn the_full_rebuild_work_needed_scales_with_a_short_leg_and_the_flag_still_sets_it() {
+        let o = |args: &[&str]| Opts::parse_from([&["soak"], args].concat());
+        assert_eq!(o(&["--minutes", "15"]).min_full_rebuild(), 5.0);
+        assert_eq!(o(&["--minutes", "6"]).min_full_rebuild(), 2.0);
+        assert_eq!(o(&["--minutes", "120"]).min_full_rebuild(), 10.0);
+        assert_eq!(o(&["--minutes", "15", "--min-full-rebuild-mins", "8"]).min_full_rebuild(), 8.0);
+        assert_eq!(o(&["--minutes", "15", "--min-full-rebuild-mins", "0"]).min_full_rebuild(), 0.0);
+        // the settle's default is the one the check names
+        assert_eq!(o(&[]).settle_mins, SETTLE_MINS);
     }
 }

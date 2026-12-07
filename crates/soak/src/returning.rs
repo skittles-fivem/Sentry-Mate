@@ -100,7 +100,7 @@ pub async fn run(r: Returning, web: Arc<Web>, s: S, mut stop: Stop) {
     let digest = async {
         let mut stop2 = stop.clone();
         let st = tokio::select! {
-            st = crate::settle(&web, digest_limit, cars, "the returned car's backlog", false) => Some(st),
+            st = crate::settle(&web, &s, digest_limit, cars, "the returned car's backlog") => Some(st),
             () = async { while !stopped(&stop2) && stop2.changed().await.is_ok() {} } => None,
         };
         let (state, st) = match st {

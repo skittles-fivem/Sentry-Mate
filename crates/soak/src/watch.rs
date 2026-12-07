@@ -140,7 +140,7 @@ pub fn stream_now(sh: &mut crate::state::Shared, car: &str, now: &Value) {
         t.smo_last_ms = smo;
     }
     let at = t.now_doc["at_ms"].as_u64();
-    sh.shown(car, smo, at);
+    sh.shown_by(car, smo, at, "stream");
 }
 
 pub async fn events(web: Arc<Web>, s: S, mut stop: Stop) {
@@ -230,34 +230,47 @@ const REST_NOWS_AT_ONCE: usize = 8;
 /// not by the car's next log.
 async fn rest_nows(web: Arc<Web>, s: S) {
     let cars: Vec<String> = with(&s, |sh| sh.cars.keys().cloned().collect());
+    // (the sweep recorded: its start, its end, each read's time; one cut off by the stream dropping again keeps no
+    // end, `cut_off` in `report.json`)
+    let sweep = with(&s, |sh| sh.sweep_begin(cars.len()));
     let slots = Arc::new(tokio::sync::Semaphore::new(REST_NOWS_AT_ONCE));
     let mut reads = tokio::task::JoinSet::new();
     for car in cars {
         let (web, s, slots) = (web.clone(), s.clone(), slots.clone());
         reads.spawn(async move {
             let Ok(_slot) = slots.acquire().await else { return };
-            match web.get(&format!("/api/v1/cars/{car}/now")).await {
+            let t0 = std::time::Instant::now();
+            let r = web.get(&format!("/api/v1/cars/{car}/now")).await;
+            let ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+            match r {
                 Ok(r) if r.ok() => {
                     let now = r.json();
-                    with(&s, |sh| rest_now_shown(sh, &car, &now));
+                    with(&s, |sh| {
+                        let ended = rest_now_shown(sh, &car, &now);
+                        sh.sweep_read(sweep, ms, true, ended);
+                    });
                 }
-                _ => with(&s, |sh| sh.sse.rest_now_errors += 1),
+                _ => with(&s, |sh| {
+                    sh.sse.rest_now_errors += 1;
+                    sh.sweep_read(sweep, ms, false, false);
+                }),
             }
         });
     }
     while reads.join_next().await.is_some() {}
+    with(&s, |sh| sh.sweep_end(sweep));
 }
 
 /// A car's Now read over REST (`now`, as `GET /cars/{car}/now` answers it) shown as the page shows it: by the values
 /// from the car it has that the stream's Now (or, before this stream sent the car's, the stream's before) had not
 /// ([`fresh_smo`]), as a `now` on the stream is. The stream's own labels (its latest `now`, its time) are not a
-/// REST read's.
-pub fn rest_now_shown(sh: &mut crate::state::Shared, car: &str, now: &Value) {
+/// REST read's. Whether it ended a stall (which then says the sweep ended it).
+pub fn rest_now_shown(sh: &mut crate::state::Shared, car: &str, now: &Value) -> bool {
     sh.sse.rest_nows += 1;
-    let Some(t) = sh.cars.get(car) else { return };
+    let Some(t) = sh.cars.get(car) else { return false };
     let base = if t.now_doc.is_null() { &t.prev_doc } else { &t.now_doc };
     let smo = fresh_smo(base, now);
-    sh.shown(car, smo, None);
+    sh.shown_by(car, smo, None, "rest_sweep")
 }
 
 /// What a stall capture needs.
@@ -487,6 +500,8 @@ pub async fn stalls(c: Arc<Capture>, mut stop: Stop) {
                     capture_delay_ms: None,
                     captures: 0,
                     last_capture_ms: now,
+                    ended_by: None,
+                    taken_ms: None,
                 });
                 if let Some(t) = sh.cars.get_mut(&car) {
                     let m = if kind == "page" {
@@ -918,6 +933,8 @@ async fn capture(c: &Capture, i: usize, queued_ms: u64, src: Ipv4Addr) -> Res<Op
         (track, sse, sh.running_names(), done, restarts, upload, accepted, to_send, stream_after)
     });
     let stream = Stream { at_t0: stream_t0, after: stream_after, target, ended };
+    // (the server process `/system/health` came from: its start, uptime and the restarts before it)
+    let server = with(&c.s, |sh| sh.server_label(t0, &health));
     // (what `/system/health` said when it answered, though the car's Now did not)
     let held = match down {
         Some(n) if no_answer(&health) => format!("{DOWN_HELD}{n}"),
@@ -958,7 +975,7 @@ async fn capture(c: &Capture, i: usize, queued_ms: u64, src: Ipv4Addr) -> Res<Op
         "rest_now_received_ms": rest_now["received_ms"], "rest_now_state": rest_now["state"],
         "rest_now_inputs": rest_now["inputs"], "car": track, "upload": upload.map(|u| json!({ "what": u.what, "due_ms": u.due_ms, "tries": u.tries, "last": u.last })),
         "sse": sse, "chaos_running": running, "chaos_recent": done, "restarts": restarts,
-        "system_health": health, "car_health": car_health, "full_rebuild": full, "overview_row": row,
+        "server": server, "system_health": health, "car_health": car_health, "full_rebuild": full, "overview_row": row,
         "overview_row_read_ms": row_read_ms, "stream_now": stream_now, "stream_now_seen_ms": stream_now_ms,
         "server_log_tail": log.lines().collect::<Vec<_>>(),
         "host": { "load": host_load(), "mem_available_mb": host_free_mb() },
@@ -1314,6 +1331,8 @@ mod tests {
             capture_delay_ms: None,
             captures: 0,
             last_capture_ms: 7_000,
+            ended_by: None,
+            taken_ms: None,
         }
     }
 

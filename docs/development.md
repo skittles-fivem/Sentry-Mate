@@ -335,7 +335,8 @@ its own page), then:
 It prints a summary a minute and writes `report.json`; it exits 1 when a car stalled outside a restart's grace
 (`--restart-grace-secs`) and outside a host freeze (a watcher tick over 5 s, with 30 s of lead; see `report.json`'s
 `host_freezes`), 3 when none did but another check failed, for example: the run measured too little (too few logs
-taken, too little full-rebuild work, the history not digested when it began), a car went too long with no log taken,
+taken, too little full-rebuild work, the history not digested when it began after a full settle: see below), a car
+went too long with no log taken,
 the list of cars or the attention list was slow (the lists probe above), a cold page load was slow or failed (the
 page-load probe above), the browser measured no page draw or load at all,
 the car back from days away (`--return-after-mins`) was not digested, a restart was too slow or needed the kill, a
@@ -356,8 +357,51 @@ that to its arrival here (the soak runs on the server's machine: one clock) goes
 `summary.log` (`delivery n ... p50 ... ms p99 ... ms max ... ms`; `n 0` against a server that sends no `sent_ms`) and
 to `report.json` (`summary."delivery_ms (server sent to seen)"` for the run, `delivery_minutes` `[{ minute, n, p50,
 p99, max }]` for each minute). A log's latency (due to shown) less its upload and that delivery is the server's own
-time from taking the log to sending its Now. The same `--seed` makes the same cars, logs and
-chaos choices. Build both in release (the server's speed is what is measured) and run it in WSL with a memory cap:
+time from taking the log to sending its Now.
+
+Short legs (15 minutes, say) are judged by their own length:
+
+- **The settle.** The run waits at most `--settle-mins` (30) for the history to be digested. The history still queued
+  after the default (or a longer settle, or one the server's pace should have been through) fails the run as before.
+  A settle shorter than the default *and* than the digest time the server's pace gives (`summary.settle.
+  expected_digest_ms`: the time waited and what was still queued at the rate it decoded; nothing decoded counts as
+  longer) is a note instead (`history still queued after N s ...`, in `notes` and `summary.settle.note`;
+  `summary.settle.check` is `backlog (a note)`): the early minutes are measured with the backlog, and each minute's
+  line says `history backlog N queued` until a look finds it digested (`summary.settle.backlog_minutes`,
+  `backlog_cleared_minute`).
+- **The full rebuild.** `--min-full-rebuild-mins` defaults to a third of `--minutes`, at most 10 (5 for a 15-minute
+  leg); the flag still sets it (`summary.min_full_rebuild_mins`).
+- **An import a restart cut off.** The server resumes a cut CAN import on its own as it starts (its status's
+  `resumes` one more) and puts another back to `ready`, which the chaos starts again. An import that failed within a
+  restart's stop (its `finished_ms` from 5 s before the restart began until 15 s after the server listened again, or
+  during one under way) is followed by its id across the restart: taken up again, it is waited for once more; done,
+  it is `ok` (the notes say how many times it was resumed). It fails only when it was still `failed` a minute after the
+  server listened again (`cut off by restart N and not resumed`) or at the run's end (`... not resumed by the end`); one
+  still importing at the end is `stopped:still running at the end`, as before.
+
+Restarts and the bench are reported more closely:
+
+- **What ended a stall.** Each stall records what ended it (`ended_by`: `stream`, `rest_sweep` or `page_draw`) and when
+  the server took the log that did (`taken_ms`); a stall that ended in a restart's window (from its start until the
+  grace after the server listened again) is labelled by it (`restart_window`, `ended_in_restart_window_by`):
+  `rest_sweep` (the REST sweep as the stream opened again read the Now), `lane_requeue` (the log was taken before the
+  server listened again and its Now came on the stream: the start handed back the log the stop left), `stream` (a log
+  taken once the server was back) or `page_draw`. `summary.restart_stalls_ended_by` counts each.
+- **The REST sweeps.** Each sweep of `GET /cars/{car}/now` as the stream opened (again) is in `report.json`'s
+  `rest_sweeps`: `started_ms`, `ended_ms` (`cut_off` when the stream dropped again or the run ended first), `took_ms`,
+  `cars`, `reads`, `errors`, `stalls_ended`, `after_restart` and the time per read (`read_ms`: `mean`, `p50`, `p99`,
+  `max`).
+- **The server process.** A record of the server's health names the process it came from: each stall capture's
+  `server` (`process_started_ms`, `uptime_ms` from this run's spawn of it, the server's own `server_uptime_ms`,
+  `restarts_before`, `restarting`) beside its `system_health`, the settle's lines (`settling (server up N s, K restarts
+  before)`) and `summary.settle.server`.
+- **The bench's CPU.** `/proc` is read every 2 s for the soak's own process (its threads; not the children it reaped,
+  which would be the server's) and every process descended from it outside the server's subtree (node and Chromium):
+  each minute's line says `cpu soak N % browsers M % (K processes)` (shares of one core) beside its latency, and
+  `report.json`'s `cpu_minutes` has `{ minute, soak_cpu_pct, browsers_cpu_pct, browser_processes, shown, shown_p50_ms,
+  shown_p99_ms }`. A process that ended since the last look loses its last 2 s at most.
+
+The same `--seed` makes the same cars, logs and chaos choices. Build both in release (the server's speed is what is measured) and run it in WSL with a memory cap:
 
 ```bash
 cargo build --release -p sentry-mate -p soak

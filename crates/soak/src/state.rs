@@ -143,7 +143,18 @@ pub struct Stall {
     pub capture_delay_ms: Option<u64>,
     pub captures: u32,
     pub last_capture_ms: u64,
+    /// What ended it: `stream` (a `now` on the live stream), `rest_sweep` (a REST Now of the sweep as the stream
+    /// opened) or `page_draw` (a draw of the page). `None`: still open.
+    pub ended_by: Option<&'static str>,
+    /// When the server took the log whose showing ended it (`None`: not known taken).
+    pub taken_ms: Option<u64>,
 }
+
+/// How a stall in a restart's window ended ([`Stall::restart_end`]): the REST sweep as the stream opened again read
+/// the Now, the server's start handed the log the stop left back to its car and the stream carried its Now (a lane
+/// re-queue: the log was taken before the server listened again), or the stream carried a Now of a log the server
+/// took once it was back.
+pub const RESTART_ENDS: [&str; 4] = ["rest_sweep", "lane_requeue", "stream", "page_draw"];
 
 /// When a restart excuses a stall (or a gap), set once at the start.
 #[derive(Debug, Clone, Copy)]
@@ -279,9 +290,24 @@ impl Stall {
         self.excused(restarts, rules).is_none() && self.freeze_excused(freezes, rules).is_none()
     }
 
+    /// The restart whose window (from its start until the grace after the server listened again) the stall overlapped
+    /// and ended in, and what ended it there ([`RESTART_ENDS`]). None: still open, or in no restart's window.
+    pub fn restart_end(&self, restarts: &[Restart], rules: &Rules) -> Option<(usize, &'static str)> {
+        let end = self.ended_ms?;
+        let i = restarts.iter().rposition(|r| r.at_ms <= end && self.due_ms <= r.back_ms() + rules.grace_ms)?;
+        let how = match self.ended_by? {
+            "rest_sweep" => "rest_sweep",
+            "page_draw" => "page_draw",
+            _ if self.taken_ms.is_some_and(|t| t < restarts[i].back_ms()) => "lane_requeue",
+            _ => "stream",
+        };
+        Some((i, how))
+    }
+
     pub fn json(&self, restarts: &[Restart], freezes: &[(u64, u64)], rules: &Rules) -> Value {
         let excused = self.excused(restarts, rules);
         let frozen = self.freeze_excused(freezes, rules);
+        let restart_end = self.restart_end(restarts, rules);
         json!({
             "n": self.n, "car": self.car, "kind": self.kind, "what": self.what, "target_ms": self.target_ms,
             "due_ms": self.due_ms, "accepted_ms": self.accepted_ms, "detected_ms": self.detected_ms,
@@ -292,6 +318,49 @@ impl Stall {
             "chaos_running": self.chaos_running, "full_rebuild": self.full_rebuild,
             "verdict": self.verdict, "held_by": self.held_by, "capture_delay_ms": self.capture_delay_ms,
             "report": self.report, "captures": self.captures,
+            "ended_by": self.ended_by, "taken_ms": self.taken_ms,
+            "restart_window": restart_end.map(|(i, _)| i + 1),
+            "ended_in_restart_window_by": restart_end.map(|(_, how)| how),
+        })
+    }
+}
+
+/// How many stalls in a restart's window each way ended ([`Stall::restart_end`]), every one of [`RESTART_ENDS`].
+pub fn restart_ends(stalls: &[Stall], restarts: &[Restart], rules: &Rules) -> BTreeMap<&'static str, u64> {
+    let mut out: BTreeMap<&'static str, u64> = RESTART_ENDS.iter().map(|k| (*k, 0)).collect();
+    for (_, how) in stalls.iter().filter_map(|s| s.restart_end(restarts, rules)) {
+        *out.entry(how).or_default() += 1;
+    }
+    out
+}
+
+/// A sweep of REST Now reads as the live stream opened (again): each car's `GET /cars/{car}/now`, a few at a time.
+#[derive(Debug, Clone, Default)]
+pub struct Sweep {
+    pub started_ms: u64,
+    /// `None`: cut off (the stream dropped again, or the run ended) before every read was back.
+    pub ended_ms: Option<u64>,
+    pub cars: usize,
+    /// Each read's time from going out to its answer (or error), ms, in the order they came back.
+    pub reads_ms: Vec<u32>,
+    pub errors: u64,
+    /// Stalls a read of this sweep ended.
+    pub stalls_ended: u64,
+}
+
+impl Sweep {
+    pub fn json(&self, restarts: &[Restart]) -> Value {
+        let mut r = self.reads_ms.clone();
+        let mean = if r.is_empty() { 0 } else { r.iter().map(|&x| u64::from(x)).sum::<u64>() / r.len() as u64 };
+        // (the restart it followed: the last one the server was back from as it began)
+        let after = restarts.iter().rposition(|x| x.back_ms() <= self.started_ms).map(|i| i + 1);
+        json!({
+            "started_ms": self.started_ms, "started": utc(self.started_ms), "ended_ms": self.ended_ms,
+            "took_ms": self.ended_ms.map(|e| e.saturating_sub(self.started_ms)), "cut_off": self.ended_ms.is_none(),
+            "cars": self.cars, "reads": r.len(), "errors": self.errors, "stalls_ended": self.stalls_ended,
+            "after_restart": after,
+            "read_ms": { "mean": mean, "p50": crate::util::quantile(&mut r, 0.5), "p99": crate::util::quantile(&mut r, 0.99),
+                         "max": r.iter().max() },
         })
     }
 }
@@ -480,6 +549,12 @@ pub struct Shared {
     pub page_load_after: Vec<String>,
     /// Its rounds whose session the server did not end.
     pub page_load_sign_out_failed: u64,
+    /// The REST sweeps as the live stream opened (again) ([`Sweep`]).
+    pub sweeps: Vec<Sweep>,
+    /// When the server's process now running was started (this run's spawn of it; 0: not yet).
+    pub server_started_ms: u64,
+    /// Each minute's CPU of the soak itself and of its browsers beside the latency (`crate::cpu`).
+    pub cpu_minutes: Vec<Value>,
 }
 
 pub type S = Arc<Mutex<Shared>>;
@@ -571,9 +646,16 @@ impl Shared {
     /// the Now's whole, whose newest time can be a log's before), `at_ms` its own top-level time (the stream's only).
     /// Each `now` shows the marks its own SMO time reaches, even one older than a `now` before it carried: a mark made
     /// after that one (its log due later, its values older) is shown by the next `now` that brings them.
+    #[cfg(test)]
     pub fn shown(&mut self, car: &str, smo_at: u64, at_ms: Option<u64>) {
+        self.shown_by(car, smo_at, at_ms, "stream");
+    }
+
+    /// [`Shared::shown`], by a `now` that came `by` (`stream`, or `rest_sweep`: a REST read of the sweep): a stall it
+    /// ends says so. Whether it ended one.
+    pub fn shown_by(&mut self, car: &str, smo_at: u64, at_ms: Option<u64>, by: &'static str) -> bool {
         let now = now_ms();
-        let Some(t) = self.cars.get_mut(car) else { return };
+        let Some(t) = self.cars.get_mut(car) else { return false };
         if let Some(a) = at_ms {
             t.sse_at_ms = t.sse_at_ms.max(a);
         }
@@ -582,6 +664,7 @@ impl Shared {
             m.streamed_ms = Some(now);
         }
         let mut ended_stall = None;
+        let mut taken = None;
         while t.marks.front().is_some_and(|m| m.target_ms <= smo_at) {
             let Some(m) = t.marks.pop_front() else { break };
             let lat = ms32(now.saturating_sub(m.due_ms));
@@ -593,6 +676,7 @@ impl Shared {
             self.lat_minute.push(lat);
             if m.stall.is_some() {
                 ended_stall = m.stall;
+                taken = m.accepted_ms;
             }
         }
         if let Some(i) = ended_stall {
@@ -604,10 +688,17 @@ impl Shared {
                     t.open_stall = None;
                     if let Some(s) = self.stalls.get_mut(i) {
                         s.ended_ms = Some(now);
+                        s.ended_by = Some(by);
+                        // (the mark's time, else the car's log of the stall's own due time)
+                        s.taken_ms = taken.or_else(|| {
+                            t.logs.iter().rev().find(|l| l.0 == s.due_ms).and_then(|l| l.1).or(s.accepted_ms)
+                        });
+                        return true;
                     }
                 }
             }
         }
+        false
     }
 
     /// The log data stall `i` waits on now, its name and target: the car's oldest waiting mark, which the stall goes
@@ -696,6 +787,7 @@ impl Shared {
                 _ => {
                     if let Some(s) = self.stalls.get_mut(i) {
                         s.ended_ms = Some(drawn_ms);
+                        s.ended_by = Some("page_draw");
                     }
                 }
             }
@@ -823,6 +915,53 @@ impl Shared {
         }
         w
     }
+
+    /// A REST sweep of `cars` reads begins now: its index.
+    pub fn sweep_begin(&mut self, cars: usize) -> usize {
+        self.sweeps.push(Sweep { started_ms: now_ms(), cars, ..Sweep::default() });
+        self.sweeps.len() - 1
+    }
+
+    /// A read of sweep `i` came back after `ms` (`ok`: answered), and whether it ended a stall.
+    pub fn sweep_read(&mut self, i: usize, ms: u64, ok: bool, ended_stall: bool) {
+        let Some(w) = self.sweeps.get_mut(i) else { return };
+        w.reads_ms.push(ms32(ms));
+        w.errors += u64::from(!ok);
+        w.stalls_ended += u64::from(ended_stall);
+    }
+
+    /// Sweep `i` has every read back.
+    pub fn sweep_end(&mut self, i: usize) {
+        if let Some(w) = self.sweeps.get_mut(i) {
+            w.ended_ms = Some(now_ms());
+        }
+    }
+
+    /// What a record of the server's health (a capture's `/system/health`, the settle's reads) is labelled with: the
+    /// process it came from (its start, as this run spawned it, and its uptime by then; the server's own `uptime_ms`
+    /// when `health` says it) and the restarts before it (one under way named too).
+    pub fn server_label(&self, now: u64, health: &Value) -> Value {
+        let started = (self.server_started_ms > 0).then_some(self.server_started_ms);
+        json!({
+            "process_started_ms": started, "process_started": started.map(utc),
+            "uptime_ms": started.map(|s| now.saturating_sub(s)), "server_uptime_ms": health["uptime_ms"],
+            "restarts_before": self.restarts.len(), "restarting": self.down_since.is_some(),
+        })
+    }
+
+    /// [`Shared::server_label`] in words, for a line of the log.
+    pub fn server_words(&self, now: u64) -> String {
+        let up = if self.server_started_ms == 0 {
+            "not started".to_string()
+        } else {
+            format!("up {} s", now.saturating_sub(self.server_started_ms) / 1000)
+        };
+        format!(
+            "server {up}, {} restarts before{}",
+            self.restarts.len(),
+            if self.down_since.is_some() { ", restarting" } else { "" }
+        )
+    }
 }
 
 /// The stall threshold (ms), set once at the start.
@@ -859,6 +998,8 @@ mod tests {
             capture_delay_ms: None,
             captures: 0,
             last_capture_ms: 0,
+            ended_by: None,
+            taken_ms: None,
         }
     }
 
@@ -1246,6 +1387,100 @@ mod tests {
             assert!(sh.cars["c1"].marks.is_empty());
             assert!(sh.lat_all[0] >= 9_000, "{:?}", sh.lat_all);
         });
+    }
+
+    #[test]
+    fn a_stall_in_a_restarts_window_is_labelled_by_what_ended_it() {
+        let rules = Rules { grace_ms: 90_000, threshold_ms: 5_000, restart_max_ms: 90_000 };
+        // down from 100 s to 101 s
+        let r = [restart(100_000, 1_000)];
+        let ended = |by: &'static str, taken: Option<u64>| Stall {
+            ended_by: Some(by),
+            taken_ms: taken,
+            ..stall(96_000, Some(130_000))
+        };
+        // the REST sweep as the stream opened again read the Now
+        assert_eq!(ended("rest_sweep", Some(97_000)).restart_end(&r, &rules), Some((0, "rest_sweep")));
+        // the log taken before the server listened again, its Now on the stream: the start handed it back (a lane
+        // re-queue)
+        assert_eq!(ended("stream", Some(97_000)).restart_end(&r, &rules), Some((0, "lane_requeue")));
+        // taken once the server was back (sent again): the stream
+        assert_eq!(ended("stream", Some(102_000)).restart_end(&r, &rules), Some((0, "stream")));
+        assert_eq!(ended("stream", None).restart_end(&r, &rules), Some((0, "stream")));
+        assert_eq!(ended("page_draw", Some(97_000)).restart_end(&r, &rules), Some((0, "page_draw")));
+        // outside every restart's window, or still open: no label
+        assert_eq!(Stall { ended_by: Some("stream"), ..stall(300_000, Some(310_000)) }.restart_end(&r, &rules), None);
+        assert_eq!(stall(96_000, None).restart_end(&r, &rules), None);
+        // counted by label for the summary, every label there
+        let stalls = [ended("rest_sweep", None), ended("stream", Some(97_000)), ended("stream", Some(97_500))];
+        let got = restart_ends(&stalls, &r, &rules);
+        assert_eq!(got.get("lane_requeue"), Some(&2));
+        assert_eq!(got.get("rest_sweep"), Some(&1));
+        assert_eq!(got.get("stream"), Some(&0));
+        assert_eq!(got.len(), RESTART_ENDS.len());
+        // in the stall's own record
+        let j = ended("stream", Some(97_000)).json(&r, &[], &rules);
+        assert_eq!((j["ended_by"].clone(), j["restart_window"].clone()), (json!("stream"), json!(1)));
+        assert_eq!(j["ended_in_restart_window_by"], "lane_requeue");
+    }
+
+    #[test]
+    fn a_stall_says_whether_the_stream_or_the_rest_sweep_ended_it() {
+        let mut sh = Shared::default();
+        sh.cars.insert("c1".into(), CarTrack { id: "c1".into(), ..Default::default() });
+        let due = now_ms() - 60_000;
+        sh.mark("c1", 1_000, due, "log-a".into());
+        sh.accepted("c1", "log-a", due);
+        sh.stalls.push(Stall { car: "c1".into(), ..stall(due, None) });
+        let t = sh.cars.get_mut("c1").unwrap();
+        t.open_stall = Some(0);
+        t.marks[0].stall = Some(0);
+        assert!(sh.shown_by("c1", 1_000, None, "rest_sweep"));
+        let st = &sh.stalls[0];
+        assert_eq!(st.ended_by, Some("rest_sweep"));
+        assert!(st.taken_ms.is_some_and(|t| t >= due), "{:?}", st.taken_ms);
+        // a `now` that ends nothing says so
+        assert!(!sh.shown_by("c1", 2_000, None, "stream"));
+    }
+
+    #[test]
+    fn a_rest_sweep_keeps_its_start_end_and_each_reads_time() {
+        let mut sh = Shared::default();
+        sh.restarts.push(restart(1_000, 500));
+        let i = sh.sweep_begin(3);
+        sh.sweep_read(i, 900, true, true);
+        sh.sweep_read(i, 1_100, true, false);
+        sh.sweep_read(i, 30_000, false, false);
+        let j = sh.sweeps[i].json(&sh.restarts);
+        assert_eq!((j["cut_off"].clone(), j["reads"].clone(), j["errors"].clone()), (json!(true), json!(3), json!(1)));
+        assert_eq!(j["stalls_ended"], 1);
+        assert_eq!(j["read_ms"], json!({ "mean": 10_666, "p50": 1_100, "p99": 30_000, "max": 30_000 }));
+        // it followed the restart the server was back from as it began
+        assert_eq!(j["after_restart"], 1);
+        sh.sweep_end(i);
+        let j = sh.sweeps[i].json(&sh.restarts);
+        assert_eq!(j["cut_off"], false);
+        assert!(j["took_ms"].as_u64().is_some());
+        // (an unknown sweep is ignored)
+        sh.sweep_read(9, 1, true, false);
+        sh.sweep_end(9);
+    }
+
+    #[test]
+    fn a_health_record_names_the_server_process_and_the_restarts_before_it() {
+        let mut sh = Shared::default();
+        assert_eq!(sh.server_label(5_000, &json!({}))["process_started_ms"], Value::Null);
+        assert_eq!(sh.server_words(5_000), "server not started, 0 restarts before");
+        sh.server_started_ms = 1_000;
+        sh.restarts.push(restart(500, 200));
+        let j = sh.server_label(61_000, &json!({ "uptime_ms": 59_500 }));
+        assert_eq!(j["uptime_ms"], 60_000);
+        assert_eq!(j["server_uptime_ms"], 59_500);
+        assert_eq!(j["restarts_before"], 1);
+        assert_eq!(j["restarting"], false);
+        assert_eq!(j["process_started"], "1970-01-01T00:00:01Z");
+        sh.down_since = Some(60_000);
+        assert_eq!(sh.server_words(61_000), "server up 60 s, 1 restarts before, restarting");
     }
 
     /// The stream's delivery (the server's `sent_ms` to the `now`'s arrival) is kept apart from the marks' latency,
