@@ -399,3 +399,73 @@ fn the_stats_count_the_fleet_commits_and_syncs() {
     assert_eq!((s.fleet_commits - base.fleet_commits, s.fleet_syncs - base.fleet_syncs), (1, 1));
     assert!(s.fleet_max_batch >= 1);
 }
+
+/// A car's table read for the first time checks the car's summary against it from the fleet as the disk holds it:
+/// agreeing, it writes nothing and waits for no write, not even for a change of the same car still waiting for its
+/// sync. That change is not reported written by the read that skipped: the read returns while the sync is parked, the
+/// change does not show, and when its sync then fails, only its own caller hears it.
+#[test]
+fn a_table_check_that_agrees_skips_a_pending_change_of_its_car() {
+    let t = test_db(Options::default());
+    let car = t.db.create_car(new_car("A", &["key-a"])).unwrap().id;
+    t.db.set_now(now(car, DAY0)).unwrap();
+    // the next sync parks until it is let go, and then fails
+    let (parked_tx, parked_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (parked_tx, go_rx) = (Mutex::new(parked_tx), Mutex::new(go_rx));
+    t.db.fleet_sync_hook(Some(Arc::new(move || {
+        parked_tx.lock().unwrap().send(()).unwrap();
+        go_rx.lock().unwrap().recv().unwrap();
+        Err(Error::Io(std::io::Error::other("the disk is gone")))
+    })));
+    let db = t.db.clone();
+    let writer = std::thread::spawn(move || db.set_now(now(car, DAY0 + 1_000)));
+    parked_rx.recv_timeout(Duration::from_secs(10)).expect("the write reaches its sync");
+    let base = t.db.stats();
+    // the car's table read for the first time while its change is parked (a check that waited for that change would
+    // not return until it is let go: the time given only bounds how long a failure takes to show)
+    let db = t.db.clone();
+    let (read_tx, read_rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || read_tx.send(db.count::<StateRow>(car)).unwrap());
+    let read = read_rx.recv_timeout(Duration::from_secs(30));
+    let skipped = t.db.stats();
+    let shown = t.db.entry(car).unwrap().unwrap().summary.now.map(|n| n.at_ms);
+    let pending = !writer.is_finished();
+    // (let the sync go whatever happened, so a failure here never hangs)
+    t.db.fleet_sync_hook(None);
+    go_tx.send(()).unwrap();
+    reader.join().unwrap();
+    let written = writer.join().unwrap();
+    assert_eq!(read.expect("the check waited for the car's change still waiting for its sync").unwrap(), 0);
+    assert_eq!(skipped.tables_read - base.tables_read, 1);
+    assert_eq!(skipped.table_checks_unwritten - base.table_checks_unwritten, 1, "the check went through a write");
+    assert_eq!(skipped.fleet_commits, base.fleet_commits, "the check took a change in");
+    assert!(pending, "the change ended before its sync was let go");
+    assert_eq!(shown, Some(DAY0), "the change still waiting for its sync shows");
+    // the failed sync is its own caller's alone; the summary is as the disk holds it
+    let e = written.expect_err("a change whose sync failed");
+    assert!(e.to_string().contains("the disk is gone"), "{e}");
+    assert_eq!(t.db.entry(car).unwrap().unwrap().summary.now.map(|n| n.at_ms), Some(DAY0));
+}
+
+/// A table whose files are gone while the summary counts rows in it is reported damaged by the check made from the
+/// fleet as the disk holds it, writing nothing to the fleet (never mended to zero).
+#[test]
+fn a_lost_table_is_damaged_without_a_write_of_the_fleet() {
+    let mut t = test_db(Options::default());
+    let car = t.db.create_car(new_car("A", &["key-a"])).unwrap().id;
+    let rows: Vec<model::Drive> =
+        (0..2).map(|i| drive(car, DAY0 + i * 3_600_000, DAY0 + i * 3_600_000, 10, 5.0, model::Source::Live)).collect();
+    t.db.upsert(car, &rows).unwrap();
+    t.reopen(Options::default());
+    let dir = t.data.join("db/cars").join(car.to_string());
+    for f in ["drives.snap", "drives.log"] {
+        let _ = std::fs::remove_file(dir.join(f));
+    }
+    let base = t.db.stats();
+    let e = t.db.count::<model::Drive>(car).expect_err("a lost table");
+    assert!(matches!(e, Error::Damaged { .. }), "{e}");
+    assert!(e.to_string().contains("counts 2 rows"), "{e}");
+    assert_eq!(t.db.stats().fleet_commits, base.fleet_commits);
+    assert_eq!(t.db.entry(car).unwrap().unwrap().summary.tally.can.drives, 2);
+}

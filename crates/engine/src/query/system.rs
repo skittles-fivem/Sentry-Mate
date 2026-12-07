@@ -1839,7 +1839,9 @@ pub fn system_health(e: &Engine) -> SystemHealth {
         }),
         db: serde_json::json!({
             "cars": d.cars, "fleet_bytes": d.fleet_bytes, "open_cars": d.open_cars, "open_bytes": d.open_bytes,
-            "cars_opened": d.cars_opened, "tables_read": d.tables_read, "cache_bytes": d.cache_bytes,
+            "cars_opened": d.cars_opened, "tables_read": d.tables_read,
+            "cars_opened_last_min": d.cars_opened_last_min, "tables_read_last_min": d.tables_read_last_min,
+            "cache_bytes": d.cache_bytes,
             "cache_entries": d.cache_entries, "cache_limit_bytes": d.cache_limit_bytes,
             "cache_limit_from": d.cache_limit_from, "cache_cap_bytes": d.cache_cap_bytes,
             "fleet_commits": d.fleet_commits, "fleet_syncs": d.fleet_syncs, "fleet_max_batch": d.fleet_max_batch,

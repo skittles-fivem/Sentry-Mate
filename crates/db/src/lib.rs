@@ -7,8 +7,11 @@
 //! There is no limit on cars, and thousands must run on a modest server, so:
 //!
 //! - **A folder per car** (`db/cars/<id>/`), opened when used and kept in a bounded cache of recently used cars
-//!   (64 by default, and at most 256 MiB of open tables): nothing loads all cars, and a request about one car reads
-//!   only that car's files, only the ones it needs.
+//!   (at most 256 MiB of open tables, and 1024 cars: room for a whole fleet, so the bytes are the limit that counts):
+//!   nothing loads all cars, and a request about one car reads only that car's files, only the ones it needs. A
+//!   table read again checks the car's summary against the fleet as the disk holds it, writing (and waiting for a
+//!   write of) the fleet only when they differ; `/system/health` counts the cars opened and tables read in the last
+//!   minute (a cache too small for the fleet shows there as cars opened again and again).
 //! - **A lock per car**: different cars are read and written at the same time; one car's writes are one at a time.
 //! - **Nothing is rewritten whole as it grows**: every table is a sealed snapshot plus an append-only journal of
 //!   changes, folded into a new snapshot once the journal is about as big as the state, so a write costs a small
@@ -273,9 +276,12 @@ pub enum Crash {
 
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// Cars kept open at most (a car in use is never dropped, so a few more can be open for a moment).
+    /// Cars kept open at most (a car in use is never dropped, so a few more can be open for a moment). By default
+    /// room for a whole fleet (1024): [`Options::max_open_bytes`] is the limit that counts. A count below the fleet
+    /// had every car's lane, send and tick open a car another had just dropped (with 256 cars and 64 open: about
+    /// 1850 car openings and 3700 tables read again a minute, each a check of the car's summary).
     pub max_open_cars: usize,
-    /// Bytes of open tables at most, across the open cars.
+    /// Bytes of open tables at most, across the open cars (a car's tables are about 120 KB).
     pub max_open_bytes: u64,
     /// Bytes of day snapshots kept opened and unpacked at most (days read again soon, by the same page or the next):
     /// a quarter of the memory free for them, up to this (`db/src/plain.rs`); 0 keeps none.
@@ -301,7 +307,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Options {
         Options {
-            max_open_cars: 64,
+            max_open_cars: 1024,
             max_open_bytes: 256 << 20,
             max_cached_bytes: 4 << 30,
             fold_min_bytes: 64 << 10,
@@ -327,6 +333,13 @@ pub struct Stats {
     pub cars_opened: u64,
     /// Tables read from disk since the db was opened.
     pub tables_read: u64,
+    /// Cars opened, and tables read from disk, in the last minute (a car dropped and opened again soon after, again
+    /// and again, shows here: too few cars or bytes allowed open for the fleet).
+    pub cars_opened_last_min: u64,
+    pub tables_read_last_min: u64,
+    /// Tables read whose check of the car's summary agreed with the fleet as the disk holds it, so it wrote nothing
+    /// and waited for no write of the fleet ([`Db::table`]).
+    pub table_checks_unwritten: u64,
     /// The days of the time series kept in memory as read last (the cache of unpacked day snapshots): their bytes,
     /// how many, what the cache may hold now (a share of the memory free, at most the cap), which bound set that
     /// (`"host"`: the machine's available memory, `"container"`: the process's memory cgroup leaves less, `"cap"`,
@@ -445,6 +458,8 @@ struct Inner {
     kv: Kv,
     cars: OpenCars,
     tables_read: AtomicU64,
+    tables_read_min: cars::PerMinute,
+    table_checks_unwritten: AtomicU64,
     /// The cars' files found damaged since the db was opened ([`Db::damaged`]).
     damaged: Mutex<BTreeMap<String, DamagedFile>>,
     /// The cars whose summary's last activity from their points' writes is held ([`Db::hold_bumps`]): how many
@@ -608,6 +623,8 @@ impl Db {
                 kv,
                 cars,
                 tables_read: AtomicU64::new(0),
+                tables_read_min: cars::PerMinute::new(),
+                table_checks_unwritten: AtomicU64::new(0),
                 damaged: Mutex::new(BTreeMap::new()),
                 bumps_held: Mutex::new(HashMap::new()),
                 compaction_holds: HoldCount::default(),
@@ -650,7 +667,9 @@ impl Db {
     }
 
     pub fn stats(&self) -> Stats {
-        let (open_cars, open_bytes, cars_opened) = self.inner.cars.stats();
+        // (each last minute's count read before its total: never more than it)
+        let tables_read_last_min = self.inner.tables_read_min.last_minute();
+        let (open_cars, open_bytes, cars_opened, cars_opened_last_min) = self.inner.cars.stats();
         let cars = self.inner.fleet.read().map_or(0, |f| f.len());
         let fleet = self.inner.fleet.stats();
         let cache = self.inner.ctx.plain.stats();
@@ -664,6 +683,9 @@ impl Db {
             open_bytes,
             cars_opened,
             tables_read: self.inner.tables_read.load(Ordering::Relaxed),
+            cars_opened_last_min,
+            tables_read_last_min,
+            table_checks_unwritten: self.inner.table_checks_unwritten.load(Ordering::Relaxed),
             cache_bytes: cache.bytes,
             cache_entries: cache.entries,
             cache_limit_bytes: cache.limit,
@@ -984,6 +1006,15 @@ impl Db {
 
     /// A table of a car, read the first time; its summary is checked against it then (and mended if a crash came
     /// between a write and its summary).
+    ///
+    /// The check looks at the fleet as the disk holds it first ([`GroupLog::read`]: no lock of its writers, no wait
+    /// for a write): where the summary agrees, as nearly always, nothing is written and nothing waited for. Only a
+    /// summary that differs goes through [`GroupLog::write`], which decides again from the pending state (and waits
+    /// for the car's newest change taken in, should that one already make it agree). A decision from the durable
+    /// state stands on no change still waiting for its write, so a skip never says a change of the car's still in
+    /// flight is written: that change's caller alone hears how its write went. (Every change of a car's tally is
+    /// written under the car's lock, which this holds: the durable tally is the newest one but for a write that
+    /// failed, which leaves the pending state back at the durable one.)
     fn table<'a, T: Item>(
         &self,
         data: &'a mut CarData,
@@ -994,6 +1025,7 @@ impl Db {
         let (t, _) = data.table::<T>(&self.inner.ctx, dir)?;
         if !was {
             self.inner.tables_read.fetch_add(1, Ordering::Relaxed);
+            self.inner.tables_read_min.add();
             let mut part = Tally::default();
             let mut last = None;
             for r in t.state.all() {
@@ -1004,21 +1036,35 @@ impl Db {
             // leaves its files). Reported, never mended to zero: that would hide the loss for good. (A car whose
             // whole folder is gone, as after a backup that caught it being removed, is left to be mended.)
             let lost = t.state.len() == 0 && !t.files.snap.exists() && !t.files.log.exists() && dir.exists();
-            let snap = &t.files.snap;
-            self.inner.fleet.write(&self.inner.ctx, u64::from(car), |f| {
-                let Some(e) = f.get(car) else { return Ok((None, ())) };
+            let snap = t.files.snap.clone();
+            // whether the summary `e` needs mending to agree with the table (an error: the table's files lost)
+            let differs = |e: &FleetEntry| -> Result<bool> {
                 let have = e.summary.tally.part(T::TABLE);
                 let counted = have.rows(T::TABLE);
                 if lost && counted > 0 {
                     return Err(Error::Damaged {
-                        file: self.inner.ctx.label(snap),
+                        file: self.inner.ctx.label(&snap),
                         why: format!("is missing, but the car's summary counts {counted} rows in it"),
                     });
                 }
                 let late = last.is_some_and(|l| e.summary.last_activity_ms.is_none_or(|a| l > a));
-                if have == part && !late {
+                Ok(have != part || late)
+            };
+            {
+                let f = self.inner.fleet.read()?;
+                if let Some(e) = f.get(car)
+                    && !differs(e)?
+                {
+                    self.inner.table_checks_unwritten.fetch_add(1, Ordering::Relaxed);
+                    return Ok(t);
+                }
+            }
+            self.inner.fleet.write(&self.inner.ctx, u64::from(car), |f| {
+                let Some(e) = f.get(car) else { return Ok((None, ())) };
+                if !differs(e)? {
                     return Ok((None, ()));
                 }
+                let have = e.summary.tally.part(T::TABLE);
                 let mut e = e.clone();
                 e.summary.tally.add(&have, -1);
                 e.summary.tally.add(&part, 1);

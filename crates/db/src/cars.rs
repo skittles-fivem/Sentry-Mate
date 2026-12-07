@@ -172,11 +172,53 @@ struct Lru {
     tick: u64,
 }
 
+/// How many times something happened in the last minute (a health figure): counted by the second, in a ring of the
+/// last 60 seconds.
+pub(crate) struct PerMinute {
+    start: std::time::Instant,
+    /// Per slot: the second it counts (since `start`) and its count.
+    secs: Mutex<[(u64, u64); 60]>,
+}
+
+impl PerMinute {
+    pub(crate) fn new() -> PerMinute {
+        PerMinute { start: std::time::Instant::now(), secs: Mutex::new([(0, 0); 60]) }
+    }
+
+    fn now(&self) -> u64 {
+        self.start.elapsed().as_secs()
+    }
+
+    pub(crate) fn add(&self) {
+        self.add_at(self.now());
+    }
+
+    fn add_at(&self, sec: u64) {
+        let mut s = self.secs.lock().unwrap_or_else(|p| p.into_inner());
+        let slot = &mut s[(sec % 60) as usize];
+        if slot.0 != sec {
+            *slot = (sec, 0);
+        }
+        slot.1 += 1;
+    }
+
+    /// How many in the last 60 seconds (this one counted so far).
+    pub(crate) fn last_minute(&self) -> u64 {
+        self.last_minute_at(self.now())
+    }
+
+    fn last_minute_at(&self, sec: u64) -> u64 {
+        let s = self.secs.lock().unwrap_or_else(|p| p.into_inner());
+        s.iter().filter(|(at, _)| *at <= sec && at + 60 > sec).map(|(_, n)| n).sum()
+    }
+}
+
 pub(crate) struct OpenCars {
     lru: Mutex<Lru>,
     max_cars: usize,
     max_bytes: u64,
     opened: AtomicU64,
+    opened_min: PerMinute,
 }
 
 impl OpenCars {
@@ -186,6 +228,7 @@ impl OpenCars {
             max_cars: max_cars.max(1),
             max_bytes,
             opened: AtomicU64::new(0),
+            opened_min: PerMinute::new(),
         }
     }
 
@@ -212,6 +255,7 @@ impl OpenCars {
                 });
                 l.map.insert(id, (s.clone(), tick));
                 self.opened.fetch_add(1, Ordering::Relaxed);
+                self.opened_min.add();
                 s
             }
         };
@@ -265,10 +309,39 @@ impl OpenCars {
         self.lru().map.remove(&id);
     }
 
-    /// (cars open, bytes they hold, cars opened since start)
-    pub(crate) fn stats(&self) -> (usize, u64, u64) {
-        let l = self.lru();
-        let bytes = l.map.values().map(|(s, _)| s.weight.load(Ordering::Relaxed)).sum();
-        (l.map.len(), bytes, self.opened.load(Ordering::Relaxed))
+    /// (cars open, bytes they hold, cars opened since start, cars opened in the last minute)
+    pub(crate) fn stats(&self) -> (usize, u64, u64, u64) {
+        // (the last minute's count read first: a car opened meanwhile is counted in the total too, never in it alone)
+        let last_min = self.opened_min.last_minute();
+        let (n, bytes) = {
+            let l = self.lru();
+            (l.map.len(), l.map.values().map(|(s, _)| s.weight.load(Ordering::Relaxed)).sum())
+        };
+        (n, bytes, self.opened.load(Ordering::Relaxed), last_min)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PerMinute;
+
+    /// The count of the last minute: each second's own, a slot reused a minute later starting again from none.
+    #[test]
+    fn per_minute_counts_the_last_sixty_seconds() {
+        let m = PerMinute::new();
+        assert_eq!(m.last_minute_at(0), 0);
+        m.add_at(0);
+        m.add_at(0);
+        m.add_at(30);
+        assert_eq!(m.last_minute_at(30), 3);
+        assert_eq!(m.last_minute_at(59), 3);
+        // second 0 is more than a minute ago
+        assert_eq!(m.last_minute_at(60), 1);
+        // its slot taken by second 60: counted from none
+        m.add_at(60);
+        assert_eq!(m.last_minute_at(60), 2);
+        assert_eq!(m.last_minute_at(89), 2);
+        assert_eq!(m.last_minute_at(90), 1);
+        assert_eq!(m.last_minute_at(200), 0);
     }
 }
