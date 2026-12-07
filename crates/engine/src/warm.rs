@@ -320,6 +320,16 @@ mod tests {
         let car = cars[0];
         e.start().unwrap();
         assert!(e.db().kv().keys(crate::query::dayparts::NS).unwrap().is_empty());
+        // the start's own work done first, each of its threads that write the data folder gone (the look at every
+        // car's logs, the invoice prices, the re-dating's look, the pack's first round of fills, which begins once the
+        // queue is empty, as the pass does): the warm thread is then the only one, whatever the machine's load
+        e.idle().await;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while crate::query::pack_logs::passes_done(&e) == 0 {
+            assert!(std::time::Instant::now() < until, "the pack's first round never came");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(writers_gone(&e).await, "the start's work never gave its places back");
         // every day's part held before it is made, the pass inside its first answer
         crate::query::dayparts::hold(&e, true);
         e.warm(Some(car));
@@ -328,7 +338,7 @@ mod tests {
             assert!(std::time::Instant::now() < until, "the pass never reached a day part");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        assert_eq!(e.writers_running(), 1);
+        assert_eq!(e.writers_running(), 1, "the warm thread alone holds a writer");
         let t = std::time::Instant::now();
         let e2 = e.clone();
         let ended =
