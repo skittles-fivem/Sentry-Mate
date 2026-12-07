@@ -1705,12 +1705,7 @@ fn a_piece_that_gives_way_to_a_log_a_start_hands_its_lane_before_the_look_still_
         let e = k.engine.clone();
         let hook = on_hold(3, move || e.stopping());
         let car = send_while_the_lane_works_from(&k, t0, trip, &[1, 2, 3, 4], Some(hook)).await;
-        for _ in 0..6000 {
-            if k.engine.is_stopping() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+        stopping_seen(&k).await;
         assert!(k.engine.stop_writers(std::time::Duration::from_secs(60)), "the lane ended");
         k.engine.lane_hold_hook_for_tests(None);
         assert_eq!(k.engine.stats().logs_decoded, 3, "minutes 1 and 2 were not begun");
@@ -1760,12 +1755,7 @@ fn logs_that_come_while_the_lane_works_give_a_drive_the_id_of_its_start_across_a
         let trip = Trip { a: 70, b: 250 };
         let e = k.engine.clone();
         let car = send_while_the_lane_works(&k, trip, &[1, 2], Some(on_second_hold(move || e.stopping()))).await;
-        for _ in 0..6000 {
-            if k.engine.is_stopping() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+        stopping_seen(&k).await;
         assert!(k.engine.stop_writers(std::time::Duration::from_secs(60)), "the lane ended");
         k.engine.lane_hold_hook_for_tests(None);
         assert_eq!(k.engine.stats().logs_decoded, 2, "minute 1 was not begun");
@@ -2040,6 +2030,7 @@ async fn a_late_log_after_a_piece_with(
         assert!(k.engine.stop_writers(std::time::Duration::from_secs(60)));
         k.engine.lane_hold_hook_for_tests(None);
         k.engine.lane_log_hook_for_tests(None);
+        k.engine.lane_hold_budget_for_tests(0);
         let kit = restarted(kit);
         kit.engine.idle().await;
         assert!(kit.engine.noted_spans_for_tests() > 0, "the stop left the hold's windows to the next start's look");
