@@ -745,14 +745,18 @@ fn a_job_holding_the_cars_lock_lets_the_switch_in() {
             }
             std::thread::sleep(std::time::Duration::from_micros(200));
         }
-        let r = full_done(&e).await;
+        // (the run's own time: its copy and switch let in between the job's steps. What the switch sends after it
+        // (its API data built in, the look at the car's logs) takes the car as a job does, not as live work: it
+        // waits for the test's job to end, never let in, so the job stops before that is waited for)
+        let done_in = asked.elapsed();
         stop.store(true, Ordering::SeqCst);
         job.join().unwrap();
+        let r = full_done(&e).await;
         // (what the run cost: its time, the car's lane's turns, the waits for the car's lock as live work)
         eprintln!(
             "the full rebuild done {:?} after it was asked for (before it, {turns_before} lane turns): {} lane turns, \
              {:?}",
-            asked.elapsed(),
+            done_in,
             e.lane_turns_for_tests(car),
             e.car_lock_waits_for_tests(car)
         );
