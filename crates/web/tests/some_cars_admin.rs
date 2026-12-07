@@ -243,7 +243,7 @@ async fn another_cars_bricks_are_neither_read_nor_streamed_to_an_admin_of_some_c
         for (car, volts) in [(2u32, 3.9871), (1, 3.9123)] {
             let bricks = json!({ "at_ms": 5, "count": 2, "v": [volts, volts], "coolest_c": null, "warmest_c": null });
             let whole = Arc::new(json!({ "state": "parked", "bricks": bricks }));
-            events.publish(Event::Now { car, whole: whole.clone(), delta: whole });
+            events.publish(Event::Now { car, whole: whole.clone(), delta: whole, seq: 0, base: None });
         }
     });
     let text = some.events_for(1500).await;

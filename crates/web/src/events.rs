@@ -7,7 +7,10 @@
 //! - **Filtered per account**: only cars the account sees (checked again whenever its car list changes);
 //!   admin-only notices only to admins; preferences only to their own person.
 //! - `now`: the engine sends each change as the whole object and the delta ([`Event::Now`]); a stream sends the
-//!   whole one first for each car, then deltas, and the whole one again for a car given back to the account.
+//!   whole one first for each car, then deltas, and the whole one again for a car given back to the account, or
+//!   when the delta is against a Now the stream did not send. When the stream opens (right after `retry:`), the
+//!   newest stored Now of each car the account sees goes whole ([`engine::Engine::latest_nows`]), through the
+//!   same filter as the live ones: a page that reconnects has every car's values at once.
 //! - When an admin changes an account's car list ([`Event::AccountCars`]), that account's streams get `fleet`
 //!   `added` / `removed` per car (or one `list_changed` with `car: null` when more than 100 changed, or when the
 //!   list was or becomes "every car"), then a `prefs` event.
@@ -29,7 +32,7 @@ use axum::routing::get;
 use bytes::Bytes;
 use model::CarId;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -61,8 +64,11 @@ pub enum FleetChange {
 #[derive(Debug, Clone)]
 pub enum Event {
     /// A car's live values changed: the whole object as it is now, and what changed (field by field; a
-    /// `{ value, at_ms }` pair is always whole).
-    Now { car: CarId, whole: Arc<Value>, delta: Arc<Value> },
+    /// `{ value, at_ms }` pair is always whole). `seq`: the engine's number of the Now ([`engine::Event::Now`]; 0:
+    /// none). `base`: the number of the Now `delta` is against; none: the car's Now before it on this broadcast. A
+    /// stream that last sent the car another Now than `base` sends the whole one; one that already sent this Now
+    /// (or a newer one) sends nothing.
+    Now { car: CarId, whole: Arc<Value>, delta: Arc<Value>, seq: u64, base: Option<u64> },
     /// Rows of a car started, ended or were rebuilt.
     Rows { car: CarId, kinds: Vec<String>, from_ms: u64, to_ms: u64 },
     /// A car was added, removed or renamed (to everyone who sees it).
@@ -206,7 +212,8 @@ struct St {
     v: Viewer,
     access: CarAccess,
     admin: bool,
-    whole_sent: HashSet<CarId>,
+    /// Per car, the number of the Now last sent ([`Event::Now`]'s `seq`): a delta goes only on top of it.
+    whole_sent: HashMap<CarId, u64>,
     id: u64,
     shown: Shown,
 }
@@ -284,6 +291,25 @@ impl St {
         self.id
     }
 
+    /// The newest stored Now of each car the account sees, whole, as the stream opens: through [`St::frames`], the
+    /// filter of the live ones. None on a server with no engine.
+    async fn latest_frames(&mut self) -> Vec<Bytes> {
+        let Ok(e) = self.app.service::<engine::Engine>() else { return Vec::new() };
+        let mut out = Vec::new();
+        for (car, seq, now) in e.latest_nows() {
+            if !self.access.allows(car) {
+                continue;
+            }
+            let Ok(whole) = serde_json::to_value(&*now) else { continue };
+            let whole = Arc::new(whole);
+            let ev = Event::Now { car, whole: whole.clone(), delta: whole, seq, base: None };
+            if let Ok(f) = self.frames(&ev).await {
+                out.extend(f);
+            }
+        }
+        out
+    }
+
     async fn prefs_frame(&mut self) -> Option<Bytes> {
         let (app, v) = (self.app.clone(), self.v.clone());
         let access = self.access.clone();
@@ -309,11 +335,21 @@ impl St {
     async fn frames(&mut self, e: &Event) -> Result<Vec<Bytes>, ()> {
         let me = self.v.id();
         Ok(match e {
-            Event::Now { car, whole, delta } => {
+            Event::Now { car, whole, delta, seq, base } => {
                 if !self.access.allows(*car) {
                     return Ok(vec![]);
                 }
-                let first = self.whole_sent.insert(*car);
+                let sent = self.whole_sent.get(car).copied();
+                // (this Now, or a newer one, went already: the one sent when the stream opened)
+                if *seq > 0 && sent.is_some_and(|s| s >= *seq) {
+                    return Ok(vec![]);
+                }
+                let first = match (sent, base) {
+                    (None, _) => true,
+                    (Some(s), Some(b)) => s != *b,
+                    (Some(_), None) => false,
+                };
+                self.whole_sent.insert(*car, *seq);
                 let now = if first { whole } else { delta };
                 // (`sent_ms`: when the server put it on this stream, to tell the stream's delivery from the server's
                 // own lag; the pages read `car` and `now` alone)
@@ -386,8 +422,10 @@ impl St {
                 let Some(next) = self.recheck().await else { return Err(()) };
                 let mut out = Vec::new();
                 for (car, change) in changes(&self.access, &next) {
-                    if change == FleetChange::Removed {
-                        self.whole_sent.remove(&car.unwrap_or_default());
+                    if change == FleetChange::Removed
+                        && let Some(car) = car
+                    {
+                        self.whole_sent.remove(&car);
                     }
                     if change == FleetChange::ListChanged {
                         self.whole_sent.clear();
@@ -444,9 +482,15 @@ fn changes(before: &CarAccess, after: &CarAccess) -> Vec<(Option<CarId>, FleetCh
 async fn run(app: AppState, v: Viewer, mut rx: broadcast::Receiver<Arc<Event>>, tx: mpsc::Sender<Bytes>) {
     let access = v.cars().clone();
     let admin = v.is_admin();
-    let mut st = St { app, v, access, admin, whole_sent: HashSet::new(), id: 0, shown: Shown::default() };
+    let mut st = St { app, v, access, admin, whole_sent: HashMap::new(), id: 0, shown: Shown::default() };
     if tx.send(Bytes::from_static(b"retry: 3000\n: connected\n\n")).await.is_err() {
         return;
+    }
+    // each car's newest Now, at once (`rx` listens already: a Now sent meanwhile comes after, or is one of these)
+    for f in st.latest_frames().await {
+        if tx.send(f).await.is_err() {
+            return;
+        }
     }
     let mut tick = tokio::time::interval(KEEP_ALIVE);
     tick.tick().await;

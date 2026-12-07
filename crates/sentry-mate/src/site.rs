@@ -546,9 +546,10 @@ pub struct Forward {
 }
 
 impl Forward {
-    /// Passes on what the engine sent so far, then ends; waits at most `wait` for that, and for the open streams to
-    /// take it ([`web::Events::read_by_all`]): a stop's last step before the web port closes, once the engine's work
-    /// that sends a car's Now ended ([`EngineRun::quiet`]). Whether all of it was passed on and taken.
+    /// Passes on what the engine sent so far (and, fallen behind on it, each car's newest Now again), then ends;
+    /// waits at most `wait` for that, and for the open streams to take it ([`web::Events::read_by_all`]): a stop's
+    /// last step before the web port closes, once the engine's work that sends a car's Now ended
+    /// ([`EngineRun::quiet`]). Whether all of it was passed on and taken.
     pub async fn finish(self, wait: Duration) -> bool {
         let until = tokio::time::Instant::now() + wait;
         self.finish.notify_one();
@@ -562,70 +563,106 @@ impl Forward {
     }
 }
 
+/// Per car, the number of the Now last passed on ([`engine::Event::Now`]'s `seq`) and the Now as sent.
+type Forwarded = std::collections::HashMap<model::CarId, (u64, serde_json::Value)>;
+
 /// Passes the engine's changes on to the web server's live stream. A `now` goes as the whole object and what
-/// changed since the last one of that car.
+/// changed since the last one of that car passed on. Fell behind (a burst of events), it passes on again the newest
+/// stored Now of each car newer than the last one it passed on of it ([`engine::Engine::latest_nows`]), so no car's
+/// last Now is lost. Once it listens, each car's stored Now is read for the streams that open
+/// ([`engine::Engine::seed_latest_nows`], in the background).
 pub fn forward(engine: &engine::Engine, events: web::Events) -> Forward {
-    let mut rx = engine.subscribe();
+    let rx = engine.subscribe();
+    if let Err(e) = engine.seed_latest_nows() {
+        tracing::warn!("the cars' stored Nows for the live stream: not read: {e}");
+    }
     let finish = Arc::new(tokio::sync::Notify::new());
-    let told = finish.clone();
-    let out = events.clone();
-    let handle = tokio::spawn(async move {
-        let mut last: std::collections::HashMap<model::CarId, serde_json::Value> = std::collections::HashMap::new();
-        let mut finishing = false;
-        loop {
-            let got = if finishing {
-                // (finishing: what was sent so far, then the end)
-                match rx.try_recv() {
-                    Ok(e) => Ok(e),
-                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n))
-                    }
-                    Err(_) => return,
+    let handle = tokio::spawn(forward_from(engine.clone(), rx, events.clone(), finish.clone()));
+    Forward { handle, finish, events }
+}
+
+/// The forwarding itself ([`forward`]); told `finish`, it passes on what was sent so far and ends.
+async fn forward_from(
+    engine: engine::Engine,
+    mut rx: tokio::sync::broadcast::Receiver<engine::Event>,
+    events: web::Events,
+    finish: Arc<tokio::sync::Notify>,
+) {
+    let mut last = Forwarded::new();
+    let mut finishing = false;
+    loop {
+        let got = if finishing {
+            // (finishing: what was sent so far, then the end)
+            match rx.try_recv() {
+                Ok(e) => Ok(e),
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n))
                 }
-            } else {
-                // (the finish looked at first: a stream of events that never pauses never keeps it off)
-                tokio::select! {
-                    biased;
-                    () = told.notified() => {
-                        finishing = true;
-                        continue;
-                    }
-                    r = rx.recv() => r,
-                }
-            };
-            let e = match got {
-                Ok(e) => e,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::debug!("live stream: {n} engine event(s) missed");
-                    // (counted for `/system/health`'s `engine.forward`)
-                    events.note_missed(n);
-                    last.clear();
+                Err(_) => return,
+            }
+        } else {
+            // (the finish looked at first: a stream of events that never pauses never keeps it off)
+            tokio::select! {
+                biased;
+                () = finish.notified() => {
+                    finishing = true;
                     continue;
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-            };
-            if let Some(w) = translate(e, &mut last) {
-                events.publish(w);
+                r = rx.recv() => r,
             }
+        };
+        let e = match got {
+            Ok(e) => e,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                tracing::debug!("live stream: {n} engine event(s) missed");
+                // (counted for `/system/health`'s `engine.forward`)
+                events.note_missed(n);
+                // (finishing too: the Nows sent again are passed on before the end)
+                for w in caught_up(&engine, &mut last) {
+                    events.publish(w);
+                }
+                continue;
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+        };
+        if let Some(w) = translate(e, &mut last) {
+            events.publish(w);
         }
-    });
-    Forward { handle, finish, events: out }
+    }
+}
+
+/// After the forwarding fell behind: each car's newest stored Now newer than the one last passed on of it, whole
+/// (none read anew: those the engine keeps).
+fn caught_up(engine: &engine::Engine, last: &mut Forwarded) -> Vec<web::Event> {
+    let mut out = Vec::new();
+    for (car, seq, now) in engine.latest_nows() {
+        // (0: read from the store, never sent: the streams that open get it, those open have what they had)
+        if seq == 0 || last.get(&car).is_some_and(|(s, _)| *s >= seq) {
+            continue;
+        }
+        let Ok(whole) = serde_json::to_value(&*now) else { continue };
+        last.insert(car, (seq, whole.clone()));
+        let whole = Arc::new(whole);
+        out.push(web::Event::Now { car, whole: whole.clone(), delta: whole, seq, base: None });
+    }
+    out
 }
 
 /// One engine event as the web server's (`None`: nothing for the pages).
-fn translate(
-    e: engine::Event,
-    last: &mut std::collections::HashMap<model::CarId, serde_json::Value>,
-) -> Option<web::Event> {
+fn translate(e: engine::Event, last: &mut Forwarded) -> Option<web::Event> {
     match e {
-        engine::Event::Now { car, now, .. } => {
+        engine::Event::Now { car, now, seq, .. } => {
+            // (passed on already, or a newer one: sent again after the forwarding fell behind)
+            if seq > 0 && last.get(&car).is_some_and(|(s, _)| *s >= seq) {
+                return None;
+            }
             let whole = serde_json::to_value(&*now).ok()?;
-            let delta = match last.get(&car) {
-                Some(before) => delta(before, &whole).unwrap_or_else(|| serde_json::json!({})),
-                None => whole.clone(),
+            let (delta, base) = match last.get(&car) {
+                Some((s, before)) => (delta(before, &whole).unwrap_or_else(|| serde_json::json!({})), Some(*s)),
+                None => (whole.clone(), None),
             };
-            last.insert(car, whole.clone());
-            Some(web::Event::Now { car, whole: Arc::new(whole), delta: Arc::new(delta) })
+            last.insert(car, (seq, whole.clone()));
+            Some(web::Event::Now { car, whole: Arc::new(whole), delta: Arc::new(delta), seq, base })
         }
         engine::Event::Rows { car, kinds, from_ms, to_ms } => {
             Some(web::Event::Rows { car, kinds: kinds.into_iter().map(str::to_string).collect(), from_ms, to_ms })
@@ -721,6 +758,73 @@ mod tests {
             json!({ "speed_kph": { "value": 12.0, "at_ms": 2 }, "flags": { "sentry": true }, "gone": null })
         );
         assert_eq!(delta(&b, &b), None);
+    }
+
+    /// A forwarding that falls behind (the engine's events kept 4 deep, 5 Nows of each of 3 cars sent before it reads
+    /// any) loses no car's last Now: it sends each car's newest stored Now again, and the pages' streams end on it.
+    #[tokio::test]
+    async fn a_forwarding_that_falls_behind_loses_no_cars_last_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+        let cars: Vec<model::CarId> = (0..3)
+            .map(|i| {
+                let car = model::Car {
+                    id: 0,
+                    name: format!("Car {i}"),
+                    vehicle_keys: Vec::new(),
+                    preferred_key: None,
+                    vin: None,
+                    profile_setting: None,
+                    time_zone: "UTC".into(),
+                    time_zone_typed: Some(true),
+                    efficiency_wh_km: None,
+                    created_ms: 0,
+                    inputs: Default::default(),
+                };
+                db.create_car(car).unwrap().id
+            })
+            .collect();
+        let store = ingest::Store::new(data.join("can"), v);
+        let e = engine::Engine::new(db, store, engine::Options { event_capacity: 4, ..engine::Options::default() });
+        let events = web::Events::new();
+        let mut pages = events.subscribe();
+        let rx = e.subscribe();
+        for round in 0..5u64 {
+            for car in &cars {
+                let mut view = engine::query::now::shown_view(&e, *car).unwrap();
+                view.at_ms = Some(1_000 + round);
+                e.emit_for_tests(engine::Event::Now {
+                    car: *car,
+                    now: Box::new(view),
+                    shown_only: false,
+                    again: false,
+                    seq: 0,
+                });
+            }
+        }
+        let latest: std::collections::HashMap<model::CarId, (u64, serde_json::Value)> =
+            e.latest_nows().into_iter().map(|(c, s, n)| (c, (s, serde_json::to_value(&*n).unwrap()))).collect();
+        assert_eq!(latest.len(), cars.len());
+        let task = tokio::spawn(forward_from(e.clone(), rx, events.clone(), Default::default()));
+        // each car's Nows as the pages would apply them: the whole one, or the delta over the last one
+        let mut shown: std::collections::HashMap<model::CarId, (u64, serde_json::Value)> = Default::default();
+        while cars.iter().any(|c| shown.get(c).map(|(s, _)| *s) != Some(latest[c].0)) {
+            let ev = tokio::time::timeout(Duration::from_secs(60), pages.recv()).await.unwrap().unwrap();
+            if let web::Event::Now { car, whole, seq, .. } = &*ev {
+                shown.insert(*car, (*seq, (**whole).clone()));
+            }
+        }
+        task.abort();
+        for c in &cars {
+            assert_eq!(shown[c], latest[c], "car {c}'s last Now");
+            assert_eq!(shown[c].1["at_ms"], json!(1_004));
+        }
+        let (times, missed) = events.missed();
+        assert!(times >= 1 && missed >= 1, "it fell behind: {times} {missed}");
     }
 
     /// An engine run over a new data folder, its background work started.

@@ -425,7 +425,7 @@ fn forward(engine: &Engine, events: web::Events) -> tokio::task::JoinHandle<()> 
         while let Ok(e) = rx.recv().await {
             if let engine::Event::Now { car, now, .. } = e {
                 let whole = Arc::new(serde_json::to_value(&*now).unwrap());
-                events.publish(web::Event::Now { car, whole: whole.clone(), delta: whole });
+                events.publish(web::Event::Now { car, whole: whole.clone(), delta: whole, seq: 0, base: None });
             }
         }
     })

@@ -343,7 +343,7 @@ async fn each_now_event_carries_the_server_send_time() {
         for _ in 0..2 {
             let whole = Arc::new(json!({ "state": "parked", "soc_pct": { "value": 50, "at_ms": 1 } }));
             let delta = Arc::new(json!({ "soc_pct": { "value": 49, "at_ms": 2 } }));
-            events.publish(Event::Now { car: 1, whole, delta });
+            events.publish(Event::Now { car: 1, whole, delta, seq: 0, base: None });
         }
     });
     let text = admin.events_for(1500).await;
@@ -372,7 +372,7 @@ async fn the_live_stream_is_filtered() {
         for car in [2u32, 1, 1] {
             let whole = Arc::new(json!({ "state": "parked", "soc_pct": { "value": 50, "at_ms": 1 } }));
             let delta = Arc::new(json!({ "soc_pct": { "value": 49, "at_ms": 2 } }));
-            events.publish(Event::Now { car, whole, delta });
+            events.publish(Event::Now { car, whole, delta, seq: 0, base: None });
         }
         events.publish(Event::Notice {
             notice: Arc::new(json!({ "code": "secret_admin_thing" })),

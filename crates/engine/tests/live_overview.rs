@@ -110,10 +110,13 @@ fn a_now_of_the_live_values_alone_is_no_stored_now_for_mqtt() {
         let car = api_car(&k, "XP7YGCEK0RC");
         let now = Box::new(engine::query::now::now_view(&k.engine, car).unwrap());
         // (MQTT publishes the car's stored Now again for what `stored_now_of` names, and nothing else)
-        assert_eq!(Event::Now { car, now: now.clone(), shown_only: false, again: false }.stored_now_of(), Some(car));
-        assert_eq!(Event::Now { car, now: now.clone(), shown_only: true, again: false }.stored_now_of(), None);
+        assert_eq!(
+            Event::Now { car, now: now.clone(), shown_only: false, again: false, seq: 0 }.stored_now_of(),
+            Some(car)
+        );
+        assert_eq!(Event::Now { car, now: now.clone(), shown_only: true, again: false, seq: 0 }.stored_now_of(), None);
         // (nor the last Now sent again while the car's store is held: nothing stored changed)
-        assert_eq!(Event::Now { car, now, shown_only: false, again: true }.stored_now_of(), None);
+        assert_eq!(Event::Now { car, now, shown_only: false, again: true, seq: 0 }.stored_now_of(), None);
         assert_eq!(Event::Fleet { car, change: "renamed", name: None }.stored_now_of(), None);
     });
 }

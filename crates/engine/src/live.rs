@@ -1780,7 +1780,7 @@ impl Engine {
                     if let Ok(now) = view {
                         let again = again && KEPT_USED.get();
                         let t = Instant::now();
-                        self.emit(crate::Event::Now { car, now: Box::new(now), shown_only: false, again });
+                        self.emit(crate::Event::Now { car, now: Box::new(now), shown_only: false, again, seq: 0 });
                         emit_us = Some(us_since(t));
                     }
                 })

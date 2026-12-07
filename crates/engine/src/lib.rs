@@ -264,12 +264,16 @@ pub enum Event {
         shown_only: bool,
         #[serde(skip)]
         again: bool,
+        /// The Now's number: each Now sent gets the next ([`Engine::emit`] sets it; what it is made with is not
+        /// read), so a reader can tell which of a car's Nows it last passed on ([`Engine::latest_nows`]).
+        #[serde(skip)]
+        seq: u64,
     },
     /// Rows of these kinds changed in `[from_ms, to_ms)` (a window rebuilt, an import, a rebuild).
     Rows { car: CarId, kinds: Vec<&'static str>, from_ms: u64, to_ms: u64 },
     /// A car was added, removed or renamed.
     Fleet { car: CarId, change: &'static str, name: Option<String> },
-    /// A rebuild job moved on.
+    /// A rebuild job moved on (on [`Engine::subscribe_jobs`] alone).
     Job { job: u64, car: Option<CarId>, status: JobStatus, done: u64, total: u64 },
 }
 
@@ -283,6 +287,16 @@ impl Event {
             _ => None,
         }
     }
+}
+
+/// The smallest [`Options::event_capacity`] (a smaller one is taken as this).
+pub const EVENT_CAPACITY_MIN: usize = 4;
+
+/// Per car, the newest stored Now sent ([`Engine::latest_nows`]), and the number the last Now sent was given.
+#[derive(Default)]
+struct LatestNows {
+    seq: u64,
+    cars: HashMap<CarId, (u64, Arc<query::now::NowView>)>,
 }
 
 /// How the engine is doing (for `/system/health`).
@@ -536,6 +550,11 @@ pub(crate) struct Inner {
     now_sent: Mutex<HashMap<CarId, NowSent>>,
     /// Per car, when its Now is sent again because its state word changes then ([`Engine::emit`]).
     now_due: Mutex<HashMap<CarId, u64>>,
+    /// Per car, the newest stored Now sent, and the numbers given the Nows as they go ([`Engine::latest_nows`]).
+    latest_now: Mutex<LatestNows>,
+    /// The rebuild jobs' progress, a broadcast of its own ([`Engine::subscribe_jobs`]): a burst of it never
+    /// crowds the cars' Nows out of [`Inner::events`].
+    job_events: broadcast::Sender<Event>,
     /// Answers' parts kept while their data stays the same.
     pub(crate) memo: memo::Memo,
     /// The cars whose long periods wait to be worked out in the background ([`warm`]).
@@ -958,7 +977,8 @@ impl Engine {
     /// store (the judge's records are safe to share between judges and processes); give [`Engine::listener`] to the
     /// judge the uploads use, then call [`Engine::start`].
     pub fn new(db: Db, store: Store, opts: Options) -> Engine {
-        let (events, _) = broadcast::channel(opts.event_capacity.max(16));
+        let (events, _) = broadcast::channel(opts.event_capacity.max(EVENT_CAPACITY_MIN));
+        let (job_events, _) = broadcast::channel(opts.event_capacity.max(EVENT_CAPACITY_MIN));
         let (tx, rx) = mpsc::unbounded_channel();
         // (the lanes take more places while the fast path has no merge or send under way)
         let live = live::Live::default();
@@ -1026,6 +1046,8 @@ impl Engine {
                 gps_cross: Mutex::new(HashMap::new()),
                 now_sent: Mutex::new(HashMap::new()),
                 now_due: Mutex::new(HashMap::new()),
+                latest_now: Mutex::new(LatestNows::default()),
+                job_events,
                 memo: memo::Memo::default(),
                 warm: Mutex::default(),
                 parts_hold: std::sync::atomic::AtomicBool::new(false),
@@ -1270,6 +1292,60 @@ impl Engine {
         self.inner.events.subscribe()
     }
 
+    /// The rebuild jobs' progress ([`Event::Job`]) from now on: a broadcast of its own, apart from
+    /// [`Engine::subscribe`]'s.
+    pub fn subscribe_jobs(&self) -> broadcast::Receiver<Event> {
+        self.inner.job_events.subscribe()
+    }
+
+    /// Each car's newest stored Now sent ([`Event::stored_now_of`]), with its number ([`Event::Now`]'s `seq`; 0: one
+    /// read from the car's store by [`Engine::seed_latest_nows`], none sent since): what a page that opens its live
+    /// stream is sent at once, and what a reader that fell behind sends again. Of the cars there are now, by id.
+    pub fn latest_nows(&self) -> Vec<(CarId, u64, Arc<query::now::NowView>)> {
+        let cars: std::collections::HashSet<CarId> = self.inner.db.car_ids().unwrap_or_default().into_iter().collect();
+        let l = lock(&self.inner.latest_now);
+        let mut out: Vec<_> =
+            l.cars.iter().filter(|(c, _)| cars.contains(c)).map(|(c, (seq, n))| (*c, *seq, n.clone())).collect();
+        out.sort_by_key(|(c, _, _)| *c);
+        out
+    }
+
+    /// Fills in [`Engine::latest_nows`] for each car none was sent of yet: its stored Now as the Overview shows it,
+    /// read from its store (blocking; a car at a time, each read waiting no longer than the live reads do). A Now sent
+    /// meanwhile is never replaced. Call it once a reader of [`Engine::subscribe`] is there (a Now is made only for
+    /// one, [`Engine::send_now`]). On a thread of its own that holds the engine only while it reads a car (a stop is
+    /// never kept waiting on it), and ends early once the engine is stopping or gone; how many cars it filled in.
+    pub fn seed_latest_nows(&self) -> std::io::Result<std::thread::JoinHandle<usize>> {
+        let weak = Arc::downgrade(&self.inner);
+        let cars = self.inner.db.car_ids().unwrap_or_default();
+        std::thread::Builder::new().name("latest-nows".into()).spawn(move || {
+            let mut n = 0;
+            for car in cars {
+                let Some(inner) = weak.upgrade() else { break };
+                let e = Engine { inner, view_zone: None };
+                if e.is_stopping() {
+                    break;
+                }
+                if lock(&e.inner.latest_now).cars.contains_key(&car) {
+                    continue;
+                }
+                let Ok(view) = query::now::shown_view_live(&e, car) else { continue };
+                // (a Now sent meanwhile is newer: it stays)
+                if let std::collections::hash_map::Entry::Vacant(v) = lock(&e.inner.latest_now).cars.entry(car) {
+                    v.insert((0, Arc::new(view)));
+                    n += 1;
+                }
+            }
+            n
+        })
+    }
+
+    /// Sends `e` as the engine sends its own (tests: a burst of events).
+    #[doc(hidden)]
+    pub fn emit_for_tests(&self, e: Event) {
+        self.emit(e);
+    }
+
     /// How many receivers of [`Engine::subscribe`] there are now (tests: a request waiting for new values has one).
     pub fn listeners(&self) -> usize {
         self.inner.events.receiver_count()
@@ -1341,7 +1417,7 @@ impl Engine {
     pub(crate) fn emit_now_with(&self, car: CarId, again: impl FnOnce() -> bool) {
         if let Ok(now) = query::now::shown_view(self, car) {
             let again = again();
-            self.emit(Event::Now { car, now: Box::new(now), shown_only: false, again });
+            self.emit(Event::Now { car, now: Box::new(now), shown_only: false, again, seq: 0 });
         }
     }
 
@@ -1354,7 +1430,30 @@ impl Engine {
         }
         // (a Now of the live values alone changes nothing stored: no new time its state word changes at)
         let now_of = e.stored_now_of();
-        let _ = self.inner.events.send(e);
+        match e {
+            // (the jobs' progress on a broadcast of its own: a burst of it never makes a reader miss a Now)
+            Event::Job { .. } => {
+                let _ = self.inner.job_events.send(e);
+            }
+            Event::Now { car, now, shown_only, again, .. } => {
+                // numbered, kept (a stored one) and sent under one lock: the numbers go out in order, and the newest
+                // stored Now kept is the newest sent
+                let mut l = lock(&self.inner.latest_now);
+                l.seq += 1;
+                let seq = l.seq;
+                if now_of.is_some() {
+                    l.cars.insert(car, (seq, Arc::new((*now).clone())));
+                }
+                let _ = self.inner.events.send(Event::Now { car, now, shown_only, again, seq });
+            }
+            Event::Fleet { car, change: "removed", .. } => {
+                lock(&self.inner.latest_now).cars.remove(&car);
+                let _ = self.inner.events.send(e);
+            }
+            e => {
+                let _ = self.inner.events.send(e);
+            }
+        }
         // (after the Now is sent; within a send of the fast path once it is done, [`live::tails_after`]: its read of
         // the car's spans never in the send's deadline, time or waits)
         if let Some(car) = now_of
@@ -3390,5 +3489,88 @@ mod now_again_tests {
         a.join().unwrap();
         assert!(!lock(&e.inner.car_holder).contains_key(&car));
         let _free = lock(&l);
+    }
+}
+
+#[cfg(test)]
+mod latest_now_tests {
+    use super::*;
+
+    /// An engine of made-up cars, events kept `capacity` deep, no work of its own.
+    fn engine(cars: usize, capacity: usize) -> (Engine, Vec<CarId>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+        let ids = (0..cars)
+            .map(|i| {
+                db.create_car(model::Car {
+                    id: 0,
+                    name: format!("Car {i}"),
+                    vehicle_keys: Vec::new(),
+                    preferred_key: None,
+                    vin: None,
+                    profile_setting: None,
+                    time_zone: "UTC".into(),
+                    time_zone_typed: Some(true),
+                    efficiency_wh_km: None,
+                    created_ms: 0,
+                    inputs: Default::default(),
+                })
+                .unwrap()
+                .id
+            })
+            .collect();
+        let store = ingest::Store::new(data.join("can"), v);
+        (Engine::new(db, store, Options { event_capacity: capacity, ..Options::default() }), ids, dir)
+    }
+
+    fn now(e: &Engine, car: CarId, shown_only: bool) -> Event {
+        let view = query::now::shown_view(e, car).unwrap();
+        Event::Now { car, now: Box::new(view), shown_only, again: false, seq: 0 }
+    }
+
+    /// Each Now sent is numbered in order; the newest stored one of each car is kept (one of the live values alone,
+    /// or the last one sent again, is not); a car removed is let go; the stored Nows read at the start fill in only
+    /// the cars none was sent of.
+    #[test]
+    fn the_newest_stored_now_of_each_car_is_kept() {
+        let (e, cars, _dir) = engine(3, 64);
+        let mut rx = e.subscribe();
+        e.emit(now(&e, cars[0], false));
+        e.emit(now(&e, cars[0], true));
+        let view = query::now::shown_view(&e, cars[1]).unwrap();
+        e.emit(Event::Now { car: cars[1], now: Box::new(view), shown_only: false, again: true, seq: 0 });
+        let seqs: Vec<u64> = std::iter::from_fn(|| match rx.try_recv() {
+            Ok(Event::Now { seq, .. }) => Some(seq),
+            _ => None,
+        })
+        .collect();
+        assert_eq!(seqs, [1, 2, 3]);
+        let kept: Vec<(CarId, u64)> = e.latest_nows().into_iter().map(|(c, s, _)| (c, s)).collect();
+        assert_eq!(kept, [(cars[0], 1)], "the stored one alone");
+        assert_eq!(e.seed_latest_nows().unwrap().join().unwrap(), 2, "the two cars none was sent of");
+        let kept: Vec<(CarId, u64)> = e.latest_nows().into_iter().map(|(c, s, _)| (c, s)).collect();
+        assert_eq!(kept, [(cars[0], 1), (cars[1], 0), (cars[2], 0)]);
+        e.emit(Event::Fleet { car: cars[1], change: "removed", name: None });
+        assert!(e.latest_nows().iter().all(|(c, _, _)| *c != cars[1]), "a car removed is let go");
+    }
+
+    /// A burst of the jobs' progress, far more than the events kept, never makes a reader of the Nows miss one: the
+    /// jobs go on a broadcast of their own.
+    #[test]
+    fn a_burst_of_job_progress_never_crowds_a_now_out() {
+        let (e, cars, _dir) = engine(1, 4);
+        let mut rx = e.subscribe();
+        let mut jobs = e.subscribe_jobs();
+        e.emit(now(&e, cars[0], false));
+        for done in 0..100 {
+            e.emit(Event::Job { job: 1, car: None, status: JobStatus::Running, done, total: 100 });
+        }
+        assert!(matches!(rx.try_recv(), Ok(Event::Now { seq: 1, .. })), "the Now, not lagged");
+        assert!(matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty)), "no job on it");
+        assert!(matches!(jobs.try_recv(), Err(broadcast::error::TryRecvError::Lagged(_))), "the jobs' own");
     }
 }

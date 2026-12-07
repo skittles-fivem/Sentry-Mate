@@ -49,7 +49,7 @@ async fn an_open_stream_ends_when_the_two_step_rule_cuts_its_account_off() {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         events.publish(Event::Fleet { car: 1, change: FleetChange::Renamed, name: Some("Renamed-after-rule".into()) });
         let whole = Arc::new(json!({ "state": "driving", "speed_kmh": { "value": 88, "at_ms": 1 } }));
-        events.publish(Event::Now { car: 1, whole: whole.clone(), delta: whole });
+        events.publish(Event::Now { car: 1, whole: whole.clone(), delta: whole, seq: 0, base: None });
     });
     let text = watch.events_for(8000).await;
     change.await.unwrap();
