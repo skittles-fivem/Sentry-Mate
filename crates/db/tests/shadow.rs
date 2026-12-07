@@ -117,17 +117,23 @@ fn the_car_is_read_and_written_while_a_switch_copies_its_api_series() {
     t.db.pause_copies(Duration::from_millis(60));
     let api = |db: &db::Db| db.read_points::<Sample>(car, Stream::TeslaApi, 0, u64::MAX).unwrap().len();
     let done = AtomicBool::new(false);
-    let (longest, (copy, rest)) = std::thread::scope(|s| {
+    let (longest, (copy, rest, copied, again)) = std::thread::scope(|s| {
         // (the switch in its two parts, as adopt_car makes it: the copy with the car in use, then the rest under its
-        // lock, timed apart)
+        // lock, timed apart, with the files each copied)
         let switch = s.spawn(|| {
+            let files = std::cell::Cell::new(0);
+            let count = |p: db::AdoptProgress| {
+                if matches!(p, db::AdoptProgress::Copied(_)) {
+                    files.set(files.get() + 1);
+                }
+            };
             let t0 = Instant::now();
-            let prep = t.db.adopt_prepare(car, &shadow, &|_| {}).unwrap();
-            let copy = t0.elapsed();
+            let prep = t.db.adopt_prepare(car, &shadow, &count).unwrap();
+            let (copy, copied) = (t0.elapsed(), files.replace(0));
             let t1 = Instant::now();
-            t.db.adopt_finish(car, &shadow, prep, &|_| {}).unwrap();
+            t.db.adopt_finish(car, &shadow, prep, &count).unwrap();
             done.store(true, Ordering::SeqCst);
-            (copy, t1.elapsed())
+            (copy, t1.elapsed(), copied, files.get())
         });
         // the car's pages read it all the while; the Tesla API sends more meanwhile, which the switch takes along
         let mut longest = Duration::ZERO;
@@ -149,6 +155,9 @@ fn the_car_is_read_and_written_while_a_switch_copies_its_api_series() {
         (longest, switch.join().unwrap())
     });
     assert!(copy >= Duration::from_millis(1200), "the copy was slow: {copy:?}");
+    // under the car's lock only what changed since is copied again (the day the API sent meanwhile), not the twenty
+    // days: the locked part stays short however big the series
+    assert!(again * 2 < copied, "{again} files copied again under the car's lock, of {copied}");
     // a read waits for the rest of the switch at most (what changed since the copy, copied again under the car's
     // lock, and the folders swapped: its own time on a slow runner), never for the copy, which reads went on through
     // every 10 ms
