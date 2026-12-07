@@ -1204,13 +1204,14 @@ export async function mount(ctx) {
     if (ev.data?.car !== cid || !ev.data.now) return;
     takeNow(() => merge(now, ev.data.now));
   });
-  // a stream sends a car's Now only with its next change (its first one on a stream whole), so what changed while
-  // the stream was down (a server restart, a lost connection) or before it first opened is read from /now once each
-  // time it opens: the read is shown unless a `now` of the car came on the new stream while it was out (that one is
-  // newer). It is merged in as the stream's whole Now is (a copy: the answer read is shared and kept). Never read
-  // while the stream is open, nor every few seconds while it is down.
+  // a stream sends, as it opens, each car's newest Now (whole) the server holds, then a `nows` event; after that a
+  // car's Now only with its next change. What changed while the stream was down (a server restart, a lost
+  // connection) comes so: /now is read once the stream has opened only when the car's `now` was not in what it sent
+  // as it opened (the server had none of it yet, just after its start), and shown unless a `now` of the car came
+  // meanwhile (that one is newer). It is merged in as the stream's whole Now is (a copy: the answer read is shared
+  // and kept). Never read while the stream is open, nor every few seconds while it is down.
   follow(ctx.api, {
-    type: 'now', match: (d) => d?.car === cid && !!d.now, load: () => nowRead(ctx), initial: now, pollMs: () => null,
+    type: 'now', match: (d) => d?.car === cid && !!d.now, load: () => nowRead(ctx), initial: now, pollMs: () => null, settle: 'nows',
     onValue: (v, how) => { if (how === 'load' && v && ctx.alive()) takeNow(() => merge(now, JSON.parse(JSON.stringify(v)))); },
   });
   let rowsT = 0;

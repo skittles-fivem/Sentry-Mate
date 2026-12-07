@@ -28,6 +28,9 @@ export const LIVE_TYPES = Object.freeze(['job', 'health', 'connections', 'storag
 /** How often a figure is read while the stream is down, by default. */
 export const FALLBACK_POLL_MS = 5000;
 
+/** How long follow() waits for its `settle` event after the stream opened before it reads anyway, by default. */
+export const SETTLE_MS = 10000;
+
 /** A matcher of `job` events of a kind (and of one id of it when given). */
 export const jobOf = (kind, id = null) => (d) => !!d && d.kind === kind && (id == null || d.id === id);
 
@@ -48,6 +51,10 @@ export const carOf = (car) => (d) => !!d && d.car === car;
  *   pollMs   ms, or (lastValue) -> ms | null (null: no fallback read for now), while the stream is down
  *   onLive   (live: boolean) -> the stream went up or down (a page can show it)
  *   initial  the value as the page has just read it (with load): no read at the start, only the later ones
+ *   settle   the name of the event the stream sends once it has sent what it sends as it opens (`nows`: each car's
+ *            newest `now`): the read after the stream opens waits for it, and is left out when a matching event
+ *            came on the new stream before it (that one is the newer word). Not heard within settleMs (default
+ *            SETTLE_MS) of the stream opening, the read goes as without it
  *   signal   stops following when aborted (a page scope's own is used by default)
  *   timers   { setTimeout, clearTimeout } (tests)
  * Returns { refresh(), stop(), live, value }.
@@ -67,6 +74,9 @@ export function follow(api, opts = {}) {
   let reading = null;
   let again = false;
   let applied = 0; // events applied so far: a read that began before one is older than it
+  const settle = opts.settle || null;
+  let settling = null; // the wait for `settle` after the stream opened (its timer)
+  let openedAt = 0; // events applied when the stream opened
 
   const give = (v, how) => {
     value = v;
@@ -101,24 +111,41 @@ export function follow(api, opts = {}) {
     if (again && !stopped) { again = false; return read(); }
     schedule();
   }
+  function unsettle() { if (settling) { clearT(settling); settling = null; } }
+  // what the stream sent as it opened is in: read unless the figure's own event came in it
+  function settled() {
+    unsettle();
+    if (!stopped && applied === openedAt) read();
+  }
   function status(info) {
     const up = info?.state === 'open';
     // still down (connecting, then reconnecting, again and again): a fallback read already planned keeps its time
     if (up === live) { if (!up && !timer) schedule(); return; }
     live = up;
     onLive?.(up);
-    // back up: what changed while it was down, read once; down: the fallback reads start
-    if (up) { if (timer) { clearT(timer); timer = null; } if (!given) read(); } else schedule();
+    unsettle();
+    // back up: what changed while it was down, read once (with `settle`, once what the stream sends as it opens
+    // is in, and only when that held nothing of the figure); down: the fallback reads start
+    if (up) {
+      if (timer) { clearT(timer); timer = null; }
+      if (given) return;
+      if (!settle || !load) { read(); return; }
+      openedAt = applied;
+      settling = setT(settled, Math.max(0, opts.settleMs ?? SETTLE_MS));
+    } else schedule();
   }
   const unsubscribe = api.events((ev) => {
-    if (stopped || ev?.type !== type || !match(ev.data)) return;
+    if (stopped) return;
+    if (settle && ev?.type === settle) { if (settling) settled(); return; }
+    if (ev?.type !== type || !match(ev.data)) return;
     applied++;
     give(pick(ev.data), 'event');
     schedule();
-  }, { types: [type], signal, onStatus: status });
+  }, { types: settle ? [type, settle] : [type], signal, onStatus: status });
   function stop() {
     if (stopped) return;
     stopped = true;
+    unsettle();
     if (timer) { clearT(timer); timer = null; }
     try { unsubscribe?.(); } catch { /* gone */ }
   }

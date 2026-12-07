@@ -417,6 +417,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.close_connection = True
         try:
             self.wfile.write(b"retry: 3000\n: connected\n\n")
+            # (the real server sends each car's newest Now here, then `nows`; the mock holds none: not complete, so a
+            # page reads /now as the stream opens, as before)
+            self.wfile.write(frame("nows", {"complete": False}, app.events.next_id()))
             self.wfile.flush()
             while not stream.closed and not app.events.stop.is_set():
                 try:

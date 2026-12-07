@@ -189,6 +189,59 @@ test('the Overview\'s Now: read only as the stream opens again, never while it i
   f.stop();
 });
 
+test('the Overview\'s Now with the stream\'s Nows as it opens: no read when the car\'s came, a read when not, or when `nows` never comes', async () => {
+  // as pages/car.js follows it: the page has read /now, the stream is open
+  const api = fakeApi('open');
+  const t = fakeTimers();
+  let loads = 0;
+  const seen = [];
+  const f = follow(api, {
+    type: 'now', match: (d) => d?.car === 'c1' && !!d.now, timers: t, initial: { soc: 50 }, pollMs: () => null,
+    settle: 'nows', settleMs: 10000,
+    load: async () => { loads++; return { soc: 60 + loads }; },
+    onValue: (v, how) => seen.push([how, how === 'event' ? v.now.soc : v.soc]),
+  });
+  await tick();
+  assert.equal(loads, 0, 'the page has just read it');
+  // a server restart; the stream opens again and sends the car's newest Now, then `nows`: nothing read
+  api.setState('reconnecting');
+  api.setState('open');
+  await tick();
+  assert.equal(loads, 0, 'not read before `nows`');
+  api.fire('now', { car: 'c2', now: { soc: 1 } });
+  api.fire('now', { car: 'c1', now: { soc: 70 } });
+  api.fire('nows', { complete: true });
+  await t.advance(60000);
+  assert.equal(loads, 0, 'the car\'s Now came as the stream opened: no read');
+  assert.deepEqual(seen, [['event', 70]]);
+  // again, the server just started (it had no Now of the car to send): read once `nows` came
+  api.setState('reconnecting');
+  api.setState('open');
+  api.fire('now', { car: 'c2', now: { soc: 2 } });
+  api.fire('nows', { complete: false });
+  await tick();
+  assert.equal(loads, 1, 'read: none of the car came');
+  assert.deepEqual(seen.at(-1), ['load', 61]);
+  api.fire('nows', { complete: true });
+  await t.advance(60000);
+  assert.equal(loads, 1, 'a later `nows` (a car list changed) reads nothing');
+  // and a stream that never says `nows`: read after the wait
+  api.setState('reconnecting');
+  api.setState('open');
+  await t.advance(9999);
+  assert.equal(loads, 1);
+  await t.advance(1);
+  assert.equal(loads, 2, 'read once the wait is over');
+  // down before `nows`: nothing read for that opening
+  api.setState('reconnecting');
+  api.setState('open');
+  api.setState('reconnecting');
+  await t.advance(60000);
+  assert.equal(loads, 2, 'down again before `nows`: no read');
+  f.stop();
+  assert.equal(t.pending(), 0, 'nothing left waiting');
+});
+
 test('status updates while still down keep the planned read', async () => {
   const api = fakeApi('connecting');
   const t = fakeTimers();
