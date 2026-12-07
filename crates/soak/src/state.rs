@@ -152,9 +152,10 @@ pub struct Stall {
 
 /// How a stall in a restart's window ended ([`Stall::restart_end`]): the REST sweep as the stream opened again read
 /// the Now, the server's start handed the log the stop left back to its car and the stream carried its Now (a lane
-/// re-queue: the log was taken before the server listened again), or the stream carried a Now of a log the server
-/// took once it was back.
-pub const RESTART_ENDS: [&str; 4] = ["rest_sweep", "lane_requeue", "stream", "page_draw"];
+/// re-queue: the log was taken before the server listened again), the stream carried a Now of a log the server
+/// took once it was back, the old process's stream carried it before the server went down (it ended before the server
+/// listened again), or a page drew it.
+pub const RESTART_ENDS: [&str; 5] = ["rest_sweep", "lane_requeue", "stream", "stream_before_down", "page_draw"];
 
 /// When a restart excuses a stall (or a gap), set once at the start.
 #[derive(Debug, Clone, Copy)]
@@ -290,15 +291,18 @@ impl Stall {
         self.excused(restarts, rules).is_none() && self.freeze_excused(freezes, rules).is_none()
     }
 
-    /// The restart whose window (from its start until the grace after the server listened again) the stall overlapped
-    /// and ended in, and what ended it there ([`RESTART_ENDS`]). None: still open, or in no restart's window.
+    /// The restart whose window (from its start until the grace after the server listened again) the stall ended in,
+    /// and what ended it there ([`RESTART_ENDS`]). None: still open, or it ended in no restart's window (one that
+    /// ran on past the window is not counted: the check of the car's next log grades it).
     pub fn restart_end(&self, restarts: &[Restart], rules: &Rules) -> Option<(usize, &'static str)> {
         let end = self.ended_ms?;
-        let i = restarts.iter().rposition(|r| r.at_ms <= end && self.due_ms <= r.back_ms() + rules.grace_ms)?;
+        let i = restarts.iter().rposition(|r| r.at_ms <= end && end <= r.back_ms() + rules.grace_ms)?;
+        let back = restarts[i].back_ms();
         let how = match self.ended_by? {
             "rest_sweep" => "rest_sweep",
             "page_draw" => "page_draw",
-            _ if self.taken_ms.is_some_and(|t| t < restarts[i].back_ms()) => "lane_requeue",
+            _ if end < back => "stream_before_down",
+            _ if self.taken_ms.is_some_and(|t| t < back) => "lane_requeue",
             _ => "stream",
         };
         Some((i, how))
@@ -1408,8 +1412,17 @@ mod tests {
         assert_eq!(ended("stream", Some(102_000)).restart_end(&r, &rules), Some((0, "stream")));
         assert_eq!(ended("stream", None).restart_end(&r, &rules), Some((0, "stream")));
         assert_eq!(ended("page_draw", Some(97_000)).restart_end(&r, &rules), Some((0, "page_draw")));
+        // ended on the old process's stream before the server listened again: not a lane re-queue
+        let before = Stall { ended_by: Some("stream"), taken_ms: Some(97_000), ..stall(96_000, Some(100_500)) };
+        assert_eq!(before.restart_end(&r, &rules), Some((0, "stream_before_down")));
         // outside every restart's window, or still open: no label
         assert_eq!(Stall { ended_by: Some("stream"), ..stall(300_000, Some(310_000)) }.restart_end(&r, &rules), None);
+        // due in the window but ended long after it (after the car's next log): not the window's
+        let late = Stall { ended_by: Some("stream"), taken_ms: Some(97_000), ..stall(96_000, Some(800_000)) };
+        assert_eq!(late.restart_end(&r, &rules), None);
+        // ended right at the window's end (back at 101 s, grace 90 s): still in it
+        let edge = Stall { ended_by: Some("stream"), taken_ms: Some(150_000), ..stall(96_000, Some(191_000)) };
+        assert_eq!(edge.restart_end(&r, &rules), Some((0, "stream")));
         assert_eq!(stall(96_000, None).restart_end(&r, &rules), None);
         // counted by label for the summary, every label there
         let stalls = [ended("rest_sweep", None), ended("stream", Some(97_000)), ended("stream", Some(97_500))];
@@ -1417,6 +1430,7 @@ mod tests {
         assert_eq!(got.get("lane_requeue"), Some(&2));
         assert_eq!(got.get("rest_sweep"), Some(&1));
         assert_eq!(got.get("stream"), Some(&0));
+        assert_eq!(got.get("stream_before_down"), Some(&0));
         assert_eq!(got.len(), RESTART_ENDS.len());
         // in the stall's own record
         let j = ended("stream", Some(97_000)).json(&r, &[], &rules);

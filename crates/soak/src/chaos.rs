@@ -703,78 +703,50 @@ async fn import(c: &Chaos, name: &str, car: &str, held: &Held, stop: &mut Stop) 
             return Err(failed(&format!("no answer {e}"), 120));
         }
     }
-    // (the restarts that cut it and that the server resumed it after: its id followed across each)
-    let mut cuts: Vec<String> = Vec::new();
-    loop {
-        match setup::wait_import(w, &id, &["done"], Duration::from_secs(3000), stop, Some(&start)).await {
-            Ok(j) => {
-                held.release();
-                let resumes = j["resumes"].as_u64().unwrap_or(0);
-                if resumes > 0 || !cuts.is_empty() {
-                    let after =
-                        if cuts.is_empty() { String::new() } else { format!(" (cut off by {})", cuts.join(", ")) };
-                    with(&c.s, |sh| {
-                        sh.note(format!("{name} {id}: done, resumed {resumes} times by the server{after}"))
-                    });
-                }
-                return Ok("ok".into());
+    match setup::wait_import(w, &id, &["done"], Duration::from_secs(3000), stop, Some(&start)).await {
+        Ok(j) => {
+            held.release();
+            // (a CAN import a restart cut off that the server took up again as it started: `resumes` in its status)
+            let resumes = j["resumes"].as_u64().unwrap_or(0);
+            if resumes > 0 {
+                with(&c.s, |sh| sh.note(format!("{name} {id}: done, resumed {resumes} times by the server")));
             }
-            // (still importing as the run ends: left to the run's last stop, as an admin's would be; under way, as a
-            // full rebuild still running at the end is, so the kind counts as having gone well)
-            Err(e) if e == "stopped" => {
-                held.release();
-                return Ok("stopped:still running at the end".into());
-            }
-            // failed: one a restart cut off is followed across it, as the server resumes a cut import on its own (a
-            // CAN import starts again; `resumes` in its status), and graded by how it ends
-            Err(e) if e.starts_with(&format!("import {id} failed: ")) => {
-                let job = match w.get(&format!("/api/v1/imports/{id}")).await {
-                    Ok(r) if r.ok() => r.json(),
-                    _ => Value::Null,
-                };
-                let cut =
-                    with(&c.s, |sh| cut_by(&job, &sh.restarts, sh.open_restart.as_ref().map(|o| o.at_ms), now_ms()));
-                let Some(i) = cut else {
-                    held.release();
-                    return Err(failed(&e, 160));
-                };
-                match follow_cut(c, &id, i, stop).await {
-                    Followed::Resumed(n) => {
-                        cuts.push(format!("restart {} (resumed {n} times)", i + 1));
-                        with(&c.s, |sh| {
-                            sh.note(format!("{name} {id}: cut off by restart {}, resumed by the server", i + 1))
-                        });
-                    }
-                    Followed::Done(n) => {
-                        held.release();
-                        with(&c.s, |sh| {
-                            sh.note(format!("{name} {id}: cut off by restart {}, done (resumed {n} times)", i + 1))
-                        });
-                        return Ok("ok".into());
-                    }
-                    Followed::NotResumed => {
-                        held.release();
-                        let n = job["resumes"].as_u64().unwrap_or(0);
-                        return Err(failed(
-                            &format!("cut off by restart {} and not resumed (resumed {n} times before): {e}", i + 1),
-                            200,
-                        ));
-                    }
-                    Followed::Stopped => {
-                        held.release();
-                        return Err(failed(
-                            &format!("cut off by restart {} and not resumed by the end: {e}", i + 1),
-                            200,
-                        ));
-                    }
-                }
-            }
-            // (given up: deleted by the wait)
-            Err(e) => {
-                held.release();
-                return Err(failed(&e, 160));
-            }
+            Ok("ok".into())
         }
+        // (still importing as the run ends: left to the run's last stop, as an admin's would be; under way, as a full
+        // rebuild still running at the end is, so the kind counts as having gone well)
+        Err(e) if e == "stopped" => {
+            held.release();
+            Ok("stopped:still running at the end".into())
+        }
+        // failed: a failed status is final (the server resumes only an import it finds still `importing` as it
+        // starts), so one a restart cut off is labelled with that restart, not followed or rescued
+        Err(e) if e.starts_with(&format!("import {id} failed: ")) => {
+            held.release();
+            let job = match w.get(&format!("/api/v1/imports/{id}")).await {
+                Ok(r) if r.ok() => r.json(),
+                _ => Value::Null,
+            };
+            let cut = with(&c.s, |sh| cut_by(&job, &sh.restarts, sh.open_restart.as_ref().map(|o| o.at_ms), now_ms()));
+            Err(failed(&cut_label(&e, &job, cut), if cut.is_some() { 200 } else { 160 }))
+        }
+        // (given up: deleted by the wait)
+        Err(e) => {
+            held.release();
+            Err(failed(&e, 160))
+        }
+    }
+}
+
+/// The failure of an import that failed with `e` (`job` its status read, Null: not read), cut off by restart `cut`
+/// (its index; None: not a restart's).
+fn cut_label(e: &str, job: &Value, cut: Option<usize>) -> String {
+    match cut {
+        Some(i) => {
+            let n = job["resumes"].as_u64().unwrap_or(0);
+            format!("cut off by restart {} and not resumed (resumed {n} times before): {e}", i + 1)
+        }
+        None => e.to_string(),
     }
 }
 
@@ -782,10 +754,6 @@ async fn import(c: &Chaos, name: &str, car: &str, held: &Held, stop: &mut Stop) 
 /// that restart's: its stop cut the import off.
 const CUT_LEAD_MS: u64 = 5_000;
 const CUT_SLACK_MS: u64 = 15_000;
-
-/// How long after the server listened again an import a restart cut off is followed for the server to resume it on
-/// its own (it does so as it starts: a CAN import starts again, `resumes` one more); still failed then, it was not.
-const RESUME_WAIT_MS: u64 = 60_000;
 
 /// The restart (its index; the one under way, `open` its start, is the next index) whose stop cut off an import that
 /// failed (`job`, as `GET /imports/{id}` answers it): one it failed in the window of ([`CUT_LEAD_MS`], [`CUT_SLACK_MS`])
@@ -796,63 +764,6 @@ fn cut_by(job: &Value, restarts: &[Restart], open: Option<u64>, now: u64) -> Opt
         return Some(i);
     }
     open.filter(|&at| at <= t + CUT_LEAD_MS).map(|_| restarts.len())
-}
-
-/// What a read of an import a restart cut off says ([`after_cut`]).
-#[derive(Debug, PartialEq, Eq)]
-enum AfterCut {
-    /// The server took it up again (`importing`, or `ready`/`checking` for the wait to start again).
-    Resumed,
-    Done,
-    /// Failed still: the server may not have started again yet.
-    Wait,
-    /// Failed still [`RESUME_WAIT_MS`] after the server listened again: not resumed.
-    NotResumed,
-}
-
-/// [`AfterCut`] of `job` (its status read; Null: not read), the server back for `back_for_ms` (None: not yet).
-fn after_cut(job: &Value, back_for_ms: Option<u64>) -> AfterCut {
-    match job["status"].as_str() {
-        Some("done") => AfterCut::Done,
-        Some("failed") if back_for_ms.is_some_and(|b| b >= RESUME_WAIT_MS) => AfterCut::NotResumed,
-        Some("failed") | None => AfterCut::Wait,
-        Some(_) => AfterCut::Resumed,
-    }
-}
-
-/// How following a cut import ended ([`follow_cut`]): its `resumes` when the server took it up.
-#[derive(Debug, PartialEq, Eq)]
-enum Followed {
-    Resumed(u64),
-    Done(u64),
-    NotResumed,
-    Stopped,
-}
-
-/// Follows import `id` that restart `i` cut off until the server took it up again, it is done, or it stayed failed
-/// [`RESUME_WAIT_MS`] after the server listened again (the run stopping first: `Stopped`). An import never read is
-/// waited for as one still failed.
-async fn follow_cut(c: &Chaos, id: &str, i: usize, stop: &mut Stop) -> Followed {
-    loop {
-        let now = now_ms();
-        let back_for = with(&c.s, |sh| {
-            (sh.down_since.is_none()).then(|| sh.restarts.get(i).map(|r| now.saturating_sub(r.back_ms()))).flatten()
-        });
-        let job = match c.web.get(&format!("/api/v1/imports/{id}")).await {
-            Ok(r) if r.ok() => r.json(),
-            _ => Value::Null,
-        };
-        let resumes = job["resumes"].as_u64().unwrap_or(0);
-        match after_cut(&job, back_for) {
-            AfterCut::Resumed => return Followed::Resumed(resumes),
-            AfterCut::Done => return Followed::Done(resumes),
-            AfterCut::NotResumed => return Followed::NotResumed,
-            AfterCut::Wait => {}
-        }
-        if nap(stop, Duration::from_secs(2)).await {
-            return Followed::Stopped;
-        }
-    }
 }
 
 /// Restarts the server every so often (a mean of `mean`, or never with `None`), and when a full rebuild asks for
@@ -1099,68 +1010,19 @@ mod tests {
     }
 
     #[test]
-    fn an_import_a_restart_cut_off_is_graded_by_how_it_ends_once_the_server_is_back() {
-        // the server took it up again as it started (a CAN import starts again: `resumes` one more)
-        assert_eq!(after_cut(&json!({ "status": "importing", "resumes": 1 }), Some(3_000)), AfterCut::Resumed);
-        // put back to ready (interrupted): the wait starts it again
-        assert_eq!(after_cut(&json!({ "status": "ready" }), Some(3_000)), AfterCut::Resumed);
-        assert_eq!(after_cut(&json!({ "status": "done", "resumes": 2 }), Some(3_000)), AfterCut::Done);
-        // still failed: waited for while the server is down, or not long back, or the import not read
-        assert_eq!(after_cut(&json!({ "status": "failed" }), None), AfterCut::Wait);
-        assert_eq!(after_cut(&json!({ "status": "failed" }), Some(RESUME_WAIT_MS - 1)), AfterCut::Wait);
-        assert_eq!(after_cut(&Value::Null, Some(RESUME_WAIT_MS * 10)), AfterCut::Wait);
-        // failed still a minute after the server listened again: not resumed, a failure
-        assert_eq!(after_cut(&json!({ "status": "failed" }), Some(RESUME_WAIT_MS)), AfterCut::NotResumed);
-    }
-
-    #[tokio::test]
-    async fn a_cut_import_is_followed_until_the_server_takes_it_up_again() {
-        // the stub's import is importing again (the server resumed it): followed once the server is back
-        let mut stub = Stub::new(Told::Body);
-        stub.status = "importing";
-        let (_stub, web) = stub_web(stub).await;
-        let s = crate::state::shared();
-        with(&s, |sh| sh.restarts.push(restart(now_ms() - 5_000, 1_000)));
-        let c = chaos_for(web, s.clone());
-        let (_tx, mut stop) = tokio::sync::watch::channel(false);
-        let got = tokio::time::timeout(Duration::from_secs(60), follow_cut(&c, "i1", 0, &mut stop)).await;
-        assert_eq!(got.ok(), Some(Followed::Resumed(0)));
-        // failed still, the server long back: not resumed
-        let mut stub = Stub::new(Told::Body);
-        stub.status = "failed";
-        let (_stub, web) = stub_web(stub).await;
-        with(&s, |sh| sh.restarts[0] = restart(now_ms() - RESUME_WAIT_MS - 10_000, 1_000));
-        let c = chaos_for(web, s.clone());
-        let got = tokio::time::timeout(Duration::from_secs(60), follow_cut(&c, "i1", 0, &mut stop)).await;
-        assert_eq!(got.ok(), Some(Followed::NotResumed));
-        // the server not back yet and the run stopping: stopped, not graded
-        with(&s, |sh| sh.down_since = Some(now_ms()));
-        let (tx, mut stop) = tokio::sync::watch::channel(false);
-        tx.send(true).unwrap();
-        let got = tokio::time::timeout(Duration::from_secs(60), follow_cut(&c, "i1", 0, &mut stop)).await;
-        assert_eq!(got.ok(), Some(Followed::Stopped));
-    }
-
-    fn chaos_for(web: Web, s: S) -> Chaos {
-        Chaos {
-            web: Arc::new(web),
-            s,
-            cars: Vec::new(),
-            own_keys: Vec::new(),
-            spare_keys: Vec::new(),
-            dir: std::env::temp_dir(),
-            seed: 1,
-            import_days: 1,
-            teslafi_months: 1,
-            can_hours: 1,
-            mean: Duration::from_secs(1),
-            uploaders: Vec::new(),
-            import_busy: AsyncMutex::new(()),
-            can_exports: std::sync::atomic::AtomicU32::new(0),
-            import_seq: std::sync::atomic::AtomicU64::new(0),
-            restart_now: None,
-            follow_limit: Duration::from_secs(60),
-        }
+    fn an_import_a_restart_cut_off_is_labelled_with_that_restart() {
+        let e = "import i1 failed: stopped";
+        let job = json!({ "status": "failed", "resumes": 2 });
+        assert_eq!(
+            cut_label(e, &job, Some(1)),
+            "cut off by restart 2 and not resumed (resumed 2 times before): import i1 failed: stopped"
+        );
+        assert_eq!(
+            cut_label(e, &Value::Null, Some(0)),
+            "cut off by restart 1 and not resumed (resumed 0 times before): import i1 failed: stopped"
+        );
+        // not a restart's: the failure as it was
+        assert_eq!(cut_label(e, &job, None), e);
     }
 
     #[test]

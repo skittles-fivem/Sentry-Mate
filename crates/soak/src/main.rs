@@ -653,7 +653,10 @@ async fn run(o: Opts) -> Res<u8> {
     say(&format!("running for {} min, stall threshold {:.1} s", o.minutes, o.threshold_secs));
 
     // the minutes: a summary each, until the duration is over (or Ctrl-C)
-    let end = tokio::time::Instant::now() + Duration::from_secs(o.minutes * 60);
+    // (each minute from the run's start, not from when the last one's line was done: a slow backlog read or a busy
+    // bench does not stretch the minutes)
+    let t0 = tokio::time::Instant::now();
+    let end = t0 + Duration::from_secs(o.minutes * 60);
     let mut minute = 0u64;
     let mut summary = std::fs::OpenOptions::new()
         .create(true)
@@ -661,7 +664,7 @@ async fn run(o: Opts) -> Res<u8> {
         .open(out.join("summary.log"))
         .map_err(|e| e.to_string())?;
     let interrupted = loop {
-        let next = (tokio::time::Instant::now() + Duration::from_secs(60)).min(end);
+        let next = minute_due(t0, minute, end);
         tokio::select! {
             _ = tokio::time::sleep_until(next) => {}
             _ = tokio::signal::ctrl_c() => break true,
@@ -746,6 +749,11 @@ struct Settle {
     backlog_minutes: Vec<Value>,
 }
 
+/// When measured minute `done + 1` ends: `done + 1` minutes after the run's start `t0`, at most at its `end`.
+fn minute_due(t0: tokio::time::Instant, done: u64, end: tokio::time::Instant) -> tokio::time::Instant {
+    (t0 + Duration::from_secs(60 * (done + 1))).min(end)
+}
+
 /// About how long the server takes to digest the history in all (ms): the time the settle waited and what was still
 /// queued then at the pace it decoded meanwhile. None when it decoded nothing (not known).
 fn expected_digest_ms(st: &Settle) -> Option<u64> {
@@ -760,12 +768,11 @@ fn expected_digest_ms(st: &Settle) -> Option<u64> {
 #[derive(Debug, Clone, PartialEq)]
 enum SettleCheck {
     Settled,
-    /// The history still queued after a settle shorter than the default and than the time the server's pace says the
-    /// history takes ([`expected_digest_ms`]; not known counts as longer): a note, not a failure. The run's early
-    /// minutes are measured with the backlog.
+    /// The history still queued after a settle shorter than the default: a note, not a failure. The run's early
+    /// minutes are measured with the backlog. (A settle that did not settle waited its whole limit, so the digest time
+    /// the server's pace gives, [`expected_digest_ms`], is always over it: the note says it, it decides nothing.)
     Backlog(String),
-    /// The history still queued after a settle of the default or longer, or one long enough by the server's pace: a
-    /// failure of the run.
+    /// The history still queued after a settle of the default or longer: a failure of the run.
     Failed(String),
 }
 
@@ -775,7 +782,7 @@ fn settle_check(st: &Settle, settle_mins: u64) -> SettleCheck {
     }
     let expected = expected_digest_ms(st);
     let queued = queued_total(&st.queued);
-    if settle_mins < SETTLE_MINS && expected.is_none_or(|e| e > settle_mins * 60_000) {
+    if settle_mins < SETTLE_MINS {
         let pace = match expected {
             Some(e) => format!("about {:.0} s to digest it all at its pace", e as f64 / 1000.0),
             None => "nothing decoded yet: its digest time is not known".to_string(),
@@ -1283,6 +1290,17 @@ mod tests {
     }
 
     #[test]
+    fn each_minute_ends_a_whole_minute_from_the_runs_start_however_long_the_last_took() {
+        let t0 = tokio::time::Instant::now();
+        let end = t0 + Duration::from_secs(15 * 60);
+        assert_eq!(minute_due(t0, 0, end), t0 + Duration::from_secs(60));
+        // (minute 3's line done late, at 3 min 10 s: minute 4 still ends at 4 min)
+        assert_eq!(minute_due(t0, 3, end), t0 + Duration::from_secs(240));
+        assert_eq!(minute_due(t0, 14, end), end);
+        assert_eq!(minute_due(t0, 20, end), end);
+    }
+
+    #[test]
     fn a_short_settle_under_the_digest_time_is_a_note_and_a_long_one_still_fails() {
         // the 256-car leg: --settle-mins 1, 11 688 queued after 60 s at 124.7 a second (about 154 s in all)
         let st = unsettled(60, 11_688, 124.7);
@@ -1293,10 +1311,11 @@ mod tests {
         // a settle as long as the default (or longer) that left the history queued: a failure, however slow
         assert!(matches!(settle_check(&unsettled(1_800, 500, 0.2), SETTLE_MINS), SettleCheck::Failed(_)));
         assert!(matches!(settle_check(&unsettled(3_600, 5, 1.0), 60), SettleCheck::Failed(_)));
-        // a short settle the server's pace should have been through: a failure too
-        let quick = unsettled(300, 10, 100.0);
-        assert_eq!(expected_digest_ms(&quick), Some(300_100));
-        assert!(matches!(settle_check(&quick, 10), SettleCheck::Failed(_)));
+        // any short settle that left the history queued: a note, its pace said
+        let quick = unsettled(600, 10, 100.0);
+        assert_eq!(expected_digest_ms(&quick), Some(600_100));
+        let SettleCheck::Backlog(note) = settle_check(&quick, 10) else { panic!("not a note") };
+        assert!(note.contains("about 600 s to digest it all"), "{note}");
         // nothing decoded in a short settle: its digest time is not known, a note
         let SettleCheck::Backlog(note) = settle_check(&unsettled(60, 300, 0.0), 1) else { panic!("not a note") };
         assert!(note.contains("not known"), "{note}");

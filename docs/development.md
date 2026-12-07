@@ -334,50 +334,48 @@ its own page), then:
 
 It prints a summary a minute and writes `report.json`; it exits 1 when a car stalled outside a restart's grace
 (`--restart-grace-secs`) and outside a host freeze (a watcher tick over 5 s, with 30 s of lead; see `report.json`'s
-`host_freezes`), 3 when none did but another check failed, for example: the run measured too little (too few logs
-taken, too little full-rebuild work, the history not digested when it began after a full settle: see below), a car
-went too long with no log taken,
-the list of cars or the attention list was slow (the lists probe above), a cold page load was slow or failed (the
-page-load probe above), the browser measured no page draw or load at all,
-the car back from days away (`--return-after-mins`) was not digested, a restart was too slow or needed the kill, a
-stall a restart excuses whose log the server took before it listened again ended only after its car's next log was due
-(the first due after that log and 5 s, the threshold, or more after the server listened again from the restart that left
-it; a page stall has 2 s more): the log the stop left was shown by the car's next upload, not by the server's start (a
-stall whose log was taken only once the server was back, or never, left nothing in a lane and is the grace's alone), a page threw, a heavy chaos kind never ended well, or the connections page fell behind a car's uploads (a row behind
-after a kill that began after the car's last upload is excused until the kill's grace ends: a kill loses the bridge
-contacts the server had not saved yet, and the car's next upload puts the row right; a graceful restart saves them as
-it stops, so a row behind after one is behind). `report.json`'s
-`checks.failures` names each one. It exits 0 when none of that, 2 when the run failed. Upload latency (a log due to
-taken) is given whole (`upload_ms (due to taken)`), for the logs whose upload overlapped no restart
-(`upload_ms outside restarts (due to taken)`), and for each restart from when the server listened again
-(`restarts[].uploads_after_back_ms`): a bridge tries an unreachable server again every second, so a log due while it
-was down waits out the down window, which is not the server queueing it. The stream's delivery is measured apart
-from the server's lag: each `now` on the live stream says when the server sent it (`sent_ms`), and the time from
-that to its arrival here (the soak runs on the server's machine: one clock) goes to each minute's line in
-`summary.log` (`delivery n ... p50 ... ms p99 ... ms max ... ms`; `n 0` against a server that sends no `sent_ms`) and
-to `report.json` (`summary."delivery_ms (server sent to seen)"` for the run, `delivery_minutes` `[{ minute, n, p50,
-p99, max }]` for each minute). A log's latency (due to shown) less its upload and that delivery is the server's own
-time from taking the log to sending its Now.
+`host_freezes`), 3 when none did but another check failed, for example: the run measured too little (too few logs taken,
+too little full-rebuild work, the history not digested when it began after a full settle: see below), a car went too
+long with no log taken, the list of cars or the attention list was slow (the lists probe above), a cold page load was
+slow or failed (the page-load probe above), the browser measured no page draw or load at all, the car back from days
+away (`--return-after-mins`) was not digested, a restart was too slow or needed the kill, a stall a restart excuses
+whose log the server took before it listened again ended only after its car's next log was due (the first due after that
+log and 5 s, the threshold, or more after the server listened again from the restart that left it; a page stall has 2 s
+more): the log the stop left was shown by the car's next upload, not by the server's start (a stall whose log was taken
+only once the server was back, or never, left nothing in a lane and is the grace's alone), a page threw, a heavy chaos
+kind never ended well, or the connections page fell behind a car's uploads (a row behind after a kill that began after
+the car's last upload is excused until the kill's grace ends: a kill loses the bridge contacts the server had not saved
+yet, and the car's next upload puts the row right; a graceful restart saves them as it stops, so a row behind after one
+is behind). `report.json`'s `checks.failures` names each one. It exits 0 when none of that, 2 when the run failed.
+Upload latency (a log due to taken) is given whole (`upload_ms (due to taken)`), for the logs whose upload overlapped no
+restart (`upload_ms outside restarts (due to taken)`), and for each restart from when the server listened again
+(`restarts[].uploads_after_back_ms`): a bridge tries an unreachable server again every second, so a log due while it was
+down waits out the down window, which is not the server queueing it. The stream's delivery is measured apart from the
+server's lag: each `now` on the live stream says when the server sent it (`sent_ms`), and the time from that to its
+arrival here (the soak runs on the server's machine: one clock) goes to each minute's line in `summary.log` (`delivery n
+... p50 ... ms p99 ... ms max ... ms`; `n 0` against a server that sends no `sent_ms`) and to `report.json`
+(`summary."delivery_ms (server sent to seen)"` for the run, `delivery_minutes` `[{ minute, n, p50, p99, max }]` for each
+minute). A log's latency (due to shown) less its upload and that delivery is the server's own time from taking the log
+to sending its Now.
 
 Short legs (15 minutes, say) are judged by their own length:
 
 - **The settle.** The run waits at most `--settle-mins` (30) for the history to be digested. The history still queued
-  after the default (or a longer settle, or one the server's pace should have been through) fails the run as before.
-  A settle shorter than the default *and* than the digest time the server's pace gives (`summary.settle.
-  expected_digest_ms`: the time waited and what was still queued at the rate it decoded; nothing decoded counts as
-  longer) is a note instead (`history still queued after N s ...`, in `notes` and `summary.settle.note`;
-  `summary.settle.check` is `backlog (a note)`): the early minutes are measured with the backlog, and each minute's
-  line says `history backlog N queued` until a look finds it digested (`summary.settle.backlog_minutes`,
-  `backlog_cleared_minute`).
+  after the default (or a longer settle) fails the run as before. After a shorter settle it is a note instead (`history
+  still queued after N s ...`, in `notes` and `summary.settle.note`; `summary.settle.check` is `backlog (a note)`) that
+  gives the digest time the server's pace gives (`summary.settle.expected_digest_ms`: the time waited and what was still
+  queued at the rate it decoded; not known when nothing was decoded): the early minutes are measured with the backlog,
+  and each minute's line says `history backlog N queued` until a look finds it digested
+  (`summary.settle.backlog_minutes`, `backlog_cleared_minute`). The minutes are kept a whole minute apart from the run's
+  start, so that look does not stretch them.
 - **The full rebuild.** `--min-full-rebuild-mins` defaults to a third of `--minutes`, at most 10 (5 for a 15-minute
   leg); the flag still sets it (`summary.min_full_rebuild_mins`).
-- **An import a restart cut off.** The server resumes a cut CAN import on its own as it starts (its status's
-  `resumes` one more) and puts another back to `ready`, which the chaos starts again. An import that failed within a
-  restart's stop (its `finished_ms` from 5 s before the restart began until 15 s after the server listened again, or
-  during one under way) is followed by its id across the restart: taken up again, it is waited for once more; done,
-  it is `ok` (the notes say how many times it was resumed). It fails only when it was still `failed` a minute after the
-  server listened again (`cut off by restart N and not resumed`) or at the run's end (`... not resumed by the end`); one
-  still importing at the end is `stopped:still running at the end`, as before.
+- **An import a restart cut off.** The server resumes a cut CAN import on its own as it starts, but only one it finds
+  still `importing` (its status's `resumes` one more), and puts another back to `ready`, which the chaos starts again;
+  such an import ends `ok` (the notes say how many times it was resumed). A `failed` status is final, so an import that
+  failed within a restart's stop (its `finished_ms` from 5 s before the restart began until 15 s after the server
+  listened again, or during one under way) is labelled, not rescued: it fails at once as `cut off by restart N and not
+  resumed (resumed K times before)`. One still importing at the end is `stopped:still running at the end`, as before.
 
 Restarts and the bench are reported more closely:
 
@@ -386,7 +384,9 @@ Restarts and the bench are reported more closely:
   grace after the server listened again) is labelled by it (`restart_window`, `ended_in_restart_window_by`):
   `rest_sweep` (the REST sweep as the stream opened again read the Now), `lane_requeue` (the log was taken before the
   server listened again and its Now came on the stream: the start handed back the log the stop left), `stream` (a log
-  taken once the server was back) or `page_draw`. `summary.restart_stalls_ended_by` counts each.
+  taken once the server was back), `stream_before_down` (the old process's stream, before the server listened again)
+  or `page_draw`. A stall that ran on past the window is not labelled (the check of the car's next log grades it).
+  `summary.restart_stalls_ended_by` counts each.
 - **The REST sweeps.** Each sweep of `GET /cars/{car}/now` as the stream opened (again) is in `report.json`'s
   `rest_sweeps`: `started_ms`, `ended_ms` (`cut_off` when the stream dropped again or the run ended first), `took_ms`,
   `cars`, `reads`, `errors`, `stalls_ended`, `after_restart` and the time per read (`read_ms`: `mean`, `p50`, `p99`,
@@ -399,9 +399,12 @@ Restarts and the bench are reported more closely:
   which would be the server's) and every process descended from it outside the server's subtree (node and Chromium):
   each minute's line says `cpu soak N % browsers M % (K processes)` (shares of one core) beside its latency, and
   `report.json`'s `cpu_minutes` has `{ minute, soak_cpu_pct, browsers_cpu_pct, browser_processes, shown, shown_p50_ms,
-  shown_p99_ms }`. A process that ended since the last look loses its last 2 s at most.
+  shown_p99_ms }`. A process that ended since the last look loses its last 2 s at most. The first look only sets where
+  each process counts from, so what the soak and its browsers (the page-load probe's, started before the settle) used
+  before it is not put in minute 1; a browser first seen later counts from its start.
 
-The same `--seed` makes the same cars, logs and chaos choices. Build both in release (the server's speed is what is measured) and run it in WSL with a memory cap:
+The same `--seed` makes the same cars, logs and chaos choices. Build both in release (the server's speed is what is
+measured) and run it in WSL with a memory cap:
 
 ```bash
 cargo build --release -p sentry-mate -p soak

@@ -91,6 +91,8 @@ pub struct Meter {
     /// Each browser process seen at the last look (pid, start) and its ticks then.
     last: HashMap<(u32, u64), u64>,
     own_last: Option<u64>,
+    /// Whether a look was taken: what ran before the first only sets where it counts from.
+    looked: bool,
     own: u64,
     browsers_ticks: u64,
     browsers_now: usize,
@@ -105,6 +107,7 @@ impl Meter {
             server: server_bin.chars().take(15).collect(),
             last: HashMap::new(),
             own_last: None,
+            looked: false,
             own: 0,
             browsers_ticks: 0,
             browsers_now: 0,
@@ -113,7 +116,8 @@ impl Meter {
     }
 
     /// A look at the processes (`procs`): what each used since the last, added up. The first look of the soak's own
-    /// process only sets where it counts from; a browser first seen counts from its start.
+    /// processes (the soak's own and each browser) only sets where they count from, so what they used before the meter
+    /// started is not put in its first minute; a browser first seen at a later look counts from its start.
     pub fn look(&mut self, procs: &[Proc]) {
         if let Some(me) = procs.iter().find(|p| p.pid == self.root) {
             if let Some(before) = self.own_last {
@@ -126,10 +130,13 @@ impl Meter {
         let mut seen = HashMap::with_capacity(now.len());
         for p in now {
             let key = (p.pid, p.start);
-            self.browsers_ticks += p.ticks.saturating_sub(self.last.get(&key).copied().unwrap_or(0));
+            if self.looked {
+                self.browsers_ticks += p.ticks.saturating_sub(self.last.get(&key).copied().unwrap_or(0));
+            }
             seen.insert(key, p.ticks);
         }
         self.last = seen;
+        self.looked = true;
     }
 
     /// The CPU since the last take (over `secs` of wall time), each as a share of one core, and counted from now.
@@ -202,7 +209,8 @@ mod tests {
     fn a_minute_counts_each_process_by_what_it_used_since_it_was_last_seen() {
         let mut m = Meter::new(100, "sentry-mate");
         m.look(&[p(100, 1, "soak", 1_000), p(200, 100, "sentry-mate", 50_000), p(300, 100, "node", 40)]);
-        // the soak's first look sets where it counts from; a browser seen at the first look counts from its start
+        // the first look sets where each counts from (the node's 40 before it is not counted); a browser first seen
+        // after it counts from its start
         m.look(&[
             p(100, 1, "soak", 1_600),
             p(200, 100, "sentry-mate", 90_000),
@@ -211,9 +219,9 @@ mod tests {
         ]);
         // a page-load browser ended (its last ticks lost); the server restarted (a new pid): never counted
         m.look(&[p(100, 1, "soak", 1_900), p(210, 100, "sentry-mate", 5_000), p(300, 100, "node", 160)]);
-        // over 60 s: the soak 900 ticks (15 % of a core), the browsers 40 + 60 + 900 + 60
+        // over 60 s: the soak 900 ticks (15 % of a core), the browsers 60 + 900 + 60
         let got = m.take_over(60.0);
-        assert_eq!(got, Minute { soak_pct: 15.0, browsers_pct: 17.7, browsers: 1 });
+        assert_eq!(got, Minute { soak_pct: 15.0, browsers_pct: 17.0, browsers: 1 });
         // the next minute counts from here
         m.look(&[p(100, 1, "soak", 1_900), p(300, 100, "node", 160)]);
         assert_eq!(m.take_over(60.0), Minute { soak_pct: 0.0, browsers_pct: 0.0, browsers: 1 });
