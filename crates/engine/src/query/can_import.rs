@@ -1195,9 +1195,10 @@ mod tests {
         (e, dir)
     }
 
-    /// `wait` run on a thread of its own: still waiting 200 ms on, then ended within 2 s of the engine stopping, with
-    /// [`CanImportError::Stopped`]. A wait that does not end fails the test rather than hang it (the thread is left
-    /// behind).
+    /// `wait` run on a thread of its own: still waiting 200 ms on, then ended once the engine is stopping (within 20 s:
+    /// its queue never drains, nor its limits come by then, so a wait that did not look at the stop would not end),
+    /// with [`CanImportError::Stopped`]. A wait that does not end fails the test rather than hang it (the thread is
+    /// left behind).
     fn ends_once_the_engine_stops(
         e: &Engine,
         wait: impl FnOnce(&Engine, &AtomicBool) -> Result<(), CanImportError> + Send + 'static,
@@ -1210,7 +1211,7 @@ mod tests {
         let t = Instant::now();
         e.stopping();
         while !waiting.is_finished() {
-            assert!(t.elapsed() < Duration::from_secs(2), "the wait did not end once the engine was stopping");
+            assert!(t.elapsed() < Duration::from_secs(20), "the wait did not end once the engine was stopping");
             std::thread::sleep(Duration::from_millis(10));
         }
         let r = waiting.join().unwrap();

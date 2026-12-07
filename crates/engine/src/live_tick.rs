@@ -604,21 +604,22 @@ mod thread_tests {
         data[..2].copy_from_slice(&[raw as u8, (raw >> 8) as u8 & 0x03]);
         let f = logfmt::Frame { time_us: t, bus: 0, id: 0x321, extended: false, len: 8, data };
         assert!(e.live_can_frames(car, &[f]));
-        // (the thread works: the first Now goes at once)
+        // (the thread works: the first Now goes at once; given long, as a busy machine's debug tick may take)
         let began = std::time::Instant::now();
         loop {
             if let Ok(crate::Event::Now { shown_only: true, .. }) = rx.try_recv() {
                 break;
             }
-            assert!(began.elapsed().as_millis() < 2_000, "no Now from the thread");
+            assert!(began.elapsed().as_millis() < 20_000, "no Now from the thread");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let weak = std::sync::Arc::downgrade(&e.inner);
         drop(e);
-        // gone as soon as the engine is (at most the tick under way holds it)
+        // gone as soon as the engine is (at most the tick under way holds it; a thread that kept it would keep it for
+        // good, however long it is given)
         let began = std::time::Instant::now();
         while weak.strong_count() > 0 {
-            assert!(began.elapsed().as_millis() < 500, "the thread holds the engine");
+            assert!(began.elapsed().as_millis() < 10_000, "the thread holds the engine");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         drop(dir);

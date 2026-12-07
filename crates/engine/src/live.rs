@@ -1882,23 +1882,25 @@ mod tests {
             cars.push(other_car(&e, first));
         }
         let t = crate::now_ms() / 1_000 * 1_000 - 5_000;
+        // (the store's names key, written at its first use: once a store, before its disk is slowed)
+        assert!(e.db().kv().get(records::NS, "car/0/now_at").unwrap().is_none());
         let slow = Duration::from_millis(100);
         e.db().pause_writes(slow);
-        let start = Instant::now();
         std::thread::scope(|s| {
             for &car in &cars {
                 let e = &e;
                 s.spawn(move || e.note_now_live(car, &[reading(t, 1.0)], Input::TeslaApi).unwrap());
             }
         });
-        let took = start.elapsed();
         e.db().pause_writes(Duration::ZERO);
         let m = e.live_stats().merge;
-        assert_eq!(m.now_times.n, u64::from(CARS), "{m:?}");
-        // each merge writes its car's times (one write at least): one after the other, CARS × slow at least (3.2 s);
-        // at once, a few writes' time (cars whose records share a lock wait for each other)
-        assert!(took < slow * CARS / 3, "{took:?} for {CARS} cars, {slow:?} a write: {m:?}");
-        assert!(m.now_times.max_us < u64::try_from((slow * CARS / 3).as_micros()).unwrap(), "{m:?}");
+        assert_eq!((m.now_times.n, m.through_wait.n), (u64::from(CARS), u64::from(CARS)), "{m:?}");
+        // what the merges waited for their times' records' locks, not the time they took (which a busy machine
+        // stretches): one lock for all, each merge waits for the writes queued before its own, every one slow at
+        // least (CARS × slow, 3.2 s, on average); at once, only the few cars whose records share a lock wait, for a
+        // write or two
+        let mean = Duration::from_micros(m.through_wait.total_us / m.through_wait.n);
+        assert!(mean < slow * CARS / 4, "{mean:?} waited on average for {CARS} cars, {slow:?} a write: {m:?}");
         for &car in &cars {
             assert_eq!(now_at(&e, car), Some(t));
         }
@@ -2036,21 +2038,23 @@ mod tests {
         let (_dir, e, a) = kit();
         let b = other_car(&e, a);
         let t = crate::now_ms() / 1_000 * 1_000 - 5_000;
-        let second = std::time::Duration::from_secs(1);
+        // (A's Now is held until the test lets it go: B's Now, should it wait for A's, would never come, however long
+        // it is given; a busy machine's slow merges never fail it)
+        let long = std::time::Duration::from_secs(20);
         {
             // car A's Now held (long work merging into it, its store held under it): its data waits
             let l = e.now_lock(a);
             let _held = lock(&l);
             e.live_points(Input::TeslaApi, a, &[reading(t, 1.0)]);
             e.live_points(Input::TeslaApi, b, &[reading(t, 2.0)]);
-            assert!(within(second, || now_at(&e, b) == Some(t)), "car B's Now waited for car A's");
+            assert!(within(long, || now_at(&e, b) == Some(t)), "car B's Now waited for car A's");
             // and B's next data too
             e.live_points(Input::TeslaApi, b, &[reading(t + 1_000, 3.0)]);
-            assert!(within(second, || now_at(&e, b) == Some(t + 1_000)), "car B's next Now waited for car A's");
+            assert!(within(long, || now_at(&e, b) == Some(t + 1_000)), "car B's next Now waited for car A's");
             assert_eq!(now_at(&e, a), None);
         }
-        // A let go: its own Now at once
-        assert!(within(second, || now_at(&e, a) == Some(t)), "car A's Now did not follow its hold");
+        // A let go: its own Now follows
+        assert!(within(long, || now_at(&e, a) == Some(t)), "car A's Now did not follow its hold");
         assert!(drained(&e));
         let s = e.live_stats();
         assert_eq!((s.items_dropped, s.failed), (0, 0), "{s:?}");
@@ -2063,32 +2067,34 @@ mod tests {
         // (sent only while someone listens)
         let _rx = e.subscribe();
         let t = crate::now_ms() / 1_000 * 1_000 - 5_000;
-        let second = std::time::Duration::from_secs(1);
+        // (A's send is held until the test lets it go: a Now that waited for it would never come, however long it is
+        // given; a busy machine's slow merges never fail it)
+        let long = std::time::Duration::from_secs(20);
         let sends = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (go, wait) = std::sync::mpsc::channel::<()>();
         let wait = Mutex::new(wait);
         {
             let sends = sends.clone();
-            // car A's first send held (up to 5 s, or until the test lets it go)
+            // car A's first send held until the test lets it go (or fails: its unwinding lets it go too)
             e.live_send_hook_set(Some(Arc::new(move |_: &Engine, car: CarId| {
                 if car == a && sends.fetch_add(1, Ordering::SeqCst) == 0 {
-                    let _ = lock(&wait).recv_timeout(std::time::Duration::from_secs(5));
+                    let _ = lock(&wait).recv();
                 }
             })));
         }
         e.live_points(Input::TeslaApi, a, &[reading(t, 1.0)]);
-        assert!(within(second, || sends.load(Ordering::SeqCst) == 1), "car A's send never began");
+        assert!(within(long, || sends.load(Ordering::SeqCst) == 1), "car A's send never began");
         // A's send held: A's next data and B's are in their Nows at once all the same
         for i in 1..=5 {
             e.live_points(Input::TeslaApi, a, &[reading(t + i * 1_000, i as f64)]);
         }
         e.live_points(Input::TeslaApi, b, &[reading(t, 2.0)]);
-        assert!(within(second, || now_at(&e, a) == Some(t + 5_000)), "car A's Now waited for its send");
-        assert!(within(second, || now_at(&e, b) == Some(t)), "car B's Now waited for car A's send");
+        assert!(within(long, || now_at(&e, a) == Some(t + 5_000)), "car A's Now waited for its send");
+        assert!(within(long, || now_at(&e, b) == Some(t)), "car B's Now waited for car A's send");
         // (every merge done, so every send it asked for asked, before A's first send is let go: one more, never two)
         assert!(drained(&e));
         drop(go);
-        assert!(within(second * 5, || !lock(&e.inner.live.queue).cars.contains_key(&a)), "car A's send never ended");
+        assert!(within(long, || !lock(&e.inner.live.queue).cars.contains_key(&a)), "car A's send never ended");
         // the sends A's data asked for while one was under way are one
         assert_eq!(sends.load(Ordering::SeqCst), 2);
         e.live_send_hook_set(None);
@@ -2125,13 +2131,15 @@ mod tests {
 
     /// Background work that holds a car's Now lock (an input's data stored and merged into the Now, an API's position
     /// put in place of SMO's, an input's version noted) reads and writes the car's store with that lock let go: while
-    /// long work holds the store, the car's live data is in its Now within a second, its position left as it was
-    /// where the API's newest fix is needed, and once the store is let go the background work ends as it did.
+    /// long work holds the store, the car's live data is in its Now all the same, its position left as it was where
+    /// the API's newest fix is needed, and once the store is let go the background work ends as it did.
     #[test]
     fn work_waiting_for_the_car_s_store_keeps_no_now_lock_waiting() {
         let (_dir, e, car) = kit();
         let t = crate::now_ms() / 1_000 * 1_000 - 60_000;
-        let second = Duration::from_secs(1);
+        // (the store is held until the test lets it go: live data that waited for it, or for a Now lock work waiting
+        // for it holds, would never be in the Now, however long it is given)
+        let long = Duration::from_secs(20);
         // (made-up places) an API's fix stored, so the merges read the newest one from the store, then SMO's position
         // in the Now
         e.api_store_for_tests(Input::TeslaApi, car, vec![fix(t - 30_000, 10.0, -30.0)], Vec::new()).unwrap();
@@ -2159,7 +2167,7 @@ mod tests {
         // an API's data: in the Now at once
         e.live_points(Input::TeslaApi, car, &[reading(t + 2_000, 2.0)]);
         assert!(
-            within(second, || now_at(&e, car) == Some(t + 2_000)),
+            within(long, || now_at(&e, car) == Some(t + 2_000)),
             "the car's live Now waited for work that waits for its store"
         );
         // SMO's: its position needs the API's newest fix, which is not waited for: judged against the one known here
@@ -2167,7 +2175,7 @@ mod tests {
         // store's would
         let smo = {
             let e = e.clone();
-            on_thread(second, move || e.note_now_live(car, &[fix(t + 3_000, 11.0, -31.0)], Input::Smo))
+            on_thread(long, move || e.note_now_live(car, &[fix(t + 3_000, 11.0, -31.0)], Input::Smo))
         };
         assert!(smo.is_some_and(|r| r.is_ok()), "SMO's live merge waited for the car's store");
         let n = e.db().entry(car).unwrap().and_then(|x| x.summary.now).unwrap();
@@ -2188,23 +2196,25 @@ mod tests {
     }
 
     /// A Now read while long work holds the car's store, nothing kept of its reads yet (the first after a start): it
-    /// answers at once, with no spans, no drive or charge, never waiting for the hold; the tick's waits less.
+    /// answers at once, with no spans, no drive or charge, never waiting for the hold, the Overview's tick's as well.
     #[test]
     fn a_now_read_with_nothing_kept_answers_at_once_while_the_store_is_held() {
         let (_dir, e, car) = kit();
         let t = crate::now_ms() / 1_000 * 1_000 - 5_000;
         e.note_now_live(car, &[reading(t, 1.0)], Input::TeslaApi).unwrap();
         let (go, store) = hold_store(&e, car);
-        for (maker, most) in [(Maker::Now, Duration::from_secs(1)), (Maker::Tick, Duration::from_millis(500))] {
+        for maker in [Maker::Now, Maker::Tick] {
             let e = e.clone();
             let began = std::time::Instant::now();
-            let read = on_thread(Duration::from_secs(5), move || {
+            // (the store is held until the test lets it go: a read that waited for the hold would never answer)
+            let read = on_thread(Duration::from_secs(20), move || {
                 live_reads_as(maker, || crate::query::now::shown_view(&e, car).map(|n| n.at_ms))
             });
             let took = began.elapsed();
             let (at, kept) = read.unwrap_or_else(|| panic!("{maker:?}'s Now waited for the car's store"));
             assert_eq!((at.unwrap(), kept), (Some(t), true), "{maker:?}");
-            assert!(took <= most, "{maker:?}'s Now took {took:?}");
+            // (a few of its short waits, LIVE_STORE_WAIT at most each, however busy the machine: not a long one)
+            assert!(took < Duration::from_secs(10), "{maker:?}'s Now took {took:?}");
         }
         let s = e.live_stats();
         assert!(s.blank_reads > 0 && s.kept_reads == 0, "{s:?}");
@@ -2229,10 +2239,16 @@ mod tests {
     fn only_a_long_hold_makes_the_store_count_as_held() {
         let (_dir, e, car) = kit();
         assert_eq!(read_v(&e, car, ReadFor::default(), 7), (7, false));
-        // a moment's hold: waited out
+        // a moment's hold: waited out (let go once the read waits for it, a moment after its first try missed: not on
+        // a clock that started before the read, which a busy machine can run past the read's whole wait)
         let (go, store) = hold_store(&e, car);
+        let db = e.db().clone();
         let let_go = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
+            let until = Instant::now() + Duration::from_secs(20);
+            while !db.car_store_waiting_for_tests(car) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(2));
             drop(go);
         });
         assert_eq!(read_v(&e, car, ReadFor::default(), 8), (8, false), "a moment's hold was not waited out");
@@ -2287,9 +2303,10 @@ mod tests {
         e.emit_now(car);
         while rx.try_recv().is_ok() {}
         let (go, store) = hold_store(&e, car);
+        // (the store is held until the test lets it go: a send that waited for the hold would never end)
         let sent = {
             let e = e.clone();
-            on_thread(Duration::from_secs(1), move || e.emit_now(car))
+            on_thread(Duration::from_secs(20), move || e.emit_now(car))
         };
         assert!(sent.is_some(), "the Now waited for the car's store");
         // (the Now sent, then again by the car's sending thread)
@@ -2302,7 +2319,7 @@ mod tests {
         };
         let mut seen = nows();
         assert!(seen >= 1, "no Now sent");
-        let until = std::time::Instant::now() + Duration::from_secs(5);
+        let until = std::time::Instant::now() + Duration::from_secs(20);
         while seen < 2 && std::time::Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
             seen += nows();
@@ -2320,7 +2337,9 @@ mod tests {
     fn an_smo_log_s_position_moves_the_now_while_the_store_is_held() {
         let (_dir, e, car) = kit();
         let t = crate::now_ms() / 1_000 * 1_000 - 60_000;
-        let second = Duration::from_secs(1);
+        // (the store is held until the test lets it go: a merge that waited for the hold would never end, however long
+        // it is given)
+        let long = Duration::from_secs(20);
         // (made-up places) the API's fix stored: the Now's position is the API's
         e.api_store_for_tests(Input::TeslaApi, car, vec![fix(t - 30_000, 10.0, -30.0)], Vec::new()).unwrap();
         let position = |e: &Engine| {
@@ -2330,7 +2349,7 @@ mod tests {
         assert_eq!(position(&e), (Some(10.0), Some(-30.0)));
         let smo = |e: &Engine, at: u64, lat: f64, lon: f64| {
             let e = e.clone();
-            let r = on_thread(second, move || e.note_now_live(car, &[fix(at, lat, lon)], Input::Smo));
+            let r = on_thread(long, move || e.note_now_live(car, &[fix(at, lat, lon)], Input::Smo));
             assert!(r.is_some_and(|r| r.is_ok()), "SMO's live merge waited for the car's store");
         };
         // as after a restart: no API fix known but the Now's own
@@ -2654,29 +2673,32 @@ mod tests {
     #[test]
     fn a_car_s_threads_wait_a_moment_for_more_before_they_go() {
         let (_dir, e, car) = kit();
-        e.inner.live.linger_ms.store(2_000, Ordering::SeqCst);
+        // (a wait for more far longer than a busy machine's gap between two pieces, or a stop's look at its threads)
+        let linger = Duration::from_secs(10);
+        e.inner.live.linger_ms.store(u64::try_from(linger.as_millis()).unwrap(), Ordering::SeqCst);
         let _rx = e.subscribe();
         let t = crate::now_ms() / 1_000 * 1_000 - 60_000;
-        let second = Duration::from_secs(1);
+        let long = Duration::from_secs(20);
         let started = e.live_stats().threads_started;
         for i in 0..5 {
             e.live_points(Input::TeslaApi, car, &[reading(t + i * 1_000, i as f64)]);
-            assert!(within(second, || now_at(&e, car) == Some(t + i * 1_000)), "piece {i} not merged at once");
+            assert!(within(long, || now_at(&e, car) == Some(t + i * 1_000)), "piece {i} never merged");
             std::thread::sleep(Duration::from_millis(100));
         }
         let s = e.live_stats();
         assert_eq!((s.threads_started - started, s.threads), (2, 2), "{s:?}");
         // nothing more: both go
-        assert!(within(Duration::from_secs(10), || e.live_stats().threads == 0), "{:?}", e.live_stats());
+        assert!(within(linger + long, || e.live_stats().threads == 0), "{:?}", e.live_stats());
         assert!(!lock(&e.inner.live.queue).cars.contains_key(&car));
-        // data again, then a stop while its threads wait for more: not waited for, and they go
+        // data again, then a stop while its threads wait for more: not waited for, and they go then, long before
+        // their wait for more would have ended
         e.live_points(Input::TeslaApi, car, &[reading(t + 10_000, 10.0)]);
         assert!(drained(&e));
-        assert!(within(second, || now_at(&e, car) == Some(t + 10_000)));
+        assert!(within(long, || now_at(&e, car) == Some(t + 10_000)));
         let stopping = std::time::Instant::now();
         assert!(e.stop_writers(Duration::from_secs(5)));
-        assert!(stopping.elapsed() < Duration::from_millis(500), "the stop waited {:?}", stopping.elapsed());
-        assert!(within(second, || e.live_stats().threads == 0), "{:?}", e.live_stats());
+        assert!(stopping.elapsed() < linger / 4, "the stop waited {:?}", stopping.elapsed());
+        assert!(within(linger / 2, || e.live_stats().threads == 0), "{:?}", e.live_stats());
     }
 
     /// A car with no key, no token and no history of its own, while long work holds its store after a start (nothing

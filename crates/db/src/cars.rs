@@ -256,6 +256,11 @@ impl OpenCars {
         s.waiting.load(Ordering::SeqCst) > 0 || matches!(s.data.try_lock(), Err(std::sync::TryLockError::WouldBlock))
     }
 
+    /// Whether a use waits for the car's lock now (not one that holds it; none for a car not open), without opening it.
+    pub(crate) fn waiting(&self, id: CarId) -> bool {
+        self.lru().map.get(&id).is_some_and(|(s, _)| s.waiting.load(Ordering::SeqCst) > 0)
+    }
+
     pub(crate) fn forget(&self, id: CarId) {
         self.lru().map.remove(&id);
     }

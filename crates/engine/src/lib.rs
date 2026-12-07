@@ -2594,6 +2594,20 @@ mod now_again_tests {
         model::Now { car, at_ms, state: Some(model::State::Asleep), sample, ..model::Now::default() }
     }
 
+    /// The states of the first `n` Now events on `rx`, waited for `ms` at most (fewer: not by then).
+    fn first_states(rx: &mut broadcast::Receiver<Event>, n: usize, ms: u64) -> Vec<&'static str> {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        let mut out = Vec::new();
+        while out.len() < n && std::time::Instant::now() < until {
+            match rx.try_recv() {
+                Ok(Event::Now { now, .. }) => out.push(now.state),
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        out
+    }
+
     /// The states of the Now events on `rx` within `ms`.
     fn states_within(rx: &mut broadcast::Receiver<Event>, ms: u64) -> Vec<&'static str> {
         let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
@@ -2614,10 +2628,11 @@ mod now_again_tests {
     fn a_quiet_car_is_sent_once_more_when_it_falls_asleep() {
         let (e, car, _rt, _dir) = engine();
         let mut rx = e.subscribe();
-        // 400 ms short of the minimum
-        e.inner.db.set_now(quiet_now(car, timeline::MIN_ASLEEP_MS - 400)).unwrap();
+        // 3 s short of the minimum (the first Now sent well before it, however busy the machine), then sent again once
+        // the quiet is a sleep, whenever the runtime's timer gets to it
+        e.inner.db.set_now(quiet_now(car, timeline::MIN_ASLEEP_MS - 3_000)).unwrap();
         e.emit_now(car);
-        assert_eq!(states_within(&mut rx, 1500), vec!["parked", "asleep"]);
+        assert_eq!(first_states(&mut rx, 2, 20_000), vec!["parked", "asleep"]);
         // once asleep there is nothing more to send
         assert_eq!(states_within(&mut rx, 300), Vec::<&str>::new());
         assert!(lock(&e.inner.now_due).is_empty());
@@ -2814,11 +2829,13 @@ mod now_again_tests {
         n.sample.extra.time_to_full_min = Some(0.0);
         // a time to full of 0: the sign holds for the slack alone
         let carry = timeline::charge_carry_ms(&n.sample);
-        n.at_ms -= carry - 400;
+        // (3 s short of it: the first Now sent well before, however busy the machine)
+        n.at_ms -= carry - 3_000;
         n.sample.t_ms = n.at_ms;
         e.inner.db.set_now(n).unwrap();
         e.emit_now(car);
-        assert_eq!(states_within(&mut rx, 1500), vec!["charging", "asleep"]);
+        assert_eq!(first_states(&mut rx, 2, 20_000), vec!["charging", "asleep"]);
+        assert_eq!(states_within(&mut rx, 300), Vec::<&str>::new());
     }
 
     /// A Live charge row from `start` to `end`, as the history keeps one that ended.

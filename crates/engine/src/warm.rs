@@ -203,8 +203,9 @@ mod tests {
         assert!(lock(&e.inner.warm).running, "the pass waits for the queue");
         let t = Instant::now();
         e.stopping();
+        // (the queue never drains: a pass that did not look at the stop would never end, however long it is given)
         while lock(&e.inner.warm).running {
-            assert!(t.elapsed() < Duration::from_secs(2), "the pass did not end once the engine was stopping");
+            assert!(t.elapsed() < Duration::from_secs(20), "the pass did not end once the engine was stopping");
             std::thread::sleep(Duration::from_millis(10));
         }
     }

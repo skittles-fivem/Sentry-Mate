@@ -875,6 +875,13 @@ impl Db {
         f()
     }
 
+    /// Whether a use of the car's store waits for it now, not counting one that holds it (tests: a hold let go only
+    /// once a read waits for it, [`Db::with_car_store_held_for_tests`]).
+    #[doc(hidden)]
+    pub fn car_store_waiting_for_tests(&self, car: CarId) -> bool {
+        self.inner.cars.waiting(car)
+    }
+
     /// A table of a car, read the first time; its summary is checked against it then (and mended if a crash came
     /// between a write and its summary).
     fn table<'a, T: Item>(
