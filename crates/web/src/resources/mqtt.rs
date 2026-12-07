@@ -575,6 +575,8 @@ async fn status(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value>
         "delivered": stats.as_ref().map_or(0, |x| x.delivered),
         "waiting": stats.as_ref().map_or(0, |x| x.states_waiting + x.events_waiting),
         "dropped": stats.as_ref().map_or(0, |x| x.states_dropped + x.events_dropped),
+        "rediscoveries": stats.as_ref().map_or(0, |x| x.rediscoveries),
+        "last_rediscover_ms": stats.as_ref().and_then(|x| x.last_rediscover_ms),
         "last_error": log.last_error,
         "last_error_message": log.last_error_message,
         "last_error_ms": log.last_error_ms,
@@ -582,7 +584,16 @@ async fn status(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value>
         "tls": tls,
     });
     if !v.sees_every_car() {
-        for k in ["delivered", "waiting", "dropped", "last_error", "last_error_message", "last_error_ms"] {
+        for k in [
+            "delivered",
+            "waiting",
+            "dropped",
+            "rediscoveries",
+            "last_rediscover_ms",
+            "last_error",
+            "last_error_message",
+            "last_error_ms",
+        ] {
             out[k] = Value::Null;
         }
     }

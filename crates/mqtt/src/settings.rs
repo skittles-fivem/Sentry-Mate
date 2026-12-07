@@ -245,6 +245,13 @@ pub struct Limits {
     /// lasted [`STABLE_AFTER`] (one that drops sooner, e.g. the broker accepts and then closes it, keeps doubling).
     pub reconnect_min_ms: u64,
     pub reconnect_max_ms: u64,
+    /// Least time between two rounds of every car sent again because Home Assistant came back (its birth message,
+    /// `online` on `<discovery prefix>/status`): whoever may publish there can't make the server send every car more
+    /// often than this. At least [`crate::REDISCOVER_GAP`] (10 s).
+    pub rediscover_gap_s: u32,
+    /// The most such a round waits after the birth message, at random (Home Assistant asks for a short random wait,
+    /// so not every integration sends at once while it starts). At most 60,000.
+    pub rediscover_jitter_ms: u64,
 }
 
 impl Default for Limits {
@@ -257,6 +264,8 @@ impl Default for Limits {
             connect_timeout_s: 10,
             reconnect_min_ms: 1_000,
             reconnect_max_ms: 60_000,
+            rediscover_gap_s: 60,
+            rediscover_jitter_ms: 5_000,
         }
     }
 }
@@ -402,6 +411,12 @@ impl Settings {
         if l.reconnect_min_ms == 0 || l.reconnect_max_ms < l.reconnect_min_ms {
             return bad("reconnect_min_ms / reconnect_max_ms");
         }
+        if u64::from(l.rediscover_gap_s) < crate::REDISCOVER_GAP.as_secs() {
+            return bad("rediscover_gap_s");
+        }
+        if l.rediscover_jitter_ms > 60_000 {
+            return bad("rediscover_jitter_ms");
+        }
         Ok(Checked { broker, pin })
     }
 
@@ -530,6 +545,15 @@ mod tests {
         assert_eq!(s.check(), Err(Error::BadLimit("keep_alive_s")));
         s.limits = Limits { reconnect_max_ms: 10, reconnect_min_ms: 20, ..Limits::default() };
         assert!(matches!(s.check(), Err(Error::BadLimit(_))));
+        // Home Assistant coming back sends every car again at most once a minute by default, after up to 5 s
+        let d = Limits::default();
+        assert_eq!((d.rediscover_gap_s, d.rediscover_jitter_ms), (60, 5_000));
+        s.limits = Limits { rediscover_gap_s: 9, ..Limits::default() };
+        assert_eq!(s.check(), Err(Error::BadLimit("rediscover_gap_s")), "not closer than an admin's asks");
+        s.limits = Limits { rediscover_jitter_ms: 60_001, ..Limits::default() };
+        assert_eq!(s.check(), Err(Error::BadLimit("rediscover_jitter_ms")));
+        s.limits = Limits { rediscover_gap_s: 10, rediscover_jitter_ms: 0, ..Limits::default() };
+        assert!(s.check().is_ok());
     }
 
     #[test]

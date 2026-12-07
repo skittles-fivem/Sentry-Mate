@@ -28,6 +28,15 @@ impl Topics {
         format!("{}/status", self.prefix)
     }
 
+    /// Home Assistant's own status topic, `<discovery prefix>/status`: it says `online` there (its birth message)
+    /// each time it starts. With discovery on, the one topic the link subscribes to, and only to send its own
+    /// discovery again. Home Assistant's birth topic is `homeassistant/status` whatever its discovery prefix, so
+    /// with another prefix its birth message has to be moved to `<prefix>/status` too (its MQTT options): the docs
+    /// say so.
+    pub fn ha_status(&self) -> String {
+        format!("{}/status", self.discovery_prefix)
+    }
+
     /// A value of one car, e.g. `sentry-mate/cars/c7/soc`.
     pub fn field(&self, car: CarId, key: &str) -> String {
         format!("{}/cars/c{car}/{key}", self.prefix)
@@ -93,6 +102,13 @@ mod tests {
             custom.discovery("binary_sensor", 1, "driving"),
             "ha/binary_sensor/home_garage_cars_c1/driving/config"
         );
+    }
+
+    #[test]
+    fn home_assistants_status_is_under_its_discovery_prefix() {
+        assert_eq!(Topics::new("sentry-mate", "homeassistant").ha_status(), "homeassistant/status");
+        assert_eq!(Topics::new("sentry-mate", "home/ha").ha_status(), "home/ha/status");
+        assert_eq!(Topics::new("sentry-mate", "home/ha").status(), "sentry-mate/status", "the link's own is apart");
     }
 
     #[test]

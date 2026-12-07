@@ -157,13 +157,15 @@ def mqtt_status(req):
     return {"enabled": on, "connected": bool(on and s["connected"]),
             "delivered": s["delivered"] + (ticks if on and s["connected"] else 0),
             "waiting": s["waiting"] if on else 0, "dropped": s["dropped"],
+            "rediscoveries": s.get("rediscoveries", 0), "last_rediscover_ms": s.get("last_rediscover_ms"),
             "last_error": s["last_error"], "last_error_message": s.get("last_error_message"),
             "last_error_ms": s["last_error_ms"],
             "broker": f"{m['host']}:{m['port']}" if m["host"] else None, "tls": m["tls"],
             **({} if req.account["cars"] == "all" else
                # the publisher's counters and its last error move as any car's values go out (as the server): for an
                # account that sees every car only
-               dict.fromkeys(("delivered", "waiting", "dropped", "last_error", "last_error_message", "last_error_ms")))}
+               dict.fromkeys(("delivered", "waiting", "dropped", "rediscoveries", "last_rediscover_ms", "last_error",
+                              "last_error_message", "last_error_ms")))}
 
 
 # ------------------------------------------------------------------ preview

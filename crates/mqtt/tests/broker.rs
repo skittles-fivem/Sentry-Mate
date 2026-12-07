@@ -1,13 +1,14 @@
 //! Publishing against a small in-process broker (MQTT 3.1.1 over TLS with an rcgen certificate, or plain), which
-//! records what it receives and can misbehave on purpose: refuse connections for a while, or cut a connection
-//! before acknowledging anything. All data here is synthetic.
+//! records what it receives and can misbehave on purpose: refuse connections for a while, cut a connection before
+//! acknowledging anything, or refuse subscriptions. A test can also hand the client a message, as Home Assistant's
+//! birth would come. All data here is synthetic.
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
 use bytes::BytesMut;
 use model::{Drive, Gear, Now, Sample, Source, State};
 use mqtt::{CarInfo, Event, Limits, Mqtt, Settings};
-use rumqttc::mqttbytes::v4::{ConnAck, ConnectReturnCode, Packet, PubAck};
+use rumqttc::mqttbytes::v4::{ConnAck, ConnectReturnCode, Packet, PubAck, Publish, SubAck, SubscribeReasonCode};
 use rumqttc::{LastWill, QoS};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -16,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
 use tokio_rustls::rustls;
 
 #[derive(Debug, Clone)]
@@ -41,6 +43,8 @@ struct Hello {
 struct Log {
     hellos: Vec<Hello>,
     got: Vec<Got>,
+    /// Each subscription: the connection, the topic filter and its QoS.
+    subscribes: Vec<(usize, String, QoS)>,
     disconnects: usize,
     tls_failures: usize,
 }
@@ -75,6 +79,10 @@ struct Broker {
     log: Arc<Mutex<Log>>,
     /// While false, connections are closed as soon as they are accepted.
     open: Arc<AtomicBool>,
+    /// While true, every subscription is refused (SUBACK 0x80, as a broker's ACL does).
+    refuse_subscribe: Arc<AtomicBool>,
+    /// Packets to hand each connection (by its number), as if another client had published them.
+    inject: Arc<Mutex<Vec<mpsc::UnboundedSender<Packet>>>>,
     fingerprint: String,
 }
 
@@ -99,7 +107,9 @@ impl Broker {
         let addr = listener.local_addr().unwrap();
         let log = Arc::new(Mutex::new(Log::default()));
         let open = Arc::new(AtomicBool::new(true));
-        let (log2, open2) = (log.clone(), open.clone());
+        let refuse_subscribe = Arc::new(AtomicBool::new(false));
+        let inject: Arc<Mutex<Vec<mpsc::UnboundedSender<Packet>>>> = Arc::default();
+        let (log2, open2, refuse2, inject2) = (log.clone(), open.clone(), refuse_subscribe.clone(), inject.clone());
         tokio::spawn(async move {
             let mut conns = 0usize;
             loop {
@@ -109,21 +119,35 @@ impl Broker {
                     continue;
                 }
                 let cut = cut.filter(|c| c.every || conns == 0);
-                let (log, conn) = (log2.clone(), conns);
+                let (log, conn, refuse) = (log2.clone(), conns, refuse2.clone());
                 conns += 1;
+                let (tx, rx) = mpsc::unbounded_channel();
+                inject2.lock().unwrap().push(tx);
                 let acceptor = acceptor.clone();
                 tokio::spawn(async move {
                     match acceptor {
-                        None => serve(tcp, log, conn, cut).await,
+                        None => serve(tcp, log, conn, cut, refuse, rx).await,
                         Some(a) => match a.accept(tcp).await {
-                            Ok(s) => serve(s, log, conn, cut).await,
+                            Ok(s) => serve(s, log, conn, cut, refuse, rx).await,
                             Err(_) => log.lock().unwrap().tls_failures += 1,
                         },
                     }
                 });
             }
         });
-        Broker { addr, log, open, fingerprint }
+        Broker { addr, log, open, refuse_subscribe, inject, fingerprint }
+    }
+
+    fn subscribes(&self) -> Vec<(usize, String, QoS)> {
+        self.log.lock().unwrap().subscribes.clone()
+    }
+
+    /// Hands the newest connection a message on `topic`, as another client's publish (QoS 0).
+    fn inject(&self, topic: &str, payload: &[u8], retain: bool) {
+        let mut p = Publish::new(topic, QoS::AtMostOnce, payload.to_vec());
+        p.retain = retain;
+        let senders = self.inject.lock().unwrap();
+        senders.last().unwrap().send(Packet::Publish(p)).unwrap();
     }
 
     fn got(&self) -> Vec<Got> {
@@ -140,7 +164,20 @@ impl Broker {
     }
 }
 
-async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, log: Arc<Mutex<Log>>, conn: usize, cut: Option<Cut>) {
+async fn write<S: AsyncWrite + Unpin>(s: &mut S, p: Packet) -> bool {
+    let mut out = BytesMut::new();
+    p.write(&mut out, 1 << 20).unwrap();
+    s.write_all(&out).await.is_ok() && s.flush().await.is_ok()
+}
+
+async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+    mut s: S,
+    log: Arc<Mutex<Log>>,
+    conn: usize,
+    cut: Option<Cut>,
+    refuse: Arc<AtomicBool>,
+    mut inject: mpsc::UnboundedReceiver<Packet>,
+) {
     let mut buf = BytesMut::new();
     let mut publishes = 0usize;
     let mut chunk = vec![0u8; 16 * 1024];
@@ -180,6 +217,19 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, log: Arc<Mutex<Log>>
                         _ => (p.qos == QoS::AtLeastOnce).then(|| Packet::PubAck(PubAck::new(p.pkid))),
                     }
                 }
+                Packet::Subscribe(sub) => {
+                    let refused = refuse.load(Ordering::SeqCst);
+                    let mut codes = Vec::new();
+                    for f in &sub.filters {
+                        log.lock().unwrap().subscribes.push((conn, f.path.clone(), f.qos));
+                        codes.push(if refused {
+                            SubscribeReasonCode::Failure
+                        } else {
+                            SubscribeReasonCode::Success(f.qos)
+                        });
+                    }
+                    Some(Packet::SubAck(SubAck::new(sub.pkid, codes)))
+                }
                 Packet::PingReq => Some(Packet::PingResp),
                 Packet::Disconnect => {
                     log.lock().unwrap().disconnects += 1;
@@ -187,17 +237,18 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, log: Arc<Mutex<Log>>
                 }
                 _ => None,
             };
-            if let Some(r) = reply {
-                let mut out = BytesMut::new();
-                r.write(&mut out, 1 << 20).unwrap();
-                if s.write_all(&out).await.is_err() || s.flush().await.is_err() {
-                    return;
-                }
+            if let Some(r) = reply
+                && !write(&mut s, r).await
+            {
+                return;
             }
         }
-        match s.read(&mut chunk).await {
-            Ok(0) | Err(_) => return,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        tokio::select! {
+            r = s.read(&mut chunk) => match r {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            },
+            Some(p) = inject.recv() => if !write(&mut s, p).await { return },
         }
     }
 }
@@ -211,7 +262,13 @@ fn settings(b: &Broker) -> Settings {
         password: Some("synthetic-password".into()),
         client_id: "sentry-mate-test".into(),
         discovery: true,
-        limits: Limits { reconnect_min_ms: 50, reconnect_max_ms: 200, connect_timeout_s: 2, ..Limits::default() },
+        limits: Limits {
+            reconnect_min_ms: 50,
+            reconnect_max_ms: 200,
+            connect_timeout_s: 2,
+            rediscover_jitter_ms: 0,
+            ..Limits::default()
+        },
         ..Settings::default()
     }
 }
@@ -425,6 +482,203 @@ async fn rediscover_sends_every_car_again_once_on_the_same_connection() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let after: Vec<_> = b.got()[before..].iter().map(|g| g.topic.clone()).collect();
     assert_eq!(after, ["sentry-mate/cars/c1/soc"], "only what changed");
+    m.stop().await;
+}
+
+/// A car's topics in the order the broker got them: its discovery configs and its values.
+fn car_topics(got: &[Got], car: u32) -> Vec<String> {
+    let (node, values) = (format!("/sentry-mate_c{car}/"), format!("sentry-mate/cars/c{car}/"));
+    got.iter().filter(|g| g.topic.contains(&node) || g.topic.starts_with(&values)).map(|g| g.topic.clone()).collect()
+}
+
+/// Two cars sent and acknowledged, with the subscription made.
+async fn two_cars_sent(b: &Broker, m: &Mqtt) -> [(CarInfo, Now); 2] {
+    let cars = [(info("Car 1"), now(1, 80.0)), (info("Car 2"), now(2, 55.0))];
+    for (i, n) in &cars {
+        m.publish_now(i, n, None);
+    }
+    wait_for("both cars", || b.latest().contains_key("sentry-mate/cars/c2/soc")).await;
+    wait_for("acknowledgements", || m.stats().delivered as usize == b.got().len()).await;
+    wait_for("the subscription", || !b.subscribes().is_empty()).await;
+    // (the SUBACK reaches the client right after; nothing waits on it)
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cars
+}
+
+/// With discovery on, each connection subscribes to Home Assistant's status topic and to nothing else: exactly
+/// `<discovery_prefix>/status`, QoS 0, again on every connection (the session is clean). Without discovery, nothing.
+#[tokio::test]
+async fn subscribes_to_home_assistants_status_alone_and_only_with_discovery() {
+    // the first connection is cut after two messages: the second subscribes again
+    let b = Broker::start(Tls::V13, Some(Cut::first(2))).await;
+    let mut s = settings(&b);
+    s.discovery_prefix = "home/ha".into();
+    let m = Mqtt::start(&s).unwrap().unwrap();
+    m.publish_now(&info("Car 1"), &now(1, 80.0), None);
+    wait_for("the second connection's subscription", || b.subscribes().iter().any(|(c, ..)| *c == 1)).await;
+    wait_for("car 1", || b.got().iter().any(|g| g.conn == 1 && g.topic == "sentry-mate/cars/c1/soc")).await;
+    let subs = b.subscribes();
+    assert!(subs.iter().all(|(_, t, q)| t == "home/ha/status" && *q == QoS::AtMostOnce), "{subs:?}");
+    assert_eq!(subs.iter().filter(|(c, ..)| *c == 1).count(), 1, "once per connection: {subs:?}");
+    m.stop().await;
+
+    let b = Broker::start(Tls::V13, None).await;
+    let mut s = settings(&b);
+    s.discovery = false;
+    let m = Mqtt::start(&s).unwrap().unwrap();
+    m.publish_now(&info("Car 1"), &now(1, 80.0), None);
+    wait_for("car 1", || b.latest().contains_key("sentry-mate/cars/c1/soc")).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(b.subscribes().is_empty(), "discovery off: nothing subscribed");
+    m.stop().await;
+}
+
+/// Home Assistant came back (a broker without persistence lost the configs): its birth message sends every car's
+/// configs and values again, once, on the same connection. Three births within a second are one round.
+#[tokio::test]
+async fn home_assistants_birth_sends_every_car_again_once() {
+    let b = Broker::start(Tls::V13, None).await;
+    let m = Mqtt::start(&settings(&b)).unwrap().unwrap();
+    let cars = two_cars_sent(&b, &m).await;
+    let first = b.got();
+    let before = first.len();
+    assert_eq!(m.stats().rediscoveries, 0);
+
+    for _ in 0..3 {
+        b.inject("homeassistant/status", b"online", false);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::timeout(Duration::from_secs(5), m.rediscover_wanted().notified())
+        .await
+        .expect("the caller is told to hand every car over again");
+    for (i, n) in &cars {
+        m.publish_now(i, n, None);
+    }
+    wait_for("both cars again", || car_topics(&b.got()[before..], 2).len() == car_topics(&first, 2).len()).await;
+    let again = b.got()[before..].to_vec();
+    assert_eq!((again[0].topic.as_str(), again[0].payload.as_str()), ("sentry-mate/status", "online"));
+    for car in [1, 2] {
+        assert_eq!(car_topics(&again, car), car_topics(&first, car), "car {car}: every config and value again, once");
+    }
+    assert!(again.iter().all(|g| g.conn == 0), "on the same connection");
+
+    // one round only: the same values once more send nothing, and the caller is not told again
+    let before = b.got().len();
+    for (i, n) in &cars {
+        m.publish_now(i, n, None);
+    }
+    let told = tokio::time::timeout(Duration::from_millis(500), m.rediscover_wanted().notified()).await;
+    assert!(told.is_err(), "told once");
+    assert_eq!(b.got().len(), before, "nothing new, nothing sent");
+    let st = m.stats();
+    assert_eq!((st.rediscoveries, st.connects, b.hellos().len()), (1, 1, 1), "one round, no reconnect");
+    assert!(st.last_rediscover_ms.is_some());
+    // and an admin's ask right after waits its turn, as after one of its own
+    assert!(m.rediscover().is_err());
+    m.stop().await;
+}
+
+/// Only Home Assistant's own birth counts: its retained copy (handed over at every subscribe), `offline`, other
+/// words, longer payloads and other topics change nothing.
+#[tokio::test]
+async fn what_is_not_a_birth_sends_nothing() {
+    let b = Broker::start(Tls::V13, None).await;
+    let m = Mqtt::start(&settings(&b)).unwrap().unwrap();
+    let _cars = two_cars_sent(&b, &m).await;
+    let before = b.got().len();
+    let t = "homeassistant/status";
+    let long = [b'x'; 900];
+    let others: [(&str, &[u8], bool); 9] = [
+        (t, b"online", true),
+        (t, b"offline", false),
+        (t, b"Online", false),
+        (t, b"online ", false),
+        (t, b"online-online-online", false),
+        (t, &long, false),
+        ("homeassistant/status/x", b"online", false),
+        ("homeassistant/statu", b"online", false),
+        ("sentry-mate/status", b"online", false),
+    ];
+    for (topic, payload, retain) in others {
+        b.inject(topic, payload, retain);
+    }
+    let told = tokio::time::timeout(Duration::from_millis(500), m.rediscover_wanted().notified()).await;
+    assert!(told.is_err(), "nothing asked for");
+    assert_eq!(b.got().len(), before, "nothing sent");
+    let st = m.stats();
+    assert_eq!((st.rediscoveries, st.connects), (0, 1));
+    assert!(st.connected && st.last_rediscover_ms.is_none(), "{st:?}");
+    m.stop().await;
+}
+
+/// The client takes only small packets from the broker: a big one (as a big retained message there would come at
+/// every subscribe) ends that connection once and asks for nothing; the next one doesn't subscribe and stays up.
+#[tokio::test]
+async fn a_big_incoming_message_is_not_taken() {
+    let b = Broker::start(Tls::V13, None).await;
+    let m = Mqtt::start(&settings(&b)).unwrap().unwrap();
+    let cars = two_cars_sent(&b, &m).await;
+    b.inject("homeassistant/status", &[b'o'; 2048], true);
+    wait_for("the next connection", || m.stats().connects == 2 && m.stats().connected).await;
+    m.publish_now(&cars[0].0, &now(1, 79.0), None);
+    wait_for("the changed value", || b.latest()["sentry-mate/cars/c1/soc"] == "79").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let st = m.stats();
+    assert_eq!((st.connects, st.rediscoveries), (2, 0), "up, once more only: {st:?}");
+    assert!(st.connected, "{st:?}");
+    assert!(b.subscribes().iter().all(|(c, ..)| *c == 0), "not subscribed again: {:?}", b.subscribes());
+    m.stop().await;
+}
+
+/// Home Assistant's birth taken, and the connection lost during the short wait: the round goes out on the next one.
+#[tokio::test]
+async fn a_birth_round_outlives_a_lost_connection() {
+    let b = Broker::start(Tls::V13, None).await;
+    let mut s = settings(&b);
+    s.limits.rediscover_jitter_ms = 3_000;
+    let m = Mqtt::start(&s).unwrap().unwrap();
+    let _cars = two_cars_sent(&b, &m).await;
+    b.inject("homeassistant/status", b"online", false);
+    // then, once the client has taken it (a broken packet read with it would lose it with the connection), a big
+    // packet: the test broker's way to drop the connection during the wait (up to 3 s, so the round is most likely
+    // still due when the next connection is up)
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    b.inject("homeassistant/status", &[b'o'; 2048], false);
+    tokio::time::timeout(Duration::from_secs(5), m.rediscover_wanted().notified())
+        .await
+        .expect("the round is not lost with the connection");
+    assert_eq!(m.stats().rediscoveries, 1);
+    m.stop().await;
+}
+
+/// An admin's ask and Home Assistant's birth a moment apart are one round, not two.
+#[tokio::test]
+async fn an_admins_ask_and_a_birth_are_one_round() {
+    let b = Broker::start(Tls::V13, None).await;
+    let m = Mqtt::start(&settings(&b)).unwrap().unwrap();
+    let _cars = two_cars_sent(&b, &m).await;
+    m.rediscover().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), m.rediscover_wanted().notified()).await.unwrap();
+    wait_for("the admin's round", || m.stats().rediscoveries == 1).await;
+    b.inject("homeassistant/status", b"online", false);
+    let told = tokio::time::timeout(Duration::from_millis(500), m.rediscover_wanted().notified()).await;
+    assert!(told.is_err(), "not told again");
+    assert_eq!(m.stats().rediscoveries, 1);
+    m.stop().await;
+}
+
+/// A broker whose ACL refuses the subscription: publishing goes on as before, on the same connection.
+#[tokio::test]
+async fn a_refused_subscription_keeps_publishing() {
+    let b = Broker::start(Tls::V13, None).await;
+    b.refuse_subscribe.store(true, Ordering::SeqCst);
+    let m = Mqtt::start(&settings(&b)).unwrap().unwrap();
+    let cars = two_cars_sent(&b, &m).await;
+    m.publish_now(&cars[0].0, &now(1, 79.0), None);
+    wait_for("the changed value", || b.latest()["sentry-mate/cars/c1/soc"] == "79").await;
+    let st = m.stats();
+    assert!(st.connected && st.connects == 1 && st.last_error.is_none(), "{st:?}");
+    assert_eq!(b.subscribes().len(), 1, "asked once");
     m.stop().await;
 }
 

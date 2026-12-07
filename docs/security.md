@@ -97,6 +97,14 @@
   - **MQTT**: to the broker an admin who sees every car sets up, while MQTT is on. It publishes every car, so an admin
     of some cars may not read, change or test its settings. They still see where the broker is (host, port and TLS,
     in its status, the network list and the audit log), not its login.
+    With Home Assistant discovery on, it subscribes to exactly `<discovery_prefix>/status` (QoS 0, no wildcard) and
+    acts only on `online` there, sent now (not a retained copy), by sending its own discovery and values again, at
+    most once per `limits.rediscover_gap_s` (60 s) after a random wait of up to 5 s. It never takes commands: nothing
+    it receives is kept, logged or handed on, and it takes no packet larger than 1 KiB from the broker (a bigger one
+    there ends that connection, and the next ones don't subscribe for an hour, noted as `incoming_too_big`). The
+    broker account needs read access to that one topic for this; refused, the subscription is noted once in the MQTT
+    connection's log and publishing goes on. Home Assistant says `online` on `homeassistant/status` whatever its
+    discovery prefix: with another prefix, set its birth message topic (MQTT options) to `<prefix>/status` too.
   - **The Tesla API**: to Tesla's own hosts only, once an admin adds a Tesla account. See
     [The Tesla API input](#the-tesla-api-input).
   - **TeslaFi**: to `www.teslafi.com` only, once an admin adds a TeslaFi token. See
@@ -244,7 +252,8 @@ SMO. How to add an account is in [install.md](install.md#add-a-tesla-account).
   sign-in), the list of the account's cars, one car's data, and, while a car drives, a subscription to Tesla's live
   stream for it. The requests carry the access token and a plain `SentryMate/<version> (self-hosted)` User-Agent.
   Nothing about this server, its other cars, its accounts or its owner is sent.
-- **Read-only.** There is no code that wakes a car or sends it a command. A car that is asleep is left asleep: only
+- **Read-only.** There is no code that wakes a car or sends it a command (nor does the MQTT link take one: the only
+  thing it reads is Home Assistant's `online`, which makes it send its own discovery again). A car that is asleep is left asleep: only
   the car list is read then, which does not wake it. An awake car with nothing going on is left alone for a while
   so it can fall asleep. Requests go one at a time per account, at the intervals an admin set (never faster than
   driving every 2.5 s); there is no cap of its own: when Tesla answers 429 the server waits as long as Tesla asks,

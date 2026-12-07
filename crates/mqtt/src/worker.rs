@@ -7,6 +7,10 @@
 //! 4.6), so counting its PUBACKs tells exactly which items it has. Items it hasn't confirmed when the link drops go
 //! back to the queue (unless a newer state of that car is already waiting). That window is bounded by rumqttc's
 //! in-flight limit plus its request channel, a few hundred messages, whatever the number of cars.
+//!
+//! With discovery on, each connection also subscribes to Home Assistant's status topic. The network side only notes a
+//! birth message there (see [`is_birth`]); the publisher does the work, after a short random wait, at most once per
+//! gap.
 
 use crate::cache::{Sent, SentCache, fingerprint};
 use crate::discovery;
@@ -14,7 +18,7 @@ use crate::queue::{Item, NowItem, Pending, Queue};
 use crate::render::{self, Field, Layout, Message};
 use crate::settings::STABLE_AFTER;
 use model::CarId;
-use rumqttc::{AsyncClient, EventLoop, MqttOptions, NetworkOptions, Outgoing, Packet, QoS};
+use rumqttc::{AsyncClient, EventLoop, MqttOptions, NetworkOptions, Outgoing, Packet, QoS, SubscribeReasonCode};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -43,8 +47,23 @@ pub(crate) struct Shared {
     pub rediscover: AtomicBool,
     /// Told the same, for the caller that hands every car over again ([`crate::Mqtt::rediscover_wanted`]).
     pub rediscover_wanted: Notify,
-    /// When the last [`crate::Mqtt::rediscover`] was taken, for the gap between two.
+    /// When the last [`crate::Mqtt::rediscover`] was taken, for the gap between two (Home Assistant's birth sets it
+    /// too).
     last_rediscover: Mutex<Option<Instant>>,
+    /// Rounds of every car sent again on a running connection (an admin's ask or Home Assistant's birth), and when
+    /// the last began (ms since 1970; 0: never).
+    pub rediscoveries: AtomicU64,
+    pub last_rediscover_ms: AtomicU64,
+    /// When Home Assistant's birth message was last taken, for the gap between two (kept across reconnects).
+    last_birth: Mutex<Option<Instant>>,
+    /// When the round asked for by Home Assistant's birth message is due (a short random wait after it came). Kept
+    /// across reconnects: a connection lost during the wait still has its round sent on the next one.
+    birth_due: Mutex<Option<Instant>>,
+    /// The broker refused the subscription to Home Assistant's status: said once, not at every reconnect.
+    subscribe_refused: AtomicBool,
+    /// Until when the link does not subscribe, after the broker handed it a packet too big to take on that topic
+    /// (see [`BIG_PAUSE`]).
+    subscribe_paused: Mutex<Option<Instant>>,
     /// Why the last connection failed or dropped: the page's code (as [`crate::probe`] gives it) and the words.
     last_error: Mutex<Option<(&'static str, String)>>,
 }
@@ -60,6 +79,12 @@ impl Shared {
             rediscover: AtomicBool::new(false),
             rediscover_wanted: Notify::new(),
             last_rediscover: Mutex::new(None),
+            rediscoveries: AtomicU64::new(0),
+            last_rediscover_ms: AtomicU64::new(0),
+            last_birth: Mutex::new(None),
+            birth_due: Mutex::new(None),
+            subscribe_refused: AtomicBool::new(false),
+            subscribe_paused: Mutex::new(None),
             last_error: Mutex::new(None),
         }
     }
@@ -76,6 +101,18 @@ impl Shared {
     pub fn last_error(&self) -> MutexGuard<'_, Option<(&'static str, String)>> {
         self.last_error.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn last_birth(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.last_birth.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn birth_due(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.birth_due.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn subscribe_paused(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.subscribe_paused.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Everything the task needs, fixed for its life (new settings: a new publisher).
@@ -86,6 +123,9 @@ pub(crate) struct Config {
     pub cache_cars: usize,
     pub reconnect_min: Duration,
     pub reconnect_max: Duration,
+    /// Least time between two rounds asked for by Home Assistant's birth message, and the most each waits first.
+    pub birth_gap: Duration,
+    pub birth_jitter: Duration,
     /// The broker and how it is trusted, for the log.
     pub describe: String,
 }
@@ -133,6 +173,7 @@ impl Flight {
 pub(crate) async fn run(shared: std::sync::Arc<Shared>, cfg: Config, mut stop: watch::Receiver<bool>) {
     let mut cache = SentCache::new(cfg.cache_cars);
     let mut delay = cfg.reconnect_min;
+    let birth = birth_topic(&cfg.layout);
     loop {
         if *stop.borrow() {
             return;
@@ -143,9 +184,11 @@ pub(crate) async fn run(shared: std::sync::Arc<Shared>, cfg: Config, mut stop: w
         eventloop.set_network_options(net);
         let conn = Conn::default();
         let mut flight = Flight::default();
+        let subscribe = birth.as_deref().filter(|_| !subscribe_paused_now(&shared));
         let ended = {
-            let driver = drive(&mut eventloop, &conn, &shared, &cfg.describe);
-            let publisher = publish(&client, &conn, &shared, &cfg.layout, &mut cache, &mut flight, stop.clone());
+            let driver = drive(&mut eventloop, &conn, &shared, &cfg, subscribe);
+            let publisher =
+                publish(&client, &conn, &shared, &cfg.layout, subscribe, &mut cache, &mut flight, stop.clone());
             tokio::select! {
                 e = driver => e,
                 () = publisher => Ended::Closed,
@@ -178,8 +221,9 @@ pub(crate) async fn run(shared: std::sync::Arc<Shared>, cfg: Config, mut stop: w
     }
 }
 
-/// Reads the network until the connection ends; never blocks on the publisher.
-async fn drive(eventloop: &mut EventLoop, conn: &Conn, shared: &Shared, describe: &str) -> Ended {
+/// Reads the network until the connection ends; never blocks on the publisher. `birth`: the topic subscribed to.
+async fn drive(eventloop: &mut EventLoop, conn: &Conn, shared: &Shared, cfg: &Config, birth: Option<&str>) -> Ended {
+    let describe = &cfg.describe;
     loop {
         match eventloop.poll().await {
             Ok(rumqttc::Event::Incoming(Packet::ConnAck(_))) => {
@@ -196,11 +240,73 @@ async fn drive(eventloop: &mut EventLoop, conn: &Conn, shared: &Shared, describe
                 conn.acked.fetch_add(1, Ordering::SeqCst);
                 shared.delivered.fetch_add(1, Ordering::SeqCst);
             }
+            Ok(rumqttc::Event::Incoming(Packet::Publish(p))) => {
+                // only Home Assistant's status topic is subscribed to: a birth there is noted for the publisher
+                // (nothing is sent from here, the network's side), and anything else is dropped as it came, never
+                // kept, logged or handed on
+                if birth.is_some_and(|t| is_birth(t, &p)) && take_birth(shared, cfg.birth_gap, cfg.birth_jitter) {
+                    shared.wake.notify_one();
+                }
+            }
+            Ok(rumqttc::Event::Incoming(Packet::SubAck(s))) => {
+                if s.return_codes.contains(&SubscribeReasonCode::Failure) {
+                    subscribe_refused(shared, birth.unwrap_or_default());
+                }
+            }
             Ok(rumqttc::Event::Outgoing(Outgoing::Disconnect)) => return Ended::Closed,
             Ok(_) => {}
-            Err(e) => return Ended::Lost(crate::probe::classify(&e), explain(&e)),
+            Err(e) => {
+                if let Some(topic) = birth
+                    && too_big(&e)
+                {
+                    pause_subscribe(shared, topic);
+                }
+                return Ended::Lost(crate::probe::classify(&e), explain(&e));
+            }
         }
     }
+}
+
+/// The broker handed over a packet larger than the client takes ([`crate::MAX_INCOMING`]).
+fn too_big(e: &rumqttc::ConnectionError) -> bool {
+    matches!(
+        e,
+        rumqttc::ConnectionError::MqttState(rumqttc::StateError::Deserialization(
+            rumqttc::Error::PayloadSizeLimitExceeded(_)
+        ))
+    )
+}
+
+/// How long the link leaves Home Assistant's status alone after the broker handed it a packet too big to take there.
+/// The client can't skip such a packet, only end the connection, and a retained one would come again at every
+/// subscribe: so the next connections don't subscribe (the link stays up and publishes; only Home Assistant's
+/// restarts go unfollowed meanwhile), and the first after this tries again.
+pub(crate) const BIG_PAUSE: Duration = Duration::from_secs(60 * 60);
+
+/// A packet too big came while subscribed: no subscription for [`BIG_PAUSE`], said in the MQTT connection's log.
+fn pause_subscribe(shared: &Shared, topic: &str) {
+    *shared.subscribe_paused() = Some(Instant::now() + BIG_PAUSE);
+    tracing::warn!("MQTT: the broker sent something too big on {topic}; not subscribed to it for an hour");
+    let entry = model::feed::Entry::new(feed_now(), "subscribe")
+        .ok(false)
+        .code("incoming_too_big")
+        .field("topic", topic)
+        .field("retry_s", BIG_PAUSE.as_secs())
+        .message(
+            "The broker sent a message too big to take on Home Assistant's status (more than 1 KiB): publishing goes \
+             on, but Home Assistant's restarts are not followed for an hour (clear whatever is kept on that topic).",
+        );
+    model::feed::push(FEED, entry);
+}
+
+/// Whether the subscription is paused now (see [`BIG_PAUSE`]); once the pause is over it is forgotten.
+fn subscribe_paused_now(shared: &Shared) -> bool {
+    let mut until = shared.subscribe_paused();
+    if until.is_some_and(|at| Instant::now() < at) {
+        return true;
+    }
+    *until = None;
+    false
 }
 
 /// The reason a connection failed, in words that say what to change where we can tell.
@@ -242,13 +348,100 @@ pub(crate) fn explain(e: &rumqttc::ConnectionError) -> String {
     }
 }
 
+/// The one topic subscribed to: Home Assistant's status, with discovery on. None when it is the link's own status
+/// topic too (one prefix for both): the link's own `online` would come back looking like Home Assistant's birth, and
+/// send every car again at every gap.
+pub(crate) fn birth_topic(layout: &Layout) -> Option<String> {
+    let topic = layout.topics.ha_status();
+    (layout.discovery && topic != layout.topics.status()).then_some(topic)
+}
+
+/// What Home Assistant says on its status topic when it has started.
+const BIRTH: &[u8] = b"online";
+
+/// Home Assistant's birth message, and nothing else: on the subscribed topic exactly (byte for byte), sent now (a
+/// retained copy is one the broker kept from an earlier start and hands over at every subscribe: not a restart), and
+/// `online` exactly (so at most 16 bytes; `offline` and anything else are ignored).
+pub(crate) fn is_birth(topic: &str, p: &rumqttc::Publish) -> bool {
+    !p.retain && p.topic == topic && p.payload.as_ref() == BIRTH
+}
+
+/// Takes a birth message unless one was taken less than `gap` ago (on this connection or an earlier one), or a
+/// round began less than [`crate::REDISCOVER_GAP`] ago (an admin's ask: it is sending everything already): the round
+/// it asks for is then due after a random wait of at most `jitter`, on this connection or the next. Says whether it
+/// was taken.
+fn take_birth(shared: &Shared, gap: Duration, jitter: Duration) -> bool {
+    let now = Instant::now();
+    if recent_round(shared, now) {
+        return false;
+    }
+    {
+        let mut last = shared.last_birth();
+        if last.is_some_and(|at| now.saturating_duration_since(at) < gap) {
+            return false;
+        }
+        *last = Some(now);
+    }
+    *shared.birth_due() = Some(now + random_up_to(jitter));
+    true
+}
+
+/// A round of every car began less than [`crate::REDISCOVER_GAP`] ago: another would start it over.
+fn recent_round(shared: &Shared, now: Instant) -> bool {
+    shared.last_rediscover().is_some_and(|at| now.saturating_duration_since(at) < crate::REDISCOVER_GAP)
+}
+
+/// Whether the round Home Assistant's birth asked for is due now; taken if so. One that comes due within
+/// [`crate::REDISCOVER_GAP`] of an admin's round (asked for during the wait) is dropped: that round sends it all.
+fn birth_due_now(shared: &Shared) -> bool {
+    let now = Instant::now();
+    let mut due = shared.birth_due();
+    if due.is_some_and(|at| now >= at) {
+        *due = None;
+        drop(due);
+        return !recent_round(shared, now);
+    }
+    false
+}
+
+/// A wait between none and `most`, random enough to spread senders out (not for anything secret).
+fn random_up_to(most: Duration) -> Duration {
+    use std::hash::BuildHasher;
+    let ms = u64::try_from(most.as_millis()).unwrap_or(u64::MAX);
+    if ms == 0 {
+        return Duration::ZERO;
+    }
+    let r = std::collections::hash_map::RandomState::new().hash_one(Instant::now());
+    Duration::from_millis(r % ms.saturating_add(1))
+}
+
+/// The broker refused the subscription (its ACL, most often): publishing goes on as before, only Home Assistant's
+/// restarts are not followed. Said once per publisher, not at every reconnect.
+fn subscribe_refused(shared: &Shared, topic: &str) {
+    if shared.subscribe_refused.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tracing::warn!("MQTT: the broker refused the subscription to {topic}; publishing goes on");
+    let entry = model::feed::Entry::new(feed_now(), "subscribe")
+        .ok(false)
+        .code("subscribe_refused")
+        .field("topic", topic)
+        .message(
+            "The broker refused the subscription to Home Assistant's status: publishing goes on, but a Home \
+             Assistant restart is not followed (allow this client to read that topic).",
+        );
+    model::feed::push(FEED, entry);
+}
+
 /// Publishes what waits, once the broker has accepted the connection. Returns only when told to stop before the
 /// connection is up; when stopping with it up, says `offline` and disconnects, and the driver ends the connection.
+#[allow(clippy::too_many_arguments)]
 async fn publish(
     client: &AsyncClient,
     conn: &Conn,
     shared: &Shared,
     layout: &Layout,
+    birth: Option<&str>,
     cache: &mut SentCache,
     flight: &mut Flight,
     mut stop: watch::Receiver<bool>,
@@ -271,6 +464,12 @@ async fn publish(
     let mut seq = 0u64;
     let status = layout.topics.status();
     send(client, &mut seq, Message { topic: status.clone(), payload: "online".into(), retain: true, car: None }).await;
+    if let Some(topic) = birth {
+        // the session is clean, so every connection subscribes again: one exact topic, QoS 0, never a wildcard
+        if client.subscribe(topic, QoS::AtMostOnce).await.is_ok() {
+            model::feed::push(FEED, model::feed::Entry::new(feed_now(), "subscribe").field("topic", topic));
+        }
+    }
     let mut since_yield = 0u32;
     loop {
         if *stop.borrow() {
@@ -285,11 +484,26 @@ async fn publish(
             since_yield = 0;
             tokio::task::yield_now().await;
         }
-        if shared.rediscover.swap(false, Ordering::SeqCst) {
+        let asked = shared.rediscover.swap(false, Ordering::SeqCst);
+        // (an admin's ask sets the gap before it gets here: a birth due with it is part of the same round)
+        let born = birth_due_now(shared) && !asked;
+        if asked || born {
             // an admin asked for everything again (the broker lost its retained messages, or devices were deleted in
-            // Home Assistant): what this connection sent is forgotten, so each car's configs and values go out in
-            // full with its next state, and `online` again, as on a new connection but without dropping this one
+            // Home Assistant), or Home Assistant came back (its birth message): what this connection sent is
+            // forgotten, so each car's configs and values go out in full with its next state, and `online` again,
+            // as on a new connection but without dropping this one
             cache.clear();
+            let at_ms = feed_now();
+            shared.rediscoveries.fetch_add(1, Ordering::SeqCst);
+            shared.last_rediscover_ms.store(at_ms, Ordering::SeqCst);
+            let by = if asked { "admin" } else { "home_assistant" };
+            model::feed::push(FEED, model::feed::Entry::new(at_ms, "rediscover").field("asked_by", by));
+            if !asked {
+                // the same gap as after an admin's ask (one round goes out before another may start), and the caller
+                // hands every car over again (an admin's ask told it already)
+                *shared.last_rediscover() = Some(Instant::now());
+                shared.rediscover_wanted.notify_one();
+            }
             send(
                 client,
                 &mut seq,
@@ -300,8 +514,11 @@ async fn publish(
         flight.confirm(conn.acked.load(Ordering::SeqCst));
         let next = shared.queue().take();
         let Some(item) = next else {
+            let due = *shared.birth_due();
+            let at = tokio::time::Instant::from_std(due.unwrap_or_else(Instant::now));
             tokio::select! {
                 () = shared.wake.notified() => {}
+                () = tokio::time::sleep_until(at), if due.is_some() => {}
                 r = stop.changed() => if r.is_err() { return std::future::pending().await },
             }
             continue;
@@ -626,6 +843,121 @@ mod tests {
         // and a car that comes back is sent in full
         let back = messages_for(&l, &Item::State(7, Pending::Now(Box::new(item(50.0)))), &mut cache);
         assert!(back.iter().any(|m| m.topic == "sentry-mate/cars/c7/soc"));
+    }
+
+    fn publish_of(topic: &str, payload: &[u8], retain: bool) -> rumqttc::Publish {
+        let mut p = rumqttc::Publish::new(topic, QoS::AtMostOnce, payload.to_vec());
+        p.retain = retain;
+        p
+    }
+
+    #[test]
+    fn only_home_assistants_birth_counts() {
+        let t = "homeassistant/status";
+        assert!(is_birth(t, &publish_of(t, b"online", false)));
+        assert!(!is_birth(t, &publish_of(t, b"online", true)), "the copy kept from an earlier start");
+        let others: [&[u8]; 7] =
+            [b"offline", b"Online", b"online ", b" online", b"", b"onlineonlineonline", &[b'x'; 900]];
+        for other in others {
+            assert!(!is_birth(t, &publish_of(t, other, false)), "{other:?}");
+        }
+        for topic in ["homeassistant/status/x", "homeassistant/statu", "Homeassistant/status", "sentry-mate/status"] {
+            assert!(!is_birth(t, &publish_of(topic, b"online", false)), "{topic}");
+        }
+    }
+
+    #[test]
+    fn subscribed_only_with_discovery_and_never_to_the_links_own_status() {
+        let mut l = layout(false, Units::default());
+        assert_eq!(birth_topic(&l).as_deref(), Some("homeassistant/status"));
+        l.discovery = false;
+        assert_eq!(birth_topic(&l), None);
+        // one prefix for both: the link's own `online` would come back as a birth
+        let same = crate::Settings {
+            prefix: "homeassistant".into(),
+            discovery_prefix: "homeassistant".into(),
+            discovery: true,
+            ..crate::Settings::default()
+        };
+        assert_eq!(birth_topic(&Layout::new(&same).unwrap()), None);
+    }
+
+    #[test]
+    fn births_are_taken_once_per_gap_after_a_short_wait() {
+        let shared = Shared::new(Queue::new(4, 4));
+        let gap = Duration::from_secs(60);
+        assert!(!birth_due_now(&shared), "nothing asked");
+        assert!(take_birth(&shared, gap, Duration::ZERO));
+        assert!(!take_birth(&shared, gap, Duration::ZERO), "another within the gap");
+        assert!(birth_due_now(&shared) && !birth_due_now(&shared), "due once");
+        *shared.last_birth() = Instant::now().checked_sub(gap);
+        let jitter = Duration::from_secs(5);
+        let before = Instant::now();
+        assert!(take_birth(&shared, gap, jitter), "once the gap is over");
+        let due = shared.birth_due().unwrap();
+        assert!(due >= before && due <= Instant::now() + jitter, "within the wait");
+        // the round waits in what outlives a connection: one lost during the wait still has it on the next
+        *shared.birth_due() = Some(Instant::now());
+        assert!(birth_due_now(&shared));
+    }
+
+    #[test]
+    fn a_birth_and_an_admins_round_are_one_round() {
+        let gap = Duration::from_secs(60);
+        // an admin's round began a moment ago: a birth now is not taken
+        let shared = Shared::new(Queue::new(4, 4));
+        *shared.last_rediscover() = Some(Instant::now());
+        assert!(!take_birth(&shared, gap, Duration::ZERO) && !birth_due_now(&shared));
+        // a birth taken, then an admin's round during its wait: the birth's round is dropped
+        let shared = Shared::new(Queue::new(4, 4));
+        assert!(take_birth(&shared, gap, Duration::ZERO));
+        *shared.last_rediscover() = Some(Instant::now());
+        assert!(!birth_due_now(&shared) && shared.birth_due().is_none(), "dropped, not kept for later");
+        // long after an admin's round, a birth is taken as usual
+        let shared = Shared::new(Queue::new(4, 4));
+        *shared.last_rediscover() = Instant::now().checked_sub(crate::REDISCOVER_GAP);
+        assert!(take_birth(&shared, gap, Duration::ZERO) && birth_due_now(&shared));
+    }
+
+    #[test]
+    fn a_packet_too_big_pauses_the_subscription_for_a_while() {
+        let shared = Shared::new(Queue::new(4, 4));
+        assert!(!subscribe_paused_now(&shared));
+        let big = rumqttc::ConnectionError::MqttState(rumqttc::StateError::Deserialization(
+            rumqttc::Error::PayloadSizeLimitExceeded(2048),
+        ));
+        assert!(too_big(&big));
+        assert!(!too_big(&rumqttc::ConnectionError::NetworkTimeout));
+        pause_subscribe(&shared, "homeassistant/status");
+        assert!(subscribe_paused_now(&shared));
+        *shared.subscribe_paused() = Instant::now().checked_sub(Duration::from_secs(1));
+        assert!(!subscribe_paused_now(&shared) && shared.subscribe_paused().is_none(), "subscribed again after");
+    }
+
+    #[test]
+    fn random_waits_stay_within_their_bound() {
+        assert_eq!(random_up_to(Duration::ZERO), Duration::ZERO);
+        let most = Duration::from_millis(5_000);
+        let waits: Vec<_> = (0..200).map(|_| random_up_to(most)).collect();
+        assert!(waits.iter().all(|w| *w <= most));
+        assert!(waits.iter().any(|w| *w != waits[0]), "not all the same");
+    }
+
+    #[test]
+    fn a_refused_subscription_is_said_once() {
+        let shared = Shared::new(Queue::new(4, 4));
+        let q = model::feed::Query { limit: 500, kind: Some("subscribe".into()), ..Default::default() };
+        let count = || {
+            model::feed::page(FEED, &q, feed_now())
+                .items
+                .iter()
+                .filter(|i| i.code.as_deref() == Some("subscribe_refused"))
+                .count()
+        };
+        let before = count();
+        subscribe_refused(&shared, "homeassistant/status");
+        subscribe_refused(&shared, "homeassistant/status");
+        assert_eq!(count(), before + 1);
     }
 
     #[test]

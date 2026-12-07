@@ -8,6 +8,11 @@
 //! remembers what was sent; a car that fell out of it is just sent in full). [`Mqtt::rediscover`] sends everything
 //! again on the same connection, for a broker that lost its retained messages.
 //!
+//! The one thing it reads: with discovery on, it subscribes to exactly `<discovery_prefix>/status` (QoS 0) and acts
+//! only on Home Assistant's birth message there (`online`, sent now, not a retained copy), by sending everything
+//! again as [`Mqtt::rediscover`] does, at most once per `limits.rediscover_gap_s`. Nothing received is kept or
+//! handed on, and it takes no commands. A broker that refuses the subscription changes nothing else.
+//!
 //! On the wire: `<prefix>/cars/c<n>/<field>` (the car as the API names it), retained, QoS 1; events on
 //! `<prefix>/cars/c<n>/event`; `<prefix>/status` is `online`, with `offline` as the last will. Home Assistant discovery
 //! makes one device per car ([`cleanup`] clears what an earlier layout left).
@@ -56,8 +61,14 @@ use worker::Shared;
 /// The least time between two [`Mqtt::rediscover`]s: one round of every car goes out before another may start.
 pub const REDISCOVER_GAP: Duration = Duration::from_secs(10);
 
-/// Largest message either way (discovery configs and events are a few hundred bytes).
+/// Largest message sent (discovery configs and events are a few hundred bytes).
 const MAX_PACKET: usize = 256 * 1024;
+
+/// Largest packet taken from the broker: what comes in is acknowledgements and Home Assistant's few-byte birth
+/// message, so a broker (or whoever publishes to that topic) can't make the server hold anything big. The client
+/// can't skip a larger one, only end the connection: it is made again after the usual wait, and without the
+/// subscription for an hour ([`worker::BIG_PAUSE`]), so a big retained message there can't keep the link down.
+pub(crate) const MAX_INCOMING: usize = 1024;
 
 /// How long [`Mqtt::stop`] waits to say `offline` before closing anyway.
 const STOP_WAIT: Duration = Duration::from_secs(5);
@@ -92,6 +103,10 @@ pub struct Stats {
     /// The same as a code: `connection_refused`, `auth_failed`, `tls_failed`, `pin_mismatch` or `timeout` (the codes
     /// of [`probe::Probe::error`]).
     pub last_error_code: Option<&'static str>,
+    /// Rounds of every car sent again on the running connection, asked for by an admin ([`Mqtt::rediscover`]) or by
+    /// Home Assistant coming back (its birth message), and when the last one began (ms since 1970).
+    pub rediscoveries: u64,
+    pub last_rediscover_ms: Option<u64>,
 }
 
 impl Mqtt {
@@ -118,7 +133,7 @@ impl Mqtt {
             .set_keep_alive(Duration::from_secs(u64::from(l.keep_alive_s)))
             .set_clean_session(true)
             .set_inflight(worker::INFLIGHT)
-            .set_max_packet_size(MAX_PACKET, MAX_PACKET)
+            .set_max_packet_size(MAX_INCOMING, MAX_PACKET)
             .set_last_will(LastWill::new(layout.topics.status(), "offline", QoS::AtLeastOnce, true));
         if let Some(user) = settings.username.as_deref().filter(|u| !u.is_empty()) {
             options.set_credentials(user, settings.password.clone().unwrap_or_default());
@@ -143,6 +158,8 @@ impl Mqtt {
             cache_cars: l.cache_cars,
             reconnect_min: Duration::from_millis(l.reconnect_min_ms),
             reconnect_max: Duration::from_millis(l.reconnect_max_ms),
+            birth_gap: Duration::from_secs(u64::from(l.rediscover_gap_s)),
+            birth_jitter: Duration::from_millis(l.rediscover_jitter_ms),
             describe: describe.clone(),
         };
         let (stop, stop_rx) = watch::channel(false);
@@ -230,6 +247,8 @@ impl Mqtt {
             events_dropped,
             last_error: last.as_ref().map(|(_, text)| text.clone()),
             last_error_code: last.map(|(code, _)| code),
+            rediscoveries: self.shared.rediscoveries.load(Ordering::SeqCst),
+            last_rediscover_ms: Some(self.shared.last_rediscover_ms.load(Ordering::SeqCst)).filter(|ms| *ms > 0),
         }
     }
 
