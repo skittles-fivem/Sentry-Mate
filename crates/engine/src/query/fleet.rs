@@ -1,9 +1,10 @@
 //! `/cars`, `/fleet/summary`, `/fleet/attention`, `/cars/{car}` and `/cars/{car}/settings`: read from the fleet index
 //! (every car's record and small summary). Only the cars of the page answered read one more small thing each, their
 //! log records in the db's key/value store (when their newest state began, when their newest log arrived, whether it
-//! failed its check); the attention list reads the same for each car; no car's store is opened, and the summary
-//! reads nothing else. What an admin sets for a car (its name, time zone, typed build facts and settings) is kept in the db's
-//! sealed key/value store with a version each, so two changes sent with the same version can't both win.
+//! failed its check); the attention list reads the same for each car, and the summary reads nothing more. A car's
+//! store is read only for the few things said below. What an admin sets for a car (its name, time zone, typed build
+//! facts and settings) is kept in the db's sealed key/value store with a version each, so two changes sent with the
+//! same version can't both win.
 //!
 //! The lists over the cars (`/cars`, `/fleet/attention`, `/fleet/summary`) never decode a log or write anything: a
 //! car's build there is the one kept ([`BuildRead::Kept`]). The few reads of a car's store some cars need (the zone

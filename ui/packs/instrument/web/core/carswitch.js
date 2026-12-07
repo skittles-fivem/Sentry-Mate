@@ -12,6 +12,7 @@ import { icon } from './icons.js';
 import { ago, stateLabel, carMeta } from './fmt.js';
 
 let dlg = null, input = null, list = null, foot = null, active = -1, rows = [], timer = 0, seq = 0, showSold = false, lastPage = null;
+let asking = null;   // the list of cars asked last: cancelled once a newer search asks or the switcher closes (the server stops it)
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '');
 export const SWITCH_KEYS = IS_MAC ? ['⌘', 'K'] : ['Ctrl', 'K'];
 
@@ -44,11 +45,14 @@ function option(c, q, current) {
 
 async function load() {
   const my = ++seq;
+  asking?.abort();
+  const ctl = new AbortController();
+  asking = ctl;
   const q = input.value.trim();
   const limit = Math.max(8, Math.min(50, Math.floor((window.innerHeight * 0.6) / 56)));
   try {
     // how many cars are sold comes from the fleet's own count: the sold ones are often not among the first listed
-    const [page, summary] = await Promise.all([api.page('cars', { search: q || null, sort: 'custom', limit }),
+    const [page, summary] = await Promise.all([api.page('cars', { search: q || null, sort: 'custom', limit }, { signal: ctl.signal }),
       q ? null : api.get('fleet/summary', null, { maxAgeMs: 30000 }).catch(() => null)]);
     if (my !== seq) return;
     lastPage = { page, q, soldAll: Number.isInteger(summary?.sold) ? summary.sold : null };
@@ -115,6 +119,7 @@ function build() {
     h('a', { class: 'sw-all', href: '/', onclick: () => dlg.close() }, icon('fleet', 'ico--sm'), 'All cars'));
   dlg = h('dialog', { class: 'switcher', 'aria-label': 'Switch car' }, h('div', { class: 'sw-search' }, icon('car'), input), list, foot);
   dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
+  dlg.addEventListener('close', () => { clearTimeout(timer); asking?.abort(); });
   document.body.append(dlg);
 }
 
