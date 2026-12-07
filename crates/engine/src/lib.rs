@@ -486,6 +486,17 @@ pub(crate) struct Inner {
     /// The start's quick hand-off sent (and kept, [`Engine::latest_nows`]) each car's stored Now, or ended without
     /// ([`Engine::lane_hand_fresh`]): [`Engine::seed_latest_nows`] reads only the cars it left.
     pub(crate) fresh_sent: std::sync::atomic::AtomicBool,
+    /// The start's sends of the cars' stored Nows under way now ([`Engine::send_nows_kept_at_start`]), and the most
+    /// there ever were at once (tests: they run side by side, and no more than [`lane::start_now_threads`]).
+    pub(crate) start_nows_running: std::sync::atomic::AtomicUsize,
+    pub(crate) start_nows_peak: std::sync::atomic::AtomicUsize,
+    /// Tests: a wait before each of the start's sends of a car's stored Now (a build that takes a while under load).
+    pub(crate) start_now_pause_ms: AtomicU64,
+    /// Tests: the start's sends of the cars' stored Nows wait, each with its car taken, while this is set.
+    pub(crate) start_nows_held: std::sync::atomic::AtomicBool,
+    /// The readings of the stored Nows running now ([`Engine::seed_latest_nows`]): while one runs, a stream that
+    /// opens may wait a little for every car's Now ([`Engine::latest_nows_coming`]).
+    pub(crate) seeding: std::sync::atomic::AtomicUsize,
     /// The engine of a server whose data moved away ([`Engine::set_moved_away`]): nothing of its own reads a car's Now
     /// (a Now built brings the car's build up to date, which decodes and writes).
     moved_away: std::sync::atomic::AtomicBool,
@@ -1025,6 +1036,11 @@ impl Engine {
                 look_pass_held: std::sync::atomic::AtomicBool::new(false),
                 keys_pass_held: std::sync::atomic::AtomicBool::new(false),
                 fresh_sent: std::sync::atomic::AtomicBool::new(false),
+                start_nows_running: std::sync::atomic::AtomicUsize::new(0),
+                start_nows_peak: std::sync::atomic::AtomicUsize::new(0),
+                start_now_pause_ms: AtomicU64::new(0),
+                start_nows_held: std::sync::atomic::AtomicBool::new(false),
+                seeding: std::sync::atomic::AtomicUsize::new(0),
                 moved_away: std::sync::atomic::AtomicBool::new(false),
                 api_told: Mutex::new(HashMap::new()),
                 job_log_pause_ms: AtomicU64::new(0),
@@ -1341,6 +1357,38 @@ impl Engine {
         (out, l.seeded)
     }
 
+    /// Whether a reading of the stored Nows runs now ([`Engine::seed_latest_nows`]): [`Engine::latest_nows`] may yet
+    /// become complete (a stream that opens while it runs may wait a little for every car's Now). Look at it before
+    /// [`Engine::latest_nows`]: once it says none runs, what that says of being complete is final.
+    pub fn latest_nows_coming(&self) -> bool {
+        self.inner.seeding.load(Ordering::SeqCst) > 0
+    }
+
+    /// Tests: a wait of `ms` before each of the start's sends of a car's stored Now (a build that takes a while).
+    #[doc(hidden)]
+    pub fn set_start_now_pause_for_tests(&self, ms: u64) {
+        self.inner.start_now_pause_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Tests: while `held`, each of the start's sends of a car's stored Now, once it took its car, waits before it
+    /// builds it (a gate, not a time: a test sees every thread under way, then lets them go).
+    #[doc(hidden)]
+    pub fn hold_start_nows_for_tests(&self, held: bool) {
+        self.inner.start_nows_held.store(held, Ordering::SeqCst);
+    }
+
+    /// Tests: the start's sends of the cars' stored Nows under way now (each with a car taken).
+    #[doc(hidden)]
+    pub fn start_nows_running_for_tests(&self) -> usize {
+        self.inner.start_nows_running.load(Ordering::SeqCst)
+    }
+
+    /// Tests: the most of the start's sends of the cars' stored Nows that ran at once, and the most there may be.
+    #[doc(hidden)]
+    pub fn start_nows_peak_for_tests(&self) -> (usize, usize) {
+        (self.inner.start_nows_peak.load(Ordering::SeqCst), lane::start_now_threads())
+    }
+
     /// Fills in [`Engine::latest_nows`] for each car none was sent of yet: its stored Now as the Overview shows it,
     /// read from its store (blocking; a car at a time, each read waiting no longer than the live reads do). A Now sent
     /// meanwhile is never replaced. Call it once a reader of [`Engine::subscribe`] is there (a Now is made only for
@@ -1364,7 +1412,23 @@ impl Engine {
         let weak = Arc::downgrade(&self.inner);
         let moved = self.is_moved_away();
         let cars = if moved { Vec::new() } else { self.inner.db.car_ids().unwrap_or_default() };
+        /// Counts the reading in [`Inner::seeding`] while it runs (let go after it said whether it is complete).
+        struct Seeding(std::sync::Weak<Inner>);
+        impl Drop for Seeding {
+            fn drop(&mut self) {
+                if let Some(inner) = self.0.upgrade() {
+                    inner.seeding.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        }
+        // (none on a moved-away engine: it reads no car, and no stream waits for it)
+        let seeding = (!moved).then(|| {
+            self.inner.seeding.fetch_add(1, Ordering::SeqCst);
+            Seeding(weak.clone())
+        });
         std::thread::Builder::new().name("latest-nows".into()).spawn(move || {
+            // (dropped last, once the reading said whether it is complete)
+            let _seeding = seeding;
             let mut n = 0;
             let mut all = !moved;
             let began = std::time::Instant::now();
@@ -3686,7 +3750,68 @@ mod latest_now_tests {
         e.send_now(cars[0]);
         assert!(e.latest_nows().0.is_empty(), "a plain send with no one listening makes nothing");
         e.lane_hand_fresh(&cars);
-        assert_eq!(kept(&e), (vec![(cars[0], 1), (cars[1], 2)], false), "each car's, sent and kept");
+        let (mut got, seeded) = kept(&e);
+        assert_eq!(got.iter().map(|(c, _)| *c).collect::<Vec<_>>(), cars, "each car's, sent and kept");
+        assert!(!seeded);
+        // (a few at once: in either order)
+        got.sort_by_key(|(_, s)| *s);
+        assert_eq!(got.iter().map(|(_, s)| *s).collect::<Vec<_>>(), [1, 2], "numbered as sent");
+    }
+
+    /// After a restart, the start's sends of the cars' stored Nows run side by side, a few at a time: 24 cars whose
+    /// Nows each take a while to build all have theirs kept in far less time than one after another would take,
+    /// never more at once than the bound, and the reading of the stored Nows after them is then complete with none
+    /// left to read (a stream that opens is sent every car's).
+    #[test]
+    fn the_starts_nows_are_built_side_by_side_a_few_at_a_time() {
+        const CARS: usize = 24;
+        const PAUSE_MS: u64 = 100;
+        let (e, cars, _dir) = engine(CARS, 64);
+        e.set_start_now_pause_for_tests(PAUSE_MS);
+        let began = std::time::Instant::now();
+        e.lane_hand_fresh(&cars);
+        let took = began.elapsed();
+        let (peak, bound) = e.start_nows_peak_for_tests();
+        assert!((2..=8).contains(&bound), "the bound: {bound}");
+        assert!(peak >= 2, "side by side: {peak} at most at once");
+        assert!(peak <= bound, "never more than {bound} at once: {peak}");
+        let serial = std::time::Duration::from_millis(PAUSE_MS * CARS as u64);
+        assert!(took < serial, "{took:?}, not less than one after another ({serial:?})");
+        let (got, _) = kept(&e);
+        assert_eq!(got.iter().map(|(c, _)| *c).collect::<Vec<_>>(), cars, "every car's kept");
+        let mut seqs: Vec<u64> = got.iter().map(|(_, s)| *s).collect();
+        seqs.sort_unstable();
+        assert_eq!(seqs, (1..=CARS as u64).collect::<Vec<_>>(), "each sent once, numbered as sent");
+        // (as at a start: the reading of the stored Nows goes on with the cars the hand-off left, none here)
+        e.inner.fresh_sent.store(true, Ordering::SeqCst);
+        assert_eq!(e.seed_latest_nows().unwrap().join().unwrap(), 0, "none left to read");
+        assert!(e.latest_nows().1, "complete");
+        assert!(!e.latest_nows_coming(), "the reading ended");
+    }
+
+    /// The engine stopping: the start's sends take no next car (each thread ends after the car it has).
+    #[test]
+    fn the_starts_nows_end_once_the_engine_is_stopping() {
+        const CARS: usize = 24;
+        let (e, cars, _dir) = engine(CARS, 64);
+        let threads = e.start_nows_peak_for_tests().1;
+        assert!(threads < CARS, "more cars than threads: {threads}");
+        // (each thread takes a car and waits at the gate; the stop comes once all have one)
+        e.hold_start_nows_for_tests(true);
+        let e2 = e.clone();
+        let cars2 = cars.clone();
+        let hand = std::thread::spawn(move || e2.lane_hand_fresh(&cars2));
+        let start = std::time::Instant::now();
+        while e.start_nows_running_for_tests() < threads {
+            assert!(start.elapsed() < std::time::Duration::from_secs(60), "the threads never all took a car");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        e.inner.stopping.store(true, Ordering::SeqCst);
+        e.hold_start_nows_for_tests(false);
+        hand.join().unwrap();
+        let (got, _) = kept(&e);
+        assert_eq!(got.len(), threads, "the cars under way at the stop alone, none taken after it");
+        assert_eq!(e.start_nows_running_for_tests(), 0, "all ended");
     }
 
     /// The engine of a server whose data moved away builds no car's Now of its own (a Now built may decode and write):

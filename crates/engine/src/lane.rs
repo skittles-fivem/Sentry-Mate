@@ -66,6 +66,17 @@ const LIVE_RUN: usize = 64;
 /// A live log whose start is this close to the clock is fresh whatever the lane took before ([`is_fresh`]).
 const FRESH_WITHIN_MS: u64 = 5 * 60_000;
 
+/// The most threads the start's sends of the cars' stored Nows take at once ([`start_now_threads`]).
+const START_NOW_THREADS_MAX: usize = 8;
+
+/// How many threads the start's sends of the cars' stored Nows take at once ([`Engine::send_nows_kept_at_start`]):
+/// half the cores, two at least and [`START_NOW_THREADS_MAX`] at most (256 cars at a few hundred ms each under load
+/// take a few seconds; the other half of the cores is the live work's and the start's other work's).
+pub(crate) fn start_now_threads() -> usize {
+    let cores = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+    (cores / 2).clamp(2, START_NOW_THREADS_MAX)
+}
+
 /// How long a lane waits before it tries again a rebuild of its windows that failed.
 const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -790,8 +801,9 @@ impl Engine {
     /// a row the lane makes from the new ones before then waits for those that may move its start (one read of the
     /// car's logs and of their days' records more, only for a car with new logs a stop left).
     ///
-    /// Then each car's stored Now goes to the live stream once ([`Engine::send_now_kept`]): a Now the stop kept from
-    /// going out reaches the pages that are open by then, and is kept for those that open later.
+    /// Then each car's stored Now goes to the live stream once, a few cars at once
+    /// ([`Engine::send_nows_kept_at_start`]): a Now the stop kept from going out reaches the pages that are open by
+    /// then, and is kept for those that open later.
     pub(crate) fn lane_hand_fresh(&self, cars: &[CarId]) {
         let since = crate::now_ms().saturating_sub(FRESH_WITHIN_MS);
         let mut handed = 0;
@@ -808,14 +820,57 @@ impl Engine {
         if handed > 0 {
             tracing::info!("{handed} new logs a stop left in the cars' lanes, back to their lanes");
         }
-        for &car in cars {
-            if self.is_stopping() {
-                return;
-            }
-            // (made and kept even before anyone listens: the server's forwarding listens only once its web side is
-            // up, and the streams that open are sent it, [`Engine::latest_nows`])
-            self.send_now_kept(car);
+        // (made and kept even before anyone listens: the server's forwarding listens only once its web side is up,
+        // and the streams that open are sent it, [`Engine::latest_nows`])
+        self.send_nows_kept_at_start(cars);
+    }
+
+    /// The start's sends of each car's stored Now ([`Engine::send_now_kept`]), on a few threads at once
+    /// ([`start_now_threads`], this one among them): a Now takes a while to build under the start's load (its reads
+    /// of the car's store wait as a live send's do), and one car after another kept a stream that opened meanwhile
+    /// short of most cars' Nows for many seconds with many cars. Each thread takes the next car not taken yet, and
+    /// none takes another once the engine is stopping; all have ended when this returns (a stop's wait for the
+    /// start's work holds for them too). The threads are made by this one and run as low as it does (the shared
+    /// workers' nice, [`Engine::background`]): live work goes first. A server whose data moved away builds none.
+    pub(crate) fn send_nows_kept_at_start(&self, cars: &[CarId]) {
+        if cars.is_empty() || self.is_moved_away() {
+            return;
         }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || {
+            loop {
+                if self.is_stopping() {
+                    return;
+                }
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                let Some(&car) = cars.get(i) else { return };
+                let running = self.inner.start_nows_running.fetch_add(1, Ordering::SeqCst) + 1;
+                self.inner.start_nows_peak.fetch_max(running, Ordering::SeqCst);
+                while self.inner.start_nows_held.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let pause = self.inner.start_now_pause_ms.load(Ordering::Relaxed);
+                if pause > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(pause));
+                }
+                self.send_now_kept(car);
+                self.inner.start_nows_running.fetch_sub(1, Ordering::SeqCst);
+            }
+        };
+        let threads = start_now_threads().min(cars.len());
+        std::thread::scope(|s| {
+            for _ in 1..threads {
+                let spawned = std::thread::Builder::new().name("engine-start-nows".into()).spawn_scoped(s, || {
+                    // (a Now built may decode: the engine stopping stops it, as on the shared worker)
+                    crate::query::decoding::with_cancel(self.inner.stopping.clone(), work);
+                });
+                // (no thread: the others, this one among them, take its cars)
+                if spawned.is_err() {
+                    break;
+                }
+            }
+            work();
+        });
     }
 
     /// [`Engine::lane_hand_fresh`] for one car: its logs that began at or after `since` it hands to the car's lane,

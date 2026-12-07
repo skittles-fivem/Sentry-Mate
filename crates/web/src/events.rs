@@ -12,8 +12,9 @@
 //!   newest Now of each car the account sees goes whole ([`engine::Engine::latest_nows`]), through the same filter
 //!   as the live ones, between the live events (never all of them before the first live one is read), then one
 //!   `nows` event (`complete`: every car's Now was there to send): a page that reconnects has every car's values,
-//!   and reads `/now` only for a car none came of. A car given back to the account (or a car list changed) gets its
-//!   newest Now the same way.
+//!   and reads `/now` only for a car none came of. A stream that opens while the cars' stored Nows are still being
+//!   read (a start) holds its `nows` back until every car's came, [`OPEN_WAITS_FOR_NOWS`] at most. A car given back to
+//!   the account (or a car list changed) gets its newest Now the same way.
 //! - When an admin changes an account's car list ([`Event::AccountCars`]), that account's streams get `fleet`
 //!   `added` / `removed` per car (or one `list_changed` with `car: null` when more than 100 changed, or when the
 //!   list was or becomes "every car"), then a `prefs` event.
@@ -45,6 +46,12 @@ use tokio::sync::{broadcast, mpsc};
 /// A stream this many events behind ends (the browser reconnects).
 pub const LAG_LIMIT: usize = 1000;
 pub const KEEP_ALIVE: Duration = Duration::from_secs(15);
+/// How long a stream that opens while the cars' stored Nows are still being read (a start,
+/// [`engine::Engine::latest_nows_coming`]) waits at most for every car's before its `nows` event: under the pages'
+/// own wait for it (ui live.js `SETTLE_MS`, 10 s), so a page never reads each car's `/now` while they come.
+pub const OPEN_WAITS_FOR_NOWS: Duration = Duration::from_secs(8);
+/// How often a stream waiting so looks at the Nows kept again ([`St::poll_opening`]).
+const OPEN_POLL: Duration = Duration::from_millis(50);
 /// What a stream sends every [`KEEP_ALIVE`]: a comment, and a `ping` event a browser can see (an `EventSource`
 /// never shows comments), so the page can tell a silent stream from a dead one (ui/shared/api.js, its watchdog).
 pub const KEEP_ALIVE_FRAME: &[u8] = b": keep-alive\nevent: ping\ndata: {}\n\n";
@@ -233,6 +240,9 @@ struct St {
     latest: VecDeque<(CarId, u64, Arc<engine::query::now::NowView>)>,
     /// The `nows` event still to send once `latest` is out (`complete`: [`engine::Engine::latest_nows`]'s).
     latest_end: Option<bool>,
+    /// Opened while the cars' stored Nows were still being read: until when it waits for them before its `nows`
+    /// event ([`St::poll_opening`]).
+    open_wait: Option<tokio::time::Instant>,
     /// Counted in [`Events::opening`] while `latest` or `latest_end` is due ([`Opening`]).
     opening: Opening,
 }
@@ -340,10 +350,19 @@ impl St {
     /// ([`St::next_latest`]); `end`: then the `nows` event. A server with no engine has none (its `nows` says not
     /// complete). Every car's (no `only`) takes the place of those still queued: they are among them, and a slow
     /// page under repeated changes never piles up a fleet's worth again and again.
+    ///
+    /// The `nows` event says complete only when every car's Now was there. Not complete while the cars' stored Nows
+    /// are still being read (a start, [`engine::Engine::latest_nows_coming`]), the stream holds its `nows` event back
+    /// and waits for them, [`OPEN_WAITS_FOR_NOWS`] at most, sending each car's as it comes ([`St::poll_opening`]).
     fn queue_latest(&mut self, only: Option<&[CarId]>, end: bool) {
-        let (nows, complete) = match self.app.service::<engine::Engine>() {
-            Ok(e) => e.latest_nows(),
-            Err(_) => (Vec::new(), false),
+        // (whether a reading runs, looked at first: once none runs, what the Nows kept say of being complete is final)
+        let (nows, complete, coming) = match self.app.service::<engine::Engine>() {
+            Ok(e) => {
+                let coming = e.latest_nows_coming();
+                let (nows, complete) = e.latest_nows();
+                (nows, complete, coming)
+            }
+            Err(_) => (Vec::new(), false, false),
         };
         if only.is_none() {
             self.latest.clear();
@@ -354,6 +373,36 @@ impl St {
             }
         }
         if end {
+            if !complete && coming {
+                self.open_wait = Some(tokio::time::Instant::now() + OPEN_WAITS_FOR_NOWS);
+            } else {
+                self.latest_end = Some(complete);
+            }
+        }
+    }
+
+    /// While the stream waits for the cars' stored Nows ([`St::queue_latest`]): queues the newest Now kept of each car
+    /// the account sees that the stream has neither queued nor sent since it opened (one it sent is as new, or newer),
+    /// and once every car's is there, or the reading ended, or the wait ran out, the `nows` event (complete only when
+    /// every car's was there).
+    fn poll_opening(&mut self) {
+        let Some(until) = self.open_wait else { return };
+        let (nows, complete, coming) = match self.app.service::<engine::Engine>() {
+            Ok(e) => {
+                let coming = e.latest_nows_coming();
+                let (nows, complete) = e.latest_nows();
+                (nows, complete, coming)
+            }
+            Err(_) => (Vec::new(), false, false),
+        };
+        let queued: std::collections::HashSet<CarId> = self.latest.iter().map(|n| n.0).collect();
+        for n in nows {
+            if self.access.allows(n.0) && !self.whole_sent.contains_key(&n.0) && !queued.contains(&n.0) {
+                self.latest.push_back(n);
+            }
+        }
+        if complete || !coming || tokio::time::Instant::now() >= until {
+            self.open_wait = None;
             self.latest_end = Some(complete);
         }
     }
@@ -589,6 +638,7 @@ async fn run(app: AppState, v: Viewer, mut rx: broadcast::Receiver<Arc<Event>>, 
         shown: Shown::default(),
         latest: VecDeque::new(),
         latest_end: None,
+        open_wait: None,
         opening: Opening { count: app_opening, counted: false },
     };
     if tx.send(Bytes::from_static(b"retry: 3000\n: connected\n\n")).await.is_err() {
@@ -598,10 +648,16 @@ async fn run(app: AppState, v: Viewer, mut rx: broadcast::Receiver<Arc<Event>>, 
     st.queue_latest(None, true);
     let mut tick = tokio::time::interval(KEEP_ALIVE);
     tick.tick().await;
+    // (looked at only while the stream waits for the cars' stored Nows, [`St::poll_opening`])
+    let mut open_poll = tokio::time::interval(OPEN_POLL);
+    open_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        let due = st.latest_due();
+        // (a stream waiting for the cars' stored Nows has its `nows` event still to send: a stop waits for it too, and
+        // the reading ends once the engine is stopping)
+        let due = st.latest_due() || st.open_wait.is_some();
         st.opening.set(due);
         tokio::select! {
+            _ = open_poll.tick(), if st.open_wait.is_some() => st.poll_opening(),
             // (a frame at a time, between the live events: the live ones are read on, never left to pile up behind
             // a car list's worth of Nows to a slow page)
             () = std::future::ready(()), if st.latest_due() => {

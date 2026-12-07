@@ -36,13 +36,18 @@ struct Kit {
 /// A server over an engine of three made-up cars, each one's stored Now read ([`Engine::seed_latest_nows`]) unless
 /// `seed` is false.
 async fn kit_with(seed: bool) -> Kit {
+    kit_of(&["Blue", "Red", "Grey"].map(String::from), seed).await
+}
+
+/// [`kit_with`] over made-up cars of these names.
+async fn kit_of(names: &[String], seed: bool) -> Kit {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
     let v = Arc::new(v);
     let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
-    let cars: Vec<CarId> = ["Blue", "Red", "Grey"].iter().map(|n| db.create_car(made_up_car(n)).unwrap().id).collect();
+    let cars: Vec<CarId> = names.iter().map(|n| db.create_car(made_up_car(n)).unwrap().id).collect();
     let store = ingest::Store::new(data.join("can"), v);
     let engine = Engine::new(db, store, engine::Options::default());
     if seed {
@@ -232,4 +237,58 @@ async fn a_delta_goes_only_on_top_of_the_now_the_stream_sent() {
     let frames: Vec<&str> = b.lines().filter(|l| l.starts_with("data: {\"car\"")).collect();
     assert_eq!(frames.len(), 1, "the Now sent already is not sent again: {b}");
     assert!(!frames[0].contains("state"), "the delta on top of the one sent: {b}");
+}
+
+/// A restart of many cars: streams opened right after the start, while each car's stored Now is still being built
+/// (each takes a while), get every car they see before their `nows` event, which says complete (no page reads each
+/// car's `/now` again); an account that sees some cars gets theirs alone. The start built them side by side, a few
+/// at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_opened_right_after_a_start_gets_every_cars_now_before_nows_complete() {
+    const CARS: usize = 24;
+    let names: Vec<String> = (0..CARS).map(|i| format!("Made-up {i}")).collect();
+    let k = kit_of(&names, false).await;
+    let mut admin = k.s.admin().await;
+    let mine = [k.cars[1], k.cars[7], k.cars[20]];
+    let watch = k.s.watch(&mut admin, &mine).await;
+    // (as the server starts: the engine, then the reading of the stored Nows the forwarding starts)
+    // (the start's builds held at a gate, each thread with a car taken, until both streams have opened)
+    k.engine.hold_start_nows_for_tests(true);
+    k.engine.start().unwrap();
+    let seed = k.engine.seed_latest_nows().unwrap();
+    let bound = k.engine.start_nows_peak_for_tests().1;
+    let began = std::time::Instant::now();
+    while k.engine.start_nows_running_for_tests() < bound {
+        assert!(began.elapsed() < std::time::Duration::from_secs(60), "the start's threads never all took a car");
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert!(k.engine.latest_nows_coming(), "the reading of the stored Nows runs");
+    assert!(!k.engine.latest_nows().1, "the stored Nows are still being built");
+    let (mut a, mut w) = (open(&admin).await, open(&watch).await);
+    // (both streams queued their opening, and wait for the Nows: none is built while the gate holds)
+    while k.s.app.events.opening() < 2 {
+        assert!(began.elapsed() < std::time::Duration::from_secs(60), "the streams never queued their opening");
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    k.engine.hold_start_nows_for_tests(false);
+    let (a, w) = tokio::join!(read_opening(&mut a), read_opening(&mut w));
+    let sorted = |text: &str| {
+        let mut got: Vec<String> = nows(text).into_iter().map(|(c, _)| c).collect();
+        got.sort();
+        got
+    };
+    let mut every: Vec<String> = k.cars.iter().map(|c| format!("c{c}")).collect();
+    every.sort();
+    assert_eq!(sorted(&a), every, "every car's Now before `nows`: {a}");
+    assert_eq!(nows_end(&a), json!({ "complete": true }), "{a}");
+    let mut theirs: Vec<String> = mine.iter().map(|c| format!("c{c}")).collect();
+    theirs.sort();
+    assert_eq!(sorted(&w), theirs, "their cars' alone: {w}");
+    assert_eq!(nows_end(&w), json!({ "complete": true }), "{w}");
+    for other in k.cars.iter().filter(|c| !mine.contains(c)) {
+        assert!(!w.contains(&format!("\"c{other}\"")), "another car's id: {w}");
+    }
+    assert_eq!(tokio::task::spawn_blocking(move || seed.join().unwrap()).await.unwrap(), 0, "none left to read");
+    let (peak, bound) = k.engine.start_nows_peak_for_tests();
+    assert_eq!(peak, bound, "side by side, {bound} at once and no more");
 }
