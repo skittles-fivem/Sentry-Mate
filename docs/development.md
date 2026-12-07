@@ -260,8 +260,16 @@ its own page), then:
   not `unknown`), one whose connection was refused outside a restart is `not listening`, and one that failed here
   (its source address, say) is `unknown: ... never sent` (`rest_now_error` in the capture). The REST Now and the
   stream are judged against the log the stall waits on as the capture begins (`waits_on`): a stall goes on with the
-  car's next log while that one is late too, and is `ended` only once the run saw it end. With `--browser`, a line of
-  the browser watcher it cannot read is kept as a watch error of its car and fails the run, as a page exception does.
+  car's next log while that one is late too, and is `ended` only once the run saw it end.
+- the browser watcher (on unless `--no-browser`; `--browser` is still taken, from older command lines) has the
+  Overview of the first `--browser-cars` (4) cars open in headless Chromium (Playwright, `NODE_PATH`), at any number
+  of cars, and measures the page's drawing of each log (`summary."page_ms (due to drawn)"`, each watched car's
+  `page`). The run checks for `node` and Playwright before it starts the server and stops at once without them (exit
+  2: install them or give `--no-browser`): it was an opt-in once, and a 256-car run without it reported `page_ms`
+  `n 0` and passed. A run of 5 minutes or more whose watcher measured no draw at all fails (exit 3). The pages connect
+  through a relay from an address of their own (127.0.0.5): Chromium cannot choose its source address, and on
+  127.0.0.1 the pages shared the server's 32 connections per address with the run's own client. A line of the watcher
+  it cannot read is kept as a watch error of its car and fails the run, as a page exception does.
 - the captures take 16 slots at most, and one car's at a time (a car's next waits its turn; a stall wanted again
   while its capture waits is still one capture). Each slot's 4 reads come from a loopback address of its own
   (127.0.0.10 on, `source_address` in the capture): the server takes 32 connections from one address and drops the
@@ -288,12 +296,34 @@ its own page), then:
   path and by minute; `summary.lists_ms`). A read over 2 s, unanswered or not `2xx` fails the run (exit 3) unless it
   overlapped a restart's window (from its start until `--restart-grace-secs` after the server listened again) or a
   host freeze.
+- the page-load probe (on unless `--no-browser`) times cold page loads as a person who just opened the site sees
+  them, every 60 s from the history's settle on (started before the run waits for it, ended and joined before the
+  server's last stop). Each round a fresh browser context (no cache, no cookies, service workers blocked, so no kept
+  answers) signs in on the real sign-in page as the run's admin, then opens in turn, each as a whole page load: the
+  All cars page (`/`), one car's Overview (`/cars/<car>`) and that car's Drives page (`/cars/<car>/drives`), the car
+  taken in turn from the run's cars. Its connections come through a relay from an address of its own (127.0.0.4, at
+  most 16 at once, under the server's 32). A page counts as **drawn** once `<html data-ready>` is its page id
+  (`fleet`, `car`, `drives`): the router sets it once the page called `ctx.ready()` after its first render with data
+  (All cars: the fleet summary, the attention list and the car list's first page; Overview: the car's Now and
+  settings, the period's charts and today; Drives: its list) and the fonts it uses are in; the Overview's map, set up
+  after that once in view, is not waited for. A page that says `error:<id>` or `sign-in` instead, or throws, is a
+  failed load. Sign-in is timed from the navigation to `/sign-in` until the app left it signed in (the form drawn,
+  filled and sent). Each is timed from its navigation's start, at most 60 s. Each minute's p50, p99 and max per page
+  go to `summary.log` (`page load <minute>: sign_in n ... p50 ... ms p99 ... ms max ... ms, k failed, all_cars ...,
+  overview ..., car_drives ...`) and the whole run's to `report.json`: `page_load` (`max_ms`, `drawn_when` for each
+  page, `pages.<page>` with `n`, `p50`, `p99`, `max`, `failed`, `failed_excused` and the first 100 `failed_counted`
+  loads, and `minutes`) and `summary.page_load_ms` (the `pages`). A load slower than `--max-page-load-ms` (5000),
+  failed or timed out fails the run (exit 3) unless it overlapped a restart's window or a host freeze, as a lists
+  read is excused; so does a run whose probe made no load at all. A round the browser did not finish (it ended, took
+  over 5 minutes or said a line not read) counts each page it did not report as a failed load; a sign-in that failed
+  leaves that round's pages unopened.
 
 It prints a summary a minute and writes `report.json`; it exits 1 when a car stalled outside a restart's grace
 (`--restart-grace-secs`) and outside a host freeze (a watcher tick over 5 s, with 30 s of lead; see `report.json`'s
 `host_freezes`), 3 when none did but another check failed, for example: the run measured too little (too few logs
 taken, too little full-rebuild work, the history not digested when it began), a car went too long with no log taken,
-the list of cars or the attention list was slow (the lists probe above),
+the list of cars or the attention list was slow (the lists probe above), a cold page load was slow or failed (the
+page-load probe above), the browser measured no page draw or load at all,
 the car back from days away (`--return-after-mins`) was not digested, a restart was too slow or needed the kill, a
 stall a restart excuses whose log the server took before it listened again ended only after its car's next log was due
 (the first due after that log and 5 s, the threshold, or more after the server listened again from the restart that left
