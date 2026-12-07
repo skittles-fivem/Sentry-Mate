@@ -2736,12 +2736,13 @@ fn a_live_log_is_timed_at_each_step_to_the_emit() {
                 Err(_) => panic!("no Now with the new log on the live stream within 10 s"),
             }
         }
-        // (noted just after the emit: a moment later on a slow machine)
+        // (noted just after the emit, and the send's turn timed as it ends: a moment later on a slow machine)
         let waited = std::time::Instant::now();
         let s = loop {
             let s = k.engine.live_stats();
-            if s.log_stages.total.n > before.log_stages.total.n || waited.elapsed() > std::time::Duration::from_secs(5)
-            {
+            let noted =
+                s.log_stages.total.n > before.log_stages.total.n && s.turn_wall_us.send.n > before.turn_wall_us.send.n;
+            if noted || waited.elapsed() > std::time::Duration::from_secs(5) {
                 break s;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
