@@ -339,7 +339,7 @@ fn live_cases(e: &Engine, place: Option<&model::Place>, power_kw: Option<f64>, c
         if engine::query::fleet::is_sold(e, car) {
             continue;
         }
-        let Ok(v) = engine::query::now::now_view(e, car) else { continue };
+        let Ok(v) = engine::query::now::now_view(e, car, engine::query::vehicle::BuildRead::Kept) else { continue };
         let charging = v.state == "charging" || v.charge.status.as_ref().is_some_and(|x| x.value == "charging");
         let ac = v.charge.kind.as_ref().is_none_or(|k| k.value != "dc");
         if !charging || !ac {

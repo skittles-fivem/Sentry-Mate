@@ -194,7 +194,9 @@ async fn can_charge(c: Charge) -> (Kit, NowView) {
     k.engine.idle().await;
     assert_eq!(k.engine.stats().failures, 0, "{:?}", k.engine.stats().last_error);
     let car = k.db.car_for_key(KEY).unwrap().expect("a car for the key");
-    let now = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+    let now =
+        tokio::task::block_in_place(|| query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept))
+            .unwrap();
     (k, now)
 }
 
@@ -277,7 +279,10 @@ fn the_energy_added_is_the_charge_rows_even_when_the_tesla_api_counts_more() {
             .meta(car, &tesla::convert::reading(&fixture, wall_ms() - 20_000).meta)
             .unwrap();
         k.engine.idle().await;
-        let now = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+        let now = tokio::task::block_in_place(|| {
+            query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+        })
+        .unwrap();
         let c = json(&now.charge);
         assert_eq!(c["added_kwh"]["value"].as_f64().unwrap(), row, "the card says what the timeline's row says: {c}");
         assert!((0.9..=1.2).contains(&row), "{c}");
@@ -385,7 +390,10 @@ fn a_charge_the_tesla_api_alone_tells_has_its_added_energy_and_the_cars_time() {
             .meta(car, &tesla::convert::reading(&fixture, wall - 40_000).meta)
             .unwrap();
         k.engine.idle().await;
-        let now = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+        let now = tokio::task::block_in_place(|| {
+            query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+        })
+        .unwrap();
         let c = json(&now.charge);
         assert_eq!(now.state, "charging", "{:?}", now.at_ms);
         // the charge row made from the API's samples (11 kW added up over 9 minutes): the card says what the row
@@ -516,7 +524,8 @@ async fn quiet_charge(t0: u64) -> NowView {
     k.engine.idle().await;
     assert_eq!(k.engine.stats().failures, 0, "{:?}", k.engine.stats().last_error);
     let car = k.db.car_for_key(KEY).unwrap().expect("a car for the key");
-    tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap()
+    tokio::task::block_in_place(|| query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept))
+        .unwrap()
 }
 
 #[test]
@@ -553,7 +562,10 @@ fn a_newer_charge_limit_from_the_tesla_api_beats_an_older_one_on_can_when_judgin
         let fixture = serde_json::json!({"charge_state": {"charge_limit_soc": 95, "charging_state": "Charging"}});
         engine::TeslaSink::new(k.engine.clone()).meta(car, &tesla::convert::reading(&fixture, wall_ms()).meta).unwrap();
         k.engine.idle().await;
-        let now = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+        let now = tokio::task::block_in_place(|| {
+            query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+        })
+        .unwrap();
         let c = json(&now.charge);
         assert_ne!(c["target_pct"], 100.0, "{c}");
         // an API limit older than the CAN one does not beat it
@@ -563,7 +575,10 @@ fn a_newer_charge_limit_from_the_tesla_api_beats_an_older_one_on_can_when_judgin
             .meta(car, &tesla::convert::reading(&fixture, lately() - 60_000).meta)
             .unwrap();
         k.engine.idle().await;
-        let now = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+        let now = tokio::task::block_in_place(|| {
+            query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+        })
+        .unwrap();
         assert_eq!(json(&now.charge)["target_pct"], 100.0, "{}", json(&now.charge));
     });
 }
@@ -574,7 +589,10 @@ async fn charging_then(api: Sample) -> serde_json::Value {
     let car = k.db.car_for_key(KEY).unwrap().expect("a car for the key");
     k.engine.feed_points(Input::TeslamateLocal, car, vec![Sample { t_ms: wall_ms() / 1000 * 1000, ..api }], Vec::new());
     k.engine.idle().await;
-    json(&tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap())
+    json(
+        &tokio::task::block_in_place(|| query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept))
+            .unwrap(),
+    )
 }
 
 /// TeslaMate's values of a car plugged in and charging at 48 A, with the last speed it sent (a km/h or two, from

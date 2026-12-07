@@ -76,8 +76,8 @@ impl EngineRun {
             engine.set_tokens(t);
         }
         if folder == Folder::MovedAway {
-            // (nothing of its own builds a car's Now either: a Now built brings the car's build up to date, decoding
-            // a day whose logs changed and writing its record)
+            // (nothing of its own builds a car's Now either, nor brings a car's build up to date, which decodes days
+            // and writes their records)
             engine.set_moved_away();
             return Ok(EngineRun {
                 engine,

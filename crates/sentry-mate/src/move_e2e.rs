@@ -592,8 +592,7 @@ fn copy_dir(from: &Path, to: &Path) {
 /// On a server whose data moved away, what runs by itself writes nothing and connects nowhere: the upkeep (the
 /// accounts' "last seen", the connections overview), the flush on a stop, the invoices' audit, the live figures,
 /// the full rebuild's watch, the imported rows' check, the MQTT publisher (which ends at once), and the start's
-/// reading of the cars' stored Nows for the streams that open (the forwarding's, which reads none there: a car's Now
-/// built brings its build up to date, decoding days and writing their records).
+/// reading of the cars' stored Nows for the streams that open (the forwarding's, which reads none there).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn on_a_moved_server_nothing_that_runs_by_itself_writes() {
     let dir = tempfile::tempdir().unwrap();

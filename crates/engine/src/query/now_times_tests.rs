@@ -69,7 +69,7 @@ fn a_value_with_no_time_of_its_own_never_looks_as_new_as_the_now() {
         n.sample.inside_temp_c = Some(21.0);
         n.sample.extra.battery_inlet_c = Some(33.0);
     });
-    let v = now_view(&k.e, k.car).unwrap();
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
     let outside = v.outside_c.unwrap();
     assert_eq!((outside.value, outside.at_ms), (12.0, t), "a value with a time keeps it");
     let cabin = v.cabin_c.unwrap();
@@ -88,7 +88,7 @@ fn a_live_frame_gives_a_value_its_own_sample_time_and_replaces_an_orphan() {
     edit_now(&k, |n| n.sample.extra.battery_inlet_c = Some(33.0));
     // the next frame, two seconds on, carries the inlet: the value and its time are the frame's
     k.e.note_now_live(k.car, &[frame(t + 2_000, 12.5, Some(34.5))], Input::Smo).unwrap();
-    let v = now_view(&k.e, k.car).unwrap();
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
     let inlet = v.battery_inlet_c.unwrap();
     assert_eq!((inlet.value, inlet.at_ms), (34.5, t + 2_000));
     let outside = v.outside_c.unwrap();
@@ -102,7 +102,7 @@ fn a_now_with_no_times_at_all_is_one_reading_as_old_as_the_now() {
     let mut now = Now { car: k.car, at_ms: t, state: Some(model::State::Online), ..Now::default() };
     now.sample = frame(t, 9.0, Some(30.0));
     k.e.db().set_now(now).unwrap();
-    let v = now_view(&k.e, k.car).unwrap();
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
     assert_eq!(v.outside_c.unwrap().at_ms, t);
     assert_eq!(v.battery_inlet_c.unwrap().at_ms, t);
 }
@@ -139,7 +139,7 @@ fn a_charge_the_live_path_sees_during_a_days_hold_keeps_its_times_through_the_da
         let at = crate::records::now_at(k.e.db(), k.car).unwrap();
         assert_eq!(at.get("charge_power_kw"), Some(&(t + 5_000)), "{when}: the power keeps its time");
         assert_eq!(at.get("extra.time_to_full_min"), Some(&(t + 5_000)), "{when}: the time to full keeps its time");
-        let v = now_view(&k.e, k.car).unwrap();
+        let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
         assert_eq!(v.charge.power_kw.unwrap().at_ms, t + 5_000, "{when}: shown at the live frame's time");
     };
     check("held");
@@ -182,7 +182,7 @@ fn an_sna_of_the_battery_inlet_clears_the_nows_reading() {
         Input::Smo,
     )
     .unwrap();
-    let v = now_view(&k.e, k.car).unwrap();
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
     let inlet = v.battery_inlet_c.unwrap();
     assert_eq!((inlet.value, inlet.at_ms), (22.0, t + 500), "at the time the signal was received, not the sample's");
     // the car then sends 0x321 saying SNA: no reading, from then on
@@ -190,12 +190,12 @@ fn an_sna_of_the_battery_inlet_clears_the_nows_reading() {
     let n = k.e.db().entry(k.car).unwrap().and_then(|x| x.summary.now).unwrap();
     assert_eq!(n.sample.extra.battery_inlet_c, None, "the SNA clears the stored Now's");
     assert!(n.sample.extra.signal_ms.is_empty(), "the Now keeps no signal times of its own");
-    assert!(now_view(&k.e, k.car).unwrap().battery_inlet_c.is_none());
+    assert!(now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap().battery_inlet_c.is_none());
     // a frame that does not carry the inlet at all leaves it as it is; a later reading comes back
     k.e.note_now_live(k.car, &[pack_frame(t + 5_000)], Input::Smo).unwrap();
-    assert!(now_view(&k.e, k.car).unwrap().battery_inlet_c.is_none());
+    assert!(now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap().battery_inlet_c.is_none());
     k.e.note_now_live(k.car, &[inlet_frame(t + 6_000, t + 6_100, Some(10.875))], Input::Smo).unwrap();
-    let inlet = now_view(&k.e, k.car).unwrap().battery_inlet_c.unwrap();
+    let inlet = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap().battery_inlet_c.unwrap();
     // (the Now shows every temperature to a tenth: 10.875 °C is 10.9)
     assert_eq!((inlet.value, inlet.at_ms), (10.9, t + 6_100));
 }
@@ -208,10 +208,10 @@ fn a_battery_inlet_reading_six_minutes_older_than_the_cars_newest_can_data_is_no
     // 0x321 stops; 0x332 goes on every second for six minutes
     let pack: Vec<Sample> = (1..=360).map(|s| pack_frame(t + s * 1_000)).collect();
     k.e.note_now_live(k.car, &pack[..240], Input::Smo).unwrap();
-    let inlet = now_view(&k.e, k.car).unwrap().battery_inlet_c.unwrap();
+    let inlet = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap().battery_inlet_c.unwrap();
     assert_eq!((inlet.value, inlet.at_ms), (22.0, t), "four minutes on: still the car's, with its own time");
     k.e.note_now_live(k.car, &pack[240..], Input::Smo).unwrap();
-    let v = now_view(&k.e, k.car).unwrap();
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
     assert!(v.battery_inlet_c.is_none(), "six minutes on: {:?}", v.battery_inlet_c);
     assert_eq!(v.battery_c.unwrap().at_ms, t + 360_000);
     let n = k.e.db().entry(k.car).unwrap().and_then(|x| x.summary.now).unwrap();
@@ -244,7 +244,7 @@ fn bricks_of_a_log_reach_the_now_with_their_time() {
     let sent = [(1, 39_120, t + 500), (2, 39_118, t + 500), (3, 0, t + 500), (4, 39_100, t + 600)];
     k.e.note_now_live(k.car, &[bricks_frame(t + 3_000, &sent, Some(((24.0, 3), (26.5, 11), t + 700)))], Input::Smo)
         .unwrap();
-    let b = now_view(&k.e, k.car).unwrap().bricks.expect("the car sent bricks");
+    let b = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap().bricks.expect("the car sent bricks");
     assert_eq!((b.at_ms, b.count), (t + 700, 4));
     assert_eq!(b.v, vec![Some(3.912), Some(3.9118), None, Some(3.91)], "brick 3 said it has no reading");
     let (cool, warm) = (b.coolest_c.as_ref().unwrap(), b.warmest_c.as_ref().unwrap());
@@ -252,9 +252,9 @@ fn bricks_of_a_log_reach_the_now_with_their_time() {
     assert_eq!((warm.value, warm.sensor, warm.at_ms), (26.5, Some(11), t + 700));
     // a later sample without bricks leaves them as they are
     k.e.note_now_live(k.car, &[pack_frame(t + 5_000)], Input::Smo).unwrap();
-    assert_eq!(now_view(&k.e, k.car).unwrap().bricks, Some(b));
+    assert_eq!(now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap().bricks, Some(b));
     // and the view says it the way the API does
-    let json = serde_json::to_value(now_view(&k.e, k.car).unwrap()).unwrap();
+    let json = serde_json::to_value(now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap()).unwrap();
     assert_eq!(json["bricks"]["v"][0], serde_json::json!(3.912));
     assert!(json["bricks"]["v"][2].is_null());
     assert_eq!(json["bricks"]["coolest_c"]["sensor"], serde_json::json!(3));
@@ -275,7 +275,7 @@ fn an_older_log_never_moves_a_brick_back() {
     let sent = [(1, 39_000, t + 1_000), (2, 39_200, t + 7_000), (3, 39_050, t + 7_000)];
     k.e.note_now_live(k.car, &[bricks_frame(t + 10_000, &sent, Some(((20.0, 1), (30.0, 2), t + 4_000)))], Input::Smo)
         .unwrap();
-    let b = now_view(&k.e, k.car).unwrap().bricks.unwrap();
+    let b = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap().bricks.unwrap();
     assert_eq!(b.v, vec![Some(3.912), Some(3.92), Some(3.905)], "brick 1 stays; 2 and 3 are the newer");
     assert_eq!(b.at_ms, t + 7_000);
     assert_eq!(b.coolest_c.map(|c| (c.value, c.sensor)), Some((24.0, Some(3))), "the newer temperature stays");
@@ -290,11 +290,12 @@ fn a_brick_more_than_five_minutes_older_than_the_newest_can_data_is_null_in_the_
     // 0x401 stops; 0x332 goes on every second for six minutes
     let pack: Vec<Sample> = (1..=360).map(|s| pack_frame(t + s * 1_000)).collect();
     k.e.note_now_live(k.car, &pack[..240], Input::Smo).unwrap();
-    let b = now_view(&k.e, k.car).unwrap().bricks.unwrap();
+    let b = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap().bricks.unwrap();
     assert_eq!(b.v, vec![Some(3.912), Some(3.91)], "four minutes on: still the car's");
     assert_eq!(b.coolest_c.map(|c| c.value), Some(24.0));
     k.e.note_now_live(k.car, &pack[240..], Input::Smo).unwrap();
-    let b = now_view(&k.e, k.car).unwrap().bricks.expect("the pack is still known");
+    let b =
+        now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap().bricks.expect("the pack is still known");
     assert_eq!(b.v, vec![None, None], "six minutes on: none, not dimmed");
     assert_eq!((b.count, b.at_ms), (2, t), "the age of the last word stays");
     assert!(b.coolest_c.is_none() && b.warmest_c.is_none());
@@ -303,7 +304,7 @@ fn a_brick_more_than_five_minutes_older_than_the_newest_can_data_is_null_in_the_
     assert_eq!(stored.v, vec![Some((0, t)), Some((0, t))], "the stored Now has none either, and keeps their time");
     // a reading that comes back is the car's again
     k.e.note_now_live(k.car, &[bricks_frame(t + 362_000, &[(2, 39_105, t + 361_500)], None)], Input::Smo).unwrap();
-    let b = now_view(&k.e, k.car).unwrap().bricks.unwrap();
+    let b = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap().bricks.unwrap();
     assert_eq!(b.v, vec![None, Some(3.9105)]);
 }
 
@@ -312,12 +313,12 @@ fn a_car_that_never_sent_bricks_has_null_bricks() {
     let k = kit();
     let t = crate::now_ms() / 1_000 * 1_000 - 4_000;
     k.e.note_now_live(k.car, &[pack_frame(t)], Input::Smo).unwrap();
-    let v = now_view(&k.e, k.car).unwrap();
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
     assert!(v.bricks.is_none());
     assert!(serde_json::to_value(&v).unwrap()["bricks"].is_null());
     // a car with no Now at all
     let k = kit();
-    assert!(now_view(&k.e, k.car).unwrap().bricks.is_none());
+    assert!(now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap().bricks.is_none());
 }
 
 /// The CAN-only readings of the Overview's Temperatures card that are one value each (the magnets, the inverters, the
@@ -380,21 +381,33 @@ fn new_can_readings_clear_on_sna_and_after_five_minutes() {
         .unwrap();
     let at = t + 500;
     let want = [88.0, 51.0, 61.0, 44.0, 24.5, 23.5, 25.5, 21.5, 28.0].map(|x| Some((x, at)));
-    assert_eq!(vehicle_shown(&now_view(&k.e, k.car).unwrap()), want, "at the time each was received");
+    assert_eq!(
+        vehicle_shown(&now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap()),
+        want,
+        "at the time each was received"
+    );
     // the car then sends every one saying SNA: no reading, from then on
     k.e.note_now_live(k.car, &[vehicle_frame(t + 4_000, t + 4_200, false)], Input::Smo).unwrap();
     let n = k.e.db().entry(k.car).unwrap().and_then(|x| x.summary.now).unwrap();
     assert_eq!(n.sample.extra.rear_magnet_c, None, "the SNA clears the stored Now's");
-    assert_eq!(vehicle_shown(&now_view(&k.e, k.car).unwrap()), [None; 9]);
+    assert_eq!(vehicle_shown(&now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap()), [None; 9]);
     // a reading that comes back is the car's again, and stops being it six minutes after the car's newest CAN data
     k.e.note_now_live(k.car, &[vehicle_frame(t + 6_000, t + 6_100, true)], Input::Smo).unwrap();
     let back = [88.0, 51.0, 61.0, 44.0, 24.5, 23.5, 25.5, 21.5, 28.0].map(|x| Some((x, t + 6_100)));
-    assert_eq!(vehicle_shown(&now_view(&k.e, k.car).unwrap()), back);
+    assert_eq!(vehicle_shown(&now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap()), back);
     let pack: Vec<Sample> = (1..=360).map(|s| pack_frame(t + 6_000 + s * 1_000)).collect();
     k.e.note_now_live(k.car, &pack[..240], Input::Smo).unwrap();
-    assert_eq!(vehicle_shown(&now_view(&k.e, k.car).unwrap()), back, "four minutes on: still the car's");
+    assert_eq!(
+        vehicle_shown(&now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap()),
+        back,
+        "four minutes on: still the car's"
+    );
     k.e.note_now_live(k.car, &pack[240..], Input::Smo).unwrap();
-    assert_eq!(vehicle_shown(&now_view(&k.e, k.car).unwrap()), [None; 9], "six minutes on: none");
+    assert_eq!(
+        vehicle_shown(&now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap()),
+        [None; 9],
+        "six minutes on: none"
+    );
     let n = k.e.db().entry(k.car).unwrap().and_then(|x| x.summary.now).unwrap();
     assert_eq!(n.sample.extra.charge_pin1_c, None, "the stored Now has none either");
 }
@@ -410,7 +423,7 @@ fn a_charge_pin_stored_at_minus_55_is_no_reading_in_the_now() {
     s.extra.charge_pin2_c = Some(-55.0);
     s.extra.charge_pin3_c = Some(-54.196_078);
     k.e.note_now_live(k.car, &[s], Input::Smo).unwrap();
-    let v = now_view(&k.e, k.car).unwrap();
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
     assert!(v.charge_pin1_c.is_none() && v.charge_pin2_c.is_none(), "{:?} {:?}", v.charge_pin1_c, v.charge_pin2_c);
     // raw 1 is a reading (shown to a tenth)
     assert_eq!(v.charge_pin3_c.map(|p| (p.value, p.at_ms)), Some((-54.2, t + 500)));
@@ -432,17 +445,17 @@ fn tyre_temps_drop_five_minutes_behind_newer_can() {
     let k = kit();
     let t = crate::now_ms() / 1_000 * 1_000 - 10 * 60_000;
     k.e.note_now_live(k.car, &[tyre_frame(t, [Some(38.0), Some(41.0), Some(44.0), Some(46.0)])], Input::Smo).unwrap();
-    let v = now_view(&k.e, k.car).unwrap();
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
     assert_eq!(v.tyres_c.map(|x| x.map(|x| (x.value, x.at_ms))), [38.0, 41.0, 44.0, 46.0].map(|x| Some((x, t))));
     assert!(v.tyres_slots_mapped, "their order is the pressures'");
     // 0x219 goes quiet while 0x332 goes on every second for six minutes: the temperatures are dropped, the pressures
     // (which an API input can send too) are not
     let pack: Vec<Sample> = (1..=360).map(|s| pack_frame(t + s * 1_000)).collect();
     k.e.note_now_live(k.car, &pack[..240], Input::Smo).unwrap();
-    let v = now_view(&k.e, k.car).unwrap();
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
     assert!(v.tyres_c.iter().all(Option::is_some), "four minutes on: still the car's");
     k.e.note_now_live(k.car, &pack[240..], Input::Smo).unwrap();
-    let v = now_view(&k.e, k.car).unwrap();
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
     assert!(v.tyres_c.iter().all(Option::is_none), "six minutes on: {:?}", v.tyres_c);
     assert!(v.tyres_kpa.iter().all(Option::is_some), "the pressures stay");
     let n = k.e.db().entry(k.car).unwrap().and_then(|x| x.summary.now).unwrap();
@@ -450,7 +463,7 @@ fn tyre_temps_drop_five_minutes_behind_newer_can() {
     // one tyre with no reading (SNA) is null on its own
     k.e.note_now_live(k.car, &[tyre_frame(t + 362_000, [Some(39.0), None, Some(45.0), Some(47.0)])], Input::Smo)
         .unwrap();
-    let v = now_view(&k.e, k.car).unwrap();
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
     assert_eq!(v.tyres_c.map(|x| x.map(|x| x.value)), [Some(39.0), None, Some(45.0), Some(47.0)]);
     // pressures the Tesla API sent (it names the wheels, the car's slots may not) take their temperatures' place:
     // none is shown beside them
@@ -458,7 +471,7 @@ fn tyre_temps_drop_five_minutes_behind_newer_can() {
     api.tpms_bar = [Some(2.8), Some(2.8), Some(2.8), Some(2.8)];
     api.extra.tires_mapped = Some(true);
     k.e.note_now_live(k.car, &[api], Input::TeslaApi).unwrap();
-    let v = now_view(&k.e, k.car).unwrap();
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
     assert!(v.tyres_c.iter().all(Option::is_none), "beside an API's pressures: {:?}", v.tyres_c);
 }
 
@@ -467,7 +480,9 @@ fn tyre_temps_leave_with_the_pressures_they_came_with() {
     let k = kit();
     let t = crate::now_ms() / 1_000 * 1_000 - 60_000;
     let temps = [Some(38.0), Some(41.0), Some(44.0), Some(46.0)];
-    let shown = |k: &Kit| now_view(&k.e, k.car).unwrap().tyres_c.map(|x| x.map(|x| x.value));
+    let shown = |k: &Kit| {
+        now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap().tyres_c.map(|x| x.map(|x| x.value))
+    };
     // all four with no reading (SNA) while the pressures go on: none is kept as current
     k.e.note_now_live(k.car, &[tyre_frame(t, temps)], Input::Smo).unwrap();
     assert_eq!(shown(&k), temps);
@@ -480,11 +495,11 @@ fn tyre_temps_leave_with_the_pressures_they_came_with() {
     let mut slots = tyre_frame(t + 4_000, temps);
     slots.extra.tires_mapped = Some(false);
     k.e.note_now_live(k.car, &[slots], Input::Smo).unwrap();
-    let v = now_view(&k.e, k.car).unwrap();
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
     assert!(!v.tyres_slots_mapped);
     assert_eq!(shown(&k), temps, "in the slots' order");
     k.e.note_now_live(k.car, &[tyre_frame(t + 6_000, [None; 4])], Input::Smo).unwrap();
-    let v = now_view(&k.e, k.car).unwrap();
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
     assert!(v.tyres_slots_mapped, "wheel order");
     assert_eq!(shown(&k), [None; 4], "none in the wrong order");
     // a frame without pressures (only CAN data of another message) leaves the temperatures of the last ones alone
@@ -499,7 +514,7 @@ fn setpoints_are_no_longer_hard_coded_none() {
     let t = crate::now_ms() / 1_000 * 1_000 - 10_000;
     // a car that never sent its set points: none (and in the JSON, null)
     k.e.note_now_live(k.car, &[pack_frame(t)], Input::Smo).unwrap();
-    let v = now_view(&k.e, k.car).unwrap();
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
     assert!(v.setpoint_left_c.is_none() && v.setpoint_right_c.is_none());
     assert!(serde_json::to_value(&v).unwrap()["setpoint_left_c"].is_null());
     // LO (15) and HI (28) are the ends of the numbers the view gives; the page words them
@@ -509,7 +524,7 @@ fn setpoints_are_no_longer_hard_coded_none() {
     s.extra.signal_ms.insert("setpoint_left_c".into(), t + 1_500);
     s.extra.signal_ms.insert("setpoint_right_c".into(), t + 1_600);
     k.e.note_now_live(k.car, &[s], Input::Smo).unwrap();
-    let v = now_view(&k.e, k.car).unwrap();
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
     let (l, r) = (v.setpoint_left_c.unwrap(), v.setpoint_right_c.unwrap());
     assert_eq!((l.value, l.at_ms, r.value, r.at_ms), (15.0, t + 1_500, 28.0, t + 1_600));
     let json = serde_json::to_value(&v).unwrap();

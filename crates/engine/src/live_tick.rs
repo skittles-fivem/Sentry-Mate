@@ -305,7 +305,7 @@ mod overview_tests {
 
     fn stored() -> (tempfile::TempDir, NowView) {
         let (dir, e, car) = crate::live_can::tests::kit();
-        let n = now_view(&e, car).unwrap();
+        let n = now_view(&e, car, crate::query::vehicle::BuildRead::Kept).unwrap();
         (dir, n)
     }
 

@@ -11,6 +11,11 @@
 //! The lists over the cars (`/cars`, `/fleet/attention`) read the days' readings as kept, whatever logs they came from
 //! ([`can_build_kept`]): they decode nothing and write nothing, so a backlog of logs arriving (each one changing its
 //! day's logs) never has a list decode a car's newest log, or wait on the key/value store's writes, car after car.
+//!
+//! The car's Now (the live stream, `/now`) reads them as kept too: a send never decodes a log nor waits on a write.
+//! A thread of its own brings the days' readings up to date ([`can_build_days`], [`crate::Engine::build_fresh_soon`])
+//! after a lane run of the car's logs that changed a day and after a look at the car (every car at the start), then
+//! sends the car's Now, so a new car's placard shows within one lane run.
 
 use super::{QResult, decoding};
 use crate::records::{self, Outcome};
@@ -101,6 +106,10 @@ fn day_build(e: &Engine, c: &Car, d: u32) -> QResult<Option<CanBuild>> {
     }
     // (a query cancelled meanwhile, or the engine stopping under a look-back: nothing written)
     decoding::go_on()?;
+    // (an engine whose data moved away writes nothing: what was read is given, not kept)
+    if e.is_moved_away() {
+        return Ok(Some(can));
+    }
     crate::live::note_build_written();
     records::put(e.db(), NS, &key, &BuildDay { stamp, can: can.clone() })?;
     Ok(Some(can))
@@ -108,12 +117,14 @@ fn day_build(e: &Engine, c: &Car, d: u32) -> QResult<Option<CanBuild>> {
 
 /// How a car's build is read from its frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BuildRead {
+pub enum BuildRead {
     /// As kept ([`can_build_kept`]): nothing decoded, nothing written, no look-back started. The list of cars and
-    /// the attention list, which go over every car of a page or of the fleet.
+    /// the attention list, which go over every car of a page or of the fleet; and the car's Now (the live stream's
+    /// sends and tick, `/now`), so no send decodes a log or waits on a write, and the stream and `/now` agree.
     Kept,
     /// Brought up to date ([`can_build`]): a day whose logs changed is decoded again and kept. A car's own pages (its
-    /// Now, its build, its settings) and MQTT.
+    /// build, its settings), MQTT, and the thread that brings the car's build up to date after a lane run that changed a
+    /// day or a look at the car ([`crate::Engine::build_fresh_soon`]).
     Fresh,
 }
 
@@ -154,9 +165,12 @@ pub(crate) fn can_build_kept_of(e: &Engine, c: &Car, meta: &records::CarMeta) ->
     Ok(can)
 }
 
-/// What the car's own frames report of its build: the newest record days' readings, and the message its VIN came in.
-/// The wheel setting's record ([`wheel_code`]) is brought up to date with the days read.
-pub(crate) fn can_build(e: &Engine, c: &Car) -> QResult<CanBuild> {
+/// Record days read for a car's build, each with the wheel code it sent, newest first.
+type WheelDays = Vec<(u32, Option<u32>)>;
+
+/// The newest [`DAYS`] record days' build readings brought up to date (a day whose logs changed decoded again and
+/// kept), with the meta read and each day's wheel code, newest first.
+fn days_build(e: &Engine, c: &Car) -> QResult<(records::CarMeta, CanBuild, WheelDays)> {
     let meta = records::meta(e.db(), c.id)?;
     let mut can = CanBuild::default();
     let mut wheel_days: Vec<(u32, Option<u32>)> = Vec::new();
@@ -166,6 +180,24 @@ pub(crate) fn can_build(e: &Engine, c: &Car) -> QResult<CanBuild> {
             can.fill_from(&b);
         }
     }
+    Ok((meta, can, wheel_days))
+}
+
+/// After a lane run of the car's logs that changed a day, or a look at the car ([`crate::Engine::build_fresh_soon`]):
+/// the newest days' build readings brought up to date and kept, as [`can_build`] brings them, so the car's Now, which
+/// reads them as kept ([`can_build_kept`]), shows the new car's placard. The wheel setting's record and its look-back
+/// are left to the car's own pages ([`can_build`]), as before. What the days read give, as [`can_build_kept`] reads it
+/// after.
+pub(crate) fn can_build_days(e: &Engine, c: &Car) -> QResult<CanBuild> {
+    let (_, mut can, _) = days_build(e, c)?;
+    can.vin_via = c.vin.as_ref().map(|v| v.via).filter(|v| matches!(v, 0x405 | 0x508));
+    Ok(can)
+}
+
+/// What the car's own frames report of its build: the newest record days' readings, and the message its VIN came in.
+/// The wheel setting's record ([`wheel_code`]) is brought up to date with the days read.
+pub(crate) fn can_build(e: &Engine, c: &Car) -> QResult<CanBuild> {
+    let (meta, mut can, wheel_days) = days_build(e, c)?;
     let start = {
         // (read, changed and written one at a time with the look-back's own write: neither undoes the other)
         let mut looking = lock(&e.inner.wheel_look_back);

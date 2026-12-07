@@ -498,7 +498,7 @@ pub(crate) struct Inner {
     /// opens may wait a little for every car's Now ([`Engine::latest_nows_coming`]).
     pub(crate) seeding: std::sync::atomic::AtomicUsize,
     /// The engine of a server whose data moved away ([`Engine::set_moved_away`]): nothing of its own reads a car's Now
-    /// (a Now built brings the car's build up to date, which decodes and writes).
+    /// nor brings a car's build up to date ([`Engine::build_fresh_soon`], which decodes and writes).
     moved_away: std::sync::atomic::AtomicBool,
     /// What the API inputs told of each car and the background has not taken yet ([`tesla_in::Told`]): their data,
     /// in the order it came, taken all at once by the car's one queued [`Work::ApiData`] once it holds the car's lock,
@@ -1325,8 +1325,8 @@ impl Engine {
 
     /// Marks this the engine of a server whose data moved away, before its forwarding or any page is there (it is
     /// never started, [`Engine::start`]): it writes nothing to the data folder, so nothing of its own builds a car's
-    /// Now ([`Engine::seed_latest_nows`] reads none, [`Engine::send_now`] makes none), as a Now built brings the car's
-    /// build up to date, which decodes and writes.
+    /// Now ([`Engine::seed_latest_nows`] reads none, [`Engine::send_now`] makes none) and nothing brings a car's build
+    /// up to date ([`Engine::build_fresh_soon`] does nothing, a decoded day's readings are not kept).
     pub fn set_moved_away(&self) {
         self.inner.moved_away.store(true, Ordering::SeqCst);
     }
@@ -1404,8 +1404,7 @@ impl Engine {
     /// read failed leaves the reading not complete (the next start reads it again).
     ///
     /// On the engine of a server whose data moved away ([`Engine::set_moved_away`]) it reads no car and is not
-    /// complete: a car's Now built brings its build up to date (a day whose logs changed since is decoded again and its
-    /// record written), and that server writes nothing to its data folder.
+    /// complete: that server reads none of its cars by itself, and writes nothing to its data folder.
     pub fn seed_latest_nows(&self) -> std::io::Result<std::thread::JoinHandle<usize>> {
         /// How long the reading of the stored Nows waits for the start's quick hand-off at most.
         const SEED_WAITS_FOR_START: std::time::Duration = std::time::Duration::from_secs(60);
@@ -2690,7 +2689,13 @@ impl Engine {
         let _held = self.lock_live_named(car, &l, "a log worked on by a test");
         self.take_told(key, name);
         let read = self.inner.live.take_reading(name);
-        self.log_read(car, key, name, false, true, read)
+        let r = self.log_read(car, key, name, false, true, read);
+        drop(_held);
+        // (as the lane does after a run: the car's build readings brought up to date soon)
+        if r.is_ok() {
+            self.build_fresh_soon(car);
+        }
+        r
     }
 
     /// The gate of `car`'s clearing ([`Inner::clear_gates`]).
@@ -2983,7 +2988,7 @@ mod now_again_tests {
         let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
         assert!(!n.driving, "{n:?}");
         assert_ne!(n.sample.gear, Some(model::Gear::D), "{n:?}");
-        assert_eq!(query::now::now_view(&e, car).unwrap().state, "parked");
+        assert_eq!(query::now::now_view(&e, car, crate::query::vehicle::BuildRead::Kept).unwrap().state, "parked");
     }
 
     /// The same for a charge: the Tesla API says charging, TeslaFi 30 km/h three minutes on (the charge overruled),
@@ -3002,7 +3007,7 @@ mod now_again_tests {
         e.note_now_from(car, &[charging(t0 - 60_000)], model::Input::TeslaApi).unwrap();
         let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
         assert!(!n.driving && n.sample.charging.is_none(), "{n:?}");
-        assert_eq!(query::now::now_view(&e, car).unwrap().state, "parked");
+        assert_eq!(query::now::now_view(&e, car, crate::query::vehicle::BuildRead::Kept).unwrap().state, "parked");
     }
 
     /// A log the car's lane merges has the car's sending thread send the Now at once only when it is newer than all
@@ -3073,7 +3078,10 @@ mod now_again_tests {
             }
             let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
             assert!(!n.driving && !n.drives(), "late {late}: {n:?}");
-            seen.push((n.sample.gear, query::now::now_view(&e, car).unwrap().state.to_string()));
+            seen.push((
+                n.sample.gear,
+                query::now::now_view(&e, car, crate::query::vehicle::BuildRead::Kept).unwrap().state.to_string(),
+            ));
         }
         assert_eq!(seen[0], seen[1]);
         assert_eq!(seen[1], (Some(model::Gear::P), "parked".to_string()));
@@ -3240,7 +3248,7 @@ mod now_again_tests {
         let topics = mqtt_topics(&n);
         assert_ne!(topics.get("charging").map(String::as_str), Some("true"), "{topics:?}");
         assert!(!a_charge_shows_going_on(&e, car));
-        let v = query::now::now_view(&e, car).unwrap();
+        let v = query::now::now_view(&e, car, crate::query::vehicle::BuildRead::Kept).unwrap();
         assert_eq!(v.state, "driving");
         assert!(v.charge.charge_id.is_none(), "{:?}", v.charge);
     }
@@ -3271,7 +3279,7 @@ mod now_again_tests {
         assert_eq!(n.sample.charging, Some(true), "{n:?}");
         let topics = mqtt_topics(&n);
         assert_eq!(topics.get("charging").map(String::as_str), Some("true"), "{topics:?}");
-        assert_eq!(query::now::now_view(&e, car).unwrap().state, "charging");
+        assert_eq!(query::now::now_view(&e, car, crate::query::vehicle::BuildRead::Kept).unwrap().state, "charging");
         let a = e.inner.live.activity(car, n.at_ms);
         assert!(a.as_ref().is_some_and(|a| a.doing == live::Doing::Charging), "{a:?}");
     }
@@ -3298,7 +3306,7 @@ mod now_again_tests {
         let topics = mqtt_topics(&n);
         assert_eq!(topics.get("charging").map(String::as_str), Some("true"), "{topics:?}");
         assert_ne!(topics.get("state").map(String::as_str), Some("driving"), "{topics:?}");
-        let v = query::now::now_view(e, car).unwrap();
+        let v = query::now::now_view(e, car, crate::query::vehicle::BuildRead::Kept).unwrap();
         assert_eq!(v.state, "charging");
         assert!(v.charge.power_kw.is_some(), "{:?}", v.charge);
         let a = e.inner.live.activity(car, n.at_ms);
@@ -3332,7 +3340,7 @@ mod now_again_tests {
         api_now(&e, car, model::Input::TeslafiApi, vec![blank.clone()]);
         charges_on_every_reader(&e, car);
         assert_eq!(tesla_in::normalized(vec![blank])[0].gear, Some(model::Gear::P));
-        let v = query::now::now_view(&e, car).unwrap();
+        let v = query::now::now_view(&e, car, crate::query::vehicle::BuildRead::Kept).unwrap();
         assert!(v.charge.to_full_kwh.is_some(), "{:?}", v.charge);
     }
 
@@ -3367,7 +3375,7 @@ mod now_again_tests {
             let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
             assert!(n.driving && n.drives(), "{n:?}");
             assert_eq!(n.sample.gear, Some(model::Gear::D), "{n:?}");
-            assert_eq!(query::now::now_view(&e, car).unwrap().state, "driving");
+            assert_eq!(query::now::now_view(&e, car, crate::query::vehicle::BuildRead::Kept).unwrap().state, "driving");
         }
     }
 
@@ -3387,7 +3395,7 @@ mod now_again_tests {
         let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
         assert!(!n.driving && !n.drives(), "{n:?}");
         assert_eq!(n.sample.gear, Some(model::Gear::P), "{n:?}");
-        assert_ne!(query::now::now_view(&e, car).unwrap().state, "driving");
+        assert_ne!(query::now::now_view(&e, car, crate::query::vehicle::BuildRead::Kept).unwrap().state, "driving");
         smo_drive(&e, car, t0 + 10_000);
         let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
         assert!(!n.driving && !n.drives(), "a late D: {n:?}");
@@ -3398,7 +3406,12 @@ mod now_again_tests {
         let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
         let topics = mqtt_topics(&n);
         let state = topics.get("state").cloned().unwrap_or_default();
-        (n.driving, n.drives(), state, query::now::now_view(e, car).unwrap().state.to_string())
+        (
+            n.driving,
+            n.drives(),
+            state,
+            query::now::now_view(e, car, crate::query::vehicle::BuildRead::Kept).unwrap().state.to_string(),
+        )
     }
 
     /// Local TeslaMate's sample made between two messages: its new speed of 40 km/h beside the charge its old state
@@ -3469,7 +3482,7 @@ mod now_again_tests {
             assert_ne!(d.2, "driving", "{d:?}");
             let n = e.inner.db.entry(car).unwrap().unwrap().summary.now.unwrap();
             assert_eq!(n.sample.gear, Some(model::Gear::P), "{n:?}");
-            let v = query::now::now_view(&e, car).unwrap();
+            let v = query::now::now_view(&e, car, crate::query::vehicle::BuildRead::Kept).unwrap();
             assert_eq!(v.gear.map(|g| g.value), Some("P"));
             assert!(!v.driving);
         }
@@ -3531,7 +3544,7 @@ mod now_again_tests {
             ..model::Sample::default()
         };
         api_now(&e, car, model::Input::TeslafiApi, vec![p]);
-        let mut v = query::now::now_view(&e, car).unwrap();
+        let mut v = query::now::now_view(&e, car, crate::query::vehicle::BuildRead::Kept).unwrap();
         assert_eq!(v.state, "charging");
         assert!(v.charge.to_full_kwh.is_some(), "{:?}", v.charge);
         let h = query::now::charge_history(&e, car, &v, now).unwrap();
@@ -3583,7 +3596,7 @@ mod now_again_tests {
             ..model::Sample::default()
         };
         api_now(&e, car, model::Input::TeslafiApi, vec![p]);
-        let stored = query::now::now_view(&e, car).unwrap();
+        let stored = query::now::now_view(&e, car, crate::query::vehicle::BuildRead::Kept).unwrap();
         assert_eq!(stored.state, "charging");
         let h = query::now::charge_history(&e, car, &stored, now).unwrap();
         let o = &e.inner.opts;
@@ -3814,7 +3827,7 @@ mod latest_now_tests {
         assert_eq!(e.start_nows_running_for_tests(), 0, "all ended");
     }
 
-    /// The engine of a server whose data moved away builds no car's Now of its own (a Now built may decode and write):
+    /// The engine of a server whose data moved away builds no car's Now of its own (it reads the car's store):
     /// the reading of the stored Nows reads none and is not complete, and a send, even the start's kept one, makes
     /// none.
     #[test]

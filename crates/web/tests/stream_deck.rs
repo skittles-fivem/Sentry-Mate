@@ -782,7 +782,9 @@ async fn a_value_that_came_before_the_waiting_request_is_not_missed() {
     );
     // the engine has it before the deck asks again
     let t = std::time::Instant::now();
-    while engine::query::now::now_view(&d.engine, c1).unwrap().at_ms != Some(next) {
+    while engine::query::now::now_view(&d.engine, c1, engine::query::vehicle::BuildRead::Kept).unwrap().at_ms
+        != Some(next)
+    {
         assert!(t.elapsed() < std::time::Duration::from_secs(10), "the engine never took the value");
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }

@@ -1678,7 +1678,9 @@ fn overview_fresh_after_restart() {
         let again = Engine::new(k.db.clone(), k.store.clone(), Options { workers: 2, ..Options::default() });
         again.start().unwrap();
         again.idle().await;
-        let v = tokio::task::block_in_place(|| query::now::now_view(&again, car)).unwrap();
+        let v =
+            tokio::task::block_in_place(|| query::now::now_view(&again, car, engine::query::vehicle::BuildRead::Kept))
+                .unwrap();
         assert!(v.received_ms.is_some_and(|t| t + 5_000 >= arrived), "received {:?}, arrived {arrived}", v.received_ms);
         assert!(!v.stale, "the Now reads as old data after a restart");
     });

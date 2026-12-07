@@ -161,8 +161,9 @@ pub(crate) fn note_build_written() {
 
 /// `f`, counting the build's decodes and writes it makes on this thread ([`note_build_decoded`],
 /// [`note_build_written`]): what it gave, and those counts. The thread's count from before is put back even when `f`
-/// panics (a piece's panic is caught and its thread goes on: [`run_piece`]).
-fn counting_build<R>(f: impl FnOnce() -> R) -> (R, (u64, u64)) {
+/// panics (a piece's panic is caught and its thread goes on: [`run_piece`]). Also the tests' count of what bringing a
+/// car's build up to date wrote ([`Engine::build_fresh_for_tests`]).
+pub(crate) fn counting_build<R>(f: impl FnOnce() -> R) -> (R, (u64, u64)) {
     struct Back(Option<(u64, u64)>);
     impl Drop for Back {
         fn drop(&mut self) {
@@ -754,7 +755,9 @@ pub struct SendSpent {
     /// these: [`Engine::state_timers`]).
     pub emit: Spent,
     /// Logs decoded for the car's build while making the Now sent, and the build's day records written then
-    /// ([`crate::query::vehicle`]): work a send would better leave to the car's lane.
+    /// ([`crate::query::vehicle`]): none, as a send reads the car's build as kept
+    /// ([`crate::query::vehicle::BuildRead::Kept`]) and a thread of its own brings it up to date
+    /// ([`crate::Engine::build_fresh_soon`]); more than none says a send did that work again.
     pub build_decoded: u64,
     pub build_written: u64,
 }
@@ -2031,6 +2034,8 @@ impl Engine {
             db::store_time(|| {
                 live_reads_until(deadline, || {
                     let t = Instant::now();
+                    // (nothing decoded for the car's build nor its day records written meanwhile: the car's build as
+                    // kept, [`crate::query::vehicle::BuildRead::Kept`]; counted, [`SendSpent::build_decoded`])
                     let view;
                     (view, build) = counting_build(|| crate::query::now::shown_view(self, car));
                     let viewed = Instant::now();

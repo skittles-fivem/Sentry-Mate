@@ -290,7 +290,10 @@ fn logs_become_a_drive_and_a_charge_and_late_logs_rebuild_the_same_history() {
         .items;
         let kinds: Vec<&str> = tl.iter().map(|r| r.kind).collect();
         assert!(kinds.contains(&"drive") && kinds.contains(&"charge") && kinds.contains(&"parked"), "{kinds:?}");
-        let now = tokio::task::block_in_place(|| query::now::now_view(&a.engine, car)).unwrap();
+        let now = tokio::task::block_in_place(|| {
+            query::now::now_view(&a.engine, car, engine::query::vehicle::BuildRead::Kept)
+        })
+        .unwrap();
         assert_eq!(now.soc_pct.map(|v| v.value), Some(70.0));
         let fleet = query::fleet::cars(&a.engine, &[car], &Default::default(), &Paging::default()).unwrap();
         assert_eq!(fleet.items.len(), 1);
@@ -986,13 +989,19 @@ fn live_values_after_a_charge_are_not_the_charge_s_while_driving() {
         }
         k.engine.idle().await;
         let car = the_car(&k);
-        let n = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+        let n = tokio::task::block_in_place(|| {
+            query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+        })
+        .unwrap();
         assert_eq!(n.charge.plugged.map(|p| p.value), Some(true));
         let (name, log, side) = minute_of(KEY, 4, Minute::Drive, LON, None);
         upload(&k, &name, &log).await;
         upload(&k, &format!("{name}.json"), &side).await;
         k.engine.idle().await;
-        let n = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+        let n = tokio::task::block_in_place(|| {
+            query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+        })
+        .unwrap();
         assert_ne!(n.charge.plugged.map(|p| p.value), Some(true), "{:?}", n.charge);
         assert!(n.charge.kind.is_none() && n.charge.power_kw.is_none(), "{:?}", n.charge);
         let at = n.at_ms.unwrap();
@@ -1897,11 +1906,13 @@ fn a_rebuild_sends_the_newest_values_once_a_second_and_the_last_at_its_end() {
         // (each live log's newest values go out twice: as soon as it arrives, from the live fast path, and once its
         // window is rebuilt. The car's lane sends a log's Now at once only where its merge moved the Now on: a log the
         // fast path did not read (the first, its car not known yet), or one the lane merged a moment before the fast
-        // path did, which sends it too; at most one more a log, every event one of these)
+        // path did, which sends it too; at most one more a log, and one each time the car's build changed as it was
+        // brought up to date after a lane run, every event one of these)
         let s = k.engine.live_stats();
-        assert!(s.sent <= 40 && s.sent_by_log <= 40, "{s:?}");
+        let built = k.engine.build_fresh_sent_for_tests();
+        assert!(s.sent <= 40 && s.sent_by_log <= 40 && built <= 40, "{s:?}, {built} for the build");
         assert!(
-            live.len() as u64 >= windows && live.len() as u64 <= windows + s.sent + s.sent_by_log,
+            live.len() as u64 >= windows && live.len() as u64 <= windows + s.sent + s.sent_by_log + built,
             "a newest-values event for every window of the live logs and every log: {} for {windows}, {s:?}",
             live.len()
         );
@@ -1914,7 +1925,10 @@ fn a_rebuild_sends_the_newest_values_once_a_second_and_the_last_at_its_end() {
         assert!(windows >= 30, "{windows} windows rebuilt");
         let sent = nows(&mut rx);
         assert_eq!(sent.len(), 2, "{windows} windows, {} events", sent.len());
-        let last = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+        let last = tokio::task::block_in_place(|| {
+            query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+        })
+        .unwrap();
         assert_eq!(sent.last(), Some(&last), "the last state is the one sent");
 
         // a clock that moves 400 ms a reading: one in three windows, and the end
@@ -2629,7 +2643,12 @@ fn a_new_log_reaches_the_now_at_once_while_long_work_holds_the_car() {
         send(&k, 0).await;
         k.engine.idle().await;
         let car = the_car(&k);
-        let before = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap().at_ms.unwrap();
+        let before = tokio::task::block_in_place(|| {
+            query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+        })
+        .unwrap()
+        .at_ms
+        .unwrap();
         let mut events = k.engine.subscribe();
         // long work of the car: its lock held for 8 s
         let e = k.engine.clone();
@@ -2653,7 +2672,10 @@ fn a_new_log_reaches_the_now_at_once_while_long_work_holds_the_car() {
         assert!(!hold.is_finished(), "the car's lock is still held");
         assert!(at >= T0_MS + 60_000, "the new log's time: {at}");
         // the Now read (as /now and the Stream Deck read it) shows it too, with when it arrived
-        let n = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+        let n = tokio::task::block_in_place(|| {
+            query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+        })
+        .unwrap();
         assert_eq!(n.at_ms, Some(at));
         assert!(n.received_ms.is_some_and(|r| r + 5_000 > engine_now()), "{:?}", n.received_ms);
         // (the fast path notes how long the log took just after it sends the Now: on a slow machine the test can
@@ -2670,7 +2692,10 @@ fn a_new_log_reaches_the_now_at_once_while_long_work_holds_the_car() {
         tokio::task::block_in_place(|| hold.join().unwrap());
         k.engine.idle().await;
         // the history's pass: the same Now, and the log decoded once
-        let after = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+        let after = tokio::task::block_in_place(|| {
+            query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+        })
+        .unwrap();
         assert_eq!(after.at_ms, Some(at));
         assert_eq!(k.engine.stats().logs_decoded, 2);
         assert_eq!(k.engine.stats().failures, 0, "{:?}", k.engine.stats().last_error);
@@ -2768,7 +2793,10 @@ fn an_api_reading_reaches_the_now_at_once_while_long_work_holds_the_car() {
         let began = std::time::Instant::now();
         k.engine.feed_points(model::Input::TeslaApi, car, vec![s], Vec::new());
         let n = loop {
-            let n = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+            let n = tokio::task::block_in_place(|| {
+                query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+            })
+            .unwrap();
             if n.at_ms == Some(t) {
                 break n;
             }
@@ -2809,7 +2837,10 @@ fn a_drive_under_way_shows_on_the_now_before_the_history_has_it() {
         let start = T0_MS + 5 * 60_000;
         let began = std::time::Instant::now();
         let n = loop {
-            let n = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+            let n = tokio::task::block_in_place(|| {
+                query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+            })
+            .unwrap();
             if n.drive.is_some() {
                 break n;
             }
@@ -2826,7 +2857,10 @@ fn a_drive_under_way_shows_on_the_now_before_the_history_has_it() {
         k.engine.idle().await;
         let ds = drives(&k, car);
         assert_eq!(ds.len(), 1, "{ds:#?}");
-        let n = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+        let n = tokio::task::block_in_place(|| {
+            query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+        })
+        .unwrap();
         // the history's row in its place
         assert_eq!(n.drive.as_ref().map(|x| x.drive_id.as_str()), Some(ds[0].id.as_str()), "{:?}", n.drive);
     });

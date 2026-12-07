@@ -108,7 +108,9 @@ fn a_now_of_the_live_values_alone_is_no_stored_now_for_mqtt() {
     rt().block_on(async {
         let k = kit();
         let car = api_car(&k, "XP7YGCEK0RC");
-        let now = std::sync::Arc::new(engine::query::now::now_view(&k.engine, car).unwrap());
+        let now = std::sync::Arc::new(
+            engine::query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept).unwrap(),
+        );
         // (MQTT publishes the car's stored Now again for what `stored_now_of` names, and nothing else)
         assert_eq!(
             Event::Now { car, now: now.clone(), shown_only: false, again: false, seq: 0 }.stored_now_of(),
@@ -760,10 +762,10 @@ fn measure_the_overviews_now_on_a_long_history() {
         let e = k.engine.clone();
         let n = 200;
         tokio::task::block_in_place(|| {
-            let stored = engine::query::now::now_view(&e, car).unwrap();
+            let stored = engine::query::now::now_view(&e, car, engine::query::vehicle::BuildRead::Kept).unwrap();
             eprintln!("stored Now: state {}, at {:?}", stored.state, stored.at_ms);
             let (mean, p50, max) = timed(n, || {
-                engine::query::now::now_view(&e, car).unwrap();
+                engine::query::now::now_view(&e, car, engine::query::vehicle::BuildRead::Kept).unwrap();
             });
             eprintln!("now_view: mean {mean:.0} µs, p50 {p50:.0} µs, max {max:.0} µs");
             // opted in, its stream fresh and charging: the Overview's Now with the charge's history worked out again

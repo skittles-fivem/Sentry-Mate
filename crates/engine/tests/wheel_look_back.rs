@@ -315,6 +315,11 @@ fn a_look_back_that_cannot_read_an_older_log_is_tried_again_at_the_next_build() 
             *b ^= 0xA5;
         }
         std::fs::write(&file, &bad).unwrap();
+        // (the car's lane kept day 0's readings as the log came, while it was among the newest days: gone, and
+        // nothing of the log kept in memory, so the look-back must read the log)
+        let car = k.db.car_for_key(KEY).unwrap().expect("a car for the key");
+        k.db.kv().delete("vehicle", &format!("car/{car}/day/20454")).unwrap();
+        k.engine.forget_stamped_for_tests();
         assert_eq!(k.changed(&k.engine), None);
         k.engine.idle().await;
         assert!(k.look_back_to_do());

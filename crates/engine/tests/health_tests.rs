@@ -284,7 +284,7 @@ fn a_test_going_on_is_the_current_one_and_a_flag_of_the_now() {
     assert_eq!(cur["end_ms"], Value::Null);
     assert_eq!(b["health_tests"].as_array().unwrap().len(), 1);
 
-    let n = json(query::now::now_view(&k.engine, k.car).unwrap());
+    let n = json(query::now::now_view(&k.engine, k.car, engine::query::vehicle::BuildRead::Kept).unwrap());
     let f = &n["flags"]["battery_health_test"];
     assert_eq!(f["value"]["phase"], "discharge", "{n}");
     assert_eq!(f["value"]["start_ms"], cur["start_ms"]);

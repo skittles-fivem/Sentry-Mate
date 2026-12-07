@@ -181,7 +181,7 @@ async fn read(day: &[Minute]) -> Read {
     let period = Period::new(Some(t0 - 3_600_000), Some(wall_ms() + 60_000));
     let (e, p) = (&k.engine, &Paging::default());
     tokio::task::block_in_place(|| {
-        let n = query::now::now_view(e, car).unwrap();
+        let n = query::now::now_view(e, car, engine::query::vehicle::BuildRead::Kept).unwrap();
         let n = serde_json::to_value(&n).unwrap();
         let awake = query::awake::awake_reasons(e, car, &period, p).unwrap().body.items;
         let parked = query::parked::parked(e, car, &period, None, p).unwrap().body.items;

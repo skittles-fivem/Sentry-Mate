@@ -248,11 +248,11 @@ fn the_now_says_its_drive_under_way_is_provisional_until_the_history_has_its_row
     let start = now - 10 * MIN;
     under_way(&k, true, start, now - 5_000);
     // no page or track to read for it yet
-    let d = super::now::now_view(&k.e, k.car).unwrap().drive.unwrap();
+    let d = super::now::now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap().drive.unwrap();
     assert_eq!(d.drive_id, timeline::drive_id(k.car, start).to_string());
     assert!(d.provisional, "{d:?}");
     k.e.db().upsert(k.car, &[drive(k.car, start, now - 5_000)]).unwrap();
-    let d = super::now::now_view(&k.e, k.car).unwrap().drive.unwrap();
+    let d = super::now::now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap().drive.unwrap();
     assert!(!d.provisional, "{d:?}");
 }
 
@@ -337,7 +337,7 @@ fn a_drive_seen_again_soon_after_the_history_s_row_ends_is_that_row_not_a_second
     assert_eq!(rows[0].end_ms, None);
     assert_eq!(rows[0].end.label.as_deref(), Some("Driving now"));
     assert!(rows[0].duration_ms >= now - began, "{}", rows[0].duration_ms);
-    let n = super::now::now_view(&k.e, k.car).unwrap();
+    let n = super::now::now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
     let d = n.drive.unwrap();
     assert_eq!((d.drive_id.as_str(), d.provisional, d.start_ms), (row.id.to_string().as_str(), false, began));
     assert_eq!(n.since_ms, Some(began));
@@ -365,5 +365,8 @@ fn a_charge_seen_again_soon_after_the_history_s_row_ends_is_that_row_not_a_secon
     // the list shows that row going on, as the Now does
     assert!(rows[0].flags.in_progress, "{:?}", rows[0].flags);
     assert_eq!(rows[0].end_ms, None);
-    assert_eq!(super::now::now_view(&k.e, k.car).unwrap().since_ms, Some(began));
+    assert_eq!(
+        super::now::now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap().since_ms,
+        Some(began)
+    );
 }

@@ -137,7 +137,10 @@ type Shown = (String, bool, bool);
 fn drives_shown(k: &Kit) -> (Vec<Shown>, Option<(String, bool)>) {
     let rows = drives::drives(&k.e, k.car, &DrivesQuery::default(), &Paging::first(10)).unwrap().body.items;
     let rows = rows.into_iter().map(|d| (d.id, d.flags.provisional, d.flags.in_progress)).collect();
-    let now = super::now::now_view(&k.e, k.car).unwrap().drive.map(|d| (d.drive_id, d.provisional));
+    let now = super::now::now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept)
+        .unwrap()
+        .drive
+        .map(|d| (d.drive_id, d.provisional));
     (rows, now)
 }
 
@@ -209,7 +212,10 @@ fn a_charge_starting_later_than_charge_gap_ms_after_the_newest_row_is_its_own_no
     let gap = crate::Options::default().params.charge_gap_ms;
     let (k, row, new, start) = charge_after(gap + 30_000);
     assert_eq!(charges_shown(&k), [(new, true, true), (row.id.to_string(), false, false)]);
-    assert_eq!(super::now::now_view(&k.e, k.car).unwrap().since_ms, Some(start));
+    assert_eq!(
+        super::now::now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap().since_ms,
+        Some(start)
+    );
 }
 
 #[test]
@@ -217,5 +223,8 @@ fn a_charge_starting_within_charge_gap_ms_after_the_newest_row_is_that_row_going
     let gap = crate::Options::default().params.charge_gap_ms;
     let (k, row, _, _) = charge_after(gap - 30_000);
     assert_eq!(charges_shown(&k), [(row.id.to_string(), false, true)]);
-    assert_eq!(super::now::now_view(&k.e, k.car).unwrap().since_ms, Some(row.start_ms));
+    assert_eq!(
+        super::now::now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap().since_ms,
+        Some(row.start_ms)
+    );
 }

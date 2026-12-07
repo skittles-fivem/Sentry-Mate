@@ -452,10 +452,9 @@ impl TyresJudged {
 /// (`extra.tires_mapped`): a Now kept before it was noted is not mapped. The placard's are for the car's build read as
 /// `read` says ([`BuildRead::Kept`] for the lists over the cars: nothing decoded or written; these only judge, so a
 /// sample with no tyre pressure is `None` at once there, no build read). A car's Now shows the recommended pressures
-/// whether or not a tyre is read ([`BuildRead::Fresh`]).
+/// whether or not a tyre is read ([`tyres_shown`]).
 ///
 /// [`BuildRead::Kept`]: super::vehicle::BuildRead::Kept
-/// [`BuildRead::Fresh`]: super::vehicle::BuildRead::Fresh
 pub(crate) fn tyres_judged(
     e: &Engine,
     car: CarId,
@@ -475,6 +474,23 @@ pub(crate) fn tyres_judged_by(
     if read == super::vehicle::BuildRead::Kept && s.tpms_bar.iter().all(Option::is_none) {
         return Ok(None);
     }
+    tyres_shown_by(s, recommended)
+}
+
+/// [`tyres_judged`] as a car's Now shows it: the recommended pressures whether or not a tyre is read, the placard's
+/// for the car's build read as `read` says (the Now sent and `/now`: [`BuildRead::Kept`], nothing decoded or written;
+/// the build is brought up to date after a lane run that changed a day, [`crate::Engine::build_fresh_soon`]).
+///
+/// [`BuildRead::Kept`]: super::vehicle::BuildRead::Kept
+fn tyres_shown(e: &Engine, car: CarId, s: &Sample, read: super::vehicle::BuildRead) -> QResult<Option<TyresJudged>> {
+    tyres_shown_by(s, |can| super::fleet::tyre_recommended(e, car, can, read))
+}
+
+/// [`tyres_shown`] with the car's recommended pressures from `recommended` ([`tyres_judged_by`]'s): no early exit.
+fn tyres_shown_by(
+    s: &Sample,
+    recommended: impl FnOnce([Option<f64>; 2]) -> QResult<Option<super::fleet::TyreRecommended>>,
+) -> QResult<Option<TyresJudged>> {
     let can = [s.extra.tire_recommended_front_bar, s.extra.tire_recommended_rear_bar].map(kpa);
     let Some(rec) = recommended(can)? else { return Ok(None) };
     let kpa = s.tpms_bar.map(kpa);
@@ -1224,8 +1240,13 @@ pub(crate) fn parked_reasons_now(e: &Engine, car: CarId) -> QResult<Vec<&'static
     })
 }
 
-/// The car's Now.
-pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
+/// The car's Now, its tyre placard for the car's build read as `read` says: [`BuildRead::Kept`] for the Now sent
+/// on the live stream and `/now` (nothing decoded or written, so a send never decodes a log nor waits on a write;
+/// the stream and `/now` read it alike, so they always agree), [`BuildRead::Fresh`] to bring the build up to date.
+///
+/// [`BuildRead::Kept`]: super::vehicle::BuildRead::Kept
+/// [`BuildRead::Fresh`]: super::vehicle::BuildRead::Fresh
+pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QResult<NowView> {
     let c = car_of(e, car)?;
     let db = e.db();
     let n = db.entry(car)?.and_then(|x| x.summary.now);
@@ -1390,7 +1411,7 @@ pub fn now_view(e: &Engine, car: CarId) -> QResult<NowView> {
     // card and the flags never disagree)
     let reasons = if wakes_in(state) { wake_reasons(&s.extra, m, charging) } else { Vec::new() };
     let est_range = estimated_range_km(e, car, &s, at)?;
-    let tyres = tyres_judged(e, car, &s, super::vehicle::BuildRead::Fresh)?;
+    let tyres = tyres_shown(e, car, &s, read)?;
     let recommended = |kpa: f64, field: &str| {
         let src = tyres.as_ref().map(|t| t.recommended.source);
         match src {
@@ -1882,9 +1903,11 @@ pub fn with_live_as(
 
 /// The car's Now as the Overview shows it (`/now`, the live stream's `now`): [`now_view`], with the car's live
 /// stream over it ([`LiveMode::Overview`]) while the car is opted in ([`Engine::set_live_now_cars`]) and a frame
-/// arrived in the last [`crate::Options::live_now_fresh_ms`]; `live` says how the stream stands. Never stored.
+/// arrived in the last [`crate::Options::live_now_fresh_ms`]; `live` says how the stream stands. Never stored. The
+/// car's build as kept ([`super::vehicle::BuildRead::Kept`]): the live send, the tick, a Now sent by other work and
+/// `/now` all read it so, nothing decoded or written in them, and they never disagree.
 pub fn shown_view(e: &Engine, car: CarId) -> QResult<NowView> {
-    let mut n = now_view(e, car)?;
+    let mut n = now_view(e, car, super::vehicle::BuildRead::Kept)?;
     if !e.live_now_on(car) {
         return Ok(n);
     }
@@ -1909,8 +1932,9 @@ pub fn shown_view_live(e: &Engine, car: CarId) -> QResult<NowView> {
 /// [`now_view`] for a page or a stream that must answer at once whatever long work holds the car's store (the Stream
 /// Deck): its reads wait as [`shown_view_live`]'s do. Also whether a read gave what it gave before, or nothing: the
 /// view is then a moment behind in what the history says (never in its values), not to be kept as the car's answer.
+/// The car's build as kept, as [`shown_view`]'s.
 pub fn now_view_live(e: &Engine, car: CarId) -> QResult<(NowView, bool)> {
-    let (r, kept) = crate::live::live_reads(|| now_view(e, car));
+    let (r, kept) = crate::live::live_reads(|| now_view(e, car, super::vehicle::BuildRead::Kept));
     Ok((r?, kept))
 }
 

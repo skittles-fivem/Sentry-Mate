@@ -148,7 +148,7 @@ fn levels(k: &Kit, car: CarId, input: Input, at: &[(u64, f64)]) {
 /// The battery % of the Now, of the Battery page's Now, and the values of the chart's battery line in `[a, b)`.
 fn shown(k: &Kit, car: CarId, a: u64, b: u64) -> (serde_json::Value, serde_json::Value, Vec<Option<f64>>) {
     tokio::task::block_in_place(|| {
-        let now = json(&query::now::now_view(&k.engine, car).unwrap());
+        let now = json(&query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept).unwrap());
         let bat = json(&query::battery::battery(&k.engine, car).unwrap());
         let q = SeriesQuery {
             fields: vec!["soc_pct".into()],

@@ -278,7 +278,10 @@ fn a_car_with_the_tesla_api_alone() {
         let states = query::timeline::states(&k.engine, car, &Period::all(), &Paging::first(100)).unwrap().body;
         assert!(states.items.iter().any(|s| s.state == "online"));
 
-        let now = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+        let now = tokio::task::block_in_place(|| {
+            query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+        })
+        .unwrap();
         let soc = serde_json::to_value(now.soc_pct.unwrap()).unwrap();
         assert_eq!(soc["sources"][0]["kind"], "tesla_api");
         assert_eq!(now.charge.limit_pct.map(|v| v.value), Some(80.0));
@@ -343,7 +346,10 @@ fn a_car_with_smo_alone_names_smo_only() {
         .unwrap();
         assert_eq!(fleet.items[0].source_label, "Data from SMO");
         assert_eq!(k.db.car(car).unwrap().unwrap().inputs, model::Inputs::SMO);
-        let now = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+        let now = tokio::task::block_in_place(|| {
+            query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+        })
+        .unwrap();
         assert_eq!(now.inputs.iter().map(|i| i.input.kind).collect::<Vec<_>>(), vec!["smo"]);
         assert!(!k.engine.smo_live(car) || now.received_ms.is_some());
     });
@@ -390,7 +396,10 @@ fn one_drive_seen_by_both_is_one_row_with_both_sources_and_keeps_its_id() {
         })
         .unwrap();
         assert_eq!(fleet.items[0].source_label, "Data from SMO and the Tesla API");
-        let now = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+        let now = tokio::task::block_in_place(|| {
+            query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+        })
+        .unwrap();
         let mut ins: Vec<&str> = now.inputs.iter().map(|i| i.input.kind).collect();
         ins.sort_unstable();
         assert_eq!(ins, vec!["smo", "tesla_api"]);
@@ -596,7 +605,10 @@ fn a_car_with_teslafi_alone_names_teslafi() {
         assert!(states.items.iter().any(|s| s.state == "online"));
         assert!(states.items.iter().all(|s| kinds(&s.from) == vec!["teslafi_api"]), "{:#?}", states.items);
 
-        let now = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+        let now = tokio::task::block_in_place(|| {
+            query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+        })
+        .unwrap();
         let soc = serde_json::to_value(now.soc_pct.unwrap()).unwrap();
         assert_eq!(soc["sources"][0]["kind"], "teslafi_api");
         assert_eq!(soc["sources"][0]["label"], "Data from TeslaFi");
@@ -630,7 +642,10 @@ fn teslafis_input_has_its_own_time_of_the_data_and_when_it_came() {
         let newest = polls.last().map(|s| s.t_ms).unwrap();
         k.engine.feed_points(Input::TeslafiApi, car, polls, vec![online(0, 2400)]);
         k.engine.idle().await;
-        let now = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+        let now = tokio::task::block_in_place(|| {
+            query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+        })
+        .unwrap();
         let fi = now.inputs.iter().find(|i| i.input.kind == "teslafi_api").expect("TeslaFi is a live input");
         assert_eq!(fi.last_ms, Some(newest), "TeslaFi's own time of its newest poll, not the time it was read");
         let came = fi.received_ms.expect("when it came");
@@ -706,7 +721,10 @@ fn smo_wins_then_the_tesla_api_then_teslafi_in_one_drive() {
         .unwrap();
         assert_eq!(fleet.items[0].source_label, "Data from SMO, the Tesla API and TeslaFi");
         // Now: each value from the newest second that has it, the inputs named
-        let now = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+        let now = tokio::task::block_in_place(|| {
+            query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+        })
+        .unwrap();
         let mut ins: Vec<&str> = now.inputs.iter().map(|i| i.input.kind).collect();
         ins.sort_unstable();
         assert_eq!(ins, vec!["smo", "tesla_api", "teslafi_api"]);
@@ -842,8 +860,13 @@ fn values_not_on_the_can_bus_come_from_the_tesla_api_and_teslafi_with_their_sour
         assert_eq!(n.trim.as_deref(), detail.config["trim"].value.as_str());
         assert_eq!(n.trim.as_deref(), Some("74d"));
 
-        let view = serde_json::to_value(tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap())
-            .unwrap();
+        let view = serde_json::to_value(
+            tokio::task::block_in_place(|| {
+                query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+            })
+            .unwrap(),
+        )
+        .unwrap();
         let oc = &view["off_can"];
         assert_eq!(oc["locked"]["value"], true);
         assert_eq!(oc["locked"]["stale"], false);
@@ -889,8 +912,13 @@ fn values_not_on_the_can_bus_come_from_the_tesla_api_and_teslafi_with_their_sour
             Some((0.0, Input::TeslaApi, false))
         );
         assert_eq!(o.version.as_ref().map(|v| (v.input, v.stale)), Some((Input::TeslaApi, false)));
-        let view = serde_json::to_value(tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap())
-            .unwrap();
+        let view = serde_json::to_value(
+            tokio::task::block_in_place(|| {
+                query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+            })
+            .unwrap(),
+        )
+        .unwrap();
         assert_eq!(view["off_can"]["locked"]["sources"][0]["kind"], "teslafi_api");
         assert_eq!(view["off_can"]["locked"]["sources"][0]["label"], "Data from TeslaFi");
         assert_eq!(view["off_can"]["windows"]["passenger_rear"]["value"], true);
@@ -905,8 +933,13 @@ fn values_not_on_the_can_bus_come_from_the_tesla_api_and_teslafi_with_their_sour
         k.engine.idle().await;
         let n = query::now::published_now(&k.engine, car).unwrap().unwrap();
         assert_eq!(n.off_can.locked.as_ref().map(|l| (l.value, l.stale)), Some((true, true)));
-        let view = serde_json::to_value(tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap())
-            .unwrap();
+        let view = serde_json::to_value(
+            tokio::task::block_in_place(|| {
+                query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+            })
+            .unwrap(),
+        )
+        .unwrap();
         assert_eq!(view["off_can"]["locked"]["stale"], true);
         assert_eq!(view["off_can"]["windows_open"]["stale"], true);
         let t = mqtt_topics(&n);
@@ -923,7 +956,10 @@ fn values_not_on_the_can_bus_come_from_the_tesla_api_and_teslafi_with_their_sour
         let p = fi_poll(wall - 60_000);
         fi.off_can(car, p.t_ms, &p.off_can).unwrap();
         k.engine.idle().await;
-        let view = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+        let view = tokio::task::block_in_place(|| {
+            query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+        })
+        .unwrap();
         assert_eq!(view.software.version.as_deref(), Some("2026.32.5"));
         assert_eq!(view.software.version_source, Some("teslafi_api"));
         let v = serde_json::to_value(&view).unwrap();
@@ -950,8 +986,13 @@ fn values_not_on_the_can_bus_come_from_the_tesla_api_and_teslafi_with_their_sour
                 "TeslaFi first"
             );
             assert_eq!(o.route_destination.as_ref().map(|r| r.input), Some(Input::TeslamateLocal));
-            let v = serde_json::to_value(tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap())
-                .unwrap();
+            let v = serde_json::to_value(
+                tokio::task::block_in_place(|| {
+                    query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+                })
+                .unwrap(),
+            )
+            .unwrap();
             assert_eq!(v["off_can"]["route"]["destination"]["sources"][0]["kind"], "teslamate_local");
             assert_eq!(mqtt_topics(&n).get("route_destination").map(String::as_str), Some("Made-up Lake"));
         }
@@ -999,8 +1040,13 @@ fn local_teslamates_energy_added_and_range_are_its_own_and_the_tesla_api_wins() 
         tm.meta(car, &meta);
         k.engine.idle().await;
         assert_eq!(k.engine.stats().failures, 0, "{:?}", k.engine.stats().last_error);
-        let v = serde_json::to_value(tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap())
-            .unwrap();
+        let v = serde_json::to_value(
+            tokio::task::block_in_place(|| {
+                query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+            })
+            .unwrap(),
+        )
+        .unwrap();
         assert_eq!(v["state"], "charging", "{v}");
         // the energy added is the charge row's, made from local TeslaMate's points (as the timeline's row says), not
         // its MQTT count of the session (12.35, from when the car began)
@@ -1021,8 +1067,13 @@ fn local_teslamates_energy_added_and_range_are_its_own_and_the_tesla_api_wins() 
             tesla::ApiMeta { at_ms: start + 595_000, est_range_km: Some(280.0), ..tesla::ApiMeta::default() },
         );
         k.engine.idle().await;
-        let v = serde_json::to_value(tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap())
-            .unwrap();
+        let v = serde_json::to_value(
+            tokio::task::block_in_place(|| {
+                query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+            })
+            .unwrap(),
+        )
+        .unwrap();
         assert_eq!(v["car_est_range_km"]["value"], 280.0);
         assert_eq!(v["car_est_range_km"]["sources"][0]["kind"], "tesla_api");
         assert_eq!(v["charge"]["added_kwh"]["sources"][0]["kind"], "teslamate_local");
@@ -1032,8 +1083,13 @@ fn local_teslamates_energy_added_and_range_are_its_own_and_the_tesla_api_wins() 
         tm.points(car2, &charging_samples(start, 600), &[]).unwrap();
         tm.meta(car2, &tesla::ApiMeta { at_ms: start - 2 * 3_600_000, est_range_km: Some(250.0), ..meta });
         k.engine.idle().await;
-        let v = serde_json::to_value(tokio::task::block_in_place(|| query::now::now_view(&k.engine, car2)).unwrap())
-            .unwrap();
+        let v = serde_json::to_value(
+            tokio::task::block_in_place(|| {
+                query::now::now_view(&k.engine, car2, engine::query::vehicle::BuildRead::Kept)
+            })
+            .unwrap(),
+        )
+        .unwrap();
         assert_eq!(v["car_est_range_km"], serde_json::Value::Null);
         // (the energy the charge's own samples add up to, 11 kW for ten minutes; the old reading's 12 kWh is not it)
         let added = v["charge"]["added_kwh"]["value"].as_f64().unwrap();
@@ -1122,8 +1178,13 @@ fn smo_gps_out_of_step_with_the_api_gives_way_and_is_named() {
 
         // the live position by the same word: the API's, with its own time and input, never SMO's
         let live = |k: &Kit| {
-            let v = serde_json::to_value(tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap())
-                .unwrap();
+            let v = serde_json::to_value(
+                tokio::task::block_in_place(|| {
+                    query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+                })
+                .unwrap(),
+            )
+            .unwrap();
             let lon = &v["location"]["lon"];
             (lon["value"].as_f64().unwrap(), lon["sources"][0]["kind"].as_str().unwrap().to_string(), v)
         };
@@ -2511,7 +2572,9 @@ fn a_car_job_and_an_every_car_job_never_run_at_once() {
 /// What every reader of the car's stored Now says it is doing: the Now page's state, the fleet's, and MQTT's state
 /// and driving topics.
 fn doing_everywhere(k: &Kit, car: u32) -> (String, String, String, String) {
-    let view = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+    let view =
+        tokio::task::block_in_place(|| query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept))
+            .unwrap();
     let fleet =
         tokio::task::block_in_place(|| query::fleet::cars(&k.engine, &[car], &Default::default(), &Paging::default()))
             .unwrap();
@@ -2614,7 +2677,10 @@ fn an_old_park_or_charge_holds_against_a_newer_speed_of_one_mph() {
                 // the charge under way is on the Now and the charges list, and another 1 mph a minute on neither
                 // drops it nor moves its start
                 let under_way = || {
-                    let view = tokio::task::block_in_place(|| query::now::now_view(&k.engine, car)).unwrap();
+                    let view = tokio::task::block_in_place(|| {
+                        query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+                    })
+                    .unwrap();
                     let list = tokio::task::block_in_place(|| {
                         query::charges::car_charges(&k.engine, car, &Default::default(), &Paging::default())
                     })
