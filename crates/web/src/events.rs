@@ -9,8 +9,11 @@
 //! - `now`: the engine sends each change as the whole object and the delta ([`Event::Now`]); a stream sends the
 //!   whole one first for each car, then deltas, and the whole one again for a car given back to the account, or
 //!   when the delta is against a Now the stream did not send. When the stream opens (right after `retry:`), the
-//!   newest stored Now of each car the account sees goes whole ([`engine::Engine::latest_nows`]), through the
-//!   same filter as the live ones: a page that reconnects has every car's values at once.
+//!   newest Now of each car the account sees goes whole ([`engine::Engine::latest_nows`]), through the same filter
+//!   as the live ones, between the live events (never all of them before the first live one is read), then one
+//!   `nows` event (`complete`: every car's Now was there to send): a page that reconnects has every car's values,
+//!   and reads `/now` only for a car none came of. A car given back to the account (or a car list changed) gets its
+//!   newest Now the same way.
 //! - When an admin changes an account's car list ([`Event::AccountCars`]), that account's streams get `fleet`
 //!   `added` / `removed` per car (or one `list_changed` with `car: null` when more than 100 changed, or when the
 //!   list was or becomes "every car"), then a `prefs` event.
@@ -32,7 +35,7 @@ use axum::routing::get;
 use bytes::Bytes;
 use model::CarId;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -216,6 +219,10 @@ struct St {
     whole_sent: HashMap<CarId, u64>,
     id: u64,
     shown: Shown,
+    /// The cars' newest Nows still to send ([`St::queue_latest`]), a frame at a time between the live events.
+    latest: VecDeque<(CarId, u64, Arc<engine::query::now::NowView>)>,
+    /// The `nows` event still to send once `latest` is out (`complete`: [`engine::Engine::latest_nows`]'s).
+    latest_end: Option<bool>,
 }
 
 /// The live figures an admin of some cars was last sent, filtered, per topic: one that reads the same once filtered
@@ -291,23 +298,55 @@ impl St {
         self.id
     }
 
-    /// The newest stored Now of each car the account sees, whole, as the stream opens: through [`St::frames`], the
-    /// filter of the live ones. None on a server with no engine.
-    async fn latest_frames(&mut self) -> Vec<Bytes> {
-        let Ok(e) = self.app.service::<engine::Engine>() else { return Vec::new() };
-        let mut out = Vec::new();
-        for (car, seq, now) in e.latest_nows() {
-            if !self.access.allows(car) {
-                continue;
+    /// Queues the newest Now of each car the account sees (of `only` of them, when given) to go whole
+    /// ([`St::next_latest`]); `end`: then the `nows` event. A server with no engine has none (its `nows` says not
+    /// complete).
+    fn queue_latest(&mut self, only: Option<&[CarId]>, end: bool) {
+        let (nows, complete) = match self.app.service::<engine::Engine>() {
+            Ok(e) => e.latest_nows(),
+            Err(_) => (Vec::new(), false),
+        };
+        for n in nows {
+            if self.access.allows(n.0) && only.is_none_or(|o| o.contains(&n.0)) {
+                self.latest.push_back(n);
+            }
+        }
+        if end {
+            self.latest_end = Some(complete);
+        }
+    }
+
+    /// Whether a queued Now (or the `nows` event) is still to go.
+    fn latest_due(&self) -> bool {
+        !self.latest.is_empty() || self.latest_end.is_some()
+    }
+
+    /// The next queued Now, whole, through [`St::frames`] (the filter of the live ones, the account's cars as they
+    /// are now), unless the stream sent the car this Now or a newer one meanwhile; or, all of them out, the `nows`
+    /// event.
+    async fn next_latest(&mut self) -> Vec<Bytes> {
+        while let Some((car, seq, now)) = self.latest.pop_front() {
+            match self.whole_sent.get(&car) {
+                // (0: read from the store, never sent: any the stream sent of the car is newer)
+                Some(s) if seq == 0 || *s >= seq => continue,
+                // (whole, whatever the stream sent of the car before)
+                Some(_) => {
+                    self.whole_sent.remove(&car);
+                }
+                None => {}
             }
             let Ok(whole) = serde_json::to_value(&*now) else { continue };
             let whole = Arc::new(whole);
             let ev = Event::Now { car, whole: whole.clone(), delta: whole, seq, base: None };
-            if let Ok(f) = self.frames(&ev).await {
-                out.extend(f);
+            match self.frames(&ev).await {
+                Ok(f) if !f.is_empty() => return f,
+                _ => continue,
             }
         }
-        out
+        match self.latest_end.take() {
+            Some(complete) => vec![frame("nows", self.next_id(), &json!({ "complete": complete }))],
+            None => vec![],
+        }
     }
 
     async fn prefs_frame(&mut self) -> Option<Bytes> {
@@ -421,28 +460,43 @@ impl St {
             Event::AccountCars { account } if *account == me => {
                 let Some(next) = self.recheck().await else { return Err(()) };
                 let mut out = Vec::new();
+                let (mut added, mut all) = (Vec::new(), false);
                 for (car, change) in changes(&self.access, &next) {
                     if change == FleetChange::Removed
                         && let Some(car) = car
                     {
                         self.whole_sent.remove(&car);
                     }
+                    if change == FleetChange::Added
+                        && let Some(car) = car
+                    {
+                        added.push(car);
+                    }
                     if change == FleetChange::ListChanged {
                         self.whole_sent.clear();
+                        all = true;
                     }
                     let data = json!({ "car": car.map(ids::car), "change": change, "name": Value::Null });
                     out.push(frame("fleet", self.next_id(), &data));
                 }
                 self.set_access(next);
                 out.extend(self.prefs_frame().await);
+                // (a car given back: its newest Now, after the fleet and prefs events, not with its next change)
+                if all {
+                    self.queue_latest(None, false);
+                } else if !added.is_empty() {
+                    self.queue_latest(Some(&added), false);
+                }
                 out
             }
             Event::PolicyChanged => match self.recheck().await {
                 Some(next) => {
-                    if next != self.access {
-                        self.whole_sent.clear();
-                    }
+                    let changed = next != self.access;
                     self.set_access(next);
+                    if changed {
+                        self.whole_sent.clear();
+                        self.queue_latest(None, false);
+                    }
                     vec![]
                 }
                 None => return Err(()),
@@ -482,20 +536,35 @@ fn changes(before: &CarAccess, after: &CarAccess) -> Vec<(Option<CarId>, FleetCh
 async fn run(app: AppState, v: Viewer, mut rx: broadcast::Receiver<Arc<Event>>, tx: mpsc::Sender<Bytes>) {
     let access = v.cars().clone();
     let admin = v.is_admin();
-    let mut st = St { app, v, access, admin, whole_sent: HashMap::new(), id: 0, shown: Shown::default() };
+    let mut st = St {
+        app,
+        v,
+        access,
+        admin,
+        whole_sent: HashMap::new(),
+        id: 0,
+        shown: Shown::default(),
+        latest: VecDeque::new(),
+        latest_end: None,
+    };
     if tx.send(Bytes::from_static(b"retry: 3000\n: connected\n\n")).await.is_err() {
         return;
     }
-    // each car's newest Now, at once (`rx` listens already: a Now sent meanwhile comes after, or is one of these)
-    for f in st.latest_frames().await {
-        if tx.send(f).await.is_err() {
-            return;
-        }
-    }
+    // each car's newest Now, then `nows` (`rx` listens already: a Now sent meanwhile comes after, or is one of these)
+    st.queue_latest(None, true);
     let mut tick = tokio::time::interval(KEEP_ALIVE);
     tick.tick().await;
     loop {
         tokio::select! {
+            // (a frame at a time, between the live events: the live ones are read on, never left to pile up behind
+            // a car list's worth of Nows to a slow page)
+            () = std::future::ready(()), if st.latest_due() => {
+                for f in st.next_latest().await {
+                    if tx.send(f).await.is_err() {
+                        return;
+                    }
+                }
+            }
             r = rx.recv() => match r {
                 Ok(e) => {
                     let Ok(frames) = st.frames(&e).await else { break };
@@ -515,6 +584,7 @@ async fn run(app: AppState, v: Viewer, mut rx: broadcast::Receiver<Arc<Event>>, 
                         // a change the stream didn't hear of: start again from whole objects
                         st.set_access(next);
                         st.whole_sent.clear();
+                        st.queue_latest(None, false);
                     }
                     None => break,
                 }

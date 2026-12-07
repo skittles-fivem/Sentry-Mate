@@ -244,7 +244,13 @@ impl Engine {
         let t = &self.inner.live_tick;
         match crate::query::now::shown_view_tick(self, car) {
             Ok(n) => {
-                self.emit(crate::Event::Now { car, now: Box::new(n), shown_only: true, again: false, seq: 0 });
+                self.emit(crate::Event::Now {
+                    car,
+                    now: std::sync::Arc::new(n),
+                    shown_only: true,
+                    again: false,
+                    seq: 0,
+                });
                 self.live_tick_remember(car, send, now, arrived_ms);
                 let mut st = lock(&t.stats);
                 match send {
@@ -525,7 +531,7 @@ mod unheard_tests {
         let mut v = Vec::new();
         while let Ok(ev) = rx.try_recv() {
             if let crate::Event::Now { now, shown_only: true, .. } = ev {
-                v.push(now.live.map_or("none", |l| l.state));
+                v.push(now.live.as_ref().map_or("none", |l| l.state));
             }
         }
         v

@@ -259,7 +259,8 @@ pub enum Event {
     /// sent once the store answers again is not `again`).
     Now {
         car: CarId,
-        now: Box<query::now::NowView>,
+        /// (shared: each reader of the broadcast, and the newest kept of the car, take the same one, never a copy)
+        now: Arc<query::now::NowView>,
         #[serde(skip)]
         shown_only: bool,
         #[serde(skip)]
@@ -292,11 +293,13 @@ impl Event {
 /// The smallest [`Options::event_capacity`] (a smaller one is taken as this).
 pub const EVENT_CAPACITY_MIN: usize = 4;
 
-/// Per car, the newest stored Now sent ([`Engine::latest_nows`]), and the number the last Now sent was given.
+/// Per car, the newest Now sent ([`Engine::latest_nows`]), and the number the last Now sent was given.
 #[derive(Default)]
 struct LatestNows {
     seq: u64,
     cars: HashMap<CarId, (u64, Arc<query::now::NowView>)>,
+    /// [`Engine::seed_latest_nows`] went through every car: each car there was then has its Now kept.
+    seeded: bool,
 }
 
 /// How the engine is doing (for `/system/health`).
@@ -550,7 +553,7 @@ pub(crate) struct Inner {
     now_sent: Mutex<HashMap<CarId, NowSent>>,
     /// Per car, when its Now is sent again because its state word changes then ([`Engine::emit`]).
     now_due: Mutex<HashMap<CarId, u64>>,
-    /// Per car, the newest stored Now sent, and the numbers given the Nows as they go ([`Engine::latest_nows`]).
+    /// Per car, the newest Now sent, and the numbers given the Nows as they go ([`Engine::latest_nows`]).
     latest_now: Mutex<LatestNows>,
     /// The rebuild jobs' progress, a broadcast of its own ([`Engine::subscribe_jobs`]): a burst of it never
     /// crowds the cars' Nows out of [`Inner::events`].
@@ -1298,43 +1301,60 @@ impl Engine {
         self.inner.job_events.subscribe()
     }
 
-    /// Each car's newest stored Now sent ([`Event::stored_now_of`]), with its number ([`Event::Now`]'s `seq`; 0: one
-    /// read from the car's store by [`Engine::seed_latest_nows`], none sent since): what a page that opens its live
-    /// stream is sent at once, and what a reader that fell behind sends again. Of the cars there are now, by id.
-    pub fn latest_nows(&self) -> Vec<(CarId, u64, Arc<query::now::NowView>)> {
+    /// Each car's newest Now sent, with its number ([`Event::Now`]'s `seq`; 0: one read from the car's store by
+    /// [`Engine::seed_latest_nows`], none sent since): what a page that opens its live stream is sent at once, and what
+    /// a reader that fell behind sends again. A stored Now ([`Event::stored_now_of`]), or one of the live values over
+    /// it (`shown_only`: the same stored Now, the newer live values sent over it); never one sent `again` (the one
+    /// before it, the same). Each was sent already: nothing here is new to the pages. Of the cars there are now, by
+    /// id; and whether every car there was when the stored Nows were read has one ([`Engine::seed_latest_nows`] went
+    /// through them all).
+    pub fn latest_nows(&self) -> (Vec<(CarId, u64, Arc<query::now::NowView>)>, bool) {
         let cars: std::collections::HashSet<CarId> = self.inner.db.car_ids().unwrap_or_default().into_iter().collect();
         let l = lock(&self.inner.latest_now);
         let mut out: Vec<_> =
             l.cars.iter().filter(|(c, _)| cars.contains(c)).map(|(c, (seq, n))| (*c, *seq, n.clone())).collect();
         out.sort_by_key(|(c, _, _)| *c);
-        out
+        (out, l.seeded)
     }
 
     /// Fills in [`Engine::latest_nows`] for each car none was sent of yet: its stored Now as the Overview shows it,
     /// read from its store (blocking; a car at a time, each read waiting no longer than the live reads do). A Now sent
     /// meanwhile is never replaced. Call it once a reader of [`Engine::subscribe`] is there (a Now is made only for
-    /// one, [`Engine::send_now`]). On a thread of its own that holds the engine only while it reads a car (a stop is
-    /// never kept waiting on it), and ends early once the engine is stopping or gone; how many cars it filled in.
+    /// one, [`Engine::send_now`]). On a thread of its own that holds the engine only while it reads a car, as a
+    /// writer ([`Engine::hold_writer`]: a read may load a car's table again, and that writes the car list, so a stop
+    /// waits for the car read under way before the data folder may change), and ends once the engine is stopping or
+    /// gone; how many cars it filled in.
     pub fn seed_latest_nows(&self) -> std::io::Result<std::thread::JoinHandle<usize>> {
         let weak = Arc::downgrade(&self.inner);
         let cars = self.inner.db.car_ids().unwrap_or_default();
         std::thread::Builder::new().name("latest-nows".into()).spawn(move || {
             let mut n = 0;
+            let mut all = true;
             for car in cars {
-                let Some(inner) = weak.upgrade() else { break };
-                let e = Engine { inner, view_zone: None };
-                if e.is_stopping() {
+                let Some(inner) = weak.upgrade() else {
+                    all = false;
                     break;
-                }
+                };
+                let e = Engine { inner, view_zone: None };
+                // (refused once the engine is stopping)
+                let Some(held) = e.hold_writer() else {
+                    all = false;
+                    break;
+                };
                 if lock(&e.inner.latest_now).cars.contains_key(&car) {
                     continue;
                 }
-                let Ok(view) = query::now::shown_view_live(&e, car) else { continue };
+                let view = query::now::shown_view_live(&e, car);
+                drop(held);
+                let Ok(view) = view else { continue };
                 // (a Now sent meanwhile is newer: it stays)
                 if let std::collections::hash_map::Entry::Vacant(v) = lock(&e.inner.latest_now).cars.entry(car) {
                     v.insert((0, Arc::new(view)));
                     n += 1;
                 }
+            }
+            if all && let Some(inner) = weak.upgrade() {
+                lock(&inner.latest_now).seeded = true;
             }
             n
         })
@@ -1417,7 +1437,7 @@ impl Engine {
     pub(crate) fn emit_now_with(&self, car: CarId, again: impl FnOnce() -> bool) {
         if let Ok(now) = query::now::shown_view(self, car) {
             let again = again();
-            self.emit(Event::Now { car, now: Box::new(now), shown_only: false, again, seq: 0 });
+            self.emit(Event::Now { car, now: Arc::new(now), shown_only: false, again, seq: 0 });
         }
     }
 
@@ -1436,13 +1456,13 @@ impl Engine {
                 let _ = self.inner.job_events.send(e);
             }
             Event::Now { car, now, shown_only, again, .. } => {
-                // numbered, kept (a stored one) and sent under one lock: the numbers go out in order, and the newest
-                // stored Now kept is the newest sent
+                // numbered, kept and sent under one lock: the numbers go out in order, and the newest Now kept is the
+                // newest sent (one sent `again` is the one before it: that one stays, with its number)
                 let mut l = lock(&self.inner.latest_now);
                 l.seq += 1;
                 let seq = l.seq;
-                if now_of.is_some() {
-                    l.cars.insert(car, (seq, Arc::new((*now).clone())));
+                if !again {
+                    l.cars.insert(car, (seq, now.clone()));
                 }
                 let _ = self.inner.events.send(Event::Now { car, now, shown_only, again, seq });
             }
@@ -3529,33 +3549,60 @@ mod latest_now_tests {
 
     fn now(e: &Engine, car: CarId, shown_only: bool) -> Event {
         let view = query::now::shown_view(e, car).unwrap();
-        Event::Now { car, now: Box::new(view), shown_only, again: false, seq: 0 }
+        Event::Now { car, now: Arc::new(view), shown_only, again: false, seq: 0 }
     }
 
-    /// Each Now sent is numbered in order; the newest stored one of each car is kept (one of the live values alone,
-    /// or the last one sent again, is not); a car removed is let go; the stored Nows read at the start fill in only
-    /// the cars none was sent of.
+    fn kept(e: &Engine) -> (Vec<(CarId, u64)>, bool) {
+        let (l, seeded) = e.latest_nows();
+        (l.into_iter().map(|(c, s, _)| (c, s)).collect(), seeded)
+    }
+
+    /// Each Now sent is numbered in order; the newest of each car is kept (a stored one, or one of the live values
+    /// over it, the same object as sent; one sent again is not: the one before it stays); a car removed is let go;
+    /// the stored Nows read at the start fill in only the cars none was sent of, and say so once all are read.
     #[test]
-    fn the_newest_stored_now_of_each_car_is_kept() {
+    fn the_newest_now_of_each_car_is_kept() {
         let (e, cars, _dir) = engine(3, 64);
         let mut rx = e.subscribe();
         e.emit(now(&e, cars[0], false));
         e.emit(now(&e, cars[0], true));
+        e.emit(now(&e, cars[1], false));
         let view = query::now::shown_view(&e, cars[1]).unwrap();
-        e.emit(Event::Now { car: cars[1], now: Box::new(view), shown_only: false, again: true, seq: 0 });
-        let seqs: Vec<u64> = std::iter::from_fn(|| match rx.try_recv() {
-            Ok(Event::Now { seq, .. }) => Some(seq),
+        e.emit(Event::Now { car: cars[1], now: Arc::new(view), shown_only: false, again: true, seq: 0 });
+        let sent: Vec<(u64, Arc<query::now::NowView>)> = std::iter::from_fn(|| match rx.try_recv() {
+            Ok(Event::Now { seq, now, .. }) => Some((seq, now)),
             _ => None,
         })
         .collect();
-        assert_eq!(seqs, [1, 2, 3]);
-        let kept: Vec<(CarId, u64)> = e.latest_nows().into_iter().map(|(c, s, _)| (c, s)).collect();
-        assert_eq!(kept, [(cars[0], 1)], "the stored one alone");
-        assert_eq!(e.seed_latest_nows().unwrap().join().unwrap(), 2, "the two cars none was sent of");
-        let kept: Vec<(CarId, u64)> = e.latest_nows().into_iter().map(|(c, s, _)| (c, s)).collect();
-        assert_eq!(kept, [(cars[0], 1), (cars[1], 0), (cars[2], 0)]);
+        assert_eq!(sent.iter().map(|(s, _)| *s).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        assert_eq!(kept(&e), (vec![(cars[0], 2), (cars[1], 3)], false), "the newest, not the one sent again");
+        let (l, _) = e.latest_nows();
+        assert!(Arc::ptr_eq(&l[0].2, &sent[1].1), "the Now sent itself, no copy");
+        assert_eq!(e.seed_latest_nows().unwrap().join().unwrap(), 1, "the one car none was sent of");
+        assert_eq!(kept(&e), (vec![(cars[0], 2), (cars[1], 3), (cars[2], 0)], true));
         e.emit(Event::Fleet { car: cars[1], change: "removed", name: None });
-        assert!(e.latest_nows().iter().all(|(c, _, _)| *c != cars[1]), "a car removed is let go");
+        assert!(e.latest_nows().0.iter().all(|(c, _, _)| *c != cars[1]), "a car removed is let go");
+    }
+
+    /// The reading of the stored Nows is a writer while it reads a car (a read may write the car list): a stop
+    /// waits for the car under way, and the next car is not read once the engine is stopping.
+    #[test]
+    fn a_stop_waits_for_the_stored_now_read_under_way_and_ends_the_reading() {
+        let (e, _cars, _dir) = engine(2, 64);
+        // (the reading waits on the kept Nows, a writer held, until the stop has looked)
+        let held = lock(&e.inner.latest_now);
+        let seeding = e.seed_latest_nows().unwrap();
+        let start = std::time::Instant::now();
+        while e.writers_running() == 0 {
+            assert!(start.elapsed() < std::time::Duration::from_secs(60), "the reading never held a writer");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(e.stop_writers_quietly(std::time::Duration::from_millis(20)), 1, "the stop waits for it");
+        drop(held);
+        assert_eq!(seeding.join().unwrap(), 1, "the car under way only");
+        assert_eq!(e.writers_running(), 0);
+        let (l, seeded) = e.latest_nows();
+        assert_eq!((l.len(), seeded), (1, false), "not every car read");
     }
 
     /// A burst of the jobs' progress, far more than the events kept, never makes a reader of the Nows miss one: the

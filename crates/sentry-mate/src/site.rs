@@ -568,9 +568,9 @@ type Forwarded = std::collections::HashMap<model::CarId, (u64, serde_json::Value
 
 /// Passes the engine's changes on to the web server's live stream. A `now` goes as the whole object and what
 /// changed since the last one of that car passed on. Fell behind (a burst of events), it passes on again the newest
-/// stored Now of each car newer than the last one it passed on of it ([`engine::Engine::latest_nows`]), so no car's
-/// last Now is lost. Once it listens, each car's stored Now is read for the streams that open
-/// ([`engine::Engine::seed_latest_nows`], in the background).
+/// Now of each car newer than the last one it passed on of it ([`engine::Engine::latest_nows`]), so no car's last Now
+/// is lost (rows and fleet events missed are not sent again). Once it listens, each car's stored Now is read for the
+/// streams that open ([`engine::Engine::seed_latest_nows`], in the background).
 pub fn forward(engine: &engine::Engine, events: web::Events) -> Forward {
     let rx = engine.subscribe();
     if let Err(e) = engine.seed_latest_nows() {
@@ -617,8 +617,11 @@ async fn forward_from(
                 tracing::debug!("live stream: {n} engine event(s) missed");
                 // (counted for `/system/health`'s `engine.forward`)
                 events.note_missed(n);
-                // (finishing too: the Nows sent again are passed on before the end)
-                for w in caught_up(&engine, &mut last) {
+                // (a few at a time: the pages' streams read them as they go, not all of them on the broadcast at once)
+                for (i, w) in caught_up(&engine, &mut last).into_iter().enumerate() {
+                    if i > 0 && i % CAUGHT_UP_STEP == 0 {
+                        tokio::task::yield_now().await;
+                    }
                     events.publish(w);
                 }
                 continue;
@@ -631,19 +634,26 @@ async fn forward_from(
     }
 }
 
-/// After the forwarding fell behind: each car's newest stored Now newer than the one last passed on of it, whole
-/// (none read anew: those the engine keeps).
+/// How many Nows sent again after the forwarding fell behind go on the pages' broadcast before it lets them read.
+const CAUGHT_UP_STEP: usize = 32;
+
+/// After the forwarding fell behind: each car's newest Now newer than the one last passed on of it (none read anew:
+/// those the engine keeps), as the whole object and what changed since that one (a stream that sent another goes
+/// whole: `base`).
 fn caught_up(engine: &engine::Engine, last: &mut Forwarded) -> Vec<web::Event> {
     let mut out = Vec::new();
-    for (car, seq, now) in engine.latest_nows() {
+    for (car, seq, now) in engine.latest_nows().0 {
         // (0: read from the store, never sent: the streams that open get it, those open have what they had)
         if seq == 0 || last.get(&car).is_some_and(|(s, _)| *s >= seq) {
             continue;
         }
         let Ok(whole) = serde_json::to_value(&*now) else { continue };
+        let (delta, base) = match last.get(&car) {
+            Some((s, before)) => (delta(before, &whole).unwrap_or_else(|| serde_json::json!({})), Some(*s)),
+            None => (whole.clone(), None),
+        };
         last.insert(car, (seq, whole.clone()));
-        let whole = Arc::new(whole);
-        out.push(web::Event::Now { car, whole: whole.clone(), delta: whole, seq, base: None });
+        out.push(web::Event::Now { car, whole: Arc::new(whole), delta: Arc::new(delta), seq, base });
     }
     out
 }
@@ -761,7 +771,8 @@ mod tests {
     }
 
     /// A forwarding that falls behind (the engine's events kept 4 deep, 5 Nows of each of 3 cars sent before it reads
-    /// any) loses no car's last Now: it sends each car's newest stored Now again, and the pages' streams end on it.
+    /// any, the last of the live values alone, then one sent again) loses no car's last Now: it sends each car's
+    /// newest Now again, and a page's stream, applying the deltas as the pages do, ends on it.
     #[tokio::test]
     async fn a_forwarding_that_falls_behind_loses_no_cars_last_now() {
         let dir = tempfile::tempdir().unwrap();
@@ -792,39 +803,84 @@ mod tests {
         let e = engine::Engine::new(db, store, engine::Options { event_capacity: 4, ..engine::Options::default() });
         let events = web::Events::new();
         let mut pages = events.subscribe();
-        let rx = e.subscribe();
+        // (one before the forwarding listens; the last round of the live values alone, then the same sent again)
+        let send = |car: model::CarId, at: u64, shown_only: bool, again: bool| {
+            let mut view = engine::query::now::shown_view(&e, car).unwrap();
+            view.at_ms = Some(at);
+            e.emit_for_tests(engine::Event::Now { car, now: Arc::new(view), shown_only, again, seq: 0 });
+        };
+        let rx = {
+            send(cars[0], 999, false, false);
+            e.subscribe()
+        };
         for round in 0..5u64 {
             for car in &cars {
-                let mut view = engine::query::now::shown_view(&e, *car).unwrap();
-                view.at_ms = Some(1_000 + round);
-                e.emit_for_tests(engine::Event::Now {
-                    car: *car,
-                    now: Box::new(view),
-                    shown_only: false,
-                    again: false,
-                    seq: 0,
-                });
+                send(*car, 1_000 + round, round == 4, false);
             }
         }
+        send(cars[1], 1_004, false, true);
         let latest: std::collections::HashMap<model::CarId, (u64, serde_json::Value)> =
-            e.latest_nows().into_iter().map(|(c, s, n)| (c, (s, serde_json::to_value(&*n).unwrap()))).collect();
+            e.latest_nows().0.into_iter().map(|(c, s, n)| (c, (s, serde_json::to_value(&*n).unwrap()))).collect();
         assert_eq!(latest.len(), cars.len());
         let task = tokio::spawn(forward_from(e.clone(), rx, events.clone(), Default::default()));
-        // each car's Nows as the pages would apply them: the whole one, or the delta over the last one
+        // each car's Nows as a page's stream applies them ([`web::Event::Now`]): the whole one first, and when the
+        // delta is on top of another than the one it has; else the delta merged over it
         let mut shown: std::collections::HashMap<model::CarId, (u64, serde_json::Value)> = Default::default();
-        while cars.iter().any(|c| shown.get(c).map(|(s, _)| *s) != Some(latest[c].0)) {
+        // (until each car's newest kept, or the one sent again after it, is in)
+        while cars.iter().any(|c| shown.get(c).is_none_or(|(s, _)| *s < latest[c].0)) {
             let ev = tokio::time::timeout(Duration::from_secs(60), pages.recv()).await.unwrap().unwrap();
-            if let web::Event::Now { car, whole, seq, .. } = &*ev {
-                shown.insert(*car, (*seq, (**whole).clone()));
+            let web::Event::Now { car, whole, delta, seq, base } = &*ev else { continue };
+            let sent = shown.get(car).map(|(s, _)| *s);
+            if sent.is_some_and(|s| s >= *seq) {
+                continue;
             }
+            let first = match (sent, base) {
+                (None, _) => true,
+                (Some(s), Some(b)) => s != *b,
+                (Some(_), None) => false,
+            };
+            let mut v = if first { (**whole).clone() } else { shown[car].1.clone() };
+            if !first {
+                merge(&mut v, delta);
+            }
+            shown.insert(*car, (*seq, v));
         }
         task.abort();
         for c in &cars {
-            assert_eq!(shown[c], latest[c], "car {c}'s last Now");
-            assert_eq!(shown[c].1["at_ms"], json!(1_004));
+            assert_eq!(no_nulls(&shown[c].1), no_nulls(&latest[c].1), "car {c}'s last Now");
+            assert_eq!(shown[c].1["at_ms"], json!(1_004), "the live values alone, the newest");
         }
         let (times, missed) = events.missed();
         assert!(times >= 1 && missed >= 1, "it fell behind: {times} {missed}");
+    }
+
+    /// A delta merged as the pages merge it (a `{ value, at_ms }` pair whole; null: none).
+    fn merge(to: &mut serde_json::Value, d: &serde_json::Value) {
+        match (to, d) {
+            (serde_json::Value::Object(t), serde_json::Value::Object(d))
+                if !(d.contains_key("value") && d.contains_key("at_ms")) =>
+            {
+                for (k, v) in d {
+                    match t.get_mut(k) {
+                        Some(x) if !v.is_null() => merge(x, v),
+                        _ => {
+                            t.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+            (t, d) => *t = d.clone(),
+        }
+    }
+
+    /// The object with its null fields left out (none and a field gone read the same on a page).
+    fn no_nulls(v: &serde_json::Value) -> serde_json::Value {
+        match v {
+            serde_json::Value::Object(m) => {
+                m.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), no_nulls(v))).collect()
+            }
+            v => v.clone(),
+        }
     }
 
     /// An engine run over a new data folder, its background work started.

@@ -1,14 +1,14 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
-//! The live stream sends, as it opens, the newest stored Now of each car the account sees (the engine's
-//! [`engine::Engine::latest_nows`]), whole, through the filter of the live ones: a page that reconnects has every
-//! car's values at once, and an account never gets a car it does not see. Made-up cars.
+//! The live stream sends, as it opens, the newest Now of each car the account sees (the engine's
+//! [`engine::Engine::latest_nows`]), whole, through the filter of the live ones, then a `nows` event: a page that
+//! reconnects has every car's values, and an account never gets a car it does not see. Made-up cars.
 
 use engine::Engine;
 use model::{Car, CarId};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use web::events::Event;
-use web::testkit::{Client, TestServer, read_until};
+use web::testkit::{ADMIN_PASSWORD, Client, TestServer, WATCH, read_until};
 
 fn made_up_car(name: &str) -> Car {
     Car {
@@ -33,8 +33,9 @@ struct Kit {
     _dir: tempfile::TempDir,
 }
 
-/// A server over an engine of three made-up cars, each one's stored Now read ([`Engine::seed_latest_nows`]).
-async fn kit() -> Kit {
+/// A server over an engine of three made-up cars, each one's stored Now read ([`Engine::seed_latest_nows`]) unless
+/// `seed` is false.
+async fn kit_with(seed: bool) -> Kit {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
@@ -44,40 +45,58 @@ async fn kit() -> Kit {
     let cars: Vec<CarId> = ["Blue", "Red", "Grey"].iter().map(|n| db.create_car(made_up_car(n)).unwrap().id).collect();
     let store = ingest::Store::new(data.join("can"), v);
     let engine = Engine::new(db, store, engine::Options::default());
-    let seeded = engine.seed_latest_nows().unwrap().join().unwrap();
-    assert_eq!(seeded, cars.len());
+    if seed {
+        let seeded = engine.seed_latest_nows().unwrap().join().unwrap();
+        assert_eq!(seeded, cars.len());
+    }
     let ids: std::collections::HashSet<CarId> = cars.iter().copied().collect();
     let e2 = engine.clone();
     let s = TestServer::start_with(move |bl| bl.cars(Arc::new(web::FixedCars(ids))).service(Arc::new(e2))).await;
     Kit { s, engine, cars, _dir: dir }
 }
 
-/// Opens the live stream as `c` and reads it until a marker sent after it opened came: what the stream sent first.
-async fn opened(k: &Kit, c: &Client) -> String {
+async fn kit() -> Kit {
+    kit_with(true).await
+}
+
+type Stream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
+
+/// Opens the live stream as `c`.
+async fn open(c: &Client) -> Stream {
     let cookie: Vec<String> = c.cookies.iter().map(|(a, b)| format!("{a}={b}")).collect();
     let cookie = cookie.join("; ");
-    let mut stream = c.open_stream("/api/v1/events", &[("Cookie", cookie.as_str())]).await;
-    // (sent again and again until read: the stream may not listen yet when the first goes)
-    let events = k.s.app.events.clone();
-    let marker = tokio::spawn(async move {
-        loop {
-            events.publish(Event::Notice {
-                notice: Arc::new(json!({ "code": "marker" })),
-                admins_only: false,
-                every_car: false,
-            });
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-    });
-    let text = read_until(&mut stream, "marker", 60_000).await;
-    marker.abort();
-    assert!(text.contains("marker"), "the stream did not come: {text}");
+    c.open_stream("/api/v1/events", &[("Cookie", cookie.as_str())]).await
+}
+
+/// Reads `s` on into `text` until `done(text)` (each read waits up to 60 s for more).
+async fn read_on(s: &mut Stream, text: &mut String, done: impl Fn(&str) -> bool) {
+    while !done(text) {
+        let more = read_until(s, "\n", 60_000).await;
+        assert!(!more.is_empty(), "the stream stopped: {text}");
+        text.push_str(&more);
+    }
+}
+
+/// Whether `text` holds the whole event that starts at the last `start` in it.
+fn whole_event(text: &str, start: &str) -> bool {
+    text.rfind(start).is_some_and(|i| text[i..].contains("\n\n"))
+}
+
+/// Reads the stream up to the end of its `nows` event: what it sent as it opened.
+async fn read_opening(s: &mut Stream) -> String {
+    let mut text = String::new();
+    read_on(s, &mut text, |t| whole_event(t, "event: nows")).await;
     text
 }
 
-/// The `now` frames read before the first marker: (car, now).
+/// Opens the live stream as `c` and reads it up to the end of its `nows` event.
+async fn opened(c: &Client) -> String {
+    read_opening(&mut open(c).await).await
+}
+
+/// The `now` frames before the `nows` event: (car, now).
 fn nows(text: &str) -> Vec<(String, Value)> {
-    let before = &text[..text.find("marker").unwrap()];
+    let before = &text[..text.find("event: nows").unwrap()];
     before
         .lines()
         .filter_map(|l| l.strip_prefix("data: "))
@@ -87,23 +106,42 @@ fn nows(text: &str) -> Vec<(String, Value)> {
         .collect()
 }
 
+/// The `nows` event's data.
+fn nows_end(text: &str) -> Value {
+    let after = &text[text.find("event: nows").unwrap()..];
+    let data = after.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
+    serde_json::from_str(data).unwrap()
+}
+
 /// The car's newest Now as the live path sends it whole (the forwarding's `serde_json::to_value`).
 fn whole_of(k: &Kit, car: CarId) -> Value {
-    let (_, _, now) = k.engine.latest_nows().into_iter().find(|(c, _, _)| *c == car).unwrap();
+    let (_, _, now) = k.engine.latest_nows().0.into_iter().find(|(c, _, _)| *c == car).unwrap();
     serde_json::to_value(&*now).unwrap()
 }
 
-/// An admin's stream, and the same opened again (a reconnect): each time every car's newest Now, whole, before
-/// anything else.
+/// An admin's stream, and the same opened again (a reconnect): each time every car's newest Now, whole, then
+/// `nows` saying every car's was there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_that_opens_or_reconnects_gets_every_cars_newest_now() {
     let k = kit().await;
     let admin = k.s.admin().await;
     for round in 0..2 {
-        let got = nows(&opened(&k, &admin).await);
+        let text = opened(&admin).await;
         let want: Vec<(String, Value)> = k.cars.iter().map(|c| (format!("c{c}"), whole_of(&k, *c))).collect();
-        assert_eq!(got, want, "round {round}");
+        assert_eq!(nows(&text), want, "round {round}");
+        assert_eq!(nows_end(&text), json!({ "complete": true }), "round {round}");
     }
+}
+
+/// Before the cars' stored Nows were read (a start), the stream says its Nows are not complete: a page reads `/now`
+/// for each car none came of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_opened_before_the_stored_nows_are_read_says_so() {
+    let k = kit_with(false).await;
+    let admin = k.s.admin().await;
+    let text = opened(&admin).await;
+    assert_eq!(nows(&text), vec![], "{text}");
+    assert_eq!(nows_end(&text), json!({ "complete": false }), "{text}");
 }
 
 /// An account that sees one car, and an admin of some cars: their own car's Now alone on (re)connect, the same as
@@ -116,7 +154,7 @@ async fn an_account_gets_only_its_own_cars_now_when_its_stream_opens() {
     let some = k.s.admin_of(&mut admin, &[k.cars[1]]).await;
     for (c, car, others) in [(&watch, k.cars[0], ["Red", "Grey"]), (&some, k.cars[1], ["Blue", "Grey"])] {
         for round in 0..2 {
-            let text = opened(&k, c).await;
+            let text = opened(c).await;
             assert_eq!(nows(&text), vec![(format!("c{car}"), whole_of(&k, car))], "round {round}: {text}");
             for other in k.cars.iter().filter(|o| **o != car) {
                 assert!(!text.contains(&format!("\"c{other}\"")), "another car's id: {text}");
@@ -128,6 +166,47 @@ async fn an_account_gets_only_its_own_cars_now_when_its_stream_opens() {
     }
 }
 
+/// A car given back to an account: its stream gets the car's newest Now (after the `fleet` `added`), not only with
+/// the car's next change; no other car's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_car_given_to_an_account_gets_its_newest_now_on_the_open_stream() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let watch = k.s.watch(&mut admin, &[k.cars[0]]).await;
+    let mut stream = open(&watch).await;
+    let first = read_opening(&mut stream).await;
+    assert_eq!(nows(&first), vec![(format!("c{}", k.cars[0]), whole_of(&k, k.cars[0]))], "{first}");
+    let list = admin.get("/api/v1/accounts").await.json();
+    let list = list["items"].as_array().unwrap().clone();
+    let id = list.iter().find(|a| a["name"] == WATCH).unwrap()["id"].as_str().unwrap().to_string();
+    let v = admin.get(&format!("/api/v1/accounts/{id}")).await.json()["version"].clone();
+    let cars = json!([format!("c{}", k.cars[0]), format!("c{}", k.cars[1])]);
+    let r = admin
+        .patch(
+            &format!("/api/v1/accounts/{id}"),
+            json!({ "version": v, "cars": cars, "confirm_password": ADMIN_PASSWORD }),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let mut text = String::new();
+    // (its `fleet` event, then its `now`)
+    read_on(&mut stream, &mut text, |t| {
+        t.find("event: fleet").is_some_and(|f| t[f..].contains("event: now")) && whole_event(t, "event: now")
+    })
+    .await;
+    let fleet = text.find("event: fleet").unwrap();
+    assert!(text[fleet..].contains(&format!("\"car\":\"c{}\",\"change\":\"added\"", k.cars[1])), "{text}");
+    let got: Vec<(String, Value)> = text[fleet..]
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .filter(|v| v["now"].is_object())
+        .map(|v| (v["car"].as_str().unwrap().to_string(), v["now"].clone()))
+        .collect();
+    assert_eq!(got, vec![(format!("c{}", k.cars[1]), whole_of(&k, k.cars[1]))], "{text}");
+    assert!(!text.contains(&format!("\"c{}\"", k.cars[2])), "another car: {text}");
+}
+
 /// A Now the stream already sent as it opened is not sent again when the live path passes it on, and a delta on top
 /// of another Now than the one sent goes whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -135,14 +214,9 @@ async fn a_delta_goes_only_on_top_of_the_now_the_stream_sent() {
     let k = kit().await;
     let admin = k.s.admin().await;
     let car = k.cars[0];
-    let text = opened(&k, &admin).await;
-    assert_eq!(nows(&text).len(), k.cars.len(), "{text}");
-    // (a stream of its own: the one above ended with its marker)
-    let cookie: Vec<String> = admin.cookies.iter().map(|(a, b)| format!("{a}={b}")).collect();
-    let cookie = cookie.join("; ");
-    let mut stream = admin.open_stream("/api/v1/events", &[("Cookie", cookie.as_str())]).await;
-    let first = read_until(&mut stream, &format!("\"car\":\"c{}\"", k.cars[2]), 60_000).await;
-    assert_eq!(nows(&format!("{first}marker")).len(), k.cars.len(), "{first}");
+    let mut stream = open(&admin).await;
+    let first = read_opening(&mut stream).await;
+    assert_eq!(nows(&first).len(), k.cars.len(), "{first}");
     let events = k.s.app.events.clone();
     let whole = Arc::new(json!({ "state": "parked", "soc_pct": { "value": 50.5, "at_ms": 1 } }));
     let delta = Arc::new(json!({ "soc_pct": { "value": 50.5, "at_ms": 1 } }));

@@ -1865,7 +1865,7 @@ fn nows(rx: &mut tokio::sync::broadcast::Receiver<engine::Event>) -> Vec<query::
     let mut out = Vec::new();
     while let Ok(e) = rx.try_recv() {
         if let engine::Event::Now { now, .. } = e {
-            out.push(*now);
+            out.push((*now).clone());
         }
     }
     out

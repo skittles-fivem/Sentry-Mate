@@ -108,7 +108,7 @@ fn a_now_of_the_live_values_alone_is_no_stored_now_for_mqtt() {
     rt().block_on(async {
         let k = kit();
         let car = api_car(&k, "XP7YGCEK0RC");
-        let now = Box::new(engine::query::now::now_view(&k.engine, car).unwrap());
+        let now = std::sync::Arc::new(engine::query::now::now_view(&k.engine, car).unwrap());
         // (MQTT publishes the car's stored Now again for what `stored_now_of` names, and nothing else)
         assert_eq!(
             Event::Now { car, now: now.clone(), shown_only: false, again: false, seq: 0 }.stored_now_of(),
@@ -131,7 +131,7 @@ fn pushes_of(
     while let Ok(ev) = rx.try_recv() {
         if let Event::Now { car: c, now, shown_only: true, .. } = ev {
             assert_eq!(c, car, "a car not opted in gets no Now of live values");
-            out.push((began.elapsed().as_millis(), now.live.map_or("none", |l| l.state)));
+            out.push((began.elapsed().as_millis(), now.live.as_ref().map_or("none", |l| l.state)));
         }
     }
 }
@@ -150,7 +150,7 @@ fn stamped_pushes(
         loop {
             let seen = match rx.recv().await {
                 Ok(Event::Now { car: c, now, shown_only: true, .. }) if c == car => {
-                    now.live.map_or("none", |l| l.state)
+                    now.live.as_ref().map_or("none", |l| l.state)
                 }
                 Ok(Event::Now { shown_only: true, .. }) => "other car",
                 Ok(_) => continue,
