@@ -607,7 +607,7 @@ async fn on_a_moved_server_nothing_that_runs_by_itself_writes() {
     // worked out from the day's logs, are gone: a Now built now decodes the day again and writes its record)
     {
         let store = Store::new(can_dir(&data), v.clone());
-        let mut run = site::EngineRun::open(&data, v.clone(), store, None, true).unwrap();
+        let mut run = site::EngineRun::open(&data, v.clone(), store, None, site::Folder::Own).unwrap();
         let t = Instant::now();
         loop {
             let s = run.engine.stats();
@@ -634,7 +634,7 @@ async fn on_a_moved_server_nothing_that_runs_by_itself_writes() {
         .unwrap()
         .unwrap();
     let store = Store::new(can_dir(&data), v.clone());
-    let engine = site::EngineRun::open(&data, v.clone(), store, None, false).unwrap();
+    let engine = site::EngineRun::open(&data, v.clone(), store, None, site::Folder::MovedAway).unwrap();
     let app = site::web_state(
         &data,
         &keys,
@@ -671,10 +671,10 @@ async fn on_a_moved_server_nothing_that_runs_by_itself_writes() {
     ] {
         tokio::time::timeout(Duration::from_secs(10), t).await.expect("it ends at once").unwrap();
     }
-    // the reading of the stored Nows, waited for to its end (the forwarding starts one of its own as the server does)
-    let forward = site::forward(&engine.engine, app.events.clone());
-    let e = engine.engine.clone();
-    let read = tokio::task::spawn_blocking(move || e.seed_latest_nows().unwrap().join().unwrap()).await.unwrap();
+    // the forwarding's own reading of the stored Nows (it starts one as the server's does), waited for to its end
+    let mut forward = site::forward(&engine.engine, app.events.clone());
+    let seed = forward.take_seed().expect("the forwarding read the stored Nows");
+    let read = tokio::task::spawn_blocking(move || seed.join().unwrap()).await.unwrap();
     assert_eq!(read, 0, "a moved server read its cars' stored Nows");
     assert!(forward.finish(Duration::from_secs(10)).await, "the forwarding finished");
     assert!(engine.engine.latest_nows().0.is_empty(), "no Now made on a moved server");

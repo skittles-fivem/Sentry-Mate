@@ -2200,7 +2200,8 @@ async fn start(
     let engine_tokens =
         Arc::new(Tokens::open(tokens_file(data), v.clone()).await?.with_contacts(tokens.contacts().clone()));
     let (d, v2, s2) = (data.to_path_buf(), v.clone(), store.clone());
-    let engine = tokio::task::spawn_blocking(move || site::EngineRun::open(&d, v2, s2, Some(engine_tokens), serving))
+    let folder = if offer.is_moved() { site::Folder::MovedAway } else { site::Folder::Own };
+    let engine = tokio::task::spawn_blocking(move || site::EngineRun::open(&d, v2, s2, Some(engine_tokens), folder))
         .await?
         .map_err(|e| e as Box<dyn std::error::Error>)?;
     let judge = Judge::new(store.clone()).on_judged(engine.engine.listener());

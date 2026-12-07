@@ -36,16 +36,26 @@ pub struct EngineRun {
     fail_stop_thread: bool,
 }
 
+/// Whose the data folder an engine is opened over is ([`EngineRun::open`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Folder {
+    /// This server's own: the engine's background work starts.
+    Own,
+    /// Moved away to another server (`moving::old::is_moved`): nothing writes there, so the engine is never started
+    /// and nothing of its own builds a car's Now ([`engine::Engine::set_moved_away`]).
+    MovedAway,
+}
+
 impl EngineRun {
     /// An engine over the db in `data` and the logs in `store`, knowing the upload tokens (`tokens`: their car names
-    /// and the car each was made for tell a new car's logger from the only car's). `run`: start its background work
-    /// (not on a server whose data moved away: nothing writes there).
+    /// and the car each was made for tell a new car's logger from the only car's). Its background work starts unless
+    /// `folder` moved away ([`Folder::MovedAway`]: nothing writes there).
     pub fn open(
         data: &Path,
         v: Arc<Vault>,
         store: ingest::Store,
         tokens: Option<Arc<ingest::Tokens>>,
-        run: bool,
+        folder: Folder,
     ) -> Result<EngineRun, Fail> {
         let db = db::Db::open(data, v.clone(), db::Options::default())?;
         let mut opts = engine::Options::default();
@@ -65,7 +75,7 @@ impl EngineRun {
         if let Some(t) = tokens {
             engine.set_tokens(t);
         }
-        if !run {
+        if folder == Folder::MovedAway {
             // (nothing of its own builds a car's Now either: a Now built brings the car's build up to date, decoding
             // a day whose logs changed and writing its record)
             engine.set_moved_away();
@@ -547,9 +557,19 @@ pub struct Forward {
     /// Told: what the engine sent so far is passed on, and the forwarding ends.
     finish: Arc<tokio::sync::Notify>,
     events: web::Events,
+    /// (tests: the reading of the stored Nows it started, [`Forward::take_seed`])
+    #[cfg(test)]
+    seed: Option<std::thread::JoinHandle<usize>>,
 }
 
 impl Forward {
+    /// (tests) The reading of the stored Nows this forwarding started ([`engine::Engine::seed_latest_nows`]), to wait
+    /// for its end; `None` once taken, or when it did not start.
+    #[cfg(test)]
+    pub(crate) fn take_seed(&mut self) -> Option<std::thread::JoinHandle<usize>> {
+        self.seed.take()
+    }
+
     /// Passes on what the engine sent so far (and, fallen behind on it, each car's newest Now again), then ends;
     /// waits at most `wait` for that, and for the open streams to take it ([`web::Events::read_by_all`]): a stop's
     /// last step before the web port closes, once the engine's work that sends a car's Now ended
@@ -583,12 +603,22 @@ type Forwarded = std::collections::HashMap<model::CarId, (u64, serde_json::Value
 /// streams that open ([`engine::Engine::seed_latest_nows`], in the background).
 pub fn forward(engine: &engine::Engine, events: web::Events) -> Forward {
     let rx = engine.subscribe();
-    if let Err(e) = engine.seed_latest_nows() {
-        tracing::warn!("the cars' stored Nows for the live stream: not read: {e}");
-    }
+    let seed = engine
+        .seed_latest_nows()
+        .inspect_err(|e| tracing::warn!("the cars' stored Nows for the live stream: not read: {e}"))
+        .ok();
+    // (it ends by itself: not waited for)
+    #[cfg(not(test))]
+    drop(seed);
     let finish = Arc::new(tokio::sync::Notify::new());
     let handle = tokio::spawn(forward_from(engine.clone(), rx, events.clone(), finish.clone()));
-    Forward { handle, finish, events }
+    Forward {
+        handle,
+        finish,
+        events,
+        #[cfg(test)]
+        seed,
+    }
 }
 
 /// The forwarding itself ([`forward`]); told `finish`, it passes on what was sent so far and ends.
@@ -981,7 +1011,7 @@ mod tests {
         let (v, _) = Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
         let v = Arc::new(v);
         let store = ingest::Store::new(data.join("can"), v.clone());
-        EngineRun::open(&data, v, store, None, true).unwrap()
+        EngineRun::open(&data, v, store, None, Folder::Own).unwrap()
     }
 
     /// Waits until the engine's own threads that write the data folder ended (the start's warm pass among them, which
@@ -1040,7 +1070,8 @@ mod tests {
         let v = Arc::new(v);
         let tokens = Arc::new(ingest::Tokens::open(data.join("tokens.json"), v.clone()).await.unwrap());
         let store = ingest::Store::new(data.join("can"), v.clone());
-        let run = EngineRun::open(&data, v.clone(), store, Some(tokens.clone()), false).unwrap();
+        // (no background work of the engine's, as on a server whose data moved away: only the stop's save counts)
+        let run = EngineRun::open(&data, v.clone(), store, Some(tokens.clone()), Folder::MovedAway).unwrap();
         let app = web_state(
             &data,
             &keys,
