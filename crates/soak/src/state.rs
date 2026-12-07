@@ -143,19 +143,22 @@ pub struct Stall {
     pub capture_delay_ms: Option<u64>,
     pub captures: u32,
     pub last_capture_ms: u64,
-    /// What ended it: `stream` (a `now` on the live stream), `rest_sweep` (a REST Now of the sweep as the stream
-    /// opened) or `page_draw` (a draw of the page). `None`: still open.
+    /// What ended it: `stream` (a `now` on the live stream), `stream_opening` (one of the `now` events the stream sent
+    /// as it opened, before its `nows` event), `rest_sweep` (a REST Now of the sweep as the stream opened) or
+    /// `page_draw` (a draw of the page). `None`: still open.
     pub ended_by: Option<&'static str>,
     /// When the server took the log whose showing ended it (`None`: not known taken).
     pub taken_ms: Option<u64>,
 }
 
 /// How a stall in a restart's window ended ([`Stall::restart_end`]): the REST sweep as the stream opened again read
-/// the Now, the server's start handed the log the stop left back to its car and the stream carried its Now (a lane
+/// the Now, the stream opened again sent it among the cars' newest Nows before its `nows` event (`stream_opening`),
+/// the server's start handed the log the stop left back to its car and the stream carried its Now later (a lane
 /// re-queue: the log was taken before the server listened again), the stream carried a Now of a log the server
 /// took once it was back, the old process's stream carried it before the server went down (it ended before the server
 /// listened again), or a page drew it.
-pub const RESTART_ENDS: [&str; 5] = ["rest_sweep", "lane_requeue", "stream", "stream_before_down", "page_draw"];
+pub const RESTART_ENDS: [&str; 6] =
+    ["rest_sweep", "stream_opening", "lane_requeue", "stream", "stream_before_down", "page_draw"];
 
 /// When a restart excuses a stall (or a gap), set once at the start.
 #[derive(Debug, Clone, Copy)]
@@ -302,6 +305,7 @@ impl Stall {
             "rest_sweep" => "rest_sweep",
             "page_draw" => "page_draw",
             _ if end < back => "stream_before_down",
+            "stream_opening" => "stream_opening",
             _ if self.taken_ms.is_some_and(|t| t < back) => "lane_requeue",
             _ => "stream",
         };
@@ -370,8 +374,9 @@ impl Sweep {
 }
 
 /// How the live stream's opening (again) brought each car's Now ([`crate::watch::events`]): the server's opening
-/// `now` events up to its `nows` event, then a REST read only of the cars not among them (`nows_complete`), or the
-/// REST sweep of every car (`sweep`: the `nows` said not complete, or none came in time).
+/// `now` events up to its `nows` event, then a REST read only of the cars not among them (`nows_complete`, or
+/// `nows_incomplete` when the `nows` said not complete), or the REST sweep of every car (`sweep`: no `nows` came in
+/// time).
 #[derive(Debug, Clone, Default)]
 pub struct Reopen {
     pub opened_ms: u64,
@@ -379,11 +384,11 @@ pub struct Reopen {
     pub opening_nows: u64,
     /// When the `nows` event came (`None`: none in time).
     pub nows_ms: Option<u64>,
-    /// `nows_complete` or `sweep`; empty while it waits for the `nows` event.
+    /// `nows_complete`, `nows_incomplete` or `sweep`; empty while it waits for the `nows` event.
     pub how: &'static str,
-    /// For a sweep: `nows_incomplete` or `no_nows`.
+    /// For a sweep: `no_nows`.
     pub why: &'static str,
-    /// The cars read over REST ([`Reopen::sweep`]): all of them for a sweep, those not received for `nows_complete`.
+    /// The cars read over REST ([`Reopen::sweep`]): all of them for a sweep, those not received with a `nows`.
     pub rest_cars: usize,
     /// The REST reads' sweep ([`Shared::sweeps`]), when any went out.
     pub sweep: Option<usize>,
@@ -417,9 +422,11 @@ pub fn reopens_json(reopens: &[Reopen]) -> Value {
         json!({ "p50": crate::util::quantile(&mut t, 0.5), "max": t.iter().max() })
     };
     json!({
-        "nows_complete": n("nows_complete"), "sweep": n("sweep"),
+        "nows_complete": n("nows_complete"), "nows_incomplete": n("nows_incomplete"), "sweep": n("sweep"),
         "cut_off": reopens.iter().filter(|r| r.ended_ms.is_none()).count(),
-        "took_ms": { "nows_complete": took("nows_complete"), "sweep": took("sweep") },
+        "took_ms": {
+            "nows_complete": took("nows_complete"), "nows_incomplete": took("nows_incomplete"), "sweep": took("sweep"),
+        },
         "each": reopens.iter().map(Reopen::json).collect::<Vec<_>>(),
     })
 }
@@ -712,8 +719,8 @@ impl Shared {
         self.shown_by(car, smo_at, at_ms, "stream");
     }
 
-    /// [`Shared::shown`], by a `now` that came `by` (`stream`, or `rest_sweep`: a REST read of the sweep): a stall it
-    /// ends says so. Whether it ended one.
+    /// [`Shared::shown`], by a `now` that came `by` (`stream`, `stream_opening`: one the stream sent as it opened, or
+    /// `rest_sweep`: a REST read of the sweep): a stall it ends says so. Whether it ended one.
     pub fn shown_by(&mut self, car: &str, smo_at: u64, at_ms: Option<u64>, by: &'static str) -> bool {
         let now = now_ms();
         let Some(t) = self.cars.get_mut(car) else { return false };
@@ -1503,6 +1510,10 @@ mod tests {
         assert_eq!(ended("stream", Some(97_000)).restart_end(&r, &rules), Some((0, "lane_requeue")));
         // taken once the server was back (sent again): the stream
         assert_eq!(ended("stream", Some(102_000)).restart_end(&r, &rules), Some((0, "stream")));
+        // the stream opened again sent it among its opening Nows: its own label, never a lane re-queue
+        assert_eq!(ended("stream_opening", Some(97_000)).restart_end(&r, &rules), Some((0, "stream_opening")));
+        let opening_before = Stall { ended_by: Some("stream_opening"), ..stall(96_000, Some(100_500)) };
+        assert_eq!(opening_before.restart_end(&r, &rules), Some((0, "stream_before_down")));
         assert_eq!(ended("stream", None).restart_end(&r, &rules), Some((0, "stream")));
         assert_eq!(ended("page_draw", Some(97_000)).restart_end(&r, &rules), Some((0, "page_draw")));
         // ended on the old process's stream before the server listened again: not a lane re-queue
@@ -1518,9 +1529,15 @@ mod tests {
         assert_eq!(edge.restart_end(&r, &rules), Some((0, "stream")));
         assert_eq!(stall(96_000, None).restart_end(&r, &rules), None);
         // counted by label for the summary, every label there
-        let stalls = [ended("rest_sweep", None), ended("stream", Some(97_000)), ended("stream", Some(97_500))];
+        let stalls = [
+            ended("rest_sweep", None),
+            ended("stream", Some(97_000)),
+            ended("stream", Some(97_500)),
+            ended("stream_opening", Some(97_000)),
+        ];
         let got = restart_ends(&stalls, &r, &rules);
         assert_eq!(got.get("lane_requeue"), Some(&2));
+        assert_eq!(got.get("stream_opening"), Some(&1));
         assert_eq!(got.get("rest_sweep"), Some(&1));
         assert_eq!(got.get("stream"), Some(&0));
         assert_eq!(got.get("stream_before_down"), Some(&0));

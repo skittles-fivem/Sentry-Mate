@@ -236,10 +236,11 @@ its own page), then:
   years of made-up TeslaMate history and TeslaFi months imported into a car, Sentry Six Manager CAN exports imported,
   the storage compacted, the heavy reads; and the server is restarted now and then (SIGTERM or SIGKILL);
 - it reads `/api/v1/events` as the Overview page does, and as the page does each time that stream opens (again,
-  after a restart say) it waits up to 10 s for the stream's opening `now` events and its `nows` event: when `nows`
-  says `complete`, it reads `GET /api/v1/cars/{car}/now` only of the cars the stream sent no `now` of; when it says
-  not complete, or none came in time, it reads every car's once, 8 at a time (such a stream sends a car's Now only
-  with the car's next change; `report.json`'s `stream.rest_nows`). A log is shown once a `now` of its car, on
+  after a restart say) it waits up to 10 s for the stream's opening `now` events and its `nows` event: once `nows`
+  came, complete or not, it reads `GET /api/v1/cars/{car}/now` only of the cars the stream sent no `now` of, as the
+  page reads no more (a car whose opening Now is stale stays stalled, as it stays on the page; a stream not complete
+  still sends the Nows it has as it opens, and a car it had none of gets its Now only with the car's next change);
+  when none came in time, it reads every car's once, 8 at a time (`report.json`'s `stream.rest_nows`). A log is shown once a `now` of its car, on
   the stream or from that read, brings values from the car with an `at_ms` at its newest sample: values new against
   the Now the stream had (the one before, for a stream opened again), never the Now's whole newest time, which can be
   a log's before (a log due later whose values are older), and each `now` by its own values, even ones older than a
@@ -381,11 +382,13 @@ Short legs (15 minutes, say) are judged by their own length:
 
 Restarts and the bench are reported more closely:
 
-- **What ended a stall.** Each stall records what ended it (`ended_by`: `stream`, `rest_sweep` or `page_draw`) and when
+- **What ended a stall.** Each stall records what ended it (`ended_by`: `stream`, `stream_opening`, `rest_sweep` or
+  `page_draw`) and when
   the server took the log that did (`taken_ms`); a stall that ended in a restart's window (from its start until the
   grace after the server listened again) is labelled by it (`restart_window`, `ended_in_restart_window_by`):
-  `rest_sweep` (the REST sweep as the stream opened again read the Now), `lane_requeue` (the log was taken before the
-  server listened again and its Now came on the stream: the start handed back the log the stop left), `stream` (a log
+  `rest_sweep` (the REST sweep as the stream opened again read the Now), `stream_opening` (one of the Nows the stream
+  sent as it opened again, before its `nows` event), `lane_requeue` (the log was taken before the server listened
+  again and its Now came on the stream later: the start handed back the log the stop left), `stream` (a log
   taken once the server was back), `stream_before_down` (the old process's stream, before the server listened again)
   or `page_draw`. A stall that ran on past the window is not labelled (the check of the car's next log grades it).
   `summary.restart_stalls_ended_by` counts each.
@@ -394,9 +397,10 @@ Restarts and the bench are reported more closely:
   `cars`, `reads`, `errors`, `stalls_ended`, `after_restart` and the time per read (`read_ms`: `mean`, `p50`, `p99`,
   `max`).
 - **How each reopen recovered.** `report.json`'s `stream_reopens` counts the stream's openings that recovered by
-  `nows_complete` (the opening `now` events, then REST reads only of the cars not among them) and by `sweep` (every
-  car read: `why` is `nows_incomplete` or `no_nows`), those `cut_off` before every car's Now was in, and their
-  `took_ms` (`p50`, `max`: from the opening to the last Now in); `each` lists every opening with `opening_nows`,
+  `nows_complete` and `nows_incomplete` (the opening `now` events, then REST reads only of the cars not among them;
+  the `nows` event said complete or not) and by `sweep` (no `nows` in time, every car read: `why` is `no_nows`),
+  those `cut_off` before every car's Now was in, and their `took_ms` (`p50`, `max`: from the opening to the last Now
+  in, per way); `each` lists every opening with `opening_nows`,
   `nows_after_ms`, `rest_cars`, `rest_sweep` (its index in `rest_sweeps`, null when nothing was read) and `took_ms`.
 - **The server process.** A record of the server's health names the process it came from: each stall capture's
   `server` (`process_started_ms`, `uptime_ms` from this run's spawn of it, the server's own `server_uptime_ms`,

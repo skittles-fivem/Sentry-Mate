@@ -123,8 +123,9 @@ pub fn fresh_smo(base: &Value, now: &Value) -> u64 {
 
 /// A `now` of `car` on the live stream (`now`: the event's, its first of the stream whole, then deltas): merged into
 /// the car's Now as the page does, and shown by the values it brought ([`fresh_smo`]: new against the stream's Now,
-/// or the stream's before for its first).
-pub fn stream_now(sh: &mut crate::state::Shared, car: &str, now: &Value) {
+/// or the stream's before for its first). `by`: `stream`, or `stream_opening` for one the stream sent as it opened
+/// (before its `nows` event), a stall it ends labelled so ([`crate::state::Stall::restart_end`]).
+pub fn stream_now(sh: &mut crate::state::Shared, car: &str, now: &Value, by: &'static str) {
     let Some(t) = sh.cars.get_mut(car) else { return };
     let smo = if t.now_doc.is_null() {
         let smo = fresh_smo(&t.prev_doc, now);
@@ -140,7 +141,7 @@ pub fn stream_now(sh: &mut crate::state::Shared, car: &str, now: &Value) {
         t.smo_last_ms = smo;
     }
     let at = t.now_doc["at_ms"].as_u64();
-    sh.shown_by(car, smo, at, "stream");
+    sh.shown_by(car, smo, at, by);
 }
 
 pub async fn events(web: Arc<Web>, s: S, mut stop: Stop) {
@@ -174,8 +175,8 @@ pub async fn events(web: Arc<Web>, s: S, mut stop: Stop) {
             }
             sh.reopen_begin()
         });
-        // as the page does: the stream opens with each car's newest Now, then a `nows` event; complete, only the cars
-        // not among them are read over REST, else (or with no `nows` in time) each car's ([`after_opening`])
+        // as the page does: the stream opens with each car's newest Now, then a `nows` event; only the cars not among
+        // them are read over REST, complete or not, and each car's only with no `nows` in time ([`after_opening`])
         let mut opening = Some(Opening { cars: BTreeSet::new(), until: tokio::time::Instant::now() + NOWS_WAIT });
         let mut rest: Option<tokio::task::JoinHandle<()>> = None;
         let why = loop {
@@ -216,11 +217,14 @@ pub async fn events(web: Arc<Web>, s: S, mut stop: Stop) {
                             sh.delivered(sent, now);
                         }
                         let Some(car) = j["car"].as_str() else { return };
-                        if let Some(o) = &mut opening {
+                        let by = if let Some(o) = &mut opening {
                             o.cars.insert(car.to_string());
                             sh.reopen_now(reopen);
-                        }
-                        stream_now(sh, car, &j["now"]);
+                            "stream_opening"
+                        } else {
+                            "stream"
+                        };
+                        stream_now(sh, car, &j["now"], by);
                     });
                     // (a later `nows`, none is sent but as a stream opens, changes nothing)
                     if name == "nows"
@@ -259,18 +263,20 @@ struct Opening {
     until: tokio::time::Instant,
 }
 
-/// How a stream that opened brings each of `cars`' Now, as the Overview decides it, after its `nows` event said
-/// `complete` (`None`: none came within [`NOWS_WAIT`]) and it sent a `now` of each of `received`: how
-/// (`nows_complete`, `sweep`), why (a sweep's: `nows_incomplete`, `no_nows`), and the cars to read over REST (for
-/// `nows_complete` only those not received; else every car).
+/// How a stream that opened brings each of `cars`' Now, as the Overview decides it (ui/shared/live.js, `settle`),
+/// after its `nows` event said `complete` (`None`: none came within [`NOWS_WAIT`]) and it sent a `now` of each of
+/// `received`: how (`nows_complete`, `nows_incomplete`, `sweep`), why (a sweep's: `no_nows`), and the cars to read
+/// over REST (with a `nows` event, complete or not, only those not received, as the page reads no more: a car whose
+/// opening Now is stale stays stalled here as it stays on the page; with none, every car).
 pub(crate) fn after_opening(
     complete: Option<bool>,
     cars: Vec<String>,
     received: &BTreeSet<String>,
 ) -> (&'static str, &'static str, Vec<String>) {
+    let not_received = || cars.iter().filter(|c| !received.contains(*c)).cloned().collect();
     match complete {
-        Some(true) => ("nows_complete", "", cars.into_iter().filter(|c| !received.contains(c)).collect()),
-        Some(false) => ("sweep", "nows_incomplete", cars),
+        Some(true) => ("nows_complete", "", not_received()),
+        Some(false) => ("nows_incomplete", "", not_received()),
         None => ("sweep", "no_nows", cars),
     }
 }
@@ -307,9 +313,10 @@ fn recover(
 }
 
 /// Reads each of `cars`' Now over REST (`GET /cars/{car}/now`) as the live stream opened (again), as the Overview
-/// does when its stream reconnects ([`after_opening`]), and shows what it carries ([`rest_now_shown`]): a stream whose
-/// `nows` did not come complete sends a car's Now only with the car's next change, so a log the server showed while
-/// the stream was down (a restart) is shown by this read, not by the car's next log. Recorded as sweep `sweep`.
+/// does when its stream reconnects ([`after_opening`]), and shows what it carries ([`rest_now_shown`]): a car the
+/// stream sent no Now of as it opened (the server had none of it yet, or no `nows` came) gets its Now from the stream
+/// only with the car's next change, so a log the server showed while the stream was down (a restart) is shown by this
+/// read, not by the car's next log. Recorded as sweep `sweep`.
 async fn rest_nows(web: Arc<Web>, s: S, cars: Vec<String>, sweep: usize) {
     let slots = Arc::new(tokio::sync::Semaphore::new(REST_NOWS_AT_ONCE));
     let mut reads = tokio::task::JoinSet::new();
@@ -1342,8 +1349,10 @@ mod tests {
         // complete and every car received: no REST read at all
         let all: BTreeSet<String> = cars().into_iter().collect();
         assert_eq!(after_opening(Some(true), cars(), &all), ("nows_complete", "", Vec::new()));
-        // not complete, or none in time: today's sweep of every car, whatever came
-        assert_eq!(after_opening(Some(false), cars(), &all), ("sweep", "nows_incomplete", cars()));
+        // not complete: as the page, only the car the stream sent none of (none when every car came)
+        assert_eq!(after_opening(Some(false), cars(), &got), ("nows_incomplete", "", vec!["c2".to_string()]));
+        assert_eq!(after_opening(Some(false), cars(), &all), ("nows_incomplete", "", Vec::new()));
+        // none in time: the sweep of every car, whatever came
         assert_eq!(after_opening(None, cars(), &got), ("sweep", "no_nows", cars()));
         // a car the stream sent that the soak does not measure changes nothing
         let other: BTreeSet<String> = ["c9".to_string()].into();
@@ -1371,8 +1380,8 @@ mod tests {
         let j = with(&s, |sh| crate::state::reopens_json(&sh.reopens));
         assert!(with(&s, |sh| sh.sweeps.is_empty()), "no REST read went out");
         assert_eq!(
-            (j["nows_complete"].clone(), j["sweep"].clone(), j["cut_off"].clone()),
-            (json!(1), json!(0), json!(0))
+            (j["nows_complete"].clone(), j["nows_incomplete"].clone(), j["sweep"].clone(), j["cut_off"].clone()),
+            (json!(1), json!(0), json!(0), json!(0))
         );
         let r = &j["each"][0];
         assert_eq!((r["how"].clone(), r["why"].clone()), (json!("nows_complete"), Value::Null));
@@ -1386,8 +1395,8 @@ mod tests {
         recover(&web, &s, k, None, &BTreeSet::new()).await.unwrap();
         let j = with(&s, |sh| crate::state::reopens_json(&sh.reopens));
         assert_eq!(
-            (j["nows_complete"].clone(), j["sweep"].clone(), j["cut_off"].clone()),
-            (json!(1), json!(1), json!(0))
+            (j["nows_complete"].clone(), j["nows_incomplete"].clone(), j["sweep"].clone(), j["cut_off"].clone()),
+            (json!(1), json!(0), json!(1), json!(0))
         );
         let r = &j["each"][1];
         assert_eq!((r["how"].clone(), r["why"].clone()), (json!("sweep"), json!("no_nows")));
@@ -1402,6 +1411,67 @@ mod tests {
         with(&s, |sh| sh.reopen_begin());
         let j = with(&s, |sh| crate::state::reopens_json(&sh.reopens));
         assert_eq!((j["cut_off"].clone(), j["each"][2]["how"].clone()), (json!(1), Value::Null));
+    }
+
+    /// A car whose opening `now` brings nothing new (a stale Now, a later one's send lost) is not read over REST once
+    /// `nows` came, complete or not, as the page reads nothing then: its stall stays open, the lost Now shows.
+    #[tokio::test]
+    async fn a_car_whose_opening_now_is_stale_is_not_read_over_rest_and_stays_stalled() {
+        for complete in [true, false] {
+            let s: S = Arc::new(Mutex::new(crate::state::Shared::default()));
+            let due = now_ms() - 60_000;
+            with(&s, |sh| {
+                sh.cars.insert("c1".into(), crate::state::CarTrack { id: "c1".into(), ..Default::default() });
+                sh.mark("c1", due - 2_000, due, "log-a".into());
+                sh.stalls.push(crate::state::Stall {
+                    n: 0,
+                    car: "c1".into(),
+                    kind: "data",
+                    what: "log-a".into(),
+                    target_ms: due - 2_000,
+                    due_ms: due,
+                    accepted_ms: None,
+                    detected_ms: due + 5_000,
+                    ended_ms: None,
+                    chaos_running: Vec::new(),
+                    full_rebuild: String::new(),
+                    report: String::new(),
+                    verdict: String::new(),
+                    held_by: String::new(),
+                    capture_delay_ms: None,
+                    captures: 0,
+                    last_capture_ms: 0,
+                    ended_by: None,
+                    taken_ms: None,
+                });
+                let t = sh.cars.get_mut("c1").unwrap();
+                t.open_stall = Some(0);
+                t.marks[0].stall = Some(0);
+            });
+            let (tls, _pin) = crate::http::client().unwrap();
+            let web = Arc::new(Web::new(tls, 1, "made-up-admin", "made-up-password", 1000.0));
+            let i = with(&s, |sh| sh.reopen_begin());
+            // the opening Now: its values older than the log's
+            with(&s, |sh| {
+                sh.reopen_now(i);
+                stream_now(
+                    sh,
+                    "c1",
+                    &json!({ "at_ms": due - 30_000, "pack_v": v(due - 30_000, "smo") }),
+                    "stream_opening",
+                );
+            });
+            let got: BTreeSet<String> = ["c1".to_string()].into();
+            recover(&web, &s, i, Some(complete), &got).await.unwrap();
+            with(&s, |sh| {
+                assert!(sh.sweeps.is_empty(), "no REST read went out ({complete})");
+                assert_eq!(sh.cars["c1"].marks.len(), 1, "the log still unshown ({complete})");
+                assert_eq!(sh.stalls[0].ended_by, None, "the stall stays open ({complete})");
+                let j = crate::state::reopens_json(&sh.reopens);
+                let how = if complete { "nows_complete" } else { "nows_incomplete" };
+                assert_eq!((j["each"][0]["how"].clone(), j["each"][0]["rest_cars"].clone()), (json!(how), json!(0)));
+            });
+        }
     }
 
     #[test]
@@ -1431,17 +1501,22 @@ mod tests {
         let mut sh = crate::state::Shared::default();
         sh.cars.insert("c1".into(), crate::state::CarTrack { id: "c1".into(), ..Default::default() });
         // the stream's first `now` of the car: its Now whole, newest SMO time 40 000
-        stream_now(&mut sh, "c1", &json!({ "at_ms": 41_000, "speed": v(40_000, "smo"), "pack_v": v(30_000, "smo") }));
+        stream_now(
+            &mut sh,
+            "c1",
+            &json!({ "at_ms": 41_000, "speed": v(40_000, "smo"), "pack_v": v(30_000, "smo") }),
+            "stream",
+        );
         assert_eq!((sh.cars["c1"].smo_last_ms, sh.cars["c1"].sse_at_ms), (40_000, 41_000));
         // a log due after it whose values are older
         sh.mark("c1", 38_000, now_ms() - 10_000, "log-b".into());
         // API data alone: the Now still at 40 000, nothing of the log in it
-        stream_now(&mut sh, "c1", &json!({ "at_ms": 46_000, "soc_pct": v(46_000, "teslamate_local") }));
-        stream_now(&mut sh, "c1", &json!({ "at_ms": 47_000 }));
+        stream_now(&mut sh, "c1", &json!({ "at_ms": 46_000, "soc_pct": v(46_000, "teslamate_local") }), "stream");
+        stream_now(&mut sh, "c1", &json!({ "at_ms": 47_000 }), "stream");
         assert_eq!(sh.cars["c1"].marks.len(), 1, "a now that brought nothing from the car showed the log");
         assert_eq!(sh.cars["c1"].smo_last_ms, 40_000);
         // the log's values, older than the newest the Now has: shown
-        stream_now(&mut sh, "c1", &json!({ "at_ms": 48_000, "pack_v": v(39_151, "smo") }));
+        stream_now(&mut sh, "c1", &json!({ "at_ms": 48_000, "pack_v": v(39_151, "smo") }), "stream");
         let t = &sh.cars["c1"];
         assert!(t.marks.is_empty() && t.shown == 1);
         assert_eq!((t.smo_at_ms, t.smo_last_ms, t.now_doc["pack_v"]["at_ms"].clone()), (40_000, 39_151, json!(39_151)));
@@ -1450,7 +1525,7 @@ mod tests {
         let before = sh.cars["c1"].now_doc.clone();
         let t = sh.cars.get_mut("c1").unwrap();
         t.prev_doc = std::mem::take(&mut t.now_doc);
-        stream_now(&mut sh, "c1", &before);
+        stream_now(&mut sh, "c1", &before, "stream");
         assert_eq!(sh.cars["c1"].marks.len(), 1);
         // a REST read of the Now with the log in it, before the new stream sent the car's: shown
         let mut with_c = before.clone();
