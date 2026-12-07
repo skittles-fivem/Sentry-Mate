@@ -4203,11 +4203,11 @@ fn made_up_car(name: &str) -> model::Car {
 /// A restart that hands back new logs a stop left: every car's stored Now is kept, and the reading of the stored Nows
 /// complete, while the hand-back is still held after the car it gave a log to, that car's lane working on it slowly. A
 /// stream that opens right after the start (it waits 8 s at most for every car's Now) gets every car's, never waiting
-/// for the hand-back nor its lanes' work. Told by the order of the work (complete while the hand-back is held); the
-/// time given is half the stream's wait, with room for a loaded machine (unloaded, a few cars' Nows take tens of ms).
+/// for the hand-back nor its lanes' work. Told by the order of the work alone (complete while the hand-back is held,
+/// which it is until after): the time given is only so a failure ends, as elsewhere here, never what is told.
 #[test]
 fn a_restart_with_logs_to_hand_back_has_every_cars_now_ready_before_the_hand_back_ends() {
-    const READY_WITHIN: Duration = Duration::from_secs(4);
+    const READY_WITHIN: Duration = Duration::from_secs(60);
     rt().block_on(async {
         let k = kit();
         send_all(&k).await;

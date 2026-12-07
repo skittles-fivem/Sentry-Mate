@@ -45,6 +45,9 @@ pub(crate) enum Note {
     Day(Option<Judged>),
     /// The engine's `car/{c}/api_meta` (the Tesla API's): the build it names.
     Api(Arc<TextBuild>),
+    /// The vehicle's `car/{c}/day/{d}` written again with the build readings it had (only the day's newest logs moved,
+    /// which happens with every log): nothing the door placard is worked out of changed.
+    BuildSame,
 }
 
 /// What the door placard's pressures are kept against besides the car's records: its VIN's facts and its DBC set, from
@@ -258,7 +261,12 @@ impl db::KvObserver for Digest {
                 }
                 d.api = now;
             }
-            Field::Build => d.build_changes += 1,
+            // (a day's build readings written again as they were leave the placard kept)
+            Field::Build => {
+                if !matches!(note, Some(Note::BuildSame)) {
+                    d.build_changes += 1;
+                }
+            }
         }
     }
 }
@@ -511,5 +519,21 @@ mod tests {
         ] {
             assert!(field_of(ns, key).is_none(), "{ns} {key}");
         }
+    }
+
+    /// A day's build readings written again as they were (a new log, the same build) keep the placard; written other,
+    /// or with no note, they drop it.
+    #[test]
+    fn a_days_build_written_the_same_keeps_the_placard() {
+        use db::KvObserver;
+        let d = Digest::default();
+        let changes = || d.cars().get(&12).map_or(0, |c| c.build_changes);
+        let same: &(dyn std::any::Any + Send + Sync) = &Note::BuildSame;
+        d.wrote("vehicle", "car/12/day/20454", db::Wrote::Put(None));
+        let first = changes();
+        d.wrote("vehicle", "car/12/day/20454", db::Wrote::Put(Some(same)));
+        assert_eq!(changes(), first, "the same build moved the placard");
+        d.wrote("vehicle", "car/12/day/20454", db::Wrote::Put(None));
+        assert_eq!(changes(), first + 1);
     }
 }

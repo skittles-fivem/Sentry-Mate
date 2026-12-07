@@ -386,10 +386,7 @@ impl LaneSlots {
     /// The runs going at once at most now ([`crate::Options::lane_runs`] while the fast path has a merge or send under
     /// way, a quarter of that, 2 at least, while it is in a burst, else the cores; tests may set another).
     fn limit(&self) -> usize {
-        let cap = match self.limit.load(Ordering::Relaxed) {
-            0 => 2,
-            n => usize::try_from(n).unwrap_or(usize::MAX),
-        };
+        let cap = self.cap();
         if self.burst.is_on() {
             return (cap / 4).max(2);
         }
@@ -397,6 +394,22 @@ impl LaneSlots {
             return cap;
         }
         cap.max(usize::try_from(self.idle_limit.load(Ordering::Relaxed)).unwrap_or(usize::MAX))
+    }
+
+    /// The places while the fast path has a merge or send under way ([`crate::Options::lane_runs`], 2 at least).
+    fn cap(&self) -> usize {
+        match self.limit.load(Ordering::Relaxed) {
+            0 => 2,
+            n => usize::try_from(n).unwrap_or(usize::MAX),
+        }
+    }
+
+    /// The places the runs going keep while the fast path is in a burst (`None`: not in one, every run keeps its own).
+    /// Outside a burst the places move with each merge or send of the fast path's ([`LaneSlots::limit`]), many times a
+    /// second with the API's trickle: a run going never gives its place back nor ends its hold early for that, only
+    /// fewer are let in meanwhile.
+    fn burst_places(&self) -> Option<usize> {
+        self.burst.is_on().then(|| (self.cap() / 4).max(2))
     }
 
     /// Wakes every run waiting for a place: the engine is stopping.
@@ -450,16 +463,17 @@ impl LaneSlots {
         Some(LaneSlot { slots: self, given_back: Cell::new(false) })
     }
 
-    /// A run gives its place back when more go than the places now ([`LaneSlots::limit`]: fewer once the fast path is
-    /// in a burst than when it took it): only as many as are over, each once (its place not given back again as it
+    /// A run gives its place back when the fast path is in a burst and more go than its places
+    /// ([`LaneSlots::burst_places`]): only as many as are over, each once (its place not given back again as it
     /// drops). Whether it gave it back (now or before): the run then ends as on its budget, what it did not begin
     /// left in its lane, still counted, and it waits its turn again behind those waiting.
     pub(crate) fn give_back_if_over(&self, slot: &LaneSlot<'_>) -> bool {
         if slot.given_back.get() {
             return true;
         }
+        let Some(places) = self.burst_places() else { return false };
         let mut s = lock(&self.state);
-        if s.running <= self.limit() {
+        if s.running <= places {
             return false;
         }
         s.running -= 1;
@@ -469,9 +483,10 @@ impl LaneSlots {
         true
     }
 
-    /// Whether more runs go now than the places allow (the fast path went into a burst since they took theirs).
+    /// Whether more runs go now than the places of a burst of the fast path's allow (it went into one since they took
+    /// theirs); never outside a burst ([`LaneSlots::burst_places`]).
     fn over(&self) -> bool {
-        lock(&self.state).running > self.limit()
+        self.burst_places().is_some_and(|places| lock(&self.state).running > places)
     }
 
     fn note_live_first(&self, us: u64) {
@@ -2172,6 +2187,24 @@ mod tests {
         let st = slots.stats();
         assert_eq!((st.running, st.max_running, st.limit), (0, 1, 1));
         assert!(st.slot_wait.n >= 3, "{st:?}");
+    }
+
+    /// Outside a burst the places drop to the fast path's while it merges or sends, many times a second: the runs
+    /// going keep theirs, and none ends its hold early for it.
+    #[test]
+    fn lane_runs_keep_their_place_when_the_fast_path_merges_outside_a_burst() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let active = Arc::new(AtomicUsize::new(0));
+        let burst = Arc::new(crate::live::Burst::default());
+        let slots = LaneSlots::with_runs(4, active.clone(), burst);
+        slots.idle_limit.store(8, Ordering::SeqCst);
+        let held: Vec<_> = (0..8).map(|_| slots.take(|| false).expect("a place")).collect();
+        active.store(1, Ordering::SeqCst);
+        assert_eq!(slots.limit(), 4);
+        assert!(!slots.over(), "over with no burst");
+        assert!(held.iter().all(|p| !slots.give_back_if_over(p)), "given back with no burst");
+        assert_eq!((slots.stats().running, slots.stats().given_back), (8, 0));
     }
 
     /// Once the fast path is in a burst the runs going over its places give theirs back as they look: only as many as

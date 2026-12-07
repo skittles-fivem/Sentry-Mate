@@ -116,8 +116,14 @@ fn day_build_noting(e: &Engine, c: &Car, d: u32) -> QResult<(Option<CanBuild>, b
         return Ok((Some(can), false));
     }
     crate::live::note_build_written();
-    records::put(e.db(), NS, &key, &BuildDay { stamp, can: can.clone() })?;
     let changed = was.as_ref() != Some(&can);
+    let day = BuildDay { stamp, can: can.clone() };
+    if changed {
+        records::put(e.db(), NS, &key, &day)?;
+    } else {
+        // (only the day's newest logs moved, their readings the same: the lists' digest keeps the placard)
+        records::put_noted(e.db(), NS, &key, &day, || crate::digest::Note::BuildSame)?;
+    }
     Ok((Some(can), changed))
 }
 

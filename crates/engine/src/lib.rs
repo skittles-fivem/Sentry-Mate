@@ -1589,6 +1589,8 @@ impl Engine {
             live::tails_after(|| live::live_reads_until(deadline, || self.emit_now_with(car, || false)));
         self.state_timers(tails, kept);
         drop(active);
+        // (the send done: the burst may be ending, as on the fast path's own sends)
+        self.inner.live.note_pieces_now();
         drop(waiting);
         if kept {
             self.live_send_again_ask(car);

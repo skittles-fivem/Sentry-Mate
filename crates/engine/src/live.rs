@@ -481,14 +481,16 @@ impl Burst {
     /// The live pieces ready or running now: a burst entered once they reach [`Burst::at`], and whether they are few.
     pub(crate) fn note(&self, pieces: usize) {
         let at = self.at();
-        if pieces >= at && !self.on.swap(true, Ordering::SeqCst) {
-            self.entered.fetch_add(1, Ordering::SeqCst);
-        }
         if pieces <= at / 4 {
             // (few since the first time they were seen few, not since the last)
             let _ = self.few_since.compare_exchange(0, mono_ms(), Ordering::SeqCst, Ordering::SeqCst);
         } else {
             self.few_since.store(0, Ordering::SeqCst);
+        }
+        // (on only once the few of before are forgotten: a look meanwhile, [`Burst::is_on`], which takes no lock, never
+        // sees the burst on with the old few and leaves it at once)
+        if pieces >= at && !self.on.swap(true, Ordering::SeqCst) {
+            self.entered.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -1325,6 +1327,12 @@ impl Live {
         self.burst.note(q.waiting() + self.active.load(Ordering::SeqCst));
     }
 
+    /// [`Live::note_pieces`], the queue's lock taken here: a piece counted running ended outside the car's own threads
+    /// ([`Engine::emit_now`]), and the burst may be ending on it.
+    pub(crate) fn note_pieces_now(&self) {
+        self.note_pieces(&lock(&self.queue));
+    }
+
     /// Counts a merge or send of the fast path under way until the guard drops ([`Live::active`]).
     pub(crate) fn active_piece(&self) -> Active {
         self.active.fetch_add(1, Ordering::SeqCst);
@@ -2028,7 +2036,13 @@ impl Engine {
     /// The car's data waiting let go (counted done), no thread merging it: the pipeline's pass brings its Now up to
     /// date as before.
     fn live_car_let_go(&self, car: CarId) {
-        let n = lock(&self.inner.live.queue).let_go_merging(car);
+        let n = {
+            let mut q = lock(&self.inner.live.queue);
+            let n = q.let_go_merging(car);
+            // (the pieces let go are live pieces fewer: the burst may be ending)
+            self.inner.live.note_pieces(&q);
+            n
+        };
         self.inner.outstanding.fetch_sub(n, Ordering::SeqCst);
     }
 
@@ -2496,8 +2510,13 @@ fn car_merges(weak: &Weak<Inner>, queue: &Mutex<Queue>, stopping: &AtomicBool, c
                 let Some(c) = q.cars.get_mut(&car) else { return };
                 if stopping.load(Ordering::SeqCst) || weak.strong_count() == 0 {
                     let n = q.let_go_merging(car);
+                    // (the pieces let go are live pieces fewer: the burst may be ending)
+                    let inner = weak.upgrade();
+                    if let Some(inner) = &inner {
+                        inner.live.note_pieces(q);
+                    }
                     drop(g);
-                    if let Some(inner) = weak.upgrade() {
+                    if let Some(inner) = inner {
                         inner.outstanding.fetch_sub(n, Ordering::SeqCst);
                     }
                     return;
