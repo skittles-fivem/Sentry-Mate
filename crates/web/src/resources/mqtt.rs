@@ -743,8 +743,8 @@ async fn preview(State(app): State<AppState>, v: Viewer, p: Params) -> ApiResult
                 let now = model::Now { car, ..now };
                 msgs.extend(mqtt::render::now_messages(&layout, &now, place.as_deref()));
                 for f in mqtt::render::Field::ALL {
-                    if let Some((input, at_ms, stale)) = mqtt::render::field_source(f, &now) {
-                        let r = engine::query::SourceRef::from(model::Origin::from(input));
+                    if let Some((origin, at_ms, stale)) = mqtt::render::field_source(f, &now) {
+                        let r = engine::query::SourceRef::from(origin);
                         sources.insert(
                             f.key().into(),
                             json!({ "kind": r.kind, "label": r.label, "at_ms": at_ms, "stale": stale }),

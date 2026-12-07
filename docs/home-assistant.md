@@ -200,10 +200,13 @@ grey every night. To see whether a car's data is fresh, use `state` (`asleep`), 
 
 **Unknown is a value that stopped being known.** A value Sentry Mate published and no longer knows (the energy at the
 destination once the route ended, the while-charging values once the car stops sending them, an API value gone
-stale) is published empty, which clears the broker's copy. Home Assistant ignores an empty message and would keep
-the last value (a choice refuses it, a time logs it as invalid). So with discovery on, the value first gets `None`
-(not retained), which Home Assistant shows as **unknown** on any sensor. The place is the one exception: empty there
-means at no saved place, a value of its own. A value that went unknown while the link was down is cleared once
+stale) is published empty, which clears the broker's copy. Home Assistant would not show that as unknown: a number
+or an on/off sensor ignores an empty message and keeps the last value, a choice refuses it, a time logs it as
+invalid, and a text sensor takes it as an empty text. So with discovery on, the value first gets `None` (not
+retained), which Home Assistant shows as **unknown** on any sensor, and every sensor that is not a number reads an
+empty message as `None` too (its `value_template`), so the empty message right after, or a retained one Home
+Assistant reads after a restart, leaves it unknown. The place is the one exception: empty there means at no saved
+place, a value of its own. A value that went unknown while the link was down is cleared once
 Sentry Mate is connected again; one that went unknown while Sentry Mate itself was stopped stays until the car sends
 it again.
 
@@ -365,8 +368,8 @@ the position), and `location` is the tracker's JSON.
 | `sensor.sentry_mate_c1_charge_kind` | Charger type | choice: `ac`, `dc` |  |  |
 | `sensor.sentry_mate_c1_charge_power` | Charge power | number (power) | kW |  |
 | `sensor.sentry_mate_c1_charge_limit` | Charge limit | number | % |  |
-| `sensor.sentry_mate_c1_charger_current` | Charger current | number (current) | A | Only while charging. |
-| `sensor.sentry_mate_c1_charger_voltage` | Charger voltage | number (voltage) | V | Only while charging. |
+| `sensor.sentry_mate_c1_charger_current` | Charger current | number (current) | A | While charging; 0 once the charge ends and the cable is out (on purpose: not the last current kept). |
+| `sensor.sentry_mate_c1_charger_voltage` | Charger voltage | number (voltage) | V | While charging; 0 once the charge ends and the cable is out (on purpose: not the last voltage kept). |
 | `sensor.sentry_mate_c1_charger_phases` | Charger phases | number |  | Only while charging. No unit. |
 | `sensor.sentry_mate_c1_charge_current_request` | Charge current requested | number (current) | A | The AC current set on the screen. Only while charging. |
 | `sensor.sentry_mate_c1_charge_current_limit` | Charge current limit | number (current) | A | The AC current the car may draw. Only while charging. |
@@ -444,7 +447,7 @@ the position), and `location` is the tracker's JSON.
 
 | Entity id (car `c1`) | Name | Kind | Unit | Notes |
 |---|---|---|---|---|
-| `sensor.sentry_mate_c1_version` | Software version | text |  | From an API input (the Tesla API, TeslaFi or local TeslaMate): not on CAN. Diagnostic. |
+| `sensor.sentry_mate_c1_version` | Software version | text |  | The version the Now page shows: from an API input (the Tesla API, TeslaFi or local TeslaMate), else the newest software update Sentry Mate logged or imported. Not on CAN. Diagnostic. |
 | `binary_sensor.sentry_mate_c1_update_available` | Software update | on/off (update) |  | An update is waiting (available, scheduled, downloading or installing). From an API input (the Tesla API, TeslaFi or local TeslaMate): not on CAN. |
 | `sensor.sentry_mate_c1_update_version` | Update version | text |  | The waiting update's version. From an API input (the Tesla API, TeslaFi or local TeslaMate): not on CAN. Diagnostic. |
 | `sensor.sentry_mate_c1_update_download` | Update downloaded | number | % | How much of the waiting update is downloaded. From an API input (the Tesla API, TeslaFi or local TeslaMate): not on CAN. |

@@ -1366,6 +1366,7 @@ impl Engine {
             since_ms: None,
             trim: None,
             off_can: Box::default(),
+            software: None,
             car,
             at_ms,
             state: Some(model::State::Online),

@@ -38,6 +38,7 @@ fn parked_at(car: CarId, at_ms: u64, lat: f64, lon: f64) -> Now {
         since_ms: None,
         trim: None,
         off_can: Box::default(),
+        software: None,
     }
 }
 

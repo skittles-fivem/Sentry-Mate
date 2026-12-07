@@ -629,6 +629,55 @@ fn a_car_with_teslafi_alone_names_teslafi() {
     });
 }
 
+/// A version only an update row names (here one imported from TeslaFi; no API input reads one) is the version MQTT
+/// publishes, as the Now page shows it, with that import as its source.
+#[test]
+fn mqtt_publishes_the_version_an_update_row_alone_names() {
+    rt().block_on(async {
+        let k = kit();
+        let car = teslafi_car(&k);
+        k.engine.feed_points(
+            Input::TeslafiApi,
+            car,
+            api_readings(0, 600, 60, Trip { a: 10_000, b: 10_001 }),
+            vec![online(0, 600)],
+        );
+        k.engine.idle().await;
+        let row = db::UpdateRow {
+            id: 7,
+            update: model::Update {
+                car,
+                start_ms: T0 - 86_400_000,
+                end_ms: Some(T0 - 86_000_000),
+                version: "2026.2.3".into(),
+                source: model::Source::Teslafi,
+                inputs: Inputs::NONE,
+            },
+        };
+        k.db.upsert::<db::UpdateRow>(car, &[row]).unwrap();
+
+        let view = tokio::task::block_in_place(|| {
+            query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept)
+        })
+        .unwrap();
+        assert_eq!(view.software.version.as_deref(), Some("2026.2.3"));
+        assert_eq!(view.software.version_source, Some("teslafi"));
+
+        let n = query::now::published_now(&k.engine, car).unwrap().unwrap();
+        assert!(n.off_can.version.is_none(), "no API input reads the version");
+        let s = n.software.as_ref().expect("the update row's version");
+        assert_eq!(
+            (s.version.as_str(), s.origin, s.at_ms, s.stale),
+            ("2026.2.3", Some(model::Origin::Import(model::ImportSite::Teslafi)), T0 - 86_000_000, false)
+        );
+        assert_eq!(mqtt_topics(&n).get("version").map(String::as_str), Some("2026.2.3"));
+        assert_eq!(
+            mqtt::render::field_source(mqtt::render::Field::Version, &n),
+            Some((model::Origin::Import(model::ImportSite::Teslafi), T0 - 86_000_000, false))
+        );
+    });
+}
+
 /// TeslaFi's input line says when TeslaFi's data is from (its own time of the poll) and, beside it, when this server
 /// received it: data stamped hours before it arrived (TeslaFi with nothing new, or its times read in the wrong zone)
 /// is told from data that is current, which the page and the notices build on.
@@ -854,6 +903,10 @@ fn values_not_on_the_can_bus_come_from_the_tesla_api_and_teslafi_with_their_sour
         assert_eq!((l.value, l.input, l.stale), (true, Input::TeslaApi, false));
         assert_eq!(o.windows_open.as_ref().map(|w| (w.value, w.input)), Some((false, Input::TeslaApi)));
         assert_eq!(o.version.as_ref().map(|v| v.value.as_str()), Some("2026.32.5"));
+        assert_eq!(
+            n.software.as_ref().map(|s| (s.version.as_str(), s.origin)),
+            Some(("2026.32.5", Some(model::Origin::TeslaApi)))
+        );
         assert_eq!(o.update_available.as_ref().map(|v| (v.value, v.input)), Some((true, Input::TeslaApi)));
         assert_eq!(o.update_version.as_ref().map(|v| v.value.as_str()), Some("2026.38.1"));
         assert_eq!(o.update_installing.as_ref().map(|v| v.value), Some(false));

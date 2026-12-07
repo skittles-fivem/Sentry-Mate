@@ -693,7 +693,14 @@ pub fn published_now(e: &Engine, car: CarId) -> QResult<Option<Now>> {
     if let Ok(Some(c)) = e.db().car(car) {
         n.trim = super::fleet::trim_of(e, &c).ok().flatten();
     }
-    n.off_can = Box::new(off_can_now(e, car, now_ms())?);
+    let off_can = off_can_now(e, car, now_ms())?;
+    // the software version as the Now page shows it; a read of the update rows that gives nothing (long work holds
+    // the store, nothing kept) leaves the API input's, so the version is never cleared for a hold
+    n.software = match newest_update(e, car) {
+        Ok(Some(update)) => software_now(&off_can, update.as_ref()),
+        Ok(None) | Err(_) => off_can.version.as_ref().map(software_of_api),
+    };
+    n.off_can = Box::new(off_can);
     // the tyre warning as the Now gives it: against the typed, the car's or the placard's pressures
     if let Some(t) = tyres_judged(e, car, &n.sample, super::vehicle::BuildRead::Fresh).ok().flatten()
         && t.low.is_some()
@@ -701,6 +708,58 @@ pub fn published_now(e: &Engine, car: CarId) -> QResult<Option<Now>> {
         n.sample.extra.tire_low = t.low;
     }
     Ok(Some(n))
+}
+
+/// The car's newest update row's update (the software it runs), `None` outside when the read gave nothing (long work
+/// holds the store, nothing kept: [`Engine::live_read_or_blank`]).
+fn newest_update(e: &Engine, car: CarId) -> QResult<Option<Option<model::Update>>> {
+    let r = e.live_read_or_blank(car, "newest update", crate::live::ReadFor::default(), || {
+        Ok::<_, db::Error>(e.db().list::<db::UpdateRow>(car, &db::Query::default().limit(1))?.items.into_iter().next())
+    })?;
+    Ok(r.map(|u| u.map(|u| u.update)))
+}
+
+/// The version an API input reads, when it is the one the car runs: no update row names a version, or the input read
+/// it after the newest update started.
+fn api_version<'a>(
+    off_can: &'a model::OffCanNow,
+    update: Option<&model::Update>,
+) -> Option<&'a model::Sourced<String>> {
+    off_can.version.as_ref().filter(|v| update.is_none_or(|u| u.version.is_empty() || v.at_ms >= u.start_ms))
+}
+
+/// Where an update row's version came from: the import's site, or the Tesla API when it gave the row.
+fn update_origin(u: &model::Update) -> Option<model::Origin> {
+    if let Some(site) = u.source.site() {
+        Some(model::Origin::Import(site))
+    } else if u.inputs.contains(model::Input::TeslaApi) {
+        Some(model::Origin::TeslaApi)
+    } else {
+        None
+    }
+}
+
+fn software_of_api(v: &model::Sourced<String>) -> model::SoftwareNow {
+    model::SoftwareNow {
+        version: v.value.clone(),
+        origin: Some(model::Origin::from(v.input)),
+        at_ms: v.at_ms,
+        stale: v.stale,
+    }
+}
+
+/// The software version the car runs, as the Now page's `software` gives it: the API input's ([`api_version`]), else
+/// the newest update row's.
+pub(crate) fn software_now(off_can: &model::OffCanNow, update: Option<&model::Update>) -> Option<model::SoftwareNow> {
+    if let Some(v) = api_version(off_can, update) {
+        return Some(software_of_api(v));
+    }
+    update.filter(|u| !u.version.is_empty()).map(|u| model::SoftwareNow {
+        version: u.version.clone(),
+        origin: update_origin(u),
+        at_ms: u.end_ms.unwrap_or(u.start_ms),
+        stale: false,
+    })
 }
 
 /// [`published_now`] as MQTT publishes it, one car after the other: its reads of the car's store wait no longer than
@@ -1423,18 +1482,9 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
         }
     };
     // the software the car runs: the newest update's version
-    let update = e
-        .live_read(car, "newest update", crate::live::ReadFor::default(), || {
-            Ok::<_, db::Error>(db.list::<db::UpdateRow>(car, &db::Query::default().limit(1))?.items.into_iter().next())
-        })?
-        .map(|u| u.update);
+    let update = newest_update(e, car)?.flatten();
     let off_can = off_can_now(e, car, now)?;
-    // no update row names a version, or an API input read the version after the newest update started: the version
-    // the input reads
-    let api_version = off_can
-        .version
-        .as_ref()
-        .filter(|v| update.as_ref().is_none_or(|u| u.version.is_empty() || v.at_ms >= u.start_ms));
+    let api_version = api_version(&off_can, update.as_ref());
     Ok(NowView {
         car: CarRef(car),
         time_zone: c.time_zone.clone(),
@@ -1598,14 +1648,9 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
             },
             None => Software {
                 version: update.as_ref().map(|u| u.version.clone()).filter(|v| !v.is_empty()),
-                version_source: update.as_ref().and_then(|u| {
-                    if let Some(site) = u.source.site() {
-                        Some(site.word())
-                    } else if u.inputs.contains(model::Input::TeslaApi) {
-                        Some("tesla_api")
-                    } else {
-                        None
-                    }
+                version_source: update.as_ref().and_then(update_origin).map(|o| match o {
+                    model::Origin::Import(site) => site.word(),
+                    o => o.kind(),
                 }),
                 version_since_ms: update.as_ref().map(|u| u.end_ms.unwrap_or(u.start_ms)),
                 changed_since_ms: None,
@@ -2092,6 +2137,7 @@ mod tests {
             since_ms: None,
             trim: None,
             off_can: Box::default(),
+            software: None,
         }
     }
 

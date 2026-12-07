@@ -319,6 +319,7 @@ fn now(car: u32, soc: f64) -> Now {
         since_ms: None,
         trim: None,
         off_can: Box::default(),
+        software: None,
         car,
         at_ms: 1_794_150_000_000,
         state: Some(State::Online),

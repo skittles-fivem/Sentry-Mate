@@ -634,7 +634,10 @@ pub fn field_payload(layout: &Layout, field: Field, now: &Now, place: Option<&st
         Field::Installing => {
             x.update_installing.map(bool_text).or_else(|| api(&o.update_installing, |b| Some(bool_text(*b))))
         }
-        Field::Version => api(&o.version, |v| Some(clip(v, MAX_NAME).to_string())),
+        // the version the Now page shows: the API input's, or the newest update row's (`Now::software`)
+        Field::Version => {
+            now.software.as_ref().map(|v| if v.stale { String::new() } else { clip(&v.version, MAX_NAME).to_string() })
+        }
         Field::UpdateAvailable => api(&o.update_available, |b| Some(bool_text(*b))),
         Field::UpdateVersion => api(&o.update_version, |v| Some(clip(v, MAX_NAME).to_string())),
         Field::UpdateDownload => api(&o.update_download_pct, |p| text(Some(*p), 0)),
@@ -694,15 +697,16 @@ fn api<T>(v: &Option<Sourced<T>>, f: impl Fn(&T) -> Option<String>) -> Option<St
 }
 
 /// Which input gave `field`'s value, when it was read and whether it is stale: for the values no CAN message carries
-/// (`None` for the others, and for `installing` while CAN says it).
-pub fn field_source(field: Field, now: &Now) -> Option<(model::Input, u64, bool)> {
+/// (`None` for the others, and for `installing` while CAN says it). The version's is the API input's or the import's
+/// its update row came from (`None` for a live row no API input gave).
+pub fn field_source(field: Field, now: &Now) -> Option<(model::Origin, u64, bool)> {
     let o = &now.off_can;
-    fn of<T>(v: &Option<Sourced<T>>) -> Option<(model::Input, u64, bool)> {
-        v.as_ref().map(|s| (s.input, s.at_ms, s.stale))
+    fn of<T>(v: &Option<Sourced<T>>) -> Option<(model::Origin, u64, bool)> {
+        v.as_ref().map(|s| (model::Origin::from(s.input), s.at_ms, s.stale))
     }
     match field {
         Field::Installing if now.sample.extra.update_installing.is_none() => of(&o.update_installing),
-        Field::Version => of(&o.version),
+        Field::Version => now.software.as_ref().and_then(|s| Some((s.origin?, s.at_ms, s.stale))),
         Field::UpdateAvailable => of(&o.update_available),
         Field::UpdateVersion => of(&o.update_version),
         Field::UpdateDownload => of(&o.update_download_pct),
@@ -988,6 +992,7 @@ pub(crate) mod tests {
             since_ms: None,
             trim: None,
             off_can: Box::default(),
+            software: None,
             car,
             at_ms: 1_794_150_000_000,
             state: Some(State::Online),
@@ -1623,7 +1628,7 @@ pub(crate) mod tests {
 
     #[test]
     fn values_off_the_can_bus_come_from_the_api_inputs_and_clear_when_stale() {
-        use model::{Input, Sourced};
+        use model::{Input, Origin, Sourced};
         let layout = Layout::new(&Settings::default()).unwrap();
         let src = |input, stale| (input, 1_800_000_000_000u64, stale);
         fn sv<T>(value: T, (input, at_ms, stale): (Input, u64, bool)) -> Option<Sourced<T>> {
@@ -1635,7 +1640,12 @@ pub(crate) mod tests {
         n.off_can.locked = sv(true, src(Input::TeslaApi, false));
         n.off_can.windows_open = sv(false, src(Input::TeslafiApi, false));
         n.off_can.windows[0] = sv(false, src(Input::TeslafiApi, false));
-        n.off_can.version = sv("2026.32.5".to_string(), src(Input::TeslaApi, false));
+        n.software = Some(model::SoftwareNow {
+            version: "2026.32.5".into(),
+            origin: Some(Origin::TeslaApi),
+            at_ms: 1_800_000_000_000,
+            stale: false,
+        });
         n.off_can.update_available = sv(true, src(Input::TeslaApi, false));
         n.off_can.update_installing = sv(false, src(Input::TeslaApi, false));
         n.off_can.sunroof_pct = sv(15.0, src(Input::TeslaApi, true));
@@ -1655,13 +1665,49 @@ pub(crate) mod tests {
         assert_eq!(at("route_distance"), Some("16.1"));
         assert_eq!(at("since"), Some("2027-01-15T08:00:00+00:00"));
         assert_eq!(at("trim"), Some("Long Range"));
-        assert_eq!(field_source(Field::Locked, &n), Some((Input::TeslaApi, 1_800_000_000_000, false)));
+        assert_eq!(field_source(Field::Locked, &n), Some((Origin::TeslaApi, 1_800_000_000_000, false)));
+        assert_eq!(field_source(Field::Version, &n), Some((Origin::TeslaApi, 1_800_000_000_000, false)));
         assert_eq!(field_source(Field::Soc, &n), None);
         // installing: CAN's word first
         assert_eq!(at("installing"), Some("false"));
-        assert_eq!(field_source(Field::Installing, &n).map(|s| s.0), Some(Input::TeslaApi));
+        assert_eq!(field_source(Field::Installing, &n).map(|s| s.0), Some(Origin::TeslaApi));
         n.sample.extra.update_installing = Some(true);
         assert_eq!(field_payload(&layout, Field::Installing, &n, None).as_deref(), Some("true"));
         assert_eq!(field_source(Field::Installing, &n), None);
+    }
+
+    /// The version is the one the Now page shows (`Now::software`): an update row's when no API input reads one (a
+    /// TeslaFi import's here), with that import as its source; an API input's that went stale is cleared.
+    #[test]
+    fn version_from_an_update_row_alone() {
+        use model::{ImportSite, Input, Origin, SoftwareNow, Sourced};
+        let layout = Layout::new(&Settings::default()).unwrap();
+        let mut n = parked(2);
+        assert_eq!(field_payload(&layout, Field::Version, &n, None), None, "no version: not published");
+        assert_eq!(field_source(Field::Version, &n), None);
+        n.software = Some(SoftwareNow {
+            version: "2026.2.3".into(),
+            origin: Some(Origin::Import(ImportSite::Teslafi)),
+            at_ms: 1_800_000_000_000,
+            stale: false,
+        });
+        assert!(n.off_can.version.is_none());
+        assert_eq!(field_payload(&layout, Field::Version, &n, None).as_deref(), Some("2026.2.3"));
+        assert_eq!(
+            field_source(Field::Version, &n),
+            Some((Origin::Import(ImportSite::Teslafi), 1_800_000_000_000, false))
+        );
+        // a live row no API input gave: the version, with no source to name
+        n.software = Some(SoftwareNow { origin: None, ..n.software.clone().unwrap() });
+        assert_eq!(field_payload(&layout, Field::Version, &n, None).as_deref(), Some("2026.2.3"));
+        assert_eq!(field_source(Field::Version, &n), None);
+        // the off-CAN reading alone is not what is published: the Now's software is
+        n.software = None;
+        n.off_can.version = Some(Sourced { value: "2026.1.1".into(), at_ms: 1, input: Input::TeslaApi, stale: false });
+        assert_eq!(field_payload(&layout, Field::Version, &n, None), None);
+        // stale: cleared
+        n.software =
+            Some(SoftwareNow { version: "2026.1.1".into(), origin: Some(Origin::TeslaApi), at_ms: 1, stale: true });
+        assert_eq!(field_payload(&layout, Field::Version, &n, None).as_deref(), Some(""));
     }
 }

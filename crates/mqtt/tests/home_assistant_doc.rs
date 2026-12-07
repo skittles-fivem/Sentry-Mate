@@ -88,3 +88,23 @@ fn only_made_up_addresses() {
         );
     }
 }
+
+/// The guide on unknown values as the configs make them: the sensors that read an empty message as unknown (their
+/// `value_template`) are named, never the claim that Home Assistant ignores an empty message on any sensor (a text
+/// sensor takes it); and the charger's current and voltage are 0 once a charge ends, not only there while charging.
+#[test]
+fn the_guide_says_how_values_turn_unknown_and_what_a_finished_charge_leaves() {
+    let doc = doc();
+    let templated = configs()
+        .iter()
+        .filter(|m| serde_json::from_str::<serde_json::Value>(&m.payload).unwrap().get("value_template").is_some())
+        .count();
+    assert!(templated > 0 && doc.contains("`value_template`"), "the guide does not name the value template");
+    assert!(!doc.contains("Home Assistant ignores an empty message"), "a text sensor takes an empty message");
+    for key in ["charger_current", "charger_voltage"] {
+        let id = format!("`sensor.sentry_mate_c1_{key}`");
+        let row = doc.lines().filter_map(cells).find(|c| c[0] == id).unwrap_or_else(|| panic!("no row for {id}"));
+        let note = row.last().unwrap();
+        assert!(!note.contains("Only while charging") && note.contains("0 once the charge ends"), "{key}: {note}");
+    }
+}

@@ -1514,6 +1514,22 @@ pub struct Now {
     /// (Boxed: a car waiting for the broker keeps a small Now.)
     #[serde(default, skip_serializing_if = "off_can_empty")]
     pub off_can: Box<OffCanNow>,
+    /// The software version the car runs, as the Now page shows it: an API input's reading, or the newest update
+    /// row's version (filled for MQTT, never stored or sent).
+    #[serde(skip)]
+    pub software: Option<SoftwareNow>,
+}
+
+/// The software version a car runs, with where it came from ([`Now::software`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SoftwareNow {
+    pub version: String,
+    /// The API input that read it, or the import an update row came from; `None` for a live row no API input gave.
+    pub origin: Option<Origin>,
+    /// When it was read (an update row's: when the update ended, or started while it installs).
+    pub at_ms: u64,
+    /// The API input's reading is older than its age limit (an update row's version never is).
+    pub stale: bool,
 }
 
 impl Now {

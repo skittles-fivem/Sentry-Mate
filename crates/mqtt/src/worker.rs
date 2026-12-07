@@ -606,7 +606,8 @@ fn changed(layout: &Layout, car: CarId, n: &NowItem, sent: &mut Sent) -> Vec<Mes
                 // the entity would keep showing the last value; its `None` makes any sensor unknown (see
                 // `discovery::takes_none`). Not retained, so the broker keeps nothing of it: the empty retained
                 // message right after clears the broker's copy, as without discovery (where a plain subscriber gets
-                // only that one)
+                // only that one). Home Assistant gets that one too: a text sensor would take it as an empty state,
+                // so every sensor that is not a number reads it as unknown (`discovery::EMPTY_IS_UNKNOWN`)
                 out.push(Message { topic: topic.clone(), payload: NONE.into(), retain: false, car: Some(car) });
             }
             out.push(Message { topic, payload, retain: true, car: Some(car) });
@@ -786,6 +787,52 @@ mod tests {
         let msgs = changed(&l, 7, &away, &mut sent);
         assert_eq!(on(&msgs, topic), [(String::new(), true)]);
         assert!(msgs.iter().all(|m| m.retain), "no None for the place");
+    }
+
+    /// A text sensor's state as Home Assistant's MQTT sensor (`mqtt/sensor.py`) takes `msgs` on its topic: what the
+    /// config's value template renders (it knows only [`discovery::EMPTY_IS_UNKNOWN`]), `None` (unknown) for its
+    /// `PAYLOAD_NONE`, else the text, an empty one too.
+    fn text_sensor_state(config: &Message, msgs: &[(String, bool)]) -> Option<String> {
+        let config: serde_json::Value = serde_json::from_str(&config.payload).unwrap();
+        let template = config.get("value_template").and_then(|t| t.as_str());
+        assert!(template.is_none_or(|t| t == discovery::EMPTY_IS_UNKNOWN), "{template:?}");
+        let mut state = Some("last".to_string());
+        for (payload, _) in msgs {
+            let rendered = if template.is_some() && payload.is_empty() { NONE } else { payload.as_str() };
+            state = (rendered != NONE).then(|| rendered.to_string());
+        }
+        state
+    }
+
+    #[test]
+    fn a_text_value_no_longer_known_is_unknown_in_home_assistant_not_empty() {
+        // the live check: with location publishing off the route's destination is cleared on every connection, its
+        // `None` then the empty retained message ~0.2 ms later, which a plain text sensor took as an empty state
+        let l = layout(false, Units::default());
+        assert!(l.discovery && !l.location);
+        let mut sent = Sent::default();
+        let msgs = changed(&l, 7, &item(80.0), &mut sent);
+        let config = |key: &str| {
+            msgs.iter().find(|m| m.topic == format!("homeassistant/sensor/sentry-mate_c7/{key}/config")).unwrap()
+        };
+        let topic = "sentry-mate/cars/c7/route_destination";
+        let clear = [(NONE.to_string(), false), (String::new(), true)];
+        assert_eq!(on(&msgs, topic), clear);
+        assert_eq!(text_sensor_state(config("route_destination"), &clear), None, "unknown, not empty");
+        // the version and the update's version (text sensors) the same way, a retained empty one alone (Home
+        // Assistant restarted) too
+        for key in ["version", "update_version", "route_destination"] {
+            assert_eq!(text_sensor_state(config(key), &clear), None, "{key}");
+            assert_eq!(text_sensor_state(config(key), &[(String::new(), true)]), None, "{key}");
+            assert_eq!(text_sensor_state(config(key), &[("2026.2.3".into(), true)]).as_deref(), Some("2026.2.3"));
+        }
+        // the place: empty is a value of its own (at no saved place), sent alone
+        let mut away = item(80.0);
+        away.place = None;
+        let gone = changed(&l, 7, &away, &mut sent);
+        let place = on(&gone, "sentry-mate/cars/c7/place");
+        assert_eq!(place, [(String::new(), true)]);
+        assert_eq!(text_sensor_state(config("place"), &place).as_deref(), Some(""));
     }
 
     #[test]

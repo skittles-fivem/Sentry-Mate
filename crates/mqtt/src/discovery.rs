@@ -253,9 +253,25 @@ const ENTITIES: &[Entity] = &[
 /// its options) and logged as invalid by a timestamp, and the entity would keep its last value. Not the place: its
 /// empty text is a value (at no saved place), not an unknown one. The position topics only feed the tracker's
 /// attributes: those get only the empty retained message.
+///
+/// The empty retained message that follows the `None` reaches Home Assistant too: a plain text sensor would take it
+/// as its state (an empty one, not unknown), so every sensor that is not a number reads it through
+/// [`EMPTY_IS_UNKNOWN`] ([`empty_is_unknown`]).
 pub(crate) fn takes_none(field: Field) -> bool {
     field != Field::Place
         && ENTITIES.iter().any(|e| e.field == field && matches!(e.component, "sensor" | "binary_sensor"))
+}
+
+/// The value template of a sensor whose empty message is unknown: Home Assistant compares what it renders with its
+/// `None` (`PAYLOAD_NONE`), so the empty message turns the sensor unknown instead of an empty state; any other text
+/// is the state as sent (Home Assistant trims what a template renders, so only spaces at either end are dropped).
+pub(crate) const EMPTY_IS_UNKNOWN: &str = "{{ value if value != '' else 'None' }}";
+
+/// Whether `e` reads its state through [`EMPTY_IS_UNKNOWN`]: every sensor that is not a number (a text, an enum or a
+/// timestamp: no state class), but the place, whose empty text is a value of its own. A number ignores the empty
+/// message already, and a binary sensor never takes one as on or off.
+fn empty_is_unknown(e: &Entity) -> bool {
+    e.component == "sensor" && e.state_class.is_none() && e.field != Field::Place
 }
 
 fn unit_text(layout: &Layout, unit: Unit) -> Option<&'static str> {
@@ -366,6 +382,9 @@ pub fn configs(layout: &Layout, car: CarId, info: &crate::CarInfo) -> Vec<Messag
         }
         if !e.options.is_empty() {
             o.insert("options".into(), json!(e.options));
+        }
+        if empty_is_unknown(e) {
+            o.insert("value_template".into(), EMPTY_IS_UNKNOWN.into());
         }
         if e.component == "binary_sensor" {
             // Home Assistant's lock class is on when unlocked: the `locked` topic's true is its off
@@ -515,6 +534,48 @@ mod tests {
         }
     }
 
+    /// A value that stops being known is sent as `None` and then as the empty retained message
+    /// (`worker::changed`). Home Assistant's plain text sensor takes the empty one as its state, so every sensor that
+    /// is not a number reads its state through a template that makes the empty message `None` (unknown), as it does
+    /// a retained empty message after Home Assistant restarts; any other text passes as it is. Not the place, nor the
+    /// numbers (which ignore the empty message) and binary sensors.
+    #[test]
+    fn the_empty_message_is_unknown_on_every_sensor_but_numbers_and_the_place() {
+        let msgs = configs(&layout(true, Units::default()), 7, &info());
+        let template = |component: &str, key: &str| {
+            json_of(find(&msgs, &format!("homeassistant/{component}/sentry-mate_c7/{key}/config")))
+                .get("value_template")
+                .map(|t| t.as_str().unwrap().to_string())
+        };
+        let want = Some("{{ value if value != '' else 'None' }}".to_string());
+        // text sensors (the live check: the route's destination went empty, not unknown), enums and timestamps
+        for key in ["route_destination", "version", "update_version", "paint", "trim", "sunroof_state"] {
+            assert_eq!(template("sensor", key), want, "{key}");
+        }
+        for key in ["state", "charge_kind", "gear", "charge_status", "display_mode"] {
+            assert_eq!(template("sensor", key), want, "{key}");
+        }
+        for key in ["since", "updated", "scheduled_charge_start", "scheduled_departure"] {
+            assert_eq!(template("sensor", key), want, "{key}");
+        }
+        assert_eq!(template("sensor", "place"), None, "an empty place is a value: at no saved place");
+        for key in ["soc", "heading", "charger_current", "time_to_full"] {
+            assert_eq!(template("sensor", key), None, "{key}");
+        }
+        for key in ["locked", "driving"] {
+            assert_eq!(template("binary_sensor", key), None, "{key}");
+        }
+        // every entity that has the template is a sensor that takes `None` first, with no unit or state class
+        for e in ENTITIES {
+            let has = template(e.component, e.field.key()).is_some();
+            assert_eq!(has, empty_is_unknown(e), "{:?}", e.field);
+            if has {
+                assert!(takes_none(e.field), "{:?}", e.field);
+                assert!(e.state_class.is_none() && matches!(e.unit, Unit::None), "{:?}", e.field);
+            }
+        }
+    }
+
     #[test]
     fn kinds_of_entities() {
         let msgs = configs(&layout(false, Units::default()), 7, &info());
@@ -535,6 +596,7 @@ mod tests {
         assert_eq!(updated["entity_category"], "diagnostic");
         let place = json_of(find(&msgs, "homeassistant/sensor/sentry-mate_c7/place/config"));
         assert!(place.get("device_class").is_none() && place.get("options").is_none());
+        assert!(place.get("value_template").is_none(), "an empty place is a value: at no saved place");
         let event = json_of(find(&msgs, "homeassistant/event/sentry-mate_c7/event/config"));
         assert_eq!(event["state_topic"], "sentry-mate/cars/c7/event");
         assert_eq!(event["event_types"], json!(["drive_started", "drive_ended", "charge_started", "charge_ended"]));
