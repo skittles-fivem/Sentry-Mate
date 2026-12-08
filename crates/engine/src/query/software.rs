@@ -31,11 +31,12 @@ use model::{Car, CarId, Charge, Drive};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
-/// Where typed versions are kept: `<car>/<update id>` → [`Typed`].
+/// Where typed versions are kept: `<car>/<update id>` → [`Typed`], and all of a car's together under
+/// `<car>/updates` ([`typed_all`]: one read names every update of the car).
 const NS: &str = "update-version";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct Typed {
+pub(crate) struct Typed {
     version: String,
     at_ms: u64,
 }
@@ -44,8 +45,63 @@ fn typed_key(car: CarId, id: u64) -> String {
     format!("{car}/{id}")
 }
 
-fn typed(e: &Engine, car: CarId, id: u64) -> QResult<Option<Typed>> {
-    Ok(crate::records::get(e.db(), NS, &typed_key(car, id))?)
+/// The key of a car's typed versions all together: update id → [`Typed`].
+fn typed_all_key(car: CarId) -> String {
+    format!("{car}/updates")
+}
+
+/// The versions typed on a car's updates, by update id.
+pub(crate) type TypedAll = std::collections::HashMap<u64, Typed>;
+
+/// Every version typed on a car's updates, in one read (the car's record of them all; [`typed_all_held`] gathers it
+/// once from each update's own record where an older version kept only those).
+fn typed_all(e: &Engine, car: CarId) -> QResult<TypedAll> {
+    let key = typed_all_key(car);
+    if let Some(m) = crate::records::get::<std::collections::BTreeMap<u64, Typed>>(e.db(), NS, &key)? {
+        return Ok(m.into_iter().collect());
+    }
+    let _held = e.db().kv().lock_record(NS, &key)?;
+    Ok(typed_all_held(e, car)?.into_iter().collect())
+}
+
+/// [`typed_all`] with the lock of the car's record of them all held: that record, else (kept before it was) each
+/// update's own record gathered once (the namespace's keys listed) and written as that record.
+fn typed_all_held(e: &Engine, car: CarId) -> QResult<std::collections::BTreeMap<u64, Typed>> {
+    let key = typed_all_key(car);
+    if let Some(m) = crate::records::get(e.db(), NS, &key)? {
+        return Ok(m);
+    }
+    let prefix = format!("{car}/");
+    let mut m = std::collections::BTreeMap::new();
+    for k in e.db().kv().keys(NS)? {
+        let Some(id) = k.strip_prefix(&prefix).and_then(|rest| rest.parse::<u64>().ok()) else { continue };
+        if let Some(t) = crate::records::get::<Typed>(e.db(), NS, &k)? {
+            m.insert(id, t);
+        }
+    }
+    crate::records::put(e.db(), NS, &key, &m)?;
+    Ok(m)
+}
+
+/// Types (`Some`) or forgets (`None`) the version of an update (not a fingerprint update's: [`set_version`]): its own
+/// record and the car's record of them all.
+fn set_typed(e: &Engine, car: CarId, id: u64, version: Option<&str>) -> QResult<()> {
+    let _held = e.db().kv().lock_record(NS, &typed_all_key(car))?;
+    let mut all = typed_all_held(e, car)?;
+    let key = typed_key(car, id);
+    match version {
+        Some(v) => {
+            let t = Typed { version: v.to_string(), at_ms: crate::now_ms() };
+            crate::records::put(e.db(), NS, &key, &t)?;
+            all.insert(id, t);
+        }
+        None => {
+            e.db().kv().delete(NS, &key)?;
+            all.remove(&id);
+        }
+    }
+    crate::records::put(e.db(), NS, &typed_all_key(car), &all)?;
+    Ok(())
 }
 
 /// The name an admin typed on a module's first fingerprint segment (no update came with it).
@@ -192,6 +248,7 @@ pub(crate) struct Naming<'a> {
     events: Vec<crate::firmware::FwEvent>,
     seen: std::cell::OnceCell<Vec<crate::records::VersionSeen>>,
     names: std::cell::OnceCell<crate::firmware::Names>,
+    typed: std::cell::OnceCell<TypedAll>,
     memo: std::cell::RefCell<std::collections::HashMap<(u64, bool), Named>>,
 }
 
@@ -210,13 +267,14 @@ impl<'a> Naming<'a> {
             events,
             seen: std::cell::OnceCell::new(),
             names: std::cell::OnceCell::new(),
+            typed: std::cell::OnceCell::new(),
             memo: std::cell::RefCell::new(std::collections::HashMap::new()),
         })
     }
 
     /// A car's update rows as the lists show them ([`shown_updates`]).
     pub(crate) fn shown(&self, filter: Option<super::SourceFilter>) -> QResult<Vec<UpdateRow>> {
-        let rows = listed_from(self.e, self.car, self.rows.clone(), filter)?;
+        let rows = listed_from(self.e, self.car, self.typed()?, self.rows.clone(), filter, None)?;
         if filter.is_some() {
             return Ok(rows);
         }
@@ -239,6 +297,15 @@ impl<'a> Naming<'a> {
         Ok(self.seen.get_or_init(|| s))
     }
 
+    /// The versions typed on the car's updates, read once ([`typed_all`]).
+    fn typed(&self) -> QResult<&TypedAll> {
+        if let Some(t) = self.typed.get() {
+            return Ok(t);
+        }
+        let t = typed_all(self.e, self.car)?;
+        Ok(self.typed.get_or_init(|| t))
+    }
+
     fn names(&self) -> QResult<&crate::firmware::Names> {
         if let Some(n) = self.names.get() {
             return Ok(n);
@@ -250,7 +317,7 @@ impl<'a> Naming<'a> {
     /// The version an update shows, where it came from, and what other sources said ([`named_of`]).
     pub(crate) fn named(&self, u: &UpdateRow) -> QResult<Named> {
         if !crate::firmware::is_fingerprint(u.id) {
-            return row_named(self.e, self.car, u);
+            return Ok(row_named(self.typed()?, u));
         }
         let Some(ev) = self.event(u.id) else { return Ok(Named::default()) };
         self.fw_named(ev, true)
@@ -300,7 +367,7 @@ impl<'a> Naming<'a> {
             _ => {}
         }
         for u in folded(&self.rows, ev.from_ms, ev.to_ms, true) {
-            if let Some(t) = typed(self.e, self.car, u.id)? {
+            if let Some(t) = self.typed()?.get(&u.id) {
                 cands.push((version_part(&t.version).to_string(), "owner"));
             }
         }
@@ -332,7 +399,7 @@ impl<'a> Naming<'a> {
             return Ok(None);
         };
         if !crate::firmware::is_fingerprint(u.id) {
-            return Ok(row_named(self.e, self.car, u)?.version.filter(|v| valid_version(v)));
+            return Ok(row_named(self.typed()?, u).version.filter(|v| valid_version(v)));
         }
         let v = version_part(&u.update.version);
         if valid_version(v) {
@@ -355,13 +422,40 @@ pub(crate) fn shown_updates(e: &Engine, car: CarId, filter: Option<super::Source
     Naming::new(e, car)?.shown(None)
 }
 
+/// The car's update rows the module firmware history goes by ([`history_updates`]), and how each is named there.
+pub(crate) struct HistoryUpdates<'a> {
+    naming: Naming<'a>,
+    /// Oldest first.
+    pub rows: Vec<UpdateRow>,
+    /// An import's row the lists leave out for a live input's version change of the same install an owner typed a
+    /// version on: import row id → that change's id.
+    stand_in: std::collections::HashMap<u64, u64>,
+}
+
+impl HistoryUpdates<'_> {
+    /// The version a row shows there and where it came from: an import's row the lists leave out for a live input's
+    /// change an owner typed a version on shows that version (`owner`), else the row's own ([`Naming::version`]).
+    pub(crate) fn version(&self, u: &UpdateRow) -> QResult<(Option<String>, Option<&'static str>)> {
+        if let Some(live) = self.stand_in.get(&u.id)
+            && let Some(t) = self.naming.typed()?.get(live)
+        {
+            return Ok((Some(t.version.clone()), Some("owner")));
+        }
+        self.naming.version(u)
+    }
+}
+
 /// The car's update rows the module firmware history goes by, oldest first: [`listed_updates`] with every source,
 /// without a live input's version change that is the same install as a fingerprint update (the update itself); the
-/// imported ones stay, each a version that history shows.
-pub(crate) fn history_updates(e: &Engine, car: CarId) -> QResult<Vec<UpdateRow>> {
-    let n = Naming::new(e, car)?;
-    let rows = listed_from(e, car, n.rows, None)?;
-    Ok(joined(&n.events, rows, false))
+/// imported ones stay, each a version that history shows, read from the stored rows whatever the lists leave out:
+/// one the lists leave out for a live input's change an owner typed a version on stays, with that version
+/// ([`HistoryUpdates::version`]), and that change goes.
+pub(crate) fn history_updates(e: &Engine, car: CarId) -> QResult<HistoryUpdates<'_>> {
+    let naming = Naming::new(e, car)?;
+    let mut stand_in = std::collections::HashMap::new();
+    let rows = listed_from(e, car, naming.typed()?, naming.rows.clone(), None, Some(&mut stand_in))?;
+    let rows = joined(&naming.events, rows, false);
+    Ok(HistoryUpdates { naming, rows, stand_in })
 }
 
 /// `rows` without another source's update of the same install as a fingerprint update among them ([`folded`]);
@@ -510,26 +604,35 @@ fn settle(cands: Vec<(String, &'static str)>) -> Named {
 /// cover the time ([`Sites`]), else the earlier one of two of the same version within [`TWIN_MS`]. One source alone
 /// (`import:teslamate`, `smo`, ...) shows its own rows whatever was chosen.
 pub(crate) fn listed_updates(e: &Engine, car: CarId, filter: Option<super::SourceFilter>) -> QResult<Vec<UpdateRow>> {
-    listed_from(e, car, all_updates(e, car)?, filter)
+    let typed = if settles(filter) { typed_all(e, car)? } else { TypedAll::new() };
+    listed_from(e, car, &typed, all_updates(e, car)?, filter, None)
 }
 
-/// [`listed_updates`] of the car's rows `all` (oldest first). Versions match by [`version_part`] (TeslaMate's text
-/// has the build hash, TeslaFi's and the inputs' not). Of two rows of one install, the one an owner typed a version
-/// on is kept, never the one without it: an owner's override is never folded away.
+/// Whether the list with `filter` makes one row of the rows of one install ([`listed_updates`]).
+fn settles(filter: Option<super::SourceFilter>) -> bool {
+    matches!(filter, None | Some(super::SourceFilter::Import(None)))
+}
+
+/// [`listed_updates`] of the car's rows `all` (oldest first; `typed`: the versions typed on them, [`typed_all`]).
+/// Versions match by [`version_part`] (TeslaMate's text has the build hash, TeslaFi's and the inputs' not). Of two
+/// rows of one install, the one an owner typed a version on is kept, never the one without it: an owner's override
+/// is never folded away. With `stand_in` (the module firmware history, [`history_updates`]), an import's row is kept
+/// even then, the live input's typed change goes instead, and the import row's id is noted with that change's.
 fn listed_from(
     e: &Engine,
     car: CarId,
+    typed: &TypedAll,
     all: Vec<UpdateRow>,
     filter: Option<super::SourceFilter>,
+    mut stand_in: Option<&mut std::collections::HashMap<u64, u64>>,
 ) -> QResult<Vec<UpdateRow>> {
-    let settle = matches!(filter, None | Some(super::SourceFilter::Import(None)));
-    if !settle {
+    if !settles(filter) {
         let keep = |u: &UpdateRow| filter.is_none_or(|f| f.keeps(u.update.source, u.update.inputs));
         return Ok(all.into_iter().filter(keep).collect());
     }
     let two_sites = model::ImportSite::ALL.iter().all(|s| all.iter().any(|u| u.update.source.site() == Some(*s)));
     let sites = if two_sites { super::system::Sites::new(e, car)? } else { super::system::Sites::default() };
-    let typed_on = |id: u64| -> QResult<bool> { Ok(typed(e, car, id)?.is_some()) };
+    let typed_on = |id: u64| typed.contains_key(&id);
     let live = |k: &UpdateRow| input_update(&k.update) && !crate::firmware::is_fingerprint(k.id);
     let mut out: Vec<UpdateRow> = Vec::with_capacity(all.len());
     for u in all {
@@ -560,30 +663,55 @@ fn listed_from(
         let beaten: Vec<u64> = out.iter().filter(|k| site_twin(k) || (is_live && twin_of(k))).map(|k| k.id).collect();
         let mut gone: Vec<u64> = Vec::new();
         if !beaten.is_empty() {
-            if !typed_on(u.id)? {
+            if !typed_on(u.id) {
                 continue;
             }
-            // the owner's version typed on this one: it is the row kept, its twins without one go
+            // the owner's version typed on this one: it is the row kept, its twins without one go (but an import's,
+            // in the firmware history: kept, this one's version noted for it, and this one goes)
+            let mut stands = false;
             for id in beaten {
-                if !typed_on(id)? {
-                    gone.push(id);
+                if typed_on(id) {
+                    continue;
                 }
+                let import = out.iter().any(|k| k.id == id && k.update.source.site().is_some());
+                match stand_in.as_deref_mut() {
+                    Some(m) if is_live && import => {
+                        m.insert(id, u.id);
+                        stands = true;
+                    }
+                    _ => gone.push(id),
+                }
+            }
+            if stands {
+                out.retain(|k| !gone.contains(&k.id));
+                continue;
             }
         }
         if site.is_some() {
             // a live input's rows of this install go for the import's, unless an owner typed a version on one: then
-            // that one stays the install's row
-            let mut typed_live = false;
+            // that one stays the install's row (in the firmware history, the import's stays, that version noted)
+            let mut typed_live = None;
             for k in out.iter().filter(|k| live(k) && twin_of(k)) {
-                if typed_on(k.id)? {
-                    typed_live = true;
-                } else {
-                    gone.push(k.id);
+                if typed_on(k.id) {
+                    typed_live.get_or_insert(k.id);
+                    if stand_in.is_none() {
+                        continue;
+                    }
                 }
+                gone.push(k.id);
             }
-            if typed_live && !typed_on(u.id)? {
-                out.retain(|k| !gone.contains(&k.id));
-                continue;
+            if let Some(l) = typed_live
+                && !typed_on(u.id)
+            {
+                match stand_in.as_deref_mut() {
+                    Some(m) => {
+                        m.insert(u.id, l);
+                    }
+                    None => {
+                        out.retain(|k| !gone.contains(&k.id));
+                        continue;
+                    }
+                }
             }
         }
         out.retain(|k| !gone.contains(&k.id));
@@ -592,31 +720,15 @@ fn listed_from(
     Ok(out)
 }
 
-/// The version an update shows, where it came from, and what other sources said: typed by an admin, else the row's
-/// own (imported, or a live input's version change). A fingerprint update's is [`Naming::fw_named`] (one read of
-/// what naming it needs: for many, [`Naming`]).
-pub(crate) fn named_of(e: &Engine, car: CarId, u: &UpdateRow) -> QResult<Named> {
-    if crate::firmware::is_fingerprint(u.id) {
-        return Naming::new(e, car)?.named(u);
-    }
-    row_named(e, car, u)
-}
-
-/// The version an update shows and where it came from ([`named_of`]).
-pub(crate) fn version_of(e: &Engine, car: CarId, u: &UpdateRow) -> QResult<(Option<String>, Option<&'static str>)> {
-    let n = named_of(e, car, u)?;
-    Ok((n.version, n.source))
-}
-
-/// A row's own version (not a fingerprint update's): typed by an admin, else the row's, the version alone
-/// ([`version_part`]).
-fn row_named(e: &Engine, car: CarId, u: &UpdateRow) -> QResult<Named> {
-    if let Some(t) = typed(e, car, u.id)? {
-        return Ok(Named { version: Some(t.version), source: Some("owner"), others: Vec::new() });
+/// A row's own version (not a fingerprint update's): typed by an admin (`typed`: the car's, [`typed_all`]), else the
+/// row's, the version alone ([`version_part`]).
+fn row_named(typed: &TypedAll, u: &UpdateRow) -> Named {
+    if let Some(t) = typed.get(&u.id) {
+        return Named { version: Some(t.version.clone()), source: Some("owner"), others: Vec::new() };
     }
     let v = Some(version_part(&u.update.version).to_string()).filter(|v| !v.is_empty());
     let source = v.as_ref().map(|_| row_source(u));
-    Ok(Named { version: v, source, others: Vec::new() })
+    Named { version: v, source, others: Vec::new() }
 }
 
 /// Where a row's own version came from: its import's site, the API input that gave it, else `owner`.
@@ -1025,7 +1137,6 @@ pub fn set_version(e: &Engine, car: CarId, id: u64, version: Option<&str>) -> QR
     let c = car_of(e, car)?;
     let all = all_updates(e, car)?;
     let i = all.iter().position(|u| u.id == id).ok_or(QueryError::NotFound("no_such_update"))?;
-    let key = typed_key(car, id);
     match version.map(str::trim) {
         Some(v) if !valid_version(v) => return Err(QueryError::invalid("version", "A version such as 2026.38.4.")),
         // a fingerprint update's name is kept with its fingerprint set, so later updates to the same set get it
@@ -1034,10 +1145,7 @@ pub fn set_version(e: &Engine, car: CarId, id: u64, version: Option<&str>) -> QR
                 return Err(QueryError::NotFound("no_such_update"));
             }
         }
-        Some(v) => crate::records::put(e.db(), NS, &key, &Typed { version: v.to_string(), at_ms: crate::now_ms() })?,
-        None => {
-            e.db().kv().delete(NS, &key)?;
-        }
+        v => set_typed(e, car, id, v)?,
     }
     let shown = Shown::new(e, car, None)?;
     // a fingerprint update's row is written again with its name: read after the change

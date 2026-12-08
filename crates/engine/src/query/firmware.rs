@@ -415,16 +415,19 @@ struct Known {
 
 impl Known {
     fn new(e: &Engine, car: CarId, h: &History) -> QResult<Known> {
-        let all = super::software::history_updates(e, car)?;
-        let rows: Vec<(u64, String)> = all
-            .iter()
-            .filter(|u| !crate::firmware::is_fingerprint(u.id))
-            .map(|u| (u.update.start_ms, super::software::version_part(&u.update.version).to_string()))
-            .collect();
+        // (an import's rows read from the stored rows: one the updates list leaves out for another source's row of
+        // the same install is still what that import said)
+        let hist = super::software::history_updates(e, car)?;
+        let all = &hist.rows;
+        let mut rows: Vec<(u64, String)> = Vec::new();
+        for u in all.iter().filter(|u| !crate::firmware::is_fingerprint(u.id)) {
+            let (version, _) = hist.version(u)?;
+            rows.push((u.update.start_ms, version.unwrap_or_default()));
+        }
         let cover = super::fleet::imports_of(e, car)?;
         let mut said = Vec::new();
         for u in all.iter().filter(|u| u.update.source.site().is_some()) {
-            let (version, _) = super::software::version_of(e, car, u)?;
+            let (version, _) = hist.version(u)?;
             let (Some(version), Some(site)) =
                 (version.filter(|v| super::software::valid_version(v)), u.update.source.site())
             else {
@@ -497,8 +500,9 @@ fn version_rows(e: &Engine, car: CarId, h: &History) -> QResult<Vec<HistoryRow>>
         from: super::Sources,
     }
     let mut vs: Vec<V> = Vec::new();
-    for u in super::software::history_updates(e, car)?.into_iter().filter(|u| u.update.source.site().is_some()) {
-        let (version, version_source) = super::software::version_of(e, car, &u)?;
+    let hist = super::software::history_updates(e, car)?;
+    for u in hist.rows.iter().filter(|u| u.update.source.site().is_some()) {
+        let (version, version_source) = hist.version(u)?;
         let start = u.update.start_ms;
         vs.push(V {
             id: format!("version:{}", u.id),

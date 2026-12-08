@@ -537,17 +537,14 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
         }
     }
     out.extend(pieces.into_iter().map(|p| p.2));
-    let fw = crate::firmware::history(db, car)?;
-    // (an update both imports have is one row, as the updates list shows it)
-    let listed: std::collections::HashSet<u64> =
-        super::software::shown_updates(e, car, None)?.iter().map(|u| u.id).collect();
+    // the updates as the updates list shows them (one install, one row) and named as it names them: the same rows,
+    // versions and sources ([`super::software::Naming`])
+    let naming = super::software::Naming::new(e, car)?;
+    let listed: std::collections::HashSet<u64> = naming.shown(None)?.iter().map(|u| u.id).collect();
     for u in all_rows::<UpdateRow>(db, car, a, b, None)?.into_iter().filter(|u| listed.contains(&u.id)) {
         let up = &u.update;
-        let ev = fw.events.iter().find(|ev| crate::firmware::is_fingerprint(u.id) && ev.id == u.id);
-        let fw_name = match ev {
-            Some(ev) => crate::firmware::name_of(db, car, ev)?,
-            None => None,
-        };
+        let ev = naming.event(u.id);
+        let named = naming.named(&u)?;
         out.push(Row {
             id: format!("update:{}", up.start_ms),
             kind: "update",
@@ -573,16 +570,8 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
             from: super::Sources::of(up.source, up.inputs),
             value_sources: Default::default(),
             flags: None,
-            version: match ev {
-                Some(_) => fw_name.as_ref().map(|n| n.0.clone()),
-                None => Some(up.version.clone()).filter(|v| !v.is_empty()),
-            },
-            version_source: match (ev, &fw_name) {
-                (Some(_), Some((_, "auto"))) => Some("build_match"),
-                (Some(_), Some(_)) => Some("owner"),
-                (Some(_), None) => None,
-                (None, _) => up.source.site().map(model::ImportSite::word),
-            },
+            version: named.version,
+            version_source: named.source,
             detected_by: ev.map(|_| "fingerprint"),
             changed_modules: ev.map(super::firmware::modules_of),
         });
