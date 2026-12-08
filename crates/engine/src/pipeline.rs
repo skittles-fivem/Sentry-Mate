@@ -3926,17 +3926,17 @@ fn overlay(
         total_discharge_kwh,
         lv_voltage_v
     );
-    // the car's ideal range goes with its rated range (one message has both): an SMO sample whose rated range was
-    // taken and that has no ideal range beside it leaves no ideal range of SMO's held (the Model 3/Y's `UI_idealRange`,
-    // a counter that a Now kept from before still holds, or a legacy one that cannot go with the rated range); an API
-    // input's stays
+    // the car's ideal range goes with its rated range (one message has both): an SMO sample newer than the held ideal
+    // range of SMO's, with a rated range and no ideal range beside it, leaves none held (the Model 3/Y's
+    // `UI_idealRange`, a counter that a Now kept from before still holds, or a legacy one that cannot go with the rated
+    // range). Whichever input's rated range the Now shows: a car whose order puts an API input first for the range
+    // drops the counter too. An API input's ideal range stays
     if input == Input::Smo
         && s.range_km.is_some()
         && s.ideal_range_km.is_none()
         && to.ideal_range_km.is_some()
-        && !from.contains_key("range_km")
         && !from.contains_key("ideal_range_km")
-        && at.get("range_km") == Some(&s.t_ms)
+        && at.get("ideal_range_km").is_none_or(|&k| k < s.t_ms)
     {
         to.ideal_range_km = None;
         at.remove("ideal_range_km");
@@ -4607,10 +4607,21 @@ mod held_tests {
     /// A Now (`now`, with when each value was recorded in `at`) after the samples are laid over it in turn.
     fn laid(now: &mut Sample, at: &mut BTreeMap<String, u64>, layers: &[(Input, Sample)]) -> BTreeMap<String, Input> {
         let mut from = BTreeMap::new();
-        for (input, s) in layers {
-            overlay(now, s, at, &mut from, *input, &model::SourceOrder::default());
-        }
+        laid_in(now, at, &mut from, &model::SourceOrder::default(), layers);
         from
+    }
+
+    /// As [`laid`], with the car's own order of inputs and what the Now kept of which input sent each value.
+    fn laid_in(
+        now: &mut Sample,
+        at: &mut BTreeMap<String, u64>,
+        from: &mut BTreeMap<String, Input>,
+        order: &model::SourceOrder,
+        layers: &[(Input, Sample)],
+    ) {
+        for (input, s) in layers {
+            overlay(now, s, at, from, *input, order);
+        }
     }
 
     #[test]
@@ -4700,5 +4711,32 @@ mod held_tests {
         let mut at = BTreeMap::from([("range_km".to_string(), 5_000), ("ideal_range_km".to_string(), 5_000)]);
         laid(&mut now, &mut at, &[(Input::Smo, ranges(1_000, Some(300.0), None))]);
         assert_eq!((now.range_km, now.ideal_range_km), (Some(320.0), Some(330.0)));
+    }
+
+    #[test]
+    fn a_kept_can_ideal_range_goes_also_where_an_api_input_ranks_first_for_the_range() {
+        // the car's order puts the Tesla API first: its rated range is the one the Now shows, and SMO's is not taken
+        let order: model::SourceOrder =
+            serde_json::from_str(r#"["tesla_api","smo","teslafi_api","teslamate_local"]"#).expect("an order");
+        // a Now kept from before: the Tesla API's rated range (it gives no ideal one) beside SMO's UI_idealRange
+        // counter (393 km)
+        let mut now = ranges(1_000, Some(320.0), Some(393.0));
+        let mut at = BTreeMap::from([("range_km".to_string(), 1_000), ("ideal_range_km".to_string(), 1_000)]);
+        let mut from = BTreeMap::from([("range_km".to_string(), Input::TeslaApi)]);
+        laid_in(&mut now, &mut at, &mut from, &order, &[(Input::Smo, ranges(2_000, Some(319.0), None))]);
+        assert_eq!(now.ideal_range_km, None, "{from:?}");
+        assert!(!at.contains_key("ideal_range_km"));
+        // the Tesla API's ideal range, once it gives one, stays through SMO's samples
+        laid_in(
+            &mut now,
+            &mut at,
+            &mut from,
+            &order,
+            &[
+                (Input::TeslaApi, ranges(3_000, Some(318.0), Some(330.0))),
+                (Input::Smo, ranges(4_000, Some(317.0), None)),
+            ],
+        );
+        assert_eq!(now.ideal_range_km, Some(330.0), "{from:?}");
     }
 }

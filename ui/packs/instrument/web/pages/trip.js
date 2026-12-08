@@ -56,8 +56,10 @@ export async function mount(ctx) {
   const { car, tz } = ctx;
   const cid = car.id;
   const now = ctx.api.now();
-  const ideal = getUnits().range === 'ideal';
-  const rk = ideal ? 'ideal_range_km' : 'range_km';
+  // the range: ideal when the viewer chose it and the car gives one in the window, else the range the car shows (a
+  // Model 3/Y's CAN gives no ideal range); both are read when ideal is chosen, and `rk` is settled once they are in
+  const wantIdeal = getUnits().range === 'ideal';
+  let rk = 'range_km';
   const vsId = ctx.query.vs && ctx.query.vs !== cid ? String(ctx.query.vs) : null;
 
   /* ---------- the window: the shared period; "all" starts at this car's first drive or charge */
@@ -86,7 +88,7 @@ export async function mount(ctx) {
   try {
     [trip, series, actItems, last3, saved, fleet] = await Promise.all([
       ctx.api.get(`cars/${enc(cid)}/trip`, win),
-      or('series', ctx.api.get(`cars/${enc(cid)}/series`, { fields: `soc_pct,${rk},elevation_m,lat,lon`, ...win, max_points: 1500 }), null),
+      or('series', ctx.api.get(`cars/${enc(cid)}/series`, { fields: `soc_pct,${wantIdeal ? 'ideal_range_km,range_km' : 'range_km'},elevation_m,lat,lon`, ...win, max_points: 1500 }), null),
       or('activity', collect(ctx.api.list(`cars/${enc(cid)}/activity`, win, { limit: 1000 }), 20000), []),
       or('last3', ctx.api.page(`cars/${enc(cid)}/drives`, { sort: 'start', dir: 'desc' }, { limit: 3 }), { items: [] }),
       or('saved', ctx.api.page('trips', { car: cid }, { limit: 100 }), { items: [] }),
@@ -100,6 +102,8 @@ export async function mount(ctx) {
     }
   } catch (e) { ctx.fail(e); return; }
   if (!ctx.alive()) return;
+  if (wantIdeal && (series?.values?.ideal_range_km || []).some((v) => v != null)) rk = 'ideal_range_km';
+  const seriesRangeLabel = rk === 'ideal_range_km' ? 'Ideal range' : 'Range as the car shows';
 
   const nDrives = trip.drives?.length ?? 0;
   const nCharges = trip.charges?.length ?? 0;
@@ -270,14 +274,14 @@ export async function mount(ctx) {
   const chartTime = h('span', { class: 'chart-time' });
   const seriesCsv = () => downloadCsv(csvFilename(car.name, 'trip', dayKey(from, tz), 'battery-elevation'),
     (series?.t_ms || []).map((t, i) => ({ t, state: series.state?.[i] ?? null, soc: series.values.soc_pct?.[i] ?? null, range: series.values[rk]?.[i] ?? null, elev: series.values.elevation_m?.[i] ?? null })),
-    [timeColumn('Time', 't', tz), column('State', 'state'), column('Battery', 'soc', 'percent'), column(rangeLabel(), 'range', 'range'), column('Elevation', 'elev', 'length')]);
+    [timeColumn('Time', 't', tz), column('State', 'state'), column('Battery', 'soc', 'percent'), column(seriesRangeLabel, 'range', 'range'), column('Elevation', 'elev', 'length')]);
   const chartsPanel = h('section', { class: 'panel trip-charts', 'aria-label': 'Battery and elevation', cover: 'trip.control.zoom' },
     h('div', { class: 'panel-head' }, h('h2', { class: 'panel-title' }, icon('battery'), 'Battery and elevation'),
       h('span', { class: 'row', title: series ? srcText(series) || null : null }, steady(chartTime, (series?.t_ms || []).map((v) => `${formatDate(v, tz, { year: false })}, ${formatTime(v, tz)}`)), h('span', { class: 'faint' }, 'Drag across a chart to make that span the trip'), csvButton({ onClick: seriesCsv }))),
     h('div', { class: 'chart-block', dataset: { series: 'batt' }, cover: ['trip.chart.battery.soc', 'trip.chart.battery.range'] },
       h('div', { class: 'chart-label' }, h('span', { class: 'name' }, 'Battery', h('span', { class: 'chart-unit' }, ' · % and ', unitLabel('range'))),
         h('span', { class: 'key' }, h('i', { vars: { '--c': 'var(--c-soc)' } }), 'Battery %'),
-        h('span', { class: 'key' }, h('i', { vars: { '--c': 'var(--live)' } }), `${rangeLabel()} (right)`), battVal),
+        h('span', { class: 'key' }, h('i', { vars: { '--c': 'var(--live)' } }), `${seriesRangeLabel} (right)`), battVal),
       battEl),
     h('div', { class: 'chart-block', dataset: { series: 'elev' }, cover: 'trip.chart.elevation' },
       h('div', { class: 'chart-label' }, h('span', { class: 'name' }, 'Elevation', h('span', { class: 'chart-unit' }, ` · ${unitLabel('length')}`)),

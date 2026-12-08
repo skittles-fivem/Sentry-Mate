@@ -591,10 +591,11 @@ fn changed(layout: &Layout, car: CarId, n: &NowItem, sent: &mut Sent) -> Vec<Mes
         let slot = &mut sent.fields[f.index()];
         // a value that was sent and is no longer known (the route ended, the charge stopped) is cleared on the
         // broker with an empty retained message, once, also when it was sent on an earlier connection of this run
-        // (it went unknown while the link was down); one never sent stays unpublished
+        // (it went unknown while the link was down); one never sent stays unpublished, but for those an older build
+        // left a retained value on that was no reading ([`clears_left_unknown`])
         let payload = match render::field_payload(layout, f, &n.now, n.place.as_deref()) {
             Some(p) => p,
-            None if *slot != 0 || left => String::new(),
+            None if *slot != 0 || left || clears_left_unknown(f) => String::new(),
             None => continue,
         };
         let h = fingerprint(&payload);
@@ -614,6 +615,14 @@ fn changed(layout: &Layout, car: CarId, n: &NowItem, sent: &mut Sent) -> Vec<Mes
         }
     }
     out
+}
+
+/// The fields an older build published a retained value on that was no reading: the recommended tyre pressures, sent
+/// as 0 bar from the raw 0 of a car with none to give. The broker and Home Assistant keep that 0 through a restart,
+/// and this run's record of what was sent starts empty, so an unknown one is cleared once on each connection (Home
+/// Assistant's `None`, then the empty retained message), whether or not this run sent it.
+fn clears_left_unknown(f: Field) -> bool {
+    matches!(f, Field::TirePressureFrontRecommended | Field::TirePressureRearRecommended)
 }
 
 /// What Home Assistant's MQTT entities take as "unknown" (its `PAYLOAD_NONE`).
@@ -717,6 +726,38 @@ mod tests {
         // and the one after has nothing left to clear
         cache.clear();
         assert_eq!(on(&messages_for(&l, &state(&ended), &mut cache), topic), []);
+    }
+
+    /// An older build published a recommended tyre pressure of 0 bar (the raw 0 of a car with none to give), retained:
+    /// after the upgrade, with nothing sent by this run, it is cleared to Home Assistant's unknown once on each
+    /// connection; a real figure goes out as before.
+    #[test]
+    fn a_recommended_pressure_left_on_the_broker_by_an_older_build_is_cleared_once_a_connection() {
+        let l = layout(false, Units::default());
+        let mut cache = SentCache::new(4);
+        let state = |it: &NowItem| Item::State(7, Pending::Now(Box::new(it.clone())));
+        // the Now after the upgrade: the 0 it held is no reading (gone, or still 0 bar in a Now kept from before)
+        let mut kept = item(80.0);
+        kept.now.sample.extra.tire_recommended_front_bar = Some(0.0);
+        let clear = [(NONE.to_string(), false), (String::new(), true)];
+        let msgs = messages_for(&l, &state(&kept), &mut cache);
+        for k in ["tire_pressure_front_recommended", "tire_pressure_rear_recommended"] {
+            assert_eq!(on(&msgs, &format!("sentry-mate/cars/c7/{k}")), clear, "{k}");
+        }
+        assert_eq!(
+            on(&messages_for(&l, &state(&kept), &mut cache), "sentry-mate/cars/c7/tire_pressure_front_recommended"),
+            []
+        );
+        // the next connection clears it again, once
+        cache.clear();
+        let topic = "sentry-mate/cars/c7/tire_pressure_rear_recommended";
+        assert_eq!(on(&messages_for(&l, &state(&kept), &mut cache), topic), clear);
+        // a real figure is published
+        let mut real = item(80.0);
+        real.now.sample.extra.tire_recommended_rear_bar = Some(3.1);
+        assert_eq!(on(&messages_for(&l, &state(&real), &mut cache), topic), [("3.1".to_string(), true)]);
+        // other values never sent stay unpublished
+        assert_eq!(on(&msgs, "sentry-mate/cars/c7/energy_at_destination"), []);
     }
 
     /// Every message on `topic`, as (payload, retained), in the order they go out.

@@ -5,7 +5,7 @@
 
 import * as state from '../shared/state.js';
 import { h, replace, setVars, cssVar, steady } from '../shared/dom.js';
-import { format, convert, unitLabel, getUnits, rangeLabel, KM_PER_MI } from '../shared/units.js';
+import { format, convert, unitLabel, getUnits, KM_PER_MI } from '../shared/units.js';
 import { formatTime, formatDate, formatDuration, zoneName, dayRange, dayKey, zonedParts } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
@@ -52,13 +52,14 @@ const driveBase = (ctx) => `cars/${encodeURIComponent(ctx.car.id)}/drives/${enco
 // speed bands of 10 in the viewer's own unit: 10 km/h, or 10 mph (16.09344 km/h)
 const driveRead = (ctx) => ctx.api.get(driveBase(ctx), { speed_band_kph: getUnits().distance === 'mi' ? 10 * KM_PER_MI : 10 });
 const trackRead = (ctx) => ctx.api.get(`${driveBase(ctx)}/track`, { extensions: 'speed,power' });
-const seriesFields = (rk) => ['speed_kph', 'power_kw', 'soc_pct', 'usable_soc_pct', rk, 'energy_remaining_kwh', 'elevation_m', 'outside_c', 'cabin_c', 'setpoint_left_c', 'setpoint_right_c', 'odometer_km', 'tyre_fl_kpa', 'tyre_fr_kpa', 'tyre_rl_kpa', 'tyre_rr_kpa', 'lat', 'lon', 'accuracy_m', 'battery_heat_kw', 'climate', 'fan_level'];
+// the range read: the ideal one beside the range the car shows when the viewer chose ideal, so a car that gives no
+// ideal range (a Model 3/Y's CAN) shows the car's own range rather than nothing
+const seriesFields = () => ['speed_kph', 'power_kw', 'soc_pct', 'usable_soc_pct', ...(getUnits().range === 'ideal' ? ['ideal_range_km'] : []), 'range_km', 'energy_remaining_kwh', 'elevation_m', 'outside_c', 'cabin_c', 'setpoint_left_c', 'setpoint_right_c', 'odometer_km', 'tyre_fl_kpa', 'tyre_fr_kpa', 'tyre_rl_kpa', 'tyre_rr_kpa', 'lat', 'lon', 'accuracy_m', 'battery_heat_kw', 'climate', 'fan_level'];
 const seriesRead = (ctx, t0, t1, fields) => ctx.api.get(`cars/${encodeURIComponent(ctx.car.id)}/series`, { fields: fields.join(','), from_ms: t0, to_ms: t1 + 1000, max_points: 3600 });
 export async function prefetch(ctx) {
   const [d] = await Promise.all([driveRead(ctx), trackRead(ctx), Promise.resolve().then(loadUPlot).catch(() => null)]);
   if (!d) return;
-  const rk = getUnits().range === 'ideal' ? 'ideal_range_km' : 'range_km';
-  await seriesRead(ctx, d.start_ms, d.end_ms ?? ctx.api.now(), seriesFields(rk));
+  await seriesRead(ctx, d.start_ms, d.end_ms ?? ctx.api.now(), seriesFields());
 }
 
 export async function mount(ctx) {
@@ -75,9 +76,7 @@ export async function mount(ctx) {
   if (!ctx.alive()) return;
   const live = !!d.flags?.in_progress;
   const t0 = d.start_ms, t1 = d.end_ms ?? ctx.api.now();
-  const ideal = getUnits().range === 'ideal';
-  const rk = ideal ? 'ideal_range_km' : 'range_km';
-  const fields = seriesFields(rk);
+  const fields = seriesFields();
   // uPlot loads with the data, so the charts are drawn with the page (their space never opens up later)
   let trackErr = null;   // the route's read failed: said as that, not as "no route was recorded"
   const [series, track] = await Promise.all([
@@ -86,6 +85,10 @@ export async function mount(ctx) {
     loadUPlot(),
   ]);
   if (!ctx.alive()) return;
+  // ideal when the viewer chose it and the car gives one for this drive; else the range the car shows, named as that
+  const ideal = getUnits().range === 'ideal'
+    && (d.start_ideal_range_km != null || d.end_ideal_range_km != null || (series?.values?.ideal_range_km || []).some((v) => v != null));
+  const rk = ideal ? 'ideal_range_km' : 'range_km';
   // Sentry Mate's own range estimate: the energy left divided by the consumption of the 30 days before the drive
   const estWh = d.est_wh_per_km;
   series.values.est_range_km = (series.values.energy_remaining_kwh || []).map((e) => (e == null || !estWh ? null : (e * 1000) / estWh));
@@ -205,7 +208,7 @@ export async function mount(ctx) {
       h('div', { class: 'panel-head' }, h('h2', { class: 'panel-title' }, icon('signals'), 'Through the drive'),
         h('span', { class: 'row' }, steady(timeEl, (series?.t_ms || []).map((t) => formatTime(t, tz, { seconds: true }))), srcMark(series, { short: true }), h('span', { class: 'faint' }, 'Drag across a chart to zoom; double-click for the whole drive'), resetBtn,
           csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'drive', day), series.t_ms.map((t, i) => Object.fromEntries([['t', t], ...[...fields, 'est_range_km'].map((f) => [f, series.values[f]?.[i] ?? null])])),
-            [timeColumn('Time', 't', tz), column('Speed', 'speed_kph', 'speed'), column('Power', 'power_kw', 'power'), column('Battery', 'soc_pct', 'percent'), column('Usable', 'usable_soc_pct', 'percent'), column(rangeLabel(), rk, 'range'), column('Estimated range (Sentry Mate)', 'est_range_km', 'range'), column('Energy left', 'energy_remaining_kwh', 'energy'), column('Elevation', 'elevation_m', 'length'), column('Outside', 'outside_c', 'temperature'), column('Cabin', 'cabin_c', 'temperature'), setColumn('Set left', 'setpoint_left_c'), setColumn('Set right', 'setpoint_right_c'), column('Climate', 'climate'), column('Fan step (0-10)', 'fan_level'), column('Battery heating', 'battery_heat_kw', 'power'), column('Odometer', 'odometer_km', 'odometer'), column('Latitude', 'lat'), column('Longitude', 'lon'), column('Accuracy', 'accuracy_m', 'length')]) }))),
+            [timeColumn('Time', 't', tz), column('Speed', 'speed_kph', 'speed'), column('Power', 'power_kw', 'power'), column('Battery', 'soc_pct', 'percent'), column('Usable', 'usable_soc_pct', 'percent'), column(ideal ? 'Ideal range' : 'Range as the car shows', rk, 'range'), column('Estimated range (Sentry Mate)', 'est_range_km', 'range'), column('Energy left', 'energy_remaining_kwh', 'energy'), column('Elevation', 'elevation_m', 'length'), column('Outside', 'outside_c', 'temperature'), column('Cabin', 'cabin_c', 'temperature'), setColumn('Set left', 'setpoint_left_c'), setColumn('Set right', 'setpoint_right_c'), column('Climate', 'climate'), column('Fan step (0-10)', 'fan_level'), column('Battery heating', 'battery_heat_kw', 'power'), column('Odometer', 'odometer_km', 'odometer'), column('Latitude', 'lat'), column('Longitude', 'lon'), column('Accuracy', 'accuracy_m', 'length')]) }))),
       selBox, chartsHost),
     h('div', { class: 'drive-lower' }, bandsEl,
       panel({ title: 'Export the route', icon: 'download' },
@@ -298,7 +301,7 @@ export async function mount(ctx) {
     { key: 'speed', name: 'Speed', unit: unitLabel('speed'), cover: 'dd.chart.drive.speed', series: [{ label: 'Speed', data: V('speed_kph', 'speed'), color: '--c-speed', area: true }], kind: 'speed' },
     { key: 'power', name: 'Battery power', unit: 'kW', cover: 'dd.chart.drive.power', split: true, series: [{ label: 'Power', data: V('power_kw'), color: '--c-power' }], kind: 'power', key2: 'regen below 0' },
     { key: 'soc', name: 'Battery', unit: '%', cover: 'dd.chart.drive.soc', series: [{ label: 'Battery', data: V('soc_pct'), color: '--c-soc' }, { label: 'Usable', data: V('usable_soc_pct'), color: '--c-power', dash: true }], kind: 'percent', digits: 1 },
-    { key: 'range', name: rangeLabel(), unit: unitLabel('range'), cover: 'dd.chart.drive.range', kind: 'range',
+    { key: 'range', name: ideal ? 'Ideal range' : 'Range as the car shows', unit: unitLabel('range'), cover: 'dd.chart.drive.range', kind: 'range',
       series: [{ label: ideal ? 'Ideal' : 'Car', data: V(rk, 'range'), color: '--live' }, { label: 'Estimate', data: V('est_range_km', 'range'), color: '--warm', dash: true }],
       note: estWh && known('energy_remaining_kwh') ? `The estimate is Sentry Mate's own: the energy left in the pack ÷ ${format(estWh, 'efficiency')}, the car's consumption over the 30 days before this drive.`
         : isImported(d) && !d.sources?.some((x) => x.kind === 'smo') ? 'No estimate: imported history has no energy left in the pack.' : 'No estimate: this car does not send the energy left in the pack.' },

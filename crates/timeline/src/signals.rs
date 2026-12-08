@@ -724,10 +724,9 @@ fn charger_named(name: &str) -> f64 {
 /// No car's odometer reads more (km).
 pub(crate) const MAX_ODOMETER_KM: f64 = 2.0e6;
 
-/// The lowest recommended tyre pressure that is one (bar): below it (the raw 0 of `VCSEC_TPMSRecommendedPressure0`
-/// and `1`, which a car with none to give sends) is no reading. A Now stored before this rule may still hold a 0: it
-/// is dropped when the Now is put together again and when it is published.
-pub const MIN_RECOMMENDED_BAR: f64 = 1.0;
+/// The lowest recommended tyre pressure that is one (bar): [`model::MIN_RECOMMENDED_BAR`], kept in the model so
+/// that MQTT judges by the same figure.
+pub use model::MIN_RECOMMENDED_BAR;
 
 /// The coldest a charge port pin reads (°C): just above the raw 0 of `CP_pinTemperature1` to `3` (-55 °C, which the
 /// car sends for no reading). Raw 1 is -54.196 °C. A stored Now's pin of -55 °C from before this rule is dropped when

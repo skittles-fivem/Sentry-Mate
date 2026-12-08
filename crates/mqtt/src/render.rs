@@ -508,9 +508,9 @@ pub(crate) fn clip(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
-/// A recommended tyre pressure (bar) that is one: 1 bar or more (`timeline::MIN_RECOMMENDED_BAR`).
+/// A recommended tyre pressure (bar) that is one: [`model::MIN_RECOMMENDED_BAR`] or more.
 fn recommended_bar(v: Option<f64>) -> Option<f64> {
-    v.filter(|b| *b >= 1.0)
+    v.filter(|b| *b >= model::MIN_RECOMMENDED_BAR)
 }
 
 fn text(v: Option<f64>, decimals: i32) -> Option<String> {
@@ -1107,7 +1107,8 @@ pub(crate) mod tests {
     }
 
     /// A car with no recommended pressure to give sends raw 0: a Now kept from before that was no reading may still
-    /// hold 0 bar, which is published as unknown (nothing; once sent, cleared to Home Assistant's unknown), never 0.
+    /// hold 0 bar, which is published as unknown, never 0 (the worker clears what an older build left on the broker:
+    /// `a_recommended_pressure_left_on_the_broker_by_an_older_build_is_cleared_once_a_connection`).
     #[test]
     fn a_recommended_pressure_of_0_is_unknown_not_0_bar() {
         let l = layout(false, Units::default());

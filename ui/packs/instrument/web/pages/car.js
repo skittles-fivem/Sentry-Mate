@@ -11,7 +11,7 @@
 import * as state from '../shared/state.js';
 import { tyreView, tyresTitle } from '../shared/tyres.js';
 import { h, svg, replace, redraw, cover, cssVar, quantity, steady } from '../shared/dom.js';
-import { format, parts as unitParts, getUnits, onUnitsChange, unitLabel, convert, rangeLabel } from '../shared/units.js';
+import { format, parts as unitParts, getUnits, onUnitsChange, unitLabel, convert } from '../shared/units.js';
 import { formatTime, formatDate, formatDateTime, zoneName, buckets } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
@@ -178,6 +178,11 @@ function gauge(socPct, limit, tone) {
 
 // The first reads, made by mount() and warmed ahead by prefetch() (a link to this page under the pointer).
 const nowRead = (ctx) => ctx.api.get(`cars/${encodeURIComponent(ctx.car.id)}/now`);
+// the range series read: the ideal one beside the range the car shows when the viewer chose ideal, so a car that gives
+// no ideal range (a Model 3/Y's CAN) shows the car's own range rather than nothing
+const rangeFields = () => (getUnits().range === 'ideal' ? 'ideal_range_km,range_km' : 'range_km');
+// the range series shown: ideal when the viewer chose it and the car gives one in the period, else the car's own
+const rangeKey = (series) => (getUnits().range === 'ideal' && (series?.values?.ideal_range_km || []).some((v) => v != null) ? 'ideal_range_km' : 'range_km');
 const settingsRead = (ctx) => ctx.api.get('settings', null, { maxAgeMs: 300000 });
 const todayRead = (ctx) => {
   const dayStart = buckets(ctx.api.now() - 1, ctx.api.now(), 'day', ctx.tz)[0]?.start_ms;
@@ -187,11 +192,10 @@ const todayRead = (ctx) => {
 function windowReads(ctx) {
   const cid = ctx.car.id, p = ctx.period;
   const from = p.from_ms ?? (ctx.api.now() - 86400000), to = p.to_ms;
-  const rk = getUnits().range === 'ideal' ? 'ideal_range_km' : 'range_km';
   const qs = { from_ms: from, to_ms: to };
   return Object.assign([
     ctx.api.get(`cars/${encodeURIComponent(cid)}/statistics`, { period: 'all', ...qs }),
-    ctx.api.get(`cars/${encodeURIComponent(cid)}/series`, { fields: `soc_pct,${rk},pack_v,pack_a`, ...qs, max_points: 720 }),
+    ctx.api.get(`cars/${encodeURIComponent(cid)}/series`, { fields: `soc_pct,${rangeFields()},pack_v,pack_a`, ...qs, max_points: 720 }),
     ctx.api.get(`cars/${encodeURIComponent(cid)}/activity`, qs),
     ctx.api.page(`cars/${encodeURIComponent(cid)}/charges`, { from_ms: from - 12 * 3600000, to_ms: to }, { limit: 12 }),
   ], { from, to });
@@ -342,7 +346,9 @@ export async function mount(ctx) {
     const soc = val(n.soc_pct), usable = val(n.usable_soc_pct);
     // the car's own figure keeps its own time: one well older than the newest data says how old it is
     const socAt = at(n.soc_pct), socOld = soc != null && socAt != null && n.at_ms != null && n.at_ms - socAt > 10 * 60000;
-    const ideal = getUnits().range === 'ideal';
+    // ideal when the viewer chose it and the car gives one; else the range the car shows, named as that (a Model 3/Y's
+    // CAN gives no ideal range)
+    const ideal = getUnits().range === 'ideal' && val(n.ideal_range_km) != null;
     const rangePair = ideal ? n.ideal_range_km : n.range_km;
     const limit = val(c.limit_pct);
     const charging = n.state === 'charging';
@@ -868,13 +874,13 @@ export async function mount(ctx) {
   async function paintWindow() {
     const p = ctx.period;
     const from = p.from_ms ?? (ctx.api.now() - 86400000), to = p.to_ms;
-    const rk = getUnits().range === 'ideal' ? 'ideal_range_km' : 'range_km';
     const qs = { from_ms: from, to_ms: to };
     const reads = windowReads(ctx);
     // a read that failed is said as that, never shown as "there is none"
     let chargesErr = null;
     const [stats, series, act, charges] = await Promise.all([reads[0].catch(() => null), reads[1], reads[2], reads[3].catch((e) => { chargesErr = e; return { items: [] }; })]);
     if (!ctx.alive()) return;
+    const rk = rangeKey(series);
     const row = stats?.items?.[0] || {};
     // a period with no data is not a period the car stood still: say which it was
     const rec = row.completeness?.recorded_pct;
@@ -907,7 +913,7 @@ export async function mount(ctx) {
         h('span', { class: 'faint' }, 'Updates by itself when a drive, charge or parked spell starts or ends.')),
       panel({ title: 'Summary', icon: 'stats' }, summary),
       panel({ title: 'Battery', icon: 'battery', cover: ['overview.chart.charge_level', 'overview.control.shared_crosshair', 'overview.chart.legend_toggle'],
-        side: h('span', { class: 'row' }, srcMark(series, { short: true }), csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'battery', p.preset), series.t_ms.map((t, i) => ({ t, soc: series.values.soc_pct?.[i], range: series.values[rk]?.[i], volts: series.values.pack_v?.[i], voltsLo: bucketEnd(series, 'pack_v', 'min', i), voltsHi: bucketEnd(series, 'pack_v', 'max', i), amps: series.values.pack_a?.[i], ampsLo: bucketEnd(series, 'pack_a', 'min', i), ampsHi: bucketEnd(series, 'pack_a', 'max', i), state: series.state?.[i] })), [timeColumn('Time', 't', tz), column('Battery', 'soc', 'percent'), column(rangeLabel(), 'range', 'range'), column('Battery voltage (mean)', 'volts', 'voltage'), column('Battery voltage lowest', 'voltsLo', 'voltage'), column('Battery voltage highest', 'voltsHi', 'voltage'), column('Battery current into the pack (mean)', 'amps', 'current'), column('Battery current lowest', 'ampsLo', 'current'), column('Battery current highest', 'ampsHi', 'current'), column('State', 'state')]) }),
+        side: h('span', { class: 'row' }, srcMark(series, { short: true }), csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'battery', p.preset), series.t_ms.map((t, i) => ({ t, soc: series.values.soc_pct?.[i], range: series.values[rk]?.[i], volts: series.values.pack_v?.[i], voltsLo: bucketEnd(series, 'pack_v', 'min', i), voltsHi: bucketEnd(series, 'pack_v', 'max', i), amps: series.values.pack_a?.[i], ampsLo: bucketEnd(series, 'pack_a', 'min', i), ampsHi: bucketEnd(series, 'pack_a', 'max', i), state: series.state?.[i] })), [timeColumn('Time', 't', tz), column('Battery', 'soc', 'percent'), column(rk === 'ideal_range_km' ? 'Ideal range' : 'Range as the car shows', 'range', 'range'), column('Battery voltage (mean)', 'volts', 'voltage'), column('Battery voltage lowest', 'voltsLo', 'voltage'), column('Battery voltage highest', 'voltsHi', 'voltage'), column('Battery current into the pack (mean)', 'amps', 'current'), column('Battery current lowest', 'ampsLo', 'current'), column('Battery current highest', 'ampsHi', 'current'), column('State', 'state')]) }),
           h('a', { class: 'panel-link', href: ctx.link('battery'), cover: 'overview.link.charge_level' }, 'Battery', icon('chev-r', 'ico--sm'))) },
       battLegend, battEl, packEl, h('p', { class: 'note' }, 'Shaded blue: asleep (the battery holds). Grey: unknown, no log; the lines break there. ', hasPack(series)
         ? 'Battery voltage and current are the pack’s own, from the car’s logs (its battery management system): the current is positive into the pack (charging, regenerating) and negative out of it (driving), and none is sent while the car sleeps. Each line is the mean of its stretch of time; the band behind it reaches from that stretch’s lowest to its highest, and the chips give the period’s lowest and highest.'

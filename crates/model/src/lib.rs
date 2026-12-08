@@ -1205,6 +1205,11 @@ fn tire_temps_empty(t: &[Option<f64>; 4]) -> bool {
 /// A tyre is low when its pressure is more than this far below its recommended (cold) pressure (0.1: 10 %).
 pub const TYRE_LOW_FRACTION: f64 = 0.1;
 
+/// The lowest recommended tyre pressure that is one (bar): below it (the raw 0 of `VCSEC_TPMSRecommendedPressure0`
+/// and `1`, which a car with none to give sends) is no reading. A Now stored before this rule may still hold a 0: it
+/// is dropped when the Now is put together again and when it is published (MQTT).
+pub const MIN_RECOMMENDED_BAR: f64 = 1.0;
+
 /// Each of four tyre pressures judged against the recommended pressures (`recommended`: front, rear axle; any unit,
 /// the same as the pressures'): `Some(true)` when it is more than [`TYRE_LOW_FRACTION`] below, `Some(false)` when not,
 /// `None` when its pressure or its recommended one is not known. `mapped`: the pressures are in wheel order (front

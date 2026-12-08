@@ -459,7 +459,7 @@ impl SampleBuilder {
         let (lat, lon, gps_accuracy_m) = self.position(end_us);
 
         let (tpms_bar, tires_mapped, tire_temp_c) = self.tyres(end_us);
-        let extra = self.extra(end_us, &tpms_bar, tires_mapped, tire_temp_c);
+        let extra = self.extra(end_us, &tpms_bar, tires_mapped, tire_temp_c, charging);
 
         let mut out = Sample {
             extra,
@@ -504,6 +504,7 @@ impl SampleBuilder {
         tpms_bar: &[Option<f64>; 4],
         tires_mapped: Option<bool>,
         tire_temp_c: [Option<f64>; 4],
+        charging: Option<bool>,
     ) -> SampleExtra {
         let num = |f: Field| self.best(f, end_us).map(|(v, _)| v);
         let flag = |f: Field| num(f).map(|v| v >= 0.5);
@@ -554,7 +555,7 @@ impl SampleBuilder {
         let reading = |name: &str| readings.iter().find(|r| r.0 == name).and_then(|r| r.2);
         // the drive units' power only while the car can drive: parked, they send figures that are not the motors'
         // power ([`motor_power_reads`]). Their time stays: sent, saying no reading, which clears what a Now holds
-        let drive_units = motor_power_reads(num(Field::Gear).and_then(gear_of), num(Field::Speed));
+        let drive_units = motor_power_reads(num(Field::Gear).and_then(gear_of), num(Field::Speed), charging);
         let motor = |name: &str| reading(name).filter(|_| drive_units);
         // the speed limit in the car's own units: only once the car has said which (until then it is no reading,
         // and no SNA either)
@@ -793,14 +794,15 @@ pub(crate) const HEADING_TRUST_MS: u64 = 600_000;
 const MOTOR_MOVING_KMH: f64 = 1.0;
 
 /// Whether the drive units' power (`RearPower266`, `FrontPower2E5`) is a reading: while the car can drive, in D, R or
-/// N; with no gear known, while it moves. In P it is not: the inverters stay awake for other work while the car is
+/// N; with no gear known, while it moves and no charge is going on (the Now's own rule for driving: a car that charges
+/// and shows a km/h or two stands still). In P it is not: the inverters stay awake for other work while the car is
 /// parked (heating the pack while it charges, the high voltage up), and send figures of hundreds of kW either way
 /// (about ±384 kW) that are not the motors' power. Driving, the power and the regeneration are kept as they are.
-pub(crate) fn motor_power_reads(gear: Option<model::Gear>, speed_kmh: Option<f64>) -> bool {
+pub(crate) fn motor_power_reads(gear: Option<model::Gear>, speed_kmh: Option<f64>, charging: Option<bool>) -> bool {
     match gear {
         Some(model::Gear::D | model::Gear::R | model::Gear::N) => true,
         Some(model::Gear::P) => false,
-        None => speed_kmh.is_some_and(|v| v.abs() > MOTOR_MOVING_KMH),
+        None => charging != Some(true) && speed_kmh.is_some_and(|v| v.abs() > MOTOR_MOVING_KMH),
     }
 }
 
