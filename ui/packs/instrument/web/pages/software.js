@@ -57,9 +57,20 @@ const SOURCE = {
   owner: ['Typed by the owner', 'An admin typed this version in Sentry Mate.', 'Typed by an admin'],
   build_match: ['Same build', 'Another update with exactly the same module builds has this version.', 'From an update with the same builds'],
 };
-// the live inputs that name an update found from fingerprints (the version they reported within a day after it)
-const INPUT_NAMED = { teslamate_local: 'Named from local TeslaMate', teslafi_api: 'Named from TeslaFi', tesla_api: 'Named from the Tesla API' };
+// the sources that name an update found from fingerprints by themselves: a live input (the version it reported
+// within a day after it) or an imported update of the same install (TeslaMate's or TeslaFi's update history)
+const INPUT_NAMED = {
+  teslamate_local: 'Named from local TeslaMate', teslafi_api: 'Named from TeslaFi', tesla_api: 'Named from the Tesla API',
+  teslamate: 'Named from TeslaMate\'s update history', teslafi: 'Named from TeslaFi\'s history',
+};
 const inputNamed = (r) => (r.version && r.named_by !== 'owner' ? INPUT_NAMED[r.version_source] || null : null);
+// what a source that disagrees with the version shown said (version_others): "TeslaMate's history says 2026.44.1"
+const OTHER_WHO = {
+  teslamate: 'TeslaMate\'s history', teslafi: 'TeslaFi\'s history', teslamate_local: 'Local TeslaMate', teslafi_api: 'TeslaFi',
+  tesla_api: 'The Tesla API', owner: 'An admin', build_match: 'An update with the same fingerprints',
+};
+const othersText = (r) => (r.version_others?.length
+  ? r.version_others.map((o) => `${OTHER_WHO[o.source] || o.source} says ${o.version}`).join('; ') : null);
 // how an update was found
 const DETECTED = {
   ota_status: ['Update status', 'The car reported that it was installing an update.'],
@@ -68,6 +79,8 @@ const DETECTED = {
   teslamate: ['Imported', 'From the imported TeslaMate history.'],
   teslafi: ['Imported', 'From the imported TeslaFi history.'],
   tesla_api: ['Tesla API', 'The version the Tesla API reports changed.'],
+  teslafi_api: ['TeslaFi', 'The version TeslaFi reports changed.'],
+  teslamate_local: ['TeslaMate', 'The version your local TeslaMate reports changed.'],
 };
 // the modules whose build ids are compared
 const MODULES = {
@@ -147,9 +160,9 @@ export async function mount(ctx) {
         changed ? kvRow('Software changed', at(sm.build_changed_since), 'warn') : null,
         installing ? kvRow('Installing since', at(installing.start_ms), 'clock') : null),
       h('p', { class: 'explain' }, sm.build_changed_since != null
-        ? `The module builds changed after ${v || 'the last known version'} was recorded, so the car now runs a version nobody has named. ${admin ? 'Type it on the newest update below.' : 'An admin can type it on the newest update below.'}`
+        ? `The module builds changed after ${v || 'the last known version'} was recorded, so the car now runs a version no source has named yet. It is named by itself once local TeslaMate, TeslaFi or the Tesla API reports it (live, or in their update history). ${admin ? 'You can also type it on the newest update below.' : ''}`
         : v ? `${src ? src[1] : ''} The car's bus does not carry its version text; Sentry Mate never guesses one.`
-          : 'The car does not send its version text. It is known once a live input (local TeslaMate, TeslaFi or the Tesla API) reports it, a TeslaMate or TeslaFi history is imported, an admin types it, or another car on the same build has one.'));
+          : 'The car does not send its version text. It is known by itself once a live input (local TeslaMate, TeslaFi or the Tesla API) reports it or a TeslaMate or TeslaFi history has it; an admin can also type it.'));
     const median = sm.median_gap_ms;
     replace(figSlot, figures([
       metric('Updates', sm.count ?? null, 'count', {
@@ -184,17 +197,20 @@ export async function mount(ctx) {
         ? h('a', { class: 'link', href: notesHref(r.version), target: '_blank', rel: 'noopener noreferrer external', title: 'Release notes of this version on an outside site (opens in a new tab)' }, r.version, ' ', icon('ext', 'ico--sm'))
         : r.version)
       : h('span', { class: 'sw-ver is-unknown' }, r.detected_by === 'fingerprint' ? 'Tesla update installed' : 'Build changed', tag(r.detected_by === 'fingerprint' ? 'Not named yet' : 'Version not known', 'warm'));
+    const others = othersText(r);
+    const otherEl = others ? h('span', { class: 'sub sw-others warn', title: 'Another source gave this update a version that does not agree with the one shown' }, icon('warn', 'ico--sm'), ` ${others}`) : null;
     if (r.detected_by === 'fingerprint') {
       return h('span', { class: 'cell-text' }, main,
         h('span', { class: 'sub sw-mods' }, inputNamed(r) || (r.named_by === 'auto' ? 'Named from an earlier update with the same fingerprints' : `Changed: ${moduleNames(r.changed_modules).join(', ')}`)),
-        h('a', { class: 'link sw-fp-jump', href: `#fp-${r.id}`, title: 'The fingerprints that changed, between which drives, and the name box' }, admin ? (r.version ? 'Details and name' : 'Details, name it') : 'Details'));
+        otherEl,
+        h('a', { class: 'link sw-fp-jump', href: `#fp-${r.id}`, title: 'The fingerprints that changed, between which drives, and the name box' }, admin ? (r.version ? 'Details and override' : 'Details, name it') : 'Details'));
     }
     const sub = r.version
       ? (r.changed_modules?.length ? `Changed: ${moduleNames(r.changed_modules).join(', ')}` : null)
       : r.changed_modules?.length ? `Changed: ${moduleNames(r.changed_modules).join(', ')}` : 'No module list';
-    return h('span', { class: 'cell-text' }, main, sub ? h('span', { class: 'sub sw-mods' }, sub) : null,
-      admin && hasKind(r, 'smo') && r.version_source !== 'tesla_api' && r.detected_by !== 'fingerprint' ? h('button', { class: 'btn btn--sm btn--ghost sw-edit', type: 'button', onclick: () => editVersion(r), title: 'Type the version this update installed' },
-        icon('settings', 'ico--sm'), r.version ? 'Change version' : 'Type the version') : null);
+    return h('span', { class: 'cell-text' }, main, sub ? h('span', { class: 'sub sw-mods' }, sub) : null, otherEl,
+      admin && hasKind(r, 'smo') && r.version_source !== 'tesla_api' && r.detected_by !== 'fingerprint' ? h('button', { class: 'btn btn--sm btn--ghost sw-edit', type: 'button', onclick: () => editVersion(r), title: r.version ? 'Type another version for this update: it overrides what the sources say' : 'Type the version this update installed' },
+        icon('settings', 'ico--sm'), r.version ? 'Override the version' : 'Type the version') : null);
   }
 
   const columns = [
@@ -331,8 +347,8 @@ export async function mount(ctx) {
   let fpPaint = null;
   const fpSlot = h('div', { class: 'sw-fp-list' });
   const fpPanel = panel({ title: 'Tesla updates installed', icon: 'chip', cls: 'sw-fp', id: 'fingerprint-updates' },
-    h('p', { class: 'note' }, 'Found from the firmware fingerprints the car\'s modules send about once a second: when they change, Tesla installed an update. The car never sends the version\'s name, so it stays “Not named yet” until ',
-      admin ? 'you type it (as the car\'s screen shows it, under Software). Every later update to the same fingerprints gets that name by itself.' : 'an admin types it. Every later update to the same fingerprints then gets that name by itself.'),
+    h('p', { class: 'note' }, 'Found from the firmware fingerprints the car\'s modules send about once a second: when they change, Tesla installed an update. The car never sends the version\'s name; it is named by itself from your other sources: local TeslaMate, TeslaFi or the Tesla API (the version they report right after it), or TeslaMate\'s or TeslaFi\'s update history of the same install. Until one does it stays “Not named yet”. ',
+      admin ? 'Typing a name is only needed to override them (as the car\'s screen shows it, under Software); every later update to the same fingerprints gets a typed name too.' : 'An admin can type a name to override them.'),
     fpSlot);
   fpPanel.hidden = true;
   const fpCards = new Map(); // update id -> { key, el, input }
@@ -372,9 +388,10 @@ export async function mount(ctx) {
         h('dl', { class: 'sw-fp-rows' }, m.rows.map((c) => h('div', { class: 'sw-fp-row' },
           h('dt', { class: 'sw-fp-field' }, c.field),
           h('dd', { class: 'sw-fp-hexes' }, hexEl(c.old), h('span', { class: 'sw-fp-arrow', 'aria-label': 'became' }, '→'), hexEl(c.new))))))));
-    const namedWord = !r.version ? 'The car does not send the version\'s name.'
-      : inputNamed(r) ? `${inputNamed(r)}: it reported this version within a day after the update.`
+    const namedWord = !r.version ? 'The car does not send the version\'s name, and no other source has reported it yet.'
+      : inputNamed(r) ? `${inputNamed(r)}: ${r.version_source === 'teslamate' || r.version_source === 'teslafi' ? 'it recorded this version for the same install.' : 'it reported this version within a day after the update.'}`
         : NAMED[r.named_by] || (SOURCE[r.version_source]?.[1] ?? '');
+    const others = othersText(r);
     // the name shows on the card; an admin's "Edit name" / "Name it" opens the box in place (Escape or Cancel closes it)
     let box = null, input = null, editBtn = null, dz = null;
     if (admin) {
@@ -418,8 +435,8 @@ export async function mount(ctx) {
       h('p', { class: 'form-hint', id: `${fid}-hint` }, 'As the car\'s screen shows it (Controls, Software), such as 2026.38.4. Clear forgets it.'),
       err);
       clear.addEventListener('click', () => send(null));
-      editBtn = h('button', { class: 'btn btn--sm btn--ghost sw-fp-edit', type: 'button', title: r.version ? 'Type another name for this update' : 'Type the version this update installed' },
-        icon('settings', 'ico--sm'), r.version ? 'Edit name' : 'Name it');
+      editBtn = h('button', { class: 'btn btn--sm btn--ghost sw-fp-edit', type: 'button', title: r.version ? 'Type another name for this update: it overrides what the sources say' : 'Type the version this update installed' },
+        icon('settings', 'ico--sm'), r.named_by === 'owner' ? 'Edit name' : r.version ? 'Override' : 'Name it');
       dz = disclose(editBtn, box, { focus: input, onClose: () => { input.value = r.version || ''; showErr(null); } });
       cancel.addEventListener('click', () => dz.close({ focus: true }));
     }
@@ -432,6 +449,7 @@ export async function mount(ctx) {
         r.version && SOURCE[r.version_source] ? tag(r.named_by === 'auto' && !inputNamed(r) ? 'Same fingerprints' : SOURCE[r.version_source][0], 'plain') : null,
         editBtn),
       h('p', { class: 'sw-fp-named faint' }, namedWord),
+      others ? h('p', { class: 'sw-fp-others warn' }, icon('warn', 'ico--sm'), ` Not the same: ${others}.`) : null,
       box,
       between, seen,
       h('p', { class: 'sw-fp-sub metric-label' }, `${(r.changes || []).length} ${(r.changes || []).length === 1 ? 'fingerprint' : 'fingerprints'} changed in ${byMod.size} ${byMod.size === 1 ? 'module' : 'modules'}`),
@@ -668,7 +686,7 @@ export async function mount(ctx) {
   async function editVersion(r) {
     const input = field({
       label: 'Version', name: 'version', path: 'version', value: r.version || '',
-      hint: 'As the car’s screen shows it, such as 2026.38.4. Leave it empty to forget a typed version. Other cars on the same build get it too.',
+      hint: 'As the car’s screen shows it, such as 2026.38.4. It overrides what the sources say. Leave it empty to forget a typed version. Other updates of this car with the same build get it too.',
       attrs: { pattern: '\\d{4}\\.\\d{1,2}(\\.\\d{1,3}){0,2}', autocomplete: 'off', spellcheck: 'false' },
     });
     const f = form({

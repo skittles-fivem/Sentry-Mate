@@ -128,8 +128,9 @@ def live_version(app, h, t):
 
 def software_at(app, h, t):
     """The car's software at t (crates/engine query/software.rs `current`): the version typed on the newest update;
-    else the live input's when it read it after the newest update started; else the newest update's; else the car
-    settings' typed version."""
+    else the live input's when it read it after the newest update started; else the newest update's (named from the
+    other sources by itself); else the newest named one before it (the build changed since); else, when no source
+    ever named one, the car settings' typed version (the last resort)."""
     ups = [u for u in h.updates if u.start <= t]
     newest = ups[-1] if ups else None
     nv, ns = update_version(app, newest) if newest else (None, None)
@@ -147,12 +148,13 @@ def software_at(app, h, t):
         return {"version": v, "version_source": inp, "version_since_ms": since, "changed_since_ms": None}
     if nv:
         return {"version": nv, "version_source": ns, "version_since_ms": end, "changed_since_ms": None}
-    if newest is None:
-        ver, src = h.car.first_version
-    else:
-        ver, src = None, None
+    for u in reversed(ups[:-1]):
+        v, vs = update_version(app, u)
+        if v:
+            return {"version": v, "version_source": vs, "version_since_ms": u.end, "changed_since_ms": changed}
+    ver, src = h.car.first_version if newest is None else (None, None)
     typed = (app.store.car_settings.get(h.car.id) or {}).get("software_version_typed")
-    if typed:
+    if typed and not ver:
         ver, src = typed, "owner"
     return {"version": ver, "version_source": src, "version_since_ms": end if newest else h.first_ms,
             "changed_since_ms": changed}
@@ -162,25 +164,63 @@ def is_fingerprint(u):
     return u.source == "can" and u.detected_by == "fingerprint"
 
 
-def update_version(app, u):
-    """(version, version_source) of an update (crates/engine query/software.rs `version_of`): the owner's typed one
-    (a name an owner cleared stays cleared); for one found from fingerprints, else the version a live input started
-    reporting around it, else one learned from the same build; else the dataset's."""
+def import_named(h, u):
+    """(version, site) an imported update of the same install says (made up, from the car spec's `update_history`:
+    (site, version, update seq): TeslaMate's or TeslaFi's update history has that install); else None."""
+    for site, ver, seq in getattr(h.car, "update_history", None) or ():
+        if seq == u.seq:
+            return ver, site
+    return None
+
+
+def agree(a, b):
+    """Two versions that say the same: equal, or one the other with more parts."""
+    return a == b or a.startswith(b + ".") or b.startswith(a + ".")
+
+
+def update_naming(app, u):
+    """(version, version_source, version_others) of an update (crates/engine query/software.rs `named_of`): the
+    owner's typed one (a name an owner cleared stays cleared); for one found from fingerprints, else an imported
+    update of the same install, else the version a live input started reporting around it, else one learned from the
+    same build; else the dataset's. `version_others`: what the other sources said that does not agree."""
     st = app.store
+    cands = []
     if u.id in st.update_versions:
         own = st.update_versions[u.id]
-        return (own, "owner") if own is not None else (None, None)
-    if u.version_source == "owner":
-        return u.version, "owner"
+        if own is None:
+            return None, None, []
+        cands.append((own, "owner"))
+    elif u.version_source == "owner":
+        cands.append((u.version, "owner"))
     if is_fingerprint(u):
         h = app.ds.history(u.car.id)
-        named = input_named(app, h, u.start, u.end) if h is not None else None
-        if named:
-            return named
-    learned = st.builds.get(u.build_id)
+        if h is not None:
+            for c in (import_named(h, u), input_named(app, h, u.start, u.end)):
+                if c:
+                    cands.append(c)
+    learned = st.builds.get((u.car.id, u.build_id))
     if learned and learned["from_update"] != u.id:
-        return learned["version"], "build_match"
-    return u.version, u.version_source
+        cands.append((learned["version"], "build_match"))
+    if u.version and u.version_source != "owner":
+        cands.append((u.version, u.version_source))
+    if not cands:
+        return u.version, u.version_source, []
+    v, vs = cands[0]
+    if vs != "owner":
+        for cv, cs in cands[1:]:
+            if agree(cv, v) and len(cv) > len(v):
+                v, vs = cv, cs
+    others = []
+    for cv, cs in cands:
+        if not agree(cv, v) and all(o["version"] != cv for o in others):
+            others.append({"version": cv, "source": cs})
+    return v, vs, others
+
+
+def update_version(app, u):
+    """(version, version_source) of an update (`update_naming`)."""
+    v, vs, _ = update_naming(app, u)
+    return v, vs
 
 
 def avg_wh_per_km(app, h, t):

@@ -1,7 +1,7 @@
 //! `/cars/{car}/now`: the car's newest values. Every value read from the car is `{ value, at_ms }` or null; the
 //! snapshot's own facts (`state`, `since_ms`, `at_ms`, ...) are plain.
 
-use super::{Address, CarRef, PlaceBrief, QResult, car_of, charge_eta, kpa, place_ref, r};
+use super::{Address, CarRef, PlaceBrief, QResult, QueryError, car_of, charge_eta, kpa, place_ref, r};
 use crate::{Engine, now_ms, records};
 use model::{CarId, ChargeKind, Drive, Gear, Now, Sample, Source, State};
 use serde::Serialize;
@@ -703,7 +703,7 @@ fn published_now_read(e: &Engine, car: CarId) -> QResult<(Option<Now>, bool)> {
     // the software version as the Now page shows it. A read of the update rows that gives nothing (long work holds
     // the store, nothing kept) or fails leaves it out and says so: the API input's reading alone could be older than
     // an update that started since, and MQTT publishes the version it last had instead (`HeldReads::version_unread`)
-    let (software, version_unread) = match newest_update(e, car) {
+    let (software, version_unread) = match newest_update(e, car, off_can.version.as_ref()) {
         Ok(Some(update)) => (software_now(&off_can, update.as_ref()), false),
         Ok(None) => (None, true),
         Err(err) => {
@@ -722,33 +722,96 @@ fn published_now_read(e: &Engine, car: CarId) -> QResult<(Option<Now>, bool)> {
     Ok((Some(n), version_unread))
 }
 
-/// The car's newest update row's update (the software it runs), `None` outside when the read gave nothing (long work
-/// holds the store, nothing kept: [`Engine::live_read_or_blank`]).
-fn newest_update(e: &Engine, car: CarId) -> QResult<Option<Option<model::Update>>> {
+/// The car's newest update ([`newest_update`]): its version as the Software page names it, from every source.
+#[derive(Debug, Clone)]
+pub(crate) struct NewestUpdate {
+    /// Its `version` the one it is named (empty: none).
+    pub update: model::Update,
+    /// Where the version came from (the Software page's `version_source` words).
+    pub source: Option<&'static str>,
+    /// Found from the modules' fingerprints: the car itself says the software changed then.
+    pub fingerprint: bool,
+    /// The live input's version (`off_can.version`) disagrees with the update's and the input said it before the
+    /// update started already: what it said before, not what the car runs now.
+    pub live_held: bool,
+}
+
+/// The car's newest update row's update (the software it runs), named as the Software page names it
+/// ([`super::software::version_of`]: a fingerprint update from an import or a live input by itself), `None` outside
+/// when the read gave nothing (long work holds the store, nothing kept: [`Engine::live_read_or_blank`]). A naming
+/// read that gives nothing keeps the version the row has.
+fn newest_update(
+    e: &Engine,
+    car: CarId,
+    live: Option<&model::Sourced<String>>,
+) -> QResult<Option<Option<NewestUpdate>>> {
     let r = e.live_read_or_blank(car, "newest update", crate::live::ReadFor::default(), || {
         Ok::<_, db::Error>(e.db().list::<db::UpdateRow>(car, &db::Query::default().limit(1))?.items.into_iter().next())
     })?;
-    Ok(r.map(|u| u.map(|u| u.update)))
+    let Some(row) = r else { return Ok(None) };
+    let Some(row) = row else { return Ok(Some(None)) };
+    let named = e.live_read_or_blank(car, "newest update's version", crate::live::ReadFor::default(), || {
+        let (v, s) = super::software::version_of(e, car, &row)?;
+        let held = match (&v, live) {
+            (Some(v), Some(l)) if !super::software::agree(v, &l.value) => crate::records::input_versions(e.db(), car)?
+                .iter()
+                .rev()
+                .find(|s| s.input == l.input && s.version == l.value)
+                .is_none_or(|s| s.first_ms < row.update.start_ms),
+            _ => false,
+        };
+        Ok::<_, QueryError>((v, s, held))
+    });
+    let fingerprint = crate::firmware::is_fingerprint(row.id);
+    let mut update = row.update;
+    let (source, live_held) = match named {
+        Ok(Some((v, s, held))) => {
+            update.version = v.unwrap_or_default();
+            (s, held)
+        }
+        _ => (update_origin(&update).map(origin_word), false),
+    };
+    Ok(Some(Some(NewestUpdate { update, source, fingerprint, live_held })))
 }
 
-/// The version an API input reads, when it is the one the car runs: no update row names a version, or the input read
-/// it after the newest update started.
-fn api_version<'a>(
-    off_can: &'a model::OffCanNow,
-    update: Option<&model::Update>,
-) -> Option<&'a model::Sourced<String>> {
-    off_can.version.as_ref().filter(|v| update.is_none_or(|u| u.version.is_empty() || v.at_ms >= u.start_ms))
+/// The version an API input reads, when it is the one the car runs: it read it after the newest update started (and
+/// was not still saying the version from before it), or no update names a version and the car itself did not say it
+/// changed since.
+fn api_version<'a>(off_can: &'a model::OffCanNow, newest: Option<&NewestUpdate>) -> Option<&'a model::Sourced<String>> {
+    off_can.version.as_ref().filter(|v| {
+        newest.is_none_or(|n| {
+            let after = v.at_ms >= n.update.start_ms;
+            if n.update.version.is_empty() { after || !n.fingerprint } else { after && !n.live_held }
+        })
+    })
 }
 
-/// Where an update row's version came from: the import's site, or the Tesla API when it gave the row.
+/// Where an update row's version came from: the import's site, or the API input that gave the row.
 fn update_origin(u: &model::Update) -> Option<model::Origin> {
     if let Some(site) = u.source.site() {
-        Some(model::Origin::Import(site))
-    } else if u.inputs.contains(model::Input::TeslaApi) {
-        Some(model::Origin::TeslaApi)
-    } else {
-        None
+        return Some(model::Origin::Import(site));
     }
+    [model::Input::TeslaApi, model::Input::TeslafiApi, model::Input::TeslamateLocal]
+        .into_iter()
+        .find(|i| u.inputs.contains(*i))
+        .map(model::Origin::from)
+}
+
+/// The Software page's word for an origin: the import's site, else the input's kind.
+fn origin_word(o: model::Origin) -> &'static str {
+    match o {
+        model::Origin::Import(site) => site.word(),
+        o => o.kind(),
+    }
+}
+
+/// The origin a Software page's `version_source` word names (none: an admin's, or a build match).
+fn origin_of_word(w: &str) -> Option<model::Origin> {
+    model::ImportSite::ALL
+        .into_iter()
+        .map(model::Origin::Import)
+        .chain(model::Input::ALL.into_iter().map(model::Origin::from))
+        .find(|o| origin_word(*o) == w)
 }
 
 fn software_of_api(v: &model::Sourced<String>) -> model::SoftwareNow {
@@ -761,15 +824,15 @@ fn software_of_api(v: &model::Sourced<String>) -> model::SoftwareNow {
 }
 
 /// The software version the car runs, as the Now page's `software` gives it: the API input's ([`api_version`]), else
-/// the newest update row's.
-pub(crate) fn software_now(off_can: &model::OffCanNow, update: Option<&model::Update>) -> Option<model::SoftwareNow> {
-    if let Some(v) = api_version(off_can, update) {
+/// the newest update's as named ([`newest_update`]).
+pub(crate) fn software_now(off_can: &model::OffCanNow, newest: Option<&NewestUpdate>) -> Option<model::SoftwareNow> {
+    if let Some(v) = api_version(off_can, newest) {
         return Some(software_of_api(v));
     }
-    update.filter(|u| !u.version.is_empty()).map(|u| model::SoftwareNow {
-        version: u.version.clone(),
-        origin: update_origin(u),
-        at_ms: u.end_ms.unwrap_or(u.start_ms),
+    newest.filter(|n| !n.update.version.is_empty()).map(|n| model::SoftwareNow {
+        version: n.update.version.clone(),
+        origin: n.source.and_then(origin_of_word),
+        at_ms: n.update.end_ms.unwrap_or(n.update.start_ms),
         stale: false,
     })
 }
@@ -1498,8 +1561,8 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
         }
     };
     // the software the car runs: the newest update's version
-    let update = newest_update(e, car)?.flatten();
     let off_can = off_can_now(e, car, now)?;
+    let update = newest_update(e, car, off_can.version.as_ref())?.flatten();
     let api_version = api_version(&off_can, update.as_ref());
     Ok(NowView {
         car: CarRef(car),
@@ -1658,19 +1721,24 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
                 version_source: Some(model::Origin::from(v.input).kind()),
                 version_since_ms: update
                     .as_ref()
-                    .filter(|u| u.version.is_empty() || u.version == v.value)
+                    .map(|n| &n.update)
+                    .filter(|u| u.version.is_empty() || super::software::agree(&u.version, &v.value))
                     .map(|u| u.end_ms.unwrap_or(u.start_ms)),
                 changed_since_ms: None,
             },
-            None => Software {
-                version: update.as_ref().map(|u| u.version.clone()).filter(|v| !v.is_empty()),
-                version_source: update.as_ref().and_then(update_origin).map(|o| match o {
-                    model::Origin::Import(site) => site.word(),
-                    o => o.kind(),
-                }),
-                version_since_ms: update.as_ref().map(|u| u.end_ms.unwrap_or(u.start_ms)),
-                changed_since_ms: None,
-            },
+            None => {
+                let named = update.as_ref().filter(|n| !n.update.version.is_empty());
+                Software {
+                    version: named.map(|n| n.update.version.clone()),
+                    version_source: named.and_then(|n| n.source),
+                    version_since_ms: update.as_ref().map(|n| n.update.end_ms.unwrap_or(n.update.start_ms)),
+                    // the car's modules changed and no source named the version yet
+                    changed_since_ms: update
+                        .as_ref()
+                        .filter(|n| n.fingerprint && named.is_none())
+                        .map(|n| n.update.end_ms.unwrap_or(n.update.start_ms)),
+                }
+            }
         },
         off_can: OffCanView::from(&off_can),
         live: None,

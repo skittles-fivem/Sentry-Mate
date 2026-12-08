@@ -127,7 +127,7 @@ class Store:
         self.charge_price = {}  # charge id -> {place, price, at_ms}: the price a charge keeps (see placing.py)
         self.update_versions = {}  # update id -> version typed by the owner
         self.first_versions = {}  # (car id, module) -> version typed on a module's first fingerprint segment
-        self.builds = {}  # build id -> {version, from_update}: versions learned from the owner
+        self.builds = {}  # (car, build id) -> {version, from_update}: versions learned from the owner, per car
         self.rebuilds = {}  # car id -> [{from_ms, to_ms, at_ms}]
         self._seed_cars(now)
         from . import picture

@@ -18,7 +18,7 @@ import re
 from .. import derive
 from ..conventions import bad_cursor, decode_cursor, encode_cursor, page
 from ..errors import bad_input, invalid, not_found
-from ..live import is_fingerprint as FW_UPDATE, software_at, update_version
+from ..live import is_fingerprint as FW_UPDATE, software_at, update_naming, update_version
 from ..placing import drive_pids, piece_pid, place_obj
 from ..util import iso_utc, median, r
 from .battery import bms_full
@@ -44,7 +44,7 @@ def update_rows(req, h):
         # a fingerprint update is never in progress: the real rows end when the new value was first seen
         live = not fp and u.start <= req.now < u.end
         nxt_start = ups[i + 1].start if i + 1 < len(ups) else req.now
-        v, vs = update_version(req.app, u)
+        v, vs, others = update_naming(req.app, u)
         on = [c for c in h.charges if u.end <= c.start < nxt_start and c.start <= req.now and h.shown(c)]
         mid = (u.end + nxt_start) // 2
         rows.append({
@@ -52,6 +52,7 @@ def update_rows(req, h):
             "duration_ms": (req.now if live else u.end) - u.start,
             "since_previous_ms": u.start - prev_end if prev_end is not None else None,
             "version": v, "version_source": vs if v else None,
+            **({"version_others": others} if others else {}),
             "detected_by": u.detected_by, "changed_modules": list(u.changed_modules) if u.source == "can" else [],
             "build_id": u.build_id if u.source == "can" else None,
             "changes": FW.update_changes(h, u, req.now) if fp else [],
@@ -120,12 +121,12 @@ def patch_update(req):
                 st.update_versions[u.id] = None
             else:  # an imported update shows its imported version again
                 st.update_versions.pop(u.id, None)
-            if st.builds.get(u.build_id, {}).get("from_update") == u.id:
-                st.builds.pop(u.build_id, None)
+            if st.builds.get((u.car.id, u.build_id), {}).get("from_update") == u.id:
+                st.builds.pop((u.car.id, u.build_id), None)
         else:
             st.update_versions[u.id] = v
-            if u.source == "can":  # remember this set of build ids: other cars on the same build get the version
-                st.builds[u.build_id] = {"version": v, "from_update": u.id}
+            if u.source == "can":  # remember this set of build ids: this car's other updates to it get the version
+                st.builds[(u.car.id, u.build_id)] = {"version": v, "from_update": u.id}
     st.record(req.account, "update-version", f"update:{req.car}:{u.id}",
               f"Set the software version of an update to {v}." if v else "Forgot the version of an update.", car=req.car)
     req.app.events.publish("rows", {"car": req.car, "kinds": ["updates"], "from_ms": u.start, "to_ms": u.end},

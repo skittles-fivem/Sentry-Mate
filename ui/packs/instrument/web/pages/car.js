@@ -588,7 +588,14 @@ export async function mount(ctx) {
       tesla_api: 'the Tesla API', owner: 'typed by the owner', build_match: 'module builds' }[sw.version_source] || null;
     const swFrom = sw.version
       ? [srcShort, sw.version_since_ms ? `since ${formatDate(sw.version_since_ms, tz, { weekday: false })}` : null].filter(Boolean).join(', ')
-      : 'not on the CAN bus; TeslaMate, TeslaFi, the Tesla API, an import or you can give it (Software)';
+      : sw.changed_since_ms != null
+        ? `the car installed an update ${formatDate(sw.changed_since_ms, tz, { weekday: false })}; it is named by itself once TeslaMate, TeslaFi or the Tesla API reports the version`
+        : 'not on the CAN bus; TeslaMate, TeslaFi, the Tesla API or an import gives it by itself (Software)';
+    // the version with where it came from, beside it
+    const swValue = h('span', { class: 'sw-now-val' },
+      h('a', { class: 'link', href: ctx.link('software'), title: sw.version ? `Version ${srcWord || 'from another input'}${sw.version_since_ms ? `, since ${formatDate(sw.version_since_ms, tz, { weekday: false })}` : ''} (the car sends no version text on CAN)` : `Not known: ${swFrom}` },
+        sw.version || (sw.changed_since_ms != null ? 'not named yet' : 'not known')),
+      sw.version && srcShort ? h('span', { class: 'faint sw-now-src' }, ` · ${srcShort}`) : null);
     const speedV = val(n.speed_kph), powerV = val(n.power_kw);
     // while the car's live stream is over the Now: the note says so instead of how long the logs take
     const liveNow = liveNote(n.live, ctx.api.now());
@@ -690,7 +697,7 @@ export async function mount(ctx) {
         val(n.lv_v) == null ? null : ['12 V battery', aged(n.lv_v, h('span', null, format(val(n.lv_v), 'voltage'), lvState ? h('span', { class: 'faint' }, ` · ${lvState}`) : null), newest),
           { icon: 'battery', title: [lvA != null ? `The 12 V battery's own current: ${Math.abs(lvA).toFixed(2)} A ${lvA >= 0 ? 'in' : 'out'}` : null, lvDcdc != null ? `the DC-DC converter gives ${lvDcdc.toFixed(1)} A` : null].filter(Boolean).join('; ') || null }],
         val(n.odometer_km) == null ? null : ['Odometer', h('a', { class: 'link', href: ctx.link('statistics'), title: 'Distance over time on Statistics' }, format(val(n.odometer_km), 'odometer')), { icon: 'odo', cover: ['summary.stat.odometer', 'overview.stat.odometer', 'overview.link.mileage'] }],
-        ['Software', h('a', { class: 'link', href: ctx.link('software'), title: sw.version ? `Version ${srcWord || 'from another input'}${sw.version_since_ms ? `, since ${formatDate(sw.version_since_ms, tz, { weekday: false })}` : ''} (the car sends no version text on CAN)` : `Not known: ${swFrom}` }, sw.version || 'not known'), { icon: 'chip', cover: ['summary.stat.version', 'overview.stat.firmware', 'overview.link.updates'] }],
+        ['Software', swValue, { icon: 'chip', cover: ['summary.stat.version', 'overview.stat.firmware', 'overview.link.updates'] }],
         ['Firmware', h('span', { class: 'car-fw-links' },
           h('a', { class: 'link', href: `${ctx.link('software')}#firmware`, title: 'The fingerprints of the modules\' firmware, as the car sends them' }, 'Module fingerprints'),
           h('a', { class: 'link', href: `${ctx.link('software')}#firmware-history`, title: 'Every fingerprint each module has had, with the version it came with, over time' }, 'History')), { icon: 'chip' }],

@@ -109,7 +109,12 @@ TeslaMate".
   forwards the off-CAN values to `Engine::off_can` and `charge_energy_added` and `est_battery_range_km` to
   `Engine::api_meta(Input::TeslamateLocal, ..)` (kept apart from the Tesla API's, named `teslamate_local`). `Sink::changed`
   takes the status now; `TeslamateLocalSink::on_change` gets it and the web side turns `Status::problems()` into
-  notices. `windows_open`, `doors_open` (one flag), the sunroof and `active_route_*` are
+  notices.
+- The software version: the MQTT `version` (first word) is a live input's version (`teslamate_local`): it names a
+  fingerprint update by itself, and a change of it is an update row of its own (folded into a fingerprint update of
+  the same install). The catch-up's `updates` table (version, start_date, end_date) is TeslaMate's update history:
+  imported rows that name the fingerprint update of the same install (`version_source: "teslamate"`), so no one has
+  to type a version (docs/ui-api.md, `/updates`). `windows_open`, `doors_open` (one flag), the sunroof and `active_route_*` are
   left out (no field yet); `map::target` is the per-topic table.
 - The DB timer (`database.enabled`, not paused) runs at start and every `interval_s`: `catchup::test` (merges the
   `cars` table into the car list), then for matched cars `catchup::dump` to `<data>/teslamate-local/catchup.dump`,

@@ -526,7 +526,9 @@ impl Engine {
     }
 
     /// Keeps an input's values no CAN message carries waiting for the car, oldest first (its newest reading wins) and
-    /// tells the car's Now. A reading that fails to be kept leaves the others kept: the first error is returned.
+    /// tells the car's Now; a reading that names a new software version is an update row too
+    /// ([`Engine::put_input_update`]). A reading that fails to be kept leaves the others kept: the first error is
+    /// returned.
     pub(crate) fn work_off_can(&self, input: Input, car: CarId) -> Result<()> {
         let mut first_err = None;
         let mut newer = false;
@@ -535,7 +537,15 @@ impl Engine {
             let _held = self.lock_live_named(car, &l, &format!("{input:?}'s readings"));
             let waiting = self.take_api_told(car, |t| t.off_can.remove(&input)).unwrap_or_default();
             for (at_ms, values) in waiting {
-                match self.put_off_can(input, car, at_ms, values) {
+                let version = values.version.clone();
+                // (the update row with the Now lock let go: `put_off_can` holds it only while it keeps the values)
+                let r = self.put_off_can(input, car, at_ms, values).and_then(|kept| {
+                    if let Some(v) = version.as_deref() {
+                        self.put_input_update(input, car, at_ms, v)?;
+                    }
+                    Ok(kept)
+                });
+                match r {
                     Ok(kept) => newer |= kept,
                     Err(e) => {
                         first_err.get_or_insert(e);
@@ -985,6 +995,29 @@ impl Engine {
         // (the Now read with the car's Now lock let go)
         self.emit_now(car);
         Ok(())
+    }
+
+    /// A version TeslaFi or the local TeslaMate read at `at_ms` that the input began saying then, after another: an
+    /// update row (source live, naming the input), from just after the input last said the old one until this
+    /// reading, as the Tesla API's ([`Engine::keep_api_meta`]). Judged by the input's version stretches
+    /// ([`records::input_versions`], which the fast path may have noted already), so a reading worked again writes
+    /// nothing new; the first version an input ever says is no update. The car's lock is held.
+    pub(crate) fn put_input_update(&self, input: Input, car: CarId, at_ms: u64, version: &str) -> Result<()> {
+        let version = version.trim();
+        // (the Tesla API's rows are its values' own: `keep_api_meta`)
+        if input == Input::TeslaApi || !crate::query::software::valid_version(version) {
+            return Ok(());
+        }
+        let db = &self.inner.db;
+        let seen = records::input_versions(db, car)?;
+        let mine: Vec<&records::VersionSeen> = seen.iter().filter(|s| s.input == input).collect();
+        let Some(k) = mine.iter().position(|s| s.first_ms == at_ms && s.version == version) else { return Ok(()) };
+        let Some(prev) = k.checked_sub(1).map(|j| mine[j]).filter(|p| p.version != version) else { return Ok(()) };
+        let start = prev.last_ms.saturating_add(1000).min(at_ms);
+        if db.get::<UpdateRow>(car, timeline::drive_id(car, start))?.is_some() {
+            return Ok(());
+        }
+        self.put_api_update(input, car, start, Some(at_ms), version)
     }
 
     fn put_api_update(

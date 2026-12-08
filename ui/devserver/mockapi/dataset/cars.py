@@ -90,6 +90,8 @@ def featured_specs():
                  (-49, None, None, "fingerprint")],
         # TeslaFi was read for Comet then: it said 2026.32.5 five hours after the newest update ended
         input_versions=[("teslafi_api", "2026.32.5", 3, 5.0)],
+        # TeslaFi's own history (a made-up download) has the install of the middle update: it is named from it
+        update_history=[("teslafi", "2026.14.3", 2)],
         first_version=("2025.26.7", "owner"),
         special={"road_trip": (-137, -133), "holiday": (-238, -230)},
         gaps=[  # (days before now, local hour, minutes, reason, mode)

@@ -208,7 +208,9 @@ class Software(ServerCase):
         d = self.c.json("PATCH", f"/api/v1/cars/c2/updates/{newest['id']}", {"version": None})
         self.assertEqual((d["version"], d["version_source"], d["named_by"]), (None, None, None))
         u = self.c.get("/api/v1/cars/c2/updates")
-        self.assertIsNone(u["summary"]["current_version"])  # local TeslaMate is not read for Maple yet
+        # local TeslaMate is not read for Maple yet: the last named version, and the build changed since
+        self.assertEqual((u["summary"]["current_version"], u["summary"]["current_version_source"]),
+                         ("2025.44.25", "owner"))
         self.assertIsNotNone(u["summary"]["build_changed_since"])
 
     def test_firmware_and_fingerprint_updates(self):
@@ -250,14 +252,16 @@ class Software(ServerCase):
                          "DIF_applicationCrc")
 
     def test_comet_shows_each_kind_of_name(self):
-        # Comet's three fingerprint updates: typed by the owner, not named (it changed every module: on the car
-        # its fingerprints flapped for minutes after the install, which the server keeps as ONE update with the
-        # final set), and named from TeslaFi
+        # Comet's three fingerprint updates: typed by the owner, named from TeslaFi's own history of the install
+        # (it changed every module: on the car its fingerprints flapped for minutes after the install, which the
+        # server keeps as ONE update with the final set), and named from TeslaFi's live version
         ups = sorted(self.c.get("/api/v1/cars/c1/updates?from_ms=0")["items"], key=lambda u: u["start_ms"])
         self.assertEqual([u["detected_by"] for u in ups], ["fingerprint"] * 3)
         typed, flapped, named = ups
         self.assertEqual((typed["version"], typed["version_source"], typed["named_by"]), ("2026.2.6", "owner", "owner"))
-        self.assertEqual((flapped["version"], flapped["version_source"], flapped["named_by"]), (None, None, None))
+        self.assertEqual((flapped["version"], flapped["version_source"], flapped["named_by"]),
+                         ("2026.14.3", "teslafi", "auto"))
+        self.assertNotIn("version_others", flapped)
         self.assertEqual(sorted(flapped["changed_modules"]), ["bms", "dif", "dir", "vcfront"])
         self.assertGreater(len(flapped["changes"]), len(flapped["changed_modules"]))
         self.assertEqual(sorted({c["module"] for c in flapped["changes"]}), sorted(flapped["changed_modules"]))
@@ -379,12 +383,25 @@ class SoftwareFromInputs(ServerCase):
         cars = self.c.get(base + "/cars")
         self.c.json("PUT", base + "/cars", {"version": cars["version"], "items": [
             {"teslamate_car": "1", "match": None}]})
+        # the last named version (the owner's, on the first update), the build changed since
         s = self.c.get("/api/v1/cars/c2/updates")["summary"]
-        self.assertEqual((s["current_version"], s["current_version_source"]), (None, None))
+        self.assertEqual((s["current_version"], s["current_version_source"]), ("2025.44.25", "owner"))
+        self.assertIsNotNone(s["build_changed_since"])
+        # the car settings' typed version is the last resort: a source named one before, so it is not used
         st = self.c.get("/api/v1/cars/c2/settings")
         self.c.json("PATCH", "/api/v1/cars/c2/settings", {"version": st["version"], "software_version_typed": "2026.44.1"})
         s = self.c.get("/api/v1/cars/c2/updates")["summary"]
-        self.assertEqual((s["current_version"], s["current_version_source"]), ("2026.44.1", "owner"))
+        self.assertEqual((s["current_version"], s["current_version_source"]), ("2025.44.25", "owner"))
+
+    def test_a_typed_name_overrides_and_the_source_that_disagrees_is_listed(self):
+        ups = sorted(self.c.get("/api/v1/cars/c1/updates?from_ms=0")["items"], key=lambda u: u["start_ms"])
+        flapped = ups[1]
+        d = self.c.json("PATCH", f"/api/v1/cars/c1/updates/{flapped['id']}", {"version": "2026.14.4"})
+        self.assertEqual((d["version"], d["version_source"], d["named_by"]), ("2026.14.4", "owner", "owner"))
+        self.assertEqual(d["version_others"], [{"version": "2026.14.3", "source": "teslafi"}])
+        # a name that agrees (the same version with one more part) lists nothing beside it
+        d = self.c.json("PATCH", f"/api/v1/cars/c1/updates/{flapped['id']}", {"version": "2026.14.3.1"})
+        self.assertNotIn("version_others", d)
 
 
 class WatchReports(ServerCase):

@@ -343,3 +343,85 @@ async fn a_named_version_runs_until_the_build_change_never_from_it() {
     // it ran from the end of the update it names to the change: not a zero-length stretch at the change
     assert_eq!(sm["current_version_since_ms"], fp[0]["end_ms"], "{sm}");
 }
+
+/// One made-up install found from fingerprints on each of two cars (a log at 00:20 with the old set, one at 00:38
+/// with the new one, 8 March), and TeslaMate's update history of car A's install (a made-up imported row): car A's
+/// update is named from it with no typing, and one install is one row; car B's stays unnamed, and an account that
+/// sees car B alone is told nothing of car A's version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_install_is_named_from_teslamates_history_for_its_own_car_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+    let v = Arc::new(v);
+    let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+    let store = ingest::Store::with_limits(data.join("can"), v, 0, 200_000, |_| u64::MAX);
+    let engine = Engine::new(db.clone(), store, engine::Options { workers: 1, ..engine::Options::default() });
+    engine.start().unwrap();
+    let a = db.create_car(car("Made-up A")).unwrap().id;
+    let b = db.create_car(car("Made-up B")).unwrap().id;
+    let day = MAR1 + 7 * DAY;
+    for id in [a, b] {
+        for (i, (m, crc)) in [(20u64, 0x0a11u64), (38, 0x0b22)].into_iter().enumerate() {
+            let t = day + m * MIN;
+            let vals = [("VCFRONT_infoAppCrc", crc, t, t + MIN), ("BMS_appCrc", 0x2222_0001, t, t + MIN)];
+            engine.fw_note_values_for_tests(id, &format!("mk1_20260308T00{m:02}00Z_{i}.log.xz"), &vals).unwrap();
+        }
+    }
+    let imported = db::UpdateRow {
+        id: (1 << 63) | 9,
+        update: model::Update {
+            car: a,
+            start_ms: day + 29 * MIN,
+            end_ms: Some(day + 38 * MIN),
+            version: "2026.10.4".into(),
+            source: Source::Teslamate,
+            inputs: model::Inputs::NONE,
+        },
+    };
+    db.upsert(a, &[imported]).unwrap();
+    engine.idle().await;
+
+    let (e2, d2) = (engine.clone(), db.clone());
+    let s = TestServer::start_with(move |b| b.cars(Arc::new(EngineCars(d2))).service(Arc::new(e2))).await;
+    let mut admin = s.admin().await;
+    let (ca, cb) = (format!("c{a}"), format!("c{b}"));
+
+    let all = ok(&mut admin, &format!("/api/v1/cars/{ca}/updates")).await;
+    assert_eq!(all["summary"]["count"], json!(1), "one install, one row: {all}");
+    let u = &all["items"][0];
+    assert_eq!((u["detected_by"].clone(), u["version"].clone()), (json!("fingerprint"), json!("2026.10.4")), "{u}");
+    assert_eq!((u["version_source"].clone(), u["named_by"].clone()), (json!("teslamate"), json!("auto")), "{u}");
+    assert!(u.get("version_others").is_none(), "nothing disagrees: {u}");
+    let sm = &all["summary"];
+    assert_eq!(
+        (sm["current_version"].clone(), sm["current_version_source"].clone()),
+        (json!("2026.10.4"), json!("teslamate"))
+    );
+    assert!(sm["build_changed_since"].is_null(), "{sm}");
+    // the import alone still lists its own row
+    let imp = ok(&mut admin, &format!("/api/v1/cars/{ca}/firmware/history")).await;
+    assert!(
+        imp["items"].as_array().unwrap().iter().any(|r| r["kind"] == "version" && r["version"] == "2026.10.4"),
+        "{imp}"
+    );
+
+    // car B: the same fingerprints, nothing said its version
+    let mut watch = s.watch(&mut admin, &[b]).await;
+    let ub = ok(&mut watch, &format!("/api/v1/cars/{cb}/updates")).await;
+    assert_eq!(ub["summary"]["count"], json!(1), "{ub}");
+    assert!(ub["items"][0]["version"].is_null() && ub["summary"]["current_version"].is_null(), "{ub}");
+    // car A's versions are not there for an account of car B
+    for path in [
+        format!("/api/v1/cars/{ca}/updates"),
+        format!("/api/v1/cars/{ca}/firmware/history"),
+        format!("/api/v1/cars/{ca}/now"),
+    ] {
+        assert_eq!(watch.get(&path).await.status, 404, "{path}");
+    }
+    let fleet = ok(&mut watch, "/api/v1/fleet/versions").await;
+    let cars: Vec<Value> = fleet["items"].as_array().unwrap().iter().map(|r| r["car"].clone()).collect();
+    assert_eq!(cars, vec![json!(cb)], "{fleet}");
+    assert!(!fleet.to_string().contains("2026.10.4"), "{fleet}");
+}
