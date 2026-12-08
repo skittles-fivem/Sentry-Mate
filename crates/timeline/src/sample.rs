@@ -539,6 +539,10 @@ impl SampleBuilder {
         .map(|(name, f)| (name, f, num(f)));
         let mut signal_ms = self.signal_times(end_us, &readings);
         let reading = |name: &str| readings.iter().find(|r| r.0 == name).and_then(|r| r.2);
+        // the drive units' power only while the car can drive: parked, they send figures that are not the motors'
+        // power ([`motor_power_reads`]). Their time stays: sent, saying no reading, which clears what a Now holds
+        let drive_units = motor_power_reads(num(Field::Gear).and_then(gear_of), num(Field::Speed));
+        let motor = |name: &str| reading(name).filter(|_| drive_units);
         // the speed limit in the car's own units: only once the car has said which (until then it is no reading,
         // and no SNA either)
         let speed_limit_kph = reading("speed_limit_kph")
@@ -563,8 +567,8 @@ impl SampleBuilder {
             parking_brake: flag(Field::ParkBrake),
             battery_inlet_c: reading("battery_inlet_c"),
             powertrain_inlet_c: reading("powertrain_inlet_c"),
-            rear_motor_kw: reading("rear_motor_kw"),
-            front_motor_kw: reading("front_motor_kw"),
+            rear_motor_kw: motor("rear_motor_kw"),
+            front_motor_kw: motor("front_motor_kw"),
             rear_motor_c: reading("rear_motor_c"),
             front_motor_c: reading("front_motor_c"),
             rear_magnet_c: reading("rear_magnet_c"),
@@ -762,6 +766,21 @@ pub(crate) fn wheel_of_slots(locs: [Option<f64>; 4]) -> Option<[usize; 4]> {
         wheel[slot] = w;
     }
     Some(wheel)
+}
+
+/// A speed above this (km/h) is the car moving, for the drive units' power when no gear is known.
+const MOTOR_MOVING_KMH: f64 = 1.0;
+
+/// Whether the drive units' power (`RearPower266`, `FrontPower2E5`) is a reading: while the car can drive, in D, R or
+/// N; with no gear known, while it moves. In P it is not: the inverters stay awake for other work while the car is
+/// parked (heating the pack while it charges, the high voltage up), and send figures of hundreds of kW either way
+/// (about ±384 kW) that are not the motors' power. Driving, the power and the regeneration are kept as they are.
+pub(crate) fn motor_power_reads(gear: Option<model::Gear>, speed_kmh: Option<f64>) -> bool {
+    match gear {
+        Some(model::Gear::D | model::Gear::R | model::Gear::N) => true,
+        Some(model::Gear::P) => false,
+        None => speed_kmh.is_some_and(|v| v.abs() > MOTOR_MOVING_KMH),
+    }
 }
 
 /// A tyre low, when the car's own warning isn't there: [`model::tyre_low`] against the recommended pressures

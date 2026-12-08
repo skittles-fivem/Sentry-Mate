@@ -320,6 +320,8 @@ fn the_drive_units_the_12_v_system_the_powertrain_coolant_and_the_speeds_as_sent
         // the powertrain's coolant inlet (2047, 215.875 °C, is SNA)
         let pt = if s < 4 { 31.5 } else { 215.875 };
         b.send(t, 0, 0x321, &[("VCFRONT_tempCoolantBatInlet", 23.625), ("VCFRONT_tempCoolantPTInlet", pt)]);
+        // in D: the drive units' power is read (the front one regenerating)
+        b.send(t, 0, 0x118, &[("DI_gear", 4.0)]);
         b.send(t, 0, 0x266, &[("RearPower266", 42.5)]);
         b.send(t, 0, 0x2E5, &[("FrontPower2E5", -7.5)]);
         // the drive units' debug page 72: the stator end windings
@@ -343,6 +345,49 @@ fn the_drive_units_the_12_v_system_the_powertrain_coolant_and_the_speeds_as_sent
     assert!((x.speed_limit_kph.unwrap() - 65.0 * 1.609_344).abs() < 1e-9, "65 mph");
     let x = &s[&7].extra;
     assert_eq!((x.powertrain_inlet_c, x.set_speed_kph), (None, None), "SNA is not a reading");
+}
+
+/// A parked car whose drive units are awake for other work (heating the pack while it charges) sends motor powers of
+/// hundreds of kW that are not the motors' (made-up figures in their shape): no reading in P, nor with no gear known
+/// while it stands still. Driving (D, R or N, or moving with no gear known) the power and the regeneration are read.
+#[test]
+fn the_drive_units_power_is_read_only_while_the_car_can_drive() {
+    let mut b = Bench::new();
+    for s in 0..24 {
+        let t = f64::from(s) + 0.5;
+        // P and charging for 8 s, then D (driving, then regenerating) for 8 s, then no gear known (SNA) for 8 s:
+        // standing still for 4 s, then moving
+        let (gear, kmh) = match s {
+            0..=7 => (1.0, 0.0),
+            8..=15 => (4.0, 60.0),
+            16..=19 => (7.0, 0.0),
+            _ => (7.0, 30.0),
+        };
+        b.send(t, 0, 0x118, &[("DI_gear", gear)]);
+        b.send(t, 0, 0x257, &[("DI_vehicleSpeed", kmh)]);
+        b.send(t, 0, 0x212, &[("BMS_uiChargeStatus", if s < 8 { 3.0 } else { 0.0 })]);
+        let (rear, front) = match s {
+            0..=7 => (-384.0, 383.5),
+            8..=11 => (55.5, 12.0),
+            12..=15 => (-31.0, -8.5),
+            16..=19 => (384.0, -384.0),
+            _ => (20.0, 4.5),
+        };
+        b.send(t, 0, 0x266, &[("RearPower266", rear)]);
+        b.send(t, 0, 0x2E5, &[("FrontPower2E5", front)]);
+    }
+    let s = b.finish();
+    let kw = |k: u64| (s[&k].extra.rear_motor_kw, s[&k].extra.front_motor_kw);
+    for k in [2, 5, 7] {
+        assert_eq!(kw(k), (None, None), "second {k}: in P, charging");
+        // sent, saying no reading: a Now's held figure is cleared at once
+        assert_eq!(sent_at(&s[&k], "rear_motor_kw"), Some(common::T0 + k * 1_000 + 500), "second {k}");
+        assert_eq!(sent_at(&s[&k], "front_motor_kw"), Some(common::T0 + k * 1_000 + 500), "second {k}");
+    }
+    assert_eq!(kw(10), (Some(55.5), Some(12.0)), "driving");
+    assert_eq!(kw(14), (Some(-31.0), Some(-8.5)), "regenerating");
+    assert_eq!(kw(18), (None, None), "no gear known, standing still");
+    assert_eq!(kw(22), (Some(20.0), Some(4.5)), "no gear known, moving");
 }
 
 #[test]
