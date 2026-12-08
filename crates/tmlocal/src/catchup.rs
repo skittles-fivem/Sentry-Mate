@@ -245,8 +245,9 @@ pub async fn dump(cfg: &DbConfig, cursor: &Cursor, cars: &[i64], out: &Path) -> 
         if !plan.iter().any(|s| s.table == table) {
             continue;
         }
+        // (TeslaMate's car_id is a smallint: the cast makes the parameter a bigint[] that the cars' ids bind to)
         let sql = format!(
-            "SELECT car_id::bigint, max(id)::bigint FROM public.{table} WHERE car_id = ANY($1) GROUP BY car_id"
+            "SELECT car_id::bigint, max(id)::bigint FROM public.{table} WHERE car_id = ANY($1::bigint[]) GROUP BY car_id"
         );
         for r in client.query(sql.as_str(), &[&cars]).await.map_err(classify)? {
             let (car, max): (i64, Option<i64>) = (r.get(0), r.get(1));
