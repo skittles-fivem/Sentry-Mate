@@ -106,6 +106,12 @@ fn stored(k: &Kit, car: u32) -> Vec<db::UpdateRow> {
     k.db.list::<db::UpdateRow>(car, &db::Query::default().limit(100)).unwrap().items
 }
 
+/// TeslaMate's `updates.version` as TeslaMate writes it: the version, then the build's hash (made up).
+fn tm_version(v: &str) -> String {
+    format!("{v} 0123456789ab")
+}
+
+/// A TeslaMate update row as the import keeps it (a backup, or catch-up): `v` with the build hash after it.
 fn teslamate_row(car: u32, n: u64, from: u64, to: u64, v: &str) -> db::UpdateRow {
     db::UpdateRow {
         id: 1 << 63 | n,
@@ -113,7 +119,7 @@ fn teslamate_row(car: u32, n: u64, from: u64, to: u64, v: &str) -> db::UpdateRow
             car,
             start_ms: from,
             end_ms: Some(to),
-            version: v.into(),
+            version: tm_version(v),
             source: model::Source::Teslamate,
             inputs: model::Inputs::NONE,
         },
@@ -476,5 +482,194 @@ fn a_full_rebuild_keeps_the_inputs_version_changes() {
         after.sort_by_key(|u| u.id);
         assert_eq!(after, before);
         assert_eq!(updates(&k.engine, car).items.len(), 1);
+    });
+}
+
+/// The case the review found: TeslaMate's text carries the build hash (`2026.44.1 0123456789ab`). Catch-up read
+/// TeslaMate's updates table first and no live input said a version within a day: the fingerprint update is still
+/// named from it by itself, the version alone, and TeslaMate's row is folded into it (one install, one row).
+#[test]
+fn teslamates_version_with_its_build_hash_names_the_install() {
+    rt().block_on(async {
+        let k = kit();
+        let car = car(&k, 13).await;
+        k.db.upsert::<db::UpdateRow>(car, &[teslamate_row(car, 5, at(0, 29), at(0, 38), "2026.44.25")]).unwrap();
+        k.engine.idle().await;
+        install(&k.engine, car);
+        k.engine.idle().await;
+        assert!(stored(&k, car).iter().any(|u| u.update.version == "2026.44.25 0123456789ab"), "stored as imported");
+        let u = updates(&k.engine, car);
+        assert_eq!(u.items.len(), 1, "{:#?}", u.items);
+        let r = &u.items[0];
+        assert_eq!(
+            (r.detected_by, r.version.as_deref(), r.version_source, r.named_by),
+            ("fingerprint", Some("2026.44.25"), Some("teslamate"), Some("auto"))
+        );
+        assert!(r.version_others.is_empty(), "{:?}", r.version_others);
+        let s = &u.summary;
+        assert_eq!((s.current_version.as_deref(), s.current_version_source), (Some("2026.44.25"), Some("teslamate")));
+        let (v, src, changed) = now_software(&k.engine, car);
+        assert_eq!((v.as_deref(), src, changed), (Some("2026.44.25"), Some("teslamate"), None));
+    });
+}
+
+/// TeslaFi said a hotfix (`2026.44.25.1`) and TeslaMate's history the version with its build hash
+/// (`2026.44.25 0123456789ab`): both are candidates of the one install, TeslaMate's shown (its own install times),
+/// TeslaFi's listed beside it as the version alone.
+#[test]
+fn teslamate_with_its_hash_and_teslafi_that_disagree_are_both_candidates() {
+    rt().block_on(async {
+        let k = kit();
+        let car = car(&k, 14).await;
+        install(&k.engine, car);
+        version(&k.engine, Input::TeslafiApi, car, at(0, 5), "2026.40.2");
+        version(&k.engine, Input::TeslafiApi, car, at(0, 41), "2026.44.25.1");
+        k.db.upsert::<db::UpdateRow>(car, &[teslamate_row(car, 5, at(0, 29), at(0, 38), "2026.44.25")]).unwrap();
+        k.engine.idle().await;
+        let u = updates(&k.engine, car);
+        assert_eq!(u.items.len(), 1, "{:#?}", u.items);
+        let r = &u.items[0];
+        assert_eq!(
+            (r.detected_by, r.version.as_deref(), r.version_source),
+            ("fingerprint", Some("2026.44.25"), Some("teslamate"))
+        );
+        let j = serde_json::to_value(r).unwrap();
+        assert_eq!(j["version_others"], serde_json::json!([{ "version": "2026.44.25.1", "source": "teslafi_api" }]));
+    });
+}
+
+/// No fingerprint update: TeslaMate's update row (the version with its build hash) and TeslaFi's live version change
+/// to the same version are one install, one row, the import's, its version shown alone.
+#[test]
+fn teslamates_row_with_its_hash_and_teslafis_change_to_that_version_are_one_row() {
+    rt().block_on(async {
+        let k = kit();
+        let car = car(&k, 15).await;
+        version(&k.engine, Input::TeslafiApi, car, at(0, 5), "2026.40.2");
+        version(&k.engine, Input::TeslafiApi, car, at(0, 41), "2026.44.25");
+        k.db.upsert::<db::UpdateRow>(car, &[teslamate_row(car, 5, at(0, 29), at(0, 38), "2026.44.25")]).unwrap();
+        k.engine.idle().await;
+        assert_eq!(stored(&k, car).len(), 2);
+        let u = updates(&k.engine, car);
+        assert_eq!(u.items.len(), 1, "{:#?}", u.items);
+        let r = &u.items[0];
+        assert_eq!(
+            (r.detected_by, r.version.as_deref(), r.version_source),
+            ("teslamate", Some("2026.44.25"), Some("teslamate"))
+        );
+        assert_eq!(u.summary.current_version.as_deref(), Some("2026.44.25"));
+    });
+}
+
+/// An owner's override is never dropped when the row it was typed on is folded into another: typed on TeslaMate's
+/// row, or on TeslaFi's version change, of the install the fingerprints found, the fingerprint update's row shows it
+/// (`owner`, the sources that disagree beside); typed on TeslaFi's change that is the same install as TeslaMate's
+/// row (no fingerprints), that row is the one kept.
+#[test]
+fn an_owners_version_typed_on_a_row_folded_away_still_wins() {
+    rt().block_on(async {
+        let k = kit();
+        let set = |car: u32, id: u64, v: &str| {
+            tokio::task::block_in_place(|| query::software::set_version(&k.engine, car, id, Some(v))).unwrap()
+        };
+        // typed on TeslaMate's row before the logs with the install came
+        let car = car(&k, 16).await;
+        let tm = teslamate_row(car, 5, at(0, 29), at(0, 38), "2026.44.25");
+        k.db.upsert::<db::UpdateRow>(car, std::slice::from_ref(&tm)).unwrap();
+        k.engine.idle().await;
+        set(car, tm.id, "2026.44.25.1");
+        install(&k.engine, car);
+        k.engine.idle().await;
+        let u = updates(&k.engine, car);
+        assert_eq!(u.items.len(), 1, "{:#?}", u.items);
+        let r = &u.items[0];
+        assert_eq!(
+            (r.detected_by, r.version.as_deref(), r.version_source, r.named_by),
+            ("fingerprint", Some("2026.44.25.1"), Some("owner"), Some("owner"))
+        );
+        let j = serde_json::to_value(r).unwrap();
+        assert_eq!(j["version_others"], serde_json::json!([{ "version": "2026.44.25", "source": "teslamate" }]));
+        let s = &u.summary;
+        assert_eq!((s.current_version.as_deref(), s.current_version_source), (Some("2026.44.25.1"), Some("owner")));
+        let (v, src, _) = now_software(&k.engine, car);
+        assert_eq!((v.as_deref(), src), (Some("2026.44.25.1"), Some("owner")));
+
+        // typed on TeslaFi's version change of the install
+        let car = self::car(&k, 17).await;
+        version(&k.engine, Input::TeslafiApi, car, at(0, 5), "2026.40.2");
+        version(&k.engine, Input::TeslafiApi, car, at(0, 41), "2026.44.1");
+        k.engine.idle().await;
+        let fi = stored(&k, car).into_iter().find(|u| u.update.inputs.contains(Input::TeslafiApi)).unwrap();
+        set(car, fi.id, "2026.44.2");
+        install(&k.engine, car);
+        k.engine.idle().await;
+        let u = updates(&k.engine, car);
+        assert_eq!(u.items.len(), 1, "{:#?}", u.items);
+        assert_eq!(
+            (u.items[0].detected_by, u.items[0].version.as_deref(), u.items[0].version_source),
+            ("fingerprint", Some("2026.44.2"), Some("owner"))
+        );
+        assert_eq!(u.summary.current_version.as_deref(), Some("2026.44.2"));
+
+        // no fingerprints: typed on TeslaFi's change, the twin of TeslaMate's row of the same install
+        let car = self::car(&k, 18).await;
+        version(&k.engine, Input::TeslafiApi, car, at(0, 5), "2026.40.2");
+        version(&k.engine, Input::TeslafiApi, car, at(0, 41), "2026.44.25");
+        k.engine.idle().await;
+        let fi = stored(&k, car).into_iter().find(|u| u.update.inputs.contains(Input::TeslafiApi)).unwrap();
+        set(car, fi.id, "2026.44.25.1");
+        k.db.upsert::<db::UpdateRow>(car, &[teslamate_row(car, 5, at(0, 29), at(0, 38), "2026.44.25")]).unwrap();
+        k.engine.idle().await;
+        let u = updates(&k.engine, car);
+        assert_eq!(u.items.len(), 1, "{:#?}", u.items);
+        assert_eq!(
+            (u.items[0].detected_by, u.items[0].version.as_deref(), u.items[0].version_source),
+            ("teslafi_api", Some("2026.44.25.1"), Some("owner"))
+        );
+    });
+}
+
+/// Naming many fingerprint updates reads the store a fixed number of times, not once or more per update: a car the
+/// CAN logs alone found 100 installs of (none named, so the summary and the Now walk every one back to find the
+/// last named version). Before, each Now publish read the update rows and decoded the firmware history twice or more
+/// per update (O(N^2)). Records read here are counted (the kv store's own count); the time is printed as a note
+/// (`--nocapture`).
+#[test]
+fn naming_a_hundred_fingerprint_updates_reads_the_store_a_fixed_number_of_times() {
+    rt().block_on(async {
+        let k = kit();
+        let car = car(&k, 19).await;
+        // (a log every two hours, its fingerprint new each time: about one install every second log)
+        const LOGS: u64 = 200;
+        for i in 0..=LOGS {
+            let t = DAY + i * 120 * MIN;
+            let (d, h) = (8 + (i * 2) / 24, (i * 2) % 24);
+            let name = format!("mk1_202601{d:02}T{h:02}0000Z_{i}.log.xz");
+            let vals = [("VCFRONT_infoAppCrc", 0x1000 + i, t, t + MIN), ("DIR_applicationCrc", 0x99, t, t + MIN)];
+            tokio::task::block_in_place(|| k.engine.fw_note_values_for_tests(car, &name, &vals)).unwrap();
+        }
+        k.engine.idle().await;
+        let fp = stored(&k, car).iter().filter(|u| engine::firmware::is_fingerprint(u.id)).count();
+        assert!(fp >= 90, "{fp} fingerprint updates");
+        let kv = k.db.kv();
+        let before = kv.reads();
+        let started = std::time::Instant::now();
+        let (v, _, changed) = now_software(&k.engine, car);
+        let now_took = started.elapsed();
+        let now_reads = kv.reads() - before;
+        assert_eq!(v, None);
+        assert!(changed.is_some());
+        let before = kv.reads();
+        let started = std::time::Instant::now();
+        let u = updates(&k.engine, car);
+        let list_took = started.elapsed();
+        let list_reads = kv.reads() - before;
+        assert_eq!(u.items.len(), fp);
+        assert!(u.items.iter().all(|r| r.version.is_none()));
+        eprintln!("{fp} fingerprint updates: the Now read {now_reads} records in {now_took:?}, the list {list_reads} in {list_took:?}");
+        // a fixed number (the car, its settings, the rows' scan, the firmware history, the names, the inputs'
+        // versions, ...), whatever the number of updates: well under one per update
+        assert!(now_reads < 60, "the Now read {now_reads} records for {fp} updates");
+        assert!(list_reads < 60, "the list read {list_reads} records for {fp} updates");
     });
 }

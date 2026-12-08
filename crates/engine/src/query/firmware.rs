@@ -108,14 +108,6 @@ pub(crate) fn modules_of(ev: &FwEvent) -> Vec<String> {
     out
 }
 
-/// The update found from fingerprints with this row id.
-pub(crate) fn event(e: &Engine, car: CarId, id: u64) -> QResult<Option<FwEvent>> {
-    if !crate::firmware::is_fingerprint(id) {
-        return Ok(None);
-    }
-    Ok(crate::firmware::history(e.db(), car)?.events.into_iter().find(|ev| ev.id == id))
-}
-
 fn view(h: &History) -> Firmware {
     let mut updated: Option<u64> = None;
     let modules = MODULES
@@ -276,8 +268,8 @@ const DRIVE_LOOKAHEAD_MS: u64 = 60 * 86_400_000;
 
 /// The version an update found from fingerprints shows, however it was named (typed, a live input, a build match):
 /// what the fingerprints it brought came with.
-fn update_ref(e: &Engine, car: CarId, ev: &FwEvent) -> QResult<UpdateRef> {
-    let (version, version_source) = super::software::fw_version_of(e, car, ev)?;
+fn update_ref(naming: &super::software::Naming, ev: &FwEvent) -> QResult<UpdateRef> {
+    let (version, version_source) = naming.fw_version(ev)?;
     Ok(UpdateRef { id: ev.id.to_string(), version, version_source })
 }
 
@@ -309,6 +301,7 @@ fn changed_in(e: &Engine, car: CarId, ev: &FwEvent, shown: &super::system::Shown
 fn module_rows(e: &Engine, car: CarId, h: &History) -> QResult<Vec<HistoryRow>> {
     let shown = super::system::Shown::new(e, car, None)?;
     let known = Known::new(e, car, h)?;
+    let naming = super::software::Naming::new(e, car)?;
     let mut out: Vec<HistoryRow> = Vec::new();
     for m in MODULES.iter() {
         let fields: Vec<(&dbc::firmware::Field, &Vec<crate::firmware::Run>)> =
@@ -338,7 +331,7 @@ fn module_rows(e: &Engine, car: CarId, h: &History) -> QResult<Vec<HistoryRow>> 
                 })
                 .collect();
             let fp = values.iter().find(|v| v.field == main.name).map(|v| v.hex.clone()).unwrap_or_default();
-            let update = came.map(|ev| update_ref(e, car, ev)).transpose()?;
+            let update = came.map(|ev| update_ref(&naming, ev)).transpose()?;
             let changed = came.map(|ev| changed_in(e, car, ev, &shown)).transpose()?;
             out.push(HistoryRow {
                 id: format!("{}:{first}", m.id),
@@ -426,7 +419,7 @@ impl Known {
         let rows: Vec<(u64, String)> = all
             .iter()
             .filter(|u| !crate::firmware::is_fingerprint(u.id))
-            .map(|u| (u.update.start_ms, u.update.version.trim().to_string()))
+            .map(|u| (u.update.start_ms, super::software::version_part(&u.update.version).to_string()))
             .collect();
         let cover = super::fleet::imports_of(e, car)?;
         let mut said = Vec::new();

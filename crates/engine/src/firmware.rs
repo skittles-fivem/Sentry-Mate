@@ -192,7 +192,7 @@ pub struct History {
 
 /// The versions an owner typed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct Names {
+pub(crate) struct Names {
     /// Update id → its version, or `None`: cleared (no name, not even one its set has).
     events: BTreeMap<u64, Option<String>>,
     /// Fingerprint set → the version, and the update it was typed on.
@@ -591,8 +591,19 @@ pub fn name_of(db: &db::Db, car: CarId, ev: &FwEvent) -> Result<Option<(String, 
 /// The name `ev` shows, who gave it (`owner`, or `auto` from another update to the same set), and whether an owner
 /// cleared it: one read of the names.
 pub fn naming_of(db: &db::Db, car: CarId, ev: &FwEvent) -> Result<(Option<(String, &'static str)>, bool)> {
-    let n = names(db, car)?;
-    Ok((n.lookup(ev), n.cleared(ev)))
+    Ok(names(db, car)?.naming(ev))
+}
+
+/// The names typed on a car's fingerprint updates, read once to name many of them ([`Names::naming`]).
+pub(crate) fn names_of(db: &db::Db, car: CarId) -> Result<Names> {
+    names(db, car)
+}
+
+impl Names {
+    /// [`naming_of`] from names already read.
+    pub(crate) fn naming(&self, ev: &FwEvent) -> (Option<(String, &'static str)>, bool) {
+        (self.lookup(ev), self.cleared(ev))
+    }
 }
 
 /// The log a fingerprint frame at `ms` came in: the log of that UTC day whose fingerprint frames span `ms`, else the

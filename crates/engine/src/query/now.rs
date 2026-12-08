@@ -757,9 +757,12 @@ fn newest_update(
     let Some(row) = r else { return Ok(None) };
     let Some(row) = row else { return Ok(Some(None)) };
     let named = e.live_read_or_blank(car, "newest update's version", crate::live::ReadFor::default(), || {
-        let all = super::software::shown_updates(e, car, None)?;
+        // (one read of what naming needs, the rows and the firmware history, for the list, the newest update's name
+        // and the one shown while it has none: not one per update)
+        let naming = super::software::Naming::new(e, car)?;
+        let all = naming.shown(None)?;
         let Some(row) = all.last().cloned() else { return Ok(None) };
-        let (v, s) = super::software::version_of(e, car, &row)?;
+        let (v, s) = naming.version(&row)?;
         let fingerprint = crate::firmware::is_fingerprint(row.id);
         let check = match (&v, live) {
             (Some(v), Some(l)) => !super::software::agree(v, &l.value),
@@ -776,7 +779,7 @@ fn newest_update(
         };
         let fallback = match &v {
             None if fingerprint => {
-                let (fv, fs, since, _) = super::software::before_unnamed(e, car, &all)?;
+                let (fv, fs, since, _) = super::software::before_unnamed(&naming, &all)?;
                 fv.map(|fv| (fv, fs, since))
             }
             _ => None,
@@ -789,7 +792,10 @@ fn newest_update(
             (row, s, held, fallback)
         }
         _ => {
+            let mut row = row;
             let s = update_origin(&row.update).map(origin_word);
+            // (the version alone: TeslaMate's text carries the build hash after it)
+            row.update.version = super::software::version_part(&row.update.version).to_string();
             (row, s, false, None)
         }
     };
