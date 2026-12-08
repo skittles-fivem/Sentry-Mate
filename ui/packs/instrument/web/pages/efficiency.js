@@ -211,7 +211,11 @@ export async function mount(ctx) {
     // the rated figure, named as that, not a blank. Said by the server from the car's own readings (`has_ideal_range`),
     // never from a blank ideal factor: one the car cannot have is left out too, and that car does give ideal range
     const noIdeal = !same && f.has_ideal_range === false && f.rated_wh_per_km != null;
-    const word = noIdeal ? 'rated' : rangeWord;
+    // a car that gives ideal range but has no ideal factor a car can have (the ideal row is blank, with its reason):
+    // a viewer who chose ideal reads the rated figure, named as that, with that reason (the temperature table's
+    // `effWord` says the same), not a blank headline
+    const noIdealFactor = !same && !noIdeal && rangeWord === 'ideal' && !f.ideal_wh_per_km && f.rated_wh_per_km != null;
+    const word = noIdeal || noIdealFactor ? 'rated' : rangeWord;
     const mine = word === 'ideal' ? f.ideal_wh_per_km : f.rated_wh_per_km;
     const rated = { kind: 'Rated', value: f.rated_wh_per_km, readings: owner ? null : f.readings, source: owner ? 'typed by the owner' : 'energy and rated range read in the same second', cover: ['ef.table.derived_rated'], vc: 'ef.rated.col.efficiency', cc: 'ef.rated.col.count' };
     const ideal = { kind: 'Ideal', value: f.ideal_wh_per_km, readings: f.readings, source: 'energy and ideal range read in the same second', cover: ['ef.table.derived_ideal'], vc: 'ef.ideal.col.efficiency', cc: 'ef.ideal.col.count' };
@@ -224,7 +228,7 @@ export async function mount(ctx) {
       [column('Range kind', 'range'), column('Energy per distance of range', 'wh_per_km', 'efficiency', { digits: 1 }), column('Readings', 'readings'), column('Source', 'source')]) }));
     replace(factorSlot,
       metric(`Energy per ${unitLabel('range')} of ${word} range`, mine, 'efficiency', { cover: 'ef.stat.current_factor', why: 'Not worked out yet: needs a drive or charge with energy and range readings',
-        explain: owner ? 'Typed by the owner in Car settings; it replaces the worked-out value.' : `What one ${unitLabel('range')} of ${word} range on the car’s display stands for. Your preference is ${rangeWord} range${word !== rangeWord ? '; this car gives no ideal range, so the rated figure is shown' : ''}.` }),
+        explain: owner ? 'Typed by the owner in Car settings; it replaces the worked-out value.' : `What one ${unitLabel('range')} of ${word} range on the car’s display stands for. Your preference is ${rangeWord} range${noIdeal && word !== rangeWord ? '; this car gives no ideal range, so the rated figure is shown' : noIdealFactor ? '; no reading gives an ideal factor a car can have (150 to 450 Wh/mi), so the rated figure is shown' : ''}.` }),
       h('div', { class: 'tbl-scroll' }, h('table', { class: 'tbl ef-factor-tbl', 'aria-label': 'Energy factor by range kind' },
         h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Range kind'), h('th', { scope: 'col', class: 'is-num' }, `Energy per ${unitLabel('range')}`), h('th', { scope: 'col', class: 'is-num' }, 'Readings behind it'), h('th', { scope: 'col' }, 'Worked out from'))),
         h('tbody', null, rows.map((r) => h('tr', { cover: r.cover, class: r.mine ? 'is-mine' : null },

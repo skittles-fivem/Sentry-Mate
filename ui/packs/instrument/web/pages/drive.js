@@ -305,7 +305,7 @@ export async function mount(ctx) {
     { key: 'power', name: 'Battery power', unit: 'kW', cover: 'dd.chart.drive.power', split: true, series: [{ label: 'Power', data: V('power_kw'), color: '--c-power' }], kind: 'power', key2: 'regen below 0' },
     { key: 'soc', name: 'Battery', unit: '%', cover: 'dd.chart.drive.soc', series: [{ label: 'Battery', data: V('soc_pct'), color: '--c-soc' }, { label: 'Usable', data: V('usable_soc_pct'), color: '--c-power', dash: true }], kind: 'percent', digits: 1 },
     { key: 'range', name: rs.label, unit: unitLabel('range'), cover: 'dd.chart.drive.range', kind: 'range',
-      series: [{ label: rs.from.includes('ideal') ? 'Ideal' : 'Car', data: V('range_shown_km', 'range'), color: '--live' }, { label: 'Estimate', data: V('est_range_km', 'range'), color: '--warm', dash: true }],
+      series: [{ label: !rs.from.includes('ideal') ? 'Car' : rs.from.includes('rated') ? 'Ideal / rated' : 'Ideal', data: V('range_shown_km', 'range'), color: '--live' }, { label: 'Estimate', data: V('est_range_km', 'range'), color: '--warm', dash: true }],
       note: estWh && known('energy_remaining_kwh') ? `The estimate is Sentry Mate's own: the energy left in the pack ÷ ${format(estWh, 'efficiency')}, the car's consumption over the 30 days before this drive.`
         : isImported(d) && !d.sources?.some((x) => x.kind === 'smo') ? 'No estimate: imported history has no energy left in the pack.' : 'No estimate: this car does not send the energy left in the pack.' },
     { key: 'elev', name: 'Elevation', unit: unitLabel('length'), cover: 'dd.chart.elevation', series: [{ label: 'Elevation', data: V('elevation_m', 'length'), color: '--c-elev', area: true }], kind: 'length' },

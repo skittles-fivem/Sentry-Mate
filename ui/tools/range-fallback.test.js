@@ -2,8 +2,9 @@
 // 3/Y's CAN gives none; an API input may): the Overview's battery chart and its CSV take the rated range sample by
 // sample where there is no ideal one (no gaps), name the line as that, and the CSV says where each value came from.
 // The Efficiency page says "this car gives no ideal range" only from the server's `has_ideal_range`, never from a
-// blank ideal factor, and its temperature table names the range its figures are of. Chromium on the dev server,
-// desktop and phone, made-up data only. Run: node --test ui/tools/range-fallback.test.js. Skipped without Playwright.
+// blank ideal factor; with ideal range but no ideal factor its headline is the rated one, with that reason; and its
+// temperature table names the range its figures are of. Chromium on the dev server, desktop and phone, made-up data
+// only. Run: node --test ui/tools/range-fallback.test.js. Skipped without Playwright.
 'use strict';
 
 const { test, before, after } = require('node:test');
@@ -126,7 +127,10 @@ for (const [name, viewport] of SIZES) {
       const heads = await page.$$eval('.ef-factor-tbl tbody tr .ef-rowhead', (n) => n.map((x) => x.textContent.trim()));
       const cols = await page.$$eval('.ef-bytemp-tbl thead th', (n) => n.map((x) => x.textContent.trim()));
       const note = await page.locator('.ef-bytemp-slot').evaluate((n) => n.textContent);
-      return { heads, cols, note };
+      const head = page.locator('.metric[data-cover~="ef.stat.current_factor"]');
+      const headline = { label: (await head.locator('.metric-label').textContent()).trim(), value: (await head.locator('.metric-value').textContent()).trim(),
+        explain: (await head.locator('.explain').textContent()).trim() };
+      return { heads, cols, note, headline };
     };
     try {
       // the car gives ideal range and has an ideal factor: two rows, the table of ideal range
@@ -140,10 +144,19 @@ for (const [name, viewport] of SIZES) {
       assert.deepEqual(p.heads, ['Rated', 'Ideal (yours)'], `a car that gives ideal range is not told it gives none: ${p.heads.join(' | ')}`);
       assert.ok(p.cols.some((c) => /^Of rated range/.test(c)) && !p.cols.some((c) => /ideal/i.test(c)), p.cols.join(' | '));
       assert.match(p.note, /these are of rated range/);
+      // the headline: the rated factor, named as that, with the reason the ideal row gives, not a blank "not worked
+      // out yet"
+      assert.match(p.headline.label, /of rated range$/, p.headline.label);
+      assert.match(p.headline.value, /\d/, `the rated figure, not a blank: ${p.headline.value}`);
+      assert.doesNotMatch(p.headline.value + p.headline.explain, /Not worked out yet/);
+      assert.match(p.headline.explain, /no reading gives an ideal factor a car can have/, p.headline.explain);
+      assert.doesNotMatch(p.headline.explain, /gives no ideal range/, p.headline.explain);
       // no ideal readings at all (a Model 3/Y's CAN): the rated row alone, said as that
       edit = (f) => { f.ideal_wh_per_km = null; f.has_ideal_range = false; };
       p = await open();
       assert.deepEqual(p.heads, ['Rated (this car gives no ideal range)'], p.heads.join(' | '));
+      assert.match(p.headline.label, /of rated range$/, p.headline.label);
+      assert.match(p.headline.explain, /this car gives no ideal range/, p.headline.explain);
       assert.ok(p.cols.some((c) => /^Of rated range/.test(c)), p.cols.join(' | '));
       assert.deepEqual(faults, []);
     } finally { await context.close(); }

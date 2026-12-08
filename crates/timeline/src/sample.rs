@@ -787,7 +787,8 @@ pub(crate) fn wheel_of_slots(locs: [Option<f64>; 4]) -> Option<[usize; 4]> {
 /// heading. A car that does send headings sends many (a real one changes with every bend, and the GPS's own noise
 /// moves it while the car is slow), so a 0 among them is due north. Whether the car moves says nothing here: the cars
 /// that send only 0 send it while driving too. A car standing pointed due north since before this long reads no
-/// heading (its Now keeps the one it held) rather than a heading that may be no reading.
+/// heading rather than a heading that may be no reading: a 0 its Now holds goes at the car's next sample without a
+/// heading (any other heading is held as before).
 pub(crate) const HEADING_TRUST_MS: u64 = 600_000;
 
 /// A speed above this (km/h) is the car moving, for the drive units' power when no gear is known.
