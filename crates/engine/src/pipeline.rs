@@ -4111,6 +4111,19 @@ fn overlay(
         battery_heating_active,
         waste_heat_type
     );
+    // a GPS heading of exactly 0 is due north only while the car sends other headings too (the sample builder's
+    // rule): one of SMO's held that a newer sample of the car's does not give again goes (a Now kept from before that
+    // rule holds the 0 of a car that sends nothing else); any other heading is held as before
+    let heading = "extra.heading_deg";
+    if input == Input::Smo
+        && s.extra.heading_deg.is_none()
+        && to.extra.heading_deg == Some(0.0)
+        && !from.contains_key(heading)
+        && at.get(heading).is_none_or(|&k| k < s.t_ms)
+    {
+        to.extra.heading_deg = None;
+        at.remove(heading);
+    }
     // a recommended tyre pressure under [`timeline::MIN_RECOMMENDED_BAR`] is no reading (the raw 0 of a car with none
     // to give): one a Now kept from before that rule still holds goes, from whichever input it came
     for (rec, field) in [
@@ -4620,6 +4633,35 @@ mod held_tests {
         s.extra.tire_recommended_rear_bar = Some(3.1);
         laid(&mut now, &mut at, &[(Input::Smo, s), (Input::Smo, Sample { t_ms: 4_000, ..Sample::default() })]);
         assert_eq!((now.extra.tire_recommended_front_bar, now.extra.tire_recommended_rear_bar), (Some(2.9), Some(3.1)));
+    }
+
+    fn heading(t_ms: u64, deg: Option<f64>) -> Sample {
+        let mut s = Sample { t_ms, ..Sample::default() };
+        s.extra.heading_deg = deg;
+        s
+    }
+
+    #[test]
+    fn a_kept_heading_of_0_goes_unless_the_car_gives_it_again() {
+        // a Now kept from before: the 0 of a car that sends no other heading
+        let mut now = heading(1_000, Some(0.0));
+        let mut at = BTreeMap::from([("extra.heading_deg".to_string(), 1_000)]);
+        laid(&mut now, &mut at, &[(Input::Smo, heading(2_000, None))]);
+        assert_eq!(now.extra.heading_deg, None);
+        // due north from a car that sends headings: given again by each sample, kept
+        laid(&mut now, &mut at, &[(Input::Smo, heading(3_000, Some(359.5))), (Input::Smo, heading(4_000, Some(0.0)))]);
+        assert_eq!(now.extra.heading_deg, Some(0.0));
+        // an older log's sample without it leaves it
+        laid(&mut now, &mut at, &[(Input::Smo, heading(500, None))]);
+        assert_eq!(now.extra.heading_deg, Some(0.0));
+        // any other heading is held through samples without one, as before
+        laid(&mut now, &mut at, &[(Input::Smo, heading(5_000, Some(87.0))), (Input::Smo, heading(6_000, None))]);
+        assert_eq!(now.extra.heading_deg, Some(87.0));
+        // an API input's 0 stays
+        let mut now = Sample::default();
+        let mut at = BTreeMap::new();
+        laid(&mut now, &mut at, &[(Input::TeslaApi, heading(1_000, Some(0.0))), (Input::Smo, heading(2_000, None))]);
+        assert_eq!(now.extra.heading_deg, Some(0.0));
     }
 
     fn ranges(t_ms: u64, rated: Option<f64>, ideal: Option<f64>) -> Sample {

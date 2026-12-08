@@ -50,6 +50,48 @@ fn body_and_configuration() {
     assert_eq!(x.paint.as_deref(), Some("pearl_white"), "still held");
 }
 
+/// Some cars send the GPS heading (0x3D9) only as raw 0 or with every bit set (511.99°, past 360: no reading),
+/// driving or not: their 0 is no heading, never due north. A car that does send headings has its 0 read as due north
+/// while it has sent another heading within the last ten minutes. Made-up frames.
+#[test]
+fn a_heading_of_0_is_due_north_only_from_a_car_that_sends_other_headings() {
+    // a car that sends only 0 and all bits set, driving in D at 50 km/h
+    let mut b = Bench::new();
+    for s in 0..12 {
+        let t = f64::from(s) + 0.5;
+        b.send(t, 0, 0x118, &[("DI_gear", 4.0)]);
+        b.send(t, 0, 0x257, &[("DI_vehicleSpeed", 50.0)]);
+        b.send(t, 1, 0x3D9, &[("UI_gpsVehicleHeading", if s % 3 == 0 { 511.992_187_5 } else { 0.0 })]);
+    }
+    let s = b.finish();
+    for k in 1..12 {
+        assert_eq!(s[&k].extra.heading_deg, None, "second {k}: 0 from a car that sends no other heading");
+    }
+    // a car that sends headings, turning through north: its 0 is due north
+    let mut b = Bench::new();
+    let headings = [358.5, 359.25, 0.0, 0.5, 0.0, 1.25, 0.0, 0.0];
+    for (s, h) in headings.into_iter().enumerate() {
+        b.send(s as f64 + 0.5, 1, 0x3D9, &[("UI_gpsVehicleHeading", h)]);
+    }
+    let s = b.finish();
+    let got: Vec<_> = (1..8).map(|k| s[&k].extra.heading_deg).collect();
+    let want: Vec<_> = headings[1..].iter().map(|h| Some(*h)).collect();
+    assert_eq!(got, want, "0 is north beside other headings");
+    // the same car pointed due north for more than ten minutes since its last other heading: its 0 vouched for
+    // until then, then no heading
+    let mut b = Bench::new();
+    b.send(0.5, 1, 0x3D9, &[("UI_gpsVehicleHeading", 12.5)]);
+    b.send(1.5, 1, 0x3D9, &[("UI_gpsVehicleHeading", 12.5)]);
+    for s in 2..700 {
+        b.send(f64::from(s) + 0.5, 1, 0x3D9, &[("UI_gpsVehicleHeading", 0.0)]);
+    }
+    let s = b.finish();
+    assert_eq!(s[&1].extra.heading_deg, Some(12.5));
+    assert_eq!(s[&100].extra.heading_deg, Some(0.0), "within ten minutes of another heading");
+    assert_eq!(s[&600].extra.heading_deg, Some(0.0), "ten minutes after it");
+    assert_eq!(s[&602].extra.heading_deg, None, "past ten minutes: no other heading vouches for it");
+}
+
 #[test]
 fn charging() {
     let mut b = Bench::new();

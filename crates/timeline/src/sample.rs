@@ -102,6 +102,9 @@ pub struct SampleBuilder {
     /// The pack's bricks as the log sent them: the newest voltage of each brick (0x401) and the coolest and warmest
     /// sensor (0x332), with when each was sent. Fixed memory (at most 111 bricks); the log's last sample takes it.
     bricks: model::PackBricks,
+    /// When the GPS heading last read anything but 0 (µs): a heading of exactly 0 is the car's only while it does
+    /// ([`HEADING_TRUST_MS`]).
+    heading_seen: Option<u64>,
 }
 
 impl SampleBuilder {
@@ -121,6 +124,7 @@ impl SampleBuilder {
             internal_gps: None,
             internal_frames: 0,
             bricks: model::PackBricks::default(),
+            heading_seen: None,
         }
     }
 
@@ -327,6 +331,9 @@ impl SampleBuilder {
     /// A signal's newest word, sent at `t` (µs): its value as kept, or `None` for "no reading", which clears what was
     /// held.
     fn put(&mut self, i: usize, read: Option<f64>, t: u64) {
+        if read.is_some_and(|v| v != 0.0) && self.table.fields[Field::Heading as usize].contains(&i) {
+            self.heading_seen = Some(self.heading_seen.map_or(t, |s| s.max(t)));
+        }
         self.slots[i] = read.map(|v| (v, t));
         self.no_reading[i] = read.is_none().then_some(t);
     }
@@ -351,6 +358,12 @@ impl SampleBuilder {
             }
         }
         out
+    }
+
+    /// Whether a GPS heading of exactly 0 is a heading at `end_us`: the car sent another heading within
+    /// [`HEADING_TRUST_MS`] before (it does send headings, and due north is one of them).
+    fn heading_trusted(&self, end_us: u64) -> bool {
+        self.heading_seen.is_some_and(|t| end_us.saturating_sub(t) <= HEADING_TRUST_MS.saturating_mul(1000))
     }
 
     /// A slot's value if it was sent within `hold` before `end_us`.
@@ -558,7 +571,7 @@ impl SampleBuilder {
             spoiler: config(Field::Spoiler),
             roof: config(Field::Roof),
             right_hand_drive: flag(Field::RightHand),
-            heading_deg: num(Field::Heading),
+            heading_deg: num(Field::Heading).filter(|h| *h != 0.0 || self.heading_trusted(end_us)),
             sentry_mode: flag(Field::Sentry),
             service_mode: flag(Field::Service),
             display_on: flag(Field::Display),
@@ -767,6 +780,14 @@ pub(crate) fn wheel_of_slots(locs: [Option<f64>; 4]) -> Option<[usize; 4]> {
     }
     Some(wheel)
 }
+
+/// How long a heading other than 0 vouches for a heading of exactly 0 (ms). Some cars send `UI_gpsVehicleHeading`
+/// (0x3D9) as raw 0, or all bits set (past 360°, no reading), and nothing else, driving or parked: their 0 is no
+/// heading. A car that does send headings sends many (a real one changes with every bend, and the GPS's own noise
+/// moves it while the car is slow), so a 0 among them is due north. Whether the car moves says nothing here: the cars
+/// that send only 0 send it while driving too. A car standing pointed due north since before this long reads no
+/// heading (its Now keeps the one it held) rather than a heading that may be no reading.
+pub(crate) const HEADING_TRUST_MS: u64 = 600_000;
 
 /// A speed above this (km/h) is the car moving, for the drive units' power when no gear is known.
 const MOTOR_MOVING_KMH: f64 = 1.0;

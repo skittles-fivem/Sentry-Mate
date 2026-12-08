@@ -334,7 +334,7 @@ the position), and `location` is the tracker's JSON.
 | `sensor.sentry_mate_c1_power` | Power | number (power) | kW | Battery power: positive out of the pack, negative when charging or regenerating. |
 | `binary_sensor.sentry_mate_c1_parking_brake` | Parking brake | on/off |  | The electric parking brake (the rear calipers), apart from the gear. |
 | `sensor.sentry_mate_c1_odometer` | Odometer | number (distance) | km or mi | A total that only grows, so Home Assistant can keep its statistics. |
-| `sensor.sentry_mate_c1_heading` | Heading | number | ° | GPS heading in degrees, while driving. Not a position: published with location publishing off too. |
+| `sensor.sentry_mate_c1_heading` | Heading | number | ° | GPS heading in degrees, while driving. A heading of 0 counts as due north only from a car that has sent another heading within ten minutes (some cars send nothing but 0 there): unknown otherwise. Not a position: published with location publishing off too. |
 | `sensor.sentry_mate_c1_elevation` | Elevation | number (distance) | m or ft |  |
 | `sensor.sentry_mate_c1_place` | Place | text |  | The saved place the car is at, else the "no place" text set in Sentry Mate. |
 | `sensor.sentry_mate_c1_since` | State since | time |  | When the car went into its current state. |
