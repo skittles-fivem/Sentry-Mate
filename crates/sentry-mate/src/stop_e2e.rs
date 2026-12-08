@@ -49,26 +49,14 @@ async fn wait_for(c: &mut Client, id: &str, status: &str) -> Value {
     panic!("{id} never got {status}");
 }
 
-/// The real start on free ports, its web port served by a task of the test (the upload port is not needed). A port
-/// taken between the pick and the bind (by a program outside this one) is tried again with new ones.
+/// The real start on free ports, its web port served by a task of the test (the upload port is not needed).
 async fn started(data: &Path, keys: &Path, gate: &gate::Gate) -> (Instance, u16, tokio::task::JoinHandle<()>) {
+    let web_port = free_port();
+    let net = Net { bind: "127.0.0.1".into(), upload: free_port(), web: web_port };
     let claim = web::moving::ClaimKeep::default();
-    let mut tries = 0;
-    let (mut inst, web_port) = loop {
-        let web_port = free_port();
-        let net = Net { bind: "127.0.0.1".into(), upload: free_port(), web: web_port };
-        match start(data, keys, gate, &net, &[], &MoveEnv::default(), accounts::Hashing::FAST_FOR_TESTS, &claim).await {
-            Ok(inst) => break (inst, web_port),
-            Err(e)
-                if tries < 5
-                    && e.downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) =>
-            {
-                tries += 1;
-            }
-            Err(e) => panic!("start: {e}"),
-        }
-    };
+    let mut inst = start(data, keys, gate, &net, &[], &MoveEnv::default(), accounts::Hashing::FAST_FOR_TESTS, &claim)
+        .await
+        .unwrap();
     let web = std::mem::replace(&mut inst.side.web, Box::pin(std::future::pending()));
     let task = tokio::spawn(async move {
         let _ = web.await;

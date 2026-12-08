@@ -10,17 +10,21 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// A port nothing listens on now, and one this process never handed out before. The ports come from below the range
 /// the system gives to outgoing connections (32768 and up), so no client socket of another test can take one between
-/// this call and the real bind. The first port depends on the process id: test programs that run at the same time
-/// start apart.
+/// this call and the real bind. The first port comes from the process id and the clock: test programs that run at the
+/// same time start apart.
 pub(crate) fn free_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
     const FIRST: u16 = 12_000;
     const SPAN: u16 = 20_000;
     static NEXT: AtomicU16 = AtomicU16::new(0);
-    let start = (std::process::id() % 97 * 200) as u16;
+    static START: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let start = *START.get_or_init(|| {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        std::process::id().wrapping_mul(2_654_435_761) ^ nanos
+    });
     for _ in 0..SPAN {
         let n = NEXT.fetch_add(1, Relaxed);
-        let port = FIRST + (start + n) % SPAN;
+        let port = FIRST + ((start as u64 + n as u64) % SPAN as u64) as u16;
         // listening now (a test program in parallel, or something else on the machine): the next one
         if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
             return port;
