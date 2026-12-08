@@ -556,7 +556,8 @@ impl SampleBuilder {
         let mut signal_ms = self.signal_times(end_us, &readings);
         let reading = |name: &str| readings.iter().find(|r| r.0 == name).and_then(|r| r.2);
         // the drive units' power only while the car can drive: parked, they send figures that are not the motors'
-        // power ([`motor_power_reads`]); and only as far as the pack's power goes with it ([`motor_power_fits`]). Their time stays: sent, saying no reading, which clears what a Now holds
+        // power ([`motor_power_reads`]); and only as far as the pack's power goes with it ([`motor_power_fits`]).
+        // Their time stays: sent, saying no reading, which clears what a Now holds
         let gps_speed = self.table.by_series.get("UI_gpsVehicleSpeed");
         let speed: MotorSpeed =
             self.best_cand(Field::Speed, end_us).map(|(v, _, i)| (v, gps_speed.is_some_and(|g| g.contains(&i))));

@@ -123,7 +123,7 @@ const VALUES = [
   ['mqtt.shift-state', 'gear', 'Gear', null, 'published', 'Drive inverter (0x118 DI_gear)', 'P, R, N or D. Held while parked (the bus is quiet).'],
   ['mqtt.power', 'power', 'Battery power', 'kW', 'published', 'Pack volts x amps (0x132)', 'Positive out of the pack, negative while charging or braking. Always kW.'],
   ['mqtt.speed', 'speed', 'Speed', 'speed', 'published', 'Wheel speed (0x257)', ''],
-  ['mqtt.heading', 'heading', 'Heading', '°', 'published', 'GPS heading (0x3D9 UI_gpsVehicleHeading, chassis bus)', 'Only while driving: the chassis bus is quiet when parked. A heading near due north counts only from a car that sends other headings too.'],
+  ['mqtt.heading', 'heading', 'Heading', '°', 'published', 'GPS heading (0x3D9 UI_gpsVehicleHeading, chassis bus)', 'Only while driving: the chassis bus is quiet when parked. A heading of exactly 0° (or 0.008°, what a car with no GPS heading sends) counts only from a car that sends other headings too.'],
   ['mqtt.elevation', 'elevation', 'Elevation', 'elevation', 'published', 'The car’s GPS height (0x3D8)', 'Logged with every drive; from the car, no map lookup.'],
   ['mqtt.locked', 'locked', 'Locked', 'true / false', 'api', 'The lock state the Tesla API / TeslaFi reads', 'Never from a lock request: CAN only carries the request, which is not the lock state.'],
   ['mqtt.sentry-mode', 'sentry_mode', 'Sentry mode', 'true / false', 'published', 'Vehicle modes (0x284 UIsentryMode284)', ''],

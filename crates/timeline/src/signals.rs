@@ -337,7 +337,7 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     // the coolant at the powertrain's inlet, the same message; 2047 is SNA
     (F::PtInletTemp, "VCFRONT_tempCoolantPTInlet", Number(Q::Temperature, -40.0, 200.0)),
     // each drive unit's power, kW (positive driving, negative regenerating), as Sentry Six Manager reads them
-    (F::RearMotorPower, "RearPower266", Number(Q::Power, -500.0, 500.0)),
+    (F::RearMotorPower, "RearPower266", Number(Q::Power, -512.0, 511.5)),
     (F::FrontMotorPower, "FrontPower2E5", Number(Q::Power, -512.0, 511.5)),
     // each drive unit's stator end winding (multiplexed debug pages; raw 255, 215 °C, is no reading), the legacy
     // Model S/X's motor temperature after it
