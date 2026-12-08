@@ -7,7 +7,8 @@
 // for the database part folded away). Each fix button goes to its field or presses its control. A phone has no
 // sideways scroll; an admin of some cars is offered no change and keeps the read-only sections with their row of links;
 // the old links (?tab=details, the section hashes, typed on the page or followed from an Overview problem) land on the
-// page of their connection, in All settings when several are meant, or on the page to add one when none is.
+// page of their connection, in All settings when several are meant, or on the page to add one when none is; an
+// account added elsewhere (its live event) is not undone by the prefetched read of the page when an old link lands.
 // Every host, name and password here is made up.
 // Run: node --test ui/tools/conn-settings.test.js. Skipped when Playwright is not installed.
 'use strict';
@@ -438,6 +439,51 @@ test('old links land by the connections as they are now: after one is added or r
       await page.close();
     }
     await unread.close();
+  } finally {
+    await server.stop();
+    await browser.close();
+  }
+});
+
+test('an account added elsewhere: its live event is not undone by a kept read, and #teslafi lands on its page', { skip, timeout: 120000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer();
+  const base = `${server.origin}/api/v1`;
+  try {
+    const every = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const del = await every.request.delete(`${base}/integrations/teslafi/accounts/fa1`, { headers: H, data: { confirm_password: PW } });
+    assert.ok(del.ok(), await del.text());
+    // the page is loaded with no TeslaFi account from a link under the pointer (its reads prefetched, so kept warm for
+    // 10 s), then one is added through the API
+    const page = await every.newPage();
+    const errors = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    await page.goto(`${server.origin}/settings/display`);
+    await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-display', null, { timeout: 30000 });
+    const link = page.locator('a[href="/settings/integrations"]').first();
+    const loaded = Date.now();
+    const warmed = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/v1/integrations/overview', { timeout: 10000 });
+    await link.hover();
+    await warmed;
+    await link.click();
+    await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-integrations', null, { timeout: 30000 });
+    await page.waitForSelector('#si-overview .co-row', { state: 'attached', timeout: 20000 });
+    const add = await every.request.post(`${base}/integrations/teslafi/accounts`, { headers: H, data: { label: 'Made-up garage', token: 'made-up-teslafi-token', confirm_password: PW } });
+    assert.ok(add.ok(), await add.text());
+    const { id } = await add.json();
+    // its live event: the Overview lists it
+    await page.waitForFunction(() => /Made-up garage/.test(document.querySelector('#si-overview')?.textContent || ''), null, { timeout: 8000 });
+    // past the few seconds the list is taken as it is (the link reads it again first), still within the 10 s
+    await page.waitForTimeout(5500);
+    assert.ok(Date.now() - loaded < 10000, `followed within 10 s of the page's reads (${Date.now() - loaded} ms)`);
+    await page.evaluate(() => { location.hash = 'teslafi'; });
+    await page.waitForFunction(() => /conn=|add=|tab=/.test(location.search), null, { timeout: 10000 });
+    assert.match(await page.evaluate(() => location.search), new RegExp(`conn=teslafi(:|%3A)${id}`), '#teslafi: the account added since, on its page');
+    await page.locator('#si-conn .cd-status').waitFor({ timeout: 10000 });
+    assert.equal(await page.locator('#si-conn .cd-gone:not([hidden])').count(), 0, 'not the "not here any more" page');
+    assert.deepEqual(errors, [], 'added elsewhere, then #teslafi');
+    await page.close();
+    await every.close();
   } finally {
     await server.stop();
     await browser.close();

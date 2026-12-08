@@ -1257,26 +1257,42 @@ export async function mount(ctx) {
   }
   const listPanel = pages ? panel({ title: 'Integrations', icon: 'settings', id: 'si-list', cls: 'si-list' },
     h('p', { class: 'note' }, 'Each connection\'s settings are on its own page, with its state: open one to change it, test it, pause it or remove it.'), listSlot) : null;
-  // the connections, read again (one read at a time); when the overview cannot be read, from each kind's own reads
+  // the connections, read again (one read at a time, asked of the server now: never a kept or prefetched answer);
+  // when the overview cannot be read, from each kind's own reads
   let connsReading = null;
+  // live events taken so far (a read that began before one is older than it), and the newest that came during a read
+  let applied = 0, held = null;
+  const takeConns = (d, at) => { conns = d; connsAt = at; paintList(); };
   function refreshConns() {
     if (!pages) return Promise.resolve();
     connsReading ||= (async () => {
-      let d = await ctx.api.get('integrations/overview').catch((e) => (e?.name === 'AbortError' ? Promise.reject(e) : null));
-      if (!d && ctx.alive()) d = await connsFromKinds(ctx);
-      if (!ctx.alive() || !d) return;
-      conns = d; connsAt = Date.now();
-      paintList();
+      const began = applied;
+      let d = null;
+      try {
+        d = await ctx.api.get('integrations/overview', null, { fresh: true }).catch((e) => (e?.name === 'AbortError' ? Promise.reject(e) : null));
+        if (!d && ctx.alive()) d = await connsFromKinds(ctx);
+      } finally {
+        // a live event that came during the read is newer than the read's start: it is kept, and the read is never
+        // put over it (as follow() does); it is taken too when the read failed
+        const ev = held;
+        held = null;
+        if (ctx.alive()) {
+          if (began !== applied && ev) takeConns(ev.d, ev.at);
+          else if (d) takeConns(d, Date.now());
+        }
+      }
     })().catch(() => {}).finally(() => { connsReading = null; });
     return connsReading;
   }
   // a connection was added or removed: what was read is stale; read it again now
   function staleConns() { connsAt = 0; refreshConns(); }
-  // the Overview's live data (the same read, kept up to date): the list and old links follow it
+  // the Overview's live data (the same read, kept up to date): the list and old links follow it (during a read the
+  // newest is held, and taken when the read ends)
   function onOverview(d) {
-    if (!pages || !d || connsReading) return;
-    conns = d; connsAt = Date.now();
-    paintList();
+    if (!pages || !d) return;
+    applied++;
+    if (connsReading) { held = { d, at: Date.now() }; return; }
+    takeConns(d, Date.now());
   }
   function loadList() { return refreshConns(); }
 
@@ -1572,8 +1588,8 @@ async function connsFromKinds(ctx) {
   return {
     fallback: true, unread,
     connections: [
-      ...ta.map((a) => row(`tesla:${a.id}`, 'tesla', a.label || a.id)),
-      ...fa.map((a) => row(`teslafi:${a.id}`, 'teslafi', a.label || a.id)),
+      ...ta.map((a) => row(`tesla:${a.id}`, 'tesla', `Tesla account ${a.label ?? a.id}`)),
+      ...fa.map((a) => row(`teslafi:${a.id}`, 'teslafi', `TeslaFi account ${a.label ?? a.id}`)),
       row('teslamate_mqtt', 'teslamate_mqtt', 'Local TeslaMate (MQTT)'),
       row('teslamate_db', 'teslamate_db', 'Local TeslaMate (database)'),
       ...wc.map((w) => row(`wall_connector:${w.id}`, 'wall_connector', `Wall Connector ${w.name || w.id}`)),

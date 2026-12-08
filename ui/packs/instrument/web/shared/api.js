@@ -505,7 +505,9 @@ export function createClient(options = {}) {
   // of a stale answer: the page takes it at once), priority, staleOk (the worker may answer from its memory).
   // entry.info is { etag, sum } of the answer once it is in; entry.stale says the worker answered from memory.
   function shared(key, path, params, opts, extra = {}) {
+    // (extra.own: a read of its own, never one under way that began earlier; later callers join this one)
     let entry = inflight.get(key);
+    if (entry && extra.own) { entry.superseded = true; entry = null; }
     if (entry) { if (extra.warm) entry.warm = true; return entry; }
     const controller = new AbortController();
     entry = { controller, refs: 0, settled: false, promise: null, warm: !!extra.warm, info: null, stale: false };
@@ -518,6 +520,12 @@ export function createClient(options = {}) {
       params, signal: controller.signal, headers: opts.headers, accept, timeoutMs: opts.timeoutMs ?? readTimeoutMs,
       etag: kept?.etag || null, staleOk: !!extra.staleOk, priority: extra.priority || null, meta,
     }).then((value) => {
+      if (e.superseded) {
+        // a read of its own began after this one: only that one's answer is kept (this older one never over it)
+        if (value === NOT_MODIFIED) { e.info = { etag: kept.etag, sum: kept.sum }; return kept.value; }
+        if (meta) e.info = { etag: meta.etag || null, sum: meta.sum || null };
+        return value;
+      }
       const t = localNow();
       const keep = opts.maxAgeMs > 0 || !!opts.keep;
       if (value === NOT_MODIFIED) {
@@ -587,11 +595,13 @@ export function createClient(options = {}) {
    * opts: signal, maxAgeMs (reuse a kept result this young), keep (keep this answer for callers that pass
    * maxAgeMs, without reusing an older one: the frame's own reads, which a page loaded at the same time asks
    * for again), timeoutMs, headers, stale (a staleTracker(): a kept answer comes at once while the fresh one
-   * is asked for; see staleTracker).
+   * is asked for; see staleTracker), fresh (asked now: no kept answer is taken, not even a warm one, and no read
+   * under way that began earlier is joined; its answer is kept as any other).
    */
   function get(path, params, opts = {}) {
     const href = url(path, params);
     const key = keyOf(href, opts);
+    if (opts.fresh) return join(shared(key, path, params, opts, { own: true }), opts.signal, key);
     const json = (opts.accept || 'json') === 'json';
     const own = json ? mem.get(key) : null;
     const near = json && !own ? similar(key) : null;
