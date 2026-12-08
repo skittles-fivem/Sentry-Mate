@@ -1406,7 +1406,7 @@ export async function mount(ctx) {
       // chosen already only when there is one car to choose
       const cur = S.allPick && visibleCar(S.allPick) ? S.allPick : S.cars.length === 1 ? S.cars[0].id : '';
       const give = h('button', { class: 'btn btn--sm btn--primary', type: 'button', 'data-fk': 'bulk:give', disabled: S.sending || !cur }, 'Give all');
-      const sel = h('select', { class: 'input select im-select', 'data-fk': 'bulk:car', 'aria-label': 'The car to give every waiting lot',
+      const sel = h('select', { class: 'input select im-bulk-car', 'data-fk': 'bulk:car', 'aria-label': 'The car to give every waiting lot',
         onchange: (e) => { S.allPick = e.target.value; give.disabled = S.sending || !e.target.value; } },
         h('option', { value: '', selected: !cur, disabled: true }, 'Choose a car'),
         S.cars.map((c) => h('option', { value: c.id, selected: cur === c.id }, c.name)));

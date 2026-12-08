@@ -83,7 +83,8 @@
 /* matching */
 .im-car { gap: round(0.375rem, var(--e)); flex-wrap: nowrap; }
 .im-goes { flex-wrap: wrap; gap: round(0.5rem, var(--e)); }
-.im-select { min-width: round(12rem, var(--e)); max-width: 100%; }
+/* the per-lot picks (.im-select) and the one car every waiting lot goes to (.im-bulk-car) */
+.im-select, .im-bulk-car { min-width: round(12rem, var(--e)); max-width: 100%; }
 
 /* report */
 .im-report-what { color: var(--text-2); margin-bottom: round(0.875rem, var(--e)); }
@@ -150,7 +151,7 @@
 :root[data-phone] .im-step { padding-right: 0; }
 :root[data-phone] .im-step + .im-step::before { content: none; }
 :root[data-phone] .im-drop { padding: round(1rem, var(--e)); column-gap: round(0.75rem, var(--e)); }
-:root[data-phone] .im-select { min-width: 0; width: 100%; }
+:root[data-phone] .im-select, :root[data-phone] .im-bulk-car { min-width: 0; width: 100%; }
 :root[data-phone] .im-goes .select { flex: 1 1 100%; }
 :root[data-phone] .im .tbl:not(.tbl--keep) > tbody > tr > td.im-wide { grid-column: 1 / -1; }
 :root[data-phone] .im-sides, :root[data-phone] .im-shown .sub, :root[data-phone] .im-stamp { white-space: normal; }
