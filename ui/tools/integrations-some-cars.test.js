@@ -96,7 +96,12 @@ for (const pack of PACKS) {
         {
           const { page, errors } = await at('tab=details', '#si-list .si-list-row');
           const rows = await page.$$eval('#si-list .si-list-row', (as) => as.map((a) => a.dataset.conn));
-          for (const id of ['tesla:ta1', 'teslafi:fa1', 'teslamate_mqtt', 'mqtt']) assert.ok(rows.includes(id), `${pack}: every car: the list links ${id}: ${rows}`);
+          for (const id of ['tesla:ta1', 'teslafi:fa1', 'teslamate_mqtt', 'teslamate_db', 'wall_connector:wc1', 'wall_connector:wc2', 'wall_connector:wc3', 'mqtt']) assert.ok(rows.includes(id), `${pack}: every car: the list links ${id}: ${rows}`);
+          // each row is a link to its page; each kind that can have several has a way to add one
+          for (const id of rows) assert.match(await page.$eval(`#si-list .si-list-row[data-conn="${id}"]`, (a) => a.getAttribute('href')), /[?&]conn=/, `${pack}: ${id} links its page`);
+          const adds = await page.$$eval('#si-list [data-add]', (as) => as.map((a) => [a.dataset.add, a.getAttribute('href')]));
+          assert.deepEqual(adds.map(([k]) => k).sort(), ['tesla', 'teslafi', 'wall_connector'], `${pack}: the add links: ${adds}`);
+          for (const [k, href] of adds) assert.match(href, new RegExp(`[?&]add=${k}`), `${pack}: add ${k} links its page`);
           assert.equal(await page.$('#si-details #si-broker'), null, `${pack}: every car: no broker form in the list`);
           all.push(...errors);
           await page.close();

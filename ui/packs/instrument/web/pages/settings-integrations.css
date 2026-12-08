@@ -5,6 +5,7 @@
 
 /* the head */
 .si-head-status { display: flex; align-items: center; gap: round(0.5rem, var(--e)); flex-wrap: wrap; }
+.si-jump { display: flex; flex-wrap: wrap; gap: round(0.375rem, var(--e)); margin: 0 0 var(--gap); }
 
 /* two columns inside a panel */
 .si-two { display: grid; grid-template-columns: minmax(0, 1fr); gap: round(1.5rem, var(--e)); align-items: start; }
@@ -63,6 +64,8 @@
 .si-cars-pub > p { margin: 0; }
 .si-cars-modes { display: flex; flex-wrap: wrap; gap: round(0.5rem, var(--e)) round(1.25rem, var(--e)); }
 .si-cars-mode, .si-car-pub { display: inline-flex; align-items: center; gap: round(0.375rem, var(--e)); min-width: 0; overflow-wrap: anywhere; }
+/* (a radio's own default margin is 3px on top only: it would sit 1.5px under the middle of its words) */
+.si-cars-mode > input[type="radio"] { margin: 0; }
 .si-cars-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, round(14rem, var(--e))), 1fr)); gap: round(0.375rem, var(--e)) var(--gap); max-height: round(18rem, var(--e)); overflow-y: auto; padding: round(0.5rem, var(--e)); border: 1px solid var(--line); border-radius: var(--radius-sm); }
 .si-cars-actions { display: flex; gap: round(0.5rem, var(--e)); flex-wrap: wrap; }
 .si-two .si-rule + .si-rule, .si-device + .si-rule { margin-top: var(--gap); }
@@ -238,12 +241,15 @@
 .tm-conn .si-test:empty { display: none; }
 .tm-col { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
 .tm-test-line { align-items: flex-start; flex-wrap: nowrap; }
-.tm-test-line > .ico { flex: none; margin-top: round(0.1875rem, var(--e)); }
+/* the icon as tall as the first line of the words beside it (drawn in its middle): its top is the words' top */
+.tm-test-line > .ico { flex: none; height: 1lh; }
 
 /* a phone: one column, controls as wide as the panel, long cells across the whole card, key and value stacked */
 :root[data-phone] .si-stack .seg:not(.seg--stack) { display: flex; flex-wrap: wrap; width: 100%; max-width: 100%; }
 :root[data-phone] .si-stack .seg:not(.seg--stack) .seg-btn { flex: 1 1 auto; justify-content: center; }
 :root[data-phone] .ta-pace-head .seg { width: 100%; }
+:root[data-phone] .si-jump { gap: round(0.25rem, var(--e)); }
+:root[data-phone] .si-jump > .btn { min-height: var(--tap); display: inline-flex; align-items: center; }
 :root[data-phone] .si-car .select, :root[data-phone] .si-car-search { flex: 1 1 100%; width: 100%; min-width: 0; }
 :root[data-phone] .si-stack .tbl:not(.tbl--keep) > tbody > tr > td.si-wrap { grid-column: 1 / -1; min-width: 0; max-width: none; }
 :root[data-phone] .si-topics-cell, :root[data-phone] .si-payloads { max-width: none; }
@@ -409,7 +415,7 @@
 .wc-form > [hidden] { display: none; }
 .wc-add .si-test:empty { display: none; }
 .wc-test-line { align-items: flex-start; flex-wrap: nowrap; }
-.wc-test-line .ico { flex: none; margin-top: round(0.1875rem, var(--e)); }
+.wc-test-line .ico { flex: none; height: 1lh; }
 .wc-cars { border: 0; margin: 0; padding: 0; min-width: 0; display: flex; flex-direction: column; gap: round(0.375rem, var(--e)); }
 .wc-cars legend { padding: 0; margin-bottom: round(0.25rem, var(--e)); }
 .wc-cars-list { display: flex; flex-wrap: wrap; gap: round(0.375rem, var(--e)) round(1.125rem, var(--e)); }
@@ -532,11 +538,24 @@
 .cd-act-body { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
 .cd-act-body .wc-life { padding: 0 round(0.25rem, var(--e)); }
 .cd-gone .btn { margin-top: round(0.75rem, var(--e)); }
-.tm-db-fold > .panel { border: 0; background: none; padding: 0 round(1rem, var(--e)) round(1rem, var(--e)); }
+.tm-other-fold > .panel { border: 0; background: none; padding: 0 round(1rem, var(--e)) round(1rem, var(--e)); }
 /* the fold's summary names it already: its panel keeps only the saved-password line */
-.tm-db-fold > .panel > .tm-conn-head .panel-title { display: none; }
-.tm-db-fold > .panel > .tm-conn-head:not(:has(.tm-pw)) { display: none; }
-:root[data-phone] .tm-db-fold > .panel { padding: 0 round(0.5rem, var(--e)) round(0.75rem, var(--e)); }
+.tm-other-fold > .panel > .tm-conn-head .panel-title { display: none; }
+.tm-other-fold > .panel > .tm-conn-head:not(:has(.tm-pw)) { display: none; }
+:root[data-phone] .tm-other-fold > .panel { padding: 0 round(0.5rem, var(--e)) round(0.75rem, var(--e)); }
+/* the local TeslaMate's two parts, a line each, in its status card */
+.tm-state-line { display: flex; align-items: center; flex-wrap: wrap; gap: round(0.375rem, var(--e)) round(0.625rem, var(--e)); margin: 0; }
+.tm-state-line .metric-label { min-width: round(9rem, var(--e)); }
+.tm-state-line .faint { flex: 1 1 round(14rem, var(--e)); min-width: 0; }
+/* the cars on a connection's own page: their panel's head is the section's (no rule over it) */
+.cd-cars .ta-cars { padding-top: 0; border-top: 0; }
+.cd-cars .ta-cars-head .panel-title { margin: 0; }
+/* Activity: Clear counters at its top, then the connection's facts and counts */
+.cd-act-tools { display: flex; justify-content: flex-end; }
+.cd-act-tools:not(:has(.btn:not([hidden]))) { display: none; }
+.cd-facts { display: flex; flex-direction: column; gap: round(0.75rem, var(--e)); min-width: 0; padding: 0 round(0.25rem, var(--e)); }
+.cd-facts > .kv { grid-template-columns: repeat(auto-fit, minmax(min(100%, round(16rem, var(--e))), 1fr)); }
+:root[data-phone] .cd-act-tools .btn { flex: 1 1 100%; justify-content: center; }
 .tm-conn-head { flex-wrap: wrap; gap: round(0.5rem, var(--e)); }
 .tm-pw { display: inline-flex; align-items: center; flex-wrap: wrap; gap: round(0.5rem, var(--e)); margin-left: auto; }
 .tm-remove-pw { color: var(--danger-ink, var(--text-2)); }

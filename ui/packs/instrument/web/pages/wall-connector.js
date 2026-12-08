@@ -78,16 +78,17 @@ function carsField(cars, selected = []) {
 /**
  * The Wall Connector section. Returns { el, load() } (load reads and paints; the page awaits it before ready()).
  * With `id`: that connector's own page (?conn=wall_connector:<id>, pages/conn-detail.js), { parts: { status, settings,
- * shared, activity }, load(), fix(row) }: its state and readings now; its name, address, cars and place in a form of
- * their own with Test (the address typed) and Save (the password asked), Pause, Remove apart at the bottom; how every
- * connector is read, folded away; its lifetime counters with what came in. With `add`: the page to add one
+ * shared, danger, activity }, load(), fix(row) }: its state and readings now; its name, address, cars and place in a
+ * form of their own with Test (the address typed) and Save (the password asked), Pause; how every connector is read,
+ * folded away; Remove at the bottom; its lifetime counters with what came in. The whole section (`el`) is for an admin
+ * of some cars and a non-admin only, so it has no control that changes a connector. With `add`: the page to add one
  * (?add=wall_connector), `onAdded(id)` once one is added. `onGone` is called after a Remove.
  */
 export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = false, onAdded = null, onGone = null } = {}) {
   const admin = ctx.admin;
   // an admin of some cars reads only the connectors of their own cars, and changes none (a connector may charge any car)
   const every = admin && ctx.me?.cars === 'all';
-  const parts = scope || add ? { status: h('div', { class: 'cd-part' }), settings: h('div', { class: 'cd-part' }), shared: h('div', { class: 'cd-part' }), activity: h('div', { class: 'cd-part' }) } : null;
+  const parts = scope || add ? { status: h('div', { class: 'cd-part' }), settings: h('div', { class: 'cd-part' }), shared: h('div', { class: 'cd-part' }), danger: h('div', { class: 'cd-part' }), activity: h('div', { class: 'cd-part' }) } : null;
   let gone = false;
   const lockNote = () => h('p', { class: 'note' }, icon('lock', 'ico--sm'), ' Only an admin who sees every car can add, change or remove a Wall Connector.');
   const body = h('div', { class: 'ta-body' });
@@ -138,7 +139,8 @@ export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = f
     const [word, tone] = wcHeadline(items);
     replace(headPill, pill(word, { tone, lg: true }));
     if (parts) { paintParts(items); return; }
-    replace(body, h('div', { class: 'ta-grid' }, statusPanel(items), every ? addPanel(items) : h('div', { class: 'panel panel-pad' }, lockNote())), items.map(connectorPanel));
+    // (the whole section is only built for an admin of some cars, or a non-admin: nothing is added or changed from it)
+    replace(body, h('div', { class: 'ta-grid' }, statusPanel(items), h('div', { class: 'panel panel-pad' }, lockNote())), items.map(connectorPanel));
   }
 
   /* ---------- one connector's own page (?conn=wall_connector:<id>) */
@@ -147,23 +149,23 @@ export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = f
     if (add) {
       replace(parts.status, h('p', { class: 'note' }, items.length ? `${num(items.length)} Wall ${items.length === 1 ? 'Connector is' : 'Connectors are'} added already: each has its own page in the Overview.` : 'No Wall Connector is added yet: the server makes no connection.'));
       replace(parts.settings, every ? addPanel(items) : h('div', { class: 'panel panel-pad' }, lockNote()));
-      replace(parts.activity);
+      replace(parts.danger); replace(parts.activity);
       return;
     }
     const c = items.find((x) => x.id === scope);
     gone = !c;
     if (!c) {
       replace(parts.status, note(icon('info', 'ico--sm'), ' This Wall Connector is not here any more: it was removed.'));
-      replace(parts.settings); replace(parts.activity);
+      replace(parts.settings); replace(parts.danger); replace(parts.activity);
       return;
     }
     const k = controls(c);
     replace(parts.status, connectorFacts(c, { title: false }));
     replace(parts.settings, every ? [
-      h('div', { class: 'row cd-actions' }, k.pauseBtn, h('a', { class: 'btn btn--sm btn--ghost', href: buildUrl('wall-connector-report') }, icon('stats', 'ico--sm'), 'Open report')),
+      h('div', { class: 'row cd-actions' }, k.pauseBtn, h('a', { class: 'btn btn--sm', href: buildUrl('wall-connector-report') }, icon('stats', 'ico--sm'), 'Open report')),
       editPanel(c),
-      h('div', { class: 'cd-danger' }, h('p', { class: 'setting-note' }, 'Removing it stops reading at once and deletes its settings and session log here. The charges already stored stay.'), k.removeBtn),
     ] : h('div', { class: 'panel panel-pad' }, lockNote()));
+    replace(parts.danger, every ? h('div', { class: 'cd-danger' }, h('p', { class: 'setting-note' }, 'Removing it stops reading at once and deletes its settings and session log here. The charges already stored stay.'), k.removeBtn) : null);
     replace(parts.activity, lifetime(c));
   }
   // its name, address, cars and place, in a form of their own: Test asks the address typed, Save asks the password
@@ -312,15 +314,15 @@ export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = f
 
   /* ---------- one connector */
 
+  // (the whole section: an admin of some cars, or a non-admin; a connector's controls are on its own page)
   function connectorPanel(c) {
-    const k = controls(c);
     const state = c.paused ? 'paused' : c.status?.state;
     return h('div', { class: 'panel panel-pad ta-account wc-conn', id: `wall-connector-${c.id}`, dataset: { state } },
-      connectorFacts(c, { acts: every ? h('div', { class: 'row ta-acc-acts' }, k.pauseBtn, k.editBtn, k.removeBtn) : null }),
+      connectorFacts(c),
       lifetime(c));
   }
 
-  // a connector's buttons: Pause or Resume, Change (a dialog), Remove
+  // a connector's buttons: Pause or Resume, Remove
   function controls(c) {
     const patch = (title, intro, submit, bodyOf, extra = [], msg = 'Saved.') => async () => {
       const r = await askPassword(ctx, {
@@ -332,19 +334,6 @@ export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = f
     const pauseBtn = h('button', { class: 'btn btn--sm', type: 'button', onclick: patch(c.paused ? `Resume ${c.name}?` : `Pause ${c.name}?`,
       c.paused ? 'It is read again from now on.' : 'Nothing is asked of it until you resume it. The sessions already stored stay.',
       c.paused ? 'Resume' : 'Pause', () => ({ paused: !c.paused }), [], c.paused ? `${c.name} resumed.` : `${c.name} paused.`) }, icon(c.paused ? 'live' : 'moon', 'ico--sm'), c.paused ? 'Resume' : 'Pause');
-    const editBtn = h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => {
-      const set = fieldSet(c);
-      return patch(`Change ${c.name}`, 'Changing the address reads the new one at once. Charges are matched to it by the cars and the place below.', 'Save',
-        (v) => {
-          const ch = wcChanges(c, draftOf(v));
-          const bad2 = {};
-          if (!String(v.name).trim()) bad2.name = 'Give it a name.';
-          const hp = wcHostProblem(v.host);
-          if (hp) bad2.host = hp;
-          if (Object.keys(bad2).length) { const e = new Error('Some values are not valid.'); e.fields = bad2; throw e; }
-          return ch;
-        }, set.all, 'Saved.')();
-    } }, icon('settings', 'ico--sm'), 'Change');
     const removeBtn = h('button', { class: 'btn btn--sm btn--ghost ta-remove', type: 'button', onclick: async () => {
       const r = await askPassword(ctx, {
         title: `Remove ${c.name}?`, danger: true, submit: 'Remove',
@@ -353,7 +342,7 @@ export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = f
       });
       if (await after(r, `${c.name} removed.`) && scope) onGone?.();
     } }, icon('x', 'ico--sm'), 'Remove');
-    return { pauseBtn, editBtn, removeBtn };
+    return { pauseBtn, removeBtn };
   }
 
   // the lifetime counters, as the connector counts them
@@ -371,7 +360,7 @@ export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = f
   }
 
   // a connector's state, alerts, readings now and facts (its own page: without its name, which is the page's title)
-  function connectorFacts(c, { title = true, acts = null } = {}) {
+  function connectorFacts(c, { title = true } = {}) {
     const s = c.status || {};
     const state = c.paused ? 'paused' : s.state;
     const st = WC_STATE[state] || [state, 'plain', ''];
@@ -381,7 +370,7 @@ export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = f
     const err = s.last_error;
     const tl = [pill(st[0], { tone: st[1] }), h('span', { class: 'faint' }, code(c.host))];
     return [
-      title ? h('div', { class: 'ta-acc-head' }, h('div', { class: 'ta-acc-title' }, h('h3', null, c.name), tl), acts) : h('div', { class: 'ta-acc-title' }, tl),
+      title ? h('div', { class: 'ta-acc-head' }, h('div', { class: 'ta-acc-title' }, h('h3', null, c.name), tl)) : h('div', { class: 'ta-acc-title' }, tl),
       st[2] ? h('p', { class: ['setting-note', bad && 'warn'] }, st[2]) : null,
       (c.alerts || []).length ? h('div', { class: 'wc-alerts' }, c.alerts.map((a) => h('p', { class: 'wc-alert', role: 'alert' }, icon('warn', 'ico--sm'), h('span', null, h('b', null, 'The Wall Connector reports an alert: '), a)))) : null,
       v ? h('div', { class: 'wc-now' }, h('span', { class: 'metric-label' }, v.contactor_closed ? 'Charging now' : 'Now'),
@@ -399,7 +388,8 @@ export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = f
         ['Wi-Fi', w ? h('span', null, w.ssid ? `${w.ssid} · ` : '', sig ? h('span', { class: sig[1] === 'warm' ? 'warn' : null }, sig[0]) : '', w.signal_strength_pct != null ? ` (${num(w.signal_strength_pct)} %` : '', w.rssi_dbm != null ? `, ${num(w.rssi_dbm)} dBm` : '', w.signal_strength_pct != null ? ')' : '', w.internet === false ? ' · no internet' : '') : faint('not read'), { icon: 'globe' }],
         ['Last contact', s.last_contact_ms ? when(s.last_contact_ms) : faint('none yet'), { icon: 'check' }],
         ['How often', h('span', null, wcPaceText(s), ' · ', `${num(s.reads ?? 0)} reads, ${num(s.errors ?? 0)} failed`), { icon: 'pulse' }],
-        ['Last error', err ? h('span', { class: 'warn' }, wcErrorText(err).replace(/\.$/, ''), err.at_ms ? h('span', { title: at(err.at_ms) }, ` (${ago(err.at_ms)})`) : '') : faint('none'), { icon: 'warn' }],
+        // (its own page's status card says the last error already)
+        !title ? null : ['Last error', err ? h('span', { class: 'warn' }, wcErrorText(err).replace(/\.$/, ''), err.at_ms ? h('span', { title: at(err.at_ms) }, ` (${ago(err.at_ms)})`) : '') : faint('none'), { icon: 'warn' }],
         ['Cars', wcCarsText(c.cars, carName), { icon: 'car' }],
         ['Place', c.place ? placeName(c.place) : faint('none: its sessions are matched by time and power only'), { icon: 'pin' }],
         ['Last session', ss ? h('span', null, `${format(ss.energy_kwh, 'energy')} from the wall`, ss.end_ms ? faint(` · ended ${ago(ss.end_ms)}`) : faint(' · under way'), ss.energy_source === 'summed' ? faint(' · summed from the readings') : '') : faint('none yet'), { icon: 'bolt' }],

@@ -72,8 +72,8 @@ export const UNENCRYPTED_LABEL = 'Allow unencrypted (local network only)';
 export const UNENCRYPTED_WARNING = 'Without TLS the password and every value travel as plain text: anyone on the network between this server and TeslaMate can read them. Tick this only when both are on your own local network.';
 
 const API_WORDS = {
-  plaintext_password: 'A password over plain TCP can be read by anyone on the network: turn TLS on, or tick "Allow unencrypted (local network only)".',
-  password_resend: 'The saved password goes only to the host it was typed for: type it again for the new host, port or TLS setting, or remove it.',
+  plaintext_password: 'A password over plain TCP can be read by anyone on the network: turn TLS on, tick "Allow unencrypted (local network only)", or for a host that takes no password press "Remove the saved password…" first.',
+  password_resend: 'The saved password goes only to the host it was typed for: type it again for the new host, port or TLS setting. For a host that takes no password, first press "Remove the saved password…", then save.',
   car_taken: 'That car is already matched to another TeslaMate car. Leave that one out first, or pick another car.',
   teslamate_not_added: 'The local TeslaMate is not added any more: another admin may have removed it. The page now shows what there is.',
   stale_version: 'Someone else changed this a moment ago, so nothing was saved. The page now shows their change: make yours again if it is still needed.',

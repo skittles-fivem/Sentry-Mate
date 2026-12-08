@@ -110,9 +110,11 @@ function head(ctx, id, onBack, { ownSettings = false } = {}) {
   const clear = h('button', { class: 'btn btn--sm cd-clear', type: 'button', id: 'cd-clear', hidden: true, onclick: once(clearCounters) },
     icon('reset', 'ico--sm'), 'Clear counters');
   const back = h('a', { class: 'back cd-back', href: '#', onclick: (e) => { e.preventDefault(); onBack(); } }, icon('chev-l', 'ico--sm'), 'All connections');
+  // a connection whose settings are on this page says its state once, in its Status card, and Clear counters goes with
+  // the counts it clears, in Activity (connectionView places it there)
   const el = h('div', { class: 'cd-head' }, back,
-    h('div', { class: 'cd-headrow' }, h('div', { class: 'cd-name' }, title, h('span', { class: 'cd-st' }, lt, word, reason), contact),
-      h('div', { class: 'cd-acts' }, clear, settings)));
+    h('div', { class: 'cd-headrow' }, h('div', { class: 'cd-name' }, title, ownSettings ? null : h('span', { class: 'cd-st' }, lt, word, reason), contact),
+      ownSettings ? null : h('div', { class: 'cd-acts' }, clear, settings)));
   let c = null;
   async function clearCounters() {
     const name = c?.label || id;
@@ -133,7 +135,7 @@ function head(ctx, id, onBack, { ownSettings = false } = {}) {
     c = conn;
     clear.hidden = !c;
     if (!c) return;
-    title.textContent = c.label || id;
+    title.textContent = titleOf(c.label || id);
     lt.dataset.status = c.status;
     word.textContent = STATUS[c.status]?.[0] || cap(c.status);
     reason.textContent = c.status_reason ? ` · ${words(c.status_reason)}` : '';
@@ -148,8 +150,10 @@ function head(ctx, id, onBack, { ownSettings = false } = {}) {
     contact.textContent = c.last_ok_ms == null ? 'No good contact kept' : `Last contact ${rel(c.last_ok_ms, t)}`;
     contact.title = c.last_ok_ms == null ? '' : `${at(c.last_ok_ms)} ${tzName(LOCAL)}`;
   }
-  return { el, paint, tick, conn: () => c };
+  return { el, paint, tick, conn: () => c, clear };
 }
+// a label that names its kind twice ("TeslaFi: TeslaFi", an account named after its kind) is said once
+const titleOf = (label) => { const m = /^(.+?): (.+)$/.exec(label); return m && m[1].trim() === m[2].trim() ? m[1] : label; };
 
 /* ---------------------------------------------------------------------- the ring of a connection */
 
@@ -622,13 +626,14 @@ const ALWAYS = new Set(['teslamate_mqtt', 'teslamate_db', 'mqtt']);
  * destroy() }. `key`: a CAN key to start the logs on (from Data health).
  *
  * `settings`: the connection's own settings, when they are on this page (pages/settings-integrations.js makes them):
- * { parts: { status, settings, cars, ha, shared, published, activity }, titles: { shared, published, activity },
- * load(), fix(row), gone(), opens(part) }. The view then shows, in this order: the status (the state, last contact,
- * the last error in words and what to do about it, with its button), the settings, the cars, then folded away what is
- * set for every connection of its kind and, last, Activity: the counts and what came in (with the settings' own
- * readings, such as a Wall Connector's lifetime). Activity is built when it is first opened, so nothing follows a
- * feed while it is closed; it starts open where there are no settings here (a CAN Bridge's logs, the map tiles) and
- * for a link to one key's logs.
+ * { parts: { status, settings, cars, ha, shared, published, danger, activity }, titles: { shared, published, activity },
+ * load(), fix(row), gone(), opens(part), activityOpened() }. The view then shows, in this order: the status (the state,
+ * last contact, the last error in words and what to do about it, with its button), the settings, the cars, then folded
+ * away what is set for every connection of its kind, Remove (`danger`) and, last, Activity: Clear counters, the counts
+ * and what came in (with the settings' own readings, such as a Wall Connector's lifetime or the broker log). Activity
+ * is built when it is first opened (and `activityOpened()` called then), so nothing follows a feed while it is closed;
+ * it starts open where there are no settings here (a CAN Bridge's logs, the map tiles) and for a link to one key's
+ * logs.
  */
 export function connectionView(ctx, id, { key = null, onBack, settings = null }) {
   const ctl = new AbortController();
@@ -661,7 +666,9 @@ export function connectionView(ctx, id, { key = null, onBack, settings = null })
       h('b', null, STATUS[row.status]?.[0] || row.status), ` · ${reasonText(row)}`);
     const e = row.last_error;
     errLine.hidden = !e;
-    if (e) replace(errLine, icon('warn', 'ico--sm'), ' Last error: ', h('b', null, e.message || words(e.code)), e.at_ms ? `, ${at(e.at_ms)} (${rel(e.at_ms, ctx.api.now())})` : '', '.');
+    // its words without their own full stop, then when (in the zone named, as the settings below say their times)
+    if (e) replace(errLine, icon('warn', 'ico--sm'), ' Last error: ', h('b', null, String(e.message || words(e.code)).replace(/[.\s]+$/, '')),
+      e.at_ms ? ` (${dateTime(e.at_ms, LOCAL)} ${tzName(LOCAL)}, ${rel(e.at_ms, ctx.api.now())})` : '', '.');
     const text = fixWords(row, kind);
     const k = `${row.status}|${row.status_reason}|${text}`;
     if (k === fixKey) return;
@@ -673,12 +680,16 @@ export function connectionView(ctx, id, { key = null, onBack, settings = null })
 
   // Activity: built on its first opening (the counts and what came in, live from then on)
   const activityOpen = !own || kind === 'smo' || !!key;
-  const actBody = h('div', { class: 'cd-act-body' });
+  // (Clear counters clears what Activity counts: on a connection whose settings are here, it is in Activity)
+  const actTools = own ? h('div', { class: 'cd-act-tools' }, hd.clear) : null;
+  const actBody = h('div', { class: 'cd-act-body' }, actTools);
   let bodyReady = null;
   const buildActivity = () => {
     if (bodyReady) return bodyReady;
     const b = makeBody();
-    replace(actBody, settings?.parts?.activity || null, b.el);
+    // what the settings show in Activity is read only now too (the broker log)
+    settings?.activityOpened?.();
+    replace(actBody, actTools, settings?.parts?.activity || null, b.el);
     // a connection the server has no list of (404: removed, or never there): said so, with the way back
     bodyReady = Promise.resolve(b.ready).catch((e) => { if (e?.status === 404) { showGone(true); return; } throw e; });
     return bodyReady;
@@ -704,6 +715,8 @@ export function connectionView(ctx, id, { key = null, onBack, settings = null })
     p.ha || null,
     fold('cd-published', settings.titles?.published || 'More', p.published, 'signals', settings.opens?.('published')),
     fold('cd-shared', settings.titles?.shared || 'For every connection of its kind', p.shared, 'settings'),
+    // Remove, at the bottom of what can be changed, past the cars and the folds (Activity, only read, is under it)
+    p.danger ? h('section', { class: 'cd-remove', 'aria-label': 'Remove' }, p.danger) : null,
   ] : [];
   const el = h('div', { class: ['cd-wrap', own && 'cd-wrap--own'], dataset: { kind } }, hd.el, goneNote, mainParts, activity);
   function showGone(isGone) {

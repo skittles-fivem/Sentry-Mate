@@ -105,7 +105,7 @@ const ROUTES = {
   'settings-integrations': ['/settings/integrations', '/settings/integrations?tab=details', '/settings/integrations?conn=smo:{car}',
     '/settings/integrations?conn=tesla:ta1', '/settings/integrations?conn=teslafi:fa1', '/settings/integrations?conn=teslamate_mqtt',
     '/settings/integrations?conn=teslamate_db', '/settings/integrations?conn=mqtt', '/settings/integrations?conn=wall_connector:wc1',
-    '/settings/integrations?add=tesla', '/settings/integrations?add=wall_connector'],
+    '/settings/integrations?add=tesla', '/settings/integrations?add=teslafi', '/settings/integrations?add=wall_connector'],
   'settings-server': ['/settings/server'],
   import: ['/settings/import'],
   health: ['/cars/{car}/health', '/system'],

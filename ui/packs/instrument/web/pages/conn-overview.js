@@ -199,11 +199,11 @@ function connRow(onLink, onOpen, opens) {
     if (k) {
       setAttr(el, 'href', k.dataset.link);
       setTimeout(() => setAttr(el, 'href', viewHref()), 0);
-      onLink(e, k.dataset.link);
+      onLink(e, k.dataset.link, c?.id);
       return;
     }
     if (can() && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) { e.preventDefault(); onOpen(c.id); return; }
-    if (!can()) onLink(e, c?.link);
+    if (!can()) onLink(e, c?.link, c?.id);
   };
   const viewHref = () => (can() ? buildUrl('settings-integrations', { query: { conn: c.id } }) : c?.link || '#');
   const el = h('a', { class: 'co-row', href: '#', onclick: open }, st, name, contact.el, today.el, ok.el, up.el, spc);
@@ -282,7 +282,7 @@ function connRow(onLink, onOpen, opens) {
 function probRow(connOf, onLink) {
   let p = null;
   const when = h('span', { class: 'co-p-when' });
-  const conn = h('a', { class: 'co-p-conn', href: '#', onclick: (e) => onLink(e, connOf(p?.connection)?.link) });
+  const conn = h('a', { class: 'co-p-conn', href: '#', onclick: (e) => onLink(e, connOf(p?.connection)?.link, p?.connection) });
   const msg = h('span', { class: 'co-p-msg' });
   const long = h('span', { class: 'co-p-dur' });
   const state = h('span', { class: 'tag' });
@@ -310,7 +310,8 @@ function probRow(connOf, onLink) {
 /* ---------------------------------------------------------------------- the overview */
 
 /**
- * The Overview tab. onLocal(id) opens a section of this page (a link like /settings/integrations#tesla);
+ * The Overview tab. onLocal(id, conn) opens a section of this page (a link like /settings/integrations#tesla), for the
+ * connection `conn` (a row's or a problem's id);
  * onOpen(connectionId) opens a connection's own view (a click on its row) when opens(connectionId) says it may (none: every
  * row); other links navigate. Returns { el, load() (the first read, before the page is ready), start() }.
  */
@@ -318,10 +319,12 @@ export function connectionsOverview(ctx, { onLocal, onOpen = null, opens = null 
   let data = null, readAt = null, failedAt = null, failErr = null;
   const now = () => ctx.api.now();
 
-  function onLink(e, link) {
+  // `conn`: the connection the link is of (a row's, a problem's), so a link to a section several accounts share
+  // (#teslafi) can land on that one's page
+  function onLink(e, link, conn = null) {
     if (!link) { e.preventDefault(); return; }
     const u = new URL(link, location.href);
-    if (u.pathname === location.pathname) { e.preventDefault(); onLocal(u.hash.slice(1) || null); }
+    if (u.pathname === location.pathname) { e.preventDefault(); onLocal(u.hash.slice(1) || null, conn); }
     // anything else: a plain link the router follows
   }
 

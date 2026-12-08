@@ -18,9 +18,9 @@
 //
 // Two ways to show it: the whole section (the page's "All settings" for an admin of some cars, and the read-only page
 // of a non-admin), or one connection's page (`part`: 'mqtt' or 'database', ?conn=teslamate_mqtt or teslamate_db,
-// pages/conn-detail.js): then `parts` holds its status, its settings (the MQTT form, the catch-up form folded away
-// unless it is on or asked for, Pause, and Remove apart at the bottom) and its cars, and `fix(row)` the button that
-// goes with the connection's trouble. Both entry points show the same settings, whichever part was opened.
+// pages/conn-detail.js): then `parts` holds its status, its settings (Pause, the form of the part opened, the other
+// part's form folded under it), its cars, Remove (at the bottom) and what came in (in Activity), and `fix(row)` the
+// button that goes with the connection's trouble. Both pages hold both forms; each leads with its own.
 //
 // API: GET/PUT/PATCH/DELETE integrations/teslamate, POST integrations/teslamate/test, PUT integrations/teslamate/cars.
 
@@ -45,13 +45,14 @@ const PART_NAME = { mqtt: 'MQTT', database: 'database' };
 
 /**
  * The Local TeslaMate section. Returns { el, load() } (load reads and paints; the page awaits it before ready()).
- * With `part` ('mqtt' or 'database'): one connection's page, { parts: { status, settings, cars }, load(), fix(row) }.
+ * With `part` ('mqtt' or 'database'): one connection's page, { parts: { status, settings, cars, danger, activity },
+ * load(), fix(row) }.
  */
 export function teslamateSection(ctx, { cars = [], part: scope = null } = {}) {
   const admin = ctx.admin;
   // an admin of some cars only reads, and matches their own cars (the server answers 403 to the rest)
   const every = admin && ctx.me?.cars === 'all';
-  const parts = scope ? { status: h('div', { class: 'cd-part tm-part' }), settings: h('div', { class: 'cd-part tm-part' }), cars: h('div', { class: 'cd-part tm-part' }) } : null;
+  const parts = scope ? { status: h('div', { class: 'cd-part tm-part' }), settings: h('div', { class: 'cd-part tm-part' }), cars: h('div', { class: 'cd-part tm-part' }), danger: h('div', { class: 'cd-part tm-part' }), activity: h('div', { class: 'cd-part tm-part' }) } : null;
   const body = h('div', { class: 'ta-body' });
   const headPill = h('span', { class: 'ta-head-pill' });
   const el = h('section', { class: 'si-section ta tm', id: 'teslamate', 'aria-label': 'Local TeslaMate' },
@@ -113,15 +114,10 @@ export function teslamateSection(ctx, { cars = [], part: scope = null } = {}) {
     const [word, tone] = every || t.enabled ? tmHeadline(t) : ['No car you see is read by it', 'plain'];
     replace(headPill, pill(word, { tone, lg: true }));
     if (parts) { paintParts(); return; }
-    if (!every) {
-      // nothing here can be changed: the status and the cars of theirs, or why there is nothing to show
-      replace(body, t.enabled ? [h('div', { class: 'ta-grid' }, h('div', { class: 'tm-col' }, statusPanel())), carsPanel()]
-        : h('div', { class: 'panel panel-pad' }, note(icon('lock', 'ico--sm'), ' No local TeslaMate reads a car you see. ', EVERY_CAR_ONLY)));
-      return;
-    }
-    replace(body,
-      h('div', { class: 'ta-grid' }, h('div', { class: 'tm-col' }, statusPanel(), connPanel('database')), h('div', { class: 'tm-col' }, connPanel('mqtt'))),
-      t.enabled ? carsPanel() : addSteps());
+    // the whole section is only built for an admin of some cars (a non-admin has the note above): nothing here can be
+    // changed, so the status and the cars of theirs, or why there is nothing to show
+    replace(body, t.enabled ? [h('div', { class: 'ta-grid' }, h('div', { class: 'tm-col' }, statusPanel())), carsPanel()]
+      : h('div', { class: 'panel panel-pad' }, note(icon('lock', 'ico--sm'), ' No local TeslaMate reads a car you see. ', EVERY_CAR_ONLY)));
   }
 
   function addSteps() {
@@ -134,24 +130,33 @@ export function teslamateSection(ctx, { cars = [], part: scope = null } = {}) {
       h('p', { class: 'setting-note' }, 'Passwords are sealed on the server and never shown again, not even to an admin.'));
   }
 
-  // one connection's page: its status, its settings (Pause in a row of actions, Remove apart at the bottom), its cars
+  // one connection's page: its status (the other part's state; the counts in Activity), its settings (Pause in a row
+  // of actions, this part's form first and the other part's folded under it), its cars, Remove at the bottom
   function paintParts() {
-    replace(parts.status, statusBody());
+    replace(parts.status, statusBody({ page: true }));
+    replace(parts.activity, t.enabled && every ? activityBody() : null);
     if (!every) {
       replace(parts.settings, h('div', { class: 'panel panel-pad' }, note(icon('lock', 'ico--sm'), ' ', EVERY_CAR_ONLY)));
       replace(parts.cars, t.enabled ? carsPanel() : null);
+      replace(parts.danger);
       return;
     }
     const db = t.database || TM_DEFAULTS.database;
-    const dbFold = h('details', { class: 'cd-fold tm-db-fold', open: scope === 'database' || !!db.enabled || undefined },
+    // the database's page leads with the catch-up, the MQTT connection it goes with folded under it; the MQTT page the
+    // other way round (before TeslaMate is added, MQTT comes first: the catch-up is saved with it afterwards)
+    const dbFirst = scope === 'database' && t.enabled;
+    const dbFold = h('details', { class: 'cd-fold tm-db-fold tm-other-fold' },
       h('summary', null, icon('calendar', 'ico--sm'), h('span', null, 'Database catch-up (optional)'),
         tag(db.enabled ? 'On' : 'Off', db.enabled ? 'live' : 'plain')),
       connPanel('database'));
+    const mqttFold = h('details', { class: 'cd-fold tm-mqtt-fold tm-other-fold' },
+      h('summary', null, icon('globe', 'ico--sm'), h('span', null, 'MQTT, the connection it goes with')),
+      connPanel('mqtt'));
     const acts = t.enabled ? h('div', { class: 'row cd-actions' }, pauseButton()) : null;
     replace(parts.settings,
       t.enabled ? null : addSteps(),
-      acts, connPanel('mqtt'), dbFold,
-      t.enabled ? h('div', { class: 'cd-danger' }, h('p', { class: 'setting-note' }, 'Removing it stops reading at once and deletes its saved settings, passwords included. The history already stored stays.'), removeButton()) : null);
+      acts, dbFirst ? [connPanel('database'), mqttFold] : [connPanel('mqtt'), dbFold]);
+    replace(parts.danger, t.enabled ? h('div', { class: 'cd-danger' }, h('p', { class: 'setting-note' }, 'Removing it stops reading at once and deletes its saved settings, passwords included. The history already stored stays.'), removeButton()) : null);
     replace(parts.cars, t.enabled ? carsPanel() : null);
   }
   // the button that goes with the connection's trouble (the overview row's reason): to the field to fix, or to Resume
@@ -203,19 +208,30 @@ export function teslamateSection(ctx, { cars = [], part: scope = null } = {}) {
     } }, icon('x', 'ico--sm'), 'Remove');
   }
 
+  // (the whole section: an admin of some cars; Pause and Remove are on the connection's own page)
   function statusPanel() {
     return h('div', { class: 'panel panel-pad ta-status' },
-      h('div', { class: 'ta-acc-head' },
-        h('h3', { class: 'panel-title' }, icon('pulse'), 'Status'),
-        t.enabled && every ? h('div', { class: 'row ta-acc-acts' }, pauseButton(), removeButton()) : null),
+      h('div', { class: 'ta-acc-head' }, h('h3', { class: 'panel-title' }, icon('pulse'), 'Status')),
       statusBody());
   }
-  function statusBody() {
+  const errLine = (label, e) => (e ? h('p', { class: 'si-last-error warn' }, icon('warn', 'ico--sm'), ` ${label}: `, h('b', null, String(tmErrorText(e) || '').replace(/[.\s]+$/, '')), e.at_ms ? ` (${at(e.at_ms)}, ${ago(e.at_ms)})` : '', '.') : null);
+  // on a connection's own page the status card says this part's state and last error: here the state of both parts
+  // (one line each) and the other part's error; what came in and the hosts are in Activity (activityBody)
+  function statusBody({ page = false } = {}) {
     const sm = t.status?.mqtt || {};
     const sd = t.status?.database || {};
     const ms = MQTT_STATE[sm.state] || [sm.state || 'Off', 'plain', ''];
     const ds = DB_STATE[sd.state] || [sd.state || 'Off', 'plain', ''];
-    const errLine = (label, e) => (e ? h('p', { class: 'si-last-error warn' }, icon('warn', 'ico--sm'), ` ${label}: `, h('b', null, tmErrorText(e)), e.at_ms ? `, ${at(e.at_ms)} (${ago(e.at_ms)})` : '', '.') : null);
+    if (page) {
+      if (!t.enabled) return null;
+      const line = (label, st, explain) => h('p', { class: 'tm-state-line' }, h('span', { class: 'metric-label' }, label), pill(st[0], { tone: st[1] }), explain ? h('span', { class: 'faint' }, explain) : null);
+      return [
+        line('MQTT', ms, sm.connected_since_ms ? `Connected since ${at(sm.connected_since_ms)}.` : ms[2]),
+        line('Database catch-up', ds, ds[2]),
+        scope === 'database' ? errLine('MQTT error', sm.last_error) : errLine('Database error', sd.last_error),
+        every ? null : h('p', { class: 'setting-note ta-every-only' }, icon('lock', 'ico--sm'), ' ', EVERY_CAR_ONLY),
+      ];
+    }
     return [figures([
         metric('MQTT', h('span', { title: ms[2] }, ms[0]), null, { size: 'sm', explain: sm.connected_since_ms ? `Connected since ${at(sm.connected_since_ms)}.` : ms[2] }),
         // what came in is of every car: null for an admin of some cars
@@ -233,6 +249,21 @@ export function teslamateSection(ctx, { cars = [], part: scope = null } = {}) {
       every ? null : h('p', { class: 'setting-note ta-every-only' }, icon('lock', 'ico--sm'), ' ', EVERY_CAR_ONLY)];
   }
 
+  // what came in, in Activity on a connection's own page (an admin who sees every car)
+  function activityBody() {
+    const sm = t.status?.mqtt || {};
+    const sd = t.status?.database || {};
+    return h('div', { class: 'cd-facts' },
+      figures([
+        metric('Last message', sm.last_message_ms ? ago(sm.last_message_ms) : '—', null, { size: 'sm', explain: sm.last_message_ms ? at(sm.last_message_ms) : 'None yet.' }),
+        metric('Messages today', sm.messages_today ?? 0, 'number', { size: 'sm', digits: 0 }),
+        metric('Last sync', sd.last_sync_ms ? ago(sd.last_sync_ms) : '—', null, { size: 'sm', explain: sd.next_sync_ms ? `Next: ${at(sd.next_sync_ms)}.` : 'None yet.' }),
+        metric('Caught up', sd.last_sync_ms ? `${num(sd.drives)} drives, ${num(sd.charges)} charges` : '—', null, { size: 'sm', explain: sd.last_sync_ms ? `${num(sd.positions)} positions.` : 'Nothing yet.' }),
+      ], 'si-figs'),
+      h('div', { class: 'ta-hosts' }, h('span', { class: 'metric-label' }, 'Hosts it talks to'),
+        t.hosts?.length ? h('ul', { class: 'ta-host-list' }, t.hosts.map((x) => h('li', null, code(x)))) : h('p', { class: 'faint' }, 'None.')));
+  }
+
   /* ---------- the two connection forms */
 
   function connPanel(part) {
@@ -244,7 +275,8 @@ export function teslamateSection(ctx, { cars = [], part: scope = null } = {}) {
     const portF = field({ label: 'Port', name: 'port', path: path('port'), type: 'number', value: saved.port, hint: isDb ? '5432 is PostgreSQL\'s usual port.' : '1883 without TLS, 8883 with.', attrs: { min: '1', max: '65535', step: '1' } });
     const dbF = isDb ? field({ label: 'Database', name: 'database', path: path('database'), value: saved.database || '', hint: 'TeslaMate\'s is teslamate.', attrs: { autocomplete: 'off', spellcheck: 'false' } }) : null;
     const userF = field({ label: 'User name', name: 'username', path: path('username'), value: saved.username || '', hint: isDb ? 'A user that may read TeslaMate\'s tables.' : 'Empty for a broker without accounts.', attrs: { autocomplete: 'off', spellcheck: 'false' } });
-    const passF = field({ label: 'Password', name: 'password', path: path('password'), type: 'password', hint: saved.password_set ? 'A password is saved. Leave this empty to keep it; it is never shown again.' : 'No password saved.', attrs: { autocomplete: 'new-password', placeholder: saved.password_set ? 'saved' : '' } });
+    // (no tick removes the saved password: its own button above does, so a host that takes none is reached in two steps)
+    const passF = field({ label: 'Password', name: 'password', path: path('password'), type: 'password', hint: saved.password_set ? 'A password is saved. Leave this empty to keep it; it is never shown again. For a host that takes no password, first press "Remove the saved password…" above, then save the new host.' : 'No password saved.', attrs: { autocomplete: 'new-password', placeholder: saved.password_set ? 'saved' : '' } });
     const tlsF = field({ label: 'Encrypt the connection (TLS)', name: 'tls', path: path('tls'), type: 'checkbox', value: saved.tls, hint: isDb ? 'When TeslaMate\'s PostgreSQL offers TLS.' : 'When the broker offers TLS (usually on port 8883).' });
     const pinF = field({ label: 'Pinned certificate (SHA-256)', name: 'pin_sha256', path: path('pin_sha256'), value: saved.pin_sha256 || '', hint: tmPinNote(part), attrs: { autocomplete: 'off', spellcheck: 'false' } });
     const plainF = field({ label: UNENCRYPTED_LABEL, name: 'allow_unencrypted', path: path('allow_unencrypted'), type: 'checkbox', value: saved.allow_unencrypted, hint: 'Off by default. Needed only to send a password without TLS.' });
@@ -355,5 +387,5 @@ export function teslamateSection(ctx, { cars = [], part: scope = null } = {}) {
       h('p', { class: 'setting-note' }, `A TeslaMate car is read only once it is matched to a car here${every ? ' or to a new car' : ''}. A suggestion has the same VIN prefix as a car here; it is not saved until you press Save matches.`));
   }
 
-  return parts ? { parts, load, fix, focus } : { el, load };
+  return parts ? { parts, load, fix, focus, titles: { activity: 'Messages today and the last catch-up' } } : { el, load };
 }

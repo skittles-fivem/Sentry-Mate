@@ -97,9 +97,12 @@ for (const pack of PACKS) {
       assert.equal(row.car, 'c1');
       await page.close();
 
-      // a connection of no car: the same button
+      // a connection of no car: the same button, in its Activity (its settings are on its page: the counts it clears
+      // are folded away with what came in)
       const { page: p2, errors: e2 } = await open(every, `${server.origin}/settings/integrations?conn=mqtt`);
-      await p2.waitForSelector('#cd-clear:not([hidden])', { timeout: 20000 });
+      assert.equal(await p2.$('#si-conn .cd-head #cd-clear'), null, `${pack}: not in the head of a page with its settings`);
+      await p2.click('#si-conn .cd-activity > summary');
+      await p2.waitForSelector('.cd-activity #cd-clear:not([hidden])', { timeout: 20000 });
       await p2.click('#cd-clear');
       await p2.waitForSelector('dialog[open]');
       await p2.click('dialog[open] button:has-text("Clear counters")');

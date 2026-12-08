@@ -116,16 +116,18 @@ const zoneOk = (z) => !z || !ZONES.length || ZONES.includes(z) || z === 'UTC';
 /**
  * The TeslaFi section. Returns { el, load() } (load reads and paints; the page awaits it before ready()).
  * With `account` (an id): that account's own page (?conn=teslafi:<id>, pages/conn-detail.js), { parts: { status,
- * settings, cars, shared }, load(), fix(row) }: its status, its name and zone in a form of their own (Save asks the
- * password), Replace token, Pause and Re-date, Remove apart at the bottom; its car; and, folded away, what is set for
- * every TeslaFi account (the pace, the host, the invoices). `gone` when the account is not there (removed); `onGone`
+ * settings, cars, shared, danger, activity }, load(), fix(row) }: what its status card does not say already, its name
+ * and zone in a form of their own (Save asks the password), Replace token, Pause and Re-date; its car; folded away,
+ * what is set for every TeslaFi account (the pace, the host, the invoices); Remove at the bottom; and its facts
+ * (requests today, last good answer) in Activity. The whole section (`el`) is for an admin of some cars and a
+ * non-admin only, so it has no control that changes an account. `gone` when the account is not there (removed); `onGone`
  * is called after a Remove. With `add`: the page to add a token (?add=teslafi), `onAdded(id)` once one is added.
  */
 export function teslafiSection(ctx, { cars = [], account: scope = null, add = false, onAdded = null, onGone = null } = {}) {
   const admin = ctx.admin;
   // an admin of some cars only reads, and matches their own cars (the server answers 403 to the rest)
   const every = admin && ctx.me?.cars === 'all';
-  const parts = scope || add ? { status: h('div', { class: 'cd-part' }), settings: h('div', { class: 'cd-part' }), cars: h('div', { class: 'cd-part' }), shared: h('div', { class: 'cd-part' }) } : null;
+  const parts = scope || add ? { status: h('div', { class: 'cd-part' }), settings: h('div', { class: 'cd-part' }), cars: h('div', { class: 'cd-part' }), shared: h('div', { class: 'cd-part' }), danger: h('div', { class: 'cd-part' }), activity: h('div', { class: 'cd-part' }) } : null;
   let gone = false;
   const body = h('div', { class: 'ta-body' });
   const headPill = h('span', { class: 'ta-head-pill' });
@@ -191,7 +193,8 @@ export function teslafiSection(ctx, { cars = [], account: scope = null, add = fa
         : read ? pill(`Reading ${read === 1 ? 'one car' : `${num(read)} cars`}`, { tone: 'live', lg: true })
           : matched && accounts.every((a) => a.paused) ? pill('Paused', { lg: true }) : pill(matched ? 'No car is read now' : 'No car matched yet', { tone: 'warm', lg: true }));
     if (parts) { paintParts(); return; }
-    replace(body, h('div', { class: 'ta-grid' }, statusPanel(), every ? addPanel() : null),
+    // (the whole section is only built for an admin of some cars, or a non-admin: no token is added from it)
+    replace(body, h('div', { class: 'ta-grid' }, statusPanel()),
       invoicesBlock(ctx, { source: 'teslafi', ov, base: BASE, unmatched, guarded, withPw, after }), accounts.map(accountPanel));
   }
 
@@ -272,24 +275,39 @@ export function teslafiSection(ctx, { cars = [], account: scope = null, add = fa
     if (add) {
       replace(parts.status, h('p', { class: 'note' }, accounts.length ? `${num(accounts.length)} TeslaFi ${accounts.length === 1 ? 'account is' : 'accounts are'} added already: each has its own page in the Overview.` : 'No TeslaFi token is added yet: the server makes no connection to TeslaFi.'));
       replace(parts.settings, every ? addPanel() : lock);
-      replace(parts.cars);
+      replace(parts.cars); replace(parts.danger); replace(parts.activity);
       return;
     }
     const a = accounts.find((x) => x.id === scope);
     gone = !a;
     if (!a) {
       replace(parts.status, note(icon('info', 'ico--sm'), ' This TeslaFi account is not here any more: it was removed.'));
-      replace(parts.settings); replace(parts.cars);
+      replace(parts.settings); replace(parts.cars); replace(parts.danger); replace(parts.activity);
       return;
     }
     const c = controls(a);
-    replace(parts.status, accountFacts(a, { title: false }));
+    // the status card says the state, the last error and what to do: here only what it does not (a car not matched,
+    // TeslaFi limiting); the counts and facts are in Activity
+    replace(parts.status, accountNotes(a));
+    // one look for the row of actions (each a bordered button, as on a phone where each takes the whole width)
+    for (const b of [c.tokenBtn, c.redateBtn]) b.classList.remove('btn--ghost');
     replace(parts.settings, every ? [
       h('div', { class: 'row cd-actions' }, c.tokenBtn, c.pauseBtn, c.redateBtn),
       nameForm(a),
-      h('div', { class: 'cd-danger' }, h('p', { class: 'setting-note' }, 'Removing it stops reading at once and deletes the sealed token. The history already stored stays.'), c.removeBtn),
     ] : lock);
+    replace(parts.danger, every ? h('div', { class: 'cd-danger' }, h('p', { class: 'setting-note' }, 'Removing it stops reading at once and deletes the sealed token. The history already stored stays.'), c.removeBtn) : null);
     replace(parts.cars, h('div', { class: 'panel panel-pad ta-account', id: `teslafi-${a.id}` }, carsTable(a)));
+    replace(parts.activity, h('div', { class: 'cd-facts' }, accountKv(a, { page: true })));
+  }
+  // on its own page: what the status card does not say already
+  function accountNotes(a) {
+    const st = accountState(a);
+    // (a refused token and a pause have their words in "What to do")
+    const say = st[0] === 'Car not matched' || a.status === 'checking' || a.status === 'error';
+    return [
+      say && st[2] ? h('p', { class: ['setting-note', a.status === 'error' && 'warn'] }, st[2]) : null,
+      a.rate_limited_until_ms ? limitedNote(a.rate_limited_until_ms, LOCAL) : null,
+    ];
   }
   // Name and TeslaFi's time zone, in a form of their own; Save asks the password, its errors go under the fields
   function nameForm(a) {
@@ -335,40 +353,47 @@ export function teslafiSection(ctx, { cars = [], account: scope = null, add = fa
     }
   }
 
+  // (the whole section is only built for an admin of some cars, or a non-admin: an account's controls are on its own page)
   function accountPanel(a) {
-    const c = controls(a);
-    return h('div', { class: 'panel panel-pad ta-account', id: `teslafi-${a.id}` },
-      accountFacts(a, { acts: every ? h('div', { class: 'row ta-acc-acts' }, c.pauseBtn, c.tokenBtn, c.editBtn, c.redateBtn, c.removeBtn) : null }),
-      carsTable(a));
+    return h('div', { class: 'panel panel-pad ta-account', id: `teslafi-${a.id}` }, accountFacts(a), carsTable(a));
   }
 
-  // an account's state, its notes and its facts (the account's own page: without its name, which is the page's title)
-  function accountFacts(a, { title = true, acts = null } = {}) {
+  // its state: a refused token, a car not matched, ...
+  function accountState(a) {
     const unmatched = a.status === 'ok' && !(carRows[a.id]?.items || a.cars || []).some((c) => c.match && c.match !== 'leave_out');
-    const st = unmatched ? ['Car not matched', 'warm', 'TeslaFi takes the token, but nothing is read until its car is matched below.'] : STATUS[a.status] || [a.status, 'plain', ''];
-    const mode = MODE[a.mode] || [a.mode, ''];
-    const err = a.last_error;
+    return unmatched ? ['Car not matched', 'warm', 'TeslaFi takes the token, but nothing is read until its car is matched below.'] : STATUS[a.status] || [a.status, 'plain', ''];
+  }
+  // an account's state, its notes and its facts (the whole section)
+  function accountFacts(a) {
+    const st = accountState(a);
     return [
-      title ? h('div', { class: 'ta-acc-head' },
-        h('div', { class: 'ta-acc-title' }, h('h3', null, a.label), pill(st[0], { tone: st[1] }), a.tls ? h('span', { class: 'faint' }, `TLS ${a.tls}`) : null),
-        acts) : h('div', { class: 'ta-acc-title' }, pill(st[0], { tone: st[1] }), a.tls ? h('span', { class: 'faint' }, `TLS ${a.tls}`) : null),
+      h('div', { class: 'ta-acc-head' },
+        h('div', { class: 'ta-acc-title' }, h('h3', null, a.label), pill(st[0], { tone: st[1] }), a.tls ? h('span', { class: 'faint' }, `TLS ${a.tls}`) : null)),
       every ? null : h('p', { class: 'setting-note ta-every-only' }, icon('lock', 'ico--sm'), ' ', EVERY_CAR_ONLY),
       st[2] ? h('p', { class: ['setting-note', (a.status === 'token_refused' || a.status === 'error') && 'warn'] }, st[2]) : null,
       a.rate_limited_until_ms ? limitedNote(a.rate_limited_until_ms, LOCAL) : null,
-      kv([
-        ['Added', at(a.added_ms), { icon: 'calendar' }],
-        // an account's activity is of every car it reads: null for an admin of some cars
-        a.mode ? ['What the server does', h('span', { title: mode[1] }, mode[0]), { icon: 'pulse' }] : null,
-        every ? ['Last good answer', a.last_ok_ms ? h('span', { title: at(a.last_ok_ms) }, ago(a.last_ok_ms)) : h('span', { class: 'faint' }, 'none yet'), { icon: 'check' }] : null,
-        every ? ['Last error', err ? h('span', { class: 'warn' }, lastErrorText(err), err.at_ms ? h('span', { title: at(err.at_ms) }, `, ${ago(err.at_ms)}`) : '') : h('span', { class: 'faint' }, 'none'), { icon: 'warn' }] : null,
-        a.polls_today != null ? ['Requests today', num(a.polls_today), { icon: 'pulse', title: sinceWords(a.polls_today_zone) }] : null,
-        ['TeslaFi\'s time zone', a.time_zone ? a.time_zone.replace(/_/g, ' ') : h('span', { class: 'faint' }, 'the server\'s own'), { icon: 'clock' }],
-        ['Token', h('span', { class: 'faint' }, 'sealed on the server, never shown'), { icon: 'lock' }],
-      ]),
+      accountKv(a),
     ];
   }
+  // its facts; on its own page (in Activity) without the last error and the time zone, which the status card and the
+  // form say already
+  function accountKv(a, { page = false } = {}) {
+    const mode = MODE[a.mode] || [a.mode, ''];
+    const err = a.last_error;
+    return kv([
+      ['Added', at(a.added_ms), { icon: 'calendar' }],
+      // an account's activity is of every car it reads: null for an admin of some cars
+      a.mode ? ['What the server does', h('span', { title: mode[1] }, mode[0]), { icon: 'pulse' }] : null,
+      every ? ['Last good answer', a.last_ok_ms ? h('span', { title: at(a.last_ok_ms) }, ago(a.last_ok_ms)) : h('span', { class: 'faint' }, 'none yet'), { icon: 'check' }] : null,
+      every && !page ? ['Last error', err ? h('span', { class: 'warn' }, lastErrorText(err), err.at_ms ? h('span', { title: at(err.at_ms) }, `, ${ago(err.at_ms)}`) : '') : h('span', { class: 'faint' }, 'none'), { icon: 'warn' }] : null,
+      a.polls_today != null ? ['Requests today', num(a.polls_today), { icon: 'pulse', title: sinceWords(a.polls_today_zone) }] : null,
+      page ? null : ['TeslaFi\'s time zone', a.time_zone ? a.time_zone.replace(/_/g, ' ') : h('span', { class: 'faint' }, 'the server\'s own'), { icon: 'clock' }],
+      page && a.tls ? ['Connection', `TLS ${a.tls}`, { icon: 'lock' }] : null,
+      ['Token', h('span', { class: 'faint' }, 'sealed on the server, never shown'), { icon: 'lock' }],
+    ]);
+  }
 
-  // an account's buttons: Pause or Resume, Replace token, Name and zone (a dialog), Re-date stored data, Remove
+  // an account's buttons: Pause or Resume, Replace token, Re-date stored data, Remove
   function controls(a) {
     const patch = (title, intro, submit, bodyOf, extra = [], msg = 'Saved.') => async () => {
       const r = await askPassword(ctx, {
@@ -388,11 +413,6 @@ export function teslafiSection(ctx, { cars = [], account: scope = null, add = fa
       const f = tokenField('New TeslaFi API token', 'Checked with TeslaFi first. When TeslaFi does not take it, nothing changes and the old token stays.');
       return patch(`New token for ${a.label}`, 'For a token TeslaFi stopped taking, or one you made again on TeslaFi. The old token is deleted once the new one is checked.', 'Check with TeslaFi and replace', (v) => ({ token: v.token.trim() }), [f], 'Token replaced and checked with TeslaFi.')();
     } }, icon('lock', 'ico--sm'), 'Replace token');
-    const editBtn = h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => {
-      const n = field({ label: 'Name', name: 'label', required: true, value: a.label, attrs: { maxlength: '64', autocomplete: 'off' } });
-      const z = zoneField(a.time_zone);
-      return patch(`Change ${a.label}`, 'After a change of the time zone TeslaFi\'s times are read in the new zone at once.', 'Save', (v) => ({ label: v.label.trim(), time_zone: v.time_zone.trim() || null }), [n, z], 'Saved.')();
-    } }, icon('settings', 'ico--sm'), 'Name and zone');
     // data stored while the zone was wrong: dated again, once (the moment and the old zone from the audit log)
     const redateBtn = h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: async () => {
       let d = {};
@@ -433,7 +453,7 @@ export function teslafiSection(ctx, { cars = [], account: scope = null, add = fa
       });
       if (await after(r, `${a.label} removed. Its history stays.`) && scope) onGone?.();
     } }, icon('x', 'ico--sm'), 'Remove');
-    return { pauseBtn, tokenBtn, editBtn, redateBtn, removeBtn };
+    return { pauseBtn, tokenBtn, redateBtn, removeBtn };
   }
 
   function carsTable(a) {
@@ -485,12 +505,13 @@ export function teslafiSection(ctx, { cars = [], account: scope = null, add = fa
     // a waiting suggestion is already picked: it can be saved as it is
     saveBtn.hidden = !changed().length;
     return h('div', { class: 'ta-cars' },
-      h('div', { class: 'ta-cars-head' }, h('span', { class: 'metric-label' }, items.length === 1 ? 'Its car' : `Its cars (${items.length})`), saveBtn),
+      h('div', { class: 'ta-cars-head' }, parts ? h('h3', { class: 'panel-title' }, icon('car'), items.length === 1 ? 'Its car' : `Its cars (${items.length})`)
+        : h('span', { class: 'metric-label' }, items.length === 1 ? 'Its car' : `Its cars (${items.length})`), saveBtn),
       h('div', { class: 'tbl-scroll' }, h('table', { class: 'tbl ta-tbl' },
         h('thead', null, h('tr', null, ['Car at TeslaFi', 'Sentry Mate car', 'TeslaFi says', 'What the server does', 'Last data'].map((t, i) => h('th', { class: i === 4 ? 'num' : null, scope: 'col' }, t)))),
         h('tbody', null, rows))),
       h('p', { class: 'setting-note' }, `TeslaFi's data goes to a car only once it is matched to a car here${every ? ' or to a new car' : ''}. A suggestion has the same VIN prefix as a car here; it is not saved until you press Save matches. A new car on the TeslaFi account is added here unmatched, and its polls never go to the car matched before.`));
   }
 
-  return parts ? { parts, load, fix, gone: () => gone, titles: { shared: 'For every TeslaFi account: how often it is asked, the host, the invoices' } } : { el, load };
+  return parts ? { parts, load, fix, gone: () => gone, titles: { shared: 'For every TeslaFi account: how often it is asked, the host, the invoices', activity: 'Its requests today' } } : { el, load };
 }

@@ -1,10 +1,13 @@
 // Settings: Integrations, a connection's own page (?conn=<id>) for an admin who sees every car, in Chromium on the dev
 // API server (Instrument): its status with what to do and a fix button, its settings with Test and Save, its cars, and a
-// closed Activity that reads no feed until it is opened, in that order. Save asks the admin's password; with TLS off the
-// TeslaMate form offers "Allow unencrypted" and its warning; Pause and Remove are there, Remove apart; the saved
+// folds, Remove at the bottom and a closed Activity that reads no feed, log or broker log until it is opened, in that
+// order, with Clear counters inside it. Save asks the admin's password (the MQTT broker's Save asks none); with TLS
+// off the TeslaMate form offers "Allow unencrypted" and its warning; Pause and Remove are there, Remove apart; the saved
 // password goes only by its own button, outside the form and never a tick (a Save sends no `password: null`, not even
-// for the database part folded away). A phone has no sideways scroll; an admin of some cars is offered no change; the
-// old links (?tab=details, the section hashes) land on the page of their connection or in All settings.
+// for the database part folded away). Each fix button goes to its field or presses its control. A phone has no
+// sideways scroll; an admin of some cars is offered no change and keeps the read-only sections with their row of links;
+// the old links (?tab=details, the section hashes, typed on the page or followed from an Overview problem) land on the
+// page of their connection, in All settings when several are meant, or on the page to add one when none is.
 // Every host, name and password here is made up.
 // Run: node --test ui/tools/conn-settings.test.js. Skipped when Playwright is not installed.
 'use strict';
@@ -49,7 +52,7 @@ async function open(context, url, wait = '#si-conn .cd-status') {
   const errors = [];
   const feeds = [];
   page.on('pageerror', (e) => errors.push(e.message));
-  page.on('request', (r) => { if (/\/feed\b|\/logs\b/.test(new URL(r.url()).pathname)) feeds.push(r.url()); });
+  page.on('request', (r) => { if (/\/feed\b|\/logs\b|\/audit\b/.test(new URL(r.url()).pathname)) feeds.push(r.url()); });
   await page.goto(url);
   await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-integrations', null, { timeout: 30000 });
   if (wait) await page.waitForSelector(wait, { state: 'attached', timeout: 20000 });
@@ -58,7 +61,7 @@ async function open(context, url, wait = '#si-conn .cd-status') {
 
 // the parts of the page, in order, by their class
 const order = (page) => page.$$eval('#si-conn .cd-wrap > :not([hidden])', (els) => els.map((e) => {
-  for (const c of ['cd-head', 'cd-status', 'cd-config', 'cd-cars', 'cd-published', 'cd-shared', 'cd-activity']) if (e.classList.contains(c)) return c;
+  for (const c of ['cd-head', 'cd-status', 'cd-config', 'cd-cars', 'cd-published', 'cd-shared', 'cd-remove', 'cd-activity']) if (e.classList.contains(c)) return c;
   return e.id === 'si-ha' || e.querySelector('#si-ha') ? 'ha' : 'other';
 }));
 const sideways = (page) => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
@@ -83,12 +86,23 @@ test('a connection\'s own page: status, its settings, its cars, then a closed Ac
       assert.ok(at('cd-status') === 1 && at('cd-config') === 2, `${id}: the status, then its settings: ${o}`);
       if (at('cd-cars') >= 0) assert.equal(at('cd-cars'), 3, `${id}: its cars right after its settings: ${o}`);
       assert.equal(o[o.length - 1], 'cd-activity', `${id}: Activity last: ${o}`);
+      // Remove at the bottom of what can be changed: past the cars and the folds, right over Activity
+      if (id !== 'mqtt') assert.equal(at('cd-remove'), o.length - 2, `${id}: Remove at the bottom, under the cars and the folds: ${o}`);
       assert.equal(await page.$eval('.cd-activity', (d) => d.open), false, `${id}: Activity starts closed`);
-      assert.deepEqual(feeds, [], `${id}: no feed or log read while Activity is closed`);
+      assert.deepEqual(feeds, [], `${id}: no feed, log or broker log read while Activity is closed`);
+      // the state is said once, in the Status card; Clear counters is in Activity, not over the status
+      assert.equal(await page.$('#si-conn .cd-head .cd-st, #si-conn .cd-head .cd-clear'), null, `${id}: no state or Clear counters in the head`);
+      assert.equal(await page.locator('#si-conn .cd-activity .cd-clear').count(), 1, `${id}: Clear counters in Activity`);
+      // the page head names no other connection's state (MQTT publishing's pill)
+      assert.equal(await page.$eval('.si-head-status', (e) => !!e.offsetParent), false, `${id}: no MQTT publishing pill over its page`);
       // opening it reads the feed then
       await page.locator('.cd-activity > summary').click();
-      await page.waitForFunction(() => document.querySelector('.cd-activity .cd-act-body')?.children.length > 0, null, { timeout: 15000 });
-      assert.equal(await page.$('#si-conn .cd-head button:has-text("Its settings")'), null, `${id}: no link away to its settings: they are here`);
+      await page.waitForFunction(() => document.querySelector('.cd-activity .cd-act-body')?.children.length > 1, null, { timeout: 15000 });
+      if (id === 'mqtt') await page.waitForFunction(() => document.querySelector('.cd-activity .si-log')?.textContent.length > 0, null, { timeout: 15000 });
+      assert.equal(await page.$('#si-conn .cd-settings:not([hidden]), #si-conn a:has-text("Its settings")'), null, `${id}: no link away to its settings: they are here`);
+      // the title says the name once ("TeslaFi", not "TeslaFi: TeslaFi")
+      const title = await page.locator('#si-conn .cd-title').innerText();
+      assert.doesNotMatch(title, /^(.+): \1$/, `${id}: the title says its name once: ${title}`);
       errors.push(...e);
       await page.close();
     }
@@ -149,10 +163,11 @@ test('a connection\'s own page: status, its settings, its cars, then a closed Ac
       assert.equal(sent.length, 1);
       assert.ok(!('password' in sent[0].mqtt) || sent[0].mqtt.password !== null, `a Save sends no null for MQTT: ${JSON.stringify(sent[0].mqtt)}`);
       assert.ok(!sent[0].database || !('password' in sent[0].database) || sent[0].database.password !== null, 'a Save sends no null for the database');
-      // the database's own button: a danger dialog, then null for that part alone
+      // the database's own button: a danger dialog, then null for that part alone (on the MQTT page the catch-up is
+      // folded under the MQTT form, closed)
+      assert.equal(await page.$eval('.tm-db-fold', (d) => d.open), false, 'the catch-up starts folded on the MQTT page');
+      await page.locator('.tm-db-fold > summary').click();
       await page.locator('#teslamate-database .tm-remove-pw').waitFor();
-      // the catch-up is on: its fold starts open
-      assert.equal(await page.$eval('.tm-db-fold', (d) => d.open), true, 'the database fold is open while the catch-up is on');
       await page.locator('#teslamate-database .tm-remove-pw').click();
       await page.locator('dialog[open] input[type="password"]').fill(PW);
       await page.locator('dialog[open] button[type="submit"]').click();
@@ -167,13 +182,39 @@ test('a connection\'s own page: status, its settings, its cars, then a closed Ac
       await page.close();
     }
 
-    // the broker (MQTT out): Save asks no password; a Tesla account's Save does
+    // the broker (MQTT out): Save asks no password; a Tesla account's and a TeslaFi account's Save do
     {
-      const { page, errors: e } = await open(every, `${server.origin}/settings/integrations?conn=tesla:ta1`, '#si-conn .cd-config form');
-      await page.locator('#si-conn .cd-config input[name="label"]').fill('Made-up account');
+      const { page, errors: e } = await open(every, `${server.origin}/settings/integrations?conn=mqtt`, '#si-conn #si-broker form');
+      const sent = [];
+      await page.route((u) => u.pathname === '/api/v1/settings/mqtt', async (route) => {
+        if (route.request().method() === 'PUT') sent.push(route.request().postDataJSON());
+        await route.continue();
+      });
+      await page.locator('#si-broker input[name="namespace"]').fill('madeup/one');
+      await page.locator('#si-broker form button[type="submit"]').click();
+      await page.waitForFunction(() => /Connection saved/.test(document.body.textContent || ''), null, { timeout: 15000 });
+      assert.equal(await page.$('dialog[open]'), null, 'the broker\'s Save asks no password');
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].namespace, 'madeup/one');
+      assert.equal(sent[0].confirm_password, undefined);
+      errors.push(...e);
+      await page.close();
+    }
+    for (const [id, name] of [['tesla:ta1', 'label'], ['teslafi:fa1', 'label']]) {
+      const { page, errors: e } = await open(every, `${server.origin}/settings/integrations?conn=${id}`, '#si-conn .cd-config form');
+      await page.locator(`#si-conn .cd-config input[name="${name}"]`).fill('Made-up account');
       await page.locator('#si-conn .cd-config form button[type="submit"]').first().click();
       await page.locator('dialog[open] input[type="password"]').waitFor({ timeout: 5000 });
       await cancelDialog(page);
+      errors.push(...e);
+      await page.close();
+    }
+
+    // a fix button goes to its field: a Gen 2 Wall Connector's to its address
+    {
+      const { page, errors: e } = await open(every, `${server.origin}/settings/integrations?conn=wall_connector:wc3`, '#si-conn .cd-fix:not([hidden]) button');
+      await page.locator('#si-conn .cd-fix button:has-text("Go to its address")').click();
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('name')), 'host', 'the fix focuses the address');
       errors.push(...e);
       await page.close();
     }
@@ -183,6 +224,8 @@ test('a connection\'s own page: status, its settings, its cars, then a closed Ac
     for (const [from, want, also] of [
       ['?tab=details', /tab=details/, '#si-list .si-list-row'],
       ['#teslafi', /conn=teslafi(:|%3A)fa1/, '#si-conn .cd-status'],
+      // three Wall Connectors: the list, at them
+      ['#wall-connector', /tab=details/, '#si-list #wall-connector .si-list-row'],
       ['#teslamate-database', /conn=teslamate_db/, '#si-conn .cd-status'],
       ['#si-values', /conn=mqtt/, '#si-conn .cd-published[open]'],
       ['#stream-deck', /tab=details/, '#stream-deck'],
@@ -193,11 +236,54 @@ test('a connection\'s own page: status, its settings, its cars, then a closed Ac
       assert.deepEqual(e, [], from);
       await page.close();
     }
+    // typed while the page is open (hashchange), and Back
+    {
+      const { page, errors: e } = await open(every, `${server.origin}/settings/integrations?tab=details`, '#si-list .si-list-row');
+      await page.evaluate(() => { location.hash = 'teslamate-database'; });
+      await page.waitForFunction(() => /conn=teslamate_db/.test(location.search), null, { timeout: 10000 });
+      await page.locator('#si-conn .cd-status').waitFor();
+      await page.locator('#si-conn .cd-back').click();
+      await page.waitForFunction(() => !/conn=/.test(location.search), null, { timeout: 10000 });
+      await page.goBack();
+      await page.waitForFunction(() => /conn=teslamate_db/.test(location.search) && !document.querySelector('#si-conn')?.hidden, null, { timeout: 10000 });
+      // a link to what is published opens its fold for that opening only
+      await page.evaluate(() => { location.hash = 'si-values'; });
+      await page.locator('#si-conn .cd-published[open]').waitFor({ timeout: 10000 });
+      await page.locator('#si-conn .cd-back').click();
+      await page.locator('#si-overview .co-row').first().waitFor();
+      await page.locator('#si-overview .co-row[href*="conn=mqtt"]').click();
+      await page.locator('#si-conn .cd-published').waitFor({ state: 'attached' });
+      assert.equal(await page.$eval('#si-conn .cd-published', (d) => d.open), false, 'What is published starts closed on the next opening');
+      assert.deepEqual(e, [], 'hashchange and Back');
+      await page.close();
+    }
+    // an Overview problem of one of several Wall Connectors opens that one's page, not the list
+    {
+      const { page, errors: e } = await open(every, `${server.origin}/settings/integrations`, '#si-overview .co-prob');
+      const prob = page.locator('#si-overview .co-prob .co-p-conn', { hasText: 'Wall Connector' }).first();
+      await prob.click();
+      await page.waitForFunction(() => /conn=wall_connector(:|%3A)/.test(location.search), null, { timeout: 10000 });
+      await page.locator('#si-conn .cd-status').waitFor();
+      assert.deepEqual(e, [], 'a problem\'s link');
+      await page.close();
+    }
+    // no Tesla account: #tesla lands on the page to add one
+    {
+      const list = await (await every.request.get(`${base}/integrations/tesla/accounts`, { headers: H })).json();
+      for (const a of list.items) {
+        const del = await every.request.delete(`${base}/integrations/tesla/accounts/${a.id}`, { headers: H, data: { confirm_password: PW } });
+        assert.ok(del.ok(), await del.text());
+      }
+      const { page, errors: e } = await open(every, `${server.origin}/settings/integrations#tesla`, '#si-conn .ta-add');
+      assert.match(await page.evaluate(() => location.search), /add=tesla/);
+      assert.deepEqual(e, [], '#tesla with no account');
+      await page.close();
+    }
     await every.close();
 
     // a phone: no sideways scroll on any of them
     const phone = await browser.newContext({ ...playwright.devices['iPhone 13'] });
-    for (const id of [...PAGES, 'add=tesla']) {
+    for (const id of [...PAGES, 'add=tesla', 'add=teslafi', 'add=wall_connector']) {
       const q = id.includes('=') ? id : `conn=${encodeURIComponent(id)}`;
       const { page, errors: e } = await open(phone, `${server.origin}/settings/integrations?${q}`);
       await page.waitForTimeout(400);
@@ -223,7 +309,17 @@ test('an admin of some cars is offered no change of a connection, and a trouble 
       const status = await page.locator('#si-conn .cd-status').innerText();
       assert.match(status, /What to do/, status);
       assert.ok(await page.$('#si-conn .cd-fix.is-warn'), 'a problem is told as one');
-      assert.equal(await page.$eval('.tm-db-fold', (d) => d.open), true, 'the database part is open on its page');
+      // the database's page leads with the catch-up's form, MQTT folded under it
+      const first = await page.$eval('#si-conn .cd-config .tm-part > .panel, #si-conn .cd-config .tm-part > details', (el) => el.id || el.className);
+      assert.equal(first, 'teslamate-database', `the catch-up's form first: ${first}`);
+      assert.equal(await page.$eval('.tm-mqtt-fold', (d) => d.open), false, 'MQTT folded under it');
+      // the error is said once in the status card (its own words, one full stop)
+      const status2 = await page.locator('#si-conn .cd-status').innerText();
+      assert.equal((status2.match(/A query on the database failed/g) || []).length, 1, status2);
+      assert.doesNotMatch(status2, /\.\s*,/, 'no ". ," in the last error');
+      // its fix goes to the catch-up's host
+      await page.locator('#si-conn .cd-fix button:has-text("Go to the catch-up")').click();
+      assert.equal(await page.evaluate(() => document.activeElement?.closest('#teslamate-database') && document.activeElement.getAttribute('name')), 'host', 'the fix focuses the catch-up\'s host');
       assert.deepEqual(errors, []);
       await page.close();
     }
@@ -239,6 +335,15 @@ test('an admin of some cars is offered no change of a connection, and a trouble 
       await page.waitForTimeout(800);
       assert.equal(await page.$('#si-conn .cd-config form, #si-conn .tm-remove-pw, #si-conn .cd-danger button'), null, `some cars, ${q}: no form, no removal`);
       assert.equal(await page.$('#si-list'), null, `some cars, ${q}: no list of every connection's settings`);
+      // no connection page of those inputs (the Overview opens none for them): the read-only sections instead
+      assert.equal(await page.$eval('#si-conn', (el) => el.hidden || !el.children.length), true, `some cars, ${q}: no connection page`);
+      if (q === 'tab=details') {
+        for (const sel of ['#tesla', '#teslafi', '#teslamate', '#wall-connector', '#si-broker']) assert.ok(await page.$(`#si-details ${sel}`), `some cars: the read-only section ${sel}`);
+        const jumps = await page.$$eval('#si-details .si-jump button', (bs) => bs.map((b) => b.textContent.trim()));
+        for (const j of ['Tesla account', 'TeslaFi', 'Local TeslaMate', 'Wall Connector', 'Broker', 'Works with']) assert.ok(jumps.includes(j), `some cars: a link to ${j}: ${jumps}`);
+        await page.locator('#si-details .si-jump button:has-text("Works with")').click();
+        await page.waitForFunction(() => { const r = document.getElementById('si-works').getBoundingClientRect(); return r.top < innerHeight && r.bottom > 0; }, null, { timeout: 5000 });
+      }
       assert.deepEqual(errors, [], q);
       await page.close();
     }

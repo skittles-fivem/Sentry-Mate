@@ -105,8 +105,6 @@ for (const pack of PACKS) {
         const edit = conn.locator('.wc-edit');
         assert.match(await edit.innerText(), PLACE_HINT, `${name}: the settings' place hint`);
         assert.equal(await sideways(page), 0, `${name}: no sideways scroll`);
-        let bad = await pixelIn(page, '#si-conn');
-        assert.deepEqual(bad, [], `${name}: pixel problems on its page:\n${bad.join('\n')}`);
         // the lifetime is in Activity, closed at first
         const act = conn.locator('.cd-activity');
         assert.equal(await act.evaluate((e) => e.open), false, `${name}: Activity starts closed`);
@@ -118,6 +116,11 @@ for (const pack of PACKS) {
         await edit.locator('button:has-text("Test")').click();
         await edit.locator('.wc-test-line.ok').waitFor();
         assert.match(await edit.locator('.wc-test-line.ok').innerText(), /24\.12\.3/);
+        // the whole page pixel checked as it is used: Activity opened (its lifetime and what came in) and a Test said
+        await act.locator('.cd-table .vl-box').waitFor();
+        assert.equal(await sideways(page), 0, `${name}: no sideways scroll with Activity open`);
+        let bad = await pixelIn(page, '#si-conn');
+        assert.deepEqual(bad, [], `${name}: pixel problems on its page:\n${bad.join('\n')}`);
         if (name === 'computer') {
           // Save asks the password, sends only what changed, and "Nothing changed." when nothing did
           await edit.locator('button[type="submit"]').click();

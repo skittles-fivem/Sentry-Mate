@@ -17,8 +17,9 @@
 // Admins get two tabs: Overview (every connection the server keeps, pages/conn-overview.js; the default) and
 // All settings (?tab=details). A row of the Overview opens that connection's own page in place of the tabs
 // (pages/conn-detail.js, ?conn=<id> in the address, and ?key= for a CAN key from Data health): its status and what to
-// do about it, then its settings (with Test and Save, Pause, and Remove apart at the bottom), its cars, and folded
-// away what is set for every connection of its kind and its Activity (the counts and what came in, live). Each
+// do about it, then its settings (with Test and Save, and Pause), its cars, folded away what is set for every
+// connection of its kind, Remove at the bottom, and its closed Activity (Clear counters, the counts and what came in,
+// live, read only once it is opened). Each
 // integration's settings are changed there and only there: a Tesla or TeslaFi account, the local TeslaMate (one page
 // for both of its connections), a Wall Connector, and MQTT publishing (?conn=mqtt: the broker, the cars published and
 // Home Assistant, with what is published folded away). Its back link and Back return to the Overview.
@@ -28,8 +29,9 @@
 // own), then what is no connection (the API, Stream Deck, the network list, tools that work with it). Old links to a
 // section (#tesla, #teslafi-<id>, #teslamate, #wall-connector, #mqtt, #si-values, ... from the server's `link` and
 // notices' `fix_link`, and other pages) land on the connection's page (resolveLink), on the list when several
-// accounts could be meant, or on ?add= when there is none. An admin of some cars, and a non-admin, keep the whole
-// section stack under All settings (read only, and their own cars' matches): the Overview gives them no connection
+// accounts could be meant (unless it was followed from one connection's row or problem: then its page), or on ?add=
+// when there is none. An admin of some cars, and a non-admin, keep the whole section stack under All settings (read
+// only, and their own cars' matches), with its row of links to each section: the Overview gives them no connection
 // page of those inputs. (The cars' live stream switches are in each car's CAN Bridge settings, Settings: Cars,
 // #live-stream; the Live feed tab that held them, ?tab=live, and a link to #live-links are sent there.)
 
@@ -487,8 +489,12 @@ export async function mount(ctx) {
   const logSlot = h('div', { class: 'si-log' });
   let logBox = null;   // the broker log's box of the last paint
   ctx.onCleanup(() => logBox?.destroy());
+  // the broker log is in the broker's panel of the whole stack (read at once), or in the Activity of MQTT publishing's
+  // own page (an admin who sees every car: read once Activity is opened, then after each test)
+  let logWanted = !pages;
   async function paintLog() {
     if (!admin) { replace(logSlot, note('The broker log (changes and tests) is shown to admins.')); return; }
+    if (!logWanted) return;
     let rows = [];
     try {
       const now = ctx.api.now();
@@ -1148,7 +1154,11 @@ export async function mount(ctx) {
       },
       titles: { published: 'What is published: topics, values, Home Assistant entities, events', activity: 'the broker log' },
       load: () => Promise.resolve(),
-      opens: (part) => part === 'published' && wantPublished,
+      // "What is published" starts open only for the old link that asked for it (#si-values, ...): once, so the next
+      // opening of this page (a row, Back) starts with it closed again
+      opens: (part) => { if (part !== 'published') return false; const w = wantPublished; wantPublished = false; return w; },
+      // the broker log is read when Activity is first opened, not before
+      activityOpened: () => { logWanted = true; paintLog(); },
       fix(row) {
         switch (row?.status_reason) {
           case 'turned_off': return go('#si-enabled', 'Go to Publishing');
@@ -1235,8 +1245,12 @@ export async function mount(ctx) {
     ? [listPanel, apiPanel, deck.el, netPanel, worksPanel]
     : [h('p', { class: 'note saving-note' }, icon('check', 'ico--sm'), ' Switches and single fields save at once and a short note confirms it; the broker connection saves with its button. Nothing leaves the server until publishing is on.'),
       tesla.el, teslafi.el, teslamate.el, wallConnector.el, brokerPanel, carsPanel, topicsPanel, valuesPanel, haPanel, entitiesPanel, eventsPanel, apiPanel, deck.el, netPanel, worksPanel];
+  // the whole stack of sections (an admin of some cars, a non-admin) is long: a row of links to each section over it
+  const jumps = [['tesla', 'Tesla account'], ['teslafi', 'TeslaFi'], ['teslamate', 'Local TeslaMate'], ['wall-connector', 'Wall Connector'], ['si-broker', 'Broker'], ...(cfg ? [['si-cars', 'Cars published']] : []), ['si-topics', 'Topics'], ['si-values', 'Values'], ['si-ha', 'Home Assistant'], ['si-events', 'Events'], ['si-api', 'API'], ['stream-deck', 'Stream Deck'], ['si-network', 'Network'], ['si-works', 'Works with']];
+  const jumpNav = pages ? null : h('nav', { class: 'si-jump', 'aria-label': 'Sections of this page' },
+    jumps.map(([target, label]) => h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => document.getElementById(target)?.scrollIntoView({ behavior: 'smooth', block: 'start' }) }, label)));
   const details = h('div', { class: 'si-tabpanel', id: 'si-details', role: admin ? 'tabpanel' : null, 'aria-labelledby': admin ? 'si-tab-details' : null, tabindex: admin ? '-1' : null },
-    h('div', { class: 'si-stack' }, stack));
+    jumpNav, h('div', { class: 'si-stack' }, stack));
   const TABS = ['overview', 'details'];
   const tabOfQuery = (q) => (TABS.includes(q) ? q : 'overview');
   // where a link to a section lands: its own id, or the name the API gives it (#mqtt is the broker)
@@ -1254,12 +1268,20 @@ export async function mount(ctx) {
   const everyCar = admin && ctx.me?.cars === 'all';
   const viewable = (id) => everyCar || (String(id).startsWith('smo:') && Array.isArray(ctx.me?.cars) && ctx.me.cars.includes(String(id).slice(4)));
   const connPanel = admin ? h('div', { class: 'si-tabpanel si-conn', id: 'si-conn', hidden: true }) : null;
+  // on a connection's own page the page head says only "Integrations": MQTT publishing's state and the page's purpose
+  // would read as that connection's (they are on MQTT publishing's own page, and on the tabs)
+  const pageWide = (on) => {
+    headSlot.hidden = !on;
+    const purpose = ctx.view.querySelector('.page-head .page-purpose');
+    if (purpose) purpose.hidden = !on;
+  };
   function place(view) {
     replace(connPanel, view.el);
     connPanel.hidden = false;
     tabs.hidden = true;
     overviewPanel.hidden = true;
     details.hidden = true;
+    pageWide(false);
   }
   function showConn(id, key = null) {
     if (conn?.id === id) return conn.view.load();
@@ -1268,6 +1290,7 @@ export async function mount(ctx) {
     if (!admin || !id || !viewable(id)) {
       if (connPanel) { connPanel.hidden = true; replace(connPanel); }
       if (tabs) tabs.hidden = false;
+      pageWide(true);
       return null;
     }
     const make = SETTINGS[kindOf(id)];
@@ -1336,15 +1359,21 @@ export async function mount(ctx) {
   // Old links to a section (the server's `link` and notices' `fix_link`, other pages' links, bookmarks): where each
   // lands for an admin who sees every car. null: a section this page still has as it is (or none).
   const rowsOf = (pred) => (conns?.connections || []).filter(pred);
-  function resolveLink(hash) {
+  // `from`: the connection the link was followed from (an Overview row's or problem's), when it is known
+  function resolveLink(hash, from = null) {
     if (!pages || !hash) return null;
     let m;
     if (hash === 'wall-connector-add') return { add: 'wall_connector' };
     if ((m = /^tesla-(.+)$/.exec(hash))) return { conn: `tesla:${m[1]}` };
     if ((m = /^teslafi-(.+)$/.exec(hash))) return { conn: `teslafi:${m[1]}` };
     if ((m = /^wall-connector-(.+)$/.exec(hash))) return { conn: `wall_connector:${m[1]}` };
-    // one account: its page; none: the page to add one; several: the list, at them
-    const one = (kind, add) => { const r = rowsOf((c) => c.kind === kind); return r.length === 1 ? { conn: r[0].id } : r.length ? { tab: 'details', target: hash } : { add }; };
+    // the connection it was followed from: its page; else one account: its page; none: the page to add one; several:
+    // the list, at them
+    const one = (kind, add) => {
+      const r = rowsOf((c) => c.kind === kind);
+      if (from && r.some((c) => c.id === from)) return { conn: from };
+      return r.length === 1 ? { conn: r[0].id } : r.length ? { tab: 'details', target: hash } : { add };
+    };
     switch (hash) {
       case 'tesla': return one('tesla', 'tesla');
       case 'teslafi': return one('teslafi', 'teslafi');
@@ -1369,6 +1398,8 @@ export async function mount(ctx) {
       ctx.setQuery({ conn: res.conn, key: null, tab: null, add: null }, { push });
       if (res.target) setHash(res.target);
       showConn(res.conn);
+      // (asked for this opening only: a page shown already had it opened above)
+      wantPublished = false;
       if (scroll) requestAnimationFrame(() => { const el = res.target && targetOf(res.target); if (el) scrollToEl(el); else window.scrollTo(0, 0); });
       return;
     }
@@ -1387,8 +1418,8 @@ export async function mount(ctx) {
     }
   }
   if (admin) {
-    const onLocal = (hash) => {
-      const res = resolveLink(hash);
+    const onLocal = (hash, from = null) => {
+      const res = resolveLink(hash, from);
       if (res) { goLink(res); return; }
       openTab(hash === 'si-overview' ? 'overview' : tabOf(targetOf(hash)) || 'details', { push: true, target: hash });
     };
@@ -1433,7 +1464,7 @@ export async function mount(ctx) {
   paintHead(); paintBroker(); paintStatus(); paintCarsPub(); paintTopics(); paintValues(); paintSetup(); paintHa(); paintEntities();
   eventsPanel.append(...eventsBody());
   paintEvents(); paintNetwork();
-  await Promise.all([valuesTable?.ready, eventsTable?.ready, paintLog(), tesla?.load(), teslafi?.load(), teslamate?.load(), deck.load(), wallConnector?.load(), overview?.load(), conn?.view.load()].filter(Boolean));
+  await Promise.all([valuesTable?.ready, eventsTable?.ready, logWanted ? paintLog() : null, tesla?.load(), teslafi?.load(), teslamate?.load(), deck.load(), wallConnector?.load(), overview?.load(), conn?.view.load()].filter(Boolean));
   if (!ctx.alive()) return;
   overview?.start();
   ctx.ready();
