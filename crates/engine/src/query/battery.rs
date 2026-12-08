@@ -829,6 +829,9 @@ struct OwnFactor {
     ideal_ratio: Option<f64>,
     /// The car gives the same figure for rated and ideal range (see [`IDEAL_SAME_TOLERANCE`]).
     ideal_same: bool,
+    /// The car gives ideal range at all: some of its samples of those days have one beside the rated range (a Model
+    /// 3/Y's CAN gives none). Whether or not their ratio gives an ideal factor a car can have.
+    has_ideal: bool,
     readings: u64,
     as_of_ms: Option<u64>,
 }
@@ -886,7 +889,7 @@ fn rated_factor(e: &Engine, c: &Car, s: &super::fleet::CarSettings, buffer: Opti
 }
 
 fn rated_factor_unchecked(e: &Engine, c: &Car, s: &super::fleet::CarSettings, buffer: Option<f64>) -> QResult<Factor> {
-    let OwnFactor { rated, ideal_ratio, ideal_same, readings, as_of_ms: as_of } = own_factor(e, c, buffer)?;
+    let OwnFactor { rated, ideal_ratio, ideal_same, has_ideal, readings, as_of_ms: as_of } = own_factor(e, c, buffer)?;
     // a car with one figure for both has the same energy factor for both, not one a rounding off
     let ideal_of = |v: f64| ideal_ratio.map(|k| if ideal_same { v } else { v * k });
     if let Some(v) = s.efficiency_wh_per_km_override {
@@ -894,6 +897,7 @@ fn rated_factor_unchecked(e: &Engine, c: &Car, s: &super::fleet::CarSettings, bu
             rated: Some(v),
             ideal: ideal_of(v),
             ideal_same,
+            has_ideal,
             source: Some("owner"),
             readings: 0,
             as_of_ms: None,
@@ -904,6 +908,7 @@ fn rated_factor_unchecked(e: &Engine, c: &Car, s: &super::fleet::CarSettings, bu
             rated: Some(v),
             ideal: ideal_of(v),
             ideal_same,
+            has_ideal,
             source: Some("energy_and_range"),
             readings: 0,
             as_of_ms: None,
@@ -914,11 +919,14 @@ fn rated_factor_unchecked(e: &Engine, c: &Car, s: &super::fleet::CarSettings, bu
             rated: Some(v),
             ideal: ideal_of(v),
             ideal_same,
+            has_ideal,
             source: Some("energy_and_range"),
             readings,
             as_of_ms: as_of,
         },
-        None => Factor { rated: None, ideal: None, ideal_same: false, source: None, readings: 0, as_of_ms: None },
+        None => {
+            Factor { rated: None, ideal: None, ideal_same: false, has_ideal, source: None, readings: 0, as_of_ms: None }
+        }
     })
 }
 
@@ -960,6 +968,7 @@ fn own_factor(e: &Engine, c: &Car, buffer: Option<f64>) -> QResult<OwnFactor> {
         }
     }
     let (mut rated, mut ratio, mut readings, mut as_of) = (Vec::new(), Vec::<(f64, u64)>::new(), 0u64, None);
+    let mut has_ideal = false;
     for (&start, sizes) in days.iter().rev().take(FACTOR_DAYS) {
         // one part per stream, so a day is read again when any stream's data for it changes
         let stamp = sizes.iter().map(u64::to_string).collect::<Vec<_>>().join(":");
@@ -972,6 +981,7 @@ fn own_factor(e: &Engine, c: &Car, buffer: Option<f64>) -> QResult<OwnFactor> {
                 as_of = as_of.max(Some(fd.last_ms));
             }
         }
+        has_ideal |= fd.n_ratio > 0;
         // (a day whose ideal range cannot be one, against the rated range, is not the ideal range's)
         if fd.n_ratio > 0 && RATED_OVER_IDEAL.contains(&(fd.s_ratio / fd.n_ratio as f64)) {
             ratio.push((fd.s_ratio / fd.n_ratio as f64, fd.n_ratio));
@@ -982,6 +992,7 @@ fn own_factor(e: &Engine, c: &Car, buffer: Option<f64>) -> QResult<OwnFactor> {
         rated: median(rated),
         ideal_ratio: median(ratio.iter().map(|d| d.0).collect()),
         ideal_same,
+        has_ideal,
         readings,
         as_of_ms: as_of,
     })
@@ -992,6 +1003,8 @@ struct Factor {
     ideal: Option<f64>,
     /// Rated and ideal are one figure on this car: the page shows one row, not two.
     ideal_same: bool,
+    /// The car gives ideal range at all ([`OwnFactor::has_ideal`]).
+    has_ideal: bool,
     source: Option<&'static str>,
     readings: u64,
     as_of_ms: Option<u64>,
@@ -2445,7 +2458,8 @@ pub fn efficiency(
             by_temperature,
             no_temperature: json!({ "drives": no_t, "distance_km": r(Some(no_t_km), 3) }),
             factor: json!({
-                "rated_wh_per_km": r(f.rated, 1), "ideal_wh_per_km": r(f.ideal, 1), "ideal_same_as_rated": f.ideal_same, "source": f.source,
+                "rated_wh_per_km": r(f.rated, 1), "ideal_wh_per_km": r(f.ideal, 1), "ideal_same_as_rated": f.ideal_same,
+                "has_ideal_range": f.has_ideal, "source": f.source,
                 "readings": f.readings,
                 // a typed value has no time
                 "as_of_ms": if f.source == Some("owner") { None } else { f.as_of_ms.or(last_end) },

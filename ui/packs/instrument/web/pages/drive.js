@@ -5,7 +5,7 @@
 
 import * as state from '../shared/state.js';
 import { h, replace, setVars, cssVar, steady } from '../shared/dom.js';
-import { format, convert, unitLabel, getUnits, KM_PER_MI } from '../shared/units.js';
+import { format, convert, unitLabel, getUnits, rangeSeries, rangeFromWord, KM_PER_MI } from '../shared/units.js';
 import { formatTime, formatDate, formatDuration, zoneName, dayRange, dayKey, zonedParts } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
@@ -85,10 +85,12 @@ export async function mount(ctx) {
     loadUPlot(),
   ]);
   if (!ctx.alive()) return;
-  // ideal when the viewer chose it and the car gives one for this drive; else the range the car shows, named as that
-  const ideal = getUnits().range === 'ideal'
-    && (d.start_ideal_range_km != null || d.end_ideal_range_km != null || (series?.values?.ideal_range_km || []).some((v) => v != null));
-  const rk = ideal ? 'ideal_range_km' : 'range_km';
+  // the range in the viewer's choice, sample by sample: ideal where the car gives it, else rated (a Model 3/Y's CAN
+  // gives no ideal range), so a drive that mixes the two has no gaps; `range_shown_km` is what the chart and CSV show
+  const wantIdeal = getUnits().range === 'ideal';
+  const rs = rangeSeries(series.values);
+  series.values.range_shown_km = rs.km;
+  series.values.range_from = rs.from.map(rangeFromWord);
   // Sentry Mate's own range estimate: the energy left divided by the consumption of the 30 days before the drive
   const estWh = d.est_wh_per_km;
   series.values.est_range_km = (series.values.energy_remaining_kwh || []).map((e) => (e == null || !estWh ? null : (e * 1000) / estWh));
@@ -151,16 +153,17 @@ export async function mount(ctx) {
       metric('Climate', d.hvac_kwh, 'energy', { explain: 'heating and cooling', why: 'Not sent by this car' }));
   };
   paintFigures();
-  // the battery strip names its range: as the car shows it, or ideal when the viewer chose ideal
-  const rangeWord = ideal ? 'ideal' : 'as the car shows';
-  const r0 = ideal ? d.start_ideal_range_km : d.start_range_km;
-  const r1 = ideal ? d.end_ideal_range_km : d.end_range_km;
+  // the battery strip names each end's range: ideal when the viewer chose it and the car gave one there, else as the
+  // car shows it
+  const end = (idealKm, carKm) => (wantIdeal && idealKm != null ? [idealKm, 'ideal'] : [carKm, 'as the car shows']);
+  const [r0, w0] = end(d.start_ideal_range_km, d.start_range_km);
+  const [r1, w1] = end(d.end_ideal_range_km, d.end_range_km);
   const stats = panel({ title: 'Figures', icon: 'stats', cls: 'stats-panel', side: live ? h('span', { class: 'faint' }, 'so far') : null, cover: 'dd.empty_states' },
     figuresEl,
     h('div', { class: 'drive-soc' },
-      h('div', null, h('b', null, format(d.start_soc_pct, 'percent')), h('span', null, `${format(r0, 'range')} ${rangeWord}`)),
+      h('div', null, h('b', null, format(d.start_soc_pct, 'percent')), h('span', null, `${format(r0, 'range')} ${w0}`)),
       h('span', { class: 'bar' }, h('i', { vars: { '--w': `${clamp(d.end_soc_pct ?? 0, 0, 100)}%` } })),
-      h('div', { class: 'r' }, h('b', null, format(d.end_soc_pct, 'percent')), h('span', null, `${format(r1, 'range')} ${rangeWord}`))),
+      h('div', { class: 'r' }, h('b', null, format(d.end_soc_pct, 'percent')), h('span', null, `${format(r1, 'range')} ${w1}`))),
     h('dl', { class: 'drive-odo', cover: 'dd.stat.odometer' },
       h('dt', null, 'Odometer'), h('dd', null, `${format(d.start_odometer_km, 'odometer')} → ${format(d.end_odometer_km, 'odometer')}`),
       h('dt', null, 'Outside'), h('dd', null, format(d.outside_avg_c, 'temperature')),
@@ -207,8 +210,8 @@ export async function mount(ctx) {
     h('section', { class: 'panel charts-panel', 'aria-label': 'Through the drive', cover: ['dd.chart.drive', 'dd.chart.drive.tooltip'] },
       h('div', { class: 'panel-head' }, h('h2', { class: 'panel-title' }, icon('signals'), 'Through the drive'),
         h('span', { class: 'row' }, steady(timeEl, (series?.t_ms || []).map((t) => formatTime(t, tz, { seconds: true }))), srcMark(series, { short: true }), h('span', { class: 'faint' }, 'Drag across a chart to zoom; double-click for the whole drive'), resetBtn,
-          csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'drive', day), series.t_ms.map((t, i) => Object.fromEntries([['t', t], ...[...fields, 'est_range_km'].map((f) => [f, series.values[f]?.[i] ?? null])])),
-            [timeColumn('Time', 't', tz), column('Speed', 'speed_kph', 'speed'), column('Power', 'power_kw', 'power'), column('Battery', 'soc_pct', 'percent'), column('Usable', 'usable_soc_pct', 'percent'), column(ideal ? 'Ideal range' : 'Range as the car shows', rk, 'range'), column('Estimated range (Sentry Mate)', 'est_range_km', 'range'), column('Energy left', 'energy_remaining_kwh', 'energy'), column('Elevation', 'elevation_m', 'length'), column('Outside', 'outside_c', 'temperature'), column('Cabin', 'cabin_c', 'temperature'), setColumn('Set left', 'setpoint_left_c'), setColumn('Set right', 'setpoint_right_c'), column('Climate', 'climate'), column('Fan step (0-10)', 'fan_level'), column('Battery heating', 'battery_heat_kw', 'power'), column('Odometer', 'odometer_km', 'odometer'), column('Latitude', 'lat'), column('Longitude', 'lon'), column('Accuracy', 'accuracy_m', 'length')]) }))),
+          csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'drive', day), series.t_ms.map((t, i) => Object.fromEntries([['t', t], ...[...fields, 'range_shown_km', 'range_from', 'est_range_km'].map((f) => [f, series.values[f]?.[i] ?? null])])),
+            [timeColumn('Time', 't', tz), column('Speed', 'speed_kph', 'speed'), column('Power', 'power_kw', 'power'), column('Battery', 'soc_pct', 'percent'), column('Usable', 'usable_soc_pct', 'percent'), column(rs.label, 'range_shown_km', 'range'), ...(wantIdeal ? [column('Range from', 'range_from')] : []), column('Estimated range (Sentry Mate)', 'est_range_km', 'range'), column('Energy left', 'energy_remaining_kwh', 'energy'), column('Elevation', 'elevation_m', 'length'), column('Outside', 'outside_c', 'temperature'), column('Cabin', 'cabin_c', 'temperature'), setColumn('Set left', 'setpoint_left_c'), setColumn('Set right', 'setpoint_right_c'), column('Climate', 'climate'), column('Fan step (0-10)', 'fan_level'), column('Battery heating', 'battery_heat_kw', 'power'), column('Odometer', 'odometer_km', 'odometer'), column('Latitude', 'lat'), column('Longitude', 'lon'), column('Accuracy', 'accuracy_m', 'length')]) }))),
       selBox, chartsHost),
     h('div', { class: 'drive-lower' }, bandsEl,
       panel({ title: 'Export the route', icon: 'download' },
@@ -301,8 +304,8 @@ export async function mount(ctx) {
     { key: 'speed', name: 'Speed', unit: unitLabel('speed'), cover: 'dd.chart.drive.speed', series: [{ label: 'Speed', data: V('speed_kph', 'speed'), color: '--c-speed', area: true }], kind: 'speed' },
     { key: 'power', name: 'Battery power', unit: 'kW', cover: 'dd.chart.drive.power', split: true, series: [{ label: 'Power', data: V('power_kw'), color: '--c-power' }], kind: 'power', key2: 'regen below 0' },
     { key: 'soc', name: 'Battery', unit: '%', cover: 'dd.chart.drive.soc', series: [{ label: 'Battery', data: V('soc_pct'), color: '--c-soc' }, { label: 'Usable', data: V('usable_soc_pct'), color: '--c-power', dash: true }], kind: 'percent', digits: 1 },
-    { key: 'range', name: ideal ? 'Ideal range' : 'Range as the car shows', unit: unitLabel('range'), cover: 'dd.chart.drive.range', kind: 'range',
-      series: [{ label: ideal ? 'Ideal' : 'Car', data: V(rk, 'range'), color: '--live' }, { label: 'Estimate', data: V('est_range_km', 'range'), color: '--warm', dash: true }],
+    { key: 'range', name: rs.label, unit: unitLabel('range'), cover: 'dd.chart.drive.range', kind: 'range',
+      series: [{ label: rs.from.includes('ideal') ? 'Ideal' : 'Car', data: V('range_shown_km', 'range'), color: '--live' }, { label: 'Estimate', data: V('est_range_km', 'range'), color: '--warm', dash: true }],
       note: estWh && known('energy_remaining_kwh') ? `The estimate is Sentry Mate's own: the energy left in the pack ÷ ${format(estWh, 'efficiency')}, the car's consumption over the 30 days before this drive.`
         : isImported(d) && !d.sources?.some((x) => x.kind === 'smo') ? 'No estimate: imported history has no energy left in the pack.' : 'No estimate: this car does not send the energy left in the pack.' },
     { key: 'elev', name: 'Elevation', unit: unitLabel('length'), cover: 'dd.chart.elevation', series: [{ label: 'Elevation', data: V('elevation_m', 'length'), color: '--c-elev', area: true }], kind: 'length' },

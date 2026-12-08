@@ -268,6 +268,7 @@ async fn battery_capacity_level_range_efficiency_and_temperatures_of_decoded_day
     // second figure)
     assert!(ef["factor"]["ideal_wh_per_km"].is_null(), "{ef}");
     assert_eq!(ef["factor"]["ideal_same_as_rated"], json!(false), "{ef}");
+    assert_eq!(ef["factor"]["has_ideal_range"], json!(false), "{ef}");
     // drives without energy are counted, their distance is left out of the energy per km
     assert!(ef["without_energy"].is_u64(), "{ef}");
     let (dkm, dkwh) = (ef["distance_km"].as_f64().unwrap(), ef["energy_kwh"].as_f64().unwrap());
@@ -296,6 +297,7 @@ async fn battery_capacity_level_range_efficiency_and_temperatures_of_decoded_day
     assert_eq!(ow["factor"]["rated_wh_per_km"], json!(140.0));
     assert!(ow["factor"]["ideal_wh_per_km"].is_null(), "no ideal range, no ratio: {ow}");
     assert_eq!(ow["factor"]["ideal_same_as_rated"], json!(false), "{ow}");
+    assert_eq!(ow["factor"]["has_ideal_range"], json!(false), "{ow}");
     assert!(ow["factor"]["as_of_ms"].is_null(), "{ow}");
     let st = ok(&mut admin, &format!("/api/v1/cars/{car}/settings")).await;
     let r = admin

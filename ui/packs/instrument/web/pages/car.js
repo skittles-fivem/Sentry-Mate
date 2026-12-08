@@ -11,7 +11,7 @@
 import * as state from '../shared/state.js';
 import { tyreView, tyresTitle } from '../shared/tyres.js';
 import { h, svg, replace, redraw, cover, cssVar, quantity, steady } from '../shared/dom.js';
-import { format, parts as unitParts, getUnits, onUnitsChange, unitLabel, convert } from '../shared/units.js';
+import { format, parts as unitParts, getUnits, onUnitsChange, unitLabel, convert, rangeSeries, rangeFromWord } from '../shared/units.js';
 import { formatTime, formatDate, formatDateTime, zoneName, buckets } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
@@ -181,8 +181,6 @@ const nowRead = (ctx) => ctx.api.get(`cars/${encodeURIComponent(ctx.car.id)}/now
 // the range series read: the ideal one beside the range the car shows when the viewer chose ideal, so a car that gives
 // no ideal range (a Model 3/Y's CAN) shows the car's own range rather than nothing
 const rangeFields = () => (getUnits().range === 'ideal' ? 'ideal_range_km,range_km' : 'range_km');
-// the range series shown: ideal when the viewer chose it and the car gives one in the period, else the car's own
-const rangeKey = (series) => (getUnits().range === 'ideal' && (series?.values?.ideal_range_km || []).some((v) => v != null) ? 'ideal_range_km' : 'range_km');
 const settingsRead = (ctx) => ctx.api.get('settings', null, { maxAgeMs: 300000 });
 const todayRead = (ctx) => {
   const dayStart = buckets(ctx.api.now() - 1, ctx.api.now(), 'day', ctx.tz)[0]?.start_ms;
@@ -880,7 +878,10 @@ export async function mount(ctx) {
     let chargesErr = null;
     const [stats, series, act, charges] = await Promise.all([reads[0].catch(() => null), reads[1], reads[2], reads[3].catch((e) => { chargesErr = e; return { items: [] }; })]);
     if (!ctx.alive()) return;
-    const rk = rangeKey(series);
+    // the range in the viewer's choice, sample by sample: ideal where the car gives it, else rated, so a period that
+    // mixes the two (a Model 3/Y's CAN gives no ideal range; an API input may) has no gaps
+    const rs = rangeSeries(series?.values);
+    const wantIdeal = getUnits().range === 'ideal';
     const row = stats?.items?.[0] || {};
     // a period with no data is not a period the car stood still: say which it was
     const rec = row.completeness?.recorded_pct;
@@ -913,7 +914,7 @@ export async function mount(ctx) {
         h('span', { class: 'faint' }, 'Updates by itself when a drive, charge or parked spell starts or ends.')),
       panel({ title: 'Summary', icon: 'stats' }, summary),
       panel({ title: 'Battery', icon: 'battery', cover: ['overview.chart.charge_level', 'overview.control.shared_crosshair', 'overview.chart.legend_toggle'],
-        side: h('span', { class: 'row' }, srcMark(series, { short: true }), csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'battery', p.preset), series.t_ms.map((t, i) => ({ t, soc: series.values.soc_pct?.[i], range: series.values[rk]?.[i], volts: series.values.pack_v?.[i], voltsLo: bucketEnd(series, 'pack_v', 'min', i), voltsHi: bucketEnd(series, 'pack_v', 'max', i), amps: series.values.pack_a?.[i], ampsLo: bucketEnd(series, 'pack_a', 'min', i), ampsHi: bucketEnd(series, 'pack_a', 'max', i), state: series.state?.[i] })), [timeColumn('Time', 't', tz), column('Battery', 'soc', 'percent'), column(rk === 'ideal_range_km' ? 'Ideal range' : 'Range as the car shows', 'range', 'range'), column('Battery voltage (mean)', 'volts', 'voltage'), column('Battery voltage lowest', 'voltsLo', 'voltage'), column('Battery voltage highest', 'voltsHi', 'voltage'), column('Battery current into the pack (mean)', 'amps', 'current'), column('Battery current lowest', 'ampsLo', 'current'), column('Battery current highest', 'ampsHi', 'current'), column('State', 'state')]) }),
+        side: h('span', { class: 'row' }, srcMark(series, { short: true }), csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'battery', p.preset), series.t_ms.map((t, i) => ({ t, soc: series.values.soc_pct?.[i], range: rs.km[i], rangeFrom: rangeFromWord(rs.from[i]), volts: series.values.pack_v?.[i], voltsLo: bucketEnd(series, 'pack_v', 'min', i), voltsHi: bucketEnd(series, 'pack_v', 'max', i), amps: series.values.pack_a?.[i], ampsLo: bucketEnd(series, 'pack_a', 'min', i), ampsHi: bucketEnd(series, 'pack_a', 'max', i), state: series.state?.[i] })), [timeColumn('Time', 't', tz), column('Battery', 'soc', 'percent'), column(rs.label, 'range', 'range'), ...(wantIdeal ? [column('Range from', 'rangeFrom')] : []), column('Battery voltage (mean)', 'volts', 'voltage'), column('Battery voltage lowest', 'voltsLo', 'voltage'), column('Battery voltage highest', 'voltsHi', 'voltage'), column('Battery current into the pack (mean)', 'amps', 'current'), column('Battery current lowest', 'ampsLo', 'current'), column('Battery current highest', 'ampsHi', 'current'), column('State', 'state')]) }),
           h('a', { class: 'panel-link', href: ctx.link('battery'), cover: 'overview.link.charge_level' }, 'Battery', icon('chev-r', 'ico--sm'))) },
       battLegend, battEl, packEl, h('p', { class: 'note' }, 'Shaded blue: asleep (the battery holds). Grey: unknown, no log; the lines break there. ', hasPack(series)
         ? 'Battery voltage and current are the pack’s own, from the car’s logs (its battery management system): the current is positive into the pack (charging, regenerating) and negative out of it (driving), and none is sent while the car sleeps. Each line is the mean of its stretch of time; the band behind it reaches from that stretch’s lowest to its highest, and the chips give the period’s lowest and highest.'
@@ -929,7 +930,7 @@ export async function mount(ctx) {
 
     await loadUPlot();
     if (!ctx.alive()) return;
-    batteryChart(battEl, packEl, battLegend, series, rk, from, to);
+    batteryChart(battEl, packEl, battLegend, series, rs, from, to);
     await chargingChart(chgEl, supEl, chgLegend, curveNote, chargesIn(charges.items, from, to), from, to, chargesErr);
     });
   }
@@ -988,12 +989,12 @@ export async function mount(ctx) {
   // 720 s or less) has no `.min` or `.max`, and its one value is its lowest and highest, so its mean stands in
   const bucketEnd = (series, f, end, i) => series.values[`${f}.${end}`]?.[i] ?? series.values[f]?.[i] ?? null;
   // the battery's level and range above, the pack's own voltage and current under them on the same time axis
-  function batteryChart(el, packEl, legendHost, series, rk, from, to) {
+  function batteryChart(el, packEl, legendHost, series, rs, from, to) {
     const xs = series.t_ms.map((t) => t / 1000);
     // asleep is not unknown: the battery holds while the car sleeps, so its line goes on through asleep
     // buckets; it breaks only where nothing is known
     const carry = (a) => { let last = null; return (a || []).map((v, i) => { if (v != null) { last = v; return v; } return series.state?.[i] === 'asleep' ? last : (last = null); }); };
-    const soc = carry(series.values.soc_pct), rangeKm = carry(series.values[rk]);
+    const soc = carry(series.values.soc_pct), rangeKm = carry(rs.km);
     const range = rangeKm.map((v) => (v == null ? null : convert(v, 'range')));
     // the pack's voltage and current (the BMS on the CAN bus: only the car's logs have them), the current positive into
     // the pack (charging, regenerating) and negative out of it (driving), as the Now's; never carried through sleep,
@@ -1016,7 +1017,7 @@ export async function mount(ctx) {
     if (!pack) delete plots.pack;
     const entries = [
       { key: 'soc', label: 'Battery', color: '--c-soc', plot: 'batt', index: 1, idle: s0 != null ? `${pct(s0)} – ${pct(s1)}` : 'no data' },
-      { key: 'range', label: rk === 'ideal_range_km' ? 'Ideal range' : 'Range as the car shows', color: '--live', plot: 'batt', index: 2, idle: r0 != null ? `${formatNumber(r0, { maximumFractionDigits: 0 })} – ${formatNumber(r1, { maximumFractionDigits: 0 })} ${unitLabel('range')}` : 'no data' },
+      { key: 'range', label: rs.label, color: '--live', plot: 'batt', index: 2, idle: r0 != null ? `${formatNumber(r0, { maximumFractionDigits: 0 })} – ${formatNumber(r1, { maximumFractionDigits: 0 })} ${unitLabel('range')}` : 'no data' },
       ...(pack ? [
         { key: 'pack_v', label: 'Battery voltage', color: '--c-power', plot: 'pack', index: 1, idle: spanLH(v0, v1, 'voltage') },
         { key: 'pack_a', label: 'Battery current', color: '--c-charge', plot: 'pack', index: 2, idle: spanLH(a0, a1, 'current') },

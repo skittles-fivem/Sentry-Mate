@@ -205,6 +205,28 @@ test('the range hint says "as the car shows" is the rated range and sends a car 
   // the same words whichever range is chosen
   U.setUnits({ range: 'ideal' });
   assert.equal(U.rangeHint(), hint);
+  assert.doesNotMatch(hint, /same figure for both, so the choice changes nothing/);
+});
+
+test('a range series in ideal takes the rated range sample by sample where the car gives no ideal one, and says so', () => {
+  const values = { range_km: [300, 299, null, 297, 296], ideal_range_km: [330, null, null, 327, null] };
+  // rated chosen: the range as the car shows, whatever ideal there is
+  let s = U.rangeSeries(values);
+  assert.deepEqual(s.km, [300, 299, null, 297, 296]);
+  assert.equal(s.label, 'Range as the car shows');
+  U.setUnits({ range: 'ideal' });
+  // mixed history: no gap where a sample has no ideal range, and the name says rated stands in
+  s = U.rangeSeries(values);
+  assert.deepEqual(s.km, [330, 299, null, 327, 296]);
+  assert.deepEqual(s.from, ['ideal', 'rated', null, 'ideal', 'rated']);
+  assert.equal(s.label, 'Ideal range (rated where the car gives none)');
+  assert.equal(U.rangeFromWord('rated'), 'Rated range (the car gave no ideal range)');
+  assert.equal(U.rangeFromWord(null), null);
+  // ideal throughout, and none at all (a Model 3/Y's CAN)
+  assert.equal(U.rangeSeries({ range_km: [1, 2], ideal_range_km: [3, 4] }).label, 'Ideal range');
+  s = U.rangeSeries({ range_km: [300, 299] });
+  assert.deepEqual(s.km, [300, 299]);
+  assert.equal(s.label, 'Range as the car shows');
 });
 
 test('a byte size that rounds up to 1,000 steps to the next unit, and 10 and more has no decimal', () => {

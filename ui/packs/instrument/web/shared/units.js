@@ -314,7 +314,40 @@ export const rangeLabel = () => (units.range === 'ideal' ? t('Ideal range') : t(
  * Model 3 or Y screen shows, and a Model S or X screen too unless its range display is set to Typical, a setting that
  * Sentry Mate does not get (it is not on the CAN bus), so that car's person is told to choose Ideal.
  */
-export const rangeHint = () => t('As the car shows is the rated range: what a Model 3 or Y screen shows, and a Model S or X screen too unless it is set to Typical. Sentry Mate cannot read that setting, so if your car shows Typical, choose Ideal. A Model 3 or Y gives the same figure for both, so the choice changes nothing there.');
+export const rangeHint = () => t('As the car shows is the rated range: what a Model 3 or Y screen shows, and a Model S or X screen too unless it is set to Typical. Sentry Mate cannot read that setting, so if your car shows Typical, choose Ideal. A Model 3 or Y gives no ideal range of its own (or, through the Tesla API, the same figure for both), so where it has none the rated range is shown, named as that.');
+
+/**
+ * A range series in the person's choice, sample by sample: with ideal chosen, each sample's ideal range where it has one
+ * and its rated range (as the car shows it) where it has none, so history that mixes both (a Model 3/Y's CAN gives no
+ * ideal range; an API input may) never has gaps. `values` is a series answer's `values`, with `ideal_range_km` beside
+ * `range_km` when ideal is chosen. Gives `km` (the values), `from` ('ideal', 'rated' or null, per sample) and `label`,
+ * which names what is shown: 'Ideal range', 'Range as the car shows', or ideal with rated where the car gave none.
+ */
+export function rangeSeries(values) {
+  const rated = values?.range_km || [];
+  const ideal = units.range === 'ideal' ? values?.ideal_range_km || [] : [];
+  const km = [], from = [];
+  let nIdeal = 0, nRated = 0;
+  for (let i = 0; i < Math.max(rated.length, ideal.length); i++) {
+    if (ideal[i] != null) { km.push(ideal[i]); from.push('ideal'); nIdeal++; }
+    else if (rated[i] != null) { km.push(rated[i]); from.push('rated'); nRated++; }
+    else { km.push(null); from.push(null); }
+  }
+  return { km, from, label: rangeSeriesLabel(nIdeal > 0, nRated > 0) };
+}
+
+/**
+ * The name of a range series in the person's choice that has ideal values (`ideal`) and rated ones (`rated`): with
+ * rated chosen, or no ideal value at all, 'Range as the car shows'; else 'Ideal range', with rated where the car gave
+ * no ideal range when some values are rated.
+ */
+export function rangeSeriesLabel(ideal, rated) {
+  if (units.range !== 'ideal' || !ideal) return t('Range as the car shows');
+  return rated ? t('Ideal range (rated where the car gives none)') : t('Ideal range');
+}
+
+/** Where a value of a [`rangeSeries`] came from, in words (for a CSV column beside it). */
+export const rangeFromWord = (from) => (from === 'ideal' ? t('Ideal range') : from === 'rated' ? t('Rated range (the car gave no ideal range)') : null);
 
 /**
  * The field to read for a range in the person's choice: 'range_km' -> 'ideal_range_km' when ideal is

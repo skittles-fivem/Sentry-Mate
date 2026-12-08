@@ -402,3 +402,50 @@ fn a_car_giving_one_figure_for_rated_and_ideal_range_has_one_energy_factor() {
         assert_eq!((f["rated_wh_per_km"].as_f64(), f["ideal_wh_per_km"].as_f64()), (Some(150.0), Some(150.0)), "{f}");
     });
 }
+
+#[test]
+fn whether_a_car_gives_ideal_range_comes_from_its_readings_not_from_its_ideal_factor() {
+    rt().block_on(async {
+        let k = kit();
+        let e = &k.engine;
+        let write = |d: u64, ideal: Option<f64>| {
+            let day = DAY0 + d * DAY;
+            let samples: Vec<model::Sample> = (0..30u64)
+                .map(|i| model::Sample {
+                    t_ms: day + 10 * H + i * 10_000,
+                    energy_remaining_kwh: Some(50.0),
+                    range_km: Some(300.0),
+                    ideal_range_km: ideal,
+                    ..model::Sample::default()
+                })
+                .collect();
+            k.db.write_points(k.car, Source::Teslamate, day, day + DAY, &samples).unwrap();
+        };
+        let period = Period::new(Some(DAY0), Some(DAY0 + DAYS * DAY));
+        let factor = || query::battery::efficiency(e, k.car, &period, None, None, DAY0 + 20 * DAY).unwrap().body.factor;
+        // rated range alone (a Model 3/Y's CAN): a rated factor, no ideal one, and the car gives no ideal range
+        for d in 0..3 {
+            write(d, None);
+        }
+        let f = factor();
+        assert!(f["rated_wh_per_km"].is_number(), "{f}");
+        assert!(f["ideal_wh_per_km"].is_null(), "{f}");
+        assert_eq!(f["has_ideal_range"], false, "{f}");
+        // an ideal range whose ratio to the rated one no car can have: no ideal factor, but the car does give ideal
+        // range, so a page does not say it gives none
+        for d in 3..5 {
+            write(d, Some(150.0));
+        }
+        let f = factor();
+        assert!(f["ideal_wh_per_km"].is_null(), "{f}");
+        assert_eq!(f["ideal_same_as_rated"], false, "{f}");
+        assert_eq!(f["has_ideal_range"], true, "{f}");
+        // and with the owner's typed factor too
+        let version = query::fleet::car_settings(e, k.car).unwrap().body.version;
+        let body = serde_json::json!({ "version": version, "efficiency_wh_per_km_override": 150.0 });
+        query::fleet::patch_settings(e, k.car, body.as_object().unwrap()).unwrap();
+        let f = factor();
+        assert_eq!(f["source"], "owner", "{f}");
+        assert_eq!(f["has_ideal_range"], true, "{f}");
+    });
+}

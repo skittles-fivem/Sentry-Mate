@@ -148,6 +148,7 @@ class Battery(ServerCase):
         # a Model 3 gives one figure for rated and ideal range; the other cars of this dataset give two
         self.assertIs(d["factor"]["ideal_same_as_rated"], True)
         self.assertEqual(d["factor"]["ideal_wh_per_km"], d["factor"]["rated_wh_per_km"])
+        self.assertIs(d["factor"]["has_ideal_range"], True)
         for other in ("c1", "c3"):
             f = self.c.get(f"/api/v1/cars/{other}/efficiency")["factor"]
             self.assertIs(f["ideal_same_as_rated"], False, other)

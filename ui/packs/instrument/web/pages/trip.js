@@ -8,7 +8,7 @@
 
 import * as state from '../shared/state.js';
 import { h, replace, cssVar, steady, cover } from '../shared/dom.js';
-import { format, formatMoney, convert, unitLabel, getUnits, rangeLabel } from '../shared/units.js';
+import { format, formatMoney, convert, unitLabel, getUnits, rangeSeries, rangeFromWord } from '../shared/units.js';
 import { formatTime, formatDate, formatDuration, formatDateRange, zoneName, dayKey, addDays, dayRange, startOf, DAY } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
@@ -56,10 +56,9 @@ export async function mount(ctx) {
   const { car, tz } = ctx;
   const cid = car.id;
   const now = ctx.api.now();
-  // the range: ideal when the viewer chose it and the car gives one in the window, else the range the car shows (a
-  // Model 3/Y's CAN gives no ideal range); both are read when ideal is chosen, and `rk` is settled once they are in
+  // the range: both are read when the viewer chose ideal, and each sample shows its ideal range where the car gives one
+  // and its rated range where it gives none (a Model 3/Y's CAN), so a window that mixes the two has no gaps
   const wantIdeal = getUnits().range === 'ideal';
-  let rk = 'range_km';
   const vsId = ctx.query.vs && ctx.query.vs !== cid ? String(ctx.query.vs) : null;
 
   /* ---------- the window: the shared period; "all" starts at this car's first drive or charge */
@@ -102,8 +101,8 @@ export async function mount(ctx) {
     }
   } catch (e) { ctx.fail(e); return; }
   if (!ctx.alive()) return;
-  if (wantIdeal && (series?.values?.ideal_range_km || []).some((v) => v != null)) rk = 'ideal_range_km';
-  const seriesRangeLabel = rk === 'ideal_range_km' ? 'Ideal range' : 'Range as the car shows';
+  const rs = rangeSeries(series?.values);
+  const seriesRangeLabel = rs.label;
 
   const nDrives = trip.drives?.length ?? 0;
   const nCharges = trip.charges?.length ?? 0;
@@ -273,8 +272,8 @@ export async function mount(ctx) {
   const elevVal = h('span', { class: 'val' });
   const chartTime = h('span', { class: 'chart-time' });
   const seriesCsv = () => downloadCsv(csvFilename(car.name, 'trip', dayKey(from, tz), 'battery-elevation'),
-    (series?.t_ms || []).map((t, i) => ({ t, state: series.state?.[i] ?? null, soc: series.values.soc_pct?.[i] ?? null, range: series.values[rk]?.[i] ?? null, elev: series.values.elevation_m?.[i] ?? null })),
-    [timeColumn('Time', 't', tz), column('State', 'state'), column('Battery', 'soc', 'percent'), column(seriesRangeLabel, 'range', 'range'), column('Elevation', 'elev', 'length')]);
+    (series?.t_ms || []).map((t, i) => ({ t, state: series.state?.[i] ?? null, soc: series.values.soc_pct?.[i] ?? null, range: rs.km[i] ?? null, rangeFrom: rangeFromWord(rs.from[i]), elev: series.values.elevation_m?.[i] ?? null })),
+    [timeColumn('Time', 't', tz), column('State', 'state'), column('Battery', 'soc', 'percent'), column(seriesRangeLabel, 'range', 'range'), ...(wantIdeal ? [column('Range from', 'rangeFrom')] : []), column('Elevation', 'elev', 'length')]);
   const chartsPanel = h('section', { class: 'panel trip-charts', 'aria-label': 'Battery and elevation', cover: 'trip.control.zoom' },
     h('div', { class: 'panel-head' }, h('h2', { class: 'panel-title' }, icon('battery'), 'Battery and elevation'),
       h('span', { class: 'row', title: series ? srcText(series) || null : null }, steady(chartTime, (series?.t_ms || []).map((v) => `${formatDate(v, tz, { year: false })}, ${formatTime(v, tz)}`)), h('span', { class: 'faint' }, 'Drag across a chart to make that span the trip'), csvButton({ onClick: seriesCsv }))),
@@ -308,7 +307,7 @@ export async function mount(ctx) {
         render: (d) => h('span', { class: 'cell-text cell-num', title: `${hm(d.duration_ms)} (hours:minutes), ${formatTime(d.start_ms, tz)} to ${d.end_ms ? formatTime(d.end_ms, tz) : 'now'}` },
           h('span', { class: 'main' }, formatDuration(d.duration_ms))) },
       { key: 'distance', label: 'Distance', num: true, sort: 'distance', cover: 'trip.drives.distance', csv: column('Distance', 'distance_km', 'distance'), render: (d) => format(d.distance_km, 'distance') },
-      { key: 'soc', label: 'Battery', num: true, cover: ['trip.drives.soc_start', 'trip.drives.soc_end'], title: `Battery at the start → at the end, with the ${rangeLabel().toLowerCase()} below`,
+      { key: 'soc', label: 'Battery', num: true, cover: ['trip.drives.soc_start', 'trip.drives.soc_end'], title: 'Battery at the start → at the end, with the range as the car shows it (rated) below',
         render: (d) => socCell(d.start_soc_pct, d.end_soc_pct, d.start_range_km, d.end_range_km) },
       { key: 'wh', label: 'Consumption', num: true, sort: 'wh_per_km', cover: 'trip.drives.consumption', csv: column('Consumption', 'wh_per_km', 'efficiency'), render: consumptionCell },
     ],
@@ -330,14 +329,14 @@ export async function mount(ctx) {
       { key: 'duration', label: 'Charging', num: true, sort: 'duration', cover: 'trip.charges.duration', csv: (c) => (c.charging_ms == null ? null : Math.round(c.charging_ms / 60000)),
         render: (c) => h('span', { class: 'nowrap', title: `Time actually charging; waiting while plugged in is left out${c.plugged_ms != null ? `. Plugged in ${formatDuration(c.plugged_ms)}` : ''}` }, formatDuration(c.charging_ms)) },
       { key: 'cost', label: 'Cost', num: true, sort: 'cost', cover: ['trip.charges.cost', 'trip.charges.link.cost'], csv: (c) => (c.cost ? `${c.cost.amount} ${c.cost.currency}` : ''), render: (c) => costCell(c, cid, admin) },
-      { key: 'added', label: 'Added', num: true, sort: 'energy', cover: ['trip.charges.energy_added', 'trip.charges.range_added'], title: `Energy into the pack, then the ${rangeLabel().toLowerCase()} it added`, csv: column('Energy added', 'energy_added_kwh', 'energy'),
+      { key: 'added', label: 'Added', num: true, sort: 'energy', cover: ['trip.charges.energy_added', 'trip.charges.range_added'], title: 'Energy into the pack, then the range as the car shows it (rated) that it added', csv: column('Energy added', 'energy_added_kwh', 'energy'),
         render: (c) => h('span', { class: 'cell-text cell-num' }, h('span', { class: 'main' }, format(c.energy_added_kwh, 'energy')), c.range_added_km != null ? h('span', { class: 'sub' }, `+${format(c.range_added_km, 'range')}`) : null) },
       { key: 'grid', label: 'From grid', num: true, cover: 'trip.charges.energy_used', title: 'Energy drawn, losses included (AC only)', csv: column('Energy from grid', 'energy_grid_kwh', 'energy'),
         render: (c) => (c.energy_grid_kwh != null ? format(c.energy_grid_kwh, 'energy') : h('span', { class: 'cell-text cell-num', title: c.kind === 'dc' ? 'A fast charger’s grid side is not measured.' : 'No meter reading for this charge.' },
           h('span', { class: 'main faint' }, '—'), h('span', { class: 'sub' }, c.kind === 'dc' ? 'DC: not metered' : 'no reading'))) },
       { key: 'power', label: 'Avg power', num: true, cover: 'trip.charges.power_avg', title: 'While charging, waiting time left out; the peak in each value’s title', csv: column('Average power', 'power_avg_kw', 'power'),
         render: (c) => h('span', { class: 'nowrap', title: c.power_max_kw != null ? `Peak ${format(c.power_max_kw, 'power')}` : null }, format(c.power_avg_kw, 'power')) },
-      { key: 'soc', label: 'Battery', num: true, sort: 'end_soc', cover: ['trip.charges.soc_start', 'trip.charges.soc_end'], title: `Battery at the start → at the end, with the ${rangeLabel().toLowerCase()} below (sorts by the end)`,
+      { key: 'soc', label: 'Battery', num: true, sort: 'end_soc', cover: ['trip.charges.soc_start', 'trip.charges.soc_end'], title: 'Battery at the start → at the end, with the range as the car shows it (rated) below (sorts by the end)',
         render: (c) => socCell(c.start_soc_pct, c.end_soc_pct, c.start_range_km, c.end_range_km) },
     ],
     empty: () => emptyState({ icon: 'bolt', title: 'No charge in this window', text: 'Charges belong to the window by their start. A charge that began before the window is on the trip before it.' }),
@@ -456,7 +455,7 @@ export async function mount(ctx) {
   // through asleep buckets; they break only where nothing is known
   const carry = (a) => { let last = null; return (a || []).map((v, i) => { if (v != null) { last = v; return v; } return series.state?.[i] === 'asleep' ? last : (last = null); }); };
   const soc = carry(series.values.soc_pct);
-  const range = carry(series.values[rk]).map((v) => (v == null ? null : convert(v, 'range')));
+  const range = carry(rs.km).map((v) => (v == null ? null : convert(v, 'range')));
   const elev = carry(series.values.elevation_m).map((v) => (v == null ? null : convert(v, 'length')));
   const known = (a) => a.some((v) => v != null);
   if (!known(elev)) elevEl.append(h('p', { class: 'chart-empty' }, 'This car sent no elevation in this window.'));
@@ -485,7 +484,7 @@ export async function mount(ctx) {
   const onCursor = (i) => {
     if (i == null) { idle(); hoverAt(null); return; }
     chartTime.textContent = `${formatDate(series.t_ms[i], tz, { year: false })}, ${formatTime(series.t_ms[i], tz)}`;
-    battVal.textContent = `${pct(series.values.soc_pct?.[i])} · ${format(series.values[rk]?.[i], 'range')}${series.state?.[i] === 'asleep' ? ' (asleep)' : series.state?.[i] === 'unknown' ? ' (unknown)' : ''}`;
+    battVal.textContent = `${pct(series.values.soc_pct?.[i])} · ${format(rs.km[i], 'range')}${series.state?.[i] === 'asleep' ? ' (asleep)' : series.state?.[i] === 'unknown' ? ' (unknown)' : ''}`;
     elevVal.textContent = format(series.values.elevation_m?.[i], 'length');
     hoverAt(i);
   };

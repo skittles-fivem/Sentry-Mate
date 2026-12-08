@@ -208,8 +208,9 @@ export async function mount(ctx) {
     // not two equal ones
     const same = f.ideal_same_as_rated === true;
     // a car with no ideal range (a Model 3/Y's CAN gives none): the rated row alone, and a viewer who chose ideal reads
-    // the rated figure, named as that, not a blank
-    const noIdeal = !same && f.ideal_wh_per_km == null && f.rated_wh_per_km != null;
+    // the rated figure, named as that, not a blank. Said by the server from the car's own readings (`has_ideal_range`),
+    // never from a blank ideal factor: one the car cannot have is left out too, and that car does give ideal range
+    const noIdeal = !same && f.has_ideal_range === false && f.rated_wh_per_km != null;
     const word = noIdeal ? 'rated' : rangeWord;
     const mine = word === 'ideal' ? f.ideal_wh_per_km : f.rated_wh_per_km;
     const rated = { kind: 'Rated', value: f.rated_wh_per_km, readings: owner ? null : f.readings, source: owner ? 'typed by the owner' : 'energy and rated range read in the same second', cover: ['ef.table.derived_rated'], vc: 'ef.rated.col.efficiency', cc: 'ef.rated.col.count' };
@@ -240,8 +241,12 @@ export async function mount(ctx) {
     const lo = convert(g.temp_c, 'temperature'), hi = convert(g.temp_to_c ?? g.temp_c + toMetric(opt.tgW, 'temperature_delta'), 'temperature');
     return `${formatNumber(lo, { maximumFractionDigits: 0 })} to ${formatNumber(hi, { maximumFractionDigits: 0 })} ${unitLabel('temperature')}`;
   }
+  // the range the "Of … range" figures are of: ideal when the viewer chose it and the car has an ideal factor, else
+  // rated (the server's `range_efficiency_pct` and the rated factor are both of rated range)
+  // (a function declaration: it is hoisted, and the page paints before the code under `return` has run)
+  function effWord(f) { return rangeWord === 'ideal' && f?.ideal_wh_per_km ? 'ideal' : 'rated'; }
   function rangeEff(g, f) {
-    const fac = rangeWord === 'ideal' ? f?.ideal_wh_per_km : f?.rated_wh_per_km;
+    const fac = effWord(f) === 'ideal' ? f.ideal_wh_per_km : f?.rated_wh_per_km;
     if (fac && g.wh_per_km) return (fac / g.wh_per_km) * 100;
     return g.range_efficiency_pct ?? null;
   }
@@ -250,6 +255,8 @@ export async function mount(ctx) {
     const groups = d.by_temperature || [];
     const maxWh = Math.max(1, ...groups.map((g) => g.wh_per_km || 0));
     const nt = d.no_temperature || { drives: 0, distance_km: 0 };
+    const word = effWord(d.factor);
+    const wordNote = word !== rangeWord ? ' Your preference is ideal range; there is no ideal energy factor for this car, so these are of rated range.' : '';
     const t = dataTable(ctx, {
       title: 'By outside temperature', icon: 'thermo', cls: 'ef-bytemp-tbl', cover: 'ef.table.temperature',
       label: 'Consumption by outside temperature',
@@ -262,7 +269,7 @@ export async function mount(ctx) {
           render: (g) => h('button', { class: ['btn', 'btn--sm', 'btn--ghost', opt.group === g.temp_c && 'is-on'], type: 'button', 'aria-pressed': String(opt.group === g.temp_c), onclick: () => openGroup(g, d) }, n0(g.drives), icon('chev-r', 'ico--sm')) },
         { key: 'wh', label: 'Consumption', num: true, sort: true, value: (g) => g.wh_per_km, cover: 'ef.temp.col.consumption', title: 'Pack energy over distance, driving only',
           render: (g) => h('span', { class: 'ef-whcell' }, h('span', { class: 'bar', 'aria-hidden': 'true', vars: { '--w': `${((g.wh_per_km || 0) / maxWh) * 100}%` } }, h('i')), format(g.wh_per_km, 'efficiency')) },
-        { key: 'eff', label: `Of ${rangeWord} range`, num: true, sort: true, value: (g) => rangeEff(g, d.factor), cover: 'ef.temp.col.efficiency', title: `Distance driven as a share of the ${rangeWord} range used. 100 % matches the car’s estimate.`,
+        { key: 'eff', label: `Of ${word} range`, num: true, sort: true, value: (g) => rangeEff(g, d.factor), cover: 'ef.temp.col.efficiency', title: `Distance driven as a share of the ${word} range used. 100 % matches the car’s estimate.`,
           render: (g) => { const v = rangeEff(g, d.factor); return h('span', { class: ['ef-eff', v == null ? null : v < 65 ? 'is-low' : v < 99 ? 'is-mid' : 'is-ok'] }, pct(v)); } },
         { key: 'dist', label: 'Distance', num: true, sort: true, value: (g) => g.distance_km, cover: 'ef.temp.col.distance', render: (g) => format(g.distance_km, 'distance') },
         { key: 'speed', label: 'Average speed', num: true, sort: true, value: (g) => g.avg_kph, cover: 'ef.temp.col.speed', title: 'Distance over driving time, stops in traffic included', render: (g) => format(g.avg_kph, 'speed') },
@@ -272,13 +279,13 @@ export async function mount(ctx) {
         { label: `To (${unitLabel('temperature')})`, value: (g) => round1(convert(g.temp_to_c, 'temperature')) },
         { label: 'Drives', value: (g) => g.drives },
         { label: `Consumption (${unitLabel('efficiency')})`, value: (g) => round1(g.wh_per_km == null ? null : convert(g.wh_per_km, 'efficiency')) },
-        { label: `Of ${rangeWord} range (%)`, value: (g) => round1(rangeEff(g, d.factor)) },
+        { label: `Of ${word} range (%)`, value: (g) => round1(rangeEff(g, d.factor)) },
         { label: `Distance (${unitLabel('distance')})`, value: (g) => round1(g.distance_km == null ? null : convert(g.distance_km, 'distance')) },
         { label: 'Energy (kWh)', value: (g) => g.energy_kwh },
         { label: `Average speed (${unitLabel('speed')})`, value: (g) => round1(g.avg_kph == null ? null : convert(g.avg_kph, 'speed')) },
       ] },
       empty: () => emptyState({ icon: 'thermo', title: 'No drives to group', text: d.drives ? 'None of the drives has an outside temperature.' : `No drive of at least ${format(toMetric(opt.minD, 'distance'), 'distance')} started in this period. Pick a longer period or a shorter shortest drive.` }),
-      note: `Each drive goes in the group of its average outside temperature, in ${opt.tgW} ${unitLabel('temperature')} steps. “Of ${rangeWord} range” is the distance driven for each ${unitLabel('range')} of range used: under 100 % the car used more range than it drove. Drives button: the drives behind a group.`,
+      note: `Each drive goes in the group of its average outside temperature, in ${opt.tgW} ${unitLabel('temperature')} steps. “Of ${word} range” is the distance driven for each ${unitLabel('range')} of range used: under 100 % the car used more range than it drove.${wordNote} Drives button: the drives behind a group.`,
     });
     replace(byTempSlot, t.el,
       nt.drives ? h('p', { class: 'note ef-nt' }, icon('info', 'ico--sm'), ` ${n0(nt.drives)} ${nt.drives === 1 ? 'drive' : 'drives'} (${format(nt.distance_km, 'distance')}) had no outside temperature and are counted in the figures above but in no group.`) : null);

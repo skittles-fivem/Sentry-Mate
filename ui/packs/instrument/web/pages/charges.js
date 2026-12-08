@@ -11,7 +11,7 @@
 import * as state from '../shared/state.js';
 import { h, replace, setVars, cssVar, cover } from '../shared/dom.js';
 import { downloadCsv, csvFilename, column } from '../shared/csv.js';
-import { format, formatMoney, formatMoneyList, unitLabel, rangeLabel } from '../shared/units.js';
+import { format, formatMoney, formatMoneyList, unitLabel } from '../shared/units.js';
 import { formatTime, formatDate, formatDuration, buckets, bucketKey, shownZone } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
@@ -371,7 +371,7 @@ export async function mount(ctx) {
       // a narrow table has no Type column: the pill goes under the time
       h('span', { class: 'sub dur-kind' }, kindCell(c))),
       csv: (c) => (c.charging_ms == null ? null : Math.round(c.charging_ms / 60000)) },
-    { key: 'added', label: 'Added', num: true, sort: 'energy', cover: ['charges.table.energy_added', 'charges.table.range_added', 'charges.table.charge_rate'], title: `Energy into the pack, then the ${rangeLabel().toLowerCase()} it added`, render: (c) => h('span', { class: 'cell-text cell-num', title: c.range_per_hour_km != null ? `${format(c.range_per_hour_km, 'range_rate')} while charging` : null },
+    { key: 'added', label: 'Added', num: true, sort: 'energy', cover: ['charges.table.energy_added', 'charges.table.range_added', 'charges.table.charge_rate'], title: 'Energy into the pack, then the range as the car shows it (rated) that it added', render: (c) => h('span', { class: 'cell-text cell-num', title: c.range_per_hour_km != null ? `${format(c.range_per_hour_km, 'range_rate')} while charging` : null },
       h('span', { class: 'main', title: c.energy_note }, format(c.energy_added_kwh, 'energy')), c.range_added_km != null ? h('span', { class: 'sub added-range' }, `+${format(c.range_added_km, 'range')}`) : null,
       // a narrow table has no Battery column: the levels take the range's line
       h('span', { class: 'sub added-soc' }, `${pct(c.start_soc_pct)} → ${pct(c.end_soc_pct)}`)),
