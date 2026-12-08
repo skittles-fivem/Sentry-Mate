@@ -907,9 +907,9 @@ pub fn drop_false_zeros(s: &mut Sample) {
 }
 
 /// The ideal range over the rated range a car can have: the ideal range is the rated one or up to about half again
-/// (most builds name the same figure for both). On some builds and firmwares the frame's ideal range is not one at
-/// all (about two and a half times the rated range, seen on a Model Y), so the ideal range is kept only beside a rated
-/// range it can go with: [`ideal_range`].
+/// (most builds name the same figure for both). A frame's ideal range may not be one at all, so the ideal range is
+/// kept only beside a rated range it can go with: [`ideal_range`]. (The Model 3/Y set's `UI_idealRange`, about two
+/// and a half times the rated range on a Model Y and a wrapping counter on the cars checked, is not read at all.)
 pub const IDEAL_OVER_RATED: std::ops::RangeInclusive<f64> = 0.8..=1.5;
 
 /// The ideal range (km), when it can be one beside the rated range ([`IDEAL_OVER_RATED`]; within 15 km of it while
@@ -1345,11 +1345,12 @@ mod tests {
 
     #[test]
     fn an_ideal_range_that_cannot_go_with_the_rated_range_is_left_out() {
+        // (the legacy Model S/X set's 0x338: the only CAN ideal range read)
         let ideal = |rated_mi: f64, ideal_mi: f64| {
-            let mut b = SampleBuilder::new(dbc::Profile::Tesla3Y, SampleParams::default());
+            let mut b = SampleBuilder::new(dbc::Profile::TeslaSxLegacy, SampleParams::default());
             for t in [0.5, 1.5] {
-                b.value(at(t), "UI_Range", rated_mi);
-                b.value(at(t), "UI_idealRange", ideal_mi);
+                b.value(at(t), "RatedRange338", rated_mi);
+                b.value(at(t), "IdealRange338", ideal_mi);
             }
             let (s, _) = b.finish();
             (s[0].range_km, s[0].ideal_range_km)
@@ -1364,6 +1365,27 @@ mod tests {
         // both short: kept while within 15 km
         assert!(ideal(6.0, 9.0).1.is_some());
         assert_eq!(ideal_range(Some(300.0), None), None, "nothing to hold it against");
+    }
+
+    /// A Model 3/Y's `UI_idealRange` (0x33A) is a counter that wraps round, not a range: read, it gave an ideal range
+    /// that passed the guard against the rated range (244 mi beside 200 here, made-up figures) and the Overview
+    /// showed it. It is not read: a Model 3/Y's CAN gives no ideal range, however it sits beside the rated one.
+    #[test]
+    fn the_model_3_y_ideal_range_counter_is_not_read() {
+        for counter in [244.0, 212.0, 200.0, 1023.0, 0.0] {
+            let mut b = SampleBuilder::new(dbc::Profile::Tesla3Y, SampleParams::default());
+            for t in [0.5, 1.5, 2.5] {
+                b.value(at(t), "UI_Range", 200.0);
+                b.value(at(t), "UI_idealRange", counter);
+            }
+            let (s, _) = b.finish();
+            for x in &s {
+                assert!(x.range_km.is_some(), "the rated range is read");
+                assert_eq!(x.ideal_range_km, None, "UI_idealRange {counter}");
+            }
+        }
+        // the live view does not ask for it either: 0x33A is streamed for the rated range and the screen's %
+        assert!(live_message_ids(dbc::Profile::Tesla3Y).iter().any(|(id, _)| *id == 0x33A));
     }
 
     #[test]

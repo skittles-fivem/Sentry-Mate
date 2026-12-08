@@ -850,9 +850,9 @@ pub const FACTOR_WH_PER_KM: std::ops::RangeInclusive<f64> = 93.2..=279.6;
 /// the ideal range is the rated one or up to about half again. A day outside is left out of the ideal factor.
 pub const RATED_OVER_IDEAL: std::ops::RangeInclusive<f64> = 0.65..=1.25;
 
-/// How far the rated over ideal range may be from 1 for the car to count as giving one figure for both (a Model 3 or Y
-/// sends the same value for `UI_Range` and `UI_idealRange`): the median of the sample days' means, and the days that
-/// hold [`IDEAL_SAME_SHARE`] of the paired readings, are within this of 1.
+/// How far the rated over ideal range may be from 1 for the car to count as giving one figure for both (an API input
+/// may give a Model 3 or Y the same figure for both; its CAN gives no ideal range): the median of the sample days'
+/// means, and the days that hold [`IDEAL_SAME_SHARE`] of the paired readings, are within this of 1.
 pub const IDEAL_SAME_TOLERANCE: f64 = 0.002;
 
 /// The share of the paired readings (by day, each day weighing as many as it has) that must be within

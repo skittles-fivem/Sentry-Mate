@@ -311,6 +311,19 @@ against the car's other readings. An end below the start by up to a km (an odome
 before. Proof:
 `an_end_odometer_below_the_drives_own_start_gives_way_to_its_last_true_reading`, `a_start_odometer_above_the_drives_own_readings_gives_way_to_its_first_true_reading`, `a_stray_reading_in_between_is_never_taken_for_a_drives_wrong_end`.
 
+<a id="rules-10"></a>
+### rules-10: a Model 3 or Y's ideal range is not read from CAN
+
+The Model 3/Y DBC names a signal of 0x33A `UI_idealRange`, beside the rated range (`UI_Range`). On the cars checked
+it is no range at all but a counter that counts up and wraps round, whatever the pack does; at times it sits close
+enough to the rated range to pass the rules-7 check (0.8 to 1.5 times it), and the Overview then showed it as the
+ideal range (about 393 km beside a smaller rated range). It is no longer read: a Model 3/Y's samples, drives and
+charges keep no ideal range from its CAN logs, and its Now, the Overview, MQTT's `range_ideal` and the Stream Deck's
+ideal range show none (an API input's ideal range, the Tesla API's, TeslaMate's or TeslaFi's, still shows; the
+Stream Deck falls back on the rated range). With no ideal range the Efficiency page has no ideal energy factor for
+such a car. A Now kept from before drops the ideal range it held at the car's next rated range. The legacy Model S/X
+set's ideal range (0x338) is read as before. Proof: `the_model_3_y_ideal_range_counter_is_not_read`.
+
 <a id="trust-2"></a>
 ### trust-2: a chain break fails only the log that breaks it
 

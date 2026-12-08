@@ -348,7 +348,7 @@ the position), and `location` is the tracker's JSON.
 | `sensor.sentry_mate_c1_soc` | Battery | number (battery) | % |  |
 | `sensor.sentry_mate_c1_soc_usable` | Usable battery | number (battery) | % |  |
 | `sensor.sentry_mate_c1_range` | Range | number (distance) | km or mi |  |
-| `sensor.sentry_mate_c1_range_ideal` | Ideal range | number (distance) | km or mi |  |
+| `sensor.sentry_mate_c1_range_ideal` | Ideal range | number (distance) | km or mi | A legacy Model S/X's (0x338), else an API input's; unknown for a Model 3/Y with no API input (its 0x33A `UI_idealRange` is a counter, not a range). |
 | `sensor.sentry_mate_c1_range_estimated` | Estimated range | number (distance) | km or mi | Sentry Mate's own estimate: the energy left at the recent consumption. |
 | `sensor.sentry_mate_c1_energy_remaining` | Energy remaining | number (energy_storage) | kWh |  |
 | `sensor.sentry_mate_c1_battery_capacity` | Battery capacity | number (energy_storage) | kWh | The pack's nominal full energy, as the Service mode's health test measures it. Diagnostic. |

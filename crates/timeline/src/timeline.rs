@@ -44,7 +44,9 @@ use serde::{Deserialize, Serialize};
 /// [`crate::ODOMETER_OVER_GPS`] times the GPS distance between them (from the first or to the last fix between them
 /// where there is none beyond; never with fewer than two fixes), a stray reading in between passed over
 /// (`drives::make`).
-pub const RULES_VERSION: u32 = 9;
+/// 10: a Model 3/Y's `UI_idealRange` (0x33A) is not read: it is a counter that wraps round, not a range, so the
+/// samples, drives and charges of a Model 3/Y's CAN logs have no ideal range (an API input's still gives one).
+pub const RULES_VERSION: u32 = 10;
 
 /// A drive's id: the car in the high 32 bits, its start (s since 1970) in the low ones. The same drive rebuilt keeps
 /// its id, and no two cars share one. (As a JSON number it is exact while car ids stay under 2^21; past that the API

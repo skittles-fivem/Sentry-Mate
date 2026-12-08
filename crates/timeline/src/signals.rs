@@ -228,10 +228,12 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     (F::Soc, "SOCUI302", Number(Q::Percent, 0.0, 100.0)),
     (F::SocBms, "SOCave292", Number(Q::Percent, 0.0, 101.0)),
     (F::SocBms, "SOCUI292", Number(Q::Percent, 0.0, 101.0)),
-    // miles in every file
+    // miles in every file. The ideal range is the legacy set's alone: the Model 3/Y set's UI_idealRange (0x33A,
+    // 16|10) is no range on the cars checked (it counts up and wraps round, whatever the pack does, and at times sits
+    // close enough to the rated range to pass for one), so a Model 3/Y's ideal range comes from an API input or is
+    // not known
     (F::Range, "UI_Range", Number(Q::Distance, 0.0, 1600.0)),
     (F::Range, "RatedRange338", Number(Q::Distance, 0.0, 1600.0)),
-    (F::IdealRange, "UI_idealRange", Number(Q::Distance, 0.0, 1600.0)),
     (F::IdealRange, "IdealRange338", Number(Q::Distance, 0.0, 1600.0)),
     (F::EnergyRemaining, "BMS_nominalEnergyRemaining", Number(Q::Energy, 0.0, 250.0)),
     (F::EnergyRemaining, "BMS_expectedEnergyRemaining", Number(Q::Energy, 0.0, 250.0)),
@@ -901,6 +903,8 @@ mod tests {
         assert_eq!(t.cand("SOCUI292").read(102.0), None);
         assert_eq!(t.cand("SOCUI292").read(4.7), Some(4.7));
         assert!(!t.by_series.contains_key("UI_SOC"), "0x33A reads a constant 71 on a 2022 Model Y: not used");
+        assert!(!t.by_series.contains_key("UI_idealRange"), "0x33A's ideal range is a counter, not a range");
+        assert!(t.fields[Field::IdealRange as usize].is_empty(), "no ideal range from a Model 3/Y's CAN");
         assert_eq!(t.cand("VCSEC_TPMSPressure0").read(6.375), None);
         // the recommended pressures: raw 0 is no reading, raw 255 SNA
         for name in ["VCSEC_TPMSRecommendedPressure0", "VCSEC_TPMSRecommendedPressure1"] {
@@ -1050,6 +1054,7 @@ mod tests {
         assert!((odo.read(100.0).unwrap() - 160.9344).abs() < 1e-9);
         let power = t.cand("ChargerPower222");
         assert_eq!(power.read(7200.0), Some(7.2));
+        assert_eq!(t.fields[Field::IdealRange as usize].len(), 1, "IdealRange338");
         assert_eq!(t.gps.len(), 1, "MCU_locationStatus");
     }
 

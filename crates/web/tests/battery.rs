@@ -264,8 +264,9 @@ async fn battery_capacity_level_range_efficiency_and_temperatures_of_decoded_day
     assert!(ef["factor"]["readings"].as_u64().unwrap() > 1, "{ef}");
     let ef2 = ok(&mut admin, &format!("/api/v1/cars/{car}/efficiency?from_ms={from}&to_ms={to}")).await;
     assert_eq!(ef2["factor"], ef["factor"]);
-    assert!(ef["factor"]["ideal_wh_per_km"].is_number(), "{ef}");
-    // (this fixture's ideal range is above its rated one: two figures)
+    // (a Model 3/Y's CAN gives no ideal range, UI_idealRange being a counter, not a range: no ideal factor, and no
+    // second figure)
+    assert!(ef["factor"]["ideal_wh_per_km"].is_null(), "{ef}");
     assert_eq!(ef["factor"]["ideal_same_as_rated"], json!(false), "{ef}");
     // drives without energy are counted, their distance is left out of the energy per km
     assert!(ef["without_energy"].is_u64(), "{ef}");
@@ -280,7 +281,8 @@ async fn battery_capacity_level_range_efficiency_and_temperatures_of_decoded_day
         assert!(fu["net_wh_per_km"].is_null(), "{q}: {fu}");
         assert_eq!(fu["parked_kwh"].to_string(), "0.0", "{q}: {fu}");
     }
-    // the owner's factor: ideal follows the car's own range over ideal, and a typed value has no time
+    // the owner's factor: ideal follows the car's own range over ideal (none known here), and a typed value has no
+    // time
     let st = ok(&mut admin, &format!("/api/v1/cars/{car}/settings")).await;
     let r = admin
         .patch(
@@ -292,8 +294,7 @@ async fn battery_capacity_level_range_efficiency_and_temperatures_of_decoded_day
     let ow = ok(&mut admin, &format!("/api/v1/cars/{car}/efficiency?from_ms={from}&to_ms={to}")).await;
     assert_eq!(ow["factor"]["source"], json!("owner"));
     assert_eq!(ow["factor"]["rated_wh_per_km"], json!(140.0));
-    let ideal = ow["factor"]["ideal_wh_per_km"].as_f64().expect("ideal from the car's ratio");
-    assert!(ideal > 100.0 && ideal < 140.0, "{ow}");
+    assert!(ow["factor"]["ideal_wh_per_km"].is_null(), "no ideal range, no ratio: {ow}");
     assert_eq!(ow["factor"]["ideal_same_as_rated"], json!(false), "{ow}");
     assert!(ow["factor"]["as_of_ms"].is_null(), "{ow}");
     let st = ok(&mut admin, &format!("/api/v1/cars/{car}/settings")).await;

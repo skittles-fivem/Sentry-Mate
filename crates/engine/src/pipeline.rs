@@ -3926,6 +3926,21 @@ fn overlay(
         total_discharge_kwh,
         lv_voltage_v
     );
+    // the car's ideal range goes with its rated range (one message has both): an SMO sample whose rated range was
+    // taken and that has no ideal range beside it leaves no ideal range of SMO's held (the Model 3/Y's `UI_idealRange`,
+    // a counter that a Now kept from before still holds, or a legacy one that cannot go with the rated range); an API
+    // input's stays
+    if input == Input::Smo
+        && s.range_km.is_some()
+        && s.ideal_range_km.is_none()
+        && to.ideal_range_km.is_some()
+        && !from.contains_key("range_km")
+        && !from.contains_key("ideal_range_km")
+        && at.get("range_km") == Some(&s.t_ms)
+    {
+        to.ideal_range_km = None;
+        at.remove("ideal_range_km");
+    }
     // the battery %: the car's own figure alone, by the source's rank ([`soc_takes`]); Sentry Mate's estimate is
     // kept apart for the Now's own figures and is never the battery %
     if let Some(v) = s.soc {
@@ -4605,5 +4620,43 @@ mod held_tests {
         s.extra.tire_recommended_rear_bar = Some(3.1);
         laid(&mut now, &mut at, &[(Input::Smo, s), (Input::Smo, Sample { t_ms: 4_000, ..Sample::default() })]);
         assert_eq!((now.extra.tire_recommended_front_bar, now.extra.tire_recommended_rear_bar), (Some(2.9), Some(3.1)));
+    }
+
+    fn ranges(t_ms: u64, rated: Option<f64>, ideal: Option<f64>) -> Sample {
+        Sample { t_ms, range_km: rated, ideal_range_km: ideal, ..Sample::default() }
+    }
+
+    #[test]
+    fn a_kept_can_ideal_range_goes_with_the_next_rated_range_that_has_none() {
+        // a Now kept from before: a Model 3/Y's UI_idealRange counter (393 km) beside its rated range
+        let mut now = ranges(1_000, Some(320.0), Some(393.0));
+        let mut at = BTreeMap::from([("range_km".to_string(), 1_000), ("ideal_range_km".to_string(), 1_000)]);
+        // a sample of the car's without its rated range (another message): the ideal range is held
+        laid(&mut now, &mut at, &[(Input::Smo, Sample { t_ms: 2_000, speed_kmh: Some(0.0), ..Sample::default() })]);
+        assert_eq!(now.ideal_range_km, Some(393.0));
+        // the car's next rated range, with no ideal range beside it: none held
+        laid(&mut now, &mut at, &[(Input::Smo, ranges(3_000, Some(319.0), None))]);
+        assert_eq!((now.range_km, now.ideal_range_km), (Some(319.0), None));
+        assert!(!at.contains_key("ideal_range_km"));
+        // a legacy car's ideal range beside its rated range is kept
+        laid(&mut now, &mut at, &[(Input::Smo, ranges(4_000, Some(319.0), Some(330.0)))]);
+        assert_eq!(now.ideal_range_km, Some(330.0));
+        // an API input's ideal range stays through the car's rated ranges
+        let mut now = Sample::default();
+        let mut at = BTreeMap::new();
+        let from = laid(
+            &mut now,
+            &mut at,
+            &[
+                (Input::TeslaApi, ranges(1_000, Some(320.0), Some(330.0))),
+                (Input::Smo, ranges(2_000, Some(319.0), None)),
+            ],
+        );
+        assert_eq!(now.ideal_range_km, Some(330.0), "{from:?}");
+        // an older log's sample, whose rated range is not taken, leaves the ideal range held
+        let mut now = ranges(5_000, Some(320.0), Some(330.0));
+        let mut at = BTreeMap::from([("range_km".to_string(), 5_000), ("ideal_range_km".to_string(), 5_000)]);
+        laid(&mut now, &mut at, &[(Input::Smo, ranges(1_000, Some(300.0), None))]);
+        assert_eq!((now.range_km, now.ideal_range_km), (Some(320.0), Some(330.0)));
     }
 }

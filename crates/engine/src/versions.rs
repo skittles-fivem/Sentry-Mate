@@ -139,6 +139,13 @@ pub const BUMPS: &[Bump] = &[
         proof_file: "crates/timeline/src/drives.rs",
     },
     Bump {
+        part: Part::Rules,
+        version: 10,
+        what: "a Model 3 or Y's ideal range is no longer read from its CAN logs: the figure read as one is a counter that wraps round, not a range, so its drives, charges and samples keep none unless an API input gives one",
+        proof: "the_model_3_y_ideal_range_counter_is_not_read",
+        proof_file: "crates/timeline/src/sample.rs",
+    },
+    Bump {
         part: Part::Trust,
         version: 2,
         what: "a break in a log chain fails only the log that breaks it",
