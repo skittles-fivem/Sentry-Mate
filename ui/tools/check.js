@@ -100,10 +100,12 @@ const ROUTES = {
   'settings-cars': ['/settings/cars/{car}', '/settings/cars'],
   'settings-display': ['/settings/display'],
   'settings-maps': ['/settings/maps'],
-  // the Overview, then each kind of connection's own view (what came in on it)
-  'settings-integrations': ['/settings/integrations', '/settings/integrations?conn=smo:{car}', '/settings/integrations?conn=tesla:ta1',
-    '/settings/integrations?conn=teslafi:fa1', '/settings/integrations?conn=teslamate_mqtt', '/settings/integrations?conn=mqtt',
-    '/settings/integrations?conn=wall_connector:wc1'],
+  // the Overview, All settings (the short list), then each kind of connection's own page (its status, settings, cars and
+  // Activity), and the pages that add one
+  'settings-integrations': ['/settings/integrations', '/settings/integrations?tab=details', '/settings/integrations?conn=smo:{car}',
+    '/settings/integrations?conn=tesla:ta1', '/settings/integrations?conn=teslafi:fa1', '/settings/integrations?conn=teslamate_mqtt',
+    '/settings/integrations?conn=teslamate_db', '/settings/integrations?conn=mqtt', '/settings/integrations?conn=wall_connector:wc1',
+    '/settings/integrations?add=tesla', '/settings/integrations?add=wall_connector'],
   'settings-server': ['/settings/server'],
   import: ['/settings/import'],
   health: ['/cars/{car}/health', '/system'],

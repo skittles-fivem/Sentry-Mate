@@ -62,7 +62,7 @@ const REASON = {
   error: 'Could not be read',
   not_running: 'Not running',
 };
-const reasonText = (c) => {
+export const reasonText = (c) => {
   if (c.status_reason) return REASON[c.status_reason] || cap(String(c.status_reason).replace(/_/g, ' '));
   return { live: 'Working', idle: 'Quiet, as expected', paused: 'Paused by an admin', off: 'Not set up', problem: 'Failing' }[c.status] || '';
 };

@@ -1,10 +1,10 @@
 // The Tesla Wall Connector (Gen 3) in the UI, in Chromium on the dev API server, every built-in pack: Settings: Integrations
-// has a Wall Connector section (#wall-connector) with its connectors, status, lifetime totals, alerts, the plain-HTTP note
-// and a Test that explains a Gen 2 (`no_api`) and shows a Gen 3's firmware, part and serial number; Pause asks the password
+// gives each connector its own page (?conn=wall_connector:<id>) with its status, alerts, its settings (Test, Save with the
+// password), the plain-HTTP note in a fold, the lifetime totals in Activity, and ?add=wall_connector with a Test that explains a Gen 2 (`no_api`) and shows a Gen 3's firmware, part and serial number; Pause asks the password
 // again and sends it; the car's Charging now card shows the connector's amps, volts, phases and "Added from the wall"
 // with "Data from the Wall Connector"; a charge's page shows the energy from the wall, the efficiency, the losses and the
 // cost; the Connections overview has the connectors' rows; the connector notices show in the bar of Data health. The
-// section and the card are also pixel checked (ui/tools/pixel.js) on a computer and on a phone, and nothing is wider than
+// page and the card are also pixel checked (ui/tools/pixel.js) on a computer and on a phone, and nothing is wider than
 // the window. Run: node --test ui/tools/wall-connector.test.js. `PACKS=a,b` runs only those. Skipped without Playwright.
 'use strict';
 
@@ -71,75 +71,122 @@ async function pixelIn(page, selector) {
 const sideways = (page) => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
 
 for (const pack of PACKS) {
-  test(`${pack}: the Wall Connector section, its test, pause, alerts and sizes`, { skip: !playwright && 'Playwright is not installed', timeout: 240000 }, async () => {
+  test(`${pack}: a Wall Connector's own page, adding one, its test, save, pause, alerts and sizes`, { skip: !playwright && 'Playwright is not installed', timeout: 240000 }, async () => {
     const browser = await playwright.chromium.launch();
     const server = await devServer(pack);
     try {
       for (const [name, opts] of [['computer', { viewport: { width: 1440, height: 900 } }], ['phone', { ...playwright.devices['iPhone 13'] }]]) {
         const context = await browser.newContext(opts);
         const alerts = (b) => { b.items[0].alerts = ['Wi-Fi connection lost']; b.items[0].lifetime.thermal_foldbacks = 2; };
-        const { page, errors } = await open(context, server.origin, '/settings/integrations?tab=details#wall-connector', 'settings-integrations', name === 'computer' ? { '/api/v1/integrations/wall-connectors': alerts } : {});
-        const sec = page.locator('#wall-connector');
-        assert.match(await sec.locator('.ta-head-pill').innerText(), name === 'computer' ? /Reading 2/ : /Reading one/, `${name}: head (the computer run paused one)`);
-        assert.equal(await sec.locator('.wc-conn').count(), 3, `${name}: three connectors`);
-        const text = await sec.innerText();
-        assert.match(text, /plain HTTP/);
-        assert.match(text, /no password and no token/);
-        assert.match(text, /four GET requests/);
-        assert.match(text, /GET \/api\/1\/vitals/);
-        assert.match(text, /Gen 2 Wall Connector has no API/, `${name}: the Gen 2 connector says why`);
-        assert.match(text, /WC-TEST-0001/);
-        assert.match(text, /Thermal foldbacks/);
-        assert.match(text, /Lifetime/);
-        if (name === 'computer') assert.match(await sec.locator('.wc-alert').first().innerText(), /Wi-Fi connection lost/, 'an alert is shown in the section');
+        const answers = name === 'computer' ? { '/api/v1/integrations/wall-connectors': alerts } : {};
+        const errors = [];
+        // each connector has its own page: its status, its settings (Test, Save), how every one is read, its lifetime
+        const at = async (q) => {
+          const r = await open(context, server.origin, `/settings/integrations?${q}`, 'settings-integrations', answers);
+          r.page.on('pageerror', (e) => errors.push(e.message));
+          errors.push(...r.errors);
+          await r.page.locator('#si-conn .cd-status').waitFor();
+          return r.page;
+        };
+        let page = await at('conn=wall_connector:wc1');
+        const conn = page.locator('#si-conn');
+        await conn.locator('.wc-edit').waitFor();
+        // how it reads, for every connector, in its fold (closed: its text is there all the same)
+        const shared = await conn.locator('.cd-shared').evaluate((e) => e.textContent);
+        assert.match(shared, /plain HTTP/);
+        assert.match(shared, /no password and no token/);
+        assert.match(shared, /four GET requests/);
+        assert.match(shared, /GET \/api\/1\/vitals/);
+        assert.equal(await conn.locator('.cd-shared').evaluate((e) => e.open), false, `${name}: the shared fold starts closed`);
+        assert.match(await conn.locator('.cd-status').innerText(), /WC-TEST-0001/);
+        if (name === 'computer') assert.match(await conn.locator('.wc-alert').first().innerText(), /Wi-Fi connection lost/, 'an alert is shown on its page');
         // the place's hint: without one, the cars' charges and power still tell
         const PLACE_HINT = /With a place, a car charging somewhere else at the same time is never taken for the one on it; without one, the cars' charges and power still tell, when they can\./;
-        assert.match(await sec.locator('.wc-add').innerText(), PLACE_HINT, `${name}: the add form's place hint`);
-        assert.equal(await sec.locator('.wc-add select[name="place"] option[value=""]').innerText(), 'No place');
-        assert.match(await sec.locator('#wall-connector-wc3').innerText(), /none: its sessions are matched by time and power only/, `${name}: a connector without a place says so`);
+        const edit = conn.locator('.wc-edit');
+        assert.match(await edit.innerText(), PLACE_HINT, `${name}: the settings' place hint`);
+        assert.equal(await sideways(page), 0, `${name}: no sideways scroll`);
+        let bad = await pixelIn(page, '#si-conn');
+        assert.deepEqual(bad, [], `${name}: pixel problems on its page:\n${bad.join('\n')}`);
+        // the lifetime is in Activity, closed at first
+        const act = conn.locator('.cd-activity');
+        assert.equal(await act.evaluate((e) => e.open), false, `${name}: Activity starts closed`);
+        await act.locator('summary').click();
+        await act.locator('.wc-life').waitFor();
+        assert.match(await act.innerText(), /Thermal foldbacks/);
+        assert.match(await act.innerText(), /Lifetime/);
+        // its own Test asks the address typed
+        await edit.locator('button:has-text("Test")').click();
+        await edit.locator('.wc-test-line.ok').waitFor();
+        assert.match(await edit.locator('.wc-test-line.ok').innerText(), /24\.12\.3/);
         if (name === 'computer') {
-          await sec.locator('#wall-connector-wc1 button:has-text("Change")').click();
-          const dlg = page.locator('dialog[open]');
-          await dlg.locator('select[name="place"]').waitFor();
-          assert.match(await dlg.innerText(), PLACE_HINT, 'the change form\'s place hint');
-          await dlg.locator('button:has-text("Cancel")').click();
-          await dlg.waitFor({ state: 'detached' }).catch(() => {});
+          // Save asks the password, sends only what changed, and "Nothing changed." when nothing did
+          await edit.locator('button[type="submit"]').click();
+          assert.match(await edit.innerText(), /Nothing changed\./);
+          let sent = null;
+          await page.route((u) => u.pathname === '/api/v1/integrations/wall-connectors/wc1', async (route) => {
+            if (route.request().method() === 'PATCH') sent = route.request().postDataJSON();
+            await route.continue();
+          });
+          await edit.locator('input[name="name"]').fill('Garage two');
+          await edit.locator('button[type="submit"]').click();
+          await page.locator('dialog input[type="password"]').fill(PW);
+          await page.locator('dialog button[type="submit"]').click();
+          await page.locator('dialog[open]').waitFor({ state: 'detached', timeout: 15000 });
+          assert.equal(sent.name, 'Garage two');
+          assert.equal(sent.confirm_password, PW);
+          assert.equal(typeof sent.version, 'number');
+          assert.equal(sent.host, undefined, 'only what changed is sent');
         }
-        // the Test button: a Gen 2, then a Gen 3
-        const host = sec.locator('.wc-add input[name="host"]');
+        await page.close();
+        // a connector without a place says so; a Gen 2 says why
+        page = await at('conn=wall_connector:wc3');
+        assert.match(await page.locator('#si-conn .cd-status').innerText(), /none: its sessions are matched by time and power only/, `${name}: a connector without a place says so`);
+        assert.match(await page.locator('#si-conn').evaluate((e) => e.textContent), /Gen 2 Wall Connector has no API/, `${name}: the Gen 2 connector says why`);
+        await page.close();
+        // adding one: the place's hint, and the Test button: a Gen 2, then a Gen 3, then a bad address
+        page = await at('add=wall_connector');
+        const add = page.locator('#si-conn .wc-add');
+        await add.waitFor();
+        assert.match(await add.innerText(), PLACE_HINT, `${name}: the add form's place hint`);
+        assert.equal(await add.locator('select[name="place"] option[value=""]').innerText(), 'No place');
+        const host = add.locator('input[name="host"]');
         await host.fill('192.0.2.99');
-        await sec.locator('.wc-add button:has-text("Test")').click();
-        await sec.locator('.wc-test-gen2').waitFor();
-        assert.match(await sec.locator('.wc-test-gen2').innerText(), /no Wall Connector API.*Gen 2/s);
+        await add.locator('button:has-text("Test")').click();
+        await add.locator('.wc-test-gen2').waitFor();
+        assert.match(await add.locator('.wc-test-gen2').innerText(), /no Wall Connector API.*Gen 2/s);
         await host.fill('192.0.2.77');
-        await sec.locator('.wc-add button:has-text("Test")').click();
-        await sec.locator('.wc-test-line.ok').waitFor();
-        const ok = await sec.locator('.wc-test-line.ok').innerText();
+        await add.locator('button:has-text("Test")').click();
+        await add.locator('.wc-test-line.ok').waitFor();
+        const ok = await add.locator('.wc-test-line.ok').innerText();
         assert.match(ok, /24\.12\.3/);
         assert.match(ok, /1529455-02-D/);
         assert.match(ok, /WC-TEST-\d+/);
         // a bad address is said under its field and nothing is sent
         await host.fill('http://192.0.2.77');
-        await sec.locator('.wc-add button:has-text("Test")').click();
-        assert.match(await sec.locator('.wc-add .form-error:not([hidden])').first().innerText(), /without http/);
+        await add.locator('button:has-text("Test")').click();
+        assert.match(await add.locator('.form-error:not([hidden])').first().innerText(), /without http/);
         await host.fill('');
         assert.equal(await sideways(page), 0, `${name}: no sideways scroll`);
-        const bad = await pixelIn(page, '#wall-connector');
-        assert.deepEqual(bad, [], `${name}: pixel problems in the section:\n${bad.join('\n')}`);
+        bad = await pixelIn(page, '#si-conn');
+        assert.deepEqual(bad, [], `${name}: pixel problems in the add page:\n${bad.join('\n')}`);
+        await page.close();
         // Pause asks the password again and sends it
         if (name === 'computer') {
+          page = await at('conn=wall_connector:wc2');
           let sent = null;
           await page.route((u) => u.pathname === '/api/v1/integrations/wall-connectors/wc2', async (route) => {
             if (route.request().method() === 'PATCH') sent = route.request().postDataJSON();
             await route.continue();
           });
-          await sec.locator('#wall-connector-wc2 button:has-text("Pause")').click();
+          await page.locator('#si-conn .cd-actions button:has-text("Pause")').click();
           await page.locator('dialog input[type="password"]').fill(PW);
           await page.locator('dialog button[type="submit"]').click();
-          await page.waitForFunction(() => document.querySelector('#wall-connector-wc2')?.dataset.state === 'paused', null, { timeout: 15000 });
+          await page.locator('#si-conn .cd-actions button:has-text("Resume")').waitFor({ timeout: 15000 });
           assert.equal(sent.paused, true);
           assert.equal(sent.confirm_password, PW);
           assert.equal(typeof sent.version, 'number');
+          assert.ok(await page.locator('#si-conn .cd-danger button:has-text("Remove")').count(), 'Remove is apart, in its own strip');
+          await page.close();
         }
         assert.deepEqual(errors, [], `${name}: page errors`);
         await context.close();
@@ -279,8 +326,9 @@ for (const pack of PACKS) {
           assert.ok(await page.locator('.wcr-carpick .tag:has-text("by hand")').count() >= 1);
         }
         // the Integrations section links to the report
-        const s = await open(context, server.origin, '/settings/integrations?tab=details#wall-connector', 'settings-integrations');
-        assert.match(await s.page.locator('#wall-connector a:has-text("Open report")').getAttribute('href'), /\/reports\/wall-connector/);
+        const s = await open(context, server.origin, '/settings/integrations?conn=wall_connector:wc1', 'settings-integrations');
+        await s.page.locator('#si-conn .cd-actions a:has-text("Open report")').waitFor();
+        assert.match(await s.page.locator('#si-conn .cd-actions a:has-text("Open report")').getAttribute('href'), /\/reports\/wall-connector/);
         await s.page.close();
         assert.deepEqual(errors, [], `${name}: page errors`);
         await context.close();

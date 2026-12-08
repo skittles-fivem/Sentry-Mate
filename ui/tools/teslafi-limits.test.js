@@ -67,12 +67,15 @@ for (const pack of PACKS) {
       // the real server's answers: no `daily_cap` in `polls`, and TeslaFi's 429 wait on the input and the account
       const limit = (b) => { delete b.polls.daily_cap; b.rate_limited_until_ms = until; };
       const accounts = (b) => { for (const a of b.items) a.rate_limited_until_ms = until; };
-      const { page, errors } = await open(context, server.origin, '/settings/integrations?tab=details#teslafi', {
+      // the old link to the section lands on the one account's own page; what is for every account is in its fold
+      const { page, errors } = await open(context, server.origin, '/settings/integrations#teslafi', {
         '/api/v1/integrations/teslafi': limit,
         '/api/v1/integrations/teslafi/accounts': accounts,
       });
-      await page.waitForFunction(() => /Requests today/.test(document.getElementById('teslafi')?.innerText || ''), null, { timeout: 30000 });
-      const text = await page.evaluate(() => document.getElementById('teslafi').innerText);
+      await page.locator('#si-conn .cd-shared summary').click();
+      await page.waitForFunction(() => /Requests today/.test(document.getElementById('si-conn')?.innerText || ''), null, { timeout: 30000 });
+      assert.match(await page.evaluate(() => location.search), /conn=teslafi(%3A|:)fa1/, `${pack}: #teslafi goes to the account's page`);
+      const text = await page.evaluate(() => document.getElementById('si-conn').innerText);
       assert.doesNotMatch(text, CAP_WORDS, `${pack}: the TeslaFi section names a cap of this server's own:\n${text}`);
       assert.doesNotMatch(text, /Requests today\s*\n?\s*\d[\d,]* of /, `${pack}: the requests are shown as "n of cap"`);
       assert.match(text, /TeslaFi is limiting requests, next try at /, `${pack}: the wait is told:\n${text}`);

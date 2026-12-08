@@ -142,9 +142,8 @@ test('a dialog whose request runs stays open: a new recovery key is not lost', {
 
 test('adding a Tesla account: Esc while it runs does not lose the answer', { skip, timeout: 120000 }, async () => {
   await withServer(async (browser, server) => {
-    const { page, context, errors } = await open(browser, server, '/settings/integrations?tab=details');
+    const { page, context, errors } = await open(browser, server, '/settings/integrations?add=tesla');
     await page.waitForSelector('button:has-text("Paste a refresh token")');
-    const before = await page.locator('.ta-account').count();
     await page.route('**/api/v1/**/tesla/accounts', async (route) => { if (route.request().method() === 'POST') await wait(1500); await route.continue(); });
     await page.click('button:has-text("Paste a refresh token")');
     await page.fill('dialog textarea[name=refresh_token]', 'abc');
@@ -152,7 +151,8 @@ test('adding a Tesla account: Esc while it runs does not lose the answer', { ski
     await page.click('dialog button[type=submit]');
     await wait(300);
     await page.keyboard.press('Escape');
-    await page.waitForFunction((n) => document.querySelectorAll('.ta-account').length > n && !document.querySelector('dialog[open]'), before, { timeout: 15000 });
+    // the answer is kept: the new account's own page opens
+    await page.waitForFunction(() => /conn=tesla(%3A|:)/.test(location.search) && !document.querySelector('dialog[open]'), null, { timeout: 15000 });
     assert.deepEqual(errors, []);
     await context.close();
   });

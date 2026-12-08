@@ -80,8 +80,8 @@ const focused = (page) => page.evaluate(() => {
 for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
   test(`${pack}: a dialog opened by a button that is disabled while its request runs gives the focus back to that button`, { skip: SKIP, timeout: 180000 }, async () => {
     await withPack(pack, [], async ({ origin, context }) => {
-      for (const [route, id, name] of [['/settings/cars/c1', 'settings-cars', 'Make upload token'], [`/settings/integrations?tab=${pack === 'instrument' ? 'details' : 'setup'}`, 'settings-integrations', 'Sign in at Tesla'],
-        ...(pack === 'instrument' ? [['/settings/integrations?tab=details', 'settings-integrations', 'Save']] : [])]) {
+      for (const [route, id, name] of [['/settings/cars/c1', 'settings-cars', 'Make upload token'], [`/settings/integrations?${pack === 'instrument' ? 'add=tesla' : 'tab=setup'}`, 'settings-integrations', 'Sign in at Tesla'],
+        ...(pack === 'instrument' ? [['/settings/integrations?conn=teslamate_mqtt', 'settings-integrations', 'Save']] : [])]) {
         const { page, errors } = await openPage(context, origin + route, id);
         const button = page.locator('main button', { hasText: new RegExp(`^\\s*${name}\\s*$`) }).first();
         await button.waitFor({ timeout: 15000 });

@@ -48,7 +48,11 @@ async function bridgeRow(context, origin, change) {
   // page, so the overview is read only through the route below (the page then reads it on its fallback timer)
   await page.route((u) => u.pathname === '/api/v1/events', (route) => route.abort());
   await page.route((u) => u.pathname === '/api/v1/integrations/overview', async (route) => {
-    const res = await route.fetch();
+    // the page reads it more than once (the Overview and the All settings list): ask in full each time, never "not
+    // modified" with an empty body
+    const headers = { ...route.request().headers() };
+    delete headers['if-none-match'];
+    const res = await route.fetch({ headers });
     const body = await res.json();
     change(body.connections.find((c) => c.kind === 'smo'), body);
     await route.fulfill({ response: res, json: body });

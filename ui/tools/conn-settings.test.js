@@ -1,0 +1,251 @@
+// Settings: Integrations, a connection's own page (?conn=<id>) for an admin who sees every car, in Chromium on the dev
+// API server (Instrument): its status with what to do and a fix button, its settings with Test and Save, its cars, and a
+// closed Activity that reads no feed until it is opened, in that order. Save asks the admin's password; with TLS off the
+// TeslaMate form offers "Allow unencrypted" and its warning; Pause and Remove are there, Remove apart; the saved
+// password goes only by its own button, outside the form and never a tick (a Save sends no `password: null`, not even
+// for the database part folded away). A phone has no sideways scroll; an admin of some cars is offered no change; the
+// old links (?tab=details, the section hashes) land on the page of their connection or in All settings.
+// Every host, name and password here is made up.
+// Run: node --test ui/tools/conn-settings.test.js. Skipped when Playwright is not installed.
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('path');
+const { spawn } = require('child_process');
+
+const UI_DIR = path.dirname(__dirname);
+const REPO_DIR = path.dirname(UI_DIR);
+let playwright = null;
+try { playwright = require('playwright'); } catch { /* not installed: skip */ }
+
+const skip = !playwright && 'Playwright is not installed';
+const H = { 'X-Sentry-Mate': '1' };
+const PW = 'sentry-mate-dev';
+const SECRET = 'made-up-broker-secret';
+const PAGES = ['tesla:ta1', 'teslafi:fa1', 'teslamate_mqtt', 'teslamate_db', 'wall_connector:wc1', 'mqtt'];
+
+function devServer(args = []) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('python3', [path.join(UI_DIR, 'devserver', 'serve.py'), '--pack', path.join(UI_DIR, 'packs', 'instrument'),
+      '--port', '0', '--freeze-clock', ...args], { cwd: REPO_DIR, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '', err = '';
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`no dev server in 60 s: ${err}`)); }, 60000);
+    child.stderr.on('data', (d) => { err = (err + d).slice(-5000); });
+    child.stdout.on('data', (d) => {
+      out += d;
+      const m = /listening on (http:\/\/\S+?)\/?\s/.exec(out);
+      if (m) {
+        clearTimeout(timer);
+        resolve({ origin: m[1], stop: () => new Promise((r) => { child.once('exit', r); child.kill('SIGTERM'); }) });
+      }
+    });
+    child.once('exit', (code) => { clearTimeout(timer); reject(new Error(`the dev server stopped (${code}): ${err}`)); });
+  });
+}
+
+async function open(context, url, wait = '#si-conn .cd-status') {
+  const page = await context.newPage();
+  const errors = [];
+  const feeds = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('request', (r) => { if (/\/feed\b|\/logs\b/.test(new URL(r.url()).pathname)) feeds.push(r.url()); });
+  await page.goto(url);
+  await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-integrations', null, { timeout: 30000 });
+  if (wait) await page.waitForSelector(wait, { state: 'attached', timeout: 20000 });
+  return { page, errors, feeds };
+}
+
+// the parts of the page, in order, by their class
+const order = (page) => page.$$eval('#si-conn .cd-wrap > :not([hidden])', (els) => els.map((e) => {
+  for (const c of ['cd-head', 'cd-status', 'cd-config', 'cd-cars', 'cd-published', 'cd-shared', 'cd-activity']) if (e.classList.contains(c)) return c;
+  return e.id === 'si-ha' || e.querySelector('#si-ha') ? 'ha' : 'other';
+}));
+const sideways = (page) => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+
+async function cancelDialog(page) {
+  await page.locator('dialog[open] button:has-text("Cancel")').click();
+  await page.locator('dialog[open]').waitFor({ state: 'detached', timeout: 5000 });
+}
+
+test('a connection\'s own page: status, its settings, its cars, then a closed Activity; Save, Test, TLS, Pause, Remove', { skip, timeout: 300000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer();
+  try {
+    const every = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const errors = [];
+    for (const id of PAGES) {
+      const { page, errors: e, feeds } = await open(every, `${server.origin}/settings/integrations?conn=${encodeURIComponent(id)}`, '#si-conn .cd-config > *');
+      await page.waitForTimeout(500);
+      const o = await order(page);
+      const at = (c) => o.indexOf(c);
+      assert.equal(o[0], 'cd-head', `${id}: the head first: ${o}`);
+      assert.ok(at('cd-status') === 1 && at('cd-config') === 2, `${id}: the status, then its settings: ${o}`);
+      if (at('cd-cars') >= 0) assert.equal(at('cd-cars'), 3, `${id}: its cars right after its settings: ${o}`);
+      assert.equal(o[o.length - 1], 'cd-activity', `${id}: Activity last: ${o}`);
+      assert.equal(await page.$eval('.cd-activity', (d) => d.open), false, `${id}: Activity starts closed`);
+      assert.deepEqual(feeds, [], `${id}: no feed or log read while Activity is closed`);
+      // opening it reads the feed then
+      await page.locator('.cd-activity > summary').click();
+      await page.waitForFunction(() => document.querySelector('.cd-activity .cd-act-body')?.children.length > 0, null, { timeout: 15000 });
+      assert.equal(await page.$('#si-conn .cd-head button:has-text("Its settings")'), null, `${id}: no link away to its settings: they are here`);
+      errors.push(...e);
+      await page.close();
+    }
+
+    // the local TeslaMate: TLS, Test, Save asks the password, Pause and Remove (apart)
+    {
+      const { page, errors: e } = await open(every, `${server.origin}/settings/integrations?conn=teslamate_mqtt`, '#si-conn #teslamate-mqtt form');
+      const mq = page.locator('#teslamate-mqtt');
+      const plain = mq.locator('input[name="allow_unencrypted"]');
+      const warn = () => mq.evaluate((el) => [...el.querySelectorAll('.warn, [role="alert"]')].some((w) => !w.hidden && w.offsetParent && /unencrypted|plain/i.test(w.textContent || '')));
+      assert.ok(await plain.isVisible(), 'TLS off: "Allow unencrypted" is offered');
+      assert.ok(await warn(), 'TLS off: the warning is shown');
+      await mq.locator('input[name="tls"]').check();
+      assert.ok(!(await plain.isVisible()), 'TLS on: no "Allow unencrypted"');
+      assert.ok(!(await warn()), 'TLS on: no warning');
+      assert.equal(await mq.locator('input[name="port"]').inputValue(), '8883', 'TLS on moves the port');
+      await mq.locator('input[name="tls"]').uncheck();
+      await mq.locator('button:has-text("Test")').click();
+      await mq.locator('.si-test .si-test-line').waitFor({ timeout: 15000 });
+      await mq.locator('button[type="submit"]').click();
+      await page.locator('dialog[open] input[type="password"]').waitFor({ timeout: 5000 });
+      await cancelDialog(page);
+      const conn = page.locator('#si-conn');
+      assert.ok(await conn.locator('.cd-actions button:has-text("Pause")').count(), 'Pause');
+      assert.ok(await conn.locator('.cd-danger button:has-text("Remove")').count(), 'Remove, in its own strip');
+      assert.equal(await conn.locator('form .cd-danger, .cd-danger form').count(), 0, 'Remove is apart from the form');
+      errors.push(...e);
+      await page.close();
+    }
+
+    // a saved password: removed only by its own button, never by a Save (the database fold included)
+    const base = `${server.origin}/api/v1`;
+    const t = await (await every.request.get(`${base}/integrations/teslamate`, { headers: H })).json();
+    const put = await every.request.put(`${base}/integrations/teslamate`, { headers: H, data: {
+      version: t.version, confirm_password: PW,
+      mqtt: { host: '192.0.2.10', port: 1883, tls: false, prefix: 'teslamate', allow_unencrypted: true, password: SECRET },
+      database: { enabled: true, host: '192.0.2.10', port: 5432, database: 'teslamate', username: 'teslamate', tls: false, allow_unencrypted: true, interval_s: 300, password: SECRET },
+    } });
+    assert.equal(put.status(), 200, await put.text());
+    {
+      const { page, errors: e } = await open(every, `${server.origin}/settings/integrations?conn=teslamate_mqtt`, '#si-conn #teslamate-mqtt form');
+      const sent = [];
+      await page.route((u) => u.pathname === '/api/v1/integrations/teslamate', async (route) => {
+        if (route.request().method() === 'PUT') sent.push(route.request().postDataJSON());
+        await route.continue();
+      });
+      assert.equal(await page.$('#si-conn input[name="password_remove"]'), null, 'no tick to remove a password');
+      assert.deepEqual(await page.$$eval('#si-conn form input[type="checkbox"]:checked', (xs) => xs.map((x) => x.name)).then((n) => n.filter((x) => /remove/i.test(x))), [], 'nothing pre-ticked');
+      const rm = page.locator('#teslamate-mqtt .tm-remove-pw');
+      assert.equal(await rm.count(), 1, 'the MQTT part has its button');
+      assert.equal(await rm.evaluate((b) => !!b.closest('form')), false, 'the button is outside the form');
+      assert.equal(await page.locator('#teslamate-database .tm-remove-pw').count(), 1, 'so has the database part, in its fold');
+      // a Save of the MQTT form: no null for either part
+      await page.locator('#teslamate-mqtt button[type="submit"]').click();
+      await page.locator('dialog[open] input[type="password"]').fill(PW);
+      await page.locator('dialog[open] button[type="submit"]').click();
+      await page.locator('dialog[open]').waitFor({ state: 'detached', timeout: 15000 });
+      assert.equal(sent.length, 1);
+      assert.ok(!('password' in sent[0].mqtt) || sent[0].mqtt.password !== null, `a Save sends no null for MQTT: ${JSON.stringify(sent[0].mqtt)}`);
+      assert.ok(!sent[0].database || !('password' in sent[0].database) || sent[0].database.password !== null, 'a Save sends no null for the database');
+      // the database's own button: a danger dialog, then null for that part alone
+      await page.locator('#teslamate-database .tm-remove-pw').waitFor();
+      // the catch-up is on: its fold starts open
+      assert.equal(await page.$eval('.tm-db-fold', (d) => d.open), true, 'the database fold is open while the catch-up is on');
+      await page.locator('#teslamate-database .tm-remove-pw').click();
+      await page.locator('dialog[open] input[type="password"]').fill(PW);
+      await page.locator('dialog[open] button[type="submit"]').click();
+      await page.locator('dialog[open]').waitFor({ state: 'detached', timeout: 15000 });
+      assert.equal(sent.length, 2);
+      assert.equal(sent[1].database.password, null, 'the database password removed');
+      assert.equal(sent[1].database.host, '192.0.2.10', 'its other settings as saved');
+      assert.ok(!sent[1].mqtt || !('password' in sent[1].mqtt), 'MQTT\'s kept');
+      const after = await (await every.request.get(`${base}/integrations/teslamate`, { headers: H })).json();
+      assert.deepEqual([after.mqtt.password_set, after.database.password_set], [true, false]);
+      errors.push(...e);
+      await page.close();
+    }
+
+    // the broker (MQTT out): Save asks no password; a Tesla account's Save does
+    {
+      const { page, errors: e } = await open(every, `${server.origin}/settings/integrations?conn=tesla:ta1`, '#si-conn .cd-config form');
+      await page.locator('#si-conn .cd-config input[name="label"]').fill('Made-up account');
+      await page.locator('#si-conn .cd-config form button[type="submit"]').first().click();
+      await page.locator('dialog[open] input[type="password"]').waitFor({ timeout: 5000 });
+      await cancelDialog(page);
+      errors.push(...e);
+      await page.close();
+    }
+    assert.deepEqual(errors, []);
+
+    // the old links
+    for (const [from, want, also] of [
+      ['?tab=details', /tab=details/, '#si-list .si-list-row'],
+      ['#teslafi', /conn=teslafi(:|%3A)fa1/, '#si-conn .cd-status'],
+      ['#teslamate-database', /conn=teslamate_db/, '#si-conn .cd-status'],
+      ['#si-values', /conn=mqtt/, '#si-conn .cd-published[open]'],
+      ['#stream-deck', /tab=details/, '#stream-deck'],
+      ['?conn=no-such:x', /conn=no-such/, '#si-conn .cd-gone'],
+    ]) {
+      const { page, errors: e } = await open(every, `${server.origin}/settings/integrations${from}`, also);
+      assert.match(await page.evaluate(() => location.search), want, `${from} lands at ${want}`);
+      assert.deepEqual(e, [], from);
+      await page.close();
+    }
+    await every.close();
+
+    // a phone: no sideways scroll on any of them
+    const phone = await browser.newContext({ ...playwright.devices['iPhone 13'] });
+    for (const id of [...PAGES, 'add=tesla']) {
+      const q = id.includes('=') ? id : `conn=${encodeURIComponent(id)}`;
+      const { page, errors: e } = await open(phone, `${server.origin}/settings/integrations?${q}`);
+      await page.waitForTimeout(400);
+      assert.equal(await sideways(page), 0, `phone, ${id}: no sideways scroll`);
+      assert.deepEqual(e, [], `phone, ${id}`);
+      await page.close();
+    }
+    await phone.close();
+  } finally {
+    await server.stop();
+    await browser.close();
+  }
+});
+
+test('an admin of some cars is offered no change of a connection, and a trouble says what to do', { skip, timeout: 240000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer(['--teslamate-trouble', 'catchup_failed']);
+  try {
+    const every = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    // the catch-up failed: the status says so, with the last error and what to do
+    {
+      const { page, errors } = await open(every, `${server.origin}/settings/integrations?conn=teslamate_db`, '#si-conn .cd-fix:not([hidden])');
+      const status = await page.locator('#si-conn .cd-status').innerText();
+      assert.match(status, /What to do/, status);
+      assert.ok(await page.$('#si-conn .cd-fix.is-warn'), 'a problem is told as one');
+      assert.equal(await page.$eval('.tm-db-fold', (d) => d.open), true, 'the database part is open on its page');
+      assert.deepEqual(errors, []);
+      await page.close();
+    }
+    const base = `${server.origin}/api/v1`;
+    const made = await every.request.post(`${base}/accounts`, { headers: H,
+      data: { name: 'fleet', password: 'made-up-pass-9', role: 'admin', cars: ['c1'], confirm_password: PW } });
+    assert.equal(made.status(), 201, await made.text());
+    const some = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const signed = await some.request.post(`${base}/session`, { headers: H, data: { name: 'fleet', password: 'made-up-pass-9' } });
+    assert.equal(signed.status(), 200, await signed.text());
+    for (const q of ['conn=teslamate_mqtt', 'conn=mqtt', 'tab=details']) {
+      const { page, errors } = await open(some, `${server.origin}/settings/integrations?${q}`, null);
+      await page.waitForTimeout(800);
+      assert.equal(await page.$('#si-conn .cd-config form, #si-conn .tm-remove-pw, #si-conn .cd-danger button'), null, `some cars, ${q}: no form, no removal`);
+      assert.equal(await page.$('#si-list'), null, `some cars, ${q}: no list of every connection's settings`);
+      assert.deepEqual(errors, [], q);
+      await page.close();
+    }
+    await some.close();
+    await every.close();
+  } finally {
+    await server.stop();
+    await browser.close();
+  }
+});

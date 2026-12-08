@@ -84,8 +84,21 @@ for (const pack of PACKS) {
 
       // 2. paused: new items wait behind the button, the rows on screen stay; going on puts them on top, once each
       {
+        const asked = [];
+        {
+          const { page } = await open(context, `${server.origin}/settings/integrations?conn=teslamate_mqtt`);
+          // a connection with settings of its own: they come first, its Activity starts closed and reads no feed until opened
+          page.on('request', (r) => { if (r.url().includes('/feed')) asked.push(r.url()); });
+          await page.waitForSelector('#si-conn .cd-config', { timeout: 30000 });
+          await page.waitForTimeout(800);
+          assert.equal(await page.$eval('.cd-activity', (d) => d.open), false, `${pack}: Activity starts closed`);
+          assert.equal(await page.$('.cd-activity .cd-table'), null, `${pack}: nothing of the feed drawn while it is closed`);
+          await page.close();
+        }
         const { page, errors } = await open(context, `${server.origin}/settings/integrations?conn=teslamate_mqtt`);
+        await page.locator('.cd-activity > summary').click();
         await page.waitForSelector('.cd-table tr[data-vl-row]', { timeout: 30000 });
+        assert.deepEqual(asked, [], `${pack}: no feed read while Activity was closed`);
         await page.locator('.seg-btn', { hasText: 'Pause' }).click();
         const before = await seqs(page);
         await page.waitForFunction(() => !document.querySelector('.cd-new')?.hidden, null, { timeout: 20000 });

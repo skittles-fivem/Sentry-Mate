@@ -3,9 +3,8 @@
 .si-stack > * { min-width: 0; }
 .saving-note { display: flex; align-items: center; gap: round(0.375rem, var(--e)); margin: 0; }
 
-/* the head and the jump bar */
+/* the head */
 .si-head-status { display: flex; align-items: center; gap: round(0.5rem, var(--e)); flex-wrap: wrap; }
-.si-jump { display: flex; flex-wrap: wrap; gap: round(0.375rem, var(--e)); margin: 0 0 var(--gap); }
 
 /* two columns inside a panel */
 .si-two { display: grid; grid-template-columns: minmax(0, 1fr); gap: round(1.5rem, var(--e)); align-items: start; }
@@ -245,8 +244,6 @@
 :root[data-phone] .si-stack .seg:not(.seg--stack) { display: flex; flex-wrap: wrap; width: 100%; max-width: 100%; }
 :root[data-phone] .si-stack .seg:not(.seg--stack) .seg-btn { flex: 1 1 auto; justify-content: center; }
 :root[data-phone] .ta-pace-head .seg { width: 100%; }
-:root[data-phone] .si-jump { gap: round(0.25rem, var(--e)); }
-:root[data-phone] .si-jump > a { min-height: var(--tap); display: inline-flex; align-items: center; }
 :root[data-phone] .si-car .select, :root[data-phone] .si-car-search { flex: 1 1 100%; width: 100%; min-width: 0; }
 :root[data-phone] .si-stack .tbl:not(.tbl--keep) > tbody > tr > td.si-wrap { grid-column: 1 / -1; min-width: 0; max-width: none; }
 :root[data-phone] .si-topics-cell, :root[data-phone] .si-payloads { max-width: none; }
@@ -501,3 +498,70 @@
 :root[data-phone] .cd-w-field .select, :root[data-phone] .cd-w-field .input { width: 100%; min-width: 0; }
 :root[data-phone] .cd-w-acts .btn { flex: 1 1 100%; justify-content: center; }
 :root[data-phone] .cd-table .cd-wide, :root[data-phone] .cd-table .cd-key-cell { max-width: none; }
+
+/* A connection's own page with its settings here (pages/conn-detail.js with `settings`): the status card and what to
+   do, the settings (a row of actions, the forms, Remove apart at the bottom), the cars, then folded away what is set
+   for every connection of its kind and the Activity. */
+.cd-status .panel-head { margin-bottom: round(0.5rem, var(--e)); }
+.cd-status > .cd-part { gap: round(0.75rem, var(--e)); }
+.cd-sum { display: flex; align-items: center; flex-wrap: wrap; gap: round(0.5rem, var(--e)); margin: 0 0 round(0.5rem, var(--e)); color: var(--text-2); }
+.cd-sum:empty { display: none; }
+.cd-sum b { color: var(--text); font-weight: 600; }
+.cd-lasterr { margin: 0 0 round(0.5rem, var(--e)); }
+.cd-fix { display: flex; align-items: center; flex-wrap: wrap; gap: round(0.5rem, var(--e)) round(0.75rem, var(--e)); margin: 0 0 round(0.875rem, var(--e)); padding: round(0.625rem, var(--e)) round(0.875rem, var(--e)); border-radius: var(--radius-sm); border: 1px solid var(--line-2); background: var(--glass-1, var(--surface-sunken)); color: var(--text-2); }
+.cd-fix.is-warn { border-color: var(--warm-line); background: var(--warm-soft); }
+.cd-fix.is-warn > .ico { color: var(--warm); }
+.cd-fix-text { flex: 1 1 round(16rem, var(--e)); min-width: 0; }
+.cd-fix-text b { color: var(--text); }
+.cd-config, .cd-cars, .cd-part { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
+.cd-part:empty { display: none; }
+.cd-part > .panel, .cd-config .panel { margin: 0; }
+.cd-actions { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.5rem, var(--e)); }
+.cd-danger { display: flex; align-items: center; justify-content: space-between; gap: round(0.75rem, var(--e)) round(1rem, var(--e)); padding-top: round(0.875rem, var(--e)); border-top: 1px solid var(--line-2); }
+.cd-danger .setting-note { margin: 0; flex: 1 1 auto; min-width: 0; }
+.cd-danger .ta-remove { flex: none; }
+.cd-fold { min-width: 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--glass-1, var(--surface-sunken)); }
+.cd-fold > summary { display: flex; align-items: center; gap: round(0.5rem, var(--e)); padding: round(0.75rem, var(--e)) round(1rem, var(--e)); cursor: pointer; list-style: none; font-weight: 600; color: var(--text); }
+.cd-fold > summary::-webkit-details-marker { display: none; }
+.cd-fold > summary::after { content: ''; margin-left: auto; flex: none; width: round(0.5rem, var(--e)); height: round(0.5rem, var(--e)); border-right: 2px solid var(--text-3); border-bottom: 2px solid var(--text-3); transform: rotate(45deg); }
+.cd-fold[open] > summary::after { transform: rotate(-135deg); }
+.cd-fold > summary .faint { font-weight: 400; }
+.cd-fold > summary .tag { margin-left: round(0.25rem, var(--e)); }
+.cd-fold > :not(summary) { margin: 0 round(1rem, var(--e)) round(1rem, var(--e)); }
+.cd-fold .si-section, .cd-fold .panel { margin: 0; }
+.cd-act-body { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
+.cd-act-body .wc-life { padding: 0 round(0.25rem, var(--e)); }
+.cd-gone .btn { margin-top: round(0.75rem, var(--e)); }
+.tm-db-fold > .panel { border: 0; background: none; padding: 0 round(1rem, var(--e)) round(1rem, var(--e)); }
+/* the fold's summary names it already: its panel keeps only the saved-password line */
+.tm-db-fold > .panel > .tm-conn-head .panel-title { display: none; }
+.tm-db-fold > .panel > .tm-conn-head:not(:has(.tm-pw)) { display: none; }
+:root[data-phone] .tm-db-fold > .panel { padding: 0 round(0.5rem, var(--e)) round(0.75rem, var(--e)); }
+.tm-conn-head { flex-wrap: wrap; gap: round(0.5rem, var(--e)); }
+.tm-pw { display: inline-flex; align-items: center; flex-wrap: wrap; gap: round(0.5rem, var(--e)); margin-left: auto; }
+.tm-remove-pw { color: var(--danger-ink, var(--text-2)); }
+
+/* All settings for an admin who sees every car: each integration, its connections and a way to add one */
+.si-list-rows { display: flex; flex-direction: column; gap: round(1.25rem, var(--e)); margin-top: round(0.75rem, var(--e)); }
+.si-list-group { display: flex; flex-direction: column; gap: round(0.375rem, var(--e)); min-width: 0; }
+.si-list-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: round(0.5rem, var(--e)); }
+.si-list-head h3 { display: inline-flex; align-items: center; gap: round(0.5rem, var(--e)); margin: 0; font-size: max(0.9375rem, var(--fs-floor)); font-weight: 600; }
+.si-list-group > .setting-note { margin: 0; }
+.si-list-items { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; }
+.si-list-row { display: flex; align-items: center; gap: round(0.75rem, var(--e)); min-height: var(--tap); padding: round(0.5rem, var(--e)) round(0.875rem, var(--e)); color: var(--text); text-decoration: none; }
+.si-list-row + .si-list-row { border-top: 1px solid var(--line); }
+.si-list-row:hover { background: var(--glass-2, var(--surface-sunken)); }
+.si-list-name { display: flex; flex-direction: column; gap: round(0.125rem, var(--e)); flex: 1 1 auto; min-width: 0; }
+.si-list-name b { font-weight: 600; overflow-wrap: anywhere; }
+.si-list-name .faint { font-size: max(0.8125rem, var(--fs-floor)); overflow-wrap: anywhere; }
+.si-list-none { margin: 0; }
+
+:root[data-phone] .cd-fold > summary { min-height: var(--tap); }
+:root[data-phone] .cd-fold > :not(summary) { margin: 0 round(0.5rem, var(--e)) round(0.75rem, var(--e)); }
+:root[data-phone] .cd-actions .btn { flex: 1 1 100%; justify-content: center; }
+:root[data-phone] .cd-fix .btn { flex: 1 1 100%; justify-content: center; }
+:root[data-phone] .cd-danger { flex-direction: column; align-items: stretch; }
+:root[data-phone] .cd-danger .ta-remove { justify-content: center; }
+:root[data-phone] .cd-config .si-form, :root[data-phone] .cd-fold .si-form { grid-template-columns: minmax(0, 1fr); }
+:root[data-phone] .tm-pw { margin-left: 0; }
+:root[data-phone] .si-list-head .btn { flex: 1 1 100%; justify-content: center; }

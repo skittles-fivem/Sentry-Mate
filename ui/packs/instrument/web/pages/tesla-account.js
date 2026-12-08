@@ -22,7 +22,7 @@ import { buildUrl } from '../shared/state.js';
 import { icon } from '../core/icons.js';
 import { soldParts, soldOptions } from '../core/carswitch.js';
 import { kv, tag, pill, note, metric, figures } from '../core/page.js';
-import { field } from '../core/form.js';
+import { field, form } from '../core/form.js';
 import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
 import { dateTime, ago, num, dur, time, tzName } from '../core/fmt.js';
@@ -142,10 +142,17 @@ const limitedNote = (until, tz, cls = 'setting-note') => h('p', { class: [cls, '
  * The Tesla account section. ctx: the page's; cars: Sentry Mate's cars ({ id, name, ... }) for the match picker.
  * Returns { el, load() } (load reads everything and paints; the page awaits it before ready()).
  */
-export function teslaSection(ctx, { cars = [] } = {}) {
+// With `account` (an id): that account's own page (?conn=tesla:<id>, pages/conn-detail.js), { parts: { status, settings,
+// cars, shared }, load(), fix(row) }: its status, its name in a form of its own (Save asks the password), when its
+// position is asked for, Replace token and Pause, Remove apart at the bottom; its cars; and, folded away, what is set for
+// every Tesla account (how often Tesla is asked, the hosts, the invoices). With `add`: the page to add one (?add=tesla),
+// `onAdded(id)` once one is added. `onGone` is called after a Remove.
+export function teslaSection(ctx, { cars = [], account: scope = null, add = false, onAdded = null, onGone = null } = {}) {
   const admin = ctx.admin;
   // an admin of some cars only reads, and matches their own cars (the server answers 403 to the rest)
   const every = admin && ctx.me?.cars === 'all';
+  const parts = scope || add ? { status: h('div', { class: 'cd-part' }), settings: h('div', { class: 'cd-part' }), cars: h('div', { class: 'cd-part' }), shared: h('div', { class: 'cd-part' }) } : null;
+  let gone = false;
   const body = h('div', { class: 'ta-body' });
   const headPill = h('span', { class: 'ta-head-pill' });
   const el = h('section', { class: 'si-section ta', id: 'tesla', 'aria-label': 'Tesla account' },
@@ -174,7 +181,9 @@ export function teslaSection(ctx, { cars = [] } = {}) {
     } catch (e) {
       if (e?.name === 'AbortError') return;
       replace(headPill, pill('Not read', { tone: 'warm' }));
-      replace(body, h('div', { class: 'panel panel-pad' }, h('p', { class: 'warn' }, icon('warn', 'ico--sm'), ' The Tesla account could not be read: ', errorWords(e).text)));
+      const why = h('p', { class: 'warn' }, icon('warn', 'ico--sm'), ' The Tesla account could not be read: ', errorWords(e).text);
+      if (parts) { replace(parts.status, why); return; }
+      replace(body, h('div', { class: 'panel panel-pad' }, why));
       return;
     }
     if (!ctx.alive()) return;
@@ -183,9 +192,10 @@ export function teslaSection(ctx, { cars = [] } = {}) {
   const reload = async (msg) => { if (msg) flash(msg); await load(); };
   /** After a dialog: nothing on cancel; the page read again with the right words when it was stale. */
   const after = async (r, msg) => {
-    if (!r) return;
-    if (r.stale) { flash(r.stale, { kind: 'info' }); await load(); return; }
+    if (!r) return false;
+    if (r.stale) { flash(r.stale, { kind: 'info' }); await load(); return false; }
     await reload(typeof msg === 'function' ? msg(r) : msg);
+    return true;
   };
 
   // matched: cars matched to a car here or a new one; read: those the server reads now (not paused, mode not off)
@@ -208,6 +218,7 @@ export function teslaSection(ctx, { cars = [] } = {}) {
       : read ? pill(`Reading ${cars_(read)}`, { tone: 'live', lg: true })
         : matched && accounts.every((a) => a.paused) ? pill('Paused: no car is read', { lg: true })
           : matched ? pill('No car is read now', { tone: 'warm', lg: true }) : pill('No car matched yet', { tone: 'warm', lg: true }));
+    if (parts) { paintParts(); return; }
     replace(body,
       h('div', { class: 'ta-grid' }, statusPanel(), every ? addPanel() : null),
       invoicesBlock(ctx, { source: 'tesla', ov, base: BASE, unmatched, guarded, withPw, after }),
@@ -223,7 +234,8 @@ export function teslaSection(ctx, { cars = [] } = {}) {
     const paused = accounts.filter((a) => a.paused).length;
     const slower = (k) => p[k] !== lim[k].default;
     return h('div', { class: 'panel panel-pad ta-status' },
-      h('div', { class: 'panel-head' }, h('h3', { class: 'panel-title' }, icon('pulse'), 'Status')),
+      h('div', { class: 'panel-head' }, h('h3', { class: 'panel-title' }, icon('pulse'), parts ? 'Every Tesla account' : 'Status')),
+      parts ? h('p', { class: 'setting-note' }, 'What is set here is for every Tesla account, not this one only.') : null,
       ov.rate_limited_until_ms ? limitedNote(ov.rate_limited_until_ms, LOCAL) : null,
       figures([
         metric('State', ov.enabled ? 'On' : 'Off', null, { size: 'sm', explain: ov.enabled ? `${num(ov.accounts)} ${ov.accounts === 1 ? 'account' : 'accounts'}${paused ? ` (${num(paused)} paused)` : ''}, ${read ? `${cars_(read)} read` : 'no car read now'}${matched > read ? `, ${num(matched)} matched` : ''}.` : 'Off until an account is added: no connection to Tesla is made.' }),
@@ -321,7 +333,7 @@ export function teslaSection(ctx, { cars = [] } = {}) {
         } catch (e) { if (e?.code === 'no_such_sign_in') openSignIns.delete(key); throw words(e); }
       },
     });
-    await after(r, `${r?.label} added. Match its cars below to start reading them.`);
+    if (await after(r, `${r?.label} added. Match its cars below to start reading them.`) && r.id) onAdded?.(r.id);
   }
 
   async function addByToken(region) {
@@ -333,13 +345,111 @@ export function teslaSection(ctx, { cars = [] } = {}) {
       intro: h('p', { class: 'note' }, 'Only paste a token of your own Tesla account. Anyone with it can read the account\'s cars, so it never leaves this server and no page shows it.'),
       run: guarded((cred, v) => ctx.api.post(`${BASE}/accounts`, withPw(cred, { label: v.label.trim(), region: v.region, refresh_token: v.refresh_token.trim() }))),
     });
-    await after(r, `${r?.label} added. Match its cars below to start reading them.`);
+    if (await after(r, `${r?.label} added. Match its cars below to start reading them.`) && r.id) onAdded?.(r.id);
+  }
+
+  /* ---------- one account's own page (?conn=tesla:<id>) */
+  function paintParts() {
+    const lock = h('div', { class: 'panel panel-pad' }, note(icon('lock', 'ico--sm'), ' ', EVERY_CAR_ONLY));
+    replace(parts.shared, every ? [statusPanel(), invoicesBlock(ctx, { source: 'tesla', ov, base: BASE, unmatched, guarded, withPw, after })] : null);
+    if (add) {
+      replace(parts.status, h('p', { class: 'note' }, accounts.length ? `${num(accounts.length)} Tesla ${accounts.length === 1 ? 'account is' : 'accounts are'} added already: each has its own page in the Overview.` : 'No Tesla account is added yet: the server makes no connection to Tesla.'));
+      replace(parts.settings, every ? addPanel() : lock);
+      replace(parts.cars);
+      return;
+    }
+    const a = accounts.find((x) => x.id === scope);
+    gone = !a;
+    if (!a) {
+      replace(parts.status, note(icon('info', 'ico--sm'), ' This Tesla account is not here any more: it was removed.'));
+      replace(parts.settings); replace(parts.cars);
+      return;
+    }
+    const c = controls(a);
+    replace(parts.status, accountFacts(a, { title: false }));
+    replace(parts.settings, every ? [
+      h('div', { class: 'row cd-actions' }, c.tokenBtn, c.pauseBtn),
+      renameForm(a),
+      h('div', { class: 'panel panel-pad' }, locBlock(a, c)),
+      h('div', { class: 'cd-danger' }, h('p', { class: 'setting-note' }, 'Removing it stops reading at once and deletes its sealed tokens. The history already stored stays.'), c.removeBtn),
+    ] : lock);
+    replace(parts.cars, h('div', { class: 'panel panel-pad ta-account', id: `tesla-${a.id}` }, carsTable(a)));
+  }
+  // its name, in a form of its own; Save asks the password, its errors go under the field
+  function renameForm(a) {
+    const n = field({ label: 'Name', name: 'label', path: 'label', required: true, value: a.label, hint: 'Your own name for it, shown on these pages. Not the account\'s e-mail.', attrs: { maxlength: '64', autocomplete: 'off' } });
+    const f = form({
+      fields: [n], submit: 'Save', cls: 'si-form ta-name-form',
+      async onSubmit(v) {
+        const label = v.label.trim();
+        if (!label) { f.setErrors({ label: 'Give it a name.' }); return; }
+        const r = await askPassword(ctx, {
+          title: `Rename ${a.label}`, submit: 'Rename', intro: null,
+          run: async (cred) => {
+            try { return await guarded(() => ctx.api.patch(`${BASE}/accounts/${enc(a.id)}`, withPw(cred, { version: a.version, label })))(); } catch (e) {
+              if (e?.fields?.label) { f.setErrors(e.fields); return { fieldErr: true }; }
+              throw e;
+            }
+          },
+        });
+        if (r?.fieldErr) return;
+        await after(r, 'Renamed.');
+      },
+    });
+    return h('div', { class: 'panel panel-pad ta-name' }, h('div', { class: 'panel-head' }, h('h3', { class: 'panel-title' }, icon('settings'), 'Name')), f.el);
+  }
+  // the button that goes with the account's trouble (the overview row's reason)
+  function fix(row) {
+    if (!every || !accounts.some((x) => x.id === scope)) return null;
+    // a button that presses the account's own control as it is when pressed (its version may have moved since)
+    const press = (label, ic, which, primary = false) => h('button', { class: ['btn btn--sm', primary && 'btn--primary'], type: 'button', onclick: () => {
+      const a = accounts.find((x) => x.id === scope);
+      if (a) controls(a)[which].click();
+    } }, icon(ic, 'ico--sm'), label);
+    switch (row?.status_reason) {
+      case 'sign_in_needed': case 'tesla_refused': case 'token_refused': return press('Replace token', 'lock', 'tokenBtn', true);
+      case 'paused': return press('Resume', 'live', 'pauseBtn');
+      default: return null;
+    }
   }
 
   /* ---------- one account */
   function accountPanel(a) {
+    const c = controls(a);
+    return h('div', { class: 'panel panel-pad ta-account', id: `tesla-${a.id}` },
+      accountFacts(a, { acts: every ? h('div', { class: 'row ta-acc-acts' }, c.pauseBtn, c.tokenBtn, c.renameBtn, c.removeBtn) : null }),
+      locBlock(a, c),
+      carsTable(a));
+  }
+  // its state, its notes and its facts (the account's own page: without its name, which is the page's title)
+  function accountFacts(a, { title = true, acts = null } = {}) {
     const st = ACCOUNT_STATUS[a.status] || [a.status, 'plain', ''];
     const err = a.last_error;
+    const tl = [pill(st[0], { tone: st[1] }), h('span', { class: 'faint' }, a.region === 'china' ? 'China' : 'Global')];
+    return [
+      title ? h('div', { class: 'ta-acc-head' }, h('div', { class: 'ta-acc-title' }, h('h3', null, a.label), tl), acts) : h('div', { class: 'ta-acc-title' }, tl),
+      st[2] ? h('p', { class: ['setting-note', a.status === 'sign_in_needed' || a.status === 'error' ? 'warn' : null] }, st[2]) : null,
+      a.rate_limited_until_ms ? limitedNote(a.rate_limited_until_ms, LOCAL) : null,
+      kv([
+        ['Added', at(a.added_ms), { icon: 'calendar' }],
+        // an account's activity is of every car it reads: null for an admin of some cars
+        every ? ['Last good answer', a.last_ok_ms ? h('span', { title: at(a.last_ok_ms) }, ago(a.last_ok_ms)) : h('span', { class: 'faint' }, 'none yet'), { icon: 'check' }] : null,
+        every ? ['Last error', err ? h('span', { class: 'warn' }, lastErrorText(err), err.message && LAST_ERROR_WORDS[err.code] ? h('span', { class: 'faint' }, ` (${err.message})`) : null, err.at_ms ? h('span', { title: at(err.at_ms) }, `, ${ago(err.at_ms)}`) : '') : h('span', { class: 'faint' }, 'none'), { icon: 'warn' }] : null,
+        a.polls_today != null ? ['Requests today', num(a.polls_today), { icon: 'pulse', title: sinceWords(a.polls_today_zone) }] : null,
+        ['Hosts', h('span', { class: 'ta-inline-hosts' }, (a.hosts || []).map((x) => code(x))), { icon: 'globe' }],
+      ]),
+    ];
+  }
+  // when its cars' position is asked for
+  function locBlock(a, c) {
+    return h('div', { class: 'ta-loc' },
+      h('div', { class: 'ta-pace-head' }, h('span', { class: 'metric-label' }, 'Ask for the cars\' position'),
+        every ? c.locSeg : h('b', null, LOCATION.find((x) => x[0] === a.location)?.[1] || a.location)),
+      every ? null : h('p', { class: 'setting-note ta-every-only' }, icon('lock', 'ico--sm'), ' ', EVERY_CAR_ONLY),
+      h('p', { class: 'setting-note' }, icon('info', 'ico--sm'), ' While the position is asked for, the car shows an icon on its screen that its location is shared. ', LOCATION.find((x) => x[0] === a.location)?.[2] || ''));
+  }
+  // an account's controls: Pause or Resume, Rename (a dialog), Replace token, Remove, the position choice
+  function controls(a) {
     const patch = (title, intro, submit, bodyOf, extra = [], msg = 'Saved.', danger = false) => async () => {
       const r = await askPassword(ctx, {
         title, intro: intro ? h('p', { class: 'note' }, intro) : null, submit, extra, danger,
@@ -364,33 +474,13 @@ export function teslaSection(ctx, { cars = [] } = {}) {
         intro: h('p', { class: 'note' }, 'Reading stops at once and the sealed file with its tokens is deleted. The history already stored from it stays, marked as data from the Tesla API.'),
         run: guarded((cred) => ctx.api.send('DELETE', `${BASE}/accounts/${enc(a.id)}`, withPw(cred))),
       });
-      await after(r, `${a.label} removed. Its history stays.`);
+      if (await after(r, `${a.label} removed. Its history stays.`) && scope) onGone?.();
     } }, icon('x', 'ico--sm'), 'Remove');
 
     const locSeg = h('div', { class: 'seg', role: 'group', 'aria-label': `When ${a.label}'s car positions are asked for` },
       LOCATION.map(([v, l, why]) => h('button', { class: 'seg-btn', type: 'button', title: why, 'aria-pressed': String(a.location === v),
         onclick: () => (a.location === v ? null : patch(`Position: ${l.toLowerCase()}?`, why, 'Save', () => ({ location: v }), [], 'When the position is asked for: saved.')()) }, l)));
-
-    return h('div', { class: 'panel panel-pad ta-account', id: `tesla-${a.id}` },
-      h('div', { class: 'ta-acc-head' },
-        h('div', { class: 'ta-acc-title' }, h('h3', null, a.label), pill(st[0], { tone: st[1] }), h('span', { class: 'faint' }, a.region === 'china' ? 'China' : 'Global')),
-        every ? h('div', { class: 'row ta-acc-acts' }, pauseBtn, tokenBtn, renameBtn, removeBtn) : null),
-      st[2] ? h('p', { class: ['setting-note', a.status === 'sign_in_needed' || a.status === 'error' ? 'warn' : null] }, st[2]) : null,
-      a.rate_limited_until_ms ? limitedNote(a.rate_limited_until_ms, LOCAL) : null,
-      kv([
-        ['Added', at(a.added_ms), { icon: 'calendar' }],
-        // an account's activity is of every car it reads: null for an admin of some cars
-        every ? ['Last good answer', a.last_ok_ms ? h('span', { title: at(a.last_ok_ms) }, ago(a.last_ok_ms)) : h('span', { class: 'faint' }, 'none yet'), { icon: 'check' }] : null,
-        every ? ['Last error', err ? h('span', { class: 'warn' }, lastErrorText(err), err.message && LAST_ERROR_WORDS[err.code] ? h('span', { class: 'faint' }, ` (${err.message})`) : null, err.at_ms ? h('span', { title: at(err.at_ms) }, `, ${ago(err.at_ms)}`) : '') : h('span', { class: 'faint' }, 'none'), { icon: 'warn' }] : null,
-        a.polls_today != null ? ['Requests today', num(a.polls_today), { icon: 'pulse', title: sinceWords(a.polls_today_zone) }] : null,
-        ['Hosts', h('span', { class: 'ta-inline-hosts' }, (a.hosts || []).map((x) => code(x))), { icon: 'globe' }],
-      ]),
-      h('div', { class: 'ta-loc' },
-        h('div', { class: 'ta-pace-head' }, h('span', { class: 'metric-label' }, 'Ask for the cars\' position'),
-          every ? locSeg : h('b', null, LOCATION.find((x) => x[0] === a.location)?.[1] || a.location)),
-        every ? null : h('p', { class: 'setting-note ta-every-only' }, icon('lock', 'ico--sm'), ' ', EVERY_CAR_ONLY),
-        h('p', { class: 'setting-note' }, icon('info', 'ico--sm'), ' While the position is asked for, the car shows an icon on its screen that its location is shared. ', LOCATION.find((x) => x[0] === a.location)?.[2] || '')),
-      carsTable(a));
+    return { pauseBtn, renameBtn, tokenBtn, removeBtn, locSeg };
   }
 
   /* ---------- an account's cars: match each one, and what the server does for it now */
@@ -475,7 +565,7 @@ export function teslaSection(ctx, { cars = [] } = {}) {
       h('p', { class: 'setting-note' }, `A car is read only once it is matched to a car here${every ? ' or to a new car' : ''}. A suggestion has the same VIN prefix as a car here; it is not saved until you press Save matches.`));
   }
 
-  return { el, load };
+  return parts ? { parts, load, fix, gone: () => gone, titles: { shared: 'For every Tesla account: how often Tesla is asked, the hosts, the invoices' } } : { el, load };
 }
 
 /** Status rows for Data health: what the server does for one car (null when no Tesla vehicle reads it). */

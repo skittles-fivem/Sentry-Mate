@@ -47,7 +47,7 @@ function devServer(pack) {
   });
 }
 
-async function open(context, url) {
+async function open(context, url, wait = '#tesla .ta-body > *') {
   const page = await context.newPage();
   const errors = [];
   const asked = [];
@@ -55,7 +55,7 @@ async function open(context, url) {
   page.on('request', (r) => asked.push(new URL(r.url()).pathname));
   await page.goto(url);
   await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-integrations', null, { timeout: 30000 });
-  await page.waitForSelector('#tesla .ta-body > *', { state: 'attached', timeout: 20000 });
+  await page.waitForSelector(wait, { state: 'attached', timeout: 20000 });
   return { page, errors, asked };
 }
 
@@ -88,25 +88,67 @@ for (const pack of PACKS) {
       const signed = await some.request.post(`${base}/session`, { headers: H, data: { name: 'fleet', password: 'made-up-pass-9' } });
       assert.equal(signed.status(), 200, await signed.text());
 
-      // the admin of every car: the controls, "A new car", and the activity
+      // the admin of every car: each integration's controls on its connection's own page, "A new car", the activity;
+      // All settings is a short list of them
       {
-        const { page, errors, asked } = await open(every, `${server.origin}/settings/integrations?tab=details`);
-        assert.ok(asked.includes('/api/v1/settings/mqtt'), `${pack}: every car: the broker settings are read`);
-        assert.ok(await page.$('#si-broker #si-enabled'), `${pack}: every car: the broker form`);
-        const t = await offers(page, 'tesla');
-        for (const b of ['Sign in at Tesla', 'Paste a refresh token', 'Pause', 'Replace token', 'Rename', 'Remove', 'Change']) assert.ok(t.buttons.some((x) => x.includes(b)), `${pack}: every car, Tesla: ${b} in ${t.buttons}`);
-        assert.ok(t.options.includes('A new car'), `${pack}: every car: A new car`);
-        assert.ok(/Requests today/.test(t.text), `${pack}: every car: the activity`);
-        assert.ok(!t.text.includes(SENTENCE), `${pack}: every car: no sentence`);
-        assert.ok((await page.$eval('.si-status', (el) => el.textContent || '')).includes('Delivered'), `${pack}: every car: the MQTT figures`);
-        const f = await offers(page, 'teslafi');
-        for (const b of ['Add a TeslaFi token', 'Pause', 'Replace token', 'Re-date stored data', 'Remove', 'Gentle']) assert.ok(f.buttons.some((x) => x.includes(b)), `${pack}: every car, TeslaFi: ${b} in ${f.buttons}`);
-        const m = await offers(page, 'teslamate');
-        for (const b of ['Pause', 'Remove', 'Test']) assert.ok(m.buttons.some((x) => x.includes(b)), `${pack}: every car, TeslaMate: ${b} in ${m.buttons}`);
-        const ha = await offers(page, 'si-ha');
-        assert.ok(ha.buttons.includes('Send to Home Assistant again'), `${pack}: every car: Home Assistant can be sent again: ${ha.buttons}`);
-        assert.deepEqual(errors, []);
-        await page.close();
+        const at = (q, wait) => open(every, `${server.origin}/settings/integrations?${q}`, wait);
+        const all = [];
+        {
+          const { page, errors } = await at('tab=details', '#si-list .si-list-row');
+          const rows = await page.$$eval('#si-list .si-list-row', (as) => as.map((a) => a.dataset.conn));
+          for (const id of ['tesla:ta1', 'teslafi:fa1', 'teslamate_mqtt', 'mqtt']) assert.ok(rows.includes(id), `${pack}: every car: the list links ${id}: ${rows}`);
+          assert.equal(await page.$('#si-details #si-broker'), null, `${pack}: every car: no broker form in the list`);
+          all.push(...errors);
+          await page.close();
+        }
+        {
+          const { page, errors, asked } = await at('conn=mqtt', '#si-conn .cd-status');
+          assert.ok(asked.includes('/api/v1/settings/mqtt'), `${pack}: every car: the broker settings are read`);
+          assert.ok(await page.$('#si-broker #si-enabled'), `${pack}: every car: the broker form`);
+          assert.ok((await page.$eval('.si-status', (el) => el.textContent || '')).includes('Delivered'), `${pack}: every car: the MQTT figures`);
+          const ha = await offers(page, 'si-ha');
+          assert.ok(ha.buttons.includes('Send to Home Assistant again'), `${pack}: every car: Home Assistant can be sent again: ${ha.buttons}`);
+          all.push(...errors);
+          await page.close();
+        }
+        {
+          const { page, errors } = await at('conn=tesla:ta1', '#si-conn .cd-config .cd-actions');
+          const t = await offers(page, 'si-conn');
+          for (const b of ['Pause', 'Replace token', 'Save', 'Remove', 'Change']) assert.ok(t.buttons.some((x) => x.includes(b)), `${pack}: every car, Tesla: ${b} in ${t.buttons}`);
+          assert.ok(t.options.includes('A new car'), `${pack}: every car: A new car`);
+          assert.ok(/Requests today/.test(t.text), `${pack}: every car: the activity`);
+          assert.ok(!t.text.includes(SENTENCE), `${pack}: every car: no sentence`);
+          all.push(...errors);
+          await page.close();
+        }
+        {
+          const { page, errors } = await at('add=tesla', '#si-conn .ta-add');
+          const t = await offers(page, 'si-conn');
+          for (const b of ['Sign in at Tesla', 'Paste a refresh token']) assert.ok(t.buttons.some((x) => x.includes(b)), `${pack}: every car, adding Tesla: ${b} in ${t.buttons}`);
+          all.push(...errors);
+          await page.close();
+        }
+        {
+          const { page, errors } = await at('conn=teslafi:fa1', '#si-conn .cd-config .cd-actions');
+          const f = await offers(page, 'si-conn');
+          for (const b of ['Pause', 'Replace token', 'Re-date stored data', 'Remove', 'Gentle', 'Save']) assert.ok(f.buttons.some((x) => x.includes(b)), `${pack}: every car, TeslaFi: ${b} in ${f.buttons}`);
+          all.push(...errors);
+          await page.close();
+        }
+        {
+          const { page, errors } = await at('add=teslafi', '#si-conn .ta-add');
+          assert.ok((await offers(page, 'si-conn')).buttons.some((x) => x.includes('Add a TeslaFi token')), `${pack}: every car: Add a TeslaFi token`);
+          all.push(...errors);
+          await page.close();
+        }
+        {
+          const { page, errors } = await at('conn=teslamate_mqtt', '#si-conn #teslamate-mqtt');
+          const m = await offers(page, 'si-conn');
+          for (const b of ['Pause', 'Remove', 'Test']) assert.ok(m.buttons.some((x) => x.includes(b)), `${pack}: every car, TeslaMate: ${b} in ${m.buttons}`);
+          all.push(...errors);
+          await page.close();
+        }
+        assert.deepEqual(all, []);
       }
 
       // an admin of some cars
@@ -174,8 +216,7 @@ for (const pack of PACKS) {
       assert.equal(signed.status(), 200, await signed.text());
 
       const section = async (context) => {
-        const { page, errors } = await open(context, `${server.origin}/settings/integrations?tab=details`);
-        await page.waitForSelector('#stream-deck .sd-panel', { state: 'attached', timeout: 20000 });
+        const { page, errors } = await open(context, `${server.origin}/settings/integrations?tab=details`, '#stream-deck .sd-panel');
         const o = await offers(page, 'stream-deck');
         await page.close();
         return { o, errors };

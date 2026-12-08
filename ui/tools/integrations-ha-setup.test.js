@@ -71,7 +71,7 @@ for (const pack of PACKS) {
         const r = await every.request.put(`${base}/settings/mqtt`, { headers: H, data: body });
         assert.equal(r.status(), 200, await r.text());
       };
-      const url = `${server.origin}/settings/integrations?tab=details&car=c1`;
+      const url = `${server.origin}/settings/integrations?conn=mqtt&car=c1`; // the broker's own page
 
       // the dev data: a broker saved, publishing and discovery on, no device link, no position
       {

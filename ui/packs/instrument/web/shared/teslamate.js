@@ -101,8 +101,9 @@ const toPort = (v, d) => { if (v === '' || v == null) return d; const n = Number
 
 /**
  * The draft of one part ('mqtt' or 'database') from a form's values: { host, port, tls, pin_sha256, username,
- * password, password_remove, prefix | database + interval_s + enabled, allow_unencrypted }. `password`: typed text
- * sets it; `password_remove` true sends null; else it is left out (the saved one is kept).
+ * password, prefix | database + interval_s + enabled, allow_unencrypted }. `password`: typed text sets it; else it is
+ * left out (the saved one is kept). A form never removes the saved password: that is its own button and its own PUT
+ * (tmRemovePassword), so a tick left on, or hidden with its fields, can never send null.
  */
 export function tmDraft(part, v) {
   const d = TM_DEFAULTS[part];
@@ -118,8 +119,12 @@ export function tmDraft(part, v) {
     out.interval_s = v.interval_s === '' || v.interval_s == null ? d.interval_s : Math.round(Number(v.interval_s));
   }
   if (v.password) out.password = String(v.password);
-  else if (v.password_remove) out.password = null;
   return out;
+}
+
+/** The PUT body that removes one part's saved password (null) and sends everything else back as saved. */
+export function tmRemovePassword(t, part) {
+  return tmPutBody(t, part, { ...tmSaved(part, t?.[part]), password: null });
 }
 
 /** The saved settings of a part as a PUT sends them back unchanged (no password: the saved one is kept). */

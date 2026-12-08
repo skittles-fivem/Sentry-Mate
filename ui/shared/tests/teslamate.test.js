@@ -1,9 +1,23 @@
 // Tests for teslamate.js: the drafts and the server's rules (docs/ui-api.md, "Integrations: Local TeslaMate").
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { tmDraft, tmCheck, tmPutBody, tmMatchChanges, tmPreselect, tmTlsPort, TM_DEFAULTS, TM_MQTT_PORT } from '../teslamate.js';
+import { tmDraft, tmCheck, tmPutBody, tmRemovePassword, tmMatchChanges, tmPreselect, tmTlsPort, TM_DEFAULTS, TM_MQTT_PORT } from '../teslamate.js';
 
 const mqtt = (v) => tmDraft('mqtt', { host: '192.0.2.10', port: '1883', tls: false, prefix: 'teslamate', ...v });
+
+test('a form never removes the saved password: only its own button does, with everything else as saved', () => {
+  // a tick of an older form (or one hidden with the catch-up's fields) sends nothing about the password
+  assert.ok(!('password' in mqtt({ password_remove: true })));
+  assert.ok(!('password' in tmDraft('database', { enabled: false, password_remove: true })));
+  assert.equal(mqtt({ password: 'x', password_remove: true }).password, 'x');
+  const t = { enabled: true, version: 7, mqtt: { host: '192.0.2.10', port: 1883, password_set: true, prefix: 'tm' }, database: { enabled: true, host: '192.0.2.10', password_set: true } };
+  const b = tmRemovePassword(t, 'database');
+  assert.equal(b.version, 7);
+  assert.equal(b.database.password, null);
+  assert.equal(b.database.host, '192.0.2.10');
+  assert.ok(!('password' in b.mqtt) && !('password_set' in b.mqtt) && !('password_set' in b.database));
+  assert.equal(b.mqtt.prefix, 'tm');
+});
 
 test('a password over plain TCP needs the tick; none needs nothing', () => {
   assert.deepEqual(tmCheck('mqtt', mqtt({}), null), {});
@@ -14,7 +28,9 @@ test('a password over plain TCP needs the tick; none needs nothing', () => {
   const saved = { host: '192.0.2.10', port: 1883, tls: false, password_set: true };
   assert.ok(tmCheck('mqtt', mqtt({}), saved)['mqtt.password']);
   assert.deepEqual(tmCheck('mqtt', mqtt({ allow_unencrypted: true }), saved), {});
-  assert.deepEqual(tmCheck('mqtt', mqtt({ password_remove: true }), saved), {});
+  // no tick of the form removes it (a Save keeps it, so the rule still holds); the removal is its own request, null
+  assert.ok(tmCheck('mqtt', mqtt({ password_remove: true }), saved)['mqtt.password']);
+  assert.deepEqual(tmCheck('mqtt', { ...mqtt({}), password: null }, saved), {});
 });
 
 test('a kept password goes only to its host; the pin, the prefix and the host are checked', () => {

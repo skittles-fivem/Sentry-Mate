@@ -117,6 +117,32 @@ class Teslamate(ServerCase):
             self.assertIn(want, actions)
 
 
+    def test_4_password_removed_only_by_null(self):
+        """The page's own "Remove the saved password" button sends the saved settings with `password: null`; a Save
+        without a password field (or without the part at all) keeps it, so nothing but that button removes one."""
+        m = {"host": "192.0.2.10", "port": 1883, "tls": False, "prefix": "teslamate", "allow_unencrypted": True}
+        db = {"enabled": True, "host": "192.0.2.10", "port": 5432, "database": "teslamate", "username": "teslamate",
+              "tls": False, "allow_unencrypted": True, "interval_s": 300}
+        t = self.put(dict(m, password=SECRET), dict(db, password=SECRET))
+        self.assertEqual((t["mqtt"]["password_set"], t["database"]["password_set"]), (True, True))
+        # the field absent: kept (both parts)
+        t = self.put(m, db)
+        self.assertEqual((t["mqtt"]["password_set"], t["database"]["password_set"]), (True, True))
+        # the part absent: kept
+        t = self.put(m)
+        self.assertTrue(t["database"]["password_set"])
+        # null on the database part alone: that one removed, every other setting as saved, MQTT's kept
+        t = self.put(m, dict(db, password=None))
+        self.assertFalse(t["database"]["password_set"])
+        self.assertTrue(t["mqtt"]["password_set"])
+        self.assertEqual((t["database"]["enabled"], t["database"]["host"], t["database"]["interval_s"]),
+                         (True, "192.0.2.10", 300))
+        # and on MQTT
+        t = self.put(dict(m, password=None))
+        self.assertFalse(t["mqtt"]["password_set"])
+        self.no_password(self.c.get(BASE))
+
+
 class TeslamateLimitedAdmin(ServerCase):
     """An admin of some cars (c1) knows of the local TeslaMate only when one of its cars is matched to a car they see:
     until then it is as if none were added; then only those cars, and none of what came in for every car."""

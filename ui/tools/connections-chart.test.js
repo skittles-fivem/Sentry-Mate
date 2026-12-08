@@ -44,7 +44,11 @@ async function bars(context, origin, counts, errorsAt = []) {
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
   await page.route((u) => u.pathname === '/api/v1/integrations/overview', async (route) => {
-    const res = await route.fetch();
+    // the page reads it more than once (the Overview and the All settings list): ask in full each time, never "not
+    // modified" with an empty body
+    const headers = { ...route.request().headers() };
+    delete headers['if-none-match'];
+    const res = await route.fetch({ headers });
     const body = await res.json();
     const smo = body.connections.find((c) => c.kind === 'smo');
     smo.hourly = counts.map((count, i) => ({ hour_ms: smo.hourly[i].hour_ms, count, errors: errorsAt.includes(i) ? 1 : 0 }));
@@ -53,7 +57,9 @@ async function bars(context, origin, counts, errorsAt = []) {
   await page.goto(`${origin}/settings/integrations`);
   await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-integrations', null, { timeout: 30000 });
   await page.waitForSelector('.co-row', { timeout: 30000 });
-  await page.waitForFunction(() => document.querySelector('.co-row .co-spark')?.getAttribute('aria-label'), null, { timeout: 30000 });
+  // the chart of the hours read (a first draw before the overview is read has no bars yet)
+  await page.waitForFunction((n) => document.querySelector('.co-row .co-spark')?.getAttribute('aria-label')
+    && document.querySelector('.co-row').querySelectorAll('.co-spark rect').length === n, counts.length, { timeout: 30000 });
   const got = await page.locator('.co-row').first().locator('.co-spark rect').evaluateAll((rs) => rs.map((r) => ({
     cls: r.getAttribute('class'), h: Number(r.getAttribute('height')),
   })));

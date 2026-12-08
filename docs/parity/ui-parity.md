@@ -1025,7 +1025,9 @@ New CAN signals to decode:
 
 **Filters:** Car for the preview.
 
-**Drill-downs:** Status -> broker log; Preview -> Car overview.
+**Layout:** Two tabs, Overview and All settings. Clicking a connection opens one page for it (`?conn=<id>`), in this order: its status, with what to do and a button that goes to the fix; its own settings, with Test and Save (a Save of an input asks the admin's password again; Pause, and Remove apart at the bottom); its cars and how they are matched; then a closed Activity with its counts, what came in and its logs, read only once it is opened. What is the same for every account of a kind (how often it is asked, the hosts, the invoices) is in a closed fold under it. All settings is a short list: one row per connection, each opening its page, with a link to add one (`?add=tesla`, `?add=teslafi`, `?add=wall_connector`); the read API, Stream Deck, network use and works-with notes stay there. The MQTT sections below (broker, cars published, Home Assistant, topics, values, entities, events) are on the broker's own page, `?conn=mqtt`, the published ones in a fold. A saved TeslaMate password is removed only by its own button, apart from the form. Old links still land: `?tab=details` opens All settings, and the old section hashes (`#teslafi`, `#teslamate-database`, `#si-values` and the like) open the page of their connection, or All settings at that section. An admin of some cars keeps the earlier read-only sections.
+
+**Drill-downs:** Overview row -> the connection's page; All settings row -> the connection's page; Activity -> what came in and the broker log; Preview -> Car overview.
 
 **Sections**
 

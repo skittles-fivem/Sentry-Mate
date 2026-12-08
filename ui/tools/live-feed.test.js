@@ -207,9 +207,9 @@ for (const pack of PACKS) {
     try {
       const every = await browser.newContext({ viewport: { width: 1440, height: 900 } });
       const { page, errors } = await open(every, `${server.origin}/settings/integrations`, 'settings-integrations');
-      assert.deepEqual(await page.$$eval('[role="tab"]', (t) => t.map((x) => (x.textContent || '').trim())), ['Overview', 'Details']);
+      assert.deepEqual(await page.$$eval('[role="tab"]', (t) => t.map((x) => (x.textContent || '').trim())), ['Overview', 'All settings']);
       for (const sel of ['#si-tab-live', '#si-live', '#live-links', '#ll-streams']) assert.equal(await page.$(sel), null, `${pack}: no ${sel}`);
-      assert.ok(!(await page.$eval('#si-details .si-jump', (n) => n.textContent || '')).includes('Live'), `${pack}: no jump to it in Details`);
+      assert.ok(!(await page.$eval('#si-list', (n) => n.textContent || '')).includes('Live feed'), `${pack}: nothing of it in All settings`);
       assert.deepEqual(errors, []);
       await page.close();
 

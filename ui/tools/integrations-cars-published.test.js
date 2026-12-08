@@ -59,7 +59,7 @@ for (const pack of PACKS) {
       const every = await browser.newContext({ viewport: { width: 1440, height: 900 } });
       const base = `${server.origin}/api/v1`;
       const get = async (u) => (await every.request.get(`${base}/${u}`, { headers: H })).json();
-      const url = `${server.origin}/settings/integrations?tab=details&car=c1`;
+      const url = `${server.origin}/settings/integrations?conn=mqtt&car=c1`; // the broker's own page holds the panel
       const waitCars = async (want) => {
         for (let i = 0; i < 100; i++) {
           if (JSON.stringify((await get('settings/mqtt')).cars) === JSON.stringify(want)) return;
@@ -72,7 +72,7 @@ for (const pack of PACKS) {
       {
         const { page, errors } = await open(every, url);
         assert.ok(await page.$('#si-cars'), `${pack}: the panel for an admin who sees every car`);
-        assert.ok((await page.$eval('#si-details .si-jump', (n) => n.textContent || '')).includes('Cars published'), `${pack}: a jump to it`);
+        assert.ok(await page.$('#si-conn .cd-config #si-cars'), `${pack}: in the settings of the broker's page`);
         assert.equal(await page.$eval('#si-cars-all', (el) => el.checked), true, `${pack}: all cars`);
         assert.equal(await page.$('#si-cars .si-cars-list'), null, `${pack}: no list while every car publishes`);
         assert.ok((await page.$eval('#si-cars', (el) => el.textContent || '')).includes('a car added later too'), `${pack}: says new cars publish`);
@@ -109,7 +109,7 @@ for (const pack of PACKS) {
         await page.close();
       }
 
-      // an admin of some cars: no panel and no jump to it
+      // an admin of some cars: no panel
       const made = await every.request.post(`${base}/accounts`, { headers: H,
         data: { name: 'fleet', password: 'made-up-pass-9', role: 'admin', cars: ['c1'], confirm_password: 'sentry-mate-dev' } });
       assert.equal(made.status(), 201, await made.text());
@@ -119,7 +119,6 @@ for (const pack of PACKS) {
       {
         const { page, errors } = await open(some, `${server.origin}/settings/integrations?tab=details`);
         assert.equal(await page.$('#si-cars'), null, `${pack}: some cars: no panel`);
-        assert.ok(!(await page.$eval('#si-details .si-jump', (n) => n.textContent || '')).includes('Cars published'), `${pack}: some cars: no jump`);
         assert.deepEqual(errors, []);
         await page.close();
       }

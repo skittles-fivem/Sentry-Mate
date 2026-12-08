@@ -27,7 +27,7 @@ import { flash } from '../core/flash.js';
 import { confirmDialog } from '../core/dialog.js';
 import { once } from '../core/form.js';
 import { dateTime, tzName, DASH } from '../core/fmt.js';
-import { STATUS, rel } from './conn-overview.js';
+import { STATUS, rel, reasonText } from './conn-overview.js';
 
 // a connection belongs to no car: its times are on this computer's clock, with the zone named
 const LOCAL = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
@@ -50,6 +50,7 @@ export function connKind(id) {
   if (s.startsWith('smo:')) return { kind: 'smo', car: s.slice(4) };
   if (s.startsWith('tesla:')) return { kind: 'tesla', car: null };
   if (s.startsWith('teslafi:')) return { kind: 'teslafi', car: null };
+  if (s.startsWith('wall_connector:')) return { kind: 'wall_connector', car: null };
   return { kind: s, car: null };
 }
 // Connections without a ring of what came in (the server answers 404 no_feed for them); any other kind has one, and
@@ -97,7 +98,7 @@ function held({ fetch, keyOf }) {
 
 /* ---------------------------------------------------------------------- the head */
 
-function head(ctx, id, onBack) {
+function head(ctx, id, onBack, { ownSettings = false } = {}) {
   const lt = h('span', { class: 'co-light', 'aria-hidden': 'true', dataset: { status: 'off' } });
   const word = h('span', { class: 'cd-word' });
   const reason = h('span', { class: 'cd-reason' });
@@ -136,7 +137,9 @@ function head(ctx, id, onBack) {
     lt.dataset.status = c.status;
     word.textContent = STATUS[c.status]?.[0] || cap(c.status);
     reason.textContent = c.status_reason ? ` · ${words(c.status_reason)}` : '';
-    if (c.link) { settings.hidden = false; settings.href = c.link; }
+    // "Its settings" only where they are elsewhere (a CAN Bridge's in Settings: Cars, the release check's); a connection
+    // whose settings are on this page has none
+    if (c.link && !ownSettings) { settings.hidden = false; settings.href = c.link; }
     tick();
   }
   function tick() {
@@ -580,35 +583,167 @@ function windowTool(ctx, car, keysOf, keyNow) {
 
 /* ---------------------------------------------------------------------- the view */
 
+/* ---------------------------------------------------------------------- what to do about it */
+
+// a connection's trouble (the overview row's reason) in plain words, with what to do; the button beside them is the
+// settings' own (`settings.fix(row)`: to the field to change, Replace token, Resume)
+const FIX = {
+  token_refused: 'TeslaFi does not take the token any more (a wrong token, or the subscription ended). Give it a new one with Replace token.',
+  sign_in_needed: 'Tesla stopped taking the sign-in. Give it a new refresh token with Replace token, or remove it and sign in at Tesla again.',
+  tesla_refused: 'Tesla refused the token. Give it a new one with Replace token.',
+  tesla_unreachable: 'Tesla did not answer. The server tries again by itself; nothing to do unless it lasts.',
+  rate_limited: 'Asked to slow down. The server waits as long as it was asked, then goes on by itself: nothing to do.',
+  auth_failed: 'The user name or password was refused. Check them below and save.',
+  pin_mismatch: 'The certificate no longer has the pinned fingerprint. Paste the new SHA-256 below, or empty the pin.',
+  connection_refused: 'The host refused the connection. Check the host and port below, then press Test.',
+  unreachable: 'It could not be reached. Check the address below, and that this server reaches it, then press Test.',
+  timeout: 'No answer from the host. Check the host below, and that this server can reach it, then press Test.',
+  tls_failed: 'The TLS handshake failed: the host may not offer TLS on this port. Check TLS and the port below.',
+  quiet: 'It is connected, but nothing came when something should have. Check the topic prefix below, and that TeslaMate publishes to this broker.',
+  query_failed: 'The last database catch-up failed. Check the catch-up settings below and press Test; it is tried again at the next interval.',
+  not_teslamate: 'The database has no TeslaMate tables. Check the database name below.',
+  no_api: 'That address answers, but has no Wall Connector API (a Gen 2, or another device). Check the address below and press Test.',
+  error: 'It could not be read. Check the address below and press Test.',
+  no_car: 'No car of it is matched yet, so nothing is read. Match its car below.',
+  not_added: 'Not set up yet. Fill in the settings below, press Test, then Save.',
+  paused: 'Paused by an admin: nothing is asked meanwhile. Resume it to read it again.',
+};
+const FIX_KIND = {
+  mqtt: { turned_off: 'Publishing is off: nothing goes to the broker. Turn it on with Publishing below.', unreachable: 'The broker could not be reached. Check the host, the port and TLS below, then press Test.' },
+  teslamate_db: { turned_off: 'The database catch-up is off: only MQTT is read. Tick it below to turn it on (optional).' },
+};
+const fixWords = (row, kind) => (row ? FIX_KIND[kind]?.[row.status_reason] || FIX[row.status_reason] || (row.status === 'paused' ? FIX.paused : null) : null);
+
+// Connections that are there even while nothing is added (their page then shows how to add it)
+const ALWAYS = new Set(['teslamate_mqtt', 'teslamate_db', 'mqtt']);
+
 /**
- * One connection's view: connectionView(ctx, id, { key, onBack }) -> { el, load() (the first read), destroy() }.
- * `key`: a CAN key to start the logs on (from Data health).
+ * One connection's view: connectionView(ctx, id, { key, onBack, settings }) -> { el, load() (the first read),
+ * destroy() }. `key`: a CAN key to start the logs on (from Data health).
+ *
+ * `settings`: the connection's own settings, when they are on this page (pages/settings-integrations.js makes them):
+ * { parts: { status, settings, cars, ha, shared, published, activity }, titles: { shared, published, activity },
+ * load(), fix(row), gone(), opens(part) }. The view then shows, in this order: the status (the state, last contact,
+ * the last error in words and what to do about it, with its button), the settings, the cars, then folded away what is
+ * set for every connection of its kind and, last, Activity: the counts and what came in (with the settings' own
+ * readings, such as a Wall Connector's lifetime). Activity is built when it is first opened, so nothing follows a
+ * feed while it is closed; it starts open where there are no settings here (a CAN Bridge's logs, the map tiles) and
+ * for a link to one key's logs.
  */
-export function connectionView(ctx, id, { key = null, onBack }) {
+export function connectionView(ctx, id, { key = null, onBack, settings = null }) {
   const ctl = new AbortController();
   const signal = ctl.signal;
   const { kind, car } = connKind(id);
-  const hd = head(ctx, id, onBack);
+  const own = !!settings;
+  const hd = head(ctx, id, onBack, { ownSettings: own });
   let body = null;
-  if (kind === 'smo') body = logsView(ctx, car, { key }, signal);
-  else if (!NO_FEED.has(kind)) body = feedView(ctx, id, kind, signal);
-  const none = body ? null : h('div', { class: 'cd-body' }, panel({ title: 'What came in', icon: 'pulse' },
-    emptyState({ title: 'Nothing kept to show', text: kind === 'teslamate_db' ? 'The local TeslaMate database is read now and then to catch up; its reads are counted in the Overview, not listed one by one.' : 'This connection keeps no list of what came in; its counts are in the Overview.' })));
-  const el = h('div', { class: 'cd-wrap', dataset: { kind } }, hd.el, body?.el || none);
+  const makeBody = () => {
+    if (body) return body;
+    if (kind === 'smo') body = logsView(ctx, car, { key }, signal);
+    else if (!NO_FEED.has(kind)) body = feedView(ctx, id, kind, signal);
+    else {
+      body = { el: h('div', { class: 'cd-body' }, panel({ title: 'What came in', icon: 'pulse' },
+        emptyState({ title: 'Nothing kept to show', text: kind === 'teslamate_db' ? 'The local TeslaMate database is read now and then to catch up; its reads are counted in the Overview, not listed one by one.' : 'This connection keeps no list of what came in; its counts are in the Overview.' }))), ready: null };
+    }
+    return body;
+  };
+
+  // the status card: the state in words, the last error, and what to do (with the settings' own button)
+  const sumLine = h('p', { class: 'cd-sum' });
+  const errLine = h('p', { class: 'si-last-error cd-lasterr', hidden: true });
+  const fixLine = h('div', { class: 'cd-fix', role: 'status', hidden: true });
+  let fixKey = null, lastRow = null;
+  function paintStatus(row) {
+    lastRow = row;
+    if (!own) return;
+    if (!row) { replace(sumLine); errLine.hidden = true; fixLine.hidden = true; return; }
+    replace(sumLine, h('span', { class: 'co-light', 'aria-hidden': 'true', dataset: { status: row.status } }),
+      h('b', null, STATUS[row.status]?.[0] || row.status), ` · ${reasonText(row)}`);
+    const e = row.last_error;
+    errLine.hidden = !e;
+    if (e) replace(errLine, icon('warn', 'ico--sm'), ' Last error: ', h('b', null, e.message || words(e.code)), e.at_ms ? `, ${at(e.at_ms)} (${rel(e.at_ms, ctx.api.now())})` : '', '.');
+    const text = fixWords(row, kind);
+    const k = `${row.status}|${row.status_reason}|${text}`;
+    if (k === fixKey) return;
+    fixKey = k;
+    fixLine.hidden = !text;
+    if (text) replace(fixLine, icon(row.status === 'problem' ? 'warn' : 'info', 'ico--sm'), h('span', { class: 'cd-fix-text' }, h('b', null, 'What to do: '), text), settings.fix?.(row) || null);
+    fixLine.classList.toggle('is-warn', row.status === 'problem');
+  }
+
+  // Activity: built on its first opening (the counts and what came in, live from then on)
+  const activityOpen = !own || kind === 'smo' || !!key;
+  const actBody = h('div', { class: 'cd-act-body' });
+  let bodyReady = null;
+  const buildActivity = () => {
+    if (bodyReady) return bodyReady;
+    const b = makeBody();
+    replace(actBody, settings?.parts?.activity || null, b.el);
+    // a connection the server has no list of (404: removed, or never there): said so, with the way back
+    bodyReady = Promise.resolve(b.ready).catch((e) => { if (e?.status === 404) { showGone(true); return; } throw e; });
+    return bodyReady;
+  };
+  const activity = h('details', { class: 'cd-fold cd-activity', id: 'cd-activity', open: activityOpen || undefined },
+    h('summary', null, icon('pulse', 'ico--sm'), h('span', null, kind === 'smo' ? 'Activity: received logs' : 'Activity: counts and what came in'),
+      settings?.titles?.activity ? h('span', { class: 'faint' }, ` with ${settings.titles.activity.toLowerCase()}`) : null),
+    actBody);
+  activity.addEventListener('toggle', () => { if (activity.open) buildActivity(); });
+
+  const fold = (cls, title, part, ic, open = false) => (part ? h('details', { class: ['cd-fold', cls], open: open || undefined },
+    h('summary', null, icon(ic, 'ico--sm'), h('span', null, title)), part) : null);
+  const p = settings?.parts || {};
+  const goneNote = h('div', { class: 'panel panel-pad cd-gone', hidden: true },
+    emptyState({ icon: 'info', title: 'This connection is not here any more', text: 'It was removed, or the link is to one that never was here. Every connection there is now is in the Overview.' }),
+    h('a', { class: 'btn btn--sm', href: '#', onclick: (e) => { e.preventDefault(); onBack(); } }, icon('chev-l', 'ico--sm'), 'All connections'));
+  const mainParts = own ? [
+    h('section', { class: 'panel panel-pad cd-status', 'aria-label': 'Status' },
+      h('div', { class: 'panel-head' }, h('h3', { class: 'panel-title' }, icon('pulse'), 'Status')),
+      sumLine, errLine, fixLine, p.status || null),
+    p.settings ? h('section', { class: 'cd-config', 'aria-label': 'Settings' }, p.settings) : null,
+    p.cars ? h('section', { class: 'cd-cars', 'aria-label': 'Cars' }, p.cars) : null,
+    p.ha || null,
+    fold('cd-published', settings.titles?.published || 'More', p.published, 'signals', settings.opens?.('published')),
+    fold('cd-shared', settings.titles?.shared || 'For every connection of its kind', p.shared, 'settings'),
+  ] : [];
+  const el = h('div', { class: ['cd-wrap', own && 'cd-wrap--own'], dataset: { kind } }, hd.el, goneNote, mainParts, activity);
+  function showGone(isGone) {
+    goneNote.hidden = !isGone;
+    for (const x of [...mainParts, activity]) if (x) x.hidden = isGone;
+  }
+  if (activityOpen) buildActivity();
+
   let gotFirst;
   const first = new Promise((r) => { gotFirst = r; });
+  let seen = false;
   follow(ctx.api, {
     type: 'connections', signal, pollMs: 10_000,
     load: () => ctx.api.get('integrations/overview', null, { signal }),
     pick: (d) => d,
-    onValue: (d) => { hd.paint((d?.connections || []).find((c) => c.id === id) || null); gotFirst(); },
+    onValue: (d) => {
+      const row = (d?.connections || []).find((c) => c.id === id) || null;
+      hd.paint(row);
+      paintStatus(row);
+      // a connection there once and gone now (removed elsewhere), or never there: said so, with the way back
+      if (row) seen = true;
+      // (only of a connection whose settings are here: the rows of an account or a connector are there while it is)
+      if (own && !ALWAYS.has(kind)) showGone(!row && (seen || !!d));
+      gotFirst();
+    },
     onError: () => gotFirst(),
   });
   const timer = setInterval(() => hd.tick(), 1000);
   return {
     el,
-    load: () => Promise.all([first, body?.ready].filter(Boolean)),
+    load: async () => {
+      await Promise.all([first, settings?.load?.(), bodyReady].filter(Boolean));
+      if (settings?.gone?.()) showGone(true);
+      // the fix's button is the settings': drawn again now they are read
+      fixKey = null;
+      paintStatus(lastRow);
+    },
     destroy() { ctl.abort(); clearInterval(timer); },
+    // Activity opened (a link to it), and its first read waited for
+    openActivity() { activity.open = true; return buildActivity(); },
   };
 }
 

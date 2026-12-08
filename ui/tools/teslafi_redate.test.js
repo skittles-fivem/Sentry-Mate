@@ -40,7 +40,7 @@ test('instrument: re-dating an account with no matched car does not say it was d
       posted = true;
       await route.fulfill({ json: { zone_before: 'UTC', zone: 'Europe/Berlin', before_ms: Date.now() - 3600000, cars: [], errors: [] } });
     });
-    await page.goto(`${server.origin}/settings/integrations?tab=details#teslafi`);
+    await page.goto(`${server.origin}/settings/integrations?conn=teslafi:fa1`);
     await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-integrations', null, { timeout: 30000 });
     const btn = page.locator('button', { hasText: 'Re-date stored data' }).first();
     await btn.waitFor({ timeout: 30000 });
