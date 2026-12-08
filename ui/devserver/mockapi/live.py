@@ -128,9 +128,10 @@ def live_version(app, h, t):
 
 def software_at(app, h, t):
     """The car's software at t (crates/engine query/software.rs `current`): the version typed on the newest update;
-    else the live input's when it read it after the newest update started; else the newest update's (named from the
-    other sources by itself); else the newest named one before it (the build changed since); else, when no source
-    ever named one, the car settings' typed version (the last resort)."""
+    else the live input's when it read it after the newest update started (not one it began saying before that
+    update while the update names another, or none and the fingerprints found it); else the newest update's (named
+    from the other sources by itself); else the car settings' typed version when it is newer than the newest named
+    one before it, or none was ever named; else that newest named one (the build changed since)."""
     ups = [u for u in h.updates if u.start <= t]
     newest = ups[-1] if ups else None
     nv, ns = update_version(app, newest) if newest else (None, None)
@@ -139,6 +140,11 @@ def software_at(app, h, t):
     if newest and ns == "owner":
         return {"version": nv, "version_source": "owner", "version_since_ms": end, "changed_since_ms": None}
     live = live_version(app, h, t)
+    if live and newest is not None and (nv != live[0] if nv else is_fingerprint(newest)):
+        # still the version the input said before the newest update: not what the car runs now
+        began = next((s[2] for s in reversed(input_versions(h)) if s[0] == live[2] and s[1] == live[0]), None)
+        if began is None or began < newest.start:
+            live = None
     if live and (newest is None or live[1] >= newest.start):
         v, _at, inp = live
         if newest and (nv is None or nv == v):
@@ -148,12 +154,14 @@ def software_at(app, h, t):
         return {"version": v, "version_source": inp, "version_since_ms": since, "changed_since_ms": None}
     if nv:
         return {"version": nv, "version_source": ns, "version_since_ms": end, "changed_since_ms": None}
+    typed = (app.store.car_settings.get(h.car.id) or {}).get("software_version_typed")
     for u in reversed(ups[:-1]):
         v, vs = update_version(app, u)
         if v:
+            if typed and newer(typed, v):
+                return {"version": typed, "version_source": "owner", "version_since_ms": end, "changed_since_ms": changed}
             return {"version": v, "version_source": vs, "version_since_ms": u.end, "changed_since_ms": changed}
     ver, src = h.car.first_version if newest is None else (None, None)
-    typed = (app.store.car_settings.get(h.car.id) or {}).get("software_version_typed")
     if typed and not ver:
         ver, src = typed, "owner"
     return {"version": ver, "version_source": src, "version_since_ms": end if newest else h.first_ms,
@@ -174,8 +182,15 @@ def import_named(h, u):
 
 
 def agree(a, b):
-    """Two versions that say the same: equal, or one the other with more parts."""
-    return a == b or a.startswith(b + ".") or b.startswith(a + ".")
+    """Two versions that say the same: equal (a hotfix, one with more parts, is another version)."""
+    return a.strip() == b.strip()
+
+
+def newer(a, b):
+    """Whether version a is newer than b, part by part as numbers."""
+    def parts(v):
+        return [int(p) if p.isdigit() else 0 for p in v.strip().split(".")]
+    return parts(a) > parts(b)
 
 
 def update_naming(app, u):
@@ -206,10 +221,6 @@ def update_naming(app, u):
     if not cands:
         return u.version, u.version_source, []
     v, vs = cands[0]
-    if vs != "owner":
-        for cv, cs in cands[1:]:
-            if agree(cv, v) and len(cv) > len(v):
-                v, vs = cv, cs
     others = []
     for cv, cs in cands:
         if not agree(cv, v) and all(o["version"] != cv for o in others):

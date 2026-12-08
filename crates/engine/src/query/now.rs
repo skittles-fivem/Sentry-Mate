@@ -731,15 +731,21 @@ pub(crate) struct NewestUpdate {
     pub source: Option<&'static str>,
     /// Found from the modules' fingerprints: the car itself says the software changed then.
     pub fingerprint: bool,
-    /// The live input's version (`off_can.version`) disagrees with the update's and the input said it before the
-    /// update started already: what it said before, not what the car runs now.
+    /// The live input's version (`off_can.version`) is not the update's (it names another, or none while the
+    /// fingerprints found it) and the input said it before the update started already: what it said before, not
+    /// what the car runs now.
     pub live_held: bool,
+    /// While it has no name: the version the Software page's summary shows instead
+    /// ([`super::software::before_unnamed`]: the last named one, or the car settings' typed one), its source and
+    /// since when.
+    pub fallback: Option<(String, Option<&'static str>, Option<u64>)>,
 }
 
-/// The car's newest update row's update (the software it runs), named as the Software page names it
+/// The car's newest update as the Software page lists it ([`super::software::shown_updates`]: an input's or an
+/// import's update of the same install as a fingerprint update is that one), named as the Software page names it
 /// ([`super::software::version_of`]: a fingerprint update from an import or a live input by itself), `None` outside
 /// when the read gave nothing (long work holds the store, nothing kept: [`Engine::live_read_or_blank`]). A naming
-/// read that gives nothing keeps the version the row has.
+/// read that gives nothing keeps the newest stored row and the version it has.
 fn newest_update(
     e: &Engine,
     car: CarId,
@@ -751,37 +757,53 @@ fn newest_update(
     let Some(row) = r else { return Ok(None) };
     let Some(row) = row else { return Ok(Some(None)) };
     let named = e.live_read_or_blank(car, "newest update's version", crate::live::ReadFor::default(), || {
+        let all = super::software::shown_updates(e, car, None)?;
+        let Some(row) = all.last().cloned() else { return Ok(None) };
         let (v, s) = super::software::version_of(e, car, &row)?;
-        let held = match (&v, live) {
-            (Some(v), Some(l)) if !super::software::agree(v, &l.value) => crate::records::input_versions(e.db(), car)?
+        let fingerprint = crate::firmware::is_fingerprint(row.id);
+        let check = match (&v, live) {
+            (Some(v), Some(l)) => !super::software::agree(v, &l.value),
+            (None, Some(_)) => fingerprint,
+            _ => false,
+        };
+        let held = match live {
+            Some(l) if check => crate::records::input_versions(e.db(), car)?
                 .iter()
                 .rev()
                 .find(|s| s.input == l.input && s.version == l.value)
                 .is_none_or(|s| s.first_ms < row.update.start_ms),
             _ => false,
         };
-        Ok::<_, QueryError>((v, s, held))
+        let fallback = match &v {
+            None if fingerprint => {
+                let (fv, fs, since, _) = super::software::before_unnamed(e, car, &all)?;
+                fv.map(|fv| (fv, fs, since))
+            }
+            _ => None,
+        };
+        Ok::<_, QueryError>(Some((row, v, s, held, fallback)))
     });
-    let fingerprint = crate::firmware::is_fingerprint(row.id);
-    let mut update = row.update;
-    let (source, live_held) = match named {
-        Ok(Some((v, s, held))) => {
-            update.version = v.unwrap_or_default();
-            (s, held)
+    let (row, source, live_held, fallback) = match named {
+        Ok(Some(Some((mut row, v, s, held, fallback)))) => {
+            row.update.version = v.unwrap_or_default();
+            (row, s, held, fallback)
         }
-        _ => (update_origin(&update).map(origin_word), false),
+        _ => {
+            let s = update_origin(&row.update).map(origin_word);
+            (row, s, false, None)
+        }
     };
-    Ok(Some(Some(NewestUpdate { update, source, fingerprint, live_held })))
+    let fingerprint = crate::firmware::is_fingerprint(row.id);
+    Ok(Some(Some(NewestUpdate { update: row.update, source, fingerprint, live_held, fallback })))
 }
 
-/// The version an API input reads, when it is the one the car runs: it read it after the newest update started (and
-/// was not still saying the version from before it), or no update names a version and the car itself did not say it
-/// changed since.
+/// The version an API input reads, when it is the one the car runs: it read it after the newest update started and
+/// was not still saying the version from before it, or the newest update names none and the car itself did not say
+/// it changed then (an update without fingerprints).
 fn api_version<'a>(off_can: &'a model::OffCanNow, newest: Option<&NewestUpdate>) -> Option<&'a model::Sourced<String>> {
     off_can.version.as_ref().filter(|v| {
         newest.is_none_or(|n| {
-            let after = v.at_ms >= n.update.start_ms;
-            if n.update.version.is_empty() { after || !n.fingerprint } else { after && !n.live_held }
+            (n.update.version.is_empty() && !n.fingerprint) || (v.at_ms >= n.update.start_ms && !n.live_held)
         })
     })
 }
@@ -829,10 +851,20 @@ pub(crate) fn software_now(off_can: &model::OffCanNow, newest: Option<&NewestUpd
     if let Some(v) = api_version(off_can, newest) {
         return Some(software_of_api(v));
     }
-    newest.filter(|n| !n.update.version.is_empty()).map(|n| model::SoftwareNow {
-        version: n.update.version.clone(),
-        origin: n.source.and_then(origin_of_word),
-        at_ms: n.update.end_ms.unwrap_or(n.update.start_ms),
+    let n = newest?;
+    if !n.update.version.is_empty() {
+        return Some(model::SoftwareNow {
+            version: n.update.version.clone(),
+            origin: n.source.and_then(origin_of_word),
+            at_ms: n.update.end_ms.unwrap_or(n.update.start_ms),
+            stale: false,
+        });
+    }
+    // not named yet: what the Software page's summary shows instead
+    n.fallback.as_ref().map(|(v, s, since)| model::SoftwareNow {
+        version: v.clone(),
+        origin: s.and_then(origin_of_word),
+        at_ms: since.unwrap_or(n.update.end_ms.unwrap_or(n.update.start_ms)),
         stale: false,
     })
 }
@@ -1728,10 +1760,15 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
             },
             None => {
                 let named = update.as_ref().filter(|n| !n.update.version.is_empty());
+                // not named yet: the last named version, or the car settings' typed one, as `/updates` says
+                let fallback = update.as_ref().filter(|_| named.is_none()).and_then(|n| n.fallback.as_ref());
                 Software {
-                    version: named.map(|n| n.update.version.clone()),
-                    version_source: named.and_then(|n| n.source),
-                    version_since_ms: update.as_ref().map(|n| n.update.end_ms.unwrap_or(n.update.start_ms)),
+                    version: named.map(|n| n.update.version.clone()).or_else(|| fallback.map(|f| f.0.clone())),
+                    version_source: named.and_then(|n| n.source).or_else(|| fallback.and_then(|f| f.1)),
+                    version_since_ms: match fallback {
+                        Some(f) => f.2,
+                        None => update.as_ref().map(|n| n.update.end_ms.unwrap_or(n.update.start_ms)),
+                    },
                     // the car's modules changed and no source named the version yet
                     changed_since_ms: update
                         .as_ref()

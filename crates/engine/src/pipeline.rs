@@ -3268,11 +3268,14 @@ impl Engine {
     /// file); returns the window it took out.
     fn clear_part(&self, car: CarId, from_ms: u64, to_ms: u64) -> Result<(u64, u64)> {
         let db = &self.inner.db;
-        // software updates the Tesla API named are not made again from logs: they stay
+        // software updates the live inputs named (the Tesla API, TeslaFi, local TeslaMate) are not made again from
+        // logs: they stay
         let api_updates: Vec<db::UpdateRow> = all_rows::<db::UpdateRow>(db, car, from_ms, to_ms, Some(Source::Live))?
             .into_iter()
             .filter(|u| {
-                u.update.inputs.contains(Input::TeslaApi) && u.update.start_ms >= from_ms && u.update.start_ms < to_ms
+                crate::query::software::input_update(&u.update)
+                    && u.update.start_ms >= from_ms
+                    && u.update.start_ms < to_ms
             })
             .collect();
         // A damaged file of the samples or charge points decoded from the logs must not stop the rebuild that makes

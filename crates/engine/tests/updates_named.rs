@@ -311,3 +311,170 @@ fn a_version_never_crosses_cars_and_the_typed_one_is_the_last_resort() {
         assert_eq!(vs, [Some("2026.44.1"), Some("2026.38.4")]);
     });
 }
+
+/// The owner's case: TeslaFi alone, which polled while the car installed and once after it still saying the old
+/// version, and nothing names the install. The old version is not taken for the one the car runs now (the list, the
+/// summary, the Overview); the version typed in the car settings, newer than any named before, is shown instead.
+#[test]
+fn an_input_still_saying_the_old_version_is_not_current_after_an_unnamed_install() {
+    rt().block_on(async {
+        let k = kit();
+        let car = car(&k, 7).await;
+        install(&k.engine, car);
+        version(&k.engine, Input::TeslafiApi, car, at(0, 5), "2026.40.2");
+        version(&k.engine, Input::TeslafiApi, car, at(0, 30), "2026.40.2");
+        version(&k.engine, Input::TeslafiApi, car, at(0, 45), "2026.40.2");
+        k.engine.idle().await;
+        let u = updates(&k.engine, car);
+        assert_eq!(u.items.len(), 1, "{:#?}", u.items);
+        assert_eq!((u.items[0].version.as_deref(), u.items[0].version_source), (None, None));
+        assert_eq!((u.summary.current_version.as_deref(), u.summary.current_version_source), (None, None));
+        let (v, _, changed) = now_software(&k.engine, car);
+        assert_eq!((v, changed), (None, Some(at(0, 38))), "not named yet, never the old version as live");
+        // the owner typed the version in the car settings before this: shown on the summary and the Overview alike
+        type_in_settings(&k.engine, car, "2026.44.1");
+        let s = updates(&k.engine, car).summary;
+        assert_eq!((s.current_version.as_deref(), s.current_version_source), (Some("2026.44.1"), Some("owner")));
+        let (v, src, _) = now_software(&k.engine, car);
+        assert_eq!((v.as_deref(), src), (Some("2026.44.1"), Some("owner")));
+    });
+}
+
+/// A typed version older than the last named one is out of date: the last named one is shown (the builds changed
+/// since); a newer typed one is the version of the install no source named.
+#[test]
+fn the_typed_version_is_used_after_an_unnamed_install_only_when_newer_than_the_last_named() {
+    rt().block_on(async {
+        let k = kit();
+        let car = car(&k, 8).await;
+        k.db.upsert::<db::UpdateRow>(car, &[teslamate_row(car, 4, T0, T0 + 9 * MIN, "2026.40.2")]).unwrap();
+        install(&k.engine, car);
+        k.engine.idle().await;
+        type_in_settings(&k.engine, car, "2026.38.4");
+        let s = updates(&k.engine, car).summary;
+        assert_eq!((s.current_version.as_deref(), s.current_version_source), (Some("2026.40.2"), Some("teslamate")));
+        assert_eq!(s.build_changed_since, Some(at(0, 38)));
+        let (v, src, changed) = now_software(&k.engine, car);
+        assert_eq!((v.as_deref(), src, changed), (Some("2026.40.2"), Some("teslamate"), Some(at(0, 38))));
+        type_in_settings(&k.engine, car, "2026.44.1");
+        let s = updates(&k.engine, car).summary;
+        assert_eq!((s.current_version.as_deref(), s.current_version_source), (Some("2026.44.1"), Some("owner")));
+        assert_eq!(s.current_version_since_ms, Some(at(0, 38)));
+        let (v, src, _) = now_software(&k.engine, car);
+        assert_eq!((v.as_deref(), src), (Some("2026.44.1"), Some("owner")));
+    });
+}
+
+/// TeslaFi says the new version before the bridge uploads the logs with the new fingerprints (the usual order on the
+/// car): still one install, one named row.
+#[test]
+fn the_version_read_before_the_logs_arrive_still_names_the_one_install() {
+    rt().block_on(async {
+        let k = kit();
+        let car = car(&k, 9).await;
+        version(&k.engine, Input::TeslafiApi, car, at(0, 5), "2026.40.2");
+        version(&k.engine, Input::TeslafiApi, car, at(0, 41), "2026.44.1");
+        k.engine.idle().await;
+        assert_eq!(updates(&k.engine, car).items.len(), 1);
+        install(&k.engine, car);
+        k.engine.idle().await;
+        let u = updates(&k.engine, car);
+        assert_eq!(u.items.len(), 1, "{:#?}", u.items);
+        assert_eq!(
+            (u.items[0].detected_by, u.items[0].version.as_deref(), u.items[0].version_source),
+            ("fingerprint", Some("2026.44.1"), Some("teslafi_api"))
+        );
+        let ev = tokio::task::block_in_place(|| {
+            let settings = mqtt::Settings::default();
+            query::software::events(
+                &k.engine,
+                car,
+                &["software_changed"],
+                &Period::all(),
+                &Paging::first(50),
+                &settings,
+            )
+        })
+        .unwrap()
+        .body;
+        assert_eq!(ev.items.len(), 1, "one software_changed for the one install");
+    });
+}
+
+/// TeslaFi and local TeslaMate both saw one version change the car's logs did not: one row.
+#[test]
+fn two_inputs_that_saw_one_version_change_are_one_update() {
+    rt().block_on(async {
+        let k = kit();
+        let car = car(&k, 10).await;
+        version(&k.engine, Input::TeslafiApi, car, at(0, 0), "2026.40.2");
+        version(&k.engine, Input::TeslamateLocal, car, at(0, 10), "2026.40.2");
+        version(&k.engine, Input::TeslafiApi, car, at(1, 0), "2026.44.1");
+        version(&k.engine, Input::TeslamateLocal, car, at(1, 20), "2026.44.1");
+        k.engine.idle().await;
+        assert_eq!(stored(&k, car).len(), 2, "each input's change is kept");
+        let u = updates(&k.engine, car);
+        assert_eq!(u.items.len(), 1, "{:#?}", u.items);
+        assert_eq!(u.items[0].version.as_deref(), Some("2026.44.1"));
+        assert_eq!(u.summary.count, 1);
+    });
+}
+
+/// A hotfix the same day the logs did not see as its own install: the install is named by the version right after
+/// it, and the hotfix stays a row of its own (a hotfix is another version).
+#[test]
+fn a_hotfix_the_same_day_is_its_own_row() {
+    rt().block_on(async {
+        let k = kit();
+        let car = car(&k, 11).await;
+        install(&k.engine, car);
+        version(&k.engine, Input::TeslafiApi, car, at(0, 5), "2026.40.2");
+        version(&k.engine, Input::TeslafiApi, car, at(0, 41), "2026.44.1");
+        version(&k.engine, Input::TeslafiApi, car, at(9, 0), "2026.44.1");
+        version(&k.engine, Input::TeslafiApi, car, at(10, 0), "2026.44.1.1");
+        k.engine.idle().await;
+        let u = updates(&k.engine, car);
+        assert_eq!(u.items.len(), 2, "{:#?}", u.items);
+        let got: Vec<(&str, Option<&str>)> = u.items.iter().map(|r| (r.detected_by, r.version.as_deref())).collect();
+        assert_eq!(got, [("teslafi_api", Some("2026.44.1.1")), ("fingerprint", Some("2026.44.1"))]);
+        assert_eq!(u.summary.current_version.as_deref(), Some("2026.44.1.1"));
+    });
+}
+
+async fn full_done(e: &Engine) {
+    for _ in 0..12_000 {
+        let r = e.full_rebuild_status().unwrap().unwrap();
+        if !r.running() {
+            e.idle().await;
+            assert_eq!(r.status, engine::full::FullStatus::Done, "{r:#?}");
+            return;
+        }
+        e.full_rebuild_tick();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("the full rebuild did not end");
+}
+
+/// TeslaFi's and local TeslaMate's version changes are not made again from the logs: a full rebuild keeps them.
+#[test]
+fn a_full_rebuild_keeps_the_inputs_version_changes() {
+    rt().block_on(async {
+        let k = kit();
+        let car = car(&k, 12).await;
+        version(&k.engine, Input::TeslafiApi, car, at(0, 0), "2026.40.2");
+        version(&k.engine, Input::TeslafiApi, car, at(1, 0), "2026.44.1");
+        version(&k.engine, Input::TeslamateLocal, car, at(0, 10), "2026.40.2");
+        version(&k.engine, Input::TeslamateLocal, car, at(1, 30), "2026.44.1");
+        k.engine.idle().await;
+        let before = stored(&k, car);
+        assert_eq!(before.len(), 2, "{before:#?}");
+        k.engine.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        full_done(&k.engine).await;
+        let mut after = stored(&k, car);
+        let mut before = before;
+        before.sort_by_key(|u| u.id);
+        after.sort_by_key(|u| u.id);
+        assert_eq!(after, before);
+        assert_eq!(updates(&k.engine, car).items.len(), 1);
+    });
+}

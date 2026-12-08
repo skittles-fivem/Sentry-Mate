@@ -586,8 +586,10 @@ export async function mount(ctx) {
       tesla_api: 'read from the Tesla API', owner: 'typed by the owner', build_match: 'matched by its module builds' }[sw.version_source] || null;
     const srcShort = { teslamate: 'TeslaMate import', teslafi: 'TeslaFi import', teslamate_local: 'local TeslaMate', teslafi_api: 'TeslaFi',
       tesla_api: 'the Tesla API', owner: 'typed by the owner', build_match: 'module builds' }[sw.version_source] || null;
+    // (a version with the builds changed since: the last named one, or the car settings' typed one, until a source names the install)
     const swFrom = sw.version
-      ? [srcShort, sw.version_since_ms ? `since ${formatDate(sw.version_since_ms, tz, { weekday: false })}` : null].filter(Boolean).join(', ')
+      ? [srcShort, sw.version_since_ms ? `since ${formatDate(sw.version_since_ms, tz, { weekday: false })}` : null,
+        sw.changed_since_ms != null ? `the car installed an update ${formatDate(sw.changed_since_ms, tz, { weekday: false })} not named yet` : null].filter(Boolean).join(', ')
       : sw.changed_since_ms != null
         ? `the car installed an update ${formatDate(sw.changed_since_ms, tz, { weekday: false })}; it is named by itself once TeslaMate, TeslaFi or the Tesla API reports the version`
         : 'not on the CAN bus; TeslaMate, TeslaFi, the Tesla API or an import gives it by itself (Software)';

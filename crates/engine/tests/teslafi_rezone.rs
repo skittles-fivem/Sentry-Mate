@@ -951,3 +951,44 @@ fn a_stop_during_a_re_datings_small_records_keeps_their_counts_and_span_for_the_
         assert_eq!(drives(&k, car).iter().map(|d| d.1).collect::<Vec<_>>(), belong, "the drives are not rebuilt there");
     });
 }
+
+/// TeslaFi's version change stored early is an update row: it moves with the version stretches it came from (its
+/// start just after the old version's last reading, its end the new one's first), once.
+#[test]
+fn the_update_row_of_a_version_change_moves_with_its_readings() {
+    rt().block_on(async {
+        let k = kit();
+        let car = new_car(&k);
+        owners_data(&k, car);
+        // (after the newest value it read before, before the moment)
+        let (a, b) = (as_utc("2026-11-26 11:00"), as_utc("2026-11-26 13:00"));
+        let version = |t: u64, v: &str| {
+            k.engine.off_can(
+                Input::TeslafiApi,
+                car,
+                t,
+                model::OffCan { version: Some(v.into()), ..Default::default() },
+            );
+        };
+        version(a, "2026.40.2");
+        version(b, "2026.44.1");
+        k.engine.idle().await;
+        let rows = |k: &Kit| -> Vec<(u64, Option<u64>, String)> {
+            k.db.list::<db::UpdateRow>(car, &db::Query::default().limit(10))
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|u| (u.update.start_ms, u.update.end_ms, u.update.version))
+                .collect()
+        };
+        assert_eq!(rows(&k), [(a + 1000, Some(b), "2026.44.1".to_string())]);
+        rezone(&k, car).unwrap();
+        k.engine.idle().await;
+        let want = [(a + 6 * H + 1000, Some(b + 6 * H), "2026.44.1".to_string())];
+        assert_eq!(rows(&k), want);
+        assert!(rezone(&k, car).unwrap().already);
+        k.engine.idle().await;
+        assert_eq!(rows(&k), want);
+        assert_eq!(k.engine.stats().failures, 0, "{:?}", k.engine.stats().last_error);
+    });
+}

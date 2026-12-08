@@ -10,7 +10,8 @@
 //! imported update of the same install, else a live input's version right after it, else an earlier update to the
 //! same fingerprint set (`build_match`). The update another source gave for the same install is then not listed
 //! again ([`shown_updates`]): one install, one row. Typing is never needed; the version the car's settings hold
-//! (`software_version_typed`) is used only for a car no source ever named a version of.
+//! (`software_version_typed`) is used only while the newest update has no name, when no update was ever named or
+//! it is newer than the last named one ([`before_unnamed`]).
 //!
 //! Bounds: a car has a few dozen updates a year, so its update rows (start, end, version) are read whole; the charges
 //! of an update's stretch are only counted, a db page at a time. The fleet's versions walk the cars in id order and
@@ -207,12 +208,44 @@ fn joined(e: &Engine, car: CarId, rows: Vec<UpdateRow>, imports: bool) -> QResul
         .filter(|ev| rows.iter().any(|u| u.id == ev.id))
         .map(|ev| (ev.from_ms, ev.to_ms))
         .collect();
-    let gone = |u: &UpdateRow| {
-        other_source(u)
-            && (imports || u.update.source.site().is_none())
-            && windows.iter().any(|&(a, b)| same_install(&u.update, a, b))
+    // per fingerprint update, of each import and of each live input only the one update nearest the new set (a
+    // second one of the same import or input in that time is another install, a hotfix the same day or one more
+    // install across a gap in the readings: it stays a row)
+    let mut gone: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let keys = |u: &UpdateRow| -> Option<u8> {
+        if !other_source(u) {
+            return None;
+        }
+        match u.update.source.site() {
+            Some(_) if !imports => None,
+            Some(site) => model::ImportSite::ALL.iter().position(|s| *s == site).map(|p| p as u8),
+            None => INPUT_ROWS.iter().position(|i| u.update.inputs.contains(*i)).map(|p| 16 + p as u8),
+        }
     };
-    Ok(rows.into_iter().filter(|u| !gone(u)).collect())
+    for &(a, b) in &windows {
+        let mut near: std::collections::HashMap<u8, (u64, u64)> = std::collections::HashMap::new();
+        for u in rows.iter().filter(|u| same_install(&u.update, a, b)) {
+            let Some(key) = keys(u) else { continue };
+            let d = end_of(&u.update).abs_diff(b);
+            let slot = near.entry(key).or_insert((d, u.id));
+            if d < slot.0 {
+                *slot = (d, u.id);
+            }
+        }
+        gone.extend(near.values().map(|&(_, id)| id));
+    }
+    Ok(rows.into_iter().filter(|u| !gone.contains(&u.id)).collect())
+}
+
+/// The live inputs whose version changes are update rows of their own.
+const INPUT_ROWS: [model::Input; 3] = [model::Input::TeslaApi, model::Input::TeslafiApi, model::Input::TeslamateLocal];
+
+/// Whether an update is a live input's version change (the Tesla API, TeslaFi or local TeslaMate), which a rebuild
+/// from the logs does not make again.
+pub(crate) fn input_update(u: &model::Update) -> bool {
+    u.source == model::Source::Live
+        && INPUT_ROWS.iter().any(|i| u.inputs.contains(*i))
+        && !u.inputs.contains(model::Input::Smo)
 }
 
 /// An update row another source gave (an import's, or an API input's version change), not the car's own.
@@ -244,35 +277,49 @@ pub(crate) fn same_install(u: &model::Update, from_ms: u64, to_ms: u64) -> bool 
         || (u.start_ms <= to_ms.saturating_add(SAME_INSTALL_SLACK_MS) && end - u.start_ms <= SAME_INSTALL_SPAN_MS))
 }
 
-/// Two versions that say the same: equal, or one the other with more parts (`2026.44.25` and `2026.44.25.1`).
+/// Two versions that say the same: equal (a hotfix, `2026.44.25.1` after `2026.44.25`, is another version, and so is
+/// every `2026.44.x` of `2026.44`).
 pub(crate) fn agree(a: &str, b: &str) -> bool {
-    let longer = |l: &str, s: &str| l.strip_prefix(s).is_some_and(|r| r.starts_with('.'));
-    a == b || longer(a, b) || longer(b, a)
+    a.trim() == b.trim()
 }
 
-/// The version an imported update of the same install says ([`same_install`]), and the import (`teslamate`,
-/// `teslafi`): TeslaMate's update history has the install's own times, TeslaFi's the polls around the change. Of
-/// several, the one that ended nearest `to_ms`.
-fn import_named(rows: &[UpdateRow], from_ms: u64, to_ms: u64) -> Option<(String, &'static str)> {
-    rows.iter()
-        .filter(|u| !crate::firmware::is_fingerprint(u.id) && valid_version(u.update.version.trim()))
-        .filter_map(|u| u.update.source.site().map(|s| (u, s)))
-        .filter(|(u, _)| same_install(&u.update, from_ms, to_ms))
-        .min_by_key(|(u, _)| u.update.end_ms.unwrap_or(u.update.start_ms).abs_diff(to_ms))
-        .map(|(u, s)| (u.update.version.trim().to_string(), s.word()))
+/// Whether version `a` is newer than `b`, part by part as numbers (`2026.44.25.1` is newer than `2026.44.25`).
+pub(crate) fn newer(a: &str, b: &str) -> bool {
+    let parts = |s: &str| s.trim().split('.').map(|p| p.parse::<u64>().unwrap_or(0)).collect::<Vec<u64>>();
+    parts(a) > parts(b)
 }
 
-/// The version of the candidates (best first) an update shows: the first, or one of the others that agrees with it
-/// and says more ([`agree`]; never instead of an admin's); the others that do not agree are kept to be shown beside.
-fn settle(cands: Vec<(String, &'static str)>) -> Named {
-    let Some((mut v, mut s)) = cands.first().cloned() else { return Named::default() };
-    if s != "owner" {
-        for (cv, cs) in &cands[1..] {
-            if agree(cv, &v) && cv.len() > v.len() {
-                (v, s) = (cv.clone(), cs);
-            }
+/// The end of an update (its start while it has none).
+fn end_of(u: &model::Update) -> u64 {
+    u.end_ms.unwrap_or(u.start_ms).max(u.start_ms)
+}
+
+/// Each import's (`teslamate`, `teslafi`) update of the same install ([`same_install`]) with a version: TeslaMate's
+/// update history has the install's own times, TeslaFi's the polls around the change. Of several of one import, the
+/// one that ended nearest `to_ms` (the others are other installs: [`joined`] leaves only that one out); the imports in
+/// that order, nearest first.
+fn import_named(rows: &[UpdateRow], from_ms: u64, to_ms: u64) -> Vec<(String, &'static str)> {
+    let mut out: Vec<(u64, String, &'static str)> = Vec::new();
+    for site in model::ImportSite::ALL {
+        let near = rows
+            .iter()
+            .filter(|u| !crate::firmware::is_fingerprint(u.id) && u.update.source.site() == Some(site))
+            .filter(|u| same_install(&u.update, from_ms, to_ms))
+            .min_by_key(|u| end_of(&u.update).abs_diff(to_ms));
+        if let Some(u) = near
+            && valid_version(u.update.version.trim())
+        {
+            out.push((end_of(&u.update).abs_diff(to_ms), u.update.version.trim().to_string(), site.word()));
         }
     }
+    out.sort_by_key(|c| c.0);
+    out.into_iter().map(|(_, v, s)| (v, s)).collect()
+}
+
+/// The version of the candidates (best first) an update shows: the first; the others that do not agree with it
+/// ([`agree`]) are kept to be shown beside.
+fn settle(cands: Vec<(String, &'static str)>) -> Named {
+    let Some((v, s)) = cands.first().cloned() else { return Named::default() };
     let mut others: Vec<VersionOther> = Vec::new();
     for (cv, cs) in cands {
         if !agree(&cv, &v) && !others.iter().any(|o| o.version == cv) {
@@ -307,9 +354,25 @@ pub(crate) fn listed_updates(e: &Engine, car: CarId, filter: Option<super::Sourc
                 .take_while(|k| k.update.start_ms.saturating_add(TWIN_MS) >= up.start_ms)
                 .any(|k| k.update.source.site().is_some_and(|other| other != site) && k.update.version == up.version)
         });
-        if !twin {
-            out.push(u);
+        if twin {
+            continue;
         }
+        // one install several live inputs (the Tesla API, TeslaFi, local TeslaMate) each saw change, or an import
+        // has too: one row, the import's (its own times), else the first input's. Each input's row starts when it
+        // last said the old version, which differs input by input: they are judged by their ends, the first reading
+        // of the new version.
+        let v = up.version.trim();
+        let live = |k: &UpdateRow| input_update(&k.update) && !crate::firmware::is_fingerprint(k.id);
+        let twin_of = |k: &UpdateRow| {
+            other_source(k) && k.update.version.trim() == v && end_of(&k.update).abs_diff(end_of(up)) <= TWIN_MS
+        };
+        if !v.is_empty() && live(&u) && out.iter().any(twin_of) {
+            continue;
+        }
+        if !v.is_empty() && up.source.site().is_some() {
+            out.retain(|k| !(live(k) && twin_of(k)));
+        }
+        out.push(u);
     }
     Ok(out)
 }
@@ -333,8 +396,14 @@ pub(crate) fn fw_version_of(
 /// 3. a live input's version right after it ([`input_named`]);
 /// 4. another update to the same fingerprint set (`build_match`).
 ///
-/// Versions that agree ([`agree`]) are one, the longest kept; the others that do not are listed beside it.
+/// The first candidate is shown; the versions of the others that do not agree ([`agree`]) are listed beside it.
 pub(crate) fn fw_named(e: &Engine, car: CarId, ev: &crate::firmware::FwEvent) -> QResult<Named> {
+    fw_named_at(e, car, ev, true)
+}
+
+/// [`fw_named`]; `deep`: the version the update before it shows (however it was named) is one it replaced
+/// ([`before_named`]), else only what the inputs and imports say of it (no further back).
+fn fw_named_at(e: &Engine, car: CarId, ev: &crate::firmware::FwEvent, deep: bool) -> QResult<Named> {
     let (name, cleared) = crate::firmware::naming_of(e.db(), car, ev)?;
     let mut cands: Vec<(String, &'static str)> = Vec::new();
     match &name {
@@ -343,10 +412,9 @@ pub(crate) fn fw_named(e: &Engine, car: CarId, ev: &crate::firmware::FwEvent) ->
         _ => {}
     }
     let rows = all_updates(e, car)?;
-    if let Some(c) = import_named(&rows, ev.from_ms, ev.to_ms) {
-        cands.push(c);
-    }
-    if let Some((v, input)) = input_named(e, car, ev.from_ms, ev.to_ms, &rows)? {
+    cands.extend(import_named(&rows, ev.from_ms, ev.to_ms));
+    let before = if deep { before_named(e, car, &rows, ev.from_ms, ev.to_ms)? } else { None };
+    for (v, input) in input_named(e, car, ev, before.as_deref())? {
         cands.push((v, model::Origin::from(input).kind()));
     }
     if let Some((v, by)) = name
@@ -397,28 +465,34 @@ pub(crate) const INPUT_NAME_WINDOW_MS: u64 = 24 * 3600 * 1000;
 enum Rule {
     /// The first version the input began reporting from `to_ms` until a day after it (what it said right after the
     /// new set appeared, even when it said that version before too: it may predate the window, or the window be
-    /// wrong).
+    /// wrong), unless that is a version the update replaced (an input that first answered after the install with
+    /// what it had kept from before it).
     After,
     /// The newest one it changed to between `from_ms` and `to_ms` that is not the one it said before `from_ms` (the
     /// input saw the update before the logs did).
     During,
-    /// The one it was reporting when the new set appeared and still reported after it, unless that is the version
-    /// the update replaced (an input that polled once more before it noticed).
+    /// The one it began reporting in the window (or before it, across a gap in the readings only: the window is
+    /// days wide then) and still reported after the new set appeared, unless that is a version the update replaced
+    /// (an input that polled once more before it noticed). A version an input said while the old set was still seen
+    /// is the old one.
     Holding,
 }
 
-/// The version a live input said the car ran after the update whose old fingerprints were last seen at `from_ms` and
-/// the new ones first at `to_ms`: each [`Rule`] in turn across every input, the inputs in the car's order (its
-/// `source_order`, [`Engine::source_order`]), so one input's version begun right after the update wins over
-/// another's held from before. The version the update replaced, never: one an input changed away from in or right
-/// after the window, or the one the newest imported or named update before it says (`rows`).
+const RULES: [Rule; 3] = [Rule::After, Rule::During, Rule::Holding];
+
+/// The versions the live inputs said the car ran after the fingerprint update `ev` (its old set last seen at
+/// `from_ms`, the new one first at `to_ms`): each [`Rule`] in turn across every input, the inputs in the car's order
+/// (its `source_order`, [`Engine::source_order`]), so one input's version begun right after the update wins over
+/// another's held from before; that one first, then each other input's by its first rule that names one (shown
+/// beside when it disagrees). The version the update replaced, never: one an input said before the new set appeared
+/// and changed away from in or right after the window, or `before` (what the update before it shows).
 fn input_named(
     e: &Engine,
     car: CarId,
-    from_ms: u64,
-    to_ms: u64,
-    rows: &[UpdateRow],
-) -> QResult<Option<(String, model::Input)>> {
+    ev: &crate::firmware::FwEvent,
+    before: Option<&str>,
+) -> QResult<Vec<(String, model::Input)>> {
+    let (from_ms, to_ms) = (ev.from_ms, ev.to_ms);
     let seen = crate::records::input_versions(e.db(), car)?;
     let mut inputs: Vec<model::Input> = seen.iter().map(|s| s.input).collect();
     let order = e.source_order(car);
@@ -426,23 +500,31 @@ fn input_named(
     inputs.dedup();
     let per: Vec<(model::Input, Vec<&crate::records::VersionSeen>)> =
         inputs.into_iter().map(|i| (i, seen.iter().filter(|s| s.input == i).collect())).collect();
-    let replaced = replaced_versions(&per, rows, from_ms, to_ms);
-    for rule in [Rule::After, Rule::During, Rule::Holding] {
-        for (input, mine) in &per {
-            if let Some(s) = pick_named(mine, from_ms, to_ms, rule, &replaced) {
-                return Ok(Some((s.version.clone(), *input)));
-            }
+    let replaced = replaced_versions(&per, before, from_ms, to_ms);
+    let pick = |mine: &[&crate::records::VersionSeen], rule| {
+        pick_named(mine, from_ms, to_ms, ev.gap, rule, &replaced).map(|s| s.version.clone())
+    };
+    let Some((winner, first)) =
+        RULES.iter().find_map(|&rule| per.iter().find_map(|(input, mine)| pick(mine, rule).map(|v| (*input, v))))
+    else {
+        return Ok(Vec::new());
+    };
+    let mut out = vec![(first, winner)];
+    for (input, mine) in per.iter().filter(|(i, _)| *i != winner) {
+        if let Some(v) = RULES.iter().find_map(|&rule| pick(mine, rule)) {
+            out.push((v, *input));
         }
     }
-    Ok(None)
+    Ok(out)
 }
 
-/// The versions an update in `[from_ms, to_ms]` replaced, as far as anything says: the one an input changed away
-/// from between `from_ms` and a day after `to_ms`, and the one the newest imported or fingerprint update that ended
-/// before `from_ms` has.
+/// The versions an update in `[from_ms, to_ms]` replaced, as far as anything says: one an input said before the new
+/// set appeared and changed away from between `from_ms` and a day after `to_ms` (a version it began saying after
+/// the new set and changed away from the same day is a hotfix after this update, not the one it replaced), and
+/// `before`, the version the update before it shows.
 fn replaced_versions(
     per: &[(model::Input, Vec<&crate::records::VersionSeen>)],
-    rows: &[UpdateRow],
+    before: Option<&str>,
     from_ms: u64,
     to_ms: u64,
 ) -> Vec<String> {
@@ -450,35 +532,58 @@ fn replaced_versions(
     let mut out: Vec<String> = Vec::new();
     for (_, mine) in per {
         for k in 1..mine.len() {
-            if mine[k].version != mine[k - 1].version && (from_ms..=until).contains(&mine[k].first_ms) {
+            if mine[k].version != mine[k - 1].version
+                && mine[k - 1].first_ms < to_ms
+                && (from_ms..=until).contains(&mine[k].first_ms)
+            {
                 out.push(mine[k - 1].version.clone());
             }
         }
     }
-    let before = rows
-        .iter()
-        .filter(|u| u.update.source.site().is_some() || crate::firmware::is_fingerprint(u.id))
-        .filter(|u| u.update.end_ms.unwrap_or(u.update.start_ms) < from_ms && valid_version(u.update.version.trim()))
-        .max_by_key(|u| (u.update.end_ms.unwrap_or(u.update.start_ms), u.id));
-    if let Some(u) = before {
-        out.push(u.update.version.trim().to_string());
-    }
+    out.extend(before.map(str::to_string));
     out
 }
 
+/// The version the newest update that ended before `from_ms` shows, however it was named (an import's, a live
+/// input's change, or a fingerprint update's from the other sources: [`fw_named_at`], not further back); none when
+/// that one has none (an older one is not what the car ran right before).
+fn before_named(e: &Engine, car: CarId, rows: &[UpdateRow], from_ms: u64, to_ms: u64) -> QResult<Option<String>> {
+    // (another source's update of this install that ended just before the old set was last seen is this one)
+    let this = |u: &UpdateRow| other_source(u) && same_install(&u.update, from_ms, to_ms);
+    let Some(u) =
+        rows.iter().filter(|u| end_of(&u.update) < from_ms && !this(u)).max_by_key(|u| (end_of(&u.update), u.id))
+    else {
+        return Ok(None);
+    };
+    if !crate::firmware::is_fingerprint(u.id) {
+        if let Some(t) = typed(e, car, u.id)? {
+            return Ok(Some(t.version));
+        }
+        return Ok(Some(u.update.version.trim().to_string()).filter(|v| valid_version(v)));
+    }
+    if valid_version(u.update.version.trim()) {
+        return Ok(Some(u.update.version.trim().to_string()));
+    }
+    let Some(ev) = super::firmware::event(e, car, u.id)? else { return Ok(None) };
+    Ok(fw_named_at(e, car, &ev, false)?.version)
+}
+
 /// [`input_named`]'s `rule` for one input's stretches (oldest first): the stretch that names the update, if one does.
+/// `gap`: no readings for a whole day or more inside the window.
 fn pick_named<'a>(
     mine: &[&'a crate::records::VersionSeen],
     from_ms: u64,
     to_ms: u64,
+    gap: bool,
     rule: Rule,
     replaced: &[String],
 ) -> Option<&'a crate::records::VersionSeen> {
     let ok = |s: &&&crate::records::VersionSeen| valid_version(&s.version);
+    let fresh = |s: &&&crate::records::VersionSeen| !replaced.iter().any(|r| agree(r, &s.version));
     match rule {
         Rule::After => {
             let until = to_ms.saturating_add(INPUT_NAME_WINDOW_MS);
-            mine.iter().filter(ok).find(|s| (to_ms..=until).contains(&s.first_ms)).copied()
+            mine.iter().filter(ok).filter(fresh).find(|s| (to_ms..=until).contains(&s.first_ms)).copied()
         }
         Rule::During => {
             let before = mine.iter().rev().find(|s| s.first_ms < from_ms).map(|s| s.version.as_str());
@@ -498,7 +603,8 @@ fn pick_named<'a>(
             .filter(ok)
             .rev()
             .find(|s| s.first_ms < to_ms && s.last_ms >= to_ms)
-            .filter(|s| !replaced.iter().any(|r| agree(r, &s.version)))
+            .filter(|s| gap || s.first_ms >= from_ms)
+            .filter(fresh)
             .copied(),
     }
 }
@@ -570,21 +676,26 @@ fn view(e: &Engine, c: &Car, all: &[UpdateRow], i: usize, shown: &Shown) -> QRes
     })
 }
 
-/// What the car runs now (`all`: its updates as the list shows them, oldest first):
+/// A current version ([`current`]): the version, where it came from, since when, and whether it is the car settings'
+/// typed one.
+pub(crate) type Current = (Option<String>, Option<&'static str>, Option<u64>, bool);
+
+/// What the car runs now (`all`: its updates as the list shows them, oldest first), where that came from, since
+/// when, and whether it is the car settings' typed version:
 ///
 /// 1. a version an admin typed on the newest update;
 /// 2. else the version a live input reads (the inputs in their order) when it read it after the newest update
-///    started, unless it is still the one it said before that update while the update names another;
+///    started, unless it is one it began saying before that update started while the update names another, or
+///    names none and the car's fingerprints found it (the input still says the version from before);
 /// 3. else the newest update's version, however it was named ([`named_of`]: from the other sources by itself);
-/// 4. else the newest named version before it (the summary's `build_changed_since` then says the builds changed);
-/// 5. else, when no source ever named a version, the one an admin typed in the car's settings.
-fn current(e: &Engine, c: &Car, all: &[UpdateRow]) -> QResult<(Option<String>, Option<&'static str>, Option<u64>)> {
+/// 4. else [`before_unnamed`].
+fn current(e: &Engine, c: &Car, all: &[UpdateRow]) -> QResult<Current> {
     let newest = match all.last() {
         Some(u) => Some((u, version_of(e, c.id, u)?)),
         None => None,
     };
     if let Some((u, (v, Some("owner")))) = &newest {
-        return Ok((v.clone(), Some("owner"), Some(u.update.end_ms.unwrap_or(u.update.start_ms))));
+        return Ok((v.clone(), Some("owner"), Some(u.update.end_ms.unwrap_or(u.update.start_ms)), false));
     }
     let live = super::now::off_can_now(e, c.id, crate::now_ms())?.version;
     let live = match live {
@@ -593,12 +704,13 @@ fn current(e: &Engine, c: &Car, all: &[UpdateRow]) -> QResult<(Option<String>, O
                 let after = l.at_ms >= u.update.start_ms;
                 // (an input that read again after the update, still saying the version from before it)
                 let held = match v {
-                    Some(v) if !agree(v, &l.value) => crate::records::input_versions(e.db(), c.id)?
+                    Some(v) if agree(v, &l.value) => false,
+                    None if !crate::firmware::is_fingerprint(u.id) => false,
+                    _ => crate::records::input_versions(e.db(), c.id)?
                         .iter()
                         .rev()
                         .find(|s| s.input == l.input && s.version == l.value)
                         .is_none_or(|s| s.first_ms < u.update.start_ms),
-                    _ => false,
                 };
                 (after && !held).then_some(l)
             }
@@ -617,20 +729,37 @@ fn current(e: &Engine, c: &Car, all: &[UpdateRow]) -> QResult<(Option<String>, O
                 .find(|s| s.input == l.input && s.version == l.value)
                 .map(|s| s.first_ms),
         };
-        return Ok((Some(l.value), Some(model::Origin::from(l.input).kind()), since));
+        return Ok((Some(l.value), Some(model::Origin::from(l.input).kind()), since, false));
     }
     if let Some((u, (v @ Some(_), s))) = &newest {
-        return Ok((v.clone(), *s, Some(u.update.end_ms.unwrap_or(u.update.start_ms))));
+        return Ok((v.clone(), *s, Some(u.update.end_ms.unwrap_or(u.update.start_ms)), false));
     }
+    before_unnamed(e, c.id, all)
+}
+
+/// What the car runs when its newest update (the last of `all`) has no name, and whether it is the car settings'
+/// typed version (`software_version_typed`):
+///
+/// 1. the typed version when it is newer than the newest named version before (an owner who typed the version of
+///    the install no source named), or when no update was ever named; since the newest update's end;
+/// 2. else the newest named version before it (the summary's `build_changed_since` then says the builds changed),
+///    since its end.
+pub(crate) fn before_unnamed(e: &Engine, car: CarId, all: &[UpdateRow]) -> QResult<Current> {
+    let typed = super::fleet::settings_of(e, car)?.software_version_typed.filter(|t| valid_version(t.trim()));
+    let newest_end = all.last().map(|u| end_of(&u.update));
+    let mut named = None;
     for u in all.iter().rev().skip(1) {
-        let (v, s) = version_of(e, c.id, u)?;
-        if v.is_some() {
-            return Ok((v, s, Some(u.update.end_ms.unwrap_or(u.update.start_ms))));
+        if let (Some(v), s) = version_of(e, car, u)? {
+            named = Some((v, s, end_of(&u.update)));
+            break;
         }
     }
-    let typed = super::fleet::settings_of(e, c.id)?.software_version_typed;
-    let since = newest.map(|(u, _)| u.update.end_ms.unwrap_or(u.update.start_ms));
-    Ok((typed.clone(), typed.map(|_| "owner"), since))
+    Ok(match (named, typed) {
+        (Some((v, _, _)), Some(t)) if newer(&t, &v) => (Some(t), Some("owner"), newest_end, true),
+        (Some((v, s, end)), _) => (Some(v), s, Some(end), false),
+        (None, Some(t)) => (Some(t), Some("owner"), newest_end, true),
+        (None, None) => (None, None, newest_end, false),
+    })
 }
 
 /// `/cars/{car}/updates`: the updates that started in the period, newest first, and a summary of them (the current
@@ -669,13 +798,14 @@ pub fn updates(e: &Engine, car: CarId, period: &Period, paging: &Paging) -> QRes
         Some(&i) if more => Some(super::make_after(&key(i), &sig)?),
         _ => None,
     };
-    let (cv, cs, since) = current(e, &c, &all)?;
+    let (cv, cs, since, setting) = current(e, &c, &all)?;
     let (changed_since, named_end) = build_changed_since(e, car, &all)?;
     // after a build change the version shown is the last named one: it ran from when it was named until the change
-    // (never from the change itself: that is the unnamed update's end)
+    // (never from the change itself: that is the unnamed update's end); the car settings' typed version is the one
+    // after the change
     let since = match changed_since {
-        Some(t) => since.filter(|s| *s < t).or(named_end.filter(|s| *s < t)),
-        None => since,
+        Some(t) if !setting => since.filter(|s| *s < t).or(named_end.filter(|s| *s < t)),
+        _ => since,
     };
     let median = match gaps.len() {
         0 => None,
@@ -803,7 +933,7 @@ pub fn versions(e: &Engine, cars: &[CarId], search: Option<&str>, paging: &Pagin
         }
         let c = car_of(e, car)?;
         let all = shown_updates(e, car, None)?;
-        let (version, version_source, _) = current(e, &c, &all)?;
+        let (version, version_source, _, _) = current(e, &c, &all)?;
         let row = VersionRow {
             car: CarRef(car),
             name: c.name.clone(),
@@ -1033,17 +1163,20 @@ mod tests {
             first_ms: a,
             last_ms: b,
         };
-        let pick = |all: &[VersionSeen], from: u64, to: u64| {
+        let pick_gap = |all: &[VersionSeen], from: u64, to: u64, gap: bool| {
             let mine: Vec<&VersionSeen> = all.iter().collect();
-            [Rule::After, Rule::During, Rule::Holding]
-                .into_iter()
-                .find_map(|r| pick_named(&mine, from, to, r, &[]))
-                .map(|s| s.version.clone())
+            RULES.into_iter().find_map(|r| pick_named(&mine, from, to, gap, r, &[])).map(|s| s.version.clone())
         };
+        let pick = |all: &[VersionSeen], from: u64, to: u64| pick_gap(all, from, to, false);
         let (from, to) = (100 * H, 400 * H);
-        // reported first before the window (it predates it, or the window was too wide) and still after the new
-        // set appeared: it names the update
+        // across a gap in the readings (the window days wide), reported first before the window (it predates it,
+        // or the window was too wide) and still after the new set appeared: it names the update
         let all = [s("2026.40.2", 0, 50 * H), s("2026.44.1", 60 * H, 500 * H)];
+        assert_eq!(pick_gap(&all, from, to, true).as_deref(), Some("2026.44.1"));
+        // without a gap, a version said while the old set was still seen is the old one: no name
+        assert_eq!(pick(&all, from, to), None);
+        // begun in the window and still said after it: it names the update
+        let all = [s("2026.44.1", 200 * H, 500 * H)];
         assert_eq!(pick(&all, from, to).as_deref(), Some("2026.44.1"));
         // a version begun right after the new set wins over one held from before
         let all = [s("2026.40.2", 0, 401 * H), s("2026.44.1", 402 * H, 500 * H)];
@@ -1087,30 +1220,53 @@ mod tests {
             seen(TeslamateLocal, "2026.44.1", to + 5 * M, to + 9 * M),
         ];
         let per = vec![(TeslafiApi, fi.iter().collect::<Vec<_>>()), (TeslamateLocal, tm.iter().collect::<Vec<_>>())];
-        let replaced = replaced_versions(&per, &[], from, to);
+        let replaced = replaced_versions(&per, None, from, to);
         assert_eq!(replaced, ["2026.40.2"]);
-        let named = [Rule::After, Rule::During, Rule::Holding]
-            .into_iter()
-            .find_map(|r| per.iter().find_map(|(i, mine)| pick_named(mine, from, to, r, &replaced).map(|s| (*i, s))));
+        let named = RULES.into_iter().find_map(|r| {
+            per.iter().find_map(|(i, mine)| pick_named(mine, from, to, false, r, &replaced).map(|s| (*i, s)))
+        });
         assert_eq!(named.map(|(i, s)| (i, s.version.as_str())), Some((TeslamateLocal, "2026.44.1")));
-        // TeslaFi alone, holding the version an imported update before the install already said: no name
-        let before = [row(1 << 63 | 1, model::Source::Teslamate, model::Inputs::default(), 0, M, "2026.40.2")];
+        // TeslaFi alone, holding the version the update before the install shows: no name
         let per = vec![(TeslafiApi, fi.iter().collect::<Vec<_>>())];
-        let replaced = replaced_versions(&per, &before, from, to);
-        assert_eq!(pick_named(&per[0].1, from, to, Rule::Holding, &replaced), None);
-        // without anything saying it was replaced, the held version names it
-        assert_eq!(pick_named(&per[0].1, from, to, Rule::Holding, &[]).map(|s| s.version.as_str()), Some("2026.40.2"));
+        let replaced = replaced_versions(&per, Some("2026.40.2"), from, to);
+        assert_eq!(pick_named(&per[0].1, from, to, false, Rule::Holding, &replaced), None);
+        // nor with nothing saying it was replaced (the owner's earlier version only typed in the car settings): it
+        // said that version while the old set was still seen, so it is the old one
+        assert_eq!(pick_named(&per[0].1, from, to, false, Rule::Holding, &[]), None);
+        // an input that first answered after the install with the version it kept from before: not after it
+        let late = [seen(TeslamateLocal, "2026.40.2", to + 2 * M, to + 9 * M)];
+        let mine: Vec<_> = late.iter().collect();
+        assert_eq!(pick_named(&mine, from, to, false, Rule::After, &["2026.40.2".into()]), None);
+        // a hotfix the same day: the version begun right after the install names it, not the hotfix, and it is not
+        // one the install replaced
+        let tm = [
+            seen(TeslamateLocal, "2026.40.2", 0, from - 60 * M),
+            seen(TeslamateLocal, "2026.44.1", to + 5 * M, to + 60 * M),
+            seen(TeslamateLocal, "2026.44.1.1", to + 600 * M, to + 700 * M),
+        ];
+        let per = vec![(TeslamateLocal, tm.iter().collect::<Vec<_>>())];
+        let replaced = replaced_versions(&per, None, from, to);
+        assert_eq!(replaced, ["2026.40.2"]);
+        assert_eq!(
+            pick_named(&per[0].1, from, to, false, Rule::After, &replaced).map(|s| s.version.as_str()),
+            Some("2026.44.1")
+        );
     }
 
     #[test]
     fn versions_that_agree_and_the_others_kept_beside() {
-        assert!(
-            agree("2026.44.25", "2026.44.25.1") && agree("2026.44.25.1", "2026.44.25") && agree("2026.4", "2026.4")
-        );
+        assert!(agree("2026.4", "2026.4") && agree(" 2026.44.25", "2026.44.25"));
+        // a hotfix is another version
+        assert!(!agree("2026.44.25", "2026.44.25.1") && !agree("2026.44", "2026.44.1"));
         assert!(!agree("2026.44.2", "2026.44.25") && !agree("2026.44", "2026.45"));
-        // an import and a live input that agree: the longer one
+        assert!(
+            newer("2026.44.25.1", "2026.44.25") && newer("2026.44.10", "2026.44.9") && !newer("2026.40.2", "2026.44.1")
+        );
+        // an import and a live input that disagree: the import's, the other beside it
         let n = settle(vec![("2026.44.25".into(), "teslamate"), ("2026.44.25.1".into(), "teslafi_api")]);
-        assert_eq!((n.version.as_deref(), n.source, n.others.len()), (Some("2026.44.25.1"), Some("teslafi_api"), 0));
+        assert_eq!((n.version.as_deref(), n.source, n.others.len()), (Some("2026.44.25"), Some("teslamate"), 1));
+        let n = settle(vec![("2026.44.25".into(), "teslamate"), ("2026.44.25".into(), "teslafi_api")]);
+        assert_eq!((n.version.as_deref(), n.source, n.others.len()), (Some("2026.44.25"), Some("teslamate"), 0));
         // an admin's name stays as typed, and a source that disagrees is listed beside it
         let n = settle(vec![
             ("2026.44.2".into(), "owner"),
@@ -1141,24 +1297,27 @@ mod tests {
             row(1 << 63 | id, model::Source::Teslafi, model::Inputs::default(), a, b, v)
         };
         // TeslaMate's own install times
-        assert_eq!(import_named(&[tm(1, from, to, "2026.44.1")], from, to), Some(("2026.44.1".into(), "teslamate")));
+        assert_eq!(import_named(&[tm(1, from, to, "2026.44.1")], from, to), [("2026.44.1".to_string(), "teslamate")]);
         // TeslaFi's polls around the change, the car asleep for hours after it
         assert_eq!(
             import_named(&[fi(1, from - 30 * M, to + 600 * M, "2026.44.1")], from, to),
-            Some(("2026.44.1".into(), "teslafi"))
+            [("2026.44.1".to_string(), "teslafi")]
         );
         // a week before, or a day and more after: another install
-        assert_eq!(
-            import_named(&[tm(1, from - 7 * 1440 * M, from - 7 * 1440 * M + 9 * M, "2026.40.2")], from, to),
-            None
-        );
-        assert_eq!(import_named(&[tm(1, to + 1500 * M, to + 1510 * M, "2026.44.5")], from, to), None);
+        assert_eq!(import_named(&[tm(1, from - 7 * 1440 * M, from - 7 * 1440 * M + 9 * M, "2026.40.2")], from, to), []);
+        assert!(import_named(&[tm(1, to + 1500 * M, to + 1510 * M, "2026.44.5")], from, to).is_empty());
         // a TeslaFi change between polls four days apart says too little
-        assert_eq!(import_named(&[fi(1, from - 4 * 1440 * M, to + M, "2026.44.1")], from, to), None);
+        assert!(import_named(&[fi(1, from - 4 * 1440 * M, to + M, "2026.44.1")], from, to).is_empty());
         // no version text: nothing
-        assert_eq!(import_named(&[tm(1, from, to, "")], from, to), None);
-        // of two, the one that ended nearest the new set
+        assert!(import_named(&[tm(1, from, to, "")], from, to).is_empty());
+        // of two imports, the one that ended nearest the new set first, the other beside it
         let two = [fi(1, from - 30 * M, to + 600 * M, "2026.44.0"), tm(2, from, to + M, "2026.44.1")];
-        assert_eq!(import_named(&two, from, to), Some(("2026.44.1".into(), "teslamate")));
+        assert_eq!(
+            import_named(&two, from, to),
+            [("2026.44.1".to_string(), "teslamate"), ("2026.44.0".to_string(), "teslafi")]
+        );
+        // of two installs of one import (across a gap in the readings), only the nearest
+        let two = [tm(1, from - 30 * M, from - 20 * M, "2026.44.0"), tm(2, from, to + M, "2026.44.1")];
+        assert_eq!(import_named(&two, from, to), [("2026.44.1".to_string(), "teslamate")]);
     }
 }

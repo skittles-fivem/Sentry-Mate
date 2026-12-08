@@ -3321,7 +3321,7 @@ impl Engine {
                 // new history before it goes in
                 self.full_catch_up_locked(car, se, pending)?;
                 // what came meanwhile and is not made again: imported rows (an import ran) and the updates the
-                // Tesla API named
+                // live inputs named (the Tesla API, TeslaFi, local TeslaMate)
                 self.full_switch_step(SwitchStep::CarryingImports)?;
                 for src in [Source::Teslamate, Source::Teslafi] {
                     carry::<model::Drive>(db, sdb, car, src)?;
@@ -3332,7 +3332,7 @@ impl Engine {
                 let api_updates: Vec<db::UpdateRow> =
                     crate::pipeline::all_rows::<db::UpdateRow>(db, car, 0, u64::MAX, Some(Source::Live))?
                         .into_iter()
-                        .filter(|u| u.update.inputs.contains(model::Input::TeslaApi))
+                        .filter(|u| crate::query::software::input_update(&u.update))
                         .collect();
                 sdb.upsert(car, &api_updates)?;
                 // the drives and charges made again keep the ids they have in the history in use (as a window's

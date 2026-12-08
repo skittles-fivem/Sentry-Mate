@@ -1020,7 +1020,7 @@ impl Engine {
         self.put_api_update(input, car, start, Some(at_ms), version)
     }
 
-    fn put_api_update(
+    pub(crate) fn put_api_update(
         &self,
         input: Input,
         car: CarId,

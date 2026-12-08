@@ -993,6 +993,35 @@ impl Engine {
                 records::put_input_versions(db, car, &all)?;
             }
             self.rezone_wrote()?;
+            // the update rows the input's version changes made ([`Engine::put_input_update`]: from just after it last
+            // said the old version to the first reading of the new one) move with the stretches they came from: each
+            // found by the input alone, its version and its end (the stretch's first reading as it was), all looked
+            // for before any is moved (a row moved must not be found again as another's)
+            let alone = Inputs::from(input);
+            let rows = all_rows::<db::UpdateRow>(db, car, 0, cut, Some(Source::Live))?;
+            let moves: Vec<(db::UpdateRow, u64, u64)> = small
+                .versions
+                .iter()
+                .filter(|k| map(k.first_ms) != k.first_ms)
+                .filter_map(|k| {
+                    let u = rows.iter().find(|u| {
+                        u.update.inputs == alone && u.update.version == k.version && u.update.end_ms == Some(k.first_ms)
+                    })?;
+                    let end = map(k.first_ms);
+                    let start = if u.update.start_ms < cut { map(u.update.start_ms) } else { u.update.start_ms };
+                    Some((u.clone(), start.min(end), end))
+                })
+                .collect();
+            for (u, start, end) in moves {
+                let (a, b) = (u.update.start_ms, u.update.start_ms + 1);
+                let others: Vec<db::UpdateRow> = all_rows::<db::UpdateRow>(db, car, a, b, Some(Source::Live))?
+                    .into_iter()
+                    .filter(|r| (a..b).contains(&r.update.start_ms) && r.id != u.id)
+                    .collect();
+                db.replace_window::<db::UpdateRow>(car, a, b, &others)?;
+                self.put_api_update(input, car, start, Some(end), &u.update.version)?;
+                self.rezone_wrote()?;
+            }
         }
         if !small.now_at.is_empty() {
             {

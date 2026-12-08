@@ -387,9 +387,16 @@ class SoftwareFromInputs(ServerCase):
         s = self.c.get("/api/v1/cars/c2/updates")["summary"]
         self.assertEqual((s["current_version"], s["current_version_source"]), ("2025.44.25", "owner"))
         self.assertIsNotNone(s["build_changed_since"])
-        # the car settings' typed version is the last resort: a source named one before, so it is not used
+        # the car settings' typed version, newer than the last named one: the version of the install no source named
         st = self.c.get("/api/v1/cars/c2/settings")
         self.c.json("PATCH", "/api/v1/cars/c2/settings", {"version": st["version"], "software_version_typed": "2026.44.1"})
+        s = self.c.get("/api/v1/cars/c2/updates")["summary"]
+        self.assertEqual((s["current_version"], s["current_version_source"]), ("2026.44.1", "owner"))
+        n = self.c.get("/api/v1/cars/c2/now")["software"]
+        self.assertEqual((n["version"], n["version_source"]), ("2026.44.1", "owner"))
+        # one older than the last named one is out of date: not used
+        st = self.c.get("/api/v1/cars/c2/settings")
+        self.c.json("PATCH", "/api/v1/cars/c2/settings", {"version": st["version"], "software_version_typed": "2025.40.1"})
         s = self.c.get("/api/v1/cars/c2/updates")["summary"]
         self.assertEqual((s["current_version"], s["current_version_source"]), ("2025.44.25", "owner"))
 
@@ -399,8 +406,11 @@ class SoftwareFromInputs(ServerCase):
         d = self.c.json("PATCH", f"/api/v1/cars/c1/updates/{flapped['id']}", {"version": "2026.14.4"})
         self.assertEqual((d["version"], d["version_source"], d["named_by"]), ("2026.14.4", "owner", "owner"))
         self.assertEqual(d["version_others"], [{"version": "2026.14.3", "source": "teslafi"}])
-        # a name that agrees (the same version with one more part) lists nothing beside it
+        # a hotfix (the same version with one more part) is another version: the source is still listed beside it
         d = self.c.json("PATCH", f"/api/v1/cars/c1/updates/{flapped['id']}", {"version": "2026.14.3.1"})
+        self.assertEqual(d["version_others"], [{"version": "2026.14.3", "source": "teslafi"}])
+        # a name that agrees lists nothing beside it
+        d = self.c.json("PATCH", f"/api/v1/cars/c1/updates/{flapped['id']}", {"version": "2026.14.3"})
         self.assertNotIn("version_others", d)
 
 
