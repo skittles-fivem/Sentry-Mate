@@ -61,10 +61,12 @@ test('lots moved off one car day after day fold into one run; anything else does
   const run = [off('h1', 1, [100, 140]), off('h2', 2, [140, 180]), off('h3', 3, null, { suggest: null }), off('h4', 4, [179.5, 220])];
   const lines = R.holdRuns(R.holdGroups(run));
   assert.equal(lines.length, 1);
-  assert.deepEqual([lines[0].run, lines[0].key, lines[0].from_car, lines[0].lots.length, lines[0].rows, lines[0].odometer_km], [true, 'run:c2|odometer|0', 'c2', 4, 40, [100, 220]]);
+  assert.deepEqual([lines[0].run, lines[0].key, lines[0].from_car, lines[0].lots.length, lines[0].rows, lines[0].odometer_km], [true, 'run:c2|odometer|h1', 'c2', 4, 40, [100, 220]]);
   assert.deepEqual([lines[0].first_ms, lines[0].last_ms], [DAY, 4 * DAY + 8 * 36e5]);
-  // its first lot given a car one by one: the run keeps its key (it stays open)
-  assert.equal(R.holdRuns(R.holdGroups(run.map((h) => (h.hold === 'h1' ? { ...h, status: 'assigned' } : h))))[0].key, 'run:c2|odometer|0');
+  // its first lot given a car one by one: the run is keyed by its new first lot, and it stays open (by its lots)
+  const less = R.holdRuns(R.holdGroups(run.map((h) => (h.hold === 'h1' ? { ...h, status: 'assigned' } : h))));
+  assert.equal(less[0].key, 'run:c2|odometer|h2');
+  assert.deepEqual([...R.stillOpen(less, new Set([R.lotsOf(lines[0])]))], [R.lotsOf(less[0])]);
   assert.equal(lines[0].suggest, null, 'a car for the run only when every lot suggests it');
   assert.deepEqual(R.holdRuns(R.holdGroups(run.filter((h) => h.hold !== 'h3')))[0].suggest, { car: 'c2', why: 'odometer' });
   // not across another car, an odometer that drops beyond the allowance, an overlap in time, or another reason
@@ -81,6 +83,39 @@ test('lots moved off one car day after day fold into one run; anything else does
     off('h3', 2, [140, 180]), off('h4', 2, [9050, 9100], { from_car: 'c1', first_ms: 2 * DAY + 1 })];
   assert.deepEqual(keys(two), [['run', ['h1', 'h3']], ['run', ['h2', 'h4']], ['one', ['h5']]]);
   assert.deepEqual(R.holdRuns(undefined), []);
+});
+
+test('a line\'s pick and open state stay with its lots, never another line\'s', () => {
+  const DAY = 864e5;
+  const off = (hold, day, odo) => ({ hold, import: null, name: null, status: 'waiting', rows: 10, drives: 2, charges: 0, why: 'odometer', from_car: 'c2',
+    first_ms: day * DAY, last_ms: day * DAY + 8 * 36e5, odometer_km: odo, suggest: null });
+  // three runs off one car for one reason: each reads lower than the one before, so none folds with the next
+  const holds = [off('A', 1, [900, 910]), off('B', 2, [910, 920]), off('C', 3, [500, 510]), off('D', 4, [510, 520]), off('E', 5, [100, 110]), off('F', 6, [110, 120])];
+  const lines = (hs) => R.holdRuns(R.holdGroups(hs));
+  const before = lines(holds);
+  assert.deepEqual(before.map((g) => g.lots.map((x) => x.hold)), [['A', 'B'], ['C', 'D'], ['E', 'F']]);
+  assert.equal(new Set(before.map((g) => g.key)).size, 3);
+  const [ab, cd, ef] = before;
+  // X picked on CD, and CD opened
+  const picks = new Map([[R.lotsOf(cd), 'X']]);
+  const open = new Set([R.lotsOf(cd)]);
+  // AB applied: after the reload EF neither shows X nor opens, and CD keeps both
+  const after = lines(holds.filter((x) => x.hold !== 'A' && x.hold !== 'B'));
+  assert.deepEqual(after.map((g) => g.lots.map((x) => x.hold)), [['C', 'D'], ['E', 'F']]);
+  const [cd2, ef2] = after;
+  assert.equal(ef2.key, ef.key, 'EF keeps its key');
+  assert.notEqual(ef2.key, cd.key, 'EF never takes the key CD had');
+  assert.notEqual(cd2.key, ab.key, 'CD never takes the key AB had');
+  const kept = R.stillPicked(after, picks);
+  assert.equal(kept.get(R.lotsOf(ef2)), undefined, 'EF does not show X');
+  assert.equal(kept.get(R.lotsOf(cd2)), 'X', 'CD still shows X');
+  assert.deepEqual([...R.stillOpen(after, open)], [R.lotsOf(cd2)], 'only CD is open');
+  // a line that lost a lot is not the line the pick was made for: the pick goes, the line stays open
+  const cOnly = lines(holds.filter((x) => x.hold !== 'D'));
+  const c = cOnly.find((g) => g.lots.some((x) => x.hold === 'C'));
+  assert.equal(R.stillPicked(cOnly, picks).size, 0);
+  assert.deepEqual([...R.stillOpen(cOnly, open)], [R.lotsOf(c)]);
+  assert.deepEqual([R.stillPicked(undefined, undefined).size, R.stillOpen(undefined, undefined).size], [0, 0]);
 });
 
 test('the suggested lots by car, and requests of at most 1,000 lots', () => {

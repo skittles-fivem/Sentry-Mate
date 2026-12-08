@@ -225,6 +225,7 @@ test('Import: rows that need a car in one line per file and likely car, given a 
     await box.waitFor();
     const b = await box.evaluate((e) => ({ h: e.clientHeight, sh: e.scrollHeight }));
     assert.ok(b.h < 420 && b.sh > b.h, `a box that scrolls: ${JSON.stringify(b)}`);
+    const place = await page.evaluate(() => [...document.querySelectorAll('.im-grp')].indexOf(document.querySelector('.im-grp.is-open')));
     await page.locator('.im-grp.is-open .im-grp-head button', { hasText: 'Apply' }).click();
     await page.waitForFunction(() => document.querySelectorAll('.im-grp').length === 3);
     assert.equal(posts.length, 1, JSON.stringify(posts));
@@ -232,6 +233,9 @@ test('Import: rows that need a car in one line per file and likely car, given a 
     const sent = JSON.parse(posts[0].body);
     assert.deepEqual([sent.holds.length, sent.match, sent.suggested], [40, 'c2', undefined]);
     assert.match(await page.locator('.flash').last().innerText(), /844 rows in 40 lots moved to Maple/);
+    // the line is gone: the keyboard goes on at the line now in its place, not lost to the page
+    const at = await page.evaluate((i) => [document.activeElement?.classList.contains('im-grp-toggle'), document.activeElement?.closest('.im-grp') === [...document.querySelectorAll('.im-grp')].slice(0, i + 1).pop()], place);
+    assert.deepEqual(at, [true, true], 'the focus on the next line');
   });
 });
 
@@ -302,6 +306,7 @@ test('Import: one send at a time, and a send that stopped part way says what it 
     assert.equal(await page.locator('.im-bulk button', { hasText: 'Give all' }).isDisabled(), true, 'nothing else sends meanwhile');
     await page.locator('.im-holds .im-err:not([hidden])').waitFor();
     assert.match(await page.locator('.im-holds .im-err').innerText(), /part way: 2 lots of these went to Maple/, 'the server\'s own words, not "try again"');
+    assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('im-err')), true, 'the keyboard taken to the error');
     assert.equal(posts.length, 1);
     assert.equal(await page.locator('.im-grp-head button:not([disabled])', { hasText: 'Apply' }).count() > 0, true, 'free again');
   }, { before });
@@ -360,6 +365,7 @@ test('Import: "Give all" gives every waiting lot one car, and lots left aside on
     const sent = JSON.parse(posts[1].body);
     assert.deepEqual([sent.holds.length, sent.match, sent.suggested], [77, 'c2', undefined]);
     assert.match(await page.locator('.im-grp').innerText(), /Grey Seal/, 'the lot left aside still waits');
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('data-fk')), 'bulk:give', 'the keyboard back on Give all, on again');
   });
 });
 

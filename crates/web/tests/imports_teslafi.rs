@@ -838,6 +838,37 @@ async fn a_lot_that_fails_part_way_leaves_the_moved_ones_told() {
     assert!(moved[0]["summary"].as_str().unwrap().starts_with("Gave no lot"), "{}", moved[0]);
 }
 
+/// Every lot moved, then the import they came from can't be saved: the moves are still told (one audit entry with
+/// their count) and the answer is `500 partly_moved` with the count, not a bare error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_that_cant_be_saved_after_the_move_still_tells_the_moved_lots() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let path = "/api/v1/import-holds";
+    let (import, holds) = two_waiting_lots(&k, &mut admin).await;
+    // the import's saved job made a folder with something in it: it can't be written over
+    let job = k.s.app.dir.join("imports").join(&import).join("job");
+    std::fs::remove_file(&job).unwrap();
+    std::fs::create_dir_all(job.join("in-the-way")).unwrap();
+    let r = admin.post(path, json!({ "holds": holds, "match": format!("c{}", k.car) })).await;
+    assert_eq!((r.status, r.code().as_deref()), (500, Some("partly_moved")), "{}", r.text());
+    assert_eq!(r.json()["error"]["count"], json!(2), "{}", r.text());
+    assert!(r.text().contains("2 lots of these went to Here and stay there"), "{}", r.text());
+    let moved = moved_entries(&mut admin).await;
+    assert_eq!(moved.len(), 1, "the moved lots are in the audit log: {moved:?}");
+    assert!(moved[0]["summary"].as_str().unwrap().contains("in 2 lots that"), "{}", moved[0]);
+    let all = admin.get(path).await.json();
+    let st: Vec<&str> = all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|h| holds.iter().any(|id| h["hold"] == id.as_str()))
+        .map(|h| h["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(st, ["assigned", "assigned"], "{all}");
+    std::fs::remove_dir_all(&job).unwrap();
+}
+
 /// Rows without a VIN matched `new` whose run was cut by a stop once it made their car: they go on that car again
 /// (or are left out), never set to wait for a car nor matched to another car here (they would then be on both).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

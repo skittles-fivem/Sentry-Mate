@@ -8,6 +8,9 @@
 //   holdSaid(out, carName, num)      what a POST /import-holds/{hold} did, for a flash
 //   holdGroups(holds)                the lots still to give a car, grouped by import, name and suggested car
 //   holdRuns(groups, backKm)         those groups as lines: lots moved off one car day after day folded in one run
+//   lotsOf(line)                     a line's lots as one string: what a choice made on the line is kept under
+//   stillPicked(lines, picks)        the cars picked for lines whose lots are still the same, and no other
+//   stillOpen(lines, open)           the lines still open: those whose lots are all among those of a line opened
 //   suggestedByCar(holds, visible)   the waiting lots with a suggested car, by car (for "Apply every suggestion")
 //   lotTotals(lots)                  some lots' rows, drives, charges, dates and odometer, added up
 //   chunks(list, size)             a list in parts of at most 1,000 (one bulk request each)
@@ -103,14 +106,13 @@ export const ODO_BACK_KM = 1;
  * earlier than the one before ends, and its odometer reads no lower than the one before's highest (give or take
  * `backKm`; a lot with no odometer says nothing against it). Only the display is folded: each lot is still held,
  * weighed and checked alone by the server, and a run's lots can still be given cars one by one.
- * A run: { key ('run:' + from_car|why|the runs of them before it), run: true, import: null, name: null, from_car, why, suggest (the one car
+ * A run: { key ('run:' + from_car|why|its first lot's hold), run: true, import: null, name: null, from_car, why, suggest (the one car
  * every lot of it fits, else null), lots, rows, ... as a group }. A group that folds with no other stays as it is;
  * groups of an import are never folded. The lines oldest first.
  */
 export function holdRuns(groups, backKm = ODO_BACK_KM) {
   const lines = [];
   const open = new Map(); // from_car|why → the run that a next lot may carry on
-  const seen = new Map(); // from_car|why → the runs of it so far, less one
   for (const g of Array.isArray(groups) ? groups : []) {
     if (g.import || !g.from_car) { lines.push(g); continue; }
     const k = `${g.from_car}|${g.why ?? ''}`;
@@ -122,10 +124,10 @@ export function holdRuns(groups, backKm = ODO_BACK_KM) {
       if (Array.isArray(g.odometer_km)) r.hi = max(r.hi, g.odometer_km[1]);
       continue;
     }
-    // its key: the car and reason, and how many runs of them came before (not its first lot, which may be given a car
-    // while the run stays open)
-    seen.set(k, (seen.get(k) ?? -1) + 1);
-    const run = { key: `run:${k}|${seen.get(k)}`, parts: [g], last_ms: g.last_ms, hi: Array.isArray(g.odometer_km) ? g.odometer_km[1] : null };
+    // its key: the car and reason, and its first lot (never its place among the runs, which moves when a run before
+    // it goes). What is chosen on a line is kept by its lots (lotsOf), not by its key: a run whose first lot is
+    // given a car alone stays open under its new key
+    const run = { key: `run:${k}|${g.lots[0]?.hold ?? ''}`, parts: [g], last_ms: g.last_ms, hi: Array.isArray(g.odometer_km) ? g.odometer_km[1] : null };
     open.set(k, run);
     lines.push(run);
   }
@@ -138,6 +140,40 @@ export function holdRuns(groups, backKm = ODO_BACK_KM) {
     const one = cars.size === 1 && !cars.has(null) ? lots[0].suggest : null;
     return totals({ key: x.key, run: true, import: null, name: null, suggest: one || null, from_car: g.from_car, why: g.why, lots });
   }).sort((a, b) => (a.first_ms ?? 0) - (b.first_ms ?? 0));
+}
+
+/**
+ * A line's lots as one string, their hold ids sorted: what a choice made on the line (a car picked, the line opened)
+ * is kept under, so that it never goes to other lots when the lines change.
+ */
+export function lotsOf(g) {
+  return JSON.stringify((Array.isArray(g?.lots) ? g.lots : []).map((x) => String(x?.hold)).sort());
+}
+
+/**
+ * The cars picked for lines (`picks`: lotsOf(line) → the pick), kept only for a line whose lots are still exactly
+ * those it was picked for: a line that lost or gained a lot, or another line in its place, starts again from the
+ * server's suggestion. Gives a new Map.
+ */
+export function stillPicked(lines, picks) {
+  const now = new Set((Array.isArray(lines) ? lines : []).map(lotsOf));
+  return new Map([...(picks || [])].filter(([k]) => now.has(k)));
+}
+
+/**
+ * The lines still open (`open`: lotsOf of each line opened): a line whose lots are all among those of one line
+ * opened (a run one lot of which was given a car since, say), never a line with a lot no opened line had. Gives a
+ * new Set: lotsOf of those lines as they are now.
+ */
+export function stillOpen(lines, open) {
+  const was = [...(open || [])].map((k) => new Set(JSON.parse(k)));
+  const out = new Set();
+  for (const g of Array.isArray(lines) ? lines : []) {
+    const k = lotsOf(g);
+    const ids = JSON.parse(k);
+    if (ids.length && was.some((w) => ids.every((id) => w.has(id)))) out.add(k);
+  }
+  return out;
 }
 
 /**

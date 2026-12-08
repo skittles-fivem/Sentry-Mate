@@ -33,7 +33,7 @@ import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
 import { confirmDialog } from '../core/dialog.js';
 import { dateTime, date, time, dur, num, agoEl, DASH } from '../core/fmt.js';
-import { moveSummary, waiting, HOLD_ACTIONS, holdSaid, holdGroups, holdRuns, suggestedByCar, lotTotals, chunks, groupSaid, counted as nOf } from '../shared/rehome.js';
+import { moveSummary, waiting, HOLD_ACTIONS, holdSaid, holdGroups, holdRuns, lotsOf, stillPicked, stillOpen, suggestedByCar, lotTotals, chunks, groupSaid, counted as nOf } from '../shared/rehome.js';
 import { downloadCsv, csvFilename } from '../shared/csv.js';
 import { srcMark } from '../core/source.js';
 import { follow } from '../shared/live.js';
@@ -1145,7 +1145,8 @@ export async function mount(ctx) {
   });
 
   /* ---------------------------------------------------------------- rows that need a car */
-  const holdErr = h('p', { class: 'form-error im-err', hidden: true, role: 'alert' });
+  // (focusable, so the keyboard can be taken to it once a send fails)
+  const holdErr = h('p', { class: 'form-error im-err', hidden: true, role: 'alert', tabindex: '-1' });
   // a lot's own choice: the one picked, else the car its odometer fits (while it waits), else left aside as it is
   const lotFits = (x) => (x.status === 'waiting' && x.suggest?.car && visibleCar(x.suggest.car) ? x.suggest.car : null);
   const lotPick = (x) => S.holdPick.get(x.hold) || lotFits(x) || (x.status === 'ignored' ? 'ignore' : '');
@@ -1227,7 +1228,7 @@ export async function mount(ctx) {
   }
   // after lots were sent: the lots, the imports and (when rows moved, or may have) the cars read again; the flash and
   // any error. A request that stopped part way (`partly_moved`) says itself what it gave: its words are shown.
-  async function sent(results, err) {
+  async function sent(results, err, stopped = '') {
     const outs = results.flatMap((r) => r.outs);
     for (const o of outs) for (const x of o?.holds || []) S.holdPick.delete(x.hold);
     await Promise.all([loadHolds(), loadJobs()]).catch(() => {});
@@ -1242,12 +1243,17 @@ export async function mount(ctx) {
       const words = err?.code === 'not_suggested'
         ? 'The odometer of some of these rows no longer fits that car alone, so none of them was given it. The list is read again: check the suggestions and apply them again.'
         : err?.code === 'partly_moved' && err.message ? err.message : errorWords(err).text;
-      replace(holdErr, icon('warn', 'ico--sm'), n ? `${nOf(n, 'lot', num)} given in the requests before: ` : '', words);
+      replace(holdErr, icon('warn', 'ico--sm'), n ? `${nOf(n, 'lot', num)} given in the requests before: ` : '', words, stopped ? ` ${stopped}` : '');
     }
   }
-  // one send at a time: while lots are sent, every Apply and both bulk buttons are drawn turned off
-  async function sending(fn) {
+  // one send at a time: while lots are sent, every Apply and both bulk buttons are drawn turned off (the button
+  // pressed among them, so the keyboard loses it). After it the keyboard goes back (`back`: the data-fk of the button
+  // pressed) to the error if there is one, else to that button once it is on again, else to the line now in the place
+  // of its line (the next one), else to the list
+  async function sending(fn, back = null) {
     if (S.sending) return;
+    const line = back ? holdsBody.querySelector(`[data-fk="${CSS.escape(back)}"]`)?.closest('.im-grp') : null;
+    const at = line ? [...groupList.querySelectorAll('.im-grp')].indexOf(line) : 0;
     S.sending = true;
     holdErr.hidden = true;
     paintHolds();
@@ -1256,19 +1262,34 @@ export async function mount(ctx) {
     } finally {
       S.sending = false;
     }
-    if (ctx.alive()) paintAll();
+    if (!ctx.alive()) return;
+    paintAll();
+    if (back) focusBack(back, at);
+  }
+  function focusBack(fk, at) {
+    if (!holdErr.hidden) { holdErr.focus(); return; }
+    const same = holdsBody.querySelector(`[data-fk="${CSS.escape(fk)}"]`);
+    if (same && !same.disabled && !same.closest('[hidden]')) { same.focus(); return; }
+    const toggles = groupList.querySelectorAll('.im-grp-toggle');
+    const next = toggles[Math.min(Math.max(at, 0), toggles.length - 1)];
+    if (next) { next.focus(); return; }
+    // no line left: the list (its empty state), or the panel's moves when the list is hidden
+    const to = !groupList.hidden ? groupList : movedList;
+    to.setAttribute('tabindex', '-1');
+    to.focus();
   }
 
-  // the whole line at once: one request (POST /import-holds) for up to 1,000 lots, one audit entry with the count
+  // the lines opened, and (S.groupPick) the cars picked for lines, by the line's lots (lotsOf): never another line's
   const groupOpen = new Set();
+  // the whole line at once: one request (POST /import-holds) for up to 1,000 lots, one audit entry with the count
   async function giveGroup(g, want) {
     if (!want) return;
     await sending(async () => {
       const r = await sendLots(g.lots.map((x) => x.hold), want);
       if (!ctx.alive()) return;
-      if (r.outs.length) S.groupPick.delete(g.key);
+      if (r.outs.length) S.groupPick.delete(lotsOf(g));
       await sent([r], r.err);
-    });
+    }, `apply:${g.key}`);
   }
 
   // every line at once: only prepared here; each action asks first and says what it gives where
@@ -1303,25 +1324,33 @@ export async function mount(ctx) {
     const by = suggestedByCar(S.holds, visibleCar);
     if (!by.length || S.sending) return;
     const n = by.reduce((a, s) => a + s.lots.length, 0);
+    const big = by.some((s) => s.lots.length > MOST_LOTS);
     const body = [
       h('p', null, `Each lot goes to the car its odometer fits, as listed now: ${nOf(n, 'lot', num)} in all. Lots left aside and lots with no car suggested stay as they are.`),
       h('ul', { class: 'im-confirm-list' }, by.map((s) => h('li', null, h('b', null, carName(s.car)), `: ${spanWords(s)}`))),
       ...offNotes(by.flatMap((s) => s.lots)),
-      h('p', { class: 'setting-note' }, `The server weighs every lot again first: if one no longer fits its car alone, that car gets none of them. ${FOR_GOOD}`),
+      h('p', { class: 'setting-note' }, `The cars are sent one after the other, and the server weighs every lot again first. If one no longer fits its car alone, that car gets none of the lots sent with it and sending stops there: the cars after it get nothing, and what was given before stays given${
+        big ? ` (a car with more than ${num(MOST_LOTS)} lots goes in requests of ${num(MOST_LOTS)}, and its requests sent before stay given too)` : ''}. ${FOR_GOOD}`),
     ];
     const ok = await confirmDialog(body, { title: 'Apply every suggestion?', ok: `Give ${nOf(n, 'lot', num)}` });
     if (!ok || !ctx.alive()) return;
     await sending(async () => {
       const results = [];
-      let err = null;
-      for (const s of by) {
+      let err = null, stopped = '';
+      for (const [i, s] of by.entries()) {
         const r = await sendLots(s.lots.map((x) => x.hold), s.car, { suggested: true });
         results.push(r);
         if (!ctx.alive()) return;
-        if (r.err) { err = r.err; break; }
+        if (r.err) {
+          err = r.err;
+          // what the confirm said: sending stops at the first failure, the cars after it get nothing
+          const rest = by.slice(i + 1).map((x) => carName(x.car));
+          stopped = `Sending stopped at ${carName(s.car)}${rest.length ? `: nothing was sent for ${rest.join(', ')}` : ''}.`;
+          break;
+        }
       }
-      await sent(results, err);
-    });
+      await sent(results, err, stopped);
+    }, 'bulk:suggest');
   }
   async function giveAll(car) {
     if (!car || !visibleCar(car) || S.sending) return;
@@ -1354,7 +1383,7 @@ export async function mount(ctx) {
       const r = await sendLots(ids, car);
       if (!ctx.alive()) return;
       await sent([r], r.err);
-    });
+    }, 'bulk:give');
   }
   const bulkBar = h('div', { class: 'im-bulk', role: 'group', 'aria-label': 'Every line at once' });
   function paintBulk(lines) {
@@ -1391,7 +1420,9 @@ export async function mount(ctx) {
   const jobName = (id) => S.jobs.find((j) => j.id === id)?.name || null;
   function groupEl(g) {
     const fits = g.suggest?.car && visibleCar(g.suggest.car) ? g.suggest.car : null;
-    const cur = S.groupPick.get(g.key) ?? fits ?? '';
+    // the admin's own pick for exactly these lots, else the server's suggestion
+    const lk = lotsOf(g);
+    const cur = S.groupPick.get(lk) ?? fits ?? '';
     const n = g.lots.length;
     const off = !g.import ? (g.from_car && visibleCar(g.from_car) ? `Rows moved off ${carName(g.from_car)}` : 'Rows moved off a car') : null;
     const what = g.name ? `Named ${g.name}` : g.import ? 'No name' : null;
@@ -1404,15 +1435,15 @@ export async function mount(ctx) {
     })() : null;
     const apply = h('button', { class: 'btn btn--sm btn--primary', type: 'button', 'data-fk': `apply:${g.key}`, disabled: S.sending || !cur }, 'Apply');
     const sel = h('select', { class: 'input select im-select', 'data-fk': `sel:${g.key}`, 'aria-label': `Where all ${num(n)} lots of ${jobName(g.import) || off || 'this import'} go`,
-      onchange: (e) => { S.groupPick.set(g.key, e.target.value); apply.disabled = S.sending || !e.target.value; } },
+      onchange: (e) => { S.groupPick.set(lk, e.target.value); apply.disabled = S.sending || !e.target.value; } },
       h('option', { value: '', selected: !cur, disabled: true }, 'Assign all to…'),
       S.cars.map((c) => h('option', { value: c.id, selected: cur === c.id }, c.id === fits ? `${c.name} (odometer fits)` : c.name)),
       HOLD_ACTIONS.map(([v, l]) => h('option', { value: v, selected: cur === v }, v === 'new' ? (g.name ? `A new car named ${g.name}` : 'One new car') : v === 'ignore' ? 'Leave all aside (kept)' : l)));
     apply.onclick = () => giveGroup(g, sel.value);
-    const open = groupOpen.has(g.key);
+    const open = groupOpen.has(lk);
     const body = h('div', { class: 'im-grp-body', hidden: !open });
     const toggle = h('button', { class: 'im-grp-toggle', type: 'button', 'data-fk': `toggle:${g.key}`, 'aria-expanded': String(open), title: open ? 'Hide the rows one by one' : 'Show the rows one by one',
-      onclick: () => { if (groupOpen.has(g.key)) groupOpen.delete(g.key); else groupOpen.add(g.key); paintHolds(); } },
+      onclick: () => { if (groupOpen.has(lk)) groupOpen.delete(lk); else groupOpen.add(lk); paintHolds(); } },
     icon(open ? 'chev-d' : 'chev-r', 'ico--sm'),
     h('span', { class: 'im-grp-main' },
       h('b', { class: ['im-name', g.import && 'mono'] }, jobName(g.import) || off),
@@ -1454,8 +1485,12 @@ export async function mount(ctx) {
     movedList.hidden = !said.length;
     // one line per import and likely car; lots moved off one car day after day folded into one run
     const lines = holdRuns(holdGroups(S.holds));
-    const keys = new Set(lines.map((g) => g.key));
-    for (const k of [...groupOpen]) if (!keys.has(k)) groupOpen.delete(k);
+    // a pick stays only on the very lots it was made for; a line stays open while its lots were all in a line opened
+    // (one of them given a car alone, say), never when another line takes its place
+    const opened = stillOpen(lines, groupOpen);
+    groupOpen.clear();
+    for (const k of opened) groupOpen.add(k);
+    S.groupPick = stillPicked(lines, S.groupPick);
     const shown = lines.slice(0, S.holdsShown);
     // drawn again only when what it shows changed (not on every read of a job), so an open choice or the focus stays;
     // when it is drawn again, the control that had the focus gets it back

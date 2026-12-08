@@ -2309,7 +2309,9 @@ fn none_hidden(app: &AppState, e: &Engine, v: &crate::ctx::Viewer, ids: &[String
 /// the rows move stops the rest: those moved are kept, told in the audit log and on their imports, the car rebuilt
 /// (the lot that failed may have put some of its rows on it: given that car again they are not doubled), and the
 /// answer is `500 partly_moved` with `count` (no rollback: the store has no transaction). Only for `ignore` and
-/// `wait`, one write a lot, does a first lot that fails change nothing (`500 server_error`).
+/// `wait`, one write a lot, does a first lot that fails change nothing (`500 server_error`). Once a lot is done, a
+/// later step that fails (saving an import it came from, the audit entry) hides nothing: every step left is still
+/// tried, and the answer is `500 partly_moved` with the count all the same.
 async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> ApiResult<Json<Value>> {
     body.only(&["holds", "match", "suggested"])?;
     let ids: Vec<String> = match body.get("holds") {
@@ -2340,7 +2342,7 @@ async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBo
     let e2 = e.clone();
     let word2 = word.clone();
     let v2 = v.clone();
-    let (lots, mv, total, failed) = with_jobs(&app, move |app, all| {
+    let (lots, mv, total, failed, mut later) = with_jobs(&app, move |app, all| {
         // the checks below hold until the last move is done
         let _one = hold_changes();
         let db = e2.db();
@@ -2422,7 +2424,9 @@ async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBo
         {
             tracing::warn!("rebuild after a move: {x}");
         }
-        // each import the lots came from lists them as they are now, and the moves, saved once
+        // each import the lots came from lists them as they are now, and the moves, saved once. Lots are done by now:
+        // an import that can't be saved stops nothing (the next is still saved), its error is told with the count
+        let mut later: Option<ApiError> = None;
         let mut touched: Vec<String> = lots.iter().filter_map(|h| h.import.clone()).collect();
         touched.sort();
         touched.dedup();
@@ -2437,7 +2441,10 @@ async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBo
                 }
                 let j = j.clone();
                 drop(st);
-                save(app, &j)?;
+                if let Err(x) = save(app, &j) {
+                    tracing::error!("import-holds: saving import {id} after {done} lots: {}", x.message);
+                    later.get_or_insert(x);
+                }
             }
         }
         let now: Vec<Value> = ids[..done]
@@ -2452,7 +2459,7 @@ async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBo
             moved: total.clone(),
             at_ms: moves.last().map_or(0, |m| m.at_ms),
         });
-        Ok((now, mv, total, failed))
+        Ok((now, mv, total, failed, later))
     })
     .await?;
     drop(all);
@@ -2480,8 +2487,11 @@ async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBo
                     " The lot it stopped at may have put some of its rows on {to}; given {to} again, they are not doubled."
                 ));
             }
-            v.audit(&app, "import-rows-moved", None, &said).await?;
             to_name = to;
+            if let Err(x) = v.audit(&app, "import-rows-moved", None, &said).await {
+                tracing::error!("import-holds: the audit entry for {n} lots: {}", x.message);
+                later.get_or_insert(x);
+            }
         }
         None => {
             let said = if word == "ignore" {
@@ -2491,26 +2501,41 @@ async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBo
             };
             // the entry names the first lot; its words tell how many
             let first = lots.first().and_then(|l| l["hold"].as_str()).unwrap_or_default();
-            v.audit(&app, "import-rows-ignored", Some(&target("import-hold", None, first)), &said).await?;
+            if let Err(x) = v.audit(&app, "import-rows-ignored", Some(&target("import-hold", None, first)), &said).await
+            {
+                tracing::error!("import-holds: the audit entry for {n} lots: {}", x.message);
+                later.get_or_insert(x);
+            }
         }
     }
-    if failed.is_some() {
-        let message = if mv.is_none() {
-            format!(
+    // a lot that failed, or (every lot done) a later step that failed: what was done is told with its count
+    if failed.is_some() || later.is_some() {
+        let message = match (&mv, failed) {
+            (None, Some(_)) => format!(
                 "The server had a problem part way: {lots_said} of these were done and are kept; the rest are as they \
                  were. Load the list again and try the rest."
-            )
-        } else {
-            let new = if made { format!(" A new car, {to_name}, was made for them.") } else { String::new() };
-            let done = if n > 0 {
-                format!("{lots_said} of these went to {to_name} and stay there")
-            } else {
-                "no lot went".into()
-            };
-            format!(
-                "The server had a problem part way: {done}.{new} The lot it stopped at may have put some of its rows on \
-                 {to_name}; given {to_name} again, they are not doubled. Load the list again and give the rest."
-            )
+            ),
+            (None, None) => format!(
+                "The server had a problem once they were done: {lots_said} of these were done and are kept. Load the \
+                 list again."
+            ),
+            (Some(_), _) => {
+                let new = if made { format!(" A new car, {to_name}, was made for them.") } else { String::new() };
+                let done = if n > 0 {
+                    format!("{lots_said} of these went to {to_name} and stay there")
+                } else {
+                    "no lot went".into()
+                };
+                if failed.is_some() {
+                    format!(
+                        "The server had a problem part way: {done}.{new} The lot it stopped at may have put some of \
+                         its rows on {to_name}; given {to_name} again, they are not doubled. Load the list again and \
+                         give the rest."
+                    )
+                } else {
+                    format!("The server had a problem once the rows moved: {done}.{new} Load the list again.")
+                }
+            }
         };
         return Err(ApiError::new(500, "partly_moved", message).with("count", n));
     }
