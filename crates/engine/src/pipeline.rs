@@ -4114,13 +4114,14 @@ fn overlay(
         battery_heating_active,
         waste_heat_type
     );
-    // a GPS heading of exactly 0 is due north only while the car sends other headings too (the sample builder's
-    // rule): one of SMO's held that a newer sample of the car's does not give again goes (a Now kept from before that
-    // rule holds the 0 of a car that sends nothing else); any other heading is held as before
+    // a GPS heading near due north ([`model::heading_near_north`]) is one only while the car sends headings further
+    // from north too (the sample builder's rule): one of SMO's held that a newer sample of the car's does not give
+    // again goes (a Now kept from before that rule holds the 0 or 0.0078° of a car that sends nothing else); any other
+    // heading is held as before
     let heading = "extra.heading_deg";
     if input == Input::Smo
         && s.extra.heading_deg.is_none()
-        && to.extra.heading_deg == Some(0.0)
+        && to.extra.heading_deg.is_some_and(model::heading_near_north)
         && !from.contains_key(heading)
         && at.get(heading).is_none_or(|&k| k < s.t_ms)
     {
@@ -4662,6 +4663,13 @@ mod held_tests {
         let mut at = BTreeMap::from([("extra.heading_deg".to_string(), 1_000)]);
         laid(&mut now, &mut at, &[(Input::Smo, heading(2_000, None))]);
         assert_eq!(now.extra.heading_deg, None);
+        // the raw 1 (0.0078°) of such a car, held after its drive: goes too, as does one just west of north
+        for kept in [0.007_812_5, 359.5] {
+            let mut now = heading(1_000, Some(kept));
+            let mut at = BTreeMap::from([("extra.heading_deg".to_string(), 1_000)]);
+            laid(&mut now, &mut at, &[(Input::Smo, heading(2_000, None))]);
+            assert_eq!(now.extra.heading_deg, None, "{kept}");
+        }
         // due north from a car that sends headings: given again by each sample, kept
         laid(&mut now, &mut at, &[(Input::Smo, heading(3_000, Some(359.5))), (Input::Smo, heading(4_000, Some(0.0)))]);
         assert_eq!(now.extra.heading_deg, Some(0.0));

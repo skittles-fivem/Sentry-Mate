@@ -46,7 +46,11 @@ use serde::{Deserialize, Serialize};
 /// (`drives::make`).
 /// 10: a Model 3/Y's `UI_idealRange` (0x33A) is not read: it is a counter that wraps round, not a range, so the
 /// samples, drives and charges of a Model 3/Y's CAN logs have no ideal range (an API input's still gives one).
-pub const RULES_VERSION: u32 = 10;
+/// 11: a Model 3/Y's drive units' power (0x266, 0x2E5) is read from bit 41 (it was read from bit 0, which gave
+/// hundreds of kW standing still and nothing like the pack's power driving), standing still only as far as the pack's
+/// power goes with it, and with no gear known only past a drive unit speed of 1 km/h or a GPS speed of 5 km/h; a GPS
+/// heading within a degree of due north is one only beside headings further from it (a raw 1 vouches for nothing).
+pub const RULES_VERSION: u32 = 11;
 
 /// A drive's id: the car in the high 32 bits, its start (s since 1970) in the low ones. The same drive rebuilt keeps
 /// its id, and no two cars share one. (As a JSON number it is exact while car ids stay under 2^21; past that the API

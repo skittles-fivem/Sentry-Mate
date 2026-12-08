@@ -146,6 +146,13 @@ pub const BUMPS: &[Bump] = &[
         proof_file: "crates/timeline/src/sample.rs",
     },
     Bump {
+        part: Part::Rules,
+        version: 11,
+        what: "a Model 3 or Y's motor power is read where the car sends it (the figure read before gave hundreds of kW standing still and nothing like the pack's power driving), and a GPS heading near due north counts only from a car that sends other headings, so its samples keep the motors' real power and no heading the car never gave",
+        proof: "the_drive_units_power_from_the_raw_bytes_of_0x266_and_0x2e5",
+        proof_file: "crates/timeline/tests/extra.rs",
+    },
+    Bump {
         part: Part::Trust,
         version: 2,
         what: "a break in a log chain fails only the log that breaks it",

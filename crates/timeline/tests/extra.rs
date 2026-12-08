@@ -437,6 +437,92 @@ fn the_drive_units_power_is_read_only_while_the_car_can_drive() {
     assert_eq!(kw(27), (None, None), "no gear known, charging: a km/h or two is not moving");
 }
 
+/// The drive units' power is the 11-bit signed field at bit 41 of 0x266 and 0x2E5 (0.5 kW a bit), not bits 0-10:
+/// made-up raw frames with other bits set below it (bit 40, the rear unit's flag, and bits 0-10 that read 320 kW from
+/// bit 0) give the power alone.
+#[test]
+fn the_drive_units_power_from_the_raw_bytes_of_0x266_and_0x2e5() {
+    let mut b = Bench::new();
+    for s in 0..4 {
+        let t = f64::from(s) + 0.5;
+        b.send(t, 0, 0x118, &[("DI_gear", 4.0)]);
+        b.send(t, 0, 0x257, &[("DI_vehicleSpeed", 50.0)]);
+        // rear +22.5 kW: raw 45 at bit 41 (byte 5 = 45 << 1 | the flag, byte 6 = 45 >> 7); bits 0-10 = 0x280
+        raw(&mut b, t, 0, 0x266, [0x80, 0x02, 0, 0, 0, 0x5B, 0x00, 0]);
+        // front -7.5 kW: raw -15, 2033 in 11 bits (byte 5 = (2033 & 0x7F) << 1, byte 6 = 2033 >> 7: the sign in
+        // bits 48-51); bits 0-10 = 0x280
+        raw(&mut b, t, 0, 0x2E5, [0x80, 0x02, 0, 0, 0, 0xE2, 0x0F, 0]);
+    }
+    let s = b.finish();
+    assert_eq!((s[&2].extra.rear_motor_kw, s[&2].extra.front_motor_kw), (Some(22.5), Some(-7.5)));
+}
+
+/// Standing still in D or R the drive units turn no wheel: their power is a reading only as far as the pack's power
+/// goes with it (made-up figures). The hundreds of kW of a wrong layout are no reading; the few kW of holding the car
+/// are read. With no gear known, a GPS speed of a km/h or so is no moving; a drive unit speed or a real GPS speed is.
+#[test]
+fn the_drive_units_power_standing_in_d_and_with_only_a_gps_speed() {
+    let mut b = Bench::new();
+    for s in 0..24 {
+        let t = f64::from(s) + 0.5;
+        // the pack gives 1.4 kW (350 V, 4 A) throughout
+        b.send(t, 0, 0x132, &[("BattVoltage132", 350.0), ("SmoothBattCurrent132", 4.0)]);
+        // D standing for 8 s (a junk figure, then a real one), then no gear and no drive unit speed: the GPS reads
+        // 1.05 km/h (raw 270) for 8 s, then 30 km/h
+        if s < 8 {
+            b.send(t, 0, 0x118, &[("DI_gear", 4.0)]);
+            b.send(t, 0, 0x257, &[("DI_vehicleSpeed", 0.0)]);
+        } else {
+            let gps = if s < 16 { 1.054_687_5 } else { 30.0 };
+            b.send(t, 1, 0x3D9, &[("UI_gpsVehicleSpeed", gps)]);
+        }
+        let (rear, front) = match s {
+            0..=3 => (-382.5, 0.5),
+            4..=7 => (1.5, 0.0),
+            8..=15 => (3.0, 2.5),
+            _ => (12.0, 1.5),
+        };
+        b.send(t, 0, 0x266, &[("RearPower266", rear)]);
+        b.send(t, 0, 0x2E5, &[("FrontPower2E5", front)]);
+    }
+    let s = b.finish();
+    let kw = |k: u64| (s[&k].extra.rear_motor_kw, s[&k].extra.front_motor_kw);
+    assert_eq!(kw(2), (None, None), "standing in D: -382 kW with the pack at 1.4 kW is not the motors'");
+    assert_eq!(sent_at(&s[&2], "rear_motor_kw"), Some(common::T0 + 2_500), "sent, saying no reading");
+    assert_eq!(kw(6), (Some(1.5), Some(0.0)), "standing in D, with the pack");
+    assert_eq!(kw(12), (None, None), "no gear, a GPS 1.05 km/h: not moving");
+    assert_eq!(kw(20), (Some(12.0), Some(1.5)), "no gear, a GPS 30 km/h: moving");
+}
+
+/// A car that sends the GPS heading only as raw 0 and 1 (0° and 0.0078°) or all bits set, driving: none of it is a
+/// heading, and its raw 1 does not vouch for its 0s (made-up frames).
+#[test]
+fn a_heading_of_raw_0_and_1_alone_is_no_heading() {
+    let mut b = Bench::new();
+    for s in 0..40 {
+        let t = f64::from(s) + 0.5;
+        b.send(t, 0, 0x118, &[("DI_gear", 4.0)]);
+        b.send(t, 0, 0x257, &[("DI_vehicleSpeed", 50.0)]);
+        let h = match s % 4 {
+            0 => 0.007_812_5,
+            1 => 511.992_187_5,
+            _ => 0.0,
+        };
+        b.send(t, 1, 0x3D9, &[("UI_gpsVehicleHeading", h)]);
+    }
+    let s = b.finish();
+    for k in 1..40 {
+        assert_eq!(s[&k].extra.heading_deg, None, "second {k}");
+    }
+    // a car that does send headings: 0.0078° beside them is a heading
+    let mut b = Bench::new();
+    for (s, h) in [87.0, 45.0, 0.007_812_5, 0.0].into_iter().enumerate() {
+        b.send(s as f64 + 0.5, 1, 0x3D9, &[("UI_gpsVehicleHeading", h)]);
+    }
+    let s = b.finish();
+    assert_eq!((s[&2].extra.heading_deg, s[&3].extra.heading_deg), (Some(0.007_812_5), Some(0.0)));
+}
+
 #[test]
 fn a_speed_limit_waits_for_the_cars_units() {
     let mut b = Bench::new();

@@ -618,11 +618,17 @@ fn changed(layout: &Layout, car: CarId, n: &NowItem, sent: &mut Sent) -> Vec<Mes
 }
 
 /// The fields an older build published a retained value on that was no reading: the recommended tyre pressures, sent
-/// as 0 bar from the raw 0 of a car with none to give. The broker and Home Assistant keep that 0 through a restart,
-/// and this run's record of what was sent starts empty, so an unknown one is cleared once on each connection (Home
-/// Assistant's `None`, then the empty retained message), whether or not this run sent it.
+/// as 0 bar from the raw 0 of a car with none to give; the ideal range, sent from a Model 3/Y's `UI_idealRange` (a
+/// counter, not a range: no longer read); the heading, sent as 0 from a car whose `UI_gpsVehicleHeading` is only ever
+/// raw 0 or 1. The broker and Home Assistant keep that value through a restart, and this run's record of what was sent
+/// starts empty, so an unknown one is cleared once on each connection (Home Assistant's `None`, then the empty
+/// retained message), whether or not this run sent it. A known one (an API input's ideal range, a real heading) is
+/// published as before.
 fn clears_left_unknown(f: Field) -> bool {
-    matches!(f, Field::TirePressureFrontRecommended | Field::TirePressureRearRecommended)
+    matches!(
+        f,
+        Field::TirePressureFrontRecommended | Field::TirePressureRearRecommended | Field::RangeIdeal | Field::Heading
+    )
 }
 
 /// What Home Assistant's MQTT entities take as "unknown" (its `PAYLOAD_NONE`).
@@ -726,6 +732,35 @@ mod tests {
         // and the one after has nothing left to clear
         cache.clear();
         assert_eq!(on(&messages_for(&l, &state(&ended), &mut cache), topic), []);
+    }
+
+    /// An older build published an ideal range from a Model 3/Y's `UI_idealRange` counter, and a heading of 0 from a
+    /// car that sends no heading, retained: after the upgrade, with neither known, each is cleared to Home Assistant's
+    /// unknown once on each connection; an API input's ideal range and a real heading go out as before.
+    #[test]
+    fn an_ideal_range_and_a_heading_left_on_the_broker_by_an_older_build_are_cleared_once_a_connection() {
+        let l = layout(false, Units::default());
+        let mut cache = SentCache::new(4);
+        let state = |it: &NowItem| Item::State(7, Pending::Now(Box::new(it.clone())));
+        let mut none = item(80.0);
+        none.now.sample.ideal_range_km = None;
+        none.now.sample.extra.heading_deg = None;
+        let clear = [(NONE.to_string(), false), (String::new(), true)];
+        let (ideal, heading) = ("sentry-mate/cars/c7/range_ideal", "sentry-mate/cars/c7/heading");
+        let msgs = messages_for(&l, &state(&none), &mut cache);
+        assert_eq!((on(&msgs, ideal), on(&msgs, heading)), (clear.to_vec(), clear.to_vec()));
+        let msgs = messages_for(&l, &state(&none), &mut cache);
+        assert_eq!((on(&msgs, ideal), on(&msgs, heading)), (vec![], vec![]), "once");
+        // the next connection clears them again, once
+        cache.clear();
+        assert_eq!(on(&messages_for(&l, &state(&none), &mut cache), ideal), clear);
+        // known ones are published
+        let mut known = none.clone();
+        known.now.sample.ideal_range_km = Some(420.0);
+        known.now.sample.extra.heading_deg = Some(181.6);
+        let msgs = messages_for(&l, &state(&known), &mut cache);
+        assert_eq!(on(&msgs, ideal), [("420".to_string(), true)]);
+        assert_eq!(on(&msgs, heading), [("182".to_string(), true)]);
     }
 
     /// An older build published a recommended tyre pressure of 0 bar (the raw 0 of a car with none to give), retained:

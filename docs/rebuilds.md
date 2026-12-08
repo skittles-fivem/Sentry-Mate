@@ -326,6 +326,25 @@ has no ideal energy factor for such a car and shows the rated one alone. A Now k
 of SMO's it held at the car's next rated range, whichever input's rated range the Now shows. The legacy Model S/X
 set's ideal range (0x338) is read as before. Proof: `the_model_3_y_ideal_range_counter_is_not_read`.
 
+<a id="rules-11"></a>
+### rules-11: a Model 3 or Y's motor power read where the car sends it, and no heading the car never gave
+
+The Model 3/Y DBC puts the drive units' power (0x266 `RearPower266`, 0x2E5 `FrontPower2E5`, 11 bits signed, 0.5 kW)
+at bit 0. On a current Model Y it starts at bit 41: read from there, the rear and front power add up to the pack's
+power (its voltage times its current, 0x132) within a median 0.7 kW over a day of driving, accelerating and
+regenerating alike, and read about 0 standing still; read from bit 0 they went nowhere near the pack's power and gave
+hundreds of kW standing in D or P (about -382 kW and -510 kW). `override.dbc` reads both at bit 41. Standing still
+(a drive unit speed of 1 km/h or less, or a GPS speed of 5 km/h or less where no drive unit speed is sent) the drive
+units' power is a reading only within 15 kW of the pack's power, and with no gear known it is one only past those
+speeds (a GPS reading 1 km/h standing still is no moving). The motor power a drive's samples keep is the motors'.
+
+Some cars send 0x3D9's `UI_gpsVehicleHeading` only as raw 0 and 1 (0° and 0.0078°: the low bits of a field that
+holds no heading on that bus), driving or not. The raw 1 counted as "another heading", so it vouched for the 0s and a
+drive showed due north throughout. A heading within a degree of due north now counts only from a car that has sent a
+heading further from north within ten minutes; samples keep no heading from such a car, and a Now kept from before
+drops one near north of SMO's at the car's next sample without a heading. Proof:
+`the_drive_units_power_from_the_raw_bytes_of_0x266_and_0x2e5`, `the_drive_units_power_standing_in_d_and_with_only_a_gps_speed`, `a_heading_of_raw_0_and_1_alone_is_no_heading`.
+
 <a id="trust-2"></a>
 ### trust-2: a chain break fails only the log that breaks it
 

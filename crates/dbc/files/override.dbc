@@ -86,6 +86,31 @@ BO_ 850 ID352BMS_energyStatus: 8 VehicleBus
  SG_ BMS_expectedEnergyRemaining m1 : 32|16@1+ (0.02,0) [0|1310.7] "KWh"  Receiver
  SG_ BMS_energyToChargeComplete m1 : 48|16@1+ (0.02,0) [0|1310.7] "KWh"  Receiver
 
+// 0x266 and 0x2E5, the drive units' power: the 11-bit signed field (0.5 kW)
+// starts at bit 41 now, not 0. Checked on a Model Y's logs against the pack's
+// power (BattVoltage132 x SmoothBattCurrent132) over a day of driving and
+// parking: rear x 0.5 + front x 0.5 gave the pack's power within a median
+// 0.7 kW while driving (correlation 0.996; the rest is the heating and the
+// 12 V system), regenerating and accelerating alike, and about 0 standing in
+// D or P; read from bit 0 they gave hundreds of kW standing still (about
+// -382 kW in D, -510 kW in P) and nothing that went with the pack. Bits 48-51
+// carry the sign on (0/1 or 15/14), bits 52-63 were always 0, and bit 40 is a
+// flag of the rear unit's (set in 96% of its frames, never in the front's),
+// so the base's power limit (48|9) and excess heat (40|8) fields are not
+// there and are left out. Its heat power fields (bits 16-39) are kept as the
+// base has them, not checked on this firmware.
+BO_ 614 ID266RearInverterPower: 8 VehicleBus
+ SG_ RearHeatPowerMax266 : 24|8@1+ (0.08,0) [0|20] "kW"  Receiver
+ SG_ RearHeatPower266 : 32|8@1+ (0.08,0) [0|20] "kW"  Receiver
+ SG_ RearHeatPowerOptimal266 : 16|8@1+ (0.08,0) [0|20] "kW"  Receiver
+ SG_ RearPower266 : 41|11@1- (0.5,0) [-500|500] "kW"  Receiver
+
+BO_ 741 ID2E5FrontInverterPower: 8 VehicleBus
+ SG_ FrontHeatPowerOptimal2E5 : 16|8@1+ (0.08,0) [0|20.4] "kW"  Receiver
+ SG_ FrontPower2E5 : 41|11@1- (0.5,0) [-512|511.5] "kW"  Receiver
+ SG_ FrontHeatPowerMax2E5 : 24|8@1+ (0.08,0) [0|20.4] "kW"  Receiver
+ SG_ FrontHeatPower2E5 : 32|8@1+ (0.08,0) [0|20.4] "kW"  Receiver
+
 // 0x332: as the base, with real ranges; the model temperatures send 0 (-40 C)
 // when they have no value
 BO_ 818 ID332BattBrickMinMax: 8 VehicleBus

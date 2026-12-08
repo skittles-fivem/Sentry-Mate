@@ -334,7 +334,7 @@ the position), and `location` is the tracker's JSON.
 | `sensor.sentry_mate_c1_power` | Power | number (power) | kW | Battery power: positive out of the pack, negative when charging or regenerating. |
 | `binary_sensor.sentry_mate_c1_parking_brake` | Parking brake | on/off |  | The electric parking brake (the rear calipers), apart from the gear. |
 | `sensor.sentry_mate_c1_odometer` | Odometer | number (distance) | km or mi | A total that only grows, so Home Assistant can keep its statistics. |
-| `sensor.sentry_mate_c1_heading` | Heading | number | ° | GPS heading in degrees, while driving. A heading of 0 counts as due north only from a car that has sent another heading within ten minutes in the same log (some cars send nothing but 0 there): unknown otherwise, and a held 0 goes unknown at the car's next data without a heading, where any other heading is held. Not a position: published with location publishing off too. |
+| `sensor.sentry_mate_c1_heading` | Heading | number | ° | GPS heading in degrees, while driving. A heading within a degree of due north counts only from a car that has sent a heading further from north within ten minutes in the same log (some cars send nothing but raw 0 and 1 there, 0° and 0.0078°): unknown otherwise, and a held one near north goes unknown at the car's next data without a heading, where any other heading is held. A heading of 0 an older build left retained on the broker is cleared once on each connection while the heading is unknown. Not a position: published with location publishing off too. |
 | `sensor.sentry_mate_c1_elevation` | Elevation | number (distance) | m or ft |  |
 | `sensor.sentry_mate_c1_place` | Place | text |  | The saved place the car is at, else the "no place" text set in Sentry Mate. |
 | `sensor.sentry_mate_c1_since` | State since | time |  | When the car went into its current state. |
@@ -348,7 +348,7 @@ the position), and `location` is the tracker's JSON.
 | `sensor.sentry_mate_c1_soc` | Battery | number (battery) | % |  |
 | `sensor.sentry_mate_c1_soc_usable` | Usable battery | number (battery) | % |  |
 | `sensor.sentry_mate_c1_range` | Range | number (distance) | km or mi |  |
-| `sensor.sentry_mate_c1_range_ideal` | Ideal range | number (distance) | km or mi | A legacy Model S/X's (0x338), else an API input's; unknown for a Model 3/Y with no API input (its 0x33A `UI_idealRange` is a counter, not a range). |
+| `sensor.sentry_mate_c1_range_ideal` | Ideal range | number (distance) | km or mi | A legacy Model S/X's (0x338), else an API input's; unknown for a Model 3/Y with no API input (its 0x33A `UI_idealRange` is a counter, not a range); a value an older build left retained from that counter is cleared once on each connection while it is unknown. |
 | `sensor.sentry_mate_c1_range_estimated` | Estimated range | number (distance) | km or mi | Sentry Mate's own estimate: the energy left at the recent consumption. |
 | `sensor.sentry_mate_c1_energy_remaining` | Energy remaining | number (energy_storage) | kWh |  |
 | `sensor.sentry_mate_c1_battery_capacity` | Battery capacity | number (energy_storage) | kWh | The pack's nominal full energy, as the Service mode's health test measures it. Diagnostic. |

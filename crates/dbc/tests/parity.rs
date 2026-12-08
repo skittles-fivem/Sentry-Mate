@@ -40,12 +40,29 @@ fn expected(json: &str) -> BTreeMap<String, [f64; 6]> {
 const OURS_ONLY: [&str; 4] =
     ["VCSEC_TPMSTemperature0", "VCSEC_TPMSTemperature1", "VCSEC_TPMSTemperature2", "VCSEC_TPMSTemperature3"];
 
+/// Signals this decoder reads otherwise than Sentry Six Manager on purpose: the drive units' power (0x266, 0x2E5) from
+/// bit 41, where a current Model Y sends it (docs/rebuilds.md#rules-11), and those messages' power limit and excess
+/// heat fields, which the power and its sign take up there, left out. Checked by
+/// `the_drive_units_power_decodes_from_bit_41` below.
+const OURS_DIFFER: [&str; 6] = [
+    "RearPower266",
+    "FrontPower2E5",
+    "RearPowerLimit266",
+    "FrontPowerLimit2E5",
+    "RearExcessHeatCmd",
+    "FrontExcessHeatCmd",
+];
+
 fn compare(got: &BTreeMap<String, [f64; 6]>, want: &BTreeMap<String, [f64; 6]>) {
-    let missing: Vec<_> = want.keys().filter(|k| !got.contains_key(*k)).take(10).collect();
-    let extra: Vec<_> =
-        got.keys().filter(|k| !want.contains_key(*k) && !OURS_ONLY.contains(&k.as_str())).take(10).collect();
+    let differ = |k: &str| OURS_DIFFER.contains(&k);
+    let missing: Vec<_> = want.keys().filter(|k| !got.contains_key(*k) && !differ(k)).take(10).collect();
+    let extra: Vec<_> = got
+        .keys()
+        .filter(|k| !want.contains_key(*k) && !OURS_ONLY.contains(&k.as_str()) && !differ(k))
+        .take(10)
+        .collect();
     assert!(missing.is_empty() && extra.is_empty(), "missing {missing:?}, extra {extra:?}");
-    for (k, w) in want {
+    for (k, w) in want.iter().filter(|(k, _)| !differ(k)) {
         assert_eq!(&got[k], w, "{k}: [count, first, last, min, max, sum]");
     }
 }
@@ -122,5 +139,22 @@ fn tyre_temperatures_decode_from_0x219_pages_0_to_3() {
         assert_eq!(temp, Some(f64::from(raw) - 40.0), "page {page}");
         let temps = got.iter().filter(|(s, _)| s.name.starts_with("VCSEC_TPMSTemperature")).count();
         assert_eq!(temps, 1, "page {page} carries only its own temperature");
+    }
+}
+
+/// The drive units' power: 11 bits signed from bit 41, 0.5 kW a bit (made-up frames). Bit 40 (a flag of the rear
+/// unit's) and bits 0-10 (read as 320 kW from bit 0) are not part of it; bits 48-51 carry its sign.
+#[test]
+fn the_drive_units_power_decodes_from_bit_41() {
+    let d = Profile::Tesla3Y.dbc();
+    for (id, name, bytes, kw) in [
+        (0x266, "RearPower266", [0x80, 0x02, 0, 0, 0, 0x5B, 0x00, 0], 22.5),
+        (0x2E5, "FrontPower2E5", [0x80, 0x02, 0, 0, 0, 0xE2, 0x0F, 0], -7.5),
+        (0x266, "RearPower266", [0, 0, 0, 0, 0, 0x01, 0x00, 0], 0.0),
+    ] {
+        let got = dbc::decode_frame(&d.messages[&id], &bytes);
+        let v = got.iter().find(|(s, _)| s.name == name).map(|(_, v)| *v);
+        assert_eq!(v, Some(kw), "{name} {bytes:02x?}");
+        assert!(!got.iter().any(|(s, _)| s.name.contains("PowerLimit") || s.name.contains("ExcessHeat")));
     }
 }
