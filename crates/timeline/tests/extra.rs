@@ -158,6 +158,29 @@ fn the_recommended_pressures_are_read_and_a_full_location_mapping_puts_the_slots
     assert_eq!(x.extra.tire_low, Some(true));
 }
 
+/// A car with no recommended pressure to give sends 0x219's page 4 with both at raw 0: no reading (it was shown and
+/// published as 0 bar), so no tyre is judged against it; a real figure after it is read again.
+#[test]
+fn recommended_pressures_of_raw_0_are_no_reading() {
+    let mut b = Bench::new();
+    tpms(&mut b, 6, (0.0, 0.0), [2.7, 2.5, 3.2, 2.525], [Some(3.0), Some(0.0), Some(2.0), Some(1.0)]);
+    let s = b.finish();
+    let x = &s[&3];
+    assert_eq!((x.extra.tire_recommended_front_bar, x.extra.tire_recommended_rear_bar), (None, None));
+    assert_eq!(x.extra.tire_low, None, "nothing to judge the tyres against");
+    assert_eq!(bar(x.tpms_bar), [Some(2.5), Some(2.525), Some(3.2), Some(2.7)], "the pressures are still read");
+    // a real figure, then raw 0 again: the 0 clears what was held, as an SNA does
+    let mut b = Bench::new();
+    for s in 0..8 {
+        let t = f64::from(s) + 0.5;
+        let rec = if s < 4 { 3.2 } else { 0.0 };
+        b.send(t, 0, 0x219, &[("VCSEC_TPMSRecommendedPressure0", rec), ("VCSEC_TPMSRecommendedPressure1", rec)]);
+    }
+    let s = b.finish();
+    assert_eq!(s[&2].extra.tire_recommended_front_bar, Some(3.2));
+    assert_eq!((s[&6].extra.tire_recommended_front_bar, s[&6].extra.tire_recommended_rear_bar), (None, None));
+}
+
 #[test]
 fn an_incomplete_unknown_or_doubled_mapping_leaves_the_slots_unmapped() {
     for (why, locs) in [

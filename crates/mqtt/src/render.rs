@@ -508,6 +508,11 @@ pub(crate) fn clip(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
+/// A recommended tyre pressure (bar) that is one: 1 bar or more (`timeline::MIN_RECOMMENDED_BAR`).
+fn recommended_bar(v: Option<f64>) -> Option<f64> {
+    v.filter(|b| *b >= 1.0)
+}
+
 fn text(v: Option<f64>, decimals: i32) -> Option<String> {
     v.and_then(|v| round(v, decimals)).map(|r| r.to_string())
 }
@@ -659,12 +664,13 @@ pub fn field_payload(layout: &Layout, field: Field, now: &Now, place: Option<&st
         Field::BatteryHeating => x.battery_heating_active.map(bool_text),
         Field::EnergyToCharge => text(x.energy_to_charge_kwh, 2),
         Field::BatteryCapacity => text(x.full_pack_kwh, 2),
-        // an axle's, not a wheel's: published whether or not the four slots are mapped
+        // an axle's, not a wheel's: published whether or not the four slots are mapped. Under 1 bar is no reading (the
+        // raw 0 a car with none to give sends, which a Now kept from before may still hold): unknown, never 0
         Field::TirePressureFrontRecommended => {
-            text(x.tire_recommended_front_bar.map(|v| u.pressure(v)), u.pressure_decimals())
+            text(recommended_bar(x.tire_recommended_front_bar).map(|v| u.pressure(v)), u.pressure_decimals())
         }
         Field::TirePressureRearRecommended => {
-            text(x.tire_recommended_rear_bar.map(|v| u.pressure(v)), u.pressure_decimals())
+            text(recommended_bar(x.tire_recommended_rear_bar).map(|v| u.pressure(v)), u.pressure_decimals())
         }
         Field::SpeedLimit => text(x.speed_limit_kph.map(|v| u.speed(v)), 0),
         Field::Since => now.since_ms.filter(|t| *t > 0).map(iso_utc),
@@ -1098,6 +1104,22 @@ pub(crate) mod tests {
         let got: Vec<_> = more[4..].iter().map(|k| payload(&msgs, k)).collect();
         assert_eq!(got, [Some("42.1".into()), Some("45".into()), Some("50".into())], "psi and mph");
         assert_eq!(payload(&msgs, "battery_capacity").as_deref(), Some("78.84"), "kWh in any units");
+    }
+
+    /// A car with no recommended pressure to give sends raw 0: a Now kept from before that was no reading may still
+    /// hold 0 bar, which is published as unknown (nothing; once sent, cleared to Home Assistant's unknown), never 0.
+    #[test]
+    fn a_recommended_pressure_of_0_is_unknown_not_0_bar() {
+        let l = layout(false, Units::default());
+        let mut n = parked(7);
+        n.sample.extra.tire_recommended_front_bar = Some(0.0);
+        n.sample.extra.tire_recommended_rear_bar = Some(0.0);
+        let msgs = now_messages(&l, &n, None);
+        for k in ["tire_pressure_front_recommended", "tire_pressure_rear_recommended"] {
+            assert_eq!(payload(&msgs, k), None, "{k}");
+        }
+        n.sample.extra.tire_recommended_front_bar = Some(2.9);
+        assert_eq!(payload(&now_messages(&l, &n, None), "tire_pressure_front_recommended").as_deref(), Some("2.9"));
     }
 
     #[test]

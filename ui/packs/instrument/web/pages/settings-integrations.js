@@ -163,7 +163,7 @@ const VALUES = [
   [null, 'battery_heating', 'Battery heating', 'true / false', 'published', 'Thermal system (VCFRONT_isActiveHeatingBattery)', 'The car heating its pack: before a charge, a drive or in the cold.'],
   [null, 'energy_to_charge', 'Energy to finish charging', 'kWh', 'published', 'The pack (0x352 BMS_energyToChargeComplete)', 'What the pack still takes to reach the charge limit. Only while charging.'],
   [null, 'battery_capacity', 'Battery capacity', 'kWh', 'published', 'The pack (0x352 page 0)', 'The nominal full pack energy, as the Service mode health test measures it.'],
-  [null, ['tire_pressure_front_recommended', 'tire_pressure_rear_recommended'], 'Recommended tyre pressures', 'pressure', 'published', 'Tyre sensors (0x219 page 4)', 'Front and rear axle, cold, as the car recommends them. Sent whether or not the wheels are mapped.'],
+  [null, ['tire_pressure_front_recommended', 'tire_pressure_rear_recommended'], 'Recommended tyre pressures', 'pressure', 'published', 'Tyre sensors (0x219 page 4)', 'Front and rear axle, cold, as the car recommends them. Sent whether or not the wheels are mapped; unknown while the car sends none (raw 0).'],
   [null, 'speed_limit', 'Speed limit', 'speed', 'published', 'Driver assistance (DAS_fusedSpeedLimit), else the map (UI_mppSpeedLimit)', 'The limit the car knows for the road it is on.'],
   [null, 'updated', 'Last data', 'ISO time, UTC', 'published', 'The newest decoded frame', 'Every value set carries its time: read it before trusting a value.'],
 ].map(([cid, keys, what, unitKind, status, source, why]) => ({ cid, keys: keys == null ? [] : Array.isArray(keys) ? keys : [keys], what, unitKind, status, source, why, inputs: status === 'api' ? apiInputs(keys) : null }));

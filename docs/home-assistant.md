@@ -401,8 +401,8 @@ the position), and `location` is the tracker's JSON.
 | `sensor.sentry_mate_c1_tire_pressure_rl` | Tire pressure rear left | number (pressure) | bar or psi | As front left. |
 | `sensor.sentry_mate_c1_tire_pressure_rr` | Tire pressure rear right | number (pressure) | bar or psi | As front left. |
 | `binary_sensor.sentry_mate_c1_tire_low` | Tire pressure low | on/off (problem) |  | The car's own low pressure warning, published whatever the wheel matching. |
-| `sensor.sentry_mate_c1_tire_pressure_front_recommended` | Recommended front tire pressure | number (pressure) | bar or psi | The car's recommended cold pressure, front axle. Diagnostic. |
-| `sensor.sentry_mate_c1_tire_pressure_rear_recommended` | Recommended rear tire pressure | number (pressure) | bar or psi | The car's recommended cold pressure, rear axle. Diagnostic. |
+| `sensor.sentry_mate_c1_tire_pressure_front_recommended` | Recommended front tire pressure | number (pressure) | bar or psi | The car's recommended cold pressure, front axle (0x219 page 4); unknown while the car sends none (raw 0, which is never 0 bar). Diagnostic. |
+| `sensor.sentry_mate_c1_tire_pressure_rear_recommended` | Recommended rear tire pressure | number (pressure) | bar or psi | The car's recommended cold pressure, rear axle (0x219 page 4); unknown while the car sends none (raw 0, which is never 0 bar). Diagnostic. |
 
 ### Doors, windows and lock
 

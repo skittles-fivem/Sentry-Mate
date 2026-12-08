@@ -414,10 +414,12 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     // 0x132: in minutes (the DBC's unit, despite the name); 4095 (all bits set) is not available
     (F::TimeToFull, "ChargeHoursRemaining132", Number(Q::Minutes, 0.0, 4094.0)),
     // the car's own soft tyre warning (0x123): override.dbc empties 0x123 (paged on recent firmware), so the Model
-    // 3/Y set doesn't have it, and the recommended pressures (0x219 page 4, override.dbc) are used instead
+    // 3/Y set doesn't have it, and the recommended pressures (0x219 page 4, override.dbc) are used instead. Raw 0 is
+    // no reading: a car that has no recommended pressure to give sends page 4 with both at 0, never anything else,
+    // and no tyre is recommended under [`MIN_RECOMMENDED_BAR`] (255 is SNA)
     (F::TpmsWarning, "UI_a014_TPMSSoftWarning", Flag),
-    (F::TireRecFront, "VCSEC_TPMSRecommendedPressure0", Number(Q::Pressure, 0.0, 6.36)),
-    (F::TireRecRear, "VCSEC_TPMSRecommendedPressure1", Number(Q::Pressure, 0.0, 6.36)),
+    (F::TireRecFront, "VCSEC_TPMSRecommendedPressure0", Number(Q::Pressure, MIN_RECOMMENDED_BAR, 6.36)),
+    (F::TireRecRear, "VCSEC_TPMSRecommendedPressure1", Number(Q::Pressure, MIN_RECOMMENDED_BAR, 6.36)),
     // which wheel each 0x219 pressure slot is (pages 0-3; the base layout's, kept in override.dbc): 0 FL, 1 FR,
     // 2 RL, 3 RR; LOCATION_UNKNOWN (4) is not available
     (F::TireLoc0, "VCSEC_TPMSLocation0", Number(Q::Plain, 0.0, 3.0)),
@@ -720,6 +722,11 @@ fn charger_named(name: &str) -> f64 {
 /// No car's odometer reads more (km).
 pub(crate) const MAX_ODOMETER_KM: f64 = 2.0e6;
 
+/// The lowest recommended tyre pressure that is one (bar): below it (the raw 0 of `VCSEC_TPMSRecommendedPressure0`
+/// and `1`, which a car with none to give sends) is no reading. A Now stored before this rule may still hold a 0: it
+/// is dropped when the Now is put together again and when it is published.
+pub const MIN_RECOMMENDED_BAR: f64 = 1.0;
+
 /// The coldest a charge port pin reads (°C): just above the raw 0 of `CP_pinTemperature1` to `3` (-55 °C, which the
 /// car sends for no reading). Raw 1 is -54.196 °C. A stored Now's pin of -55 °C from before this rule is dropped when
 /// the Now is read; the stored history keeps no pins, so no rebuild is needed.
@@ -895,6 +902,11 @@ mod tests {
         assert_eq!(t.cand("SOCUI292").read(4.7), Some(4.7));
         assert!(!t.by_series.contains_key("UI_SOC"), "0x33A reads a constant 71 on a 2022 Model Y: not used");
         assert_eq!(t.cand("VCSEC_TPMSPressure0").read(6.375), None);
+        // the recommended pressures: raw 0 is no reading, raw 255 SNA
+        for name in ["VCSEC_TPMSRecommendedPressure0", "VCSEC_TPMSRecommendedPressure1"] {
+            let rec = t.cand(name);
+            assert_eq!((rec.read(0.0), rec.read(6.375), rec.read(2.9)), (None, None, Some(2.9)), "{name}");
+        }
         // the slot's wheel: LOCATION_RR is 3, LOCATION_UNKNOWN not available
         assert_eq!(t.cand("VCSEC_TPMSLocation2").read(3.0), Some(3.0));
         assert_eq!(t.cand("VCSEC_TPMSLocation2").read(4.0), None);

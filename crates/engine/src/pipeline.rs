@@ -4096,6 +4096,18 @@ fn overlay(
         battery_heating_active,
         waste_heat_type
     );
+    // a recommended tyre pressure under [`timeline::MIN_RECOMMENDED_BAR`] is no reading (the raw 0 of a car with none
+    // to give): one a Now kept from before that rule still holds goes, from whichever input it came
+    for (rec, field) in [
+        (&mut to.extra.tire_recommended_front_bar, "extra.tire_recommended_front_bar"),
+        (&mut to.extra.tire_recommended_rear_bar, "extra.tire_recommended_rear_bar"),
+    ] {
+        if rec.is_some_and(|b| b < timeline::MIN_RECOMMENDED_BAR) {
+            *rec = None;
+            at.remove(field);
+            from.remove(field);
+        }
+    }
 }
 
 /// The ids the window's new rows (`new_ids`, spans `new`) take: a row with the id of an old one keeps it; else the
@@ -4555,5 +4567,43 @@ mod soc_tests {
         let a = api(Input::TeslaApi, 10_000, 60.0);
         assert_eq!(shown(&[a.clone(), api(Input::TeslafiApi, 40_000, 61.0)]).0, Some(60.0));
         assert_eq!(shown(&[a, api(Input::TeslafiApi, 80_000, 61.0)]), (Some(61.0), Some(Input::TeslafiApi)));
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::overlay;
+    use model::{Input, Sample};
+    use std::collections::BTreeMap;
+
+    /// A Now (`now`, with when each value was recorded in `at`) after the samples are laid over it in turn.
+    fn laid(now: &mut Sample, at: &mut BTreeMap<String, u64>, layers: &[(Input, Sample)]) -> BTreeMap<String, Input> {
+        let mut from = BTreeMap::new();
+        for (input, s) in layers {
+            overlay(now, s, at, &mut from, *input, &model::SourceOrder::default());
+        }
+        from
+    }
+
+    #[test]
+    fn a_kept_recommended_pressure_of_0_goes_and_a_real_one_stays() {
+        // a Now kept from before raw 0 was no reading: 0 bar front and rear
+        let mut now = Sample::default();
+        now.extra.tire_recommended_front_bar = Some(0.0);
+        now.extra.tire_recommended_rear_bar = Some(0.0);
+        let mut at = BTreeMap::from([
+            ("extra.tire_recommended_front_bar".to_string(), 1_000),
+            ("extra.tire_recommended_rear_bar".to_string(), 1_000),
+        ]);
+        // the car's next sample, which has none (raw 0 is no reading now)
+        laid(&mut now, &mut at, &[(Input::Smo, Sample { t_ms: 2_000, speed_kmh: Some(0.0), ..Sample::default() })]);
+        assert_eq!((now.extra.tire_recommended_front_bar, now.extra.tire_recommended_rear_bar), (None, None));
+        assert!(!at.contains_key("extra.tire_recommended_front_bar"));
+        // a real one is kept as before, held through samples without it
+        let mut s = Sample { t_ms: 3_000, ..Sample::default() };
+        s.extra.tire_recommended_front_bar = Some(2.9);
+        s.extra.tire_recommended_rear_bar = Some(3.1);
+        laid(&mut now, &mut at, &[(Input::Smo, s), (Input::Smo, Sample { t_ms: 4_000, ..Sample::default() })]);
+        assert_eq!((now.extra.tire_recommended_front_bar, now.extra.tire_recommended_rear_bar), (Some(2.9), Some(3.1)));
     }
 }
