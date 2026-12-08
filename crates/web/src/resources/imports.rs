@@ -2270,12 +2270,15 @@ async fn assign_hold(
 /// Most lots one bulk change takes.
 const MOST_LOTS: usize = 1000;
 
-/// `POST /import-holds` `{ holds: [hold], match: car | "new" | "ignore" | "wait" }`: [`assign_hold`] for many lots at
-/// once, all or none (a lot that is not there, or went to a car already, stops it before anything changes). One car
-/// takes them all (one new car, named as the first lot's rows are, with `new`), rebuilt once; one audit entry tells
-/// the count.
+/// `POST /import-holds` `{ holds: [hold], match: car | "new" | "ignore" | "wait", suggested?: bool }`: [`assign_hold`]
+/// for many lots at once. The checks are all or none (a lot that is not there, or went to a car already, stops it
+/// before anything changes); with `suggested: true`, so is a lot whose rows do not now fit `match` alone (`409
+/// not_suggested`, the fit weighed again as `GET /import-holds` weighs it, naming no car). One car takes them all (one
+/// new car, named as the first lot's rows are, with `new`), rebuilt once; one audit entry tells the count. A lot that
+/// fails while the rows move stops the rest: those moved are kept, told in the audit log and on their imports, their
+/// car rebuilt, and the answer is `500 partly_moved` with `count` (no rollback: the store has no transaction).
 async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> ApiResult<Json<Value>> {
-    body.only(&["holds", "match"])?;
+    body.only(&["holds", "match", "suggested"])?;
     let ids: Vec<String> = match body.get("holds") {
         Some(Value::Array(a)) if !a.is_empty() && a.len() <= MOST_LOTS => a
             .iter()
@@ -2295,12 +2298,16 @@ async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBo
                 .ok_or_else(|| ApiError::invalid("match", "A car id, \"new\", \"ignore\" or \"wait\"."))?,
         ),
     };
+    let suggested = body.bool("suggested")?.unwrap_or(false);
+    if suggested && to.is_none() {
+        return Err(ApiError::invalid("suggested", "Only with a car in match."));
+    }
     let e = app.service::<Engine>()?;
     let all = imports(&app)?;
     let e2 = e.clone();
     let word2 = word.clone();
     let v2 = v.clone();
-    let (lots, mv, total) = with_jobs(&app, move |app, all| {
+    let (lots, mv, total, failed) = with_jobs(&app, move |app, all| {
         let db = e2.db();
         let mut lots = Vec::with_capacity(ids.len());
         for id in &ids {
@@ -2312,6 +2319,17 @@ async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBo
         }
         if lots.iter().any(|h| h.status == "assigned") {
             return Err(ApiError::conflict("already_assigned", "Some of these rows went to a car already."));
+        }
+        // the car each lot fits now, as the list weighs it for this admin (a car it does not see is never named)
+        if suggested {
+            let sees = |c: model::CarId| v2.sees_existing(app, c);
+            let fits = engine::rehome::suggest_cars(&e2, &sees).map_err(|x| ApiError::server(x.to_string()))?;
+            if ids.iter().any(|id| fits.get(id).copied() != to) {
+                return Err(ApiError::conflict(
+                    "not_suggested",
+                    "The odometer of some of these rows no longer fits that car alone. Load the list again.",
+                ));
+            }
         }
         let mut total = engine::rehome::Moved::default();
         let mut moves = Vec::new();
@@ -2329,25 +2347,33 @@ async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBo
                 }
             });
         }
+        // a lot that fails stops the rest; those done before it stay done and are told below (no rollback: the
+        // store has no transaction)
+        let mut done = 0;
+        let mut failed = None;
         for id in &ids {
-            match car {
-                Some(c) => {
-                    let m = engine::rehome::assign(&e2, id, c).map_err(|x| ApiError::server(x.to_string()))?;
+            let r = match car {
+                Some(c) => engine::rehome::assign(&e2, id, c).map(|m| {
                     total.add(&m.moved);
                     moves.push(m);
-                }
-                None => {
-                    engine::rehome::set_ignored(db, id, word2 == "ignore")
-                        .map_err(|x| ApiError::server(x.to_string()))?;
-                }
+                }),
+                None => engine::rehome::set_ignored(db, id, word2 == "ignore").map(drop),
+            };
+            if let Err(x) = r {
+                tracing::error!("import-holds: lot {id} failed after {done} of {}: {x}", ids.len());
+                failed = Some(done);
+                break;
             }
+            done += 1;
         }
+        lots.truncate(done);
         if car.is_none() {
             for h in &lots {
                 total.add(&h.held);
             }
         }
         if let Some(c) = car
+            && done > 0
             && let Err(x) = e2.rebuild_because(
                 engine::Scope::car(c),
                 engine::jobs::What::WHOLE,
@@ -2375,8 +2401,11 @@ async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBo
                 save(app, &j)?;
             }
         }
-        let now: Vec<Value> =
-            ids.iter().filter_map(|id| engine::rehome::held(db, id).ok().flatten()).map(|h| lot_view(&h)).collect();
+        let now: Vec<Value> = ids[..done]
+            .iter()
+            .filter_map(|id| engine::rehome::held(db, id).ok().flatten())
+            .map(|h| lot_view(&h))
+            .collect();
         let mv = car.map(|c| engine::rehome::Move {
             from_car: None,
             to_car: Some(c),
@@ -2384,10 +2413,14 @@ async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBo
             moved: total.clone(),
             at_ms: moves.last().map_or(0, |m| m.at_ms),
         });
-        Ok((now, mv, total))
+        Ok((now, mv, total, failed))
     })
     .await?;
     drop(all);
+    // the first lot failed: nothing changed, the error alone
+    if failed == Some(0) {
+        return Err(ApiError::server("import-holds: the first lot failed; nothing changed"));
+    }
     let n = lots.len();
     let lots_said = format!("{n} lot{}", if n == 1 { "" } else { "s" });
     let what = total.words();
@@ -2407,6 +2440,13 @@ async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBo
             let first = lots.first().and_then(|l| l["hold"].as_str()).unwrap_or_default();
             v.audit(&app, "import-rows-ignored", Some(&target("import-hold", None, first)), &said).await?;
         }
+    }
+    if failed.is_some() {
+        let message = format!(
+            "The server had a problem part way: {lots_said} of these were done and are kept; the rest are as they were. \
+             Load the list again and try the rest."
+        );
+        return Err(ApiError::new(500, "partly_moved", message).with("count", n));
     }
     let mv = mv.as_ref().map(|m| move_view(&e, m, "assigned"));
     Ok(Json(json!({ "holds": lots, "count": n, "move": mv })))

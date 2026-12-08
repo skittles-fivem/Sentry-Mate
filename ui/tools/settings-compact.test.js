@@ -7,7 +7,9 @@
 //     line per file and likely car, with the car their odometer fits chosen already ("Odometer fits Maple"), never
 //     given without Apply; Apply sends one request for the whole group; the lots one by one open under their line,
 //     in a box of fixed height; the list is not drawn again while nothing in it changed, so a focused choice keeps
-//     its focus;
+//     its focus; the dev server's 30 day-lots moved off Maple are one line (a run) that opens to the lots one by
+//     one; "Apply every suggestion" and "Give all" ask first and send nothing before the answer, the first with
+//     `suggested`, the second leaving lots left aside out unless ticked; ten lines show, then "Show N more";
 //   - the short panels and the certificate sit in at most two rows; the certificate's SHA-256 is one line with its
 //     Copy, Make a new certificate is in its head, and the recovery key and the encryption at rest are rows of the
 //     same panel; How to update is behind an "i";
@@ -50,7 +52,7 @@ function devServer(extra = [], { freeze = true } = {}) {
   });
 }
 
-async function withPage(route, id, body) {
+async function withPage(route, id, body, { before = null } = {}) {
   const browser = await playwright.chromium.launch();
   const server = await devServer();
   try {
@@ -59,6 +61,7 @@ async function withPage(route, id, body) {
     const errors = [], posts = [];
     page.on('pageerror', (e) => errors.push(e.message));
     page.on('request', (r) => { if (r.method() !== 'GET') posts.push({ path: new URL(r.url()).pathname, body: r.postData() }); });
+    if (before) await before(page);
     await page.goto(server.origin + route);
     await page.waitForFunction((want) => document.documentElement.dataset.ready === want, id, { timeout: 30000 });
     await body({ page, posts });
@@ -197,7 +200,8 @@ test('Server and access: a compaction that failed shows its reason in the Storag
 test('Import: rows that need a car in one line per file and likely car, given a car in one request', { skip: SKIP, timeout: 120000 }, async () => {
   await withPage('/settings/import', 'import', async ({ page, posts }) => {
     const groups = page.locator('.im-grp');
-    assert.equal(await groups.count(), 3, 'two TeslaFi files and one named lot, not 48 lines');
+    assert.equal(await groups.count(), 4, 'two TeslaFi files, one named lot and one run of lots moved off Maple, not 78 lines');
+    assert.equal(await page.locator('.im-grps-head .tbl-count').innerText(), '78 lots in 4 lines');
     const first = groups.filter({ hasText: 'TeslaFiData-2025-01-to-2025-07.csv.gz' });
     assert.match(await first.innerText(), /40 lots · 844 rows/);
     assert.match(await first.locator('.im-fits').innerText(), /odometer fits maple/i);
@@ -222,11 +226,106 @@ test('Import: rows that need a car in one line per file and likely car, given a 
     const b = await box.evaluate((e) => ({ h: e.clientHeight, sh: e.scrollHeight }));
     assert.ok(b.h < 420 && b.sh > b.h, `a box that scrolls: ${JSON.stringify(b)}`);
     await page.locator('.im-grp.is-open .im-grp-head button', { hasText: 'Apply' }).click();
-    await page.waitForFunction(() => document.querySelectorAll('.im-grp').length === 2);
+    await page.waitForFunction(() => document.querySelectorAll('.im-grp').length === 3);
     assert.equal(posts.length, 1, JSON.stringify(posts));
     assert.equal(posts[0].path, '/api/v1/import-holds');
     const sent = JSON.parse(posts[0].body);
-    assert.deepEqual([sent.holds.length, sent.match], [40, 'c2']);
+    assert.deepEqual([sent.holds.length, sent.match, sent.suggested], [40, 'c2', undefined]);
     assert.match(await page.locator('.flash').last().innerText(), /844 rows in 40 lots moved to Maple/);
   });
+});
+
+test('Import: lots moved off one car day after day are one line that opens to the lots one by one', { skip: SKIP, timeout: 120000 }, async () => {
+  await withPage('/settings/import', 'import', async ({ page, posts }) => {
+    const run = page.locator('.im-grp--run');
+    assert.equal(await run.count(), 1, 'the 30 day-lots moved off Maple in one line');
+    const text = await run.locator('.im-grp-head').innerText();
+    assert.match(text, /Rows moved off Maple/);
+    assert.match(text, /30 lots · .+ to .+ · [\d,]+\srows · [\d,]+\s(km|mi) to [\d,]+\s(km|mi)/);
+    assert.match(text, /27 of 30 fit Maple/i, 'three lots fit no car');
+    assert.equal(await run.locator('.im-grp-head select').inputValue(), '', 'not every lot fits Maple: no car chosen for the line');
+    assert.equal(await run.locator('.im-grp-head button', { hasText: 'Apply' }).isDisabled(), true);
+    await run.locator('.im-grp-toggle').click();
+    await page.locator('.im-grp--run.is-open .tbl-box').waitFor();
+    assert.equal(await page.locator('.im-grp--run.is-open .im-grp-body .im-goes select').count(), 30, 'a choice per lot');
+    assert.deepEqual(posts, [], 'nothing sent by opening it');
+  });
+});
+
+test('Import: "Apply every suggestion" asks first, then sends one request per car with suggested', { skip: SKIP, timeout: 120000 }, async () => {
+  await withPage('/settings/import', 'import', async ({ page, posts }) => {
+    const btn = page.locator('.im-bulk button', { hasText: 'Apply every suggestion' });
+    assert.match(await btn.innerText(), /Apply every suggestion \(74 lots in 3 lines\)/);
+    await btn.click();
+    const dlg = page.locator('dialog[open]');
+    await dlg.waitFor();
+    assert.match(await dlg.innerText(), /Maple: 74 lots · [\d,]+\srows · .+ to .+ · [\d,]+\s(km|mi) to [\d,]+\s(km|mi)/);
+    await dlg.locator('.dialog-actions button', { hasText: 'Cancel' }).click();
+    await page.waitForTimeout(300);
+    assert.deepEqual(posts, [], 'nothing sent on Cancel');
+    await btn.click();
+    await page.locator('dialog[open] .dialog-actions button', { hasText: 'Give 74 lots' }).click();
+    await page.waitForFunction(() => document.querySelector('.im-grps-head .tbl-count')?.textContent === '4 lots in 2 lines');
+    assert.equal(posts.length, 1, JSON.stringify(posts));
+    const sent = JSON.parse(posts[0].body);
+    assert.deepEqual([posts[0].path, sent.holds.length, sent.match, sent.suggested], ['/api/v1/import-holds', 74, 'c2', true]);
+    assert.match(await page.locator('.flash').last().innerText(), /in 74 lots moved to Maple/);
+    assert.equal(await page.locator('.im-bulk button', { hasText: 'Apply every suggestion' }).count(), 0, 'no suggestion left');
+  });
+});
+
+test('Import: "Give all" gives every waiting lot one car, and lots left aside only when ticked', { skip: SKIP, timeout: 120000 }, async () => {
+  await withPage('/settings/import', 'import', async ({ page, posts }) => {
+    // Grey Seal's lot left aside first
+    const seal = page.locator('.im-grp', { hasText: 'Grey Seal' });
+    await seal.locator('.im-grp-head select').selectOption('ignore');
+    await seal.locator('.im-grp-head button', { hasText: 'Apply' }).click();
+    await page.waitForFunction(() => /1 left aside/.test([...document.querySelectorAll('.im-grp')].map((e) => e.textContent).join()));
+    assert.equal(posts.length, 1);
+    const give = page.locator('.im-bulk button', { hasText: 'Give all' });
+    assert.equal(await page.locator('.im-bulk select').inputValue(), '', 'more than one car: none chosen for it');
+    assert.equal(await give.isDisabled(), true);
+    assert.match(await page.locator('.im-bulk').innerText(), /Give every waiting lot \(77\) to/);
+    await page.locator('.im-bulk select').selectOption('c2');
+    await give.click();
+    const dlg = page.locator('dialog[open]');
+    await dlg.waitFor();
+    const said = await dlg.innerText();
+    assert.match(said, /77 lots go to Maple: [\d,]+ rows · \d+ drives, \d+ charges · .+ to .+ · odometer/);
+    assert.match(said, /3 lots fit no car for sure/);
+    assert.match(said, /30 lots were moved off Maple because their odometer reads above Maple's own later drives/);
+    assert.equal(await dlg.locator('input[type=checkbox]').isChecked(), false, 'left-aside lots are not ticked');
+    assert.match(said, /Also give the 1 lot left aside/);
+    assert.equal(posts.length, 1, 'nothing sent before the answer');
+    await dlg.locator('.dialog-actions button', { hasText: 'Give all' }).click();
+    await page.waitForFunction(() => document.querySelector('.im-grps-head .tbl-count')?.textContent === '1 lot in 1 line');
+    assert.equal(posts.length, 2, JSON.stringify(posts));
+    const sent = JSON.parse(posts[1].body);
+    assert.deepEqual([sent.holds.length, sent.match, sent.suggested], [77, 'c2', undefined]);
+    assert.match(await page.locator('.im-grp').innerText(), /Grey Seal/, 'the lot left aside still waits');
+  });
+});
+
+test('Import: the first ten lines, then "Show N more"', { skip: SKIP, timeout: 120000 }, async () => {
+  // the lots moved off Maple made to read lower each day: none folds with the next, so each is a line of its own
+  const before = (page) => page.route('**/api/v1/import-holds', async (route) => {
+    if (route.request().method() !== 'GET') return route.continue();
+    const res = await route.fetch();
+    const d = await res.json();
+    let k = 0;
+    for (const x of d.items) if (!x.import && x.odometer_km) { x.odometer_km = [90000 - 100 * k, 90000 - 100 * k + 20]; k++; }
+    await route.fulfill({ response: res, json: d });
+  });
+  await withPage('/settings/import', 'import', async ({ page, posts }) => {
+    assert.equal(await page.locator('.im-grps-head .tbl-count').innerText(), '78 lots in 30 lines', 'a lot with no odometer still folds with the one before');
+    assert.equal(await page.locator('.im-grp').count(), 10);
+    const more = page.locator('button.im-more');
+    assert.match(await more.innerText(), /Show 20 more/);
+    await more.click();
+    assert.equal(await page.locator('.im-grp').count(), 30);
+    assert.equal(await more.isVisible(), false);
+    const focused = await page.evaluate(() => document.activeElement?.closest('.im-grp') === document.querySelectorAll('.im-grp')[10]);
+    assert.ok(focused, 'the keyboard goes on at the first line that was not shown');
+    assert.deepEqual(posts, []);
+  }, { before });
 });

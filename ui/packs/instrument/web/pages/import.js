@@ -33,7 +33,7 @@ import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
 import { confirmDialog } from '../core/dialog.js';
 import { dateTime, date, time, dur, num, agoEl, DASH } from '../core/fmt.js';
-import { moveSummary, waiting, holdWhy, HOLD_ACTIONS, holdSaid, holdGroups, groupSaid, counted as nOf } from '../shared/rehome.js';
+import { moveSummary, waiting, holdWhy, HOLD_ACTIONS, holdSaid, holdGroups, holdRuns, suggestedByCar, lotTotals, chunks, groupSaid, counted as nOf } from '../shared/rehome.js';
 import { downloadCsv, csvFilename } from '../shared/csv.js';
 import { srcMark } from '../core/source.js';
 import { follow } from '../shared/live.js';
@@ -197,6 +197,9 @@ function endHead(j) {
 // not read, store or finish its own work): the same file is imported again, never "upload a good file"
 const NOT_THE_FILE = new Set(['stalled', 'too_many_interruptions', 'engine_busy', 'writes_paused', 'resume_failed', 'abandoned']);
 const SAME_FILE = new Set([...NOT_THE_FILE, 'read_failed', 'store_failed', 'internal_error']);
+// rows that need a car: the lines shown before "Show N more", and the most lots one request takes (POST /import-holds)
+const LINES_SHOWN = 10;
+const MOST_LOTS = 1000;
 // the last line of the box that says why an import failed: what was stored (by `checked_ms`: a check stores nothing,
 // an import may have stored rows whatever its code) and what to do now (by the code)
 function failTail(j) {
@@ -277,7 +280,7 @@ export async function mount(ctx) {
     return;
   }
 
-  const S = { jobs: [], cars: [], job: null, match: [], matchErr: null, overlaps: [], holds: [], holdPick: new Map(), groupPick: new Map() };
+  const S = { jobs: [], cars: [], job: null, match: [], matchErr: null, overlaps: [], holds: [], holdPick: new Map(), groupPick: new Map(), holdsShown: LINES_SHOWN, allPick: null };
   // files: the chosen File of each job file (by its index) still to send; sent: each file's offset while sending
   const up = { files: new Map(), sent: new Map(), active: false, paused: false, stop: false, failed: [], startedAt: 0, sentAt0: 0 };
 
@@ -1190,37 +1193,174 @@ export async function mount(ctx) {
     return t;
   }
 
-  // the whole group at once: one request (POST /import-holds), one audit entry with the count
+  // many lots at once: POST /import-holds, at most 1,000 lots a request (one audit entry each), the lots read again
+  // after each. The first failure stops the rest; the requests before it stay done. Gives the answers and the error.
+  async function sendLots(ids, match, extra = {}) {
+    const outs = [];
+    try {
+      for (const part of chunks(ids, MOST_LOTS)) {
+        outs.push(await ctx.api.post('import-holds', { holds: part, match, ...extra }));
+        if (!ctx.alive()) return { outs, err: null };
+        if (ids.length > MOST_LOTS) await loadHolds();
+      }
+    } catch (err) {
+      return { outs, err };
+    }
+    return { outs, err: null };
+  }
+  // several answers as one, for groupSaid
+  function joined(outs) {
+    const moved = outs.filter((o) => o?.move);
+    return { count: outs.reduce((a, o) => a + (o?.count || 0), 0), holds: outs.flatMap((o) => o?.holds || []),
+      move: moved.length ? { ...moved[0].move, rows: moved.reduce((a, o) => a + (o.move.rows || 0), 0) } : null };
+  }
+  // after lots were sent: the lots, the imports and (when rows moved) the cars read again; the flash and any error
+  async function sent(results, err) {
+    const outs = results.flatMap((r) => r.outs);
+    for (const o of outs) for (const x of o?.holds || []) S.holdPick.delete(x.hold);
+    await Promise.all([loadHolds(), loadJobs()]).catch(() => {});
+    if (outs.some((o) => o?.move)) S.cars = await ctx.api.list('cars', { limit: 500 }).all({ max: 10000 }).catch(() => S.cars);
+    if (!ctx.alive()) return;
+    pick();
+    const said = results.filter((r) => r.outs.length).map((r) => groupSaid(joined(r.outs), carName, num));
+    if (said.length) flash(said.join(' '));
+    holdErr.hidden = !err;
+    if (err) {
+      const n = joined(outs).count;
+      const words = err?.code === 'not_suggested'
+        ? 'The odometer of some of these rows no longer fits that car alone, so none of them was given it. The list is read again: check the suggestions and apply them again.'
+        : errorWords(err).text;
+      replace(holdErr, icon('warn', 'ico--sm'), n ? `${nOf(n, 'lot', num)} given before this: ` : '', words);
+    }
+  }
+
+  // the whole line at once: one request (POST /import-holds) for up to 1,000 lots, one audit entry with the count
   const groupOpen = new Set();
   async function giveGroup(g, want, btn) {
     if (!want) return;
     holdErr.hidden = true;
     btn.disabled = true;
-    try {
-      const out = await ctx.api.post('import-holds', { holds: g.lots.map((x) => x.hold), match: want });
-      if (!ctx.alive()) return;
-      S.groupPick.delete(g.key);
-      for (const x of g.lots) S.holdPick.delete(x.hold);
-      await Promise.all([loadHolds(), loadJobs()]);
-      if (out?.move) S.cars = await ctx.api.list('cars', { limit: 500 }).all({ max: 10000 });
-      if (!ctx.alive()) return;
-      pick();
-      flash(groupSaid(out, carName, num));
-    } catch (e) {
-      if (!ctx.alive()) return;
-      replace(holdErr, icon('warn', 'ico--sm'), errorWords(e).text); holdErr.hidden = false;
-      btn.disabled = false;
-    }
+    const r = await sendLots(g.lots.map((x) => x.hold), want);
+    if (!ctx.alive()) return;
+    if (r.outs.length) S.groupPick.delete(g.key);
+    await sent([r], r.err);
+    if (!ctx.alive()) return;
+    btn.disabled = false;
     paintAll();
   }
+
+  // every line at once: only prepared here; each action asks first and says what it gives where
+  const visibleCar = (c) => S.cars.some((x) => x.id === c);
+  const odoWords = (o) => (o ? `${format(o[0], 'odometer')} to ${format(o[1], 'odometer')}` : null);
+  const spanWords = (t) => [nOf(t.lots.length, 'lot', num), `${num(t.rows)} rows`, t.first_ms != null ? `${date(t.first_ms, tz)} to ${date(t.last_ms, tz)}` : null, odoWords(t.odometer_km)].filter(Boolean).join(' · ');
+  async function applySuggestions(btn) {
+    const by = suggestedByCar(S.holds, visibleCar);
+    if (!by.length) return;
+    const n = by.reduce((a, s) => a + s.lots.length, 0);
+    const body = [
+      h('p', null, `Each lot goes to the car its odometer fits, as listed now: ${nOf(n, 'lot', num)} in all. Lots left aside and lots no car fits stay as they are.`),
+      h('ul', { class: 'im-confirm-list' }, by.map((s) => h('li', null, h('b', null, carName(s.car)), `: ${spanWords(s)}`))),
+      h('p', { class: 'setting-note' }, 'The server weighs every lot again first: if one no longer fits its car alone, that car gets none of them.'),
+    ];
+    const ok = await confirmDialog(body, { title: 'Apply every suggestion?', ok: `Give ${nOf(n, 'lot', num)}` });
+    if (!ok || !ctx.alive()) return;
+    holdErr.hidden = true;
+    btn.disabled = true;
+    const results = [];
+    let err = null;
+    for (const s of by) {
+      const r = await sendLots(s.lots.map((x) => x.hold), s.car, { suggested: true });
+      results.push(r);
+      if (!ctx.alive()) return;
+      if (r.err) { err = r.err; break; }
+    }
+    await sent(results, err);
+    if (!ctx.alive()) return;
+    btn.disabled = false;
+    paintAll();
+  }
+  async function giveAll(car, btn) {
+    if (!car || !visibleCar(car)) return;
+    const all = waiting(S.holds);
+    const waits = all.filter((x) => x.status === 'waiting');
+    const aside = all.filter((x) => x.status !== 'waiting');
+    const sum = lotTotals(waits);
+    const other = waits.filter((x) => x.suggest?.car && x.suggest.car !== car).length;
+    const none = waits.filter((x) => !x.suggest?.car).length;
+    const off = new Map();
+    for (const x of waits) if (x.why === 'odometer' && x.from_car) off.set(x.from_car, (off.get(x.from_car) || 0) + 1);
+    const box = aside.length ? h('input', { type: 'checkbox', class: 'check' }) : null;
+    const most = waits.length + aside.length;
+    const body = [
+      waits.length
+        ? h('p', null, h('b', null, `${nOf(waits.length, 'lot', num)} go to ${carName(car)}: `),
+          [`${num(sum.rows)} rows`, `${nOf(sum.drives, 'drive', num)}, ${nOf(sum.charges, 'charge', num)}`,
+            sum.first_ms != null ? `${date(sum.first_ms, tz)} to ${date(sum.last_ms, tz)}` : null, odoWords(sum.odometer_km) && `odometer ${odoWords(sum.odometer_km)}`].filter(Boolean).join(' · '), '.')
+        : h('p', null, 'No lot waits now.'),
+      other || none ? h('p', null, [other ? `${nOf(other, 'lot', num)} of them ${other === 1 ? 'fits' : 'fit'} another car by ${other === 1 ? 'its' : 'their'} odometer` : null,
+        none ? `${nOf(none, 'lot', num)} ${none === 1 ? 'fits' : 'fit'} no car for sure` : null].filter(Boolean).join('; ') + '. They go too.') : null,
+      [...off].map(([c, k]) => h('p', null, `${nOf(k, 'lot', num)} ${k === 1 ? 'was' : 'were'} moved off ${carName(c)} because ${k === 1 ? 'its' : 'their'} odometer reads above ${carName(c)}'s own later drives${c === car ? '; given back, that odometer reads above those drives again' : ''}.`)),
+      box ? h('label', { class: 'row im-confirm-aside' }, box, `Also give the ${nOf(aside.length, 'lot', num)} left aside`) : null,
+      most > MOST_LOTS ? h('p', { class: 'setting-note' }, `More than ${num(MOST_LOTS)} lots go in requests of ${num(MOST_LOTS)}, one after the other: each is its own entry in the audit log, and if one fails, those sent before it stay given.`) : null,
+      h('p', { class: 'setting-note' }, 'Each lot can be given another car later, one by one.'),
+    ];
+    const ok = await confirmDialog(body, { title: `Give every waiting lot to ${carName(car)}?`, ok: 'Give all' });
+    if (!ok || !ctx.alive()) return;
+    const ids = waits.concat(box?.checked ? aside : []).map((x) => x.hold);
+    if (!ids.length) { flash('Nothing was given: no lot waits, and those left aside were not ticked.', { kind: 'info' }); return; }
+    holdErr.hidden = true;
+    btn.disabled = true;
+    const r = await sendLots(ids, car);
+    if (!ctx.alive()) return;
+    await sent([r], r.err);
+    if (!ctx.alive()) return;
+    btn.disabled = false;
+    paintAll();
+  }
+  const bulkBar = h('div', { class: 'im-bulk', role: 'group', 'aria-label': 'Every line at once' });
+  function paintBulk(lines) {
+    const by = suggestedByCar(S.holds, visibleCar);
+    const lots = by.reduce((a, s) => a + s.lots.length, 0);
+    const ids = new Set(by.flatMap((s) => s.lots.map((x) => x.hold)));
+    const sugLines = lines.filter((l) => l.lots.some((x) => ids.has(x.hold))).length;
+    const parts = [];
+    if (sugLines >= 2) {
+      parts.push(h('button', { class: 'btn btn--sm', type: 'button', 'data-fk': 'bulk:suggest', onclick: (e) => applySuggestions(e.currentTarget) },
+        icon('check', 'ico--sm'), `Apply every suggestion (${nOf(lots, 'lot', num)} in ${nOf(sugLines, 'line', num)})`));
+    }
+    const all = waiting(S.holds);
+    if (S.cars.length && all.length) {
+      const waits = all.filter((x) => x.status === 'waiting').length;
+      // chosen already only when there is one car to choose
+      const cur = S.allPick && visibleCar(S.allPick) ? S.allPick : S.cars.length === 1 ? S.cars[0].id : '';
+      const give = h('button', { class: 'btn btn--sm', type: 'button', 'data-fk': 'bulk:give', disabled: !cur }, 'Give all');
+      const sel = h('select', { class: 'input select im-select', 'data-fk': 'bulk:car', 'aria-label': 'The car to give every waiting lot',
+        onchange: (e) => { S.allPick = e.target.value; give.disabled = !e.target.value; } },
+        h('option', { value: '', selected: !cur, disabled: true }, 'Choose a car'),
+        S.cars.map((c) => h('option', { value: c.id, selected: cur === c.id }, c.name)));
+      give.onclick = () => giveAll(sel.value, give);
+      parts.push(h('span', { class: 'row im-bulk-all' }, h('span', { class: 'im-bulk-label' }, `Give every waiting lot (${num(waits)}) to`), sel, give));
+    }
+    replace(bulkBar, parts);
+    bulkBar.hidden = !parts.length;
+  }
+
   const jobName = (id) => S.jobs.find((j) => j.id === id)?.name || null;
   function groupEl(g) {
-    const fits = g.suggest?.car && S.cars.some((c) => c.id === g.suggest.car) ? g.suggest.car : null;
+    const fits = g.suggest?.car && visibleCar(g.suggest.car) ? g.suggest.car : null;
     const cur = S.groupPick.get(g.key) ?? fits ?? '';
     const n = g.lots.length;
-    const what = g.name ? `Named ${g.name}` : 'No name';
+    const off = !g.import ? (g.from_car && visibleCar(g.from_car) ? `Rows moved off ${carName(g.from_car)}` : 'Rows moved off a car') : null;
+    const what = g.name ? `Named ${g.name}` : g.import ? 'No name' : null;
+    // a run whose lots fit one car but not all of them: how many do
+    const part = !fits && g.run ? (() => {
+      const cars = new Set(g.lots.map((x) => x.suggest?.car).filter((c) => c && visibleCar(c)));
+      if (cars.size !== 1) return null;
+      const [c] = cars;
+      return [c, g.lots.filter((x) => x.suggest?.car === c).length];
+    })() : null;
     const apply = h('button', { class: 'btn btn--sm btn--primary', type: 'button', 'data-fk': `apply:${g.key}`, disabled: !cur }, 'Apply');
-    const sel = h('select', { class: 'input select im-select', 'data-fk': `sel:${g.key}`, 'aria-label': `Where all ${num(n)} lots of ${jobName(g.import) || 'this import'} go`,
+    const sel = h('select', { class: 'input select im-select', 'data-fk': `sel:${g.key}`, 'aria-label': `Where all ${num(n)} lots of ${jobName(g.import) || off || 'this import'} go`,
       onchange: (e) => { S.groupPick.set(g.key, e.target.value); apply.disabled = !e.target.value; } },
       h('option', { value: '', selected: !cur, disabled: true }, 'Assign all to…'),
       S.cars.map((c) => h('option', { value: c.id, selected: cur === c.id }, c.id === fits ? `${c.name} (odometer fits)` : c.name)),
@@ -1232,22 +1372,26 @@ export async function mount(ctx) {
       onclick: () => { if (groupOpen.has(g.key)) groupOpen.delete(g.key); else groupOpen.add(g.key); paintHolds(); } },
     icon(open ? 'chev-d' : 'chev-r', 'ico--sm'),
     h('span', { class: 'im-grp-main' },
-      h('b', { class: 'mono im-name' }, jobName(g.import) || 'Rows moved off a car'),
-      h('span', { class: 'im-grp-sub' }, [what,
-        g.first_ms != null ? `${date(g.first_ms, tz)} to ${date(g.last_ms, tz)}` : null,
-        `${num(n)} ${n === 1 ? 'lot' : 'lots'}`, `${num(g.rows)} rows`,
-        g.odometer_km ? `${format(g.odometer_km[0], 'odometer')} to ${format(g.odometer_km[1], 'odometer')}` : null,
-        g.ignored ? `${num(g.ignored)} left aside` : null].filter(Boolean).join(' · '))));
+      h('b', { class: ['im-name', g.import && 'mono'] }, jobName(g.import) || off),
+      h('span', { class: 'im-grp-sub' }, (g.run
+        // a run: its lots first (it stands for many lines)
+        ? [`${num(n)} lots`, g.first_ms != null ? `${date(g.first_ms, tz)} to ${date(g.last_ms, tz)}` : null, `${num(g.rows)} rows`]
+        : [what, g.first_ms != null ? `${date(g.first_ms, tz)} to ${date(g.last_ms, tz)}` : null, `${num(n)} ${n === 1 ? 'lot' : 'lots'}`, `${num(g.rows)} rows`])
+        .concat([odoWords(g.odometer_km), g.ignored ? `${num(g.ignored)} left aside` : null]).filter(Boolean).join(' · '))));
     if (open) { const t = lotTable(g.key); t.setRows(g.lots); body.append(t.el); }
-    return h('li', { class: ['im-grp', open && 'is-open'] },
+    return h('li', { class: ['im-grp', g.run && 'im-grp--run', open && 'is-open'], 'data-key': g.key },
       h('div', { class: 'im-grp-head' }, toggle,
         fits ? h('span', { class: 'tag tag--live im-fits' }, icon('check', 'ico--sm'), `Odometer fits ${carName(fits)}`) : null,
+        part ? h('span', { class: 'tag im-fits im-fits--part' }, `${num(part[1])} of ${num(n)} fit ${carName(part[0])}`) : null,
         fits ? tip(`Their odometer readings carry on from ${carName(fits)}'s own: its readings before these rows are no higher, after them no lower, and no drive of its own falls in their time. Nothing moves until you press Apply.`, `why ${carName(fits)} fits`) : null,
+        g.run ? tip(`Lots of rows moved off ${carName(g.from_car)} one after another, each starting after the one before ended, with an odometer that carries on: shown as one line. ${holdWhy(g)} Open the line to give each lot its own car.`, 'lots in one line') : null,
         h('span', { class: 'row im-goes' }, sel, apply)),
       body);
   }
   let groupsSig = null;
   const groupList = h('ul', { class: 'im-grps', 'aria-label': 'Rows that need a car, by import and likely car' });
+  const moreBtn = h('button', { class: 'btn btn--sm btn--ghost im-more', type: 'button', 'data-fk': 'more' });
+  const holdsBody = h('div', { class: 'im-grps-wrap' }, bulkBar, groupList, moreBtn);
   const holdsCount = h('span', { class: 'tbl-count' });
   const holdsCsv = csvButton({ onClick: () => downloadCsv(csvFilename('sentry-mate', 'import rows need a car'), waiting(S.holds), [
     { label: 'Import', value: (x) => jobName(x.import) || '' }, { label: 'Name', value: (x) => x.name || '' },
@@ -1260,30 +1404,43 @@ export async function mount(ctx) {
     holdsCount, holdsCsv);
   // each import whose rows moved or wait for a car, in one line
   const movedList = h('ul', { class: 'im-moved-list', 'aria-label': 'Rows each import moved' });
-  const holdsPanel = panel({ title: 'Imported rows and their cars', icon: 'car', cls: 'im-holds', id: 'needs-car' }, movedList, holdErr, holdsHead, groupList);
+  const holdsPanel = panel({ title: 'Imported rows and their cars', icon: 'car', cls: 'im-holds', id: 'needs-car' }, movedList, holdErr, holdsHead, holdsBody);
   function paintHolds() {
-    const lines = S.jobs.map((j) => [j, moveSummary(j, carName, num)]).filter(([, w]) => w);
-    replace(movedList, lines.map(([j, w]) => h('li', null, icon('info', 'ico--sm'), h('span', null, h('b', null, j.name), `: ${w}.`))));
-    movedList.hidden = !lines.length;
-    const groups = holdGroups(S.holds);
-    const keys = new Set(groups.map((g) => g.key));
+    const said = S.jobs.map((j) => [j, moveSummary(j, carName, num)]).filter(([, w]) => w);
+    replace(movedList, said.map(([j, w]) => h('li', null, icon('info', 'ico--sm'), h('span', null, h('b', null, j.name), `: ${w}.`))));
+    movedList.hidden = !said.length;
+    // one line per import and likely car; lots moved off one car day after day folded into one run
+    const lines = holdRuns(holdGroups(S.holds));
+    const keys = new Set(lines.map((g) => g.key));
     for (const k of [...groupOpen]) if (!keys.has(k)) groupOpen.delete(k);
+    const shown = lines.slice(0, S.holdsShown);
     // drawn again only when what it shows changed (not on every read of a job), so an open choice or the focus stays;
     // when it is drawn again, the control that had the focus gets it back
-    const sig = JSON.stringify([groups.map((g) => [g.key, g.lots.map((x) => [x.hold, x.status, x.rows, x.suggest?.car])]), [...groupOpen],
-      S.cars.map((c) => [c.id, c.name]), groups.map((g) => jobName(g.import))]);
+    const sig = JSON.stringify([lines.map((g) => [g.key, g.lots.map((x) => [x.hold, x.status, x.rows, x.suggest?.car])]), [...groupOpen], S.holdsShown,
+      S.cars.map((c) => [c.id, c.name]), lines.map((g) => jobName(g.import))]);
     if (sig !== groupsSig) {
       groupsSig = sig;
-      const kept = groupList.contains(document.activeElement) ? document.activeElement.getAttribute('data-fk') : null;
-      replace(groupList, groups.length ? groups.map(groupEl)
+      const kept = holdsBody.contains(document.activeElement) ? document.activeElement.getAttribute('data-fk') : null;
+      paintBulk(lines);
+      replace(groupList, lines.length ? shown.map(groupEl)
         : h('li', null, emptyState({ icon: 'check', title: 'Every imported row has a car', text: 'Rows an import could not put on a car for sure would be listed here to choose their car.' })));
-      if (kept) [...groupList.querySelectorAll('[data-fk]')].find((el) => el.getAttribute('data-fk') === kept)?.focus();
+      const rest = lines.length - shown.length;
+      moreBtn.hidden = rest <= 0;
+      replace(moreBtn, icon('chev-d', 'ico--sm'), `Show ${num(rest)} more`);
+      moreBtn.onclick = () => {
+        const next = shown.length;
+        S.holdsShown = lines.length;
+        paintHolds();
+        // the keyboard goes on at the first line that was not shown
+        groupList.querySelectorAll('.im-grp-toggle')[next]?.focus();
+      };
+      if (kept) [...holdsBody.querySelectorAll('[data-fk]')].find((el) => el.getAttribute('data-fk') === kept)?.focus();
     }
-    const lots = groups.reduce((a, g) => a + g.lots.length, 0);
-    holdsCount.textContent = `${num(groups.length)} ${groups.length === 1 ? 'group' : 'groups'}, ${num(lots)} ${lots === 1 ? 'lot' : 'lots'}`;
-    holdsHead.hidden = !groups.length;
-    groupList.hidden = !groups.length && !!lines.length;
-    holdsPanel.hidden = !S.holds.length && !lines.length;
+    const lots = lines.reduce((a, g) => a + g.lots.length, 0);
+    holdsCount.textContent = `${nOf(lots, 'lot', num)} in ${nOf(lines.length, 'line', num)}`;
+    holdsHead.hidden = !lines.length;
+    groupList.hidden = !lines.length && !!said.length;
+    holdsPanel.hidden = !S.holds.length && !said.length;
   }
 
   /* ---------------------------------------------------------------- refresh */

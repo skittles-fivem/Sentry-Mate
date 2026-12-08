@@ -7,6 +7,10 @@
 //   HOLD_ACTIONS                     the choices besides a car: [value, label]
 //   holdSaid(out, carName, num)      what a POST /import-holds/{hold} did, for a flash
 //   holdGroups(holds)                the lots still to give a car, grouped by import, name and suggested car
+//   holdRuns(groups, backKm)         those groups as lines: lots moved off one car day after day folded in one run
+//   suggestedByCar(holds, visible)   the waiting lots with a suggested car, by car (for "Apply every suggestion")
+//   lotTotals(lots)                  some lots' rows, drives, charges, dates and odometer, added up
+//   chunks(list, size)             a list in parts of at most 1,000 (one bulk request each)
 //   groupSaid(out, carName, num)     what a POST /import-holds (many lots at once) did, for a flash
 
 const plain = (n) => String(n ?? 0);
@@ -68,23 +72,96 @@ export function holdGroups(holds) {
   for (const h of waiting(holds)) {
     // a lot of no import (rows moved off a car) stands alone: two such lots may be two cars' rows
     const key = h.import ? `${h.import}|${h.name ?? ''}|${h.suggest?.car ?? ''}` : `|lot:${h.hold}`;
-    if (!by.has(key)) by.set(key, { key, import: h.import ?? null, name: h.name ?? null, suggest: h.suggest || null, lots: [] });
+    if (!by.has(key)) by.set(key, { key, import: h.import ?? null, name: h.name ?? null, suggest: h.suggest || null, from_car: h.from_car ?? null, why: h.why ?? null, lots: [] });
     by.get(key).lots.push(h);
   }
-  const min = (a, b) => (a == null ? b : b == null ? a : Math.min(a, b));
-  const max = (a, b) => (a == null ? b : b == null ? a : Math.max(a, b));
-  const out = [...by.values()].map((g) => {
-    g.lots.sort((a, b) => (a.first_ms ?? 0) - (b.first_ms ?? 0));
-    let rows = 0, drives = 0, charges = 0, first = null, last = null, lo = null, hi = null, waits = 0;
-    for (const h of g.lots) {
-      rows += h.rows || 0; drives += h.drives || 0; charges += h.charges || 0;
-      first = min(first, h.first_ms); last = max(last, h.last_ms);
-      if (Array.isArray(h.odometer_km)) { lo = min(lo, h.odometer_km[0]); hi = max(hi, h.odometer_km[1]); }
-      if (h.status === 'waiting') waits++;
+  return [...by.values()].map(totals).sort((a, b) => (a.first_ms ?? 0) - (b.first_ms ?? 0));
+}
+
+const min = (a, b) => (a == null ? b : b == null ? a : Math.min(a, b));
+const max = (a, b) => (a == null ? b : b == null ? a : Math.max(a, b));
+
+/** A group's lots in time order with their totals. */
+function totals(g) {
+  g.lots.sort((a, b) => (a.first_ms ?? 0) - (b.first_ms ?? 0));
+  let rows = 0, drives = 0, charges = 0, first = null, last = null, lo = null, hi = null, waits = 0;
+  for (const h of g.lots) {
+    rows += h.rows || 0; drives += h.drives || 0; charges += h.charges || 0;
+    first = min(first, h.first_ms); last = max(last, h.last_ms);
+    if (Array.isArray(h.odometer_km)) { lo = min(lo, h.odometer_km[0]); hi = max(hi, h.odometer_km[1]); }
+    if (h.status === 'waiting') waits++;
+  }
+  return { ...g, rows, drives, charges, first_ms: first, last_ms: last, odometer_km: lo == null ? null : [lo, hi], waiting: waits, ignored: g.lots.length - waits };
+}
+
+/** How far an odometer may read back between two stretches of one car (the server's `ODO_BACK_KM`). */
+export const ODO_BACK_KM = 1;
+
+/**
+ * The groups of holdGroups as lines to show: lots of no import (rows moved off a car, one group each) that follow
+ * each other are folded into one line, a run, when they came off the same car for the same reason, each starts no
+ * earlier than the one before ends, and its odometer reads no lower than the one before's highest (give or take
+ * `backKm`; a lot with no odometer says nothing against it). Only the display is folded: each lot is still held,
+ * weighed and checked alone by the server, and a run's lots can still be given cars one by one.
+ * A run: { key ('run:' + its first lot), run: true, import: null, name: null, from_car, why, suggest (the one car
+ * every lot of it fits, else null), lots, rows, ... as a group }. A group that folds with no other stays as it is;
+ * groups of an import are never folded. The lines oldest first.
+ */
+export function holdRuns(groups, backKm = ODO_BACK_KM) {
+  const lines = [];
+  const open = new Map(); // from_car|why → the run that a next lot may carry on
+  for (const g of Array.isArray(groups) ? groups : []) {
+    if (g.import || !g.from_car) { lines.push(g); continue; }
+    const k = `${g.from_car}|${g.why ?? ''}`;
+    const r = open.get(k);
+    const lo = Array.isArray(g.odometer_km) ? g.odometer_km[0] : null;
+    if (r && g.first_ms != null && r.last_ms != null && g.first_ms >= r.last_ms && (lo == null || r.hi == null || lo >= r.hi - backKm)) {
+      r.parts.push(g);
+      r.last_ms = g.last_ms;
+      if (Array.isArray(g.odometer_km)) r.hi = max(r.hi, g.odometer_km[1]);
+      continue;
     }
-    return { ...g, rows, drives, charges, first_ms: first, last_ms: last, odometer_km: lo == null ? null : [lo, hi], waiting: waits, ignored: g.lots.length - waits };
-  });
-  return out.sort((a, b) => (a.first_ms ?? 0) - (b.first_ms ?? 0));
+    const run = { parts: [g], last_ms: g.last_ms, hi: Array.isArray(g.odometer_km) ? g.odometer_km[1] : null };
+    open.set(k, run);
+    lines.push(run);
+  }
+  return lines.map((x) => {
+    if (!x.parts) return x;
+    if (x.parts.length === 1) return x.parts[0];
+    const g = x.parts[0];
+    const lots = x.parts.flatMap((p) => p.lots);
+    const cars = new Set(lots.map((h) => h.suggest?.car ?? null));
+    const one = cars.size === 1 && !cars.has(null) ? lots[0].suggest : null;
+    return totals({ key: `run:${lots[0].hold}`, run: true, import: null, name: null, suggest: one || null, from_car: g.from_car, why: g.why, lots });
+  }).sort((a, b) => (a.first_ms ?? 0) - (b.first_ms ?? 0));
+}
+
+/**
+ * The lots that still wait (not those left aside) with a car suggested that `visible` lets through, by car:
+ * [{ car, lots, rows, drives, charges, first_ms, last_ms, odometer_km, waiting, ignored }], the cars in the order
+ * their first lot comes.
+ */
+export function suggestedByCar(holds, visible = () => true) {
+  const by = new Map();
+  for (const h of waiting(holds)) {
+    const car = h.status === 'waiting' ? h.suggest?.car : null;
+    if (!car || !visible(car)) continue;
+    if (!by.has(car)) by.set(car, { car, lots: [] });
+    by.get(car).lots.push(h);
+  }
+  return [...by.values()].map(totals).sort((a, b) => (a.first_ms ?? 0) - (b.first_ms ?? 0));
+}
+
+/** The totals of some lots, as a group has them: { lots, rows, drives, charges, first_ms, last_ms, odometer_km, waiting, ignored }. */
+export function lotTotals(lots) {
+  return totals({ lots: [...(Array.isArray(lots) ? lots : [])] });
+}
+
+/** A list cut in parts of at most `size` (a bulk request takes at most 1,000 lots). */
+export function chunks(list, size = 1000) {
+  const out = [];
+  for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size));
+  return out;
 }
 
 /** What giving many lots a car at once (or not) did, in one sentence. */

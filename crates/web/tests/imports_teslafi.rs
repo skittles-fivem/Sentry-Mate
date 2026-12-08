@@ -688,6 +688,136 @@ async fn a_lot_is_suggested_the_one_car_its_odometer_fits_and_never_assigned() {
     let _ = holds;
 }
 
+/// A made-up car (no VIN) with one drive of its own that ends `end_km` on the odometer at `end_ms` (the car here's
+/// first drive, copied).
+fn car_with_drive(k: &Kit, name: &str, end_ms: u64, end_km: f64) -> (CarId, model::Drive) {
+    let db = k.engine.db();
+    let mut d = db.list::<model::Drive>(k.car, &db::Query::default().limit(1)).unwrap().items.remove(0);
+    let car = db
+        .create_car(Car {
+            id: 0,
+            name: name.into(),
+            vehicle_keys: Vec::new(),
+            preferred_key: None,
+            vin: None,
+            profile_setting: None,
+            time_zone: "UTC".into(),
+            time_zone_typed: Some(true),
+            efficiency_wh_km: None,
+            created_ms: 1_790_000_000_000,
+            inputs: Default::default(),
+        })
+        .unwrap()
+        .id;
+    d.car = car;
+    d.id += 1_000_003 + u64::from(car);
+    d.end_ms = end_ms;
+    d.start_ms = end_ms - 1_800_000;
+    d.start_odometer_km = Some(end_km - 30.0);
+    d.end_odometer_km = Some(end_km);
+    db.upsert(car, std::slice::from_ref(&d)).unwrap();
+    (car, d)
+}
+
+/// `suggested: true` gives the lots their suggested car only while each still fits it alone, as the list weighs it
+/// for the asking admin: all or none, `409 not_suggested` naming no car, nothing moved and nothing in the audit log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn suggested_lots_go_to_their_car_only_while_it_still_fits_alone() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let path = "/api/v1/import-holds";
+    let (_, _) = two_waiting_lots(&k, &mut admin).await;
+    let all = admin.get(path).await.json();
+    let by =
+        |all: &Value, name: &str| all["items"].as_array().unwrap().iter().find(|h| h["name"] == name).unwrap().clone();
+    let old = by(&all, "Old Car");
+    let (lo, first) = (old["odometer_km"][0].as_f64().unwrap(), old["first_ms"].as_u64().unwrap());
+    let (old, far) =
+        (old["hold"].as_str().unwrap().to_string(), by(&all, "Far Car")["hold"].as_str().unwrap().to_string());
+    let (fit, _) = car_with_drive(&k, "Fit", first - 3 * 86_400_000, lo - 100.0);
+    let fit_id = format!("c{fit}");
+    assert_eq!(by(&admin.get(path).await.json(), "Old Car")["suggest"]["car"], json!(fit_id));
+    // Far Car fits no car: the whole request is refused, nothing moves
+    let r = admin.post(path, json!({ "holds": [old, far], "match": fit_id, "suggested": true })).await;
+    assert_eq!((r.status, r.code().as_deref()), (409, Some("not_suggested")), "{}", r.text());
+    let after = admin.get(path).await.json();
+    assert!(after["items"].as_array().unwrap().iter().all(|h| h["status"] == "waiting"), "{after}");
+    assert!(moved_entries(&mut admin).await.is_empty());
+    // not a car, or not a flag
+    let r = admin.post(path, json!({ "holds": [old], "match": "new", "suggested": true })).await;
+    assert_eq!(r.status, 422, "{}", r.text());
+    let r = admin.post(path, json!({ "holds": [old], "match": fit_id, "suggested": "yes" })).await;
+    assert_eq!(r.status, 400, "{}", r.text());
+    // an admin limited to Fit; a twin it does not see fits as well: not suggested, for it as for everyone, and
+    // the twin is named nowhere in the answer
+    let r = admin
+        .post(
+            "/api/v1/accounts",
+            json!({ "name": "limited", "password": "a limited admin passphrase", "role": "admin",
+                    "cars": [fit_id], "confirm_password": ADMIN_PASSWORD }),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let mut limited = k.s.client();
+    let r =
+        limited.post("/api/v1/session", json!({ "name": "limited", "password": "a limited admin passphrase" })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let (twin, mut td) = car_with_drive(&k, "Twin", first - 3 * 86_400_000, lo - 100.0);
+    let r = limited.post(path, json!({ "holds": [old], "match": format!("c{twin}"), "suggested": true })).await;
+    assert_eq!(r.status, 422, "a car it does not see is as one that is not there: {}", r.text());
+    let r = limited.post(path, json!({ "holds": [old], "match": fit_id, "suggested": true })).await;
+    assert_eq!((r.status, r.code().as_deref()), (409, Some("not_suggested")), "{}", r.text());
+    assert!(!r.text().contains(&format!("c{twin}")) && !r.text().contains("Twin"), "{}", r.text());
+    let r = admin.post(path, json!({ "holds": [old], "match": fit_id, "suggested": true })).await;
+    assert_eq!((r.status, r.code().as_deref()), (409, Some("not_suggested")), "{}", r.text());
+    assert!(moved_entries(&mut admin).await.is_empty());
+    // the twin's drive read higher than the rows: Fit alone fits again, and the limited admin gives them to it
+    td.start_odometer_km = Some(lo + 5_000.0);
+    td.end_odometer_km = Some(lo + 5_030.0);
+    k.engine.db().upsert(twin, &[td]).unwrap();
+    let r = limited.post(path, json!({ "holds": [old], "match": fit_id, "suggested": true })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!((r.json()["count"].clone(), r.json()["move"]["to_car"].clone()), (json!(1), json!(fit_id)));
+    let moved = moved_entries(&mut admin).await;
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert!(moved[0]["summary"].as_str().unwrap().contains("in 1 lot"), "{}", moved[0]);
+    // a watch account may not
+    let mut watch = k.s.watch(&mut admin, &[k.car]).await;
+    assert_eq!(watch.post(path, json!({ "holds": [far], "match": fit_id, "suggested": true })).await.status, 403);
+}
+
+/// A lot that fails while many move stops the rest: the lots moved before it stay moved and are told (one audit
+/// entry with their count, their import's lots and moves), and the answer is `500 partly_moved` with the count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lot_that_fails_part_way_leaves_the_moved_ones_told() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let path = "/api/v1/import-holds";
+    let (import, holds) = two_waiting_lots(&k, &mut admin).await;
+    // the second lot's rows are damaged in the store (made-up junk): it fails once the first has moved
+    k.engine.db().kv().put("engine", &format!("held/{}/part/0", holds[1]), b"not a lot").unwrap();
+    let r = admin.post(path, json!({ "holds": holds, "match": format!("c{}", k.car) })).await;
+    assert_eq!((r.status, r.code().as_deref()), (500, Some("partly_moved")), "{}", r.text());
+    assert_eq!(r.json()["error"]["count"], json!(1), "{}", r.text());
+    let all = admin.get(path).await.json();
+    let lot = |id: &str| all["items"].as_array().unwrap().iter().find(|h| h["hold"] == id).unwrap().clone();
+    assert_eq!(
+        (lot(&holds[0])["status"].as_str(), lot(&holds[1])["status"].as_str()),
+        (Some("assigned"), Some("waiting"))
+    );
+    let moved = moved_entries(&mut admin).await;
+    assert_eq!(moved.len(), 1, "the moved lot is in the audit log: {moved:?}");
+    assert!(moved[0]["summary"].as_str().unwrap().contains("in 1 lot that"), "{}", moved[0]);
+    let imp = admin.get(&format!("/api/v1/imports/{import}")).await.json();
+    assert_eq!(imp["moves"].as_array().unwrap().len(), 1, "{imp}");
+    let st: Vec<&str> = imp["needs_car"].as_array().unwrap().iter().map(|h| h["status"].as_str().unwrap()).collect();
+    assert!(st.contains(&"assigned") && st.contains(&"waiting"), "{imp}");
+    // the first lot failing changes nothing and writes nothing
+    let r = admin.post(path, json!({ "holds": [holds[1]], "match": format!("c{}", k.car) })).await;
+    assert_eq!((r.status, r.code().as_deref()), (500, Some("server_error")), "{}", r.text());
+    assert_eq!(moved_entries(&mut admin).await.len(), 1);
+}
+
 /// Rows without a VIN matched `new` whose run was cut by a stop once it made their car: they go on that car again
 /// (or are left out), never set to wait for a car nor matched to another car here (they would then be on both).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

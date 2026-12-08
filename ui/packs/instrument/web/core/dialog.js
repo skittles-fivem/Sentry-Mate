@@ -129,9 +129,11 @@ export function openDialog({ title, body = null, actions = [{ label: 'Close', va
   });
 }
 
-/** Ask before something that cannot be undone. Resolves true or false. */
+/** Ask before something that cannot be undone. Resolves true or false. `text`: a sentence, or elements (a list, a
+ * box to tick) shown as they are. */
 export async function confirmDialog(text, { title = 'Are you sure?', ok = 'Continue', danger = false } = {}) {
-  const r = await openDialog({ title, body: h('p', null, text), actions: [{ label: 'Cancel', value: false }, { label: ok, value: true, kind: danger ? 'danger' : 'primary' }] });
+  const body = typeof text === 'string' ? h('p', null, text) : text;
+  const r = await openDialog({ title, body, actions: [{ label: 'Cancel', value: false }, { label: ok, value: true, kind: danger ? 'danger' : 'primary' }] });
   return r === true;
 }
 

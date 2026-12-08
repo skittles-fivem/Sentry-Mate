@@ -167,6 +167,10 @@ class Store:
             for j in jobs.values():
                 j["_holds"] = self.holds
             self.imports.update(jobs)
+            # 30 day-lots an older pass moved off Maple (no import): their odometer carries on day by day, up to
+            # under the first TeslaFi lot's
+            first = min(more.values(), key=lambda h: h["first_ms"])
+            self.holds.update(extras.strays_moved_off("c2", first["first_ms"], first["odometer_km"][0], len(self.holds) + 1))
         if self.imports:
             # three CAN exports imported before c3's TeslaMate backup: one resumed after a restart, one stopped as stuck, one
             # the server could not start again after a restart

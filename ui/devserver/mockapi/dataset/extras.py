@@ -357,6 +357,33 @@ def teslafi_needs_car(before_ms, before_odo_km):
     return jobs, holds
 
 
+STRAY_DAYS = 30
+# the days (counted from the first) of rows with only a charge: they carry no odometer, so no car is suggested
+STRAY_NO_ODOMETER = (9, 17, 24)
+
+
+def strays_moved_off(car, before_ms, before_odo_km, first_id):
+    """Rows an older server moved off `car` because their odometer reads above the car's own later drives (the
+    one-time pass over imported drives): no import, one lot a day for 30 days in a row, each day's odometer carrying
+    on from the day before, up to some 3,000 km under `before_odo_km` (read at `before_ms`), so most fit `car`'s history
+    one by one. Three days are a charge alone, with no odometer, and fit no car. Made-up figures."""
+    last_day = before_ms - 8 * DAY
+    odo = before_odo_km - 3000 - sum(25 + (k * 13) % 26 for k in range(STRAY_DAYS))
+    holds = {}
+    for k in range(STRAY_DAYS):
+        hid = f"h{first_id + k}"
+        day = last_day - (STRAY_DAYS - 1 - k) * DAY + 7 * HOUR + (k % 4) * 25 * MIN
+        km = 25 + (k * 13) % 26
+        bare = k in STRAY_NO_ODOMETER
+        holds[hid] = {"hold": hid, "import": None, "tm_car": None, "name": None, "source": "teslafi", "status": "waiting",
+                      "why": "odometer", "from_car": car, "to_car": None, "rows": 40 if bare else 300 + (k * 37) % 260,
+                      "drives": 0 if bare else 2 + k % 3, "charges": 1 if bare else k % 2, "first_ms": day,
+                      "last_ms": day + (2 if bare else 9) * HOUR + (k % 3) * 15 * MIN,
+                      "odometer_km": None if bare else [round(odo), round(odo + km)]}
+        odo += km
+    return holds
+
+
 def storage(now):
     """Server figures that no car gives: offline tiles, free space and uptime (cars' bytes come from
     their own history, see resources/system.py)."""

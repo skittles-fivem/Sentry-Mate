@@ -22,7 +22,10 @@ second car's rows that waits for a car (`h1`, listed in `/import-holds` and in t
 `/import-holds/{hold}` gives it a car (the dev server makes no new car for `new`: the lot is marked given to a new
 car named as its rows are), leaves it aside or takes it back; the dataset's rows don't change. Two more seeded TeslaFi
 imports (`im3`, `im4`) have 47 lots of one day each, "No name", whose odometer fits Maple's history: `/import-holds`
-suggests Maple for each (`suggest`), and POST `/import-holds` gives many lots one car in one request.
+suggests Maple for each (`suggest`), and POST `/import-holds` gives many lots one car in one request (`suggested:
+true`: only while each still fits that car). Before them, 30 lots of no import, one a day, that an older pass moved off
+Maple (`why: "odometer"`, `from_car: "c2"`): each is weighed alone and most fit Maple; three, a charge alone with no
+odometer, fit no car.
 
 Several files make one import (`files: [...]` at create, each sent to its own `files/{index}` address): taken for
 TeslaFi only (each the made-up TeslaFi day once, listed in `report.uploads`); several files that are not TeslaFi's
@@ -789,13 +792,18 @@ MAX_LOTS = 1000
 
 
 def assign_holds(req):
-    """`POST /import-holds` `{ holds: [hold], match: car | "new" | "ignore" | "wait" }`: many lots at once, all or
-    none, one audit entry with the count."""
+    """`POST /import-holds` `{ holds: [hold], match: car | "new" | "ignore" | "wait", suggested?: bool }`: many lots
+    at once, all or none, one audit entry with the count. With `suggested: true`, every lot must fit `match` alone
+    now, as the list weighs it (else `409 not_suggested`, naming no car)."""
     st = req.store
     body = req.json()
     ids = body.get("holds")
-    if set(body) - {"holds", "match"} or not isinstance(body.get("match"), str):
+    if set(body) - {"holds", "match", "suggested"} or not isinstance(body.get("match"), str):
         raise bad_input({"match": 'A car id, "new", "ignore" or "wait".'})
+    if not isinstance(body.get("suggested", False), bool):
+        raise bad_input({"suggested": "true or false."})
+    if body.get("suggested") and body["match"] in HOLD_WORDS:
+        raise invalid({"suggested": "Only with a car in match."})
     if not isinstance(ids, list) or not ids or len(ids) > MAX_LOTS or not all(isinstance(x, str) for x in ids) \
             or len(set(ids)) != len(ids):
         raise bad_input({"holds": f"1 to {MAX_LOTS} different lots."})
@@ -807,6 +815,12 @@ def assign_holds(req):
         raise not_found("no_such_hold", "There is no such lot of rows.")
     if any(h["status"] == "assigned" for h in lots):
         raise conflict("already_assigned", "Some of these rows went to a car already.")
+    if body.get("suggested"):
+        seen = [h for h in st.holds.values() if lot_seen(req, h)]
+        fits = suggestions(req, seen)
+        if any((fits.get(h["hold"]) or {}).get("car") != m for h in lots):
+            raise conflict("not_suggested",
+                           "The odometer of some of these rows no longer fits that car alone. Load the list again.")
     rows = sum(h["rows"] for h in lots)
     drives = sum(h["drives"] for h in lots)
     charges = sum(h["charges"] for h in lots)

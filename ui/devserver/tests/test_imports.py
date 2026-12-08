@@ -445,7 +445,8 @@ class ImportHolds(ServerCase):
         seen = lim.get("/api/v1/import-holds")["items"]
         self.assertNotIn("h1", [h["hold"] for h in seen])
         self.assertNotIn('"c1"', str(seen).replace("'", '"'))
-        self.assertEqual({str(h["suggest"]) for h in seen}, {str({"car": "c2", "why": "odometer"})}, "Maple it sees")
+        self.assertEqual({str(h["suggest"]) for h in seen if h["odometer_km"]}, {str({"car": "c2", "why": "odometer"})},
+                         "Maple it sees")
         lim.error("POST", "/api/v1/import-holds/h1", 404, "no_such_hold", body={"match": "wait"})
         lim.error("POST", "/api/v1/import-holds", 404, "no_such_hold", body={"holds": ["h2", "h1"], "match": "ignore"})
         everything = {h["hold"]: h for h in c.get("/api/v1/import-holds")["items"]}
@@ -481,6 +482,34 @@ class ImportHolds(ServerCase):
         rest = [h["hold"] for h in holds if h["import"] == "im4"]
         out = c.json("POST", "/api/v1/import-holds", {"holds": rest, "match": "ignore"})
         self.assertEqual(({h["status"] for h in out["holds"]}, out["move"]), ({"ignored"}, None))
+
+    def test_strays_moved_off_a_car_and_given_their_suggested_car(self):
+        c = self.c
+        strays = [h for h in c.get("/api/v1/import-holds")["items"] if not h["import"] and h["why"] == "odometer"]
+        # 30 day-lots moved off Maple, one a day, each day's odometer carrying on from the day before
+        self.assertEqual(len(strays), 30)
+        self.assertEqual({(h["from_car"], h["status"], h["name"]) for h in strays}, {("c2", "waiting", None)})
+        odo = [h["odometer_km"] for h in strays if h["odometer_km"]]
+        self.assertTrue(all(b[0] >= a[1] for a, b in zip(odo, odo[1:])), odo)
+        self.assertTrue(all(b["first_ms"] >= a["last_ms"] for a, b in zip(strays, strays[1:])))
+        fit = [h["hold"] for h in strays if h["suggest"]]
+        bare = [h["hold"] for h in strays if not h["suggest"]]
+        self.assertEqual((len(fit), len(bare)), (27, 3))
+        self.assertEqual({h["suggest"]["car"] for h in strays if h["suggest"]}, {"c2"})
+        before = len(c.get("/api/v1/audit?limit=200")["items"])
+        # one that fits no car stops the whole request: 409, nothing given, nothing logged
+        c.error("POST", "/api/v1/import-holds", 409, "not_suggested", body={"holds": fit + bare[:1], "match": "c2", "suggested": True})
+        c.error("POST", "/api/v1/import-holds", 409, "not_suggested", body={"holds": fit[:1], "match": "c1", "suggested": True})
+        c.error("POST", "/api/v1/import-holds", 422, "invalid", body={"holds": fit[:1], "match": "new", "suggested": True})
+        c.error("POST", "/api/v1/import-holds", 400, "bad_input", body={"holds": fit[:1], "match": "c2", "suggested": "yes"})
+        self.assertEqual({h["status"] for h in c.get("/api/v1/import-holds")["items"] if h["hold"] in fit + bare}, {"waiting"})
+        self.assertEqual(len(c.get("/api/v1/audit?limit=200")["items"]), before)
+        # the ones that fit go in one request and one entry
+        out = c.json("POST", "/api/v1/import-holds", {"holds": fit, "match": "c2", "suggested": True})
+        self.assertEqual((out["count"], out["move"]["to_name"]), (27, "Maple"))
+        log = c.get("/api/v1/audit?limit=200")["items"]
+        self.assertEqual((len(log), log[0]["action"]), (before + 1, "import-rows-moved"))
+        self.assertIn("27 lots", log[0]["summary"])
 
 
 class CanImportEnds(ServerCase):
