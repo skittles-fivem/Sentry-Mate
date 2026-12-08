@@ -98,12 +98,15 @@ BO_ 850 ID352BMS_energyStatus: 8 VehicleBus
 // flag of the rear unit's (set in 96% of its frames, never in the front's),
 // so the base's power limit (48|9) and excess heat (40|8) fields are not
 // there and are left out. Its heat power fields (bits 16-39) are kept as the
-// base has them, not checked on this firmware.
+// base has them, not checked on this firmware. Only this one firmware was
+// checked, and no reading above about 128 kW per unit was seen; a firmware that
+// still sends the power at bit 0 reads other fields here, which the sample
+// builder drops for not going with the pack's power (docs/rebuilds.md#rules-11).
 BO_ 614 ID266RearInverterPower: 8 VehicleBus
  SG_ RearHeatPowerMax266 : 24|8@1+ (0.08,0) [0|20] "kW"  Receiver
  SG_ RearHeatPower266 : 32|8@1+ (0.08,0) [0|20] "kW"  Receiver
  SG_ RearHeatPowerOptimal266 : 16|8@1+ (0.08,0) [0|20] "kW"  Receiver
- SG_ RearPower266 : 41|11@1- (0.5,0) [-500|500] "kW"  Receiver
+ SG_ RearPower266 : 41|11@1- (0.5,0) [-512|511.5] "kW"  Receiver
 
 BO_ 741 ID2E5FrontInverterPower: 8 VehicleBus
  SG_ FrontHeatPowerOptimal2E5 : 16|8@1+ (0.08,0) [0|20.4] "kW"  Receiver

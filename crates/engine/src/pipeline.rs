@@ -4114,10 +4114,10 @@ fn overlay(
         battery_heating_active,
         waste_heat_type
     );
-    // a GPS heading near due north ([`model::heading_near_north`]) is one only while the car sends headings further
-    // from north too (the sample builder's rule): one of SMO's held that a newer sample of the car's does not give
-    // again goes (a Now kept from before that rule holds the 0 or 0.0078° of a car that sends nothing else); any other
-    // heading is held as before
+    // a GPS heading of raw 0 or 1 ([`model::heading_near_north`]: 0° or 0.0078°) is one only while the car sends other
+    // headings too (the sample builder's rule): one of SMO's held that a newer sample of the car's does not give again
+    // goes (a Now kept from before that rule holds the 0 or 0.0078° of a car that sends nothing else); any other
+    // heading, a few tenths of a degree from north too, is held as before
     let heading = "extra.heading_deg";
     if input == Input::Smo
         && s.extra.heading_deg.is_none()
@@ -4663,15 +4663,16 @@ mod held_tests {
         let mut at = BTreeMap::from([("extra.heading_deg".to_string(), 1_000)]);
         laid(&mut now, &mut at, &[(Input::Smo, heading(2_000, None))]);
         assert_eq!(now.extra.heading_deg, None);
-        // the raw 1 (0.0078°) of such a car, held after its drive: goes too, as does one just west of north
-        for kept in [0.007_812_5, 359.5] {
-            let mut now = heading(1_000, Some(kept));
-            let mut at = BTreeMap::from([("extra.heading_deg".to_string(), 1_000)]);
-            laid(&mut now, &mut at, &[(Input::Smo, heading(2_000, None))]);
-            assert_eq!(now.extra.heading_deg, None, "{kept}");
+        // the raw 1 (0.0078°) of such a car, held after its drive: goes too; a real heading a few tenths either side
+        // of north is held as any other
+        for (deg, held) in [(0.007_812_5, None), (0.3, Some(0.3)), (359.6, Some(359.6))] {
+            let mut kept = heading(1_000, Some(deg));
+            let mut kept_at = BTreeMap::from([("extra.heading_deg".to_string(), 1_000)]);
+            laid(&mut kept, &mut kept_at, &[(Input::Smo, heading(2_000, None))]);
+            assert_eq!(kept.extra.heading_deg, held, "{deg}");
         }
         // due north from a car that sends headings: given again by each sample, kept
-        laid(&mut now, &mut at, &[(Input::Smo, heading(3_000, Some(359.5))), (Input::Smo, heading(4_000, Some(0.0)))]);
+        laid(&mut now, &mut at, &[(Input::Smo, heading(3_000, Some(359.6))), (Input::Smo, heading(4_000, Some(0.0)))]);
         assert_eq!(now.extra.heading_deg, Some(0.0));
         // an older log's sample without it leaves it
         laid(&mut now, &mut at, &[(Input::Smo, heading(500, None))]);

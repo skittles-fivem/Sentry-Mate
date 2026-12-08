@@ -1210,15 +1210,18 @@ pub const TYRE_LOW_FRACTION: f64 = 0.1;
 /// is dropped when the Now is put together again and when it is published (MQTT).
 pub const MIN_RECOMMENDED_BAR: f64 = 1.0;
 
-/// A GPS heading within this many degrees of due north is one only while the car sends headings further from north
-/// too. Some cars send `UI_gpsVehicleHeading` (0x3D9) only as raw 0 and 1 (0° and 0.0078°), driving or parked: no
-/// heading at all, and a raw 1 is no other heading that could vouch for the 0s. A Now stored before this rule may still
-/// hold one: it goes at the car's next sample without a heading.
-pub const HEADING_NORTH_BAND_DEG: f64 = 1.0;
+/// A GPS heading below this (degrees) is one only while the car sends other headings too: the raw 0 and 1 of
+/// `UI_gpsVehicleHeading` (0x3D9, 0.0078125° a bit), 0° and 0.0078°. Some cars send only those, driving or parked: no
+/// heading at all, and a raw 1 is no other heading that could vouch for the 0s. Only those two raw values: a real
+/// heading a little either side of north (0.3°, 359.6°) is a heading as any other, so a car that sets off northbound
+/// at the start of a log keeps it. A Now stored before this rule may still hold one: it goes at the car's next sample
+/// without a heading.
+pub const HEADING_STUCK_BELOW_DEG: f64 = 2.0 * 0.007_812_5;
 
-/// Whether a GPS heading (degrees) is within [`HEADING_NORTH_BAND_DEG`] of due north.
+/// Whether a GPS heading (degrees) is the raw 0 or 1 of a car that may send nothing else (below
+/// [`HEADING_STUCK_BELOW_DEG`]).
 pub fn heading_near_north(deg: f64) -> bool {
-    deg < HEADING_NORTH_BAND_DEG || deg > 360.0 - HEADING_NORTH_BAND_DEG
+    deg < HEADING_STUCK_BELOW_DEG
 }
 
 /// Each of four tyre pressures judged against the recommended pressures (`recommended`: front, rear axle; any unit,

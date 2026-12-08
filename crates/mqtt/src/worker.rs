@@ -753,7 +753,8 @@ mod tests {
         assert_eq!((on(&msgs, ideal), on(&msgs, heading)), (vec![], vec![]), "once");
         // the next connection clears them again, once
         cache.clear();
-        assert_eq!(on(&messages_for(&l, &state(&none), &mut cache), ideal), clear);
+        let msgs = messages_for(&l, &state(&none), &mut cache);
+        assert_eq!((on(&msgs, ideal), on(&msgs, heading)), (clear.to_vec(), clear.to_vec()));
         // known ones are published
         let mut known = none.clone();
         known.now.sample.ideal_range_km = Some(420.0);

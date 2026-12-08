@@ -494,6 +494,82 @@ fn the_drive_units_power_standing_in_d_and_with_only_a_gps_speed() {
     assert_eq!(kw(20), (Some(12.0), Some(1.5)), "no gear, a GPS 30 km/h: moving");
 }
 
+/// Standing still, a real figure is read whether the pack gives more (the heating, while the motors hold the car) or
+/// the motors take the pack's power (the second of a launch, the drive unit speed still 0); with the pack's power not
+/// known only one near 0 is (made-up figures).
+#[test]
+fn the_drive_units_power_standing_while_heating_and_at_a_launch() {
+    for pack_known in [true, false] {
+        let mut b = Bench::new();
+        for s in 0..8 {
+            let t = f64::from(s) + 0.5;
+            b.send(t, 0, 0x118, &[("DI_gear", 4.0)]);
+            b.send(t, 0, 0x257, &[("DI_vehicleSpeed", 0.0)]);
+            // standing in D for 4 s, the pack giving 20 kW (400 V, 50 A) to the heating and the motors 0; then the
+            // launch: the pack gives 80 kW (200 A) and the motors take 79.5, the drive unit speed still 0
+            let (amps, rear, front) = if s < 4 { (50.0, 0.0, 0.0) } else { (200.0, 62.5, 17.0) };
+            if pack_known {
+                b.send(t, 0, 0x132, &[("BattVoltage132", 400.0), ("SmoothBattCurrent132", amps)]);
+            }
+            b.send(t, 0, 0x266, &[("RearPower266", rear)]);
+            b.send(t, 0, 0x2E5, &[("FrontPower2E5", front)]);
+        }
+        let s = b.finish();
+        let kw = |k: u64| (s[&k].extra.rear_motor_kw, s[&k].extra.front_motor_kw);
+        assert_eq!(kw(2), (Some(0.0), Some(0.0)), "standing in D, the pack heating; pack known {pack_known}");
+        let launch = if pack_known { (Some(62.5), Some(17.0)) } else { (None, None) };
+        assert_eq!(kw(6), launch, "a launch's second; pack known {pack_known}");
+    }
+}
+
+/// Moving, the drive units' power is a reading only as far as the pack's power goes with it (within 25 kW, or 30% of
+/// the pack's): a frame of a firmware that still sends the power at bit 0 (made-up bytes: 30 kW at bits 0-10, a power
+/// limit of 300 kW at 48|9), read at bit 41 as -256 kW, is no reading beside the pack's 60 kW; a frame with the power
+/// at bit 41 that goes with the pack's power is read. With the pack's power not known, it is read as before.
+#[test]
+fn the_drive_units_power_while_moving_goes_with_the_packs() {
+    let mut b = Bench::new();
+    for s in 0..12 {
+        let t = f64::from(s) + 0.5;
+        b.send(t, 0, 0x118, &[("DI_gear", 4.0)]);
+        b.send(t, 0, 0x257, &[("DI_vehicleSpeed", 50.0)]);
+        // the pack: 60 kW (400 V, 150 A), then 15 kW (37.5 A), then 35 kW (87.5 A)
+        let amps = match s {
+            0..=3 => 150.0,
+            4..=7 => 37.5,
+            _ => 87.5,
+        };
+        b.send(t, 0, 0x132, &[("BattVoltage132", 400.0), ("SmoothBattCurrent132", amps)]);
+        let (rear, front) = if s < 4 {
+            // the old layout: 30 kW at bits 0-10, the power limit 300 kW (0x12C) at bits 48-56
+            ([0x3C, 0x00, 0, 0, 0, 0x00, 0x2C, 0x01], [0x3C, 0x00, 0, 0, 0, 0x00, 0x2C, 0x01])
+        } else {
+            // rear +22.5 kW, front -7.5 kW at bit 41 (as the_drive_units_power_from_the_raw_bytes_of_0x266_and_0x2e5)
+            ([0x80, 0x02, 0, 0, 0, 0x5B, 0x00, 0], [0x80, 0x02, 0, 0, 0, 0xE2, 0x0F, 0])
+        };
+        raw(&mut b, t, 0, 0x266, rear);
+        raw(&mut b, t, 0, 0x2E5, front);
+    }
+    let s = b.finish();
+    let kw = |k: u64| (s[&k].extra.rear_motor_kw, s[&k].extra.front_motor_kw);
+    assert_eq!(kw(2), (None, None), "the old layout read at bit 41: -512 kW beside the pack's 60 kW");
+    assert_eq!(sent_at(&s[&2], "rear_motor_kw"), Some(common::T0 + 2_500), "sent, saying no reading");
+    assert_eq!(kw(6), (Some(22.5), Some(-7.5)), "15 kW with the pack's 15 kW");
+    assert_eq!(kw(10), (Some(22.5), Some(-7.5)), "15 kW with the pack's 35 kW: within 25 kW");
+    // the pack's power not known: read, the old layout's figure too (nothing to judge it by)
+    let mut b = Bench::new();
+    for s in 0..4 {
+        let t = f64::from(s) + 0.5;
+        b.send(t, 0, 0x118, &[("DI_gear", 4.0)]);
+        b.send(t, 0, 0x257, &[("DI_vehicleSpeed", 50.0)]);
+        raw(&mut b, t, 0, 0x266, [0x80, 0x02, 0, 0, 0, 0x5B, 0x00, 0]);
+        raw(&mut b, t, 0, 0x2E5, [0x3C, 0x00, 0, 0, 0, 0x00, 0x2C, 0x01]);
+    }
+    let s = b.finish();
+    assert_eq!(s[&2].battery_power_kw, None);
+    assert_eq!((s[&2].extra.rear_motor_kw, s[&2].extra.front_motor_kw), (Some(22.5), Some(-256.0)));
+}
+
 /// A car that sends the GPS heading only as raw 0 and 1 (0° and 0.0078°) or all bits set, driving: none of it is a
 /// heading, and its raw 1 does not vouch for its 0s (made-up frames).
 #[test]
@@ -521,6 +597,16 @@ fn a_heading_of_raw_0_and_1_alone_is_no_heading() {
     }
     let s = b.finish();
     assert_eq!((s[&2].extra.heading_deg, s[&3].extra.heading_deg), (Some(0.007_812_5), Some(0.0)));
+    // a car that sets off northbound at the start of a log: a few tenths either side of north is a heading at once
+    // (the first sample has seen nothing but 0.3°)
+    let mut b = Bench::new();
+    // (0.3° and 359.6° to the field's 0.0078125°: raw 38 and 46029)
+    for (s, h) in [0.296_875, 0.296_875, 359.601_562_5, 0.296_875].into_iter().enumerate() {
+        b.send(s as f64 + 0.5, 1, 0x3D9, &[("UI_gpsVehicleHeading", h)]);
+    }
+    let s = b.finish();
+    let got: Vec<_> = (1..4).map(|k| s[&k].extra.heading_deg).collect();
+    assert_eq!(got, [Some(0.296_875), Some(359.601_562_5), Some(0.296_875)]);
 }
 
 #[test]

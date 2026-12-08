@@ -102,8 +102,8 @@ pub struct SampleBuilder {
     /// The pack's bricks as the log sent them: the newest voltage of each brick (0x401) and the coolest and warmest
     /// sensor (0x332), with when each was sent. Fixed memory (at most 111 bricks); the log's last sample takes it.
     bricks: model::PackBricks,
-    /// When the GPS heading last read one further than [`model::HEADING_NORTH_BAND_DEG`] from due north (µs): a
-    /// heading near north is the car's only while it does ([`HEADING_TRUST_MS`]).
+    /// When the GPS heading last read anything but raw 0 or 1 ([`model::heading_near_north`], µs): a raw 0 or 1 is
+    /// the car's heading only while it does ([`HEADING_TRUST_MS`]).
     heading_seen: Option<u64>,
 }
 
@@ -362,9 +362,8 @@ impl SampleBuilder {
         out
     }
 
-    /// Whether a GPS heading within [`model::HEADING_NORTH_BAND_DEG`] of due north is a heading at `end_us`: the car
-    /// sent a heading further from north within [`HEADING_TRUST_MS`] before (it does send headings, and due north is
-    /// one of them).
+    /// Whether a GPS heading of raw 0 or 1 ([`model::heading_near_north`]) is a heading at `end_us`: the car sent
+    /// another heading within [`HEADING_TRUST_MS`] before (it does send headings, and due north is one of them).
     fn heading_trusted(&self, end_us: u64) -> bool {
         self.heading_seen.is_some_and(|t| end_us.saturating_sub(t) <= HEADING_TRUST_MS.saturating_mul(1000))
     }
@@ -557,8 +556,7 @@ impl SampleBuilder {
         let mut signal_ms = self.signal_times(end_us, &readings);
         let reading = |name: &str| readings.iter().find(|r| r.0 == name).and_then(|r| r.2);
         // the drive units' power only while the car can drive: parked, they send figures that are not the motors'
-        // power ([`motor_power_reads`]); standing still, only as far as the pack's power goes with it
-        // ([`motor_power_fits`]). Their time stays: sent, saying no reading, which clears what a Now holds
+        // power ([`motor_power_reads`]); and only as far as the pack's power goes with it ([`motor_power_fits`]). Their time stays: sent, saying no reading, which clears what a Now holds
         let gps_speed = self.table.by_series.get("UI_gpsVehicleSpeed");
         let speed: MotorSpeed =
             self.best_cand(Field::Speed, end_us).map(|(v, _, i)| (v, gps_speed.is_some_and(|g| g.contains(&i))));
@@ -790,14 +788,15 @@ pub(crate) fn wheel_of_slots(locs: [Option<f64>; 4]) -> Option<[usize; 4]> {
     Some(wheel)
 }
 
-/// How long a heading further than [`model::HEADING_NORTH_BAND_DEG`] from due north vouches for one near north (ms).
+/// How long a heading other than raw 0 or 1 ([`model::heading_near_north`]) vouches for one of those (ms).
 /// Some cars send `UI_gpsVehicleHeading` (0x3D9) only as raw 0 or 1 (0° or 0.0078°: the field's low bits, never a
 /// heading), or all bits set (past 360°, no reading), driving or parked: none of it is a heading, and a raw 1 must not
 /// vouch for the 0s. A car that does send headings sends many (a real one changes with every bend, and the GPS's own
-/// noise moves it while the car is slow), so one near north among them is due north. Whether the car moves says
+/// noise moves it while the car is slow), so a raw 0 or 1 among them is due north. Whether the car moves says
 /// nothing here: the cars that send only 0 and 1 send them while driving too. A car standing pointed due north since
-/// before this long reads no heading rather than a heading that may be no reading: one near north its Now holds goes
-/// at the car's next sample without a heading (any other heading, always vouched for, is held as before).
+/// before this long reads no heading rather than a heading that may be no reading: a raw 0 or 1 its Now holds goes
+/// at the car's next sample without a heading (any other heading, a few tenths of a degree either side of north too,
+/// is a heading from the first and held as before).
 pub(crate) const HEADING_TRUST_MS: u64 = 600_000;
 
 /// A drive unit speed (`DI_vehicleSpeed`) above this (km/h) is the car moving, for the drive units' power.
@@ -807,9 +806,18 @@ const MOTOR_MOVING_KMH: f64 = 1.0;
 /// km/h or so standing still.
 const MOTOR_GPS_MOVING_KMH: f64 = 5.0;
 
-/// How far the drive units' power standing still may be from the pack's (kW): the rest goes to the heating, the
-/// air conditioning and the 12 V system, a few kW.
+/// Standing still, the drive units' power is a reading when the two together are within this (kW) of 0 (holding the
+/// car, while the pack may give more to the heating or the air conditioning) or of the pack's power (the second of a
+/// launch, the drive unit speed still 0 and the pack giving the motors their power).
 const MOTOR_STANDING_SLACK_KW: f64 = 15.0;
+
+/// Moving, or the speed not known, the drive units' power is a reading unless the two together are further than this
+/// (kW) from the pack's power, or [`MOTOR_MOVING_SLACK_FRACTION`] of it if more: the pack's power is the motors' plus
+/// the heating, the air conditioning and the 12 V system, and its frames are not sent at the same instant.
+const MOTOR_MOVING_SLACK_KW: f64 = 25.0;
+
+/// See [`MOTOR_MOVING_SLACK_KW`].
+const MOTOR_MOVING_SLACK_FRACTION: f64 = 0.3;
 
 /// The car's speed for the drive units' power: km/h, and whether it is the GPS's (no drive unit speed sent).
 pub(crate) type MotorSpeed = Option<(f64, bool)>;
@@ -834,18 +842,28 @@ pub(crate) fn motor_power_reads(gear: Option<model::Gear>, speed: MotorSpeed, ch
     }
 }
 
-/// Whether the drive units' power (`rear`, `front`, kW) can be the motors' by the pack's (`pack_kw`): standing still
-/// they turn no wheel, so their power is what the pack gives within [`MOTOR_STANDING_SLACK_KW`] (or, the pack's not
-/// known, no more than that). A figure past that, standing in D or R, is not the motors' power (the hundreds of kW
-/// the drive units' frames read under a wrong layout). Moving, or the speed not known, it is not judged.
+/// Whether the drive units' power (`rear`, `front`, kW) can be the motors' by the pack's (`pack_kw`). The motors take
+/// their power from the pack, so the two together are never far above what it gives. A figure that does not go with
+/// it is not the motors' power: the hundreds of kW the drive units' frames read standing still under a wrong layout,
+/// or, on a firmware that still sends the power at bit 0, the other fields bits 41-51 hold there (excess heat, power
+/// limit), which no pack's power follows.
+///
+/// Standing still: within [`MOTOR_STANDING_SLACK_KW`] of 0, both drive units (holding the car, whatever the pack gives
+/// the heating), or of the pack's power (the second of a launch, before the drive unit speed moves off 0). The pack's
+/// not known, only near 0: a launch's second goes, rather than a wrong layout's figure shown standing in D.
+///
+/// Moving, or the speed not known: within [`MOTOR_MOVING_SLACK_KW`] of the pack's power, or
+/// [`MOTOR_MOVING_SLACK_FRACTION`] of it if more. The pack's not known, it is a reading as before.
 pub(crate) fn motor_power_fits(rear: Option<f64>, front: Option<f64>, speed: MotorSpeed, pack_kw: Option<f64>) -> bool {
-    if speed.is_none_or(motor_moving) || (rear.is_none() && front.is_none()) {
+    if rear.is_none() && front.is_none() {
         return true;
     }
     let (r, f) = (rear.unwrap_or(0.0), front.unwrap_or(0.0));
-    match pack_kw {
-        Some(p) => (r + f - p).abs() <= MOTOR_STANDING_SLACK_KW,
-        None => r.abs() + f.abs() <= MOTOR_STANDING_SLACK_KW,
+    let with_pack = |slack: f64| pack_kw.is_some_and(|p| (r + f - p).abs() <= slack);
+    if speed.is_none_or(motor_moving) {
+        pack_kw.is_none_or(|p| (r + f - p).abs() <= MOTOR_MOVING_SLACK_KW.max(MOTOR_MOVING_SLACK_FRACTION * p.abs()))
+    } else {
+        r.abs() + f.abs() <= MOTOR_STANDING_SLACK_KW || with_pack(MOTOR_STANDING_SLACK_KW)
     }
 }
 
