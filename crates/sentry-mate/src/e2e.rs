@@ -8,10 +8,25 @@ use rustls::pki_types::ServerName;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// A port nothing listens on now (bound and let go: another test may take it meanwhile, which is rare).
+/// A port nothing listens on now, and one this process never handed out before. The ports come from below the range
+/// the system gives to outgoing connections (32768 and up), so no client socket of another test can take one between
+/// this call and the real bind. The first port depends on the process id: test programs that run at the same time
+/// start apart.
 pub(crate) fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
+    use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
+    const FIRST: u16 = 12_000;
+    const SPAN: u16 = 20_000;
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let start = (std::process::id() % 97 * 200) as u16;
+    for _ in 0..SPAN {
+        let n = NEXT.fetch_add(1, Relaxed);
+        let port = FIRST + (start + n) % SPAN;
+        // listening now (a test program in parallel, or something else on the machine): the next one
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free port");
 }
 
 pub(crate) struct Answer {
