@@ -354,3 +354,92 @@ test('an admin of some cars is offered no change of a connection, and a trouble 
     await browser.close();
   }
 });
+
+test('old links land by the connections as they are now: after one is added or removed, and with the overview unread', { skip, timeout: 240000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer();
+  const base = `${server.origin}/api/v1`;
+  const passwordIn = (page) => page.locator('dialog[open] input[type="password"]:not([name="token"])');
+  try {
+    const every = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    // no TeslaFi account: add one on the page, go back, then #teslafi lands on its page (not on the page to add one)
+    {
+      const del = await every.request.delete(`${base}/integrations/teslafi/accounts/fa1`, { headers: H, data: { confirm_password: PW } });
+      assert.ok(del.ok(), await del.text());
+      const { page, errors: e } = await open(every, `${server.origin}/settings/integrations#teslafi`, '#si-conn .ta-add');
+      assert.match(await page.evaluate(() => location.search), /add=teslafi/, 'no TeslaFi account: #teslafi is the page to add one');
+      await page.locator('#si-conn .ta-add button:has-text("Add a TeslaFi token")').click();
+      await page.locator('dialog[open] input[name="token"]').fill('made-up-teslafi-token');
+      await passwordIn(page).fill(PW);
+      await page.locator('dialog[open] button[type="submit"]').click();
+      await page.locator('dialog[open]').waitFor({ state: 'detached', timeout: 30000 });
+      await page.waitForFunction(() => /conn=teslafi(:|%3A)fa2/.test(location.search), null, { timeout: 10000 });
+      await page.locator('#si-conn .cd-back').click();
+      await page.waitForFunction(() => !/conn=|add=/.test(location.search), null, { timeout: 10000 });
+      await page.evaluate(() => { location.hash = 'teslafi'; });
+      await page.waitForFunction(() => /conn=teslafi(:|%3A)fa2/.test(location.search) || /add=/.test(location.search), null, { timeout: 10000 });
+      assert.match(await page.evaluate(() => location.search), /conn=teslafi(:|%3A)fa2/, '#teslafi after adding one: its page');
+      await page.locator('#si-conn .cd-status').waitFor();
+      assert.equal(await page.locator('#si-conn .cd-gone:not([hidden])').count(), 0, 'not the "not here any more" page');
+      assert.deepEqual(e, [], 'added, then #teslafi');
+      await page.close();
+    }
+    // the only Tesla account removed on its page: #tesla then lands on the page to add one (not on the removed one's)
+    {
+      const list = await (await every.request.get(`${base}/integrations/tesla/accounts`, { headers: H })).json();
+      assert.equal(list.items.length, 1, 'one Tesla account to start with');
+      const id = list.items[0].id;
+      const { page, errors: e } = await open(every, `${server.origin}/settings/integrations?conn=tesla:${id}`, '#si-conn .cd-remove button');
+      await page.locator('#si-conn .cd-remove button:has-text("Remove")').click();
+      await passwordIn(page).fill(PW);
+      await page.locator('dialog[open] button[type="submit"]').click();
+      await page.locator('dialog[open]').waitFor({ state: 'detached', timeout: 15000 });
+      await page.waitForFunction(() => !/conn=/.test(location.search), null, { timeout: 10000 });
+      await page.evaluate(() => { location.hash = 'tesla'; });
+      await page.waitForFunction(() => /add=tesla|conn=tesla/.test(location.search), null, { timeout: 10000 });
+      assert.match(await page.evaluate(() => location.search), /add=tesla/, '#tesla after the only account is removed: the page to add one');
+      await page.locator('#si-conn .ta-add').waitFor();
+      assert.deepEqual(e, [], 'removed, then #tesla');
+      await page.close();
+    }
+    await every.close();
+
+    // the overview cannot be read: All settings still lists every connection and every add page, and old links land
+    const unread = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    let asked = 0;
+    await unread.route((u) => u.pathname === '/api/v1/integrations/overview', (route) => {
+      asked += 1;
+      return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'unavailable', message: 'Made-up outage.' } }) });
+    });
+    {
+      const { page, errors: e } = await open(unread, `${server.origin}/settings/integrations?tab=details`, '#si-list .si-list-row');
+      assert.ok(asked > 0, 'the overview was asked for');
+      const rows = await page.$$eval('#si-list .si-list-row', (as) => as.map((a) => a.dataset.conn));
+      for (const want of ['teslafi:fa2', 'teslamate_mqtt', 'teslamate_db', 'wall_connector:wc1', 'mqtt']) assert.ok(rows.includes(want), `overview unread: a row for ${want}: ${rows}`);
+      assert.ok(!rows.some((r) => r.startsWith('tesla:')), 'the removed Tesla account is not listed');
+      const adds = await page.$$eval('#si-list [data-add]', (as) => as.map((a) => a.dataset.add));
+      assert.deepEqual(adds.sort(), ['tesla', 'teslafi', 'wall_connector'], 'every add page');
+      assert.match(await page.locator('#si-list').innerText(), /could not be read/i, 'it says the states could not be read');
+      await page.locator('#si-list .si-list-row[data-conn="teslafi:fa2"]').click();
+      await page.waitForFunction(() => /conn=teslafi(:|%3A)fa2/.test(location.search), null, { timeout: 10000 });
+      await page.locator('#si-conn .cd-status').waitFor();
+      assert.deepEqual(e, [], 'overview unread, All settings');
+      await page.close();
+    }
+    for (const [from, want, also] of [
+      ['#teslafi', /conn=teslafi(:|%3A)fa2/, '#si-conn .cd-status'],
+      ['#tesla', /add=tesla/, '#si-conn .ta-add'],
+      ['#wall-connector', /tab=details/, '#si-list #wall-connector .si-list-row'],
+      ['#teslamate-database', /conn=teslamate_db/, '#si-conn .cd-status'],
+    ]) {
+      const { page, errors: e } = await open(unread, `${server.origin}/settings/integrations${from}`, also);
+      assert.match(await page.evaluate(() => location.search), want, `overview unread: ${from} lands at ${want}`);
+      assert.deepEqual(e, [], `overview unread: ${from}`);
+      await page.close();
+    }
+    await unread.close();
+  } finally {
+    await server.stop();
+    await browser.close();
+  }
+});

@@ -315,7 +315,8 @@ function probRow(connOf, onLink) {
  * onOpen(connectionId) opens a connection's own view (a click on its row) when opens(connectionId) says it may (none: every
  * row); other links navigate. Returns { el, load() (the first read, before the page is ready), start() }.
  */
-export function connectionsOverview(ctx, { onLocal, onOpen = null, opens = null }) {
+// `onData(d)`: each overview read or event, as it comes (the page keeps its list of connections by it)
+export function connectionsOverview(ctx, { onLocal, onOpen = null, opens = null, onData = null }) {
   let data = null, readAt = null, failedAt = null, failErr = null;
   const now = () => ctx.api.now();
 
@@ -408,6 +409,7 @@ export function connectionsOverview(ctx, { onLocal, onOpen = null, opens = null 
         if (!ctx.alive() || !d) return;
         data = d; readAt = now(); failedAt = null; failErr = null;
         paint();
+        onData?.(d);
         first();
       },
       onError: (e) => {

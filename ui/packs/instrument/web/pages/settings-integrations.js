@@ -30,8 +30,10 @@
 // section (#tesla, #teslafi-<id>, #teslamate, #wall-connector, #mqtt, #si-values, ... from the server's `link` and
 // notices' `fix_link`, and other pages) land on the connection's page (resolveLink), on the list when several
 // accounts could be meant (unless it was followed from one connection's row or problem: then its page), or on ?add=
-// when there is none. An admin of some cars, and a non-admin, keep the whole section stack under All settings (read
-// only, and their own cars' matches), with its row of links to each section: the Overview gives them no connection
+// when there is none. The list they land by is the Overview's live data, read again when a connection is added or
+// removed, and before an old link lands when it is more than a few seconds old; when integrations/overview cannot be
+// read it is built from each kind's own reads (connsFromKinds: no states, but every page is reached). An admin of some
+// cars, and a non-admin, keep the whole section stack under All settings (read only, and their own cars' matches), with its row of links to each section: the Overview gives them no connection
 // page of those inputs. (The cars' live stream switches are in each car's CAN Bridge settings, Settings: Cars,
 // #live-stream; the Live feed tab that held them, ?tab=live, and a link to #live-links are sent there.)
 
@@ -55,6 +57,7 @@ import { streamDeckSection } from './stream-deck.js';
 import { wallConnectorSection } from './wall-connector.js';
 import { connectionsOverview, STATUS as CONN_STATUS, reasonText } from './conn-overview.js';
 import { connectionView } from './conn-detail.js';
+import { WC_BASE } from '../shared/wallconnector.js';
 
 export const id = 'settings-integrations';
 export const css = true;
@@ -283,6 +286,13 @@ export async function mount(ctx) {
   if (!ctx.alive()) return;
   // an admin who sees every car: each integration's settings on its connection's page, All settings a short list
   const pages = !!admin && ctx.me?.cars === 'all';
+  // the overview could not be read: the connections from each kind's own reads, so every page is still reached
+  if (pages && !conns) {
+    conns = await connsFromKinds(ctx);
+    if (!ctx.alive()) return;
+  }
+  // when `conns` was last read (Date.now()); 0: stale (a connection was added or removed since)
+  let connsAt = Date.now();
 
   const carList = cars?.items || [];
   // the preview car: the address's, else the preferred car (Main car, else the last opened, else the first
@@ -1174,7 +1184,8 @@ export async function mount(ctx) {
 
   /* ---------- each connection's settings, on its own page (an admin who sees every car) */
   const kindOf = (id) => { const s = String(id || ''); const i = s.indexOf(':'); return i < 0 ? s : s.slice(0, i); };
-  const backFromGone = () => closeConn();
+  // a connection removed or added: the list of connections is read again (old links land by it)
+  const backFromGone = () => { staleConns(); closeConn(); };
   const SETTINGS = pages ? {
     tesla: (id) => teslaSection(ctx, { cars: carList, account: id.slice('tesla:'.length), onGone: backFromGone }),
     teslafi: (id) => teslafiSection(ctx, { cars: carList, account: id.slice('teslafi:'.length), onGone: backFromGone }),
@@ -1191,7 +1202,7 @@ export async function mount(ctx) {
   } : {};
   function addView(kind) {
     const [title, make] = ADD[kind];
-    const sec = make({ onAdded: (id) => openConn(`${kind}:${id}`, { push: false }) });
+    const sec = make({ onAdded: (id) => { staleConns(); openConn(`${kind}:${id}`, { push: false }); } });
     const p = sec.parts;
     const el = h('div', { class: 'cd-wrap cd-wrap--own', dataset: { kind: `add-${kind}` } },
       h('div', { class: 'cd-head' },
@@ -1216,29 +1227,58 @@ export async function mount(ctx) {
     class: 'si-list-row', href: buildUrl('settings-integrations', { query: { conn: c.id } }), dataset: { conn: c.id },
     onclick: (e) => { if (plainClick(e)) { e.preventDefault(); openConn(c.id); } },
   }, h('span', { class: 'co-light', 'aria-hidden': 'true', dataset: { status: c.status } }),
-  h('span', { class: 'si-list-name' }, h('b', null, c.label), h('span', { class: 'faint' }, `${CONN_STATUS[c.status]?.[0] || c.status} · ${reasonText(c)}`)),
+  h('span', { class: 'si-list-name' }, h('b', null, c.label), h('span', { class: 'faint' }, rowWords(c))),
   icon('chev-r', 'ico--sm'));
+  // (a row built from its kind's own read, the overview unread, has no state)
+  const rowWords = (c) => (c.status ? `${CONN_STATUS[c.status]?.[0] || c.status} · ${reasonText(c)}` : 'Its state is on its page');
   const addLink = (kind, label) => h('a', {
     class: 'btn btn--sm', href: buildUrl('settings-integrations', { query: { add: kind } }), dataset: { add: kind },
     onclick: (e) => { if (plainClick(e)) { e.preventDefault(); openAdd(kind); } },
   }, icon('plus', 'ico--sm'), label);
   const listSlot = h('div', { class: 'si-list-rows' });
+  // what the list shows: painted again only when it changes (the Overview's live data comes every few seconds)
+  let listShown = null;
   function paintList() {
     const rows = conns?.connections || [];
-    replace(listSlot, !conns ? note(icon('warn', 'ico--sm'), ' The connections could not be read: the Overview may say more.') : GROUPS.map(([gid, title, ic, pick, addKind, addLabel, what]) => {
-      const mine = rows.filter(pick);
-      return h('div', { class: 'si-list-group', id: gid },
-        h('div', { class: 'si-list-head' }, h('h3', null, icon(ic, 'ico--sm'), title), addKind ? addLink(addKind, addLabel) : null),
-        h('p', { class: 'setting-note' }, what),
-        mine.length ? h('div', { class: 'si-list-items' }, mine.map(listRow)) : h('p', { class: 'faint si-list-none' }, 'None added.'));
-    }));
+    const shown = !conns ? '' : JSON.stringify([!!conns.fallback, conns.unread || [], rows.map((c) => [c.id, c.label, rowWords(c)])]);
+    if (shown === listShown) return;
+    listShown = shown;
+    const unread = (pick) => (conns?.unread || []).some((kind) => pick({ kind }));
+    replace(listSlot, !conns ? note(icon('warn', 'ico--sm'), ' The connections could not be read: the Overview may say more.') : [
+      conns.fallback ? note(icon('warn', 'ico--sm'), ' The connections\' states could not be read (the Overview may say more): each one\'s page still opens, with its state.') : null,
+      ...GROUPS.map(([gid, title, ic, pick, addKind, addLabel, what]) => {
+        const mine = rows.filter(pick);
+        return h('div', { class: 'si-list-group', id: gid },
+          h('div', { class: 'si-list-head' }, h('h3', null, icon(ic, 'ico--sm'), title), addKind ? addLink(addKind, addLabel) : null),
+          h('p', { class: 'setting-note' }, what),
+          mine.length ? h('div', { class: 'si-list-items' }, mine.map(listRow))
+            : h('p', { class: 'faint si-list-none' }, unread(pick) ? 'Could not be read: try again in a moment.' : 'None added.'));
+      })]);
   }
   const listPanel = pages ? panel({ title: 'Integrations', icon: 'settings', id: 'si-list', cls: 'si-list' },
     h('p', { class: 'note' }, 'Each connection\'s settings are on its own page, with its state: open one to change it, test it, pause it or remove it.'), listSlot) : null;
-  async function loadList() {
-    conns = await ctx.api.get('integrations/overview').catch(() => conns);
-    if (ctx.alive()) paintList();
+  // the connections, read again (one read at a time); when the overview cannot be read, from each kind's own reads
+  let connsReading = null;
+  function refreshConns() {
+    if (!pages) return Promise.resolve();
+    connsReading ||= (async () => {
+      let d = await ctx.api.get('integrations/overview').catch((e) => (e?.name === 'AbortError' ? Promise.reject(e) : null));
+      if (!d && ctx.alive()) d = await connsFromKinds(ctx);
+      if (!ctx.alive() || !d) return;
+      conns = d; connsAt = Date.now();
+      paintList();
+    })().catch(() => {}).finally(() => { connsReading = null; });
+    return connsReading;
   }
+  // a connection was added or removed: what was read is stale; read it again now
+  function staleConns() { connsAt = 0; refreshConns(); }
+  // the Overview's live data (the same read, kept up to date): the list and old links follow it
+  function onOverview(d) {
+    if (!pages || !d || connsReading) return;
+    conns = d; connsAt = Date.now();
+    paintList();
+  }
+  function loadList() { return refreshConns(); }
 
   /* ---------- put it together: for admins, the Overview and All settings tabs */
   const stack = pages
@@ -1359,6 +1399,17 @@ export async function mount(ctx) {
   // Old links to a section (the server's `link` and notices' `fix_link`, other pages' links, bookmarks): where each
   // lands for an admin who sees every car. null: a section this page still has as it is (or none).
   const rowsOf = (pred) => (conns?.connections || []).filter(pred);
+  // the old links that land by the list of connections: it is read again first when it is older than a few seconds
+  // (or a read is under way: a connection was just added or removed)
+  const BY_LIST = new Set(['tesla', 'teslafi', 'wall-connector']);
+  const FRESH_MS = 5000;
+  const needsRead = (hash) => pages && BY_LIST.has(hash) && (!!connsReading || Date.now() - connsAt > FRESH_MS);
+  // `then(res)` with where the link lands: at once when the list is fresh, else once it is read again (and only if the
+  // page is still here and the address still carries that link)
+  function whenResolved(hash, then) {
+    if (!needsRead(hash)) { then(resolveLink(hash)); return; }
+    refreshConns().then(() => { if (ctx.alive() && hashNow() === hash) then(resolveLink(hash)); });
+  }
   // `from`: the connection the link was followed from (an Overview row's or problem's), when it is known
   function resolveLink(hash, from = null) {
     if (!pages || !hash) return null;
@@ -1372,6 +1423,8 @@ export async function mount(ctx) {
     const one = (kind, add) => {
       const r = rowsOf((c) => c.kind === kind);
       if (from && r.some((c) => c.id === from)) return { conn: from };
+      // (that kind could not be read either: the list, at its add link, rather than claim there is none)
+      if (!r.length && conns?.unread?.includes(kind)) return { tab: 'details', target: hash };
       return r.length === 1 ? { conn: r[0].id } : r.length ? { tab: 'details', target: hash } : { add };
     };
     switch (hash) {
@@ -1419,11 +1472,14 @@ export async function mount(ctx) {
   }
   if (admin) {
     const onLocal = (hash, from = null) => {
-      const res = resolveLink(hash, from);
-      if (res) { goLink(res); return; }
-      openTab(hash === 'si-overview' ? 'overview' : tabOf(targetOf(hash)) || 'details', { push: true, target: hash });
+      const go = (res) => {
+        if (res) { goLink(res); return; }
+        openTab(hash === 'si-overview' ? 'overview' : tabOf(targetOf(hash)) || 'details', { push: true, target: hash });
+      };
+      if (!needsRead(hash)) { go(resolveLink(hash, from)); return; }
+      refreshConns().then(() => { if (ctx.alive()) go(resolveLink(hash, from)); });
     };
-    overview = connectionsOverview(ctx, { onLocal, onOpen: (id) => openConn(id), opens: viewable });
+    overview = connectionsOverview(ctx, { onLocal, onOpen: (id) => openConn(id), opens: viewable, onData: onOverview });
     overviewPanel = h('div', { class: 'si-tabpanel', id: 'si-overview', role: 'tabpanel', 'aria-labelledby': 'si-tab-overview', tabindex: '-1' }, overview.el);
     const tabBtn = (v, label, ic) => h('button', {
       class: 'seg-btn', type: 'button', role: 'tab', id: `si-tab-${v}`, 'aria-controls': `si-${v}`,
@@ -1473,12 +1529,13 @@ export async function mount(ctx) {
   // page, or its tab, landing on it
   ctx.on(window, 'hashchange', () => {
     const hh = hashNow();
-    const res = resolveLink(hh);
-    if (res) { goLink(res, { push: false }); return; }
-    const el = targetOf(hh);
-    if (!el) return;
-    if (admin) { const t = tabOf(el); if (t && (t !== tab || conn)) { if (conn) showConn(null); showTab(t); } }
-    requestAnimationFrame(() => { if (ctx.alive()) scrollToEl(el); });
+    whenResolved(hh, (res) => {
+      if (res) { goLink(res, { push: false }); return; }
+      const el = targetOf(hh);
+      if (!el) return;
+      if (admin) { const t = tabOf(el); if (t && (t !== tab || conn)) { if (conn) showConn(null); showTab(t); } }
+      requestAnimationFrame(() => { if (ctx.alive()) scrollToEl(el); });
+    });
   });
 
   return {
@@ -1491,9 +1548,37 @@ export async function mount(ctx) {
       showTab(tabOfQuery(query.tab));
       if (query.tab === 'details' && pages) loadList();
       // a link here from another part of this page that carries a section (/settings/integrations#teslafi)
-      const res = !query.conn ? resolveLink(hashNow()) : null;
-      if (res) goLink(res, { push: false });
+      if (!query.conn) whenResolved(hashNow(), (res) => { if (res) goLink(res, { push: false }); });
     },
+  };
+}
+
+// The connections an admin who sees every car has pages for, from each kind's own reads, for when
+// integrations/overview cannot be read: without their states, but every account's, connector's and add page is still
+// reached, and old links still land. The same ids and names as the overview's (crates/web/src/resources/overview.rs);
+// the local TeslaMate and MQTT publishing are always there. `unread`: the kinds whose own read failed too.
+async function connsFromKinds(ctx) {
+  const unread = [];
+  const read = (kind, p) => p.catch((e) => { if (e?.name === 'AbortError') throw e; unread.push(kind); return []; });
+  let ta, fa, wc;
+  try {
+    [ta, fa, wc] = await Promise.all([
+      read('tesla', ctx.api.list('integrations/tesla/accounts').all()),
+      read('teslafi', ctx.api.list('integrations/teslafi/accounts').all()),
+      read('wall_connector', ctx.api.get(WC_BASE).then((d) => d?.items || [])),
+    ]);
+  } catch { return null; }
+  const row = (id, kind, label) => ({ id, kind, label, status: null });
+  return {
+    fallback: true, unread,
+    connections: [
+      ...ta.map((a) => row(`tesla:${a.id}`, 'tesla', a.label || a.id)),
+      ...fa.map((a) => row(`teslafi:${a.id}`, 'teslafi', a.label || a.id)),
+      row('teslamate_mqtt', 'teslamate_mqtt', 'Local TeslaMate (MQTT)'),
+      row('teslamate_db', 'teslamate_db', 'Local TeslaMate (database)'),
+      ...wc.map((w) => row(`wall_connector:${w.id}`, 'wall_connector', `Wall Connector ${w.name || w.id}`)),
+      row('mqtt', 'mqtt', 'MQTT broker'),
+    ],
   };
 }
 
