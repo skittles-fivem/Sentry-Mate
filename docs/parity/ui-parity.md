@@ -50,7 +50,7 @@ Pages are listed with how many of the tab's items each one takes, main page firs
 | Temperatures (`dash.temperatures`) | dashboard | Efficiency and temperatures (20); n/a: separate-app links | 22 | 2 |
 | Mileage (`dash.mileage`) | dashboard | Statistics (3); n/a: separate-app links | 5 | 2 |
 | Home / car overview (`web.cars`) | web-page | Fleet (5); n/a: Tesla account and tokens | 10 | 5 |
-| Car summary card (`web.car-summary`) | web-page | Car overview (41); n/a: polling and sleep control, database internals | 51 | 10 |
+| Car summary card (`web.car-summary`) | web-page | Car overview (40), Software (1); n/a: polling and sleep control, database internals | 51 | 10 |
 | App frame (`web.shell`) | web-page | App frame (20), Settings: Display and units (4), Settings: Server and access (2); n/a: separate-app links, database internals | 30 | 4 |
 | Car logging REST endpoints (`web.api.logging`) | integration | Not applicable: replaced by Car overview 'Why the car is awake' and data age; Timeline per-bus states. The CAN Bridge only listens, so the logger never wakes the car or keeps it awake | 3 | 3 |
 | Charges (`dash.charges`) | dashboard | Charges (42); n/a: separate-app links, database internals | 45 | 3 |
@@ -176,9 +176,9 @@ Not on the CAN bus, and what Sentry Mate does instead:
 **Route:** `/cars/{car}`  
 **Purpose:** What the car is doing now, why it is awake, and the last day at a glance. Merges TeslaMate's live car card and its Overview dashboard.
 
-**Covers items from:** Car summary card (`web.car-summary`, 41), Overview (`dash.overview`, 29), Node-RED integration (`docs.node-red`, 11), Screenshots (`docs.screenshots`, 2), Settings: per-car section (`web.settings.car`, 1).
+**Covers items from:** Car summary card (`web.car-summary`, 40), Overview (`dash.overview`, 29), Node-RED integration (`docs.node-red`, 11), Screenshots (`docs.screenshots`, 2), Settings: per-car section (`web.settings.car`, 1).
 
-**Data:** 39 have, 16 derive, 21 new signal, 8 not on CAN.
+**Data:** 39 have, 16 derive, 21 new signal, 7 not on CAN.
 
 **Filters:** Car (header switcher); Period for the charts (default 24 h).
 
@@ -194,8 +194,8 @@ Not on the CAN bus, and what Sentry Mate does instead:
   Covers: `summary.stat.status`, `summary.state.in_service`, `summary.state.drive_offline`
 - **Why the car is awake.** Plain facts from the car: Sentry mode, keep-climate mode (keep, dog, camp), cabin or battery preconditioning, someone in the car, charging, battery kept warm, a door open, accessory power.
   Covers: `web.settings.car.sleep-blockers`
-- **Status flags.** Each door, trunk, frunk and liftgate by name; Sentry mode and a labelled guess at a Sentry event; plugged in; charge port open; reduced range in the cold. Lock and window state are not on the CAN bus and are left out; a pending software update becomes 'software changed' (see Software).
-  Covers: `summary.flag.preconditioning`, `summary.flag.dog_mode`, `summary.flag.reduced_range`, `summary.flag.driver_present`, `summary.flag.plugged_in`, `summary.flag.service_mode`, `summary.flag.windows_open`, `summary.flag.doors_open`, `summary.flag.sentry_mode`, `summary.flag.sentry_recording`, `summary.flag.lock`, `summary.flag.software_update`
+- **Status flags.** Each door, trunk, frunk and liftgate by name; Sentry mode and a labelled guess at a Sentry event; plugged in; charge port open; reduced range in the cold. Lock and window state are not on the CAN bus and are left out; a pending software update becomes 'software changed', shown on the Software page (not here).
+  Covers: `summary.flag.preconditioning`, `summary.flag.dog_mode`, `summary.flag.reduced_range`, `summary.flag.driver_present`, `summary.flag.plugged_in`, `summary.flag.service_mode`, `summary.flag.windows_open`, `summary.flag.doors_open`, `summary.flag.sentry_mode`, `summary.flag.sentry_recording`, `summary.flag.lock`
 - **Tyres.** All four pressures at all times, with the car's recommended pressure and a warning per tyre.
   Covers: `summary.flag.tire_pressure_warning`
 - **Battery and range.** Battery %, usable % when it differs, the rated range, which is what the car's screen shows unless a Model S or X is set to Typical (Sentry Mate cannot read that setting; that car's person chooses the ideal range), or the ideal range (the person's choice), energy remaining in kWh, range at a full charge (shown in the open, not only on hover), and Sentry Mate's own estimated range with its basis.
@@ -204,7 +204,7 @@ Not on the CAN bus, and what Sentry Mate does instead:
   Covers: `summary.stat.remaining_time`, `summary.stat.expected_finish`, `summary.stat.energy_added`, `summary.stat.charger_power`, `summary.stat.scheduled_charging`, `summary.stat.charge_limit`
 - **Live tiles.** Speed, power, outside and cabin temperature, climate set point, odometer, 12 V battery.
   Covers: `summary.stat.speed`, `summary.stat.outside_temp`, `summary.stat.inside_temp`, `summary.stat.odometer`, `nr.dash.panel.car-status`, `nr.dash.panel.charge-status`, `nr.dash.time-to-full`, `nr.dash.charge-limit`, `nr.dash.battery-level`, `nr.dash.battery-level.bands`, `nr.dash.charging-current`, `nr.dash.charging-power`, `nr.dash.ideal-range`, `nr.dash.est-range`, `nr.dash.last-update`, `overview.stat.battery_level`, `overview.stat.ac_voltage`, `overview.stat.charging_power`, `overview.stat.range`, `overview.stat.odometer`, `overview.link.mileage`, `overview.stat.driver_temp`, `overview.stat.outside_temp`, `overview.stat.inside_temp`
-- **Software.** Last known version with its date and source (imported or typed by the owner), and 'software changed since' when the car's module build ids change.
+- **Software.** Last known version with its date and source (imported or typed by the owner), linking to the Software page, which says when the car's module build ids changed.
   Covers: `summary.stat.version`, `overview.stat.firmware`, `overview.link.updates`
 - **Data age and units.** Every value shows its own time. A line explains the normal delay (about 75 s) and when values are older. Units follow the person's preferences.
   Covers: `summary.data.live_push`, `summary.data.restored_values`, `summary.data.prefs_snapshot`
@@ -844,9 +844,9 @@ New CAN signals to decode:
 **Route:** `/cars/{car}/software  (also fleet versions)`  
 **Purpose:** The car's software history and the version it runs now, honest about what is known. Replaces TeslaMate's Updates dashboard.
 
-**Covers items from:** Updates (`dash.updates`, 14), Screenshots (`docs.screenshots`, 1), Projects using TeslaMate (`docs.projects`, 1).
+**Covers items from:** Updates (`dash.updates`, 14), Screenshots (`docs.screenshots`, 1), Projects using TeslaMate (`docs.projects`, 1), Car summary card (`web.car-summary`, 1).
 
-**Data:** 2 have, 5 derive, 6 new signal, 3 not on CAN.
+**Data:** 2 have, 5 derive, 6 new signal, 4 not on CAN.
 
 **Filters:** Period; Cars.
 
@@ -856,8 +856,8 @@ New CAN signals to decode:
 
 - **Filters.** Shared period; one car or the fleet version list.
   Covers: `updates.filter.time_range`, `updates.filter.car`, `updates.control.refresh`, `updates.section.car_header`
-- **Summary.** Updates in the period, median time between updates, last known version with its date and source, and 'software changed since'.
-  Covers: `projects.telegram-bot`, `updates.stat.count`, `updates.stat.median_gap`
+- **Summary.** Updates in the period, median time between updates, last known version with its date and source, and 'software changed since' (also per car in the versions of every car).
+  Covers: `projects.telegram-bot`, `updates.stat.count`, `updates.stat.median_gap`, `summary.flag.software_update`
 - **Update history.** Per update: start, end and duration (from the car's update status when recorded), time since the previous one, version text (imported or typed by the owner) or 'build changed' with the modules that changed, charges while on it, capacity and range at 100 % while on it. Release notes link only where a version is known and the owner allows outside links.
   Covers: `updates.table`, `updates.table.date`, `updates.table.duration`, `updates.table.since_previous`, `updates.table.version`, `updates.link.release_notes`, `updates.table.charge_count`, `updates.table.avg_range`
 - **Whole page (docs screenshot).** The documentation gallery picture of this TeslaMate page.
@@ -1381,7 +1381,7 @@ Decoding order: (1) seen: Sentry mode, doors and closures, climate state and set
 | Page | Items | have | derive | new signal | not on CAN |
 |---|---:|---:|---:|---:|---:|
 | Fleet | 8 | 2 | 6 | 0 | 0 |
-| Car overview | 84 | 39 | 16 | 21 | 8 |
+| Car overview | 83 | 39 | 16 | 21 | 7 |
 | Timeline | 46 | 20 | 24 | 1 | 1 |
 | Drives | 59 | 15 | 43 | 1 | 0 |
 | Drive detail | 36 | 20 | 12 | 4 | 0 |
@@ -1393,7 +1393,7 @@ Decoding order: (1) seen: Sentry mode, doors and closures, climate state and set
 | Efficiency and temperatures | 43 | 6 | 36 | 1 | 0 |
 | Statistics | 31 | 5 | 26 | 0 | 0 |
 | Travel | 75 | 12 | 63 | 0 | 0 |
-| Software | 16 | 2 | 5 | 6 | 3 |
+| Software | 17 | 2 | 5 | 6 | 4 |
 | Places | 28 | 14 | 14 | 0 | 0 |
 | Settings: Cars | 8 | 2 | 4 | 2 | 0 |
 | Settings: Display and units | 18 | 3 | 15 | 0 | 0 |

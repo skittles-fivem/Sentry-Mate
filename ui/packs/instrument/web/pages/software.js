@@ -300,7 +300,7 @@ export async function mount(ctx) {
     },
     { key: 'named', label: 'Last named version', hidden: true, csv: { label: 'Last named version', value: (r) => r.version || '' } },
     {
-      key: 'changed', label: 'Software changed since',
+      key: 'changed', label: 'Software changed since', cover: 'summary.flag.software_update',
       title: 'The module builds changed after the last known version; the version it runs now has no name yet.',
       render: (r) => (r.build_changed_since != null ? h('span', { class: 'warn' }, formatDateTime(r.build_changed_since, tz, { now: ctx.api.now() })) : h('span', { class: 'faint' }, 'no change since')),
       csv: { label: 'Software changed since (UTC)', value: (r) => iso(r.build_changed_since) },

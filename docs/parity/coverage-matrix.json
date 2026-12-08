@@ -1419,11 +1419,11 @@
   {
    "id": "summary.flag.software_update",
    "tab": "web.car-summary",
-   "page": "car",
-   "section": "Status flags",
+   "page": "software",
+   "section": "Summary",
    "data_status": "not_on_can",
    "inventory": "car-summary",
-   "page_name": "Car overview"
+   "page_name": "Software"
   },
   {
    "id": "summary.flag.tire_pressure_warning",
