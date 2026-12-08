@@ -46,8 +46,12 @@ const AWAKE_WORD = {
 };
 
 const FP_MODULE = { vcfront: 'front body controller', bms: 'battery management', dir: 'rear drive unit', dif: 'front drive unit' };
-// the live inputs that name such an update (the version they reported within a day after it)
-const FP_NAMED = { teslamate_local: 'named from local TeslaMate', teslafi_api: 'named from TeslaFi', tesla_api: 'named from the Tesla API' };
+// the sources that name such an update: a live input (the version it reported within a day after it) or an import
+const FP_NAMED = {
+  teslamate_local: 'named from local TeslaMate', teslafi_api: 'named from TeslaFi', tesla_api: 'named from the Tesla API',
+  // the import sources: an imported update of the same install (TeslaMate's or TeslaFi's update history)
+  teslamate: 'named from TeslaMate\'s update history', teslafi: 'named from TeslaFi\'s history',
+};
 const placeLabel = (p) => p?.place?.name || p?.label || (typeof p?.address === 'string' ? p.address : p?.address?.short) || spotText(p) || null;
 // the place editor for a point: an existing place opens for editing, else a new one starts there
 const placeHref = (p) => (p?.place?.id ? state.buildUrl('places', { query: { place: p.place.id } })

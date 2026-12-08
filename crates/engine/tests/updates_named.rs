@@ -684,13 +684,6 @@ fn the_timeline_shows_the_updates_named_as_the_list_names_them() {
 fn the_firmware_history_keeps_an_imports_row_the_list_leaves_out_for_a_typed_change() {
     rt().block_on(async {
         let k = kit();
-        let history_row = |car: u32, id: String| {
-            let h = tokio::task::block_in_place(|| query::firmware::history(&k.engine, car, None, &Paging::first(100)))
-                .unwrap()
-                .body;
-            let j = serde_json::to_value(&h).unwrap();
-            j["items"].as_array().unwrap().iter().find(|r| r["id"] == id).cloned()
-        };
         for (n, fingerprints) in [(23u8, true), (24, false)] {
             let car = car(&k, n).await;
             version(&k.engine, Input::TeslafiApi, car, at(0, 5), "2026.40.2");
@@ -711,12 +704,114 @@ fn the_firmware_history_keeps_an_imports_row_the_list_leaves_out_for_a_typed_cha
                 (u.items[0].detected_by, u.items[0].version.as_deref(), u.items[0].version_source),
                 (if fingerprints { "fingerprint" } else { "teslafi_api" }, Some("2026.44.25.1"), Some("owner"))
             );
-            let row = history_row(car, format!("version:{}", tm.id))
+            let row = history_row(&k, car, &format!("version:{}", tm.id))
                 .unwrap_or_else(|| panic!("TeslaMate's version row stays in the firmware history (car {n})"));
             assert_eq!(row["version"], "2026.44.25.1", "{row:#}");
             assert_eq!(row["version_source"], "owner", "{row:#}");
             assert_eq!(row["first_seen_ms"], at(0, 29), "{row:#}");
         }
+    });
+}
+
+/// The row `id` of the car's module firmware history, as the page reads it.
+fn history_row(k: &Kit, car: u32, id: &str) -> Option<serde_json::Value> {
+    let h = tokio::task::block_in_place(|| query::firmware::history(&k.engine, car, None, &Paging::first(100)))
+        .unwrap()
+        .body;
+    let j = serde_json::to_value(&h).unwrap();
+    j["items"].as_array().unwrap().iter().find(|r| r["id"] == id).cloned()
+}
+
+/// The other order: TeslaMate's update row of the install starts first, and TeslaFi's change to the same version,
+/// that an owner typed a version on, comes after it (TeslaFi still said the old version once TeslaMate's row began).
+/// The updates list shows one row, the owner's; the module firmware history keeps TeslaMate's row (and the stretch it
+/// says) with the owner's version on it. With the install the fingerprints found, and without.
+#[test]
+fn the_firmware_history_keeps_an_imports_row_begun_before_the_typed_change() {
+    rt().block_on(async {
+        let k = kit();
+        for (n, fingerprints) in [(25u8, true), (26, false)] {
+            let car = car(&k, n).await;
+            let tm = teslamate_row(car, 5, at(0, 29), at(0, 38), "2026.44.25");
+            k.db.upsert::<db::UpdateRow>(car, std::slice::from_ref(&tm)).unwrap();
+            version(&k.engine, Input::TeslafiApi, car, at(0, 5), "2026.40.2");
+            version(&k.engine, Input::TeslafiApi, car, at(0, 33), "2026.40.2");
+            version(&k.engine, Input::TeslafiApi, car, at(0, 41), "2026.44.25");
+            k.engine.idle().await;
+            let fi = stored(&k, car).into_iter().find(|u| u.update.inputs.contains(Input::TeslafiApi)).unwrap();
+            assert!(fi.update.start_ms > tm.update.start_ms, "TeslaFi's change begins after TeslaMate's row: {fi:#?}");
+            tokio::task::block_in_place(|| query::software::set_version(&k.engine, car, fi.id, Some("2026.44.25.1")))
+                .unwrap();
+            if fingerprints {
+                install(&k.engine, car);
+            }
+            k.engine.idle().await;
+            let u = updates(&k.engine, car);
+            assert_eq!(u.items.len(), 1, "one owner row (car {n}): {:#?}", u.items);
+            assert_eq!(
+                (u.items[0].detected_by, u.items[0].version.as_deref(), u.items[0].version_source),
+                (if fingerprints { "fingerprint" } else { "teslafi_api" }, Some("2026.44.25.1"), Some("owner"))
+            );
+            assert_eq!(u.summary.current_version.as_deref(), Some("2026.44.25.1"));
+            let row = history_row(&k, car, &format!("version:{}", tm.id))
+                .unwrap_or_else(|| panic!("TeslaMate's version row stays in the firmware history (car {n})"));
+            assert_eq!(row["version"], "2026.44.25.1", "{row:#}");
+            assert_eq!(row["version_source"], "owner", "{row:#}");
+            assert_eq!(row["first_seen_ms"], at(0, 29), "{row:#}");
+        }
+    });
+}
+
+/// Versions typed before the car's record of them all was kept: one record per update (`<car>/<update id>`) and none
+/// of the car's together. The first read gathers them into that record (leaving out what is not an update's: a first
+/// segment's name, another car's), and the updates are named as before; a later change keeps the gathered ones.
+#[test]
+fn versions_typed_one_record_per_update_are_gathered_on_the_first_read() {
+    rt().block_on(async {
+        const NS: &str = "update-version";
+        let k = kit();
+        let (car, other) = (car(&k, 27).await, car(&k, 28).await);
+        let old = teslamate_row(car, 4, T0, T0 + 9 * MIN, "2026.40.2");
+        let new = teslamate_row(car, 5, at(0, 29), at(0, 38), "2026.44.25");
+        k.db.upsert::<db::UpdateRow>(car, &[old.clone(), new.clone()]).unwrap();
+        k.engine.idle().await;
+        // as an older version kept them
+        let kv = k.db.kv();
+        let typed =
+            |v: &str, at_ms: u64| serde_json::to_vec(&serde_json::json!({ "version": v, "at_ms": at_ms })).unwrap();
+        kv.put(NS, &format!("{car}/{}", old.id), &typed("2026.40.3", T0)).unwrap();
+        kv.put(NS, &format!("{car}/{}", new.id), &typed("2026.44.25.1", T0 + MIN)).unwrap();
+        kv.put(NS, &format!("{car}/first:vcfront"), &typed("2026.36.1", T0)).unwrap();
+        kv.put(NS, &format!("{other}/{}", new.id), &typed("2026.50.9", T0)).unwrap();
+        for c in [car, other] {
+            kv.delete(NS, &format!("{c}/updates")).unwrap();
+        }
+        assert!(kv.get(NS, &format!("{car}/updates")).unwrap().is_none());
+
+        let names = |u: &query::software::Updates| -> Vec<(Option<String>, Option<&'static str>)> {
+            u.items.iter().map(|r| (r.version.clone(), r.version_source)).collect()
+        };
+        let want =
+            vec![(Some("2026.44.25.1".to_string()), Some("owner")), (Some("2026.40.3".to_string()), Some("owner"))];
+        let first = updates(&k.engine, car);
+        assert_eq!(names(&first), want, "{:#?}", first.items);
+        // gathered into the car's record: the updates' own, nothing else
+        let all: std::collections::BTreeMap<u64, serde_json::Value> =
+            serde_json::from_slice(&kv.get(NS, &format!("{car}/updates")).unwrap().expect("the car's record")).unwrap();
+        assert_eq!(all.keys().copied().collect::<Vec<u64>>(), [old.id, new.id]);
+        assert_eq!(all[&old.id]["version"], "2026.40.3");
+        assert_eq!(all[&new.id]["version"], "2026.44.25.1");
+        // read from that record from now on: the same names
+        let again = updates(&k.engine, car);
+        assert_eq!(names(&again), want);
+        // a change after keeps the gathered ones
+        tokio::task::block_in_place(|| query::software::set_version(&k.engine, car, new.id, Some("2026.44.25.2")))
+            .unwrap();
+        let after = updates(&k.engine, car);
+        assert_eq!(
+            names(&after),
+            [(Some("2026.44.25.2".to_string()), Some("owner")), (Some("2026.40.3".to_string()), Some("owner"))]
+        );
     });
 }
 
