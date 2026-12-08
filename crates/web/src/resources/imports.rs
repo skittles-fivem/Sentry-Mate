@@ -2197,6 +2197,7 @@ async fn assign_hold(
     let all = imports(&app)?;
     let (e2, h2, v2) = (e.clone(), hold.clone(), v.clone());
     let (lot, mv) = with_jobs(&app, move |app, all| {
+        let _one = hold_changes();
         let db = e2.db();
         let h = engine::rehome::held(db, &h2)
             .map_err(|x| ApiError::server(x.to_string()))?
@@ -2204,6 +2205,9 @@ async fn assign_hold(
             .ok_or_else(|| ApiError::not_found("no_such_hold"))?;
         if h.status == "assigned" {
             return Err(ApiError::conflict("already_assigned", "These rows went to a car already."));
+        }
+        if !matches!(word.as_str(), "ignore" | "wait") {
+            none_hidden(app, &e2, &v2, std::slice::from_ref(&h2))?;
         }
         let mv = match (word.as_str(), to) {
             ("ignore" | "wait", _) => {
@@ -2270,13 +2274,42 @@ async fn assign_hold(
 /// Most lots one bulk change takes.
 const MOST_LOTS: usize = 1000;
 
+/// One change of lots at a time (one lot or many): what a request checks (a lot not given a car yet, the car it
+/// fits) holds until its moves are done, so two admins or two tabs never give one lot twice.
+static HOLD_CHANGES: Mutex<()> = Mutex::new(());
+
+fn hold_changes() -> std::sync::MutexGuard<'static, ()> {
+    HOLD_CHANGES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `403 not_allowed` when an admin of some cars would put on a car rows whose odometer fits only a car it does not
+/// see (the list suggests no car for them to it): those rows are that car's, not its to take. No car is named.
+fn none_hidden(app: &AppState, e: &Engine, v: &crate::ctx::Viewer, ids: &[String]) -> ApiResult<()> {
+    if v.sees_every_car() {
+        return Ok(());
+    }
+    let fits = engine::rehome::suggest_cars(e, &|_| true).map_err(|x| ApiError::server(x.to_string()))?;
+    if ids.iter().any(|id| fits.get(id).is_some_and(|&c| !v.sees_existing(app, c))) {
+        return Err(ApiError::new(
+            403,
+            "not_allowed",
+            "The odometer of some of these rows fits a car this account does not see. An admin of every car can give \
+             them a car.",
+        ));
+    }
+    Ok(())
+}
+
 /// `POST /import-holds` `{ holds: [hold], match: car | "new" | "ignore" | "wait", suggested?: bool }`: [`assign_hold`]
 /// for many lots at once. The checks are all or none (a lot that is not there, or went to a car already, stops it
 /// before anything changes); with `suggested: true`, so is a lot whose rows do not now fit `match` alone (`409
 /// not_suggested`, the fit weighed again as `GET /import-holds` weighs it, naming no car). One car takes them all (one
-/// new car, named as the first lot's rows are, with `new`), rebuilt once; one audit entry tells the count. A lot that
-/// fails while the rows move stops the rest: those moved are kept, told in the audit log and on their imports, their
-/// car rebuilt, and the answer is `500 partly_moved` with `count` (no rollback: the store has no transaction).
+/// new car, named as the first lot's rows are, with `new`), rebuilt once; one audit entry tells the count. An admin
+/// of some cars gets `403 not_allowed` for rows whose odometer fits only a car it does not see. A lot that fails while
+/// the rows move stops the rest: those moved are kept, told in the audit log and on their imports, the car rebuilt
+/// (the lot that failed may have put some of its rows on it: given that car again they are not doubled), and the
+/// answer is `500 partly_moved` with `count` (no rollback: the store has no transaction). Only for `ignore` and
+/// `wait`, one write a lot, does a first lot that fails change nothing (`500 server_error`).
 async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> ApiResult<Json<Value>> {
     body.only(&["holds", "match", "suggested"])?;
     let ids: Vec<String> = match body.get("holds") {
@@ -2308,6 +2341,8 @@ async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBo
     let word2 = word.clone();
     let v2 = v.clone();
     let (lots, mv, total, failed) = with_jobs(&app, move |app, all| {
+        // the checks below hold until the last move is done
+        let _one = hold_changes();
         let db = e2.db();
         let mut lots = Vec::with_capacity(ids.len());
         for id in &ids {
@@ -2330,6 +2365,9 @@ async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBo
                     "The odometer of some of these rows no longer fits that car alone. Load the list again.",
                 ));
             }
+        }
+        if !matches!(word2.as_str(), "ignore" | "wait") {
+            none_hidden(app, &e2, &v2, &ids)?;
         }
         let mut total = engine::rehome::Moved::default();
         let mut moves = Vec::new();
@@ -2372,8 +2410,9 @@ async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBo
                 total.add(&h.held);
             }
         }
+        // a lot that failed may have put some of its rows on the car before it stopped: rebuilt too
         if let Some(c) = car
-            && done > 0
+            && (done > 0 || failed.is_some())
             && let Err(x) = e2.rebuild_because(
                 engine::Scope::car(c),
                 engine::jobs::What::WHOLE,
@@ -2417,18 +2456,32 @@ async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBo
     })
     .await?;
     drop(all);
-    // the first lot failed: nothing changed, the error alone
-    if failed == Some(0) {
+    // ignore or wait whose first lot failed: one write a lot, so nothing changed, the error alone. With a car, a first
+    // lot that failed may have put some rows on it (and `new` made the car): told below as any other failure.
+    if failed == Some(0) && mv.is_none() {
         return Err(ApiError::server("import-holds: the first lot failed; nothing changed"));
     }
     let n = lots.len();
     let lots_said = format!("{n} lot{}", if n == 1 { "" } else { "s" });
     let what = total.words();
+    let made = word == "new";
+    let mut to_name = String::new();
     match &mv {
         Some(m) => {
             let to = m.to_car.and_then(|c| e.db().car(c).ok().flatten()).map_or_else(|| "a car".into(), |c| c.name);
-            let said = format!("Gave {what} in {lots_said} that waited for a car to {to}.");
+            let new = if made { " (a new car, made for them)" } else { "" };
+            let mut said = if n > 0 {
+                format!("Gave {what} in {lots_said} that waited for a car to {to}{new}.")
+            } else {
+                format!("Gave no lot that waited for a car to {to}{new}: the first failed.")
+            };
+            if failed.is_some() {
+                said.push_str(&format!(
+                    " The lot it stopped at may have put some of its rows on {to}; given {to} again, they are not doubled."
+                ));
+            }
             v.audit(&app, "import-rows-moved", None, &said).await?;
+            to_name = to;
         }
         None => {
             let said = if word == "ignore" {
@@ -2442,10 +2495,23 @@ async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBo
         }
     }
     if failed.is_some() {
-        let message = format!(
-            "The server had a problem part way: {lots_said} of these were done and are kept; the rest are as they were. \
-             Load the list again and try the rest."
-        );
+        let message = if mv.is_none() {
+            format!(
+                "The server had a problem part way: {lots_said} of these were done and are kept; the rest are as they \
+                 were. Load the list again and try the rest."
+            )
+        } else {
+            let new = if made { format!(" A new car, {to_name}, was made for them.") } else { String::new() };
+            let done = if n > 0 {
+                format!("{lots_said} of these went to {to_name} and stay there")
+            } else {
+                "no lot went".into()
+            };
+            format!(
+                "The server had a problem part way: {done}.{new} The lot it stopped at may have put some of its rows on \
+                 {to_name}; given {to_name} again, they are not doubled. Load the list again and give the rest."
+            )
+        };
         return Err(ApiError::new(500, "partly_moved", message).with("count", n));
     }
     let mv = mv.as_ref().map(|m| move_view(&e, m, "assigned"));

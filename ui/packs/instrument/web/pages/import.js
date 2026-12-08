@@ -33,7 +33,7 @@ import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
 import { confirmDialog } from '../core/dialog.js';
 import { dateTime, date, time, dur, num, agoEl, DASH } from '../core/fmt.js';
-import { moveSummary, waiting, holdWhy, HOLD_ACTIONS, holdSaid, holdGroups, holdRuns, suggestedByCar, lotTotals, chunks, groupSaid, counted as nOf } from '../shared/rehome.js';
+import { moveSummary, waiting, HOLD_ACTIONS, holdSaid, holdGroups, holdRuns, suggestedByCar, lotTotals, chunks, groupSaid, counted as nOf } from '../shared/rehome.js';
 import { downloadCsv, csvFilename } from '../shared/csv.js';
 import { srcMark } from '../core/source.js';
 import { follow } from '../shared/live.js';
@@ -280,7 +280,7 @@ export async function mount(ctx) {
     return;
   }
 
-  const S = { jobs: [], cars: [], job: null, match: [], matchErr: null, overlaps: [], holds: [], holdPick: new Map(), groupPick: new Map(), holdsShown: LINES_SHOWN, allPick: null };
+  const S = { jobs: [], cars: [], job: null, match: [], matchErr: null, overlaps: [], holds: [], holdPick: new Map(), groupPick: new Map(), holdsShown: LINES_SHOWN, allPick: null, sending: false };
   // files: the chosen File of each job file (by its index) still to send; sent: each file's offset while sending
   const up = { files: new Map(), sent: new Map(), active: false, paused: false, stop: false, failed: [], startedAt: 0, sentAt0: 0 };
 
@@ -1146,8 +1146,14 @@ export async function mount(ctx) {
 
   /* ---------------------------------------------------------------- rows that need a car */
   const holdErr = h('p', { class: 'form-error im-err', hidden: true, role: 'alert' });
+  // a lot's own choice: the one picked, else the car its odometer fits (while it waits), else left aside as it is
+  const lotFits = (x) => (x.status === 'waiting' && x.suggest?.car && visibleCar(x.suggest.car) ? x.suggest.car : null);
+  const lotPick = (x) => S.holdPick.get(x.hold) || lotFits(x) || (x.status === 'ignored' ? 'ignore' : '');
   async function giveCar(x) {
-    const want = S.holdPick.get(x.hold) || 'wait';
+    const want = lotPick(x) || 'wait';
+    if (S.sending) return;
+    S.sending = true;
+    paintHolds();
     holdErr.hidden = true;
     try {
       const out = await ctx.api.post(`import-holds/${enc(x.hold)}`, { match: want });
@@ -1161,8 +1167,10 @@ export async function mount(ctx) {
     } catch (e) {
       if (!ctx.alive()) return;
       replace(holdErr, icon('warn', 'ico--sm'), errorWords(e).text); holdErr.hidden = false;
+    } finally {
+      S.sending = false;
     }
-    paintAll();
+    if (ctx.alive()) paintAll();
   }
   // a lot's rows, one per line, inside its group (each still given its own car here, if need be)
   const lotColumns = [
@@ -1171,12 +1179,14 @@ export async function mount(ctx) {
     { key: 'rows', label: 'What', num: true, sort: true, render: (x) => h('span', { class: 'cell-text' }, `${num(x.rows)} rows`, h('span', { class: 'sub' }, x.odometer_km ? `${format(x.odometer_km[0], 'odometer')} to ${format(x.odometer_km[1], 'odometer')}` : `${nOf(x.drives, 'drive', num)}, ${nOf(x.charges, 'charge', num)}`)),
       csv: { label: 'Rows', value: (x) => x.rows } },
     { key: 'go', label: 'Goes to', cls: 'im-wide', csv: { label: 'State', value: (x) => x.status }, render: (x) => {
-      const cur = S.holdPick.get(x.hold) || (x.status === 'ignored' ? 'ignore' : '');
+      // the car its odometer fits is chosen already and says so; nothing moves before Apply
+      const cur = lotPick(x);
+      const fits = lotFits(x);
       const sel = h('select', { class: 'input select im-select', 'aria-label': `Where the rows${x.name ? ` named ${x.name}` : ''} of ${date(x.first_ms, tz)} go`, onchange: (e) => { S.holdPick.set(x.hold, e.target.value); } },
         h('option', { value: '', selected: !cur, disabled: true }, x.status === 'ignored' ? 'Left aside: choose a car' : 'Choose a car'),
-        S.cars.map((c) => h('option', { value: c.id, selected: cur === c.id }, c.name)),
+        S.cars.map((c) => h('option', { value: c.id, selected: cur === c.id }, c.id === fits ? `${c.name} (odometer fits)` : c.name)),
         HOLD_ACTIONS.map(([v, l]) => h('option', { value: v, selected: cur === v }, v === 'new' && x.name ? `A new car named ${x.name}` : l)));
-      return h('span', { class: 'row im-goes' }, sel, h('button', { class: 'btn btn--sm', type: 'button', onclick: () => giveCar(x) }, 'Apply'));
+      return h('span', { class: 'row im-goes' }, sel, h('button', { class: 'btn btn--sm', type: 'button', disabled: S.sending, onclick: () => giveCar(x) }, 'Apply'));
     } },
   ];
   const lotTables = new Map();
@@ -1194,17 +1204,18 @@ export async function mount(ctx) {
   }
 
   // many lots at once: POST /import-holds, at most 1,000 lots a request (one audit entry each), the lots read again
-  // after each. The first failure stops the rest; the requests before it stay done. Gives the answers and the error.
+  // after each. The first failed request stops the rest; the requests before it stay done. Gives the answers and the
+  // error of the request that failed (a list not read again between requests is no failure: the next one goes).
   async function sendLots(ids, match, extra = {}) {
     const outs = [];
-    try {
-      for (const part of chunks(ids, MOST_LOTS)) {
+    for (const part of chunks(ids, MOST_LOTS)) {
+      try {
         outs.push(await ctx.api.post('import-holds', { holds: part, match, ...extra }));
-        if (!ctx.alive()) return { outs, err: null };
-        if (ids.length > MOST_LOTS) await loadHolds();
+      } catch (err) {
+        return { outs, err };
       }
-    } catch (err) {
-      return { outs, err };
+      if (!ctx.alive()) return { outs, err: null };
+      if (ids.length > MOST_LOTS) await loadHolds().catch(() => {});
     }
     return { outs, err: null };
   }
@@ -1214,12 +1225,13 @@ export async function mount(ctx) {
     return { count: outs.reduce((a, o) => a + (o?.count || 0), 0), holds: outs.flatMap((o) => o?.holds || []),
       move: moved.length ? { ...moved[0].move, rows: moved.reduce((a, o) => a + (o.move.rows || 0), 0) } : null };
   }
-  // after lots were sent: the lots, the imports and (when rows moved) the cars read again; the flash and any error
+  // after lots were sent: the lots, the imports and (when rows moved, or may have) the cars read again; the flash and
+  // any error. A request that stopped part way (`partly_moved`) says itself what it gave: its words are shown.
   async function sent(results, err) {
     const outs = results.flatMap((r) => r.outs);
     for (const o of outs) for (const x of o?.holds || []) S.holdPick.delete(x.hold);
     await Promise.all([loadHolds(), loadJobs()]).catch(() => {});
-    if (outs.some((o) => o?.move)) S.cars = await ctx.api.list('cars', { limit: 500 }).all({ max: 10000 }).catch(() => S.cars);
+    if (outs.some((o) => o?.move) || err?.code === 'partly_moved') S.cars = await ctx.api.list('cars', { limit: 500 }).all({ max: 10000 }).catch(() => S.cars);
     if (!ctx.alive()) return;
     pick();
     const said = results.filter((r) => r.outs.length).map((r) => groupSaid(joined(r.outs), carName, num));
@@ -1229,66 +1241,96 @@ export async function mount(ctx) {
       const n = joined(outs).count;
       const words = err?.code === 'not_suggested'
         ? 'The odometer of some of these rows no longer fits that car alone, so none of them was given it. The list is read again: check the suggestions and apply them again.'
-        : errorWords(err).text;
-      replace(holdErr, icon('warn', 'ico--sm'), n ? `${nOf(n, 'lot', num)} given before this: ` : '', words);
+        : err?.code === 'partly_moved' && err.message ? err.message : errorWords(err).text;
+      replace(holdErr, icon('warn', 'ico--sm'), n ? `${nOf(n, 'lot', num)} given in the requests before: ` : '', words);
     }
+  }
+  // one send at a time: while lots are sent, every Apply and both bulk buttons are drawn turned off
+  async function sending(fn) {
+    if (S.sending) return;
+    S.sending = true;
+    holdErr.hidden = true;
+    paintHolds();
+    try {
+      await fn();
+    } finally {
+      S.sending = false;
+    }
+    if (ctx.alive()) paintAll();
   }
 
   // the whole line at once: one request (POST /import-holds) for up to 1,000 lots, one audit entry with the count
   const groupOpen = new Set();
-  async function giveGroup(g, want, btn) {
+  async function giveGroup(g, want) {
     if (!want) return;
-    holdErr.hidden = true;
-    btn.disabled = true;
-    const r = await sendLots(g.lots.map((x) => x.hold), want);
-    if (!ctx.alive()) return;
-    if (r.outs.length) S.groupPick.delete(g.key);
-    await sent([r], r.err);
-    if (!ctx.alive()) return;
-    btn.disabled = false;
-    paintAll();
+    await sending(async () => {
+      const r = await sendLots(g.lots.map((x) => x.hold), want);
+      if (!ctx.alive()) return;
+      if (r.outs.length) S.groupPick.delete(g.key);
+      await sent([r], r.err);
+    });
   }
 
   // every line at once: only prepared here; each action asks first and says what it gives where
   const visibleCar = (c) => S.cars.some((x) => x.id === c);
   const odoWords = (o) => (o ? `${format(o[0], 'odometer')} to ${format(o[1], 'odometer')}` : null);
   const spanWords = (t) => [nOf(t.lots.length, 'lot', num), `${num(t.rows)} rows`, t.first_ms != null ? `${date(t.first_ms, tz)} to ${date(t.last_ms, tz)}` : null, odoWords(t.odometer_km)].filter(Boolean).join(' · ');
-  async function applySuggestions(btn) {
+  // lots an older pass moved off a car for their odometer, as a confirm says them: by that car, whether they go back
+  // to it (`to`: the car they go to, else each lot's suggested car) and whether their odometer fits it now
+  function offNotes(lots, to = null) {
+    const by = new Map();
+    for (const x of lots) {
+      // (a lot with no odometer reading, a charge alone say, is not said to read anything)
+      if (x.why !== 'odometer' || !x.from_car || !x.odometer_km) continue;
+      const back = (to ?? x.suggest?.car) === x.from_car;
+      const k = !back ? 'off' : x.suggest?.car === x.from_car ? 'fits' : 'back';
+      const t = by.get(x.from_car) || { fits: 0, back: 0, off: 0 };
+      t[k]++;
+      by.set(x.from_car, t);
+    }
+    const one = (n, a, b) => (n === 1 ? a : b);
+    const out = [];
+    for (const [c, t] of by) {
+      const name = carName(c);
+      if (t.fits) out.push(`${nOf(t.fits, 'lot', num)} ${one(t.fits, 'goes', 'go')} back to ${name}, which ${one(t.fits, 'it was', 'they were')} moved off once for ${one(t.fits, 'its', 'their')} odometer: it fits ${name}'s own drives now.`);
+      if (t.back) out.push(`${nOf(t.back, 'lot', num)} ${one(t.back, 'goes', 'go')} back to ${name}, which ${one(t.back, 'it was', 'they were')} moved off because ${one(t.back, 'its', 'their')} odometer reads above ${name}'s own later drives: given back, it reads above them again.`);
+      if (t.off) out.push(`${nOf(t.off, 'lot', num)} ${one(t.off, 'was', 'were')} moved off ${name} because ${one(t.off, 'its', 'their')} odometer reads above ${name}'s own later drives.`);
+    }
+    return out.map((s) => h('p', null, s));
+  }
+  const FOR_GOOD = 'A lot given a car stays on it: it can\'t be given another car here afterwards.';
+  async function applySuggestions() {
     const by = suggestedByCar(S.holds, visibleCar);
-    if (!by.length) return;
+    if (!by.length || S.sending) return;
     const n = by.reduce((a, s) => a + s.lots.length, 0);
     const body = [
-      h('p', null, `Each lot goes to the car its odometer fits, as listed now: ${nOf(n, 'lot', num)} in all. Lots left aside and lots no car fits stay as they are.`),
+      h('p', null, `Each lot goes to the car its odometer fits, as listed now: ${nOf(n, 'lot', num)} in all. Lots left aside and lots with no car suggested stay as they are.`),
       h('ul', { class: 'im-confirm-list' }, by.map((s) => h('li', null, h('b', null, carName(s.car)), `: ${spanWords(s)}`))),
-      h('p', { class: 'setting-note' }, 'The server weighs every lot again first: if one no longer fits its car alone, that car gets none of them.'),
+      ...offNotes(by.flatMap((s) => s.lots)),
+      h('p', { class: 'setting-note' }, `The server weighs every lot again first: if one no longer fits its car alone, that car gets none of them. ${FOR_GOOD}`),
     ];
     const ok = await confirmDialog(body, { title: 'Apply every suggestion?', ok: `Give ${nOf(n, 'lot', num)}` });
     if (!ok || !ctx.alive()) return;
-    holdErr.hidden = true;
-    btn.disabled = true;
-    const results = [];
-    let err = null;
-    for (const s of by) {
-      const r = await sendLots(s.lots.map((x) => x.hold), s.car, { suggested: true });
-      results.push(r);
-      if (!ctx.alive()) return;
-      if (r.err) { err = r.err; break; }
-    }
-    await sent(results, err);
-    if (!ctx.alive()) return;
-    btn.disabled = false;
-    paintAll();
+    await sending(async () => {
+      const results = [];
+      let err = null;
+      for (const s of by) {
+        const r = await sendLots(s.lots.map((x) => x.hold), s.car, { suggested: true });
+        results.push(r);
+        if (!ctx.alive()) return;
+        if (r.err) { err = r.err; break; }
+      }
+      await sent(results, err);
+    });
   }
-  async function giveAll(car, btn) {
-    if (!car || !visibleCar(car)) return;
+  async function giveAll(car) {
+    if (!car || !visibleCar(car) || S.sending) return;
     const all = waiting(S.holds);
     const waits = all.filter((x) => x.status === 'waiting');
     const aside = all.filter((x) => x.status !== 'waiting');
     const sum = lotTotals(waits);
     const other = waits.filter((x) => x.suggest?.car && x.suggest.car !== car).length;
     const none = waits.filter((x) => !x.suggest?.car).length;
-    const off = new Map();
-    for (const x of waits) if (x.why === 'odometer' && x.from_car) off.set(x.from_car, (off.get(x.from_car) || 0) + 1);
     const box = aside.length ? h('input', { type: 'checkbox', class: 'check' }) : null;
     const most = waits.length + aside.length;
     const body = [
@@ -1298,34 +1340,35 @@ export async function mount(ctx) {
             sum.first_ms != null ? `${date(sum.first_ms, tz)} to ${date(sum.last_ms, tz)}` : null, odoWords(sum.odometer_km) && `odometer ${odoWords(sum.odometer_km)}`].filter(Boolean).join(' · '), '.')
         : h('p', null, 'No lot waits now.'),
       other || none ? h('p', null, [other ? `${nOf(other, 'lot', num)} of them ${other === 1 ? 'fits' : 'fit'} another car by ${other === 1 ? 'its' : 'their'} odometer` : null,
-        none ? `${nOf(none, 'lot', num)} ${none === 1 ? 'fits' : 'fit'} no car for sure` : null].filter(Boolean).join('; ') + '. They go too.') : null,
-      [...off].map(([c, k]) => h('p', null, `${nOf(k, 'lot', num)} ${k === 1 ? 'was' : 'were'} moved off ${carName(c)} because ${k === 1 ? 'its' : 'their'} odometer reads above ${carName(c)}'s own later drives${c === car ? '; given back, that odometer reads above those drives again' : ''}.`)),
+        none ? `${nOf(none, 'lot', num)} ${none === 1 ? 'has' : 'have'} no car suggested` : null].filter(Boolean).join('; ') + '. They go too.') : null,
+      ...offNotes(waits, car),
       box ? h('label', { class: 'row im-confirm-aside' }, box, `Also give the ${nOf(aside.length, 'lot', num)} left aside`) : null,
       most > MOST_LOTS ? h('p', { class: 'setting-note' }, `More than ${num(MOST_LOTS)} lots go in requests of ${num(MOST_LOTS)}, one after the other: each is its own entry in the audit log, and if one fails, those sent before it stay given.`) : null,
-      h('p', { class: 'setting-note' }, 'Each lot can be given another car later, one by one.'),
+      h('p', { class: 'setting-note' }, `${FOR_GOOD} Check the car before you go on.`),
     ];
     const ok = await confirmDialog(body, { title: `Give every waiting lot to ${carName(car)}?`, ok: 'Give all' });
     if (!ok || !ctx.alive()) return;
     const ids = waits.concat(box?.checked ? aside : []).map((x) => x.hold);
     if (!ids.length) { flash('Nothing was given: no lot waits, and those left aside were not ticked.', { kind: 'info' }); return; }
-    holdErr.hidden = true;
-    btn.disabled = true;
-    const r = await sendLots(ids, car);
-    if (!ctx.alive()) return;
-    await sent([r], r.err);
-    if (!ctx.alive()) return;
-    btn.disabled = false;
-    paintAll();
+    await sending(async () => {
+      const r = await sendLots(ids, car);
+      if (!ctx.alive()) return;
+      await sent([r], r.err);
+    });
   }
   const bulkBar = h('div', { class: 'im-bulk', role: 'group', 'aria-label': 'Every line at once' });
   function paintBulk(lines) {
     const by = suggestedByCar(S.holds, visibleCar);
     const lots = by.reduce((a, s) => a + s.lots.length, 0);
     const ids = new Set(by.flatMap((s) => s.lots.map((x) => x.hold)));
-    const sugLines = lines.filter((l) => l.lots.some((x) => ids.has(x.hold))).length;
+    const sugIn = lines.map((l) => l.lots.filter((x) => ids.has(x.hold)).length);
+    const sugLines = sugIn.filter((k) => k > 0).length;
+    // worth a button when it does what no one line's Apply does: lines of two or more, or a line only some lots of
+    // which fit (a run of the owner's one car, say: its Apply would give them all)
+    const partly = sugIn.some((k, i) => k > 0 && k < lines[i].lots.length);
     const parts = [];
-    if (sugLines >= 2) {
-      parts.push(h('button', { class: 'btn btn--sm', type: 'button', 'data-fk': 'bulk:suggest', onclick: (e) => applySuggestions(e.currentTarget) },
+    if (sugLines >= 2 || partly) {
+      parts.push(h('button', { class: 'btn btn--sm', type: 'button', 'data-fk': 'bulk:suggest', disabled: S.sending, onclick: () => applySuggestions() },
         icon('check', 'ico--sm'), `Apply every suggestion (${nOf(lots, 'lot', num)} in ${nOf(sugLines, 'line', num)})`));
     }
     const all = waiting(S.holds);
@@ -1333,12 +1376,12 @@ export async function mount(ctx) {
       const waits = all.filter((x) => x.status === 'waiting').length;
       // chosen already only when there is one car to choose
       const cur = S.allPick && visibleCar(S.allPick) ? S.allPick : S.cars.length === 1 ? S.cars[0].id : '';
-      const give = h('button', { class: 'btn btn--sm', type: 'button', 'data-fk': 'bulk:give', disabled: !cur }, 'Give all');
+      const give = h('button', { class: 'btn btn--sm btn--primary', type: 'button', 'data-fk': 'bulk:give', disabled: S.sending || !cur }, 'Give all');
       const sel = h('select', { class: 'input select im-select', 'data-fk': 'bulk:car', 'aria-label': 'The car to give every waiting lot',
-        onchange: (e) => { S.allPick = e.target.value; give.disabled = !e.target.value; } },
+        onchange: (e) => { S.allPick = e.target.value; give.disabled = S.sending || !e.target.value; } },
         h('option', { value: '', selected: !cur, disabled: true }, 'Choose a car'),
         S.cars.map((c) => h('option', { value: c.id, selected: cur === c.id }, c.name)));
-      give.onclick = () => giveAll(sel.value, give);
+      give.onclick = () => giveAll(sel.value);
       parts.push(h('span', { class: 'row im-bulk-all' }, h('span', { class: 'im-bulk-label' }, `Give every waiting lot (${num(waits)}) to`), sel, give));
     }
     replace(bulkBar, parts);
@@ -1359,13 +1402,13 @@ export async function mount(ctx) {
       const [c] = cars;
       return [c, g.lots.filter((x) => x.suggest?.car === c).length];
     })() : null;
-    const apply = h('button', { class: 'btn btn--sm btn--primary', type: 'button', 'data-fk': `apply:${g.key}`, disabled: !cur }, 'Apply');
+    const apply = h('button', { class: 'btn btn--sm btn--primary', type: 'button', 'data-fk': `apply:${g.key}`, disabled: S.sending || !cur }, 'Apply');
     const sel = h('select', { class: 'input select im-select', 'data-fk': `sel:${g.key}`, 'aria-label': `Where all ${num(n)} lots of ${jobName(g.import) || off || 'this import'} go`,
-      onchange: (e) => { S.groupPick.set(g.key, e.target.value); apply.disabled = !e.target.value; } },
+      onchange: (e) => { S.groupPick.set(g.key, e.target.value); apply.disabled = S.sending || !e.target.value; } },
       h('option', { value: '', selected: !cur, disabled: true }, 'Assign all to…'),
       S.cars.map((c) => h('option', { value: c.id, selected: cur === c.id }, c.id === fits ? `${c.name} (odometer fits)` : c.name)),
       HOLD_ACTIONS.map(([v, l]) => h('option', { value: v, selected: cur === v }, v === 'new' ? (g.name ? `A new car named ${g.name}` : 'One new car') : v === 'ignore' ? 'Leave all aside (kept)' : l)));
-    apply.onclick = () => giveGroup(g, sel.value, apply);
+    apply.onclick = () => giveGroup(g, sel.value);
     const open = groupOpen.has(g.key);
     const body = h('div', { class: 'im-grp-body', hidden: !open });
     const toggle = h('button', { class: 'im-grp-toggle', type: 'button', 'data-fk': `toggle:${g.key}`, 'aria-expanded': String(open), title: open ? 'Hide the rows one by one' : 'Show the rows one by one',
@@ -1373,18 +1416,18 @@ export async function mount(ctx) {
     icon(open ? 'chev-d' : 'chev-r', 'ico--sm'),
     h('span', { class: 'im-grp-main' },
       h('b', { class: ['im-name', g.import && 'mono'] }, jobName(g.import) || off),
-      h('span', { class: 'im-grp-sub' }, (g.run
-        // a run: its lots first (it stands for many lines)
-        ? [`${num(n)} lots`, g.first_ms != null ? `${date(g.first_ms, tz)} to ${date(g.last_ms, tz)}` : null, `${num(g.rows)} rows`]
-        : [what, g.first_ms != null ? `${date(g.first_ms, tz)} to ${date(g.last_ms, tz)}` : null, `${num(n)} ${n === 1 ? 'lot' : 'lots'}`, `${num(g.rows)} rows`])
-        .concat([odoWords(g.odometer_km), g.ignored ? `${num(g.ignored)} left aside` : null]).filter(Boolean).join(' · '))));
+      // every line in one order: name, dates, lots, rows, odometer
+      h('span', { class: 'im-grp-sub' }, [what, g.first_ms != null ? `${date(g.first_ms, tz)} to ${date(g.last_ms, tz)}` : null, nOf(n, 'lot', num), `${num(g.rows)} rows`,
+        odoWords(g.odometer_km), g.ignored ? `${num(g.ignored)} left aside` : null].filter(Boolean).join(' · '))));
     if (open) { const t = lotTable(g.key); t.setRows(g.lots); body.append(t.el); }
     return h('li', { class: ['im-grp', g.run && 'im-grp--run', open && 'is-open'], 'data-key': g.key },
       h('div', { class: 'im-grp-head' }, toggle,
         fits ? h('span', { class: 'tag tag--live im-fits' }, icon('check', 'ico--sm'), `Odometer fits ${carName(fits)}`) : null,
-        part ? h('span', { class: 'tag im-fits im-fits--part' }, `${num(part[1])} of ${num(n)} fit ${carName(part[0])}`) : null,
-        fits ? tip(`Their odometer readings carry on from ${carName(fits)}'s own: its readings before these rows are no higher, after them no lower, and no drive of its own falls in their time. Nothing moves until you press Apply.`, `why ${carName(fits)} fits`) : null,
-        g.run ? tip(`Lots of rows moved off ${carName(g.from_car)} one after another, each starting after the one before ended, with an odometer that carries on: shown as one line. ${holdWhy(g)} Open the line to give each lot its own car.`, 'lots in one line') : null,
+        part ? h('span', { class: 'tag tag--plain im-fits' }, `${num(part[1])} of ${num(n)} fit ${carName(part[0])}`) : null,
+        // a run has one short tip of its own (on a phone a tip is a paragraph): what the line is, and how many fit now
+        g.run ? tip(`Lots moved off ${carName(g.from_car)} one after another, shown as one line.${
+          fits ? ` By their odometer they all fit ${carName(fits)} now.` : part ? ` By their odometer ${num(part[1])} of them fit ${carName(part[0])} now: "Apply every suggestion" gives only those.` : ''} Open the line to give each lot its own car.`, 'lots in one line')
+          : fits ? tip(`Their odometer carries on from ${carName(fits)}'s own, and no drive of its falls in their time. Nothing moves before Apply.`, `why ${carName(fits)} fits`) : null,
         h('span', { class: 'row im-goes' }, sel, apply)),
       body);
   }
@@ -1416,7 +1459,7 @@ export async function mount(ctx) {
     const shown = lines.slice(0, S.holdsShown);
     // drawn again only when what it shows changed (not on every read of a job), so an open choice or the focus stays;
     // when it is drawn again, the control that had the focus gets it back
-    const sig = JSON.stringify([lines.map((g) => [g.key, g.lots.map((x) => [x.hold, x.status, x.rows, x.suggest?.car])]), [...groupOpen], S.holdsShown,
+    const sig = JSON.stringify([lines.map((g) => [g.key, g.lots.map((x) => [x.hold, x.status, x.rows, x.suggest?.car])]), [...groupOpen], S.holdsShown, S.sending,
       S.cars.map((c) => [c.id, c.name]), lines.map((g) => jobName(g.import))]);
     if (sig !== groupsSig) {
       groupsSig = sig;

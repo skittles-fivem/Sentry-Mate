@@ -753,10 +753,11 @@ def _fits(drives, lots):
     return True
 
 
-def suggestions(req, holds):
+def suggestions(req, holds, every=False):
     """The one car each lot's rows fit, as `{car, why}`, by lot: the lots that still have no car are taken together by
     import and name, so the rows of one file are one stretch of a car's odometer. Every car is weighed, and the one
-    that fits is named only to an account that sees it (a hidden car makes a match unsure, never names itself)."""
+    that fits is named only to an account that sees it (a hidden car makes a match unsure, never names itself), or with
+    `every` (the server's own check)."""
     groups = {}
     for h in holds:
         if h.get("status") != "assigned" and h.get("odometer_km"):
@@ -767,10 +768,20 @@ def suggestions(req, holds):
     for lots in groups.values():
         lots.sort(key=lambda h: h["first_ms"])
         fits = [cid for cid, hist in sorted(req.ds.featured.items()) if _fits(hist.drives, lots)]
-        if len(fits) == 1 and req.store.sees(req.account, fits[0]):
+        if len(fits) == 1 and (every or req.store.sees(req.account, fits[0])):
             for h in lots:
                 out[h["hold"]] = {"car": fits[0], "why": "odometer"}
     return out
+
+
+def none_hidden(req, lots):
+    """`403 not_allowed` when an admin of some cars would put on a car rows whose odometer fits only a car it does not
+    see (as the real server; no car named)."""
+    fits = suggestions(req, list(req.store.holds.values()), every=True)
+    if any((fits.get(h["hold"]) or {}).get("car") and not req.store.sees(req.account, fits[h["hold"]]["car"])
+           for h in lots):
+        raise ApiError(403, "not_allowed", "The odometer of some of these rows fits a car this account does not see. "
+                                           "An admin of every car can give them a car.")
 
 
 def lot_seen(req, h):
@@ -821,6 +832,8 @@ def assign_holds(req):
         if any((fits.get(h["hold"]) or {}).get("car") != m for h in lots):
             raise conflict("not_suggested",
                            "The odometer of some of these rows no longer fits that car alone. Load the list again.")
+    if m not in ("ignore", "wait"):
+        none_hidden(req, lots)
     rows = sum(h["rows"] for h in lots)
     drives = sum(h["drives"] for h in lots)
     charges = sum(h["charges"] for h in lots)
@@ -870,6 +883,8 @@ def assign_hold(req):
         raise invalid({"match": 'A car id, "new", "ignore" or "wait".'})
     if h["status"] == "assigned":
         raise conflict("already_assigned", "These rows went to a car already.")
+    if m not in ("ignore", "wait"):
+        none_hidden(req, [h])
     move = None
     with st.lock:
         if m in ("ignore", "wait"):

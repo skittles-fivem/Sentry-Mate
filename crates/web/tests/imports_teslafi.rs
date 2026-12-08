@@ -734,7 +734,7 @@ async fn suggested_lots_go_to_their_car_only_while_it_still_fits_alone() {
     let (lo, first) = (old["odometer_km"][0].as_f64().unwrap(), old["first_ms"].as_u64().unwrap());
     let (old, far) =
         (old["hold"].as_str().unwrap().to_string(), by(&all, "Far Car")["hold"].as_str().unwrap().to_string());
-    let (fit, _) = car_with_drive(&k, "Fit", first - 3 * 86_400_000, lo - 100.0);
+    let (fit, fd) = car_with_drive(&k, "Fit", first - 3 * 86_400_000, lo - 100.0);
     let fit_id = format!("c{fit}");
     assert_eq!(by(&admin.get(path).await.json(), "Old Car")["suggest"]["car"], json!(fit_id));
     // Far Car fits no car: the whole request is refused, nothing moves
@@ -771,6 +771,23 @@ async fn suggested_lots_go_to_their_car_only_while_it_still_fits_alone() {
     let r = admin.post(path, json!({ "holds": [old], "match": fit_id, "suggested": true })).await;
     assert_eq!((r.status, r.code().as_deref()), (409, Some("not_suggested")), "{}", r.text());
     assert!(moved_entries(&mut admin).await.is_empty());
+    // Fit's drive reads higher than the rows: only the twin fits. The limited admin may not take them into Fit
+    // without `suggested` either, one lot or many (403, naming no car); every car's admin may
+    let mut high = fd.clone();
+    high.start_odometer_km = Some(lo + 5_000.0);
+    high.end_odometer_km = Some(lo + 5_030.0);
+    k.engine.db().upsert(fit, &[high]).unwrap();
+    let r = limited.post(path, json!({ "holds": [old], "match": fit_id })).await;
+    assert_eq!((r.status, r.code().as_deref()), (403, Some("not_allowed")), "{}", r.text());
+    assert!(!r.text().contains(&format!("c{twin}")) && !r.text().contains("Twin"), "{}", r.text());
+    let r = limited.post(&format!("{path}/{old}"), json!({ "match": "new" })).await;
+    assert_eq!((r.status, r.code().as_deref()), (403, Some("not_allowed")), "{}", r.text());
+    let r = limited.post(path, json!({ "holds": [old], "match": "ignore" })).await;
+    assert_eq!(r.status, 200, "leaving them aside moves nothing: {}", r.text());
+    let r = limited.post(path, json!({ "holds": [old], "match": "wait" })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(moved_entries(&mut admin).await.is_empty());
+    k.engine.db().upsert(fit, &[fd]).unwrap();
     // the twin's drive read higher than the rows: Fit alone fits again, and the limited admin gives them to it
     td.start_odometer_km = Some(lo + 5_000.0);
     td.end_odometer_km = Some(lo + 5_030.0);
@@ -812,10 +829,13 @@ async fn a_lot_that_fails_part_way_leaves_the_moved_ones_told() {
     assert_eq!(imp["moves"].as_array().unwrap().len(), 1, "{imp}");
     let st: Vec<&str> = imp["needs_car"].as_array().unwrap().iter().map(|h| h["status"].as_str().unwrap()).collect();
     assert!(st.contains(&"assigned") && st.contains(&"waiting"), "{imp}");
-    // the first lot failing changes nothing and writes nothing
+    // the first lot failing gives no lot, but it may have put some rows on the car: told, with a count of 0
     let r = admin.post(path, json!({ "holds": [holds[1]], "match": format!("c{}", k.car) })).await;
-    assert_eq!((r.status, r.code().as_deref()), (500, Some("server_error")), "{}", r.text());
-    assert_eq!(moved_entries(&mut admin).await.len(), 1);
+    assert_eq!((r.status, r.code().as_deref()), (500, Some("partly_moved")), "{}", r.text());
+    assert_eq!(r.json()["error"]["count"], json!(0), "{}", r.text());
+    let moved = moved_entries(&mut admin).await;
+    assert_eq!(moved.len(), 2, "{moved:?}");
+    assert!(moved[0]["summary"].as_str().unwrap().starts_with("Gave no lot"), "{}", moved[0]);
 }
 
 /// Rows without a VIN matched `new` whose run was cut by a stop once it made their car: they go on that car again

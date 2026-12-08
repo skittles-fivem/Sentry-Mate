@@ -452,6 +452,23 @@ class ImportHolds(ServerCase):
         everything = {h["hold"]: h for h in c.get("/api/v1/import-holds")["items"]}
         self.assertEqual((everything["h1"]["status"], everything["h2"]["status"]), ("waiting", "waiting"))
 
+    def test_an_admin_limited_to_some_cars_may_not_take_rows_that_fit_a_car_it_does_not_see(self):
+        c = self.c
+        c.json("POST", "/api/v1/accounts", {"name": "lim1", "password": "made-up-pass-9", "role": "admin", "cars": ["c1"],
+                                            "confirm_password": "sentry-mate-dev"}, expect=201)
+        lim = self.server.client()
+        lim.json("POST", "/api/v1/session", {"name": "lim1", "password": "made-up-pass-9"})
+        # im3's lots fit Maple alone, which it does not see: listed with no car suggested, and not its to take
+        seen = [h for h in lim.get("/api/v1/import-holds")["items"] if h["import"] == "im3"]
+        ids = [h["hold"] for h in seen]
+        self.assertTrue(ids)
+        self.assertEqual({h["suggest"] is None for h in seen}, {True})
+        lim.error("POST", "/api/v1/import-holds", 403, "not_allowed", body={"holds": ids, "match": "c1"})
+        lim.error("POST", f"/api/v1/import-holds/{ids[0]}", 403, "not_allowed", body={"match": "new"})
+        self.assertEqual({h["status"] for h in c.get("/api/v1/import-holds")["items"] if h["hold"] in ids}, {"waiting"})
+        # keeping them waiting moves no row: allowed
+        self.assertEqual(lim.json("POST", "/api/v1/import-holds", {"holds": ids, "match": "wait"})["count"], len(ids))
+
     def test_many_lots_suggested_and_given_a_car_at_once(self):
         c = self.c
         holds = [h for h in c.get("/api/v1/import-holds")["items"] if h["import"] in ("im3", "im4")]

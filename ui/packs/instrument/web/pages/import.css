@@ -197,7 +197,6 @@
 .im-grp-body[hidden] { display: none; }
 .im-lots { box-shadow: none; background: var(--surface-sunken); }
 .im-lots .tbl-bar { padding-block: round(0.375rem, var(--e)); }
-.im-fits--part { color: var(--text-2); }
 /* every line at once (each asks first), above the lines; the first ten lines, then "Show N more" */
 .im-grps-wrap { display: grid; grid-template-columns: minmax(0, 1fr); gap: round(0.5rem, var(--e)); }
 .im-bulk { display: flex; flex-wrap: wrap; align-items: center; min-width: 0; gap: round(0.5rem, var(--e)) round(1rem, var(--e)); padding: round(0.5rem, var(--e)) round(0.75rem, var(--e)); border-radius: var(--radius-sm); background: var(--surface-sunken); }

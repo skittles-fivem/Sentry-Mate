@@ -61,8 +61,10 @@ test('lots moved off one car day after day fold into one run; anything else does
   const run = [off('h1', 1, [100, 140]), off('h2', 2, [140, 180]), off('h3', 3, null, { suggest: null }), off('h4', 4, [179.5, 220])];
   const lines = R.holdRuns(R.holdGroups(run));
   assert.equal(lines.length, 1);
-  assert.deepEqual([lines[0].run, lines[0].key, lines[0].from_car, lines[0].lots.length, lines[0].rows, lines[0].odometer_km], [true, 'run:h1', 'c2', 4, 40, [100, 220]]);
+  assert.deepEqual([lines[0].run, lines[0].key, lines[0].from_car, lines[0].lots.length, lines[0].rows, lines[0].odometer_km], [true, 'run:c2|odometer|0', 'c2', 4, 40, [100, 220]]);
   assert.deepEqual([lines[0].first_ms, lines[0].last_ms], [DAY, 4 * DAY + 8 * 36e5]);
+  // its first lot given a car one by one: the run keeps its key (it stays open)
+  assert.equal(R.holdRuns(R.holdGroups(run.map((h) => (h.hold === 'h1' ? { ...h, status: 'assigned' } : h))))[0].key, 'run:c2|odometer|0');
   assert.equal(lines[0].suggest, null, 'a car for the run only when every lot suggests it');
   assert.deepEqual(R.holdRuns(R.holdGroups(run.filter((h) => h.hold !== 'h3')))[0].suggest, { car: 'c2', why: 'odometer' });
   // not across another car, an odometer that drops beyond the allowance, an overlap in time, or another reason

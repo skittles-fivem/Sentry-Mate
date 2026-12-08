@@ -212,7 +212,7 @@ test('Import: rows that need a car in one line per file and likely car, given a 
     const fitTip = first.locator('.tip-btn');
     await fitTip.focus();
     await page.keyboard.press('Space');
-    assert.match(await first.locator('.tip-text').innerText(), /odometer readings carry on from Maple/);
+    assert.match(await first.locator('.tip-text').innerText(), /odometer carries on from Maple/);
     // a focused choice keeps its focus while the page reads its jobs again (the list is not drawn again)
     const sel = first.locator('.im-grp-head select');
     await sel.focus();
@@ -241,15 +241,70 @@ test('Import: lots moved off one car day after day are one line that opens to th
     assert.equal(await run.count(), 1, 'the 30 day-lots moved off Maple in one line');
     const text = await run.locator('.im-grp-head').innerText();
     assert.match(text, /Rows moved off Maple/);
-    assert.match(text, /30 lots · .+ to .+ · [\d,]+\srows · [\d,]+\s(km|mi) to [\d,]+\s(km|mi)/);
+    assert.match(text, /\S+ to .+ · 30 lots · [\d,]+\srows · [\d,]+\s(km|mi) to [\d,]+\s(km|mi)/, 'the same order as every line: dates, lots, rows, odometer');
     assert.match(text, /27 of 30 fit Maple/i, 'three lots fit no car');
+    const tipText = await run.locator('.im-grp-head .tip-btn').getAttribute('title');
+    assert.match(tipText, /27 of them fit Maple now/);
+    assert.doesNotMatch(tipText, /can't be that car's/, 'the line does not say both that they fit Maple and that they cannot be its');
+    assert.equal(await run.locator('.im-grp-head .tip').count(), 1, 'one short tip');
     assert.equal(await run.locator('.im-grp-head select').inputValue(), '', 'not every lot fits Maple: no car chosen for the line');
     assert.equal(await run.locator('.im-grp-head button', { hasText: 'Apply' }).isDisabled(), true);
     await run.locator('.im-grp-toggle').click();
     await page.locator('.im-grp--run.is-open .tbl-box').waitFor();
-    assert.equal(await page.locator('.im-grp--run.is-open .im-grp-body .im-goes select').count(), 30, 'a choice per lot');
+    const lotSels = page.locator('.im-grp--run.is-open .im-grp-body .im-goes select');
+    assert.equal(await lotSels.count(), 30, 'a choice per lot');
+    const picked = await lotSels.evaluateAll((els) => els.map((e) => [e.value, e.selectedOptions[0]?.textContent]));
+    assert.equal(picked.filter(([v, t]) => v === 'c2' && /odometer fits/.test(t)).length, 27, 'each lot that fits Maple has it chosen and says so');
+    assert.equal(picked.filter(([v]) => v === '').length, 3);
     assert.deepEqual(posts, [], 'nothing sent by opening it');
+    // the first lot given its car one by one: the line stays open, its lots one fewer
+    const first = page.locator('.im-grp--run.is-open .im-grp-body .im-goes').filter({ has: page.locator('select', { hasText: 'odometer fits' }) }).first();
+    await first.locator('button', { hasText: 'Apply' }).click();
+    await page.waitForFunction(() => document.querySelectorAll('.im-grp--run.is-open .im-grp-body .im-goes select').length === 29);
+    assert.equal(await page.locator('.im-grp--run.is-open').count(), 1, 'still open');
+    assert.equal(posts.length, 1);
+    assert.deepEqual(JSON.parse(posts[0].body), { match: 'c2' });
   });
+});
+
+test('Import: one line some lots of which fit still offers "Apply every suggestion"', { skip: SKIP, timeout: 120000 }, async () => {
+  // only the lots moved off Maple: one run, 27 of 30 fit
+  const before = (page) => page.route('**/api/v1/import-holds', async (route) => {
+    if (route.request().method() !== 'GET') return route.continue();
+    const res = await route.fetch();
+    const d = await res.json();
+    d.items = d.items.filter((x) => !x.import);
+    await route.fulfill({ response: res, json: d });
+  });
+  await withPage('/settings/import', 'import', async ({ page, posts }) => {
+    assert.equal(await page.locator('.im-grp').count(), 1);
+    assert.match(await page.locator('.im-bulk button', { hasText: 'Apply every suggestion' }).innerText(), /27 lots in 1 line/);
+    assert.equal(await page.locator('.im-bulk button', { hasText: 'Give all' }).evaluate((e) => e.classList.contains('btn--primary')), true, 'the main action looks it');
+    await page.locator('.im-bulk button', { hasText: 'Apply every suggestion' }).click();
+    const said = await page.locator('dialog[open]').innerText();
+    assert.match(said, /27 lots go back to Maple, which they were moved off once for their odometer: it fits Maple's own drives now/);
+    assert.match(said, /can't be given another car here afterwards/);
+    await page.locator('dialog[open] .dialog-actions button', { hasText: 'Cancel' }).click();
+    assert.deepEqual(posts, []);
+  }, { before });
+});
+
+test('Import: one send at a time, and a send that stopped part way says what it gave', { skip: SKIP, timeout: 120000 }, async () => {
+  const before = (page) => page.route('**/api/v1/import-holds', async (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    await new Promise((r) => setTimeout(r, 1500));
+    await route.fulfill({ status: 500, json: { error: { code: 'partly_moved', count: 2,
+      message: 'The server had a problem part way: 2 lots of these went to Maple and stay there. Load the list again and give the rest.' } } });
+  });
+  await withPage('/settings/import', 'import', async ({ page, posts }) => {
+    await page.locator('.im-grp-head button:not([disabled])', { hasText: 'Apply' }).first().click();
+    await page.waitForFunction(() => document.querySelectorAll('.im-grps-wrap button.btn:not([disabled]):not(.im-more)').length === 0);
+    assert.equal(await page.locator('.im-bulk button', { hasText: 'Give all' }).isDisabled(), true, 'nothing else sends meanwhile');
+    await page.locator('.im-holds .im-err:not([hidden])').waitFor();
+    assert.match(await page.locator('.im-holds .im-err').innerText(), /part way: 2 lots of these went to Maple/, 'the server\'s own words, not "try again"');
+    assert.equal(posts.length, 1);
+    assert.equal(await page.locator('.im-grp-head button:not([disabled])', { hasText: 'Apply' }).count() > 0, true, 'free again');
+  }, { before });
 });
 
 test('Import: "Apply every suggestion" asks first, then sends one request per car with suggested', { skip: SKIP, timeout: 120000 }, async () => {
@@ -292,8 +347,10 @@ test('Import: "Give all" gives every waiting lot one car, and lots left aside on
     await dlg.waitFor();
     const said = await dlg.innerText();
     assert.match(said, /77 lots go to Maple: [\d,]+ rows · \d+ drives, \d+ charges · .+ to .+ · odometer/);
-    assert.match(said, /3 lots fit no car for sure/);
-    assert.match(said, /30 lots were moved off Maple because their odometer reads above Maple's own later drives/);
+    assert.match(said, /3 lots have no car suggested/);
+    assert.match(said, /27 lots go back to Maple, which they were moved off once for their odometer: it fits Maple's own drives now/);
+    assert.match(said, /can't be given another car here afterwards/);
+    assert.doesNotMatch(said, /another car later/, 'no undo is promised');
     assert.equal(await dlg.locator('input[type=checkbox]').isChecked(), false, 'left-aside lots are not ticked');
     assert.match(said, /Also give the 1 lot left aside/);
     assert.equal(posts.length, 1, 'nothing sent before the answer');
