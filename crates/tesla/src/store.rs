@@ -66,6 +66,71 @@ pub enum Match {
     LeaveOut,
 }
 
+/// The cars these matches name.
+pub fn matched_cars(matches: impl IntoIterator<Item = Option<Match>>) -> Vec<CarId> {
+    matches
+        .into_iter()
+        .filter_map(|m| match m {
+            Some(Match::Car { car }) => Some(car),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The cars vehicles were matched to in `before` (vehicle id, match) and no longer are in `after`: the same vehicle
+/// is matched to another car or to none, or is gone (each car once).
+pub fn lost_matches<'a>(
+    before: impl IntoIterator<Item = (&'a str, Option<Match>)>,
+    after: &[(&str, Option<Match>)],
+) -> Vec<CarId> {
+    let mut lost = Vec::new();
+    for (vehicle, m) in before {
+        if let Some(Match::Car { car }) = m
+            && !after.iter().any(|(v, a)| *v == vehicle && *a == m)
+            && !lost.contains(&car)
+        {
+            lost.push(car);
+        }
+    }
+    lost
+}
+
+/// What stops a vehicle seen for the first time from being matched by its VIN at once: the cars vehicles of the same
+/// kind of source are matched to already (`taken`), and the VIN tags of vehicles an admin left out on another account
+/// (`left_out`: the same vehicle is not read through a second account behind the admin's back).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Elsewhere {
+    pub taken: Vec<CarId>,
+    pub left_out: Vec<String>,
+}
+
+impl Elsewhere {
+    /// From the vehicles (match, VIN tag) of the other accounts of the same kind of source.
+    pub fn of(vehicles: impl IntoIterator<Item = (Option<Match>, Option<String>)>) -> Elsewhere {
+        let mut e = Elsewhere::default();
+        for (m, tag) in vehicles {
+            match m {
+                Some(Match::Car { car }) => e.taken.push(car),
+                Some(Match::LeaveOut) => e.left_out.extend(tag),
+                _ => {}
+            }
+        }
+        e
+    }
+
+    /// The match a vehicle seen for the first time takes at once: `found`, the one car here whose whole VIN is known
+    /// to be the vehicle's (`Sink::car_for_vin`), unless that car is taken already or the vehicle (`vin_tag`) is left
+    /// out on another account. Never from a VIN prefix alone, never when no car or more than one car has the VIN:
+    /// those wait for an admin.
+    pub fn auto_match(&self, found: Option<CarId>, vin_tag: Option<&str>) -> Option<Match> {
+        let car = found?;
+        if self.taken.contains(&car) || vin_tag.is_some_and(|t| self.left_out.iter().any(|x| x == t)) {
+            return None;
+        }
+        Some(Match::Car { car })
+    }
+}
+
 /// When `vehicle_data` asks for the car's location (the car shows a "location shared" icon while it is asked).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -353,6 +418,29 @@ impl Store {
         change: impl FnOnce(&mut Account, &mut Credentials) -> T,
     ) -> Result<(Account, T), StoreError> {
         let _g = self.inner.lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.update_locked(id, version, change)
+    }
+
+    /// [`Store::update`] that also gives `change` the other accounts, read under the same lock: what it decides from
+    /// them (a car matched elsewhere) cannot be changed by another writer before this write is done.
+    pub fn update_with_others<T>(
+        &self,
+        id: &str,
+        version: Option<u64>,
+        change: impl FnOnce(&mut Account, &mut Credentials, &[Account]) -> T,
+    ) -> Result<(Account, T), StoreError> {
+        let _g = self.inner.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let others: Vec<Account> = self.list().into_iter().filter(|a| a.id != id).collect();
+        self.update_locked(id, version, |a, c| change(a, c, &others))
+    }
+
+    /// The body of [`Store::update`]: the caller holds the lock.
+    fn update_locked<T>(
+        &self,
+        id: &str,
+        version: Option<u64>,
+        change: impl FnOnce(&mut Account, &mut Credentials) -> T,
+    ) -> Result<(Account, T), StoreError> {
         let f = self.read(id)?;
         if version.is_some_and(|v| v != f.account.version) {
             return Err(StoreError::Stale);

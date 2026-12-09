@@ -205,6 +205,12 @@ pub struct MemSink {
     pub off_can: Mutex<Vec<(u32, u64, model::OffCan)>>,
     /// The accounts TeslaFi began limiting, with the end of the wait.
     pub limited: Mutex<Vec<(String, u64)>>,
+    /// The cars whose whole VIN the sink knows (made up): (VIN, car).
+    pub vin_cars: Mutex<Vec<(String, u32)>>,
+    /// Each TeslaFi car matched by its whole VIN: (account, vehicle, match).
+    pub auto: Mutex<Vec<(String, String, Option<teslafi::Match>)>>,
+    /// Each whole VIN a matched TeslaFi car reported: (car, VIN).
+    pub whole_vins: Mutex<Vec<(u32, String)>>,
 }
 
 impl teslafi::Sink for MemSink {
@@ -226,6 +232,19 @@ impl teslafi::Sink for MemSink {
     }
     fn rate_limited(&self, account: &teslafi::Account, until_ms: u64) {
         self.limited.lock().unwrap().push((account.id.clone(), until_ms));
+    }
+    fn car_for_vin(&self, vin: &tesla::FullVin) -> Option<u32> {
+        // exactly one car of that whole VIN, as the engine answers
+        let known = self.vin_cars.lock().unwrap();
+        let mut found = known.iter().filter(|(v, _)| v.as_str() == vin.expose()).map(|(_, c)| *c);
+        let car = found.next()?;
+        found.next().is_none().then_some(car)
+    }
+    fn auto_matched(&self, account: &teslafi::Account, vehicle: &teslafi::AccountCar) {
+        self.auto.lock().unwrap().push((account.id.clone(), vehicle.vehicle.clone(), vehicle.matched));
+    }
+    fn whole_vin(&self, car: u32, vin: &tesla::FullVin) {
+        self.whole_vins.lock().unwrap().push((car, vin.expose().to_string()));
     }
 }
 

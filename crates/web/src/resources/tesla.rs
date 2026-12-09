@@ -189,6 +189,7 @@ pub fn service(
     writes: crate::WebWrites,
 ) -> TeslaService {
     let (audit2, events2, writes2) = (audit.clone(), events.clone(), writes.clone());
+    let (audit3, writes3, engine3) = (audit.clone(), writes.clone(), engine.clone());
     let hook: engine::tesla_in::AccountHook = Arc::new(move |a: &Account| {
         let Some(n) = notice(a) else { return };
         let (what, summary) = match a.state {
@@ -222,8 +223,53 @@ pub fn service(
             events2.publish(Event::Notice { notice: Arc::new(v), admins_only: true, every_car: true });
         }
     });
-    let sink = engine::TeslaSink { engine: engine.clone(), on_account: Some(hook), on_rate_limit: Some(limited) };
+    let sink = engine::TeslaSink {
+        engine: engine.clone(),
+        on_account: Some(hook),
+        on_rate_limit: Some(limited),
+        on_auto_match: Some(auto_match_hook(&engine3, audit3, writes3)),
+    };
     tesla::Service::new(data, vault, Arc::new(sink), options(engine))
+}
+
+/// What a vehicle first seen and matched to its car by its whole VIN leaves: a `tesla-car-matched` audit entry in the
+/// server's name, about that car, as an admin's match leaves one (counted among the web side's writes, `writes`).
+pub fn auto_match_hook(
+    engine: &Engine,
+    audit: Arc<accounts::Audit>,
+    writes: crate::WebWrites,
+) -> engine::tesla_in::AutoMatchHook {
+    let engine = engine.clone();
+    Arc::new(move |a: &Account, c: &tesla::AccountCar| {
+        let Some(Match::Car { car }) = c.matched else { return };
+        let name = c.display_name.clone().unwrap_or_else(|| c.vehicle.clone());
+        let car_name = engine_car_name(&engine, car);
+        let summary = format!(
+            "Matched Tesla car {name} of the Tesla account {} to {car_name} automatically by its VIN: it is read from \
+             now on.",
+            a.label
+        );
+        let t = crate::ctx::target_of_car(&target("tesla", None, &format!("{}:{}", a.id, c.vehicle)), Some(car));
+        let details = audit_details(Some(&t), &summary);
+        let audit = audit.clone();
+        crate::writes::hook_write(&writes, move || {
+            if let Err(e) = audit.record(None, None, "tesla-car-matched", &details) {
+                tracing::warn!("audit: {e}");
+            }
+        });
+    })
+}
+
+/// A car's name for an audit entry written in the server's name (as [`AppState::car_name`] gives it, from the engine
+/// alone: a poller's hook has no request).
+pub(crate) fn engine_car_name(e: &Engine, car: model::CarId) -> String {
+    e.db()
+        .car(car)
+        .ok()
+        .flatten()
+        .map(|c| c.name)
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| format!("car {}", ids::car(car)))
 }
 
 /// The settings changed: the pollers follow a new proxy (they start again with it).

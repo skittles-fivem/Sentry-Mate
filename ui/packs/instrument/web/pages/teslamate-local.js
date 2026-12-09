@@ -401,7 +401,7 @@ export function teslamateSection(ctx, { cars = [], part: scope = null } = {}) {
         h('thead', null, h('tr', null, ['Car in TeslaMate', 'Sentry Mate car', 'Last message'].map((x, i) => h('th', { class: i === 2 ? 'num' : null, scope: 'col' }, x)))),
         h('tbody', null, rows))),
       kv([['Not matched', `${num(items.filter((c) => c.match == null).length)} of ${num(items.length)}`, { icon: 'info' }]]),
-      h('p', { class: 'setting-note' }, `A TeslaMate car is read only once it is matched to a car here${every ? ' or to a new car' : ''}. A suggestion has the same VIN prefix as a car here; it is not saved until you press Save matches.`));
+      h('p', { class: 'setting-note' }, `A TeslaMate car is read only once it is matched to a car here${every ? ' or to a new car' : ''}. A suggestion has the same VIN prefix as a car here; it is not saved until you press Save matches (local TeslaMate is read without whole VINs, so its cars are never matched automatically).`));
   }
 
   return parts ? { parts, load, fix, focus, titles: { activity: 'Messages today and the last catch-up' } } : { el, load };

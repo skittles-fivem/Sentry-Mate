@@ -57,6 +57,23 @@ pub trait Sink: Send + Sync + 'static {
     /// TeslaFi started limiting the account's requests (a 429 after none): nothing is asked before `until_ms`. Once per
     /// episode; a 429 during one only moves the end (in the status).
     fn rate_limited(&self, _account: &Account, _until_ms: u64) {}
+    /// The one car here whose whole VIN is known to be `vin` (none: no such car, or more than one). A TeslaFi car seen
+    /// for the first time with that VIN is matched to it at once ([`tesla::store::Elsewhere::auto_match`]); a VIN
+    /// prefix alone never is.
+    fn car_for_vin(&self, _vin: &FullVin) -> Option<CarId> {
+        None
+    }
+    /// A TeslaFi car matched to `car` (by an admin, by its VIN, or as a new car) has this whole VIN: the car keeps it
+    /// (as a keyed tag, never the VIN), so a vehicle of that VIN another source sees first is matched to it at once
+    /// ([`Sink::car_for_vin`]). Told once per car and run.
+    fn whole_vin(&self, _car: CarId, _vin: &FullVin) {}
+    /// A TeslaFi car is no longer matched to `car` (an admin matched it to another car, unmatched or left it out, or
+    /// its account was removed): the whole VINs vehicles reported for `car` are no longer counted for it
+    /// ([`Sink::whole_vin`]), so a match an admin got wrong does not leave the car marked with another car's VIN.
+    fn unmatched(&self, _car: CarId) {}
+    /// A TeslaFi car seen for the first time was matched to its car by its whole VIN (for an audit entry in the
+    /// server's name). `account` is the account as saved with the match.
+    fn auto_matched(&self, _account: &Account, _vehicle: &AccountCar) {}
     /// Charges with a cost from TeslaFi's log ([`crate::costs`]): kept, one per key. Returns how many were new.
     fn invoices(&self, _found: &[tesla::invoices::Found]) -> Result<u64, SinkError> {
         Ok(0)
@@ -244,6 +261,8 @@ pub struct Poller<F: Feed, S: Sink> {
     steady_offset_ms: Option<i64>,
     /// The admins' pulls ([`tesla::pull`]).
     pulls: tesla::PullDesk,
+    /// The car (vehicle, car) whose whole VIN was handed to the sink ([`Sink::whole_vin`]) in this run.
+    vin_noted: Option<(String, CarId)>,
 }
 
 impl<F: Feed, S: Sink> Poller<F, S> {
@@ -296,6 +315,7 @@ impl<F: Feed, S: Sink> Poller<F, S> {
             last_offset: None,
             steady_offset_ms: None,
             pulls: tesla::PullDesk::default(),
+            vin_noted: None,
         })
     }
 
@@ -814,13 +834,34 @@ impl<F: Feed, S: Sink> Poller<F, S> {
                 }
             }
         }
-        let car = car_of(&self.store, vin, name.map(str::to_string), next_vehicle(&self.account.cars));
+        let mut car = car_of(&self.store, vin, name.map(str::to_string), next_vehicle(&self.account.cars));
         let v = car.vehicle.clone();
-        match self.store.update(&self.id, None, None, |a| a.cars.push(car)) {
-            Ok((a, ())) => {
-                tracing::info!(account = %self.id, vehicle = %v, "teslafi sent polls of a car not matched yet");
+        // its whole VIN is that of exactly one car here, a car no TeslaFi car is matched to: matched to it at once
+        // (the other accounts are read under the store's lock: two accounts that see the same new car at once cannot
+        // both match it; a car an admin left out on another account is not matched here either)
+        let found = self.sink.car_for_vin(&FullVin::new(vin));
+        let r = self.store.update_with_others(&self.id, |a, others| {
+            if found.is_some() {
+                let mut e = crate::store::elsewhere(others);
+                e.taken.extend(tesla::store::matched_cars(a.cars.iter().map(|c| c.matched)));
+                car.matched = e.auto_match(found, car.vin_tag.as_deref());
+            }
+            let auto = car.matched.is_some();
+            a.cars.push(car);
+            auto
+        });
+        match r {
+            Ok((a, auto)) => {
                 self.account = a;
                 self.generation = self.store.generation();
+                if auto {
+                    tracing::info!(account = %self.id, vehicle = %v, "a new TeslaFi car was matched by its VIN");
+                    if let Some(c) = self.account.cars.iter().find(|c| c.vehicle == v) {
+                        self.sink.auto_matched(&self.account, c);
+                    }
+                } else {
+                    tracing::info!(account = %self.id, vehicle = %v, "teslafi sent polls of a car not matched yet");
+                }
                 Some(v)
             }
             Err(e) => {
@@ -900,6 +941,14 @@ impl<F: Feed, S: Sink> Poller<F, S> {
         self.set_state(AccountState::Ok, None, now_ms);
         if let Some(vin) = &p.vin {
             self.current = self.note_vin(vin, p.display_name.as_deref());
+            // the car it is matched to (by an admin or by its VIN) is known to have this whole VIN from now on: another
+            // source's vehicle of that VIN is matched to it at once (once per car and run)
+            if let (Some(v), Some(car)) = (self.current.clone(), self.matched())
+                && self.vin_noted.as_ref().is_none_or(|(nv, nc)| *nv != v || *nc != car)
+            {
+                self.sink.whole_vin(car, &FullVin::new(vin.as_str()));
+                self.vin_noted = Some((v, car));
+            }
         }
         // the last poll awake is an old one: it says which car, not what the car does now
         if what == Read::Latest {

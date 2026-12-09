@@ -19,8 +19,9 @@
 //!    The values no CAN message carries (lock, windows, update, route ...) are kept from both inputs (TeslaFi's:
 //!    [`Engine::teslafi_off_can`]) and fused into the car's Now when it is read ([`crate::query::now::off_can_now`]).
 //!
-//! A car for a Tesla vehicle is one an admin picked ([`Engine::suggest_car`] names the one car with the same VIN
-//! prefix), or a new one ([`Engine::api_new_car`]). Restart-safe: what is stored and not built yet is built on the
+//! A car for a Tesla vehicle is the one car whose whole VIN is the vehicle's, matched at once when the vehicle is first
+//! seen ([`Engine::car_for_full_vin`]), else one an admin picked ([`Engine::suggest_car`] names the one car with the
+//! same VIN prefix), or a new one ([`Engine::api_new_car`]). Restart-safe: what is stored and not built yet is built on the
 //! next start.
 
 use crate::pipeline::{MOVING_KMH, NEW_CAR_NAME, merge_points, name_from_vin};
@@ -115,23 +116,71 @@ pub type AccountHook = std::sync::Arc<dyn Fn(&tesla::Account) + Send + Sync>;
 /// audit entry and the notice.
 pub type RateLimitHook = std::sync::Arc<dyn Fn(&tesla::Account, u64) + Send + Sync>;
 
+/// Told when a vehicle a Tesla account sees for the first time was matched to its car by its whole VIN
+/// ([`Engine::car_for_full_vin`]), with the account as saved and the vehicle: the web side writes the audit entry in
+/// the server's name.
+pub type AutoMatchHook = std::sync::Arc<dyn Fn(&tesla::Account, &tesla::AccountCar) + Send + Sync>;
+
 /// The engine as the `tesla` crate's poller sees it.
 #[derive(Clone)]
 pub struct TeslaSink {
     pub engine: Engine,
     pub on_account: Option<AccountHook>,
     pub on_rate_limit: Option<RateLimitHook>,
+    pub on_auto_match: Option<AutoMatchHook>,
 }
 
 impl TeslaSink {
     pub fn new(engine: Engine) -> TeslaSink {
-        TeslaSink { engine, on_account: None, on_rate_limit: None }
+        TeslaSink { engine, on_account: None, on_rate_limit: None, on_auto_match: None }
+    }
+}
+
+/// The one car of a whole VIN, for a poller (an error reading the cars: none, the vehicle waits for an admin).
+fn car_for_vin(engine: &Engine, vin: &tesla::FullVin) -> Option<CarId> {
+    engine.car_for_full_vin(vin.expose()).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "the car of a whole VIN could not be looked up");
+        None
+    })
+}
+
+/// A poller read the whole VIN of a vehicle matched to `car`: kept on the car (an error only logged: it is noted again
+/// on the poller's next run).
+fn whole_vin(engine: &Engine, car: CarId, vin: &tesla::FullVin) {
+    if let Err(e) = engine.note_whole_vin(car, vin.expose()) {
+        tracing::warn!(car, error = %e, "a car's whole VIN could not be noted");
+    }
+}
+
+/// A vehicle was moved off `car` by an admin: the whole VINs vehicles reported for it no longer count (an error is
+/// only logged).
+fn unmatched(engine: &Engine, car: CarId) {
+    if let Err(e) = engine.forget_reported_vins(car) {
+        tracing::warn!(car, error = %e, "the whole VINs reported for a car could not be dropped");
     }
 }
 
 impl tesla::Sink for TeslaSink {
     fn new_car(&self, car: &tesla::NewCar) -> std::result::Result<CarId, tesla::SinkError> {
         self.engine.api_new_car(car).map_err(|e| tesla::SinkError(e.to_string()))
+    }
+
+    fn car_for_vin(&self, vin: &tesla::FullVin) -> Option<CarId> {
+        car_for_vin(&self.engine, vin)
+    }
+
+    fn whole_vin(&self, car: CarId, vin: &tesla::FullVin) {
+        whole_vin(&self.engine, car, vin);
+    }
+
+    fn unmatched(&self, car: CarId) {
+        unmatched(&self.engine, car);
+    }
+
+    fn auto_matched(&self, account: &tesla::Account, vehicle: &tesla::AccountCar) {
+        if let Some(h) = &self.on_auto_match {
+            h(account, vehicle);
+        }
     }
 
     fn points(
@@ -226,23 +275,46 @@ pub type TeslafiHook = std::sync::Arc<dyn Fn(&teslafi::Account) + Send + Sync>;
 /// the audit entry and the notice.
 pub type TeslafiRateLimitHook = std::sync::Arc<dyn Fn(&teslafi::Account, u64) + Send + Sync>;
 
+/// Told when a car a TeslaFi account sees for the first time was matched to its car by its whole VIN
+/// ([`Engine::car_for_full_vin`]): the web side writes the audit entry in the server's name.
+pub type TeslafiAutoMatchHook = std::sync::Arc<dyn Fn(&teslafi::Account, &teslafi::AccountCar) + Send + Sync>;
+
 /// The engine as the `teslafi` crate's poller sees it.
 #[derive(Clone)]
 pub struct TeslafiSink {
     pub engine: Engine,
     pub on_account: Option<TeslafiHook>,
     pub on_rate_limit: Option<TeslafiRateLimitHook>,
+    pub on_auto_match: Option<TeslafiAutoMatchHook>,
 }
 
 impl TeslafiSink {
     pub fn new(engine: Engine) -> TeslafiSink {
-        TeslafiSink { engine, on_account: None, on_rate_limit: None }
+        TeslafiSink { engine, on_account: None, on_rate_limit: None, on_auto_match: None }
     }
 }
 
 impl teslafi::Sink for TeslafiSink {
     fn new_car(&self, car: &tesla::NewCar) -> std::result::Result<CarId, tesla::SinkError> {
         self.engine.api_new_car_for(car, Input::TeslafiApi).map_err(|e| tesla::SinkError(e.to_string()))
+    }
+
+    fn car_for_vin(&self, vin: &tesla::FullVin) -> Option<CarId> {
+        car_for_vin(&self.engine, vin)
+    }
+
+    fn whole_vin(&self, car: CarId, vin: &tesla::FullVin) {
+        whole_vin(&self.engine, car, vin);
+    }
+
+    fn unmatched(&self, car: CarId) {
+        unmatched(&self.engine, car);
+    }
+
+    fn auto_matched(&self, account: &teslafi::Account, vehicle: &teslafi::AccountCar) {
+        if let Some(h) = &self.on_auto_match {
+            h(account, vehicle);
+        }
     }
 
     fn points(
@@ -638,6 +710,85 @@ impl Engine {
             }
         }
         Ok(if found.len() == 1 { found.first().copied() } else { None })
+    }
+
+    /// The car a source's vehicle with this whole VIN is for sure: the one car here (not sold) whose whole VIN is
+    /// known to be `vin` (an import of its history brought it, or a Tesla API or TeslaFi vehicle matched to it reported
+    /// it: [`crate::rehome::vin_tags`], [`Engine::note_whole_vin`]). `None` when no car or more
+    /// than one has it, and for anything but a whole VIN; a VIN prefix alone never counts. The Tesla API and TeslaFi
+    /// match a vehicle they see for the first time to it at once.
+    pub fn car_for_full_vin(&self, vin: &str) -> Result<Option<CarId>> {
+        let vin = vin.trim().to_ascii_uppercase();
+        if vin.len() != 17 || !vin.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Ok(None);
+        }
+        let db = &self.inner.db;
+        let tag = db.keyed_tag(crate::rehome::VIN_TAG_PURPOSE, &vin);
+        // the car a vehicle that reported this VIN is matched to now (one at most)
+        let reported = crate::rehome::reported_vin_tags(db)?.get(&tag).copied();
+        let mut found = Vec::new();
+        for c in crate::rehome::all_cars(db)? {
+            if !crate::query::fleet::is_sold(self, c.id)
+                && (reported == Some(c.id) || crate::rehome::vin_tags(db, c.id)?.contains(&tag))
+            {
+                found.push(c.id);
+            }
+        }
+        Ok(if found.len() == 1 { found.first().copied() } else { None })
+    }
+
+    /// Notes that `car` has this whole VIN: a Tesla API or TeslaFi vehicle matched to it (by an admin, by its VIN, or
+    /// as a new car) reported it. Kept as a keyed hash apart from the ones imports bring
+    /// ([`crate::rehome::reported_vin_tags`]), so another source's vehicle of that VIN is matched to the car at once
+    /// ([`Engine::car_for_full_vin`]). A VIN is one vehicle: noted for one car at a time, so a vehicle an admin moves
+    /// to another car takes its VIN along (and one moved off a car takes it away: [`Engine::forget_reported_vins`]).
+    /// Nothing is kept for anything but a whole VIN, for a car that is gone, for a car an import already gave this VIN,
+    /// or for a car whose known VIN prefix is not this VIN's (a match an admin got wrong does not mark the car with
+    /// another car's VIN). `Ok(true)`: newly kept for this car.
+    pub fn note_whole_vin(&self, car: CarId, vin: &str) -> Result<bool> {
+        let vin = vin.trim().to_ascii_uppercase();
+        if vin.len() != 17 || !vin.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Ok(false);
+        }
+        let Some(_writer) = self.writer() else { return Err(crate::Error::Other(crate::STOPPED_HERE.into())) };
+        let db = &self.inner.db;
+        let Some(c) = db.car(car)? else { return Ok(false) };
+        let prefix = c.vin.as_ref().map(|v| v.vin_prefix.to_ascii_uppercase()).unwrap_or_default();
+        if !vin.starts_with(&prefix) {
+            return Ok(false);
+        }
+        let tag = db.keyed_tag(crate::rehome::VIN_TAG_PURPOSE, &vin);
+        if crate::rehome::vin_tags(db, car)?.contains(&tag) {
+            return Ok(false);
+        }
+        // (one writer of the reported tags at a time: two pollers noting at once lose neither)
+        let _one = lock(&self.inner.claim);
+        let mut reported = crate::rehome::reported_vin_tags(db)?;
+        if reported.get(&tag) == Some(&car) {
+            return Ok(false);
+        }
+        reported.insert(tag, car);
+        crate::rehome::put_reported_vin_tags(db, &reported)?;
+        Ok(true)
+    }
+
+    /// A Tesla API or TeslaFi vehicle is no longer matched to `car` (an admin matched it to another car, unmatched or
+    /// left it out, or removed its account): the whole VINs vehicles reported for `car` no longer count for it
+    /// ([`Engine::note_whole_vin`]). Every one of them goes, not only that vehicle's (the engine never kept which
+    /// vehicle reported which): a vehicle still matched to the car notes its VIN again once its poller starts again
+    /// (the server's next start), and until then a vehicle of that VIN another source sees first waits for an admin. The ones imports brought stay. Returns how many went.
+    pub fn forget_reported_vins(&self, car: CarId) -> Result<usize> {
+        let Some(_writer) = self.writer() else { return Err(crate::Error::Other(crate::STOPPED_HERE.into())) };
+        let db = &self.inner.db;
+        let _one = lock(&self.inner.claim);
+        let mut reported = crate::rehome::reported_vin_tags(db)?;
+        let before = reported.len();
+        reported.retain(|_, c| *c != car);
+        let gone = before - reported.len();
+        if gone > 0 {
+            crate::rehome::put_reported_vin_tags(db, &reported)?;
+        }
+        Ok(gone)
     }
 
     /// Makes a car for a Tesla vehicle an admin chose to add as a new car: named after the vehicle's name in the

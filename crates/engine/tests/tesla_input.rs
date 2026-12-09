@@ -566,6 +566,95 @@ fn suggestions_and_smo_live() {
     });
 }
 
+#[test]
+fn a_whole_vin_names_its_car_only_when_exactly_one_car_has_it() {
+    rt().block_on(async {
+        const VIN: &str = "XP7YGCEK0RB000001";
+        let k = kit();
+        let car = api_car(&k);
+        // a car of the same VIN prefix whose whole VIN is not known: never taken for it
+        assert_eq!(k.engine.car_for_full_vin(VIN).unwrap(), None);
+        // an import brought the car's whole VIN
+        let tag = engine::rehome::vin_tag(&k.db, &import::FullVin::new(VIN));
+        engine::rehome::add_vin_tag(&k.db, car, &tag).unwrap();
+        assert_eq!(k.engine.car_for_full_vin(VIN).unwrap(), Some(car));
+        assert_eq!(k.engine.car_for_full_vin(" xp7ygcek0rb000001 ").unwrap(), Some(car));
+        // another serial of the same prefix, the prefix alone, nothing
+        assert_eq!(k.engine.car_for_full_vin("XP7YGCEK0RB000002").unwrap(), None);
+        assert_eq!(k.engine.car_for_full_vin("XP7YGCEK0RB").unwrap(), None);
+        assert_eq!(k.engine.car_for_full_vin("").unwrap(), None);
+        // two cars that both have the VIN: neither
+        let twin = api_car(&k);
+        engine::rehome::add_vin_tag(&k.db, twin, &tag).unwrap();
+        assert_eq!(k.engine.car_for_full_vin(VIN).unwrap(), None);
+    });
+}
+
+#[test]
+fn a_whole_vin_a_matched_vehicle_reports_is_kept_on_its_car() {
+    rt().block_on(async {
+        const VIN: &str = "XP7YGCEK0RB000001";
+        let k = kit();
+        let car = api_car(&k);
+        // a car made from logs or matched by hand: its whole VIN is not known yet
+        assert_eq!(k.engine.car_for_full_vin(VIN).unwrap(), None);
+        // a Tesla API or TeslaFi vehicle matched to it reports its whole VIN (through the sinks)
+        let sink = engine::TeslaSink::new(k.engine.clone());
+        tesla::Sink::whole_vin(&sink, car, &tesla::FullVin::new(VIN));
+        assert_eq!(k.engine.car_for_full_vin(VIN).unwrap(), Some(car));
+        // the same keyed hash imports use, kept apart from theirs (imports do not go by it)
+        let tag = engine::rehome::vin_tag(&k.db, &import::FullVin::new(VIN));
+        assert_eq!(engine::rehome::reported_vin_tags(&k.db).unwrap().get(&tag), Some(&car));
+        assert!(!engine::rehome::vin_tags(&k.db, car).unwrap().contains(&tag));
+        // kept once
+        assert!(!k.engine.note_whole_vin(car, VIN).unwrap());
+        // never for anything but a whole VIN, a car that is gone, or a car whose VIN prefix is another
+        assert!(!k.engine.note_whole_vin(car, "XP7YGCEK0RB").unwrap());
+        assert!(!k.engine.note_whole_vin(999_999, VIN).unwrap());
+        let other = teslafi_car(&k);
+        assert!(!k.engine.note_whole_vin(other, VIN).unwrap());
+        assert_eq!(engine::rehome::reported_vin_tags(&k.db).unwrap().get(&tag), Some(&car));
+        // through TeslaFi's sink as well
+        const VIN2: &str = "5YJ3E1EA0PF000001";
+        let fi = engine::TeslafiSink::new(k.engine.clone());
+        teslafi::Sink::whole_vin(&fi, other, &tesla::FullVin::new(VIN2));
+        assert_eq!(k.engine.car_for_full_vin(VIN2).unwrap(), Some(other));
+    });
+}
+
+#[test]
+fn a_reported_whole_vin_follows_its_vehicle_and_goes_when_it_is_moved_off() {
+    rt().block_on(async {
+        const VIN: &str = "XP7YGCEK0RB000001";
+        let k = kit();
+        let wrong = api_car(&k);
+        let right = api_car(&k);
+        let sink = engine::TeslaSink::new(k.engine.clone());
+        // an admin matched the vehicle to the wrong car of the same VIN prefix: its poller noted the VIN there
+        tesla::Sink::whole_vin(&sink, wrong, &tesla::FullVin::new(VIN));
+        assert_eq!(k.engine.car_for_full_vin(VIN).unwrap(), Some(wrong));
+        // the admin moved it off: the wrong car no longer counts as that VIN's
+        tesla::Sink::unmatched(&sink, wrong);
+        assert_eq!(k.engine.car_for_full_vin(VIN).unwrap(), None);
+        // matched to the right car, its poller notes the VIN there
+        tesla::Sink::whole_vin(&sink, right, &tesla::FullVin::new(VIN));
+        assert_eq!(k.engine.car_for_full_vin(VIN).unwrap(), Some(right));
+        // one car per VIN: a later report for another car moves it, never leaves it on both
+        tesla::Sink::whole_vin(&sink, wrong, &tesla::FullVin::new(VIN));
+        assert_eq!(k.engine.car_for_full_vin(VIN).unwrap(), Some(wrong));
+        // moved off through TeslaFi's sink as well
+        let fi = engine::TeslafiSink::new(k.engine.clone());
+        teslafi::Sink::unmatched(&fi, wrong);
+        assert_eq!(k.engine.car_for_full_vin(VIN).unwrap(), None);
+        assert_eq!(k.engine.forget_reported_vins(wrong).unwrap(), 0);
+        // the whole VINs imports brought stay
+        let tag = engine::rehome::vin_tag(&k.db, &import::FullVin::new(VIN));
+        engine::rehome::add_vin_tag(&k.db, right, &tag).unwrap();
+        tesla::Sink::unmatched(&sink, right);
+        assert_eq!(k.engine.car_for_full_vin(VIN).unwrap(), Some(right));
+    });
+}
+
 fn teslafi_car(k: &Kit) -> u32 {
     let new = tesla::NewCar {
         vin_prefix: Some("5YJ3E1EA0PF".into()),

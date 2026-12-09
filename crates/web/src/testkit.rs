@@ -225,18 +225,24 @@ impl TestServer {
 
     /// An admin account (`fleet`) that sees only `cars`, made by `admin`, signed in.
     pub async fn admin_of(&self, admin: &mut Client, cars: &[CarId]) -> Client {
+        self.admin_named(admin, "fleet", cars).await
+    }
+
+    /// An admin account named `name` that sees only `cars`, made by `admin`, signed in (for a second one beside
+    /// [`TestServer::admin_of`]'s).
+    pub async fn admin_named(&self, admin: &mut Client, name: &str, cars: &[CarId]) -> Client {
         let list: Vec<String> = cars.iter().map(|c| crate::ids::car(*c)).collect();
         let password = "a long enough password here";
         let r = admin
             .post(
                 "/api/v1/accounts",
-                json!({ "name": "fleet", "password": password, "role": "admin", "cars": list,
+                json!({ "name": name, "password": password, "role": "admin", "cars": list,
                         "confirm_password": ADMIN_PASSWORD }),
             )
             .await;
         assert_eq!(r.status, 201, "new account: {}", r.text());
         let mut c = self.client();
-        let r = c.post("/api/v1/session", json!({ "name": "fleet", "password": password })).await;
+        let r = c.post("/api/v1/session", json!({ "name": name, "password": password })).await;
         assert_eq!(r.status, 200, "sign-in: {}", r.text());
         c
     }

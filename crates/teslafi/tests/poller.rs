@@ -284,6 +284,113 @@ async fn a_car_not_matched_is_not_read_and_another_vin_waits_for_an_admin() {
 }
 
 #[tokio::test]
+async fn another_vin_that_is_one_cars_whole_vin_is_matched_to_it_and_read_at_once() {
+    let (_t, data, v) = vault();
+    let store = Store::new(&data, v);
+    let id = account(&store, true);
+    let (script, sink) = (Script::default(), Arc::new(MemSink::default()));
+    let other = "7SAYGDEE0PF000999";
+    sink.vin_cars.lock().unwrap().push((other.into(), 8));
+    let mut p = poller(&store, &id, &script, &sink);
+    let mut v = poll(1, "2027-01-15 08:00:00", "Idling", json!({}));
+    v["vin"] = json!(other);
+    script.push(Ok(v));
+    p.tick(NOW).await.unwrap();
+    let a = store.get(&id).unwrap();
+    assert_eq!(a.cars.len(), 2);
+    assert_eq!(a.cars[0].matched, Some(Match::Car { car: 7 }), "the admin's match is kept");
+    assert_eq!(a.cars[1].matched, Some(Match::Car { car: 8 }));
+    let auto = sink.auto.lock().unwrap().clone();
+    assert_eq!(auto, vec![(id.clone(), "fv2".to_string(), Some(Match::Car { car: 8 }))]);
+    let pts = sink.points.lock().unwrap().clone();
+    assert!(!pts.is_empty() && pts.iter().all(|x| x.0 == 8), "{pts:?}");
+}
+
+#[tokio::test]
+async fn another_vin_waits_for_an_admin_when_it_is_no_one_cars_or_its_car_is_taken() {
+    let other = "7SAYGDEE0PF000999";
+    // the same prefix with another serial, two cars of the VIN, the car taken by this account's car, the car taken
+    // by another TeslaFi account
+    let cases: [(&[(&str, u32)], bool); 4] = [
+        (&[("7SAYGDEE0PF000555", 8)], false),
+        (&[(other, 8), (other, 9)], false),
+        (&[(other, 7)], false),
+        (&[(other, 8)], true),
+    ];
+    for (known, elsewhere) in cases {
+        let (_t, data, v) = vault();
+        let store = Store::new(&data, v);
+        if elsewhere {
+            let x = account(&store, false);
+            store.update(&x, None, None, |a| a.cars[0].matched = Some(Match::Car { car: 8 })).unwrap();
+        }
+        let id = account(&store, true);
+        let (script, sink) = (Script::default(), Arc::new(MemSink::default()));
+        sink.vin_cars.lock().unwrap().extend(known.iter().map(|(v, c)| ((*v).to_string(), *c)));
+        let mut p = poller(&store, &id, &script, &sink);
+        let mut v = poll(1, "2027-01-15 08:00:00", "Idling", json!({}));
+        v["vin"] = json!(other);
+        script.push(Ok(v));
+        p.tick(NOW).await.unwrap();
+        let a = store.get(&id).unwrap();
+        assert_eq!(a.cars[1].matched, None, "{known:?} {elsewhere}");
+        assert!(sink.auto.lock().unwrap().is_empty(), "{known:?} {elsewhere}");
+        assert!(sink.points.lock().unwrap().is_empty(), "{known:?} {elsewhere}");
+    }
+}
+
+#[tokio::test]
+async fn another_vin_left_out_on_another_account_is_not_matched_by_it() {
+    let other = "7SAYGDEE0PF000999";
+    // another TeslaFi account has that car, left out by an admin: not read here behind the admin's back
+    let (_t, data, v) = vault();
+    let store = Store::new(&data, v);
+    let x = account(&store, false);
+    let tag = store.vin_tag(&tesla::FullVin::new(other));
+    store
+        .update(&x, None, None, |a| {
+            a.cars[0].vin_tag = Some(tag);
+            a.cars[0].matched = Some(Match::LeaveOut);
+        })
+        .unwrap();
+    let id = account(&store, true);
+    let (script, sink) = (Script::default(), Arc::new(MemSink::default()));
+    sink.vin_cars.lock().unwrap().push((other.into(), 8));
+    let mut p = poller(&store, &id, &script, &sink);
+    let mut v = poll(1, "2027-01-15 08:00:00", "Idling", json!({}));
+    v["vin"] = json!(other);
+    script.push(Ok(v));
+    p.tick(NOW).await.unwrap();
+    let a = store.get(&id).unwrap();
+    assert_eq!(a.cars[1].matched, None);
+    assert!(sink.auto.lock().unwrap().is_empty());
+    assert!(sink.points.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_whole_vin_of_a_matched_car_is_handed_to_its_car_once() {
+    let (_t, data, v) = vault();
+    let store = Store::new(&data, v);
+    let id = account(&store, true);
+    let (script, sink) = (Script::default(), Arc::new(MemSink::default()));
+    let mut p = poller(&store, &id, &script, &sink);
+    script.push(Ok(poll(1, "2027-01-15 08:00:00", "Idling", json!({}))));
+    let next = p.tick(NOW).await.unwrap();
+    script.push(Ok(poll(2, "2027-01-15 08:03:00", "Idling", json!({}))));
+    p.tick(next).await.unwrap();
+    assert_eq!(*sink.whole_vins.lock().unwrap(), vec![(7, VIN.to_string())]);
+    // a car not matched: nothing
+    let (_t, data, v) = vault();
+    let store = Store::new(&data, v);
+    let id = account(&store, false);
+    let (script, sink) = (Script::default(), Arc::new(MemSink::default()));
+    let mut p = poller(&store, &id, &script, &sink);
+    script.push(Ok(poll(1, "2027-01-15 08:00:00", "Idling", json!({}))));
+    p.tick(NOW).await.unwrap();
+    assert!(sink.whole_vins.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_new_account_whose_car_sleeps_asks_once_for_the_last_poll_awake() {
     let (_t, data, v) = vault();
     let store = Store::new(&data, v);

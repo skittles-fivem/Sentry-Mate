@@ -33,7 +33,7 @@ use crate::auth::AuthError;
 use crate::convert::{self, ApiMeta, Reading};
 use crate::pull::{Phase, PullDesk, PullOutcome, PullState, WAKE_LOOK_FIRST_MS, WAKE_LOOK_MAX_MS, WAKE_WAIT_MS};
 use crate::store::{
-    Account, AccountCar, AccountState, Credentials, ErrorInfo, Location, Match, Pacing, Store, StoreError,
+    Account, AccountCar, AccountState, Credentials, Elsewhere, ErrorInfo, Location, Match, Pacing, Store, StoreError,
 };
 use crate::stream::{StreamHandle, Streamer};
 use model::{CarId, Sample};
@@ -67,6 +67,23 @@ pub trait Sink: Send + Sync + 'static {
     /// Tesla started limiting the account's requests (a 429 after none): nothing is asked before `until_ms`. Once per
     /// episode; a 429 during one only moves the end (in the status).
     fn rate_limited(&self, _account: &Account, _until_ms: u64) {}
+    /// The one car here whose whole VIN is known to be `vin` (none: no such car, or more than one). A vehicle seen
+    /// for the first time with that VIN is matched to it at once ([`crate::store::Elsewhere::auto_match`]); a VIN
+    /// prefix alone never is.
+    fn car_for_vin(&self, _vin: &crate::FullVin) -> Option<CarId> {
+        None
+    }
+    /// A vehicle matched to `car` (by an admin, by its VIN, or as a new car) has this whole VIN: the car keeps it (as
+    /// a keyed tag, never the VIN), so a vehicle of that VIN another source sees first is matched to it at once
+    /// ([`Sink::car_for_vin`]). Told once per car and run.
+    fn whole_vin(&self, _car: CarId, _vin: &crate::FullVin) {}
+    /// A vehicle is no longer matched to `car` (an admin matched it to another car, unmatched or left it out, or its
+    /// account was removed): the whole VINs vehicles reported for `car` are no longer counted for it
+    /// ([`Sink::whole_vin`]), so a match an admin got wrong does not leave the car marked with another car's VIN.
+    fn unmatched(&self, _car: CarId) {}
+    /// A vehicle seen for the first time was matched to its car by its whole VIN (for an audit entry in the server's
+    /// name). `account` is the account as saved with the match.
+    fn auto_matched(&self, _account: &Account, _vehicle: &AccountCar) {}
     /// Supercharger sessions read from the charging history: kept (one per key). Returns how many were new.
     fn invoices(&self, _found: &[crate::invoices::Found]) -> Result<u64, SinkError> {
         Ok(0)
@@ -311,6 +328,8 @@ struct CarPoll {
     last_error: Option<ErrorInfo>,
     /// Charging at a DC charger (its end is when Tesla bills the session).
     dc: bool,
+    /// The car the vehicle's whole VIN was handed to ([`Sink::whole_vin`]) in this run.
+    vin_noted: Option<CarId>,
 }
 
 impl CarPoll {
@@ -334,6 +353,7 @@ impl CarPoll {
             stream_refusals: 0,
             last_error: None,
             dc: false,
+            vin_noted: None,
         }
     }
 
@@ -1231,6 +1251,14 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
             self.cars[i].last_poll_ms = Some(now_ms);
             self.cars[i].last_error = None;
             self.cars[i].state = v.state;
+            // the car it is matched to (by an admin or by its VIN) is known to have this whole VIN from now on: another
+            // source's vehicle of that VIN is matched to it at once (once per car and run)
+            if let (Some(car), Some(vin)) = (self.cars[i].car, v.vin.as_ref())
+                && self.cars[i].vin_noted != Some(car)
+            {
+                self.sink.whole_vin(car, vin);
+                self.cars[i].vin_noted = Some(car);
+            }
             let fact = match v.state {
                 CarState::Online => Some(ApiState::Online),
                 CarState::Asleep => Some(ApiState::Asleep),
@@ -1257,7 +1285,9 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         Ok(())
     }
 
-    /// Keeps the account's vehicle list up to date (new vehicles wait for an admin to match them).
+    /// Keeps the account's vehicle list up to date. A new vehicle whose whole VIN is that of exactly one car here, a
+    /// car no vehicle of a Tesla account is matched to (and not a vehicle an admin left out on another account), is
+    /// matched to it at once and read from now on; any other new vehicle waits for an admin to match it.
     fn note_vehicles(&mut self, list: &[Vehicle]) {
         let known = &self.account.cars;
         let changed = list.iter().any(|v| match known.iter().find(|c| c.tesla_id == v.id) {
@@ -1273,11 +1303,30 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
             return;
         }
         let tags: Vec<Option<String>> = list.iter().map(|v| v.vin.as_ref().map(|x| self.store.vin_tag(x))).collect();
-        let r = self.store.update(&self.id, None, |a, _| merge_vehicles(&mut a.cars, list, &tags));
-        if let Ok((a, ())) = r {
+        let fresh = fresh_matches(&self.account.cars, list, self.sink.as_ref());
+        let r = if fresh.is_empty() {
+            self.store.update(&self.id, None, |a, _| {
+                merge_vehicles(&mut a.cars, list, &tags);
+                Vec::<String>::new()
+            })
+        } else {
+            // the other accounts are read under the store's lock: two accounts that see the same new vehicle at
+            // once cannot both match it
+            self.store.update_with_others(&self.id, None, |a, _, others| {
+                merge_vehicles(&mut a.cars, list, &tags);
+                auto_match_new(&mut a.cars, &fresh, &mut elsewhere(others))
+            })
+        };
+        if let Ok((a, auto)) = r {
             self.account = a;
             self.generation = self.store.generation();
             self.rebuild_cars();
+            for v in &auto {
+                if let Some(c) = self.account.cars.iter().find(|c| &c.vehicle == v) {
+                    tracing::info!(account = %self.id, vehicle = %v, "a new Tesla vehicle was matched by its VIN");
+                    self.sink.auto_matched(&self.account, c);
+                }
+            }
         }
     }
 
@@ -1441,6 +1490,47 @@ fn merge_vehicles(cars: &mut Vec<AccountCar>, list: &[Vehicle], tags: &[Option<S
             matched: None,
         });
     }
+}
+
+/// The vehicles of `list` not on the account yet (`known`) whose whole VIN is that of exactly one car here: (Tesla's
+/// id, that car). The sink is asked only for those.
+pub(crate) fn fresh_matches<S: Sink + ?Sized>(
+    known: &[AccountCar],
+    list: &[Vehicle],
+    sink: &S,
+) -> Vec<(String, CarId)> {
+    list.iter()
+        .filter(|v| !known.iter().any(|c| c.tesla_id == v.id))
+        .filter_map(|v| Some((v.id.clone(), sink.car_for_vin(v.vin.as_ref()?)?)))
+        .collect()
+}
+
+/// What the other Tesla accounts here (`others`) hold against an automatic match: the cars their vehicles are
+/// matched to, and their vehicles an admin left out.
+pub(crate) fn elsewhere(others: &[Account]) -> Elsewhere {
+    Elsewhere::of(others.iter().flat_map(|a| &a.cars).map(|c| (c.matched, c.vin_tag.clone())))
+}
+
+/// Matches each vehicle of `fresh` (Tesla's id, the car its whole VIN is) that nobody matched yet to its car, unless
+/// that car is taken (by another account, or on this account already) or the same vehicle is left out on another
+/// account. A vehicle an admin matched, left out or asked a new car for keeps that. Returns the vehicles matched
+/// (`tv1` ...).
+pub(crate) fn auto_match_new(
+    cars: &mut [AccountCar],
+    fresh: &[(String, CarId)],
+    elsewhere: &mut Elsewhere,
+) -> Vec<String> {
+    elsewhere.taken.extend(crate::store::matched_cars(cars.iter().map(|c| c.matched)));
+    let mut out = Vec::new();
+    for (tesla_id, car) in fresh {
+        let Some(c) = cars.iter_mut().find(|c| &c.tesla_id == tesla_id && c.matched.is_none()) else { continue };
+        if let Some(m) = elsewhere.auto_match(Some(*car), c.vin_tag.as_deref()) {
+            c.matched = Some(m);
+            elsewhere.taken.push(*car);
+            out.push(c.vehicle.clone());
+        }
+    }
+    out
 }
 
 pub(crate) fn account_cars(list: &[Vehicle], store: &Store) -> Vec<AccountCar> {
@@ -1837,5 +1927,139 @@ mod merge_tests {
             let y = cars.iter().find(|c| c.tesla_id == "333").unwrap();
             assert_eq!((y.vin_tag.as_deref(), y.matched), (Some("tag-333"), None), "{order:?}");
         }
+    }
+
+    /// A sink that knows one car's whole VIN (made up), as the engine knows it from an import.
+    struct VinSink(&'static str, CarId);
+
+    impl Sink for VinSink {
+        fn new_car(&self, _car: &NewCar) -> Result<CarId, SinkError> {
+            Err(SinkError("not here".into()))
+        }
+        fn points(&self, _car: CarId, _samples: &[Sample], _facts: &[ApiFact]) -> Result<(), SinkError> {
+            Ok(())
+        }
+        fn meta(&self, _car: CarId, _meta: &ApiMeta) -> Result<(), SinkError> {
+            Ok(())
+        }
+        fn car_for_vin(&self, vin: &crate::FullVin) -> Option<CarId> {
+            (vin.expose() == self.0).then_some(self.1)
+        }
+    }
+
+    fn listed_vin(id: &str, vin: &str) -> Vehicle {
+        Vehicle { vin: Some(crate::FullVin::new(vin)), ..listed(id) }
+    }
+
+    #[test]
+    fn a_new_vehicle_whose_whole_vin_is_a_car_here_is_matched_to_it_at_once() {
+        let sink = VinSink(VIN, 7);
+        let list = [listed("111")];
+        let mut cars: Vec<AccountCar> = Vec::new();
+        let fresh = fresh_matches(&cars, &list, &sink);
+        assert_eq!(fresh, vec![("111".to_string(), 7)]);
+        merge_vehicles(&mut cars, &list, &[Some("tag-111".into())]);
+        let auto = auto_match_new(&mut cars, &fresh, &mut Elsewhere::default());
+        assert_eq!(auto, vec!["tv1".to_string()]);
+        assert_eq!(cars[0].matched, Some(Match::Car { car: 7 }));
+    }
+
+    #[test]
+    fn a_vin_prefix_alone_or_no_car_never_matches() {
+        // the same prefix, another serial: the sink knows no car of that whole VIN
+        let sink = VinSink(VIN, 7);
+        let list = [listed_vin("222", "5YJ3E1EA0PF000999")];
+        assert!(fresh_matches(&[], &list, &sink).is_empty());
+        // no VIN at all
+        let no_vin = [Vehicle { vin: None, ..listed("333") }];
+        assert!(fresh_matches(&[], &no_vin, &sink).is_empty());
+        // no car (or more than one car: the sink answers none then)
+        assert!(fresh_matches(&[], &[listed("111")], &VinSink("5YJ3E1EA0PF000555", 7)).is_empty());
+    }
+
+    #[test]
+    fn a_car_matched_elsewhere_or_a_choice_already_made_is_never_overridden() {
+        let fresh = vec![("111".to_string(), 7)];
+        // the car is matched to a vehicle of another Tesla account
+        let mut cars = Vec::new();
+        merge_vehicles(&mut cars, &[listed("111")], &[None]);
+        let mut taken = Elsewhere { taken: vec![7], left_out: Vec::new() };
+        assert!(auto_match_new(&mut cars, &fresh, &mut taken).is_empty());
+        assert_eq!(cars[0].matched, None);
+        // ... or to another vehicle of this account
+        let mut cars = Vec::new();
+        merge_vehicles(&mut cars, &[listed("999"), listed("111")], &[None, None]);
+        cars[0].matched = Some(Match::Car { car: 7 });
+        assert!(auto_match_new(&mut cars, &fresh, &mut Elsewhere::default()).is_empty());
+        assert_eq!(cars[1].matched, None);
+        // an admin's choice stays: left out, a new car, another car
+        for m in [Match::LeaveOut, Match::New, Match::Car { car: 9 }] {
+            let mut cars = Vec::new();
+            merge_vehicles(&mut cars, &[listed("111")], &[None]);
+            cars[0].matched = Some(m);
+            assert!(auto_match_new(&mut cars, &fresh, &mut Elsewhere::default()).is_empty(), "{m:?}");
+            assert_eq!(cars[0].matched, Some(m));
+        }
+        // and a vehicle already on the account is not fresh: the sink is not asked for it
+        let known = cars;
+        assert!(fresh_matches(&known, &[listed("111")], &VinSink(VIN, 7)).is_empty());
+    }
+
+    #[test]
+    fn a_vehicle_left_out_on_another_account_is_never_matched_by_its_vin() {
+        let fresh = vec![("111".to_string(), 7)];
+        let other = |m: Match, tag: &str| Account {
+            id: "ta9".into(),
+            label: String::new(),
+            region: crate::hosts::Region::default(),
+            redirect: crate::auth::Redirect::default(),
+            added_ms: 0,
+            version: 1,
+            paused: false,
+            location: Location::default(),
+            state: AccountState::Ok,
+            last_ok_ms: None,
+            last_error: None,
+            cars: vec![AccountCar {
+                vehicle: "tv1".into(),
+                tesla_id: "other".into(),
+                tesla_vehicle_id: None,
+                vin_prefix: None,
+                vin_tag: Some(tag.into()),
+                model: None,
+                year: None,
+                display_name: None,
+                matched: Some(m),
+            }],
+        };
+        // the same vehicle (its tag) left out by an admin on another account: it waits here too
+        let mut cars = Vec::new();
+        merge_vehicles(&mut cars, &[listed("111")], &[Some("tag-111".into())]);
+        let mut e = elsewhere(&[other(Match::LeaveOut, "tag-111")]);
+        assert_eq!(e.left_out, vec!["tag-111".to_string()]);
+        assert!(auto_match_new(&mut cars, &fresh, &mut e).is_empty());
+        assert_eq!(cars[0].matched, None);
+        // another vehicle left out there does not stop it
+        let mut e = elsewhere(&[other(Match::LeaveOut, "tag-222")]);
+        assert_eq!(auto_match_new(&mut cars, &fresh, &mut e), vec!["tv1".to_string()]);
+        // a vehicle matched to the car on another account is that car taken
+        let mut cars = Vec::new();
+        merge_vehicles(&mut cars, &[listed("111")], &[Some("tag-111".into())]);
+        let mut e = elsewhere(&[other(Match::Car { car: 7 }, "tag-999")]);
+        assert_eq!(e.taken, vec![7]);
+        assert!(auto_match_new(&mut cars, &fresh, &mut e).is_empty());
+    }
+
+    #[test]
+    fn a_vehicle_moved_off_a_car_is_that_match_lost() {
+        let car = |c| Some(Match::Car { car: c });
+        let before = [("tv1", car(5)), ("tv2", car(6)), ("tv3", Some(Match::LeaveOut)), ("tv4", None)];
+        // moved to another car, unmatched: both cars lost it; kept, or newly matched: nothing lost
+        let after = [("tv1", car(7)), ("tv2", None), ("tv3", car(8)), ("tv4", car(9))];
+        assert_eq!(crate::store::lost_matches(before, &after), vec![5, 6]);
+        assert!(crate::store::lost_matches(before, &before).is_empty());
+        // left out, or the vehicle (its account) gone
+        assert_eq!(crate::store::lost_matches(before, &[("tv1", Some(Match::LeaveOut))]), vec![5, 6]);
+        assert_eq!(crate::store::lost_matches(before, &[]), vec![5, 6]);
     }
 }

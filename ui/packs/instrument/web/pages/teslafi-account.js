@@ -528,7 +528,7 @@ export function teslafiSection(ctx, { cars = [], account: scope = null, add = fa
       h('div', { class: 'tbl-scroll' }, h('table', { class: 'tbl ta-tbl' },
         h('thead', null, h('tr', null, ['Car at TeslaFi', 'Sentry Mate car', 'TeslaFi says', 'What the server does', 'Last data'].map((t, i) => h('th', { class: i === 4 ? 'num' : null, scope: 'col' }, t)))),
         h('tbody', null, rows))),
-      h('p', { class: 'setting-note' }, `TeslaFi's data goes to a car only once it is matched to a car here${every ? ' or to a new car' : ''}. A suggestion has the same VIN prefix as a car here; it is not saved until you press Save matches. A new car on the TeslaFi account is added here unmatched, and its polls never go to the car matched before.`));
+      h('p', { class: 'setting-note' }, `TeslaFi's data goes to a car only once it is matched to a car here${every ? ' or to a new car' : ''}. A car whose whole VIN is that of exactly one car here (known from an import of its history, or from a Tesla or TeslaFi car already matched to it), a car no other TeslaFi car is matched to or left out, is matched automatically by VIN and read at once. A suggestion only has the same VIN prefix as a car here; it is not saved until you press Save matches. Any other new car on the TeslaFi account is added here unmatched, and its polls never go to the car matched before.`));
   }
 
   return parts ? { parts, load, fix, gone: () => gone, titles: { shared: 'For every TeslaFi account: how often it is asked, the host, the invoices', activity: 'Its requests today' } } : { el, load };

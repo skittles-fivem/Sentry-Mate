@@ -11,6 +11,7 @@
 //!
 //! ```text
 //! engine  car/<id>/vin_tags        the keyed hashes of the whole VINs imports brought the car
+//! engine  source/vin_tags          the keyed hashes of the whole VINs API vehicles reported, each to its car
 //! engine  held/index               the held lots, by id
 //! engine  held/<id>/meta           what a lot holds and where it came from
 //! engine  held/<id>/part/<n>       its rows (a [`Bundle`] each)
@@ -56,6 +57,23 @@ pub fn add_vin_tag(db: &Db, car: CarId, tag: &str) -> Result<()> {
         records::put(db, NS, &tags_key(car), &t)?;
     }
     Ok(())
+}
+
+/// Where the whole VINs Tesla API and TeslaFi vehicles reported are kept: each keyed hash to the one car its vehicle
+/// was last matched to. Kept apart from the ones imports bring (`car/<id>/vin_tags`): a VIN is one vehicle, so a
+/// vehicle an admin moves to another car moves its tag, and one an admin moves off a car takes it away
+/// ([`crate::Engine::note_whole_vin`], [`crate::Engine::forget_reported_vins`]). Its name ends in `/vin_tags`: a plain
+/// export leaves it out like the others (keyed with this server's own key).
+const REPORTED_KEY: &str = "source/vin_tags";
+
+/// The keyed hashes of the whole VINs vehicles of the Tesla API and TeslaFi reported, with the car each is for now.
+pub fn reported_vin_tags(db: &Db) -> Result<BTreeMap<String, CarId>> {
+    Ok(records::get(db, NS, REPORTED_KEY)?.unwrap_or_default())
+}
+
+/// Stores [`reported_vin_tags`] (the caller holds the engine's claim lock).
+pub(crate) fn put_reported_vin_tags(db: &Db, tags: &BTreeMap<String, CarId>) -> Result<()> {
+    records::put(db, NS, REPORTED_KEY, tags)
 }
 
 /// Every car here, from the fleet list.

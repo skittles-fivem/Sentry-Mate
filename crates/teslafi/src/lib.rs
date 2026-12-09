@@ -448,17 +448,20 @@ impl<S: Sink> Service<S> {
         let seen = self.check(&http, &token, &mut sent).await?;
         let store = &self.inner.store;
         let mut cars = Vec::new();
+        let mut found = None;
         if let Some((vin, name)) = seen {
             let car = store::car_of(store, &vin, name, "fv1".into());
+            let others: Vec<AccountCar> = store.list().into_iter().flat_map(|a| a.cars).collect();
             // on another account here: its tag, or a car whose tag was left behind (a plain export restored here) of
             // the same VIN prefix: give that account its token instead
-            let taken = store.list().into_iter().flat_map(|a| a.cars).any(|c| {
+            let taken = others.iter().any(|c| {
                 c.vin_tag == car.vin_tag
                     || (c.vin_tag.is_none() && c.vin_prefix.is_some() && c.vin_prefix == car.vin_prefix)
             });
             if taken {
                 return Err(ServiceError::AccountExists);
             }
+            found = self.inner.sink.car_for_vin(&tesla::FullVin::new(vin));
             cars.push(car);
         }
         let mut pacing = store::Pacing::default();
@@ -479,6 +482,34 @@ impl<S: Sink> Service<S> {
             &token,
             pacing,
         )?;
+        // its whole VIN is that of exactly one car here, a car no TeslaFi car is matched to: matched to it at once. The
+        // account is stored unmatched first and the match is decided under the store's lock with the other accounts
+        // read again, so a poller (or another add) matching the same car meanwhile is seen: two TeslaFi accounts
+        // never read one car. A car an admin left out on another account is not matched here either.
+        let account = match found {
+            Some(_) => {
+                let r = store.update_with_others(&account.id, |a, others| {
+                    let e = store::elsewhere(others);
+                    for car in a.cars.iter_mut().filter(|c| c.matched.is_none()) {
+                        car.matched = e.auto_match(found, car.vin_tag.as_deref());
+                    }
+                });
+                match r {
+                    Ok((a, ())) => {
+                        for c in a.cars.iter().filter(|c| c.matched.is_some()) {
+                            self.inner.sink.auto_matched(&a, c);
+                        }
+                        a
+                    }
+                    Err(e) => {
+                        // the account is kept: its car waits for an admin, as when no car matched
+                        tracing::warn!(account = %account.id, error = %e, "the TeslaFi car's match could not be saved");
+                        account
+                    }
+                }
+            }
+            None => account,
+        };
         tracing::info!(account = %account.id, cars = account.cars.len(), "teslafi account added");
         self.spawn(&account.id, Some(http))?;
         Ok(account)
@@ -601,13 +632,22 @@ impl<S: Sink> Service<S> {
                 }
             }
         })?;
+        // a TeslaFi car moved off a car: the whole VIN it reported is no longer counted for that car
+        let after: Vec<(&str, Option<Match>)> = a.cars.iter().map(|c| (c.vehicle.as_str(), c.matched)).collect();
+        for car in tesla::store::lost_matches(account.cars.iter().map(|c| (c.vehicle.as_str(), c.matched)), &after) {
+            self.inner.sink.unmatched(car);
+        }
         self.wake(id);
         Ok(a)
     }
 
     /// Forgets the account at once (its sealed file and token). History already stored stays.
     pub fn remove(&self, id: &str) -> Result<(), ServiceError> {
+        let before = self.inner.store.get(id).map(|a| a.cars).unwrap_or_default();
         self.inner.store.remove(id)?;
+        for car in tesla::store::lost_matches(before.iter().map(|c| (c.vehicle.as_str(), c.matched)), &[]) {
+            self.inner.sink.unmatched(car);
+        }
         if let Some(t) = lock(&self.inner.tasks).remove(id) {
             t.join.abort();
         }

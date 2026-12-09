@@ -131,6 +131,62 @@ async fn audit_actions(admin: &mut Client) -> Vec<(String, Value)> {
         .collect()
 }
 
+/// A TeslaFi car matched by its whole VIN (as the poller does it) leaves a `teslafi-car-matched` entry in the server's
+/// name about its car alone: an admin of another car sees neither the account nor the entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_car_matched_by_its_vin_is_audited_in_the_servers_name_and_seen_only_by_its_cars_admins() {
+    const VIN: &str = "5YJ3E1EA0PF000321";
+    let w = world().await;
+    let mut admin = w.s.admin().await;
+    let e = &w._engine;
+    // the engine knows the car's whole VIN from an import (made up): the sink names that car, a prefix alone none
+    let tag = engine::rehome::vin_tag(e.db(), &import::FullVin::new(VIN));
+    engine::rehome::add_vin_tag(e.db(), w.car, &tag).unwrap();
+    let sink = engine::TeslafiSink::new(e.clone());
+    assert_eq!(teslafi::Sink::car_for_vin(&sink, &tesla::FullVin::new(VIN)), Some(w.car));
+    assert_eq!(teslafi::Sink::car_for_vin(&sink, &tesla::FullVin::new("5YJ3E1EA0PF000999")), None);
+    let other = e
+        .api_new_car_for(
+            &tesla::NewCar {
+                vin_prefix: Some("7SAYGDEE0PF".into()),
+                model: Some('Y'),
+                year: Some(2023),
+                display_name: Some("Made-up why".into()),
+            },
+            model::Input::TeslafiApi,
+        )
+        .unwrap();
+
+    let a = seed(&w);
+    let car = w.car;
+    let (a, ()) =
+        w.svc.store().update(&a.id, None, None, |x| x.cars[0].matched = Some(teslafi::Match::Car { car })).unwrap();
+    let (audit, writes) = (w.s.app.accounts.audit().clone(), w.s.app.web_writes.clone());
+    let hook = web::resources::teslafi::auto_match_hook(e, audit, writes);
+    hook(&a, &a.cars[0]);
+    assert_eq!(w.s.app.web_writes.ended(std::time::Duration::from_secs(5)).await, 0);
+
+    let entries = audit_actions(&mut admin).await;
+    let m: Vec<&Value> = entries.iter().filter(|(x, _)| x == "teslafi-car-matched").map(|(_, e)| e).collect();
+    assert_eq!(m.len(), 1, "{entries:?}");
+    assert_eq!(m[0]["car"], format!("c{}", w.car));
+    assert!(m[0]["account"].is_null(), "in the server's name: {}", m[0]);
+    assert!(m[0].to_string().contains("automatically by its VIN"), "{}", m[0]);
+
+    let mut mine = w.s.admin_of(&mut admin, &[w.car]).await;
+    let matched = |r: &web::testkit::Res| {
+        r.json()["items"].as_array().unwrap().iter().any(|e| e["action"] == "teslafi-car-matched")
+    };
+    let r = mine.get("/api/v1/audit?limit=200").await;
+    assert!(matched(&r), "{}", r.text());
+    let mut theirs = w.s.admin_named(&mut admin, "fleet-other", &[other]).await;
+    let r = theirs.get(&format!("/api/v1/integrations/teslafi/accounts/{}", a.id)).await;
+    assert_eq!((r.status, r.code().as_deref()), (404, Some("no_such_teslafi_account")));
+    let r = theirs.get("/api/v1/audit?limit=200").await;
+    assert!(!matched(&r), "{}", r.text());
+    assert!(!r.text().contains("000321"), "no whole VIN anywhere");
+}
+
 #[tokio::test]
 async fn off_until_a_token_admin_only_and_only_teslafis_host() {
     let w = world().await;

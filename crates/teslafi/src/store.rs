@@ -339,6 +339,30 @@ impl Store {
         pace: impl FnOnce(&mut Pacing),
     ) -> Result<(Account, T), StoreError> {
         let _g = self.inner.lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.update_locked(id, version, token, change, pace)
+    }
+
+    /// [`Store::update`] (no new token) that also gives `change` the other accounts, read under the same lock: what it
+    /// decides from them (a car matched elsewhere) cannot be changed by another writer before this write is done.
+    pub fn update_with_others<T>(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut Account, &[Account]) -> T,
+    ) -> Result<(Account, T), StoreError> {
+        let _g = self.inner.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let others: Vec<Account> = self.list().into_iter().filter(|a| a.id != id).collect();
+        self.update_locked(id, None, None, |a| change(a, &others), |_| {})
+    }
+
+    /// The body of [`Store::update_paced`]: the caller holds the lock.
+    fn update_locked<T>(
+        &self,
+        id: &str,
+        version: Option<u64>,
+        token: Option<&Secret>,
+        change: impl FnOnce(&mut Account) -> T,
+        pace: impl FnOnce(&mut Pacing),
+    ) -> Result<(Account, T), StoreError> {
         let f = self.read(id)?;
         if version.is_some_and(|v| v != f.account.version) {
             return Err(StoreError::Stale);
@@ -415,6 +439,12 @@ pub fn untagged_for(cars: &[AccountCar], vin: &str) -> Option<usize> {
         cars.iter().enumerate().filter(|(_, c)| c.vin_tag.is_none() && c.vin_prefix.as_deref() == Some(&*prefix));
     let (i, _) = found.next()?;
     found.next().is_none().then_some(i)
+}
+
+/// What the TeslaFi cars of other accounts (`others`) hold against an automatic match: the cars they are matched to,
+/// and the cars an admin left out there.
+pub(crate) fn elsewhere(others: &[Account]) -> tesla::store::Elsewhere {
+    tesla::store::Elsewhere::of(others.iter().flat_map(|a| &a.cars).map(|c| (c.matched, c.vin_tag.clone())))
 }
 
 /// The id for the next car of an account.

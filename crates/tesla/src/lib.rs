@@ -488,7 +488,7 @@ impl<S: Sink> Service<S> {
                 return Err(ServiceError::Api(e));
             }
         };
-        let cars = poller::account_cars(&list, store);
+        let mut cars = poller::account_cars(&list, store);
         let others: Vec<AccountCar> =
             store.list().into_iter().filter(|a| a.id != account.id).flat_map(|a| a.cars).collect();
         // a car on another account here: its tag, or a car whose tag was left behind (a plain export restored here)
@@ -503,12 +503,25 @@ impl<S: Sink> Service<S> {
             let _ = store.remove(&account.id);
             return Err(ServiceError::AccountExists);
         }
-        let (account, ()) = store.update(&account.id, None, |a, _| {
+        // a vehicle whose whole VIN is that of exactly one car here (a car no other account's vehicle is matched to,
+        // and not a vehicle an admin left out on another account) is matched to it at once; the others wait for an
+        // admin. The other accounts are read again under the store's lock, so a poller matching the same vehicle
+        // meanwhile is seen.
+        let fresh = poller::fresh_matches(&[], &list, self.inner.sink.as_ref());
+        let (account, auto) = store.update_with_others(&account.id, None, |a, _, others| {
+            let mut elsewhere = poller::elsewhere(others);
+            let auto = poller::auto_match_new(&mut cars, &fresh, &mut elsewhere);
             a.cars = cars;
             a.state = AccountState::Ok;
             a.last_ok_ms = Some(now_ms);
+            auto
         })?;
-        tracing::info!(account = %account.id, cars = account.cars.len(), "tesla account added");
+        tracing::info!(account = %account.id, cars = account.cars.len(), auto = auto.len(), "tesla account added");
+        for v in &auto {
+            if let Some(c) = account.cars.iter().find(|c| &c.vehicle == v) {
+                self.inner.sink.auto_matched(&account, c);
+            }
+        }
         self.spawn(&account.id, Some(http))?;
         Ok(account)
     }
@@ -612,13 +625,22 @@ impl<S: Sink> Service<S> {
                 }
             }
         })?;
+        // a vehicle moved off a car: the whole VIN it reported is no longer counted for that car
+        let after: Vec<(&str, Option<Match>)> = a.cars.iter().map(|c| (c.vehicle.as_str(), c.matched)).collect();
+        for car in store::lost_matches(account.cars.iter().map(|c| (c.vehicle.as_str(), c.matched)), &after) {
+            self.inner.sink.unmatched(car);
+        }
         self.wake(id);
         Ok(a)
     }
 
     /// Forgets the account at once (its sealed file and tokens). History already stored stays.
     pub fn remove(&self, id: &str) -> Result<(), ServiceError> {
+        let before = self.inner.store.get(id).map(|a| a.cars).unwrap_or_default();
         self.inner.store.remove(id)?;
+        for car in store::lost_matches(before.iter().map(|c| (c.vehicle.as_str(), c.matched)), &[]) {
+            self.inner.sink.unmatched(car);
+        }
         if let Some(t) = lock(&self.inner.tasks).remove(id) {
             t.join.abort();
         }

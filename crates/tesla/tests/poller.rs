@@ -445,6 +445,109 @@ async fn unmatched_cars_are_not_polled_and_new_ones_become_cars() {
     assert!(r.p.tick(r.now).await.is_none());
 }
 
+/// A rig whose account knows only another vehicle (made up, matched to car 7), so the one Tesla lists (`1001`,
+/// `VIN_A`) is new to it at the next list.
+fn rig_with_a_new_vehicle() -> Rig {
+    let r = rig(Some(Match::Car { car: 7 }), tesla::Cadence::default());
+    r.store.update("ta1", None, |a, _| a.cars[0].tesla_id = "999".into()).unwrap();
+    r
+}
+
+#[tokio::test]
+async fn a_new_vehicle_whose_whole_vin_is_a_car_here_is_matched_and_read_at_once() {
+    let mut r = rig_with_a_new_vehicle();
+    r.sink.vin_cars.lock().unwrap().push((common::VIN_A.into(), 8));
+    r.run(5 * MIN).await;
+    let a = r.store.get("ta1").unwrap();
+    let v = a.cars.iter().find(|c| c.tesla_id == "1001").unwrap();
+    assert_eq!(v.matched, Some(Match::Car { car: 8 }));
+    assert_eq!(*r.sink.auto.lock().unwrap(), vec![("ta1".to_string(), v.vehicle.clone(), Some(Match::Car { car: 8 }))]);
+    // read from now on: what the list says of it goes to car 8
+    assert!(r.sink.points.lock().unwrap().iter().any(|p| p.0 == 8));
+    // the admin's match of the other vehicle is kept
+    assert_eq!(a.cars.iter().find(|c| c.tesla_id == "999").unwrap().matched, Some(Match::Car { car: 7 }));
+}
+
+#[tokio::test]
+async fn a_new_vehicle_waits_for_an_admin_when_its_vin_is_not_one_cars_alone_or_its_car_is_taken() {
+    // a VIN prefix alone (another serial), two cars of the VIN, the car matched to another vehicle already
+    let known: [&[(&str, u32)]; 3] =
+        [&[("5YJ3E1EA0PF000999", 8)], &[(common::VIN_A, 8), (common::VIN_A, 9)], &[(common::VIN_A, 7)]];
+    for k in known {
+        let mut r = rig_with_a_new_vehicle();
+        r.sink.vin_cars.lock().unwrap().extend(k.iter().map(|(v, c)| ((*v).to_string(), *c)));
+        r.run(5 * MIN).await;
+        let a = r.store.get("ta1").unwrap();
+        assert_eq!(a.cars.iter().find(|c| c.tesla_id == "1001").unwrap().matched, None, "{k:?}");
+        assert!(r.sink.auto.lock().unwrap().is_empty(), "{k:?}");
+        assert!(r.sink.points.lock().unwrap().iter().all(|p| p.0 == 7), "{k:?}");
+    }
+}
+
+/// Another Tesla account (`ta2`) with one vehicle of `vin` (its tag), matched as `matched`.
+fn other_account(r: &Rig, vin: &str, matched: Match) {
+    let mut a = r.store.get("ta1").unwrap();
+    a.cars = vec![AccountCar {
+        vehicle: "tv1".into(),
+        tesla_id: "2002".into(),
+        tesla_vehicle_id: None,
+        vin_prefix: Some("5YJ3E1EA0PF".into()),
+        vin_tag: Some(r.store.vin_tag(&FullVin::new(vin))),
+        model: Some('3'),
+        year: Some(2023),
+        display_name: None,
+        matched: Some(matched),
+    }];
+    let creds = Credentials { refresh: Secret::new("rt-9"), access: Some(Secret::new("at-9")), access_expires_ms: T0 };
+    assert_eq!(r.store.add(a, &creds).unwrap().id, "ta2");
+}
+
+#[tokio::test]
+async fn a_new_vehicle_left_out_on_another_account_or_matched_there_is_not_matched_by_its_vin() {
+    // the same vehicle (VIN_A) an admin left out on another account: not read here behind the admin's back
+    let mut r = rig_with_a_new_vehicle();
+    r.sink.vin_cars.lock().unwrap().push((common::VIN_A.into(), 8));
+    other_account(&r, common::VIN_A, Match::LeaveOut);
+    r.run(5 * MIN).await;
+    let a = r.store.get("ta1").unwrap();
+    assert_eq!(a.cars.iter().find(|c| c.tesla_id == "1001").unwrap().matched, None);
+    assert!(r.sink.auto.lock().unwrap().is_empty());
+    // a vehicle left out there that is another vehicle does not stop it
+    let mut r = rig_with_a_new_vehicle();
+    r.sink.vin_cars.lock().unwrap().push((common::VIN_A.into(), 8));
+    other_account(&r, "5YJ3E1EA0PF000999", Match::LeaveOut);
+    r.run(5 * MIN).await;
+    let a = r.store.get("ta1").unwrap();
+    assert_eq!(a.cars.iter().find(|c| c.tesla_id == "1001").unwrap().matched, Some(Match::Car { car: 8 }));
+    // the car matched to a vehicle of another account (the same vehicle shared to two accounts): only one reads it
+    let mut r = rig_with_a_new_vehicle();
+    r.sink.vin_cars.lock().unwrap().push((common::VIN_A.into(), 8));
+    other_account(&r, common::VIN_A, Match::Car { car: 8 });
+    r.run(5 * MIN).await;
+    let a = r.store.get("ta1").unwrap();
+    assert_eq!(a.cars.iter().find(|c| c.tesla_id == "1001").unwrap().matched, None);
+    assert!(r.sink.points.lock().unwrap().iter().all(|p| p.0 == 7));
+}
+
+#[tokio::test]
+async fn the_whole_vin_of_a_matched_vehicle_is_handed_to_its_car_once() {
+    // matched by an admin: the car learns the whole VIN the list gives, once per run
+    let mut r = rig(Some(Match::Car { car: 7 }), tesla::Cadence::default());
+    r.run(10 * MIN).await;
+    assert_eq!(*r.sink.whole_vins.lock().unwrap(), vec![(7, common::VIN_A.to_string())]);
+    // matched to another car: that car learns it
+    r.store.update("ta1", None, |a, _| a.cars[0].matched = Some(Match::Car { car: 9 })).unwrap();
+    r.run(20 * MIN).await;
+    assert_eq!(
+        *r.sink.whole_vins.lock().unwrap(),
+        vec![(7, common::VIN_A.to_string()), (9, common::VIN_A.to_string())]
+    );
+    // not matched: nothing
+    let mut r = rig(Some(Match::LeaveOut), tesla::Cadence::default());
+    r.run(10 * MIN).await;
+    assert!(r.sink.whole_vins.lock().unwrap().is_empty());
+}
+
 /// The looks at the car (`vehicle_data`, with the position or not), in order.
 fn looks(r: &Rig) -> Vec<u64> {
     let mut all = [r.tesla.calls("data"), r.tesla.calls("data+location")].concat();

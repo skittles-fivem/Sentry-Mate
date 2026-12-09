@@ -87,6 +87,34 @@ pub fn options(e: &Engine) -> teslafi::Options {
 
 /// The TeslaFi input of a server over `engine`, keeping its accounts sealed with `vault` in `data/teslafi`. Builds
 /// nothing that talks to the network; start its pollers with [`TeslafiService::start`] (none without an account).
+/// What a TeslaFi car first seen and matched to its car by its whole VIN leaves: a `teslafi-car-matched` audit entry in
+/// the server's name, about that car, as an admin's match leaves one (counted among the web side's writes, `writes`).
+pub fn auto_match_hook(
+    engine: &Engine,
+    audit: Arc<accounts::Audit>,
+    writes: crate::WebWrites,
+) -> engine::tesla_in::TeslafiAutoMatchHook {
+    let engine = engine.clone();
+    Arc::new(move |a: &Account, c: &teslafi::AccountCar| {
+        let Some(Match::Car { car }) = c.matched else { return };
+        let name = c.display_name.clone().unwrap_or_else(|| c.vehicle.clone());
+        let car_name = super::tesla::engine_car_name(&engine, car);
+        let summary = format!(
+            "Matched TeslaFi car {name} of the TeslaFi account {} to {car_name} automatically by its VIN: it is read \
+             from now on.",
+            a.label
+        );
+        let t = crate::ctx::target_of_car(&target("teslafi", None, &format!("{}:{}", a.id, c.vehicle)), Some(car));
+        let details = audit_details(Some(&t), &summary);
+        let audit = audit.clone();
+        crate::writes::hook_write(&writes, move || {
+            if let Err(e) = audit.record(None, None, "teslafi-car-matched", &details) {
+                tracing::warn!("audit: {e}");
+            }
+        });
+    })
+}
+
 /// When TeslaFi refuses an account's token, an audit entry is written in the server's name and the admins' pages get
 /// a notice.
 pub fn service(
@@ -98,6 +126,7 @@ pub fn service(
     writes: crate::WebWrites,
 ) -> TeslafiService {
     let (audit2, events2, audit3, writes2) = (audit.clone(), events.clone(), audit.clone(), writes.clone());
+    let (audit4, writes4, engine4) = (audit.clone(), writes.clone(), engine.clone());
     let hook: engine::tesla_in::TeslafiHook = Arc::new(move |a: &Account| {
         let Some(n) = notice(a) else { return };
         let (what, summary) = match a.state {
@@ -123,7 +152,12 @@ pub fn service(
         }
     });
     let limited = rate_limit_hook(audit2, events2, writes2);
-    let sink = engine::TeslafiSink { engine: engine.clone(), on_account: Some(hook), on_rate_limit: Some(limited) };
+    let sink = engine::TeslafiSink {
+        engine: engine.clone(),
+        on_account: Some(hook),
+        on_rate_limit: Some(limited),
+        on_auto_match: Some(auto_match_hook(&engine4, audit4, writes4)),
+    };
     let svc = teslafi::Service::new(data, vault, Arc::new(sink), options(engine));
     // a re-dating done with no ask waiting for it (a restart or the end of a full rebuild carried it on): what
     // follows it is done here, in the server's name

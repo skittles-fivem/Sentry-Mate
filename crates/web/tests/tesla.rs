@@ -435,6 +435,66 @@ async fn accounts_cars_pause_poll_notices_and_removal() {
     assert!(w.seen.lock().unwrap().is_empty());
 }
 
+/// A vehicle matched by its whole VIN (as the poller does it: [`tesla::Sink::car_for_vin`]) reads as any matched
+/// vehicle, and its audit entry, in the server's name, is about its car alone: an admin of another car sees neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vehicle_matched_by_its_vin_is_audited_in_the_servers_name_and_seen_only_by_its_cars_admins() {
+    const VIN: &str = "5YJ3E1EA0PF000321";
+    let w = world().await;
+    let mut admin = w.s.admin().await;
+    // the engine knows the car's whole VIN from an import (made up): the poller's sink names that car, and no other
+    let tag = engine::rehome::vin_tag(w.engine.db(), &import::FullVin::new(VIN));
+    engine::rehome::add_vin_tag(w.engine.db(), w.car, &tag).unwrap();
+    let sink = engine::TeslaSink::new(w.engine.clone());
+    assert_eq!(tesla::Sink::car_for_vin(&sink, &tesla::FullVin::new(VIN)), Some(w.car));
+    assert_eq!(tesla::Sink::car_for_vin(&sink, &tesla::FullVin::new("5YJ3E1EA0PF000999")), None, "prefix alone");
+    let other = w
+        .engine
+        .api_new_car(&tesla::NewCar {
+            vin_prefix: Some("7SAYGDEE0PF".into()),
+            model: Some('Y'),
+            year: Some(2023),
+            display_name: Some("Made-up why".into()),
+        })
+        .unwrap();
+
+    // matched as the poller matches it, then told to the web side's hook
+    let a = seed(&w);
+    let car = w.car;
+    let (a, ()) =
+        w.svc.store().update(&a.id, None, |x, _| x.cars[0].matched = Some(tesla::Match::Car { car })).unwrap();
+    let hook =
+        web::resources::tesla::auto_match_hook(&w.engine, w.s.app.accounts.audit().clone(), w.s.app.web_writes.clone());
+    hook(&a, &a.cars[0]);
+    // (a vehicle not matched to a car leaves no entry)
+    let mut left = a.cars[0].clone();
+    left.matched = Some(tesla::Match::LeaveOut);
+    hook(&a, &left);
+    assert_eq!(w.s.app.web_writes.ended(std::time::Duration::from_secs(5)).await, 0);
+
+    let entries = audit_actions(&mut admin).await;
+    let m: Vec<&Value> = entries.iter().filter(|(x, _)| x == "tesla-car-matched").map(|(_, e)| e).collect();
+    assert_eq!(m.len(), 1, "{entries:?}");
+    assert_eq!(m[0]["car"], format!("c{}", w.car));
+    assert!(m[0]["account"].is_null(), "in the server's name: {}", m[0]);
+    assert!(m[0].to_string().contains("automatically by its VIN"), "{}", m[0]);
+    let cars = admin.get(&format!("/api/v1/integrations/tesla/accounts/{}/cars", a.id)).await;
+    assert_eq!(cars.json()["items"][0]["match"], format!("c{}", w.car));
+
+    // the admin of that car sees the vehicle and the entry
+    let mut mine = w.s.admin_of(&mut admin, &[w.car]).await;
+    let r = mine.get("/api/v1/audit?limit=200").await;
+    assert!(r.json()["items"].as_array().unwrap().iter().any(|e| e["action"] == "tesla-car-matched"), "{}", r.text());
+    assert_eq!(mine.get(&format!("/api/v1/integrations/tesla/accounts/{}", a.id)).await.status, 200);
+    // the admin of another car: the account is as one that does not exist, the entry is not theirs
+    let mut theirs = w.s.admin_named(&mut admin, "fleet-other", &[other]).await;
+    let r = theirs.get(&format!("/api/v1/integrations/tesla/accounts/{}", a.id)).await;
+    assert_eq!((r.status, r.code().as_deref()), (404, Some("no_such_tesla_account")));
+    let r = theirs.get("/api/v1/audit?limit=200").await;
+    assert!(!r.json()["items"].as_array().unwrap().iter().any(|e| e["action"] == "tesla-car-matched"), "{}", r.text());
+    assert!(!r.text().contains(VIN) && !r.text().contains("000321"), "no whole VIN anywhere");
+}
+
 #[tokio::test]
 async fn settings_saved_before_the_intervals_still_read() {
     let w = world().await;
