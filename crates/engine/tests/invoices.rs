@@ -298,7 +298,10 @@ fn list_row(k: &Kit, id: u64) -> (serde_json::Value, serde_json::Value, serde_js
     let page =
         j(&query::charges::car_charges(&k.engine, k.car, &Default::default(), &query::Paging::default()).unwrap());
     let rows = page["items"].as_array().unwrap();
-    let r = rows.iter().find(|r| r["id"] == id.to_string()).unwrap_or_else(|| panic!("{id} listed: {page}"));
+    let r = rows
+        .iter()
+        .find(|r| r["id"].as_str().and_then(|s| s.parse::<u64>().ok()) == Some(id))
+        .unwrap_or_else(|| panic!("{id} listed: {page}"));
     (
         r["cost"]["amount"].clone(),
         r["cost"]["source"].clone(),
