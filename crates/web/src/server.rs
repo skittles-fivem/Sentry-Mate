@@ -6,6 +6,10 @@
 //! [`crate::ctx::read_body`]), a request answered within 10 minutes (a stream, once started, runs on), idle
 //! connections closed after the keep-alive.
 //!
+//! A plain `http://` request on the port (a browser given a bare address) is told apart by its first byte and
+//! answered by [`crate::plain`]: a redirect to `https://` or a fixed page, within 5 s and 8 KiB, never the app.
+//! It takes a connection slot like any other (and counts as anonymous).
+//!
 //! Connections are counted per address, an IPv4 address or an IPv6 /64 ([`crate::policy::address_key`]): at most
 //! [`MAX_PER_ADDRESS`] each and [`MAX_CONNECTIONS`] in all. A connection counts as anonymous until a request on it
 //! carries a valid session; at most [`MAX_ANONYMOUS`] are, and a new one beyond closes the oldest anonymous one, so
@@ -39,6 +43,8 @@ pub const MAX_STREAMS: u32 = 128;
 /// An HTTP/2 connection is pinged this often when quiet, and closed when a ping isn't answered within
 /// [`HEADER_TIMEOUT`].
 pub const PING_INTERVAL: Duration = Duration::from_secs(30);
+/// A TLS handshake record (the ClientHello) starts with this byte.
+const TLS_HANDSHAKE: u8 = 0x16;
 
 /// Where a request came from, set on every request by [`serve`]. A request without it (not from [`serve`]) is
 /// refused by the guard: the API answers over TLS only.
@@ -142,7 +148,21 @@ pub async fn serve(listener: TcpListener, tls: Arc<rustls::ServerConfig>, app: R
         conns.spawn(async move {
             let run = async move {
                 let _ = tcp.set_nodelay(true);
-                let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await else {
+                // the first byte tells TLS (a handshake record) from a plain `http://` request (a method's capital):
+                // the plain one gets a redirect or a fixed page, never the app ([`crate::plain`]); the rest is closed
+                let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+                let mut first = [0u8; 1];
+                let Ok(Ok(1)) = tokio::time::timeout_at(deadline, tcp.peek(&mut first)).await else {
+                    return;
+                };
+                if crate::plain::looks_like_http(first[0]) {
+                    crate::plain::answer_plain(tcp).await;
+                    return;
+                }
+                if first[0] != TLS_HANDSHAKE {
+                    return;
+                }
+                let Ok(Ok(stream)) = tokio::time::timeout_at(deadline, acceptor.accept(tcp)).await else {
                     return;
                 };
                 let conn = Conn { ip, tls: true };

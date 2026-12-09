@@ -21,6 +21,14 @@
   web pages (Settings → Server and access, with the password again and the two-step code): it is written beside the
   old one and renamed into place, so a power cut never leaves none, and it is never made over the owner's own
   certificate or while a move is under way. Each CAN Bridge then needs the new SHA-256.
+- The web port speaks TLS 1.3 too, and answers a plain `http://` request (a browser given a bare address) only with
+  a redirect to `https://` or a fixed `400` page, told apart by the connection's first byte and never passed to the
+  app: no page, file, cookie or API answer is ever sent in the clear, and `/api/...` and every method but `GET` and
+  `HEAD` get the `400`, never a redirect. The redirect's address is built only from a `Host` that parses as a name,
+  IPv4 address or `[IPv6]` literal with an optional port, and the path only when every character is a URL's
+  (otherwise `/`), so nothing sent is written back as it came. Line and headers within 5 s and 8 KiB, or closed with
+  nothing sent; the connection takes a slot per address like any other. The upload port has no such answer: the
+  CAN Bridge never uses plain HTTP, so a plain connection there gets only a TLS alert and is closed.
 - The upload port can't be filled without a token: connections are counted per address (an IPv6 /64 is one), the
   TLS handshake and the headers must come within 10 s each, and a connection that has not shown a valid token is
   closed, oldest first, to make room for a new one, so the CAN Bridge's uploads still get in.

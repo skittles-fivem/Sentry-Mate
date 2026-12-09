@@ -60,6 +60,7 @@ pub mod ids;
 pub mod live;
 pub mod moving;
 pub mod packs;
+pub mod plain;
 pub mod policy;
 pub mod prefs;
 pub mod query;
