@@ -12,6 +12,14 @@
 //! are kept, never an older version's address answered with the current file); the last JSON answer of
 //! each API `GET` in the worker's memory only, for a page that asks for it (`X-Sentry-Mate-Stale-Ok: 1`) or when
 //! offline. Signing out or in, a change of preferences or packs, and any `401` clear what it keeps.
+//!
+//! A navigation always ends in an answer: the network's, the kept page, or a short page of the worker's own (never
+//! a failed `respondWith`, which a browser shows as "This site can't be reached" with no way past the worker). When
+//! the worker's own request for a navigation fails with no page kept, it drops its caches and unregisters itself,
+//! and its page loads the address again past it; with a page kept, offline, the kept page is drawn. A worker whose
+//! own requests fail while the page reaches `/health` past it (the page checks once it is drawn,
+//! ui/shared/offline.js) lets go of the site the same way, and the page registers no worker for a day.
+//! [`reset`] (`GET /sw-reset`) drops the copy from the server's side, with `Clear-Site-Data`.
 
 use crate::AppState;
 use crate::packs::{self, compress};
@@ -77,5 +85,33 @@ pub async fn script(State(app): State<AppState>, headers: HeaderMap) -> Response
         h.insert(header::CONTENT_SECURITY_POLICY, v);
     }
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static(packs::referrer_policy(&tiles)));
+    res
+}
+
+/// The address of the reset: `GET /sw-reset` (the worker lets it through to the network, `RESET` in sw.js).
+pub const RESET: &str = "/sw-reset";
+
+/// What the reset asks the browser to drop: the HTTP cache and the site's storage (Cache Storage, the service
+/// worker's registration, `localStorage`). Not `"cookies"`: the session stays, so nobody is signed out by it.
+pub const CLEAR_SITE_DATA: &str = "\"cache\", \"storage\"";
+
+/// `GET /sw-reset`: this browser's copy of the site is dropped (`Clear-Site-Data`, [`CLEAR_SITE_DATA`]) and the
+/// page goes home. For a phone whose service worker could not reach the server: a worker of this build lets it
+/// through and lets go of the site itself as well. An older worker (before this reset) answers it from its kept
+/// page unless the load asks the network first (`/sw-reset?_fresh=1`), and even then only when that worker's own
+/// request reaches the server: none of this can reach an older worker whose requests fail (its page load ends in
+/// "This site can't be reached", and the browser's check for a new `/sw.js` fails the same way). There only
+/// clearing the site's data in the browser's settings helps. `no-store`: no worker keeps it as the page.
+pub async fn reset() -> Response {
+    let body = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+        <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+        <meta http-equiv=\"refresh\" content=\"1; url=/\"><title>Sentry Mate</title></head>\
+        <body><p>This browser\u{2019}s offline copy of Sentry Mate was dropped. You stay signed in.</p>\
+        <p><a href=\"/\">Open Sentry Mate</a></p></body></html>";
+    let mut res = body.into_response();
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::HeaderName::from_static("clear-site-data"), HeaderValue::from_static(CLEAR_SITE_DATA));
     res
 }

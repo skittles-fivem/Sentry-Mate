@@ -555,8 +555,8 @@ impl AppState {
     }
 }
 
-/// The whole web side: the API under `/api/v1` (behind the guard), `/health`, `/original`, `/sw.js`, and the UI
-/// pack for every other path. Serve it with [`serve`].
+/// The whole web side: the API under `/api/v1` (behind the guard), `/health`, `/original`, `/sw.js`, `/sw-reset`,
+/// and the UI pack for every other path. Serve it with [`serve`].
 pub fn router(app: AppState) -> Router {
     router_with(app, Router::new())
 }
@@ -583,6 +583,7 @@ pub fn router_with(app: AppState, extra: Router<AppState>) -> Router {
         .route("/original", get(packs::original_on))
         .route("/original/off", get(packs::original_off))
         .route("/sw.js", get(sw::script))
+        .route(sw::RESET, get(sw::reset))
         .fallback(packs::fallback)
         .method_not_allowed_fallback(policy::method_not_allowed)
         .layer(axum::middleware::from_fn_with_state(app.clone(), policy::headers))
