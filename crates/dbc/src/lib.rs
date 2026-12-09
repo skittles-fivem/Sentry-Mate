@@ -534,6 +534,26 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
     use super::*;
 
+    /// Tow mode (0x293 `UI_trailerMode`, bit 12) and the trailer's wiring (0x3E2 `VCLEFT_trailerDetected`, bits
+    /// 46-47) read from made-up payloads.
+    #[test]
+    fn tow_mode_and_the_trailer_from_made_up_payloads() {
+        let dbc = Profile::Tesla3Y.dbc();
+        let sig = |id: u32, name: &str| {
+            let msg = dbc.messages.get(&id).expect("message");
+            msg.signals.iter().find(|s| s.series == name).expect("signal").clone()
+        };
+        let tow = sig(0x293, "UI_trailerMode");
+        assert_eq!((tow.start, tow.length, tow.little), (12, 1, true));
+        assert_eq!(signal_value(&[0, 0x10, 0, 0, 0, 0, 0, 0], &tow), Some(1.0), "bit 12 set: TRAILER_MODE_ON");
+        assert_eq!(signal_value(&[0xFF, 0xEF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], &tow), Some(0.0), "bit 12 unset");
+        let trailer = sig(0x3E2, "VCLEFT_trailerDetected");
+        assert_eq!((trailer.start, trailer.length, trailer.little), (46, 2, true));
+        for (byte5, want) in [(0x80, 2.0), (0xC0, 3.0), (0x40, 1.0), (0x3F, 0.0)] {
+            assert_eq!(signal_value(&[0, 0, 0, 0, 0, byte5, 0], &trailer), Some(want), "byte 5 {byte5:#04x}");
+        }
+    }
+
     /// The quick way of taking a signal's bits out gives what the bit-by-bit sum gives: every signal of both sets,
     /// on made-up payloads (all zero, all one, mixed), whole and cut short.
     #[test]

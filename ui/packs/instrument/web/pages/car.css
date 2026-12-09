@@ -28,6 +28,9 @@
 .gauge-range .unit { font-family: var(--font); font-size: calc(var(--g) * 0.04667); color: var(--text-2); margin-left: round(0.25rem, var(--e)); }
 .gauge-caption { font-size: max(calc(var(--g) * 0.04), var(--fs-floor)); color: var(--text-3); margin-top: round(0.125rem, var(--e)); }
 .gauge-status { display: flex; justify-content: center; gap: round(0.5rem, var(--e)); flex-wrap: wrap; margin-bottom: round(1rem, var(--e)); }
+/* the car's Tow mode on: a small blue "TOW" beside the status (blue tint, border and word; the word leans a little
+   toward --text so it reads 4.5:1 in both themes) */
+.pill--tow { --dot: var(--st-parked); color: color-mix(in oklab, var(--st-parked) 78%, var(--text)); background: color-mix(in oklab, var(--dot) 18%, transparent); border-color: color-mix(in oklab, var(--dot) 60%, transparent); align-self: center; font-weight: 700; letter-spacing: 0.06em; }
 /* battery through today: shown on large screens when the gauge panel has height to spare */
 .gauge-today { display: none; flex-direction: column; min-height: 0; margin-bottom: round(1rem, var(--e)); }
 .gauge-today-head { display: flex; justify-content: space-between; align-items: baseline; gap: round(0.75rem, var(--e)); margin-bottom: round(0.5rem, var(--e)); font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); }

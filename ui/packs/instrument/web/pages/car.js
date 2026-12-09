@@ -71,6 +71,8 @@ const CLIMATE = { off: 'Off', on: 'On', precondition: 'Preconditioning', overhea
 const KEEP = { off: 'Off', on: 'Keep climate', dog: 'Dog mode', camp: 'Camp mode' };
 // the car's power state (the Now's flags.power_state)
 const POWER_STATE = { off: 'Off', conditioning: 'Conditioning', accessory: 'Accessory', drive: 'Drive' };
+// a trailer's wiring (the Now's flags.trailer)
+const TRAILER = { connected: 'Connected', not_connected: 'Not connected', fault: 'Fault' };
 
 /* ------------------------------------------------------------------ values no CAN message carries */
 
@@ -363,6 +365,8 @@ export async function mount(ctx) {
       pills.push(h('span', { class: ['pill pill--lg', plugged ? 'pill--warm' : 'pill--plain', n.stale && 'is-stale'] }, icon('plug'), plugged ? 'Plugged in' : plugged === false ? 'Unplugged' : 'Plug not known'));
       if (val(c.status) === 'complete') pills.push(h('span', { class: 'pill pill--lg pill--live' }, icon('check'), 'Charge complete'));
     }
+    // the car's Tow mode on: a small blue TOW beside the status (none while off or not known)
+    if (val(n.flags?.tow_mode) === true) pills.push(h('span', { class: ['pill pill--tow', n.stale && 'is-stale'], title: 'Tow mode is on' }, 'TOW'));
     if (val(n.flags?.reduced_range)) pills.push(h('span', { class: 'pill pill--lg pill--warm', title: 'Part of the charge is locked by the cold battery, so the real range is lower.' }, icon('thermo'), 'Reduced range: cold'));
     const [g, label] = gauge(soc, limit, tone);
     redraw(gaugeSlot,
@@ -782,6 +786,9 @@ export async function mount(ctx) {
           [h('span', { title: 'Whether the car is powered: Off, Conditioning (powered for climate, charging or Sentry, nobody driving), Accessory or Drive. Read from the body controllers\' power state on the CAN bus.' }, 'Power state'), flagOf(f.power_state, (v) => POWER_STATE[v] || null)],
           ['Centre display', onOff(f.display_on)],
           ['Parking brake', onOff(f.parking_brake)],
+          [h('span', { title: 'The car\'s Tow mode: it turns on as a trailer is plugged in. Read on the CAN bus.' }, 'Tow mode'), onOff(f.tow_mode)],
+          [h('span', { title: 'Whether a trailer\'s wiring is plugged in, as the car\'s lights see it. Read on the CAN bus.' }, 'Trailer'),
+            flagOf(f.trailer, (v) => (v === 'fault' ? h('span', { class: 'warn' }, TRAILER[v]) : TRAILER[v] || null))],
         ].map(flagPair)),
       h('p', { class: 'note' }, anyDoor ? h('b', null, 'Something is open. ') : null, `Doors, ${lid.toLowerCase()} and frunk are read on the CAN bus; a value the car does not send now (asleep) shows its age, and one it has never sent is left out. Locks and windows are not on it: they come from the Tesla API or TeslaFi, below, when the car has one.`));
 

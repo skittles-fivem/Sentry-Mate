@@ -396,6 +396,9 @@ def _now_object(app, car_id, t):
         "power_state": None if legacy else W("drive" if driving else "conditioning" if awake else "off", flags_at),
         # (0x228/0x288, 0x273 and 0x00C/0x353 are vehicle-bus messages: current while that bus is awake)
         "parking_brake": None if legacy else W(not driving, flags_at),
+        # Tow mode (0x293) and a trailer's wiring (0x3E2): vehicle-bus messages, no trailer made up
+        "tow_mode": None if legacy else W(False, flags_at),
+        "trailer": None if legacy else W("not_connected", flags_at),
         # as the real server: no CAN message or API value says the range is reduced by the cold, so the page
         # estimates a cold battery from its temperature (only a drive's own flag is kept)
         "reduced_range": None,
@@ -619,7 +622,7 @@ def now_scene(obj, scene):
     f.update(sentry=W(True, ts), sentry_event_guess=W(False, ts), user_present=W(False, ts), climate=W("off", ts),
              keep_climate=W("off", ts), trunk=W(False, ts), frunk=W(False, ts), charge_port_open=W(False, ts),
              display_on=W(False, ts), accessory_power=W(False, ts), power_state=W("conditioning", ts),
-             parking_brake=W(True, ts))
+             parking_brake=W(True, ts), tow_mode=W(False, ts), trailer=W("not_connected", ts))
     # parked: the reasons as the server builds them from these flags (Sentry, and any other the car's flags show);
     # asleep has none, and flags-only lists none on purpose (below)
     if scene not in ("asleep", "flags-only"):
@@ -670,7 +673,8 @@ def now_scene(obj, scene):
         if obj.get("tyres_c"):
             obj["tyres_c"] = [None] * 4
     if scene == "never-seen":
-        f.update(display_on=None, accessory_power=None, power_state=None, parking_brake=None)
+        f.update(display_on=None, accessory_power=None, power_state=None, parking_brake=None, tow_mode=None,
+                 trailer=None)
         obj["battery_inlet_c"] = None
         obj["bricks"] = None
         # no inverter temperature, tyre temperature, charge port pin or set point in its logs either

@@ -60,18 +60,22 @@ fn frame(t_ms: u64, values: &[(&str, f64)]) -> String {
 }
 
 /// A minute of the car: parked (Sentry and the battery's keep-warm on or off), or driving 36 km/h for its first
-/// `drive_s` seconds (someone in the car) and parked after.
+/// `drive_s` seconds (someone in the car) and parked after. `tow`: the car's Tow mode on or off, with a trailer's
+/// wiring plugged in or not (`None`: neither sent).
 #[derive(Clone, Copy)]
 struct Minute {
     drive_s: u64,
     sentry: bool,
+    tow: Option<bool>,
 }
 
-const PARKED: Minute = Minute { drive_s: 0, sentry: false };
-const SENTRY: Minute = Minute { drive_s: 0, sentry: true };
+const PARKED: Minute = Minute { drive_s: 0, sentry: false, tow: None };
+const SENTRY: Minute = Minute { drive_s: 0, sentry: true, tow: None };
+const TOWING: Minute = Minute { drive_s: 0, sentry: false, tow: Some(true) };
+const UNHITCHED: Minute = Minute { drive_s: 0, sentry: false, tow: Some(false) };
 
 fn drive(s: u64) -> Minute {
-    Minute { drive_s: s, sentry: false }
+    Minute { drive_s: s, sentry: false, tow: None }
 }
 
 /// SMO's log of minute `i` (of `day`, from `t0`), its sidecar.
@@ -93,6 +97,11 @@ fn minute(t0: u64, day: &[Minute], i: usize) -> (String, Vec<u8>, Vec<u8>) {
         log += &frame(t + 3, &[("BMS_uiChargeStatus", 0.0), ("BMS_keepWarmRequest", warm)]);
         log += &frame(t + 4, &[("UIsentryMode284", if m.sentry { 1.0 } else { 0.0 })]);
         log += &frame(t + 4, &[("UI_userPresent", if moving { 1.0 } else { 0.0 })]);
+        if let Some(tow) = m.tow {
+            // 0x293 TRAILER_MODE_ON / _OFF; 0x3E2 TRAILER_LIGHT_DETECTION_DETECTED (2) / _NOT_DETECTED (3)
+            log += &frame(t + 4, &[("UI_trailerMode", if tow { 1.0 } else { 0.0 })]);
+            log += &frame(t + 4, &[("VCLEFT_trailerDetected", if tow { 2.0 } else { 3.0 })]);
+        }
         if k % 10 == 0 {
             log += &frame(t + 5, &[("UI_odometer", 12_345.0 + 36.0 * driven_s / 3600.0)]);
             log += &frame(t + 6, &[("SOCUI292", 70.0)]);
@@ -157,6 +166,8 @@ fn wall_ms() -> u64 {
 struct Read {
     state: String,
     now: Vec<String>,
+    /// The Now's `flags`.
+    flags: serde_json::Value,
     awake: Vec<(u64, Vec<String>)>,
     parked: Vec<(u64, bool, Vec<String>)>,
     rows: Vec<(String, bool, Vec<String>)>,
@@ -190,6 +201,7 @@ async fn read(day: &[Minute]) -> Read {
         Read {
             state: n["state"].as_str().unwrap_or_default().to_string(),
             now: n["awake_reasons"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string()).collect(),
+            flags: n["flags"].clone(),
             awake: awake.iter().map(|s| (s.start_ms, words(&s.reasons))).collect(),
             parked: parked.iter().map(|s| (s.start_ms, s.end_ms.is_none(), words(&s.awake_reasons))).collect(),
             rows: rows.iter().map(|r| (r.kind.to_string(), r.end_ms.is_none(), words(&r.awake_reasons))).collect(),
@@ -235,5 +247,25 @@ fn a_car_driving_has_no_reasons_on_its_span_spell_or_row_though_it_parked_with_s
         assert!(r.awake.iter().all(|s| s.1.is_empty()), "no span is kept awake by the drive's values: {:?}", r.awake);
         assert!(r.parked.iter().all(|s| s.2.is_empty()), "{:?}", r.parked);
         assert!(r.rows.iter().all(|x| x.2.is_empty()), "{:?}", r.rows);
+    });
+}
+
+#[test]
+fn the_nows_tow_mode_and_trailer_come_from_0x293_and_0x3e2_and_are_null_when_never_sent() {
+    rt().block_on(async {
+        // parked, then a trailer plugged in: Tow mode on, its wiring connected (not a reason to be awake)
+        let r = read(&[PARKED, UNHITCHED, TOWING]).await;
+        assert_eq!(r.flags["tow_mode"]["value"], serde_json::json!(true), "{}", r.flags);
+        assert!(r.flags["tow_mode"]["at_ms"].as_u64().is_some(), "{}", r.flags);
+        assert_eq!(r.flags["trailer"]["value"], serde_json::json!("connected"), "{}", r.flags);
+        assert!(!r.now.iter().any(|w| w.contains("tow")), "{:?}", r.now);
+        // the trailer unplugged: off, not connected
+        let r = read(&[PARKED, TOWING, UNHITCHED]).await;
+        assert_eq!(r.flags["tow_mode"]["value"], serde_json::json!(false), "{}", r.flags);
+        assert_eq!(r.flags["trailer"]["value"], serde_json::json!("not_connected"), "{}", r.flags);
+        // a car that never sent either: null, not off
+        let r = read(&[PARKED, PARKED, PARKED]).await;
+        assert!(r.flags["tow_mode"].is_null(), "{}", r.flags);
+        assert!(r.flags["trailer"].is_null(), "{}", r.flags);
     });
 }

@@ -838,6 +838,12 @@ pub struct SampleExtra {
     /// The electric parking brake engaged (the rear calipers' own state, 0x288 / 0x228).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parking_brake: Option<bool>,
+    /// The car's Tow mode on (0x293 `UI_trailerMode`): it turns on as a trailer is plugged in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tow_mode: Option<bool>,
+    /// A trailer's wiring: `connected`, `not_connected` or `fault` (0x3E2 `VCLEFT_trailerDetected`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trailer: Option<String>,
     /// The coolant's temperature at the battery's inlet, °C (0x321 `VCFRONT_tempCoolantBatInlet`, vehicle bus).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub battery_inlet_c: Option<f64>,

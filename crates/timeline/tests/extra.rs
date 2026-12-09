@@ -340,6 +340,36 @@ fn display_accessory_power_and_parking_brake() {
     assert_eq!((x.display_on, x.parking_brake), (Some(false), Some(false)));
 }
 
+/// Tow mode (0x293 `UI_trailerMode`, bit 12) and a trailer's wiring (0x3E2 `VCLEFT_trailerDetected`, bits 46-47)
+/// from made-up raw frames: off and not connected, then a trailer plugged in, a fault, and SNA.
+#[test]
+fn tow_mode_and_the_trailer_from_the_raw_bytes_of_0x293_and_0x3e2() {
+    let mut b = Bench::new();
+    raw(&mut b, 0.5, 0, 0x332, [0; 8]);
+    for s in 1..9 {
+        let t = f64::from(s) + 0.5;
+        // bit 12 (byte 1, bit 4) from second 3 on; the other bytes all set, bit 12 alone cleared, before
+        let tow = if s < 3 { [0xFF, 0xEF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF] } else { [0, 0x10, 0, 0, 0, 0, 0, 0] };
+        raw(&mut b, t, 0, 0x293, tow);
+        // byte 5's top two bits: 3 NOT_DETECTED, 2 DETECTED, 1 FAULT, 0 SNA
+        let trailer = match s {
+            1 | 2 => 0xC0,
+            3..=5 => 0x80,
+            6 => 0x40,
+            _ => 0x00,
+        };
+        raw(&mut b, t, 0, 0x3E2, [0, 0, 0, 0, 0, trailer, 0, 0]);
+    }
+    let s = b.finish();
+    let x = &s[&2].extra;
+    assert_eq!((x.tow_mode, x.trailer.as_deref()), (Some(false), Some("not_connected")));
+    let x = &s[&4].extra;
+    assert_eq!((x.tow_mode, x.trailer.as_deref()), (Some(true), Some("connected")));
+    assert_eq!(s[&6].extra.trailer.as_deref(), Some("fault"));
+    let x = &s[&8].extra;
+    assert_eq!((x.tow_mode, x.trailer.as_deref()), (Some(true), None), "SNA is not a reading");
+}
+
 #[test]
 fn the_battery_coolant_inlet_and_sna_gives_none() {
     let mut b = Bench::new();

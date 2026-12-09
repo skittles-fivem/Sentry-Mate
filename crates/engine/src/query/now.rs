@@ -1740,6 +1740,9 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
                 // (the car powered or not, whatever the keep accessory power setting above: CAN only)
                 "power_state": v(x.power_state.clone(), t("extra.power_state")),
                 "parking_brake": can(x.parking_brake, "parking_brake"),
+                // the car's Tow mode, and a trailer's wiring plugged in or not (CAN only)
+                "tow_mode": can(x.tow_mode, "tow_mode"),
+                "trailer": v(x.trailer.clone(), t("extra.trailer")),
                 "reduced_range": null,
                 "doors": {
                     "fl": can(x.door_fl, "door_fl"), "fr": can(x.door_fr, "door_fr"),

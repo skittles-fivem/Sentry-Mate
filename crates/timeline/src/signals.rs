@@ -130,6 +130,8 @@ pub(crate) enum Field {
     TireTemp1,
     TireTemp2,
     TireTemp3,
+    TowMode,
+    Trailer,
     DistanceMiles,
 }
 
@@ -189,12 +191,16 @@ pub(crate) enum Names {
     /// The car's power state (`VEHICLE_POWER_STATE_*`): `OFF` 0, `CONDITIONING` 1, `ACCESSORY` 2, `DRIVE` 3, as
     /// [`POWER_STATE`].
     PowerState,
+    /// A trailer's wiring (`TRAILER_LIGHT_DETECTION_*`): `NOT_DETECTED` 0, `DETECTED` 1, `FAULT` 2, as [`TRAILER`].
+    Trailer,
 }
 
 /// The words of [`Names::KeepClimate`] codes.
 pub(crate) const KEEP_CLIMATE: [&str; 4] = ["off", "on", "dog", "camp"];
 /// The words of [`Names::PowerState`] codes.
 pub(crate) const POWER_STATE: [&str; 4] = ["off", "conditioning", "accessory", "drive"];
+/// The words of [`Names::Trailer`] codes.
+pub(crate) const TRAILER: [&str; 3] = ["not_connected", "connected", "fault"];
 /// The words of [`Names::ChargeStatus`] codes.
 pub(crate) const CHARGE_STATUS: [&str; 6] =
     ["disconnected", "no_power", "about_to_charge", "charging", "complete", "stopped"];
@@ -332,6 +338,11 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     // UI_parkBrakeRequest (requests, not the brake's state)
     (F::ParkBrake, "EPBLunitStatus288", Named(Names::Epb)),
     (F::ParkBrake, "EPBRunitStatus228", Named(Names::Epb)),
+    // tow mode: 0x293 UI_chassisControl (vehicle bus), 0 TRAILER_MODE_OFF, 1 TRAILER_MODE_ON; it turns on as a
+    // trailer is plugged in and stays on
+    (F::TowMode, "UI_trailerMode", Flag),
+    // a trailer's wiring plugged in: 0x3E2 VCLEFT_lightStatus, 3 NOT_DETECTED, 2 DETECTED, 1 FAULT, 0 SNA
+    (F::Trailer, "VCLEFT_trailerDetected", Named(Names::Trailer)),
     // 0x321 VCFRONT_sensors (vehicle bus, 1 s): the coolant at the battery's inlet; 1023 is SNA
     (F::BattInletTemp, "VCFRONT_tempCoolantBatInlet", Number(Q::Temperature, -40.0, 85.0)),
     // the coolant at the powertrain's inlet, the same message; 2047 is SNA
@@ -694,6 +705,12 @@ fn named_code(rule: Names, name: &str) -> Option<f64> {
             "DRIVE" => 3,
             _ => return None,
         },
+        Names::Trailer => match n.strip_prefix("TRAILER_LIGHT_DETECTION_").unwrap_or(&n) {
+            "NOT_DETECTED" => 0,
+            "DETECTED" => 1,
+            "FAULT" => 2,
+            _ => return None,
+        },
     };
     Some(f64::from(code))
 }
@@ -948,6 +965,14 @@ mod tests {
         }
         assert_eq!(t.fields[Field::Display as usize].len(), 2, "0x00C, else 0x353");
         assert_eq!(t.cand("UI_accessoryPowerRequest").read(1.0), Some(1.0));
+        // tow mode, and a trailer's wiring: NOT_DETECTED 0, DETECTED 1, FAULT 2, SNA not available
+        let tow = t.cand("UI_trailerMode");
+        assert_eq!((tow.read(0.0), tow.read(1.0)), (Some(0.0), Some(1.0)));
+        let trailer = t.cand("VCLEFT_trailerDetected");
+        assert_eq!(
+            (trailer.read(3.0), trailer.read(2.0), trailer.read(1.0), trailer.read(0.0)),
+            (Some(0.0), Some(1.0), Some(2.0), None)
+        );
         // the battery's coolant inlet: 0.125 °C a bit from -40 °C; raw 1023 (87.875 °C) is SNA
         let inlet = t.cand("VCFRONT_tempCoolantBatInlet");
         assert_eq!(inlet.read(24.5), Some(24.5));

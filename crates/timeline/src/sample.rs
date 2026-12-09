@@ -11,7 +11,7 @@
 
 use crate::signals::{
     BRICK_EXTREMES_MESSAGE, BRICK_VOLTAGES_MESSAGE, BrickSignals, CHARGE_STATUS, Field, KEEP_CLIMATE, Kind,
-    POWER_STATE, Table, charger_of, gear_of, table,
+    POWER_STATE, TRAILER, Table, charger_of, gear_of, table,
 };
 use crate::vin::VinCollector;
 use model::{ChargeKind, Sample, SampleExtra, SocBasis, VinInfo};
@@ -586,6 +586,8 @@ impl SampleBuilder {
             accessory_power: flag(Field::AccessoryPower),
             power_state: word(Field::PowerState, &POWER_STATE),
             parking_brake: flag(Field::ParkBrake),
+            tow_mode: flag(Field::TowMode),
+            trailer: word(Field::Trailer, &TRAILER),
             battery_inlet_c: reading("battery_inlet_c"),
             powertrain_inlet_c: reading("powertrain_inlet_c"),
             rear_motor_kw: motor("rear_motor_kw"),

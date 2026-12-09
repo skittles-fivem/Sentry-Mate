@@ -4070,7 +4070,17 @@ fn overlay(
             k.age_out(s.t_ms);
         }
     }
-    take_extra_text!(paint, wheels, spoiler, roof, keep_climate, power_state, charge_status, charge_limit_source);
+    take_extra_text!(
+        paint,
+        wheels,
+        spoiler,
+        roof,
+        keep_climate,
+        power_state,
+        charge_status,
+        charge_limit_source,
+        trailer
+    );
     take_extra!(
         right_hand_drive,
         heading_deg,
@@ -4079,6 +4089,7 @@ fn overlay(
         display_on,
         accessory_power,
         parking_brake,
+        tow_mode,
         door_fl,
         door_fr,
         door_rl,
