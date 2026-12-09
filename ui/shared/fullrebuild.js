@@ -319,7 +319,9 @@ export function lines(s, nowMs = Date.now(), carName = (id) => id) {
   // the days are known from the start of the decoding (the car's days, counted again when their step starts), and
   // the data from the logs' sizes: both are shown as soon as a run is under way
   const count = (x, f = (v) => n(v).toLocaleString('en-US')) => (showCounts && n(x.total) ? `${f(x.done)} of ${f(x.total)}` : '');
-  const daysText = count(days) || (r && s.phase !== 'switching' ? 'Counted once the logs are decoded' : '');
+  // (the days are their own step, after every log is decoded: until then their count stands still, and says why)
+  const daysLater = r && ['queued', 'copying', 'decoding'].includes(s.phase);
+  const daysText = count(days) ? count(days) + (daysLater ? ' · counted once the logs are decoded' : '') : (r && s.phase !== 'switching' ? 'Counted once the logs are decoded' : '');
   const bytesLine = count(bytes, bytesText);
   const when = st === 'idle' ? '' : idle ? '' : r ? agoText(s.last_progress_ms, nowMs) : endedText(s, nowMs);
   return [

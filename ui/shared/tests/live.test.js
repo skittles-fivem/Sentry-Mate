@@ -345,7 +345,8 @@ test('the rebuild panel from the screenshot: the bar follows the logs, days and 
     rate_bytes_per_s: 410e3, rate_logs_per_s: 63.4, eta_ms: 313000 };
   assert.equal(F.percent(now), 3);
   assert.equal(by(now).logs, '634 of 20,494');
-  assert.equal(by(now).days, '0 of 412');
+  assert.equal(by(now).days, '0 of 412 · counted once the logs are decoded', 'the days are a step of their own, after the logs');
+  assert.equal(by({ ...now, phase: 'days', days: { done: 5, total: 412 } }).days, '5 of 412');
   assert.equal(by(now).bytes, '4.1 MB of 134 MB');
   assert.equal(by(now).rate, '410 kB/s · 63 logs/s · about 5 min left');
   const days = { ...now, phase: 'days', percent: undefined, days: { done: 103, total: 412 }, rate_bytes_per_s: null,
