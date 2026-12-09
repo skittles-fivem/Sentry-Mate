@@ -372,10 +372,11 @@ pub async fn after_integration_change(
     let write = !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD)
         && req.uri().path().starts_with("/api/v1/integrations/");
     let res = next.run(req).await;
-    if write && res.status().is_success() {
-        if let Ok(e) = app.service::<Engine>() {
-            let _ = tokio::task::spawn_blocking(move || e.inputs_set_up_changed()).await;
-        }
+    if write
+        && res.status().is_success()
+        && let Ok(e) = app.service::<Engine>()
+    {
+        let _ = tokio::task::spawn_blocking(move || e.inputs_set_up_changed()).await;
     }
     res
 }
