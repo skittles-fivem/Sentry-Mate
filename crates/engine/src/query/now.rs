@@ -306,7 +306,9 @@ pub struct LiveState {
     pub arrived_ms: u64,
     /// How long ago it arrived (s).
     pub age_s: u64,
-    /// The Overview gets the live values about this often (s).
+    /// The Overview gets the live values at most this often while frames change them (ms), and the same in whole
+    /// seconds, at least 1 (older pages read it).
+    pub every_ms: u64,
     pub every_s: u64,
 }
 
@@ -324,6 +326,76 @@ pub struct LiveBasis {
     api_min: Option<V<f64>>,
     /// The charge row of the charge under way, when the history has one.
     current: Option<model::Charge>,
+    /// The Now's flags as values ([`NowView::flags`] is made of them: [`flags_json`]).
+    flags: FlagVals,
+    /// The Tesla API's newest reading while it is current: what keeps the car awake where the car does not say
+    /// ([`wake_reasons`]).
+    api: Option<tesla::ApiMeta>,
+    /// The car's consumption of the last 30 days, Wh/km: Sentry Mate's range estimate from the live energy left.
+    wh_km: Option<f64>,
+    /// The odometer where the drive under way started: the drive's distance from the live odometer.
+    drive_odometer_km: Option<f64>,
+}
+
+/// [`NowView::flags`] as values, before they are written as JSON ([`flags_json`]): the live stream's go over them.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct FlagVals {
+    sentry: Option<V<bool>>,
+    service_mode: Option<V<bool>>,
+    user_present: Option<V<bool>>,
+    keep_climate: Option<V<String>>,
+    climate: Option<V<&'static str>>,
+    battery_preconditioning: Option<V<bool>>,
+    keep_warm: Option<V<bool>>,
+    battery_health_test: serde_json::Value,
+    accessory_power: Option<V<bool>>,
+    power_state: Option<V<String>>,
+    parking_brake: Option<V<bool>>,
+    tow_mode: Option<V<bool>>,
+    trailer: Option<V<String>>,
+    /// Front left, front right, rear left, rear right.
+    doors: [Option<V<bool>>; 4],
+    trunk: Option<V<bool>>,
+    frunk: Option<V<bool>>,
+    charge_port_open: Option<V<bool>>,
+    display_on: Option<V<bool>>,
+}
+
+/// The Now's `flags` object.
+fn flags_json(f: &FlagVals) -> serde_json::Value {
+    let [fl, fr, rl, rr] = &f.doors;
+    serde_json::json!({
+        "sentry": f.sentry,
+        "sentry_event_guess": sentry_event_guess(f.sentry, f.display_on, f.user_present, f.keep_climate.as_ref()),
+        "service_mode": f.service_mode,
+        "user_present": f.user_present,
+        "keep_climate": f.keep_climate,
+        "climate": f.climate,
+        "battery_preconditioning": f.battery_preconditioning,
+        "keep_warm": f.keep_warm,
+        "battery_health_test": f.battery_health_test,
+        "accessory_power": f.accessory_power,
+        // (the car powered or not, whatever the keep accessory power setting above: CAN only)
+        "power_state": f.power_state,
+        "parking_brake": f.parking_brake,
+        // the car's Tow mode, and a trailer's wiring plugged in or not (CAN only)
+        "tow_mode": f.tow_mode,
+        "trailer": f.trailer,
+        "reduced_range": null,
+        "doors": { "fl": fl, "fr": fr, "rl": rl, "rr": rr },
+        "trunk": f.trunk, "frunk": f.frunk,
+        "charge_port_open": f.charge_port_open,
+        "display_on": f.display_on,
+    })
+}
+
+/// The climate word of the flags: `precondition`, `on` or `off`.
+fn climate_word(on: bool, pre: Option<bool>) -> &'static str {
+    match (on, pre) {
+        (true, Some(true)) => "precondition",
+        (true, _) => "on",
+        (false, _) => "off",
+    }
 }
 
 /// A value from an API input: `{ value, at_ms, sources: [{ kind, label }], stale }`.
@@ -1491,6 +1563,12 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
         _ => None,
     };
     let driving = n.as_ref().is_some_and(drives_now);
+    let drive_odometer_km = match &drive {
+        Some(d) => d.start_odometer_km,
+        None => {
+            provisional.as_ref().filter(|a| a.doing == crate::live::Doing::Driving).and_then(|a| a.start_odometer_km)
+        }
+    };
     let drive = drive
         .map(|d| DriveNow {
             drive_id: d.id.to_string(),
@@ -1586,7 +1664,9 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
     // (only while the car is awake and not driving: the same values the flags show, never their spell's age, so the
     // card and the flags never disagree)
     let reasons = if wakes_in(state) { wake_reasons(&s.extra, m, charging) } else { Vec::new() };
-    let est_range = estimated_range_km(e, car, &s, at)?;
+    // (the consumption also when the Now has no energy left: the live stream's may come)
+    let wh_km = recent_wh_km(e, car, at)?;
+    let est_range = s.energy_remaining_kwh.zip(wh_km).map(|(kwh, w)| kwh * 1000.0 / w);
     let tyres = tyres_shown(e, car, &s, read)?;
     let recommended = |kpa: f64, field: &str| {
         let src = tyres.as_ref().map(|t| t.recommended.source);
@@ -1602,6 +1682,39 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
     let off_can = off_can_now(e, car, now)?;
     let update = newest_update(e, car, off_can.version.as_ref())?.flatten();
     let api_version = api_version(&off_can, update.as_ref());
+    let flag_vals = {
+        // the car's own word (CAN) first, the Tesla API's while its reading is current
+        let x = &s.extra;
+        let can = |value: Option<bool>, f: &str| v(value, t(&format!("extra.{f}")));
+        FlagVals {
+            sentry: can(x.sentry_mode, "sentry_mode").or_else(|| m.and_then(|m| v(m.sentry_mode, api_at))),
+            service_mode: can(x.service_mode, "service_mode"),
+            user_present: can(x.user_present, "user_present").or_else(|| m.and_then(|m| v(m.user_present, api_at))),
+            keep_climate: v(x.keep_climate.clone(), t("extra.keep_climate"))
+                .or_else(|| m.and_then(|m| v(m.climate_keeper_mode.clone(), api_at))),
+            climate: v(x.climate_on.map(|on| climate_word(on, x.preconditioning_cabin)), t("extra.climate_on"))
+                .or_else(|| m.and_then(|m| v(m.climate_on.map(|on| climate_word(on, m.preconditioning)), api_at))),
+            battery_preconditioning: can(x.preconditioning_battery, "preconditioning_battery")
+                .or_else(|| m.and_then(|m| v(m.preconditioning, api_at))),
+            keep_warm: can(x.keep_warm, "keep_warm"),
+            battery_health_test: super::health_test::now_flag(e, car)?,
+            accessory_power: can(x.accessory_power, "accessory_power"),
+            power_state: v(x.power_state.clone(), t("extra.power_state")),
+            parking_brake: can(x.parking_brake, "parking_brake"),
+            tow_mode: can(x.tow_mode, "tow_mode"),
+            trailer: v(x.trailer.clone(), t("extra.trailer")),
+            doors: [
+                can(x.door_fl, "door_fl"),
+                can(x.door_fr, "door_fr"),
+                can(x.door_rl, "door_rl"),
+                can(x.door_rr, "door_rr"),
+            ],
+            trunk: can(x.trunk_open, "trunk_open"),
+            frunk: can(x.frunk_open, "frunk_open"),
+            charge_port_open: can(x.charge_port_open, "charge_port_open"),
+            display_on: can(x.display_on, "display_on"),
+        }
+    };
     Ok(NowView {
         car: CarRef(car),
         time_zone: c.time_zone.clone(),
@@ -1709,50 +1822,7 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
         tyre_recommended_wheel_from: tyres.as_ref().and_then(|x| x.recommended.wheel_from),
         tyre_recommended_wheel_guess: tyres.as_ref().and_then(|x| x.recommended.wheel_guess),
         tyre_low: v(tyres.as_ref().and_then(|x| x.low), t("tpms_bar")),
-        flags: {
-            // the car's own word (CAN) first, the Tesla API's while its reading is current
-            let x = &s.extra;
-            let can = |value: Option<bool>, f: &str| v(value, t(&format!("extra.{f}")));
-            let climate_word = |on: bool, pre: Option<bool>| match (on, pre) {
-                (true, Some(true)) => "precondition",
-                (true, _) => "on",
-                (false, _) => "off",
-            };
-            let sentry = can(x.sentry_mode, "sentry_mode").or_else(|| m.and_then(|m| v(m.sentry_mode, api_at)));
-            let user_present =
-                can(x.user_present, "user_present").or_else(|| m.and_then(|m| v(m.user_present, api_at)));
-            let display_on = can(x.display_on, "display_on");
-            let keep_climate = v(x.keep_climate.clone(), t("extra.keep_climate"))
-                .or_else(|| m.and_then(|m| v(m.climate_keeper_mode.clone(), api_at)));
-            serde_json::json!({
-                "sentry": sentry,
-                "sentry_event_guess": sentry_event_guess(sentry, display_on, user_present, keep_climate.as_ref()),
-                "service_mode": can(x.service_mode, "service_mode"),
-                "user_present": user_present,
-                "keep_climate": keep_climate,
-                "climate": v(x.climate_on.map(|on| climate_word(on, x.preconditioning_cabin)), t("extra.climate_on"))
-                    .or_else(|| m.and_then(|m| v(m.climate_on.map(|on| climate_word(on, m.preconditioning)), api_at))),
-                "battery_preconditioning": can(x.preconditioning_battery, "preconditioning_battery")
-                    .or_else(|| m.and_then(|m| v(m.preconditioning, api_at))),
-                "keep_warm": can(x.keep_warm, "keep_warm"),
-                "battery_health_test": super::health_test::now_flag(e, car)?,
-                "accessory_power": can(x.accessory_power, "accessory_power"),
-                // (the car powered or not, whatever the keep accessory power setting above: CAN only)
-                "power_state": v(x.power_state.clone(), t("extra.power_state")),
-                "parking_brake": can(x.parking_brake, "parking_brake"),
-                // the car's Tow mode, and a trailer's wiring plugged in or not (CAN only)
-                "tow_mode": can(x.tow_mode, "tow_mode"),
-                "trailer": v(x.trailer.clone(), t("extra.trailer")),
-                "reduced_range": null,
-                "doors": {
-                    "fl": can(x.door_fl, "door_fl"), "fr": can(x.door_fr, "door_fr"),
-                    "rl": can(x.door_rl, "door_rl"), "rr": can(x.door_rr, "door_rr"),
-                },
-                "trunk": can(x.trunk_open, "trunk_open"), "frunk": can(x.frunk_open, "frunk_open"),
-                "charge_port_open": can(x.charge_port_open, "charge_port_open"),
-                "display_on": display_on,
-            })
-        },
+        flags: flags_json(&flag_vals),
         charge,
         drive,
         awake_reasons: reasons,
@@ -1798,48 +1868,126 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
             api_added: first(&|m| m.charge_energy_added_kwh, 2),
             api_min: m.and_then(|m| vf(m.minutes_to_full_charge, 0, api_at)),
             current: current_charge,
+            flags: flag_vals,
+            api: m.cloned(),
+            wh_km,
+            drive_odometer_km,
         },
     })
 }
 
-/// One value the live stream carries: how a live sample gives it, where it goes in a Now, and its name in the stored
-/// Now's notes ([`records::now_at`]: what the Overview ranks it by, [`crate::rank`]).
+/// One value the live stream carries: how a live sample gives it, where it goes in a Now, and to how many decimals (as
+/// [`now_view`] rounds it).
 type LiveGet = fn(&Sample) -> Option<f64>;
 type LiveSlot = fn(&mut NowView) -> &mut Option<V<f64>>;
 
-/// The values the live stream carries ([`timeline::live_message_ids`]), each as [`now_view`] reads it from a sample.
-/// Their place in this list is their bit in [`live_seen`].
-const LIVE_VALUES: &[(LiveGet, LiveSlot, &str)] = &[
-    (|s| s.speed_kmh, |n| &mut n.speed_kph, "speed_kmh"),
-    (|s| s.battery_power_kw, |n| &mut n.power_kw, "battery_power_kw"),
-    (|s| s.car_soc(), |n| &mut n.soc_pct, "soc"),
-    (|s| s.range_km, |n| &mut n.range_km, "range_km"),
-    (|s| s.ideal_range_km, |n| &mut n.ideal_range_km, "ideal_range_km"),
-    (|s| s.energy_remaining_kwh, |n| &mut n.energy_remaining_kwh, "energy_remaining_kwh"),
-    (|s| s.battery_temp_c, |n| &mut n.battery_c, "battery_temp_c"),
-    (|s| s.outside_temp_c, |n| &mut n.outside_c, "outside_temp_c"),
-    (|s| s.inside_temp_c, |n| &mut n.cabin_c, "inside_temp_c"),
-    (|s| s.extra.battery_inlet_c, |n| &mut n.battery_inlet_c, "extra.battery_inlet_c"),
-    (|s| s.extra.powertrain_inlet_c, |n| &mut n.powertrain_inlet_c, "extra.powertrain_inlet_c"),
-    (|s| s.extra.rear_motor_kw, |n| &mut n.rear_motor_kw, "extra.rear_motor_kw"),
-    (|s| s.extra.front_motor_kw, |n| &mut n.front_motor_kw, "extra.front_motor_kw"),
-    (|s| s.extra.rear_motor_c, |n| &mut n.rear_motor_c, "extra.rear_motor_c"),
-    (|s| s.extra.front_motor_c, |n| &mut n.front_motor_c, "extra.front_motor_c"),
-    (|s| s.extra.lv_dcdc_a, |n| &mut n.lv_dcdc_a, "extra.lv_dcdc_a"),
-    (|s| s.extra.lv_dcdc_v, |n| &mut n.lv_dcdc_v, "extra.lv_dcdc_v"),
-    (|s| s.extra.lv_battery_a, |n| &mut n.lv_battery_a, "extra.lv_battery_a"),
-    (|s| s.extra.set_speed_kph, |n| &mut n.set_speed_kph, "extra.set_speed_kph"),
-    (|s| s.extra.speed_limit_kph, |n| &mut n.speed_limit_kph, "extra.speed_limit_kph"),
-    (|s| s.lv_voltage_v, |n| &mut n.lv_v, "lv_voltage_v"),
-    (|s| s.battery_voltage_v, |n| &mut n.pack_v, "battery_voltage_v"),
+/// The live sample's charge line figures only while something can be on it, as [`now_view`]'s ([`on_line`]): while
+/// the car charges or is plugged in.
+fn live_on_line(s: &Sample) -> bool {
+    s.charging == Some(true) || live_status(s) == Some("charging") || s.extra.plugged_in == Some(true)
+}
+
+/// The numbers the live stream carries, each as [`now_view`] reads it from a sample. Their place in this list is their
+/// bit in [`live_seen`] (then [`LIVE_WORDS`]', [`LIVE_FLAGS`]', [`LIVE_TEXTS`]' and the tyres').
+const LIVE_VALUES: &[(LiveGet, LiveSlot, i32)] = &[
+    (|s| s.speed_kmh, |n| &mut n.speed_kph, 1),
+    (|s| s.battery_power_kw, |n| &mut n.power_kw, 1),
+    (|s| s.car_soc(), |n| &mut n.soc_pct, 1),
+    (|s| s.range_km, |n| &mut n.range_km, 1),
+    (|s| s.ideal_range_km, |n| &mut n.ideal_range_km, 1),
+    (|s| s.energy_remaining_kwh, |n| &mut n.energy_remaining_kwh, 2),
+    (|s| s.battery_temp_c, |n| &mut n.battery_c, 1),
+    (|s| s.outside_temp_c, |n| &mut n.outside_c, 1),
+    (|s| s.inside_temp_c, |n| &mut n.cabin_c, 1),
+    (|s| s.extra.battery_inlet_c, |n| &mut n.battery_inlet_c, 1),
+    (|s| s.extra.powertrain_inlet_c, |n| &mut n.powertrain_inlet_c, 1),
+    (|s| s.extra.rear_motor_kw, |n| &mut n.rear_motor_kw, 1),
+    (|s| s.extra.front_motor_kw, |n| &mut n.front_motor_kw, 1),
+    (|s| s.extra.rear_motor_c, |n| &mut n.rear_motor_c, 1),
+    (|s| s.extra.front_motor_c, |n| &mut n.front_motor_c, 1),
+    (|s| s.extra.lv_dcdc_a, |n| &mut n.lv_dcdc_a, 1),
+    (|s| s.extra.lv_dcdc_v, |n| &mut n.lv_dcdc_v, 2),
+    (|s| s.extra.lv_battery_a, |n| &mut n.lv_battery_a, 3),
+    (|s| s.extra.set_speed_kph, |n| &mut n.set_speed_kph, 1),
+    (|s| s.extra.speed_limit_kph, |n| &mut n.speed_limit_kph, 1),
+    (|s| s.lv_voltage_v, |n| &mut n.lv_v, 2),
+    (|s| s.battery_voltage_v, |n| &mut n.pack_v, 1),
     // (the Now's pack current is positive into the pack, the samples' out of it; `+ 0.0`: no -0 A)
-    (|s| s.battery_current_a.map(|a| -a + 0.0), |n| &mut n.pack_a, "battery_current_a"),
-    (|s| s.charge_power_kw, |n| &mut n.charge.power_kw, "charge_power_kw"),
-    (|s| s.extra.charge_limit_pct, |n| &mut n.charge.limit_pct, "extra.charge_limit_pct"),
+    (|s| s.battery_current_a.map(|a| -a + 0.0), |n| &mut n.pack_a, 1),
+    (|s| s.charge_power_kw, |n| &mut n.charge.power_kw, 1),
+    (|s| s.extra.charge_limit_pct, |n| &mut n.charge.limit_pct, 0),
+    (|s| s.soc_bms, |n| &mut n.soc_bms_pct, 1),
+    // (a usable % of 0 beside a screen % well above it is no reading, as on the Now)
+    (|s| s.extra.usable_soc.filter(|u| *u >= 1.0 || s.car_soc().is_none_or(|p| p < 5.0)), |n| &mut n.usable_soc_pct, 1),
+    (|s| possible_odometer(s.odometer_km), |n| &mut n.odometer_km, 3),
+    (|s| s.extra.rear_magnet_c, |n| &mut n.rear_magnet_c, 1),
+    (|s| s.extra.front_magnet_c, |n| &mut n.front_magnet_c, 1),
+    (|s| s.extra.rear_inverter_c, |n| &mut n.rear_inverter_c, 1),
+    (|s| s.extra.front_inverter_c, |n| &mut n.front_inverter_c, 1),
+    (|s| s.extra.charge_pin1_c.filter(|c| *c >= timeline::CHARGE_PIN_MIN_C), |n| &mut n.charge_pin1_c, 1),
+    (|s| s.extra.charge_pin2_c.filter(|c| *c >= timeline::CHARGE_PIN_MIN_C), |n| &mut n.charge_pin2_c, 1),
+    (|s| s.extra.charge_pin3_c.filter(|c| *c >= timeline::CHARGE_PIN_MIN_C), |n| &mut n.charge_pin3_c, 1),
+    (|s| s.extra.setpoint_left_c, |n| &mut n.setpoint_left_c, 1),
+    (|s| s.extra.setpoint_right_c, |n| &mut n.setpoint_right_c, 1),
+    (|s| s.charger_voltage_v.filter(|_| live_on_line(s)), |n| &mut n.charge.volts_v, 0),
+    (|s| s.charger_current_a.filter(|_| live_on_line(s)), |n| &mut n.charge.amps_a, 1),
+    (|s| s.extra.charger_phases, |n| &mut n.charge.phases, 0),
+    (|s| s.extra.charge_current_limit_a, |n| &mut n.charge.pilot_a, 1),
 ];
-const GEAR_BIT: usize = LIVE_VALUES.len();
-const STATUS_BIT: usize = LIVE_VALUES.len() + 1;
-const _: () = assert!(STATUS_BIT < 64);
+
+/// The words the live stream carries (the gear, the charge status, ...), as [`LIVE_VALUES`].
+type WordGet = fn(&Sample) -> Option<&'static str>;
+type WordSlot = fn(&mut NowView) -> &mut Option<V<&'static str>>;
+const LIVE_WORDS: &[(WordGet, WordSlot)] = &[
+    (|s| s.gear.map(gear_word), |n| &mut n.gear),
+    (live_status, |n| &mut n.charge.status),
+    (|s| s.charge_kind.map(kind_word), |n| &mut n.charge.kind),
+    (|s| s.extra.charge_limit_source.as_deref().and_then(limit_source_word), |n| &mut n.charge.limit_source),
+    (
+        |s| s.extra.climate_on.map(|on| climate_word(on, s.extra.preconditioning_cabin)),
+        |n| &mut n.live_basis.flags.climate,
+    ),
+];
+
+/// The yes-or-no values the live stream carries: the sample's own field (read, and set in what keeps the car awake:
+/// [`wake_reasons`]) and where it goes in a Now (the flags, the charge cable).
+type FlagField = fn(&mut model::SampleExtra) -> &mut Option<bool>;
+type FlagSlot = fn(&mut NowView) -> &mut Option<V<bool>>;
+const LIVE_FLAGS: &[(FlagField, FlagSlot)] = &[
+    (|x| &mut x.plugged_in, |n| &mut n.charge.plugged),
+    (|x| &mut x.sentry_mode, |n| &mut n.live_basis.flags.sentry),
+    (|x| &mut x.service_mode, |n| &mut n.live_basis.flags.service_mode),
+    (|x| &mut x.user_present, |n| &mut n.live_basis.flags.user_present),
+    (|x| &mut x.preconditioning_battery, |n| &mut n.live_basis.flags.battery_preconditioning),
+    (|x| &mut x.keep_warm, |n| &mut n.live_basis.flags.keep_warm),
+    (|x| &mut x.accessory_power, |n| &mut n.live_basis.flags.accessory_power),
+    (|x| &mut x.parking_brake, |n| &mut n.live_basis.flags.parking_brake),
+    (|x| &mut x.tow_mode, |n| &mut n.live_basis.flags.tow_mode),
+    (|x| &mut x.door_fl, |n| &mut n.live_basis.flags.doors[0]),
+    (|x| &mut x.door_fr, |n| &mut n.live_basis.flags.doors[1]),
+    (|x| &mut x.door_rl, |n| &mut n.live_basis.flags.doors[2]),
+    (|x| &mut x.door_rr, |n| &mut n.live_basis.flags.doors[3]),
+    (|x| &mut x.trunk_open, |n| &mut n.live_basis.flags.trunk),
+    (|x| &mut x.frunk_open, |n| &mut n.live_basis.flags.frunk),
+    (|x| &mut x.charge_port_open, |n| &mut n.live_basis.flags.charge_port_open),
+    (|x| &mut x.display_on, |n| &mut n.live_basis.flags.display_on),
+];
+
+/// The texts the live stream carries (keep climate, the power state, the trailer), as [`LIVE_FLAGS`].
+type TextField = fn(&mut model::SampleExtra) -> &mut Option<String>;
+type TextSlot = fn(&mut NowView) -> &mut Option<V<String>>;
+const LIVE_TEXTS: &[(TextField, TextSlot)] = &[
+    (|x| &mut x.keep_climate, |n| &mut n.live_basis.flags.keep_climate),
+    (|x| &mut x.power_state, |n| &mut n.live_basis.flags.power_state),
+    (|x| &mut x.trailer, |n| &mut n.live_basis.flags.trailer),
+];
+
+const WORDS_BIT: usize = LIVE_VALUES.len();
+const FLAGS_BIT: usize = WORDS_BIT + LIVE_WORDS.len();
+const TEXTS_BIT: usize = FLAGS_BIT + LIVE_FLAGS.len();
+/// The four tyres' pressures, then their temperatures.
+const TYRES_BIT: usize = TEXTS_BIT + LIVE_TEXTS.len();
+const _: () = assert!(TYRES_BIT + 8 <= 128);
 
 /// The charge status word a live sample gives: the BMS's own word, else charging or not.
 fn live_status(s: &Sample) -> Option<&'static str> {
@@ -1850,23 +1998,98 @@ fn live_status(s: &Sample) -> Option<&'static str> {
         .or_else(|| s.charging.map(|c| if c { "charging" } else { "disconnected" }))
 }
 
-/// Which of the live values (their bits: [`LIVE_VALUES`], then the gear and the charge status) a live sample has:
-/// the live view keeps what its stream has carried, so a value the stream stops giving (not available, or its
-/// frames stopped) is shown as none rather than as an older one ([`with_live`]).
-pub fn live_seen(s: &Sample) -> u64 {
-    let mut bits = 0u64;
-    for (i, (get, _, _)) in LIVE_VALUES.iter().enumerate() {
-        if get(s).is_some_and(f64::is_finite) {
+/// A live sample's tyre pressures (kPa) and temperatures (°C), in its order ([`model::SampleExtra::tires_mapped`]).
+fn live_tyres(s: &Sample) -> ([Option<f64>; 4], [Option<f64>; 4]) {
+    (s.tpms_bar.map(kpa), s.extra.tire_temp_c.map(|c| r(c, 0)))
+}
+
+/// Which of the live values (their bits: [`LIVE_VALUES`], [`LIVE_WORDS`], [`LIVE_FLAGS`], [`LIVE_TEXTS`], then the
+/// tyres) a live sample has: the live view keeps what its stream has carried, so a value the stream stops giving (not
+/// available, or its frames stopped) is shown as none on the Stream Deck rather than as an older one ([`with_live`]).
+pub fn live_seen(s: &Sample) -> u128 {
+    let mut bits = 0u128;
+    let mut set = |i: usize, has: bool| {
+        if has {
             bits |= 1 << i;
         }
+    };
+    for (i, (get, _, _)) in LIVE_VALUES.iter().enumerate() {
+        set(i, get(s).is_some_and(f64::is_finite));
     }
-    if s.gear.is_some() {
-        bits |= 1 << GEAR_BIT;
+    for (i, (get, _)) in LIVE_WORDS.iter().enumerate() {
+        set(WORDS_BIT + i, get(s).is_some());
     }
-    if live_status(s).is_some() {
-        bits |= 1 << STATUS_BIT;
+    let mut x = s.extra.clone();
+    for (i, (field, _)) in LIVE_FLAGS.iter().enumerate() {
+        set(FLAGS_BIT + i, field(&mut x).is_some());
+    }
+    for (i, (field, _)) in LIVE_TEXTS.iter().enumerate() {
+        set(TEXTS_BIT + i, field(&mut x).is_some());
+    }
+    let (kpa, temp) = live_tyres(s);
+    for (i, (k, c)) in kpa.iter().zip(&temp).enumerate() {
+        set(TYRES_BIT + i, k.is_some());
+        set(TYRES_BIT + 4 + i, c.is_some());
     }
     bits
+}
+
+/// A live value over the Now's (`held`) at the newest frame's time `t`, unless the Now's is newer: the stream's value
+/// (`x`), or none when it gives none and `gone` (the Stream Deck's, of a value the stream stopped giving). Whether the
+/// stream's stands.
+fn put_live<T>(held: &mut Option<V<T>>, x: Option<T>, t: u64, origin: model::Origin, gone: bool) -> bool {
+    if held.as_ref().is_some_and(|h| h.at_ms > t) {
+        return false;
+    }
+    match x {
+        Some(value) => {
+            *held = Some(V { value, at_ms: t, origin });
+            true
+        }
+        None if gone => {
+            *held = None;
+            true
+        }
+        None => false,
+    }
+}
+
+/// The live tyres over the Now's ([`with_live_as`]), each pressure and temperature as the other live values, while the
+/// stream's slots are in the Now's order: both in wheel order, or both in 0x219's own slot order (the Now's pressures
+/// SMO's, not an API input's, which name the wheels). Stream slots put in wheel order over a Now's not in it stand in
+/// for all four. Then whether a tyre is low, judged again against the Now's recommended pressures.
+fn live_tyres_over(n: &mut NowView, live: &Sample, seen: u128, smo: model::Origin, blank: bool) {
+    let t = live.t_ms;
+    let (kpa, temp) = live_tyres(live);
+    let stored = n.tyres_kpa.iter().flatten().collect::<Vec<_>>();
+    let ours = stored.iter().all(|v| matches!(v.origin, model::Origin::Smo | model::Origin::SmoLive));
+    let all = match live.extra.tires_mapped {
+        _ if kpa.iter().all(Option::is_none) => return,
+        Some(true) if n.tyres_slots_mapped || stored.is_empty() => false,
+        Some(true) => true,
+        Some(false) if !n.tyres_slots_mapped && ours => false,
+        _ => return,
+    };
+    let gone = |bit: usize| all || blank && seen & (1 << bit) != 0;
+    let mut took = false;
+    let slots = n.tyres_kpa.iter_mut().zip(n.tyres_c.iter_mut()).zip(kpa.into_iter().zip(temp));
+    for (i, ((held_kpa, held_c), (k, c))) in slots.enumerate() {
+        if all {
+            (*held_kpa, *held_c) = (None, None);
+        }
+        took |= put_live(held_kpa, k, t, smo, gone(TYRES_BIT + i));
+        put_live(held_c, c, t, smo, gone(TYRES_BIT + 4 + i));
+    }
+    if all || (took && live.extra.tires_mapped == Some(true)) {
+        n.tyres_slots_mapped = true;
+    }
+    if let (true, Some(front), Some(rear)) =
+        (took, n.tyre_recommended_kpa.as_ref(), n.tyre_recommended_rear_kpa.as_ref())
+    {
+        let pressures = n.tyres_kpa.map(|v| v.map(|v| v.value));
+        let low = model::tyre_low(&pressures, [Some(front.value), Some(rear.value)], n.tyres_slots_mapped);
+        n.tyre_low = low.map(|value| V { value, at_ms: t, origin: smo });
+    }
 }
 
 /// A car's live values (its live feed, memory only: [`crate::Engine::live_can_now`]) put over its Now by
@@ -1903,18 +2126,17 @@ pub(crate) fn live_doing(live: &Sample, gear: Option<Gear>, charging: Option<boo
     }
 }
 
-/// How the live values go over a Now ([`with_live_as`]).
+/// How the live values go over a Now ([`with_live_as`]). Both rank the stream's values against the Now's the same
+/// way, newest wins: a value the stream carries stands in unless the Now's is newer (by the frames' own time), whatever
+/// input sent it and whatever the car's order of inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveMode {
-    /// The Stream Deck's ([`with_live`]): a value the stream carries stands in unless the Now's is newer, and one it
-    /// stopped giving is none; the values are SMO's.
+    /// The Stream Deck's ([`with_live`]): a value the stream stopped giving is none; the values are SMO's.
     Deck,
-    /// The Overview's ([`shown_view`]): a value the stream carries stands in where the stored Now would take it from
-    /// a log of that time ([`crate::rank`], in the car's order: by default the stream's fast values hold a minute
-    /// against a newer API value, its battery % ten minutes), one it stopped giving falls back to the Now's own (with
-    /// its own source and age), and the values are the live stream's ([`model::Origin::SmoLive`]). The Now's
-    /// `stale` goes by the stream's arrival too; `received_ms` and `delay_s` stay the stored data's.
-    Overview(model::SourceOrder),
+    /// The Overview's ([`shown_view`]): a value the stream stopped giving falls back to the Now's own (with its own
+    /// source and age), and the values are the live stream's ([`model::Origin::SmoLive`]). The Now's `stale` goes by
+    /// the stream's arrival too; `received_ms` and `delay_s` stay the stored data's.
+    Overview,
 }
 
 /// [`with_live`], in either [`LiveMode`].
@@ -1928,46 +2150,50 @@ pub fn with_live_as(
     let live = &view.sample;
     let seen = view.seen;
     let t = live.t_ms;
-    let (smo, order) = match mode {
-        LiveMode::Deck => (model::Origin::Smo, None),
-        LiveMode::Overview(o) => (model::Origin::SmoLive, Some(o)),
-    };
-    let input_of = |o: model::Origin| o.input().unwrap_or(model::Input::Smo);
-    // whether the Now's value (recorded at `at`, from `from`) stays over the stream's of `field`
-    let kept = |field: &str, held: Option<(u64, model::Origin)>| match order {
-        None => held.is_some_and(|(a, _)| a > t),
-        Some(o) if field == "soc" => {
-            !crate::rank::soc_takes(t, model::Input::Smo, held.map(|(a, from)| (a, input_of(from), None)), &o)
-        }
-        Some(o) => !crate::rank::takes(field, t, model::Input::Smo, held.map(|(a, from)| (a, input_of(from))), &o),
-    };
     // a value the stream stopped giving: none on the deck, the Now's own on the Overview
-    let blank = order.is_none();
-    for (i, (get, slot, field)) in LIVE_VALUES.iter().enumerate() {
-        let x = get(live).filter(|x| x.is_finite());
-        let held = slot(n);
-        if kept(field, held.as_ref().map(|o| (o.at_ms, o.origin))) {
-            continue;
-        }
-        match x {
-            Some(value) => *held = Some(V { value, at_ms: t, origin: smo }),
-            None if blank && seen & (1 << i) != 0 => *held = None,
-            None => {}
+    let (smo, blank) = match mode {
+        LiveMode::Deck => (model::Origin::Smo, true),
+        LiveMode::Overview => (model::Origin::SmoLive, false),
+    };
+    let gone = |bit: usize| blank && seen & (1 << bit) != 0;
+    for (i, (get, slot, digits)) in LIVE_VALUES.iter().enumerate() {
+        put_live(slot(n), r(get(live).filter(|x| x.is_finite()), *digits), t, smo, gone(i));
+    }
+    for (i, (get, slot)) in LIVE_WORDS.iter().enumerate() {
+        put_live(slot(n), get(live), t, smo, gone(WORDS_BIT + i));
+    }
+    // (what keeps the car awake is worked out again from the values shown: the Now's, with the stream's where they
+    // stand)
+    let mut wake = n.live_basis.s.extra.clone();
+    let mut lx = live.extra.clone();
+    for (i, (field, slot)) in LIVE_FLAGS.iter().enumerate() {
+        if put_live(slot(n), *field(&mut lx), t, smo, gone(FLAGS_BIT + i)) {
+            *field(&mut wake) = *field(&mut lx);
         }
     }
-    if !kept("gear", n.gear.as_ref().map(|g| (g.at_ms, g.origin))) {
-        match live.gear {
-            Some(g) => n.gear = Some(V { value: gear_word(g), at_ms: t, origin: smo }),
-            None if blank && seen & (1 << GEAR_BIT) != 0 => n.gear = None,
-            None => {}
+    for (i, (field, slot)) in LIVE_TEXTS.iter().enumerate() {
+        if put_live(slot(n), field(&mut lx).clone(), t, smo, gone(TEXTS_BIT + i)) {
+            *field(&mut wake) = field(&mut lx).clone();
         }
     }
-    if !kept("extra.charge_status", n.charge.status.as_ref().map(|c| (c.at_ms, c.origin))) {
-        match live_status(live) {
-            Some(w) => n.charge.status = Some(V { value: w, at_ms: t, origin: smo }),
-            None if blank && seen & (1 << STATUS_BIT) != 0 => n.charge.status = None,
-            None => {}
+    if n.live_basis.flags.climate.is_some_and(|c| c.at_ms == t && c.origin == smo) {
+        wake.climate_on = live.extra.climate_on;
+        wake.preconditioning_cabin = live.extra.preconditioning_cabin;
+    }
+    // unplugged by the stream: no line and no charge power (the stream gives none while not charging), whatever the
+    // Now's older figures said (the Now shows none unplugged)
+    if live.extra.plugged_in == Some(false) && !live_on_line(live) {
+        for held in [&mut n.charge.volts_v, &mut n.charge.amps_a, &mut n.charge.power_kw] {
+            if held.is_some_and(|v| v.at_ms <= t) {
+                *held = None;
+            }
         }
+    }
+    live_tyres_over(n, live, seen, smo, blank);
+    // Sentry Mate's range estimate from the energy left the stream gives
+    if let (Some(e), Some(w)) = (n.energy_remaining_kwh.filter(|e| e.at_ms == t && e.origin == smo), n.live_basis.wh_km)
+    {
+        n.est_range_km = r(Some(e.value * 1000.0 / w), 1).map(|value| V { value, at_ms: t, origin: smo });
     }
     // what the car does
     let gear = live.gear.or(view.gear_held);
@@ -1989,12 +2215,18 @@ pub fn with_live_as(
     if state != was {
         n.state = state;
         // (on the Overview, from when the stream's values changed to it: the stored Now catches up only with a log)
-        n.since_ms = match order {
-            Some(_) => Some(view.doing_since_ms.filter(|s| *s <= t).unwrap_or(t)),
-            None => Some(t),
-        };
+        n.since_ms = if blank { Some(t) } else { Some(view.doing_since_ms.filter(|s| *s <= t).unwrap_or(t)) };
     }
     n.driving = state == "driving";
+    // the drive's distance from the live odometer
+    if let (Some(d), Some(odo), Some(start)) =
+        (n.drive.as_mut(), n.odometer_km.filter(|o| o.at_ms == t && o.origin == smo), n.live_basis.drive_odometer_km)
+    {
+        d.distance_km = r(Some((odo.value - start).max(0.0)), 3);
+    }
+    n.awake_reasons =
+        if wakes_in(state) { wake_reasons(&wake, n.live_basis.api.as_ref(), state == "charging") } else { Vec::new() };
+    n.flags = flags_json(&n.live_basis.flags);
     // the charge's figures
     let ch = &mut n.charge;
     if state != "charging" {
@@ -2093,7 +2325,7 @@ pub fn shown_view(e: &Engine, car: CarId) -> QResult<NowView> {
     let fresh = view.age_ms <= o.live_now_fresh_ms;
     let charging = view.sample.charging.or(view.charging_held) == Some(true) || n.state == "charging";
     let history = if fresh && charging { Some(charge_history(e, car, &n, now)?) } else { None };
-    shown_over(&mut n, &view, history.as_ref(), now, e.source_order(car), o.live_now_fresh_ms, o.live_now_every_ms);
+    shown_over(&mut n, &view, history.as_ref(), now, o.live_now_fresh_ms, o.live_now_every_ms);
     Ok(n)
 }
 
@@ -2113,8 +2345,10 @@ pub fn now_view_live(e: &Engine, car: CarId) -> QResult<(NowView, bool)> {
     Ok((r?, kept))
 }
 
-/// [`shown_view_live`] for the Overview's live tick, which sends every car's Now in turn on one thread: a car whose
-/// store long work holds keeps the others waiting a moment at most ([`crate::live::Maker::Tick`]).
+/// [`shown_view_live`] with the reads' waits of the Overview's live tick, which sends every car's Now in turn on one
+/// thread: a car whose store long work holds keeps the others waiting a moment at most ([`crate::live::Maker::Tick`]).
+/// (The tick itself reads the stored Now so, at most every [`crate::live_tick::BASE_MS`]: `Engine::live_tick_view`.)
+#[cfg(test)]
 pub(crate) fn shown_view_tick(e: &Engine, car: CarId) -> QResult<NowView> {
     crate::live::live_reads_as(crate::live::Maker::Tick, || shown_view(e, car)).0
 }
@@ -2125,21 +2359,68 @@ pub(crate) fn shown_over(
     view: &crate::live_can::LiveCanNow,
     history: Option<&ChargeHistory>,
     now: u64,
-    order: model::SourceOrder,
     fresh_ms: u64,
     every_ms: u64,
 ) {
     let fresh = view.age_ms <= fresh_ms;
     if fresh {
-        with_live_as(n, view, history, now, LiveMode::Overview(order));
+        with_live_as(n, view, history, now, LiveMode::Overview);
     }
     n.live = Some(LiveState {
         state: if fresh { "live" } else { "stopped" },
         last_frame_ms: view.sample.t_ms,
         arrived_ms: view.arrived_ms,
         age_s: view.age_ms / 1000,
-        every_s: every_ms.div_ceil(1000),
+        every_ms,
+        every_s: every_ms.div_ceil(1000).max(1),
     });
+}
+
+/// The Overview's live tick, between two Nows of the live values: each value of the stream's that `n` shows as
+/// `before` (the last such Now sent of the car) did keeps `before`'s time, so a page is sent only the values that
+/// changed (each live Now stamps every value the stream carries with its newest frame's time; a `{ value, at_ms }`
+/// pair goes whole when either moved). The times are made current again at the tick's next refresh
+/// ([`crate::live_tick::LIVE_REFRESH_MS`]). Only the live stream's values ([`model::Origin::SmoLive`]), and only a
+/// time no newer than `n`'s.
+pub(crate) fn hold_live_times(n: &mut NowView, before: &NowView) {
+    fn hold<T: PartialEq>(v: &mut Option<V<T>>, b: &Option<V<T>>) {
+        let live = model::Origin::SmoLive;
+        if let (Some(v), Some(b)) = (v.as_mut(), b.as_ref())
+            && v.origin == live
+            && b.origin == live
+            && v.value == b.value
+            && b.at_ms <= v.at_ms
+        {
+            v.at_ms = b.at_ms;
+        }
+    }
+    let mut b = before.clone();
+    for (_, slot, _) in LIVE_VALUES {
+        let was = slot(&mut b).take();
+        hold(slot(n), &was);
+    }
+    for (_, slot) in LIVE_WORDS {
+        let was = slot(&mut b).take();
+        hold(slot(n), &was);
+    }
+    for (_, slot) in LIVE_FLAGS {
+        let was = slot(&mut b).take();
+        hold(slot(n), &was);
+    }
+    for (_, slot) in LIVE_TEXTS {
+        let was = slot(&mut b).take();
+        hold(slot(n), &was);
+    }
+    for (v, b) in n.tyres_kpa.iter_mut().zip(&before.tyres_kpa).chain(n.tyres_c.iter_mut().zip(&before.tyres_c)) {
+        hold(v, b);
+    }
+    hold(&mut n.tyre_low, &before.tyre_low);
+    hold(&mut n.est_range_km, &before.est_range_km);
+    hold(&mut n.charge.added_kwh, &before.charge.added_kwh);
+    hold(&mut n.charge.to_full_kwh, &before.charge.to_full_kwh);
+    hold(&mut n.charge.to_full_min, &before.charge.to_full_min);
+    // (the flags are written from their values again, with the times held)
+    n.flags = flags_json(&n.live_basis.flags);
 }
 
 #[cfg(test)]
@@ -2407,5 +2688,199 @@ mod tests {
         d.driving = true;
         assert_eq!(state_changes_at(Some(&d), &[], d.at_ms + 1000), None);
         assert_eq!(state_changes_at(None, &[], 0), None);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod live_values_tests {
+    use super::*;
+    use crate::live_can::LiveCanNow;
+    use model::Origin;
+
+    const T: u64 = 1_800_000_000_000;
+
+    fn stored() -> (tempfile::TempDir, NowView) {
+        let (dir, e, car) = crate::live_can::tests::kit();
+        (dir, now_view(&e, car, super::super::vehicle::BuildRead::Kept).unwrap())
+    }
+
+    fn live(sample: Sample) -> LiveCanNow {
+        LiveCanNow {
+            seen: live_seen(&sample),
+            sample,
+            arrived_ms: T + 500,
+            age_ms: 1_000,
+            frames: 10,
+            gear_held: None,
+            charging_held: None,
+            time_to_full_since_ms: None,
+            doing_since_ms: None,
+        }
+    }
+
+    /// Parked with a door open, Sentry and Tow mode on, a trailer, the cable in, the odometer and four tyres in wheel
+    /// order.
+    fn parked() -> Sample {
+        let mut s = Sample {
+            t_ms: T,
+            gear: Some(Gear::P),
+            odometer_km: Some(12_345.6),
+            tpms_bar: [Some(2.9), Some(2.875), Some(2.8), Some(2.825)],
+            soc_bms: Some(61.2),
+            ..Sample::default()
+        };
+        let x = &mut s.extra;
+        x.door_fl = Some(true);
+        x.door_fr = Some(false);
+        x.sentry_mode = Some(true);
+        x.tow_mode = Some(true);
+        x.trailer = Some("connected".into());
+        x.keep_climate = Some("dog".into());
+        x.climate_on = Some(true);
+        x.plugged_in = Some(true);
+        x.tires_mapped = Some(true);
+        x.tire_temp_c = [Some(21.0), Some(22.0), Some(23.0), Some(24.0)];
+        x.setpoint_left_c = Some(21.5);
+        s
+    }
+
+    fn kind(v: &serde_json::Value) -> Option<&str> {
+        v["sources"][0]["kind"].as_str()
+    }
+
+    #[test]
+    fn the_overview_shows_the_streams_doors_modes_cable_odometer_and_tyres_and_falls_back_when_it_stops() {
+        let (_d, base) = stored();
+        let mut n = base.clone();
+        shown_over(&mut n, &live(parked()), None, T + 1_000, 10_000, 250);
+        let f = &n.flags;
+        assert_eq!((f["doors"]["fl"]["value"].as_bool(), kind(&f["doors"]["fl"])), (Some(true), Some("smo_live")));
+        assert_eq!(f["doors"]["fr"]["value"].as_bool(), Some(false));
+        assert!(f["doors"]["rl"].is_null(), "not carried: the Now's (none)");
+        assert_eq!((f["sentry"]["value"].as_bool(), f["sentry"]["at_ms"].as_u64()), (Some(true), Some(T)));
+        assert_eq!(f["tow_mode"]["value"].as_bool(), Some(true));
+        assert_eq!(f["trailer"]["value"].as_str(), Some("connected"));
+        assert_eq!(f["keep_climate"]["value"].as_str(), Some("dog"));
+        assert_eq!(f["climate"]["value"].as_str(), Some("on"));
+        assert_eq!(f["sentry_event_guess"]["value"].as_bool(), Some(false), "worked out from the stream's values too");
+        assert_eq!(n.charge.plugged.map(|p| (p.value, p.origin)), Some((true, Origin::SmoLive)));
+        assert_eq!(n.odometer_km.map(|o| (o.value, o.origin)), Some((12_345.6, Origin::SmoLive)));
+        assert_eq!(n.soc_bms_pct.map(|o| o.value), Some(61.2));
+        assert_eq!(n.setpoint_left_c.map(|o| o.value), Some(21.5));
+        assert_eq!(n.tyres_kpa.map(|v| v.map(|v| v.value)), [Some(290.0), Some(287.5), Some(280.0), Some(282.5)]);
+        assert_eq!(n.tyres_c.map(|v| v.map(|v| v.value)), [Some(21.0), Some(22.0), Some(23.0), Some(24.0)]);
+        assert!(n.tyres_slots_mapped);
+        assert_eq!(n.state, "parked");
+        for r in ["sentry", "keep_climate_dog", "door_open"] {
+            assert!(n.awake_reasons.contains(&r), "{r}: {:?}", n.awake_reasons);
+        }
+        assert!(n.location.is_none(), "never a position");
+        // the stream stopped: the stored Now's own values, every one
+        let mut gone = base.clone();
+        let mut view = live(parked());
+        view.age_ms = 10_001;
+        shown_over(&mut gone, &view, None, T + 10_501, 10_000, 250);
+        assert_eq!(gone.flags, base.flags);
+        assert_eq!((gone.charge.plugged, gone.odometer_km, gone.tyres_kpa), (None, None, [None; 4]));
+        assert_eq!(gone.awake_reasons, base.awake_reasons);
+    }
+
+    /// Newest wins for these values too: an API input's Sentry newer than the newest frame stays; an older one gives
+    /// way, and what keeps the car awake follows the value shown.
+    #[test]
+    fn a_newer_api_flag_stays_over_the_streams_and_an_older_one_gives_way() {
+        let (_d, base) = stored();
+        for (at, want, reason) in [(T + 1, false, false), (T - 1, true, true)] {
+            let mut n = base.clone();
+            n.live_basis.flags.sentry = Some(V { value: false, at_ms: at, origin: Origin::TeslaApi });
+            with_live_as(&mut n, &live(parked()), None, T + 1_000, LiveMode::Overview);
+            assert_eq!(n.flags["sentry"]["value"].as_bool(), Some(want), "API at {at}");
+            assert_eq!(n.awake_reasons.contains(&"sentry"), reason, "API at {at}: {:?}", n.awake_reasons);
+        }
+    }
+
+    /// The stream's tyres in 0x219's own slot order (their wheels not known yet) never go over a Now's in wheel
+    /// order: which slot is which wheel is not known. In wheel order they stand in for a Now's in slot order, all four.
+    #[test]
+    fn the_streams_tyres_go_over_the_nows_only_in_the_same_order() {
+        let (_d, base) = stored();
+        let mut mapped = base.clone();
+        mapped.tyres_kpa =
+            [0, 1, 2, 3].map(|i| Some(V { value: 250.0 + i as f64, at_ms: T - 60_000, origin: Origin::Smo }));
+        mapped.tyres_slots_mapped = true;
+        let mut slots = parked();
+        slots.extra.tires_mapped = Some(false);
+        let mut n = mapped.clone();
+        with_live_as(&mut n, &live(slots), None, T + 1_000, LiveMode::Overview);
+        assert_eq!(n.tyres_kpa, mapped.tyres_kpa);
+        assert!(n.tyres_slots_mapped);
+        // a Now in slot order, the stream's in wheel order with three tyres: all four the stream's
+        let mut unmapped = mapped.clone();
+        unmapped.tyres_slots_mapped = false;
+        let mut wheels = parked();
+        wheels.tpms_bar[3] = None;
+        let mut n = unmapped.clone();
+        with_live_as(&mut n, &live(wheels), None, T + 1_000, LiveMode::Overview);
+        assert_eq!(n.tyres_kpa.map(|v| v.map(|v| v.value)), [Some(290.0), Some(287.5), Some(280.0), None]);
+        assert!(n.tyres_slots_mapped);
+    }
+
+    /// On the Stream Deck a door the stream stopped giving is none; on the Overview the Now's own.
+    #[test]
+    fn a_flag_the_stream_stopped_giving_is_none_on_the_deck_and_the_nows_on_the_overview() {
+        let (_d, base) = stored();
+        let mut b = base.clone();
+        b.live_basis.flags.doors[0] = Some(V { value: false, at_ms: T - 90_000, origin: Origin::Smo });
+        b.flags = flags_json(&b.live_basis.flags);
+        let mut view = live(Sample { t_ms: T, speed_kmh: Some(0.0), ..Sample::default() });
+        view.seen |= live_seen(&parked());
+        let mut over = b.clone();
+        with_live_as(&mut over, &view, None, T + 1_000, LiveMode::Overview);
+        assert_eq!(over.flags["doors"]["fl"], b.flags["doors"]["fl"]);
+        let mut deck = b.clone();
+        with_live_as(&mut deck, &view, None, T + 1_000, LiveMode::Deck);
+        assert!(deck.flags["doors"]["fl"].is_null());
+    }
+
+    /// Between two refreshes a flag that did not change keeps the time last sent, as the numbers do.
+    #[test]
+    fn a_live_flag_that_did_not_change_keeps_the_time_last_sent() {
+        let (_d, base) = stored();
+        let mut before = base.clone();
+        shown_over(&mut before, &live(parked()), None, T + 1_000, 10_000, 250);
+        let mut later = parked();
+        later.t_ms = T + 250;
+        later.extra.door_fl = Some(false);
+        let mut n = base.clone();
+        shown_over(&mut n, &live(later), None, T + 1_250, 10_000, 250);
+        hold_live_times(&mut n, &before);
+        assert_eq!(n.flags["sentry"], before.flags["sentry"], "unchanged: the same pair");
+        assert_eq!(n.flags["doors"]["fl"]["at_ms"].as_u64(), Some(T + 250), "changed: its new time");
+        assert_eq!(n.odometer_km, before.odometer_km);
+        assert_eq!(n.tyres_kpa, before.tyres_kpa);
+    }
+
+    /// The stream says the cable is out: the line's volts, amps and charge power are none, not the Now's older ones (the
+    /// Now shows none unplugged, the Stream Deck none either); plugged in, the stream's.
+    #[test]
+    fn unplugged_by_the_stream_the_line_has_no_volts() {
+        let (_d, base) = stored();
+        let mut b = base.clone();
+        b.charge.volts_v = Some(V { value: 230.0, at_ms: T - 60_000, origin: Origin::Smo });
+        b.charge.amps_a = Some(V { value: 16.0, at_ms: T - 60_000, origin: Origin::Smo });
+        b.charge.power_kw = Some(V { value: 7.2, at_ms: T - 60_000, origin: Origin::Smo });
+        let mut out = Sample { t_ms: T, charging: Some(false), ..Sample::default() };
+        out.extra.plugged_in = Some(false);
+        let mut n = b.clone();
+        with_live_as(&mut n, &live(out), None, T + 1_000, LiveMode::Overview);
+        assert_eq!((n.charge.volts_v, n.charge.amps_a, n.charge.power_kw), (None, None, None));
+        let mut on =
+            Sample { t_ms: T, charger_voltage_v: Some(231.4), charger_current_a: Some(15.96), ..Sample::default() };
+        on.extra.plugged_in = Some(true);
+        let mut n = b.clone();
+        with_live_as(&mut n, &live(on), None, T + 1_000, LiveMode::Overview);
+        assert_eq!(n.charge.volts_v.map(|v| (v.value, v.origin)), Some((231.0, Origin::SmoLive)));
+        assert_eq!(n.charge.amps_a.map(|v| v.value), Some(16.0));
     }
 }

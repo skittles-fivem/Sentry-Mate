@@ -165,7 +165,16 @@ already. There is nothing to paste: the stream goes to the same server, port and
 had a **live link** per car, made on a Live feed tab of Settings → Integrations, for older apps. They are gone, and so is that tab (its address goes to the car's page): an app that still streams with
 one gets `401 bad_token` and has to use the car's upload token.)
 
-- `GET /api/can/live` names the messages to send (`ids`, hex; `paged` those with a multiplexer). Then
+- `GET /api/can/live` names the messages to send (`ids`, hex; `paged` those with a multiplexer): those of every
+  value the car's Overview and the Stream Deck show that is read on the CAN bus (speed, gear, battery, range, pack,
+  temperatures, drive units, 12 V, charging and the cable, the charge port pins, the odometer, the tyres, each door,
+  the trunk and frunk, Sentry, climate, Tow mode, the trailer and the rest of the Doors and modes card), never one
+  that carries a position or an elevation (a message with one is left out whatever else it carries; 0x3D9's
+  heading, sent beside the speed and the speed limit, is never shown from the stream). A Model 3/Y set asks for 52
+  messages (10 with pages: 0x142, 0x219, 0x243, 0x261, 0x2E1, 0x332, 0x352, 0x757, 0x75D, 0x7D5), the legacy S/X set
+  for 12; never more than 64 (`timeline::MAX_LIVE_MESSAGES`): the bridge sends each at least once a second, so the
+  stream's load grows with their number (about 50 frames a second for a parked car). The bricks' voltages (0x401,
+  with its many pages) are not asked for: the Overview does not show them. Then
   `POST /api/can/live` is one long request (chunked) whose body is candump lines, `(1700000000.123456) can0
   132#A01F…`, each written as the frame is seen, of those messages on the car's buses (not the Screenmate's own).
   An empty line every few seconds while the car is quiet keeps it open; the server ends it after 30 s with nothing
@@ -180,10 +189,13 @@ one gets `401 bad_token` and has to use the car's upload token.)
   repeated for 5 s is gone, as from a log's second. The car's history comes from its logs as before.
 - Never stored; shown on the Overview when opted in: with the car's **Show on the Overview** switch on (an admin's,
   only while the stream is on, off with it and when the car is sold), the car's Overview (`/now` and the `now`
-  events) shows the stream's values over its stored Now, about every 5 s, each car in its own slot of those 5 s. Each
-  value is ranked against the stored one by the Now's own rules (the source order, the 60 s rule of the fast values)
-  and labelled `smo_live` ("Live stream"). Ten seconds after the last frame the Overview shows the stored values
-  again, each with its own source and age (`live.state` `stopped`). MQTT keeps publishing the stored Now only.
+  events) shows the stream's values over its stored Now as the frames change them, up to four times a second, as the
+  Stream Deck follows them (a frame that changes no value sends nothing new; the Now goes again 2 s after the last).
+  Each value is ranked against the stored one as on the Stream Deck: the newer wins, by the frames' own time, whatever
+  the source order (an API reading newer than the newest frame shows until a newer frame), and is labelled `smo_live`
+  ("Live stream"). Ten seconds after the last frame the Overview shows the stored values again, each with its own
+  source and age (`live.state` `stopped`), and live again with the next frame. MQTT keeps publishing the stored Now
+  only.
 
 ## Did each log arrive intact
 

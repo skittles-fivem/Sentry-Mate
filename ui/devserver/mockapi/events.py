@@ -2,8 +2,9 @@
 `job`, `health`, `connections`, `storage` and `feed` (as the real server's crates/web/src/live.rs).
 
 A ticker computes each featured car's "now" object every --sse-interval-ms and sends what changed
-to every stream whose account may see that car. A stream's first `now` event for a car carries
-the whole object; later ones only the fields that changed (merge them into what you have).
+to every stream whose account may see that car (a car whose Overview shows its live stream: every 250 ms while
+its values change, every 2 s while only their times move, as the server's live tick, `live_nows`). A stream's first
+`now` event for a car carries the whole object; later ones only the fields that changed (merge them into what you have).
 With --rows-every-s N every featured car also gets a `rows` event every N seconds with every row kind, as if
 its rows had changed: the pages load their lists again, so their refreshes can be watched (ui/tools/check.js
 --stable) without waiting for a drive to end. With --rebuild-running that is every second unless --rows-every-s
@@ -26,6 +27,11 @@ from .conventions import json_bytes
 from .live import now_object
 
 LIVE_TICK_S = 0.25
+# a car whose Overview shows its live stream and whose frames change no value: its Now again this long after the last
+# (the server's live_tick::LIVE_REFRESH_MS)
+LIVE_REFRESH_S = 2.0
+# the times beside the values, which each live Now moves (sans_times)
+TIMES = frozenset({"at_ms", "last_ms", "received_ms", "arrived_ms", "age_s", "last_frame_ms"})
 JOB_GAP_S, HEALTH_GAP_S, CONNECTIONS_GAP_S, STORAGE_GAP_S, FEED_GAP_S = 0.5, 1.0, 1.0, 2.0, 1.0
 SHARE = 20
 # a compaction pass started from a page moves one notch on this often while a stream is open
@@ -66,6 +72,38 @@ def diff(old, new):
         if k not in new:
             out[k] = None
     return out
+
+
+def sans_times(v):
+    """`v` without the times beside its values (TIMES): the same while a page would show the same values."""
+    if isinstance(v, dict):
+        return {k: sans_times(x) for k, x in v.items() if k not in TIMES}
+    if isinstance(v, list):
+        return [sans_times(x) for x in v]
+    return v
+
+
+def _is_live_pair(x):
+    return (isinstance(x, dict) and "value" in x and "at_ms" in x
+            and any(isinstance(s, dict) and s.get("kind") == "smo_live" for s in x.get("sources") or []))
+
+
+def hold_live_times(new, old):
+    """Between two refreshes, each live-stream value (`sources` `smo_live`) of `new` whose value is `old`'s keeps
+    `old`'s time, so a page is sent only the values that changed (as the server's query::now::hold_live_times)."""
+    if not isinstance(new, dict) or not isinstance(old, dict):
+        return
+    for k, x in new.items():
+        o = old.get(k)
+        if _is_live_pair(x):
+            if (_is_live_pair(o) and o.get("value") == x.get("value") and o.get("at_ms") is not None
+                    and x.get("at_ms") is not None and o["at_ms"] <= x["at_ms"]):
+                x["at_ms"] = o["at_ms"]
+        elif isinstance(x, dict) and k not in ("live", "inputs"):
+            hold_live_times(x, o)
+        elif isinstance(x, list) and isinstance(o, list) and len(o) == len(x):
+            # (the tyres: each one's pair)
+            hold_live_times(dict(enumerate(x)), dict(enumerate(o)))
 
 
 class Stream:
@@ -145,6 +183,9 @@ class EventHub:
         self.streams = []
         self.last = {}
         self.last_seg = {}
+        self.live_cars = set()  # the cars whose Overview showed their live stream at the last look (live_nows)
+        self.live_sent = {}  # when each such car's Now last went (time.monotonic(): live_nows)
+        self.live_restamped = {}  # when each such car's values' times were last made current (hold_live_times)
         self.seq = 0
         self.forced_rows_at = None  # time.monotonic() of the last --rows-every-s event
         self.throttle = Throttle()
@@ -385,6 +426,7 @@ class EventHub:
             self.due.clear()
             self.notch_at = None
             return
+        self._safely(lambda: self.live_nows(streams))
         from . import uploads
         uploads.advance(app, app.clock.now())
         mono = time.monotonic()
@@ -443,18 +485,54 @@ class EventHub:
             self.last_seg[car_id] = i
             if not streams:
                 continue
-            obj = now_object(app, car_id, t)
-            old = self.last.get(car_id)
+            self._send_now(car_id, t, streams)
+
+    def _send_now(self, car_id, t, streams, refresh_s=None):
+        """The car's Now to each stream that sees it: whole the first time, then what changed (nothing: no event).
+        With `refresh_s` (a car whose Overview shows its live stream): a Now whose values are those of the last one
+        sent (only their times moved) is held until `refresh_s` after it, as the server's live tick holds it; a stream
+        that opens still gets it whole."""
+        app = self.app
+        obj = now_object(app, car_id, t)
+        old = self.last.get(car_id)
+        mono = time.monotonic()
+        held = (refresh_s is not None and old is not None and sans_times(old) == sans_times(obj)
+                and mono - self.live_sent.get(car_id, float("-inf")) < refresh_s)
+        delta = None
+        if not held:
+            # (between two refreshes the values that did not change keep the times last sent: only those that
+            # changed go)
+            if refresh_s is not None and old is not None and \
+                    mono - self.live_restamped.get(car_id, float("-inf")) < refresh_s:
+                hold_live_times(obj, old)
+            elif refresh_s is not None:
+                self.live_restamped[car_id] = mono
+            else:
+                self.live_restamped.pop(car_id, None)
             delta = diff(old, obj) if old is not None else obj
             self.last[car_id] = obj
-            for s in streams:
-                if not app.store.sees(s.session["account"], car_id):
-                    continue
-                if car_id not in s.sent_full:
-                    s.sent_full.add(car_id)
-                    s.push("now", {"car": car_id, "now": obj})
-                elif delta:
-                    s.push("now", {"car": car_id, "now": delta})
+            if refresh_s is not None:
+                self.live_sent[car_id] = mono
+        for s in streams:
+            if not app.store.sees(s.session["account"], car_id):
+                continue
+            if car_id not in s.sent_full:
+                s.sent_full.add(car_id)
+                s.push("now", {"car": car_id, "now": obj})
+            elif delta:
+                s.push("now", {"car": car_id, "now": delta})
+
+    def live_nows(self, streams):
+        """The cars whose Overview shows their live stream: their Now each LIVE_TICK_S (250 ms, the server's
+        live_now_every_ms) when its values changed, as the server's live tick sends it while frames change them, and
+        LIVE_REFRESH_S after the last when only their times moved; the stopped Now goes the same way, and a car whose
+        switch went off gets its Now without `live` at the next look."""
+        from .resources import live_links
+        t = self.app.clock.now()
+        cars = live_links.overview_cars(self.app)
+        for car_id in sorted(set(cars) | self.live_cars):
+            self._send_now(car_id, t, streams, refresh_s=LIVE_REFRESH_S if car_id in cars else None)
+        self.live_cars = set(cars)
 
 
 def frame(event, data, eid):

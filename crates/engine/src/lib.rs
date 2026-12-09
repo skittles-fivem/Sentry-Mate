@@ -198,8 +198,10 @@ pub struct Options {
     /// arrives, without waiting for the car's history work. On by default.
     pub live_now: bool,
     /// A car whose Overview shows its live stream ([`Engine::set_live_now_cars`]) has its Now, the stream's values
-    /// over it ([`query::now::shown_view`]), sent to the live stream about this often while frames come (ms,
-    /// [`live_tick`]).
+    /// over it ([`query::now::shown_view`]), sent to the live stream as frames change them, at most this often (ms,
+    /// [`live_tick`]: the frames between coalesced, the next Now carrying the newest). 250 ms, four a second: as
+    /// often as a value on the page can be read as it changes (the Stream Deck's keys redraw at most twenty a
+    /// second), and the Now is worked out once per car whoever watches, each page sent only what changed.
     pub live_now_every_ms: u64,
     /// Its live values are over its Now while a frame arrived in the last this long (ms); after that the Now's own
     /// values are shown again (the stream has stopped: the bridge sends every message at least once a second).
@@ -245,7 +247,7 @@ impl Default for Options {
             rebuild_now_gap_ms: 1_000,
             clock: now_ms,
             live_now: true,
-            live_now_every_ms: 5_000,
+            live_now_every_ms: 250,
             live_now_fresh_ms: 10_000,
             live_deck_fresh_ms: 15_000,
             lane_runs: (cores / 2).max(2),
@@ -1615,6 +1617,10 @@ impl Engine {
         }
         // (a Now of the live values alone changes nothing stored: no new time its state word changes at)
         let now_of = e.stored_now_of();
+        // (the Overview's live tick reads the stored Now again for its next Now of the live values)
+        if let Some(car) = now_of {
+            self.live_tick_forget(car);
+        }
         match e {
             // (the jobs' progress on a broadcast of its own: a burst of it never makes a reader miss a Now)
             Event::Job { .. } => {
@@ -3756,7 +3762,7 @@ mod now_again_tests {
         };
         let shown = |view: &live_can::LiveCanNow, h: Option<&query::now::ChargeHistory>| {
             let mut n = stored.clone();
-            query::now::shown_over(&mut n, view, h, now, e.source_order(car), o.live_now_fresh_ms, o.live_now_every_ms);
+            query::now::shown_over(&mut n, view, h, now, o.live_now_fresh_ms, o.live_now_every_ms);
             n
         };
         let n = shown(&live(t0 + 20_000, Some(model::Gear::P), 1.6, true), Some(&h));

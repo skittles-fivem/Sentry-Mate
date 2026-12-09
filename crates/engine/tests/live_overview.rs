@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 //! The Overview's live feed through the engine: a car opted in has its Now sent with its live CAN stream's values over
-//! it, by one path (whatever sends the Now), about every 5 s while frames come, once more when they stop, never
-//! stored. Made-up values; no network.
+//! it, by one path (whatever sends the Now), as frames change its values (at most four a second), once more when they
+//! stop, never stored. Made-up values; no network.
 
 use engine::{Engine, Event, Options};
 use ingest::Store;
@@ -165,12 +165,40 @@ fn stamped_pushes(
     out
 }
 
+/// The car's Nows (shown only or stored), each stamped as it arrives by a task of its own (see [`stamped_pushes`]).
+fn stamped_nows(
+    mut rx: broadcast::Receiver<Event>,
+    car: CarId,
+    began: std::time::Instant,
+) -> Arc<std::sync::Mutex<Vec<(u128, bool, Arc<engine::query::now::NowView>)>>> {
+    let out = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let o = out.clone();
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(Event::Now { car: c, now, shown_only, .. }) if c == car => {
+                    o.lock().unwrap().push((began.elapsed().as_millis(), shown_only, now));
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => panic!("Nows missed"),
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    });
+    out
+}
+
+/// As the Stream Deck's live stream: the car's Now goes at once on the first frame, then as frames change its values
+/// at most every `live_now_every_ms` (250 ms by default: the frames between coalesced, each Now carrying the newest),
+/// once more as stopped when no frame came for the fresh window (the stored values again), and at once as live when
+/// frames come again.
 #[test]
-fn an_opted_in_cars_now_goes_at_once_then_every_few_seconds_then_once_when_its_stream_stops() {
+fn an_opted_in_cars_now_follows_its_frames_four_a_second_then_goes_once_when_its_stream_stops() {
     rt().block_on(async {
-        let (every, fresh) = (2_000u64, 3_000u64);
-        let k =
-            kit_with(Options { workers: 2, live_now_every_ms: every, live_now_fresh_ms: fresh, ..Options::default() });
+        let fresh = 3_000u64;
+        let k = kit_with(Options { workers: 2, live_now_fresh_ms: fresh, ..Options::default() });
+        let every = k.engine.options().live_now_every_ms;
+        assert_eq!(every, 250);
         let car = api_car(&k, "XP7YGCEK0RD");
         let other = api_car(&k, "XP7YGCEK0RE");
         k.engine.idle().await;
@@ -178,27 +206,36 @@ fn an_opted_in_cars_now_goes_at_once_then_every_few_seconds_then_once_when_its_s
         assert!(k.engine.live_can_open(car).is_some() && k.engine.live_can_open(other).is_some());
         let began = std::time::Instant::now();
         let seen = stamped_pushes(k.engine.subscribe(), car, began);
-        // 10 frames a second for 7 s, of both cars (only one opted in)
-        for i in 0..70u64 {
+        let values = stamped_nows(k.engine.subscribe(), car, began);
+        // a batch of frames every 20 ms for 3 s, of both cars (only one opted in), the inlet's value moving each time
+        let mut last_c = 0.0;
+        for i in 0..150u64 {
             let t = now_ms();
-            assert!(k.engine.live_can_frames(car, &[inlet(t, 20.0 + (i % 10) as f64 / 8.0)]));
+            last_c = 20.0 + (i % 40) as f64 / 8.0;
+            assert!(k.engine.live_can_frames(car, &[inlet(t, last_c)]));
             assert!(k.engine.live_can_frames(other, &[inlet(t, 20.0)]));
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         let last_frame = began.elapsed().as_millis();
+        // (the last frames' Now: at most a gap after them)
+        tokio::time::sleep(std::time::Duration::from_millis(every + 250)).await;
         let got = seen.lock().unwrap().clone();
         assert!(got.iter().all(|(_, s)| *s == "live"), "a car not opted in gets no Now of live values: {got:?}");
         assert!(got[0].0 <= 2_500, "the first at once (a loaded runner builds it cold): {got:?}");
-        // at most one a slot: none closer than half the time between them (the engine's own floor, less a little for
-        // the way from the tick to this task and a cold first build), and about every 2 s
-        assert!(got.windows(2).all(|w| w[1].0 - w[0].0 + 250 >= u128::from(every / 2)), "{got:?}");
-        // about every 2 s for as long as the frames came (7 s unloaded; a loaded runner's 70 sleeps of 100 ms take
-        // longer, and more Nows go in that time): the first at once, then one every 2 to 3 s, and maybe one more of the
-        // last frames
+        // at most one a gap: none closer than it (less a little for the way from the thread to this task)
+        assert!(got.windows(2).all(|w| w[1].0 - w[0].0 + 60 >= u128::from(every)), "{got:?}");
+        // four a second for as long as the frames came, far fewer than the frames (150): coalesced. (3 s unloaded; a
+        // loaded runner's sleeps take longer, and more Nows go in that time; its ticks may come late, so fewer)
         let every = u128::from(every);
-        let (least, most) = (1 + last_frame / (every + every / 2), 2 + last_frame / every);
+        let (least, most) = (1 + last_frame / (3 * every), 2 + last_frame / every);
         assert!((least..=most).contains(&(got.len() as u128)), "{least}..={most} in {last_frame} ms: {got:?}");
-        // the stream stops: once, as stopped, within the fresh window and a tick
+        // the newest frame's value is the last live Now's, the stream's
+        let shown: Vec<_> = values.lock().unwrap().iter().filter(|n| n.1).map(|n| n.2.clone()).collect();
+        let newest = shown.last().unwrap().battery_inlet_c.unwrap();
+        // (to the tenth, as the stored Now gives it)
+        assert_eq!((newest.value, newest.origin), ((last_c * 10.0_f64).round() / 10.0, Origin::SmoLive));
+        assert_eq!(shown.last().unwrap().inputs[0].input.kind, "smo_live");
+        // the stream stops: once, as stopped, at the end of the fresh window (not a whole tick after it)
         let before = got.len();
         while began.elapsed().as_millis() < last_frame + u128::from(fresh) + 2_500 {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -207,9 +244,13 @@ fn an_opted_in_cars_now_goes_at_once_then_every_few_seconds_then_once_when_its_s
         let stopped: Vec<_> = got[before..].iter().filter(|(_, s)| *s == "stopped").collect();
         assert_eq!(stopped.len(), 1, "{got:?}");
         assert!(stopped[0].0 - last_frame <= u128::from(fresh) + 1_100, "{got:?}");
-        // (a Now of the last frames may still go as live before it; nothing after it)
         assert_eq!(got.last().map(|(_, s)| *s), Some("stopped"), "{got:?}");
-        // and comes again: at once
+        // and with it the stored Now's values again: none of the stream's, nothing frozen at the last frame
+        let n = values.lock().unwrap().last().unwrap().2.clone();
+        assert_eq!(n.live.as_ref().map(|l| l.state), Some("stopped"));
+        assert_eq!(n.battery_inlet_c, None, "the stored Now has no inlet: {:?}", n.battery_inlet_c);
+        assert!(n.inputs.iter().all(|i| i.input.kind != "smo_live"), "{:?}", n.inputs);
+        // and comes again: at once, live
         let back = began.elapsed().as_millis();
         let before = got.len();
         assert!(k.engine.live_can_frames(car, &[inlet(now_ms(), 22.0)]));
@@ -219,11 +260,90 @@ fn an_opted_in_cars_now_goes_at_once_then_every_few_seconds_then_once_when_its_s
         let got = seen.lock().unwrap().clone();
         assert_eq!(got.get(before).map(|(_, s)| *s), Some("live"), "{got:?}");
         assert!(got[before].0 - back <= 2_500, "{got:?}");
+        let n = values.lock().unwrap().last().unwrap().2.clone();
+        assert_eq!(n.battery_inlet_c.map(|x| (x.value, x.origin)), Some((22.0, Origin::SmoLive)));
         // nothing ever went for the car not opted in, and no Now was missed
         assert!(got.iter().all(|(_, s)| *s != "other car" && *s != "lagged"), "{got:?}");
         let st = k.engine.live_now_stats();
         assert_eq!((st.cars, st.stopped, st.failed), (1, 1, 0), "{st:?}");
         assert!(st.tick_last_ms.is_some());
+        // the stream turned off while live: a Now with no live part at once (not a tick later), then nothing
+        let off = began.elapsed().as_millis();
+        let before = got.len();
+        k.engine.live_can_close(car);
+        while began.elapsed().as_millis() < off + 1_500 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let got = seen.lock().unwrap().clone();
+        assert_eq!(got[before..].iter().map(|(_, s)| *s).collect::<Vec<_>>(), ["none"], "{got:?}");
+        assert!(got[before].0 - off <= 600, "{got:?}");
+    });
+}
+
+/// Newest wins, as on the Stream Deck: a value an API input sent after the stream's newest frame (by the frames' own
+/// time) is the Overview's at the stream's next Now, while the frames still come; a frame newer than it takes it back.
+#[test]
+fn a_newer_api_value_wins_over_the_streams_at_its_next_now_and_a_newer_frame_takes_it_back() {
+    rt().block_on(async {
+        let k = kit();
+        let car = api_car(&k, "XP7YGCEK0RG");
+        k.engine.idle().await;
+        k.engine.set_live_now_cars([car]);
+        assert!(k.engine.live_can_open(car).is_some());
+        let began = std::time::Instant::now();
+        let values = stamped_nows(k.engine.subscribe(), car, began);
+        // the bridge's clock 20 s behind: its frames' values are of 20 s ago, arriving now
+        let lag = 20_000;
+        let send = |t: u64| {
+            let frames = [live_frame(t, &[("UI_chargeTerminationPct", 80.0)]), inlet(t, 21.0)];
+            assert!(k.engine.live_can_frames(car, &frames));
+        };
+        let limit_of = |n: &engine::query::now::NowView| n.charge.limit_pct.map(|l| (l.value, l.origin));
+        // (the newest Now of the live values alone sent after `from` ms)
+        let next_push =
+            |from: u128| values.lock().unwrap().iter().filter(|n| n.1 && n.0 > from).last().map(|n| n.2.clone());
+        let mut pushed = None;
+        while pushed.is_none() {
+            send(now_ms() - lag);
+            assert!(began.elapsed().as_millis() < 5_000, "no Now of the live values");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            pushed = next_push(0).filter(|n| limit_of(n) == Some((80.0, Origin::SmoLive)));
+        }
+        // the Tesla API says 90 %, 10 s ago: newer than the frames
+        k.engine.api_meta(
+            Input::TeslaApi,
+            car,
+            tesla::ApiMeta { at_ms: now_ms() - 10_000, charge_limit_soc: Some(90.0), ..Default::default() },
+        );
+        k.engine.idle().await;
+        let after = began.elapsed().as_millis();
+        // the frames go on (as old): the stream's next Nows show the API's 90, not the stream's 80, from the first
+        // (the stored Now under the live values read again at once, not when its second is up; the values the same after
+        // it, the Nows go once every 2 s: engine::live_tick::LIVE_REFRESH_MS)
+        while began.elapsed().as_millis() < after + 4_500 {
+            send(now_ms() - lag);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let pushes: Vec<_> =
+            values.lock().unwrap().iter().filter(|n| n.1 && n.0 > after + 50).map(|n| n.2.clone()).collect();
+        assert!(pushes.len() >= 2, "Nows of the live values after the API's reading: {}", pushes.len());
+        for n in &pushes {
+            assert_eq!(limit_of(n), Some((90.0, Origin::TeslaApi)), "{:?}", n.charge.limit_pct);
+            assert_eq!(n.live.as_ref().map(|l| l.state), Some("live"));
+            assert_eq!(n.battery_inlet_c.map(|x| x.origin), Some(Origin::SmoLive), "the stream's other values stay");
+        }
+        // a frame newer than the API's reading: the stream's again
+        let now_frames = began.elapsed().as_millis();
+        let mut got = None;
+        while began.elapsed().as_millis() < now_frames + 3_000 {
+            send(now_ms());
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            got = next_push(now_frames + 100).filter(|n| limit_of(n) == Some((80.0, Origin::SmoLive)));
+            if got.is_some() {
+                break;
+            }
+        }
+        assert!(got.is_some(), "the newer frame's 80 % never came: {:?}", next_push(now_frames).map(|n| limit_of(&n)));
     });
 }
 
@@ -365,6 +485,67 @@ fn the_overviews_live_frames_in_park_with_a_km_h_or_two_are_charging_or_parked()
         let n = engine::query::now::shown_view(&k.engine, car).unwrap();
         assert_eq!((n.state, n.driving), ("parked", false));
         assert!(n.charge.to_full_kwh.is_none(), "{:?}", n.charge);
+    });
+}
+
+/// The stream carries every CAN value the Overview shows, not the battery % alone: decoded from the frames as a log's
+/// are, a door, Sentry, Tow mode, the charge cable, the odometer and the tyres (0x219's pages, put in wheel order by
+/// their locations) are the stream's on the Overview while it comes, and the stored Now's again when it stops. Never
+/// a position.
+#[test]
+fn the_overview_shows_the_streams_doors_modes_cable_odometer_and_tyres() {
+    rt().block_on(async {
+        let fresh = 1_500u64;
+        let k = kit_with(Options { workers: 2, live_now_fresh_ms: fresh, ..Options::default() });
+        let car = api_car(&k, "XP7YGCEK0RK");
+        k.engine.idle().await;
+        k.engine.set_live_now_cars([car]);
+        let ids = k.engine.live_can_open(car).unwrap();
+        for id in [0x102, 0x219, 0x284, 0x25D, 0x293, 0x3F3] {
+            assert!(ids.iter().any(|(i, _)| *i == id), "{id:x}: {ids:x?}");
+        }
+        let t = now_ms();
+        let mut frames = vec![
+            live_frame(t, &[("VCLEFT_frontLatchStatus", 1.0)]),
+            live_frame(t, &[("UIsentryMode284", 1.0)]),
+            live_frame(t, &[("UI_trailerMode", 1.0)]),
+            live_frame(t, &[("CP_chargeCableState", 2.0)]),
+            live_frame(t, &[("UI_odometer", 12_345.6)]),
+        ];
+        // (the four pressures on page 5, each slot's wheel on pages 0 to 3)
+        frames.push(live_frame(
+            t,
+            &[
+                ("VCSEC_TPMSPressure0", 2.9),
+                ("VCSEC_TPMSPressure1", 2.875),
+                ("VCSEC_TPMSPressure2", 2.8),
+                ("VCSEC_TPMSPressure3", 2.825),
+            ],
+        ));
+        for slot in 0..4 {
+            let l = format!("VCSEC_TPMSLocation{slot}");
+            frames.push(live_frame(t, &[(l.as_str(), slot as f64)]));
+        }
+        assert!(k.engine.live_can_frames(car, &frames));
+        let n = engine::query::now::shown_view(&k.engine, car).unwrap();
+        assert_eq!(n.live.as_ref().map(|l| l.state), Some("live"));
+        let flag = |v: &serde_json::Value| (v["value"].as_bool(), v["sources"][0]["kind"].as_str().map(str::to_owned));
+        let live = Some("smo_live".to_owned());
+        assert_eq!(flag(&n.flags["doors"]["fl"]), (Some(true), live.clone()));
+        assert_eq!(flag(&n.flags["sentry"]), (Some(true), live.clone()));
+        assert_eq!(flag(&n.flags["tow_mode"]), (Some(true), live));
+        assert_eq!(n.charge.plugged.map(|p| (p.value, p.origin)), Some((true, Origin::SmoLive)));
+        assert_eq!(n.odometer_km.map(|o| (o.value, o.origin)), Some((12_345.6, Origin::SmoLive)));
+        assert_eq!(n.tyres_kpa.map(|v| v.map(|v| v.value)), [Some(290.0), Some(287.5), Some(280.0), Some(282.5)]);
+        assert!(n.tyres_slots_mapped);
+        assert!(n.awake_reasons.contains(&"sentry") && n.awake_reasons.contains(&"door_open"), "{:?}", n.awake_reasons);
+        assert!(n.location.is_none(), "never a position");
+        // the stream stops: the stored Now's own values (this car has none of these)
+        tokio::time::sleep(std::time::Duration::from_millis(fresh + 300)).await;
+        let n = engine::query::now::shown_view(&k.engine, car).unwrap();
+        assert_eq!(n.live.as_ref().map(|l| l.state), Some("stopped"));
+        assert!(n.flags["doors"]["fl"].is_null() && n.flags["sentry"].is_null(), "{}", n.flags);
+        assert_eq!((n.charge.plugged, n.odometer_km, n.tyres_kpa), (None, None, [None; 4]));
     });
 }
 
@@ -728,7 +909,7 @@ fn timed(n: usize, mut f: impl FnMut()) -> (f64, f64, f64) {
 
 /// Not a check: prints what a Now as stored and as the Overview shows it cost per call on a car with 120 days of
 /// history (run it on its own, `--ignored --nocapture`; building the history takes about a quarter of an hour in a
-/// debug build), and what that is for 256 cars every 5 s on one thread.
+/// debug build), and what that is at most for 256 cars streaming at once, four Nows a second each, on one thread.
 #[test]
 #[ignore]
 fn measure_the_overviews_now_on_a_long_history() {
@@ -794,10 +975,12 @@ fn measure_the_overviews_now_on_a_long_history() {
                 serde_json::to_value(&shown).unwrap();
             });
             eprintln!("its JSON (the site's forwarder, per Now): mean {smean:.0} µs");
-            let per_tick = 256.0 * mean / 1e6;
+            // (the tick reads the stored Now under the live values once a second, the overlay four times: this counts
+            // each of the four Nows a second as a whole one, the most it can take)
+            let per_s = 4.0 * 256.0 * mean / 1e6;
             eprintln!(
-                "256 cars every 5 s on one thread: {per_tick:.2} s of work per 5 s ({:.0} % of the thread)",
-                per_tick / 5.0 * 100.0
+                "256 cars streaming, four Nows a second each: at most {per_s:.2} s of work a second ({:.0} % of a thread)",
+                per_s * 100.0
             );
         });
     });

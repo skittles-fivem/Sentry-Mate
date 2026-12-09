@@ -12,10 +12,10 @@
 //!   the car's live view go at once (so the Stream Deck is not LIVE for its last frames), and turns the Overview's
 //!   switch off with it. Audited (`live-stream-enabled`, `live-stream-disabled`).
 //! - `PATCH /api/v1/integrations/live-links/{car}` `{ overview }` (admin): the car's Overview shows the stream's values
-//!   over its Now (about every 5 s) or not. Only while the stream is on (`409 live_off`), never for a sold car
-//!   (`409 car_sold`; selling a car turns it off, and marking it not sold turns one still on from before the sale off
-//!   first: `503 streams_unreadable` while the file can't be read). Audited (`live-overview-enabled`,
-//!   `live-overview-disabled`).
+//!   over its Now (as frames change them, at most four times a second) or not. Only while the stream is on
+//!   (`409 live_off`), never for a sold car (`409 car_sold`; selling a car turns it off, and marking it not sold turns
+//!   one still on from before the sale off first: `503 streams_unreadable` while the file can't be read). Audited
+//!   (`live-overview-enabled`, `live-overview-disabled`).
 //!
 //! What a car streams is kept in memory only ([`engine::live_can`]): never stored. The Stream Deck reads it while the
 //! car's stream is on, and the car's Overview shows it over the stored Now while its switch is on
@@ -569,7 +569,10 @@ async fn overview(app: AppState, v: Viewer, id: CarId, body: &JsonBody) -> ApiRe
         .await?;
     if let Some(name) = changed {
         let (code, summary) = if on {
-            ("live-overview-enabled", format!("Turned the live stream on on the Overview of {name}: about every 5 s."))
+            (
+                "live-overview-enabled",
+                format!("Turned the live stream on on the Overview of {name}: as its values change."),
+            )
         } else {
             ("live-overview-disabled", format!("Turned the live stream off on the Overview of {name}."))
         };

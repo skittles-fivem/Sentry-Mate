@@ -49,7 +49,7 @@ pub struct LiveCanNow {
     /// Which live values the stream has carried since it last came again after a pause
     /// ([`crate::query::now::live_seen`]): one it no longer gives is shown as none, not as an older value
     /// ([`crate::query::now::with_live`]).
-    pub seen: u64,
+    pub seen: u128,
     /// The last gear and charging-or-not the stream gave, however long ago (what the car does is judged by them when
     /// the newest values have none, as the Now keeps its last value).
     pub gear_held: Option<model::Gear>,
@@ -67,7 +67,7 @@ struct CarLive {
     decoder: dbc::Decoder,
     ids: HashSet<u32>,
     now: Option<Sample>,
-    seen: u64,
+    seen: u128,
     gear_held: Option<model::Gear>,
     charging_held: Option<bool>,
     /// The car's own time to full and when it changed to it (frame time, ms).
@@ -153,7 +153,6 @@ impl Engine {
     pub fn live_can_frames(&self, car: CarId, frames: &[logfmt::Frame]) -> bool {
         let now = crate::now_ms();
         let fresh_ms = self.inner.opts.live_now_fresh_ms;
-        let wake;
         let car_live = {
             let mut st = lock(&self.inner.live_can.state);
             let Some(&(profile, at)) = st.open.get(&car) else { return false };
@@ -207,8 +206,8 @@ impl Engine {
                 c.charging_held = None;
                 c.doing = None;
             }
-            // (the Overview's first Now of a stream that starts or comes again goes at once: crate::live_tick)
-            wake = before_us == 0 || resumed;
+            // (the Overview's first Now of a stream that starts or comes again goes at once, and its next as the gap
+            // after the one before ends: the tick is woken by each batch of frames of a car it shows, crate::live_tick)
             c.seen |= crate::query::now::live_seen(&sample);
             c.gear_held = sample.gear.or(c.gear_held);
             c.charging_held = sample.charging.or(c.charging_held);
@@ -225,10 +224,21 @@ impl Engine {
             c.now = Some(sample);
         }
         let _ = self.inner.live_can.tx.send(car);
-        if wake && self.live_now_on(car) {
+        if self.live_now_on(car) {
             self.live_tick_wake();
         }
         true
+    }
+
+    /// When a car's newest frame arrived and how long ago (ms, the server's clock), while frames came in the last
+    /// [`IDLE_MS`]: [`Engine::live_can_now`]'s `arrived_ms` and `age_ms`, without its values (the Overview's tick looks
+    /// at every car opted in each time frames wake it).
+    pub(crate) fn live_can_arrival(&self, car: CarId) -> Option<(u64, u64)> {
+        let car_live = lock(&self.inner.live_can.state).cars.get(&car)?.clone();
+        let c = lock(&car_live);
+        c.now.as_ref()?;
+        let age_ms = crate::now_ms().saturating_sub(c.arrived_ms);
+        (age_ms <= IDLE_MS).then_some((c.arrived_ms, age_ms))
     }
 
     /// A car's live values as they stand, while frames came in the last [`IDLE_MS`].
@@ -262,6 +272,8 @@ impl Engine {
         };
         if had {
             let _ = self.inner.live_can.tx.send(car);
+            // (the Overview shows the stored Now again at once, not at the next tick)
+            self.live_tick_wake();
         }
     }
 

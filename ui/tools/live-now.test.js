@@ -47,10 +47,64 @@ test('the pill says live while a frame is fresh by the server clock, stopped aft
   // the server's clock, never the browser's: an arrival in "the future" is 0 s ago, not negative
   assert.equal(livePill(live(-3000), T, INPUTS).text, 'Live · 0 s ago');
   // the note replaces the logs' delay only while live
-  assert.match(liveNote(live(1000), T), /^Live from the car's stream about every 5 s;/);
+  assert.match(liveNote(live(1000), T), /^Live from the car's stream, about every 5 s;/);
+  assert.match(liveNote({ ...live(1000), every_ms: 250, every_s: 1 }, T), /^Live from the car's stream, as the values change, up to 4 times a second;/);
   assert.equal(liveNote(live(20_000, 'stopped'), T), null);
   assert.equal(liveNote(null, T), null);
 });
+
+test('the values come as they change, up to four a second; the panels drawn between whole draws are those whose fields changed', async () => {
+  const { liveRate, panelsFor, liveOverdue, LIVE_FAST_MS, LIVE_FRESH_MS } = await import(MODULE);
+  assert.equal(liveRate({ every_ms: 250, every_s: 1 }), 'as the values change, up to 4 times a second');
+  assert.equal(liveRate({ every_s: 5 }), 'about every 5 s', 'an older server');
+  assert.equal(liveRate({ every_ms: 2000, every_s: 2 }), 'about every 2 s');
+  assert.equal(liveRate(null), 'about every 5 s');
+  assert.equal(LIVE_FAST_MS, 250);
+  const set = (keys) => [...panelsFor(keys)].sort();
+  // a frame's change: the speed, the inlet, the newest time, the inputs and the live part
+  assert.deepEqual(set(['speed_kph', 'battery_inlet_c', 'at_ms', 'inputs', 'live']), ['gauge', 'inputs', 'live']);
+  // what only ages waits for the next whole draw (once a second)
+  assert.deepEqual(set(['at_ms', 'received_ms']), []);
+  assert.deepEqual(set(['live']), ['inputs']);
+  assert.deepEqual(set(['location']), ['live', 'marker', 'place']);
+  assert.deepEqual(set(['battery_c']), ['cold', 'live']);
+  assert.deepEqual(set(['state']), ['banner', 'gauge', 'head', 'live', 'marker', 'place']);
+  assert.deepEqual(set([]), []);
+  // a page whose Now still says live long after its newest frame (the stopped Now lost) reads /now again
+  const live = (age, state = 'live') => ({ state, last_frame_ms: T - age, arrived_ms: T - age, age_s: Math.floor(age / 1000), every_ms: 250, every_s: 1 });
+  assert.equal(liveOverdue(live(LIVE_FRESH_MS + 5000), T), false);
+  assert.equal(liveOverdue(live(LIVE_FRESH_MS + 5001), T), true);
+  assert.equal(liveOverdue(live(60_000, 'stopped'), T), false, 'the server said so: nothing to read');
+  assert.equal(liveOverdue(null, T), false);
+});
+
+test('the panels drawn between whole draws follow the values that changed, not the times a live Now restamps', async () => {
+  const { changedKeys, panelsFor } = await import(MODULE);
+  const held = {
+    at_ms: 1000, speed_kph: { value: 50, at_ms: 1000, sources: [{ kind: 'smo_live' }] },
+    battery_c: { value: 21, at_ms: 1000, sources: [{ kind: 'smo_live' }] },
+    charge: { limit_pct: { value: 80, at_ms: 900 }, power_kw: null },
+    live: { state: 'live', last_frame_ms: 1000, arrived_ms: 1100, age_s: 0, every_ms: 250, every_s: 1 },
+    inputs: [{ kind: 'smo_live', last_ms: 1000, received_ms: 1100 }],
+  };
+  // a frame later, the same values: only the times moved
+  const later = {
+    at_ms: 1250, speed_kph: { value: 50, at_ms: 1250, sources: [{ kind: 'smo_live' }] },
+    battery_c: { value: 21, at_ms: 1250, sources: [{ kind: 'smo_live' }] },
+    live: { last_frame_ms: 1250, arrived_ms: 1350 },
+    inputs: [{ kind: 'smo_live', last_ms: 1250, received_ms: 1350 }],
+  };
+  assert.deepEqual(changedKeys(held, later), []);
+  assert.deepEqual([...panelsFor(changedKeys(held, later))], []);
+  // the speed changed, a charge figure (merged by key) and the stream stopped
+  const moved = { ...later, speed_kph: { value: 51, at_ms: 1250, sources: [{ kind: 'smo_live' }] }, charge: { limit_pct: { value: 90, at_ms: 1200 } }, live: { state: 'stopped' } };
+  assert.deepEqual(changedKeys(held, moved).sort(), ['charge', 'live', 'speed_kph']);
+  // a charge figure whose time alone moved, a value gone (null), a new field
+  assert.deepEqual(changedKeys(held, { charge: { limit_pct: { value: 80, at_ms: 1250 } } }), []);
+  assert.deepEqual(changedKeys(held, { battery_c: null, cabin_c: { value: 19, at_ms: 1250 } }).sort(), ['battery_c', 'cabin_c']);
+  assert.deepEqual(changedKeys(null, { speed_kph: { value: 1, at_ms: 1 } }), ['speed_kph']);
+});
+
 
 function devServer(extra = []) {
   return new Promise((resolve, reject) => {
@@ -124,7 +178,7 @@ test('a car whose Overview shows its live stream: the green pill, the values mar
       assert.match(s.text, /^Live · [0-4] s ago$/, `${name}: ${JSON.stringify(s)}`);
       assert.ok(s.marked >= 3, `${name}: the stream's values are marked: ${JSON.stringify(s)}`);
       assert.ok(s.words.every((w) => w === 'Live stream'), `${name}: ${JSON.stringify(s.words)}`);
-      assert.match(s.note, /^Live from the car's stream about every 5 s;/, `${name}: ${s.note}`);
+      assert.match(s.note, /^Live from the car's stream, as the values change, up to 4 times a second;/, `${name}: ${s.note}`);
       assert.ok(!/Logs arrive about/.test(s.note), `${name}: not the logs' note: ${s.note}`);
       assert.ok(!/\bnull\b|undefined|NaN/.test(s.text + s.note), `${name}: ${JSON.stringify(s)}`);
       assert.equal(s.wide, false, `${name}: nothing wider than the screen`);
@@ -196,7 +250,7 @@ test('the Overview switch: under the Live stream switch, disabled until the stre
     const ov = () => page.evaluate(() => ({ checked: document.querySelector('#ll-overview-c1').checked, disabled: document.querySelector('#ll-overview-c1').disabled,
       label: (document.querySelector('label[for="ll-overview-c1"]')?.textContent || '').trim(), note: (document.querySelector('#live-overview .setting-note')?.textContent || '').trim() }));
     let o = await ov();
-    assert.deepEqual([o.checked, o.disabled, o.label, o.note], [false, true, 'Show on the Overview (updates about every 5 s)', 'Turn the live stream on first.'], JSON.stringify(o));
+    assert.deepEqual([o.checked, o.disabled, o.label, o.note], [false, true, 'Show on the Overview (updates as the values change)', 'Turn the live stream on first.'], JSON.stringify(o));
     // the server refuses it too while the stream is off
     const r = await context.request.patch(`${base}/integrations/live-links/c1`, { headers: H, data: { overview: true } });
     assert.equal(r.status(), 409, await r.text());
@@ -211,7 +265,7 @@ test('the Overview switch: under the Live stream switch, disabled until the stre
     await page.waitForFunction(() => document.querySelector('#ll-overview-c1')?.checked === true, null, { timeout: 10000 });
     assert.equal(await page.$('dialog[open]'), null, 'no password asked');
     o = await ov();
-    assert.match(o.note, /about every 5 s/, JSON.stringify(o));
+    assert.match(o.note, /up to four times a second/, JSON.stringify(o));
     const got = await (await context.request.get(`${base}/integrations/live-links`, { headers: H })).json();
     assert.equal(got.streams.find((x) => x.car.id === 'c1').overview, true, JSON.stringify(got));
     if (SHOTS) {

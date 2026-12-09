@@ -5,6 +5,8 @@ switch (admin, only while the stream is on, never for a sold car, off with the s
 
 from __future__ import annotations
 
+import unittest
+
 from .helpers import NOW, ServerCase
 
 BASE = "/api/v1/integrations/live-links"
@@ -78,7 +80,8 @@ class LiveLinks(ServerCase):
         self.assertIsNone(self.live_of("c1"), "not shown until the switch is on")
         self.c.json("PATCH", f"{BASE}/c1", {"overview": True})
         n = self.c.get("/api/v1/cars/c1/now")
-        self.assertEqual(n["live"], {"state": "live", "last_frame_ms": NOW, "arrived_ms": NOW, "age_s": 0, "every_s": 5})
+        self.assertEqual(n["live"], {"state": "live", "last_frame_ms": NOW, "arrived_ms": NOW, "age_s": 0, "every_ms": 250,
+                                     "every_s": 1})
         self.assertEqual(n["inputs"][0]["kind"], "smo_live")
         self.assertEqual(n["soc_pct"]["sources"], [{"kind": "smo_live", "label": "Live stream from the car"}])
         self.assertFalse(n["stale"])
@@ -90,6 +93,39 @@ class LiveLinks(ServerCase):
         self.assertNotIn("smo_live", str(n))
         self.c.json("PATCH", f"{BASE}/c1", {"overview": False})
         self.assertIsNone(self.live_of("c1"))
+
+    def test_7_the_stream_carries_the_doors_modes_cable_tyres_and_odometer_too(self):
+        """Not the battery % alone: every CAN value of the Overview (the flags, the cable, the tyres, the odometer) is
+        the stream's while it is fresh, and the stored Now's again when it stops."""
+        self.c.json("PATCH", f"{BASE}/c1", {"stream": False})
+        self.c.json("PATCH", f"{BASE}/c1", {"stream": True, **PASSWORD})
+        self.c.json("PATCH", f"{BASE}/c1", {"overview": True})
+        stored = self.c.get("/api/v1/cars/c1/now")
+        self.frame({"car": "c1", "values": {"flags.sentry": True, "flags.doors.fl": True, "flags.trailer": "connected",
+                                           "charge.plugged": True, "odometer_km": 12345.6}})
+        n = self.c.get("/api/v1/cars/c1/now")
+        live = [{"kind": "smo_live", "label": "Live stream from the car"}]
+        for x in (n["flags"]["sentry"], n["flags"]["doors"]["fl"], n["flags"]["trailer"], n["charge"]["plugged"],
+                  n["odometer_km"]):
+            self.assertEqual((x["at_ms"], x["sources"]), (NOW, live), x)
+        self.assertEqual((n["flags"]["doors"]["fl"]["value"], n["flags"]["trailer"]["value"]), (True, "connected"))
+        for t in n["tyres_kpa"]:
+            if t is not None:
+                self.assertEqual(t["sources"], live)
+        self.assertNotIn("smo_live", str(n.get("location")), "never a position")
+        # a name the stream does not carry, or a value of the wrong kind: refused
+        for bad in ({"flags.battery_health_test": True}, {"location.lat": 1.0}, {"odometer_km": "far"},
+                    {"flags.sentry": [1]}, {"tyre_low": 1}):
+            self.frame({"car": "c1", "values": bad}, expect=400)
+        # a low tyre, a bool as the server's tyre_low
+        self.frame({"car": "c1", "values": {"tyre_low": True}})
+        low = self.c.get("/api/v1/cars/c1/now")["tyre_low"]
+        self.assertEqual((low["value"], low["sources"]), (True, live))
+        # stopped: the stored values, with their own sources
+        self.frame({"car": "c1", "age_ms": 20_000})
+        n = self.c.get("/api/v1/cars/c1/now")
+        self.assertNotIn("smo_live", str({k: v for k, v in n.items() if k != "live"}))
+        self.assertEqual(n["flags"], stored["flags"])
 
     def test_9_a_sold_cars_overview_shows_no_stream(self):
         self.c.json("PATCH", f"{BASE}/c3", {"stream": True, **PASSWORD})
@@ -152,3 +188,153 @@ class LiveLinks(ServerCase):
         # (the car is left not sold, as the others find it)
         car = self.c.get("/api/v1/cars/c3")
         self.c.json("PATCH", "/api/v1/cars/c3", {"version": car["version"], "sold": False})
+
+
+class LiveOverviewEvents(ServerCase):
+    """As the server's live tick: a car whose Overview shows its live stream gets its `now` events as the frames
+    change its values, up to four a second (not every --sse-interval-ms, 2 s), then the stopped Now (the stored values
+    again, nothing of the stream) once no frame came for 10 s, and live again at the next frame."""
+
+    def test_the_overviews_nows_follow_the_frames_then_stop_then_come_again(self):
+        import threading
+        import time
+
+        from mockapi.resources import live_links
+
+        from .test_live import nows_for, read_events
+
+        app = self.server.app
+        self.c.json("PATCH", f"{BASE}/c1", {"stream": True, **PASSWORD})
+        self.c.json("PATCH", f"{BASE}/c1", {"overview": True})
+        stop = threading.Event()
+
+        def frames():
+            # a frame every 100 ms of the virtual clock, which moves as fast as the real one, its speed moving
+            n = 0
+            while not stop.wait(0.1):
+                n += 1
+                app.clock.advance(100)
+                live_links._frames(app.store)["c1"] = app.clock.now()
+                live_links._frame_values(app.store)["c1"] = {"speed_kph": 40 + n}
+
+        t = threading.Thread(target=frames, daemon=True)
+        t.start()
+        try:
+            began = time.time()
+            events = read_events(self.server.port, self.c.cookie, lambda ev: time.time() - began > 2.2, seconds=4)
+        finally:
+            stop.set()
+            t.join()
+        c1 = nows_for(events, "c1")
+        lives = [n for n in c1[1:] if "live" in n]
+        self.assertGreaterEqual(len(lives), 5, f"{len(c1)} Nows of c1 in 2 s")
+        self.assertTrue(all(n["live"].get("state", "live") == "live" for n in lives), lives)
+        self.assertIn("smo_live", str(c1[-1]))
+        speeds = [n["speed_kph"] for n in c1[1:] if "speed_kph" in n]
+        self.assertGreaterEqual(len(speeds), 5, c1)
+        self.assertEqual(speeds[-1]["sources"], [{"kind": "smo_live", "label": "Live stream from the car"}])
+        self.assertTrue(all(s["value"] > 40 for s in speeds), speeds)
+        # no frame for 10 s: the stopped Now, with nothing of the stream, at the next look
+        app.clock.advance(10_500)
+        events = read_events(self.server.port, self.c.cookie,
+                             lambda ev: any((n.get("live") or {}).get("state") == "stopped" for n in nows_for(ev, "c1")))
+        whole = nows_for(events, "c1")[0]
+        self.assertEqual(whole["live"]["state"], "stopped")
+        self.assertNotIn("smo_live", str(whole))
+        # a frame again: live
+        self.frame_now(app)
+        events = read_events(self.server.port, self.c.cookie,
+                             lambda ev: any((n.get("live") or {}).get("state") == "live" for n in nows_for(ev, "c1")))
+        self.assertEqual(nows_for(events, "c1")[0]["live"]["state"], "live")
+        self.c.json("PATCH", f"{BASE}/c1", {"overview": False})
+        live_links._frame_values(app.store).pop("c1", None)
+
+    def frame_now(self, app):
+        self.c.json("POST", "/__dev/live-frame", {"car": "c1"})
+
+
+class LiveOverviewHold(unittest.TestCase):
+    """As the server's live tick: a live car's Now whose values are those of the last one sent (only their times moved)
+    is held until events.LIVE_REFRESH_S after it; a changed value goes at the next look; a stream that opens gets it
+    whole all the same."""
+
+    def test_the_flags_and_tyres_keep_their_time_last_sent_too(self):
+        from mockapi import events
+        live = [{"kind": "smo_live"}]
+        pair = lambda v, t: {"value": v, "at_ms": t, "sources": live}  # noqa: E731
+        old = {"flags": {"sentry": pair(True, 1000), "doors": {"fl": pair(False, 1000)}},
+               "tyres_kpa": [pair(290.0, 1000), None, pair(280.0, 1000), pair(282.5, 1000)]}
+        new = {"flags": {"sentry": pair(True, 1250), "doors": {"fl": pair(True, 1250)}},
+               "tyres_kpa": [pair(290.0, 1250), None, pair(281.0, 1250), pair(282.5, 1250)]}
+        events.hold_live_times(new, old)
+        self.assertEqual(new["flags"]["sentry"]["at_ms"], 1000, "unchanged: the time last sent")
+        self.assertEqual(new["flags"]["doors"]["fl"]["at_ms"], 1250, "changed: its new time")
+        self.assertEqual([t and t["at_ms"] for t in new["tyres_kpa"]], [1000, None, 1250, 1000])
+
+    def test_a_now_whose_times_alone_moved_is_held_until_the_refresh(self):
+        from unittest import mock
+
+        from mockapi import events
+
+        class Store:
+            def sees(self, account, car):
+                return True
+
+        class App:
+            store = Store()
+
+        class Page:
+            def __init__(self):
+                self.session = {"account": {"role": "admin"}}
+                self.sent_full = set()
+                self.got = []
+
+            def push(self, event, data):
+                self.got.append(data["now"])
+
+        speed = {"v": 50}
+
+        def now_object(app, car, t):
+            return {"at_ms": t, "speed_kph": {"value": speed["v"], "at_ms": t, "sources": [{"kind": "smo_live"}]},
+                    "soc_pct": {"value": 80, "at_ms": t, "sources": [{"kind": "smo_live"}]},
+                    "outside_c": {"value": 9, "at_ms": t, "sources": [{"kind": "tesla_api"}]},
+                    "live": {"state": "live", "last_frame_ms": t, "arrived_ms": t, "age_s": 0, "every_ms": 250},
+                    "inputs": [{"kind": "smo_live", "last_ms": t, "received_ms": t}]}
+
+        hub = events.EventHub(App())
+        page = Page()
+        clock = {"t": 100.0}
+        with mock.patch.object(events, "now_object", now_object), \
+                mock.patch.object(events.time, "monotonic", lambda: clock["t"]):
+            send = lambda t: hub._send_now("c1", t, [page], refresh_s=events.LIVE_REFRESH_S)  # noqa: E731
+            send(1000)
+            self.assertEqual(len(page.got), 1, "whole at first")
+            # newer frames, the same values: held
+            for i in range(1, 7):
+                clock["t"] += 0.25
+                send(1000 + i * 250)
+            self.assertEqual(len(page.got), 1)
+            # a stream that opens meanwhile: whole, the newest
+            late = Page()
+            hub._send_now("c1", 2750, [page, late], refresh_s=events.LIVE_REFRESH_S)
+            self.assertEqual((len(page.got), late.got[0]["at_ms"]), (1, 2750))
+            # past the refresh: the times, held since, go
+            clock["t"] = 102.0
+            send(3000)
+            self.assertEqual(len(page.got), 2)
+            self.assertEqual(page.got[1]["speed_kph"]["at_ms"], 3000)
+            # a changed value: at the next look
+            clock["t"] += 0.25
+            speed["v"] = 51
+            send(3250)
+            self.assertEqual(page.got[2]["speed_kph"], {"value": 51, "at_ms": 3250, "sources": [{"kind": "smo_live"}]})
+            # (only the value that changed: the live one that did not keeps the time last sent, so it is not sent;
+            # a value of another input is never held)
+            self.assertNotIn("soc_pct", page.got[2])
+            self.assertEqual(page.got[2]["outside_c"]["at_ms"], 3250)
+            self.assertEqual(hub.last["c1"]["soc_pct"]["at_ms"], 3000)
+            # without the hold (a stored Now, a car not live): each change of time goes
+            clock["t"] += 0.25
+            hub._send_now("c1", 3500, [page])
+            self.assertEqual(len(page.got), 4)
+        self.assertEqual(events.sans_times(now_object(None, "c1", 1)), events.sans_times(now_object(None, "c1", 2)))

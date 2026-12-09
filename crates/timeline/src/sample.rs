@@ -881,11 +881,17 @@ fn tire_low(bar: &[Option<f64>; 4], recommended: [Option<f64>; 2], mapped: bool)
 /// only when it changes, and before rules-8 every sample made for another value carried its last battery % (and
 /// usable %) with the new time, so a figure hours old could stand over the car's newer one. A % the same as the one
 /// before it in the stream is no new reading and is left out ([`crate::RULES_VERSION`] 8).
-/// The values the live view reads: the fast-changing ones a deck shows (no position, no configuration, no doors).
+/// The values the live view reads: every value of the car's Overview and of the Stream Deck's keys that is read on the
+/// CAN bus, never a position (no latitude, longitude, accuracy or elevation: [`live_message_ids`] leaves out every
+/// message that carries one), and not the car's configuration (paint, wheels, ...), its bricks' voltages (0x401: the
+/// battery's own page, not the Overview's) or its software.
 const LIVE_FIELDS: &[Field] = &[
+    // driving, the pack, the temperatures and the 12 V system
     Field::Speed,
     Field::Gear,
+    Field::Odometer,
     Field::Soc,
+    Field::SocBms,
     Field::UsableSoc,
     Field::Range,
     Field::IdealRange,
@@ -897,12 +903,6 @@ const LIVE_FIELDS: &[Field] = &[
     Field::BattTemp,
     Field::OutsideTemp,
     Field::InsideTemp,
-    Field::Charging,
-    Field::ChargerPower,
-    Field::ChargeStatus,
-    Field::ChargeLimit,
-    Field::TimeToFull,
-    Field::EnergyToCharge,
     Field::LvVolts,
     Field::BattInletTemp,
     Field::PtInletTemp,
@@ -910,18 +910,89 @@ const LIVE_FIELDS: &[Field] = &[
     Field::FrontMotorPower,
     Field::RearMotorTemp,
     Field::FrontMotorTemp,
+    Field::RearMagnetTemp,
+    Field::FrontMagnetTemp,
+    Field::RearInverterTemp,
+    Field::FrontInverterTemp,
     Field::LvDcdcAmps,
     Field::LvDcdcVolts,
     Field::LvBattAmps,
     Field::SetSpeed,
     Field::SpeedLimit,
     Field::DistanceMiles,
+    // charging
+    Field::Charging,
+    Field::ChargerType,
+    Field::ChargerPower,
+    Field::AcVolts,
+    Field::AcAmps,
+    Field::DcVolts,
+    Field::DcAmps,
+    Field::DcStale,
+    Field::ChargeStatus,
+    Field::ChargeLimit,
+    Field::TimeToFull,
+    Field::EnergyToCharge,
+    Field::Cable,
+    Field::ChargeDoor,
+    Field::PhaseA,
+    Field::PhaseB,
+    Field::PhaseC,
+    Field::PilotLimit,
+    Field::CableLimit,
+    Field::CarLimit,
+    Field::ChargePin1,
+    Field::ChargePin2,
+    Field::ChargePin3,
+    // the tyres (0x219's pages carry each slot's wheel and the recommended pressures too)
+    Field::Tire0,
+    Field::Tire1,
+    Field::Tire2,
+    Field::Tire3,
+    Field::TireTemp0,
+    Field::TireTemp1,
+    Field::TireTemp2,
+    Field::TireTemp3,
+    Field::TireLoc0,
+    Field::TireLoc1,
+    Field::TireLoc2,
+    Field::TireLoc3,
+    Field::TireRecFront,
+    Field::TireRecRear,
+    Field::TpmsWarning,
+    // doors, climate and modes
+    Field::DoorFl,
+    Field::DoorFr,
+    Field::DoorRl,
+    Field::DoorRr,
+    Field::Trunk,
+    Field::Frunk,
+    Field::Sentry,
+    Field::Service,
+    Field::Display,
+    Field::UserPresent,
+    Field::KeepClimate,
+    Field::Hvac,
+    Field::SetpointLeft,
+    Field::SetpointRight,
+    Field::PrecondBattery,
+    Field::BatteryHeating,
+    Field::KeepWarm,
+    Field::AccessoryPower,
+    Field::PowerState,
+    Field::ParkBrake,
+    Field::TowMode,
+    Field::Trailer,
 ];
+/// The bridge is asked for at most this many messages ([`live_message_ids`]): it sends each one at least once a
+/// second (and as its bytes change, at most every 100 ms), so the stream's load grows with their number.
+pub const MAX_LIVE_MESSAGES: usize = 64;
 /// Series the battery % is worked out from besides its fields ([`SampleBuilder::soc`]).
 const LIVE_SERIES: &[&str] = &["BMS_nominalEnergyRemaining", "BMS_nominalFullPackEnergy", "BMS_energyBuffer"];
 
 /// The CAN messages the live view reads, by id, sorted, each with whether it has pages (a multiplexer): what the CAN
-/// Bridge is asked to stream live. None of them carries a position (those fields are not live values).
+/// Bridge is asked to stream live, at most [`MAX_LIVE_MESSAGES`]. None of them carries a position or an elevation (a
+/// message with one is left out whatever else it carries).
 pub fn live_message_ids(profile: dbc::Profile) -> Vec<(u32, bool)> {
     let t = table(profile);
     let mut wanted: std::collections::HashSet<usize> =
@@ -929,7 +1000,10 @@ pub fn live_message_ids(profile: dbc::Profile) -> Vec<(u32, bool)> {
     for s in LIVE_SERIES {
         wanted.extend(t.by_series.get(s).into_iter().flatten().copied());
     }
-    let gps: std::collections::HashSet<usize> = t.gps.iter().flatten().copied().collect();
+    // (a position: latitude, longitude and accuracy, and the elevation; the heading 0x3D9 carries beside the speed
+    // and the speed limit is read into the live sample, never shown from it)
+    let gps: std::collections::HashSet<usize> =
+        t.gps.iter().flatten().copied().chain(t.fields[Field::Elevation as usize].iter().copied()).collect();
     let dbc = profile.dbc();
     let mut out: Vec<(u32, bool)> = t
         .by_message
@@ -1545,6 +1619,12 @@ mod live_tests {
         let has = |id: u32| ids.iter().any(|(i, _)| *i == id);
         assert!(has(0x132), "the pack's volts and amps: {ids:x?}");
         assert!(has(0x321), "the coolant inlets: {ids:x?}");
+        // the Overview's other CAN values: the doors, the tyres (with pages), Sentry, the cable, the odometer
+        for id in [0x102, 0x103, 0x219, 0x284, 0x25D, 0x3B6, 0x2F3, 0x293] {
+            assert!(has(id), "{id:x}: {ids:x?}");
+        }
+        assert!(ids.contains(&(0x219, true)), "0x219 has pages");
+        assert!(!has(0x3D8), "the elevation is never streamed");
         let t = table(dbc::Profile::Tesla3Y);
         for g in t.gps.iter().flatten() {
             for (id, ws) in &t.by_message {
@@ -1553,7 +1633,21 @@ mod live_tests {
                 }
             }
         }
-        assert!(ids.len() < 60, "{}", ids.len());
+        for profile in [dbc::Profile::Tesla3Y, dbc::Profile::TeslaSxLegacy] {
+            let ids = live_message_ids(profile);
+            assert!(ids.len() <= MAX_LIVE_MESSAGES, "{profile:?}: {}", ids.len());
+            let t = table(profile);
+            let pos: Vec<usize> =
+                t.gps.iter().flatten().copied().chain(t.fields[Field::Elevation as usize].iter().copied()).collect();
+            for (id, ws) in &t.by_message {
+                if ws.iter().any(|w| w.internal || w.cands.iter().any(|c| pos.contains(c))) {
+                    assert!(
+                        !ids.iter().any(|(i, _)| i == id),
+                        "{profile:?}: {id:x} carries a position or an elevation"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

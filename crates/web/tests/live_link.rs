@@ -456,9 +456,10 @@ async fn an_opted_in_cars_now_carries_its_live_stream_to_those_who_see_the_car_o
     let req = tokio::spawn(async move { call(&p2, "POST", &blue, axum::body::Body::new(rx)).await });
     let send = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        for _ in 0..12 {
+        // (each frame a different coolant temperature: a Now goes as the values change, not as frames come)
+        for i in 0..12u8 {
             let t = (accounts::system_clock())() as f64 / 1000.0;
-            tx.send_data(format!("({t:.6}) can0 321#6C01000000000000\n").into()).await.unwrap();
+            tx.send_data(format!("({t:.6}) can0 321#{:02X}01000000000000\n", 0x6C + i).into()).await.unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
         tx
@@ -469,12 +470,15 @@ async fn an_opted_in_cars_now_carries_its_live_stream_to_those_who_see_the_car_o
     assert!(mine.contains(r#""kind":"smo_live""#) && mine.contains(r#""state":"live"}"#), "live values: {mine}");
     assert!(theirs.contains("retry: 3000"), "their stream opened: {theirs}");
     assert!(!theirs.contains("c1") && !theirs.contains("battery_inlet"), "nothing of c1: {theirs}");
-    assert!(p.engine.live_now_stats().pushed >= 1);
+    // (as the values changed, up to four a second, not once every few seconds: the frames for 2.5 s of the 3 s)
+    let c1_nows = mine.split("event: now").filter(|e| e.contains(r#""car":"c1""#)).count();
+    assert!(c1_nows >= 4, "{c1_nows} Nows of c1: {mine}");
+    assert!(p.engine.live_now_stats().pushed >= 3, "{:?}", p.engine.live_now_stats());
 
     // `/now` with the stream fresh: live, the value the stream sent, labelled as the stream's
     let v = admin.get("/api/v1/cars/c1/now").await.json();
     assert_eq!(v["live"]["state"], "live", "{v}");
-    assert_eq!(v["live"]["every_s"], 5, "{v}");
+    assert_eq!((v["live"]["every_ms"].as_u64(), v["live"]["every_s"].as_u64()), (Some(250), Some(1)), "{v}");
     assert!(v.to_string().contains("smo_live"), "a value of the stream's: {v}");
     // the account that does not see the car: as a car that does not exist
     let r = other.get("/api/v1/cars/c1/now").await;
