@@ -257,7 +257,7 @@ New CAN signals to decode:
 - Accessory power kept on: Model3CAN.dbc 0x273 UI_accessoryPowerRequest. Bus: Vehicle bus (can0). Check: not seen yet.
 - The car's power state (off, conditioning, accessory, drive): Model3CAN.dbc 0x225 VCRIGHT_vehiclePowerStateDBG, else 0x242 VCLEFT_vehiclePowerStateDBG. Bus: Vehicle bus (can0). Check: not seen yet.
 - Parking brake engaged: Model3CAN.dbc 0x228 EPBRunitStatus228, 0x288 EPBLunitStatus288. Bus: Vehicle bus (can0). Check: not seen yet.
-- Tow mode on, a trailer's wiring plugged in: Model3CAN.dbc 0x293 UI_trailerMode; 0x3E2 VCLEFT_trailerDetected. Bus: Vehicle bus (can0). Check: seen (owner's Model Y).
+- Tow mode on, a trailer's wiring plugged in: Model3CAN.dbc 0x293 UI_trailerMode; 0x3E2 VCLEFT_trailerDetected. Bus: Vehicle bus (can0). Check: seen (a Model Y).
 - Most charge current the pack accepts, DC station limit: Model3CAN.dbc 0x2D2 MaxChargeCurrent2D2; 0x27D CP_evseMaxDcCurrentLimit. Bus: Vehicle bus (can0). Check: not seen yet.
 - Legacy Model S/X doors, frunk, boot, driver present, update in progress: opendbc-tesla_can.dbc 0x318 GTW_carState, 0x348 GTW_status. Bus: Legacy set (as the DBC crate maps it). Check: not seen yet.
 
@@ -1346,7 +1346,7 @@ Replaced by: Settings > Integrations: MQTT with Home Assistant discovery, a prev
 | Accessory power kept on | Model3CAN.dbc 0x273 UI_accessoryPowerRequest | Vehicle bus (can0) | not seen yet | Check with the accessory power setting on. | Car overview, Timeline |
 | The car's power state (off, conditioning, accessory, drive) | Model3CAN.dbc 0x225 VCRIGHT_vehiclePowerStateDBG, else 0x242 VCLEFT_vehiclePowerStateDBG (opendbc's 0x343 VCRIGHT_status copy left out: its layout not checked here) | Vehicle bus (can0) | not seen yet | Debug signals: check with Sentry on and the display off (expect Conditioning or Accessory). | Car overview |
 | Parking brake engaged | Model3CAN.dbc 0x228 EPBRunitStatus228, 0x288 EPBLunitStatus288 | Vehicle bus (can0) | not seen yet | Check once parked and once driving. | Car overview |
-| Tow mode on, a trailer's wiring plugged in | Model3CAN.dbc 0x293 UI_trailerMode; 0x3E2 VCLEFT_trailerDetected | Vehicle bus (can0) | seen (owner's Model Y) | Tow mode turned on once as a trailer was plugged in and stayed on; check the wiring values with a trailer unplugged and with a faulty light. | Car overview |
+| Tow mode on, a trailer's wiring plugged in | Model3CAN.dbc 0x293 UI_trailerMode; 0x3E2 VCLEFT_trailerDetected | Vehicle bus (can0) | seen (a Model Y) | Tow mode turned on once as a trailer was plugged in and stayed on; check the wiring values with a trailer unplugged and with a faulty light. | Car overview |
 | Brick voltage spread (balance, LFP hint) | override.dbc 0x332 page 1 BattBrickVoltageMax332 / Min332 | Vehicle bus (can0) | seen | Present with the override layout; LFP shows about 3.4-3.65 V at the top near full, NCA/NMC about 4.1-4.2 V. | Battery, Settings: Cars |
 | Most charge current the pack accepts, DC station limit | Model3CAN.dbc 0x2D2 MaxChargeCurrent2D2; 0x27D CP_evseMaxDcCurrentLimit | Vehicle bus (can0) | not seen yet | Not seen yet; the car's highest recorded charge power is a working fallback. | Car overview, Charges |
 | Legacy Model S/X doors, frunk, boot, driver present, update in progress | opendbc-tesla_can.dbc 0x318 GTW_carState, 0x348 GTW_status | Legacy set (as the DBC crate maps it) | not seen yet | No legacy car checked yet. | Car overview, Settings: Integrations |
