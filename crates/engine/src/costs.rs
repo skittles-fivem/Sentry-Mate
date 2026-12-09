@@ -193,6 +193,7 @@ fn free_supercharging(e: &Engine, places: &crate::placing::Places, ch: &Charge, 
         at_ms: now_ms(),
         cycle: None,
         of: None,
+        billed: None,
     })
 }
 
@@ -276,6 +277,7 @@ pub fn price_in(
             before_kwh: c.tier_start_kwh.unwrap_or(before),
         }),
         of: Some(priced_of(ch)),
+        billed: None,
     })
 }
 
@@ -435,6 +437,7 @@ pub fn set_manual(
         at_ms: now_ms(),
         cycle: None,
         of: None,
+        billed: None,
     };
     if let Some(before) = records::cost(db, car, charge, ch.start_ms)?.filter(|k| k.source != "manual") {
         put_replaced(e, car, charge, Some(&before))?;

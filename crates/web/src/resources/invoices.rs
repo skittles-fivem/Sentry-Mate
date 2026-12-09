@@ -47,20 +47,38 @@ fn err_json(e: &tesla::ErrorInfo) -> Value {
     json!({ "code": e.code, "message": e.message, "at_ms": e.at_ms })
 }
 
-/// The counts of a source's sessions: `(sessions, matched, pdfs, pdfs waiting)`.
-fn counts(e: &Engine, source: &str) -> (u64, u64, u64, u64) {
-    let Ok(all) = e.invoices(None, 0, u64::MAX) else { return (0, 0, 0, 0) };
+/// The counts of a source's sessions.
+#[derive(Default)]
+struct Counts {
+    sessions: u64,
+    matched: u64,
+    /// Matched only to rows the lists hide (the charge shown for the visit has no row of it).
+    hidden: u64,
+    /// Not matched, though read for a car (no charge of the car at its time: a stop too short to be one, or data
+    /// missing then).
+    unmatched_car: u64,
+    pdfs: u64,
+    waiting: u64,
+}
+
+fn counts(e: &Engine, source: &str) -> Counts {
+    let Ok(all) = e.invoices(None, 0, u64::MAX) else { return Counts::default() };
     let mine: Vec<&Listed> = all.iter().filter(|l| l.session.source == source).collect();
-    let matched = mine.iter().filter(|l| l.charge.is_some()).count() as u64;
-    let pdfs = mine.iter().filter(|l| l.session.pdf).count() as u64;
-    let waiting = mine.iter().filter(|l| !l.session.pdf && l.session.invoice_id.is_some()).count() as u64;
-    (mine.len() as u64, matched, pdfs, waiting)
+    let n = |f: &dyn Fn(&Listed) -> bool| mine.iter().filter(|l| f(l)).count() as u64;
+    Counts {
+        sessions: mine.len() as u64,
+        matched: n(&|l| l.charge.is_some()),
+        hidden: n(&|l| l.charge.is_some() && l.hidden),
+        unmatched_car: n(&|l| l.charge.is_none() && l.session.car.is_some()),
+        pdfs: n(&|l| l.session.pdf),
+        waiting: n(&|l| !l.session.pdf && l.session.invoice_id.is_some()),
+    }
 }
 
 /// The `invoices` block of `/integrations/tesla`.
 pub fn tesla_block(e: &Engine, svc: &TeslaService, enabled: bool) -> Value {
     let accounts = svc.accounts();
-    let (sessions, matched, pdfs, waiting) = counts(e, "tesla");
+    let n = counts(e, "tesla");
     let available = accounts.is_empty() || accounts.iter().any(|a| svc.invoices_available(a.region));
     let mut words = Vec::new();
     let (mut last_check, mut next_check, mut requests, mut last_error): (Option<u64>, Option<u64>, u64, Option<Value>) =
@@ -96,11 +114,13 @@ pub fn tesla_block(e: &Engine, svc: &TeslaService, enabled: bool) -> Value {
         "available": available,
         "gives_pdfs": true,
         "note": (!available).then_some("Tesla's charging history is not open for accounts in China."),
-        "sessions": sessions,
-        "matched": matched,
-        "unmatched": sessions - matched,
-        "pdfs": pdfs,
-        "pdfs_waiting": waiting,
+        "sessions": n.sessions,
+        "matched": n.matched,
+        "unmatched": n.sessions - n.matched,
+        "unmatched_with_car": n.unmatched_car,
+        "matched_hidden": n.hidden,
+        "pdfs": n.pdfs,
+        "pdfs_waiting": n.waiting,
         "backfill": backfill,
         "last_check_ms": last_check,
         "next_check_ms": if enabled { next_check } else { None },
@@ -111,7 +131,7 @@ pub fn tesla_block(e: &Engine, svc: &TeslaService, enabled: bool) -> Value {
 
 /// The `invoices` block of `/integrations/teslafi`.
 pub fn teslafi_block(e: &Engine, svc: &TeslafiService, enabled: bool) -> Value {
-    let (sessions, matched, _, _) = counts(e, "teslafi");
+    let n = counts(e, "teslafi");
     let mut words = Vec::new();
     let (mut last_check, mut next_check, mut requests, mut last_error): (Option<u64>, Option<u64>, u64, Option<Value>) =
         (None, None, 0, None);
@@ -151,9 +171,11 @@ pub fn teslafi_block(e: &Engine, svc: &TeslafiService, enabled: bool) -> Value {
         "available": true,
         "gives_pdfs": false,
         "note": TESLAFI_NOTE,
-        "sessions": sessions,
-        "matched": matched,
-        "unmatched": sessions - matched,
+        "sessions": n.sessions,
+        "matched": n.matched,
+        "unmatched": n.sessions - n.matched,
+        "unmatched_with_car": n.unmatched_car,
+        "matched_hidden": n.hidden,
         "pdfs": 0,
         "pdfs_waiting": 0,
         "backfill": backfill,
@@ -175,6 +197,7 @@ fn item(l: &Listed, every_car: bool) -> Value {
         "account": if every_car { Some(&s.account) } else { None },
         "car": s.car.map(ids::car),
         "charge": l.charge.map(|c| c.to_string()),
+        "charge_hidden": l.hidden,
         "site": s.site,
         "country_code": s.country_code,
         "start_ms": s.start_ms,
@@ -233,6 +256,7 @@ async fn list(State(app): State<AppState>, Admin(v): Admin, p: Params) -> ApiRes
         "sessions": all.len(),
         "matched": all.iter().filter(|l| l.charge.is_some()).count(),
         "unmatched": all.iter().filter(|l| l.charge.is_none()).count(),
+        "matched_hidden": all.iter().filter(|l| l.charge.is_some() && l.hidden).count(),
         "pdfs": all.iter().filter(|l| l.session.pdf).count(),
         "cost_by_currency": money
             .into_iter()

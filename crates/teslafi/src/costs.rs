@@ -272,6 +272,7 @@ pub fn session(r: &Value, tz: chrono_tz::Tz) -> Option<tesla::invoices::Session>
         minutes_billed: None,
         invoice_id: None,
         invoice_name: None,
+        local_times: false,
     })
 }
 

@@ -376,6 +376,7 @@ impl DbSink<'_> {
                             gap_ms: 0,
                             cycle: None,
                             of: None,
+                            billed: None,
                             at_ms: now_ms(),
                         };
                         b.costs.push((c.id, c.start_ms, entry));
@@ -475,6 +476,7 @@ impl import::Sink for DbSink<'_> {
                             at_ms: now_ms(),
                             cycle: None,
                             of: None,
+                            billed: None,
                         };
                         records::put_cost(db, car, c.id, c.start_ms, Some(entry)).map_err(err)?;
                     }

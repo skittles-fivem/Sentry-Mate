@@ -1769,11 +1769,12 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         let vehicles = self.invoice_vehicles();
         let first = self.inv.first_page.unwrap_or(0);
         let page_size = crate::invoices::PAGE_SIZE as usize;
-        // 0. a vehicle matched to another car (or first matched) since its history was read: read it again, so its
-        // sessions carry the car (a backfill read before the match left them with none, and they matched nothing)
+        // 0. a vehicle matched to another car (or first matched) since its history was read, or read an older way
+        // ([`crate::invoices::READ_AS`]): read it again, so its sessions carry the car (a backfill read before the match
+        // left them with none, and they matched nothing) and are stored as they are read now
         let now_matched: Vec<(String, Option<CarId>)> = vehicles.iter().map(|(t, _, c)| (t.clone(), *c)).collect();
         for tid in self.inv.rematched(&now_matched) {
-            tracing::info!(account = %self.id, vehicle = %tid, "tesla invoices: the vehicle's match changed, reading its history again");
+            tracing::info!(account = %self.id, vehicle = %tid, "tesla invoices: the vehicle's match or how sessions are read changed, reading its history again");
         }
         // 1. the backfill: every page of each vehicle's history, once
         if let Some((tid, _, car)) = vehicles.iter().find(|v| !self.inv.backfill.get(&v.0).is_some_and(|b| b.done)) {
@@ -1783,7 +1784,12 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
                 .inv
                 .backfill
                 .entry(tid.clone())
-                .or_insert_with(|| crate::invoices::Backfill { next_page: first, car: Some(car), ..Default::default() })
+                .or_insert_with(|| crate::invoices::Backfill {
+                    next_page: first,
+                    car: Some(car),
+                    read_as: crate::invoices::READ_AS,
+                    ..Default::default()
+                })
                 .next_page;
             let Some((records, keys, fresh)) = self.invoice_page(&access, &tid, page, now_ms).await? else {
                 return Ok(());

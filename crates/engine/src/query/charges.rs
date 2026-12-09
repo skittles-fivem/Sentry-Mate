@@ -45,8 +45,13 @@ pub struct Cost {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PricePerKwh {
     pub value: f64,
-    /// `grid` (over the grid energy) or `pack` (over the energy into the pack).
+    /// `billed` (a Supercharger invoice's rate: its charging billed by the kWh over those kWh), `billed_total` (an
+    /// invoice's total over the kWh it billed: charging billed by the minute, or no rate given), `grid` (over the grid
+    /// energy) or `pack` (over the energy into the pack). All but `billed` and a price entered per kWh are worked out.
     pub basis: &'static str,
+    /// The energy the cost is over for an average of several charges (kWh): the kWh billed, the grid's, or the pack's.
+    #[serde(skip)]
+    pub kwh: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -539,6 +544,15 @@ fn view_with(c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> ChargeV
     let (power_avg, power_avg_note) = power_avg_of(ch);
     let kind = kind_of(ch, &x.places);
     let price_per_kwh = cost.as_ref().and_then(|cst| {
+        // an invoice's: the rate its charging was billed at, else its total over the kWh it billed
+        if let Some(b) = kept.and_then(|k| k.billed).filter(|b| b.kwh > 0.0) {
+            let (value, basis) = match b.rate {
+                Some(rate) => (rate, "billed"),
+                None => (cst.amount / b.kwh, "billed_total"),
+            };
+            let value = (value * 10_000.0).round() / 10_000.0;
+            return value.is_finite().then_some(PricePerKwh { value, basis, kwh: Some(b.kwh) });
+        }
         // a typed cost is over the energy it was entered for; else the grid's where measured, else the pack's
         let typed_basis = kept.filter(|k| k.source == "manual").and_then(|k| k.energy_basis.as_deref());
         let (basis, kwh) = match grid.filter(|_| typed_basis != Some("pack")) {
@@ -550,7 +564,7 @@ fn view_with(c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> ChargeV
             _ if kwh > 0.0 => (cst.amount / kwh * 10_000.0).round() / 10_000.0,
             _ => return None,
         };
-        Some(PricePerKwh { value, basis })
+        Some(PricePerKwh { value, basis, kwh: Some(kwh) })
     });
     let hours = ms as f64 / 3_600_000.0;
     // compared only when measured over the same span
@@ -1369,6 +1383,9 @@ pub struct InvoiceRef {
     pub fees: Vec<crate::invoices::Fee>,
     /// The invoice's own file name.
     pub invoice_name: Option<String>,
+    /// The share of its total that is this charge's: 1 but for a charge split in two rows (its total spread over them
+    /// by the energy each added).
+    pub share: f64,
     /// The PDF is kept here (else not given by the source, or not downloaded yet).
     pub pdf: bool,
     /// The charge's cost is this invoice's (false while a typed cost wins over it).
@@ -1455,7 +1472,10 @@ pub fn charge(e: &Engine, car: CarId, id: u64) -> QResult<ChargeDetail> {
         },
         None => Breakdown { parts: Vec::new(), session_fee: None, total: None, gap_ms: 0, mode: None, cycle: None },
     };
-    let sessions = e.invoice_sessions_of(car, ch.id)?;
+    let parts = e.invoice_parts_of(car, ch.id)?;
+    // each session as far as it is this charge's (all of it but for a charge split in two rows)
+    let sessions: Vec<crate::invoices::Session> =
+        parts.iter().map(|(s, share)| crate::invoices::scaled(s, *share)).collect();
     let applied = kept.as_ref().is_some_and(|k| k.source == "tesla_invoice" || k.source == "teslafi");
     // (of one visit read by two inputs, one session counts: the other is shown, its cost not used)
     let counted: Vec<&str> = crate::invoices::counted(&sessions).iter().map(|s| s.key.as_str()).collect();
@@ -1492,9 +1512,9 @@ pub fn charge(e: &Engine, car: CarId, id: u64) -> QResult<ChargeDetail> {
         },
         _ => cost_breakdown,
     };
-    let invoices = sessions
+    let invoices = parts
         .iter()
-        .map(|s| InvoiceRef {
+        .map(|(s, share)| InvoiceRef {
             id: s.key.clone(),
             source: s.source.clone(),
             site: s.site.clone(),
@@ -1507,6 +1527,7 @@ pub fn charge(e: &Engine, car: CarId, id: u64) -> QResult<ChargeDetail> {
             idle_fee: s.idle_fee(),
             fees: s.fees.clone(),
             invoice_name: s.invoice_name.clone(),
+            share: (share * 10_000.0).round() / 10_000.0,
             pdf: s.pdf,
             applied: applied && counted.contains(&s.key.as_str()),
         })
@@ -1766,7 +1787,8 @@ pub struct ChargingStats {
     pub by_kind: BTreeMap<&'static str, KindStat>,
     pub cost_by_currency: Vec<Money>,
     pub price_per_kwh: Prices,
-    /// Sessions the charger names as a Supercharger, priced: empty until the charger's name is decoded.
+    /// The cost of the charges priced by a Supercharger invoice (Tesla's, or TeslaFi's cost of the session), per
+    /// currency.
     pub supercharger_cost: Vec<Money>,
     pub cost_per_100km: CostPer100,
     pub start_bands: Vec<Band>,
@@ -1787,7 +1809,7 @@ struct PriceAcc(BTreeMap<String, (f64, f64)>);
 impl PriceAcc {
     fn add(&mut self, v: &ChargeView) {
         let (Some(c), Some(p)) = (&v.cost, &v.price_per_kwh) else { return };
-        let kwh = if p.basis == "grid" { v.energy_grid_kwh } else { v.energy_added_kwh };
+        let kwh = p.kwh.or(if p.basis == "grid" { v.energy_grid_kwh } else { v.energy_added_kwh });
         let e = self.0.entry(c.currency.clone()).or_default();
         e.0 += c.amount;
         e.1 += kwh.unwrap_or(0.0);
@@ -1816,6 +1838,7 @@ pub fn charging_stats(e: &Engine, cars: &[CarId], q: &ChargesQuery) -> QResult<C
         ["ac", "dc", "unknown"].into_iter().map(|k| (k, KindStat { kwh: 0.0, ms: 0 })).collect();
     let (mut p_all, mut p_ac, mut p_dc) = (PriceAcc::default(), PriceAcc::default(), PriceAcc::default());
     let mut priced = 0u64;
+    let mut supercharger: BTreeMap<String, f64> = BTreeMap::new();
     let mut start_bands = [0u64; 10];
     let mut end_bands = [0u64; 10];
     let mut heat_start = vec![vec![0u64; 24]; 7];
@@ -1829,8 +1852,12 @@ pub fn charging_stats(e: &Engine, cars: &[CarId], q: &ChargesQuery) -> QResult<C
         let k = by_kind.entry(v.kind.unwrap_or("unknown")).or_insert(KindStat { kwh: 0.0, ms: 0 });
         k.kwh += v.energy_added_kwh.unwrap_or(0.0);
         k.ms += v.charging_ms;
-        if v.cost.is_some() {
+        if let Some(cost) = &v.cost {
             priced += 1;
+            // priced by a Supercharger invoice (Tesla's, or the cost TeslaFi lists for the session)
+            if cost.source == "tesla_invoice" || cost.source == "teslafi" {
+                *supercharger.entry(cost.currency.clone()).or_default() += cost.amount;
+            }
         }
         p_all.add(&v);
         match v.kind {
@@ -1923,10 +1950,10 @@ pub fn charging_stats(e: &Engine, cars: &[CarId], q: &ChargesQuery) -> QResult<C
             all: p_all.list(),
             ac: p_ac.list(),
             dc: p_dc.list(),
-            basis: "grid energy where measured (AC), else the energy into the pack",
+            basis: "the energy billed (Supercharger invoices), else grid energy where measured (AC), else the energy into the pack",
             priced,
         },
-        supercharger_cost: Vec::new(),
+        supercharger_cost: money(supercharger),
         cost_per_100km,
         start_bands: bands(start_bands),
         end_bands: bands(end_bands),
@@ -2072,7 +2099,9 @@ pub fn charging_places(
         s.cars.insert(c.id);
         if let Some(cost) = &v.cost {
             *s.cost.entry(cost.currency.clone()).or_default() += cost.amount;
-            s.basis_kwh += v.energy_grid_kwh.or(v.energy_added_kwh).unwrap_or(0.0);
+            // (an invoice's cost is over the kWh it billed)
+            let billed = v.price_per_kwh.as_ref().filter(|p| p.basis.starts_with("billed")).and_then(|p| p.kwh);
+            s.basis_kwh += billed.or(v.energy_grid_kwh).or(v.energy_added_kwh).unwrap_or(0.0);
         }
         Ok(true)
     })?;

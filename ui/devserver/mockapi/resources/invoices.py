@@ -84,7 +84,7 @@ def _make(n, *, site, start, end, kwh, currency, country, idle_min, rate, car, c
         "currency": currency, "kwh_billed": r(kwh, 1), "minutes_billed": round((end - start) / MIN),
         "idle_fee": fees[1]["amount"] if len(fees) > 1 else 0.0, "fees": fees,
         "invoice_name": f"made-up-invoice-{n}.pdf", "pdf": (n - FIRST_ID) % NO_PDF_EVERY != NO_PDF_EVERY - 1,
-        "account": "ta1", "car": car, "charge": charge, "country_code": country,
+        "account": "ta1", "car": car, "charge": charge, "charge_hidden": False, "country_code": country,
     }
 
 
@@ -229,7 +229,15 @@ def charge_cost(app, c, f, gap_ms):
                       "from_kwh": None, "to_kwh": None})
     added = f["added"]
     cost = {"amount": s["total"], "currency": s["currency"], "source": "tesla_invoice"}
-    ppk = {"value": round(s["total"] / added, 4), "basis": "pack"} if added else None
+    # the invoice's rate (its charging billed by the kWh over those kWh), else its total over the kWh billed, else
+    # over the energy added
+    by_kwh = [fee for fee in s["fees"] if fee["kind"] == "charging" and fee["unit"] == "kwh" and fee["usage"]]
+    if by_kwh:
+        ppk = {"value": round(sum(x["amount"] for x in by_kwh) / sum(x["usage"] for x in by_kwh), 4), "basis": "billed"}
+    elif s["kwh_billed"]:
+        ppk = {"value": round(s["total"] / s["kwh_billed"], 4), "basis": "billed_total"}
+    else:
+        ppk = {"value": round(s["total"] / added, 4), "basis": "pack"} if added else None
     return cost, ppk, {"parts": parts, "session_fee": None, "total": s["total"], "gap_ms": gap_ms,
                        "mode": "tesla_invoice", "cycle": None}
 
@@ -242,9 +250,16 @@ def refs(app, charge_id, manual):
     for i, s in enumerate(for_charge(app, charge_id)):
         x = {k: s[k] for k in keep}
         x["fees"] = [dict(f) for f in s["fees"]]
+        x["share"] = 1.0
         x["applied"] = not manual and i == 0
         out.append(x)
     return out
+
+
+def billed_kwh(app, charge_id):
+    """The kWh a charge's invoices billed (None without)."""
+    kwh = [s["kwh_billed"] for s in for_charge(app, charge_id) if s["kwh_billed"]]
+    return sum(kwh) if kwh else None
 
 
 # ------------------------------------------------------------------ the PDFs
@@ -312,6 +327,7 @@ def block(req, source):
         "enabled": enabled, "available": available, "gives_pdfs": source == "tesla",
         "note": TESLAFI_NOTE if source == "teslafi" else None,
         "sessions": len(rows), "matched": matched, "unmatched": len(rows) - matched,
+        "unmatched_with_car": sum(1 for s in rows if not s["charge"] and s["car"]), "matched_hidden": 0,
         "pdfs": sum(1 for s in rows if s["pdf"]), "pdfs_waiting": sum(1 for s in rows if not s["pdf"]),
         "backfill": state["backfill"] if enabled or state["backfill"] == "done" else "off",
         "last_check_ms": last,
@@ -377,7 +393,8 @@ def list_invoices(req):
         by_cur[s["currency"]] = by_cur.get(s["currency"], 0.0) + s["total"]
     m = sum(1 for s in rows if s["charge"])
     return {"items": items, "next": nxt, "totals": {
-        "sessions": len(rows), "matched": m, "unmatched": len(rows) - m, "pdfs": sum(1 for s in rows if s["pdf"]),
+        "sessions": len(rows), "matched": m, "unmatched": len(rows) - m, "matched_hidden": 0,
+        "pdfs": sum(1 for s in rows if s["pdf"]),
         "cost_by_currency": [{"currency": k, "amount": round(v, 2)} for k, v in sorted(by_cur.items())]}}
 
 

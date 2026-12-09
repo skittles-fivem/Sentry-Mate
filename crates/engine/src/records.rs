@@ -353,6 +353,19 @@ pub struct CostEntry {
     /// energy priced. A charge that has grown since (a late log) is priced again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub of: Option<PricedOf>,
+    /// A Supercharger invoice's cost (worked out whenever it is read, never kept): the energy billed and the rate it
+    /// was billed at ([`crate::invoices::cost_of`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billed: Option<Billed>,
+}
+
+/// What a charge's invoices billed by the kWh: the kWh billed (by energy or by the minute, where the invoice gives
+/// them), and the price per kWh of the charging billed by the kWh (its fees over their kWh; none when the charging was
+/// billed by the minute or gives no rate).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Billed {
+    pub kwh: f64,
+    pub rate: Option<f64>,
 }
 
 /// The charge a tariff cost was worked out from: its end, and its energy (the grid's, else what went into the pack).

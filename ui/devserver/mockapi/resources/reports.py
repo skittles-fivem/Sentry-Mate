@@ -178,8 +178,12 @@ def _stat_rows(req, h, kind, a, b):
             cur = x["cost"]["currency"]
             g["cost"][cur] = g["cost"].get(cur, 0.0) + x["cost"]["amount"]
             if x["price_per_kwh"]:
-                basis = x["energy_grid_kwh"] if x["price_per_kwh"]["basis"] == "grid" else (
-                    x["dc_inlet_kwh"] or x["energy_added_kwh"])
+                if x["price_per_kwh"]["basis"].startswith("billed"):
+                    from . import invoices
+                    basis = invoices.billed_kwh(req.app, x["id"])
+                else:
+                    basis = x["energy_grid_kwh"] if x["price_per_kwh"]["basis"] == "grid" else (
+                        x["dc_inlet_kwh"] or x["energy_added_kwh"])
                 g["basis"][cur] = g["basis"].get(cur, 0.0) + (basis or 0)
         g["dropped"] += len(c.gaps or [])
         g["open_charge"] |= x["flags"]["in_progress"] or c.cut_ms is not None
