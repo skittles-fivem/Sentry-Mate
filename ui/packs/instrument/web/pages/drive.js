@@ -303,7 +303,7 @@ export async function mount(ctx) {
   const defs = [
     { key: 'speed', name: 'Speed', unit: unitLabel('speed'), cover: 'dd.chart.drive.speed', series: [{ label: 'Speed', data: V('speed_kph', 'speed'), color: '--c-speed', area: true }], kind: 'speed' },
     { key: 'power', name: 'Battery power', unit: 'kW', cover: 'dd.chart.drive.power', split: true, series: [{ label: 'Power', data: V('power_kw'), color: '--c-power' }], kind: 'power', key2: 'regen below 0' },
-    { key: 'soc', name: 'Battery', unit: '%', cover: 'dd.chart.drive.soc', series: [{ label: 'Battery', data: V('soc_pct'), color: '--c-soc' }, { label: 'Usable', data: V('usable_soc_pct'), color: '--c-power', dash: true }], kind: 'percent', digits: 1 },
+    { key: 'soc', name: 'Battery', unit: '%', cover: 'dd.chart.drive.soc', series: [{ label: 'Battery', data: V('soc_pct'), color: '--c-soc' }], kind: 'percent', digits: 1 },
     { key: 'range', name: rs.label, unit: unitLabel('range'), cover: 'dd.chart.drive.range', kind: 'range',
       series: [{ label: !rs.from.includes('ideal') ? 'Car' : rs.from.includes('rated') ? 'Ideal / rated' : 'Ideal', data: V('range_shown_km', 'range'), color: '--live' }, { label: 'Estimate', data: V('est_range_km', 'range'), color: '--warm', dash: true }],
       note: estWh && known('energy_remaining_kwh') ? `The estimate is Sentry Mate's own: the energy left in the pack ÷ ${format(estWh, 'efficiency')}, the car's consumption over the 30 days before this drive.`

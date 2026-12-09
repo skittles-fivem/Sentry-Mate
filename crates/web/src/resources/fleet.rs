@@ -267,8 +267,9 @@ async fn patch_car(
     Ok(axum::Json(serde_json::to_value(d).map_err(ApiError::server)?))
 }
 
-/// The live inputs linked to `car` on the web side's integrations (a Tesla or TeslaFi vehicle matched to it, a local
-/// TeslaMate car matched to it): they count as set up in the car's `inputs` even before data came.
+/// The live inputs linked to `car` on the web side's integrations now (a Tesla or TeslaFi vehicle matched to it, a
+/// local TeslaMate car matched to it): they count as set up in the car's `inputs` even before data came, and only
+/// they do (a removed connection or an unmatched car is off again, its history kept).
 fn linked_inputs(app: &AppState, car: CarId) -> Vec<model::Input> {
     model::Input::ALL
         .into_iter()
@@ -283,7 +284,9 @@ fn linked_inputs(app: &AppState, car: CarId) -> Vec<model::Input> {
         .collect()
 }
 
-/// The car's settings with the linked inputs marked on.
+/// The car's settings with each web-side input (the Tesla API, TeslaFi, local TeslaMate) on exactly while it is
+/// linked to the car now: the engine only knows that one sent the car's data once, which stays true after its
+/// connection is removed. SMO keeps the engine's answer; `last_ms` stays the newest data either way.
 fn with_links(
     app: &AppState,
     car: CarId,
@@ -291,8 +294,10 @@ fn with_links(
 ) -> q::Scoped<q::fleet::SettingsView> {
     let linked = linked_inputs(app, car);
     for x in &mut s.body.inputs {
-        if model::Input::from_word(x.kind).is_some_and(|i| linked.contains(&i)) {
-            x.on = true;
+        if let Some(i @ (model::Input::TeslaApi | model::Input::TeslafiApi | model::Input::TeslamateLocal)) =
+            model::Input::from_word(x.kind)
+        {
+            x.on = linked.contains(&i);
         }
     }
     s

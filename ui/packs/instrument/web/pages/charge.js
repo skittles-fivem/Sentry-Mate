@@ -381,8 +381,7 @@ export async function mount(ctx) {
   // why the pack's volts or amps are missing: an import and the Tesla API carry only the charger's figures
   const packMissing = (what) => (imported ? `${what} is not in imported history.` : apiAlone ? `${what} does not come from the Tesla API.` : `${what} was not recorded for this charge.`);
   const chargeDefs = [
-    { key: 'soc', name: 'Battery', unit: '%', cover: 'cd.chart.soc', digits: 0, series: [{ label: 'Battery', data: V('soc_pct'), color: '--c-soc', area: true }, { label: 'Usable', data: V('usable_soc_pct'), color: '--c-power', dash: true }],
-      note: known('usable_soc_pct') ? 'Usable is the part you can drive on; a cold battery locks some of it.' : null },
+    { key: 'soc', name: 'Battery', unit: '%', cover: 'cd.chart.soc', digits: 0, series: [{ label: 'Battery', data: V('soc_pct'), color: '--c-soc', area: true }] },
     { key: 'power', name: 'Charging power', unit: 'kW', cover: 'cd.chart.power', digits: 1, series: [{ label: 'Into the pack', data: V('power_kw'), color: '--c-charge', area: true }, ...(known('ac_line_kw') ? [{ label: 'From the line', data: V('ac_line_kw'), color: '--warm', dash: true }] : [])],
       note: known('ac_line_kw') ? 'The gap between the two lines is what the on-board charger and cables lose.' : dc ? 'Measured at the pack; the charger does not send its own power.' : null },
     // the pack's own volts and amps, from the battery's controller: a charger's or line's figures are never shown as these

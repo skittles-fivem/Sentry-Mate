@@ -88,6 +88,15 @@ const apiInputs = (keys) => ([].concat(keys ?? []).some((k) => TM_KEYS.has(k)) ?
 const statusWord = (s, inputs = API_INPUTS) => (s === 'api' ? `From ${inputs.map((i) => INPUT_WORD[i] || i).join(' / ')}` : STATUS[s][0]);
 
 // unit kinds in the server's units (payloads are text in the server's units, not each person's)
+// an account's name: "Tesla account Home", or just the label when it already names the service (never "Tesla account Tesla account")
+const acctName = (what, word, a) => {
+  const l = String(a.label ?? '').trim();
+  if (!l) return `${what} ${a.id}`;
+  const low = l.toLowerCase();
+  const names = word === 'tesla' ? low.includes('tesla') && !low.includes('teslafi') : low.includes(word);
+  return names ? l : `${what} ${l}`;
+};
+
 function unitText(kind, u) {
   const mi = u?.distance === 'mi';
   switch (kind) {
@@ -1588,8 +1597,8 @@ async function connsFromKinds(ctx) {
   return {
     fallback: true, unread,
     connections: [
-      ...ta.map((a) => row(`tesla:${a.id}`, 'tesla', `Tesla account ${a.label ?? a.id}`)),
-      ...fa.map((a) => row(`teslafi:${a.id}`, 'teslafi', `TeslaFi account ${a.label ?? a.id}`)),
+      ...ta.map((a) => row(`tesla:${a.id}`, 'tesla', acctName('Tesla account', 'tesla', a))),
+      ...fa.map((a) => row(`teslafi:${a.id}`, 'teslafi', acctName('TeslaFi account', 'teslafi', a))),
       row('teslamate_mqtt', 'teslamate_mqtt', 'Local TeslaMate (MQTT)'),
       row('teslamate_db', 'teslamate_db', 'Local TeslaMate (database)'),
       ...wc.map((w) => row(`wall_connector:${w.id}`, 'wall_connector', `Wall Connector ${w.name || w.id}`)),

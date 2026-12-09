@@ -1196,7 +1196,10 @@ async function mountCar(ctx) {
         h('div', { class: 'sc-src-main' },
           h('span', { class: 'sc-src-name' }, h('i', { class: `src-m src-m--${k}`, 'aria-hidden': 'true' }), h('b', null, label(k))),
           x.on ? pill('On', { tone: 'live' }) : pill('Off', { tone: 'plain' }),
-          h('span', { class: 'sc-src-last faint' }, x.last_ms != null ? ['Last data ', agoEl(x.last_ms, tz())] : x.on ? 'No data yet' : 'Not feeding this car')),
+          // off with data: its connection was removed or its car unmatched; what it sent stays
+          h('span', { class: 'sc-src-last faint' }, x.on
+            ? (x.last_ms != null ? ['Last data ', agoEl(x.last_ms, tz())] : 'No data yet')
+            : (x.last_ms != null ? ['Not set up (history kept) · last data ', agoEl(x.last_ms, tz())] : 'Not feeding this car'))),
         ro ? null : h('div', { class: 'sc-src-acts' },
           h('button', { class: 'btn btn--sm btn--icon sc-up', type: 'button', 'aria-label': `Move ${label(k)} up`, title: `Move ${label(k)} up`, disabled: i === 0, dataset: { move: `${k}:-1` }, onclick: () => move(k, -1) }, icon('chev-d', 'ico--sm')),
           h('button', { class: 'btn btn--sm btn--icon', type: 'button', 'aria-label': `Move ${label(k)} down`, title: `Move ${label(k)} down`, disabled: i === order.length - 1, dataset: { move: `${k}:1` }, onclick: () => move(k, 1) }, icon('chev-d', 'ico--sm'))));

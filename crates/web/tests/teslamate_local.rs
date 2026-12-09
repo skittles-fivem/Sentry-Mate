@@ -377,6 +377,61 @@ async fn off_until_added_plaintext_refused_then_added_and_removed() {
     }
 }
 
+/// The car's `local TeslaMate` input of its data sources (`GET /cars/{car}/settings`): `(on, last_ms)`.
+async fn local_input(admin: &mut Client, car: CarId) -> (Value, Value) {
+    let r = admin.get(&format!("/api/v1/cars/c{car}/settings")).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let cs = r.json();
+    let i = cs["inputs"].as_array().unwrap().iter().find(|i| i["kind"] == "teslamate_local").cloned().unwrap();
+    (i["on"].clone(), i["last_ms"].clone())
+}
+
+/// A car's local TeslaMate input is on only while a TeslaMate car is matched to it now: unmatched, or the connection
+/// removed, it is off again, and its newest data (`last_ms`) stays (the history is kept).
+#[tokio::test]
+async fn a_removed_connection_turns_the_cars_input_off_and_keeps_its_last_data() {
+    let w = world().await;
+    let mut admin = w.s.admin().await;
+    let t = "/api/v1/integrations/teslamate";
+    // the car once had the local TeslaMate's data (a made-up time)
+    const LAST: u64 = 1_790_000_123_000;
+    let m = engine::records::CarMeta { tmlocal_last_ms: Some(LAST), ..Default::default() };
+    engine::records::put_car_meta(w._engine.db(), w.car, &m).unwrap();
+    assert_eq!(local_input(&mut admin, w.car).await, (json!(false), json!(LAST)), "not added: off, its data shown");
+
+    // added (paused: nothing is reached) with a TeslaMate car matched to the car: on
+    let (_refusing, port) = closed_port();
+    let mqtt = json!({ "host": "127.0.0.1", "port": port, "allow_unencrypted": true });
+    let r = admin.put(t, json!({ "version": 0, "mqtt": mqtt, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let r = admin.patch(t, json!({ "version": 1, "paused": true, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let matched = |to: Option<tmlocal::Match>| {
+        move |c: &mut tmlocal::Config| {
+            c.cars = vec![tmlocal::LocalCar {
+                teslamate_car: "1".into(),
+                display_name: Some("Made-up Car".into()),
+                vin_prefix: Some("5YJ3E1EA0PF".into()),
+                matched: to,
+            }];
+        }
+    };
+    w.svc.store().update(None, matched(Some(tmlocal::Match::Car { car: w.car }))).unwrap();
+    assert_eq!(local_input(&mut admin, w.car).await, (json!(true), json!(LAST)));
+
+    // its TeslaMate car unmatched: off, the data kept
+    w.svc.store().update(None, matched(None)).unwrap();
+    assert_eq!(local_input(&mut admin, w.car).await, (json!(false), json!(LAST)));
+    w.svc.store().update(None, matched(Some(tmlocal::Match::Car { car: w.car }))).unwrap();
+    assert_eq!(local_input(&mut admin, w.car).await, (json!(true), json!(LAST)));
+
+    // the connection removed: off, the data kept
+    let r = admin.delete(t, json!({ "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!((r.status, r.json()["deleted"].clone()), (200, json!(true)), "{}", r.text());
+    assert_eq!(local_input(&mut admin, w.car).await, (json!(false), json!(LAST)));
+    w.svc.stop();
+}
+
 /// An admin limited to some cars sees the local TeslaMate only when it reads a car they see, and then only those
 /// cars and nothing of what came in for every car; otherwise it answers as one not added. Adding, changing, testing,
 /// pausing and removing it are for an admin who sees every car; a match touches only their own cars.

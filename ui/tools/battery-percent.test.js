@@ -1,6 +1,6 @@
 // The battery % in Chromium on the dev API server: the Overview's gauge and the Battery page's Now card show the car's
 // own figure (`soc_pct` of /now and /battery), "—" when there is none (the server never stands in a worked-out %), and
-// no "usable" line under it when the usable % is the same figure (the car's screen 99 with a usable 99: one figure).
+// no "usable" line under it at all (the owner found a second, lower % misleading; the usable % stays in the CSVs).
 // Run: node --test ui/tools/battery-percent.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -100,9 +100,9 @@ for (const pack of ['instrument']) {
       const same = await card(99, 99);
       assert.equal(same.soc, '99%');
       assert.doesNotMatch(same.side, /^Usable/im);
-      // a cold pack's usable 90 under the screen's 99: shown
-      assert.match((await gauge(99, 90)).usable || '', /90/);
-      assert.match((await card(99, 90)).side, /Usable[\s\S]*90/i);
+      // a cold pack's usable 90 under the screen's 99: still only the car's figure
+      assert.deepEqual(await gauge(99, 90), { soc: '99%', usable: null });
+      assert.doesNotMatch((await card(99, 90)).side, /^Usable/im);
       // no figure of the car's: "—" (never a worked-out %)
       assert.deepEqual(await gauge(null, null), { soc: '—%', usable: null });
       assert.equal((await card(null, null)).soc, '—%');

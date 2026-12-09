@@ -204,9 +204,7 @@ export async function mount(ctx) {
     const soc = live.soc ?? bat.soc_pct, usable = live.usable ?? bat.usable_soc_pct, kwh = live.kwh ?? bat.energy_now_kwh;
     const band = bat.band || {};
     const lim = live.limit ?? band.charge_limit_pct;
-    const lockedPart = soc != null && usable != null && soc - usable >= 0.5;
-    // the usable % only where it differs from the battery % (as on the Overview's gauge): the same figure twice says nothing
-    const showUsable = usable != null && (soc == null || ((usable > 0 || soc < 5) && Math.abs(usable - soc) >= 0.5));
+    // (no "usable %" here: the owner found a second, lower % misleading next to the battery % the car shows)
     replace(nowSlot,
       h('div', { class: 'bat-now-top' },
         h('div', { class: 'bat-soc', cover: 'bh.soc.current' },
@@ -214,12 +212,11 @@ export async function mount(ctx) {
           h('span', { class: 'bat-soc-val' }, soc == null ? '—' : formatNumber(soc, { maximumFractionDigits: 0 }), h('small', null, '%')),
           h('span', { class: 'explain' }, soc == null ? 'No reading yet.' : 'The battery % the car shows.')),
         h('div', { class: 'bat-now-side' },
-          showUsable ? metric('Usable', usable, 'percent', { size: 'sm', digits: 0, explain: lockedPart ? 'Lower than battery %: a cold pack locks part of its energy.' : 'Energy the car can use now, as %.', why: 'Not reported' }) : null,
           metric('Stored energy', kwh, 'energy', { size: 'sm', cover: 'bh.bar.stored_energy', explain: cap.usable_kwh ? `of ${format(cap.usable_kwh, 'energy')} usable when full` : 'Usable energy in the pack now.', why: 'Not reported' }))),
       h('div', { class: 'soc-track-wrap', cover: 'bh.soc.band' },
         h('div', { class: 'soc-track', role: 'img', 'aria-label': `Battery ${pct(soc)}, everyday band ${pct(band.low_pct)} to ${pct(band.high_pct)}, charge limit ${pct(lim)}`,
-          vars: { '--soc': `${soc ?? 0}%`, '--usable': `${usable ?? 0}%`, '--lo': `${band.low_pct ?? 20}%`, '--hi': `${band.high_pct ?? 80}%`, '--lim': `${lim ?? 0}%` } },
-          h('i', { class: 'soc-band' }), h('i', { class: 'soc-fill' }), usable != null && lockedPart ? h('i', { class: 'soc-usable' }) : null,
+          vars: { '--soc': `${soc ?? 0}%`,'--lo': `${band.low_pct ?? 20}%`, '--hi': `${band.high_pct ?? 80}%`, '--lim': `${lim ?? 0}%` } },
+          h('i', { class: 'soc-band' }), h('i', { class: 'soc-fill' }),
           lim != null ? h('i', { class: 'soc-limit', title: `Charge limit set in the car: ${pct(lim)}` }) : null),
         h('div', { class: 'soc-scale', 'aria-hidden': 'true', vars: { '--lo': `${band.low_pct ?? 20}%`, '--hi': `${band.high_pct ?? 80}%`, '--lim': `${lim ?? 0}%` } },
           h('span', { class: 's0' }, '0'), h('span', { class: 'slo' }, pct(band.low_pct)), band.high_pct < 100 ? h('span', { class: 'shi' }, pct(band.high_pct)) : null, h('span', { class: 's100' }, '100 %')),
@@ -588,7 +585,7 @@ export async function mount(ctx) {
     const bms = d.bucket_ms || 3600000;
     const asleepAt = (t) => (d.spans || []).some((sp) => sp.state === 'asleep' && sp.start_ms <= t + bms && (sp.end_ms ?? Infinity) >= t);
     const isAsleep = b.map((x) => x.soc_pct == null && asleepAt(x.t_ms));
-    const soc = carry(b.map((x) => x.soc_pct), isAsleep), usable = carry(b.map((x) => x.usable_soc_pct), isAsleep);
+    const soc = carry(b.map((x) => x.soc_pct), isAsleep);
     const mv = d.moving || {};
     const limits = [...(d.charge_limit || [])].sort((a, z) => a.t_ms - z.t_ms);
     const limAt = (t) => { let v = null; for (const l of limits) { if (l.t_ms <= t + (d.bucket_ms || 0)) v = l.pct; else break; } return v; };
@@ -600,20 +597,18 @@ export async function mount(ctx) {
 
     const st = d.stats || {};
     const stat = (a) => { const f = a.filter((v) => v != null); if (!f.length) return null; return { mean: f.reduce((s, v) => s + v, 0) / f.length, min: Math.min(...f), max: Math.max(...f), last: f[f.length - 1] }; };
-    const sU = stat(usable);
     if (!d.band) await batSettled;
     if (!ctx.alive()) return;
     const band = d.band || bat.band || {};
     const entries = [
       { key: 'soc', label: 'Battery', color: '--c-soc', index: 1, cover: 'cl.chart.battery_level', st: { mean: st.mean, min: st.min, max: st.max } },
-      { key: 'usable', label: 'Usable', color: '--c-power', index: 2, cover: 'cl.chart.usable_level', st: sU },
       ...(opt.clMoving ? [
-        { key: 'mean', label: `Moving average (${opt.clWindow})`, color: '--live', index: 3, cover: 'cl.chart.moving_avg', st: stat(mv.mean || []) },
-        { key: 'median', label: `Moving median (${opt.clWindow})`, color: '--c-elev', index: 4, cover: 'cl.chart.moving_median', st: stat(mv.median || []) },
-        { key: 'p7_5', label: '7.5th percentile', color: '--text-3', index: 5, cover: 'cl.chart.moving_p075', st: stat(mv.p7_5 || []) },
-        { key: 'p92_5', label: '92.5th percentile', color: '--text-3', index: 6, cover: 'cl.chart.moving_p925', st: stat(mv.p92_5 || []) },
+        { key: 'mean', label: `Moving average (${opt.clWindow})`, color: '--live', index: 2, cover: 'cl.chart.moving_avg', st: stat(mv.mean || []) },
+        { key: 'median', label: `Moving median (${opt.clWindow})`, color: '--c-elev', index: 3, cover: 'cl.chart.moving_median', st: stat(mv.median || []) },
+        { key: 'p7_5', label: '7.5th percentile', color: '--text-3', index: 4, cover: 'cl.chart.moving_p075', st: stat(mv.p7_5 || []) },
+        { key: 'p92_5', label: '92.5th percentile', color: '--text-3', index: 5, cover: 'cl.chart.moving_p925', st: stat(mv.p92_5 || []) },
       ] : []),
-      { key: 'limit', label: 'Charge limit', color: '--warm', index: opt.clMoving ? 7 : 3, st: stat(lim) },
+      { key: 'limit', label: 'Charge limit', color: '--warm', index: opt.clMoving ? 6 : 2, st: stat(lim) },
     ];
     const plotEl = h('div', { class: 'chart chart--cl' });
     const plot = {};
@@ -645,10 +640,8 @@ export async function mount(ctx) {
     const make = (width, height) => {
       const c = colors();
       const col = (v) => cssVar(v);
-      const dashed = [rpx(4), rpx(3)];
       const series = [{},
-        { label: 'Battery', stroke: col('--c-soc'), width: rpx(2), fill: areaFill(col('--c-soc'), 0.18, 0.01), points: { show: false } },
-        { label: 'Usable', stroke: col('--c-power'), width: rpx(1.5), dash: dashed, points: { show: false } }];
+        { label: 'Battery', stroke: col('--c-soc'), width: rpx(2), fill: areaFill(col('--c-soc'), 0.18, 0.01), points: { show: false } }];
       if (opt.clMoving) series.push(
         { label: 'Average', stroke: c.live, width: rpx(1.75), points: { show: false } },
         { label: 'Median', stroke: col('--c-elev'), width: rpx(1.75), points: { show: false } },
@@ -673,7 +666,7 @@ export async function mount(ctx) {
         },
       };
     };
-    const data = [xs, soc, usable];
+    const data = [xs, soc];
     if (opt.clMoving) data.push(mv.mean || xs.map(() => null), mv.median || xs.map(() => null), mv.p7_5 || xs.map(() => null), mv.p92_5 || xs.map(() => null));
     data.push(lim);
     // each value in its chip gets the room of the widest it can show, so pointing at the chart resizes no chip

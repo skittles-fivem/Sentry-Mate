@@ -1715,7 +1715,8 @@ pub struct InputSetup {
     pub kind: &'static str,
     pub label: &'static str,
     /// Set up for or feeding this car: SMO with a bridge key or logs, an API that sent the car's data. (The web side
-    /// also counts a vehicle of the service linked to the car.)
+    /// answers the Tesla API, TeslaFi and local TeslaMate itself: on only while a vehicle of that service is linked
+    /// to the car now, so a removed connection is off again.)
     pub on: bool,
     pub last_ms: Option<u64>,
 }

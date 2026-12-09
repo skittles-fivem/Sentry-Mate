@@ -133,7 +133,11 @@ async fn the_default_order_its_inputs_and_imports() {
     let labels: Vec<&str> = inputs.iter().map(|i| i["label"].as_str().unwrap()).collect();
     assert_eq!(labels, ["SMO", "Tesla API", "TeslaFi", "local TeslaMate"], "{cs}");
     let on: Vec<bool> = inputs.iter().map(|i| i["on"].as_bool().unwrap()).collect();
-    assert_eq!(on, [true, true, false, false], "the car has had SMO's and the Tesla API's data: {cs}");
+    assert_eq!(
+        on,
+        [true, false, false, false],
+        "SMO has the car's data; the Tesla API sent some but no Tesla account is linked to the car now: {cs}"
+    );
     assert!(inputs.iter().all(|i| i["last_ms"].is_null() || i["last_ms"].is_u64()), "{cs}");
     assert_eq!(cs["imports"].as_array().unwrap().len(), 1, "{cs}");
     let imp = &cs["imports"][0];

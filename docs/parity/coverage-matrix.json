@@ -2985,11 +2985,11 @@
   {
    "id": "cl.chart.usable_level",
    "tab": "dash.charge-level",
-   "page": "battery",
+   "page": "not-applicable",
    "section": "Charge level history",
-   "data_status": "new_signal",
+   "data_status": "not_applicable",
    "inventory": "charges",
-   "page_name": "Battery"
+   "replaced_by": "Left out on purpose: a second, lower % next to the battery % read as less charge than the car has; the usable % stays in the CSV"
   },
   {
    "id": "cl.chart.band",

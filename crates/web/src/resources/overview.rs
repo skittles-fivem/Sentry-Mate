@@ -542,7 +542,7 @@ fn tesla_rows(app: &AppState) -> Vec<Row> {
         let mut r = Row::new(
             format!("tesla:{}", a.id),
             Kind::Tesla,
-            format!("Tesla account {}", a.label),
+            account_name("Tesla account", "tesla", &a.label),
             "requests",
             "/settings/integrations#tesla",
         );
@@ -613,7 +613,7 @@ fn teslafi_rows(app: &AppState) -> Vec<Row> {
         let mut r = Row::new(
             format!("teslafi:{}", a.id),
             Kind::Teslafi,
-            format!("TeslaFi account {}", a.label),
+            account_name("TeslaFi account", "teslafi", &a.label),
             "requests",
             "/settings/integrations#teslafi",
         );
@@ -1800,5 +1800,34 @@ mod tests {
             assert!(st.problems.iter().all(|p| p.id != "old"));
         }
         assert_eq!(t.sum("c0", 0, now), (1, 1, 0), "older than 7 days dropped");
+    }
+}
+
+/// A Tesla or TeslaFi account's name in the connections list: "Tesla account Home", but just the label when it
+/// already names the service ("Tesla account", "TeslaFi"), never "Tesla account Tesla account".
+fn account_name(what: &str, word: &str, label: &str) -> String {
+    let l = label.trim();
+    if l.is_empty() {
+        return what.to_owned();
+    }
+    let lower = l.to_lowercase();
+    let names_it =
+        if word == "tesla" { lower.contains("tesla") && !lower.contains("teslafi") } else { lower.contains(word) };
+    if names_it { l.to_owned() } else { format!("{what} {l}") }
+}
+
+#[cfg(test)]
+mod account_name_tests {
+    use super::account_name;
+
+    #[test]
+    fn a_label_that_names_the_service_is_not_said_twice() {
+        assert_eq!(account_name("Tesla account", "tesla", "Tesla account"), "Tesla account");
+        assert_eq!(account_name("Tesla account", "tesla", "My Tesla"), "My Tesla");
+        assert_eq!(account_name("Tesla account", "tesla", "Home"), "Tesla account Home");
+        assert_eq!(account_name("Tesla account", "tesla", "TeslaFi spare"), "Tesla account TeslaFi spare");
+        assert_eq!(account_name("TeslaFi account", "teslafi", "TeslaFi"), "TeslaFi");
+        assert_eq!(account_name("TeslaFi account", "teslafi", "Work"), "TeslaFi account Work");
+        assert_eq!(account_name("TeslaFi account", "teslafi", " "), "TeslaFi account");
     }
 }

@@ -120,9 +120,30 @@ pub struct Backfill {
     pub last_page: Vec<String>,
     #[serde(default)]
     pub found: u64,
+    /// The car the vehicle was matched to when its history was read (`None` in a progress saved before this was
+    /// kept: read again once). The sessions carry the car they were read for, so a backfill read while the vehicle
+    /// was not matched yet left them with no car: a new match reads the history again ([`Progress::rematched`]).
+    #[serde(default)]
+    pub car: Option<Option<model::CarId>>,
 }
 
 impl Progress {
+    /// Starts the backfill again for each vehicle (Tesla id, the car it is matched to now) whose history was read
+    /// for another car (or none): the sessions read again then carry the car, and match its charges. Returns the
+    /// vehicles started again.
+    pub fn rematched(&mut self, vehicles: &[(String, Option<model::CarId>)]) -> Vec<String> {
+        let mut again = Vec::new();
+        for (tid, car) in vehicles {
+            if let Some(b) = self.backfill.get(tid)
+                && b.car != Some(*car)
+            {
+                self.backfill.remove(tid);
+                again.push(tid.clone());
+            }
+        }
+        again
+    }
+
     /// Whether a backfill is not done for some vehicle of `vehicles` (Tesla ids).
     pub fn backfilling(&self, vehicles: &[String]) -> bool {
         vehicles.iter().any(|v| !self.backfill.get(v).is_some_and(|b| b.done))
@@ -429,5 +450,24 @@ mod tests {
         p.soon(100, 50);
         assert_eq!(p.next_check_ms, 150);
         assert_eq!(p.backfill_word(&["1".into()]), "off");
+    }
+
+    #[test]
+    fn a_vehicle_matched_after_its_history_was_read_is_read_again() {
+        let done = |car| Backfill { next_page: 3, done: true, car, ..Default::default() };
+        let mut p = Progress::default();
+        p.backfill.insert("1001".into(), done(Some(None))); // read while not matched
+        p.backfill.insert("1002".into(), done(Some(Some(7)))); // read for car 7, still car 7
+        p.backfill.insert("1003".into(), done(None)); // saved before the car was kept: read again once
+        let again = p.rematched(&[("1001".into(), Some(7)), ("1002".into(), Some(7)), ("1003".into(), Some(8))]);
+        assert_eq!(again, vec!["1001".to_string(), "1003".to_string()]);
+        assert!(!p.backfill.contains_key("1001") && !p.backfill.contains_key("1003"));
+        assert!(p.backfill["1002"].done);
+        // the same match again: nothing more to read
+        p.backfill.insert("1001".into(), done(Some(Some(7))));
+        assert!(p.rematched(&[("1001".into(), Some(7)), ("1002".into(), Some(7))]).is_empty());
+        // unmatched again (left out or another car): read again for the new state
+        assert_eq!(p.rematched(&[("1002".into(), None)]), vec!["1002".to_string()]);
+        assert!(p.backfilling(&["1002".into()]));
     }
 }
