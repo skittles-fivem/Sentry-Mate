@@ -11,7 +11,7 @@
 // shared/wallconnector.js.
 //
 // API: GET/POST integrations/wall-connectors, POST integrations/wall-connectors/test, GET/PATCH/DELETE
-// integrations/wall-connectors/{id}.
+// integrations/wall-connectors/{id}, POST integrations/wall-connectors/{id}/pull ("Pull now", pull-now.js).
 
 import { h, replace } from '../shared/dom.js';
 import { WC_BASE, WC_NOTE, WC_STATE, WC_SOURCE, wcErrorText, wcHostProblem, wcHeadline, wcSignal, wcEvse, wcPaceText, wcCarsText, wcBody, wcChanges } from '../shared/wallconnector.js';
@@ -24,6 +24,7 @@ import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
 import { dateTime, ago, num, dur, tzName } from '../core/fmt.js';
 import { askPassword } from './settings-server-move.js';
+import { pullBlock } from './pull-now.js';
 
 const enc = encodeURIComponent;
 const LOCAL = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
@@ -160,13 +161,24 @@ export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = f
       return;
     }
     const k = controls(c);
-    replace(parts.status, connectorFacts(c, { title: false }));
+    replace(parts.status, connectorFacts(c, { title: false }), pullPanel(c));
     replace(parts.settings, every ? [
       h('div', { class: 'row cd-actions' }, k.pauseBtn, h('a', { class: 'btn btn--sm', href: buildUrl('wall-connector-report') }, icon('stats', 'ico--sm'), 'Open report')),
       editPanel(c),
     ] : h('div', { class: 'panel panel-pad' }, lockNote()));
     replace(parts.danger, every ? h('div', { class: 'cd-danger' }, h('p', { class: 'setting-note' }, 'Removing it stops reading at once and deletes its settings and session log here. The charges already stored stay.'), k.removeBtn) : null);
     replace(parts.activity, lifetime(c));
+  }
+  // "Pull now": its vitals read now (an admin who may read it; nothing while it is paused)
+  function pullPanel(c) {
+    if (c.paused) return h('p', { class: 'setting-note wc-pull-off' }, icon('info', 'ico--sm'), ' Pull now: not while it is paused.');
+    return h('div', { class: 'wc-pull' },
+      pullBlock(ctx, {
+        path: `${WC_BASE}/${enc(c.id)}/pull`,
+        what: 'the Wall Connector',
+        buttons: [{ label: 'Pull now', icon: 'pulse', body: {}, busy: 'Reading the Wall Connector…', title: 'Reads its vitals now instead of at the next read.' }],
+        note: 'Reads its vitals now, with the same GET as always (nothing is changed on it). The page shows the new values when it is read again.',
+      }));
   }
   // its name, address, cars and place, in a form of their own: Test asks the address typed, Save asks the password
   function editPanel(c) {

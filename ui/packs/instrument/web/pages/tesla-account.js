@@ -1,7 +1,11 @@
 // Settings: Integrations, the Tesla account section (#tesla): the Tesla API input. This server can sign in to
 // a Tesla account and read its cars from Tesla's Owner API, as a second live input beside SMO. It is off until
 // an admin adds an account; before that the server makes no connection to Tesla at all. It only reads: it never
-// wakes a car or sends it a command, and no answer ever holds a Tesla token.
+// sends a car a command, wakes a car only for an admin's "Wake and read", and no answer ever holds a Tesla token.
+//
+// Each matched car the admin sees has "Pull now" (read it now if it is awake: never woken) and "Wake and read"
+// (Tesla's wake-up, then a read once it is online, up to about 90 s; it uses a little battery), inline
+// (pull-now.js).
 //
 // Admins only, reading included. Every change except starting a sign-in and saving the car matches asks for the
 // admin's own password again (and the two-step code when the admin has two-step sign-in on): askPassword() from
@@ -15,7 +19,8 @@
 //
 // API: GET/PATCH integrations/tesla, GET/POST integrations/tesla/accounts, POST integrations/tesla/sign-in,
 // POST integrations/tesla/sign-in/{sign_in}, PATCH/DELETE integrations/tesla/accounts/{id},
-// GET/PUT integrations/tesla/accounts/{id}/cars, GET integrations/tesla/status.
+// GET/PUT integrations/tesla/accounts/{id}/cars, POST integrations/tesla/accounts/{id}/pull,
+// GET integrations/tesla/status.
 
 import { h, replace } from '../shared/dom.js';
 import { buildUrl } from '../shared/state.js';
@@ -28,6 +33,7 @@ import { flash } from '../core/flash.js';
 import { dateTime, ago, num, dur, time, tzName } from '../core/fmt.js';
 import { askPassword } from './settings-server-move.js';
 import { invoicesBlock, loadUnmatched } from './invoices-block.js';
+import { pullBlock } from './pull-now.js';
 
 // "since midnight" as the server counted the requests (`polls_today_zone`): UTC, or the account's own time zone
 const sinceWords = (z) => `Since midnight ${!z || z === 'UTC' ? 'UTC' : `in your own time zone (${String(z).replace(/_/g, ' ')})`}, for information: there is no cap on this side.`;
@@ -159,7 +165,7 @@ export function teslaSection(ctx, { cars = [], account: scope = null, add = fals
   const headPill = h('span', { class: 'ta-head-pill' });
   const el = h('section', { class: 'si-section ta', id: 'tesla', 'aria-label': 'Tesla account' },
     h('div', { class: 'si-section-head' }, h('h2', { class: 'si-h2' }, icon('car'), 'Tesla account'), headPill),
-    h('p', { class: 'note' }, 'A second live input beside SMO: this server can sign in to a Tesla account and read its cars from Tesla\'s Owner API (the one Tesla\'s own app uses). It only reads: it never wakes a car or sends it a command. Off until an admin adds an account; before that the server makes no connection to Tesla at all. Pages then say for every row whether its data came from SMO, the Tesla API, or both.'),
+    h('p', { class: 'note' }, 'A second live input beside SMO: this server can sign in to a Tesla account and read its cars from Tesla\'s Owner API (the one Tesla\'s own app uses). It only reads: it never sends a car a command, and wakes a car only when an admin presses Wake and read. Off until an admin adds an account; before that the server makes no connection to Tesla at all. Pages then say for every row whether its data came from SMO, the Tesla API, or both.'),
     body);
 
   let ov = null, accounts = [], status = [], carRows = {}, unmatched = [];
@@ -259,7 +265,7 @@ export function teslaSection(ctx, { cars = [], account: scope = null, add = fals
             h('dt', null, h('span', { class: 'ta-poll-mode' }, l), h('span', { class: 'ta-poll-what faint' }, what)),
             h('dd', null, h('b', null, `every ${msWords(p[k])}`),
               h('span', { class: 'faint' }, slower(k) ? `slower than the default ${msWords(lim[k].default)}` : 'the default, the fastest allowed'))))),
-        h('p', { class: 'setting-note' }, 'An asleep car is never woken, and an awake car with nothing going on is left alone after 10 minutes for 21 so it can fall asleep. Requests go one at a time per account. There is no daily cap on this side: Tesla does the limiting, and when it answers 429 (too many requests) the server waits as long as Tesla asks and says so here, on Data health and in the notices.'),
+        h('p', { class: 'setting-note' }, 'An asleep car is never woken on this schedule (only an admin\'s Wake and read wakes one), and an awake car with nothing going on is left alone after 10 minutes for 21 so it can fall asleep. Requests go one at a time per account. There is no daily cap on this side: Tesla does the limiting, and when it answers 429 (too many requests) the server waits as long as Tesla asks and says so here, on Data health and in the notices.'),
         every ? null : h('p', { class: 'setting-note ta-every-only' }, icon('lock', 'ico--sm'), ' ', EVERY_CAR_ONLY)));
   }
   async function setPoll() {
@@ -380,7 +386,7 @@ export function teslaSection(ctx, { cars = [], account: scope = null, add = fals
       h('div', { class: 'panel panel-pad' }, locBlock(a, c)),
     ] : lock);
     replace(parts.danger, every ? h('div', { class: 'cd-danger' }, h('p', { class: 'setting-note' }, 'Removing it stops reading at once and deletes its sealed tokens. The history already stored stays.'), c.removeBtn) : null);
-    replace(parts.cars, h('div', { class: 'panel panel-pad ta-account', id: `tesla-${a.id}` }, carsTable(a)));
+    replace(parts.cars, h('div', { class: 'panel panel-pad ta-account', id: `tesla-${a.id}` }, pullPanel(a), carsTable(a)));
     replace(parts.activity, h('div', { class: 'cd-facts' }, accountKv(a, { page: true })));
   }
   // on its own page: what the status card does not say already
@@ -437,7 +443,30 @@ export function teslaSection(ctx, { cars = [], account: scope = null, add = fals
     return h('div', { class: 'panel panel-pad ta-account', id: `tesla-${a.id}` },
       accountFacts(a),
       locBlock(a, c),
+      pullPanel(a),
       carsTable(a));
+  }
+  // "Pull now" and "Wake and read" for each car of the account that is matched to a car here (the admin sees only
+  // those that are theirs); nothing while the account is not read
+  function pullPanel(a) {
+    const items = (carRows[a.id]?.items || []).filter((c) => c.match && c.match !== 'new' && c.match !== 'leave_out');
+    if (!items.length) return null;
+    if (a.paused || a.status === 'sign_in_needed') {
+      return h('p', { class: 'setting-note ta-pull-off' }, icon('info', 'ico--sm'), ' Pull now: not while the account is ', a.paused ? 'paused.' : 'waiting for a new sign-in.');
+    }
+    return h('div', { class: 'ta-pull' },
+      h('span', { class: 'metric-label' }, 'Read now'),
+      items.map((c) => h('div', { class: 'ta-pull-car' },
+        h('b', null, carName(c.match), c.display_name && c.display_name !== carName(c.match) ? h('span', { class: 'faint' }, ` (${c.display_name} at Tesla)`) : null),
+        pullBlock(ctx, {
+          path: `${BASE}/accounts/${enc(a.id)}/pull`,
+          what: 'the car',
+          buttons: [
+            { label: 'Pull now', icon: 'pulse', body: { car: c.match, wake: false }, busy: 'Asking Tesla…', title: 'Reads the car now if it is awake. An asleep car is not woken.' },
+            { label: 'Wake and read', icon: 'live', body: { car: c.match, wake: true }, busy: 'Waking the car (up to about 90 s)…', title: 'Wakes the car, then reads it. Waking uses a little battery.' },
+          ],
+          note: 'Pull now never wakes the car: an asleep car is left asleep and the answer says so. Wake and read wakes it first (it uses a little battery, and the car may take up to about 90 s to come online). Tesla\'s limits still hold: a car is read at most every 15 s, and nothing is asked while Tesla asks the server to wait.',
+        }))));
   }
   // its state, its notes and its facts
   function accountFacts(a) {

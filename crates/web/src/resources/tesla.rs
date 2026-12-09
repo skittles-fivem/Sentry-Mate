@@ -353,6 +353,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/integrations/tesla/sign-in/{sign_in}", post(sign_in_finish))
         .route("/api/v1/integrations/tesla/accounts/{tesla_account}", get(one).patch(change).delete(remove))
         .route("/api/v1/integrations/tesla/accounts/{tesla_account}/cars", get(cars).put(put_cars))
+        .route("/api/v1/integrations/tesla/accounts/{tesla_account}/pull", post(pull))
         .route("/api/v1/integrations/tesla/status", get(status))
 }
 
@@ -378,6 +379,10 @@ fn failed(svc: &TeslaService, id: Option<&str>, e: ServiceError) -> ApiError {
             "The cars of this Tesla account are already on another one here: give that account its token instead.",
         ),
         "car_taken" => ApiError::conflict("car_taken", "That car is already matched to another Tesla vehicle."),
+        "not_reading" => ApiError::conflict(
+            "not_reading",
+            "This car is not read now (the account is paused, needs a new sign-in, or the car is not matched).",
+        ),
         "invalid" => ApiError::invalid("pasted_url", &capitalized(&e.to_string())),
         "tesla_refused" => ApiError::new(
             422,
@@ -934,6 +939,108 @@ async fn remove(
     );
     v.audit(&app, "tesla-account-removed", Some(&target("tesla", None, &id)), &summary).await?;
     Ok(Json(json!({ "deleted": true, "id": id })))
+}
+
+// ---------------------------------------------------------------- "Pull now"
+
+/// How long a pull's answer is waited for before `pending` is answered (the pull goes on; asking again joins it).
+pub(crate) const PULL_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// A pull's outcome as the API writes it. For an admin of some cars nothing of the account's own activity (Tesla's
+/// wait, its errors): only that the car was not read now, and why in plain words of their own.
+fn pulled_json(o: &tesla::PullOutcome, car: model::CarId, every: bool) -> Value {
+    use tesla::PullState as P;
+    let mut out = word(o);
+    out["car"] = json!(ids::car(car));
+    out["pending"] = json!(false);
+    if !every && matches!(o.state, P::RateLimited | P::Busy | P::Failed) {
+        out["until_ms"] = Value::Null;
+        out["code"] = json!("not_read");
+        out["message"] = json!("The car could not be read now: try again later.");
+    }
+    out
+}
+
+/// `POST /integrations/tesla/accounts/{account}/pull` `{ car?, wake? }`: the car (`c7`, one of the account's that
+/// `v` sees; may be left out when there is only one) read now, without waking it, or with `wake: true` woken first
+/// ("Wake and read": up to about 90 s for it to come online). The answer
+/// `{ state: read|asleep|waking|busy|rate_limited|failed, at_ms, car, wake, car_state, data_ms, until_ms, code,
+/// message, repeated, pending }`; after [`PULL_WAIT`] `pending: true` (ask again to join the pull under way). A
+/// pull under way is joined, one within 15 s gives the last outcome again (`repeated`), Tesla's wait is never cut.
+async fn pull(
+    State(app): State<AppState>,
+    Admin(v): Admin,
+    Path(id): Path<String>,
+    body: JsonBody,
+) -> ApiResult<Json<Value>> {
+    body.only(&["car", "wake"])?;
+    let wake = body.bool("wake")?.unwrap_or(false);
+    let asked_car = match body.str("car")? {
+        None => None,
+        Some(w) => Some(ids::parse_car(w).ok_or_else(|| ApiError::invalid("car", "Must be a car id (c7)."))?),
+    };
+    let s = svc(&app)?;
+    let a = account_for(&app, &s, &id, &v).await?;
+    // the account's vehicles matched to cars `v` sees
+    let mut seen: Vec<(String, model::CarId, String)> = a
+        .cars
+        .iter()
+        .filter_map(|c| match c.matched {
+            Some(Match::Car { car }) if v.sees(car) => {
+                Some((c.vehicle.clone(), car, c.display_name.clone().unwrap_or_else(|| c.vehicle.clone())))
+            }
+            _ => None,
+        })
+        .collect();
+    let (vehicle, car, name) = match asked_car {
+        Some(car) => seen
+            .into_iter()
+            .find(|(_, c, _)| *c == car)
+            .ok_or_else(|| ApiError::invalid("car", "No such car on this account."))?,
+        None if seen.len() == 1 => seen.swap_remove(0),
+        None if seen.is_empty() => {
+            return Err(ApiError::conflict(
+                "not_reading",
+                "No car of this account is matched to a car here: nothing is read.",
+            ));
+        }
+        None => return Err(ApiError::invalid("car", "Required: this account reads more than one car.")),
+    };
+    let (ticket, started) = s.pull(&id, &vehicle, wake, app.now()).map_err(|e| failed(&s, Some(&id), e))?;
+    let every = v.sees_every_car();
+    let rx = match ticket {
+        tesla::Ticket::Done(o) => {
+            v.mark_audited();
+            return Ok(Json(pulled_json(&o, car, every)));
+        }
+        tesla::Ticket::Waiting(rx) => rx,
+    };
+    // told once per wake: not again when this ask only joins one already asked for (another admin, or the page
+    // asking again while it runs)
+    if wake && started {
+        let t = crate::ctx::target_of_car(&target("tesla", None, &format!("{}:{vehicle}", a.id)), Some(car));
+        let summary = format!("Asked to wake Tesla car {name} of the Tesla account {} and read it.", a.label);
+        v.audit(&app, "tesla-car-woken", Some(&t), &summary).await?;
+    } else {
+        v.mark_audited();
+    }
+    match tokio::time::timeout(PULL_WAIT, rx).await {
+        Ok(Ok(o)) => Ok(Json(pulled_json(&o, car, every))),
+        // the poller stopped (a settings change starts it again) or the wait ended: the pull goes on
+        _ => Ok(Json(json!({
+            "state": if wake { "waking" } else { "busy" },
+            "at_ms": app.now(),
+            "car": ids::car(car),
+            "wake": wake,
+            "car_state": null,
+            "data_ms": null,
+            "until_ms": null,
+            "code": "pull_under_way",
+            "message": "The pull is still under way: ask again to see how it went.",
+            "repeated": false,
+            "pending": true,
+        }))),
+    }
 }
 
 // ---------------------------------------------------------------- the cars of an account

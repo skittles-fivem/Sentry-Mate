@@ -210,11 +210,25 @@ pub(crate) struct Shared {
     pub status: Mutex<Status>,
     pub ring: Mutex<VecDeque<Reading>>,
     pub wake: Notify,
+    /// An admin's "Pull now" ([`crate::Service::pull`]).
+    pub pull: Mutex<PullDesk>,
+}
+
+/// The pull of one connector: since when one waits for a read, and the last one's outcome.
+#[derive(Debug, Default)]
+pub(crate) struct PullDesk {
+    pub started_ms: Option<u64>,
+    pub last: Option<crate::Pulled>,
 }
 
 impl Shared {
     pub fn new() -> Shared {
-        Shared { status: Mutex::new(Status::default()), ring: Mutex::new(VecDeque::new()), wake: Notify::new() }
+        Shared {
+            status: Mutex::new(Status::default()),
+            ring: Mutex::new(VecDeque::new()),
+            wake: Notify::new(),
+            pull: Mutex::new(PullDesk::default()),
+        }
     }
 }
 

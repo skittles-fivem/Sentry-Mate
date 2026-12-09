@@ -110,6 +110,7 @@ const BY_GROUP = {
     'tesla-account-changed': 'Changed a Tesla account',
     'tesla-token-replaced': 'Replaced a Tesla token',
     'tesla-car-matched': 'Matched a Tesla car',
+    'tesla-car-woken': 'Woke a Tesla car to read it',
     'tesla-poll-changed': 'Changed the Tesla API pace',
     'tesla-invoices-changed': 'Turned Tesla invoices on or off',
     'tesla-sign-in-needed': 'Tesla asked to sign in again',

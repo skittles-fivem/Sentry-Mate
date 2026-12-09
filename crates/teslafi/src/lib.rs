@@ -52,6 +52,9 @@ pub enum ServiceError {
     AccountExists,
     #[error("that car is already matched to another TeslaFi car")]
     CarTaken,
+    /// A pull of an account that is paused, whose token TeslaFi refused, with no car matched, or with no poller.
+    #[error("this TeslaFi account is not read now")]
+    NotReading,
     #[error("{0}")]
     Feed(FeedError),
     #[error("{0}")]
@@ -72,6 +75,7 @@ impl ServiceError {
             ServiceError::Stale | ServiceError::Store(StoreError::Stale) => "stale",
             ServiceError::AccountExists => "account_exists",
             ServiceError::CarTaken => "car_taken",
+            ServiceError::NotReading => "not_reading",
             ServiceError::Feed(FeedError::Refused) => "teslafi_refused",
             ServiceError::Feed(_) | ServiceError::Http(_) => "teslafi_unreachable",
             ServiceError::Store(_) => "storage",
@@ -146,6 +150,8 @@ struct Sent {
 struct Task {
     wake: Arc<Notify>,
     status: Arc<Mutex<Option<AccountStatus>>>,
+    /// The admins' pulls waiting for this account's poller (kept when the poller starts again).
+    pulls: tesla::PullDesk,
     join: tokio::task::JoinHandle<()>,
 }
 
@@ -331,16 +337,39 @@ impl<S: Sink> Service<S> {
         };
         let opts = self.opts();
         let (h2, tz) = (http.clone(), opts.tz());
+        // the pulls waiting for the poller this one replaces go on with this one
+        let pulls = lock(&self.inner.tasks).get(id).map(|t| t.pulls.clone()).unwrap_or_default();
         let poller =
             Poller::new(self.inner.store.clone(), id, Client::new(http), self.inner.sink.clone(), opts.cadence, tz)?
-                .with_tls(Arc::new(move || h2.tls_version()));
+                .with_tls(Arc::new(move || h2.tls_version()))
+                .with_pulls(pulls.clone());
         let wake = Arc::new(Notify::new());
         let status = Arc::new(Mutex::new(Some(poller.status())));
         let join = tokio::spawn(poller.run(tesla::SystemClock, wake.clone(), status.clone()));
-        if let Some(old) = lock(&self.inner.tasks).insert(id.to_string(), Task { wake, status, join }) {
+        if let Some(old) = lock(&self.inner.tasks).insert(id.to_string(), Task { wake, status, pulls, join }) {
             old.join.abort();
         }
         Ok(())
+    }
+
+    /// An admin's "Pull now" of account `id`: TeslaFi's latest poll read now (never a wake: TeslaFi's data is only as
+    /// fresh as TeslaFi's own last poll of the car), by the account's poller, still never two requests within the
+    /// cadence's gap (10 s) and never during TeslaFi's wait. The answer now (the last pull's outcome within
+    /// [`tesla::MIN_PULL_GAP_MS`]), or one to wait for; a pull under way is joined. `NotReading`: paused, the token
+    /// refused, no car matched, or no poller runs for it.
+    pub fn pull(&self, id: &str, now_ms: u64) -> Result<tesla::Ticket, ServiceError> {
+        let a = self.inner.store.get(id)?;
+        // (an account whose car is not known yet is read, to learn it)
+        let matched = a.cars.is_empty() || a.cars.iter().any(|c| matches!(c.matched, Some(Match::Car { .. })));
+        if a.paused || matches!(a.state, AccountState::Refused) || !matched {
+            return Err(ServiceError::NotReading);
+        }
+        let desk = lock(&self.inner.tasks).get(id).map(|t| t.pulls.clone()).ok_or(ServiceError::NotReading)?;
+        let ticket = desk.ask(poller::PULL_KEY, false, now_ms);
+        if matches!(ticket, tesla::Ticket::Waiting(_)) {
+            self.wake(id);
+        }
+        Ok(ticket)
     }
 
     fn wake(&self, id: &str) {

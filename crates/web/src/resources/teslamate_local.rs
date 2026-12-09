@@ -191,6 +191,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/integrations/teslamate", get(overview).put(put).patch(patch).delete(remove))
         .route("/api/v1/integrations/teslamate/test", post(test))
+        .route("/api/v1/integrations/teslamate/pull", post(pull))
         .route("/api/v1/integrations/teslamate/cars", get(cars).put(put_cars))
 }
 
@@ -427,6 +428,10 @@ fn failed(s: &TeslamateLocalService, e: ServiceError) -> ApiError {
         ServiceError::CarTaken => {
             ApiError::conflict("car_taken", "That car is already matched to another TeslaMate car.")
         }
+        ServiceError::NotReading => ApiError::conflict(
+            "not_reading",
+            "The local TeslaMate's database is not read now (it is paused, or its catch-up is off).",
+        ),
         ServiceError::Store(e) => ApiError::server(format!("teslamate local: {e}")),
     }
 }
@@ -672,6 +677,30 @@ async fn remove(
                    stored stays.";
     v.audit(&app, "teslamate-local-removed", Some(TARGET), summary).await?;
     Ok(Json(json!({ "deleted": true })))
+}
+
+/// Why an admin of some cars may not pull the local TeslaMate.
+const PULL_EVERY_CAR: &str =
+    "Only an admin who sees every car can pull the local TeslaMate: its catch-up reads every car it has.";
+
+/// `POST /integrations/teslamate/pull` `{}`: the database catch-up run now (the same read-only queries, its wait cut
+/// short). The answer `{ state: read|failed|busy, at_ms, data_ms, code, message, repeated, pending }`: one running is
+/// joined, one that ended within 15 s gives its outcome again (`repeated`); `pending` after 25 s (ask again).
+/// `404 teslamate_not_added`; `409 not_reading` when it is paused or its database is not read.
+async fn pull(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> ApiResult<Json<Value>> {
+    body.only(&[])?;
+    let s = svc(&app)?;
+    let cfg = {
+        let s = s.clone();
+        app.blocking(move |_| Ok(s.config())).await?
+    };
+    if !cfg.is_some_and(|c| sees_config(&v, &c)) {
+        return Err(ApiError::not_found("teslamate_not_added"));
+    }
+    v.every_car(PULL_EVERY_CAR)?;
+    let o = s.pull(super::tesla::PULL_WAIT).await.map_err(|e| failed(&s, e))?;
+    v.mark_audited();
+    Ok(Json(serde_json::to_value(&o).unwrap_or(Value::Null)))
 }
 
 /// `POST /integrations/teslamate/test` `{ target: "mqtt" | "database", mqtt?, database? }`: the admin session alone

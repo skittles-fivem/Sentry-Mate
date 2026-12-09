@@ -254,13 +254,16 @@ SMO. How to add an account is in [install.md](install.md#add-a-tesla-account).
   `auth.tesla.cn` and `owner-api.vn.cloud.tesla.cn`. TLS 1.3 with rustls and the public web roots; redirects are
   not followed. Through the owner's HTTP proxy only when one is set in Settings (`outbound.proxy`).
 - **What is sent, and nothing else:** the token requests (a refresh of the access token, or the code from your
-  sign-in), the list of the account's cars, one car's data, and, while a car drives, a subscription to Tesla's live
-  stream for it. The requests carry the access token and a plain `SentryMate/<version> (self-hosted)` User-Agent.
-  Nothing about this server, its other cars, its accounts or its owner is sent.
-- **Read-only.** There is no code that wakes a car or sends it a command (nor does the MQTT link take one: the only
-  thing it reads is Home Assistant's `online`, which makes it send its own discovery again). A car that is asleep is left asleep: only
-  the car list is read then, which does not wake it. An awake car with nothing going on is left alone for a while
-  so it can fall asleep. Requests go one at a time per account, at the intervals an admin set (never faster than
+  sign-in), the list of the account's cars, one car's data, while a car drives a subscription to Tesla's live
+  stream for it, and a car's `wake_up` only when an admin presses "Wake and read" for it. The requests carry the
+  access token and a plain `SentryMate/<version> (self-hosted)` User-Agent. Nothing about this server, its other
+  cars, its accounts or its owner is sent.
+- **Read-only.** There is no code that sends a car a command (nor does the MQTT link take one: the only
+  thing it reads is Home Assistant's `online`, which makes it send its own discovery again). The one request that
+  wakes a car is `wake_up`, sent only for an admin's "Wake and read" of that car (once per press, never on a
+  schedule, written to the audit log as `tesla-car-woken`); "Pull now" without it never wakes a car. A car that is
+  asleep is left asleep: only the car list is read then, which does not wake it. An awake car with nothing going on
+  is left alone for a while so it can fall asleep. Requests go one at a time per account, at the intervals an admin set (never faster than
   driving every 2.5 s); there is no cap of its own: when Tesla answers 429 the server waits as long as Tesla asks,
   and says so.
 - **The sign-in is on Tesla's own page,** in your browser: Sentry Mate never sees your Tesla password, your

@@ -28,7 +28,7 @@ use crate::{ApiError, ApiResult, AppState, Fields, Params, Viewer, ids};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use engine::Engine;
 use serde::{Deserialize, Serialize};
@@ -421,6 +421,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/integrations/teslafi/accounts/{teslafi_account}", get(one).patch(change).delete(remove))
         .route("/api/v1/integrations/teslafi/accounts/{teslafi_account}/cars", get(cars).put(put_cars))
         .route("/api/v1/integrations/teslafi/accounts/{teslafi_account}/redate", get(redate_defaults).post(redate))
+        .route("/api/v1/integrations/teslafi/accounts/{teslafi_account}/pull", post(pull))
         .route("/api/v1/integrations/teslafi/status", get(status))
 }
 
@@ -442,6 +443,10 @@ fn failed(svc: &TeslafiService, id: Option<&str>, e: ServiceError) -> ApiError {
              that account its token instead.",
         ),
         "car_taken" => ApiError::conflict("car_taken", "That car is already matched to another TeslaFi car."),
+        "not_reading" => ApiError::conflict(
+            "not_reading",
+            "This TeslaFi account is not read now (it is paused, its token was refused, or no car is matched).",
+        ),
         "teslafi_refused" => ApiError::new(
             422,
             "teslafi_refused",
@@ -1150,6 +1155,57 @@ async fn redate(
     Ok(Json(json!({
         "zone_before": zone_before, "zone": zone, "before_ms": before_ms, "cars": out, "errors": errors,
     })))
+}
+
+// ---------------------------------------------------------------- "Pull now"
+
+/// Why an admin of some cars may not pull a TeslaFi account.
+const PULL_EVERY_CAR: &str = "Only an admin who sees every car of the account can pull it: its read is of every car it reads.";
+
+/// `POST /integrations/teslafi/accounts/{account}/pull` `{}`: TeslaFi's latest poll read now, still never within
+/// 10 s of the account's last request nor during TeslaFi's wait. Never a wake: the data is only as fresh as
+/// TeslaFi's own last poll of the car (`code: new_poll` when it had a newer one, `same_poll` when not). The answer
+/// `{ state: read|busy|rate_limited|failed, at_ms, car_state, data_ms, until_ms, code, message, repeated, pending }`.
+async fn pull(
+    State(app): State<AppState>,
+    Admin(v): Admin,
+    Path(id): Path<String>,
+    body: JsonBody,
+) -> ApiResult<Json<Value>> {
+    body.only(&[])?;
+    let s = svc(&app)?;
+    let a = account_for(&app, &s, &id, &v).await?;
+    if !a.cars.iter().all(|c| sees_vehicle(&v, c)) {
+        v.every_car(PULL_EVERY_CAR)?;
+    }
+    let ticket = s.pull(&id, app.now()).map_err(|e| failed(&s, Some(&id), e))?;
+    v.mark_audited();
+    let o = match ticket {
+        tesla::Ticket::Done(o) => o,
+        tesla::Ticket::Waiting(rx) => match tokio::time::timeout(super::tesla::PULL_WAIT, rx).await {
+            Ok(Ok(o)) => o,
+            _ => {
+                return Ok(Json(json!({
+                    "state": "busy",
+                    "at_ms": app.now(),
+                    "car_state": null,
+                    "data_ms": null,
+                    "until_ms": null,
+                    "code": "pull_under_way",
+                    "message": "The pull is still under way: ask again to see how it went.",
+                    "repeated": false,
+                    "pending": true,
+                })));
+            }
+        },
+    };
+    let mut out = serde_json::to_value(&o).unwrap_or(Value::Null);
+    if let Value::Object(m) = &mut out {
+        // (never a wake)
+        m.remove("wake");
+        m.insert("pending".into(), json!(false));
+    }
+    Ok(Json(out))
 }
 
 // ---------------------------------------------------------------- the cars of an account

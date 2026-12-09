@@ -1,7 +1,9 @@
 //! The Owner API reads this crate makes, and nothing else: the product list (`GET /api/1/products`, which does
 //! not wake a car), and one car's data (`GET /api/1/vehicles/{id}/vehicle_data`, only asked of a car that is
-//! already online). There is no wake-up, no command and no other path anywhere in this crate. With invoices on
-//! ([`crate::invoices`]), also a vehicle's charging history and an invoice's PDF, from Tesla's ownership host.
+//! already online). The one request that is not a read is the wake-up (`POST /api/1/vehicles/{id}/wake_up`), sent
+//! only when an admin asks for it ("Wake and read", [`crate::pull`]), never by the poller on its own. There is no
+//! command and no other path anywhere in this crate. With invoices on ([`crate::invoices`]), also a vehicle's
+//! charging history and an invoice's PDF, from Tesla's ownership host.
 
 use crate::auth::{self, AuthError, Tokens};
 use crate::http::{Body, CAP_DATA, CAP_HISTORY, CAP_LIST, CAP_PDF, Http, HttpError};
@@ -13,10 +15,11 @@ use std::future::Future;
 use std::sync::Arc;
 
 /// Every path this crate requests (tests check the fake server saw nothing else).
-pub const PATHS: [&str; 5] = [
+pub const PATHS: [&str; 6] = [
     "/oauth2/v3/token",
     "/api/1/products",
     "/api/1/vehicles/{id}/vehicle_data",
+    "/api/1/vehicles/{id}/wake_up",
     "/mobile-app/charging/history",
     "/mobile-app/charging/invoice/{id}",
 ];
@@ -152,6 +155,11 @@ pub trait Tesla: Send + Sync + 'static {
         location: bool,
     ) -> impl Future<Output = Result<Value, ApiError>> + Send;
     fn refresh(&self, refresh: &Secret) -> impl Future<Output = Result<Tokens, AuthError>> + Send;
+    /// Asks Tesla to wake the car (only for an admin's "Wake and read"): the state Tesla says it is in now (usually
+    /// not online yet; the product list tells when it is).
+    fn wake_up(&self, _access: &Secret, _id: &str) -> impl Future<Output = Result<CarState, ApiError>> + Send {
+        async { Err(ApiError::EndpointGone) }
+    }
     /// A page of a vehicle's charging history ([`invoices::history_path`]). Not there: [`ApiError::EndpointGone`].
     fn charging_history(
         &self,
@@ -236,6 +244,20 @@ impl Tesla for Client {
 
     async fn refresh(&self, refresh: &Secret) -> Result<Tokens, AuthError> {
         auth::refresh(&self.http, refresh).await
+    }
+
+    async fn wake_up(&self, access: &Secret, id: &str) -> Result<CarState, ApiError> {
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ApiError::NotFound);
+        }
+        let e = self.http.endpoints().clone();
+        let path = format!("/api/1/vehicles/{id}/wake_up");
+        let a =
+            self.http.request(&e.api, true, &path, Some(access), Body::None, CAP_DATA).await.map_err(ApiError::Http)?;
+        check(a.status, a.retry_after_s)?;
+        let v: Value = serde_json::from_slice(&a.body).map_err(|_| ApiError::BadAnswer)?;
+        let state = v.get("response").and_then(|r| r.get("state")).and_then(Value::as_str);
+        Ok(state.map_or(CarState::Unknown, CarState::parse))
     }
 
     async fn charging_history(&self, access: &Secret, vin: &FullVin, page: u32) -> Result<invoices::Page, ApiError> {

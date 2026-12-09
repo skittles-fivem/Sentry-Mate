@@ -649,10 +649,35 @@ def fail(st, part, code, now):
         st.record(None, NOTICES[trouble][1], "teslamate:local", f"Local TeslaMate: {trouble.replace('_', ' ')}.")
 
 
+PULL_EVERY_CAR = ("Only an admin who sees every car can pull the local TeslaMate: its catch-up reads every car it "
+                  "has.")
+
+
+def pull(req):
+    """`POST /integrations/teslamate/pull` `{}`: the made-up database catch-up run now."""
+    _only(req.json(), ())
+    t = _t(req)
+    if not t["enabled"] or not (every_car(req) or any(sees_local(req, c) for c in t["cars"])):
+        raise not_found("teslamate_not_added", "The local TeslaMate is not added.")
+    if not every_car(req):
+        raise not_allowed(PULL_EVERY_CAR)
+    if t["paused"] or not t["database"]["enabled"]:
+        raise conflict("not_reading", "The local TeslaMate's database is not read now (it is paused, or its catch-up "
+                                      "is off).")
+    now = req.now
+    out = {"state": "read", "at_ms": now, "data_ms": now, "code": None, "message": None, "repeated": False,
+           "pending": False}
+    if t["db_error"]:
+        e = _err(t["db_error"][0], now)
+        out.update(state="failed", data_ms=None, code=e["code"], message=e["message"])
+    return out
+
+
 def register(router):
     admin_all = ("GET", "POST", "PUT", "PATCH", "DELETE")
     router.add("/api/v1/integrations/teslamate", GET=get, PUT=put, PATCH=patch, DELETE=delete, admin=admin_all)
     router.add("/api/v1/integrations/teslamate/test", POST=test, admin=admin_all)
+    router.add("/api/v1/integrations/teslamate/pull", POST=pull, admin=admin_all)
     router.add("/api/v1/integrations/teslamate/cars", GET=get_cars, PUT=put_cars, admin=admin_all)
 
 

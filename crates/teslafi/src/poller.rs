@@ -18,6 +18,10 @@
 //! a poll already handed on (the same `data_id`) is not handed on again.
 //! A refused token stops the account until an admin gives a new one. The back-off, TeslaFi's wait and the day's
 //! count are saved with the account, so a restart does not start asking again early.
+//!
+//! An admin's "Pull now" ([`tesla::pull`], [`crate::Service::pull`]) makes the next read of TeslaFi's latest poll due
+//! at once: still after the 10 s gap since the last request, never during a back-off or TeslaFi's wait (then it is
+//! answered `rate_limited` or `busy`), and the data is only as fresh as TeslaFi's own last poll of the car.
 
 use crate::api::{Feed, FeedError, Read};
 use crate::store::{
@@ -29,10 +33,16 @@ use model::{CarId, Sample};
 use serde::Serialize;
 use std::sync::Arc;
 pub use tesla::{ApiFact, ApiState, Clock, NewCar, SinkError, SystemClock};
-use tesla::{FullVin, Secret};
+use tesla::{FullVin, PullOutcome, PullState, Secret};
 
 /// The longest wait taken from TeslaFi's `retry-after`.
 pub const MAX_WAIT_MS: u64 = 3_600_000;
+
+/// The one key of an account's pulls (its polls are of one car at a time).
+pub const PULL_KEY: &str = "teslafi";
+
+/// What a pull of an account that is not read is told.
+const NOT_READING: &str = "The account is paused, its token was refused, or no car of it is matched: it is not read.";
 
 /// Where the poller's data goes (the engine implements it).
 pub trait Sink: Send + Sync + 'static {
@@ -232,6 +242,8 @@ pub struct Poller<F: Feed, S: Sink> {
     last_offset: Option<(u64, i64)>,
     /// See [`AccountStatus::steady_offset_ms`].
     steady_offset_ms: Option<i64>,
+    /// The admins' pulls ([`tesla::pull`]).
+    pulls: tesla::PullDesk,
 }
 
 impl<F: Feed, S: Sink> Poller<F, S> {
@@ -283,6 +295,7 @@ impl<F: Feed, S: Sink> Poller<F, S> {
             last_good_asked: false,
             last_offset: None,
             steady_offset_ms: None,
+            pulls: tesla::PullDesk::default(),
         })
     }
 
@@ -290,6 +303,61 @@ impl<F: Feed, S: Sink> Poller<F, S> {
     pub fn with_tls(mut self, tls: Arc<dyn Fn() -> Option<&'static str> + Send + Sync>) -> Self {
         self.tls = tls;
         self
+    }
+
+    /// Takes the admins' pulls from `pulls` (the service's desk of this account).
+    pub fn with_pulls(mut self, pulls: tesla::PullDesk) -> Self {
+        self.pulls = pulls;
+        self
+    }
+
+    /// The desk this poller takes pulls from.
+    pub fn pulls(&self) -> tesla::PullDesk {
+        self.pulls.clone()
+    }
+
+    /// What a pull is told while the account waits (after errors, or TeslaFi's 429).
+    fn waiting_outcome(&self, now_ms: u64) -> PullOutcome {
+        if self.pacing.rate_limited_until_ms > now_ms {
+            let why = "TeslaFi is limiting this account's requests: nothing is asked before its wait ends.";
+            let mut o = PullOutcome::new(PullState::RateLimited, now_ms, false).said("rate_limited", why);
+            o.until_ms = Some(self.pacing.rate_limited_until_ms);
+            return o;
+        }
+        let why = self.last_error.as_ref().map_or(String::new(), |e| format!(" ({})", e.message));
+        let mut o = PullOutcome::new(PullState::Busy, now_ms, false)
+            .said("waiting", format!("The account waits after an error{why} before it asks TeslaFi again."));
+        o.until_ms = Some(self.pacing.backoff_until_ms);
+        o
+    }
+
+    /// What a pull is told after its read: TeslaFi's newest poll (its own time), or what went wrong.
+    fn pull_outcome(&self, now_ms: u64, ok: bool) -> PullOutcome {
+        if !ok {
+            if self.pacing.rate_limited_until_ms > now_ms {
+                return self.waiting_outcome(now_ms);
+            }
+            let (code, message) = self
+                .last_error
+                .as_ref()
+                .map_or(("teslafi_error", "TeslaFi could not be asked."), |e| (e.code.as_str(), e.message.as_str()));
+            let mut o = PullOutcome::new(PullState::Failed, now_ms, false).said(code, message);
+            o.until_ms = (self.pacing.backoff_until_ms > now_ms).then_some(self.pacing.backoff_until_ms);
+            return o;
+        }
+        if let Some(e) = self.last_error.as_ref().filter(|e| e.at_ms == now_ms) {
+            return PullOutcome::new(PullState::Failed, now_ms, false).said(&e.code, e.message.clone());
+        }
+        let mut o = PullOutcome::new(PullState::Read, now_ms, false);
+        o.car_state = self.car_state.clone();
+        o.data_ms = self.pacing.last_poll_ms;
+        if self.pacing.last_new_ms == Some(now_ms) {
+            o.code = Some("new_poll".into());
+        } else {
+            o.code = Some("same_poll".into());
+            o.message = Some("TeslaFi has no newer poll of the car than the one read before.".into());
+        }
+        o
     }
 
     fn car_of(&self, vehicle: &str) -> Option<&AccountCar> {
@@ -512,10 +580,15 @@ impl<F: Feed, S: Sink> Poller<F, S> {
         let later = now_ms + self.cadence.idle_ms;
         if self.idle() {
             self.mode = Mode::Off;
+            let o = PullOutcome::new(PullState::Failed, now_ms, false).said("not_reading", NOT_READING);
+            self.pulls.finish_all(|_, wake| PullOutcome { wake, ..o.clone() });
             return Some(later);
         }
         self.make_new_cars();
         if now_ms < self.pacing.backoff_until_ms {
+            // a pull waits for nothing: it is told when the account may ask again
+            let o = self.waiting_outcome(now_ms);
+            self.pulls.finish_all(|_, wake| PullOutcome { wake, ..o.clone() });
             return Some(self.pacing.backoff_until_ms);
         }
         // a car TeslaFi sent polls of, none of them matched yet: nothing is read until an admin matches one
@@ -523,9 +596,13 @@ impl<F: Feed, S: Sink> Poller<F, S> {
             && !self.account.cars.iter().any(|c| matches!(c.matched, Some(Match::Car { .. })))
         {
             self.mode = Mode::Off;
+            let o = PullOutcome::new(PullState::Failed, now_ms, false).said("not_reading", NOT_READING);
+            self.pulls.finish_all(|_, wake| PullOutcome { wake, ..o.clone() });
             return Some(later);
         }
-        if now_ms < self.next_ms {
+        // an admin's pull: the next read is due now (after the gap since the last request)
+        let pulling = self.pulls.pending();
+        if now_ms < self.next_ms && !pulling {
             // the charge costs only between the reads of the car, never instead of one
             if let Some(t) = self.costs_due(now_ms) {
                 if t <= now_ms && now_ms + self.cadence.min_gap_ms <= self.next_ms {
@@ -548,12 +625,21 @@ impl<F: Feed, S: Sink> Poller<F, S> {
             Ok(poll) => {
                 self.pacing.backoff_step = 0;
                 self.take(&poll, what, now_ms);
+                if pulling {
+                    self.pulls.finish(PULL_KEY, self.pull_outcome(now_ms, true));
+                }
                 let gap = now_ms + self.cadence.min_gap_ms;
                 // the charge costs in the gap before the next read, when due
                 let costs = self.costs_due(now_ms).map_or(u64::MAX, |t| t.max(gap));
                 Some(self.next_ms.min(costs).max(gap))
             }
-            Err(e) => Some(self.failed(&e, now_ms)),
+            Err(e) => {
+                let next = self.failed(&e, now_ms);
+                if pulling {
+                    self.pulls.finish(PULL_KEY, self.pull_outcome(now_ms, false));
+                }
+                Some(next)
+            }
         }
     }
 

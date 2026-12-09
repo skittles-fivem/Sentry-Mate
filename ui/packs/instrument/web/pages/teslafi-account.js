@@ -14,8 +14,9 @@
 //
 // API: GET integrations/teslafi, GET/POST integrations/teslafi/accounts, PATCH/DELETE
 // integrations/teslafi/accounts/{id}, GET/PUT integrations/teslafi/accounts/{id}/cars, GET/POST
-// integrations/teslafi/accounts/{id}/redate (data stored while the zone was wrong, dated again), GET
-// integrations/teslafi/status.
+// integrations/teslafi/accounts/{id}/redate (data stored while the zone was wrong, dated again), POST
+// integrations/teslafi/accounts/{id}/pull ("Pull now", pull-now.js: TeslaFi's latest poll read now, as fresh as
+// TeslaFi's own last poll of the car), GET integrations/teslafi/status.
 
 import { h, replace } from '../shared/dom.js';
 import { icon } from '../core/icons.js';
@@ -27,6 +28,7 @@ import { flash } from '../core/flash.js';
 import { dateTime, ago, num, dur, time, tzName } from '../core/fmt.js';
 import { askPassword } from './settings-server-move.js';
 import { invoicesBlock, loadUnmatched } from './invoices-block.js';
+import { pullBlock } from './pull-now.js';
 
 // "since midnight" as the server counted the requests (`polls_today_zone`): UTC, or the account's own time zone
 const sinceWords = (z) => `Since midnight ${!z || z === 'UTC' ? 'UTC' : `in your own time zone (${String(z).replace(/_/g, ' ')})`}, for information: there is no cap on this side.`;
@@ -293,11 +295,27 @@ export function teslafiSection(ctx, { cars = [], account: scope = null, add = fa
     for (const b of [c.tokenBtn, c.redateBtn]) b.classList.remove('btn--ghost');
     replace(parts.settings, every ? [
       h('div', { class: 'row cd-actions' }, c.tokenBtn, c.pauseBtn, c.redateBtn),
+      pullPanel(a),
       nameForm(a),
     ] : lock);
     replace(parts.danger, every ? h('div', { class: 'cd-danger' }, h('p', { class: 'setting-note' }, 'Removing it stops reading at once and deletes the sealed token. The history already stored stays.'), c.removeBtn) : null);
     replace(parts.cars, h('div', { class: 'panel panel-pad ta-account', id: `teslafi-${a.id}` }, carsTable(a)));
     replace(parts.activity, h('div', { class: 'cd-facts' }, accountKv(a, { page: true })));
+  }
+  // "Pull now": TeslaFi's latest poll read now (for an admin who sees every car: the read is of the account's car)
+  function pullPanel(a) {
+    if (a.paused || a.status === 'token_refused') {
+      return h('p', { class: 'setting-note ta-pull-off' }, icon('info', 'ico--sm'), ' Pull now: not while the account is ', a.paused ? 'paused.' : 'waiting for a new token.');
+    }
+    return h('div', { class: 'panel panel-pad ta-pull' },
+      h('span', { class: 'metric-label' }, 'Read now'),
+      pullBlock(ctx, {
+        path: `${BASE}/accounts/${enc(a.id)}/pull`,
+        what: 'TeslaFi',
+        buttons: [{ label: 'Pull now', icon: 'pulse', body: {}, busy: 'Asking TeslaFi…', title: 'Reads TeslaFi\'s latest poll of the car now.' }],
+        fresh: (o) => (o.code === 'same_poll' ? 'TeslaFi had no newer poll of the car than the one read before.' : 'TeslaFi had a newer poll of the car.'),
+        note: 'This reads TeslaFi\'s latest poll now, never the car itself: the data is only as fresh as TeslaFi\'s own last poll of the car, and the car is never woken. The server still waits 10 s between requests to TeslaFi, and never asks while TeslaFi asks it to wait.',
+      }));
   }
   // on its own page: what the status card does not say already
   function accountNotes(a) {

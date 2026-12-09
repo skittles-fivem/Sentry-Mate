@@ -22,7 +22,8 @@
 // part's form folded under it), its cars, Remove (at the bottom) and what came in (in Activity), and `fix(row)` the
 // button that goes with the connection's trouble. Both pages hold both forms; each leads with its own.
 //
-// API: GET/PUT/PATCH/DELETE integrations/teslamate, POST integrations/teslamate/test, PUT integrations/teslamate/cars.
+// API: GET/PUT/PATCH/DELETE integrations/teslamate, POST integrations/teslamate/test, PUT integrations/teslamate/cars,
+// POST integrations/teslamate/pull ("Pull now": the database catch-up run now, pull-now.js).
 
 import { h, replace } from '../shared/dom.js';
 import { TM_BASE, TM_DEFAULTS, TM_HOST_HINT, tmPinNote, tmTlsPort, MQTT_STATE, DB_STATE, UNENCRYPTED_LABEL, UNENCRYPTED_WARNING, tmErrorText, tmWords, tmStale, tmDraft, tmCheck, tmPutBody, tmRemovePassword, tmMatchChanges, tmPreselect, tmHeadline } from '../shared/teslamate.js';
@@ -33,6 +34,7 @@ import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
 import { dateTime, ago, num, tzName } from '../core/fmt.js';
 import { askPassword } from './settings-server-move.js';
+import { pullBlock } from './pull-now.js';
 
 const LOCAL = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 const at = (ms) => `${dateTime(ms, LOCAL)} ${tzName(LOCAL)}`;
@@ -132,6 +134,21 @@ export function teslamateSection(ctx, { cars = [], part: scope = null } = {}) {
 
   // one connection's page: its status (the other part's state; the counts in Activity), its settings (Pause in a row
   // of actions, this part's form first and the other part's folded under it), its cars, Remove at the bottom
+  // "Pull now": the database catch-up run now (MQTT is live already: it has nothing to pull)
+  function pullPanel(db) {
+    if (t.paused || !db.enabled) {
+      return h('p', { class: 'setting-note tm-pull-off' }, icon('info', 'ico--sm'), ' Pull now: ', t.paused ? 'not while TeslaMate is paused.' : 'the database catch-up is off, and MQTT is live already: there is nothing to pull.');
+    }
+    return h('div', { class: 'panel panel-pad tm-pull' },
+      h('span', { class: 'metric-label' }, 'Catch up now'),
+      pullBlock(ctx, {
+        path: `${TM_BASE}/pull`,
+        what: 'TeslaMate\'s database',
+        buttons: [{ label: 'Pull now', icon: 'pulse', body: {}, busy: 'Running the database catch-up…', title: 'Runs the database catch-up now instead of at its next time.' }],
+        note: 'Runs the database catch-up now, with the same read-only queries as on its schedule. A catch-up already running is joined. MQTT needs no pull: it is live.',
+      }));
+  }
+
   function paintParts() {
     replace(parts.status, statusBody({ page: true }));
     replace(parts.activity, t.enabled && every ? activityBody() : null);
@@ -155,7 +172,7 @@ export function teslamateSection(ctx, { cars = [], part: scope = null } = {}) {
     const acts = t.enabled ? h('div', { class: 'row cd-actions' }, pauseButton()) : null;
     replace(parts.settings,
       t.enabled ? null : addSteps(),
-      acts, dbFirst ? [connPanel('database'), mqttFold] : [connPanel('mqtt'), dbFold]);
+      acts, t.enabled ? pullPanel(db) : null, dbFirst ? [connPanel('database'), mqttFold] : [connPanel('mqtt'), dbFold]);
     replace(parts.danger, t.enabled ? h('div', { class: 'cd-danger' }, h('p', { class: 'setting-note' }, 'Removing it stops reading at once and deletes its saved settings, passwords included. The history already stored stays.'), removeButton()) : null);
     replace(parts.cars, t.enabled ? carsPanel() : null);
   }

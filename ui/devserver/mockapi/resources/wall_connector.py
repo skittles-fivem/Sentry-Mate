@@ -981,6 +981,22 @@ def put_session_car(req):
     return {"session": sid, "car": car if car is not None else mine["car"], "assigned": car is not None}
 
 
+def pull(req):
+    """`POST .../{id}/pull` `{}`: the made-up connector's vitals read now."""
+    _only(req.json(), ())
+    wc = _seen(req)
+    if wc["paused"]:
+        raise conflict("not_reading", "This Wall Connector is not read now (it is paused, or reading is off).")
+    now = req.now
+    out = {"state": "read", "at_ms": now, "data_ms": now, "code": None, "message": None, "repeated": False,
+           "pending": False}
+    st = _state(wc)
+    if st != "ok":
+        e = _err({"no_api": "no_api", "unreachable": "connect"}.get(st, "timeout"), now)
+        out.update(state="failed", data_ms=None, code=e["code"], message=e["message"])
+    return out
+
+
 def register(router):
     base = "/api/v1/integrations/wall-connectors"
     allm = ("GET", "POST", "PUT", "PATCH", "DELETE")
@@ -988,6 +1004,7 @@ def register(router):
     router.add(base + "/test", POST=test, admin=allm)
     router.add(base + "/{id}", GET=get_one, PATCH=patch, DELETE=delete, admin=allm)
     router.add(base + "/{id}/readings", GET=readings, admin=allm)
+    router.add(base + "/{id}/pull", POST=pull, admin=allm)
     router.add(base + "/{id}/sessions", GET=sessions, admin=allm)
     router.add(base + "/{id}/sessions/{session}", GET=session_one, admin=allm)
     router.add(base + "/{id}/sessions/{session}/car", PUT=put_session_car, admin=allm)

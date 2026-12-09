@@ -356,6 +356,46 @@ pub struct DbStatus {
     pub charges: u64,
     pub positions: u64,
     pub last_error: Option<ErrorInfo>,
+    /// Catch-ups done (worked or not) since the start, and when the last one ended (for [`Service::pull`]).
+    #[serde(skip)]
+    pub runs: u64,
+    #[serde(skip)]
+    pub last_run_ms: Option<u64>,
+}
+
+/// A pull within this of the last catch-up gets that one's outcome, nothing run again (ms).
+pub const MIN_PULL_GAP_MS: u64 = 15_000;
+
+/// What an admin's "Pull now" (a database catch-up now) answers ([`Service::pull`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Pulled {
+    /// `read` (the catch-up worked), `failed`, or `busy` (still running when the wait ended: ask again to join it).
+    pub state: &'static str,
+    pub at_ms: u64,
+    /// When the catch-up ended (`read`).
+    pub data_ms: Option<u64>,
+    pub code: Option<String>,
+    pub message: Option<String>,
+    /// The last catch-up, less than [`MIN_PULL_GAP_MS`] ago, given again (none was run for this pull).
+    pub repeated: bool,
+    /// Still running (`busy`).
+    pub pending: bool,
+}
+
+impl Pulled {
+    fn of(d: &DbStatus, at_ms: u64) -> Pulled {
+        let mut o =
+            Pulled { state: "read", at_ms, data_ms: None, code: None, message: None, repeated: false, pending: false };
+        match (&d.state, &d.last_error) {
+            (DbState::Error, Some(e)) => {
+                o.state = "failed";
+                o.code = Some(e.code.clone());
+                o.message = Some(e.message.clone());
+            }
+            _ => o.data_ms = d.last_sync_ms,
+        }
+        o
+    }
 }
 
 /// What the input is doing.
@@ -491,6 +531,9 @@ pub enum ServiceError {
     NoSuchCar,
     #[error("that car is already matched to another TeslaMate car")]
     CarTaken,
+    /// A pull while the input is paused, its database is not read, or nothing runs.
+    #[error("the local TeslaMate's database is not read now")]
+    NotReading,
     #[error("{0}")]
     Store(StoreError),
 }
@@ -504,6 +547,7 @@ impl ServiceError {
             ServiceError::Invalid(v) => v.first().map_or("invalid", |i| i.code),
             ServiceError::NoSuchCar => "no_such_teslamate_car",
             ServiceError::CarTaken => "car_taken",
+            ServiceError::NotReading => "not_reading",
             ServiceError::Store(_) => "storage",
         }
     }
@@ -576,6 +620,10 @@ struct Inner<S: Sink> {
     opts: Options,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     status: Arc<Mutex<Status>>,
+    /// Cuts the database catch-up's wait short (an admin's "Pull now").
+    catchup: Arc<tokio::sync::Notify>,
+    /// Whether the database catch-up task runs.
+    db_task: std::sync::atomic::AtomicBool,
 }
 
 /// The local TeslaMate input of one server.
@@ -610,7 +658,53 @@ impl<S: Sink> Service<S> {
                 opts,
                 tasks: Mutex::new(Vec::new()),
                 status: Arc::new(Mutex::new(Status::default())),
+                catchup: Arc::new(tokio::sync::Notify::new()),
+                db_task: std::sync::atomic::AtomicBool::new(false),
             }),
+        }
+    }
+
+    /// An admin's "Pull now": the database catch-up run now (its wait cut short; the same read-only queries). One
+    /// running is joined; one that ended less than [`MIN_PULL_GAP_MS`] ago gives its outcome again. Waits up to
+    /// `wait`; after that, `busy` with `pending` (ask again to join it). `NotAdded`; `NotReading`: paused, the
+    /// database not read, or nothing runs.
+    pub async fn pull(&self, wait: Duration) -> Result<Pulled, ServiceError> {
+        let c = self.config().ok_or(ServiceError::NotAdded)?;
+        let db_running = self.inner.db_task.load(std::sync::atomic::Ordering::SeqCst) && self.running();
+        if c.paused || !c.database.enabled || !db_running {
+            return Err(ServiceError::NotReading);
+        }
+        let now = mqtt::now_ms();
+        let target = {
+            let st = lock(&self.inner.status);
+            let d = &st.database;
+            if d.state == DbState::Syncing {
+                // the one running now answers it
+                d.runs + 1
+            } else if let Some(t) = d.last_run_ms.filter(|t| now >= *t && now < t + MIN_PULL_GAP_MS) {
+                let mut o = Pulled::of(d, t);
+                o.repeated = true;
+                return Ok(o);
+            } else {
+                self.inner.catchup.notify_one();
+                d.runs + 1
+            }
+        };
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            {
+                let st = lock(&self.inner.status);
+                if st.database.runs >= target {
+                    return Ok(Pulled::of(&st.database, mqtt::now_ms()));
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let mut o = Pulled::of(&DbStatus::default(), mqtt::now_ms());
+                o.state = "busy";
+                o.pending = true;
+                return Ok(o);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 
@@ -691,7 +785,9 @@ impl<S: Sink> Service<S> {
         };
         tasks.push(rt.spawn(mqtt::run(broker, self.inner.opts.connect_timeout, self.inner.opts.backoff, live)));
         if c.database.enabled {
-            tasks.push(rt.spawn(db_loop(self.inner.store.clone(), self.inner.sink.clone(), self.inner.status.clone())));
+            let (store, sink, status) = (self.inner.store.clone(), self.inner.sink.clone(), self.inner.status.clone());
+            tasks.push(rt.spawn(db_loop(store, sink, status, self.inner.catchup.clone())));
+            self.inner.db_task.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -700,6 +796,7 @@ impl<S: Sink> Service<S> {
         for t in lock(&self.inner.tasks).drain(..) {
             t.abort();
         }
+        self.inner.db_task.store(false, std::sync::atomic::Ordering::SeqCst);
         let mut st = lock(&self.inner.status);
         st.mqtt.state = MqttState::Off;
         st.mqtt.connected_since_ms = None;
@@ -1358,7 +1455,7 @@ async fn store_dump<S: Sink>(
     Ok(counts)
 }
 
-async fn db_loop<S: Sink>(store: Store, sink: Arc<S>, status: Arc<Mutex<Status>>) {
+async fn db_loop<S: Sink>(store: Store, sink: Arc<S>, status: Arc<Mutex<Status>>, pull_now: Arc<tokio::sync::Notify>) {
     // the database trouble last told to the sink
     let mut told: Told = None;
     loop {
@@ -1390,6 +1487,8 @@ async fn db_loop<S: Sink>(store: Store, sink: Arc<S>, status: Arc<Mutex<Status>>
                     st.database.last_error = Some(err(f, at));
                 }
             }
+            st.database.runs += 1;
+            st.database.last_run_ms = Some(now);
         }
         let st = lock(&status).clone();
         let now_told = told_of(st.db_problem().as_ref());
@@ -1397,7 +1496,11 @@ async fn db_loop<S: Sink>(store: Store, sink: Arc<S>, status: Arc<Mutex<Status>>
             told = now_told;
             sink.changed(&st);
         }
-        tokio::time::sleep(Duration::from_millis(next.saturating_sub(mqtt::now_ms()))).await;
+        // (an admin's pull cuts the wait short)
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(next.saturating_sub(mqtt::now_ms()))) => {}
+            _ = pull_now.notified() => {}
+        }
     }
 }
 
@@ -1622,5 +1725,35 @@ mod tests {
         assert!(!tmp.exists(), "the dump file is left");
         assert_eq!(svc.store().cursor().unwrap().cars.get(&1), Some(&1_800_000_060_000));
         assert_eq!(sink.held.load(std::sync::atomic::Ordering::SeqCst), 0, "the hold was not given back");
+    }
+
+    /// "Pull now": nothing added, or nothing read (its database off, nothing started), is refused; a catch-up's
+    /// outcome reads as `read` or `failed`.
+    #[tokio::test]
+    async fn a_pull_needs_the_database_read_and_answers_the_catch_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let svc = Service::new(&data, Arc::new(v), Arc::new(Holding::default()), Options::default());
+        assert!(matches!(svc.pull(Duration::from_millis(10)).await, Err(ServiceError::NotAdded)));
+        let cfg = Config {
+            version: 0,
+            added_ms: 0,
+            paused: false,
+            mqtt: MqttConfig { host: "192.0.2.10".into(), ..MqttConfig::default() },
+            database: DbConfig::default(),
+            cars: Vec::new(),
+        };
+        svc.store().put(0, cfg, &Password::Keep, &Password::Keep, 1_800_000_000_000).unwrap();
+        assert!(matches!(svc.pull(Duration::from_millis(10)).await, Err(ServiceError::NotReading)));
+
+        let mut d = DbStatus { state: DbState::Ok, last_sync_ms: Some(1_800_000_000_000), ..DbStatus::default() };
+        let o = Pulled::of(&d, 1_800_000_001_000);
+        assert_eq!((o.state, o.data_ms), ("read", Some(1_800_000_000_000)));
+        d.state = DbState::Error;
+        d.last_error = Some(ErrorInfo { code: "query_failed".into(), message: "made-up".into(), at_ms: 1 });
+        let o = Pulled::of(&d, 1_800_000_001_000);
+        assert_eq!((o.state, o.code.as_deref()), ("failed", Some("query_failed")));
     }
 }

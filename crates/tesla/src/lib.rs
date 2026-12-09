@@ -5,7 +5,8 @@
 //! client, so the server never looks up or connects to a Tesla host. It talks only to Tesla's own hosts
 //! ([`hosts`]), over TLS 1.3 with rustls, sends only the token requests, the two reads and the streaming
 //! subscription, keeps the tokens sealed in the vault ([`store`]) and never logs or returns them ([`Secret`]).
-//! It never wakes a car and never sends one a command.
+//! It never wakes a car on its own and never sends one a command: the one wake-up it can send is an admin's "Wake
+//! and read" ([`pull`], [`Service::pull`]).
 
 pub mod api;
 pub mod auth;
@@ -14,6 +15,7 @@ pub mod hosts;
 pub mod http;
 pub mod invoices;
 pub mod poller;
+pub mod pull;
 pub mod secret;
 pub mod store;
 pub mod stream;
@@ -27,6 +29,7 @@ pub use poller::{
     AccountStatus, ApiFact, ApiState, Cadence, CarStatus, Clock, Intervals, Mode, NewCar, Poller, Sink, SinkError,
     SystemClock,
 };
+pub use pull::{MIN_PULL_GAP_MS, PullDesk, PullOutcome, PullState, Ticket};
 pub use secret::{FullVin, Secret};
 pub use store::{Account, AccountCar, AccountState, Credentials, ErrorInfo, Location, Match, Store, StoreError};
 pub use stream::{StreamHandle, StreamTiming, Streamer, WsStreamer};
@@ -57,6 +60,9 @@ pub enum ServiceError {
     AccountExists,
     #[error("that car is already matched to another Tesla vehicle")]
     CarTaken,
+    /// A pull of an account that is paused, needs a new sign-in or has no poller, or of a vehicle not matched to a car.
+    #[error("this car is not read now")]
+    NotReading,
     #[error("{0}")]
     Auth(AuthError),
     #[error("{0}")]
@@ -79,6 +85,7 @@ impl ServiceError {
             ServiceError::Stale => "stale",
             ServiceError::AccountExists => "account_exists",
             ServiceError::CarTaken => "car_taken",
+            ServiceError::NotReading => "not_reading",
             ServiceError::Auth(AuthError::BadPaste(_) | AuthError::WrongState) => "invalid",
             ServiceError::Auth(AuthError::Expired) => "no_such_sign_in",
             ServiceError::Auth(AuthError::Refused) | ServiceError::Api(ApiError::Unauthorized) => "tesla_refused",
@@ -152,6 +159,8 @@ pub struct Change {
 struct Task {
     wake: Arc<Notify>,
     status: Arc<Mutex<Option<AccountStatus>>>,
+    /// The admins' pulls waiting for this account's poller (kept when the poller starts again).
+    pulls: PullDesk,
     join: tokio::task::JoinHandle<()>,
 }
 
@@ -279,6 +288,8 @@ impl<S: Sink> Service<S> {
         };
         let opts = self.opts();
         let streamer = WsStreamer { http: http.clone(), timing: opts.stream };
+        // the asks waiting for the poller this one replaces go on with this one
+        let pulls = lock(&self.inner.tasks).get(id).map(|t| t.pulls.clone()).unwrap_or_default();
         let poller = Poller::new(
             self.inner.store.clone(),
             id,
@@ -286,14 +297,35 @@ impl<S: Sink> Service<S> {
             self.inner.sink.clone(),
             streamer,
             opts.cadence,
-        )?;
+        )?
+        .with_pulls(pulls.clone());
         let wake = Arc::new(Notify::new());
         let status = Arc::new(Mutex::new(Some(poller.status())));
         let join = tokio::spawn(poller.run(SystemClock, wake.clone(), status.clone()));
-        if let Some(old) = lock(&self.inner.tasks).insert(id.to_string(), Task { wake, status, join }) {
+        if let Some(old) = lock(&self.inner.tasks).insert(id.to_string(), Task { wake, status, pulls, join }) {
             old.join.abort();
         }
         Ok(())
+    }
+
+    /// An admin's "Pull now" of `vehicle` (`tv1`) of account `id`: read now, without waking the car, or with `wake`
+    /// ("Wake and read") woken first when it sleeps. Done by the account's poller between its own requests
+    /// ([`pull`]): the answer now (`Done`: the last pull's outcome within [`MIN_PULL_GAP_MS`], or busy), or one to
+    /// wait for; with whether this ask started a pull or turned one not started into a wake (false: it joined one
+    /// already asked for, or was answered at once; see [`PullDesk::ask_started`]). `NotReading`: the account is
+    /// paused or needs a new sign-in, no poller runs for it, or the vehicle is not matched to a car here.
+    pub fn pull(&self, id: &str, vehicle: &str, wake: bool, now_ms: u64) -> Result<(Ticket, bool), ServiceError> {
+        let a = self.inner.store.get(id)?;
+        let c = a.cars.iter().find(|c| c.vehicle == vehicle).ok_or(ServiceError::NoSuchVehicle)?;
+        if !matches!(c.matched, Some(Match::Car { .. })) || a.paused || a.state == AccountState::SignInNeeded {
+            return Err(ServiceError::NotReading);
+        }
+        let desk = lock(&self.inner.tasks).get(id).map(|t| t.pulls.clone()).ok_or(ServiceError::NotReading)?;
+        let (ticket, started) = desk.ask_started(vehicle, wake, now_ms);
+        if matches!(ticket, Ticket::Waiting(_)) {
+            self.wake(id);
+        }
+        Ok((ticket, started))
     }
 
     fn wake(&self, id: &str) {

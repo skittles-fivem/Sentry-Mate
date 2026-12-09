@@ -270,6 +270,13 @@ async fn off_until_added_plaintext_refused_then_added_and_removed() {
     let mut watch = w.s.watch(&mut admin, &[w.car]).await;
     assert_eq!(watch.get(t).await.status, 403);
     assert_eq!(watch.get("/api/v1/integrations/teslamate/cars").await.status, 403);
+    // "Pull now": nothing to pull before it is added; never for a watch account
+    let pull = "/api/v1/integrations/teslamate/pull";
+    let r = admin.post(pull, json!({})).await;
+    assert_eq!((r.status, r.code().as_deref()), (404, Some("teslamate_not_added")), "{}", r.text());
+    assert_eq!(watch.post(pull, json!({})).await.status, 403);
+    let r = admin.post(pull, json!({ "now": true })).await;
+    assert_eq!((r.status, r.code().as_deref()), (400, Some("bad_input")));
 
     // a password over plain TCP without the tick: refused, nothing stored or connected
     let (_refusing, port) = closed_port();
@@ -324,6 +331,9 @@ async fn off_until_added_plaintext_refused_then_added_and_removed() {
         (json!(format!("127.0.0.1:{port}")), json!(true))
     );
     assert_eq!(admin.get("/api/v1/system/health").await.json()["teslamate_local"]["enabled"], true);
+    // "Pull now" with its database catch-up off: nothing to run (MQTT is live already)
+    let r = admin.post(pull, json!({})).await;
+    assert_eq!((r.status, r.code().as_deref()), (409, Some("not_reading")), "{}", r.text());
     // a stale version
     let r = admin.put(t, json!({ "version": 0, "mqtt": ok, "confirm_password": ADMIN_PASSWORD })).await;
     assert_eq!((r.status, r.code().as_deref()), (409, Some("stale_version")));

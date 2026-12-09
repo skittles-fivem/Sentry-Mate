@@ -838,3 +838,66 @@ async fn an_admin_of_some_cars_sees_only_their_cars_tesla_accounts_and_vehicles(
         r.text()
     );
 }
+
+/// "Pull now" and "Wake and read": an admin of the car (some cars too), the car named when the account reads more
+/// than one; a hidden car or an account of hidden cars as one that does not exist; `409 not_reading` while the
+/// account is not read; a watch account never. Nothing is asked of Tesla here (the input is not started).
+#[tokio::test]
+async fn pull_now_is_for_an_admin_of_the_car_and_says_when_it_is_not_read() {
+    let w = world().await;
+    let mine = w.car;
+    let hidden = w
+        .engine
+        .api_new_car(&tesla::NewCar {
+            vin_prefix: Some("7SAYGDEE1PF".into()),
+            model: Some('Y'),
+            year: Some(2024),
+            display_name: Some("Hidden Y".into()),
+        })
+        .unwrap();
+    let car = |c: CarId| tesla::Match::Car { car: c };
+    let both = seed_with(
+        &w,
+        "Shared account",
+        AccountState::Ok,
+        &[("tv1", PREFIX, "Mine three", Some(car(mine))), ("tv2", "7SAYGDEE1PF", "Hidden Y", Some(car(hidden)))],
+    );
+    let theirs = [("tv1", "7SAYGDEE1PF", "Their Y", Some(car(hidden)))];
+    let other = seed_with(&w, "Other family", AccountState::Ok, &theirs);
+    let mut admin = w.s.admin().await;
+    let mut some = w.s.admin_of(&mut admin, &[mine]).await;
+    let pull = |id: &str| format!("/api/v1/integrations/tesla/accounts/{id}/pull");
+    let code = |r: &web::testkit::Res| (r.status, r.code());
+
+    // the input is not started: the car is not read now
+    let r = admin.post(&pull(&both.id), json!({ "car": format!("c{mine}") })).await;
+    assert_eq!(code(&r), (409, Some("not_reading".into())), "{}", r.text());
+    let r = admin.post(&pull(&both.id), json!({ "car": format!("c{mine}"), "wake": true })).await;
+    assert_eq!(code(&r), (409, Some("not_reading".into())), "{}", r.text());
+    // two cars: which one is asked for; an unknown field
+    let r = admin.post(&pull(&both.id), json!({})).await;
+    assert_eq!(code(&r), (422, Some("invalid".into())), "{}", r.text());
+    let r = admin.post(&pull(&both.id), json!({ "car": format!("c{mine}"), "now": true })).await;
+    assert_eq!(r.status, 400, "{}", r.text());
+    let r = admin.post(&pull("ta99"), json!({})).await;
+    assert_eq!(code(&r), (404, Some("no_such_tesla_account".into())));
+
+    // an admin of one car: their car (the only one they see, so it need not be named)
+    let r = some.post(&pull(&both.id), json!({})).await;
+    assert_eq!(code(&r), (409, Some("not_reading".into())), "{}", r.text());
+    // the hidden car as a car the account does not have; the account of hidden cars as one that does not exist
+    let r = some.post(&pull(&both.id), json!({ "car": format!("c{hidden}"), "wake": true })).await;
+    assert_eq!(code(&r), (422, Some("invalid".into())), "{}", r.text());
+    assert!(!r.text().contains("Hidden Y"));
+    let r = some.post(&pull(&other.id), json!({})).await;
+    assert_eq!(code(&r), (404, Some("no_such_tesla_account".into())), "{}", r.text());
+
+    // a watch account: never
+    let mut watch = w.s.watch(&mut admin, &[mine]).await;
+    let r = watch.post(&pull(&both.id), json!({})).await;
+    assert_eq!(code(&r), (403, Some("not_allowed".into())));
+
+    // nothing was asked of Tesla, and no wake was written down
+    assert!(w.seen.lock().unwrap().is_empty());
+    assert!(!audit_actions(&mut admin).await.iter().any(|(a, _)| a == "tesla-car-woken"));
+}

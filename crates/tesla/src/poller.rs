@@ -23,10 +23,15 @@
 //! admin signs in again. The new refresh token is stored before the new access token is used. The back-off, Tesla's
 //! wait, a closed endpoint and the day's count are saved with the account, so a restart or a settings change does not
 //! start asking again early.
+//!
+//! An admin's "Pull now" ([`crate::pull`]) is done here too, before what is due on the cadence (after the token):
+//! the same one request at a time, never during a back-off or Tesla's wait (it is answered `rate_limited` or `busy`
+//! then), and a car is only woken for "Wake and read".
 
 use crate::api::{ApiError, CarState, Tesla, Vehicle};
 use crate::auth::AuthError;
 use crate::convert::{self, ApiMeta, Reading};
+use crate::pull::{Phase, PullDesk, PullOutcome, PullState, WAKE_LOOK_FIRST_MS, WAKE_LOOK_MAX_MS, WAKE_WAIT_MS};
 use crate::store::{
     Account, AccountCar, AccountState, Credentials, ErrorInfo, Location, Match, Pacing, Store, StoreError,
 };
@@ -41,6 +46,13 @@ pub const MAX_WAIT_MS: u64 = 24 * 3_600_000;
 /// After a request, the next tick comes this soon (ms): requests go one at a time, with no gap of their own between
 /// them; what is due waits for its interval.
 const NEXT_MS: u64 = 1;
+
+/// What a pull is told, in plain words ([`crate::pull`]).
+const PAUSED: &str = "The account is paused or needs a new sign-in: its cars are not read.";
+const NOT_MATCHED: &str = "This car of the account is not matched to a car here: it is not read.";
+const ASLEEP: &str = "The car is asleep or offline: it was not woken.";
+const LIMITED: &str = "Tesla is limiting this account's requests: nothing is asked before its wait ends.";
+const WAKING: &str = "The wake-up was sent, but the car is not online yet: it is read as soon as it is.";
 
 /// Where the poller's data goes (the engine implements it).
 pub trait Sink: Send + Sync + 'static {
@@ -383,6 +395,8 @@ pub struct Poller<T: Tesla, S: Sink, St: Streamer> {
     /// How far the invoices are read, and as last saved.
     inv: crate::invoices::Progress,
     inv_saved: crate::invoices::Progress,
+    /// The admins' pulls ([`crate::pull`]).
+    pulls: PullDesk,
 }
 
 impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
@@ -435,9 +449,21 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
             vins: std::collections::HashMap::new(),
             inv: inv.clone(),
             inv_saved: inv,
+            pulls: PullDesk::default(),
         };
         p.rebuild_cars();
         Ok(p)
+    }
+
+    /// Takes the admins' pulls from `pulls` (the service's desk of this account).
+    pub fn with_pulls(mut self, pulls: PullDesk) -> Self {
+        self.pulls = pulls;
+        self
+    }
+
+    /// The desk this poller takes pulls from.
+    pub fn pulls(&self) -> PullDesk {
+        self.pulls.clone()
     }
 
     pub fn status(&self) -> AccountStatus {
@@ -788,6 +814,8 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
                 c.sleeping();
                 c.mode = Mode::Off;
             }
+            let o = PullOutcome::new(PullState::Failed, now_ms, false).said("not_reading", PAUSED);
+            self.pulls.finish_all(|_, wake| PullOutcome { wake, ..o.clone() });
             return Some(later);
         }
         self.make_new_cars();
@@ -795,10 +823,15 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         let drain = self.cars.iter().any(|c| c.stream.is_some()).then_some(now_ms + self.cadence.stream_drain_ms);
         let soonest = |t: u64| Some(drain.map_or(t, |d| d.min(t)));
         if now_ms < self.backoff_until_ms {
+            // a pull waits for nothing: it is told when the account may ask again
+            let o = self.waiting_outcome(now_ms);
+            self.pulls.finish_all(|_, wake| PullOutcome { wake, ..o.clone() });
             return soonest(self.backoff_until_ms);
         }
         if self.cars.iter().all(|c| c.car.is_none()) {
             // Nothing matched yet: nothing to poll.
+            let o = PullOutcome::new(PullState::Failed, now_ms, false).said("not_reading", NOT_MATCHED);
+            self.pulls.finish_all(|_, wake| PullOutcome { wake, ..o.clone() });
             return Some(later);
         }
         // The access token first.
@@ -808,6 +841,13 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         if need_token {
             self.count(now_ms);
             return match self.refresh(now_ms).await {
+                Ok(()) => Some(now_ms + NEXT_MS),
+                Err(t) => soonest(t),
+            };
+        }
+        // an admin's pull before what is due on the cadence
+        if let Some(r) = self.pull_step(now_ms).await {
+            return match r {
                 Ok(()) => Some(now_ms + NEXT_MS),
                 Err(t) => soonest(t),
             };
@@ -852,10 +892,192 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         if let Some(t) = inv_due {
             next = next.min(t);
         }
+        if let Some(t) = self.pulls.next_ms(now_ms) {
+            next = next.min(t);
+        }
         if next == u64::MAX {
             next = later;
         }
         soonest(next.max(now_ms + 1))
+    }
+
+    /// What a pull is told while the account waits (after errors, or Tesla's 429): when it may ask again.
+    fn waiting_outcome(&self, now_ms: u64) -> PullOutcome {
+        if self.rate_limited_until_ms > now_ms {
+            let mut o = PullOutcome::new(PullState::RateLimited, now_ms, false).said("rate_limited", LIMITED);
+            o.until_ms = Some(self.rate_limited_until_ms);
+            return o;
+        }
+        let why = self.last_error.as_ref().map_or(String::new(), |e| format!(" ({})", e.message));
+        let mut o = PullOutcome::new(PullState::Busy, now_ms, false)
+            .said("waiting", format!("The account waits after an error{why} before it asks Tesla again."));
+        o.until_ms = Some(self.backoff_until_ms);
+        o
+    }
+
+    /// What a pull is told after a request that failed (`api_error` has set the wait): Tesla's 429, else the error.
+    fn failed_outcome(&self, now_ms: u64) -> PullOutcome {
+        if self.rate_limited_until_ms > now_ms {
+            return self.waiting_outcome(now_ms);
+        }
+        let (code, message) = self
+            .last_error
+            .as_ref()
+            .map_or(("tesla_error", "Tesla could not be asked."), |e| (e.code.as_str(), e.message.as_str()));
+        let mut o = PullOutcome::new(PullState::Failed, now_ms, false).said(code, message);
+        o.until_ms = (self.backoff_until_ms > now_ms).then_some(self.backoff_until_ms);
+        o
+    }
+
+    /// What a pull of car `i` is told after its `vehicle_data` came back `Ok` at `now_ms`.
+    fn read_outcome(&self, i: usize, now_ms: u64) -> PullOutcome {
+        let c = &self.cars[i];
+        if c.last_data_ms == Some(now_ms) {
+            let mut o = PullOutcome::new(PullState::Read, now_ms, false);
+            o.car_state = Some(CarState::Online.word().to_string());
+            o.data_ms = c.last_data_ms;
+            return o;
+        }
+        if let Some(e) = c.last_error.as_ref().filter(|e| e.at_ms == now_ms) {
+            return PullOutcome::new(PullState::Failed, now_ms, false).said(&e.code, e.message.clone());
+        }
+        // asleep, offline or a weak signal (408): never woken by a plain pull
+        let mut o = PullOutcome::new(PullState::Asleep, now_ms, false).said("asleep", ASLEEP);
+        o.car_state = Some(c.state.word().to_string());
+        o
+    }
+
+    /// Whether car `i` is online as far as the poller knows (so `vehicle_data` may be asked of it).
+    fn online(&self, i: usize) -> bool {
+        let c = &self.cars[i];
+        c.state == CarState::Online && c.data_due().is_some()
+    }
+
+    /// Does the next step of an admin's pull, if one is due: `None` when none is (the cadence goes on), else how the
+    /// request went (as the cadence's own requests: `Err(t)`, not before `t`).
+    async fn pull_step(&mut self, now_ms: u64) -> Option<Result<(), u64>> {
+        let (vehicle, wake, phase) = self.pulls.due(now_ms)?;
+        let Some(i) = self.cars.iter().position(|c| c.vehicle == vehicle && c.car.is_some()) else {
+            let o = PullOutcome::new(PullState::Failed, now_ms, wake).said("not_reading", NOT_MATCHED);
+            self.pulls.finish(&vehicle, o);
+            return Some(Ok(()));
+        };
+        // the cadence's own read since the wake-up answers it already
+        if let Phase::Woken { since_ms, .. } = phase
+            && self.cars[i].last_data_ms.is_some_and(|t| t >= since_ms)
+        {
+            let mut o = PullOutcome::new(PullState::Read, now_ms, wake);
+            o.car_state = Some(CarState::Online.word().to_string());
+            o.data_ms = self.cars[i].last_data_ms;
+            self.pulls.finish(&vehicle, o);
+            return Some(Ok(()));
+        }
+        match phase {
+            Phase::Read => Some(self.pull_read(i, &vehicle, now_ms).await),
+            Phase::New if self.online(i) => Some(self.pull_read(i, &vehicle, now_ms).await),
+            Phase::New if wake => Some(self.pull_wake(i, &vehicle, now_ms).await),
+            Phase::New => {
+                // the list first (it never wakes a car): an asleep car is told so
+                self.count(now_ms);
+                let r = self.list(now_ms).await;
+                if let Err(t) = r {
+                    if !self.force_refresh {
+                        self.pulls.finish(&vehicle, self.failed_outcome(now_ms));
+                    }
+                    return Some(Err(t));
+                }
+                if self.online(i) {
+                    self.pulls.set_phase(&vehicle, Phase::Read);
+                } else {
+                    let mut o = PullOutcome::new(PullState::Asleep, now_ms, wake).said("asleep", ASLEEP);
+                    o.car_state = Some(self.cars[i].state.word().to_string());
+                    self.pulls.finish(&vehicle, o);
+                }
+                Some(Ok(()))
+            }
+            Phase::Woken { since_ms, step, .. } => {
+                self.count(now_ms);
+                let r = self.list(now_ms).await;
+                if let Err(t) = r {
+                    if !self.force_refresh {
+                        self.pulls.finish(&vehicle, self.failed_outcome(now_ms));
+                    }
+                    return Some(Err(t));
+                }
+                if self.online(i) {
+                    self.pulls.set_phase(&vehicle, Phase::Read);
+                } else if now_ms.saturating_sub(since_ms) >= WAKE_WAIT_MS {
+                    let mut o = PullOutcome::new(PullState::Waking, now_ms, wake).said("not_online_yet", WAKING);
+                    o.car_state = Some(self.cars[i].state.word().to_string());
+                    self.pulls.finish(&vehicle, o);
+                } else {
+                    let gap = WAKE_LOOK_FIRST_MS.saturating_mul(1u64 << step.min(8)).min(WAKE_LOOK_MAX_MS);
+                    let next_ms = now_ms + gap;
+                    self.pulls.set_phase(&vehicle, Phase::Woken { since_ms, next_ms, step: step + 1 });
+                }
+                Some(Ok(()))
+            }
+        }
+    }
+
+    /// A pull's `vehicle_data` of car `i` (it is online).
+    async fn pull_read(&mut self, i: usize, vehicle: &str, now_ms: u64) -> Result<(), u64> {
+        self.count(now_ms);
+        match self.data(i, now_ms).await {
+            Ok(()) => {
+                self.pulls.finish(vehicle, self.read_outcome(i, now_ms));
+                Ok(())
+            }
+            Err(t) => {
+                // a 401 refreshes the token first: the pull goes on after it
+                if !self.force_refresh {
+                    self.pulls.finish(vehicle, self.failed_outcome(now_ms));
+                }
+                Err(t)
+            }
+        }
+    }
+
+    /// "Wake and read": the wake-up of car `i` (asleep or offline), once.
+    async fn pull_wake(&mut self, i: usize, vehicle: &str, now_ms: u64) -> Result<(), u64> {
+        let Some(access) = self.creds.access.clone() else { return Err(now_ms + NEXT_MS) };
+        let id = self.cars[i].tesla_id.clone();
+        let car = self.cars[i].car;
+        self.count(now_ms);
+        let answer = self.tesla.wake_up(&access, &id).await;
+        self.drain_streams();
+        match answer {
+            Ok(state) => {
+                let entry = model::feed::Entry::new(now_ms, "wake_up").status(Some(200)).car(car);
+                self.feed(entry.field("state", state.word()));
+                tracing::info!(account = %self.id, vehicle = %vehicle, "an admin woke a Tesla car");
+                self.unauthorized_once = false;
+                if state == CarState::Online {
+                    // awake already: read it now (the list says so at its next look too)
+                    let c = &mut self.cars[i];
+                    c.state = CarState::Online;
+                    if c.data_due().is_none() {
+                        c.mode = Mode::OnlineIdle;
+                        c.idle_since_ms = None;
+                        c.just_woke = true;
+                    }
+                    c.next_data_ms = now_ms;
+                    self.pulls.set_phase(vehicle, Phase::Read);
+                } else {
+                    let next_ms = now_ms + WAKE_LOOK_FIRST_MS;
+                    self.pulls.set_phase(vehicle, Phase::Woken { since_ms: now_ms, next_ms, step: 1 });
+                }
+                Ok(())
+            }
+            Err(e) => {
+                self.feed(api_entry(now_ms, "wake_up", &e).car(car));
+                let t = self.api_error(&e, now_ms);
+                if !self.force_refresh {
+                    self.pulls.finish(vehicle, self.failed_outcome(now_ms));
+                }
+                Err(t)
+            }
+        }
     }
 
     /// The connection's ring of what came in ([`model::feed`]): one item per request to Tesla. Never a token.

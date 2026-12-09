@@ -377,7 +377,7 @@ function logsView(ctx, car, { key: wantKey = null } = {}, signal) {
   // the line over everything: how many, how big, kept as recorded
   // the sentence is there from the start, the count joins it when read: the panel keeps its height as it loads
   const headCount = h('span', { class: 'cd-lede-n' }, '\u00a0');
-  const headLine = h('p', { class: 'cd-lede' }, headCount, 'Kept exactly as recorded: a log is checked (its signature, hash and chain) and never changed; a download is the file as the CAN Bridge sent it.');
+  const headLine = h('p', { class: 'cd-lede' }, headCount, 'Kept exactly as recorded: a log is checked (its signature, hash and chain) and never changed; a download is the file as the CAN Bridge sent it. There is no Pull now here: the CAN Bridge sends its stream live, so the car\'s Now page is already as fresh as it gets.');
   const figs = h('div', { class: 'cd-figs', role: 'list' });
   const fig = (label, tone) => { const v = h('span', { class: 'cd-fig-v' }); const s = h('span', { class: 'cd-fig-s' }); figs.append(h('div', { class: ['cd-fig', tone && `cd-fig--${tone}`], role: 'listitem' }, h('span', { class: 'cd-fig-k' }, label), v, s)); return { v, s }; };
   const fV = fig('Verified', 'live'), fF = fig('Failed', 'danger'), fU = fig('Unsigned', 'warm'), fW = fig('Waiting');

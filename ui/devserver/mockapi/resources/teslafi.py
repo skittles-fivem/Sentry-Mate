@@ -709,8 +709,36 @@ def token_refused(st, account_id, now):
               "subscription ended): its car is not read.")
 
 
+PULL_EVERY_CAR = "Only an admin who sees every car of the account can pull it: its read is of every car it reads."
+
+
+def pull(req):
+    """`POST .../pull` `{}`: TeslaFi's latest poll read now (as fresh as TeslaFi's own last poll of the car)."""
+    _only(req.json(), ())
+    a = _account(req)
+    if not all(sees_vehicle(req, c) for c in a["cars"]) and not every_car(req):
+        raise not_allowed(PULL_EVERY_CAR)
+    mode, car_state = _mode(req, a)
+    if mode == "off":
+        raise conflict("not_reading", "This TeslaFi account is not read now (it is paused, its token was refused, or "
+                                      "no car is matched).")
+    from .tesla import pull_answer
+    now = req.now
+    until = limited_until(req, a)
+    if until:
+        return pull_answer("rate_limited", now, until_ms=until, code="rate_limited",
+                           message="TeslaFi is limiting this account's requests: nothing is asked before its wait ends.")
+    if mode == "backoff":
+        return pull_answer("busy", now, until_ms=now + 2 * MIN, code="waiting",
+                           message="The account waits after an error before it asks TeslaFi again.")
+    # TeslaFi polls the made-up car about every minute while it is awake, every 10 minutes asleep
+    step = MIN if mode != "asleep" else 10 * MIN
+    return pull_answer("read", now, car_state=car_state, data_ms=now - now % step, code="new_poll")
+
+
 def register(router):
     admin_all = ("GET", "POST", "PUT", "PATCH", "DELETE")
+    router.add("/api/v1/integrations/teslafi/accounts/{teslafi_account}/pull", POST=pull, admin=admin_all)
     router.add("/api/v1/integrations/teslafi", GET=overview, PATCH=patch_overview, admin=admin_all)
     router.add("/api/v1/integrations/teslafi/accounts", GET=list_accounts, POST=add_account, admin=admin_all)
     router.add("/api/v1/integrations/teslafi/accounts/{teslafi_account}", GET=get_account, PATCH=patch_account,

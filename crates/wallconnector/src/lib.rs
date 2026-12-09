@@ -50,6 +50,31 @@ pub const EFFICIENCY_RANGE: (f64, f64) = (0.5, 1.02);
 /// The longest name taken.
 pub const MAX_NAME: usize = 64;
 
+/// A pull within this of the last one gets that one's outcome again, nothing read (ms).
+pub const MIN_PULL_GAP_MS: u64 = 15_000;
+
+/// What an admin's "Pull now" of a connector answers ([`Service::pull`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Pulled {
+    /// `read`, `failed`, or `busy` (still under way when the wait ended: ask again to join it).
+    pub state: &'static str,
+    pub at_ms: u64,
+    /// When the vitals were read (`read`).
+    pub data_ms: Option<u64>,
+    pub code: Option<String>,
+    pub message: Option<String>,
+    /// The outcome of a pull less than [`MIN_PULL_GAP_MS`] ago, given again (nothing was read).
+    pub repeated: bool,
+    /// Still under way (`busy`).
+    pub pending: bool,
+}
+
+impl Pulled {
+    fn new(state: &'static str, at_ms: u64) -> Pulled {
+        Pulled { state, at_ms, data_ms: None, code: None, message: None, repeated: false, pending: false }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ServiceError {
     #[error("no such Wall Connector")]
@@ -62,6 +87,9 @@ pub enum ServiceError {
     HostTaken,
     #[error("there are {} Wall Connectors already", store::MAX_CONNECTORS)]
     TooMany,
+    /// A pull of a connector that is paused, or while the service does not read.
+    #[error("this Wall Connector is not read now")]
+    NotReading,
     #[error("{0}")]
     Store(StoreError),
 }
@@ -74,6 +102,7 @@ impl ServiceError {
             ServiceError::BadHost => "invalid_host",
             ServiceError::HostTaken => "host_taken",
             ServiceError::TooMany => "too_many",
+            ServiceError::NotReading => "not_reading",
             ServiceError::Store(_) => "storage",
         }
     }
@@ -351,6 +380,73 @@ impl Service {
         let mut full = open;
         full.points = points;
         full.summary_for_market(market)
+    }
+
+    /// An admin's "Pull now" of connector `id`: its vitals read now (the task's wait cut short; the same four `GET`s
+    /// as ever). A pull under way is joined; one within [`MIN_PULL_GAP_MS`] of the last gets that one's outcome
+    /// again. Waits up to `wait` for the read; after that, `busy` with `pending` (ask again to join it).
+    /// `NotReading`: the connector is paused, or the service does not read.
+    pub async fn pull(&self, id: &str, wait: std::time::Duration) -> Result<Pulled, ServiceError> {
+        let c = self.inner.store.get(id)?;
+        if c.paused || !self.running() {
+            return Err(ServiceError::NotReading);
+        }
+        let shared = lock(&self.inner.tasks)
+            .get(id)
+            .filter(|t| t.join.is_some())
+            .map(|t| t.shared.clone())
+            .ok_or(ServiceError::NotReading)?;
+        let now = now_ms();
+        let started = {
+            let mut p = lock(&shared.pull);
+            if let Some(last) = p.last.as_ref().filter(|l| now >= l.at_ms && now < l.at_ms + MIN_PULL_GAP_MS)
+                && p.started_ms.is_none()
+            {
+                let mut o = last.clone();
+                o.repeated = true;
+                return Ok(o);
+            }
+            match p.started_ms {
+                Some(t) => t,
+                None => {
+                    p.started_ms = Some(now);
+                    shared.wake.notify_one();
+                    now
+                }
+            }
+        };
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            if let Some(o) = Self::pulled(&shared, started) {
+                let mut p = lock(&shared.pull);
+                if p.started_ms == Some(started) {
+                    p.started_ms = None;
+                    p.last = Some(o.clone());
+                }
+                return Ok(o);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let mut o = Pulled::new("busy", now_ms());
+                o.pending = true;
+                return Ok(o);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    /// The outcome of the pull since `started`, once a read after it is done (the vitals, or an error).
+    fn pulled(shared: &Shared, started: u64) -> Option<Pulled> {
+        let st = lock(&shared.status);
+        if let Some(t) = st.vitals_ms.filter(|t| *t >= started) {
+            let mut o = Pulled::new("read", now_ms());
+            o.data_ms = Some(t);
+            return Some(o);
+        }
+        let e = st.last_error.as_ref().filter(|e| e.at_ms >= started)?;
+        let mut o = Pulled::new("failed", now_ms());
+        o.code = Some(e.code.clone());
+        o.message = Some(e.message.clone());
+        Some(o)
     }
 
     /// The task's own status of connector `id`: its open session as the poller goes on with it (as saved, never read

@@ -8,6 +8,7 @@
 //! | `POST /integrations/wall-connectors/test` | `{ host }`: reads `/api/1/version` once, before saving |
 //! | `GET`/`PATCH`/`DELETE /integrations/wall-connectors/{id}` | one; PATCH `{ version, name?, host?, cars?, place?, paused? }`; DELETE `{ version }` |
 //! | `GET /integrations/wall-connectors/{id}/readings` | its recent reads (a ring), for the incoming-data view |
+//! | `POST /integrations/wall-connectors/{id}/pull` | "Pull now": its vitals read now (the same `GET`s) |
 //! | `GET /integrations/wall-connectors/{id}/sessions` | its session log, newest first |
 //!
 //! All admin only, reads included (`/integrations` is in `policy::ADMIN_READS`): the answers carry the connector's
@@ -69,6 +70,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/integrations/wall-connectors/test", post(test))
         .route("/api/v1/integrations/wall-connectors/{id}", get(one).patch(patch).delete(remove))
         .route("/api/v1/integrations/wall-connectors/{id}/readings", get(readings))
+        .route("/api/v1/integrations/wall-connectors/{id}/pull", post(pull))
         .route("/api/v1/integrations/wall-connectors/{id}/sessions", get(sessions))
         .route("/api/v1/integrations/wall-connectors/{id}/sessions/{session}", get(session))
 }
@@ -89,6 +91,9 @@ fn failed(e: ServiceError) -> ApiError {
             ApiError::conflict("host_taken", "A Wall Connector at that address is added already.")
         }
         ServiceError::TooMany => ApiError::invalid("host", "There are as many Wall Connectors as can be added."),
+        ServiceError::NotReading => {
+            ApiError::conflict("not_reading", "This Wall Connector is not read now (it is paused, or reading is off).")
+        }
         ServiceError::Store(e) => ApiError::server(format!("wall connector: {e}")),
     }
 }
@@ -251,6 +256,28 @@ async fn readings(State(app): State<AppState>, Admin(v): Admin, Path(id): Path<S
         Ok(Json(json!({ "items": items, "max": wallconnector::poller::RING })))
     })
     .await
+}
+
+/// `POST .../{id}/pull` `{}`: the connector's vitals read now (the same `GET`s as ever, its wait cut short). The
+/// answer `{ state: read|failed|busy, at_ms, data_ms, code, message, repeated, pending }`: a pull under way is
+/// joined, one within 15 s of the last gives that one's outcome again (`repeated`); `pending` after 25 s (ask again).
+/// `409 not_reading` when it is paused.
+async fn pull(
+    State(app): State<AppState>,
+    Admin(v): Admin,
+    Path(id): Path<String>,
+    body: JsonBody,
+) -> ApiResult<Json<Value>> {
+    body.only(&[])?;
+    let s = svc(&app)?;
+    {
+        let (s, id, v) = (s.clone(), id.clone(), v.clone());
+        app.blocking(move |_| seen(&s, &v, &id).map(|_| ())).await?;
+    }
+    let o = s.pull(&id, super::tesla::PULL_WAIT).await.map_err(failed)?;
+    // (a read like the task's own: nothing changes)
+    v.mark_audited();
+    Ok(Json(word(&o)))
 }
 
 /// `GET .../{id}/sessions?limit=`: the session log, newest first (50 by default, 1000 at most).

@@ -695,6 +695,63 @@ def put_cars(req):
             "version": a["version"]}
 
 
+# ------------------------------------------------------------------ "Pull now"
+
+
+def pull_answer(state, now, **more):
+    """A pull's outcome, every field there (as the real server writes it)."""
+    out = {"state": state, "at_ms": now, "car_state": None, "data_ms": None, "until_ms": None, "code": None,
+           "message": None, "repeated": False, "pending": False}
+    out.update(more)
+    return out
+
+
+def pull(req):
+    """`POST .../pull` `{ car?, wake? }`: the made-up car read now (or woken first), as the real server answers."""
+    body = req.json()
+    _only(body, ("car", "wake"))
+    wake = body.get("wake", False)
+    if not isinstance(wake, bool):
+        raise bad_input({"wake": "Must be true or false."})
+    car = _str(body, "car")
+    if car is not None and not re.fullmatch(r"c\d+", car):
+        raise invalid({"car": "Must be a car id (c7)."})
+    a = _account(req)
+    seen = [c for c in a["cars"] if c["match"] not in (None, "new", "leave_out") and req.store.sees(req.account, c["match"])]
+    if car is not None:
+        c = next((c for c in seen if c["match"] == car), None)
+        if c is None:
+            raise invalid({"car": "No such car on this account."})
+    elif len(seen) == 1:
+        c = seen[0]
+    elif not seen:
+        raise conflict("not_reading", "No car of this account is matched to a car here: nothing is read.")
+    else:
+        raise invalid({"car": "Required: this account reads more than one car."})
+    if a["paused"] or a["state"] == "sign_in_needed":
+        raise conflict("not_reading", "This car is not read now (the account is paused, needs a new sign-in, or the "
+                                      "car is not matched).")
+    now = req.now
+    until = limited_until(req, a)
+    if until:
+        if not every_car(req):
+            return pull_answer("rate_limited", now, car=c["match"], wake=wake, code="not_read",
+                               message="The car could not be read now: try again later.")
+        return pull_answer("rate_limited", now, car=c["match"], wake=wake, until_ms=until, code="rate_limited",
+                           message="Tesla is limiting this account's requests: nothing is asked before its wait ends.")
+    _, state = _mode(req, a, c)
+    if state == "online":
+        return pull_answer("read", now, car=c["match"], wake=wake, car_state="online", data_ms=now)
+    if not wake:
+        return pull_answer("asleep", now, car=c["match"], wake=False, car_state=state, code="asleep",
+                           message="The car is asleep or offline: it was not woken.")
+    req.store.record(req.account, "tesla-car-woken", f"tesla:{a['id']}:{c['vehicle']}",
+                     f"Asked to wake Tesla car {c['display_name'] or c['vehicle']} of the Tesla account {a['label']} "
+                     "and read it.", car=c["match"])
+    # (the made-up car wakes at once)
+    return pull_answer("read", now, car=c["match"], wake=True, car_state="online", data_ms=now)
+
+
 # ------------------------------------------------------------------ for other resources
 
 
@@ -765,5 +822,6 @@ def register(router):
                DELETE=delete_account, admin=admin_all)
     router.add("/api/v1/integrations/tesla/accounts/{tesla_account}/cars", GET=get_cars, PUT=put_cars,
                admin=admin_all)
+    router.add("/api/v1/integrations/tesla/accounts/{tesla_account}/pull", POST=pull, admin=admin_all)
     router.add("/api/v1/integrations/tesla/status", GET=status, admin=admin_all)
 

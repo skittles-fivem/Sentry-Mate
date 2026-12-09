@@ -97,6 +97,7 @@
   {"code":"tesla-account-removed","group":"integrations","item":"tesla"},
   {"code":"tesla-account-resumed","group":"integrations","item":"tesla"},
   {"code":"tesla-car-matched","group":"integrations","item":"tesla"},
+  {"code":"tesla-car-woken","group":"integrations","item":"tesla"},
   {"code":"tesla-invoices-changed","group":"integrations","item":"settings"},
   {"code":"tesla-poll-changed","group":"integrations","item":"settings"},
   {"code":"tesla-rate-limited","group":"integrations","item":"tesla"},

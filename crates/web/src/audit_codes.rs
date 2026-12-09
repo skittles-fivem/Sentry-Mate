@@ -149,6 +149,7 @@ pub const CODES: &[Code] = &[
     c("tesla-account-removed", INT, Some("tesla"), "Removed a Tesla account"),
     c("tesla-account-resumed", INT, Some("tesla"), "Resumed a Tesla account"),
     c("tesla-car-matched", INT, Some("tesla"), "Matched a Tesla car"),
+    c("tesla-car-woken", INT, Some("tesla"), "Woke a Tesla car to read it"),
     c("tesla-invoices-changed", INT, Some("settings"), "Turned Supercharger invoices from Tesla on or off"),
     c("tesla-poll-changed", INT, Some("settings"), "Changed how often Tesla is asked"),
     c("tesla-rate-limited", INT, Some("tesla"), "Tesla started limiting requests"),
