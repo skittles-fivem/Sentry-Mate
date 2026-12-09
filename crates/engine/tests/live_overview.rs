@@ -299,8 +299,7 @@ fn a_newer_api_value_wins_over_the_streams_at_its_next_now_and_a_newer_frame_tak
         };
         let limit_of = |n: &engine::query::now::NowView| n.charge.limit_pct.map(|l| (l.value, l.origin));
         // (the newest Now of the live values alone sent after `from` ms)
-        let next_push =
-            |from: u128| values.lock().unwrap().iter().filter(|n| n.1 && n.0 > from).next_back().map(|n| n.2.clone());
+        let next_push = |from: u128| values.lock().unwrap().iter().rfind(|n| n.1 && n.0 > from).map(|n| n.2.clone());
         let mut pushed = None;
         while pushed.is_none() {
             send(now_ms() - lag);
