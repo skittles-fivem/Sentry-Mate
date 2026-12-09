@@ -1194,7 +1194,8 @@ async fn redate(
 // ---------------------------------------------------------------- "Pull now"
 
 /// Why an admin of some cars may not pull a TeslaFi account.
-const PULL_EVERY_CAR: &str = "Only an admin who sees every car of the account can pull it: its read is of every car it reads.";
+const PULL_EVERY_CAR: &str =
+    "Only an admin who sees every car of the account can pull it: its read is of every car it reads.";
 
 /// `POST /integrations/teslafi/accounts/{account}/pull` `{}`: TeslaFi's latest poll read now, still never within
 /// 10 s of the account's last request nor during TeslaFi's wait. Never a wake: the data is only as fresh as

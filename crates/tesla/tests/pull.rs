@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tesla::stream::{StreamHandle, Streamer};
 use tesla::{
-    Account, AccountCar, AccountState, ApiError, AuthError, CarState, Credentials, FullVin, Match, Poller,
-    PullOutcome, PullState, Secret, Store, Tesla, Ticket, Tokens, Vehicle,
+    Account, AccountCar, AccountState, ApiError, AuthError, CarState, Credentials, FullVin, Match, Poller, PullOutcome,
+    PullState, Secret, Store, Tesla, Ticket, Tokens, Vehicle,
 };
 use tokio::sync::oneshot;
 

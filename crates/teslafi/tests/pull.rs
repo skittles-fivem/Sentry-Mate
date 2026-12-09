@@ -9,9 +9,9 @@ use common::{MemSink, TOKEN, VIN, vault};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use tesla::{PullOutcome, PullState, Ticket};
 use teslafi::api::Poll;
 use teslafi::{Account, AccountState, Cadence, Feed, FeedError, Match, Poller, Read, Secret, Store};
-use tesla::{PullOutcome, PullState, Ticket};
 use tokio::sync::oneshot;
 
 const NOW: u64 = 1_800_000_000_000;
