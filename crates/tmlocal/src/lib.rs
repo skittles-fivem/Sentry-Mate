@@ -578,6 +578,9 @@ pub struct Options {
     /// Connected and nothing from the broker this long: it has gone quiet ([`Trouble::Quiet`]). TeslaMate sends
     /// little while its cars sleep, so this is long.
     pub quiet_after_ms: u64,
+    /// The wait between two database catch-ups instead of the saved `interval_s` (tests: a short one). `None`: the
+    /// saved interval (at least a minute).
+    pub catchup_every: Option<Duration>,
 }
 
 /// [`Options::quiet_after_ms`] by default: a day.
@@ -592,6 +595,7 @@ impl Default for Options {
             state_fresh_ms: 3_600_000,
             test_listen: Duration::from_secs(3),
             quiet_after_ms: QUIET_AFTER_MS,
+            catchup_every: None,
         }
     }
 }
@@ -618,12 +622,21 @@ struct Inner<S: Sink> {
     store: Store,
     sink: Arc<S>,
     opts: Options,
+    /// The connection tasks of the current run. Held for the whole of a start or a stop, so a start that read the
+    /// settings before a removal, a pause or a change never adds its tasks after that change's stop.
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     status: Arc<Mutex<Status>>,
     /// Cuts the database catch-up's wait short (an admin's "Pull now").
     catchup: Arc<tokio::sync::Notify>,
     /// Whether the database catch-up task runs.
     db_task: std::sync::atomic::AtomicBool,
+    /// Moved on by every start and stop: a catch-up loop of an earlier run sees it moved and ends at once, without
+    /// trying again or writing the status of the run after it.
+    run: Arc<std::sync::atomic::AtomicU64>,
+    /// Set by [`Service::retire`] (under the tasks' lock): a start from then on starts nothing. A server that stops or
+    /// restarts retires the service it let go of, so a change admitted before that (a save, a resume) never starts
+    /// readers nothing holds any more.
+    retired: std::sync::atomic::AtomicBool,
 }
 
 /// The local TeslaMate input of one server.
@@ -660,6 +673,8 @@ impl<S: Sink> Service<S> {
                 status: Arc::new(Mutex::new(Status::default())),
                 catchup: Arc::new(tokio::sync::Notify::new()),
                 db_task: std::sync::atomic::AtomicBool::new(false),
+                run: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                retired: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -744,7 +759,13 @@ impl<S: Sink> Service<S> {
 
     /// Starts reading (call inside the server's runtime). Not added, or paused: nothing connects.
     pub fn start(&self) {
-        self.stop();
+        // (the whole start under the tasks' lock: a removal, pause or change that lands meanwhile stops what this
+        // start adds, or this start reads the settings it left)
+        let mut tasks = lock(&self.inner.tasks);
+        self.halt(&mut tasks);
+        if self.inner.retired.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let Some(c) = self.config() else {
             *lock(&self.inner.status) = Status::default();
             return;
@@ -766,7 +787,6 @@ impl<S: Sink> Service<S> {
             tracing::warn!("local TeslaMate: not started (no runtime)");
             return;
         };
-        let mut tasks = lock(&self.inner.tasks);
         let password = self.inner.store.mqtt_password().ok().flatten();
         let broker = mqtt::Broker::new(&c.mqtt, password);
         tracing::info!(broker = %broker.address(), tls = broker.tls, "local TeslaMate: reading its MQTT broker");
@@ -785,15 +805,40 @@ impl<S: Sink> Service<S> {
         };
         tasks.push(rt.spawn(mqtt::run(broker, self.inner.opts.connect_timeout, self.inner.opts.backoff, live)));
         if c.database.enabled {
+            let mine = self.inner.run.load(std::sync::atomic::Ordering::Acquire);
+            let run = Run { now: self.inner.run.clone(), mine };
             let (store, sink, status) = (self.inner.store.clone(), self.inner.sink.clone(), self.inner.status.clone());
-            tasks.push(rt.spawn(db_loop(store, sink, status, self.inner.catchup.clone())));
+            let every = self.inner.opts.catchup_every;
+            tasks.push(rt.spawn(db_loop(store, sink, status, self.inner.catchup.clone(), run, every)));
             self.inner.db_task.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
-    /// Stops reading at once (shutdown, a change of settings, before a move switches servers).
+    /// Stops reading at once (shutdown, a change of settings, before a move switches servers): no catch-up is tried
+    /// again until the next start.
     pub fn stop(&self) {
-        for t in lock(&self.inner.tasks).drain(..) {
+        let mut tasks = lock(&self.inner.tasks);
+        self.halt(&mut tasks);
+    }
+
+    /// [`Service::stop`] for good: the server let go of this service (a stop, a restart, an import's switch), and no
+    /// start from now on starts anything (a save or a resume admitted before still saves, and reads nothing).
+    pub fn retire(&self) {
+        let mut tasks = lock(&self.inner.tasks);
+        self.inner.retired.store(true, std::sync::atomic::Ordering::Release);
+        self.halt(&mut tasks);
+    }
+
+    /// Whether [`Service::retire`] was called.
+    pub fn retired(&self) -> bool {
+        self.inner.retired.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// [`Service::stop`] under the tasks' lock: the tasks aborted, the run moved on (a catch-up loop of this run ends
+    /// at its next step even if its abort comes late), the status off.
+    fn halt(&self, tasks: &mut Vec<tokio::task::JoinHandle<()>>) {
+        self.inner.run.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        for t in tasks.drain(..) {
             t.abort();
         }
         self.inner.db_task.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -891,7 +936,13 @@ impl<S: Sink> Service<S> {
 
     /// Stops at once and deletes the sealed file (its passwords). History already stored stays.
     pub fn remove(&self) -> Result<(), ServiceError> {
-        self.inner.store.remove()?;
+        let removed = self.inner.store.remove();
+        if matches!(removed, Err(StoreError::NotFound)) {
+            // (gone already: nothing may keep reading it all the same)
+            self.stop();
+            *lock(&self.inner.status) = Status::default();
+        }
+        removed?;
         self.stop();
         *lock(&self.inner.status) = Status::default();
         model::feed::forget(FEED);
@@ -1455,20 +1506,58 @@ async fn store_dump<S: Sink>(
     Ok(counts)
 }
 
-async fn db_loop<S: Sink>(store: Store, sink: Arc<S>, status: Arc<Mutex<Status>>, pull_now: Arc<tokio::sync::Notify>) {
+/// The run a catch-up loop belongs to: it is over once [`Service::start`] or [`Service::stop`] moved `now` on.
+struct Run {
+    now: Arc<std::sync::atomic::AtomicU64>,
+    mine: u64,
+}
+
+impl Run {
+    fn current(&self) -> bool {
+        self.now.load(std::sync::atomic::Ordering::Acquire) == self.mine
+    }
+}
+
+async fn db_loop<S: Sink>(
+    store: Store,
+    sink: Arc<S>,
+    status: Arc<Mutex<Status>>,
+    pull_now: Arc<tokio::sync::Notify>,
+    run: Run,
+    every: Option<Duration>,
+) {
     // the database trouble last told to the sink
     let mut told: Told = None;
     loop {
+        // removed, paused, the catch-up turned off, or another run started: no catch-up is tried again
+        if !run.current() {
+            return;
+        }
         let Ok(c) = store.get() else { return };
         if c.paused || !c.database.enabled {
             return;
         }
-        lock(&status).database.state = DbState::Syncing;
-        let r = sync_once(&store, &sink, &status, &c).await;
-        let now = mqtt::now_ms();
-        let next = now + c.database.interval_s.max(60) * 1000;
         {
             let mut st = lock(&status);
+            if !run.current() {
+                return;
+            }
+            st.database.state = DbState::Syncing;
+        }
+        let r = sync_once(&store, &sink, &status, &c).await;
+        let now = mqtt::now_ms();
+        let every_ms = match every {
+            Some(d) => u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1),
+            None => c.database.interval_s.max(60) * 1000,
+        };
+        let next = now.saturating_add(every_ms);
+        {
+            let mut st = lock(&status);
+            // (stopped meanwhile: the status is the next run's, and nothing is said or tried again for this one.
+            // Checked under the status' lock: a stop moves the run on before it sets the status)
+            if !run.current() {
+                return;
+            }
             st.database.next_sync_ms = Some(next);
             match &r {
                 Ok(counts) => {
@@ -1725,6 +1814,228 @@ mod tests {
         assert!(!tmp.exists(), "the dump file is left");
         assert_eq!(svc.store().cursor().unwrap().cars.get(&1), Some(&1_800_000_060_000));
         assert_eq!(sink.held.load(std::sync::atomic::Ordering::SeqCst), 0, "the hold was not given back");
+    }
+
+    /// A made-up "database" on this machine that counts the connections made to it and closes each at once (every
+    /// catch-up connects once, and fails).
+    async fn counting_database() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n2 = n.clone();
+        tokio::spawn(async move {
+            while let Ok((c, _)) = l.accept().await {
+                n2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(c);
+            }
+        });
+        (port, n)
+    }
+
+    /// Waits up to 10 s for more than `than` catch-up attempts.
+    async fn attempts_above(n: &std::sync::atomic::AtomicUsize, than: usize) -> usize {
+        for _ in 0..200 {
+            let now = n.load(std::sync::atomic::Ordering::SeqCst);
+            if now > than {
+                return now;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no catch-up attempt after {than}");
+    }
+
+    /// No catch-up attempt for a while (many intervals), once whatever was under way at the change had its moment.
+    async fn no_more_attempts(n: &std::sync::atomic::AtomicUsize, why: &str) {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = n.load(std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), before, "a catch-up was tried again once {why}");
+    }
+
+    /// Removing the local TeslaMate, pausing it or turning its catch-up off stops the database catch-up at once: it
+    /// is never tried again (nothing retried every interval against a database that refuses). Adding it back,
+    /// resuming or turning it on again starts it again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removing_pausing_or_turning_off_stops_the_catch_up_for_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let opts = Options {
+            connect_timeout: Duration::from_secs(2),
+            backoff: (Duration::from_millis(200), Duration::from_secs(1)),
+            catchup_every: Some(Duration::from_millis(150)),
+            ..Options::default()
+        };
+        let svc = Service::new(&data, Arc::new(v), Arc::new(Holding::default()), opts);
+        // the broker: a port bound but never listening (refused); the database: the counting one
+        let broker = tokio::net::TcpSocket::new_v4().unwrap();
+        broker.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let broker_port = broker.local_addr().unwrap().port();
+        let (db_port, n) = counting_database().await;
+        let draft = |db_on: bool| Draft {
+            mqtt: MqttConfig { host: "127.0.0.1".into(), port: broker_port, ..MqttConfig::default() },
+            database: DbConfig { enabled: db_on, host: "127.0.0.1".into(), port: db_port, ..DbConfig::default() },
+            ..Draft::default()
+        };
+        let now = 1_800_000_000_000;
+
+        // added with the catch-up on: tried again and again (it keeps failing)
+        let c = svc.put(0, draft(true), now).unwrap();
+        let seen = attempts_above(&n, 1).await;
+        assert!(svc.running());
+
+        // removed: never tried again, nothing runs, nothing to say
+        svc.remove().unwrap();
+        assert!(!svc.running() && !svc.store().exists());
+        no_more_attempts(&n, "removed").await;
+        assert_eq!(svc.status().database, DbStatus::default());
+        assert!(svc.status().db_problem().is_none());
+
+        // added back: tried again
+        let c2 = svc.put(0, draft(true), now).unwrap();
+        assert_eq!(c2.version, c.version, "a new file starts again at version 1");
+        let seen = attempts_above(&n, seen.max(n.load(std::sync::atomic::Ordering::SeqCst))).await;
+
+        // paused: never tried again, until resumed
+        let p = svc.set_paused(c2.version, true).unwrap();
+        no_more_attempts(&n, "paused").await;
+        assert_eq!(svc.status().database.state, DbState::Paused);
+        assert!(!svc.running());
+        let r = svc.set_paused(p.version, false).unwrap();
+        let seen = attempts_above(&n, seen.max(n.load(std::sync::atomic::Ordering::SeqCst))).await;
+
+        // the catch-up turned off (MQTT still read): never tried again, until turned on
+        let off = svc.put(r.version, draft(false), now).unwrap();
+        no_more_attempts(&n, "the catch-up was turned off").await;
+        assert_eq!(svc.status().database.state, DbState::Off);
+        assert!(svc.running(), "MQTT is still read");
+        svc.put(off.version, draft(true), now).unwrap();
+        attempts_above(&n, seen.max(n.load(std::sync::atomic::Ordering::SeqCst))).await;
+
+        // a stop (shutdown) as well
+        svc.stop();
+        no_more_attempts(&n, "stopped").await;
+        // removed while stopped: still nothing
+        svc.remove().unwrap();
+        no_more_attempts(&n, "removed while stopped").await;
+    }
+
+    /// A removal whose file is gone already still stops whatever reads it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removal_of_a_file_gone_already_still_stops_the_catch_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let opts = Options { catchup_every: Some(Duration::from_millis(150)), ..Options::default() };
+        let svc = Service::new(&data, Arc::new(v), Arc::new(Holding::default()), opts);
+        let broker = tokio::net::TcpSocket::new_v4().unwrap();
+        broker.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let broker_port = broker.local_addr().unwrap().port();
+        let (db_port, n) = counting_database().await;
+        let d = Draft {
+            mqtt: MqttConfig { host: "127.0.0.1".into(), port: broker_port, ..MqttConfig::default() },
+            database: DbConfig { enabled: true, host: "127.0.0.1".into(), port: db_port, ..DbConfig::default() },
+            ..Draft::default()
+        };
+        svc.put(0, d, 1_800_000_000_000).unwrap();
+        attempts_above(&n, 1).await;
+        // the file deleted under it (not through the service), then a removal: answered as not added, and stopped
+        svc.store().remove().unwrap();
+        assert!(matches!(svc.remove(), Err(ServiceError::NotAdded)));
+        assert!(!svc.running());
+        no_more_attempts(&n, "removed").await;
+    }
+
+    type Counter = Arc<std::sync::atomic::AtomicUsize>;
+
+    /// A service with made-up hosts on this machine: the broker and the database both count the connections made to
+    /// them (each closed at once: every MQTT try and every catch-up connects once, and fails).
+    async fn counted_service() -> (tempfile::TempDir, Service<Holding>, Draft, Counter, Counter) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let opts = Options {
+            connect_timeout: Duration::from_secs(2),
+            backoff: (Duration::from_millis(100), Duration::from_millis(200)),
+            catchup_every: Some(Duration::from_millis(150)),
+            ..Options::default()
+        };
+        let svc = Service::new(&data, Arc::new(v), Arc::new(Holding::default()), opts);
+        let (broker_port, broker) = counting_database().await;
+        let (db_port, db) = counting_database().await;
+        let d = Draft {
+            mqtt: MqttConfig { host: "127.0.0.1".into(), port: broker_port, ..MqttConfig::default() },
+            database: DbConfig { enabled: true, host: "127.0.0.1".into(), port: db_port, ..DbConfig::default() },
+            ..Draft::default()
+        };
+        (dir, svc, d, broker, db)
+    }
+
+    /// A save (its start) and a removal or a stop at the same moment: whichever lands last, nothing reads once the
+    /// settings are gone (no reader left behind by a start that read them just before the removal).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_start_racing_a_removal_or_a_stop_leaves_nothing_reading() {
+        let (_dir, svc, d, broker, db) = counted_service().await;
+        let now = 1_800_000_000_000;
+        for round in 0..60 {
+            let go = Arc::new(std::sync::Barrier::new(2));
+            let (s1, g1, d1) = (svc.clone(), go.clone(), d.clone());
+            let saving = tokio::task::spawn_blocking(move || {
+                g1.wait();
+                let _ = s1.put(0, d1, now);
+            });
+            let (s2, g2) = (svc.clone(), go.clone());
+            let ending = tokio::task::spawn_blocking(move || {
+                g2.wait();
+                // (a removal mostly; a stop every third round, the file then removed once both ended)
+                if round % 3 == 2 {
+                    s2.stop();
+                } else {
+                    let _ = s2.remove();
+                }
+            });
+            saving.await.unwrap();
+            ending.await.unwrap();
+            if round % 3 == 2 {
+                assert!(!svc.running() || svc.store().exists(), "round {round}: reading with no settings");
+                let _ = svc.remove();
+            }
+            assert!(
+                svc.store().exists() || !svc.running(),
+                "round {round}: a reader still runs after the settings were removed"
+            );
+            let _ = svc.remove();
+            assert!(!svc.running(), "round {round}: a reader still runs after the removal");
+        }
+        // nothing connects any more: neither the broker nor the database is tried again
+        no_more_attempts(&db, "removed (the catch-up)").await;
+        no_more_attempts(&broker, "removed (the MQTT reader)").await;
+        assert_eq!(svc.status().database, DbStatus::default());
+    }
+
+    /// A retired service (the server let go of it: a stop, a restart, an import's switch) starts nothing again, not
+    /// for a save or a resume admitted before that lands after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retired_service_starts_nothing_again() {
+        let (_dir, svc, d, broker, db) = counted_service().await;
+        let c = svc.put(0, d.clone(), 1_800_000_000_000).unwrap();
+        attempts_above(&db, 0).await;
+        attempts_above(&broker, 0).await;
+        svc.retire();
+        assert!(svc.retired() && !svc.running());
+        // a save after the retire: saved, read by nothing
+        let c = svc.put(c.version, d, 1_800_000_000_000).unwrap();
+        assert!(!svc.running(), "a save started a retired service");
+        // a pause and a resume: the same
+        let p = svc.set_paused(c.version, true).unwrap();
+        svc.set_paused(p.version, false).unwrap();
+        svc.start();
+        assert!(!svc.running(), "a resume started a retired service");
+        no_more_attempts(&db, "retired (the catch-up)").await;
+        no_more_attempts(&broker, "retired (the MQTT reader)").await;
     }
 
     /// "Pull now": nothing added, or nothing read (its database off, nothing started), is refused; a catch-up's

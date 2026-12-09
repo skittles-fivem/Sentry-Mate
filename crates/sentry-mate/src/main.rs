@@ -1367,8 +1367,10 @@ impl Side {
         if let Some(t) = self.teslafi.take() {
             t.stop();
         }
+        // (retired, not only stopped: a save or a resume admitted before `web_writes.close()` that lands after this
+        // would otherwise start readers on a service nothing holds any more, and nothing would ever stop them)
         if let Some(t) = self.teslamate_local.take() {
-            t.stop();
+            t.retire();
         }
         if let Some(t) = self.wall_connector.take() {
             t.stop();
