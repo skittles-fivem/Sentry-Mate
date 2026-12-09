@@ -356,6 +356,18 @@ The full guide, with TrueNAS and plain Docker, the CAN Bridge app, undo and what
 the upload port, so the browser warns once about a certificate it doesn't know: compare the SHA-256 it shows with
 `fingerprint`. Open `https://<server address>:10101/`.
 
+A browser given the bare address (`192.0.2.10:10101`, as a phone's address bar takes it) tries plain `http://`
+first. The web port tells that from TLS by the connection's first byte and answers it without TLS and without the
+app: a `GET` or `HEAD` of a page gets `301 Moved Permanently` to the same address over `https://` (the host and port
+from the request's `Host`, the same path and query), so the browser goes on to the certificate warning instead of
+"cannot parse response" or `ERR_INVALID_RESPONSE`. A `Host` that is missing, doubled or not a plain name, IPv4
+address or `[IPv6]` with an optional port, any other method, and any `/api/...` path get a short `400` page that
+says to use `https://`, never a redirect. Nothing else is ever answered over plain HTTP: no page, file, cookie or
+API answer, no HSTS. The request line and headers must come within 5 s and 8 KiB, or the connection is closed with
+nothing sent, and the connection counts against the same limits per address as any other. The upload port
+(10100) does none of this: the CAN Bridge always speaks TLS there, so a plain connection gets only a TLS alert
+(which a browser shows as the error above) and is closed.
+
 - **First start**: with no account yet, the log shows a one-time setup code, and the same code is in
   `SETUP-CODE.txt` in the keys folder. Type it on the first page with the first admin's name and password. It is
   valid 24 hours; a new one is made (and logged) when it runs out while no account exists, and on every start
@@ -410,7 +422,7 @@ in until it has its own; without it, UTC.
 | Port | What | State |
 |---|---|---|
 | 10100/tcp | CAN Bridge uploads: HTTPS, TLS 1.3 and HTTP/1.1 only | done |
-| 10101/tcp | Web UI and its `/api/v1`: HTTPS, TLS 1.3 and HTTP/1.1 only | done |
+| 10101/tcp | Web UI and its `/api/v1`: HTTPS, TLS 1.3 (HTTP/2 or HTTP/1.1); a plain `http://` request gets only a redirect to `https://` or a `400` page | done |
 
 Firewalls, another host port and uploads from away from home: [Ports and firewalls](install.md#ports-and-firewalls).
 

@@ -18,6 +18,7 @@ This is the `/api/v1` the pages in [`parity/ui-parity.md`](parity/ui-parity.md) 
 - **Old `source` word (deprecated, kept for one release):** rows still carry `source`: `can` when SMO is among `sources`, `teslamate` for an imported row, `tesla_api` for a row from the Tesla API alone (a new word). `/overlaps` keeps `shown: "can" | "teslamate"` and the `can` and `teslamate` counts beside the new fields. The packs read these today; they should move to `sources`, `shown_source`, `live` and `imported`. A later release drops them.
 - **`source=` filter** on lists, series and totals: `smo`, `tesla_api`, `teslafi_api`, `teslamate_local`, `import` (any site), `import:teslamate`, `import:teslafi`, or `all` (the default). The one-word `source` of an imported row is its site (`teslamate`, `teslafi`). The old words still work: `can` is `smo`, `teslamate` is `import:teslamate`. A row matches `smo`, `tesla_api`, `teslafi_api` or `teslamate_local` when that input is among its `sources`.
 - **Null means unknown.** A missing value is `null`, never `0`. Live values carry their own `at_ms`.
+- **HTTPS only.** The API answers over TLS only. A plain `http://` request on the web port never reaches it: `/api/...` gets a fixed `400` text page (no JSON, no redirect), and only a page's `GET` or `HEAD` is redirected (`301`) to `https://` ([commands.md](commands.md#the-web-ui)).
 - **CSV:** every list resource also answers `Accept: text/csv` or `?format=csv` with the same filters.
 
 ## Sign-in, accounts and preferences

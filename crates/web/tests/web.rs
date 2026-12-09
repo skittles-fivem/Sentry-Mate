@@ -866,3 +866,134 @@ async fn the_same_preferences_change_again_and_again_is_one_audit_entry() {
     watch.patch("/api/v1/me/preferences", json!({ "units": { "distance": "mi" } })).await;
     assert_eq!(count(&admin.get("/api/v1/audit?limit=500").await.json()), before + 3);
 }
+
+/// What the web port answers a plain `http://` connection that sends `sent` (and keeps its side open), and how long
+/// it took to close.
+async fn plain(addr: std::net::SocketAddr, sent: &[u8]) -> (String, std::time::Duration) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let started = std::time::Instant::now();
+    tcp.write_all(sent).await.unwrap();
+    let mut out = Vec::new();
+    let read = tokio::time::timeout(std::time::Duration::from_secs(10), tcp.read_to_end(&mut out)).await;
+    assert!(read.is_ok(), "the server closed the connection");
+    (String::from_utf8_lossy(&out).into_owned(), started.elapsed())
+}
+
+fn location_of(answer: &str) -> Option<&str> {
+    answer.lines().find_map(|l| l.strip_prefix("Location: "))
+}
+
+/// A browser given a bare address tries `http://` first: the web port answers with a redirect to `https://` (the
+/// address it was asked for, port and path kept) instead of TLS bytes the browser can't read, and never anything of
+/// the app.
+#[tokio::test]
+async fn plain_http_is_sent_to_https_and_gets_nothing_else() {
+    let s = server().await;
+    let get = |host: &str, path: &str| format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: test\r\n\r\n");
+    for (host, path, want) in [
+        ("192.0.2.10:10101", "/", "https://192.0.2.10:10101/"),
+        ("192.0.2.10:10200", "/drives?car=1&from=2024-01-01", "https://192.0.2.10:10200/drives?car=1&from=2024-01-01"),
+        ("[2001:db8::10]:10101", "/settings", "https://[2001:db8::10]:10101/settings"),
+        ("[2001:db8::10]", "/", "https://[2001:db8::10]/"),
+        ("sentry.example.org:10101", "/a\"<b>", "https://sentry.example.org:10101/"),
+    ] {
+        let (t, _) = plain(s.addr, get(host, path).as_bytes()).await;
+        assert!(t.starts_with("HTTP/1.1 301 "), "{host} {path}: {t}");
+        assert_eq!(location_of(&t), Some(want), "{t}");
+        let lower = t.to_ascii_lowercase();
+        assert!(lower.contains("connection: close\r\n"), "{t}");
+        assert!(!lower.contains("set-cookie") && !lower.contains("strict-transport-security"), "{t}");
+    }
+    // a Host that is odd or missing: the fixed page, nothing of it written back
+    for head in [
+        "GET / HTTP/1.1\r\nHost: evil.example\r\nHost: 192.0.2.10\r\n\r\n".to_string(),
+        "GET / HTTP/1.1\r\n\r\n".to_string(),
+        get("evil.example:10101\rLocation: https://evil.example/", "/"),
+        get("evil.example/x", "/"),
+        get("[evil]", "/"),
+    ] {
+        let (t, _) = plain(s.addr, head.as_bytes()).await;
+        assert!(t.starts_with("HTTP/1.1 400 "), "{head:?}: {t}");
+        assert!(t.contains("https://") && !t.contains("evil") && location_of(&t).is_none(), "{t}");
+    }
+    // the API, and any other method: the fixed page too, never a redirect or an answer of the app
+    for head in [
+        get("192.0.2.10:10101", "/api/v1/setup"),
+        get("192.0.2.10:10101", "/api/v1/me"),
+        "POST /api/v1/session HTTP/1.1\r\nHost: 192.0.2.10:10101\r\nContent-Length: 2\r\n\r\n{}".to_string(),
+        "POST / HTTP/1.1\r\nHost: 192.0.2.10:10101\r\n\r\n".to_string(),
+    ] {
+        let (t, _) = plain(s.addr, head.as_bytes()).await;
+        assert!(t.starts_with("HTTP/1.1 400 "), "{head:?}: {t}");
+        assert!(!t.contains("needs_setup") && !t.contains('{') && location_of(&t).is_none(), "{t}");
+    }
+    // not HTTP, not TLS: closed with nothing sent
+    for sent in [&b"\x00\x01\x02"[..], b"hello\r\n\r\n", b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"] {
+        assert_eq!(plain(s.addr, sent).await.0, "", "{sent:?}");
+    }
+    // TLS on the same port as always
+    let r = s.client().get("/api/v1/setup").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+}
+
+/// A plain request that never ends its headers, or sends too many, is closed with nothing sent: within
+/// `PLAIN_TIMEOUT` however slowly it comes, and while it waits it holds one of the address's connections like any.
+#[tokio::test]
+async fn a_slow_or_big_plain_request_is_closed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let s = server().await;
+    // more than 8 KiB of headers: closed at once
+    let mut big = b"GET / HTTP/1.1\r\nHost: 192.0.2.10:10101\r\n".to_vec();
+    while big.len() <= web::plain::MAX_HEAD {
+        big.extend_from_slice(b"X-Filler: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n");
+    }
+    let (t, took) = plain(s.addr, &big).await;
+    assert_eq!(t, "");
+    assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+    // headers that never end: closed after PLAIN_TIMEOUT, even with a byte now and then
+    let mut slow = Vec::new();
+    for _ in 0..web::server::MAX_PER_ADDRESS {
+        let mut tcp = tokio::net::TcpStream::connect(s.addr).await.unwrap();
+        tcp.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        slow.push(tcp);
+    }
+    let started = std::time::Instant::now();
+    // they fill the address's connections: a TLS client from it is refused meanwhile
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let tcp = tokio::net::TcpStream::connect(s.addr).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let refused = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio_rustls::TlsConnector::from(s.tls.clone()).connect(name, tcp),
+    )
+    .await;
+    assert!(matches!(refused, Ok(Err(_))), "a connection beyond the address's limit is closed");
+    let mut readers = Vec::new();
+    let mut writers = Vec::new();
+    for c in slow {
+        let (r, w) = c.into_split();
+        readers.push(r);
+        writers.push(w);
+    }
+    let trickle = tokio::spawn(async move {
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            for w in &mut writers {
+                let _ = w.write_all(b"X").await;
+            }
+        }
+    });
+    for mut r in readers {
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), r.read_to_end(&mut out)).await;
+        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+    }
+    let took = started.elapsed();
+    trickle.abort();
+    assert!(took > std::time::Duration::from_secs(4) && took < std::time::Duration::from_secs(8), "{took:?}");
+    // and the slots are free again
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let r = s.client().get("/api/v1/setup").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+}

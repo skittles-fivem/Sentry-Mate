@@ -966,7 +966,7 @@ app, change the line marked `CHANGE` to the new path, and *Save*. Check
 | Port | What | |
 | --- | --- | --- |
 | 10100/tcp | CAN Bridge uploads, HTTPS, TLS 1.3 only | Published: the Screenmate connects to it. |
-| 10101/tcp | The web UI, HTTPS, TLS 1.3 only, the same certificate | Published: open it in a browser. |
+| 10101/tcp | The web UI, HTTPS, TLS 1.3 only, the same certificate (a plain `http://` address is sent on to `https://`) | Published: open it in a browser. |
 
 - Outgoing: none unless you turn one on. With a Tesla account, HTTPS (443)
   to Tesla's hosts ([Add a Tesla account](#add-a-tesla-account)); with
