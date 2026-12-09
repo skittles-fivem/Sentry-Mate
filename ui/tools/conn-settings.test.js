@@ -1,8 +1,10 @@
 // Settings: Integrations, a connection's own page (?conn=<id>) for an admin who sees every car, in Chromium on the dev
-// API server (Instrument): its status with what to do and a fix button, its settings with Test and Save, its cars, and a
-// folds, Remove at the bottom and a closed Activity that reads no feed, log or broker log until it is opened, in that
-// order, with Clear counters inside it. Save asks the admin's password (the MQTT broker's Save asks none); with TLS
-// off the TeslaMate form offers "Allow unencrypted" and its warning; Pause and Remove are there, Remove apart; the saved
+// API server (Instrument): its status with what to do and a fix button, its settings (led by their row of actions, Pause
+// and a danger Remove in it) with Test and Save, its cars, the folds and a closed Activity that reads no feed, log or
+// broker log until it is opened, in that order, with Clear counters inside it. Save asks the admin's password (the MQTT
+// broker's Save asks none); with TLS off the TeslaMate form offers "Allow unencrypted" and its warning; Pause and
+// Remove are in the row of actions, Remove apart from the form; the list of connections (the Overview's rows and All
+// settings') offers Remove on what can be removed, with the same confirm, and removes without opening the page; the saved
 // password goes only by its own button, outside the form and never a tick (a Save sends no `password: null`, not even
 // for the database part folded away). Each fix button goes to its field or presses its control. A phone has no
 // sideways scroll; an admin of some cars is offered no change and keeps the read-only sections with their row of links;
@@ -87,8 +89,13 @@ test('a connection\'s own page: status, its settings, its cars, then a closed Ac
       assert.ok(at('cd-status') === 1 && at('cd-config') === 2, `${id}: the status, then its settings: ${o}`);
       if (at('cd-cars') >= 0) assert.equal(at('cd-cars'), 3, `${id}: its cars right after its settings: ${o}`);
       assert.equal(o[o.length - 1], 'cd-activity', `${id}: Activity last: ${o}`);
-      // Remove at the bottom of what can be changed: past the cars and the folds, right over Activity
-      if (id !== 'mqtt') assert.equal(at('cd-remove'), o.length - 2, `${id}: Remove at the bottom, under the cars and the folds: ${o}`);
+      // Remove is no strip at the bottom any more: it is a danger button in the settings' row of actions, seen at once
+      assert.equal(at('cd-remove'), -1, `${id}: no Remove strip at the bottom: ${o}`);
+      if (id !== 'mqtt') {
+        const rm = page.locator('#si-conn .cd-config .cd-actions button.btn--danger:has-text("Remove")');
+        assert.equal(await rm.count(), 1, `${id}: one Remove, in the row of actions`);
+        assert.ok(await rm.isVisible(), `${id}: Remove is seen without scrolling down to it`);
+      }
       assert.equal(await page.$eval('.cd-activity', (d) => d.open), false, `${id}: Activity starts closed`);
       assert.deepEqual(feeds, [], `${id}: no feed, log or broker log read while Activity is closed`);
       // the state is said once, in the Status card; Clear counters is in Activity, not over the status
@@ -108,7 +115,7 @@ test('a connection\'s own page: status, its settings, its cars, then a closed Ac
       await page.close();
     }
 
-    // the local TeslaMate: TLS, Test, Save asks the password, Pause and Remove (apart)
+    // the local TeslaMate: TLS, Test, Save asks the password, Pause and Remove (in the row of actions, apart from the form)
     {
       const { page, errors: e } = await open(every, `${server.origin}/settings/integrations?conn=teslamate_mqtt`, '#si-conn #teslamate-mqtt form');
       const mq = page.locator('#teslamate-mqtt');
@@ -128,8 +135,13 @@ test('a connection\'s own page: status, its settings, its cars, then a closed Ac
       await cancelDialog(page);
       const conn = page.locator('#si-conn');
       assert.ok(await conn.locator('.cd-actions button:has-text("Pause")').count(), 'Pause');
-      assert.ok(await conn.locator('.cd-danger button:has-text("Remove")').count(), 'Remove, in its own strip');
-      assert.equal(await conn.locator('form .cd-danger, .cd-danger form').count(), 0, 'Remove is apart from the form');
+      assert.ok(await conn.locator('.cd-actions button.btn--danger:has-text("Remove")').count(), 'Remove, beside Pause');
+      assert.equal(await conn.locator('form .cd-actions, .cd-actions form, form button:has-text("Remove the local")').count(), 0, 'Remove is apart from the form');
+      // its confirm says the history stays, and asks the password; Cancel removes nothing
+      await conn.locator('.cd-actions button:has-text("Remove")').click();
+      await page.locator('dialog[open] input[type="password"]').waitFor({ timeout: 5000 });
+      assert.match(await page.locator('dialog[open]').innerText(), /history already stored from it stays/, 'the confirm says the history stays');
+      await cancelDialog(page);
       errors.push(...e);
       await page.close();
     }
@@ -334,8 +346,10 @@ test('an admin of some cars is offered no change of a connection, and a trouble 
     for (const q of ['conn=teslamate_mqtt', 'conn=mqtt', 'tab=details']) {
       const { page, errors } = await open(some, `${server.origin}/settings/integrations?${q}`, null);
       await page.waitForTimeout(800);
-      assert.equal(await page.$('#si-conn .cd-config form, #si-conn .tm-remove-pw, #si-conn .cd-danger button'), null, `some cars, ${q}: no form, no removal`);
+      assert.equal(await page.$('#si-conn .cd-config form, #si-conn .tm-remove-pw, #si-conn .ta-remove, #si-conn button.btn--danger'), null, `some cars, ${q}: no form, no removal`);
       assert.equal(await page.$('#si-list'), null, `some cars, ${q}: no list of every connection's settings`);
+      // the Overview's rows offer no Remove either (the server answers 403 to an admin of some cars)
+      assert.equal(await page.$('.co-remove, .si-list-remove, [data-remove]'), null, `some cars, ${q}: no Remove on a row`);
       // no connection page of those inputs (the Overview opens none for them): the read-only sections instead
       assert.equal(await page.$eval('#si-conn', (el) => el.hidden || !el.children.length), true, `some cars, ${q}: no connection page`);
       if (q === 'tab=details') {
@@ -390,8 +404,8 @@ test('old links land by the connections as they are now: after one is added or r
       const list = await (await every.request.get(`${base}/integrations/tesla/accounts`, { headers: H })).json();
       assert.equal(list.items.length, 1, 'one Tesla account to start with');
       const id = list.items[0].id;
-      const { page, errors: e } = await open(every, `${server.origin}/settings/integrations?conn=tesla:${id}`, '#si-conn .cd-remove button');
-      await page.locator('#si-conn .cd-remove button:has-text("Remove")').click();
+      const { page, errors: e } = await open(every, `${server.origin}/settings/integrations?conn=tesla:${id}`, '#si-conn .cd-actions .ta-remove');
+      await page.locator('#si-conn .cd-actions button.ta-remove:has-text("Remove")').click();
       await passwordIn(page).fill(PW);
       await page.locator('dialog[open] button[type="submit"]').click();
       await page.locator('dialog[open]').waitFor({ state: 'detached', timeout: 15000 });
@@ -483,6 +497,88 @@ test('an account added elsewhere: its live event is not undone by a kept read, a
     assert.equal(await page.locator('#si-conn .cd-gone:not([hidden])').count(), 0, 'not the "not here any more" page');
     assert.deepEqual(errors, [], 'added elsewhere, then #teslafi');
     await page.close();
+    await every.close();
+  } finally {
+    await server.stop();
+    await browser.close();
+  }
+});
+
+test('Remove on a row of the list of connections: only what can be removed, the same confirm, gone without opening it', { skip, timeout: 180000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer();
+  const base = `${server.origin}/api/v1`;
+  const passwordIn = (page) => page.locator('dialog[open] input[type="password"]');
+  try {
+    const every = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    // the Overview: Remove beside the rows of the accounts, the Wall Connectors and the local TeslaMate (its MQTT row)
+    {
+      const { page, errors: e } = await open(every, `${server.origin}/settings/integrations`, '#si-overview .co-remove');
+      const ids = await page.$$eval('#si-overview .co-remove', (bs) => bs.map((b) => b.dataset.remove));
+      for (const want of ['tesla:ta1', 'teslafi:fa1', 'teslamate_mqtt', 'wall_connector:wc1']) assert.ok(ids.includes(want), `the Overview: Remove on ${want}: ${ids}`);
+      for (const id of ids) assert.match(id, /^(tesla|teslafi|wall_connector):.+$|^teslamate_mqtt$/, `the Overview: no Remove on ${id}`);
+      // a sibling of the row's link, never inside it, and a danger button
+      assert.equal(await page.$('#si-overview a button, #si-overview a .co-remove'), null, 'no button inside a row\'s link');
+      assert.equal(await page.locator('#si-overview .co-remove:not(.btn--danger)').count(), 0, 'Remove is a danger button');
+      // the confirm: the password asked, the charges stay; Cancel keeps it, and the page stays on the Overview
+      const rm = page.locator('#si-overview .co-remove[data-remove="wall_connector:wc1"]');
+      await rm.click();
+      await passwordIn(page).waitFor({ timeout: 10000 });
+      assert.match(await page.locator('dialog[open]').innerText(), /charges already stored stay/, 'the confirm says the charges stay');
+      await cancelDialog(page);
+      assert.doesNotMatch(await page.evaluate(() => location.search), /conn=/, 'Remove opens no page');
+      assert.equal((await every.request.get(`${base}/integrations/wall-connectors/wc1`, { headers: H })).status(), 200, 'Cancel removes nothing');
+      // removed: its row goes at once, the page still the Overview
+      await rm.click();
+      await passwordIn(page).fill(PW);
+      await page.locator('dialog[open] button[type="submit"]').click();
+      await page.locator('dialog[open]').waitFor({ state: 'detached', timeout: 15000 });
+      await page.waitForFunction(() => !document.querySelector('#si-overview [data-remove="wall_connector:wc1"]'), null, { timeout: 10000 });
+      assert.equal((await every.request.get(`${base}/integrations/wall-connectors/wc1`, { headers: H })).status(), 404, 'the Wall Connector is removed');
+      assert.doesNotMatch(await page.evaluate(() => location.search), /conn=/, 'still the Overview');
+      // its read failing (or the account gone meanwhile): Remove opens no confirm but says so, never silent
+      let failed = 0;
+      const failList = async (route) => { failed++; await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'unavailable', message: 'made-up outage' } }) }); };
+      const accountsList = (u) => u.pathname === '/api/v1/integrations/tesla/accounts';
+      await page.route(accountsList, failList);
+      await page.locator('#si-overview .co-remove[data-remove="tesla:ta1"]').click();
+      await page.locator('.flash-note[data-kind="error"]').filter({ hasText: /Could not read .*try again/ }).first().waitFor({ timeout: 10000 });
+      await page.unroute(accountsList, failList);
+      assert.ok(failed > 0, 'the accounts\' read was the one that failed');
+      assert.equal(await page.$('dialog[open]'), null, 'no confirm when nothing was read');
+      assert.equal((await every.request.get(`${base}/integrations/tesla/accounts`, { headers: H })).status(), 200, 'nothing removed');
+      // read again: the same Remove now opens its confirm
+      await page.locator('#si-overview .co-remove[data-remove="tesla:ta1"]').click();
+      await passwordIn(page).waitFor({ timeout: 10000 });
+      await cancelDialog(page);
+      assert.deepEqual(e, [], 'Remove from the Overview');
+      await page.close();
+    }
+    // All settings: Remove beside a TeslaFi account's row
+    {
+      const { page, errors: e } = await open(every, `${server.origin}/settings/integrations?tab=details`, '#si-list .si-list-remove');
+      assert.equal(await page.$('#si-list a button, #si-list a .si-list-remove'), null, 'no button inside a row\'s link');
+      assert.equal(await page.locator('#si-list .si-list-remove[data-remove="mqtt"], #si-list .si-list-remove[data-remove="teslamate_db"]').count(), 0, 'no Remove on MQTT publishing or the TeslaMate database row');
+      await page.locator('#si-list .si-list-remove[data-remove="teslafi:fa1"]').click();
+      await passwordIn(page).fill(PW);
+      await page.locator('dialog[open] button[type="submit"]').click();
+      await page.locator('dialog[open]').waitFor({ state: 'detached', timeout: 15000 });
+      await page.waitForFunction(() => !document.querySelector('#si-list .si-list-row[data-conn="teslafi:fa1"]'), null, { timeout: 10000 });
+      const list = await (await every.request.get(`${base}/integrations/teslafi/accounts`, { headers: H })).json();
+      assert.ok(!list.items.some((a) => a.id === 'fa1'), 'the TeslaFi account is removed');
+      assert.match(await page.evaluate(() => location.search), /tab=details/, 'still All settings');
+      assert.deepEqual(e, [], 'Remove from All settings');
+      await page.close();
+    }
+    // a phone: the Overview with its Remove buttons has no sideways scroll
+    const phone = await browser.newContext({ ...playwright.devices['iPhone 13'] });
+    {
+      const { page, errors: e } = await open(phone, `${server.origin}/settings/integrations`, '#si-overview .co-remove');
+      assert.equal(await sideways(page), 0, 'phone, the Overview: no sideways scroll');
+      assert.deepEqual(e, [], 'phone, the Overview');
+      await page.close();
+    }
+    await phone.close();
     await every.close();
   } finally {
     await server.stop();

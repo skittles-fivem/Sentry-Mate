@@ -79,9 +79,11 @@ function carsField(cars, selected = []) {
 /**
  * The Wall Connector section. Returns { el, load() } (load reads and paints; the page awaits it before ready()).
  * With `id`: that connector's own page (?conn=wall_connector:<id>, pages/conn-detail.js), { parts: { status, settings,
- * shared, danger, activity }, load(), fix(row) }: its state and readings now; its name, address, cars and place in a
- * form of their own with Test (the address typed) and Save (the password asked), Pause; how every connector is read,
- * folded away; Remove at the bottom; its lifetime counters with what came in. The whole section (`el`) is for an admin
+ * shared, activity }, load(), fix(row), remove() }: its state and readings now; Pause, Open report and Remove
+ * in its row of actions; its name, address, cars and place in a form of their own with Test (the address typed) and
+ * Save (the password asked); how every connector is read, folded away; its lifetime counters with what came in.
+ * remove() (once loaded) asks the same confirm as its Remove button, for the row of the list of connections: true once
+ * removed. The whole section (`el`) is for an admin
  * of some cars and a non-admin only, so it has no control that changes a connector. With `add`: the page to add one
  * (?add=wall_connector), `onAdded(id)` once one is added. `onGone` is called after a Remove.
  */
@@ -89,7 +91,7 @@ export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = f
   const admin = ctx.admin;
   // an admin of some cars reads only the connectors of their own cars, and changes none (a connector may charge any car)
   const every = admin && ctx.me?.cars === 'all';
-  const parts = scope || add ? { status: h('div', { class: 'cd-part' }), settings: h('div', { class: 'cd-part' }), shared: h('div', { class: 'cd-part' }), danger: h('div', { class: 'cd-part' }), activity: h('div', { class: 'cd-part' }) } : null;
+  const parts = scope || add ? { status: h('div', { class: 'cd-part' }), settings: h('div', { class: 'cd-part' }), shared: h('div', { class: 'cd-part' }), activity: h('div', { class: 'cd-part' }) } : null;
   let gone = false;
   const lockNote = () => h('p', { class: 'note' }, icon('lock', 'ico--sm'), ' Only an admin who sees every car can add, change or remove a Wall Connector.');
   const body = h('div', { class: 'ta-body' });
@@ -150,23 +152,23 @@ export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = f
     if (add) {
       replace(parts.status, h('p', { class: 'note' }, items.length ? `${num(items.length)} Wall ${items.length === 1 ? 'Connector is' : 'Connectors are'} added already: each has its own page in the Overview.` : 'No Wall Connector is added yet: the server makes no connection.'));
       replace(parts.settings, every ? addPanel(items) : h('div', { class: 'panel panel-pad' }, lockNote()));
-      replace(parts.danger); replace(parts.activity);
+      replace(parts.activity);
       return;
     }
     const c = items.find((x) => x.id === scope);
     gone = !c;
     if (!c) {
       replace(parts.status, note(icon('info', 'ico--sm'), ' This Wall Connector is not here any more: it was removed.'));
-      replace(parts.settings); replace(parts.danger); replace(parts.activity);
+      replace(parts.settings); replace(parts.activity);
       return;
     }
     const k = controls(c);
     replace(parts.status, connectorFacts(c, { title: false }), pullPanel(c));
     replace(parts.settings, every ? [
-      h('div', { class: 'row cd-actions' }, k.pauseBtn, h('a', { class: 'btn btn--sm', href: buildUrl('wall-connector-report') }, icon('stats', 'ico--sm'), 'Open report')),
+      // Remove at the end of the row of actions, where it is seen at once (its confirm says the charges stay)
+      h('div', { class: 'row cd-actions' }, k.pauseBtn, h('a', { class: 'btn btn--sm', href: buildUrl('wall-connector-report') }, icon('stats', 'ico--sm'), 'Open report'), k.removeBtn),
       editPanel(c),
     ] : h('div', { class: 'panel panel-pad' }, lockNote()));
-    replace(parts.danger, every ? h('div', { class: 'cd-danger' }, h('p', { class: 'setting-note' }, 'Removing it stops reading at once and deletes its settings and session log here. The charges already stored stay.'), k.removeBtn) : null);
     replace(parts.activity, lifetime(c));
   }
   // "Pull now": its vitals read now (an admin who may read it; nothing while it is paused)
@@ -346,15 +348,20 @@ export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = f
     const pauseBtn = h('button', { class: 'btn btn--sm', type: 'button', onclick: patch(c.paused ? `Resume ${c.name}?` : `Pause ${c.name}?`,
       c.paused ? 'It is read again from now on.' : 'Nothing is asked of it until you resume it. The sessions already stored stay.',
       c.paused ? 'Resume' : 'Pause', () => ({ paused: !c.paused }), [], c.paused ? `${c.name} resumed.` : `${c.name} paused.`) }, icon(c.paused ? 'live' : 'moon', 'ico--sm'), c.paused ? 'Resume' : 'Pause');
-    const removeBtn = h('button', { class: 'btn btn--sm btn--ghost ta-remove', type: 'button', onclick: async () => {
+    // Remove: the one confirm (the password asked, saying the charges stay), from the button in the row of actions or
+    // from the row of the list of connections (remove(), the page not opened); true once it is removed
+    const removeIt = async () => {
       const r = await askPassword(ctx, {
         title: `Remove ${c.name}?`, danger: true, submit: 'Remove',
         intro: h('p', { class: 'note' }, 'Reading stops at once. Its settings and its session log are deleted here; the charges already stored stay, without the wall figures.'),
         run: guarded((cred) => ctx.api.send('DELETE', `${WC_BASE}/${enc(c.id)}`, withPw(cred, { version: c.version }))),
       });
-      if (await after(r, `${c.name} removed.`) && scope) onGone?.();
-    } }, icon('x', 'ico--sm'), 'Remove');
-    return { pauseBtn, removeBtn };
+      const done = await after(r, `${c.name} removed. The charges already stored stay.`);
+      if (done && scope) onGone?.();
+      return done;
+    };
+    const removeBtn = h('button', { class: 'btn btn--sm btn--danger ta-remove', type: 'button', onclick: () => removeIt() }, icon('x', 'ico--sm'), 'Remove');
+    return { pauseBtn, removeBtn, removeIt };
   }
 
   // the lifetime counters, as the connector counts them
@@ -410,5 +417,11 @@ export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = f
     ];
   }
 
-  return parts ? { parts, load, fix, gone: () => gone, titles: { shared: 'For every Wall Connector: how it is read', activity: 'Lifetime' } } : { el, load };
+  // Remove from the list of connections (only an admin who sees every car: the server answers 403 to another)
+  const remove = async () => {
+    const c = every && scope ? (ov?.items || []).find((x) => x.id === scope) : null;
+    // null: nothing to remove here (not read, or already removed): no dialog was opened
+    return c ? controls(c).removeIt() : null;
+  };
+  return parts ? { parts, load, fix, remove, gone: () => gone, titles: { shared: 'For every Wall Connector: how it is read', activity: 'Lifetime' } } : { el, load };
 }

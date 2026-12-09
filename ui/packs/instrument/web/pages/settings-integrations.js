@@ -17,8 +17,8 @@
 // Admins get two tabs: Overview (every connection the server keeps, pages/conn-overview.js; the default) and
 // All settings (?tab=details). A row of the Overview opens that connection's own page in place of the tabs
 // (pages/conn-detail.js, ?conn=<id> in the address, and ?key= for a CAN key from Data health): its status and what to
-// do about it, then its settings (with Test and Save, and Pause), its cars, folded away what is set for every
-// connection of its kind, Remove at the bottom, and its closed Activity (Clear counters, the counts and what came in,
+// do about it, then its settings (led by its row of actions: Pause and Remove, a danger button, beside them; Test and
+// Save in its form), its cars, folded away what is set for every connection of its kind, and its closed Activity (Clear counters, the counts and what came in,
 // live, read only once it is opened). Each
 // integration's settings are changed there and only there: a Tesla or TeslaFi account, the local TeslaMate (one page
 // for both of its connections), a Wall Connector, and MQTT publishing (?conn=mqtt: the broker, the cars published and
@@ -26,7 +26,10 @@
 //
 // For an admin who sees every car, All settings is a short list: each integration with its state, a link to each
 // connection's page and a way to add one (?add=tesla, ?add=teslafi, ?add=wall_connector: the add form on a page of its
-// own), then what is no connection (the API, Stream Deck, the network list, tools that work with it). Old links to a
+// own), then what is no connection (the API, Stream Deck, the network list, tools that work with it). A row of what can
+// be removed (a Tesla or TeslaFi account, a Wall Connector, the local TeslaMate once added), in this list and in the
+// Overview, has Remove beside it: the connection's own Remove and its confirm (removeFromList), its page not opened.
+// Never for an admin of some cars or a non-admin (the server answers 403), so neither list offers it to them. Old links to a
 // section (#tesla, #teslafi-<id>, #teslamate, #wall-connector, #mqtt, #si-values, ... from the server's `link` and
 // notices' `fix_link`, and other pages) land on the connection's page (resolveLink), on the list when several
 // accounts could be meant (unless it was followed from one connection's row or problem: then its page), or on ?add=
@@ -1195,14 +1198,50 @@ export async function mount(ctx) {
   const kindOf = (id) => { const s = String(id || ''); const i = s.indexOf(':'); return i < 0 ? s : s.slice(0, i); };
   // a connection removed or added: the list of connections is read again (old links land by it)
   const backFromGone = () => { staleConns(); closeConn(); };
+  // (`o`: what a section is made with besides; { onGone: null } for one made only to remove it from a list's row)
   const SETTINGS = pages ? {
-    tesla: (id) => teslaSection(ctx, { cars: carList, account: id.slice('tesla:'.length), onGone: backFromGone }),
-    teslafi: (id) => teslafiSection(ctx, { cars: carList, account: id.slice('teslafi:'.length), onGone: backFromGone }),
+    tesla: (id, o = {}) => teslaSection(ctx, { cars: carList, account: id.slice('tesla:'.length), onGone: backFromGone, ...o }),
+    teslafi: (id, o = {}) => teslafiSection(ctx, { cars: carList, account: id.slice('teslafi:'.length), onGone: backFromGone, ...o }),
     teslamate_mqtt: () => teslamateSection(ctx, { cars: carList, part: 'mqtt' }),
     teslamate_db: () => teslamateSection(ctx, { cars: carList, part: 'database' }),
-    wall_connector: (id) => wallConnectorSection(ctx, { cars: carList, id: id.slice('wall_connector:'.length), onGone: backFromGone }),
+    wall_connector: (id, o = {}) => wallConnectorSection(ctx, { cars: carList, id: id.slice('wall_connector:'.length), onGone: backFromGone, ...o }),
     mqtt: () => mqttSettings(),
   } : {};
+  // Remove straight from a row of a list of connections (the Overview's, All settings'), its page not opened: the
+  // connection's own Remove (its section's remove(): the same confirm, the password asked, the history kept), then the
+  // list read again. Only for an admin who sees every car (`pages`: the server answers 403 to anyone else), and only of
+  // what can be removed: a Tesla or TeslaFi account, a Wall Connector, the local TeslaMate once added (on its MQTT row
+  // only: its database row is the same TeslaMate). A CAN Bridge, MQTT publishing, the map tiles and the like have no
+  // Remove (a CAN Bridge's key is untied in Settings: Cars).
+  const REMOVE_KINDS = new Set(['tesla', 'teslafi', 'teslamate_mqtt', 'wall_connector']);
+  const removable = (c) => pages && !!c && REMOVE_KINDS.has(c.kind || kindOf(c.id))
+    && !((c.kind || kindOf(c.id)) === 'teslamate_mqtt' && (c.status == null || c.status_reason === 'not_added'));
+  let removing = null;
+  async function removeFromList(id, label = 'this connection') {
+    if (removing) return removing;
+    removing = (async () => {
+      const sec = SETTINGS[kindOf(id)]?.(id, { onGone: null });
+      if (!sec?.remove) return;
+      // the section is off screen: a read it fails is caught into its own (unseen) element, so it shows as nothing to remove
+      await sec.load();
+      if (!ctx.alive()) return;
+      const done = await sec.remove();
+      if (!ctx.alive()) return;
+      // null: no confirm was opened (its read failed, or another admin removed it already): said here, and the lists
+      // read again so a row already gone leaves them
+      if (done === null) flash(`Could not read ${label}: try again.`, { kind: 'error' });
+      // both lists read again now, whatever came of it: removed (the Overview's row and All settings' row go at once),
+      // nothing left to remove, or found changed meanwhile (a stale answer also returns false); a read costs little
+      staleConns(); overview?.refresh?.();
+    })().catch((e) => { if (e?.name !== 'AbortError') flash(errorWords(e).text, { kind: 'error' }); }).finally(() => { removing = null; });
+    return removing;
+  }
+  // the Remove button of a list's row: a sibling of the row's link (a button is never inside a link)
+  const removeRowButton = (c, cls) => h('button', {
+    class: ['btn btn--sm btn--danger', cls], type: 'button', dataset: { remove: c.id },
+    'aria-label': `Remove ${c.label}`, title: `Remove ${c.label}: asks your password; the history already stored stays`,
+    onclick: (e) => { e.preventDefault(); e.stopPropagation(); removeFromList(c.id, c.label); },
+  }, icon('x', 'ico--sm'), 'Remove');
   // adding one, on a page of its own (?add=<kind>): its add form, then its connection's page once it is added
   const ADD = pages ? {
     tesla: ['Add a Tesla account', (o) => teslaSection(ctx, { cars: carList, add: true, ...o })],
@@ -1232,12 +1271,14 @@ export async function mount(ctx) {
     ['si-list-mqtt', 'MQTT publishing and Home Assistant', 'share', (c) => c.kind === 'mqtt', null, null, 'Sends the cars\' values to your MQTT broker, and Home Assistant discovery. What is published is on its page.'],
   ];
   const plainClick = (e) => e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey;
-  const listRow = (c) => h('a', {
+  // a connection: its link (to its page), and beside it Remove when it can be removed
+  const listRow = (c) => h('div', { class: 'si-list-item' }, h('a', {
     class: 'si-list-row', href: buildUrl('settings-integrations', { query: { conn: c.id } }), dataset: { conn: c.id },
     onclick: (e) => { if (plainClick(e)) { e.preventDefault(); openConn(c.id); } },
   }, h('span', { class: 'co-light', 'aria-hidden': 'true', dataset: { status: c.status } }),
   h('span', { class: 'si-list-name' }, h('b', null, c.label), h('span', { class: 'faint' }, rowWords(c))),
-  icon('chev-r', 'ico--sm'));
+  icon('chev-r', 'ico--sm')),
+  removable(c) ? removeRowButton(c, 'si-list-remove') : null);
   // (a row built from its kind's own read, the overview unread, has no state)
   const rowWords = (c) => (c.status ? `${CONN_STATUS[c.status]?.[0] || c.status} · ${reasonText(c)}` : 'Its state is on its page');
   const addLink = (kind, label) => h('a', {
@@ -1249,7 +1290,7 @@ export async function mount(ctx) {
   let listShown = null;
   function paintList() {
     const rows = conns?.connections || [];
-    const shown = !conns ? '' : JSON.stringify([!!conns.fallback, conns.unread || [], rows.map((c) => [c.id, c.label, rowWords(c)])]);
+    const shown = !conns ? '' : JSON.stringify([!!conns.fallback, conns.unread || [], rows.map((c) => [c.id, c.label, rowWords(c), removable(c)])]);
     if (shown === listShown) return;
     listShown = shown;
     const unread = (pick) => (conns?.unread || []).some((kind) => pick({ kind }));
@@ -1265,7 +1306,7 @@ export async function mount(ctx) {
       })]);
   }
   const listPanel = pages ? panel({ title: 'Integrations', icon: 'settings', id: 'si-list', cls: 'si-list' },
-    h('p', { class: 'note' }, 'Each connection\'s settings are on its own page, with its state: open one to change it, test it, pause it or remove it.'), listSlot) : null;
+    h('p', { class: 'note' }, 'Each connection\'s settings are on its own page, with its state: open one to change it, test it, pause it or remove it. An old one can be removed from here too, with Remove on its row; the history it already stored stays.'), listSlot) : null;
   // the connections, read again (one read at a time, asked of the server now: never a kept or prefetched answer);
   // when the overview cannot be read, from each kind's own reads
   let connsReading = null;
@@ -1504,7 +1545,11 @@ export async function mount(ctx) {
       if (!needsRead(hash)) { go(resolveLink(hash, from)); return; }
       refreshConns().then(() => { if (ctx.alive()) go(resolveLink(hash, from)); });
     };
-    overview = connectionsOverview(ctx, { onLocal, onOpen: (id) => openConn(id), opens: viewable, onData: onOverview });
+    overview = connectionsOverview(ctx, {
+      onLocal, onOpen: (id) => openConn(id), opens: viewable, onData: onOverview,
+      // Remove on the rows of what can be removed (an admin who sees every car only)
+      removeButton: pages ? (c) => (removable(c) ? removeRowButton(c, 'co-remove') : null) : null,
+    });
     overviewPanel = h('div', { class: 'si-tabpanel', id: 'si-overview', role: 'tabpanel', 'aria-labelledby': 'si-tab-overview', tabindex: '-1' }, overview.el);
     const tabBtn = (v, label, ic) => h('button', {
       class: 'seg-btn', type: 'button', role: 'tab', id: `si-tab-${v}`, 'aria-controls': `si-${v}`,

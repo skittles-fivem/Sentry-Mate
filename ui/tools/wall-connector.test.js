@@ -188,7 +188,8 @@ for (const pack of PACKS) {
           assert.equal(sent.paused, true);
           assert.equal(sent.confirm_password, PW);
           assert.equal(typeof sent.version, 'number');
-          assert.ok(await page.locator('#si-conn .cd-danger button:has-text("Remove")').count(), 'Remove is apart, in its own strip');
+          assert.ok(await page.locator('#si-conn .cd-actions button.btn--danger:has-text("Remove")').count(), 'Remove is a danger button in the row of actions, beside Pause');
+          assert.equal(await page.locator('#si-conn form button:has-text("Remove")').count(), 0, 'Remove is apart from the form');
           await page.close();
         }
         assert.deepEqual(errors, [], `${name}: page errors`);

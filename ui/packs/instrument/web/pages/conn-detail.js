@@ -626,10 +626,11 @@ const ALWAYS = new Set(['teslamate_mqtt', 'teslamate_db', 'mqtt']);
  * destroy() }. `key`: a CAN key to start the logs on (from Data health).
  *
  * `settings`: the connection's own settings, when they are on this page (pages/settings-integrations.js makes them):
- * { parts: { status, settings, cars, ha, shared, published, danger, activity }, titles: { shared, published, activity },
+ * { parts: { status, settings, cars, ha, shared, published, activity }, titles: { shared, published, activity },
  * load(), fix(row), gone(), opens(part), activityOpened() }. The view then shows, in this order: the status (the state,
- * last contact, the last error in words and what to do about it, with its button), the settings, the cars, then folded
- * away what is set for every connection of its kind, Remove (`danger`) and, last, Activity: Clear counters, the counts
+ * last contact, the last error in words and what to do about it, with its button), the settings (which lead with their
+ * row of actions: Pause, Remove, ...), the cars, then folded away what is set for every connection of its kind and,
+ * last, Activity: Clear counters, the counts
  * and what came in (with the settings' own readings, such as a Wall Connector's lifetime or the broker log). Activity
  * is built when it is first opened (and `activityOpened()` called then), so nothing follows a feed while it is closed;
  * it starts open where there are no settings here (a CAN Bridge's logs, the map tiles) and for a link to one key's
@@ -715,8 +716,7 @@ export function connectionView(ctx, id, { key = null, onBack, settings = null })
     p.ha || null,
     fold('cd-published', settings.titles?.published || 'More', p.published, 'signals', settings.opens?.('published')),
     fold('cd-shared', settings.titles?.shared || 'For every connection of its kind', p.shared, 'settings'),
-    // Remove, at the bottom of what can be changed, past the cars and the folds (Activity, only read, is under it)
-    p.danger ? h('section', { class: 'cd-remove', 'aria-label': 'Remove' }, p.danger) : null,
+    // (Remove is in the settings' own row of actions, beside Pause, where it is seen at once)
   ] : [];
   const el = h('div', { class: ['cd-wrap', own && 'cd-wrap--own'], dataset: { kind } }, hd.el, goneNote, mainParts, activity);
   function showGone(isGone) {

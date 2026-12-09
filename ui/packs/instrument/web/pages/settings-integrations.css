@@ -300,7 +300,15 @@
 .co-headrow, .co-row { display: grid; grid-template-columns: var(--co-cols); gap: round(0.875rem, var(--e)); align-items: start; padding: round(0.6875rem, var(--e)) round(0.75rem, var(--e)); }
 .co-headrow { padding-top: 0; padding-bottom: round(0.5rem, var(--e)); font-size: max(0.6875rem, var(--fs-floor)); font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-3); border-bottom: 1px solid var(--line); }
 .co-list { display: flex; flex-direction: column; min-width: 0; }
-.co-row { color: inherit; text-decoration: none; border-bottom: 1px solid var(--line); border-radius: var(--radius-sm); }
+/* a row as listed: its link, and its Remove beside it (a column of its own, kept on every row so the columns line up) */
+.co-item { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; min-width: 0; border-bottom: 1px solid var(--line); border-radius: var(--radius-sm); }
+.co-acts:empty { display: none; }
+.co-table--acts { --co-act: round(6.5rem, var(--e)); }
+.co-table--acts .co-item { grid-template-columns: minmax(0, 1fr) var(--co-act); }
+.co-table--acts .co-acts { display: flex; justify-content: flex-end; align-items: flex-start; align-self: stretch; padding: round(0.5rem, var(--e)) round(0.75rem, var(--e)) 0 0; }
+.co-table--acts .co-row[data-status="problem"] + .co-acts { background: var(--danger-soft); }
+.co-table--acts .co-headrow { padding-right: calc(round(0.75rem, var(--e)) + var(--co-act)); }
+.co-row { color: inherit; text-decoration: none; border-radius: var(--radius-sm); }
 .co-row:hover { background: var(--glass); }
 .co-row:hover .co-label { color: var(--live-ink); }
 .co-row:focus-visible { outline: 2px solid var(--live); outline-offset: -2px; }
@@ -357,6 +365,12 @@
   .co-row .co-name { grid-column: 1 / -1; grid-row: 1; }
   .co-row .co-st { grid-row: 2; }
   .co-row .co-spc { grid-column: 1 / -1; }
+  /* a card: Remove at its top right, over the room the name leaves for it */
+  .co-item, .co-table--acts .co-item { display: block; position: relative; border-bottom: 0; }
+  .co-table--acts .co-acts { position: absolute; top: round(0.625rem, var(--e)); right: round(0.75rem, var(--e)); padding: 0; }
+  .co-table--acts .co-acts:empty { display: none; }
+  .co-table--acts .co-row[data-status] + .co-acts { background: none; }
+  .co-table--acts .co-row .co-name { padding-right: var(--co-act); }
   .co-k { display: block; }
   .co-prob { grid-template-columns: minmax(0, 1fr) auto; gap: round(0.25rem, var(--e)) round(0.75rem, var(--e)); padding: round(0.75rem, var(--e)) round(0.875rem, var(--e)); }
   .co-prob .co-p-when { grid-column: 1; grid-row: 1; }
@@ -373,6 +387,7 @@
   .co-total .co-t-w { grid-area: w; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 }
 :root[data-phone] .co-row { min-height: var(--tap); }
+:root[data-phone] .co-remove { min-height: var(--tap); }
 :root[data-phone] .si-tabs { display: flex; width: 100%; }
 :root[data-phone] .si-tabs .seg-btn { flex: 1 1 0; justify-content: center; }
 :root[data-phone] .co-wrap .panel-head { flex-wrap: wrap; }
@@ -506,7 +521,7 @@
 :root[data-phone] .cd-table .cd-wide, :root[data-phone] .cd-table .cd-key-cell { max-width: none; }
 
 /* A connection's own page with its settings here (pages/conn-detail.js with `settings`): the status card and what to
-   do, the settings (a row of actions, the forms, Remove apart at the bottom), the cars, then folded away what is set
+   do, the settings (a row of actions with Remove at its far end, then the forms), the cars, then folded away what is set
    for every connection of its kind and the Activity. */
 .cd-status .panel-head { margin-bottom: round(0.5rem, var(--e)); }
 .cd-status > .cd-part { gap: round(0.75rem, var(--e)); }
@@ -523,9 +538,10 @@
 .cd-part:empty { display: none; }
 .cd-part > .panel, .cd-config .panel { margin: 0; }
 .cd-actions { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.5rem, var(--e)); }
-.cd-danger { display: flex; align-items: center; justify-content: space-between; gap: round(0.75rem, var(--e)) round(1rem, var(--e)); padding-top: round(0.875rem, var(--e)); border-top: 1px solid var(--line-2); }
-.cd-danger .setting-note { margin: 0; flex: 1 1 auto; min-width: 0; }
-.cd-danger .ta-remove { flex: none; }
+/* Remove: a danger button at the far end of the row of actions, apart from the safe ones; the same on a list's row */
+.cd-actions .ta-remove { margin-left: auto; }
+.cd-actions .ta-remove, .co-remove, .si-list-remove { color: var(--danger-ink); border-color: color-mix(in srgb, var(--danger) 55%, transparent); background: var(--danger-soft); }
+.cd-actions .ta-remove:hover, .co-remove:hover, .si-list-remove:hover { border-color: var(--danger); background: color-mix(in srgb, var(--danger) 18%, transparent); }
 .cd-fold { min-width: 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--glass-1, var(--surface-sunken)); }
 .cd-fold > summary { display: flex; align-items: center; gap: round(0.5rem, var(--e)); padding: round(0.75rem, var(--e)) round(1rem, var(--e)); cursor: pointer; list-style: none; font-weight: 600; color: var(--text); }
 .cd-fold > summary::-webkit-details-marker { display: none; }
@@ -567,8 +583,11 @@
 .si-list-head h3 { display: inline-flex; align-items: center; gap: round(0.5rem, var(--e)); margin: 0; font-size: max(0.9375rem, var(--fs-floor)); font-weight: 600; }
 .si-list-group > .setting-note { margin: 0; }
 .si-list-items { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; }
-.si-list-row { display: flex; align-items: center; gap: round(0.75rem, var(--e)); min-height: var(--tap); padding: round(0.5rem, var(--e)) round(0.875rem, var(--e)); color: var(--text); text-decoration: none; }
-.si-list-row + .si-list-row { border-top: 1px solid var(--line); }
+/* a connection: its link, and Remove beside it (a sibling, never inside the link) */
+.si-list-item { display: flex; align-items: center; min-width: 0; }
+.si-list-item + .si-list-item { border-top: 1px solid var(--line); }
+.si-list-row { display: flex; align-items: center; gap: round(0.75rem, var(--e)); flex: 1 1 auto; min-width: 0; min-height: var(--tap); padding: round(0.5rem, var(--e)) round(0.875rem, var(--e)); color: var(--text); text-decoration: none; }
+.si-list-remove { flex: none; margin-right: round(0.625rem, var(--e)); }
 .si-list-row:hover { background: var(--glass-2, var(--surface-sunken)); }
 .si-list-name { display: flex; flex-direction: column; gap: round(0.125rem, var(--e)); flex: 1 1 auto; min-width: 0; }
 .si-list-name b { font-weight: 600; overflow-wrap: anywhere; }
@@ -579,8 +598,8 @@
 :root[data-phone] .cd-fold > :not(summary) { margin: 0 round(0.5rem, var(--e)) round(0.75rem, var(--e)); }
 :root[data-phone] .cd-actions .btn { flex: 1 1 100%; justify-content: center; }
 :root[data-phone] .cd-fix .btn { flex: 1 1 100%; justify-content: center; }
-:root[data-phone] .cd-danger { flex-direction: column; align-items: stretch; }
-:root[data-phone] .cd-danger .ta-remove { justify-content: center; }
+:root[data-phone] .cd-actions .ta-remove { margin-left: 0; }
+:root[data-phone] .si-list-remove { min-height: var(--tap); }
 :root[data-phone] .cd-config .si-form, :root[data-phone] .cd-fold .si-form { grid-template-columns: minmax(0, 1fr); }
 :root[data-phone] .tm-pw { margin-left: 0; }
 :root[data-phone] .si-list-head .btn { flex: 1 1 100%; justify-content: center; }

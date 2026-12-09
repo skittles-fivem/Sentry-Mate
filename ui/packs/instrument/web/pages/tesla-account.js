@@ -149,17 +149,18 @@ const limitedNote = (until, tz, cls = 'setting-note') => h('p', { class: [cls, '
  * Returns { el, load() } (load reads everything and paints; the page awaits it before ready()).
  */
 // With `account` (an id): that account's own page (?conn=tesla:<id>, pages/conn-detail.js), { parts: { status, settings,
-// cars, shared, danger, activity }, load(), fix(row) }: what its status card does not say already, its name in a form of
-// its own (Save asks the password), when its position is asked for, Replace token and Pause; its cars; folded away, what
-// is set for every Tesla account (how often Tesla is asked, the hosts, the invoices); Remove at the bottom; and its facts
-// (region, requests today, hosts) in Activity. The whole section (`el`) is for an admin of some cars and a non-admin
+// cars, shared, activity }, load(), fix(row), remove() }: what its status card does not say already, Replace
+// token, Pause and Remove in its row of actions, its name in a form of its own (Save asks the password), when its
+// position is asked for; its cars; folded away, what is set for every Tesla account (how often Tesla is asked, the hosts,
+// the invoices); and its facts (region, requests today, hosts) in Activity. remove() (once loaded) asks the same confirm
+// as its Remove button, for the row of the list of connections: true once removed. The whole section (`el`) is for an admin of some cars and a non-admin
 // only, so it has no control that changes an account. With `add`: the page to add one (?add=tesla),
 // `onAdded(id)` once one is added. `onGone` is called after a Remove.
 export function teslaSection(ctx, { cars = [], account: scope = null, add = false, onAdded = null, onGone = null } = {}) {
   const admin = ctx.admin;
   // an admin of some cars only reads, and matches their own cars (the server answers 403 to the rest)
   const every = admin && ctx.me?.cars === 'all';
-  const parts = scope || add ? { status: h('div', { class: 'cd-part' }), settings: h('div', { class: 'cd-part' }), cars: h('div', { class: 'cd-part' }), shared: h('div', { class: 'cd-part' }), danger: h('div', { class: 'cd-part' }), activity: h('div', { class: 'cd-part' }) } : null;
+  const parts = scope || add ? { status: h('div', { class: 'cd-part' }), settings: h('div', { class: 'cd-part' }), cars: h('div', { class: 'cd-part' }), shared: h('div', { class: 'cd-part' }), activity: h('div', { class: 'cd-part' }) } : null;
   let gone = false;
   const body = h('div', { class: 'ta-body' });
   const headPill = h('span', { class: 'ta-head-pill' });
@@ -364,14 +365,14 @@ export function teslaSection(ctx, { cars = [], account: scope = null, add = fals
     if (add) {
       replace(parts.status, h('p', { class: 'note' }, accounts.length ? `${num(accounts.length)} Tesla ${accounts.length === 1 ? 'account is' : 'accounts are'} added already: each has its own page in the Overview.` : 'No Tesla account is added yet: the server makes no connection to Tesla.'));
       replace(parts.settings, every ? addPanel() : lock);
-      replace(parts.cars); replace(parts.danger); replace(parts.activity);
+      replace(parts.cars); replace(parts.activity);
       return;
     }
     const a = accounts.find((x) => x.id === scope);
     gone = !a;
     if (!a) {
       replace(parts.status, note(icon('info', 'ico--sm'), ' This Tesla account is not here any more: it was removed.'));
-      replace(parts.settings); replace(parts.cars); replace(parts.danger); replace(parts.activity);
+      replace(parts.settings); replace(parts.cars); replace(parts.activity);
       return;
     }
     const c = controls(a);
@@ -381,11 +382,11 @@ export function teslaSection(ctx, { cars = [], account: scope = null, add = fals
     // one look for the row of actions (each a bordered button, as on a phone where each takes the whole width)
     c.tokenBtn.classList.remove('btn--ghost');
     replace(parts.settings, every ? [
-      h('div', { class: 'row cd-actions' }, c.tokenBtn, c.pauseBtn),
+      // Remove at the end of the row of actions, where it is seen at once (its confirm says the history stays)
+      h('div', { class: 'row cd-actions' }, c.tokenBtn, c.pauseBtn, c.removeBtn),
       renameForm(a),
       h('div', { class: 'panel panel-pad' }, locBlock(a, c)),
     ] : lock);
-    replace(parts.danger, every ? h('div', { class: 'cd-danger' }, h('p', { class: 'setting-note' }, 'Removing it stops reading at once and deletes its sealed tokens. The history already stored stays.'), c.removeBtn) : null);
     replace(parts.cars, h('div', { class: 'panel panel-pad ta-account', id: `tesla-${a.id}` }, pullPanel(a), carsTable(a)));
     replace(parts.activity, h('div', { class: 'cd-facts' }, accountKv(a, { page: true })));
   }
@@ -516,19 +517,24 @@ export function teslaSection(ctx, { cars = [], account: scope = null, add = fals
       const f = field({ label: 'New refresh token', name: 'refresh_token', path: 'refresh_token', type: 'textarea', required: true, hint: 'Checked with Tesla before it replaces the old one.', attrs: { spellcheck: 'false', autocomplete: 'off', rows: '3' } });
       return patch(`New token for ${a.label}`, 'For an account Tesla stopped taking (sign in again), or a token you renewed elsewhere. The old token is deleted.', 'Check with Tesla and replace', (v) => ({ refresh_token: v.refresh_token.trim() }), [f], 'Token replaced and checked with Tesla.')();
     } }, icon('lock', 'ico--sm'), 'Replace token');
-    const removeBtn = h('button', { class: 'btn btn--sm btn--ghost ta-remove', type: 'button', onclick: async () => {
+    // Remove: the one confirm (the password asked, saying the history stays), from the button in the row of actions or
+    // from the row of the list of connections (remove(), the page not opened); true once it is removed
+    const removeIt = async () => {
       const r = await askPassword(ctx, {
         title: `Remove ${a.label}?`, danger: true, submit: 'Remove the account',
         intro: h('p', { class: 'note' }, 'Reading stops at once and the sealed file with its tokens is deleted. The history already stored from it stays, marked as data from the Tesla API.'),
         run: guarded((cred) => ctx.api.send('DELETE', `${BASE}/accounts/${enc(a.id)}`, withPw(cred))),
       });
-      if (await after(r, `${a.label} removed. Its history stays.`) && scope) onGone?.();
-    } }, icon('x', 'ico--sm'), 'Remove');
+      const done = await after(r, `${a.label} removed. Its history stays.`);
+      if (done && scope) onGone?.();
+      return done;
+    };
+    const removeBtn = h('button', { class: 'btn btn--sm btn--danger ta-remove', type: 'button', onclick: () => removeIt() }, icon('x', 'ico--sm'), 'Remove');
 
     const locSeg = h('div', { class: 'seg', role: 'group', 'aria-label': `When ${a.label}'s car positions are asked for` },
       LOCATION.map(([v, l, why]) => h('button', { class: 'seg-btn', type: 'button', title: why, 'aria-pressed': String(a.location === v),
         onclick: () => (a.location === v ? null : patch(`Position: ${l.toLowerCase()}?`, why, 'Save', () => ({ location: v }), [], 'When the position is asked for: saved.')()) }, l)));
-    return { pauseBtn, tokenBtn, removeBtn, locSeg };
+    return { pauseBtn, tokenBtn, removeBtn, removeIt, locSeg };
   }
 
   /* ---------- an account's cars: match each one, and what the server does for it now */
@@ -614,7 +620,13 @@ export function teslaSection(ctx, { cars = [], account: scope = null, add = fals
       h('p', { class: 'setting-note' }, `A car is read only once it is matched to a car here${every ? ' or to a new car' : ''}. A new vehicle whose whole VIN is that of exactly one car here (known from an import of its history, or from a Tesla or TeslaFi car already matched to it), a car no other Tesla vehicle is matched to or left out, is matched automatically by VIN and read at once. A suggestion only has the same VIN prefix as a car here; it is not saved until you press Save matches.`));
   }
 
-  return parts ? { parts, load, fix, gone: () => gone, titles: { shared: 'For every Tesla account: how often Tesla is asked, the hosts, the invoices', activity: 'Its requests today' } } : { el, load };
+  // Remove from the list of connections (only an admin who sees every car: the server answers 403 to another)
+  const remove = async () => {
+    const a = every && scope ? accounts.find((x) => x.id === scope) : null;
+    // null: nothing to remove here (not read, or already removed): no dialog was opened
+    return a ? controls(a).removeIt() : null;
+  };
+  return parts ? { parts, load, fix, remove, gone: () => gone, titles: { shared: 'For every Tesla account: how often Tesla is asked, the hosts, the invoices', activity: 'Its requests today' } } : { el, load };
 }
 
 /** Status rows for Data health: what the server does for one car (null when no Tesla vehicle reads it). */
