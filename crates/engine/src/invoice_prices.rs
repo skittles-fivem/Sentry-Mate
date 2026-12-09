@@ -77,11 +77,11 @@ impl InvoiceRates for Kept {
         let mut out = Vec::new();
         for car in cars {
             let matches = e.invoice_matches(car)?;
-            for (&charge, keys) in matches.iter() {
-                for s in keys.iter().filter_map(|k| all.get(k)) {
-                    let (Some(per_kwh), Some(currency)) = (rate_of(s), s.currency.clone()) else { continue };
-                    out.push(InvoiceRate { car, charge, start_ms: s.start_ms, currency, per_kwh });
-                }
+            // a session once, at the place of its first row (a live one before an import's of the same visit)
+            for (key, rows) in matches.by_session.iter() {
+                let (Some(s), Some(row)) = (all.get(key), rows.first()) else { continue };
+                let (Some(per_kwh), Some(currency)) = (rate_of(s), s.currency.clone()) else { continue };
+                out.push(InvoiceRate { car, charge: row.charge, start_ms: s.start_ms, currency, per_kwh });
             }
         }
         out.sort_by_key(|r| (r.car, r.start_ms, r.charge));

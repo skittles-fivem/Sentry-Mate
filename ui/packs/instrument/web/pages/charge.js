@@ -262,7 +262,7 @@ export async function mount(ctx) {
     h('span', { class: 'metric-label' }, 'Cost'),
     h('span', { class: 'cost-amount' }, cost ? formatMoney(cost.amount, cost.currency) : 'No cost yet'),
     h('span', { class: 'explain' }, cost ? [COST_SOURCE[cost.source] || cost.source,
-      isManual ? manualWhy : c.price_per_kwh?.value != null ? ` · ${format(c.price_per_kwh.value, 'price_energy', { currency: cost.currency })} over the ${c.price_per_kwh.basis === 'grid' ? 'energy drawn' : 'energy added to the pack'}` : '']
+      isManual ? manualWhy : c.price_per_kwh?.value != null ? ` · ${format(c.price_per_kwh.value, 'price_energy', { currency: cost.currency })} ${PRICE_BASIS[c.price_per_kwh.basis] || PRICE_BASIS.pack}` : '']
       : price ? 'The place has a price, but it gave no figure for this charge.' : placeErr ? `The price of ${c.place.name} could not be loaded: ${placeErr.message}` : c.place ? `${c.place.name} has no price yet: add one on Places, or enter the cost below.` : 'Not at a saved place with a price: enter the cost below, or save the spot as a place with a price.'),
     cost?.source === 'manual' ? tag('Entered by hand', 'warm') : null);
   const invoices = invoiceFacts(c);
@@ -578,6 +578,14 @@ export async function mount(ctx) {
   mountPlot(curveHost, curveMake, data, ctx);
 }
 
+/* the words after a price per kWh, by its basis: the invoice's own rate, or worked out from the cost */
+const PRICE_BASIS = {
+  billed: 'per kWh billed (the invoice’s rate)',
+  billed_total: 'per kWh billed (worked out: the invoice total over the kWh billed)',
+  grid: 'over the energy drawn',
+  pack: 'over the energy added to the pack',
+};
+
 /* ---------- Supercharger invoices matched to the charge: the source, the site, the fees and the PDF */
 function feeText(f, cur) {
   const usage = f.unit === 'kwh' ? format(f.usage, 'energy') : f.unit === 'min' ? formatDuration(f.usage * 60000) : null;
@@ -591,8 +599,8 @@ function invoiceFacts(c) {
   return h('div', { class: 'cost-invoice', hidden: !list.length, cover: 'inv.charge.source' },
     list.map((i) => h('p', { class: 'cost-invoice-line' },
       h('span', { class: 'cost-invoice-what' }, i.applied
-        ? `${invoiceSourceLabel(i.source)} · ${i.site}`
-        : `${invoiceSourceLabel(i.source)}: ${formatMoney(i.total, i.currency)} (an entered cost is used instead) · ${i.site}`),
+        ? `${invoiceSourceLabel(i.source)} · ${i.site || 'Supercharger'}${i.share != null && i.share < 1 ? ` · ${formatNumber(i.share * 100, { maximumFractionDigits: 0 })} % of ${formatMoney(i.total, i.currency)} (the charge is in parts)` : ''}`
+        : `${invoiceSourceLabel(i.source)}: ${formatMoney(i.total, i.currency)} (an entered cost is used instead) · ${i.site || 'Supercharger'}`),
       h('span', { class: 'faint block' }, (i.fees || []).map((f) => feeText(f, i.currency)).join(' · ') || 'No fees listed'))),
     pdfs.length ? h('p', { class: 'cost-invoice-pdf' }, pdfs.map((i, n) => h('a', {
       class: 'btn btn--sm', href: chargeInvoicePdfUrl(c.car, c.id, i.id), download: i.invoice_name || '',

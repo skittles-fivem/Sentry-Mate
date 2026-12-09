@@ -4,6 +4,17 @@
 use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeZone, Timelike, Utc};
 pub use chrono_tz::Tz;
 
+/// A local time read as if it were UTC (ms), as the instant it is in `tz` (the earlier one of a time the clocks go
+/// back over; one they skip is taken an hour on).
+pub fn local_as_utc(ms: u64, tz: Tz) -> u64 {
+    let Some(naive) = DateTime::<Utc>::from_timestamp_millis(ms as i64).map(|d| d.naive_utc()) else { return ms };
+    let local = tz
+        .from_local_datetime(&naive)
+        .earliest()
+        .or_else(|| tz.from_local_datetime(&(naive + chrono::Duration::hours(1))).earliest());
+    local.and_then(|d| u64::try_from(d.timestamp_millis()).ok()).unwrap_or(ms)
+}
+
 /// The zone of a name, UTC for one that is not known.
 pub fn zone(name: &str) -> Tz {
     name.parse().unwrap_or(Tz::UTC)

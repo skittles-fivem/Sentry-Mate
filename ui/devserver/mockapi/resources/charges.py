@@ -290,15 +290,17 @@ def charging_stats(req):
         cur = {}
         for x in priced:
             e = cur.setdefault(x["cost"]["currency"], [0.0, 0.0])
-            basis_kwh = (x["energy_grid_kwh"] if x["price_per_kwh"]["basis"] == "grid" else
-                         (x["dc_inlet_kwh"] or x["energy_added_kwh"]))
+            basis = x["price_per_kwh"]["basis"]
+            basis_kwh = (invoices.billed_kwh(req.app, x["id"]) if basis.startswith("billed") else
+                         x["energy_grid_kwh"] if basis == "grid" else (x["dc_inlet_kwh"] or x["energy_added_kwh"]))
             e[0] += x["cost"]["amount"]
             e[1] += basis_kwh or 0
         return [{"currency": k, "value": round(v[0] / v[1], 4) if v[1] else None} for k, v in sorted(cur.items())]
 
     sc = {}
     for x in rows:
-        if x["fast_charger"] and x["fast_charger"]["type"] == "supercharger" and x["cost"]:
+        # the charges priced by a Supercharger invoice
+        if x["cost"] and x["cost"]["source"] in ("tesla_invoice", "teslafi"):
             sc[x["cost"]["currency"]] = sc.get(x["cost"]["currency"], 0.0) + x["cost"]["amount"]
     # cost per 100 km: money spent over distance driven in the period
     dist = 0.0
@@ -339,7 +341,7 @@ def charging_stats(req):
         "cars": car_ids, "count": len(rows), "energy_added_kwh": t["energy_added_kwh"], "by_kind": by_kind,
         "cost_by_currency": t["cost_by_currency"],
         "price_per_kwh": {"all": ppk(rows), "ac": ppk([x for x in rows if x["kind"] == "ac"]),
-                          "dc": ppk([x for x in rows if x["kind"] == "dc"]), "basis": "grid for AC, billed kWh for DC",
+                          "dc": ppk([x for x in rows if x["kind"] == "dc"]), "basis": "the energy billed (Supercharger invoices), else grid energy where measured (AC), else the energy into the pack",
                           "priced": sum(1 for x in rows if x["cost"])},
         "supercharger_cost": [{"currency": k, "amount": round(v, 2)} for k, v in sorted(sc.items())],
         "cost_per_100km": {"value": [{"currency": c["currency"], "amount": round(c["amount"] / dist * 100, 2)}
@@ -372,7 +374,9 @@ def charging_places(req):
         g["cars"].add(x["car"])
         if x["cost"]:
             g["_cost"][x["cost"]["currency"]] = g["_cost"].get(x["cost"]["currency"], 0.0) + x["cost"]["amount"]
-            g["_basis_kwh"] += x["energy_grid_kwh"] or x["dc_inlet_kwh"] or x["energy_added_kwh"] or 0
+            billed = (invoices.billed_kwh(req.app, x["id"])
+                      if (x["price_per_kwh"] or {}).get("basis", "").startswith("billed") else None)
+            g["_basis_kwh"] += billed or x["energy_grid_kwh"] or x["dc_inlet_kwh"] or x["energy_added_kwh"] or 0
     out = []
     for g in groups.values():
         pl = place_obj(req.app, g["place"])

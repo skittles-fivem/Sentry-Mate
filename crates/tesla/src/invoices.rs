@@ -63,6 +63,9 @@ pub struct Session {
     pub minutes_billed: Option<f64>,
     pub invoice_id: Option<String>,
     pub invoice_name: Option<String>,
+    /// Its times came with no UTC offset: read as if UTC here, they are the site's local times (the sink puts them in
+    /// the site's time zone).
+    pub local_times: bool,
 }
 
 /// One session for the sink: the vehicle and car it is of, no VIN.
@@ -125,17 +128,25 @@ pub struct Backfill {
     /// was not matched yet left them with no car: a new match reads the history again ([`Progress::rematched`]).
     #[serde(default)]
     pub car: Option<Option<model::CarId>>,
+    /// How its sessions were read ([`READ_AS`]; 0 in a progress saved before this was kept): a history read an
+    /// older way is read again once, so the sessions stored from it are read as they are now (local times put in the
+    /// site's zone, the rates and currency read as now).
+    #[serde(default)]
+    pub read_as: u32,
 }
+
+/// How sessions are read now: a backfill read an older way ([`Backfill::read_as`]) is done again once.
+pub const READ_AS: u32 = 1;
 
 impl Progress {
     /// Starts the backfill again for each vehicle (Tesla id, the car it is matched to now) whose history was read
-    /// for another car (or none): the sessions read again then carry the car, and match its charges. Returns the
-    /// vehicles started again.
+    /// for another car (or none), or read an older way ([`READ_AS`]): the sessions read again then carry the car,
+    /// and match its charges. Returns the vehicles started again.
     pub fn rematched(&mut self, vehicles: &[(String, Option<model::CarId>)]) -> Vec<String> {
         let mut again = Vec::new();
         for (tid, car) in vehicles {
             if let Some(b) = self.backfill.get(tid)
-                && b.car != Some(*car)
+                && (b.car != Some(*car) || b.read_as < READ_AS)
             {
                 self.backfill.remove(tid);
                 again.push(tid.clone());
@@ -227,7 +238,7 @@ pub fn page(v: &Value) -> Option<Page> {
 /// One record of the history (none without an id or a start time).
 pub fn session(r: &Value) -> Option<Session> {
     let id = text(r, "sessionId").or_else(|| text(r, "id"))?;
-    let start_ms = text(r, "chargeStartDateTime").as_deref().and_then(parse_time)?;
+    let (start_ms, offset) = text(r, "chargeStartDateTime").as_deref().and_then(parse_time_offset)?;
     let stop = text(r, "chargeStopDateTime").as_deref().and_then(parse_time);
     let unlatch = text(r, "unlatchDateTime").as_deref().and_then(parse_time);
     let end_ms = stop.or(unlatch).unwrap_or(start_ms).max(start_ms);
@@ -240,10 +251,24 @@ pub fn session(r: &Value) -> Option<Session> {
         };
         // what is owed after credits (free Supercharging), else what was due
         let Some(amount) = num(f, "netDue").or_else(|| num(f, "totalDue")) else { continue };
-        let usage: f64 = ["usageBase", "usageTier1", "usageTier2", "usageTier3", "usageTier4"]
-            .iter()
-            .filter_map(|k| num(f, k))
-            .sum();
+        // billed in steps (the base, then tiers: by the minute, a tier for each band of the car's power): the rate of
+        // the one step used, else what was due over all of them
+        let steps: Vec<(f64, Option<f64>)> = [
+            ("usageBase", "rateBase"),
+            ("usageTier1", "rateTier1"),
+            ("usageTier2", "rateTier2"),
+            ("usageTier3", "rateTier3"),
+            ("usageTier4", "rateTier4"),
+        ]
+        .iter()
+        .filter_map(|(u, r)| num(f, u).filter(|u| *u > 0.0).map(|u| (u, num(f, r))))
+        .collect();
+        let usage: f64 = steps.iter().map(|s| s.0).sum();
+        let rate = match steps.as_slice() {
+            [] => num(f, "rateBase"),
+            [(_, r)] => r.or_else(|| num(f, "rateBase")),
+            _ => num(f, "totalDue").or(Some(amount)).map(|due| round(due / usage, 5)),
+        };
         let unit = text(f, "uom").map(|u| u.to_ascii_lowercase()).map(|u| match u.as_str() {
             "kwh" => "kwh".to_string(),
             "min" | "mins" | "minute" | "minutes" => "min".to_string(),
@@ -252,7 +277,7 @@ pub fn session(r: &Value) -> Option<Session> {
         fees.push(Fee {
             kind: kind.into(),
             amount: round(amount, 2),
-            rate: num(f, "rateBase"),
+            rate,
             usage: (usage > 0.0).then(|| round(usage, 3)),
             unit,
             currency: text(f, "currencyCode").map(|c| c.to_ascii_uppercase()).filter(|c| c.len() == 3),
@@ -260,7 +285,12 @@ pub fn session(r: &Value) -> Option<Session> {
     }
     // a fee that is owed nothing and billed nothing says nothing
     fees.retain(|f| f.amount != 0.0 || f.usage.is_some_and(|u| u > 0.0));
-    let currency = fees.iter().find_map(|f| f.currency.clone());
+    // (a record whose fees name no currency: the record's own, else the country's)
+    let currency = fees
+        .iter()
+        .find_map(|f| f.currency.clone())
+        .or_else(|| text(r, "currencyCode").map(|c| c.to_ascii_uppercase()).filter(|c| c.len() == 3))
+        .or_else(|| text(r, "countryCode").and_then(|c| currency_of_country(&c)).map(str::to_string));
     let total = (!fees.is_empty()).then(|| round(fees.iter().map(|f| f.amount).sum(), 2));
     let sum_of = |kind: &str, unit: &str| {
         let v: Vec<f64> =
@@ -289,6 +319,52 @@ pub fn session(r: &Value) -> Option<Session> {
             .and_then(|i| text(i, "contentId"))
             .filter(|c| c.len() <= 120 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))),
         invoice_name: invoice.and_then(|i| text(i, "fileName")),
+        local_times: !offset,
+    })
+}
+
+/// The currency of a country Tesla has Superchargers in (ISO 3166 alpha-2), for a record that names none.
+pub fn currency_of_country(cc: &str) -> Option<&'static str> {
+    const EURO: &[&str] = &[
+        "AT", "BE", "CY", "DE", "EE", "ES", "FI", "FR", "GR", "HR", "IE", "IT", "LT", "LU", "LV", "MT", "NL", "PT",
+        "SI", "SK",
+    ];
+    let cc = cc.trim().to_ascii_uppercase();
+    if EURO.contains(&cc.as_str()) {
+        return Some("EUR");
+    }
+    Some(match cc.as_str() {
+        "US" | "PR" => "USD",
+        "CA" => "CAD",
+        "MX" => "MXN",
+        "GB" => "GBP",
+        "NO" => "NOK",
+        "SE" => "SEK",
+        "DK" => "DKK",
+        "IS" => "ISK",
+        "CH" | "LI" => "CHF",
+        "PL" => "PLN",
+        "CZ" => "CZK",
+        "HU" => "HUF",
+        "RO" => "RON",
+        "TR" => "TRY",
+        "IL" => "ILS",
+        "AE" => "AED",
+        "SA" => "SAR",
+        "AU" => "AUD",
+        "NZ" => "NZD",
+        "JP" => "JPY",
+        "KR" => "KRW",
+        "CN" => "CNY",
+        "HK" => "HKD",
+        "MO" => "MOP",
+        "TW" => "TWD",
+        "SG" => "SGD",
+        "MY" => "MYR",
+        "TH" => "THB",
+        "PH" => "PHP",
+        "CL" => "CLP",
+        _ => return None,
     })
 }
 
@@ -301,8 +377,15 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// An RFC 3339 time (`2026-07-27T11:43:45-07:00`, `...Z`, fractions of a second taken) as ms since the epoch.
+/// An RFC 3339 time (`2026-07-27T11:43:45-07:00`, `...Z`, fractions of a second taken) as ms since the epoch. A time
+/// with no offset is read as if UTC ([`parse_time_offset`] says which it was).
 pub fn parse_time(s: &str) -> Option<u64> {
+    parse_time_offset(s).map(|t| t.0)
+}
+
+/// [`parse_time`], and whether the time named its offset (`Z` or `+hh:mm`): false for a local time with none, read
+/// as if UTC.
+pub fn parse_time_offset(s: &str) -> Option<(u64, bool)> {
     let b = s.trim().as_bytes();
     let digits = |r: std::ops::Range<usize>| -> Option<i64> {
         let part = b.get(r)?;
@@ -336,7 +419,8 @@ pub fn parse_time(s: &str) -> Option<u64> {
         }
     }
     let offset_s = match b.get(i) {
-        None | Some(b'Z' | b'z') => 0,
+        None => 0,
+        Some(b'Z' | b'z') => 0,
         Some(sign @ (b'+' | b'-')) => {
             let oh = digits(i + 1..i + 3)?;
             let om = if b.get(i + 3) == Some(&b':') { digits(i + 4..i + 6)? } else { digits(i + 3..i + 5)? };
@@ -346,7 +430,7 @@ pub fn parse_time(s: &str) -> Option<u64> {
         _ => return None,
     };
     let secs = days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + sec - offset_s;
-    u64::try_from(secs * 1000 + ms).ok()
+    u64::try_from(secs * 1000 + ms).ok().map(|t| (t, b.get(i).is_some()))
 }
 
 /// The key a session is kept under: `tesla-<id>`, the id's characters other than letters, digits, `_`, `.` and `-`
@@ -395,6 +479,62 @@ mod tests {
         assert_eq!(parse_time("2026-02-30T00:00:00"), parse_time("2026-03-02T00:00:00Z"));
         assert!(parse_time("27/07/2026").is_none());
         assert!(parse_time("2026-07-27T25:00:00Z").is_none());
+        // a time with no offset is said to be one
+        assert_eq!(parse_time_offset("2026-07-27T18:43:45Z").map(|t| t.1), Some(true));
+        assert_eq!(parse_time_offset("2026-07-27T11:43:45-07:00").map(|t| t.1), Some(true));
+        assert_eq!(parse_time_offset("2026-07-27T18:43:45").map(|t| t.1), Some(false));
+        assert_eq!(parse_time_offset("2026-07-27T18:43:45.5").map(|t| t.1), Some(false));
+    }
+
+    /// Made-up records of each shape a session can have: billed by the minute in tiers, free (a credit), billed
+    /// nothing yet, with a congestion fee, with no currency on its fees, with local times.
+    #[test]
+    fn made_up_records_of_every_shape() {
+        let rec = |fees: serde_json::Value| {
+            json!({"sessionId": 42, "siteLocationName": "Made-up Supercharger", "countryCode": "US",
+                "chargeStartDateTime": "2026-03-01T10:00:00Z", "chargeStopDateTime": "2026-03-01T10:30:00Z",
+                "fees": fees})
+        };
+        // by the minute, two power tiers: the rate is what was due over the minutes
+        let s = session(&rec(json!([{"feeType": "CHARGING", "currencyCode": "EUR", "rateBase": 0, "usageBase": 0,
+            "rateTier1": 0.2, "usageTier1": 10, "rateTier2": 0.1, "usageTier2": 20, "totalDue": 4.0, "netDue": 4.0,
+            "uom": "min"}])))
+        .unwrap();
+        assert_eq!((s.total, s.minutes_billed, s.kwh_billed), (Some(4.0), Some(30.0), None));
+        assert_eq!(s.fees[0].rate, Some(0.13333));
+        // one tier used: its own rate
+        let s = session(&rec(json!([{"feeType": "CHARGING", "currencyCode": "EUR", "rateTier2": 0.31,
+            "usageTier2": 12, "totalDue": 3.72, "netDue": 3.72, "uom": "kwh"}])))
+        .unwrap();
+        assert_eq!((s.fees[0].rate, s.kwh_billed), (Some(0.31), Some(12.0)));
+        // free: billed energy, nothing owed after the credit
+        let s = session(&rec(json!([{"feeType": "CHARGING", "currencyCode": "USD", "rateBase": 0.4, "usageBase": 20,
+            "totalDue": 8.0, "netDue": 0, "uom": "kwh"}])))
+        .unwrap();
+        assert_eq!((s.total, s.kwh_billed, s.currency.as_deref()), (Some(0.0), Some(20.0), Some("USD")));
+        // not billed yet: no total (read again later)
+        let s = session(&rec(json!([]))).unwrap();
+        assert_eq!(s.total, None);
+        // a congestion fee is a fee for the time at the stall
+        let s = session(&rec(json!([
+            {"feeType": "CHARGING", "currencyCode": "USD", "rateBase": 0.5, "usageBase": 10, "totalDue": 5,
+             "netDue": 5, "uom": "kwh"},
+            {"feeType": "CONGESTION", "currencyCode": "USD", "rateBase": 1, "usageBase": 2, "totalDue": 2,
+             "netDue": 2, "uom": "min"}])))
+        .unwrap();
+        assert_eq!((s.total, s.fees[1].kind.as_str()), (Some(7.0), "idle"));
+        // no currency on the fees: the country's
+        let s = session(&rec(json!([{"feeType": "CHARGING", "rateBase": 0.5, "usageBase": 10, "totalDue": 5,
+            "netDue": 5, "uom": "kwh"}])))
+        .unwrap();
+        assert_eq!(s.currency.as_deref(), Some("USD"));
+        assert_eq!(currency_of_country("de"), Some("EUR"));
+        assert_eq!(currency_of_country("ZZ"), None);
+        // local times are said to be
+        let mut r = rec(json!([]));
+        r["chargeStartDateTime"] = json!("2026-03-01T10:00:00");
+        assert!(session(&r).unwrap().local_times);
+        assert!(!session(&rec(json!([]))).unwrap().local_times);
     }
 
     #[test]
@@ -454,7 +594,7 @@ mod tests {
 
     #[test]
     fn a_vehicle_matched_after_its_history_was_read_is_read_again() {
-        let done = |car| Backfill { next_page: 3, done: true, car, ..Default::default() };
+        let done = |car| Backfill { next_page: 3, done: true, car, read_as: READ_AS, ..Default::default() };
         let mut p = Progress::default();
         p.backfill.insert("1001".into(), done(Some(None))); // read while not matched
         p.backfill.insert("1002".into(), done(Some(Some(7)))); // read for car 7, still car 7
@@ -469,5 +609,14 @@ mod tests {
         // unmatched again (left out or another car): read again for the new state
         assert_eq!(p.rematched(&[("1002".into(), None)]), vec!["1002".to_string()]);
         assert!(p.backfilling(&["1002".into()]));
+        // read an older way (saved before `read_as`): read again once, then not again
+        let mut old = done(Some(Some(7)));
+        old.read_as = 0;
+        p.backfill.insert("1004".into(), old);
+        assert_eq!(p.rematched(&[("1004".into(), Some(7))]), vec!["1004".to_string()]);
+        p.backfill.insert("1004".into(), done(Some(Some(7))));
+        assert!(p.rematched(&[("1004".into(), Some(7))]).is_empty());
+        let saved: Backfill = serde_json::from_str(r#"{"next_page":3,"done":true,"car":7}"#).unwrap();
+        assert_eq!(saved.read_as, 0);
     }
 }

@@ -370,8 +370,13 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
             if let Some(cost) = &v.cost {
                 *g.cost.entry(cost.currency.clone()).or_default() += cost.amount;
                 if let Some(p) = &v.price_per_kwh {
-                    let basis =
-                        if p.basis == "grid" { v.energy_grid_kwh } else { v.dc_inlet_kwh.or(v.energy_added_kwh) };
+                    let basis = if p.basis.starts_with("billed") {
+                        p.kwh
+                    } else if p.basis == "grid" {
+                        v.energy_grid_kwh
+                    } else {
+                        v.dc_inlet_kwh.or(v.energy_added_kwh)
+                    };
                     *g.basis.entry(cost.currency.clone()).or_default() += basis.unwrap_or(0.0);
                 }
                 g.priced += 1;

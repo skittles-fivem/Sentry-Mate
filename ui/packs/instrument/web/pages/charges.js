@@ -336,7 +336,8 @@ export async function mount(ctx) {
     const why = c.cost ? from || `Cost: ${COST_SOURCE[c.cost.source] || c.cost.source}` : c.place ? 'No price: the place has no price' : 'No price: not a saved place';
     const ppk = c.cost && c.price_per_kwh?.value != null
       ? `${format({ amount: c.price_per_kwh.value, currency: c.cost.currency }, 'price_energy')}` : '';
-    const basis = c.price_per_kwh?.value != null ? (c.price_per_kwh.basis === 'grid' ? ', per kWh of grid energy' : ', per kWh added') : '';
+    const BASIS = { grid: ', per kWh of grid energy', billed: ', the invoice’s rate per kWh billed', billed_total: ', worked out: the invoice total over the kWh billed', pack: ', per kWh added' };
+    const basis = c.price_per_kwh?.value != null ? BASIS[c.price_per_kwh.basis] || BASIS.pack : '';
     return h('span', { class: 'cell-text cell-num', title: why + basis, cover: 'inv.charges.cost-source' },
       isAdmin() ? h('a', { class: ['main', 'cost-link', !c.cost && 'is-missing'], href: edit, title: c.cost ? `${from ? `${from}. ` : ''}Change the cost of this charge` : 'Set a cost for this charge', 'aria-label': c.cost ? `${txt}, change the cost` : 'No price, set a cost' }, txt, icon('settings', 'ico--sm cost-pen'))
         : h('span', { class: ['main', !c.cost && 'faint'] }, txt),
@@ -504,10 +505,10 @@ export async function mount(ctx) {
         metric('Sessions', s.count ?? 0, 'count', { cover: 'cs.stat.count', explain: `${formatNumber(ppk.priced ?? 0)} with a price` }),
         metric('Energy added', s.count ? s.energy_added_kwh : null, 'energy', { cover: 'cs.stat.energy_added', why: 'No charge', explain: 'into the pack' }),
         metric('Total cost', moneyStack(s.cost_by_currency), null, { cover: 'cs.stat.total_cost', why: 'No charge has a price', explain: 'per currency, never added across' }),
-        metric('Supercharger cost', moneyStack(s.supercharger_cost), null, { cover: 'cs.stat.supercharger_cost', why: 'No priced Supercharger session', explain: 'sessions the charger itself names as a Tesla Supercharger' }),
-        metric('Price per kWh', priceStack(ppk.all), null, { cover: 'cs.stat.cost_per_kwh', why: 'No priced charge', explain: 'all priced sessions: cost over grid energy (AC) or billed energy (DC)' }),
+        metric('Supercharger cost', moneyStack(s.supercharger_cost), null, { cover: 'cs.stat.supercharger_cost', why: 'No priced Supercharger session', explain: 'charges priced by a Supercharger invoice' }),
+        metric('Price per kWh', priceStack(ppk.all), null, { cover: 'cs.stat.cost_per_kwh', why: 'No priced charge', explain: 'all priced sessions: cost over the kWh billed (Supercharger invoices), the grid energy (AC) or the energy added' }),
         metric('AC price per kWh', priceStack(ppk.ac), null, { cover: 'cs.stat.cost_per_kwh_ac', why: 'No priced AC charge', explain: 'cost over the grid energy, measured' }),
-        metric('DC price per kWh', priceStack(ppk.dc), null, { cover: 'cs.stat.cost_per_kwh_dc', why: 'No priced DC charge', explain: 'cost over the energy the charger billed' }),
+        metric('DC price per kWh', priceStack(ppk.dc), null, { cover: 'cs.stat.cost_per_kwh_dc', why: 'No priced DC charge', explain: 'cost over the kWh billed (Supercharger invoices), else the energy added' }),
         metric(`Cost per 100 ${unitLabel('distance')}`, stack((c100.value || []).map((x) => [format({ amount: x.amount, currency: x.currency }, 'money_per_distance'), x.currency])), null, { cover: 'cs.stat.cost_per_100', why: c100.distance_km ? 'No charge has a price' : 'No driving in the period',
           explain: `${c100.method || 'charging cost over distance driven'}${c100.distance_km != null ? ` (${format(c100.distance_km, 'distance')})` : ''}` })),
       h('p', { class: 'note' }, 'Unpriced charges are left out of the prices, not counted as free. Prices come from each place’s tariff, a cost typed on the charge, or imported history; a free Supercharging period counts as zero.'));

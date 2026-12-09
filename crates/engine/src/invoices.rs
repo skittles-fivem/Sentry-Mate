@@ -5,11 +5,16 @@
 //!   `invoices/sessions` holds every session, one per `key` (`tesla-<session id>`), so the same session read again
 //!   (a page read twice, the daily check, a restart in the middle of a backfill) is one session; `invoices/pdf/<key>`
 //!   holds an invoice's PDF, one per invoice id. A rebuild of a car's history never touches them.
-//! - **Matched when read**, never stored with the charge: a session goes to the car's DC charge that overlaps it in
-//!   time the most (within [`TIME_SLACK_MS`] at each end), within [`NEAR_M`] of where the session was when both
-//!   positions are known. Charges are rebuilt with new ids from their start, so a match kept with a charge could go
-//!   stale; worked out from the sessions and the charges as they are, a full rebuild re-matches by itself. The
-//!   matches of a car are kept in memory while its data and the sessions stay the same ([`Engine::memo`]).
+//! - **Matched when read**, never stored with the charge: a session goes, in each source of rows (live, TeslaMate,
+//!   TeslaFi), to the car's DC charge that overlaps it in time the most (within [`TIME_SLACK_MS`] at each end), within
+//!   [`NEAR_M`] of where the session was when both positions are known. So whichever row of the visit the lists show
+//!   (the live one, or the import's where it is shown instead) has the invoice. A charge split in two rows of one
+//!   source (each mostly inside the session) shares the session, its total spread by the energy each part added
+//!   ([`Part::share`]), so the parts add up to the invoice. A row no input said the kind of is DC enough when it lies
+//!   inside the session (a short stop with too little power to tell). Charges are rebuilt with new ids from their
+//!   start, so a match kept with a charge could go stale; worked out from the sessions and the charges as they are, a
+//!   full rebuild re-matches by itself. The matches of a car are kept in memory while its data and the sessions stay
+//!   the same ([`Engine::memo`]).
 //! - **What a charge costs**: a matched session's total (the sum of its sessions, when the car was plugged in twice
 //!   in one charge) is the charge's cost, source `tesla_invoice` (or `teslafi`), over a place price or free
 //!   Supercharging; a cost an admin typed ([`crate::costs::set_manual`]) wins over it. A session with no charge is
@@ -138,7 +143,37 @@ pub struct Upserted {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Listed {
     pub session: Session,
+    /// The charge the lists show it with: of the rows it went to, one the lists show (`source=all`), else the
+    /// best one.
     pub charge: Option<u64>,
+    /// It went only to rows the lists hide (an import's row where live data covers the time, or the other way round
+    /// where that overlap was flipped): the charge shown for the visit has no row of it.
+    pub hidden: bool,
+}
+
+/// A session's part of a charge.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    pub key: String,
+    /// The share of the session's total that is the charge's: 1 but for a charge split in two rows of one source.
+    pub share: f64,
+}
+
+/// A row a session went to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Matched {
+    pub charge: u64,
+    pub source: Source,
+    pub inputs: model::Inputs,
+    pub start_ms: u64,
+    pub share: f64,
+}
+
+/// A car's matches: each charge's sessions, and each session's rows (live first, then by the share, largest first).
+#[derive(Debug, Clone, Default)]
+pub struct Matches {
+    pub by_charge: HashMap<u64, Vec<Part>>,
+    pub by_session: HashMap<String, Vec<Matched>>,
 }
 
 fn pdf_key(key: &str) -> String {
@@ -309,24 +344,30 @@ impl Engine {
         Ok(self.invoice_sessions()?.contains_key(key))
     }
 
-    /// The sessions of a car matched to its charges: charge id → the sessions' keys (in time order).
-    pub(crate) fn invoice_matches(&self, car: CarId) -> Result<Arc<HashMap<u64, Vec<String>>>> {
+    /// The sessions of a car matched to its charges ([`Matches`]).
+    pub(crate) fn invoice_matches(&self, car: CarId) -> Result<Arc<Matches>> {
         let stamp = self.invoice_stamp();
         self.memo(car, "invoice-matches", crate::memo::On::All, stamp, || match_car(self, car))
     }
 
-    /// The sessions matched to a charge (none when it has none).
-    pub fn invoice_sessions_of(&self, car: CarId, charge: u64) -> Result<Vec<Session>> {
+    /// The sessions matched to a charge with the share of each that is the charge's (none when it has none).
+    pub fn invoice_parts_of(&self, car: CarId, charge: u64) -> Result<Vec<(Session, f64)>> {
         let m = self.invoice_matches(car)?;
-        let Some(keys) = m.get(&charge) else { return Ok(Vec::new()) };
+        let Some(parts) = m.by_charge.get(&charge) else { return Ok(Vec::new()) };
         let all = self.invoice_sessions()?;
-        Ok(keys.iter().filter_map(|k| all.get(k).cloned()).collect())
+        Ok(parts.iter().filter_map(|p| all.get(&p.key).map(|s| (s.clone(), p.share))).collect())
     }
 
-    /// The cost a charge has from its invoices: the sum of its sessions in their currency (sessions in another
-    /// currency than the first, or without a total, are left out of it).
+    /// The sessions matched to a charge (none when it has none).
+    pub fn invoice_sessions_of(&self, car: CarId, charge: u64) -> Result<Vec<Session>> {
+        Ok(self.invoice_parts_of(car, charge)?.into_iter().map(|(s, _)| s).collect())
+    }
+
+    /// The cost a charge has from its invoices: the sum of its sessions (each its share, [`Part::share`]) in their
+    /// currency (sessions in another currency than the first, or without a total, are left out of it).
     pub fn invoice_cost(&self, car: CarId, ch: &Charge) -> Result<Option<CostEntry>> {
-        let mut sessions = self.invoice_sessions_of(car, ch.id)?;
+        let mut sessions: Vec<Session> =
+            self.invoice_parts_of(car, ch.id)?.into_iter().map(|(s, share)| scaled(&s, share)).collect();
         if sessions.iter().any(|s| s.currency.is_none() && s.total.is_some()) {
             // TeslaFi's log names no currency: the place's price's, else the first priced place's
             let places = self.places();
@@ -343,7 +384,7 @@ impl Engine {
     /// included), starting in `[from_ms, to_ms)`.
     pub fn invoices(&self, cars: Option<&[CarId]>, from_ms: u64, to_ms: u64) -> Result<Vec<Listed>> {
         let all = self.invoice_sessions()?;
-        let mut by_car: HashMap<CarId, HashMap<String, u64>> = HashMap::new();
+        let mut by_car: HashMap<CarId, (Arc<Matches>, Option<crate::query::system::Shown>)> = HashMap::new();
         let mut out = Vec::new();
         for s in all.values() {
             if s.start_ms < from_ms || s.start_ms >= to_ms {
@@ -354,17 +395,31 @@ impl Engine {
             {
                 continue;
             }
-            let charge = match s.car {
+            let (charge, hidden) = match s.car {
                 Some(car) => {
                     if let std::collections::hash_map::Entry::Vacant(v) = by_car.entry(car) {
                         let m = self.invoice_matches(car)?;
-                        v.insert(m.iter().flat_map(|(ch, keys)| keys.iter().map(|k| (k.clone(), *ch))).collect());
+                        // (a car the lists cannot say for: every row counts as shown)
+                        let shown = crate::query::system::Shown::new(self, car, None).ok();
+                        v.insert((m, shown));
                     }
-                    by_car.get(&car).and_then(|m| m.get(&s.key)).copied()
+                    match by_car.get(&car) {
+                        Some((m, shown)) => {
+                            let rows = m.by_session.get(&s.key).map(Vec::as_slice).unwrap_or_default();
+                            let seen =
+                                |r: &&Matched| shown.as_ref().is_none_or(|sh| sh.keep(r.source, r.inputs, r.start_ms));
+                            match (rows.iter().find(seen), rows.first()) {
+                                (Some(r), _) => (Some(r.charge), false),
+                                (None, Some(r)) => (Some(r.charge), true),
+                                (None, None) => (None, false),
+                            }
+                        }
+                        None => (None, false),
+                    }
                 }
-                None => None,
+                None => (None, false),
             };
-            out.push(Listed { session: s.clone(), charge });
+            out.push(Listed { session: s.clone(), charge, hidden });
         }
         out.sort_by(|a, b| b.session.start_ms.cmp(&a.session.start_ms).then_with(|| a.session.key.cmp(&b.session.key)));
         Ok(out)
@@ -384,6 +439,51 @@ pub fn counted(sessions: &[Session]) -> Vec<&Session> {
         a.start_ms <= b.end_ms.max(b.start_ms + 1) && b.start_ms <= a.end_ms.max(a.start_ms + 1)
     };
     sessions.iter().filter(|s| !sessions.iter().any(|o| rank(o) < rank(s) && meet(o, s))).collect()
+}
+
+/// A session's part of a charge: its total, fees and what was billed times `share` (the session itself at 1).
+pub fn scaled(s: &Session, share: f64) -> Session {
+    if share == 1.0 {
+        return s.clone();
+    }
+    Session {
+        total: s.total.map(|t| t * share),
+        kwh_billed: s.kwh_billed.map(|k| k * share),
+        minutes_billed: s.minutes_billed.map(|m| m * share),
+        fees: s
+            .fees
+            .iter()
+            .map(|f| Fee { amount: f.amount * share, usage: f.usage.map(|u| u * share), ..f.clone() })
+            .collect(),
+        ..s.clone()
+    }
+}
+
+/// What sessions billed by the kWh ([`crate::records::Billed`]): the kWh billed (none when none gives any), and the
+/// price of their charging billed by the kWh at a rate the invoice gives: that rate where they share one and their
+/// fees are it times their kWh (to the cent of each fee: the unit price the invoice prints), else the fees over their
+/// kWh (credits, tiers or rates that differ; 0 for a free session).
+pub fn billed_of(sessions: &[&Session]) -> Option<crate::records::Billed> {
+    let kwh: f64 = sessions.iter().filter_map(|s| s.kwh_billed).filter(|k| k.is_finite() && *k > 0.0).sum();
+    let (mut paid, mut fee_kwh, mut n) = (0.0, 0.0, 0usize);
+    let mut rates: Vec<f64> = Vec::new();
+    for f in sessions.iter().flat_map(|s| s.fees.iter()) {
+        if f.kind == "charging" && f.unit.as_deref() == Some("kwh") && f.rate.is_some() {
+            let Some(u) = f.usage.filter(|u| u.is_finite() && *u > 0.0) else { continue };
+            paid += f.amount;
+            fee_kwh += u;
+            n += 1;
+            rates.extend(f.rate);
+        }
+    }
+    let one_rate = rates
+        .first()
+        .copied()
+        .filter(|r| r.is_finite() && *r > 0.0 && rates.iter().all(|x| (x - r).abs() < 1e-9))
+        .filter(|r| (r * fee_kwh - paid).abs() <= 0.005 * n as f64 + 1e-9);
+    let rate = (fee_kwh > 0.0 && paid.is_finite())
+        .then(|| one_rate.unwrap_or_else(|| (paid / fee_kwh * 100_000.0).round() / 100_000.0));
+    (kwh > 0.0).then_some(crate::records::Billed { kwh: (kwh * 1000.0).round() / 1000.0, rate })
 }
 
 /// The cost of a charge's sessions: those that count ([`counted`]), added up.
@@ -426,6 +526,7 @@ pub fn cost_of(sessions: &[Session]) -> Option<CostEntry> {
         gap_ms: 0,
         cycle: None,
         of: None,
+        billed: billed_of(&mine),
         at_ms: mine.iter().map(|s| s.updated_ms).max().unwrap_or(0),
     })
 }
@@ -437,10 +538,21 @@ fn overlap(a0: u64, a1: u64, b0: u64, b1: u64) -> u64 {
     hi.saturating_sub(lo)
 }
 
+/// How much `[a0, a1]` and `[b0, b1]` overlap as they are (ms; 0 when they do not meet).
+fn inside(a0: u64, a1: u64, b0: u64, b1: u64) -> u64 {
+    a1.min(b1).saturating_sub(a0.max(b0))
+}
+
 /// A charge a session can be: DC as listed (the stored kind, else the one its power or place tells,
-/// [`crate::query::charges::kind_of`]), near enough where both positions are known.
+/// [`crate::query::charges::kind_of`]), or a row no input said the kind of that lies inside the session (a short stop
+/// with too little power to tell it is DC: the car charged then, and it was at the Supercharger); near enough where
+/// both positions are known.
 fn could_be(s: &Session, ch: &Charge, places: &crate::placing::Places) -> bool {
-    if crate::query::charges::kind_of(ch, places).kind != Some(ChargeKind::Dc) {
+    let dc = crate::query::charges::kind_of(ch, places).kind == Some(ChargeKind::Dc)
+        || ch.kind.is_none()
+            && ch.start_ms + TIME_SLACK_MS >= s.start_ms
+            && ch.end_ms <= s.end_ms.max(s.start_ms) + TIME_SLACK_MS;
+    if !dc {
         return false;
     }
     match (s.lat.zip(s.lon), ch.position.as_ref()) {
@@ -449,13 +561,55 @@ fn could_be(s: &Session, ch: &Charge, places: &crate::placing::Places) -> bool {
     }
 }
 
-/// Works a car's matches out: each of its sessions to the charge it overlaps most (a live charge before an imported
-/// one of the same overlap).
-fn match_car(e: &Engine, car: CarId) -> Result<HashMap<u64, Vec<String>>> {
+/// Energy added below this (kWh) is none: a part of a split charge that added no more drew none of the session.
+const NO_ENERGY_KWH: f64 = 0.01;
+
+/// The rows of one source a session goes to, with the share of it each has: the one it overlaps most (a live charge
+/// before an imported one of the same overlap, the earlier of two); a charge split in two rows that each lie mostly
+/// inside the session has it spread over them by the energy each added (else by their time inside it), leaving out a
+/// row known to have added none.
+fn rows_of<'a>(s: &Session, rows: &[&'a Charge]) -> Vec<(&'a Charge, f64)> {
+    let (s0, s1) = (s.start_ms, s.end_ms.max(s.start_ms + 1));
+    let parts: Vec<(&Charge, u64)> = rows
+        .iter()
+        .map(|ch| (*ch, inside(ch.start_ms, ch.end_ms.max(ch.start_ms + 1), s0, s1)))
+        .filter(|(ch, v)| *v > 0 && v.saturating_mul(2) >= ch.end_ms.saturating_sub(ch.start_ms).max(1))
+        .collect();
+    if parts.len() >= 2 {
+        // a part known to have added nothing (a stop with no power) drew none of the session: no share of it
+        let drew: Vec<(&Charge, u64, Option<f64>)> = parts
+            .iter()
+            .map(|(ch, v)| (*ch, *v, crate::query::charges::energy_added_of(ch).0.filter(|e| e.is_finite())))
+            .filter(|(_, _, e)| !e.is_some_and(|e| e < NO_ENERGY_KWH))
+            .collect();
+        if let [(ch, _, _)] = drew.as_slice() {
+            return vec![(*ch, 1.0)];
+        }
+        if drew.len() >= 2 {
+            let by_energy = drew.iter().all(|(_, _, e)| e.is_some());
+            let weights: Vec<f64> =
+                drew.iter().map(|(_, v, e)| if by_energy { e.unwrap_or(0.0) } else { *v as f64 }).collect();
+            let sum: f64 = weights.iter().sum();
+            if sum > 0.0 {
+                return drew.iter().zip(weights).map(|((ch, _, _), w)| (*ch, w / sum)).collect();
+            }
+        }
+    }
+    rows.iter()
+        .map(|ch| (overlap(ch.start_ms, ch.end_ms, s.start_ms, s.end_ms), *ch))
+        .filter(|(v, _)| *v > 0)
+        .max_by_key(|(v, ch)| (*v, std::cmp::Reverse(ch.start_ms)))
+        .map(|(_, ch)| vec![(ch, 1.0)])
+        .unwrap_or_default()
+}
+
+/// Works a car's matches out: each of its sessions to its rows ([`rows_of`]) in each source of rows, so the row of
+/// the visit the lists show has it whichever source that is.
+fn match_car(e: &Engine, car: CarId) -> Result<Matches> {
     let all = e.invoice_sessions()?;
     let mut mine: Vec<&Session> = all.values().filter(|s| s.car == Some(car)).collect();
     mine.sort_by_key(|s| (s.start_ms, s.key.clone()));
-    let mut out: HashMap<u64, Vec<String>> = HashMap::new();
+    let mut out = Matches::default();
     if mine.is_empty() {
         return Ok(out);
     }
@@ -472,14 +626,26 @@ fn match_car(e: &Engine, car: CarId) -> Result<HashMap<u64, Vec<String>>> {
         }
         let charges: Vec<Charge> = crate::pipeline::all_rows(&e.inner.db, car, from, to + TIME_SLACK_MS + 1, None)?;
         for s in &mine[i..=j] {
-            let best = charges
-                .iter()
-                .filter(|ch| could_be(s, ch, &places))
-                .map(|ch| (overlap(ch.start_ms, ch.end_ms, s.start_ms, s.end_ms), ch.source == Source::Live, ch))
-                .filter(|(v, _, _)| *v > 0)
-                .max_by_key(|(v, live, ch)| (*v, *live, std::cmp::Reverse(ch.start_ms)));
-            if let Some((_, _, ch)) = best {
-                out.entry(ch.id).or_default().push(s.key.clone());
+            let mut rows: Vec<Matched> = Vec::new();
+            for source in Source::ALL {
+                let of: Vec<&Charge> =
+                    charges.iter().filter(|ch| ch.source == source && could_be(s, ch, &places)).collect();
+                for (ch, share) in rows_of(s, &of) {
+                    out.by_charge.entry(ch.id).or_default().push(Part { key: s.key.clone(), share });
+                    rows.push(Matched {
+                        charge: ch.id,
+                        source: ch.source,
+                        inputs: ch.inputs,
+                        start_ms: ch.start_ms,
+                        share,
+                    });
+                }
+            }
+            rows.sort_by(|a, b| {
+                (b.source == Source::Live).cmp(&(a.source == Source::Live)).then(b.share.total_cmp(&a.share))
+            });
+            if !rows.is_empty() {
+                out.by_session.insert(s.key.clone(), rows);
             }
         }
         i = j + 1;

@@ -211,7 +211,7 @@ impl tesla::Sink for TeslaSink {
     }
 
     fn invoices(&self, found: &[tesla::invoices::Found]) -> std::result::Result<u64, tesla::SinkError> {
-        let sessions: Vec<crate::invoices::Session> = found.iter().map(session_of).collect();
+        let sessions: Vec<crate::invoices::Session> = found.iter().map(|f| in_site_zone(&self.engine, f)).collect();
         self.engine.invoice_upsert(&sessions).map(|u| u.new).map_err(|e| tesla::SinkError(e.to_string()))
     }
 
@@ -226,6 +226,67 @@ impl tesla::Sink for TeslaSink {
     fn invoice_pdf(&self, key: &str, pdf: &[u8]) -> std::result::Result<bool, tesla::SinkError> {
         self.engine.invoice_put_pdf(key, pdf).map_err(|e| tesla::SinkError(e.to_string()))
     }
+}
+
+/// [`session_of`], its times put in the Supercharger's time zone where Tesla gave them with no offset (read as if
+/// UTC, they would be hours from the charge and match none): the zone of the site's position where the session gives
+/// it; else the zone of the car's charge (by its position) that the session, put in that zone, overlaps the most of
+/// those within a day of it (the site's, as the car was there: Tesla's history gives no position); else the zone the
+/// car follows ([`Engine::car_zone`]: the owner's, else its newest position's, else the server's).
+fn in_site_zone(e: &Engine, f: &tesla::invoices::Found) -> crate::invoices::Session {
+    let mut s = session_of(f);
+    if !f.session.local_times {
+        return s;
+    }
+    let (s0, s1) = (s.start_ms, s.end_ms);
+    let put = |zone: &str| {
+        let tz = crate::tz::zone(zone);
+        let a = crate::tz::local_as_utc(s0, tz);
+        (a, crate::tz::local_as_utc(s1, tz).max(a))
+    };
+    let zone = match s.lat.zip(s.lon).and_then(|(lat, lon)| crate::tz::zone_at(lat, lon)) {
+        Some(z) => Some(z.to_string()),
+        None => f.car.and_then(|c| e.db().car(c).ok().flatten()).map(|car| {
+            const DAY_MS: u64 = 86_400_000;
+            let slack = crate::invoices::TIME_SLACK_MS;
+            let rows: Vec<model::Charge> = crate::pipeline::all_rows(
+                &e.inner.db,
+                car.id,
+                s.start_ms.saturating_sub(DAY_MS),
+                s.end_ms + DAY_MS,
+                None,
+            )
+            .unwrap_or_default();
+            let mut zones: Vec<&'static str> = rows
+                .iter()
+                .filter_map(|ch| ch.position.as_ref().and_then(|p| crate::tz::zone_at(p.lat, p.lon)))
+                .collect();
+            zones.sort_unstable();
+            zones.dedup();
+            let met = |zone: &str| {
+                let (a, b) = put(zone);
+                rows.iter()
+                    .filter(|ch| ch.position.as_ref().and_then(|p| crate::tz::zone_at(p.lat, p.lon)) == Some(zone))
+                    .map(|ch| {
+                        (b + slack)
+                            .min(ch.end_ms.max(ch.start_ms + 1))
+                            .saturating_sub(a.saturating_sub(slack).max(ch.start_ms))
+                    })
+                    .max()
+                    .unwrap_or(0)
+            };
+            zones
+                .into_iter()
+                .map(|z| (met(z), z))
+                .filter(|(v, _)| *v > 0)
+                .max_by_key(|(v, _)| *v)
+                .map_or_else(|| e.car_zone(&car).0, |(_, z)| z.to_string())
+        }),
+    };
+    if let Some(zone) = zone {
+        (s.start_ms, s.end_ms) = put(&zone);
+    }
+    s
 }
 
 /// A session the Tesla API input read, as the engine keeps it (no VIN).
