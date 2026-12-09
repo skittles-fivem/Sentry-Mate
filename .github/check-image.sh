@@ -177,7 +177,12 @@ code="$(curl -sk --tlsv1.3 -o /dev/null -w '%{http_code}' "https://127.0.0.1:$we
 csp="$(curl -sk --tlsv1.3 -o /dev/null -D - "https://127.0.0.1:$web/")"
 grep -qi '^content-security-policy:' <<<"$csp" || fail "the web UI's page has no CSP"
 if curl -sk --tlsv1.2 --tls-max 1.2 -o /dev/null "https://127.0.0.1:$web/health"; then fail "web: TLS 1.2 answered"; fi
-if curl -s -o /dev/null "http://127.0.0.1:$web/health"; then fail "web: plain HTTP answered"; fi
+# plain HTTP on the web port: a page is sent on to https:// (301), the API gets the fixed 400 page, never data
+hdr="$(curl -s -o /dev/null -D - "http://127.0.0.1:$web/health" || true)"
+grep -q "^HTTP/1.1 301" <<<"$hdr" || fail "web: plain HTTP /health was not sent on with a 301"
+grep -qi "^location: https://127.0.0.1:$web/health" <<<"$hdr" || fail "web: plain HTTP /health went elsewhere than https://"
+code="$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:$web/api/v1/cars" || true)"
+[ "$code" = 400 ] || fail "web: plain HTTP /api/v1/cars: HTTP $code, not 400"
 $sudo test -s "$dir/keys/SETUP-CODE.txt" || fail "no SETUP-CODE.txt in keys on a fresh server"
 
 echo "== the recovery key file is in keys, not in the log"

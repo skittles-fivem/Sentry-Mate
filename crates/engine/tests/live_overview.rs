@@ -165,12 +165,11 @@ fn stamped_pushes(
     out
 }
 
+/// Nows as they came: (ms since the start, shown only, the Now).
+type Stamped = Arc<std::sync::Mutex<Vec<(u128, bool, Arc<engine::query::now::NowView>)>>>;
+
 /// The car's Nows (shown only or stored), each stamped as it arrives by a task of its own (see [`stamped_pushes`]).
-fn stamped_nows(
-    mut rx: broadcast::Receiver<Event>,
-    car: CarId,
-    began: std::time::Instant,
-) -> Arc<std::sync::Mutex<Vec<(u128, bool, Arc<engine::query::now::NowView>)>>> {
+fn stamped_nows(mut rx: broadcast::Receiver<Event>, car: CarId, began: std::time::Instant) -> Stamped {
     let out = Arc::new(std::sync::Mutex::new(Vec::new()));
     let o = out.clone();
     tokio::spawn(async move {
@@ -301,7 +300,7 @@ fn a_newer_api_value_wins_over_the_streams_at_its_next_now_and_a_newer_frame_tak
         let limit_of = |n: &engine::query::now::NowView| n.charge.limit_pct.map(|l| (l.value, l.origin));
         // (the newest Now of the live values alone sent after `from` ms)
         let next_push =
-            |from: u128| values.lock().unwrap().iter().filter(|n| n.1 && n.0 > from).last().map(|n| n.2.clone());
+            |from: u128| values.lock().unwrap().iter().filter(|n| n.1 && n.0 > from).next_back().map(|n| n.2.clone());
         let mut pushed = None;
         while pushed.is_none() {
             send(now_ms() - lag);
