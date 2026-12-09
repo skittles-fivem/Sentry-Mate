@@ -1063,3 +1063,55 @@ async fn an_admin_of_some_cars_sees_only_their_cars_teslafi_accounts() {
     assert_eq!(some.get(&format!("/api/v1/integrations/teslafi/accounts/{}", both.id)).await.status, 404);
     assert_eq!(some.get("/api/v1/integrations/teslafi").await.json()["accounts"], 0);
 }
+
+/// The car's Live inputs (`/cars/{car}/now` `inputs`) list TeslaFi only while an account not paused has a vehicle
+/// matched to the car: paused or removed, it drops out at once (TeslaFi's old data stays the car's history); matched and
+/// not paused, it is listed with its day-old time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_live_inputs_list_teslafi_only_while_its_account_reads_the_car() {
+    let w = world().await;
+    let mut admin = w.s.admin().await;
+    let day_ago = w.s.app.now().saturating_sub(86_400_000);
+    let m = engine::records::CarMeta { teslafi_last_ms: Some(day_ago), ..Default::default() };
+    engine::records::put_car_meta(w._engine.db(), w.car, &m).unwrap();
+    w._engine.set_inputs_set_up(web::resources::fleet::inputs_set_up(&w.s.app));
+    let now = format!("/api/v1/cars/c{}/now", w.car);
+    async fn listed(admin: &mut Client, now: &str) -> Vec<(String, Value)> {
+        let r = admin.get(now).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        r.json()["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| (i["kind"].as_str().unwrap().to_string(), i["last_ms"].clone()))
+            .collect()
+    }
+    let fi = || vec![("teslafi_api".to_string(), json!(day_ago))];
+    // an account whose vehicle is not matched yet: not listed, though TeslaFi sent the car's data once
+    let a = seed(&w);
+    assert!(listed(&mut admin, &now).await.is_empty());
+    let base = format!("/api/v1/integrations/teslafi/accounts/{}", a.id);
+    let r = admin
+        .put(
+            &format!("{base}/cars"),
+            json!({ "version": a.version, "items": [{ "vehicle": "fv1", "match": format!("c{}", w.car) }] }),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(listed(&mut admin, &now).await, fi());
+    // paused: gone at once
+    let v = admin.get(&base).await.json()["version"].as_u64().unwrap();
+    let r = admin.patch(&base, json!({ "version": v, "paused": true, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(listed(&mut admin, &now).await.is_empty());
+    // resumed: back
+    let v = admin.get(&base).await.json()["version"].as_u64().unwrap();
+    let r = admin.patch(&base, json!({ "version": v, "paused": false, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(listed(&mut admin, &now).await, fi());
+    // removed: gone at once, the history's time kept
+    let r = admin.delete(&base, json!({ "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(listed(&mut admin, &now).await.is_empty());
+    assert_eq!(engine::records::car_meta(w._engine.db(), w.car).unwrap().teslafi_last_ms, Some(day_ago));
+}

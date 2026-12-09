@@ -576,3 +576,66 @@ async fn an_admin_of_some_cars_sees_only_their_cars_of_the_local_teslamate() {
     assert_eq!(some.get(t).await.json()["enabled"], false);
     assert_eq!(admin.get(t).await.json()["cars"].as_array().unwrap().len(), 3);
 }
+
+/// The car's Live inputs (`/cars/{car}/now` `inputs`) list local TeslaMate only while it is added, not paused, with a
+/// TeslaMate car matched to the car: paused or removed, it drops out at once (its old data stays the car's history);
+/// set up, it is listed with its day-old time, however long the car slept.
+#[tokio::test]
+async fn the_live_inputs_list_local_teslamate_only_while_it_is_set_up_for_the_car() {
+    let w = world().await;
+    let mut admin = w.s.admin().await;
+    let t = "/api/v1/integrations/teslamate";
+    let day_ago = w.s.app.now().saturating_sub(86_400_000);
+    let m = engine::records::CarMeta { tmlocal_last_ms: Some(day_ago), ..Default::default() };
+    engine::records::put_car_meta(w._engine.db(), w.car, &m).unwrap();
+    w._engine.set_inputs_set_up(web::resources::fleet::inputs_set_up(&w.s.app));
+    let now = format!("/api/v1/cars/c{}/now", w.car);
+    async fn listed(admin: &mut Client, now: &str) -> Vec<(String, Value)> {
+        let r = admin.get(now).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        r.json()["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| (i["kind"].as_str().unwrap().to_string(), i["last_ms"].clone()))
+            .collect()
+    }
+    let tm = || vec![("teslamate_local".to_string(), json!(day_ago))];
+    // not added: not listed, though it sent the car's data once
+    assert!(listed(&mut admin, &now).await.is_empty());
+    // added, its TeslaMate car not matched yet: not listed
+    let (_refusing, port) = closed_port();
+    let mqtt = json!({ "host": "127.0.0.1", "port": port, "allow_unencrypted": true });
+    let r = admin.put(t, json!({ "version": 0, "mqtt": mqtt, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    assert!(listed(&mut admin, &now).await.is_empty());
+    // its TeslaMate car matched to the car (as the service saves a match itself, no request): listed, with its old time
+    w.svc
+        .store()
+        .update(None, |c: &mut tmlocal::Config| {
+            c.cars = vec![tmlocal::LocalCar {
+                teslamate_car: "1".into(),
+                display_name: Some("Made-up Car".into()),
+                vin_prefix: Some("5YJ3E1EA0PF".into()),
+                matched: Some(tmlocal::Match::Car { car: w.car }),
+            }];
+        })
+        .unwrap();
+    assert_eq!(listed(&mut admin, &now).await, tm());
+    // paused: gone at once
+    let v = admin.get(t).await.json()["version"].as_u64().unwrap();
+    let r = admin.patch(t, json!({ "version": v, "paused": true, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(listed(&mut admin, &now).await.is_empty());
+    // resumed: back
+    let v = admin.get(t).await.json()["version"].as_u64().unwrap();
+    let r = admin.patch(t, json!({ "version": v, "paused": false, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(listed(&mut admin, &now).await, tm());
+    // removed: gone at once, the history's time kept
+    let r = admin.delete(t, json!({ "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!((r.status, r.json()["deleted"].clone()), (200, json!(true)), "{}", r.text());
+    assert!(listed(&mut admin, &now).await.is_empty());
+    assert_eq!(engine::records::car_meta(w._engine.db(), w.car).unwrap().tmlocal_last_ms, Some(day_ago));
+    w.svc.stop();
+}

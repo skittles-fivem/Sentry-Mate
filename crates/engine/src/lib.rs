@@ -74,6 +74,7 @@ pub mod records;
 pub mod rehome;
 pub mod repair;
 pub mod rezone;
+pub mod set_up;
 mod speed;
 pub mod tesla_in;
 pub mod tmlocal_catchup;
@@ -86,6 +87,7 @@ pub use tesla_in::{TeslaSink, TeslafiSink, TeslamateLocalSink};
 pub use digest::DigestStats;
 pub use jobs::{Job, JobStatus, Scope};
 pub use records::DECODE_VERSION;
+pub use set_up::InputsSetUp;
 pub use speed::RebuildSpeed;
 
 use db::Db;
@@ -587,6 +589,8 @@ pub(crate) struct Inner {
     now_due: Mutex<HashMap<CarId, u64>>,
     /// Per car, the newest Now sent, and the numbers given the Nows as they go ([`Engine::latest_nows`]).
     latest_now: Mutex<LatestNows>,
+    /// Which API inputs are set up for each car now, as the web side's integrations say ([`Engine::set_inputs_set_up`]).
+    set_up: Mutex<set_up::SetUp>,
     /// The rebuild jobs' progress, a broadcast of its own ([`Engine::subscribe_jobs`]): a burst of it never
     /// crowds the cars' Nows out of [`Inner::events`].
     job_events: broadcast::Sender<Event>,
@@ -1100,6 +1104,7 @@ impl Engine {
                 now_sent: Mutex::new(HashMap::new()),
                 now_due: Mutex::new(HashMap::new()),
                 latest_now: Mutex::new(LatestNows::default()),
+                set_up: Mutex::default(),
                 job_events,
                 memo: memo::Memo::default(),
                 warm: Mutex::default(),
@@ -1485,18 +1490,23 @@ impl Engine {
                     all = false;
                     continue;
                 };
-                // (a Now sent meanwhile is newer: it stays; a car removed meanwhile is not kept)
-                let kept = {
+                // (a Now sent meanwhile is newer: it stays; a car removed meanwhile is not kept; one made before a
+                // change of the integrations told since is made and sent again, [`Engine::set_up_resend`])
+                let (kept, behind) = {
                     let mut l = lock(&e.inner.latest_now);
                     let removed = l.removed.contains(&car);
+                    let behind = e.set_up_behind(view.set_up_epoch);
                     match l.cars.entry(car) {
                         std::collections::hash_map::Entry::Vacant(v) if !removed => {
                             v.insert((0, Arc::new(view)));
-                            true
+                            (true, behind)
                         }
-                        _ => false,
+                        _ => (false, false),
                     }
                 };
+                if behind {
+                    e.set_up_resend(car);
+                }
                 if kept {
                     n += 1;
                     // (its state word's next change sends it again, as for a Now sent: still a writer, as its read
@@ -1629,7 +1639,14 @@ impl Engine {
                 if !again && !l.removed.contains(&car) {
                     l.cars.insert(car, (seq, now.clone()));
                 }
+                // (made with the integrations' word from before a change told since, and sent after that change's
+                // resend: its Live inputs may list an input removed, or miss one added; made and sent again)
+                let behind = !l.removed.contains(&car) && self.set_up_behind(now.set_up_epoch);
                 let _ = self.inner.events.send(Event::Now { car, now, shown_only, again, seq });
+                drop(l);
+                if behind {
+                    self.set_up_resend(car);
+                }
             }
             Event::Fleet { car, change: "removed", .. } => {
                 let mut l = lock(&self.inner.latest_now);

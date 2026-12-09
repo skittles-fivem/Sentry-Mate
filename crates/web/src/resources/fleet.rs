@@ -284,6 +284,102 @@ fn linked_inputs(app: &AppState, car: CarId) -> Vec<model::Input> {
         .collect()
 }
 
+/// The reader the engine asks which API inputs are set up for each car now ([`engine::InputsSetUp`]), over the web
+/// side's integrations: a Tesla or TeslaFi account not paused with a vehicle matched to the car, the local TeslaMate
+/// added and not paused with a TeslaMate car matched to it. The car's Overview lists an API input among its Live
+/// inputs only while it is set up so; removed, paused or unmatched, it drops out (its history stays). It holds the
+/// services weakly (the engine outlives a web side started again, which gives it a new reader): once they are gone it
+/// says nothing (`None`). Asked for every Now made, it reads the settings again only once one of the three stores was
+/// written since (each store's write count, [`tesla::Store::generation`]: every add, change, pause, match, removal,
+/// a poller's own match included); otherwise it answers from memory.
+pub fn inputs_set_up(app: &AppState) -> engine::InputsSetUp {
+    use super::tesla::TeslaService;
+    use super::teslafi::TeslafiService;
+    use super::teslamate_local::TeslamateLocalService;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    let tesla = app.service::<TeslaService>().ok().map(|s| Arc::downgrade(&s));
+    let teslafi = app.service::<TeslafiService>().ok().map(|s| Arc::downgrade(&s));
+    let teslamate = app.service::<TeslamateLocalService>().ok().map(|s| Arc::downgrade(&s));
+    type Kept = Option<([Option<u64>; 3], Arc<HashMap<CarId, model::Inputs>>)>;
+    let kept: Mutex<Kept> = Mutex::new(None);
+    Arc::new(move || {
+        let tesla = match &tesla {
+            Some(w) => Some(w.upgrade()?),
+            None => None,
+        };
+        let teslafi = match &teslafi {
+            Some(w) => Some(w.upgrade()?),
+            None => None,
+        };
+        let teslamate = match &teslamate {
+            Some(w) => Some(w.upgrade()?),
+            None => None,
+        };
+        // (the write counts read before the settings: a write landing while they are read is read again next time)
+        let gens = [
+            tesla.as_ref().map(|s| s.store().generation()),
+            teslafi.as_ref().map(|s| s.store().generation()),
+            teslamate.as_ref().map(|s| s.store().generation()),
+        ];
+        if let Some((g, m)) = &*kept.lock().unwrap_or_else(|p| p.into_inner())
+            && *g == gens
+        {
+            return Some(m.clone());
+        }
+        let mut m: HashMap<CarId, model::Inputs> = HashMap::new();
+        let mut add = |matched: Option<tesla::Match>, i: model::Input| {
+            if let Some(tesla::Match::Car { car }) = matched {
+                m.entry(car).or_default().insert(i);
+            }
+        };
+        if let Some(s) = &tesla {
+            for a in s.accounts() {
+                if a.paused || a.state == tesla::AccountState::Paused {
+                    continue;
+                }
+                for c in &a.cars {
+                    add(c.matched, model::Input::TeslaApi);
+                }
+            }
+        }
+        if let Some(s) = &teslafi {
+            for a in s.accounts().into_iter().filter(|a| !a.paused) {
+                for c in &a.cars {
+                    add(c.matched, model::Input::TeslafiApi);
+                }
+            }
+        }
+        if let Some(c) = teslamate.as_ref().and_then(|s| s.config()).filter(|c| !c.paused) {
+            for k in &c.cars {
+                add(k.matched, model::Input::TeslamateLocal);
+            }
+        }
+        let m = Arc::new(m);
+        *kept.lock().unwrap_or_else(|p| p.into_inner()) = Some((gens, m.clone()));
+        Some(m)
+    })
+}
+
+/// After a change of an integration's settings (any write under `/api/v1/integrations/` that worked: an account or
+/// the local TeslaMate added, removed, paused, resumed, its cars matched), the engine reads again which API inputs are
+/// set up for each car, and sends each car's Now whose Live inputs change ([`engine::Engine::inputs_set_up_changed`]).
+pub async fn after_integration_change(
+    State(app): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let write = !matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD)
+        && req.uri().path().starts_with("/api/v1/integrations/");
+    let res = next.run(req).await;
+    if write && res.status().is_success() {
+        if let Ok(e) = app.service::<Engine>() {
+            let _ = tokio::task::spawn_blocking(move || e.inputs_set_up_changed()).await;
+        }
+    }
+    res
+}
+
 /// The car's settings with each web-side input (the Tesla API, TeslaFi, local TeslaMate) on exactly while it is
 /// linked to the car now: the engine only knows that one sent the car's data once, which stays true after its
 /// connection is removed. SMO keeps the engine's answer; `last_ms` stays the newest data either way.

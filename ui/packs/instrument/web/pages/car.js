@@ -288,7 +288,9 @@ export async function mount(ctx) {
   // the live inputs (SMO, the Tesla API) with each one's newest value, and what the car's history comes from
   function paintInputs() {
     const ins = now.inputs || [];
-    const api = ins.some((i) => i.kind === 'tesla_api');
+    // the key goes by the values shown, not the inputs listed: the Tesla API's last values stay on show (and in the
+    // history) after its account is removed or paused, which takes it off the Live inputs
+    const api = Object.values(now).some((p) => p && typeof p === 'object' && p.sources?.[0]?.kind === 'tesla_api');
     // TeslaFi's data is stamped with TeslaFi's own time: old while the connection works means TeslaFi has had nothing
     // new from the car (its problem) or its times are read in the wrong zone (the account's setting)
     const dn = dataNote(ins, now.state, ctx.api.now());
@@ -297,7 +299,7 @@ export async function mount(ctx) {
     if (liveSay.textContent !== (lp?.spoken || '')) liveSay.textContent = lp?.spoken || '';
     redraw(inputsSlot,
       lp ? h('span', { class: 'now-live', dataset: { state: lp.state }, title: lp.title }, pill(lp.text, { tone: lp.tone })) : null,
-      ins.length ? inputsLine(ins, ago) : h('span', { class: 'src-inputs' }, h('span', { class: 'src-inputs-label' }, 'Live inputs'), h('span', { class: 'faint' }, 'none: no SMO log and no Tesla API reading yet')),
+      ins.length ? inputsLine(ins, ago) : h('span', { class: 'src-inputs' }, h('span', { class: 'src-inputs-label' }, 'Live inputs'), h('span', { class: 'faint' }, 'none: no SMO log, and no API input set up for this car has sent data')),
       ctx.admin ? panelLink(`${state.buildUrl('settings-cars', { car: cid })}#data-sources`, 'Change order', { class: 'panel-link now-inputs-order', title: 'Which input wins when two cover the same time: Settings: Cars, Data sources' }) : null,
       api ? h('span', { class: 'now-inputs-key' }, 'A value marked ', h('span', { class: 'src-via' }, h('i', { class: 'src-m src-m--tesla_api' }), h('span', null, 'API')), ' came from the Tesla API; the rest from SMO.') : null,
       car.sources?.length ? h('span', { class: 'now-inputs-hist' }, h('span', { class: 'faint' }, 'History: '), srcMark(car)) : null,
@@ -375,10 +377,10 @@ export async function mount(ctx) {
       h('div', { class: 'gauge-main' },
         h('div', {
           class: ['gauge-wrap', `gauge--${tone}`], role: 'img', cover: ['overview.stat.battery_level', 'nr.dash.battery-level', 'nr.dash.battery-level.bands', 'summary.stat.soc'],
-          'aria-label': `Battery ${pct(soc)}, ${format(val(rangePair), 'range')} ${ideal ? 'ideal range' : 'range as the car shows'}${limit != null ? `, charge limit ${pct(limit)}` : ''}. Bands: under 20 %, 20 to 80 %, over 80 %.`,
+          'aria-label': `Battery ${format(soc, 'percent', { digits: 1 })}, ${format(val(rangePair), 'range')} ${ideal ? 'ideal range' : 'range as the car shows'}${limit != null ? `, charge limit ${pct(limit)}` : ''}. Bands: under 20 %, 20 to 80 %, over 80 %.`,
         }, g, label,
         h('div', { class: 'gauge-center' },
-          h('div', { class: 'gauge-soc' }, soc != null ? format(soc, 'percent', { unit: false }) : '—', h('sup', null, '%')),
+          h('div', { class: 'gauge-soc' }, soc != null ? format(soc, 'percent', { unit: false, digits: 1 }) : '—', h('sup', null, '%')),
           socOld ? h('div', { class: 'gauge-caption', title: `Recorded ${ago(socAt)}${n.soc_pct.sources?.[0]?.label ? `; ${n.soc_pct.sources[0].label}` : ''}` }, `as of ${ago(socAt)}`) : null,
           h('div', { class: 'gauge-range', cover: ['summary.stat.range_preferred', 'overview.stat.range', 'nr.dash.ideal-range'] }, aged(rangePair, format(val(rangePair), 'range'), n.at_ms)),
           h('div', { class: 'gauge-caption' }, `${ideal ? 'ideal range' : 'range as the car shows'}${n.stale ? ', last known' : ''}`))),

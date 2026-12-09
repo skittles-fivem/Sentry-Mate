@@ -572,6 +572,8 @@ pub fn router_with(app: AppState, extra: Router<AppState>) -> Router {
         .merge(moving::routes())
         .merge(recovery::routes())
         .merge(resources::routes())
+        // (an integration's settings changed: the engine reads again which API inputs each car has set up)
+        .route_layer(axum::middleware::from_fn_with_state(app.clone(), resources::fleet::after_integration_change))
         .route_layer(axum::middleware::from_fn_with_state(app.clone(), policy::guard))
         .route_layer(axum::middleware::from_fn(delivery::layer));
     Router::new()

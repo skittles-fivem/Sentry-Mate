@@ -195,6 +195,10 @@ pub struct NowView {
     pub stale: bool,
     /// The live inputs these values came from, with each one's newest value.
     pub inputs: Vec<InputNow>,
+    /// Which word of the integrations [`NowView::inputs`] was made with (the engine's count of their changes told,
+    /// [`crate::Engine::set_inputs_set_up`]): a Now made before a change and sent after it is made and sent again.
+    #[serde(skip)]
+    pub(crate) set_up_epoch: u64,
     pub buses: Vec<Bus>,
     pub driving: bool,
     pub gear: Option<V<&'static str>>,
@@ -1602,6 +1606,9 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
     let off_can = off_can_now(e, car, now)?;
     let update = newest_update(e, car, off_can.version.as_ref())?.flatten();
     let api_version = api_version(&off_can, update.as_ref());
+    // (the count of changes told read before the integrations' word: a change told meanwhile makes this Now one to
+    // make again once it is sent)
+    let (set_up_epoch, set_up) = e.api_inputs_set_up_at(car);
     Ok(NowView {
         car: CarRef(car),
         time_zone: c.time_zone.clone(),
@@ -1613,12 +1620,14 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
         stale: received_ms.is_none_or(|rcv| now.saturating_sub(rcv) > STALE_MS),
         inputs: {
             // each live input with its newest value: SMO's from its values in the Now, the API's from its newest
-            // reading
+            // reading. An API input only while it is set up for the car now (an account or a local TeslaMate removed
+            // or paused, or its vehicle unmatched, is no live input any more, however new its last data; one set up
+            // whose car sleeps stays, with its old time); not known (no word from the integrations): each with data
             let mut v = Vec::new();
             if let Some(t) = smo_last.filter(|_| n.is_some()) {
                 v.push(InputNow { input: model::Origin::Smo.into(), last_ms: Some(t), received_ms: None });
             }
-            for i in model::Input::apis() {
+            for i in model::Input::apis().filter(|i| set_up.is_none_or(|s| s.contains(*i))) {
                 let (last, received) = meta.api_times(i);
                 let received = received.max(e.inner.live.arrived_of(car, i));
                 // (data the fast path saw first counts from the Now's values of that input)
@@ -1633,6 +1642,7 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
             v.sort_by_key(|x| model::Input::from_word(x.input.kind).map_or(usize::MAX, |i| order.rank(i)));
             v
         },
+        set_up_epoch,
         buses,
         driving,
         gear: v(s.gear.map(gear_word), t("gear")),

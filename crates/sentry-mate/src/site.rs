@@ -433,6 +433,9 @@ pub fn web_state(
     }
     .build()?;
     web::resources::settings::init(&app, engine).map_err(|e| e.message)?;
+    // the car's Live inputs list an API input only while its integration is set up for the car (not removed, paused
+    // or unmatched): the engine reads that from these services from now on
+    engine.set_inputs_set_up(web::resources::fleet::inputs_set_up(&app));
     // an export file a stop left is taken up (or removed, when it expired meanwhile); nothing writes after a move away
     if !web::moving::data_moved(&app) {
         web::moving::recover(&app);

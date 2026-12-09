@@ -531,3 +531,171 @@ fn setpoints_are_no_longer_hard_coded_none() {
     assert_eq!(json["setpoint_left_c"]["value"], serde_json::json!(15.0));
     assert_eq!(json["tyres_c"], serde_json::json!([null, null, null, null]), "no tyre temperature sent");
 }
+
+/// The Live inputs list an API input only while it is set up for the car now ([`Engine::set_inputs_set_up`]): one
+/// removed or paused (the reader leaves it out) drops out at once, however recent its last data, and one set up whose
+/// car slept for a day stays, with its old time. With no word from the integrations, each input with data is listed.
+#[test]
+fn the_live_inputs_list_an_api_input_only_while_it_is_set_up_for_the_car() {
+    use model::Inputs;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    let k = kit();
+    let day_ago = crate::now_ms() - 86_400_000;
+    // each API input sent the car's data once: the Tesla API a day ago, TeslaFi and local TeslaMate a minute ago
+    let recent = crate::now_ms() - 60_000;
+    let m = crate::records::CarMeta {
+        api_last_ms: Some(day_ago),
+        api_received_ms: Some(day_ago + 1_000),
+        teslafi_last_ms: Some(recent),
+        teslafi_received_ms: Some(recent + 1_000),
+        tmlocal_last_ms: Some(recent),
+        tmlocal_received_ms: Some(recent + 1_000),
+        ..Default::default()
+    };
+    crate::records::put_car_meta(k.e.db(), k.car, &m).unwrap();
+    let listed = |e: &Engine| -> Vec<(&'static str, Option<u64>)> {
+        now_view(e, k.car, crate::query::vehicle::BuildRead::Kept)
+            .unwrap()
+            .inputs
+            .iter()
+            .map(|i| (i.input.kind, i.last_ms))
+            .collect()
+    };
+    // no reader given (a tool, a test): every input with data
+    assert_eq!(
+        listed(&k.e),
+        [("tesla_api", Some(day_ago)), ("teslafi_api", Some(recent)), ("teslamate_local", Some(recent))]
+    );
+    // all three set up: all three, the Tesla API's day-old time kept (a sleeping car's input is not dropped)
+    let all = Inputs::TESLA_API.union(Inputs::TESLAFI_API).union(Inputs::TESLAMATE_LOCAL);
+    let set = Arc::new(Mutex::new(HashMap::from([(k.car, all)])));
+    let s2 = set.clone();
+    k.e.set_inputs_set_up(Arc::new(move || Some(Arc::new(s2.lock().unwrap().clone()))));
+    assert_eq!(
+        listed(&k.e),
+        [("tesla_api", Some(day_ago)), ("teslafi_api", Some(recent)), ("teslamate_local", Some(recent))]
+    );
+    // local TeslaMate removed and TeslaFi paused (the reader leaves both out): only the Tesla API, at once
+    set.lock().unwrap().insert(k.car, Inputs::TESLA_API);
+    k.e.inputs_set_up_changed();
+    assert_eq!(listed(&k.e), [("tesla_api", Some(day_ago))]);
+    // the Tesla API's account removed too (the car is in no integration): none, the history's times untouched
+    set.lock().unwrap().clear();
+    k.e.inputs_set_up_changed();
+    assert!(listed(&k.e).is_empty(), "{:?}", listed(&k.e));
+    assert_eq!(crate::records::car_meta(k.e.db(), k.car).unwrap().tmlocal_last_ms, Some(recent));
+    // TeslaFi resumed: back, with its time
+    set.lock().unwrap().insert(k.car, Inputs::TESLAFI_API);
+    k.e.inputs_set_up_changed();
+    assert_eq!(listed(&k.e), [("teslafi_api", Some(recent))]);
+    // the reader can't say (the integrations are gone, as in a stop): every input with data, as before
+    k.e.set_inputs_set_up(Arc::new(|| None));
+    assert_eq!(listed(&k.e).len(), 3);
+}
+
+/// A change of the integrations' settings sends again the Now of a car whose Live inputs list an input no longer set
+/// up, so an open Overview drops it at once.
+#[test]
+fn a_removed_input_sends_the_cars_now_again_without_it() {
+    use model::Inputs;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    let k = kit();
+    let recent = crate::now_ms() - 60_000;
+    let m = crate::records::CarMeta { tmlocal_last_ms: Some(recent), ..Default::default() };
+    crate::records::put_car_meta(k.e.db(), k.car, &m).unwrap();
+    let set = Arc::new(Mutex::new(HashMap::from([(k.car, Inputs::TESLAMATE_LOCAL)])));
+    let s2 = set.clone();
+    k.e.set_inputs_set_up(Arc::new(move || Some(Arc::new(s2.lock().unwrap().clone()))));
+    let mut rx = k.e.subscribe();
+    k.e.send_now_kept(k.car);
+    let kinds = |n: &super::now::NowView| n.inputs.iter().map(|i| i.input.kind).collect::<Vec<_>>();
+    let first = loop {
+        match rx.try_recv() {
+            Ok(crate::Event::Now { now, .. }) => break now,
+            Ok(_) => {}
+            Err(e) => panic!("no Now sent: {e:?}"),
+        }
+    };
+    assert_eq!(kinds(&first), ["teslamate_local"]);
+    // removed: its Now goes out again, without it
+    set.lock().unwrap().clear();
+    k.e.inputs_set_up_changed();
+    let again = loop {
+        match rx.try_recv() {
+            Ok(crate::Event::Now { now, .. }) => break now,
+            Ok(_) => {}
+            Err(e) => panic!("no Now sent again: {e:?}"),
+        }
+    };
+    assert!(kinds(&again).is_empty(), "{:?}", kinds(&again));
+    assert!(k.e.latest_nows().0.iter().all(|(_, _, n)| kinds(n).is_empty()));
+}
+
+/// A Now made with the integrations' word from before a change and sent after that change's resend (it was being made
+/// as the change was told) is made and sent again: the newest Now kept never lists an input removed.
+#[test]
+fn a_now_made_before_a_removal_and_sent_after_it_is_sent_again() {
+    use model::Inputs;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    let k = kit();
+    let recent = crate::now_ms() - 60_000;
+    let m = crate::records::CarMeta { tmlocal_last_ms: Some(recent), ..Default::default() };
+    crate::records::put_car_meta(k.e.db(), k.car, &m).unwrap();
+    let set = Arc::new(Mutex::new(HashMap::from([(k.car, Inputs::TESLAMATE_LOCAL)])));
+    let s2 = set.clone();
+    k.e.set_inputs_set_up(Arc::new(move || Some(Arc::new(s2.lock().unwrap().clone()))));
+    let kinds = |n: &super::now::NowView| n.inputs.iter().map(|i| i.input.kind).collect::<Vec<_>>();
+    let kept = |e: &Engine| e.latest_nows().0.into_iter().find(|(c, _, _)| *c == k.car).map(|(_, _, n)| kinds(&n));
+    // the car's Now sent, and another being made, while local TeslaMate is still set up
+    k.e.send_now_kept(k.car);
+    let early = super::now::shown_view(&k.e, k.car).unwrap();
+    assert_eq!(kinds(&early), ["teslamate_local"]);
+    // removed, the change told: the car's Now sent again without it
+    set.lock().unwrap().clear();
+    k.e.inputs_set_up_changed();
+    assert_eq!(kept(&k.e), Some(Vec::new()));
+    // the Now made before goes out after it: it is kept a moment, then made and sent again
+    k.e.emit(crate::Event::Now { car: k.car, now: Arc::new(early), shown_only: false, again: false, seq: 0 });
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while kept(&k.e) != Some(Vec::new()) {
+        assert!(std::time::Instant::now() < end, "the Now made before was not sent again: {:?}", kept(&k.e));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// A change the integrations make on their own (a poller matching a vehicle to a car, or one merged away: no request
+/// tells the engine) is found by the engine's watch of the reader, and the car's Now is sent again.
+#[test]
+fn a_change_the_integrations_make_on_their_own_sends_the_cars_now_again() {
+    use model::Inputs;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    let k = kit();
+    let day_ago = crate::now_ms() - 86_400_000;
+    let m = crate::records::CarMeta { api_last_ms: Some(day_ago), ..Default::default() };
+    crate::records::put_car_meta(k.e.db(), k.car, &m).unwrap();
+    // the Tesla API not set up yet
+    let set = Arc::new(Mutex::new(HashMap::new()));
+    let s2 = set.clone();
+    k.e.set_inputs_set_up(Arc::new(move || Some(Arc::new(s2.lock().unwrap().clone()))));
+    k.e.send_now_kept(k.car);
+    let kinds = |n: &super::now::NowView| n.inputs.iter().map(|i| (i.input.kind, i.last_ms)).collect::<Vec<_>>();
+    let kept = |e: &Engine| e.latest_nows().0.into_iter().find(|(c, _, _)| *c == k.car).map(|(_, _, n)| kinds(&n));
+    assert_eq!(kept(&k.e), Some(Vec::new()));
+    // a poller matches its vehicle to the car (the sleeping car sends nothing new): listed, with its day-old time
+    set.lock().unwrap().insert(k.car, Inputs::TESLA_API);
+    let wait = |want: Vec<(&'static str, Option<u64>)>| {
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(crate::set_up::WATCH_MS * 4);
+        while kept(&k.e) != Some(want.clone()) {
+            assert!(std::time::Instant::now() < end, "not sent again: {:?}", kept(&k.e));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    wait(vec![("tesla_api", Some(day_ago))]);
+    // merged away (unmatched by the poller): gone again
+    set.lock().unwrap().clear();
+    wait(Vec::new());
+}

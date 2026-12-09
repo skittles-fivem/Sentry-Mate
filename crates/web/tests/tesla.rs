@@ -961,3 +961,58 @@ async fn pull_now_is_for_an_admin_of_the_car_and_says_when_it_is_not_read() {
     assert!(w.seen.lock().unwrap().is_empty());
     assert!(!audit_actions(&mut admin).await.iter().any(|(a, _)| a == "tesla-car-woken"));
 }
+
+/// The car's Live inputs (`/cars/{car}/now` `inputs`) list the Tesla API only while an account not paused has a
+/// vehicle matched to the car: the account paused or removed, it drops out at once (the Tesla API's old data stays the
+/// car's history); matched and not paused, it is listed with its day-old time, however long the car slept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_live_inputs_list_the_tesla_api_only_while_its_account_reads_the_car() {
+    let w = world().await;
+    let mut admin = w.s.admin().await;
+    // the car's newest Tesla API data, a made-up day before
+    let day_ago = w.s.app.now().saturating_sub(86_400_000);
+    let m = engine::records::CarMeta { api_last_ms: Some(day_ago), ..Default::default() };
+    engine::records::put_car_meta(w.engine.db(), w.car, &m).unwrap();
+    w.engine.set_inputs_set_up(web::resources::fleet::inputs_set_up(&w.s.app));
+    let now = format!("/api/v1/cars/c{}/now", w.car);
+    let listed = |r: &web::testkit::Res| -> Vec<(String, Value)> {
+        r.json()["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| (i["kind"].as_str().unwrap().to_string(), i["last_ms"].clone()))
+            .collect()
+    };
+    // no account: not listed, though it sent the car's data once
+    let r = admin.get(&now).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(listed(&r).is_empty(), "{:?}", listed(&r));
+    // an account with the vehicle matched to the car: listed, with its old time
+    let a = seed(&w);
+    let base = format!("/api/v1/integrations/tesla/accounts/{}", a.id);
+    let r = admin
+        .put(
+            &format!("{base}/cars"),
+            json!({ "version": a.version, "items": [{ "vehicle": "tv1", "match": format!("c{}", w.car) }] }),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(listed(&admin.get(&now).await), [("tesla_api".to_string(), json!(day_ago))]);
+    // paused: gone at once
+    let v = admin.get(&base).await.json()["version"].as_u64().unwrap();
+    let r = admin.patch(&base, json!({ "version": v, "paused": true, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = admin.get(&now).await;
+    assert!(listed(&r).is_empty(), "{:?}", listed(&r));
+    // resumed: back
+    let v = admin.get(&base).await.json()["version"].as_u64().unwrap();
+    let r = admin.patch(&base, json!({ "version": v, "paused": false, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(listed(&admin.get(&now).await), [("tesla_api".to_string(), json!(day_ago))]);
+    // removed: gone at once, the history's time kept
+    let r = admin.delete(&base, json!({ "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = admin.get(&now).await;
+    assert!(listed(&r).is_empty(), "{:?}", listed(&r));
+    assert_eq!(engine::records::car_meta(w.engine.db(), w.car).unwrap().api_last_ms, Some(day_ago));
+}
