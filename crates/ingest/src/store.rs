@@ -81,8 +81,10 @@ pub const PACKS: &str = "packs";
 pub const MAX_PACK_BYTES: u64 = 32 << 20;
 /// A file larger than this is not packed (one storage block is nothing to it, and a pack is opened whole).
 pub const MAX_PACKED_FILE: u64 = 8 << 20;
-/// Opened packs kept in memory (reading a day's logs in a row opens its pack once).
-const CACHED_PACKS: usize = 2;
+/// Opened packs kept in memory (reading a day's logs in a row opens its pack once): a GPS layout fit's readers work
+/// in two days at once at most (`engine::gps_fit`), and the server's other readers (a rebuild, an upload checked)
+/// keep theirs meanwhile instead of pushing the fit's out. [`MAX_PACK_BYTES`] each at most: 128 MB.
+const CACHED_PACKS: usize = 4;
 /// Packs whose list of names, lengths and SHA-256 is kept in memory (a few KB each).
 const CACHED_PACK_INDEXES: usize = 64;
 const COUNTS: &str = "counts.json";
@@ -277,6 +279,9 @@ struct Inner {
     /// The packs opened last, by `<key>/<day>`, each good for the file version it was read from.
     packs: Mutex<Lru<(Stamp, Arc<Pack>)>>,
     pack_indexes: Mutex<Lru<(Stamp, pack::Index)>>,
+    /// One lock per pack being opened, by `<key>/<day>`: threads reading one day's logs at once (the logs read ahead
+    /// on many cores) open its pack once between them, not once each.
+    pack_locks: KeyLocks<Mutex<()>>,
     /// How many times a pack file was read and unsealed (tests check a day read in a row opens its pack once).
     pack_opens: AtomicU64,
     pack_stop: Mutex<Option<PackStop>>,
@@ -498,16 +503,29 @@ impl Inner {
     /// A day's pack, opened (from memory when it is one of the last opened and its file hasn't changed).
     fn pack_body(&self, pf: &PackFile) -> Result<Option<Arc<Pack>>, PackError> {
         let Some(now) = Inner::pack_stamp(pf)? else { return Ok(None) };
-        if let Some((st, p)) = lock(&self.packs).get(&pf.id)
-            && *st == now
-        {
-            return Ok(Some(p.clone()));
+        if let Some(p) = self.cached_pack(pf, now) {
+            return Ok(Some(p));
+        }
+        // (one thread opens a pack at a time: the others reading its day meanwhile wait for it and take it from
+        // memory, instead of each reading and unsealing the same pack)
+        let one = self.pack_locks.get(&pf.id);
+        let _one = lock(&one);
+        if let Some(p) = self.cached_pack(pf, now) {
+            return Ok(Some(p));
         }
         let Some((st, p)) = self.open_pack(&pf.file, &pf.label)? else { return Ok(None) };
         let p = Arc::new(p);
         lock(&self.pack_indexes).put(pf.id.clone(), (st, p.index.clone()));
         lock(&self.packs).put(pf.id.clone(), (st, p.clone()));
         Ok(Some(p))
+    }
+
+    /// A day's pack from memory, when it is one of the last opened and its file is still the version `now`.
+    fn cached_pack(&self, pf: &PackFile, now: Stamp) -> Option<Arc<Pack>> {
+        match lock(&self.packs).get(&pf.id) {
+            Some((st, p)) if *st == now => Some(p.clone()),
+            _ => None,
+        }
     }
 
     /// A day's pack's entries (names, lengths, SHA-256), without its bytes when they are known already.
@@ -1192,6 +1210,7 @@ impl Store {
             scans: AtomicU64::new(0),
             packs: Mutex::new(Lru::new(CACHED_PACKS)),
             pack_indexes: Mutex::new(Lru::new(CACHED_PACK_INDEXES)),
+            pack_locks: KeyLocks::new(),
             pack_opens: AtomicU64::new(0),
             pack_stop: Mutex::new(None),
         }))
@@ -1217,6 +1236,7 @@ impl Store {
             scans: AtomicU64::new(0),
             packs: Mutex::new(Lru::new(CACHED_PACKS)),
             pack_indexes: Mutex::new(Lru::new(CACHED_PACK_INDEXES)),
+            pack_locks: KeyLocks::new(),
             pack_opens: AtomicU64::new(0),
             pack_stop: Mutex::new(None),
         }))
@@ -1453,6 +1473,13 @@ impl Store {
             return Vec::new();
         }
         self.0.pack_sizes(key)
+    }
+
+    /// The day pack a log (and its sidecar) would be in, as `<key>/<day>` (`None`: not a log's name): readers in
+    /// parallel keep to a few packs at once, so each is opened once between them.
+    pub fn pack_of(name: &str) -> Option<String> {
+        let n = LogName::parse(name)?;
+        Some(format!("{}/{}", n.vehicle_key, day_of(n.started_ms)))
     }
 
     /// How many times a pack file was read and unsealed.

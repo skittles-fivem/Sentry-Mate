@@ -1348,10 +1348,14 @@ pub fn collect(
     let total = logs_total;
     progress(Step { phase: Phase::Logs, done: 0, total, positions_total, logs_total });
     let mut frames = Vec::new();
-    // the logs read on the other cores, a few ahead of the one taken in order here: told on in their order, as
+    // the logs read on the other cores, a window ahead of the one taken in order here: told on in their order, as
     // one by one, so what is found is the same; while a rebuild goes first (`progress` waits) the readers stop at
     // the logs ahead ([`read_frames`])
-    let threads = crate::ahead::Ahead::threads().max(1);
+    let threads = readers();
+    // (told a few times a second, not once a log: what it does with it, its record updated and a look whether a
+    // rebuild runs, must not hold back the logs read on the other cores)
+    let mut told = std::time::Instant::now();
+    let last = names.len().saturating_sub(1);
     let r = read_frames(store, &names, threads, |i, read| {
         if let Some(why) = pos.stopped() {
             return Err(why);
@@ -1370,7 +1374,10 @@ pub fn collect(
                 tracing::debug!("GPS layout fit: a log left out: {e}");
             }
         }
-        progress(Step { phase: Phase::Logs, done: i as u64 + 1, total, positions_total, logs_total });
+        if i == last || told.elapsed() >= TELL_EVERY {
+            progress(Step { phase: Phase::Logs, done: i as u64 + 1, total, positions_total, logs_total });
+            told = std::time::Instant::now();
+        }
         Ok(())
     });
     r?;
@@ -1383,12 +1390,34 @@ pub fn collect(
 /// A log's Screenmate GPS frames ([`internal_frames`]), read from the store (`None`: not stored).
 type Frames = Result<Option<Vec<(u64, [u8; 8])>>, ingest::ApiError>;
 
-/// Logs read ahead at most, per thread.
-const FRAMES_AHEAD: usize = 4;
+/// Logs read ahead at most, per thread. What waits is only a log's GPS frames (one a second at most: a minute's log
+/// holds about a kilobyte of them), so the window can be wide: a reader that took a slow log (its day's pack opened)
+/// doesn't hold the others back.
+const FRAMES_AHEAD: usize = 16;
+
+/// Day packs the readers work in at once at most: the one of the log taken in order and the next. The store keeps
+/// a few opened packs in memory (`ingest::store`), so a packed day is opened once however many threads read it;
+/// a window over more days than that would push out a pack another reader still needs and open it again.
+const PACKS_AHEAD: usize = 2;
+
+/// Threads that read the logs at most. Each holds the log it is on (about a megabyte, a few at most) and the day packs
+/// they read are opened once between them ([`PACKS_AHEAD`]), so memory stays small with this many.
+const MAX_READERS: usize = 32;
+
+/// How often the progress of the logs is told at most (it is also where a fit waits for a rebuild).
+const TELL_EVERY: Duration = Duration::from_millis(250);
+
+/// Threads that read the logs' GPS frames: every core but one (the server's other work), [`MAX_READERS`] at most;
+/// one (read in place) on one or two cores.
+fn readers() -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    if cores <= 2 { 1 } else { (cores - 1).min(MAX_READERS) }
+}
 
 /// Reads the GPS frames of `names` on `threads` threads, and hands each log's to `each` in their order (its index,
 /// what it read); `each` stopping (an error) stops the readers after the logs they are on. They read at most
-/// [`FRAMES_AHEAD`] logs a thread ahead of the one `each` has, so they wait while it does.
+/// [`FRAMES_AHEAD`] logs a thread ahead of the one `each` has, and in its day pack and the next ([`PACKS_AHEAD`]), so
+/// they wait while it does.
 fn read_frames(
     store: &ingest::Store,
     names: &[String],
@@ -1417,10 +1446,22 @@ fn read_frames(
     let state = std::sync::Mutex::new(State { next: 0, wanted: 0, done: HashMap::new(), stop: false });
     let moved = std::sync::Condvar::new();
     let ahead = threads * FRAMES_AHEAD;
+    // each log's run of logs of one day pack, counted in the logs' order (a run of names that are no log's: one too)
+    let mut packs = Vec::with_capacity(names.len());
+    let mut last: Option<Option<String>> = None;
+    for name in names {
+        let p = Some(ingest::Store::pack_of(name));
+        let run = packs.last().copied().unwrap_or(0) + usize::from(last.is_some() && last != p);
+        packs.push(run);
+        last = p;
+    }
+    // whether log `j` may be read now: near enough to the one wanted, and in its day pack or the next
+    let may_read =
+        |st: &State, j: usize| j < st.wanted + ahead && packs[j] < packs[st.wanted.min(names.len() - 1)] + PACKS_AHEAD;
     let wait = |st| moved.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
     std::thread::scope(|s| {
         for t in 0..threads.min(names.len()) {
-            let (state, moved, read) = (&state, &moved, &read);
+            let (state, moved, read, may_read) = (&state, &moved, &read, &may_read);
             let worker = move || {
                 loop {
                     let i = {
@@ -1429,7 +1470,7 @@ fn read_frames(
                             if st.stop || st.next >= names.len() {
                                 return;
                             }
-                            if st.next < st.wanted + ahead {
+                            if may_read(&st, st.next) {
                                 break;
                             }
                             st = moved.wait(st).unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1727,8 +1768,9 @@ impl Engine {
 
     /// A fit and a rebuild don't run at once: both read and decode the car's stored logs, and the rebuild is what
     /// the history waits for. While a full rebuild or a rebuild job runs, the fit waits here (between two of its
-    /// days or logs: its progress kept, `waiting` saying why) and goes on once none runs. So a fit asked during a
-    /// rebuild is never lost, and a rebuild started during a fit waits for one log of the fit at most.
+    /// days, or of its logs as their progress is told, [`TELL_EVERY`]: its progress kept, `waiting` saying why) and
+    /// goes on once none runs. So a fit asked during a rebuild is never lost, and a rebuild started during a fit shares
+    /// the logs with it for a quarter of a second or so at most.
     fn gps_fit_yield(&self, car: CarId, id: u64) {
         let began = now_ms();
         let mut waited = false;
@@ -1755,7 +1797,7 @@ impl Engine {
                 "the full rebuild goes first (both read the same logs); this fit goes on from here once it ends".into(),
             );
         }
-        if self.jobs().iter().any(|j| j.status == crate::JobStatus::Running && !j.waiting) {
+        if self.job_running() {
             return Some(
                 "a rebuild goes first (both read the same logs); this fit goes on from here once it ends".into(),
             );
@@ -2019,9 +2061,99 @@ mod tests {
         let (r, many) = read(4, None);
         assert!(r.is_ok());
         assert_eq!(many, one, "the same, in the same order");
+        // as many readers as a big machine has (more than the logs here), and as many as this one gives a fit
+        for threads in [MAX_READERS, readers()] {
+            let (r, all) = read(threads, None);
+            assert!(r.is_ok());
+            assert_eq!(all, one, "{threads} threads: the same, in the same order");
+        }
+        assert!((1..=MAX_READERS).contains(&readers()));
         let (r, cut) = read(4, Some(12));
         assert_eq!(r, Err("stopped".to_string()));
         assert_eq!(cut, one[..13].to_vec(), "up to the stop");
+    }
+
+    /// Many readers over packed days (more days than the store keeps opened) open each day's pack once between them,
+    /// and hand on the same frames in the same order as one reader.
+    #[test]
+    fn readers_over_packed_days_open_each_pack_once() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let store = ingest::Store::new(data.join("can"), v.clone());
+        let sha = |b: &[u8]| {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(b))
+        };
+        // 3 logs of each made-up day (8 or more): 32 readers would work in every day at once, twice the packs kept
+        let mut per_day: HashMap<String, usize> = HashMap::new();
+        let logs: Vec<synth::LogFile> = synth::Scenario::new(7)
+            .days(10)
+            .rates(synth::Rates::Light)
+            .logs()
+            .filter(|l| {
+                let n = per_day.entry(ingest::Store::pack_of(&l.name).unwrap()).or_default();
+                *n += 1;
+                *n <= 3
+            })
+            .collect();
+        let days = per_day.len();
+        assert!(days >= 8, "{per_day:?}");
+        let mut names = Vec::new();
+        let mut latest = 0u64;
+        rt.block_on(async {
+            for l in &logs {
+                let side = l.sidecar_bytes();
+                for (n, b) in [(l.name.clone(), l.bytes.clone()), (l.sidecar_name(), side)] {
+                    store.receive(&n, b.clone().into(), 0, b.len() as u64, &sha(&b)).await.unwrap();
+                }
+                names.push(l.name.clone());
+                latest = latest.max(u64::try_from(trust::LogName::parse(&l.name).unwrap().started_ms).unwrap());
+            }
+        });
+        let r = store.pack_finished(latest + 2 * db::DAY_MS, &|| false);
+        assert_eq!((r.days, r.failed), (days, 0), "{r:?}");
+        // newest first, as a fit reads them
+        names.reverse();
+        // each log's day, counted from 0 in the order read
+        let mut day = Vec::new();
+        for (i, n) in names.iter().enumerate() {
+            let next = i > 0 && ingest::Store::pack_of(n) != ingest::Store::pack_of(&names[i - 1]);
+            day.push(day.last().copied().unwrap_or(0u64) + u64::from(next));
+        }
+        let read = |threads: usize| {
+            // (a store as after a restart: no pack opened yet)
+            let store = ingest::Store::new(data.join("can"), v.clone());
+            let mut got = Vec::new();
+            let r = read_frames(&store, &names, threads, |i, f| {
+                if i % 5 == 0 {
+                    // (the readers given time to go as far ahead as they may)
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                // the readers keep to the day of the log after this one (the one wanted next) and the day after it
+                let most = day[(i + 1).min(day.len() - 1)] + PACKS_AHEAD as u64;
+                // (told as a stop, so the readers end before the test fails)
+                if store.pack_opens() > most {
+                    return Err(format!("log {i}: {} packs opened, {most} at most", store.pack_opens()));
+                }
+                got.push((i, f.unwrap()));
+                Ok(())
+            });
+            assert_eq!(r, Ok(()), "{threads} threads");
+            (got, store.pack_opens())
+        };
+        let (one, opens) = read(1);
+        assert_eq!(one.len(), names.len());
+        assert!(one.iter().filter_map(|(_, f)| f.as_ref()).map(Vec::len).sum::<usize>() > 0, "frames read");
+        assert_eq!(opens, days as u64, "one reader: each day's pack opened once");
+        for threads in [4, MAX_READERS] {
+            let (many, opens) = read(threads);
+            assert_eq!(many, one, "{threads} threads: the same, in the same order");
+            assert_eq!(opens, days as u64, "{threads} threads: each day's pack opened once");
+        }
     }
 
     #[test]

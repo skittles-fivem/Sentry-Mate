@@ -225,6 +225,34 @@ async fn every_file_reads_the_same_before_and_after_packing() {
     assert_eq!(recount.folder_scans(), 1);
 }
 
+/// Many threads reading one packed day's logs at once (a GPS layout fit reads ahead on every core) open its pack
+/// once between them, not once each, and each reads its own bytes.
+#[tokio::test]
+async fn threads_reading_a_packed_day_at_once_open_its_pack_once() {
+    let t = setup();
+    let files = fill(&t).await;
+    let r = t.store.pack_finished(AFTER, &|| false);
+    assert_eq!((r.days, r.failed), (2, 0), "{r:?}");
+    let day1: Vec<(String, Vec<u8>)> = files.into_iter().filter(|(n, _)| n.starts_with(&name(0)[..21])).collect();
+    assert!(day1.len() > 10, "{}", day1.len());
+    let again = t.restarted();
+    let threads = 16;
+    let start = std::sync::Barrier::new(threads);
+    std::thread::scope(|s| {
+        for k in 0..threads {
+            let (again, start, day1) = (&again, &start, &day1);
+            s.spawn(move || {
+                start.wait();
+                // (each thread starts at another log)
+                for (n, b) in day1.iter().cycle().skip(k).take(day1.len()) {
+                    assert_eq!(again.read_here(n).unwrap().unwrap().as_slice(), b.as_slice(), "{n}");
+                }
+            });
+        }
+    });
+    assert_eq!(again.pack_opens(), 1, "one day read on {threads} threads at once: its pack unsealed once");
+}
+
 #[tokio::test]
 async fn a_packed_name_uploaded_again_answers_as_a_stored_one() {
     let t = setup();

@@ -655,24 +655,50 @@ async fn measure_owner_layout_change() {
 /// A GPS layout fit of the last 30 days on the owner's shape, alone (no rebuild running): `PERF_LOGS=23690
 /// PERF_OWNER_DATA=DIR cargo test --release -p sentry-mate measure_owner_gps_fit -- --ignored --nocapture` (the seeded
 /// folder of [`measure_owner_rebuild`]); the time of each phase, and what it found (`PERF_FIT_OUT=FILE` writes the
-/// outcome, to compare two builds).
+/// outcome, to compare two builds). `PERF_PACK=1` packs every finished day first, as the server does at night (the
+/// seeded folder has none), and the run says how often a day pack was opened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "measurement by hand: cargo test --release -p sentry-mate measure_owner_gps_fit -- --ignored --nocapture"]
 async fn measure_owner_gps_fit() {
     let logs: usize = std::env::var("PERF_LOGS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
     let tmp = tempfile::tempdir().unwrap();
     match std::env::var_os("PERF_OWNER_DATA").map(|d| PathBuf::from(d).join(logs.to_string())) {
-        Some(kept) if kept.join("data").exists() => copy_dir(&kept, tmp.path()),
-        _ => {
+        Some(kept) => {
+            if !kept.join("data").exists() {
+                // (seeded beside it and moved in place whole, for the next run, as `measure_owner_rebuild` does)
+                let part = kept.with_extension("part");
+                let _ = std::fs::remove_dir_all(&part);
+                owner_history(&part, logs).await;
+                std::fs::rename(&part, &kept).unwrap();
+            }
+            copy_dir(&kept, tmp.path());
+        }
+        None => {
             owner_history(tmp.path(), logs).await;
         }
     }
     let (data, keys) = (tmp.path().join("data"), tmp.path().join("keys"));
     let v = Arc::new(Vault::open(&data, &keys).unwrap());
+    let store = Store::new(can_dir(&data), v.clone());
+    if std::env::var_os("PERF_PACK").is_some() {
+        let now =
+            u64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis())
+                .unwrap();
+        let t = Instant::now();
+        let r = store.pack_finished(now, &|| false);
+        println!(
+            "owner shape: {logs} logs: {} days packed ({} files, {} failed) in {:.1} s",
+            r.days,
+            r.files,
+            r.failed,
+            t.elapsed().as_secs_f64()
+        );
+    }
     let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
-    let e = engine::Engine::new(db, Store::new(can_dir(&data), v), engine::Options::default());
+    let e = engine::Engine::new(db, store.clone(), engine::Options::default());
     e.start().unwrap();
     e.idle().await;
+    let opens = store.pack_opens();
     let car = e.db().fleet(&db::FleetQuery { search: None, limit: 10, after: None }).unwrap().cars[0].car.id;
     let (t, cpu) = (Instant::now(), cpu_s());
     e.gps_fit_start(car, 30).unwrap();
@@ -709,6 +735,7 @@ async fn measure_owner_gps_fit() {
                 .map_or(secs, |l| { phases.iter().find(|p| p.0.contains("Fitting")).map_or(secs, |f| f.1) - l.1 }),
         o.found().map(|l| l.to_string()),
     );
+    println!("owner shape: {logs} logs: day packs opened by the fit: {}", store.pack_opens() - opens);
     if let Some(f) = std::env::var_os("PERF_FIT_OUT") {
         std::fs::write(f, format!("{}\n{}", serde_json::to_string_pretty(&o).unwrap(), o.text())).unwrap();
     }

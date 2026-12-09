@@ -1831,6 +1831,32 @@ On the owner's server, with 8 readers, the logs should read some six times as fa
 done: reading only the frames a fit needs out of a log (its xz is unpacked whole either way), and keeping each log's
 frames for the next fit.
 
+**Later (2026-12-08).** On the owner's 32-core server a fit read some 40,000 logs at about 15 logs/s with the server
+at a fifth of one core, far below the made-up runs above. What the made-up runs don't have, and the code did per log
+on the one thread that takes the logs in order: its progress told (three updates of the fit's record) and a look
+whether a rebuild runs, which made a view of every rebuild job since the server started (`Engine::jobs`, each with
+its passed-over logs written out), and the reader threads each opening the same day pack at once at every new day
+(packed days: the seeded folder above has none). Now: the progress is told at most four times a second (where the fit
+also waits for a rebuild), the rebuild look reads the jobs' status only (`Engine::job_running`), a day pack is
+opened by one thread while the others reading its day wait for it (`ingest::store`, also for a rebuild's readers;
+`threads_reading_a_packed_day_at_once_open_its_pack_once`), and the fit reads on every core but one, 32 at most,
+16 logs a thread ahead (what waits is only GPS frames) but only in the day pack of the log taken in order and the
+next (`PACKS_AHEAD`): a window over more days than the store keeps opened would push out a pack another reader
+still needs and open it again. The store keeps four opened packs (was two: 128 MB at most), so the fit's two and
+those of the server's other readers (a rebuild, an upload checked) don't push each other's out.
+`readers_over_packed_days_open_each_pack_once`: 3 logs of each of 8 or more packed days read on 1, 4 and 32 threads,
+the same frames in the same order, each pack opened once, and the readers never in more than two days ahead (with
+the window over every day, 32 threads had opened 9 packs before the first log was handed on).
+
+**The cause is still a guess.** None of the above is shown to be what held the owner's fit back: work done once a
+log on the in-order thread would keep that thread near a whole core busy, not idle at a fifth of one, so the server
+was more likely waiting on storage (a pack read and unsealed again and again, or slow disk reads). Not measured:
+`PERF_LOGS=23690 PERF_OWNER_DATA=DIR PERF_PACK=1 measure_owner_gps_fit` (it now packs the finished days first and
+says how often a day pack was opened during the fit), before and after. The one try (2026-12-08, an 8-CPU, 6 GB
+container) never reached the fit: seeding the 23,690 logs took 29 min and their first decode 39 min, the container
+at 6 % to 25 % CPU the whole time, and the history import after it was killed at the 6 GB cap. A run on a machine
+with more memory, and the owner's own `pack_opens` and disk wait while a fit runs, would tell.
+
 ## A full rebuild gives the history built as the data came
 
 Status (2026-11-27). Found while proving the GPS layout change (above): beside the API inputs, a full rebuild gave

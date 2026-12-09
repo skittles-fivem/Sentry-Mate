@@ -75,11 +75,12 @@ thing that does that, how far each one reaches, and the server updates that chan
   and does it again ([docs/plans/performance.md](plans/performance.md#a-gps-layout-change-a-day-at-a-time)).
 - **A rebuild goes before a GPS layout fit.** A fit (Data health's **Find GPS layout**, or `sentry-mate
   gps-layout` beside the server) reads and unpacks the same stored logs a rebuild decodes, and the rebuild is what
-  the history waits for. So while a full rebuild or a rebuild job runs, the fit waits: between two of its days or
-  logs (or before it tries the layouts), its phase and counts kept, its status saying why (`waiting`: "the full
+  the history waits for. So while a full rebuild or a rebuild job runs, the fit waits: between two of its days, or
+  of its logs as it tells their progress (a few times a second), or before it tries the layouts, its phase and
+  counts kept, its status saying why (`waiting`: "the full
   rebuild goes first (both read the same logs); this fit goes on from here once it ends"), and it goes on from
   there once no rebuild runs. A fit asked during a rebuild is never lost or refused, and a rebuild started during
-  a fit never waits for it (the fit lets it go after the log it is on). A full rebuild put off, paused or waiting
+  a fit never waits for it (the fit lets it go within a quarter of a second or so). A full rebuild put off, paused or waiting
   for tonight, and a job that has not started (it settles), take nothing, so a fit goes on meanwhile
   (`crates/web/tests/gps_fit.rs`: `a_fit_waits_while_a_full_rebuild_runs_and_goes_on_after`). Data health says what
   it waits for ("Waiting for the full rebuild to end"). Running, a fit reads its logs on the other cores, as a

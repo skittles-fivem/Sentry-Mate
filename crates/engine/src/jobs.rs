@@ -698,6 +698,15 @@ impl Engine {
         })
     }
 
+    /// Whether any job has started and runs (one waiting to start takes nothing yet): what [`Engine::jobs`] would say
+    /// as `status: Running` and `!waiting`, from each job's status alone, without a view made of every job since the
+    /// engine started (a GPS layout fit asks it often, [`Engine::rebuild_running`]).
+    pub(crate) fn job_running(&self) -> bool {
+        lock(&self.inner.jobs)
+            .values()
+            .any(|j| j.started.load(Ordering::SeqCst) && *lock(&j.status) == JobStatus::Running)
+    }
+
     fn run_rebuild(&self, st: &JobState) -> Result<()> {
         let _running = RunningGuard::new(&self.inner);
         let db = &self.inner.db;
