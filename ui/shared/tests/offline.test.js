@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
-import { registerServiceWorker, clearServiceWorker } from '../offline.js';
+import { registerServiceWorker, clearServiceWorker, CHECK, HOLD_KEY } from '../offline.js';
 
 const ORIGIN = 'https://sentry.example';
 
@@ -129,14 +129,18 @@ function fakeCaches() {
     store,
     open: async (name) => open(name),
     keys: async () => [...store.keys()],
+    has: async (name) => store.has(name),
     delete: async (name) => store.delete(name),
   };
 }
 
-function worker() {
+// `caches`: those of a worker before this one (the browser stopped it and starts it again); `wait`: how long the
+// worker's timers really wait, from the time it asks for
+function worker({ caches = fakeCaches(), wait = (ms) => ms } = {}) {
   const listeners = {};
-  const caches = fakeCaches();
   const asked = [];
+  // how many times the worker unregistered itself
+  const registration = { unregistered: 0, unregister: async () => { registration.unregistered += 1; return true; } };
   // the windows open while the worker takes over (matchAll: { url, visibilityState }), the addresses it loaded
   // them with (navigate: never expected) and the messages it posted to them (postMessage: [url, message])
   const tabs = [];
@@ -150,6 +154,7 @@ function worker() {
   };
   const self = {
     location: new URL(`${ORIGIN}/sw.js`),
+    registration,
     addEventListener: (t, f) => { listeners[t] = f; },
     skipWaiting: () => {},
     clients: {
@@ -157,7 +162,8 @@ function worker() {
       matchAll: async (o) => (o && o.type === 'window' ? tabs.map(({ url, visibilityState }) => ({ url, visibilityState, navigate: async (to) => { navigated.push([url, to]); }, postMessage: (m) => { posted.push([url, m]); } })) : []),
     },
   };
-  vm.runInNewContext(SCRIPT, { self, caches, fetch, Response, Headers, URL, Date, Promise, Map, Set, String, Math, console });
+  const timers = { setTimeout: (f, ms) => setTimeout(f, wait(ms)), clearTimeout };
+  vm.runInNewContext(SCRIPT, { self, caches, fetch, Response, Headers, URL, Date, Promise, Map, Set, String, Number, Math, console, ...timers });
   const dispatch = async (type, init) => {
     const waits = [];
     let responded = null;
@@ -170,11 +176,11 @@ function worker() {
   const request = (path, { method = 'GET', mode = 'cors', headers = {} } = {}) =>
     ({ url: `${ORIGIN}${path}`, method, mode, headers: new Headers(headers) });
   return {
-    caches, asked, tabs, navigated, posted,
+    caches, asked, tabs, navigated, posted, registration,
     set answer(f) { answer = f; },
     activate: () => dispatch('activate', {}),
     go: (path, o) => dispatch('fetch', { request: request(path, o) }),
-    message: (data) => dispatch('message', { data, ports: [] }),
+    message: (data, ports = []) => dispatch('message', { data, ports }),
   };
 }
 
@@ -486,4 +492,254 @@ test('signing out, a 401, a changed pack and the clear message drop what is kept
   await w.message({ type: 'sentry-mate:clear' });
   assert.deepEqual([...w.caches.store.keys()], []);
   assert.equal(await memoryHas(), false);
+});
+
+/* ------------------------------------------------------------------ never stranded */
+
+const offline = () => { throw new TypeError('Load failed'); };
+// what a navigation got: its status, the worker's own page (X-Sentry-Mate-Worker) and its text
+const got = async (res) => ({ status: res.status, own: res.headers.get('X-Sentry-Mate-Worker'), text: await res.text() });
+const smCaches = (w) => [...w.caches.store.keys()].filter((n) => n.startsWith('sm-')).sort();
+
+test('nothing kept and the network failing: a page of the worker\'s own, and it lets go of the site (never a failed navigation)', async () => {
+  const w = worker();
+  w.answer = (url) => (url.includes('/_v/') ? ownFile('f') : html('aaa'));
+  await w.go('/', nav);
+  await w.message({ type: 'sentry-mate:warm' });
+  // a 401 on a read drops the kept page (an expired session); the files stay
+  w.answer = () => new Response('{}', { status: 401, headers: { 'Content-Type': 'application/json' } });
+  await w.go('/api/v1/cars');
+  assert.equal(w.caches.store.has('sm-shell-v2'), false);
+  assert.ok(w.caches.store.get('sm-assets-v2').size);
+  // the phone's next visit: the worker's own request fails (a certificate it cannot get past, a VPN dropping)
+  w.answer = offline;
+  const res = await w.go('/cars/c1', nav);
+  const page = await got(res);
+  assert.equal(page.status, 200);
+  assert.equal(page.own, 'reset');
+  assert.match(page.text, /<meta http-equiv="refresh" content="2">/, 'it loads the address again, past the worker');
+  assert.doesNotMatch(page.text, /<script/i);
+  assert.match(res.headers.get('Cache-Control'), /no-store/);
+  assert.equal(w.registration.unregistered, 1, 'unregistered: the reload goes to the network');
+  assert.deepEqual(smCaches(w), [], 'every sm- cache went');
+});
+
+test('/original and a file\'s address while the network fails: an answer, never an error', async () => {
+  const w = worker();
+  w.answer = offline;
+  assert.equal((await got(await w.go('/original', nav))).own, 'reset', '/original drops the kept page first');
+  assert.equal(w.registration.unregistered, 1);
+  const w2 = worker();
+  w2.answer = offline;
+  assert.equal((await got(await w2.go('/cars/c1/2026-01-12.csv', nav))).own, 'reset');
+  assert.equal((await got(await w2.go('/_v/aaa/core/app.js', nav))).own, 'reset');
+  // a file a page asks for (no navigation) still fails as the network did: the page handles its own errors
+  await assert.rejects(w2.go('/favicon.svg'), TypeError);
+});
+
+test('with a page kept, a file\'s address offline tries again through the worker; the page stays', async () => {
+  const w = worker();
+  w.answer = () => html('aaa');
+  await w.go('/', nav);
+  await w.message({ type: 'sentry-mate:warm' });
+  w.answer = offline;
+  const page = await got(await w.go('/cars/c1/export.csv', nav));
+  assert.equal(page.own, 'unreachable');
+  assert.match(page.text, /content="5"/);
+  assert.equal(w.registration.unregistered, 0);
+  assert.ok(w.caches.store.get('sm-shell-v2').size, 'the kept page stays');
+});
+
+test('an answer a navigation cannot take (redirected) gives the worker\'s own page', async () => {
+  const w = worker();
+  w.answer = () => {
+    const r = html('aaa');
+    Object.defineProperty(r, 'redirected', { value: true });
+    return r;
+  };
+  assert.equal((await got(await w.go('/cars/c1', nav))).own, 'reset');
+});
+
+test('offline with a page kept: the kept page every time, however often, and the offline copy stays', async () => {
+  const caches = fakeCaches();
+  let w = worker({ caches });
+  w.answer = (url) => (url.includes('/_v/') ? ownFile('f') : html('aaa'));
+  await w.go('/', nav);
+  await w.message({ type: 'sentry-mate:warm' });
+  const before = smCaches(w);
+  w.answer = offline;
+  // a home-screen app opened again and again with no signal, the browser stopping the worker in between
+  for (let i = 0; i < 6; i++) {
+    if (i === 3) { w = worker({ caches }); w.answer = offline; }
+    const res = await w.go('/cars/c1', nav);
+    assert.equal(res.headers.get('X-Sentry-Mate-Worker'), null, `open ${i + 1}: the kept page`);
+    assert.match(await res.text(), /_v\/aaa/);
+    assert.match(await (await w.go('/cars/c1?_fresh=k1', nav)).text(), /_v\/aaa/, 'a load past the cache too');
+  }
+  assert.equal(w.registration.unregistered, 0);
+  assert.deepEqual(smCaches(w), before, 'nothing dropped');
+});
+
+test('a file\'s address offline with a page kept tries again as long as it takes, never dropping the copy', async () => {
+  const w = worker();
+  w.answer = () => html('aaa');
+  await w.go('/', nav);
+  await w.message({ type: 'sentry-mate:warm' });
+  w.answer = offline;
+  // (its own page reloads itself every 5 s: each reload is one more of these)
+  for (let i = 0; i < 6; i++) assert.equal((await got(await w.go('/cars/c1/export.csv', nav))).own, 'unreachable');
+  assert.equal(w.registration.unregistered, 0);
+  assert.ok(w.caches.store.get('sm-shell-v2').size, 'the kept page stays');
+  assert.match(await (await w.go('/cars/c1', nav)).text(), /_v\/aaa/, 'and still opens the app');
+});
+
+// sends the check as ui/shared/offline.js does; the worker's reply
+async function checkReply(w) {
+  let reply = null;
+  await w.message({ type: 'sentry-mate:check' }, [{ postMessage: (m) => { reply = JSON.parse(JSON.stringify(m)); } }]);
+  return reply;
+}
+
+test('the check: a worker whose own request fails while the page reached the server lets go of the site', async () => {
+  const w = worker();
+  w.answer = (url) => (url.includes('/_v/') ? ownFile('f') : html('aaa'));
+  await w.go('/', nav);
+  await w.message({ type: 'sentry-mate:warm' });
+  // the page's own /health goes past the worker
+  w.asked.length = 0;
+  assert.equal(await w.go('/health'), null, 'not answered by the worker');
+  assert.deepEqual(w.asked, []);
+  // the worker reaches the server too: nothing changes
+  w.answer = () => new Response('', { status: 200 });
+  assert.deepEqual(await checkReply(w), { type: 'sentry-mate:check:done', letGo: false });
+  w.answer = () => new Response('', { status: 503 });
+  assert.deepEqual(await checkReply(w), { type: 'sentry-mate:check:done', letGo: false }, 'any answer is the server\'s');
+  assert.equal(w.registration.unregistered, 0);
+  assert.ok(w.caches.store.get('sm-shell-v2').size);
+  // its own request fails (a certificate that does not hold for a worker's requests)
+  w.asked.length = 0;
+  w.answer = offline;
+  assert.deepEqual(await checkReply(w), { type: 'sentry-mate:check:done', letGo: true });
+  assert.deepEqual(w.asked, [`${ORIGIN}/health`]);
+  assert.equal(w.registration.unregistered, 1);
+  assert.deepEqual(smCaches(w), []);
+});
+
+test('a load that asks the network first takes the kept page when the network does not answer in time', async () => {
+  const w = worker({ wait: (ms) => (ms === 8000 ? 20 : ms) });
+  w.answer = () => html('aaa');
+  await w.go('/', nav);
+  await w.message({ type: 'sentry-mate:warm' });
+  // a VPN dropping packets: the answer comes long after the wait (8 s here 20 ms)
+  w.answer = () => new Promise((r) => setTimeout(() => r(html('bbb')), 300));
+  assert.match(await (await w.go('/cars/c1?_fresh=k1', nav)).text(), /_v\/aaa/);
+  assert.equal(w.registration.unregistered, 0);
+});
+
+test('/sw-reset goes to the network as it is, and the worker lets go of the site', async () => {
+  const w = worker();
+  w.answer = (url) => (url.includes('/_v/') ? ownFile('f') : html('aaa'));
+  await w.go('/', nav);
+  await w.message({ type: 'sentry-mate:warm' });
+  assert.equal(await w.go('/sw-reset', nav), null, 'not answered by the worker');
+  assert.equal(w.registration.unregistered, 1);
+  assert.deepEqual(smCaches(w), []);
+});
+
+test('the worker is checked for updates past the cache, and again when the page comes back into view', async () => {
+  const { g } = page();
+  const opts = [];
+  let updates = 0;
+  let onVisible = null;
+  const reg = { active: { postMessage: () => {} }, update: async () => { updates += 1; } };
+  g.navigator.serviceWorker.register = async (url, o) => { opts.push(o); return reg; };
+  g.navigator.serviceWorker.ready = Promise.resolve(reg);
+  g.document = { readyState: 'complete', visibilityState: 'visible', addEventListener: (t, f) => { if (t === 'visibilitychange') onVisible = f; } };
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    await registerServiceWorker(g);
+    assert.deepEqual(opts, [{ scope: '/', updateViaCache: 'none' }]);
+    onVisible();
+    assert.equal(updates, 0, 'not again at once');
+    now += 61 * 1000;
+    g.document.visibilityState = 'hidden';
+    onVisible();
+    assert.equal(updates, 0, 'not when hidden');
+    g.document.visibilityState = 'visible';
+    onVisible();
+    assert.equal(updates, 1);
+    reg.update = async () => { throw new TypeError('Load failed'); };
+    now += 61 * 1000;
+    onVisible(); // quiet
+    await new Promise((r) => setTimeout(r, 0));
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+// a page whose worker answers the check with `letGo`; `reached`: whether the page's own /health gets an answer
+function checking({ reached = true, letGo = false, controlled = true } = {}) {
+  const { g } = page();
+  const sent = [];
+  const store = {};
+  let reloads = 0;
+  g.location = { protocol: 'https:', origin: ORIGIN, href: `${ORIGIN}/cars/c1`, reload: () => { reloads += 1; } };
+  g.localStorage = { getItem: (k) => store[k] ?? null, setItem: (k, v) => { store[k] = String(v); }, removeItem: (k) => { delete store[k]; } };
+  g.fetch = async (url, o) => {
+    sent.push(['fetch', url, o.cache]);
+    if (!reached) throw new TypeError('Load failed');
+    return new Response('', { status: 200 });
+  };
+  if (!controlled) g.navigator.serviceWorker.controller = null;
+  const reg = { active: { postMessage: (m, ports) => {
+    sent.push(['worker', m.type]);
+    if (m.type === CHECK && ports) ports[0].postMessage({ type: `${CHECK}:done`, letGo });
+  } } };
+  g.navigator.serviceWorker.ready = Promise.resolve(reg);
+  g.navigator.serviceWorker.register = async () => reg;
+  return { g, sent, store, reloads: () => reloads };
+}
+
+test('the page reaches the server and so does the worker: nothing more', async () => {
+  const p = checking();
+  assert.ok(await registerServiceWorker(p.g));
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(p.sent, [['worker', 'sentry-mate:warm'], ['fetch', '/health', 'no-store'], ['worker', CHECK]]);
+  assert.equal(p.reloads(), 0);
+  assert.deepEqual(p.store, {});
+});
+
+test('offline the page reaches nothing and never asks the worker: the kept copy stays', async () => {
+  const p = checking({ reached: false, letGo: true });
+  await registerServiceWorker(p.g);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(p.sent, [['worker', 'sentry-mate:warm'], ['fetch', '/health', 'no-store']]);
+  assert.equal(p.reloads(), 0);
+  assert.deepEqual(p.store, {});
+});
+
+test('a worker that cannot reach the server the page reached: no worker for a day, and the page loads itself past it', async () => {
+  const p = checking({ letGo: true });
+  await registerServiceWorker(p.g);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(p.reloads(), 1);
+  const until = Number(p.store[HOLD_KEY]);
+  assert.ok(until > Date.now() + 23 * 3600 * 1000 && until <= Date.now() + 24 * 3600 * 1000, String(until));
+  // the next load registers no worker (it would only break the page's reads again)
+  let registered = 0;
+  p.g.navigator.serviceWorker.register = async () => { registered += 1; return null; };
+  assert.equal(await registerServiceWorker(p.g), null);
+  assert.equal(registered, 0);
+  // once the day is over, it does again
+  p.store[HOLD_KEY] = String(Date.now() - 1);
+  await registerServiceWorker(p.g);
+  assert.equal(registered, 1);
+  // a page the worker does not control yet needs no reload
+  const q = checking({ letGo: true, controlled: false });
+  await registerServiceWorker(q.g);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(q.reloads(), 0);
+  assert.ok(q.store[HOLD_KEY]);
 });

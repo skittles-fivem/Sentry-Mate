@@ -33,12 +33,40 @@
 // - The account's time zone: the server groups a car's days in it, so a read of /me/preferences whose time_zone
 //   is not the one the kept answers were read in (changed on another device, say) drops them before the page gets
 //   it; the page's first reads after a reload then never get another zone's days, not even as a stale answer.
+// - A navigation always ends in an answer (navigation()): the network's, the kept page, or a short page of this
+//   worker's own; never a failed respondWith, which the browser shows as "This site can't be reached"
+//   (ERR_FAILED) with no way past the worker. When this worker's own request for a navigation fails and no page is
+//   kept, it lets go of the site (letGo()): it drops every sm- cache and unregisters itself, then answers a page
+//   that says so and loads the address again. That load goes past it to the network, where the browser shows its
+//   own certificate warning or error if there is one. With a page kept, a failed request never drops it: offline
+//   the kept page is drawn, as many times as it takes (a page of this worker's own that tries again for an address
+//   the kept page does not cover). A load that asks the network first takes the kept page after NETWORK_MS when
+//   the network has not answered.
+// - Reaching the server: offline and a server this worker cannot reach look the same from here. The page tells
+//   them apart (ui/shared/offline.js): once it reached the server itself past this worker (PROBE, which this worker
+//   never answers), it sends { type: 'sentry-mate:check' }, and this worker asks the same address. When its own
+//   request fails while the page's got an answer (a certificate the browser was told to accept may not hold for a
+//   worker's own requests), it lets go of the site and replies { letGo: true }: the page then holds off registering
+//   a worker for a while and loads itself again past this one.
+// - /sw-reset: the server's reset (Clear-Site-Data, crates/web/src/sw.rs) goes to the network as it is, and this
+//   worker lets go of the site as well (for a browser that does not honour that header).
 
 // v2: the copies kept before the build rules above go once (files of a newer build may be kept under an older
 // version's address)
 const SHELL = 'sm-shell-v2';
 const ASSETS = 'sm-assets-v2';
 const CURRENT = [SHELL, ASSETS];
+// the address the page and this worker both ask to tell offline from a server only this worker cannot reach
+// (check()); this worker never answers it, so the page's request goes past it
+const PROBE = '/health';
+// the page's message once it reached PROBE itself (ui/shared/offline.js CHECK)
+const CHECK = 'sentry-mate:check';
+// how long a load that asks the network first waits before it takes the kept page
+const NETWORK_MS = 8000;
+// the server's reset of this browser's copy of the site (crates/web/src/sw.rs RESET)
+const RESET = '/sw-reset';
+// on this worker's own page (navigation()): `reset` when it let go of the site, `unreachable` when it did not
+const WORKER_PAGE = 'X-Sentry-Mate-Worker';
 // the one kept page, whatever address asked for it (every page address gets the same index.html)
 const SHELL_KEY = '/';
 const MEMORY_ENTRIES = 300;
@@ -98,9 +126,12 @@ async function tellWindows() {
 
 self.addEventListener('message', (event) => {
   const type = event.data && event.data.type;
-  const reply = () => { if (event.ports && event.ports[0]) event.ports[0].postMessage({ type: `${type}:done` }); };
-  if (type === 'sentry-mate:clear') event.waitUntil(clear({ files: true }).then(reply, reply));
-  else if (type === 'sentry-mate:warm') event.waitUntil(warm(event.data.files).then(reply, reply));
+  const reply = (more) => {
+    if (event.ports && event.ports[0]) event.ports[0].postMessage({ type: `${type}:done`, ...(more || {}) });
+  };
+  if (type === 'sentry-mate:clear') event.waitUntil(clear({ files: true }).then(() => reply(), () => reply()));
+  else if (type === 'sentry-mate:warm') event.waitUntil(warm(event.data.files).then(() => reply(), () => reply()));
+  else if (type === CHECK) event.waitUntil(check().then((gone) => reply({ letGo: gone }), () => reply()));
 });
 
 self.addEventListener('fetch', (event) => {
@@ -110,15 +141,95 @@ self.addEventListener('fetch', (event) => {
   const path = url.pathname;
   if (path === '/api' || path.startsWith('/api/')) return api(event, req, path, url);
   if (req.method !== 'GET' || req.headers.has('range') || path === '/sw.js') return;
-  if (path === '/original' || path === '/original/off') {
-    event.respondWith(clear({ files: false }).then(() => fetch(req)));
-    return;
-  }
-  if (VERSIONED.test(path)) return event.respondWith(asset(event, req, url));
+  // the page's own check that it reaches the server (check()): past this worker
+  if (path === PROBE) return;
+  // the server's reset: to the network as it is (Clear-Site-Data), and this worker lets go of the site itself too
+  if (path === RESET) return event.waitUntil(letGo());
+  // a navigation always ends in an answer; anything else as the work gives it
+  const answer = (work) => (req.mode === 'navigate' ? navigation(event, work) : event.respondWith(work()));
+  if (path === '/original' || path === '/original/off') return answer(() => clear({ files: false }).then(() => fetch(req)));
+  if (VERSIONED.test(path)) return answer(() => asset(event, req, url));
   const last = path.slice(path.lastIndexOf('/') + 1);
-  if (req.mode === 'navigate' && !last.includes('.')) return event.respondWith(shell(event, req));
-  if (last.includes('.')) return event.respondWith(file(event, req, url));
+  if (req.mode === 'navigate' && !last.includes('.')) return answer(() => shell(event, req));
+  if (last.includes('.')) return answer(() => file(event, req, url));
 });
+
+/* ------------------------------------------------------------------ never stranded */
+
+// Answers a navigation with what `work` gives, or with this worker's own page when that fails or is no answer a
+// navigation can take (the browser would show "This site can't be reached", and nothing could get past this
+// worker: its own update check needs the same network).
+function navigation(event, work) {
+  event.respondWith((async () => {
+    try {
+      const res = await work();
+      if (takes(res)) return res;
+    } catch { /* below */ }
+    return stranded();
+  })());
+}
+
+// whether a navigation can take this answer: a redirected or opaque answer, or an error, it cannot
+function takes(res) {
+  return !!res && typeof res.status === 'number' && !res.redirected && res.type !== 'error' && res.type !== 'opaque';
+}
+
+// The navigation got no answer. With no page kept this worker lets go of the site (nothing kept is lost), and the
+// page it answers loads the address again past it. With a page kept it never does (offline looks the same from
+// here, and the kept copy is what opens the app offline): that page tries again through it. A server only this
+// worker cannot reach is told apart by the page itself (check()).
+async function stranded() {
+  let kept = null;
+  try { kept = await (await caches.open(SHELL)).match(SHELL_KEY); } catch { /* none */ }
+  if (!kept) await letGo();
+  return ownPage(!kept);
+}
+
+// The page reached PROBE past this worker and asks whether this worker does too. When this worker's own request
+// fails now, its requests cannot reach a server the browser can, and it lets go of the site (true). Offline the
+// page reaches nothing and never asks, so the kept copy stays. Any answer, even an error status, is the server's.
+async function check() {
+  try {
+    await fetch(PROBE, { cache: 'no-store', credentials: 'same-origin', redirect: 'manual' });
+    return false;
+  } catch {
+    await letGo();
+    return true;
+  }
+}
+
+// Drops everything this worker keeps (every sm- cache, its memory) and unregisters it: the next navigation goes to
+// the network as if the site were never opened here, and the page registers a worker again once it is drawn.
+async function letGo() {
+  generation += 1;
+  memory.clear();
+  memoryBytes = 0;
+  try {
+    for (const name of await caches.keys()) if (name.startsWith('sm-')) await caches.delete(name);
+  } catch { /* nothing kept */ }
+  try { await self.registration.unregister(); } catch { /* gone already */ }
+}
+
+// The page this worker answers a navigation with when it has nothing else. Never kept (no-store); no script.
+function ownPage(reset) {
+  const text = reset
+    ? 'This browser’s offline copy of Sentry Mate could not reach the server, so it was set aside. Loading the page from the server again…'
+    : 'Sentry Mate could not reach the server. Trying again…';
+  const body = '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+    + `<meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="refresh" content="${reset ? 2 : 5}">`
+    + '<title>Sentry Mate</title><style>body{font:16px/1.5 system-ui,sans-serif;margin:2rem;max-width:36rem}</style></head>'
+    + `<body><p>${text}</p><p><a href="">Try again now</a></p></body></html>`;
+  return new Response(body, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+      'X-Content-Type-Options': 'nosniff',
+      [WORKER_PAGE]: reset ? 'reset' : 'unreachable',
+    },
+  });
+}
 
 /* ------------------------------------------------------------------ the page */
 
@@ -129,6 +240,7 @@ async function shell(event, req) {
   // With nothing kept the page goes to the network as it is, and is not kept from here: a navigation from another
   // site carries no session cookie (SameSite=Strict), so its answer may be the signed-out page. The page keeps
   // itself once it runs (the 'sentry-mate:warm' message, a request of this site's own).
+  // (when that fails, navigation() lets go of the site: nothing kept is lost)
   if (!kept) return fetch(req).then((res) => { noteBuild(event, res); return res; });
   // a full load past the cache, or a kept page of another build than the server runs: the network first
   const keptBuild = kept.headers.get(BUILD);
@@ -140,16 +252,26 @@ async function shell(event, req) {
   const refresh = (served) => network.then(async (res) => { await keepShell(res, gen, served); noteBuild(event, res); }, () => {});
   if (fresh || other) {
     event.waitUntil(refresh(null).catch(() => {}));
+    let res;
     try {
-      const res = await fetch(req);
-      // the server failing: the kept page, as offline
-      return res.status >= 500 ? kept : res;
+      res = await within(fetch(req), NETWORK_MS);
     } catch {
       return kept; // offline: the kept page
     }
+    // slow: the kept page (the network may still answer the refresh behind it)
+    if (!res) return kept;
+    // the server failing: the kept page, as offline
+    return res.status >= 500 ? kept : res;
   }
   event.waitUntil(refresh(kept.clone()).catch(() => {}));
   return kept;
+}
+
+// what `promise` gives, or null when it has given nothing after `ms`
+function within(promise, ms) {
+  let timer;
+  const late = new Promise((resolve) => { timer = setTimeout(() => resolve(null), ms); });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }
 
 // An answer from the network: the build the server runs. Another one than seen before replaces the kept page when it

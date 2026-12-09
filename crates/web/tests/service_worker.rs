@@ -54,9 +54,9 @@ fn the_script_keeps_to_its_rules() {
         "self.clients.claim()",
         // the versioned files, cache first
         "const VERSIONED = /^\\/_v\\/([^/]+)\\//;",
-        "if (VERSIONED.test(path)) return event.respondWith(asset(event, req, url));",
+        "if (VERSIONED.test(path)) return answer(() => asset(event, req, url));",
         // the page: only navigations that are no file
-        "if (req.mode === 'navigate' && !last.includes('.')) return event.respondWith(shell(event, req));",
+        "if (req.mode === 'navigate' && !last.includes('.')) return answer(() => shell(event, req));",
         "path === '/original' || path === '/original/off'",
         // after an update the new page runs: a full load past the cache and a kept page of another build than the
         // server runs ask the network first, an answer naming another build drops such a kept page, and only a
@@ -168,4 +168,102 @@ async fn no_pack_file_is_served_as_a_service_worker() {
     assert_eq!(plain.status, 200, "a pack's module loads as before");
     let sw = c.request("GET", "/sw.js", None, &[("Service-Worker", "script")]).await;
     assert_eq!((sw.status, sw.text()), (200, web::sw::SCRIPT.to_string()));
+}
+
+/// A navigation the worker answers always ends in an answer: the network's, the kept page, or a page of the worker's
+/// own. A failed `respondWith` is "This site can't be reached" (ERR_FAILED) in the browser, with no way past the
+/// worker: its own update check needs the same network. Run against stand-ins in ui/shared/tests/offline.test.js.
+#[test]
+fn no_navigation_is_left_without_an_answer() {
+    let js = web::sw::SCRIPT;
+    let listener = &js[js.find("self.addEventListener('fetch'").unwrap()..];
+    let listener = &listener[..listener.find("/* ---").unwrap()];
+    // every answer of the listener goes through `answer`, which sends a navigation through navigation()
+    assert!(
+        listener.contains("req.mode === 'navigate' ? navigation(event, work) : event.respondWith(work())"),
+        "{listener}"
+    );
+    assert_eq!(listener.matches("event.respondWith(").count(), 1, "{listener}");
+    for want in [
+        "return answer(() => clear({ files: false }).then(() => fetch(req)));",
+        "return answer(() => asset(event, req, url));",
+        "return answer(() => shell(event, req));",
+        "return answer(() => file(event, req, url));",
+        // the server's reset goes to the network as it is
+        "if (path === RESET) return event.waitUntil(letGo());",
+    ] {
+        assert!(listener.contains(want), "{want}");
+    }
+    assert!(js.contains(&format!("const RESET = '{}';", web::sw::RESET)));
+    // navigation(): anything that is no answer a navigation takes gives the worker's own page
+    let nav = &js[js.find("function navigation(").unwrap()..];
+    let nav = &nav[..nav.find("\n// whether").unwrap()];
+    assert!(
+        nav.contains("} catch {") && nav.contains("if (takes(res)) return res;") && nav.contains("return stranded();"),
+        "{nav}"
+    );
+    assert!(js.contains("!res.redirected && res.type !== 'error' && res.type !== 'opaque'"));
+    // with no page kept the worker lets go of the site: its caches and itself; with a page kept never on a failed
+    // request (offline looks the same from the worker): only when the page reached the server and the worker did not
+    let st = &js[js.find("async function stranded()").unwrap()..];
+    let st = &st[..st.find("\n// The page reached").unwrap()];
+    assert!(st.contains("if (!kept) await letGo();") && st.contains("return ownPage(!kept);"), "{st}");
+    assert!(!js.contains("STRANDED") && !js.contains("sm-state"), "no failure count that drops the offline copy");
+    let check = &js[js.find("async function check()").unwrap()..];
+    let check = &check[..check.find("\n// Drops everything").unwrap()];
+    assert!(check.contains("await fetch(PROBE,") && check.contains("} catch {\n    await letGo();"), "{check}");
+    assert!(js.contains("const PROBE = '/health';") && js.contains("if (path === PROBE) return;"));
+    let go = &js[js.find("async function letGo()").unwrap()..];
+    let go = &go[..go.find("\n// The page").unwrap()];
+    assert!(
+        go.contains("if (name.startsWith('sm-')) await caches.delete(name);")
+            && go.contains("await self.registration.unregister();"),
+        "{go}"
+    );
+    // its own page: kept by no one, no script, loads the address again
+    let own = &js[js.find("function ownPage(").unwrap()..];
+    let own = &own[..own.find("\n/* ---").unwrap()];
+    assert!(
+        own.contains("'Cache-Control': 'no-store'")
+            && own.contains("<meta http-equiv=\"refresh\"")
+            && !own.contains("<script")
+            && own.contains("default-src 'none'"),
+        "{own}"
+    );
+    // the page: with nothing kept the network as it is (a failure goes to navigation()); a slow network on a load
+    // that asks it first gives the kept page
+    assert!(js.contains("if (fresh || other) {"));
+    assert!(js.contains("res = await within(fetch(req), NETWORK_MS);") && js.contains("const NETWORK_MS = 8000;"));
+    // pages ask for updates past the cache and when they come back into view, and check the worker reaches the
+    // server they reach (ui/shared/offline.js)
+    let offline = include_str!("../../../ui/shared/offline.js");
+    assert!(offline.contains("register(SCRIPT, { scope: '/', updateViaCache: 'none' })"));
+    assert!(offline.contains("doc.addEventListener('visibilitychange'") && offline.contains("reg.update()"));
+    assert!(offline.contains("const PROBE = '/health';"));
+    assert!(offline.contains("export const CHECK = 'sentry-mate:check';"));
+    assert!(js.contains("const CHECK = 'sentry-mate:check';"));
+    assert!(offline.contains("if (!usable(g) || held(g)) return Promise.resolve(null);"));
+}
+
+/// `GET /sw-reset`: this browser's copy of the site goes (`Clear-Site-Data`), not the session; no worker keeps it.
+#[tokio::test]
+async fn the_reset_drops_the_copy_not_the_session() {
+    let s = TestServer::start(&[]).await;
+    let mut admin = s.admin().await;
+    for path in ["/sw-reset", "/sw-reset?_fresh=1"] {
+        let r = admin.get(path).await;
+        assert_eq!(r.status, 200, "{path}");
+        assert_eq!(r.header("clear-site-data"), Some("\"cache\", \"storage\""));
+        assert_eq!(r.header("clear-site-data"), Some(web::sw::CLEAR_SITE_DATA));
+        assert_eq!(r.header("cache-control"), Some("no-store"), "never kept as the page by a worker");
+        assert_eq!(r.header("content-type"), Some("text/html; charset=utf-8"));
+        assert!(r.header("set-cookie").is_none(), "the session stays");
+        let text = r.text();
+        assert!(text.contains("url=/") && text.contains("href=\"/\"") && !text.contains("<script"), "{text}");
+    }
+    assert_eq!(admin.get("/api/v1/me").await.status, 200, "still signed in");
+    // signed out it answers the same
+    let mut c = s.client();
+    assert_eq!(c.get("/sw-reset").await.header("clear-site-data"), Some(web::sw::CLEAR_SITE_DATA));
+    assert_eq!(c.request("POST", "/sw-reset", Some(b""), &[]).await.status, 405);
 }
