@@ -3,33 +3,60 @@
 //! ([`crate::query::now::shown_view`]) sent to the live stream by a thread of its own. Memory only: the values are
 //! shown, never stored.
 //!
-//! The thread (`engine-live-tick`) is a plain one, off the engine's runtime, holding the engine only while it works: it
-//! wakes every [`TICK_MS`] (and at once when a car's stream starts or comes again), does nothing while nobody listens,
-//! and for each car opted in sends its Now ([`crate::Event::Now`] with `shown_only`):
+//! The thread (`engine-live-tick`) is a plain one, off the engine's runtime, holding the engine only while it works.
+//! It wakes as a car opted in sends frames ([`crate::Engine::live_can_frames`] wakes it; at most every
+//! [`MIN_GAP_MS`]), when a car's next Now is due, and at least every [`TICK_MS`]; it does nothing while nobody
+//! listens, and for each car opted in sends its Now ([`crate::Event::Now`] with `shown_only`), as the Stream Deck's
+//! live stream does its answers:
 //!
 //! - at once on the first frame after a gap (the car not shown live);
-//! - then about every [`crate::Options::live_now_every_ms`] while new frames come, each car in its own slot of that
-//!   time (its id spread over it), so the cars' Nows do not all go in the same tick;
+//! - then as frames change the values, at most every [`crate::Options::live_now_every_ms`] (250 ms: four a second).
+//!   Frames that come between two Nows are not sent each: the next Now carries the newest values (coalesced), so a
+//!   car whose bridge sends a hundred frames a second costs four Nows a second at most, whoever and however many
+//!   watch it (the Now is worked out once per car, and each page gets only what changed). Frames that change no value
+//!   (only the values' times: a parked car, whose bridge sends each message again every second) send nothing until
+//!   [`LIVE_REFRESH_MS`] after the last Now: then one, so the page's values' times and "Live" stay current. Between
+//!   two such refreshes a Now keeps the times last sent of the values that did not change
+//!   ([`crate::query::now::hold_live_times`]), so each page is sent the values that changed, not every value the
+//!   stream carries (each is stamped with the newest frame's time);
 //! - once more when no frame came for [`crate::Options::live_now_fresh_ms`] (`live.state` `stopped`: the stored values
-//!   again), with no timer: the thread remembers which cars it sent as live;
+//!   again, each with its own input and age), at that time (not at the next tick): the bridge dropped, the mobile data
+//!   stalled, the stream was turned off ([`crate::Engine::live_can_close`]);
 //! - and once more, with no `live` part, when its live view is let go or the car leaves the cars opted in (switch off,
 //!   stream off, sold), so a page open on it never keeps a stream it no longer shows.
+//!
+//! The car's stored Now, under the live values, is read at most every [`BASE_MS`] for these Nows, and again at once
+//! after each stored Now sent ([`Engine::live_tick_forget`]: a log, an API reading), so a newer value of another input
+//! is ranked against the stream's at the next Now (newest wins, as on the Stream Deck); only the stream's values are
+//! worked out again for each. A Now worked out while a stored Now was sent is worked out again over it, never sent
+//! after it with the older values under it.
 //!
 //! While nobody listens nothing is sent, but how each car's stream stands is remembered as if it were (a stale view
 //! never sent as stopped), so a page that opens later, shown the live state by `/now`, still gets the Now without it.
 //!
-//! A Now that could not be worked out is tried again at the next tick (unless the car is gone).
+//! A Now that could not be worked out is tried again a [`TICK_MS`] later (unless the car is gone).
 //!
 //! A tick that panics is let go (the next one starts afresh); the thread ends with the engine.
 
+use crate::query::now::{ChargeHistory, NowView};
 use crate::{Engine, Inner, lock};
 use model::CarId;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
-/// The thread wakes this often (ms).
+/// The thread wakes at least this often (ms).
 pub const TICK_MS: u64 = 1_000;
+/// Ticks woken by frames go at most this often (ms): a car's frames come in batches many times a second.
+pub const MIN_GAP_MS: u64 = 20;
+/// The car's stored Now under the live values is read again after this (ms), or after a stored Now is sent.
+pub const BASE_MS: u64 = 1_000;
+/// A car whose frames come but change none of its values (only their times: every value the stream carries is
+/// stamped with its newest frame's) has its Now sent again this long after the last (ms): a page keeps its values'
+/// times and the stream's arrival (its "Live" pill, under the fresh window) current, at a half of the four a second.
+pub const LIVE_REFRESH_MS: u64 = 2_000;
+/// Times a Now is worked out again when a stored Now was sent while it was worked out (its base older than it).
+const RACE_TRIES: usize = 3;
 
 /// How the Overview's live feed is doing (for `/system/health`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
@@ -56,6 +83,33 @@ struct Pushed {
     arrived_ms: u64,
     /// Sent as live (else as stopped).
     live: bool,
+    /// When its Now was last worked out to be sent (the server's clock, ms): sent, or not, as none of its values
+    /// changed ([`values_key`]); the next is worked out a gap after.
+    looked_ms: u64,
+    /// What its values were then, without their times ([`values_key`]; 0: not known, as not worked out).
+    values: u64,
+}
+
+/// What a Now's values are, without their times (each value's `at_ms`, the inputs' and the stream's arrival times and
+/// ages): the same while a page would show the same values. Hashed, so only this is kept of each car's Now.
+fn values_key(n: &crate::query::now::NowView) -> u64 {
+    use std::hash::{Hash, Hasher};
+    fn strip(v: &mut serde_json::Value) {
+        const TIMES: [&str; 6] = ["at_ms", "last_ms", "received_ms", "arrived_ms", "age_s", "last_frame_ms"];
+        match v {
+            serde_json::Value::Object(m) => {
+                m.retain(|k, _| !TIMES.contains(&k.as_str()));
+                m.values_mut().for_each(strip);
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let Ok(mut v) = serde_json::to_value(n) else { return 0 };
+    strip(&mut v);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    v.to_string().hash(&mut h);
+    h.finish().max(1)
 }
 
 /// The engine's part of the Overview's live feed ([`crate::Inner::live_tick`]).
@@ -68,15 +122,36 @@ pub(crate) struct LiveTick {
     /// The thread, once started (it wakes early when unparked).
     thread: Mutex<Option<std::thread::Thread>>,
     started: AtomicBool,
+    /// Each car's stored Now as the tick last read it ([`BASE_MS`]).
+    bases: Mutex<HashMap<CarId, Base>>,
+    /// When each car's Now last could not be worked out (the server's clock, ms): tried again [`TICK_MS`] after, not at
+    /// each batch of its frames.
+    failed: Mutex<HashMap<CarId, u64>>,
+    /// Each car's last Now sent with the live values over it, and when its values' times were last made current
+    /// ([`crate::query::now::hold_live_times`]): between two refreshes a page is sent only the values that changed.
+    sent: Mutex<HashMap<CarId, (Arc<NowView>, u64)>>,
     /// Tests: called in a tick just before it reads a car's stream.
     #[cfg(test)]
     before_view: Mutex<Option<Box<dyn Fn() + std::marker::Send>>>,
+    /// Tests: called as a Now to send was worked out, before it is checked against the stored Nows sent since.
+    #[cfg(test)]
+    before_send: Mutex<Option<Box<dyn Fn() + std::marker::Send>>>,
 }
 
-/// A car's slot in the time between its Nows (ms): its id spread over `every_ms`.
-fn offset(car: CarId, every_ms: u64) -> u64 {
-    // (a multiplicative hash: neighbouring ids land far apart)
-    (u64::from(car).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) % every_ms.max(1)
+/// A car's stored Now as the tick last read it, for the Nows of the live values over it.
+#[derive(Default)]
+struct Base {
+    /// Counts the car's stored Nows sent since ([`Engine::live_tick_forget`]): a read begun before one is not kept.
+    stored_nows: u64,
+    kept: Option<Kept>,
+}
+
+struct Kept {
+    /// When it was read (the server's clock, ms).
+    at_ms: u64,
+    view: NowView,
+    /// The charge's history, once a Now needed it (the car charges).
+    history: Option<Arc<ChargeHistory>>,
 }
 
 /// What a car's Now is sent as ([`due`]).
@@ -91,27 +166,19 @@ enum Send {
 }
 
 /// Whether a car whose stream stands as given (`view`: the newest frame's arrival and age, none when its live view
-/// was let go) gets a Now at `now`, and as what: at once on the first frame after a gap, then at the first tick in
-/// each new slot of `every_ms` (the car's own, at least half that after the one before) while new frames came, once
-/// when the stream stopped, and once more when its live view is let go.
-fn due(
-    car: CarId,
-    view: Option<(u64, u64)>,
-    last: Option<Pushed>,
-    now: u64,
-    every_ms: u64,
-    fresh_ms: u64,
-) -> Option<Send> {
+/// was let go) gets a Now at `now`, and as what: at once on the first frame after a gap, then while new frames came
+/// at most every `every_ms` (the frames between coalesced: the Now carries the newest; worked out then, and sent if its
+/// values changed or [`LIVE_REFRESH_MS`] passed: [`Engine::live_tick_send`]), once when the stream stopped,
+/// and once more when its live view is let go.
+fn due(view: Option<(u64, u64)>, last: Option<Pushed>, now: u64, every_ms: u64, fresh_ms: u64) -> Option<Send> {
     let fresh = view.filter(|(_, age)| *age <= fresh_ms);
     match (fresh, last) {
         (Some(_), None | Some(Pushed { live: false, .. })) => Some(Send::Live),
         (Some((arrived, _)), Some(p)) => {
-            let every = every_ms.max(1);
-            let off = offset(car, every);
-            let slot = |t: u64| t.saturating_add(off) / every;
-            let new_slot = slot(now) > slot(p.at_ms) && now.saturating_sub(p.at_ms) >= every / 2;
-            (arrived > p.arrived_ms && new_slot).then_some(Send::Live)
+            (arrived > p.arrived_ms && now >= p.looked_ms.saturating_add(every_ms)).then_some(Send::Live)
         }
+        // (its live view let go while live, the stream turned off: once, with no live part)
+        (None, Some(Pushed { live: true, .. })) if view.is_none() => Some(Send::Clear),
         (None, Some(Pushed { live: true, .. })) => Some(Send::Stopped),
         // (a live view held but stale, never sent: a page shows it as stopped, so it is remembered as such, and its
         // Now goes once more without live values when the view is let go or the car leaves the cars opted in)
@@ -119,6 +186,19 @@ fn due(
         (None, Some(Pushed { live: false, .. })) if view.is_none() => Some(Send::Clear),
         (None, _) => None,
     }
+}
+
+/// When (the server's clock, ms) a car sent as live is next due by itself ([`due`]): newer frames than its last Now
+/// at the end of the gap after it, and in any case the stream's stop, once its newest frame is older than
+/// `fresh_ms`. None while it is not sent as live (its first frame wakes the thread: [`Engine::live_can_frames`]).
+fn next_due(view: Option<(u64, u64)>, last: Option<Pushed>, every_ms: u64, fresh_ms: u64) -> Option<u64> {
+    let (arrived, age) = view?;
+    let p = last.filter(|p| p.live)?;
+    if age > fresh_ms {
+        return None;
+    }
+    let stop = arrived.saturating_add(fresh_ms).saturating_add(1);
+    Some(if arrived > p.arrived_ms { p.looked_ms.saturating_add(every_ms).min(stop) } else { stop })
 }
 
 impl Engine {
@@ -191,8 +271,9 @@ impl Engine {
     /// One tick at `now` (the server's clock, ms): each car opted in whose Now is due sent, and each car sent with
     /// live values that is no longer opted in sent once without them. While nobody listens nothing is sent, but how
     /// each car's stream stands is remembered all the same (as if sent), so a page that opens later and is shown the
-    /// live state by `/now` is sent the Now without it when the car leaves or its live view is let go.
-    pub(crate) fn live_tick_once(&self, now: u64) {
+    /// live state by `/now` is sent the Now without it when the car leaves or its live view is let go. Answers when
+    /// the next car is due by itself ([`next_due`]; none: at the next frame or tick).
+    pub(crate) fn live_tick_once(&self, now: u64) -> Option<u64> {
         let t = &self.inner.live_tick;
         let cars = self.live_now_cars();
         let listening = self.listeners() > 0;
@@ -204,79 +285,239 @@ impl Engine {
             }
             p.keys().filter(|car| !cars.contains(car)).copied().collect()
         };
+        // (one whose Now could not be worked out: tried again a tick after, as the cars opted in, not at each batch of
+        // another car's frames)
+        let retry_at = |car: &CarId| lock(&t.failed).get(car).map(|f| f.saturating_add(TICK_MS)).filter(|r| *r > now);
+        let mut next: Option<u64> = None;
         for car in left {
+            if let Some(retry) = retry_at(&car) {
+                next = Some(next.map_or(retry, |n| n.min(retry)));
+                continue;
+            }
             self.live_tick_send(car, Send::Clear, now, 0);
         }
+        // (the stored Nows read of cars no longer opted in let go; the failures of those still to be sent kept)
+        lock(&t.bases).retain(|car, _| cars.contains(car));
+        lock(&t.sent).retain(|car, _| cars.contains(car));
+        let pushed: HashSet<CarId> = lock(&t.pushed).keys().copied().collect();
+        lock(&t.failed).retain(|car, _| cars.contains(car) || pushed.contains(car));
         let (every, fresh) = (self.inner.opts.live_now_every_ms, self.inner.opts.live_now_fresh_ms);
         for car in cars {
             #[cfg(test)]
             if let Some(f) = lock(&t.before_view).as_ref() {
                 f();
             }
-            let view = self.live_can_now(car).map(|v| (v.arrived_ms, v.age_ms));
+            let view = self.live_can_arrival(car);
             // (who listens read after the car's stream, not once at the tick's start: a page that listened before a
             // frame this read sees gets the Now it brings, never remembered as sent to nobody, which held the stream's
-            // first Now back until the car's next slot, seconds later)
+            // first Now back until the car's next slot)
             let listening = self.listeners() > 0;
             let last = lock(&t.pushed).get(&car).copied();
-            let Some(send) = due(car, view, last, now, every, fresh) else { continue };
-            let arrived = view.map_or(0, |(a, _)| a);
-            if listening {
-                self.live_tick_send(car, send, now, arrived);
-            } else {
-                self.live_tick_remember(car, send, now, arrived);
+            // (a Now that could not be worked out: tried again a tick after, not at each batch of the car's frames)
+            if let Some(retry) = retry_at(&car) {
+                next = Some(next.map_or(retry, |n| n.min(retry)));
+                continue;
             }
+            if let Some(send) = due(view, last, now, every, fresh) {
+                let arrived = view.map_or(0, |(a, _)| a);
+                if listening {
+                    self.live_tick_send(car, send, now, arrived);
+                } else {
+                    self.live_tick_remember(car, send, now, arrived, 0);
+                }
+            }
+            let last = lock(&t.pushed).get(&car).copied();
+            if let Some(d) = next_due(view, last, every, fresh) {
+                next = Some(next.map_or(d, |n| n.min(d)));
+            }
+        }
+        next
+    }
+
+    /// A stored Now of the car was sent ([`Engine::emit`]): the tick reads the stored Now again for its next Now of
+    /// the live values, so a value another input sent since is ranked against the stream's at once.
+    pub(crate) fn live_tick_forget(&self, car: CarId) {
+        if let Some(b) = lock(&self.inner.live_tick.bases).get_mut(&car) {
+            b.stored_nows += 1;
+            b.kept = None;
+        }
+        // (the stored Now went with its values' times current: the next live Now's are too)
+        lock(&self.inner.live_tick.sent).remove(&car);
+        // (a stored Now read before the live Now last sent can go after it, with the stream's older values or none: the
+        // page shows what came last, so the next live Now is sent, as soon as due, never held back as the same values)
+        let live = match lock(&self.inner.live_tick.pushed).get_mut(&car) {
+            Some(p) if p.live => {
+                p.values = 0;
+                p.arrived_ms = 0;
+                true
+            }
+            _ => false,
+        };
+        if live {
+            self.live_tick_wake();
         }
     }
 
-    /// Remembers that the car's Now went as `send` (or, nobody listening, would have).
-    fn live_tick_remember(&self, car: CarId, send: Send, now: u64, arrived_ms: u64) {
+    /// The car's Now as the Overview shows it ([`crate::query::now::shown_view`]), with the stored Now under it read
+    /// at most every [`BASE_MS`] ([`Engine::live_tick_forget`]): the same Now as `shown_view`'s at a time it gave the
+    /// stored values. Its reads of the car's store wait as the tick's do ([`crate::live::Maker::Tick`]); what such a
+    /// read gave from before (long work holds the store) is used once, never kept.
+    fn live_tick_view(&self, car: CarId) -> crate::query::QResult<(NowView, u64)> {
+        use crate::live::{Maker, live_reads_as};
+        let t = &self.inner.live_tick;
+        let now = crate::now_ms();
+        let (stored_nows, kept) = {
+            let mut b = lock(&t.bases);
+            let b = b.entry(car).or_default();
+            let kept = b.kept.as_ref().filter(|k| now.saturating_sub(k.at_ms) < BASE_MS && k.at_ms <= now);
+            (b.stored_nows, kept.map(|k| (k.view.clone(), k.history.clone())))
+        };
+        let (mut n, mut history) = match kept {
+            Some(k) => k,
+            None => {
+                let (r, behind) = live_reads_as(Maker::Tick, || {
+                    crate::query::now::now_view(self, car, crate::query::vehicle::BuildRead::Kept)
+                });
+                let n = r?;
+                if !behind {
+                    let mut b = lock(&t.bases);
+                    let b = b.entry(car).or_default();
+                    if b.stored_nows == stored_nows {
+                        b.kept = Some(Kept { at_ms: now, view: n.clone(), history: None });
+                    }
+                }
+                (n, None)
+            }
+        };
+        if !self.live_now_on(car) {
+            return Ok((n, stored_nows));
+        }
+        let Some(view) = self.live_can_now(car) else { return Ok((n, stored_nows)) };
+        let o = &self.inner.opts;
+        // (the charge's history only while the car charges: its figures are worked out again from the live values)
+        let fresh = view.age_ms <= o.live_now_fresh_ms;
+        let charging = view.sample.charging.or(view.charging_held) == Some(true) || n.state == "charging";
+        history = history.filter(|_| fresh && charging);
+        if fresh && charging && history.is_none() {
+            let (r, behind) = live_reads_as(Maker::Tick, || crate::query::now::charge_history(self, car, &n, now));
+            let h = Arc::new(r?);
+            if !behind {
+                let mut b = lock(&t.bases);
+                if let Some(b) = b.get_mut(&car).filter(|b| b.stored_nows == stored_nows)
+                    && let Some(k) = b.kept.as_mut()
+                {
+                    k.history = Some(h.clone());
+                }
+            }
+            history = Some(h);
+        }
+        crate::query::now::shown_over(&mut n, &view, history.as_deref(), now, o.live_now_fresh_ms, o.live_now_every_ms);
+        Ok((n, stored_nows))
+    }
+
+    /// Remembers that the car's Now went as `send` (or, nobody listening, would have; `values`: 0, not worked out).
+    fn live_tick_remember(&self, car: CarId, send: Send, now: u64, arrived_ms: u64, values: u64) {
         let mut p = lock(&self.inner.live_tick.pushed);
         match send {
             Send::Clear => p.remove(&car),
-            Send::Live | Send::Stopped => p.insert(car, Pushed { at_ms: now, arrived_ms, live: send == Send::Live }),
+            Send::Live | Send::Stopped => {
+                let live = send == Send::Live;
+                p.insert(car, Pushed { at_ms: now, arrived_ms, live, looked_ms: now, values })
+            }
         };
     }
 
     /// Sends the car's Overview Now as `send`, and remembers it once sent. One that could not be worked out is
-    /// tried again at the next tick, as nothing was remembered of it (a car gone is let go).
+    /// tried again a [`TICK_MS`] later, as nothing was remembered of it (a car gone is let go).
+    ///
+    /// As the Stream Deck's live stream does: a Now of newer frames whose values are those of the car's last one sent
+    /// live (only their times moved) is not sent, only looked at ([`Pushed::looked_ms`]), until [`LIVE_REFRESH_MS`]
+    /// after that one.
+    ///
+    /// Sent with the newest stored Now under it: one sent while it was worked out (a log, an API reading, under way
+    /// on another thread) has it worked out again over it, and the check and the send are made under one lock with
+    /// the count of stored Nows ([`Engine::live_tick_forget`] waits for it), so the live Now never goes after a newer
+    /// stored Now with the older values under it.
     fn live_tick_send(&self, car: CarId, send: Send, now: u64, arrived_ms: u64) {
         let t = &self.inner.live_tick;
-        match crate::query::now::shown_view_tick(self, car) {
-            Ok(n) => {
-                self.emit(crate::Event::Now {
-                    car,
-                    now: std::sync::Arc::new(n),
-                    shown_only: true,
-                    again: false,
-                    seq: 0,
-                });
-                self.live_tick_remember(car, send, now, arrived_ms);
-                let mut st = lock(&t.stats);
+        for _ in 0..RACE_TRIES {
+            let (mut n, stored_nows) = match self.live_tick_view(car) {
+                Ok(v) => v,
+                Err(err) => {
+                    tracing::debug!("the Overview's live feed: car {car}'s Now: {err}");
+                    lock(&t.stats).failed += 1;
+                    lock(&t.failed).insert(car, now);
+                    if self.inner.db.car(car).ok().flatten().is_none() {
+                        lock(&t.pushed).remove(&car);
+                        lock(&t.bases).remove(&car);
+                    }
+                    return;
+                }
+            };
+            #[cfg(test)]
+            if let Some(f) = lock(&t.before_send).as_ref() {
+                f();
+            }
+            let values = if send == Send::Live { values_key(&n) } else { 0 };
+            if send == Send::Live
+                && let Some(p) = lock(&t.pushed).get_mut(&car)
+                && p.live
+                && p.values == values
+                && now < p.at_ms.saturating_add(LIVE_REFRESH_MS)
+            {
+                // (the same values, only newer times: looked at, not sent)
+                p.looked_ms = now;
+                lock(&t.failed).remove(&car);
+                return;
+            }
+            // (between two refreshes the values that did not change keep the times last sent: each page is sent only
+            // those that changed)
+            let restamped = match lock(&t.sent).get(&car) {
+                Some((before, at)) if send == Send::Live && now < at.saturating_add(LIVE_REFRESH_MS) => {
+                    crate::query::now::hold_live_times(&mut n, before);
+                    *at
+                }
+                _ => now,
+            };
+            let n = Arc::new(n);
+            {
+                let b = lock(&t.bases);
+                if b.get(&car).map_or(0, |b| b.stored_nows) != stored_nows {
+                    // (a stored Now went while this was worked out: again, over it)
+                    continue;
+                }
+                self.emit(crate::Event::Now { car, now: n.clone(), shown_only: true, again: false, seq: 0 });
+                // (under the same lock: a stored Now sent after it lets it go, [`Engine::live_tick_forget`])
                 match send {
-                    Send::Live => st.pushed += 1,
-                    Send::Stopped => st.stopped += 1,
-                    Send::Clear => {}
-                }
+                    Send::Live => lock(&t.sent).insert(car, (n, restamped)),
+                    Send::Stopped | Send::Clear => lock(&t.sent).remove(&car),
+                };
             }
-            Err(err) => {
-                tracing::debug!("the Overview's live feed: car {car}'s Now: {err}");
-                lock(&t.stats).failed += 1;
-                if self.inner.db.car(car).ok().flatten().is_none() {
-                    lock(&t.pushed).remove(&car);
-                }
+            self.live_tick_remember(car, send, now, arrived_ms, values);
+            lock(&t.failed).remove(&car);
+            let mut st = lock(&t.stats);
+            match send {
+                Send::Live => st.pushed += 1,
+                Send::Stopped => st.stopped += 1,
+                Send::Clear => {}
             }
+            return;
         }
+        // (stored Nows went each time: they carry the live values themselves, so this one is not needed; the next due
+        // goes as it comes)
+        tracing::debug!("the Overview's live feed: car {car}'s Now: stored Nows came each time it was worked out");
     }
 }
 
-/// The thread's loop: holds the engine only while a tick works, so it never keeps it alive.
+/// The thread's loop: holds the engine only while a tick works, so it never keeps it alive. Sleeps until the next
+/// car is due by itself, at most [`TICK_MS`]; woken sooner by frames, it ticks at most every [`MIN_GAP_MS`].
 fn run(weak: &Weak<Inner>) {
+    use std::time::{Duration, Instant};
     loop {
-        {
+        let began = Instant::now();
+        let next = {
             let Some(inner) = weak.upgrade() else { return };
             let e = Engine { inner, view_zone: None };
-            let began = std::time::Instant::now();
             let now = crate::now_ms();
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e.live_tick_once(now)));
             let took = began.elapsed().as_micros() as u64;
@@ -284,13 +525,23 @@ fn run(weak: &Weak<Inner>) {
             st.tick_last_ms = Some(now);
             st.tick_last_us = took;
             st.tick_max_us = st.tick_max_us.max(took);
-            if r.is_err() {
-                st.failed += 1;
-                drop(st);
-                tracing::warn!("the Overview's live feed: a tick panicked");
+            match r {
+                Ok(next) => next,
+                Err(_) => {
+                    st.failed += 1;
+                    drop(st);
+                    tracing::warn!("the Overview's live feed: a tick panicked");
+                    None
+                }
             }
+        };
+        let wait = next.map_or(TICK_MS, |d| d.saturating_sub(crate::now_ms()).min(TICK_MS));
+        std::thread::park_timeout(Duration::from_millis(wait));
+        // (frames wake it as they come, a batch at a time: the ticks they bring go at most every MIN_GAP_MS)
+        let gap = Duration::from_millis(MIN_GAP_MS);
+        if let Some(rest) = gap.checked_sub(began.elapsed()) {
+            std::thread::sleep(rest);
         }
-        std::thread::park_timeout(std::time::Duration::from_millis(TICK_MS));
     }
 }
 
@@ -299,7 +550,7 @@ fn run(weak: &Weak<Inner>) {
 mod overview_tests {
     use crate::live_can::LiveCanNow;
     use crate::query::now::{LiveMode, NowView, V, now_view, shown_over, with_live_as};
-    use model::{Input, Origin, Sample, SourceOrder};
+    use model::{Input, Origin, Sample};
 
     const T: u64 = 1_800_000_000_000;
 
@@ -327,15 +578,11 @@ mod overview_tests {
         Sample { t_ms: T, speed_kmh: Some(kph), battery_temp_c: Some(25.0), ..Sample::default() }
     }
 
-    fn api_first() -> SourceOrder {
-        serde_json::from_str(r#"["tesla_api","smo","teslafi_api","teslamate_local"]"#).unwrap()
-    }
-
     #[test]
     fn the_overview_shows_the_live_values_while_a_frame_came_in_the_fresh_window() {
         let (_d, base) = stored();
         let mut n = base.clone();
-        shown_over(&mut n, &live(moving(50.0), 10_000), None, T + 10_500, SourceOrder::default(), 10_000, 5_000);
+        shown_over(&mut n, &live(moving(50.0), 10_000), None, T + 10_500, 10_000, 5_000);
         let speed = n.speed_kph.unwrap();
         assert_eq!((speed.value, speed.at_ms, speed.origin), (50.0, T, Origin::SmoLive));
         let l = n.live.clone().unwrap();
@@ -343,41 +590,73 @@ mod overview_tests {
         assert_eq!(n.inputs[0].input.kind, "smo_live");
         // a millisecond past it: the stored Now's own values, and the stream said to have stopped
         let mut n = base.clone();
-        shown_over(&mut n, &live(moving(50.0), 10_001), None, T + 10_501, SourceOrder::default(), 10_000, 5_000);
+        shown_over(&mut n, &live(moving(50.0), 10_001), None, T + 10_501, 10_000, 5_000);
         assert_eq!(n.speed_kph, base.speed_kph);
         assert_eq!(n.inputs, base.inputs);
         assert_eq!(n.live.unwrap().state, "stopped");
     }
 
+    /// Newest wins, as on the Stream Deck, whatever the car's order of inputs: the fast values (speed, power, the
+    /// battery %) too, which the stored Now ranks by the order between its inputs.
     #[test]
-    fn the_overview_ranks_the_live_values_as_the_stored_now_ranks_its_inputs() {
+    fn the_overview_ranks_the_live_values_newest_wins_as_the_deck() {
         let (_d, base) = stored();
         let with_api = |api_at: u64| {
             let mut n = base.clone();
             n.speed_kph = Some(V { value: 80.0, at_ms: api_at, origin: Origin::TeslaApi });
+            n.power_kw = Some(V { value: 9.0, at_ms: api_at, origin: Origin::TeslaApi });
             n
         };
-        let shown = |mut n: NowView, order| {
-            with_live_as(&mut n, &live(moving(50.0), 1_000), None, T + 1_000, LiveMode::Overview(order));
-            n.speed_kph.unwrap().value
+        let mut drive = moving(50.0);
+        drive.battery_power_kw = Some(20.0);
+        let shown = |mut n: NowView, mode| {
+            with_live_as(&mut n, &live(drive.clone(), 1_000), None, T + 1_000, mode);
+            (n.speed_kph.unwrap().value, n.power_kw.unwrap().value, n.speed_kph.unwrap().origin)
         };
-        // by default (SMO first) the stream's speed holds against an API value up to a minute newer, not past it
-        assert_eq!(shown(with_api(T + 60_000), SourceOrder::default()), 50.0);
-        assert_eq!(shown(with_api(T + 60_001), SourceOrder::default()), 80.0);
-        // with the Tesla API ranked above SMO its newer value wins
-        assert_eq!(shown(with_api(T + 1), api_first()), 80.0);
-        assert_eq!(shown(with_api(T - 60_001), api_first()), 50.0);
-        // the deck as before: the stream's unless the Now's is newer
-        let mut n = with_api(T + 1);
-        with_live_as(&mut n, &live(moving(50.0), 1_000), None, T + 1_000, LiveMode::Deck);
-        assert_eq!(n.speed_kph.unwrap().value, 80.0);
-        // the battery %: the screen's figure on the stream holds ten minutes against a newer API one
-        let mut n = base.clone();
-        n.soc_pct = Some(V { value: 70.0, at_ms: T + 300_000, origin: Origin::TeslaApi });
-        let s = Sample { t_ms: T, soc: Some(71.0), ..Sample::default() };
-        with_live_as(&mut n, &live(s, 1_000), None, T + 1_000, LiveMode::Overview(SourceOrder::default()));
-        assert_eq!(n.soc_pct.unwrap().value, 71.0);
+        for (mode, smo) in [(LiveMode::Overview, Origin::SmoLive), (LiveMode::Deck, Origin::Smo)] {
+            // an API value a millisecond newer than the stream's newest frame wins; as old or older, the stream's
+            assert_eq!(shown(with_api(T + 1), mode), (80.0, 9.0, Origin::TeslaApi), "{mode:?}");
+            assert_eq!(shown(with_api(T), mode), (50.0, 20.0, smo), "{mode:?}");
+            assert_eq!(shown(with_api(T - 30_000), mode), (50.0, 20.0, smo), "{mode:?}");
+        }
+        // the battery %: the newer wins, the stream's or the API's
+        for (api_at, want) in [(T + 300_000, 70.0), (T - 1, 71.0)] {
+            let mut n = base.clone();
+            n.soc_pct = Some(V { value: 70.0, at_ms: api_at, origin: Origin::TeslaApi });
+            let s = Sample { t_ms: T, soc: Some(71.0), ..Sample::default() };
+            with_live_as(&mut n, &live(s, 1_000), None, T + 1_000, LiveMode::Overview);
+            assert_eq!(n.soc_pct.unwrap().value, want, "API at {api_at}");
+        }
         assert_eq!(Origin::TeslaApi.input(), Some(Input::TeslaApi));
+    }
+
+    /// Between two refreshes a live Now keeps the times last sent of the stream's values that did not change, so a
+    /// page is sent only those that did (a `{ value, at_ms }` pair goes whole when its time alone moved).
+    #[test]
+    fn a_live_value_that_did_not_change_keeps_the_time_last_sent() {
+        let (_d, base) = stored();
+        let s = |t_ms: u64, kph: f64| Sample { t_ms, speed_kmh: Some(kph), battery_temp_c: Some(25.0), ..moving(0.0) };
+        let mut before = base.clone();
+        shown_over(&mut before, &live(s(T, 50.0), 1_000), None, T + 1_000, 10_000, 250);
+        let mut n = base.clone();
+        let mut view = live(s(T + 250, 52.0), 1_000);
+        view.arrived_ms = T + 750;
+        shown_over(&mut n, &view, None, T + 1_250, 10_000, 250);
+        // (a stored value, not the stream's: never touched)
+        n.outside_c = Some(V { value: 9.0, at_ms: T + 250, origin: Origin::TeslaApi });
+        before.outside_c = Some(V { value: 9.0, at_ms: T, origin: Origin::TeslaApi });
+        crate::query::now::hold_live_times(&mut n, &before);
+        let speed = n.speed_kph.unwrap();
+        assert_eq!((speed.value, speed.at_ms), (52.0, T + 250), "changed: its new time");
+        assert_eq!(n.battery_c, before.battery_c, "unchanged: the time last sent, so the same pair");
+        assert_eq!(n.outside_c.unwrap().at_ms, T + 250);
+        assert_eq!(n.at_ms, Some(T + 250), "the Now's newest time stays current");
+        // a value newer in `before` than in `n` (never): left as it is
+        let mut older = n.clone();
+        let mut ahead = before.clone();
+        ahead.battery_c.as_mut().unwrap().at_ms = T + 10_000;
+        crate::query::now::hold_live_times(&mut older, &ahead);
+        assert_eq!(older.battery_c, n.battery_c);
     }
 
     #[test]
@@ -389,7 +668,7 @@ mod overview_tests {
         let mut view = live(Sample { t_ms: T, speed_kmh: Some(10.0), ..Sample::default() }, 1_000);
         view.seen |= crate::query::now::live_seen(&moving(0.0));
         let mut over = stored_temp.clone();
-        with_live_as(&mut over, &view, None, T + 1_000, LiveMode::Overview(SourceOrder::default()));
+        with_live_as(&mut over, &view, None, T + 1_000, LiveMode::Overview);
         assert_eq!(over.battery_c, stored_temp.battery_c, "the stored value, with its own source and age");
         assert_eq!(over.speed_kph.unwrap().origin, Origin::SmoLive);
         let mut deck = stored_temp.clone();
@@ -406,7 +685,7 @@ mod overview_tests {
         assert!(n.stale, "nothing stored arrived");
         n.delay_s = Some(75.0);
         let received = n.received_ms;
-        shown_over(&mut n, &live(moving(30.0), 2_000), None, T + 2_500, SourceOrder::default(), 10_000, 5_000);
+        shown_over(&mut n, &live(moving(30.0), 2_000), None, T + 2_500, 10_000, 5_000);
         assert!(!n.stale);
         assert_eq!((n.delay_s, n.received_ms), (Some(75.0), received));
         assert_eq!(n.at_ms, Some(T));
@@ -417,72 +696,71 @@ mod overview_tests {
 mod due_tests {
     use super::*;
 
-    const EVERY: u64 = 5_000;
+    const EVERY: u64 = 250;
     const FRESH: u64 = 10_000;
 
     fn pushed(at_ms: u64, arrived_ms: u64, live: bool) -> Option<Pushed> {
-        Some(Pushed { at_ms, arrived_ms, live })
+        Some(Pushed { at_ms, arrived_ms, live, looked_ms: at_ms, values: 0 })
     }
 
+    /// Frames every 20 ms, ticks at each (as frames wake the thread): the first Now at once, then one every 250 ms
+    /// carrying the newest frame (the ones between coalesced), never two closer, and when the frames stop, once as
+    /// stopped at the end of the fresh window, which the thread is told to wake for.
     #[test]
-    fn the_first_frame_after_a_gap_goes_at_once_then_each_slot_once_then_stopped_once() {
-        let car = 7;
+    fn the_first_frame_goes_at_once_then_the_newest_every_gap_then_stopped_once() {
         let t0 = 1_000_000_000;
-        assert_eq!(due(car, Some((t0, 0)), None, t0, EVERY, FRESH), Some(Send::Live));
+        assert_eq!(due(Some((t0, 0)), None, t0, EVERY, FRESH), Some(Send::Live));
         let stopped = pushed(t0 - 60_000, t0 - 60_000, false);
-        assert_eq!(due(car, Some((t0, 0)), stopped, t0, EVERY, FRESH), Some(Send::Live));
-        // ticks every second with new frames: one Now per slot, none twice in a slot
+        assert_eq!(due(Some((t0, 0)), stopped, t0, EVERY, FRESH), Some(Send::Live));
         let mut last = pushed(t0, t0, true);
         let mut at = Vec::new();
-        for s in 1..=30 {
-            let now = t0 + s * 1_000;
-            if let Some(send) = due(car, Some((now, 0)), last, now, EVERY, FRESH) {
+        for s in 1..=150 {
+            let now = t0 + s * 20;
+            if let Some(send) = due(Some((now, 0)), last, now, EVERY, FRESH) {
                 assert_eq!(send, Send::Live);
                 last = pushed(now, now, true);
                 at.push(now);
             }
+            // (the thread sleeps no longer than the car's next Now)
+            let next = next_due(Some((now, 0)), last, EVERY, FRESH).unwrap();
+            let p = last.unwrap();
+            assert_eq!(next, if p.at_ms == now { now + FRESH + 1 } else { p.at_ms + EVERY }, "at {now}");
         }
-        assert!((5..=6).contains(&at.len()), "{at:?}");
-        assert!(at.windows(2).all(|w| w[1] - w[0] == EVERY), "{at:?}");
-        assert!(at[0] - t0 >= EVERY / 2);
-        // no new frame: nothing
+        // 3 s of frames: 12 Nows after the first, each 260 ms after the one before (the first tick past the gap)
+        assert!((11..=12).contains(&at.len()), "{at:?}");
+        assert!(at.windows(2).all(|w| (EVERY..EVERY + 20).contains(&(w[1] - w[0]))), "{at:?}");
+        // no new frame: nothing, and the thread wakes for the stop
         let p = last.unwrap();
-        assert_eq!(due(car, Some((p.arrived_ms, 2_000)), last, p.at_ms + 2 * EVERY, EVERY, FRESH), None);
+        assert_eq!(due(Some((p.arrived_ms, 2_000)), last, p.at_ms + 2_000, EVERY, FRESH), None);
+        assert_eq!(next_due(Some((p.arrived_ms, 2_000)), last, EVERY, FRESH), Some(p.arrived_ms + FRESH + 1));
         // the stream stopped: once, then nothing
         let stop = Some(Send::Stopped);
-        assert_eq!(due(car, Some((p.arrived_ms, FRESH + 1)), last, p.at_ms + FRESH + 1, EVERY, FRESH), stop);
-        assert_eq!(due(car, None, last, p.at_ms + FRESH + 1, EVERY, FRESH), stop);
+        assert_eq!(due(Some((p.arrived_ms, FRESH + 1)), last, p.at_ms + FRESH + 1, EVERY, FRESH), stop);
+        // (its live view let go while live, the stream turned off: once, with no live part)
+        assert_eq!(due(None, last, p.at_ms + FRESH + 1, EVERY, FRESH), Some(Send::Clear));
         let gone = pushed(p.at_ms + FRESH + 1, p.arrived_ms, false);
-        assert_eq!(due(car, Some((p.arrived_ms, FRESH + 2_000)), gone, p.at_ms + FRESH + 2_000, EVERY, FRESH), None);
-        assert_eq!(due(car, None, None, t0, EVERY, FRESH), None);
+        assert_eq!(due(Some((p.arrived_ms, FRESH + 2_000)), gone, p.at_ms + FRESH + 2_000, EVERY, FRESH), None);
+        assert_eq!(next_due(Some((p.arrived_ms, FRESH + 2_000)), gone, EVERY, FRESH), None);
+        assert_eq!(due(None, None, t0, EVERY, FRESH), None);
+        // frames again: at once
+        let back = p.at_ms + 60_000;
+        assert_eq!(due(Some((back, 0)), gone, back, EVERY, FRESH), Some(Send::Live));
     }
 
     #[test]
     fn a_stopped_cars_now_goes_once_more_without_live_values_when_its_live_view_is_let_go() {
-        let car = 7;
         let t0 = 1_000_000_000;
         let stopped = pushed(t0, t0 - FRESH - 1, false);
         // the live view still held (stopped): nothing; let go: once, as clear
-        assert_eq!(due(car, Some((t0 - FRESH - 1, 60_000)), stopped, t0 + 60_000, EVERY, FRESH), None);
-        assert_eq!(due(car, None, stopped, t0 + 600_000, EVERY, FRESH), Some(Send::Clear));
+        assert_eq!(due(Some((t0 - FRESH - 1, 60_000)), stopped, t0 + 60_000, EVERY, FRESH), None);
+        assert_eq!(due(None, stopped, t0 + 600_000, EVERY, FRESH), Some(Send::Clear));
     }
 
     #[test]
     fn a_stale_live_view_never_sent_is_remembered_as_stopped() {
-        let car = 7;
         let t0 = 1_000_000_000;
-        assert_eq!(due(car, Some((t0, FRESH + 1)), None, t0 + FRESH + 1, EVERY, FRESH), Some(Send::Stopped));
-        assert_eq!(due(car, None, None, t0, EVERY, FRESH), None);
-    }
-
-    #[test]
-    fn the_cars_slots_are_spread_over_the_time_between_nows() {
-        let offsets: Vec<u64> = (1..=256).map(|car| offset(car, EVERY)).collect();
-        // (each second of the five gets some, none most)
-        for s in 0..5 {
-            let n = offsets.iter().filter(|o| **o / 1_000 == s).count();
-            assert!((25..=80).contains(&n), "second {s}: {n} of 256");
-        }
+        assert_eq!(due(Some((t0, FRESH + 1)), None, t0 + FRESH + 1, EVERY, FRESH), Some(Send::Stopped));
+        assert_eq!(due(None, None, t0, EVERY, FRESH), None);
     }
 }
 
@@ -520,7 +798,12 @@ mod unheard_tests {
     }
 
     fn frame(t_ms: u64) -> logfmt::Frame {
-        let raw = ((20.0f64 + 40.0) / 0.125) as u16;
+        frame_c(t_ms, 20.0)
+    }
+
+    /// A frame of the battery inlet's coolant at `c` °C.
+    fn frame_c(t_ms: u64, c: f64) -> logfmt::Frame {
+        let raw = ((c + 40.0) / 0.125) as u16;
         let mut data = [0u8; 64];
         data[..2].copy_from_slice(&[raw as u8, (raw >> 8) as u8 & 0x03]);
         logfmt::Frame { time_us: t_ms * 1000, bus: 0, id: 0x321, extended: false, len: 8, data }
@@ -592,6 +875,182 @@ mod unheard_tests {
         let mut rx = lock(&rx).take().expect("the tick read no car's stream");
         assert_eq!(nows(&mut rx), ["live"]);
         assert_eq!(e.live_now_stats().pushed, 1);
+    }
+
+    /// The tick's Nows read the stored Now under the live values once per [`BASE_MS`], not at each Now; a stored Now
+    /// sent (a log, an API reading) has the next one read it again.
+    /// What it gives is the Overview's Now as `/now` gives it.
+    #[test]
+    fn the_stored_now_under_the_live_values_is_read_again_after_a_stored_now_or_its_time() {
+        let (_dir, e, car) = kit(10_000);
+        *lock(&e.inner.live_tick.cars) = HashSet::from([car]);
+        assert!(e.live_can_open(car).is_some());
+        assert!(e.live_can_frames(car, &[frame(crate::now_ms())]));
+        let kept_at =
+            |e: &Engine| lock(&e.inner.live_tick.bases).get(&car).and_then(|b| b.kept.as_ref().map(|k| k.at_ms));
+        let without_ages = |mut n: crate::query::now::NowView| {
+            if let Some(l) = n.live.as_mut() {
+                l.age_s = 0;
+            }
+            n
+        };
+        let ticked = e.live_tick_view(car).unwrap().0;
+        assert_eq!(ticked.live.as_ref().map(|l| l.state), Some("live"));
+        assert_eq!(without_ages(ticked), without_ages(crate::query::now::shown_view(&e, car).unwrap()));
+        let first = kept_at(&e).expect("the stored Now kept");
+        e.live_tick_view(car).unwrap();
+        assert_eq!(kept_at(&e), Some(first), "read once, not at each Now");
+        // a Now of the live values alone keeps it; a stored Now sent lets it go
+        let stored = Arc::new(crate::query::now::now_view(&e, car, crate::query::vehicle::BuildRead::Kept).unwrap());
+        e.emit(crate::Event::Now { car, now: stored.clone(), shown_only: true, again: false, seq: 0 });
+        assert_eq!(kept_at(&e), Some(first));
+        e.emit(crate::Event::Now { car, now: stored.clone(), shown_only: false, again: false, seq: 0 });
+        assert_eq!(kept_at(&e), None);
+        e.live_tick_view(car).unwrap();
+        assert!(kept_at(&e).is_some());
+        // its time past: read again
+        lock(&e.inner.live_tick.bases).get_mut(&car).unwrap().kept.as_mut().unwrap().at_ms -= BASE_MS;
+        let old = kept_at(&e);
+        e.live_tick_view(car).unwrap();
+        assert!(kept_at(&e) > old, "{:?} after {old:?}", kept_at(&e));
+        // a car no longer opted in: its stored Now let go at the next tick
+        *lock(&e.inner.live_tick.cars) = HashSet::new();
+        e.live_tick_once(crate::now_ms());
+        assert!(!lock(&e.inner.live_tick.bases).contains_key(&car));
+    }
+
+    /// As the Stream Deck's live stream: newer frames that change no value (only the values' times) send nothing
+    /// until [`LIVE_REFRESH_MS`] after the last Now, and a changed value goes at the next gap.
+    #[test]
+    fn frames_that_change_no_value_send_nothing_until_the_refresh_and_a_changed_one_goes_at_the_next_gap() {
+        let (_dir, e, car) = kit(10_000);
+        *lock(&e.inner.live_tick.cars) = HashSet::from([car]);
+        assert!(e.live_can_open(car).is_some());
+        let mut rx = e.subscribe();
+        let every = e.inner.opts.live_now_every_ms;
+        let frames = |c: f64| {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            assert!(e.live_can_frames(car, &[frame_c(crate::now_ms(), c)]));
+        };
+        let t0 = crate::now_ms();
+        frames(20.0);
+        e.live_tick_once(t0);
+        assert_eq!(nows(&mut rx), ["live"]);
+        // the same value, newer frames: looked at each gap, nothing sent
+        let mut at = t0;
+        for _ in 0..4 {
+            frames(20.0);
+            at += every;
+            e.live_tick_once(at);
+        }
+        assert_eq!(nows(&mut rx), Vec::<&str>::new());
+        assert_eq!(lock(&e.inner.live_tick.pushed)[&car].looked_ms, at);
+        // a changed value: at the next gap, not before
+        frames(21.0);
+        e.live_tick_once(at + every - 1);
+        assert_eq!(nows(&mut rx), Vec::<&str>::new());
+        at += every;
+        e.live_tick_once(at);
+        assert_eq!(nows(&mut rx), ["live"]);
+        // the same again: nothing, then one at the refresh
+        frames(21.0);
+        e.live_tick_once(at + every);
+        assert_eq!(nows(&mut rx), Vec::<&str>::new());
+        frames(21.0);
+        e.live_tick_once(at + LIVE_REFRESH_MS);
+        assert_eq!(nows(&mut rx), ["live"]);
+        assert_eq!(e.live_now_stats().pushed, 3);
+    }
+
+    /// A stored Now (an API reading, a log) sent while the tick works out the car's live Now: the live Now is worked
+    /// out again over it and goes after it, never with the older stored values under it after the newer ones.
+    #[test]
+    fn a_live_now_worked_out_while_a_stored_now_went_is_worked_out_again_and_goes_after_it() {
+        let (_dir, e, car) = kit(10_000);
+        *lock(&e.inner.live_tick.cars) = HashSet::from([car]);
+        assert!(e.live_can_open(car).is_some());
+        assert!(e.live_can_frames(car, &[frame(crate::now_ms())]));
+        let mut rx = e.subscribe();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (page, c) = (e.clone(), calls.clone());
+        *lock(&e.inner.live_tick.before_send) = Some(Box::new(move || {
+            if c.fetch_add(1, Ordering::SeqCst) == 0 {
+                let stored = crate::query::now::now_view(&page, car, crate::query::vehicle::BuildRead::Kept).unwrap();
+                page.emit(crate::Event::Now { car, now: Arc::new(stored), shown_only: false, again: false, seq: 0 });
+            }
+        }));
+        e.live_tick_once(crate::now_ms());
+        // (the hook holds an engine: let go)
+        *lock(&e.inner.live_tick.before_send) = None;
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "worked out again once");
+        let mut got = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let crate::Event::Now { shown_only, seq, now, .. } = ev {
+                got.push((shown_only, seq, now.live.as_ref().map(|l| l.state)));
+            }
+        }
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(!got[0].0 && got[1].0 && got[1].1 > got[0].1, "the live Now after the stored one: {got:?}");
+        assert_eq!(got[1].2, Some("live"));
+        assert_eq!(e.live_now_stats().pushed, 1);
+    }
+
+    /// A stored Now sent after the car's live Now (read before it, so with the stream's older values or none): the
+    /// page shows what came last, so the next live Now goes at the next gap, not held back as the same values until
+    /// [`LIVE_REFRESH_MS`].
+    #[test]
+    fn a_stored_now_sent_after_the_live_now_has_the_next_live_now_go_at_the_next_gap() {
+        let (_dir, e, car) = kit(10_000);
+        *lock(&e.inner.live_tick.cars) = HashSet::from([car]);
+        assert!(e.live_can_open(car).is_some());
+        let mut rx = e.subscribe();
+        let every = e.inner.opts.live_now_every_ms;
+        let frames = || {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            assert!(e.live_can_frames(car, &[frame_c(crate::now_ms(), 20.0)]));
+        };
+        let t0 = crate::now_ms();
+        frames();
+        e.live_tick_once(t0);
+        assert_eq!(nows(&mut rx), ["live"]);
+        // the stored Now (no live part) goes after it
+        let stored = Arc::new(crate::query::now::now_view(&e, car, crate::query::vehicle::BuildRead::Kept).unwrap());
+        e.emit(crate::Event::Now { car, now: stored, shown_only: false, again: false, seq: 0 });
+        // the same values, newer frames: the live Now again at the next gap
+        frames();
+        e.live_tick_once(t0 + every);
+        assert_eq!(nows(&mut rx), ["live"]);
+        // and then held as before
+        frames();
+        e.live_tick_once(t0 + 2 * every);
+        assert_eq!(nows(&mut rx), Vec::<&str>::new());
+        assert_eq!(e.live_now_stats().pushed, 2);
+    }
+    /// A car that left the cars opted in (its switch off) while its Now could not be worked out is tried again a
+    /// [`TICK_MS`] after, not at each tick another car's frames bring.
+    #[test]
+    fn a_car_that_left_whose_now_failed_is_tried_again_a_tick_after_not_at_each_tick() {
+        let (_dir, e, car) = kit(10_000);
+        *lock(&e.inner.live_tick.cars) = HashSet::from([car]);
+        assert!(e.live_can_open(car).is_some());
+        assert!(e.live_can_frames(car, &[frame(crate::now_ms())]));
+        let mut rx = e.subscribe();
+        let t0 = crate::now_ms();
+        e.live_tick_once(t0);
+        assert_eq!(nows(&mut rx), ["live"]);
+        // it leaves as its Now fails (as a store that errors would)
+        *lock(&e.inner.live_tick.cars) = HashSet::new();
+        lock(&e.inner.live_tick.failed).insert(car, t0 + 10);
+        for s in 1..40 {
+            assert!(e.live_tick_once(t0 + 10 + s * MIN_GAP_MS).is_some_and(|d| d == t0 + 10 + TICK_MS));
+        }
+        assert_eq!(nows(&mut rx), Vec::<&str>::new());
+        assert!(lock(&e.inner.live_tick.failed).contains_key(&car), "its failure kept while it is still to be sent");
+        // a tick after: sent, without live values, and let go
+        e.live_tick_once(t0 + 10 + TICK_MS);
+        assert_eq!(nows(&mut rx), ["none"]);
+        assert!(!lock(&e.inner.live_tick.pushed).contains_key(&car));
+        assert!(!lock(&e.inner.live_tick.failed).contains_key(&car));
     }
 }
 

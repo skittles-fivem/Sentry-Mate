@@ -39,7 +39,7 @@ stream switch): shown, never stored, falling back to the stored values 10 s afte
   server's Retry-After) when the server is busy or out of reach, and draws a stat older than 2 minutes dimmed with its
   age and not LIVE, even in a live answer. 1.3.1.0 lets a key ask as often as every second (the setting was 2 s at the least; the server now takes 240 plain requests a minute, not 120) and the server may send a frame every 50 ms, not 100.
 
-Streamed messages on a Model Y: 0x118, 0x132, 0x13D, 0x204, 0x20C, 0x212, 0x23D, 0x243, 0x257, 0x261, 0x266, 0x292,
+Streamed messages on a Model Y at first (now 52: see cars-and-bridge.md): 0x118, 0x132, 0x13D, 0x204, 0x20C, 0x212, 0x23D, 0x243, 0x257, 0x261, 0x266, 0x292,
 0x293, 0x2B4, 0x2B9, 0x2E5, 0x321, 0x332, 0x333, 0x33A, 0x352, 0x399, 0x3D9, 0x757, 0x7D5.
 - None of them is a position.
 - 0x3D9 carries the GPS heading next to the speed and speed limit it is sent for; the heading is not used live.
@@ -52,7 +52,8 @@ Keys that update live:
 
 Still from the logs:
 - energy added at the very start of a charge, until the charge has a row;
-- tyres, odometer, software;
+- software (the tyres and the odometer stream too since the stream was widened to every CAN value the Overview
+  shows: 52 messages on a Model 3/Y, still no position; see [cars-and-bridge.md](cars-and-bridge.md#the-live-stream));
 - an "ideal" range key on this Model Y (its CAN ideal range fails the sanity check, so the Tesla API's is shown).
 
 ## Where it is

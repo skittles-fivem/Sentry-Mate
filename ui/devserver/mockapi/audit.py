@@ -149,7 +149,7 @@ def seed(ds, now):
         (40 * DAY, "alex", "live-stream-enabled", "live-link:c1", None,
          "Turned the live stream of Comet on: its upload tokens stream its values."),
         (39 * DAY + 2 * HOUR, "alex", "live-overview-enabled", "live-link:c1", None,
-         "Turned the live stream on on the Overview of Comet: about every 5 s."),
+         "Turned the live stream on on the Overview of Comet: as its values change."),
         (39 * DAY + HOUR, "alex", "live-overview-disabled", "live-link:c1", None,
          "Turned the live stream off on the Overview of Comet."),
         (39 * DAY, "alex", "live-stream-disabled", "live-link:c1", None, "Turned the live stream of Comet off."),

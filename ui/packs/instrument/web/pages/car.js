@@ -35,7 +35,7 @@ import { setpointOf, driveUnits, chargePins } from './car-temps-math.js';
 import { wallNowBlock } from './wall-connector-live.js';
 import { bannerWords } from './health-test-words.js';
 import { historyRows, trailDriveId } from './provisional.js';
-import { livePill, liveNote } from './live-now.js';
+import { livePill, liveNote, liveRate, isLive, liveOverdue, panelsFor, changedKeys, LIVE_FAST_MS } from './live-now.js';
 import { follow } from '../shared/live.js';
 
 export const id = 'car';
@@ -708,7 +708,7 @@ export async function mount(ctx) {
         ['Firmware', h('span', { class: 'car-fw-links' },
           h('a', { class: 'link', href: `${ctx.link('software')}#firmware`, title: 'The fingerprints of the modules\' firmware, as the car sends them' }, 'Module fingerprints'),
           h('a', { class: 'link', href: `${ctx.link('software')}#firmware-history`, title: 'Every fingerprint each module has had, with the version it came with, over time' }, 'History')), { icon: 'chip' }],
-        n.at_ms == null ? null : ['Newest value', agoEl(n.at_ms, tz), { icon: 'live', cover: ['nr.dash.last-update', 'summary.data.live_push'], title: `Recorded ${formatDateTime(n.at_ms, tz)}. ${liveNow ? `From the car's live stream, about every ${n.live.every_s || 5} s` : `Logs arrive about ${n.delay_s ? Math.round(n.delay_s / 60) || 1 : 1} min after the car records them`}; this page updates by itself.` }],
+        n.at_ms == null ? null : ['Newest value', agoEl(n.at_ms, tz), { icon: 'live', cover: ['nr.dash.last-update', 'summary.data.live_push'], title: `Recorded ${formatDateTime(n.at_ms, tz)}. ${liveNow ? `From the car's live stream, ${liveRate(n.live)}` : `Logs arrive about ${n.delay_s ? Math.round(n.delay_s / 60) || 1 : 1} min after the car records them`}; this page updates by itself.` }],
         n.received_ms == null ? null : ['Log received', agoEl(n.received_ms, tz), { icon: 'upload' }],
       ]),
       h('p', { class: 'note', dataset: { live: liveNow ? 'live' : null } }, liveNow || `Logs arrive about ${n.delay_s ? (n.delay_s < 120 ? `${Math.round(n.delay_s)} s` : dur(n.delay_s * 1000)) : '75 s'} after the car records them, and this page updates by itself; a value older than that shows its own age. `,
@@ -1189,7 +1189,10 @@ export async function mount(ctx) {
   learnCold();
 
   // live values: merge `now` deltas and draw them at once, then at most once a second (new data shows as it comes;
-  // a burst of values, as in a rebuild, is drawn once a second)
+  // a burst of values, as in a rebuild, is drawn once a second). While the car's live stream is over the Now (its
+  // values come as the car's frames change them, up to four times a second), between those whole draws the panels
+  // whose values changed are drawn at most every LIVE_FAST_MS: only those (panelsFor), each patched where it differs
+  // (redraw), so the page follows the car without drawing everything four times a second.
   const LIVE_DRAW_MS = 1000;
   // the newest `at_ms` of a value read from the car ({ value, at_ms, sources } with an SMO source) in a Now (not
   // `charge.plugged`: its fallback is stamped with the Now's own time, which API data moves)
@@ -1207,24 +1210,50 @@ export async function mount(ctx) {
     walk(v);
     return best;
   };
-  let pend = 0;
-  let drawn = 0;
-  // `apply` changes the Now held, then it is drawn as a `now` event is
-  const takeNow = (apply) => {
+  const PAINT = { head: () => paintHead(), inputs: () => paintInputs(), banner: () => paintBanner(), healthTest: () => paintHealthTest(),
+    gauge: () => paintGauge(), place: () => paintPlace(), live: () => paintLive(), marker: () => placeMarker(), cold: () => learnCold() };
+  const ORDER = ['head', 'inputs', 'banner', 'healthTest', 'gauge', 'place', 'live', 'marker', 'cold'];
+  let pend = 0, pendAt = 0;
+  let drawn = 0;       // the last whole draw
+  let drawnSome = 0;   // the last draw, whole or of some panels
+  let changed = new Set(), whole = false;   // the Now's fields changed since the last draw (whole: draw it all)
+  const liveShown = () => isLive(now?.live, ctx.api.now());
+  // `apply` changes the Now held (`keys`: the fields it changed; none: any), then it is drawn as a `now` event is
+  const takeNow = (apply, keys) => {
     const plugKey = () => `${val(now.charge?.plugged)}|${now.location?.place?.id ?? ''}|${now.state}`;
     const before = plugKey();
     apply();
     // plugged in, unplugged or moved: learn the usual start time for the place it is at now
     if (plugKey() !== before && !(scheduleHint && scheduleFor === now.location?.place?.id)) learnSchedule();
-    if (pend) return;
+    if (keys) keys.forEach((k) => changed.add(k)); else whole = true;
+    // (between the whole draws only for values that changed: a change of their times alone waits for the next one)
+    const fast = !whole && changed.size > 0 && liveShown();
+    const at = fast ? Math.min(drawn + LIVE_DRAW_MS, drawnSome + LIVE_FAST_MS) : drawn + LIVE_DRAW_MS;
+    // (a draw already due by then stands; one due later, for times alone, is brought forward)
+    if (pend && pendAt <= at) return;
+    clearTimeout(pend);
+    pendAt = at;
     // (while the page scrolls the panels wait for it to rest: drawn all at once they took tens of ms of a frame)
     // (once drawn, <html> notes it: data-live-drawn, and data-live-smo-at the newest time of a value read from the
     // car in the Now it drew; a drawing that threw notes nothing)
-    pend = setTimeout(() => afterScroll(() => { pend = 0; if (!ctx.alive()) return; drawn = performance.now(); paintHead(); paintInputs(); paintBanner(); paintHealthTest(); paintGauge(); paintPlace(); paintLive(); placeMarker(); learnCold(); const d = document.documentElement.dataset; d.liveSmoAt = String(newestSmoAt(now)); d.liveDrawn = String(Math.round(drawn)); }), Math.max(0, drawn + LIVE_DRAW_MS - performance.now()));
+    pend = setTimeout(() => afterScroll(() => {
+      pend = 0;
+      if (!ctx.alive()) return;
+      const t = performance.now();
+      const all = whole || !liveShown() || t >= drawn + LIVE_DRAW_MS;
+      const some = all ? null : panelsFor(changed);
+      changed = new Set(); whole = false;
+      if (all) drawn = t;
+      drawnSome = t;
+      for (const p of ORDER) if (all || some.has(p)) PAINT[p]();
+      const d = document.documentElement.dataset; d.liveSmoAt = String(newestSmoAt(now)); d.liveDrawn = String(Math.round(t));
+    }), Math.max(0, at - performance.now()));
   };
   ctx.events('now', (ev) => {
     if (ev.data?.car !== cid || !ev.data.now) return;
-    takeNow(() => merge(now, ev.data.now));
+    // (the fields whose values changed, not only their times: each live Now restamps every value the stream carries)
+    const keys = changedKeys(now, ev.data.now);
+    takeNow(() => merge(now, ev.data.now), keys);
   });
   // a stream sends, as it opens, each car's newest Now (whole) the server holds, then a `nows` event; after that a
   // car's Now only with its next change. What changed while the stream was down (a server restart, a lost
@@ -1246,7 +1275,21 @@ export async function mount(ctx) {
   });
   ctx.onCleanup(() => { clearTimeout(pend); clearTimeout(rowsT); });
   // the live stream's pill counts its age each second, and turns amber by itself when frames stop (the server's
-  // "stopped" Now follows); only the inputs line is drawn again, and only while the Overview shows the stream
-  ctx.every(1000, () => { if (now?.live && !document.hidden) paintInputs(); });
+  // "stopped" Now follows within a second); only the inputs line is drawn again, and only while the Overview shows
+  // the stream. As it turns, the whole Now is drawn (the note, the values no longer marked once the stopped Now is
+  // in). Should that Now not come (the page's stream lost it, or is down), /now is read once: the page never keeps
+  // the stream's last values as if they were current.
+  let wasLive = false, overdueRead = -Infinity;
+  ctx.every(1000, () => {
+    if (!now?.live) { wasLive = false; return; }
+    const live = liveShown();
+    if (live !== wasLive) { wasLive = live; takeNow(() => {}); }
+    if (!document.hidden) paintInputs();
+    const t = performance.now();
+    if (liveOverdue(now.live, ctx.api.now()) && t - overdueRead > 10_000) {
+      overdueRead = t;
+      ctx.api.get(`cars/${encodeURIComponent(cid)}/now`, null, { fresh: true }).then((v) => { if (v && ctx.alive() && liveOverdue(now.live, ctx.api.now())) takeNow(() => merge(now, JSON.parse(JSON.stringify(v)))); }).catch(() => {});
+    }
+  });
   ctx.onCleanup(onUnitsChange(() => { paintGauge(); paintPlace(); paintLive(); paintWindow().catch(() => {}); }));
 }

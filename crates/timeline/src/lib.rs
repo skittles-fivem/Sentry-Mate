@@ -56,7 +56,7 @@ pub use fuse::{
     fuse_ordered_laid, fuse_ordered_planned, plan_fixes, stretch_margin_ms,
 };
 pub use read::{LogRead, MAX_LOG_SAMPLES, read_log, read_log_with};
-pub use sample::{SampleBuilder, SampleParams, live_message_ids};
+pub use sample::{MAX_LIVE_MESSAGES, SampleBuilder, SampleParams, live_message_ids};
 pub use signals::{CHARGE_PIN_MIN_C, MIN_RECOMMENDED_BAR};
 pub use states::{MAX_CHARGE_CARRY_MS, MIN_ASLEEP_MS, charge_carry_ms, is_settled};
 pub use timeline::{Input, Loss, Params, RULES_VERSION, Timeline, build, charge_id, drive_id};

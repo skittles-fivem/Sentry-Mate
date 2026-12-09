@@ -753,7 +753,8 @@ async function mountCar(ctx) {
           h('label', { for: id }, on ? 'Enabled' : 'Disabled')),
         (liveStateEl = h('span', { class: 'll-state' }, liveState(on, s))));
     }
-    // the car's Overview shows the stream's values over its Now (about every 5 s), only while the stream is on
+    // the car's Overview shows the stream's values over its Now (as they change, up to four times a second), only while
+    // the stream is on
     let overview = null;
     if (S.live) {
       const oid = `ll-overview-${cid}`;
@@ -765,10 +766,10 @@ async function mountCar(ctx) {
       overview = h('div', { class: 'sc-live-overview', id: 'live-overview' },
         h('div', { class: 'sc-live-row' },
           h('div', { class: 'switch-row si-switch' }, h('span', { class: 'switch' }, ov, h('i', { 'aria-hidden': 'true' })),
-            h('label', { for: oid }, 'Show on the Overview (updates about every 5 s)'))),
+            h('label', { for: oid }, 'Show on the Overview (updates as the values change)'))),
         h('p', { class: 'setting-note' }, !on ? 'Turn the live stream on first.'
           : sold ? 'A sold car is not read, so its Overview shows no live stream.'
-            : 'The car\'s Overview then shows the stream\'s values over the stored ones, about every 5 s, with a green Live pill. After 10 s without a frame it goes back to the Tesla API and the logs by itself, and says so. Shown, never stored: the charts and history still come from the logs. Every admin and watch account that sees this car sees it.'));
+            : 'The car\'s Overview then shows the stream\'s values over the stored ones as they change (up to four times a second, the newest value winning), with a green Live pill. After 10 s without a frame it goes back to the Tesla API and the logs by itself, and says so; when frames come again, so does the pill. Shown, never stored: the charts and history still come from the logs. Every admin and watch account that sees this car sees it.'));
     }
     replace(liveSlot, panel({ title: 'Live stream', icon: 'monitor', id: 'live-stream',
       side: S.live ? (on ? pill('On', { tone: 'live' }) : pill('Off')) : null },

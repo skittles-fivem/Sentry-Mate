@@ -158,7 +158,7 @@ def parse_args(argv=None) -> Config:
                          "LFP, 108, 110: a Model S/X with five modules across the car, 92, or a number with no published "
                          "layout such as 64: the plain numbered grid); car c2 (LFP) always has 106; 0: as the data has it")
     ap.add_argument("--live-now", choices=("none", "live", "stopped"), default="none",
-                    help="car c1's live stream on, shown on its Overview: frames coming now, the newest 1 to 4 s old "
+                    help="car c1's live stream on, shown on its Overview: frames coming now, the newest under 250 ms old "
                          "(live), or the newest 70 s before the start (stopped); none: every stream off at the start")
     ap.add_argument("--provisional", action="store_true",
                     help="the history is behind: a drive or charge under way is served as the server serves one it has "
