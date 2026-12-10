@@ -19,6 +19,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 async fn timeline(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
+    super::travel::load_towns(&app).await;
     let query = q::timeline::TimelineQuery {
         period: period(&p)?,
         kinds: text(&p, "kinds")?,

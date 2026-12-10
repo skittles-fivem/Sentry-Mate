@@ -47,6 +47,7 @@ pub mod software;
 pub mod storage;
 pub mod system;
 pub mod timeline;
+pub(crate) mod towns;
 pub mod travel;
 pub mod trips;
 #[cfg(test)]

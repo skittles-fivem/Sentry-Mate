@@ -77,12 +77,14 @@ fn charge_id(path: &HashMap<String, String>) -> ApiResult<u64> {
 }
 
 async fn list_all(State(app): State<AppState>, v: Viewer, named: CarsParam, p: Params) -> ApiResult<Response> {
+    super::travel::load_towns(&app).await;
     let (query, access) = (query(&p)?, v.cars().clone());
     list_answer(&app, &p, "charges", move |e, pg| q::charges::charges(e, &cars_of(e, &access, &named)?, &query, pg))
         .await
 }
 
 async fn list_car(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
+    super::travel::load_towns(&app).await;
     let query = query(&p)?;
     list_answer(&app, &p, "charges", move |e, pg| q::charges::car_charges(e, car, &query, pg)).await
 }
@@ -93,6 +95,7 @@ async fn detail(
     Path(path): Path<HashMap<String, String>>,
     p: Params,
 ) -> ApiResult<Response> {
+    super::travel::load_towns(&app).await;
     let id = charge_id(&path)?;
     let app2 = app.clone();
     answer(&app, &p, "charge", move |e| {
@@ -196,6 +199,7 @@ async fn put_cost(
     let amount = (amount * 100_000.0).round() / 100_000.0;
     let (currency, basis) = (currency.to_string(), basis.map(str::to_string));
     let summary = format!("Entered a cost for a charge: {amount} {currency} ({mode}).");
+    super::travel::load_towns(&app).await;
     let value = run(&app, move |e| {
         let ch = q::charges::charge(e, car, id)?;
         let grid = match basis.as_deref() {
@@ -221,6 +225,7 @@ async fn delete_cost(
 ) -> ApiResult<Json<Value>> {
     let id = charge_id(&path)?;
     super::imports::row_times_busy(&app, car, id)?;
+    super::travel::load_towns(&app).await;
     let mut both = run(&app, move |e| Ok((costs::clear_manual(e, car, id)?, q::charges::charge(e, car, id)?))).await?;
     let (removed, value) = (both[0] == Value::Bool(true), both[1].take());
     if removed {
@@ -256,6 +261,7 @@ async fn stats_car(State(app): State<AppState>, v: Viewer, CarParam(car): CarPar
 }
 
 async fn places(State(app): State<AppState>, v: Viewer, named: CarsParam, p: Params) -> ApiResult<Response> {
+    super::travel::load_towns(&app).await;
     let (query, access) = (stats_query(&p)?, v.cars().clone());
     let sort = p.one_of("sort", &["energy", "cost", "sessions"])?;
     list_answer(&app, &p, "charging-places", move |e, pg| {
@@ -265,6 +271,7 @@ async fn places(State(app): State<AppState>, v: Viewer, named: CarsParam, p: Par
 }
 
 async fn dc_curve(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
+    super::travel::load_towns(&app).await;
     let (per, places) = (period(&p)?, text(&p, "places")?);
     // the page's period while the curve shows all time: its sessions are sent too, and counted
     let (ma, mb) = (p.uint("mark_from_ms", 0, crate::query::MAX_MS)?, p.uint("mark_to_ms", 0, crate::query::MAX_MS)?);

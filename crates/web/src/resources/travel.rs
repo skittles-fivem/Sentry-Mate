@@ -34,9 +34,11 @@ pub fn routes() -> Router<AppState> {
 type OpenTowns = (std::path::PathBuf, u64, Option<SystemTime>, Arc<places::geocode::OfflineGeocoder>);
 static OPEN_TOWNS: Mutex<Option<OpenTowns>> = Mutex::new(None);
 
-/// Gives the engine the offline town list in the data folder (the settings' dataset) for the stops' cities, read
-/// again when the file changes. Nothing is sent anywhere; with no list there, the stops have no town.
-async fn load_towns(app: &AppState) {
+/// Gives the engine the offline town list in the data folder (the settings' dataset) for the stops' cities and the
+/// names of drives, charges and parked spells with no place or address of their own ([`engine::query`]'s towns), read
+/// again when the file changes. Nothing is sent anywhere and nothing is written; with no list there, nothing is named
+/// by town.
+pub(crate) async fn load_towns(app: &AppState) {
     let (Ok(e), Some(dir)) = (app.service::<Engine>(), app.dir.parent().map(std::path::Path::to_path_buf)) else {
         return;
     };

@@ -16,6 +16,7 @@
 use super::drives::{Best, each, page_of};
 use super::reports::{LONGEST_DRIVE_MS, drive_from, overlapping, still_unknown};
 use super::system::Shown;
+use super::towns::Town;
 use super::{
     CarRef, Money, Paging, Period, PlaceBrief, QResult, QueryError, car_of, cmp_key, money, place_ref, r, read_after,
 };
@@ -190,8 +191,7 @@ struct Stops<'a> {
     /// When the history of a car with no CAN history stops (see [`Visit::open_until`]).
     history_end: Option<u64>,
     /// The offline town list, and the towns found so far by rounded position.
-    towns: Option<std::sync::Arc<places::geocode::OfflineGeocoder>>,
-    found: std::cell::RefCell<std::collections::HashMap<places::geocode::RoundedPos, Option<Town>>>,
+    towns: super::towns::Towns,
     /// The drives whose positions are a far island ([`far_island_drives`]): no stop is made of them.
     islands: std::collections::HashSet<u64>,
 }
@@ -214,17 +214,6 @@ pub(crate) fn far_island_drives(e: &Engine, car: CarId, shown: &Shown) -> QResul
     })?;
     Ok(ids.into_iter().zip(timeline::far_islands(&ends)).filter(|(_, far)| *far).map(|(id, _)| id).collect())
 }
-
-/// The town a position is in, as the offline list gives it.
-#[derive(Clone)]
-struct Town {
-    name: String,
-    region: Option<String>,
-    country_code: String,
-}
-
-/// Farthest a stop can be from a town and still be called in it, m.
-const TOWN_MAX_M: f64 = 50_000.0;
 
 impl Visit {
     /// When the stop ends for counting: when the car left, else when its history stops, else `now`.
@@ -263,25 +252,13 @@ impl<'a> Stops<'a> {
             history_end,
             c,
             day_zone,
-            towns: e.offline_towns(),
-            found: Default::default(),
+            towns: super::towns::Towns::new(e),
         })
     }
 
     /// The town at a position (cached per position rounded to about 10 m); `None` with no town list or no town near.
     fn town_at(&self, lat: f64, lon: f64) -> Option<Town> {
-        let g = self.towns.as_ref()?;
-        let key = places::geocode::RoundedPos::new(lat, lon)?;
-        if let Some(t) = self.found.borrow().get(&key) {
-            return t.clone();
-        }
-        let t = g.nearest(key.lat(), key.lon()).filter(|t| t.distance_m <= TOWN_MAX_M).map(|t| Town {
-            name: t.name.to_string(),
-            region: t.region.map(str::to_string),
-            country_code: t.country_code.to_string(),
-        });
-        self.found.borrow_mut().insert(key, t.clone());
-        t
+        self.towns.at(lat, lon)
     }
 
     /// The stop after drive `d` (until `next` starts), without its charges and unknown time ([`Stops::fill`]).
@@ -296,7 +273,7 @@ impl<'a> Stops<'a> {
         // the imported text is a street line, never the town
         let (short, source) = match (&imported, &town) {
             (Some(s), _) => (Some(s.clone()), Some("teslamate")),
-            (None, Some(t)) => (Some(town_line(t)), Some("offline")),
+            (None, Some(t)) => (Some(t.line()), Some("offline")),
             (None, None) => (None, None),
         };
         let city_key =
@@ -514,14 +491,6 @@ impl Level {
             Level::Region => "region",
             Level::Country => "country",
         }
-    }
-}
-
-/// "Town, Region, CC" (the region left out when it is the town's own name or unknown).
-fn town_line(t: &Town) -> String {
-    match &t.region {
-        Some(r) if *r != t.name => format!("{}, {r}, {}", t.name, t.country_code),
-        _ => format!("{}, {}", t.name, t.country_code),
     }
 }
 

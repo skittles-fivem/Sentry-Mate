@@ -92,6 +92,8 @@ pub(crate) struct Busy {
     pub range1: Option<f64>,
     pub at: Option<model::Position>,
     pub address: Option<String>,
+    /// The charge's id (none for a drive): a Supercharger's invoice may name where it was.
+    pub charge: Option<u64>,
     pub source: Source,
     /// Still going (the car's current drive or charge).
     pub live: bool,
@@ -107,6 +109,7 @@ fn of_drive(d: &Drive, live: Option<u64>) -> Busy {
         range1: d.end_range_km,
         at: d.end.clone(),
         address: d.end_address.clone(),
+        charge: None,
         source: d.source,
         live: live == Some(d.id),
     }
@@ -122,6 +125,7 @@ fn of_charge(ch: &Charge, live: Option<u64>) -> Busy {
         range1: ch.end_range_km,
         at: ch.position.clone(),
         address: ch.address.clone(),
+        charge: Some(ch.id),
         source: ch.source,
         live: live == Some(ch.id),
     }
@@ -401,6 +405,7 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
     let now_soc = e.db().entry(car)?.and_then(|x| x.summary.now).map(|n| n.sample);
     let now_reasons = super::now::parked_reasons_now(e, car)?;
     let places = e.places();
+    let towns = super::towns::Towns::new(e);
     let rated = c.efficiency_wh_km;
     // the spells' bounds first: (the drive or charge before it, its start and end, clipped)
     let mut found: Vec<(usize, u64, u64, u64, u64)> = Vec::new();
@@ -463,6 +468,16 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
             known = true;
         }
         let place = p.at.as_ref().and_then(|pos| places.place_at(pos.lat, pos.lon));
+        // at no saved place with no address of its own: named as the charge list names it (a Supercharger's invoice,
+        // else the town), worked out when read and never stored
+        let address = match (&p.address, place, &p.at) {
+            (Some(s), _, _) => Some(s.clone()),
+            (None, None, Some(pos)) => {
+                let site = p.charge.map(|id| e.invoice_site_of(car, id)).transpose()?.flatten();
+                site.or_else(|| towns.line_at(pos.lat, pos.lon))
+            }
+            _ => None,
+        };
         items.push(Spell {
             id: format!("parked:{s0}"),
             car: super::CarRef(car),
@@ -488,7 +503,7 @@ pub(crate) fn spells(e: &Engine, c: &Car, a: u64, b: u64, min_hours: Option<f64>
             outside_avg_c: None,
             cold: None,
             place: place.map(|pl| PlaceBrief { id: place_ref(pl.id), name: pl.name.clone() }),
-            address: p.address.clone(),
+            address,
             // a spell holds no charge, and the stored samples keep no modes or doors: the car's newest values give the
             // reasons of the spell still going alone
             awake_reasons: if going { now_reasons.clone() } else { Vec::new() },

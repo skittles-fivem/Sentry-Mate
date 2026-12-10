@@ -111,6 +111,8 @@ pub(crate) struct Ctx {
     pub stopped: Option<u64>,
     pub rated_wh_per_km: Option<f64>,
     pub now_ms: u64,
+    /// Names for ends at no saved place with no address of their own ([`super::towns`]).
+    pub towns: super::towns::Towns,
 }
 
 pub(crate) fn ctx(e: &Engine, c: &Car) -> QResult<Ctx> {
@@ -136,7 +138,14 @@ pub(crate) fn ctx(e: &Engine, c: &Car) -> QResult<Ctx> {
     });
     let fresh = snap.as_ref().is_some_and(|n| now_ms.saturating_sub(n.at_ms) <= super::now::STALE_MS);
     let (live, stopped) = if fresh { (newest, None) } else { (None, newest) };
-    Ok(Ctx { places: e.places(), live, stopped, rated_wh_per_km: c.efficiency_wh_km, now_ms })
+    Ok(Ctx {
+        places: e.places(),
+        live,
+        stopped,
+        rated_wh_per_km: c.efficiency_wh_km,
+        now_ms,
+        towns: super::towns::Towns::new(e),
+    })
 }
 
 pub(crate) fn view(c: &Car, d: &Drive, x: &Ctx) -> DriveView {
@@ -147,6 +156,21 @@ pub(crate) fn view(c: &Car, d: &Drive, x: &Ctx) -> DriveView {
     let whkm = d.efficiency_wh_km();
     let (sp, ep) = (d.start.as_ref(), d.end.as_ref());
     let tm = d.source.is_imported();
+    // an end at no saved place with no address of its own (TeslaFi's and the live drives keep none) is named by the
+    // town it is in, worked out when read (never stored): a stored address or a saved place always wins; the end of a
+    // drive still going (or whose data stopped) keeps saying so
+    let named = |p: Option<&model::Position>, kept: Option<&String>| -> Option<String> {
+        if let Some(s) = kept {
+            return Some(s.clone());
+        }
+        let p = p?;
+        if x.places.place_at(p.lat, p.lon).is_some() {
+            return None;
+        }
+        x.towns.line_at(p.lat, p.lon)
+    };
+    let start_named = named(sp, d.start_address.as_ref());
+    let end_named = if live || stopped { d.end_address.clone() } else { named(ep, d.end_address.as_ref()) };
     DriveView {
         id: d.id.to_string(),
         car: CarRef(c.id),
@@ -154,12 +178,12 @@ pub(crate) fn view(c: &Car, d: &Drive, x: &Ctx) -> DriveView {
         start_ms: d.start_ms,
         end_ms: (!live).then_some(d.end_ms),
         duration_ms: duration,
-        start: where_of(&x.places, sp.map(|p| p.lat), sp.map(|p| p.lon), d.start_address.as_deref(), None),
+        start: where_of(&x.places, sp.map(|p| p.lat), sp.map(|p| p.lon), start_named.as_deref(), None),
         end: where_of(
             &x.places,
             ep.map(|p| p.lat),
             ep.map(|p| p.lon),
-            d.end_address.as_deref(),
+            end_named.as_deref(),
             (live || stopped).then_some(if live { "Driving now" } else { "Data stopped here" }),
         ),
         start_odometer_km: r(d.start_odometer_km, 3),

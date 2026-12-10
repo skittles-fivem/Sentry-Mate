@@ -13,6 +13,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 async fn parked(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
+    super::travel::load_towns(&app).await;
     let per = period(&p)?;
     let min_hours = p.float("min_hours", 0.0, 100_000.0)?;
     list_answer(&app, &p, "parked", move |e, pg| q::parked::parked(e, car, &per, min_hours, pg)).await

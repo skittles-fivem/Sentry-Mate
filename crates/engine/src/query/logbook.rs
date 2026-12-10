@@ -585,7 +585,9 @@ fn book(e: &Engine, c: &Car, a: u64, b: u64) -> QResult<std::sync::Arc<Book>> {
     let x = super::drives::ctx(e, c)?;
     let shown = super::system::Shown::new(e, c.id, None)?;
     let changes = CHANGES.load(std::sync::atomic::Ordering::Relaxed);
-    let extra = crate::memo::key(&(a, b, x.live, x.stopped, shown.key(), changes, &c.time_zone));
+    // (the rows name their ends by the town list too: another list is another book)
+    let towns = super::towns::list_key(e);
+    let extra = crate::memo::key(&(a, b, x.live, x.stopped, shown.key(), changes, &c.time_zone, towns));
     e.memo(c.id, "logbook", crate::memo::On::All, extra, || make_book(e, c, a, b, &x, &shown))
 }
 

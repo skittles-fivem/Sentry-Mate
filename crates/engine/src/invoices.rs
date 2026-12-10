@@ -274,7 +274,7 @@ fn same(a: &Session, b: &Session) -> bool {
 }
 
 impl Engine {
-    fn invoice_stamp(&self) -> u64 {
+    pub(crate) fn invoice_stamp(&self) -> u64 {
         self.inner.invoice_gen.load(std::sync::atomic::Ordering::Acquire)
     }
 
@@ -491,6 +491,13 @@ impl Engine {
         let Some(parts) = m.by_charge.get(&charge) else { return Ok(Vec::new()) };
         let all = self.invoice_sessions()?;
         Ok(parts.iter().filter_map(|p| all.get(&p.key).map(|s| (s.clone(), p.share))).collect())
+    }
+
+    /// What a charge matched to Supercharger sessions is called ("Tesla Supercharger, <site>", as TeslaMate's names
+    /// read): the site of the session with the largest share of it that names one; `None` when it has none. Worked
+    /// out when read (never stored), so it follows the matches as they change.
+    pub fn invoice_site_of(&self, car: CarId, charge: u64) -> Result<Option<String>> {
+        Ok(site_of(&self.invoice_parts_of(car, charge)?))
     }
 
     /// The sessions matched to a charge (none when it has none).
@@ -860,9 +867,44 @@ fn match_car(e: &Engine, car: CarId) -> Result<Matches> {
     Ok(out)
 }
 
+/// The name of the site of the session with the largest share that names one ([`Engine::invoice_site_of`]): "Tesla
+/// Supercharger, <site>", the site alone when it says it is a Supercharger already.
+fn site_of(parts: &[(Session, f64)]) -> Option<String> {
+    let best = parts
+        .iter()
+        .filter_map(|(s, share)| Some((s.site.as_deref().map(str::trim).filter(|t| !t.is_empty())?, *share)))
+        .fold(None::<(&str, f64)>, |best, (site, share)| match best {
+            Some((_, b)) if b >= share => best,
+            _ => Some((site, share)),
+        })?
+        .0;
+    Some(if best.to_ascii_lowercase().contains("supercharger") {
+        best.to_string()
+    } else {
+        format!("Tesla Supercharger, {best}")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_charge_is_named_by_its_largest_sessions_site() {
+        let at = |site: Option<&str>| Session { site: site.map(str::to_string), ..s("tesla-1", Some(1.0), "USD") };
+        assert_eq!(site_of(&[]), None);
+        assert_eq!(site_of(&[(at(None), 1.0), (at(Some("  ")), 0.5)]), None);
+        assert_eq!(
+            site_of(&[(at(Some("Testville, XA - Made-up Road")), 0.3), (at(Some("Otherton, XA")), 0.7)]).as_deref(),
+            Some("Tesla Supercharger, Otherton, XA")
+        );
+        // an empty site is passed over for one that names it, however small its share
+        assert_eq!(
+            site_of(&[(at(Some("")), 0.9), (at(Some(" Testville, XA ")), 0.1)]).as_deref(),
+            Some("Tesla Supercharger, Testville, XA")
+        );
+        assert_eq!(site_of(&[(at(Some("Testville Supercharger")), 1.0)]).as_deref(), Some("Testville Supercharger"));
+    }
 
     fn s(key: &str, total: Option<f64>, cur: &str) -> Session {
         Session {

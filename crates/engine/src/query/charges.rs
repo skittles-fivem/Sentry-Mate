@@ -128,11 +128,31 @@ pub struct ChargeView {
     pub value_sources: super::gapfill::ValueSources,
     pub has_gaps: bool,
     pub flags: ChargeFlags,
+    /// Where `address.short` came from (not sent): how sure a name it is, for a label several charges share
+    /// ([`charging_places`]).
+    #[serde(skip)]
+    pub(crate) name_from: NameFrom,
+}
+
+/// Where a charge view's `address.short` came from, least sure first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum NameFrom {
+    /// No name (the row shows its position).
+    #[default]
+    None,
+    /// The town it is in ([`super::towns`]).
+    Town,
+    /// The address its source kept.
+    Address,
+    /// The Supercharger site its invoice names ([`Engine::invoice_site_of`]).
+    Invoice,
 }
 
 pub(crate) struct Ctx {
     pub places: std::sync::Arc<crate::placing::Places>,
     pub live: Option<u64>,
+    /// Names for charges at no saved place with no address of their own ([`name_unnamed`]).
+    pub towns: super::towns::Towns,
 }
 
 /// The charge still going: the newest CAN charge, when the car's newest snapshot says it is charging, that charge
@@ -170,7 +190,7 @@ pub(crate) fn ctx(e: &Engine, c: &Car) -> QResult<Ctx> {
             .flatten(),
         None => None,
     };
-    Ok(Ctx { places: e.places(), live })
+    Ok(Ctx { places: e.places(), live, towns: super::towns::Towns::new(e) })
 }
 
 /// The cost a charge shows: kept, else from the place's price now (a charge still going), else the imported one.
@@ -210,7 +230,46 @@ fn cost_live(e: &Engine, c: &Car, ch: &Charge, live: bool) -> QResult<Option<Cos
 
 pub(crate) fn view(e: &Engine, c: &Car, ch: &Charge, x: &Ctx) -> QResult<ChargeView> {
     let kept = cost_live(e, c, ch, x.live == Some(ch.id))?;
-    Ok(view_with(c, ch, x, kept.as_ref()))
+    let mut v = view_with(c, ch, x, kept.as_ref());
+    name_unnamed(e, c, ch, x, &mut v)?;
+    Ok(v)
+}
+
+/// What a charge at no saved place and with no address of its own (TeslaFi's and the live charges keep none) is
+/// called: the Supercharger its invoice names ([`Engine::invoice_site_of`]), else the town it is in
+/// ([`super::towns`]); `None` when neither is known. Worked out when read, never stored, so every charge already
+/// kept is named once the update is in, and a stored address or a saved place always wins.
+pub(crate) fn fallback_name(
+    e: &Engine,
+    car: CarId,
+    ch: &Charge,
+    towns: &super::towns::Towns,
+) -> QResult<Option<String>> {
+    Ok(fallback_named(e, car, ch, towns)?.map(|(name, _)| name))
+}
+
+/// [`fallback_name`] and where it came from.
+fn fallback_named(
+    e: &Engine,
+    car: CarId,
+    ch: &Charge,
+    towns: &super::towns::Towns,
+) -> QResult<Option<(String, NameFrom)>> {
+    if let Some(site) = e.invoice_site_of(car, ch.id)? {
+        return Ok(Some((site, NameFrom::Invoice)));
+    }
+    Ok(ch.position.as_ref().and_then(|p| towns.line_at(p.lat, p.lon)).map(|t| (t, NameFrom::Town)))
+}
+
+/// Gives a charge view with no place and no address the name [`fallback_name`] finds.
+fn name_unnamed(e: &Engine, c: &Car, ch: &Charge, x: &Ctx, v: &mut ChargeView) -> QResult<()> {
+    if v.place.is_none() && v.address.short.is_none() {
+        if let Some((name, from)) = fallback_named(e, c.id, ch, &x.towns)? {
+            v.address.short = Some(name);
+            v.name_from = from;
+        }
+    }
+    Ok(())
 }
 
 /// [`view`] with the values the chosen import fills where the live row has none ([`super::gapfill`]), named in
@@ -427,6 +486,7 @@ fn filled_with(
     let f = filled_charge(e, c.id, ch, fill)?;
     let (filled, got) = (&f.0, &f.1);
     let mut v = view_with(c, filled, x, kept);
+    name_unnamed(e, c, filled, x, &mut v)?;
     if !got.is_empty() {
         v.value_sources = got.value_sources();
         v.from = got.sources(&v.from);
@@ -633,6 +693,7 @@ fn view_with(c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> ChargeV
         value_sources: Default::default(),
         has_gaps: false,
         flags: ChargeFlags { in_progress: live, gap_ms: 0, provisional: false },
+        name_from: if ch.address.is_some() { NameFrom::Address } else { NameFrom::None },
     }
 }
 
@@ -681,6 +742,7 @@ pub(crate) fn provisional_view(c: &Car, p: &super::now::Provisional) -> ChargeVi
         value_sources: Default::default(),
         has_gaps: false,
         flags: ChargeFlags { in_progress: true, gap_ms: 0, provisional: true },
+        name_from: NameFrom::None,
     }
 }
 
@@ -2076,6 +2138,9 @@ pub struct PlacesPage {
 /// One spot of `/charging-stats/places` while it is summed.
 struct Spot {
     stat: PlaceStat,
+    /// Where the label of a spot at no saved place came from: the surest name among its charges wins, the newest of
+    /// those when several are as sure, so the label does not hang on which charge there is the oldest.
+    named: NameFrom,
     cost: BTreeMap<String, f64>,
     basis_kwh: f64,
     cars: BTreeSet<CarId>,
@@ -2099,7 +2164,7 @@ pub fn charging_places(
     let places = e.places();
     let mut by: BTreeMap<String, Spot> = BTreeMap::new();
     each_view(e, cars, &flt, false, |c, _, v| {
-        let (key, place, label, lat, lon) = match (&v.place, &v.position) {
+        let (key, place, label, lat, lon, named) = match (&v.place, &v.position) {
             (Some(p), _) => {
                 let centre = super::parse_place(&p.id).and_then(|id| places.get(id)).map(|pl| (pl.lat, pl.lon));
                 let (lat, lon) = match (centre, &v.position) {
@@ -2107,19 +2172,20 @@ pub fn charging_places(
                     (None, Some(pos)) => (Some(pos.lat), Some(pos.lon)),
                     (None, None) => (None, None),
                 };
-                (format!("#place {}", p.id), Some(p.id.clone()), Some(p.name.clone()), lat, lon)
+                (format!("#place {}", p.id), Some(p.id.clone()), Some(p.name.clone()), lat, lon, NameFrom::None)
             }
             (None, Some(pos)) => {
                 let (la, lo) = ((pos.lat * 1000.0).round() / 1000.0, (pos.lon * 1000.0).round() / 1000.0);
                 let label = v.address.short.clone().unwrap_or_else(|| format!("{la:.3}, {lo:.3}"));
-                (format!("#at {la:.3},{lo:.3}"), None, Some(label), Some(pos.lat), Some(pos.lon))
+                (format!("#at {la:.3},{lo:.3}"), None, Some(label), Some(pos.lat), Some(pos.lon), v.name_from)
             }
             (None, None) => return Ok(true),
         };
         let s = by.entry(key).or_insert_with(|| Spot {
+            named,
             stat: PlaceStat {
                 place,
-                label,
+                label: label.clone(),
                 lat: r(lat, 6),
                 lon: r(lon, 6),
                 sessions: 0,
@@ -2134,6 +2200,11 @@ pub fn charging_places(
             basis_kwh: 0.0,
             cars: BTreeSet::new(),
         });
+        // (charges come oldest first: a later one named as surely names the spot as it is called now)
+        if s.stat.place.is_none() && named >= s.named {
+            s.named = named;
+            s.stat.label = label;
+        }
         s.stat.sessions += 1;
         s.stat.energy_added_kwh += v.energy_added_kwh.unwrap_or(0.0);
         s.cars.insert(c.id);
@@ -2391,13 +2462,15 @@ pub fn dc_curve(
     let soon = crate::now_ms().saturating_sub(DC_NOW_SLACK_MS);
     let open = |end: u64| if end >= soon { u64::MAX } else { end / DC_KEY_MS };
     let at = |start: u64| start / DC_KEY_MS;
-    let extra = crate::memo::key(&(at(a), open(b), &want, mark.map(|(ma, mb)| (at(ma), open(mb))), shown.key()));
+    // (the sessions' names follow the invoices matched and the town list: a change to either is a new answer)
+    let names = (e.invoice_stamp(), super::towns::list_key(e));
+    let extra = crate::memo::key(&(at(a), open(b), &want, mark.map(|(ma, mb)| (at(ma), open(mb))), shown.key(), names));
     let body = e.kept_answer(
         car,
         DC_CURVE,
         crate::memo::On::Charges,
         extra,
-        || dc_sessions(e, car, (a, b), &x.places, want.as_deref(), &shown),
+        || dc_sessions(e, car, (a, b), &x, want.as_deref(), &shown),
         |list| {
             let c = dc_curve_of(e, car, list, mark)?;
             let bytes = dc_curve_bytes(&c);
@@ -2426,13 +2499,14 @@ struct DcListed {
 }
 
 /// The car's DC sessions in `[a, b)` at the places `want` names (any without), newest first, and a stamp of them: of
-/// each one's row, its points' stamp and the place it is at, so it changes once any of them is built again (a
-/// rebuild, an import, a key's data moved to or from the car), its curve is written, or a place moves or is renamed.
+/// each one's row, its points' stamp, the place it is at and its label, so it changes once any of them is built again
+/// (a rebuild, an import, a key's data moved to or from the car), its curve is written, a place moves or is renamed,
+/// or it is named otherwise (an invoice matched to it, a town list read: [`fallback_name`]).
 fn dc_sessions(
     e: &Engine,
     car: CarId,
     (a, b): (u64, u64),
-    places: &crate::placing::Places,
+    x: &Ctx,
     want: Option<&[u32]>,
     shown: &Shown,
 ) -> QResult<(u64, Vec<DcListed>)> {
@@ -2442,6 +2516,7 @@ fn dc_sessions(
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut list = Vec::new();
     let mut stamps = CurveStamps::default();
+    let places = &*x.places;
     each::<Charge>(e, car, a, b, None, shown, true, |ch| {
         if kind_of(&ch, places).kind != Some(ChargeKind::Dc) {
             return Ok(true);
@@ -2453,9 +2528,13 @@ fn dc_sessions(
             return Ok(true);
         }
         let stamp = stamps.of(e, car, &ch)?;
-        (crate::memo::key(&ch), stamp, here.map(|p| (p.id, &p.name))).hash(&mut h);
-        let label =
-            here.map(|p| p.name.clone()).or_else(|| ch.address.clone()).unwrap_or_else(|| "Fast charger".to_string());
+        let named = match (here, &ch.address) {
+            (Some(p), _) => Some(p.name.clone()),
+            (None, Some(s)) => Some(s.clone()),
+            (None, None) => fallback_name(e, car, &ch, &x.towns)?,
+        };
+        let label = named.unwrap_or_else(|| "Fast charger".to_string());
+        (crate::memo::key(&ch), stamp, here.map(|p| p.id), &label).hash(&mut h);
         list.push(DcListed { ch, label, stamp });
         Ok(true)
     })?;

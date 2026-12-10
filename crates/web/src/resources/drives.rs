@@ -146,6 +146,7 @@ fn drives_query(p: &Params) -> ApiResult<q::drives::DrivesQuery> {
 
 /// `/cars/{car}/drives?from_ms=&to_ms=&places=&place_side=&q=&min_distance_km=&min_avg_kph=&source=&flags=&efficiency=&sort=&dir=&limit=&after=`.
 async fn list(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
+    super::travel::load_towns(&app).await;
     let (query, first, csv) = (drives_query(&p)?, paging(&p)?, p.wants_csv()?);
     if csv {
         // every matching row, from one pass over the period (not one per page)
@@ -174,6 +175,7 @@ async fn detail(
     Path(path): Path<HashMap<String, String>>,
     p: Params,
 ) -> ApiResult<Response> {
+    super::travel::load_towns(&app).await;
     let id = drive_id(&path)?;
     let band = p.float("speed_band_kph", 1.0, 100.0)?;
     let out = value(&app, move |e| q::drives::drive(e, car, id, band)).await?;
@@ -361,6 +363,7 @@ async fn logbook(
     headers: axum::http::HeaderMap,
     p: Params,
 ) -> ApiResult<Response> {
+    super::travel::load_towns(&app).await;
     let z = crate::prefs::account_zone(&app, v.id());
     let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).unwrap_or("");
     let format = match p.one_of("format", &["json", "csv", "pdf"])? {
@@ -424,6 +427,7 @@ async fn logbook(
 
 /// `/cars/{car}/trip?from_ms=&to_ms=` (default the 7 days before `to_ms`, else now).
 async fn trip(State(app): State<AppState>, v: Viewer, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
+    super::travel::load_towns(&app).await;
     let (per, now) = (period(&p)?, app.now());
     let z = crate::prefs::account_zone(&app, v.id());
     let out = value(&app, move |e| q::trips::trip(&e.for_viewer(z.as_deref()), car, &per, now)).await?;
@@ -434,6 +438,7 @@ async fn trip(State(app): State<AppState>, v: Viewer, CarParam(car): CarParam, p
 
 /// `GET /trips?car=&limit=&after=`: the account's own (the guard checked `car=`).
 async fn trips(State(app): State<AppState>, v: Viewer, p: Params) -> ApiResult<Response> {
+    super::travel::load_towns(&app).await;
     let car = p.get("car").filter(|s| !s.is_empty()).map(|s| ids::parse_car(s).ok_or_else(ApiError::no_such_car));
     let car = car.transpose()?;
     let (pg, access, me, csv) = (paging(&p)?, v.cars().clone(), ids::account(v.id()), p.wants_csv()?);
@@ -458,6 +463,7 @@ async fn get_trip(
     v: Viewer,
     Path(path): Path<HashMap<String, String>>,
 ) -> ApiResult<axum::Json<Value>> {
+    super::travel::load_towns(&app).await;
     let id = path_part(&path, "trip", "no_such_trip")?.to_string();
     let (access, me) = (v.cars().clone(), ids::account(v.id()));
     let out = run(&app, move |e| {
