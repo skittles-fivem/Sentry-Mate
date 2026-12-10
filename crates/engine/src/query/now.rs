@@ -1945,6 +1945,11 @@ const LIVE_VALUES: &[(LiveGet, LiveSlot, i32)] = &[
     (|s| s.extra.charge_current_limit_a, |n| &mut n.charge.pilot_a, 1),
 ];
 
+/// The odometer's place in [`LIVE_VALUES`]. The car sends it only while awake and on the move (UI_odometer, 0x3B6), and
+/// it does not change while parked: when the stream stops giving it, the deck keeps the Now's own odometer rather than
+/// showing none.
+const ODOMETER_AT: usize = 27;
+
 /// The words the live stream carries (the gear, the charge status, ...), as [`LIVE_VALUES`].
 type WordGet = fn(&Sample) -> Option<&'static str>;
 type WordSlot = fn(&mut NowView) -> &mut Option<V<&'static str>>;
@@ -2167,7 +2172,7 @@ pub fn with_live_as(
     };
     let gone = |bit: usize| blank && seen & (1 << bit) != 0;
     for (i, (get, slot, digits)) in LIVE_VALUES.iter().enumerate() {
-        put_live(slot(n), r(get(live).filter(|x| x.is_finite()), *digits), t, smo, gone(i));
+        put_live(slot(n), r(get(live).filter(|x| x.is_finite()), *digits), t, smo, gone(i) && i != ODOMETER_AT);
     }
     for (i, (get, slot)) in LIVE_WORDS.iter().enumerate() {
         put_live(slot(n), get(live), t, smo, gone(WORDS_BIT + i));
@@ -2851,6 +2856,24 @@ mod live_values_tests {
         let mut deck = b.clone();
         with_live_as(&mut deck, &view, None, T + 1_000, LiveMode::Deck);
         assert!(deck.flags["doors"]["fl"].is_null());
+    }
+
+    /// The car stops sending its odometer once parked (it does not change then): the deck keeps the Now's own odometer
+    /// where any other number the stream stopped giving is none.
+    #[test]
+    fn the_deck_keeps_the_nows_odometer_when_the_stream_stops_giving_it() {
+        let only = Sample { t_ms: T, odometer_km: Some(12_345.6), ..Sample::default() };
+        assert_eq!(live_seen(&only), 1 << ODOMETER_AT, "ODOMETER_AT is the odometer's place in LIVE_VALUES");
+        let (_d, base) = stored();
+        let mut b = base.clone();
+        b.odometer_km = Some(V { value: 12_345.6, at_ms: T - 90_000, origin: Origin::Smo });
+        b.battery_c = Some(V { value: 20.0, at_ms: T - 90_000, origin: Origin::Smo });
+        let mut view = live(Sample { t_ms: T, speed_kmh: Some(0.0), ..Sample::default() });
+        view.seen |= live_seen(&parked()) | live_seen(&Sample { battery_temp_c: Some(20.0), ..Sample::default() });
+        let mut deck = b.clone();
+        with_live_as(&mut deck, &view, None, T + 1_000, LiveMode::Deck);
+        assert_eq!(deck.odometer_km.map(|o| o.value), Some(12_345.6));
+        assert_eq!(deck.battery_c, None, "any other number the stream stopped giving is none on the deck");
     }
 
     /// Between two refreshes a flag that did not change keeps the time last sent, as the numbers do.
