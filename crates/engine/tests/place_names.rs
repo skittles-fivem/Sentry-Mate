@@ -327,12 +327,12 @@ fn a_charging_spot_is_labelled_by_its_surest_name_not_its_oldest_charge() {
     let tf = Source::Teslafi;
     // the oldest charge there has no invoice (before the invoice history): named by its town
     let oldest = charge(k.car, 1, T0, NEAR, tf);
-    k.db.upsert(k.car, &[oldest.clone()]).unwrap();
+    k.db.upsert(k.car, std::slice::from_ref(&oldest)).unwrap();
     assert_eq!(spot_label(&k), json!("Testville, Made-up Region, XA"));
 
     // a later one matched to an invoice names the spot as the list names it
     let matched = charge(k.car, 2, T0 + 3 * H, NEAR, tf);
-    k.db.upsert(k.car, &[matched.clone()]).unwrap();
+    k.db.upsert(k.car, std::slice::from_ref(&matched)).unwrap();
     k.engine
         .invoice_upsert(&[session("tesla-1", k.car, matched.start_ms, Some("Testville, XA - Made-up Road"))])
         .unwrap();
