@@ -313,6 +313,11 @@ fn reprice_kept_once(e: &Engine) -> Result<u64> {
     if sessions.is_empty() {
         return Ok(0);
     }
+    // (TeslaFi rows an older server read as UTC are moved first: a charge off its car mid-repair, or one that finds
+    // its invoice only once moved, would otherwise never be priced again; the run after the repair does it)
+    if e.teslafi_utc_running() || e.teslafi_utc_needed()? {
+        return Ok(0);
+    }
     // (a stop in the middle of reading the PDFs leaves this for the run after the rest are read)
     if sessions.values().any(|s| s.pdf && s.pdf_read < version) {
         return Ok(0);

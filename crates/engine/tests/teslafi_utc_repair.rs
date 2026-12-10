@@ -267,6 +267,8 @@ fn session(car: CarId, start: u64, end: u64) -> Session {
         updated_ms: 1,
         pdf: false,
         pdf_bytes: 0,
+        pdf_read: 0,
+        taxed: None,
     }
 }
 

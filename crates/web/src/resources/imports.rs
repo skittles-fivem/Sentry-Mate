@@ -2769,6 +2769,11 @@ fn repair_round(app: &AppState, all: &Imports, e: &Engine) -> ApiResult<Option<e
     for (car, why) in &pass.left {
         tracing::info!(car, "TeslaFi rows read as UTC left as they are: {why}");
     }
+    // the charges moved now may find their invoices: their prices (and the one-time tax reprice, which waits for the
+    // repair) are worked out again, after the pass let go of its flag
+    if !pass.repaired.is_empty() {
+        e.invoice_prices_soon();
+    }
     // what follows each car's repair, once (a restart between the repair and this does it at the next start)
     for done in e.teslafi_utc_repaired().map_err(ApiError::server)? {
         if done.followed_up {
