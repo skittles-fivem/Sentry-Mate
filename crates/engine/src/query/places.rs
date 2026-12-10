@@ -1517,6 +1517,56 @@ pub fn reprice(
     Ok(out)
 }
 
+/// The ended charges at `place` whose kept cost is the place's price from Supercharger invoices (a `tariff` cost
+/// priced there, on a day the place's price in force is an invoice's, [`PriceSource::Invoice`]) priced again at that
+/// price as it is now. For [`crate::invoice_prices`]: once after a server reads its kept invoice PDFs with a newer
+/// reader, so the costs kept at the invoice price before the tax was known get it, with nothing for anyone to do. A
+/// typed cost, an invoice's own cost and a cost priced at a typed price are left as they are. Answers how many changed.
+pub(crate) fn reprice_invoice_priced(e: &Engine, cars: &[CarId], place: PlaceId) -> QResult<u64> {
+    let _w = crate::lock(&WRITES);
+    let places = e.places();
+    if places.get(place).is_none() || !places.prices(place).iter().any(|p| p.source == PriceSource::Invoice) {
+        return Ok(0);
+    }
+    let place_tz = places.extra(place).and_then(|x| x.time_zone.clone());
+    let now = now_ms();
+    let mut n = 0;
+    for &car in cars {
+        let car_tz = super::car_of(e, car)?.time_zone;
+        let shown = Shown::new(e, car, Some(super::SourceFilter::Live))?;
+        let (mut from, mut to) = (u64::MAX, 0);
+        each::<Charge>(e, car, 0, now + 1, Some(super::SourceFilter::Live), &shown, false, |ch| {
+            let here = ch.position.as_ref().and_then(|p| places.place_at(p.lat, p.lon)).map(|p| p.id);
+            if here != Some(place) || !ended(e, &ch, now) {
+                return Ok(true);
+            }
+            let Some(kept) = records::cost(e.db(), car, ch.id, ch.start_ms)? else { return Ok(true) };
+            if kept.source != "tariff" || kept.place != Some(place) || e.invoice_cost(car, &ch)?.is_some() {
+                return Ok(true);
+            }
+            let day = tz::date_str(ch.start_ms, tz::zone(place_tz.as_deref().unwrap_or(&car_tz)));
+            if places.price_on(place, &day).is_none_or(|p| p.source != PriceSource::Invoice) {
+                return Ok(true);
+            }
+            let curve = costs::curve_of(e, car, &ch)?;
+            // (a charge the price no longer prices keeps the cost it has)
+            let Some(new) = costs::price_in(e, &places, &ch, &curve, &car_tz) else { return Ok(true) };
+            if (new.amount, &new.currency) == (kept.amount, &kept.currency) {
+                return Ok(true);
+            }
+            costs::keep(e, car, &ch, Some(new))?;
+            n += 1;
+            from = from.min(ch.start_ms);
+            to = to.max(ch.end_ms.max(ch.start_ms) + 1);
+            Ok(true)
+        })?;
+        if from < to {
+            e.emit(crate::Event::Rows { car, kinds: vec!["charges"], from_ms: from, to_ms: to });
+        }
+    }
+    Ok(n)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

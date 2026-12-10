@@ -359,15 +359,55 @@ pub struct CostEntry {
     pub billed: Option<Billed>,
 }
 
-/// What a charge's invoices billed by the kWh: the kWh billed (by energy or by the minute, where the invoice gives
-/// them), and the price per kWh of the charging billed by the kWh (its fees over their kWh; none when the charging was
-/// billed by the minute or gives no rate).
+/// What a charge's invoices billed: the kWh billed (by energy or by the minute, where the invoice gives them; 0 when
+/// none does), and the price per kWh of the charging billed by the kWh (its fees over their kWh; none when the
+/// charging was billed by the minute or gives no rate); and the tax, where the invoices' PDFs gave it.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Billed {
     pub kwh: f64,
     pub rate: Option<f64>,
+    /// `rate` is with the invoices' tax (their charging fees times total over subtotal); the price before tax is
+    /// `rate_before_tax`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub with_tax: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_before_tax: Option<f64>,
+    /// The cost before tax and the tax, where the PDF of an invoice gave its tax (the cost is their sum).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tax: Option<TaxSplit>,
+    /// Why the tax of an invoice of Tesla's is not in the cost (it is the history's figure, before tax).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tax_unread: Option<TaxUnread>,
 }
 
+/// A cost's part before tax and its tax.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TaxSplit {
+    pub before_tax: f64,
+    pub tax: f64,
+}
+
+/// Why an invoice's tax is not known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaxUnread {
+    /// Its PDF is not downloaded (yet).
+    NoPdf,
+    /// Its PDF is not read yet (a server just updated reads them soon after it starts).
+    NotRead,
+    /// Its PDF could not be read, or its amounts are not the history's.
+    Unreadable,
+}
+
+impl TaxUnread {
+    pub fn word(self) -> &'static str {
+        match self {
+            TaxUnread::NoPdf => "no_pdf",
+            TaxUnread::NotRead => "not_read",
+            TaxUnread::Unreadable => "unreadable",
+        }
+    }
+}
 /// The charge a tariff cost was worked out from: its end, and its energy (the grid's, else what went into the pack).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PricedOf {

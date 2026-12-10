@@ -27,7 +27,7 @@ import { createMap, carMarker, mapFallback } from '../core/map.js';
 import { loadUPlot, mountPlot, timeAxis, valueAxis, colors, areaFill, hexA, chartFont } from '../core/chart.js';
 import { rpx } from '../core/display.js';
 import { srcMark, isImported, apiOnly, hasKind } from '../core/source.js';
-import { costFromWords, feeLabel, invoiceSourceLabel, chargeInvoicePdfUrl } from '../shared/invoices.js';
+import { costFromWords, feeLabel, invoiceSourceLabel, chargeInvoicePdfUrl, taxOf, taxNoteWords } from '../shared/invoices.js';
 
 export const id = 'charge';
 export const css = true;
@@ -262,7 +262,8 @@ export async function mount(ctx) {
     h('span', { class: 'metric-label' }, 'Cost'),
     h('span', { class: 'cost-amount' }, cost ? formatMoney(cost.amount, cost.currency) : 'No cost yet'),
     h('span', { class: 'explain' }, cost ? [COST_SOURCE[cost.source] || cost.source,
-      isManual ? manualWhy : c.price_per_kwh?.value != null ? ` · ${format(c.price_per_kwh.value, 'price_energy', { currency: cost.currency })} ${PRICE_BASIS[c.price_per_kwh.basis] || PRICE_BASIS.pack}` : '']
+      isManual ? manualWhy : c.price_per_kwh?.value != null ? ` · ${format(c.price_per_kwh.value, 'price_energy', { currency: cost.currency })} ${PRICE_BASIS[c.price_per_kwh.basis] || PRICE_BASIS.pack}` : '',
+      !isManual ? taxText(cost) : '']
       : price ? 'The place has a price, but it gave no figure for this charge.' : placeErr ? `The price of ${c.place.name} could not be loaded: ${placeErr.message}` : c.place ? `${c.place.name} has no price yet: add one on Places, or enter the cost below.` : 'Not at a saved place with a price: enter the cost below, or save the spot as a place with a price.'),
     cost?.source === 'manual' ? tag('Entered by hand', 'warm') : null);
   const invoices = invoiceFacts(c);
@@ -292,7 +293,7 @@ export async function mount(ctx) {
     ],
     csv: { filename: csvFilename(car.name, 'charge', day, 'cost'), columns: [{ label: 'Rate', value: (p) => p.rate }, { label: `Per kWh (${cur})`, value: (p) => p.per_kwh }, { label: `Per minute (${cur})`, value: (p) => p.per_minute }, { label: 'Energy (kWh)', value: (p) => p.kwh }, { label: 'Minutes', value: (p) => p.minutes }, { label: `Cost (${cur})`, value: (p) => p.cost }] },
     empty: () => emptyState({ title: 'No parts', text: cost?.source === 'free_supercharging' ? 'Free Supercharging: nothing to pay.' : cost ? 'This cost is one amount with no rates.' : 'There is no cost to break down yet.' }),
-    note: cost?.source === 'tesla_invoice' || cost?.source === 'teslafi' ? `The fees on the ${invoiceSourceLabel(cost.source === 'teslafi' ? 'teslafi' : 'tesla')}, as billed.`
+    note: cost?.source === 'tesla_invoice' || cost?.source === 'teslafi' ? `The fees on the ${invoiceSourceLabel(cost.source === 'teslafi' ? 'teslafi' : 'tesla')}${cost.tax != null ? ' and its tax, as billed, tax included' : cost.tax_note ? `, before tax (${taxNoteWords(cost.tax_note)})` : ', as billed'}.`
       : cost?.source === 'tariff' ? `Each rate of the place price for the time it applied, in the car's time zone (${zone})${bd.gap_ms ? `; ${formatDuration(bd.gap_ms)} without data is priced at the rate around it` : ''}.${cycleNote}` : null,
   });
 
@@ -581,10 +582,18 @@ export async function mount(ctx) {
 /* the words after a price per kWh, by its basis: the invoice's own rate, or worked out from the cost */
 const PRICE_BASIS = {
   billed: 'per kWh billed (the invoice’s rate)',
+  billed_with_tax: 'per kWh billed, tax included (the invoice’s rate with its tax)',
   billed_total: 'per kWh billed (worked out: the invoice total over the kWh billed)',
   grid: 'over the energy drawn',
   pack: 'over the energy added to the pack',
 };
+
+/* the cost's tax as the head says it: included, or the cost is before tax and why */
+function taxText(cost) {
+  const x = taxOf(cost);
+  if (!x) return '';
+  return x.included ? ` · tax included (${formatMoney(x.tax, cost.currency)} on ${formatMoney(x.before_tax, cost.currency)})` : ` · before tax (${x.why})`;
+}
 
 /* ---------- Supercharger invoices matched to the charge: the source, the site, the fees and the PDF */
 function feeText(f, cur) {
@@ -601,7 +610,8 @@ function invoiceFacts(c) {
       h('span', { class: 'cost-invoice-what' }, i.applied
         ? `${invoiceSourceLabel(i.source)} · ${i.site || 'Supercharger'}${i.share != null && i.share < 1 ? ` · ${formatNumber(i.share * 100, { maximumFractionDigits: 0 })} % of ${formatMoney(i.total, i.currency)} (the charge is in parts)` : ''}`
         : `${invoiceSourceLabel(i.source)}: ${formatMoney(i.total, i.currency)} (an entered cost is used instead) · ${i.site || 'Supercharger'}`),
-      h('span', { class: 'faint block' }, (i.fees || []).map((f) => feeText(f, i.currency)).join(' · ') || 'No fees listed'))),
+      h('span', { class: 'faint block' }, [...(i.fees || []).map((f) => feeText(f, i.currency)), i.tax != null ? `Tax ${formatMoney(i.tax, i.currency)}` : null].filter(Boolean).join(' · ') || 'No fees listed',
+        i.tax != null ? ` · ${formatMoney(i.total, i.currency)} as billed, tax included` : i.tax_note ? ` · before tax (${taxNoteWords(i.tax_note)})` : ''))),
     pdfs.length ? h('p', { class: 'cost-invoice-pdf' }, pdfs.map((i, n) => h('a', {
       class: 'btn btn--sm', href: chargeInvoicePdfUrl(c.car, c.id, i.id), download: i.invoice_name || '',
       cover: n === 0 ? 'inv.charge.pdf' : null,

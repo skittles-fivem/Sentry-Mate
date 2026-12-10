@@ -325,6 +325,8 @@ fn session_of(f: &tesla::invoices::Found) -> crate::invoices::Session {
         updated_ms: 0,
         pdf: false,
         pdf_bytes: 0,
+        pdf_read: 0,
+        taxed: None,
     }
 }
 

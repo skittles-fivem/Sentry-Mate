@@ -100,10 +100,10 @@ function blockEl(ctx, { source, ov, base, unmatched = [], guarded, withPw, after
     h('div', { class: 'switch-row switch-row--inline' }, h('span', { class: 'switch' }, input, h('i', { 'aria-hidden': 'true' })),
       h('label', { for: input.id }, 'Supercharger invoices', h('span', { class: 'faint' }, inv.enabled ? ': on' : ': off'))),
     h('p', { class: 'note' }, !inv.available ? `${name} gives no invoices for this account.`
-      : inv.note || (source === 'tesla' ? 'Off until you turn it on: nothing is fetched before. Each charge then takes the cost on its invoice, unless an admin entered one.' : null)),
+      : inv.note || (source === 'tesla' ? 'Off until you turn it on: nothing is fetched before. Each charge then takes the cost on its invoice, tax included (read from its PDF), unless an admin entered one.' : null)),
     figures([
       metric('Sessions found', inv.sessions, 'number', { size: 'sm', digits: 0, explain: `${num(inv.matched)} matched to a charge, ${num(inv.unmatched)} not.${inv.unmatched_with_car ? ` ${num(inv.unmatched_with_car)} of the car found no charge at their time.` : ''}${inv.matched_hidden ? ` ${num(inv.matched_hidden)} only on a charge row the lists hide.` : ''}` }),
-      source === 'tesla' ? metric('Invoices (PDF)', inv.pdfs, 'number', { size: 'sm', digits: 0, explain: inv.pdfs_waiting ? `${num(inv.pdfs_waiting)} still to download.` : 'All downloaded.' }) : null,
+      source === 'tesla' ? metric('Invoices (PDF)', inv.pdfs, 'number', { size: 'sm', digits: 0, explain: `${inv.pdfs_waiting ? `${num(inv.pdfs_waiting)} still to download.` : 'All downloaded.'}${inv.pdfs ? ` Tax read from ${num(inv.pdfs_taxed ?? 0)} of ${num(inv.pdfs)}.` : ''}` }) : null,
       metric('Last check', check, null, { size: 'sm', explain: `${inv.next_check_ms ? `Next ${time(inv.next_check_ms, LOCAL)}. ` : ''}${backfillLabel(inv.backfill)}. ${num(inv.requests_today)} requests today.` }),
     ].filter(Boolean), 'si-figs'),
     err ? h('p', { class: 'si-last-error warn' }, icon('warn', 'ico--sm'), ' Last error: ', h('b', null, err.message || err.code), err.at_ms ? ` (${ago(err.at_ms)})` : '', '.')

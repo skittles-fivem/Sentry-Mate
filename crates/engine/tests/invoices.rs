@@ -116,6 +116,8 @@ fn session(key: &str, car: Option<u32>, start: u64, end: u64, total: f64) -> Ses
         updated_ms: 0,
         pdf: false,
         pdf_bytes: 0,
+        pdf_read: 0,
+        taxed: None,
     }
 }
 
@@ -622,4 +624,233 @@ fn local_times_are_put_in_the_zone_of_the_site_the_car_charged_at() {
     assert_eq!(l[0].session.start_ms, T0 + 7 * 3_600_000, "10:00 in New York is 15:00Z");
     assert_eq!(l[0].charge, Some(91));
     assert_eq!(cost_of(&k, 91), Some((8.0, "USD".into(), "tesla_invoice".into())));
+}
+
+/// A made-up invoice PDF: a plain font, its rows drawn as text, the amount right of each label.
+fn invoice_pdf(subtotal: &str, tax: &str, total: &str) -> Vec<u8> {
+    let c = format!(
+        "BT /F1 10 Tf 1 0 0 -1 435 454 Tm (Subtotal) Tj 250 0 Td ({subtotal}) Tj ET\n\
+         BT /F1 10 Tf 1 0 0 -1 435 474 Tm (Total Tax) Tj 250 0 Td ({tax}) Tj ET\n\
+         BT /F1 10 Tf 1 0 0 -1 435 494 Tm (Total Amount \\(USD\\)) Tj 250 0 Td ({total}) Tj ET\n"
+    );
+    let mut out =
+        b"%PDF-1.4\n1 0 obj\n<< /Type /Page /Resources << /Font << /F1 2 0 R >> >> /Contents 3 0 R >>\nendobj\n\
+        2 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n"
+            .to_vec();
+    out.extend_from_slice(
+        format!("3 0 obj\n<< /Length {} >>\nstream\n{c}\nendstream\nendobj\n%%EOF\n", c.len()).as_bytes(),
+    );
+    out
+}
+
+/// The charge page's cost: `(amount, before tax, tax, tax note)`, and its price per kWh and basis.
+fn taxed_view(k: &Kit, id: u64) -> (serde_json::Value, serde_json::Value) {
+    let d = j(&query::charges::charge(&k.engine, k.car, id).unwrap());
+    let c = &d["cost"];
+    (
+        json!([c["amount"], c["before_tax"], c["tax"], c["tax_note"]]),
+        json!([d["price_per_kwh"]["value"], d["price_per_kwh"]["basis"]]),
+    )
+}
+
+#[test]
+fn the_cost_is_what_the_invoice_billed_with_its_tax() {
+    let rt = rt();
+    let _in = rt.enter();
+    let k = kit();
+    k.engine.start().unwrap();
+    k.db.replace_window::<Charge>(
+        k.car,
+        T0 - 3_600_000,
+        T0 + 86_400_000,
+        &[charge(k.car, 101, T0, T0 + 30 * MIN, ChargeKind::Dc, 45.0)],
+    )
+    .unwrap();
+    // made up: 12.60 of charging (31.5 kWh at 0.40) and 2.00 idle, 0.88 tax on the invoice
+    let s = session("tesla-101", Some(k.car), T0, T0 + 30 * MIN, 14.6);
+    k.engine.invoice_upsert(std::slice::from_ref(&s)).unwrap();
+    // no PDF yet: the history's figure, said to be before tax
+    assert_eq!(taxed_view(&k, 101).0, json!([14.6, null, null, "no_pdf"]));
+    assert!(k.engine.invoice_put_pdf("tesla-101", &invoice_pdf("14.60", "0.88", "15.48")).unwrap());
+    // the charge page: the total with tax, its parts, the price per kWh with the tax (12.60 x 15.48 / 14.60 / 31.5)
+    assert_eq!(taxed_view(&k, 101), (json!([15.48, 14.6, 0.88, null]), json!([0.4241, "billed_with_tax"])));
+    let d = query::charges::charge(&k.engine, k.car, 101).unwrap();
+    let parts: Vec<(String, f64)> =
+        d.cost_breakdown.parts.iter().map(|p| (p.rate.clone().unwrap_or_default(), p.cost)).collect();
+    assert_eq!(parts, vec![("Charging".into(), 12.6), ("Idle fee".into(), 2.0), ("Tax".into(), 0.88)]);
+    assert_eq!(d.cost_breakdown.total, Some(15.48));
+    let i = &d.invoices[0];
+    assert_eq!((i.total, i.before_tax, i.tax, i.tax_note), (Some(15.48), Some(14.6), Some(0.88), None));
+    // the list, the stats
+    assert_eq!(list_row(&k, 101), (json!(15.48), json!("tesla_invoice"), json!(0.4241), json!("billed_with_tax")));
+    let stats = j(&query::charges::car_charging_stats(&k.engine, k.car, &Default::default()).unwrap());
+    assert_eq!(stats["supercharger_cost"], json!([{ "currency": "USD", "amount": 15.48 }]), "{stats}");
+
+    // the daily read of the history (no tax in it) keeps the tax the PDF gave
+    k.engine.invoice_upsert(&[Session { site: Some("Made-up Supercharger 2".into()), ..s.clone() }]).unwrap();
+    assert_eq!(taxed_view(&k, 101).0, json!([15.48, 14.6, 0.88, null]));
+    // fees that changed since are no longer what the PDF's subtotal is: the history's figure, before tax
+    let more = Session { total: Some(16.0), ..s.clone() };
+    k.engine.invoice_upsert(&[more]).unwrap();
+    assert_eq!(taxed_view(&k, 101).0, json!([16.0, null, null, "unreadable"]));
+}
+
+#[test]
+fn an_unreadable_invoice_keeps_the_cost_before_tax() {
+    let rt = rt();
+    let _in = rt.enter();
+    let k = kit();
+    k.engine.start().unwrap();
+    k.db.replace_window::<Charge>(
+        k.car,
+        T0 - 3_600_000,
+        T0 + 86_400_000,
+        &[
+            charge(k.car, 111, T0, T0 + 30 * MIN, ChargeKind::Dc, 45.0),
+            charge(k.car, 112, T0 + 86_000_000, T0 + 86_000_000 + 30 * MIN, ChargeKind::Dc, 45.0),
+        ],
+    )
+    .unwrap();
+    k.engine
+        .invoice_upsert(&[
+            session("tesla-111", Some(k.car), T0, T0 + 30 * MIN, 14.6),
+            session("tesla-112", Some(k.car), T0 + 86_000_000, T0 + 86_000_000 + 30 * MIN, 14.6),
+        ])
+        .unwrap();
+    // a PDF with no amounts in it, and one whose subtotal is not the history's
+    assert!(k.engine.invoice_put_pdf("tesla-111", b"%PDF-1.4\n%made up, nothing to read\n").unwrap());
+    assert!(k.engine.invoice_put_pdf("tesla-112", &invoice_pdf("20.00", "1.00", "21.00")).unwrap());
+    for id in [111, 112] {
+        assert_eq!(taxed_view(&k, id), (json!([14.6, null, null, "unreadable"]), json!([0.4, "billed"])));
+    }
+}
+
+#[test]
+fn a_split_charge_shares_the_tax_too() {
+    let rt = rt();
+    let _in = rt.enter();
+    let k = kit();
+    k.engine.start().unwrap();
+    let a = Charge { energy_added_kwh: Some(10.0), ..charge(k.car, 121, T0, T0 + 12 * MIN, ChargeKind::Dc, 45.0) };
+    let b = Charge {
+        energy_added_kwh: Some(30.0),
+        ..charge(k.car, 122, T0 + 14 * MIN, T0 + 30 * MIN, ChargeKind::Dc, 45.0)
+    };
+    k.db.replace_window::<Charge>(k.car, T0 - 3_600_000, T0 + 86_400_000, &[a, b]).unwrap();
+    k.engine.invoice_upsert(&[session("tesla-121", Some(k.car), T0, T0 + 30 * MIN, 14.6)]).unwrap();
+    assert!(k.engine.invoice_put_pdf("tesla-121", &invoice_pdf("14.60", "0.88", "15.48")).unwrap());
+    // a quarter and three quarters, by the energy each added
+    assert_eq!(taxed_view(&k, 121).0, json!([3.87, 3.65, 0.22, null]));
+    assert_eq!(taxed_view(&k, 122).0, json!([11.61, 10.95, 0.66, null]));
+}
+
+#[test]
+fn the_pdfs_kept_before_an_update_are_read_once_by_themselves() {
+    let rt = rt();
+    let _in = rt.enter();
+    // (not started: nothing reads them in the background while the test looks)
+    let k = kit();
+    k.db.replace_window::<Charge>(
+        k.car,
+        T0 - 3_600_000,
+        T0 + 86_400_000,
+        &[charge(k.car, 131, T0, T0 + 30 * MIN, ChargeKind::Dc, 45.0)],
+    )
+    .unwrap();
+    let s = session("tesla-131", Some(k.car), T0, T0 + 30 * MIN, 14.6);
+    k.engine.invoice_upsert(std::slice::from_ref(&s)).unwrap();
+    assert!(k.engine.invoice_put_pdf("tesla-131", &invoice_pdf("14.60", "0.88", "15.48")).unwrap());
+    // as a server before this one kept it: the PDF, never read
+    let mut all: serde_json::Value =
+        serde_json::from_slice(&k.db.kv().get("invoices", "sessions").unwrap().unwrap()).unwrap();
+    let one = all["tesla-131"].as_object_mut().unwrap();
+    one.remove("pdf_read");
+    one.remove("taxed");
+    k.db.kv().put("invoices", "sessions", &serde_json::to_vec(&all).unwrap()).unwrap();
+    // (a read of the history after it: the engine reads the sessions again)
+    k.engine.invoice_upsert(&[Session { site: Some("Made-up Supercharger 2".into()), ..s }]).unwrap();
+    assert_eq!(taxed_view(&k, 131).0, json!([14.6, null, null, "not_read"]));
+
+    let mut events = k.engine.subscribe();
+    assert_eq!(k.engine.invoice_read_pdfs().unwrap(), 1);
+    assert_eq!(taxed_view(&k, 131).0, json!([15.48, 14.6, 0.88, null]));
+    let mut told = false;
+    while let Ok(e) = events.try_recv() {
+        told |= matches!(e, engine::Event::Rows { car, ref kinds, .. } if car == k.car && kinds.contains(&"charges"));
+    }
+    assert!(told, "the charges' lists are told");
+    // once: a second run finds nothing to do and changes nothing
+    let before = k.db.kv().get("invoices", "sessions").unwrap();
+    assert_eq!(k.engine.invoice_read_pdfs().unwrap(), 0);
+    assert_eq!(k.db.kv().get("invoices", "sessions").unwrap(), before);
+}
+
+#[test]
+fn charges_kept_at_an_invoice_price_before_its_tax_get_it_once_after_an_update() {
+    let rt = rt();
+    let _in = rt.enter();
+    // (not started: the runs are made here, one at a time)
+    let k = kit();
+    // 2026-03-02 09:00 UTC: in the past, so both charges have ended
+    let t = 1_772_442_000_000;
+    let place = query::places::Draft {
+        name: "Made-up Supercharger".into(),
+        kind: "charger".into(),
+        lat: 45.0,
+        lon: 7.0,
+        radius_m: 150.0,
+        time_zone: Some("UTC".into()),
+        prices: Vec::new(),
+        price_at: None,
+    };
+    let saved = query::places::create(&k.engine, &query::places::Asker::admin(vec![k.car]), place).unwrap();
+    let pid = query::parse_place(&saved.place.id).unwrap();
+    // an invoiced fast charge, and a slow one there with no invoice (priced at the place's invoice price)
+    k.db.replace_window::<Charge>(
+        k.car,
+        t - 3_600_000,
+        t + 86_400_000,
+        &[
+            charge(k.car, 141, t, t + 30 * MIN, ChargeKind::Dc, 45.0),
+            charge(k.car, 142, t + 7_200_000, t + 7_200_000 + 30 * MIN, ChargeKind::Ac, 45.0),
+        ],
+    )
+    .unwrap();
+    let s = session("tesla-141", Some(k.car), t, t + 30 * MIN, 14.6);
+    k.engine.invoice_upsert(std::slice::from_ref(&s)).unwrap();
+    // as a server before this one: the place's price before tax (0.40), and the slow charge's cost kept at it (an
+    // admin's Reprice keeps it, as the end of a charge does)
+    engine::invoice_prices::run(&k.engine).unwrap();
+    let r = query::places::reprice(&k.engine, &[k.car], pid, None, None, false, false).unwrap();
+    assert_eq!((r.charges, r.unchanged), (1, 1), "{r:?}");
+    assert_eq!(cost_of(&k, 142), Some((12.0, "USD".into(), "tariff".into())));
+    assert!(k.engine.invoice_put_pdf("tesla-141", &invoice_pdf("14.60", "0.88", "15.48")).unwrap());
+    let mut all: serde_json::Value =
+        serde_json::from_slice(&k.db.kv().get("invoices", "sessions").unwrap().unwrap()).unwrap();
+    let one = all["tesla-141"].as_object_mut().unwrap();
+    one.remove("pdf_read");
+    one.remove("taxed");
+    k.db.kv().put("invoices", "sessions", &serde_json::to_vec(&all).unwrap()).unwrap();
+    k.db.kv().delete("invoice-prices", "taxed-costs").unwrap();
+    k.engine.invoice_upsert(&[Session { site: Some("Made-up Supercharger 2".into()), ..s }]).unwrap();
+    // (the PDF, as a server before this one kept it: never read; its cost still the one kept at the price before tax)
+    assert_eq!(cost_of(&k, 142), Some((12.0, "USD".into(), "tariff".into())));
+    // this server's first run after the update: reads the PDF, then prices the slow charge again, with the tax
+    let mut events = k.engine.subscribe();
+    engine::invoice_prices::run(&k.engine).unwrap();
+    // the invoice's cost with its tax, and the slow charge priced again at the place's price with it: 30 kWh at
+    // 0.40 x 15.48 / 14.60 = 0.42411
+    assert_eq!(cost_of(&k, 141), Some((15.48, "USD".into(), "tesla_invoice".into())));
+    assert_eq!(cost_of(&k, 142), Some((12.72, "USD".into(), "tariff".into())));
+    let mut told = false;
+    while let Ok(e) = events.try_recv() {
+        told |= matches!(e, engine::Event::Rows { car, ref kinds, .. } if car == k.car && kinds.contains(&"charges"));
+    }
+    assert!(told, "the charges' lists are told");
+    // once: a later run leaves it all as it is
+    let before = k.db.kv().get("invoice-prices", "taxed-costs").unwrap();
+    assert!(before.is_some());
+    engine::invoice_prices::run(&k.engine).unwrap();
+    assert_eq!(k.db.kv().get("invoice-prices", "taxed-costs").unwrap(), before);
+    assert_eq!(cost_of(&k, 142), Some((12.72, "USD".into(), "tariff".into())));
 }

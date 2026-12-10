@@ -42,6 +42,31 @@ const FEE_LABELS = { charging: 'Charging', idle: 'Idle fee', other: 'Other fee' 
 /** A fee's kind in words: "Charging", "Idle fee", "Other fee". */
 export const feeLabel = (kind) => t(FEE_LABELS[kind] || FEE_LABELS.other);
 
+/** Why an invoice's cost is before tax (`cost.tax_note`, an invoice's `tax_note`): its tax is read from its PDF. */
+const TAX_NOTES = Object.freeze({
+  no_pdf: 'the invoice PDF is not downloaded yet',
+  not_read: 'the invoice PDF is not read yet',
+  unreadable: 'the invoice PDF could not be read',
+});
+
+/** A tax note in words ("the invoice PDF could not be read"); '' for none, an unknown one as unreadable. */
+export function taxNoteWords(note) {
+  if (!note) return '';
+  const s = String(note);
+  return t(Object.prototype.hasOwnProperty.call(TAX_NOTES, s) ? TAX_NOTES[s] : TAX_NOTES.unreadable);
+}
+
+/**
+ * What a cost or an invoice says of its tax: `{ included: true, tax, before_tax }` when the invoice's PDF gave it (the
+ * amount is with it), `{ included: false, why }` when it is the charging history's figure before tax, else null.
+ */
+export function taxOf(x) {
+  if (!x) return null;
+  if (x.tax != null) return { included: true, tax: x.tax, before_tax: x.before_tax ?? null };
+  if (x.tax_note) return { included: false, why: taxNoteWords(x.tax_note) };
+  return null;
+}
+
 /** The invoice whose total is the charge's cost (`applied`), else null. */
 export function appliedInvoice(charge) {
   const list = Array.isArray(charge?.invoices) ? charge.invoices : [];

@@ -40,14 +40,25 @@ pub struct Cost {
     pub currency: String,
     /// `tariff`, `manual`, `free_supercharging`, `teslamate`.
     pub source: String,
+    /// A Supercharger invoice's cost with its tax (its PDF gave it): the part before tax and the tax (`amount` is
+    /// their sum). Left out otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before_tax: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tax: Option<f64>,
+    /// An invoice of Tesla's whose tax is not in `amount` (it is the charging history's figure, before tax): `no_pdf`
+    /// (its PDF is not downloaded yet), `not_read` (not read yet) or `unreadable`. Left out otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tax_note: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PricePerKwh {
     pub value: f64,
-    /// `billed` (a Supercharger invoice's rate: its charging billed by the kWh over those kWh), `billed_total` (an
-    /// invoice's total over the kWh it billed: charging billed by the minute, or no rate given), `grid` (over the grid
-    /// energy) or `pack` (over the energy into the pack). All but `billed` and a price entered per kWh are worked out.
+    /// `billed` (a Supercharger invoice's rate: its charging billed by the kWh over those kWh), `billed_with_tax`
+    /// (that rate with the invoice's tax, where its PDF gave it, as the cost is), `billed_total` (an invoice's total
+    /// over the kWh it billed: charging billed by the minute, or no rate given), `grid` (over the grid energy) or
+    /// `pack` (over the energy into the pack). All but `billed` and a price entered per kWh are worked out.
     pub basis: &'static str,
     /// The energy the cost is over for an average of several charges (kWh): the kWh billed, the grid's, or the pack's.
     #[serde(skip)]
@@ -538,7 +549,15 @@ fn view_with(c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> ChargeV
     let place = ch.position.as_ref().and_then(|p| x.places.place_at(p.lat, p.lon));
     // an imported charge's TeslaMate cost is kept (as an entry) only in the currency the import was started with:
     // without one, its amount alone could not be told apart from another currency's, so it shows no cost
-    let cost = kept.map(|k| Cost { amount: k.amount, currency: k.currency.clone(), source: k.source.clone() });
+    let tax = kept.and_then(|k| k.billed).and_then(|b| b.tax);
+    let cost = kept.map(|k| Cost {
+        amount: k.amount,
+        currency: k.currency.clone(),
+        source: k.source.clone(),
+        before_tax: tax.map(|t| t.before_tax),
+        tax: tax.map(|t| t.tax),
+        tax_note: k.billed.and_then(|b| b.tax_unread).map(crate::records::TaxUnread::word),
+    });
     let grid = ch.energy_used_kwh;
     let (added, energy_note) = energy_added_of(ch);
     let (power_avg, power_avg_note) = power_avg_of(ch);
@@ -547,6 +566,7 @@ fn view_with(c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> ChargeV
         // an invoice's: the rate its charging was billed at, else its total over the kWh it billed
         if let Some(b) = kept.and_then(|k| k.billed).filter(|b| b.kwh > 0.0) {
             let (value, basis) = match b.rate {
+                Some(rate) if b.with_tax => (rate, "billed_with_tax"),
                 Some(rate) => (rate, "billed"),
                 None => (cst.amount / b.kwh, "billed_total"),
             };
@@ -1375,7 +1395,13 @@ pub struct InvoiceRef {
     pub site: Option<String>,
     pub start_ms: u64,
     pub end_ms: u64,
+    /// What was billed: with the tax where the invoice's PDF gave it, else the charging history's total (before tax).
     pub total: Option<f64>,
+    /// The total before tax (the charging history's), and the tax where the invoice's PDF gave it (else null).
+    pub before_tax: Option<f64>,
+    pub tax: Option<f64>,
+    /// Why `tax` is null for an invoice of Tesla's: `no_pdf`, `not_read` or `unreadable` (null otherwise).
+    pub tax_note: Option<&'static str>,
     pub currency: Option<String>,
     pub kwh_billed: Option<f64>,
     pub minutes_billed: Option<f64>,
@@ -1503,6 +1529,17 @@ pub fn charge(e: &Engine, car: CarId, id: u64) -> QResult<ChargeDetail> {
                     from_kwh: None,
                     to_kwh: None,
                 })
+                // the tax the invoices' PDFs gave (the total is with it)
+                .chain(k.billed.and_then(|b| b.tax).map(|t| BreakdownPart {
+                    rate: Some("Tax".into()),
+                    per_kwh: None,
+                    per_minute: None,
+                    kwh: None,
+                    minutes: None,
+                    cost: t.tax,
+                    from_kwh: None,
+                    to_kwh: None,
+                }))
                 .collect(),
             session_fee: None,
             total: Some(k.amount),
@@ -1520,7 +1557,10 @@ pub fn charge(e: &Engine, car: CarId, id: u64) -> QResult<ChargeDetail> {
             site: s.site.clone(),
             start_ms: s.start_ms,
             end_ms: s.end_ms,
-            total: s.total,
+            total: s.billed_total(),
+            before_tax: s.total,
+            tax: s.taxed_ok().map(|t| t.tax),
+            tax_note: crate::invoices::tax_unread(s).map(crate::records::TaxUnread::word),
             currency: s.currency.clone(),
             kwh_billed: s.kwh_billed,
             minutes_billed: s.minutes_billed,
