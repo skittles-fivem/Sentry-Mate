@@ -87,6 +87,7 @@ pub const CODES: &[Code] = &[
     c("import-rows-ignored", IMP, Some("import-hold"), "Left aside imported rows that wait for a car"),
     c("import-rows-moved", IMP, None, "Moved imported rows to another car"),
     c("import-started", IMP, Some("import"), "Started an import"),
+    c("import-times-corrected", IMP, None, "Corrected the times of imported TeslaFi rows read as UTC"),
     c("import-uploaded", IMP, Some("import"), "Uploaded an import file"),
     c("invoices-downloaded", INT, None, "Downloaded Supercharger invoices"),
     c("key-assigned", CARS, Some("key"), "Gave a car a key"),

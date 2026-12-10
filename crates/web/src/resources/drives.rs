@@ -229,6 +229,7 @@ async fn put_purpose(
     b: JsonBody,
 ) -> ApiResult<axum::Json<Value>> {
     let id = drive_id(&path)?;
+    super::imports::row_times_busy(&app, car, id)?;
     b.only(&["purpose", "relation", "note"])?;
     let purpose = b.req_str("purpose")?.to_string();
     let (relation, note) = (b.str("relation")?.map(str::to_string), b.str("note")?.map(str::to_string));
@@ -255,6 +256,7 @@ async fn delete_purpose(
     Path(path): Path<HashMap<String, String>>,
 ) -> ApiResult<axum::Json<Value>> {
     let id = drive_id(&path)?;
+    super::imports::row_times_busy(&app, car, id)?;
     let out = value(&app, move |e| {
         q::logbook::clear_purpose(e, car, id)?;
         q::drives::drive(e, car, id, None)

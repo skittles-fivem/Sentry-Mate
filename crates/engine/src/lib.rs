@@ -54,6 +54,7 @@ pub mod gps_fit;
 pub mod gps_fit_runs;
 mod health;
 pub mod history;
+pub mod import_rezone;
 pub mod importer;
 pub mod invoice_prices;
 pub mod invoices;
@@ -550,6 +551,14 @@ pub(crate) struct Inner {
     pub(crate) api_pending: Mutex<std::collections::HashSet<CarId>>,
     /// Tests: a re-dating fails after this many more of its writes ([`Engine::rezone_fail_after`]; `u64::MAX`: never).
     pub(crate) rezone_fail: AtomicU64,
+    /// Tests: a TeslaFi repair fails after this many more of its writes ([`Engine::teslafi_utc_fail_after`]).
+    pub(crate) teslafi_utc_fail: AtomicU64,
+    /// One pass of the TeslaFi repair at a time ([`Engine::teslafi_utc_repair`]).
+    pub(crate) teslafi_utc_pass: Mutex<()>,
+    /// A pass runs (or waits for its lock): set before the lock is taken ([`Engine::teslafi_utc_running`]).
+    pub(crate) teslafi_utc_on: std::sync::atomic::AtomicBool,
+    /// The cars whose rebuild after their TeslaFi repair was asked for by this process (asked once).
+    pub(crate) teslafi_utc_asked: Mutex<std::collections::HashSet<CarId>>,
     /// Told when a re-dating is done without an ask waiting for it ([`Engine::on_rezone_done`]).
     pub(crate) rezone_hook: Mutex<Option<crate::rezone::RezoneHook>>,
     /// Per car, taken by a re-dating for all of its run, before the car's lock (which it lets go between its days):
@@ -1087,6 +1096,10 @@ impl Engine {
                 tokens: std::sync::OnceLock::new(),
                 api_pending: Mutex::new(std::collections::HashSet::new()),
                 rezone_fail: AtomicU64::new(u64::MAX),
+                teslafi_utc_fail: AtomicU64::new(u64::MAX),
+                teslafi_utc_pass: Mutex::new(()),
+                teslafi_utc_on: std::sync::atomic::AtomicBool::new(false),
+                teslafi_utc_asked: Mutex::new(std::collections::HashSet::new()),
                 rezone_hook: Mutex::new(None),
                 rezone_gates: Mutex::new(HashMap::new()),
                 rezone_waiting: AtomicU64::new(0),

@@ -179,6 +179,11 @@ pub struct Piece {
     /// others, its rows are replaced ([`Batch::Cleared`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zone: Option<String>,
+    /// Where [`Piece::zone`] came from: `setting`, `car`, `position`, `default` (as [`Report::time_zone_from`]), or
+    /// `repair` (dated again from UTC by the server: an older server read the stretch as UTC, its default). `None`: a
+    /// piece of an older server, which did not keep it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone_from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distance: Option<Distance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -638,6 +643,8 @@ struct Slot {
     tm: TmCar,
     car: Option<CarId>,
     tz: chrono_tz::Tz,
+    /// Where `tz` came from (as [`Report::time_zone_from`]), kept with each piece.
+    tz_from: &'static str,
     /// The state it came with (the TeslaMate part is kept as it is).
     base: ImportState,
     pieces: Vec<Piece>,
@@ -1258,6 +1265,7 @@ impl Importer<'_> {
             tm,
             car,
             tz,
+            tz_from,
             base,
             pieces: tf.pieces,
             old_updates: tf.updates,
@@ -1602,6 +1610,7 @@ impl Importer<'_> {
             last_version: run.last_version,
             edges,
             zone: Some(self.slots[i].tz.name().to_string()),
+            zone_from: Some(self.slots[i].tz_from.to_string()),
             distance: self.slots[i].units.map(|u| u.0),
             temperature: self.slots[i].units.map(|u| u.1),
         };

@@ -480,9 +480,12 @@ impl Engine {
         }))
     }
 
-    /// Whether a re-dating of `car`'s data is under way (a job not done: a full rebuild waits for it).
+    /// Whether a re-dating of `car`'s data is under way (a job not done: a full rebuild waits for it), the repair of
+    /// its TeslaFi rows an older server read as UTC too ([`Engine::teslafi_utc_pending`]: its rows taken off may be in
+    /// its job only).
     pub fn rezone_pending(&self, car: CarId) -> bool {
         Input::apis().any(|i| self.inner.db.kv().get(records::NS, &job_key(car, i)).ok().flatten().is_some())
+            || self.teslafi_utc_pending(car)
     }
 
     /// Notes that what follows the re-datings of `input`'s data for `car` done so far is done ([`Rezoned::follow_up`]).

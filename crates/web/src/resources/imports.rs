@@ -124,6 +124,9 @@ pub struct Imports {
     fail_starts: AtomicBool,
     /// For tests: the next chunk stored is not saved in its job (the server killed between the two).
     lose_chunk_save: AtomicBool,
+    /// While set, the start-up pass dates TeslaFi rows an older server read as UTC again ([`repair_teslafi_times`]):
+    /// no import starts (it would read and write the cars' import states beside it).
+    repairing: AtomicBool,
 }
 
 #[derive(Default)]
@@ -264,6 +267,12 @@ impl Imports {
     #[doc(hidden)]
     pub fn watch_every_for_tests(&self, every: std::time::Duration) {
         self.watch_every_ms.store(every.as_millis().max(1) as u64, Ordering::SeqCst);
+    }
+
+    /// For tests: while `on`, as while the start-up repair of TeslaFi times runs ([`repair_teslafi_times`]).
+    #[doc(hidden)]
+    pub fn repairing_for_tests(&self, on: bool) {
+        self.repairing.store(on, Ordering::SeqCst);
     }
 
     /// For tests: while `on`, a CAN import's run fails to start, as when its job can't be saved (a full disk).
@@ -1835,6 +1844,19 @@ async fn start(
                 None => {}
             }
         }
+        // (no TeslaFi or TeslaMate import starts while the start-up repair of TeslaFi times runs, nor into a car whose
+        // repair is stored: both write the rows and the import state it moves)
+        if all.repairing.load(Ordering::SeqCst) || job_cars(&j).into_iter().any(|c| e.teslafi_utc_pending(c)) {
+            return Err(repairing_now());
+        }
+        let was = j.clone();
+        // a zone the start says only as the check's default did, a zone that reads as UTC (the Import page fills its
+        // box with the check's zone: a job an older server checked keeps UTC, its default, which reads a car's local
+        // times hours off) is no choice: the import reads each car where it was, as an import saying none does
+        let mut tf = tf;
+        if j.is_teslafi() && default_utc(j.report.as_ref(), tf.time_zone.as_deref()) {
+            tf.time_zone = None;
+        }
         j.status = "importing".into();
         j.pass = 2;
         j.error = None;
@@ -1846,6 +1868,12 @@ async fn start(
         let live = Live::new(if j.is_teslafi() { 1 } else { 2 });
         {
             let mut st = all.lock();
+            // (looked at again under the lock the start-up repair takes to begin: one of the two goes first)
+            if all.repairing.load(Ordering::SeqCst) {
+                drop(st);
+                save(app, &was)?;
+                return Err(repairing_now());
+            }
             st.jobs.insert(j.id.clone(), j.clone());
             st.live.insert(j.id.clone(), live.clone());
         }
@@ -2208,6 +2236,7 @@ async fn assign_hold(
         }
         if !matches!(word.as_str(), "ignore" | "wait") {
             none_hidden(app, &e2, &v2, std::slice::from_ref(&h2))?;
+            times_busy(&e2, to)?;
         }
         let mv = match (word.as_str(), to) {
             ("ignore" | "wait", _) => {
@@ -2223,7 +2252,7 @@ async fn assign_hold(
                         engine::rehome::new_car(&e2, &name).map_err(|x| ApiError::server(x.to_string()))?
                     }
                 };
-                let m = engine::rehome::assign(&e2, &h2, car).map_err(|x| ApiError::server(x.to_string()))?;
+                let m = engine::rehome::assign(&e2, &h2, car).map_err(assign_failed)?;
                 if let Err(x) = e2.rebuild_because(
                     engine::Scope::car(car),
                     engine::jobs::What::WHOLE,
@@ -2370,6 +2399,7 @@ async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBo
         }
         if !matches!(word2.as_str(), "ignore" | "wait") {
             none_hidden(app, &e2, &v2, &ids)?;
+            times_busy(&e2, to)?;
         }
         let mut total = engine::rehome::Moved::default();
         let mut moves = Vec::new();
@@ -2561,7 +2591,306 @@ pub fn spawn_rehome(app: &AppState) -> tokio::task::JoinHandle<()> {
         if let Err(e) = rehome(&app) {
             tracing::warn!("checking imported rows' cars: {}", e.message);
         }
+        if let Err(e) = repair_teslafi_times(&app) {
+            tracing::warn!("dating TeslaFi rows read as UTC again: {}", e.message);
+        }
     })
+}
+
+/// `409 import_running` for a TeslaFi or TeslaMate import asked to start while the start-up repair runs, or into a
+/// car whose repair is stored (one a rebuild held off, or an error or a restart cut off: tried again every few
+/// minutes, and at the next start).
+fn repairing_now() -> ApiError {
+    ApiError::conflict(
+        "import_running",
+        "The server is correcting the times of TeslaFi rows an older version read as UTC (it tries again every few \
+         minutes until it is done, and at each start). Start the import again once it is done.",
+    )
+}
+
+/// `409 import_running` while TeslaFi rows are being dated again ([`repair_teslafi_times`]) and the car's rows (`to`;
+/// `None`: a new car) would be written: a held lot is not given a car meanwhile (its rows would land among the rows
+/// the repair moves, and be taken off with them).
+fn times_busy(e: &Engine, to: Option<model::CarId>) -> ApiResult<()> {
+    if to.map_or_else(|| e.teslafi_utc_running(), |c| e.teslafi_utc_busy(c)) {
+        return Err(ApiError::conflict("import_running", engine::import_rezone::TESLAFI_UTC_BUSY));
+    }
+    Ok(())
+}
+
+/// `409 import_running` for what the owner enters on an imported TeslaFi drive or charge (a purpose, a note, a cost)
+/// while the car's TeslaFi rows are being dated again: the row is taken off and written again under a new id.
+pub(crate) fn row_times_busy(app: &AppState, car: model::CarId, id: u64) -> ApiResult<()> {
+    let e = app.service::<Engine>()?;
+    if engine::importer::is_teslafi_id(id) && e.teslafi_utc_busy(car) {
+        return Err(ApiError::conflict("import_running", engine::import_rezone::TESLAFI_UTC_BUSY));
+    }
+    Ok(())
+}
+
+/// A held lot that could not be given its car: `409 import_running` when TeslaFi rows were being dated again.
+fn assign_failed(x: engine::Error) -> ApiError {
+    let why = x.to_string();
+    if why == engine::import_rezone::TESLAFI_UTC_BUSY {
+        ApiError::conflict("import_running", why)
+    } else {
+        ApiError::server(why)
+    }
+}
+
+impl Imports {
+    /// Whether the start-up repair of TeslaFi times runs now ([`repair_teslafi_times`]).
+    pub fn repairing(&self) -> bool {
+        self.repairing.load(Ordering::SeqCst)
+    }
+}
+
+/// How many times in a row the start-up pass tries a car's repair that failed with an error, and how long it waits
+/// between (in all: the first and two more).
+const REPAIR_TRIES: u32 = 3;
+const REPAIR_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long the pass waits before it tries again a car a rebuild held off, or whose tries all failed (the imports
+/// it holds back are let in meanwhile).
+const REPAIR_LATER: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The cars a job's rows went to (matched, made, or as the run noted them).
+fn job_cars(j: &Job) -> std::collections::BTreeSet<model::CarId> {
+    j.cars
+        .iter()
+        .filter_map(|c| c.matched.as_deref().and_then(crate::ids::parse_car))
+        .chain(j.went.values().copied())
+        .chain(j.made.values().copied())
+        .collect()
+}
+
+fn utc_like(z: &str) -> bool {
+    engine::tz::plain_utc(z) == "UTC"
+}
+
+/// Whether a TeslaFi start's zone (`said`) is only the check's default zone, one reading as UTC (see [`start`]).
+fn default_utc(report: Option<&Value>, said: Option<&str>) -> bool {
+    let Some(r) = report else { return false };
+    let (name, from) = (r["time_zone"]["name"].as_str(), r["time_zone"]["from"].as_str());
+    from == Some("default") && said.is_some_and(utc_like) && name.is_some_and(utc_like)
+}
+
+/// TeslaFi rows an older server read as UTC (a car with no zone of its own on a server whose default zone was still
+/// UTC), dated again where the car was, at the start, once: no one imports again ([`engine::import_rezone`]). What an
+/// import's start said is no sign of a choice of UTC (the import page always sent the zone its check read, the
+/// default). No TeslaFi or TeslaMate import starts while it runs (`409 import_running`), and it begins only once none
+/// runs; a car's repair an error cut off is tried again (3 tries in all, 10 s apart), and a car a rebuild held off or
+/// whose tries all failed is tried again every 5 minutes while the server runs (the imports let in between), and at
+/// the next start; while its repair stays stored no such import starts for that car. Each car's repair is an audit
+/// entry in the server's name (`import-times-corrected`) and is written on the reports of the imports it corrected
+/// (`time_zone_corrected`), each once, also after a restart cut the pass between the two.
+fn repair_teslafi_times(app: &AppState) -> ApiResult<()> {
+    let all = imports(app)?;
+    let e = app.service::<Engine>()?;
+    load(app, &all)?;
+    // a server no one has set up yet, with no car, has nothing to correct and notes nothing (as the re-homing above:
+    // the pass is noted done once its first admin is made)
+    if app.accounts.needs_setup() && engine::rehome::car_ids(&e).map_err(ApiError::server)?.is_empty() {
+        return Ok(());
+    }
+    loop {
+        let Some(pass) = repair_round(app, &all, &e)? else { return Ok(()) };
+        if pass.deferred.is_empty() && pass.failed.is_empty() {
+            return Ok(());
+        }
+        for (car, why) in &pass.failed {
+            tracing::error!(
+                car,
+                "TeslaFi rows read as UTC: their correction failed ({why}); the car's TeslaFi rows may be missing \
+                 until it is done: tried again in 5 minutes, and at the next start"
+            );
+        }
+        for car in &pass.deferred {
+            tracing::info!(car, "TeslaFi rows read as UTC: a rebuild of the car holds them; tried again in 5 minutes");
+        }
+        let until = std::time::Instant::now() + REPAIR_LATER;
+        while std::time::Instant::now() < until {
+            if e.is_stopping() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+}
+
+/// One round of [`repair_teslafi_times`]: the pass (the imports held back while it runs), a car that failed tried
+/// again, and what follows each car's repair. `None`: the server is stopping.
+fn repair_round(app: &AppState, all: &Imports, e: &Engine) -> ApiResult<Option<engine::import_rezone::UtcPass>> {
+    // with a car to correct, it begins once no TeslaFi or TeslaMate import runs (one that starts later waits for the
+    // pass: it looks at the flag under the same lock); without one, the pass only notes itself done, beside any import
+    let needed = e.teslafi_utc_needed().map_err(ApiError::server)?;
+    while needed {
+        if e.is_stopping() {
+            return Ok(None);
+        }
+        {
+            let st = all.lock();
+            let busy = st.live.keys().chain(st.discarded.iter()).any(|id| st.jobs.get(id).is_none_or(|j| !j.is_can()));
+            if !busy {
+                all.repairing.store(true, Ordering::SeqCst);
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    struct Clear<'a>(&'a AtomicBool);
+    impl Drop for Clear<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let _clear = Clear(&all.repairing);
+    let jobs: Vec<Job> = all.lock().jobs.values().filter(|j| j.is_teslafi()).cloned().collect();
+    let mut pass = e.teslafi_utc_repair().map_err(ApiError::server)?;
+    // a car whose repair failed with an error (its rows taken off may be stored in its job only): tried again
+    let mut tries = 1;
+    while !pass.failed.is_empty() && tries < REPAIR_TRIES {
+        let until = std::time::Instant::now() + REPAIR_WAIT;
+        while std::time::Instant::now() < until && !e.is_stopping() {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        if e.is_stopping() {
+            break;
+        }
+        for (car, why) in &pass.failed {
+            tracing::warn!(car, "TeslaFi rows read as UTC: their correction failed ({why}); trying again");
+        }
+        let again = e.teslafi_utc_repair().map_err(ApiError::server)?;
+        // (a car repaired in an earlier try stays repaired)
+        pass.repaired.extend(again.repaired);
+        pass.left.extend(again.left);
+        (pass.failed, pass.deferred) = (again.failed, again.deferred);
+        tries += 1;
+    }
+    for (car, why) in &pass.left {
+        tracing::info!(car, "TeslaFi rows read as UTC left as they are: {why}");
+    }
+    // what follows each car's repair, once (a restart between the repair and this does it at the next start)
+    for done in e.teslafi_utc_repaired().map_err(ApiError::server)? {
+        if done.followed_up {
+            continue;
+        }
+        follow_up(app, all, e, &jobs, &done)?;
+    }
+    Ok((!e.is_stopping()).then_some(pass))
+}
+
+/// What follows a car's repair: the reports of the imports it corrected, and its audit entry.
+fn follow_up(
+    app: &AppState,
+    all: &Imports,
+    e: &Engine,
+    jobs: &[Job],
+    done: &engine::import_rezone::UtcRepaired,
+) -> ApiResult<()> {
+    let car_id = crate::ids::car(done.car);
+    let mut names = Vec::new();
+    for j in jobs {
+        let Some(report) = &j.report else { continue };
+        let span = (report["span"]["from_ms"].as_u64(), report["span"]["to_ms"].as_u64());
+        let (Some(a), Some(b)) = span else { continue };
+        let overlaps = if done.zones.is_empty() {
+            a <= done.old_to_ms && b >= done.old_from_ms
+        } else {
+            done.zones.iter().any(|z| a <= z.1 && b >= z.0)
+        };
+        // (read as UTC, or corrected for another car of it already)
+        let read_utc = report["time_zone"]["name"].as_str().is_some_and(utc_like)
+            || report["time_zone"]["from"].as_str() == Some("repair");
+        if j.status != "done" || !job_cars(j).contains(&done.car) || !overlaps || !read_utc {
+            continue;
+        }
+        names.push(j.name.clone());
+        // the zone its stretches are read in now (each stretch's own)
+        let to = done.zone_over(a, b).to_string();
+        let mut st = all.lock();
+        let Some(job) = st.jobs.get_mut(&j.id) else { continue };
+        let Some(r) = job.report.as_mut().and_then(Value::as_object_mut) else { continue };
+        let was = r.get("time_zone_corrected").cloned().unwrap_or(Value::Null);
+        // (once each car: done again after a restart cut it off before the car was noted followed up)
+        if was["cars"].as_array().is_some_and(|c| c.iter().any(|c| c.as_str() == Some(car_id.as_str()))) {
+            continue;
+        }
+        // (the cars of one import corrected one after the other: their zones and counts together)
+        let mut zones: Vec<String> =
+            was["to"].as_str().map(|t| t.split(", ").map(String::from).collect()).unwrap_or_default();
+        if !zones.contains(&to) {
+            zones.push(to.clone());
+        }
+        let mut cars: Vec<Value> = was["cars"].as_array().cloned().unwrap_or_default();
+        cars.push(json!(car_id));
+        let mut gaps: Vec<Value> = was["gaps"].as_array().cloned().unwrap_or_default();
+        gaps.extend(done.gaps.iter().filter(|g| g.0 <= b && g.1 >= a).map(|g| json!({ "from_ms": g.0, "to_ms": g.1 })));
+        let n = |k: &str| was[k].as_u64().unwrap_or(0);
+        let corrected = json!({
+            "from": done.from, "to": zones.join(", "), "zone_from": done.zone_from, "how": done.how,
+            "at_ms": done.at_ms, "cars": cars, "gaps": gaps,
+            "drives": n("drives") + done.drives, "charges": n("charges") + done.charges,
+            "rows": n("rows") + done.drives + done.charges + done.states + done.updates,
+        });
+        r.insert("time_zone_corrected".into(), corrected);
+        if let Some(z) = r.get_mut("time_zone").and_then(Value::as_object_mut) {
+            z.insert("name".into(), json!(zones.join(", ")));
+            z.insert("from".into(), json!("repair"));
+        }
+        // the times it reports dated again as the rows were (its kept files keep the zone its start said: a repair
+        // reading the car's drives from them again dates them as the rows were, each stretch in its own zone)
+        if let Some(s) = r.get_mut("span").and_then(Value::as_object_mut) {
+            for k in ["from_ms", "to_ms"] {
+                if let Some(t) = s.get(k).and_then(Value::as_u64) {
+                    s.insert(k.into(), json!(done.redate(t)));
+                }
+            }
+        }
+        for c in r.get_mut("cars").and_then(Value::as_array_mut).into_iter().flatten() {
+            if c["match"].as_str().and_then(crate::ids::parse_car) != Some(done.car) {
+                continue;
+            }
+            for k in ["first_ms", "last_ms"] {
+                if let Some(t) = c[k].as_u64() {
+                    c[k] = json!(done.redate(t));
+                }
+            }
+        }
+        let job = job.clone();
+        drop(st);
+        save(app, &job)?;
+    }
+    let car = e.db().car(done.car).ok().flatten().map_or_else(|| car_id.clone(), |c| c.name);
+    let imports = match names.as_slice() {
+        [] => String::new(),
+        [one] => format!(" (import {one})"),
+        many => format!(" (imports {})", many.join(", ")),
+    };
+    let gaps = if done.gaps.is_empty() {
+        String::new()
+    } else {
+        " Hours at the end of a month imported right before them may be missing (the older version cut them off): \
+         import that month again to bring them back."
+            .to_string()
+    };
+    let summary = format!(
+        "Corrected the times of {car}'s TeslaFi rows{imports}: an older version read them as UTC; they are read in {} \
+         now ({} drive{}, {} charge{}).{gaps}",
+        done.to,
+        done.drives,
+        if done.drives == 1 { "" } else { "s" },
+        done.charges,
+        if done.charges == 1 { "" } else { "s" },
+    );
+    let details = crate::ctx::audit_details(None, &summary);
+    if let Err(x) = app.accounts.audit().record(None, None, "import-times-corrected", &details) {
+        tracing::warn!("audit: {x}");
+        return Ok(());
+    }
+    if let Err(x) = e.teslafi_utc_followed_up(done.car) {
+        tracing::warn!("car {}: noting its TeslaFi repair followed up: {x}", done.car);
+    }
+    Ok(())
 }
 
 /// The first admin was made: the start's one-time pass over imported rows, which notes nothing on a server no one
@@ -2937,5 +3266,27 @@ mod replay_tests {
         // a test's fast looks: the server's clock decides
         assert!(!stalled(STALL_LOOKS * 10, 10, t + STALL_MS - 60_000, t));
         assert!(stalled(STALL_LOOKS * 10, 10, t + STALL_MS, t));
+    }
+}
+
+#[cfg(test)]
+mod zone_tests {
+    use super::default_utc;
+    use serde_json::json;
+
+    /// A start's UTC that is only the check's default (a job an older server checked, its box filled with it) is no
+    /// choice; one the check found elsewhere, or another zone, is.
+    #[test]
+    fn a_start_saying_only_the_checks_default_utc_is_no_choice() {
+        let old = json!({ "time_zone": { "name": "UTC", "from": "default" } });
+        assert!(default_utc(Some(&old), Some("UTC")));
+        assert!(default_utc(Some(&old), Some("Etc/UTC")));
+        assert!(!default_utc(Some(&old), Some("America/Chicago")), "another zone typed");
+        assert!(!default_utc(Some(&old), None));
+        let car = json!({ "time_zone": { "name": "UTC", "from": "car" } });
+        assert!(!default_utc(Some(&car), Some("UTC")), "the car's own zone");
+        let chicago = json!({ "time_zone": { "name": "America/Chicago", "from": "default" } });
+        assert!(!default_utc(Some(&chicago), Some("UTC")), "a default other than UTC: UTC typed is a choice");
+        assert!(!default_utc(None, Some("UTC")));
     }
 }

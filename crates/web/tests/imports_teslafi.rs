@@ -950,3 +950,108 @@ async fn rows_without_a_vin_whose_cut_run_made_their_car_go_on_no_other_car() {
     let d = admin.get(&format!("/api/v1/cars/c{made}/drives?limit=50")).await.json();
     assert_eq!(d["items"].as_array().unwrap().len(), 6, "{d}");
 }
+
+/// A TeslaFi month an older server read as UTC (the car had no zone of its own then), corrected at the start by the
+/// server itself: the drives move to where they were in Central daylight time (5 h on), the import's report and the
+/// audit log say so, once; a TeslaFi import asked to start while the correction runs waits (`409 import_running`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_month_an_older_server_read_as_utc_is_corrected_at_the_start_once() {
+    let k = kit().await;
+    let car = format!("c{}", k.car);
+    let mut admin = k.s.admin().await;
+    let db = k.engine.db().clone();
+    let set_zone = |typed: bool| {
+        let mut c = db.car(k.car).unwrap().unwrap();
+        c.time_zone = "UTC".into();
+        c.time_zone_typed = Some(typed);
+        db.update_car(c).unwrap();
+    };
+    // read as UTC: the car's zone then (as an older server read a car with only the default zone)
+    set_zone(true);
+    let mut g = tf::Gen::new(tf::VIN1);
+    (g.lat, g.lon) = (40.1, -89.2);
+    let july = tf::month(&mut g, 2023, 7);
+    let id = upload(&mut admin, "TeslaFi72023.csv", july.as_bytes()).await;
+    wait_for(&mut admin, &id, "ready").await;
+    // started as the import page starts one: with the zone its check read (UTC) in the box, no sign of a choice
+    let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({ "time_zone": "UTC" })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let done = wait_for(&mut admin, &id, "done").await;
+    assert_eq!(done["report"]["time_zone"]["name"], "UTC", "{}", done["report"]);
+    let before = drive_starts(&mut admin, &car).await;
+    assert!(!before.is_empty());
+    // as an older server left it: no zone of the car's own, the stretch not saying where its zone came from
+    set_zone(false);
+    k.engine.teslafi_as_older_server_for_tests(k.car).unwrap();
+    // (the server here had its first admin made before the import: its start-up pass found nothing then)
+    k.engine.teslafi_utc_pass_again_for_tests().unwrap();
+
+    // a TeslaFi import asked to start while the correction runs waits for it
+    let again = upload(&mut admin, "TeslaFi72023.csv", july.as_bytes()).await;
+    wait_for(&mut admin, &again, "ready").await;
+    k.imports.repairing_for_tests(true);
+    let r = admin.post(&format!("/api/v1/imports/{again}/start"), json!({})).await;
+    assert_eq!((r.status, r.code()), (409, Some("import_running".into())), "{}", r.text());
+    k.imports.repairing_for_tests(false);
+    assert_eq!(admin.get(&format!("/api/v1/imports/{again}")).await.json()["status"], "ready");
+
+    // a correction cut off (an error, a restart): while it stays stored, nothing writes the car's TeslaFi rows
+    k.engine.teslafi_utc_fail_after(Some(0));
+    assert_eq!(k.engine.teslafi_utc_repair().unwrap().failed.len(), 1);
+    k.engine.teslafi_utc_fail_after(None);
+    let d = admin.get(&format!("/api/v1/cars/{car}/drives?source=import:teslafi&limit=1")).await.json();
+    let drive = d["items"][0]["id"].as_str().unwrap().to_string();
+    let busy = |r: &web::testkit::Res| (r.status, r.code());
+    let r = admin.put(&format!("/api/v1/cars/{car}/drives/{drive}/purpose"), json!({ "purpose": "business" })).await;
+    assert_eq!(busy(&r), (409, Some("import_running".into())), "a purpose: {}", r.text());
+    let r = admin.post(&format!("/api/v1/cars/{car}/repair"), json!({ "table": "drives" })).await;
+    assert_eq!(busy(&r), (409, Some("import_running".into())), "a repair of its drives table: {}", r.text());
+    let r = admin.post(&format!("/api/v1/imports/{again}/start"), json!({})).await;
+    assert_eq!(busy(&r), (409, Some("import_running".into())), "an import into the car: {}", r.text());
+
+    web::resources::imports::spawn_rehome(&k.s.app).await.unwrap();
+    let after = drive_starts(&mut admin, &car).await;
+    assert_eq!(after.len(), before.len());
+    let mut moved: Vec<u64> = before.iter().map(|t| t + 5 * 3_600_000).collect();
+    let mut after_sorted = after.clone();
+    moved.sort_unstable();
+    after_sorted.sort_unstable();
+    assert_eq!(after_sorted, moved, "every drive 5 h on (Central daylight time)");
+    let j = admin.get(&format!("/api/v1/imports/{id}")).await.json();
+    let rep = &j["report"];
+    assert_eq!(rep["time_zone"]["name"], "America/Chicago", "{rep}");
+    assert_eq!(rep["time_zone"]["from"], "repair");
+    assert_eq!(rep["time_zone_corrected"]["from"], "UTC");
+    assert_eq!(rep["time_zone_corrected"]["to"], "America/Chicago");
+    assert_eq!(rep["time_zone_corrected"]["drives"].as_u64(), Some(before.len() as u64));
+    assert_eq!(rep["time_zone_corrected"]["cars"], json!([car]));
+    // the rebuild of what is built from the rows is noted owed until one ended done (a crash before asks again)
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while k.engine.teslafi_utc_done(k.car).unwrap().unwrap().rebuild_owed {
+        assert!(std::time::Instant::now() < until, "the rebuild after the correction never ended done");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(rep["time_zone_corrected"]["gaps"], json!([]));
+    // the times it reports dated again with the rows
+    let span = &done["report"]["span"];
+    let (from, to) = (span["from_ms"].as_u64().unwrap(), span["to_ms"].as_u64().unwrap());
+    assert_eq!(rep["span"], json!({ "from_ms": from + 5 * 3_600_000, "to_ms": to + 5 * 3_600_000 }), "{rep}");
+    // the owner's purpose on a drive moved is taken again
+    let d = admin.get(&format!("/api/v1/cars/{car}/drives?source=import:teslafi&limit=1")).await.json();
+    let drive = d["items"][0]["id"].as_str().unwrap().to_string();
+    let r = admin.put(&format!("/api/v1/cars/{car}/drives/{drive}/purpose"), json!({ "purpose": "business" })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let corrected = |a: &Value| -> Vec<Value> {
+        a["items"].as_array().unwrap().iter().filter(|r| r["action"] == "import-times-corrected").cloned().collect()
+    };
+    let audit = admin.get("/api/v1/audit?limit=50").await.json();
+    let entries = corrected(&audit);
+    assert_eq!(entries.len(), 1, "{audit}");
+    let said = entries[0]["summary"].as_str().unwrap();
+    assert!(said.contains("America/Chicago") && said.contains("TeslaFi72023.csv"), "{said}");
+
+    // the next start: nothing again
+    web::resources::imports::spawn_rehome(&k.s.app).await.unwrap();
+    assert_eq!(drive_starts(&mut admin, &car).await, after);
+    assert_eq!(corrected(&admin.get("/api/v1/audit?limit=50").await.json()).len(), 1);
+}

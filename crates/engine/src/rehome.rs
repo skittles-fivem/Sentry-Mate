@@ -203,7 +203,7 @@ impl Bundle {
     }
 
     /// The bundle in parts of at most [`PART_SAMPLES`] samples and points each.
-    fn split(mut self) -> Vec<Bundle> {
+    pub(crate) fn split(mut self) -> Vec<Bundle> {
         if self.samples.len() <= PART_SAMPLES && self.points.len() <= PART_SAMPLES {
             return vec![self];
         }
@@ -299,8 +299,26 @@ pub fn collect(db: &Db, car: CarId, source: Source, spans: &[(u64, u64)]) -> Res
     Ok(b)
 }
 
+/// What the owner entered on a bundle's rows (their costs, costs kept before a typed one, purposes), read again from
+/// `car` as it is now in place of what the bundle kept: the rows themselves are kept as they are.
+pub(crate) fn refresh_owned(db: &Db, car: CarId, b: &mut Bundle) -> Result<()> {
+    b.costs.clear();
+    b.costs_before.clear();
+    for c in &b.charges {
+        if let Some(cost) = records::cost(db, car, c.id, c.start_ms)? {
+            b.costs.push((c.id, c.start_ms, cost));
+        }
+        if let Some(before) = records::get::<CostEntry>(db, NS, &before_key(car, c.id))? {
+            b.costs_before.push((c.id, before));
+        }
+    }
+    let drives: Vec<(u64, u64)> = b.drives.iter().map(|d| (d.id, d.start_ms)).collect();
+    b.purposes = logbook::read_purposes(db, car, &drives)?;
+    Ok(())
+}
+
 /// Takes what [`collect`] read off `car` (once it is stored elsewhere).
-fn detach(db: &Db, car: CarId, b: &Bundle) -> Result<()> {
+pub(crate) fn detach(db: &Db, car: CarId, b: &Bundle) -> Result<()> {
     db.delete::<Drive>(car, &b.drives.iter().map(|d| d.id).collect::<Vec<_>>())?;
     db.delete::<Charge>(car, &b.charges.iter().map(|c| c.id).collect::<Vec<_>>())?;
     db.delete::<StateRow>(car, &b.states.iter().map(|s| s.id).collect::<Vec<_>>())?;
@@ -321,7 +339,7 @@ fn detach(db: &Db, car: CarId, b: &Bundle) -> Result<()> {
 }
 
 /// Stores a bundle on `car`: each row under the id it has there, with its cost and purpose.
-fn attach(db: &Db, car: CarId, b: &Bundle) -> Result<()> {
+pub(crate) fn attach(db: &Db, car: CarId, b: &Bundle) -> Result<()> {
     let src = b.source;
     let id = |old: u64| imported_id_of(src, car, own_id(old));
     let drives: Vec<Drive> = b
@@ -678,6 +696,9 @@ pub fn assign(e: &Engine, id: &str, car: CarId) -> Result<Move> {
     if db.car(car)?.is_none() {
         return Err(crate::Error::Damaged(format!("no car {car}")));
     }
+    // (not while the car's TeslaFi rows are being dated again: the lot's rows would land among them, and be taken off
+    // with a stretch or never dated; the pass waits for this one)
+    let _times = e.teslafi_utc_hold_off(car)?;
     let _h = holding();
     let Some(mut h) = held(db, id)? else { return Err(crate::Error::Damaged(format!("no held lot {id}"))) };
     if h.status == "assigned" {

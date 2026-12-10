@@ -493,6 +493,11 @@ async fn start_repair(
             "An import is running and writes the car's rows: repair the table once it is over.",
         ));
     }
+    // the times of TeslaFi rows an older version read as UTC being corrected (the start-up pass and what follows it,
+    // or the car's correction stored): the kept uploads would be read again beside rows moving
+    if e.teslafi_utc_busy(car) || app.service::<super::imports::Imports>().is_ok_and(|im| im.repairing()) {
+        return Err(ApiError::conflict("import_running", engine::import_rezone::TESLAFI_UTC_BUSY));
+    }
     // (it writes the db on a thread of its own the stop does not end: it holds a writer, so a stop waits for it, and
     // none starts once the engine is stopping)
     let Some(writer) = e.hold_writer() else { return Err(ApiError::stopping()) };

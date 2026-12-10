@@ -216,6 +216,12 @@ impl Cause {
         Cause::new("import_moved", "Imported rows moved to or from the car")
     }
 
+    /// Imported TeslaFi rows an older server read as UTC dated again where the car was
+    /// ([`crate::import_rezone`]).
+    pub fn import_rezoned() -> Cause {
+        Cause::new("import_rezoned", "Imported TeslaFi times read as UTC by an older server dated again")
+    }
+
     fn bump(b: &Bump) -> Cause {
         Cause {
             code: "server_update".into(),

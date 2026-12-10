@@ -319,6 +319,12 @@ impl Engine {
             let Some(_writer) = self.writer() else { return Err(crate::Error::Other(crate::STOPPED_HERE.into())) };
             let l = self.car_lock(car);
             let held = lock(&l);
+            // (not while the car's TeslaFi rows are being dated again: its kept uploads would be read again at the
+            // times an older server read them, beside the rows moved. The car is claimed above, before this looks,
+            // as the pass stores its job before it looks for a claim: never both)
+            if self.teslafi_utc_pending(car) {
+                return Err(crate::Error::Other(crate::import_rezone::TESLAFI_UTC_BUSY.into()));
+            }
             let by = self.held_by(car, "the repair of its drives table");
             let done = self.repair_drives_locked(car)?;
             drop(by);

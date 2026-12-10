@@ -39,6 +39,11 @@ pub fn imported_id_of(source: Source, car: CarId, id: i64) -> u64 {
     }
 }
 
+/// Whether an id is an imported TeslaFi row's.
+pub fn is_teslafi_id(id: u64) -> bool {
+    id & TM_BIT != 0 && id & TF_BIT != 0
+}
+
 /// Whether an id is an imported row's.
 pub fn is_imported(id: u64) -> bool {
     id & TM_BIT != 0

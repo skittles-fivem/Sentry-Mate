@@ -709,9 +709,23 @@ pub fn replay_teslafi_drives<R: Read, I: IntoIterator<Item = io::Result<(String,
     s: &TeslafiSettings,
     plan: crate::importer::ReplayPlan,
 ) -> Result<Vec<model::Drive>, import::Error> {
+    let car = plan.car;
     let mut sink = crate::importer::ReplaySink::new(e, plan, model::Source::Teslafi);
     files.import(&mut sink, &teslafi_options(e, s))?;
-    Ok(sink.into_drives())
+    let mut drives = sink.into_drives();
+    // read in UTC, as the start said: where an older server read the car's rows as UTC and the server dated them
+    // again ([`crate::import_rezone`]), each drive is dated again the same way (each stretch in its own zone), so its
+    // id is the one the car has now
+    let read_in = s.time_zone.as_deref().and_then(|z| z.parse::<chrono_tz::Tz>().ok());
+    if read_in.is_some_and(|z| crate::rezone::same_zone(z, chrono_tz::Tz::UTC))
+        && let Some(done) = e.teslafi_utc_done(car).map_err(|x| import::Error::Io(io::Error::other(x.to_string())))?
+    {
+        for d in &mut drives {
+            done.redate_drive(car, d);
+        }
+        drives.sort_by_key(|d| (d.start_ms, d.id));
+    }
+    Ok(drives)
 }
 
 /// What a TeslaFi run did.

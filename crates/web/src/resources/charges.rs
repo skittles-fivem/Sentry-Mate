@@ -160,6 +160,7 @@ async fn put_cost(
     body: JsonBody,
 ) -> ApiResult<Json<Value>> {
     let id = charge_id(&path)?;
+    super::imports::row_times_busy(&app, car, id)?;
     body.only(&["mode", "amount", "currency", "energy_basis"])?;
     let (mode, amount, currency) = (body.str("mode")?, body.f64("amount")?, body.str("currency")?);
     let basis = body.str("energy_basis")?;
@@ -219,6 +220,7 @@ async fn delete_cost(
     Path(path): Path<HashMap<String, String>>,
 ) -> ApiResult<Json<Value>> {
     let id = charge_id(&path)?;
+    super::imports::row_times_busy(&app, car, id)?;
     let mut both = run(&app, move |e| Ok((costs::clear_manual(e, car, id)?, q::charges::charge(e, car, id)?))).await?;
     let (removed, value) = (both[0] == Value::Bool(true), both[1].take());
     if removed {

@@ -66,6 +66,14 @@ impl Engine {
             return Ok(Counts::default());
         }
         let Some(_writer) = self.writer() else { return Err(Error::Other(crate::STOPPED_HERE.into())) };
+        // (never beside the repair of TeslaFi times an older server read as UTC: a car's import state read at the
+        // dump's start and written back at its end would put back the stretches as they were before it. With a car's
+        // repair stored the catch-up is refused whole, its cursor not moved: the next one, once the repair is done,
+        // takes the same rows)
+        let _times = self.teslafi_utc_wait();
+        if cars.iter().any(|&(_, c)| self.teslafi_utc_pending(c)) {
+            return Err(Error::Other(crate::import_rezone::TESLAFI_UTC_BUSY.into()));
+        }
         let mut sink = Matched { inner: DbSink::new(self), counts: Counts::default() };
         sink.inner.matches = cars.iter().map(|&(tm, car)| (tm, Match::Car(car))).collect::<HashMap<_, _>>();
         sink.inner.stop = Some(self.inner.stopping.clone());

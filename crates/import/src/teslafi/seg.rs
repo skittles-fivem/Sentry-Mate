@@ -336,6 +336,22 @@ impl Agg {
         i64::try_from(self.start_ms / 1000).unwrap_or(0)
     }
 
+    /// Dates it again: each of its times through `f` (ms to ms), and the ids its parts have in the store (their starts
+    /// in seconds) with them.
+    pub fn redate(&mut self, f: &dyn Fn(u64) -> u64) {
+        self.start_ms = f(self.start_ms);
+        self.end_ms = f(self.end_ms).max(self.start_ms);
+        for s in
+            [&mut self.first, &mut self.last].into_iter().chain(self.first_pos.as_mut()).chain(self.last_pos.as_mut())
+        {
+            s.t = f(s.t);
+        }
+        for id in &mut self.stored {
+            let t = u64::try_from(*id).unwrap_or(0).saturating_mul(1000);
+            *id = i64::try_from(f(t) / 1000).unwrap_or(*id);
+        }
+    }
+
     fn avg(sum: f64, n: u32) -> Option<f64> {
         (n > 0).then(|| (sum / f64::from(n) * 10.0).round() / 10.0)
     }

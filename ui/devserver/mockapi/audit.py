@@ -110,6 +110,9 @@ def seed(ds, now):
          "the import TeslaFi-2025.zip matched them to the wrong car."),
         (395 * DAY + 50 * MIN, "admin", "import-rows-ignored", "import-hold:h0", None,
          "Left aside 40 rows (1 drive) that wait for a car (kept)."),
+        (395 * DAY + 40 * MIN, S, "import-times-corrected", None, None,
+         "Corrected the times of Maple's TeslaFi rows (import TeslaFi-2025.zip): an older version read them as UTC; "
+         "they are read in America/Chicago now (11 drives, 3 charges)."),
         (395 * DAY, "admin", "import-discarded", "import:im0", None, "Discarded the import teslafi-export.csv (failed). History already imported stays."),
         (300 * DAY, "admin", "account-created", "account:a7", None, "Made the account sam (watch, sees Maple)."),
         (240 * DAY, "admin", "account-created", "account:a8", None, "Made the account jordan (admin, sees every car)."),

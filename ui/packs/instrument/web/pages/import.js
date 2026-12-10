@@ -53,7 +53,7 @@ const isTf = (j) => j?.kind === TF || j?.report?.kind === TF;
 const KIND_WORDS = { teslamate: 'TeslaMate backup', teslafi: 'TeslaFi data download', [CAN]: 'Sentry Six Manager CAN export' };
 // IANA zones this browser knows (for the TeslaFi time zone box); the server takes any IANA name
 const ZONES = (() => { try { return Intl.supportedValuesOf('timeZone'); } catch { return []; } })();
-const FROM_WORDS = { detected: 'found in the file', default: 'the usual when the file does not tell', setting: 'your choice', car: 'the matched car\'s zone', position: 'where the car was in the file' };
+const FROM_WORDS = { detected: 'found in the file', default: 'the usual when the file does not tell', setting: 'your choice', car: 'the matched car\'s zone', position: 'where the car was in the file', repair: 'corrected by the server: an older version read it as UTC' };
 
 const STATUS = {
   uploading: { label: 'Uploading', tone: 'live', text: 'The file is going up to the server in chunks.' },
@@ -946,6 +946,7 @@ export async function mount(ctx) {
       ], 'im-figs'),
       Object.keys(rep.files_skipped || {}).length ? h('p', { class: 'setting-note' }, 'Files passed over: ', Object.entries(rep.files_skipped).map(([n, why]) => `${n} (${why})`).join('; '), '.') : null,
       (rep.warnings || []).length ? h('ul', { class: 'im-warn-list' }, rep.warnings.map((w) => h('li', { class: 'warn' }, icon('warn', 'ico--sm'), ' ', w))) : null,
+      rep.time_zone_corrected ? h('p', { class: 'setting-note' }, `Times corrected from ${rep.time_zone_corrected.from} to ${rep.time_zone_corrected.to} on ${date(rep.time_zone_corrected.at_ms, tz)}: an older version read them as UTC, so they were hours off.`, (rep.time_zone_corrected.gaps || []).length ? ` The month imported before them may lack a few hours at its end (the older version cut them off): import that month again to bring them back.` : ' Nothing needs importing again.') : null,
       f.replaced || f.read_again ? h('p', { class: 'setting-note' }, f.replaced ? `${num(f.replaced)} halves of drives or charges over a month's end were joined. ` : '', f.read_again ? `${num(f.read_again)} stretches imported before were read again and replaced.` : '') : null,
       rep.missing_columns?.length ? h('p', { class: 'setting-note' }, 'Columns not in the files (read as empty): ', rep.missing_columns.join(', '), '.') : null);
     skipBox.hidden = !sk;

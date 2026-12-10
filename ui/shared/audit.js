@@ -169,6 +169,7 @@ const BY_GROUP = {
     'import-started': 'Ran an import',
     'import-rows-moved': 'Moved imported rows to another car',
     'import-rows-ignored': 'Left aside imported rows that wait for a car',
+    'import-times-corrected': 'Corrected the times of imported TeslaFi rows read as UTC',
     'move-code-made': 'Made a move code',
     'move-cancelled': 'Cancelled a move',
     'move-undone': 'Undid a move',
