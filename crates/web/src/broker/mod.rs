@@ -397,7 +397,7 @@ impl Broker {
     pub fn set_logins(&self, logins: Vec<Login>) {
         let old = std::mem::replace(&mut *self.logins.write().unwrap_or_else(|p| p.into_inner()), Arc::new(logins));
         let new = self.logins.read().unwrap_or_else(|p| p.into_inner()).clone();
-        let gone: Vec<&Login> = old.iter().filter(|o| !new.iter().any(|n| n == *o)).collect();
+        let gone: Vec<&Login> = old.iter().filter(|o| !new.contains(*o)).collect();
         if gone.is_empty() {
             return;
         }
@@ -701,7 +701,7 @@ impl Broker {
         if !self.enabled() {
             return Err(Refusal { code: 3, delay: false, why: "off" });
         }
-        if !self.logins.read().unwrap_or_else(|p| p.into_inner()).iter().any(|l| *l == login) {
+        if !self.logins.read().unwrap_or_else(|p| p.into_inner()).contains(&login) {
             return Err(Refusal { code: 4, delay: true, why: "bad_login" });
         }
         st.next += 1;
