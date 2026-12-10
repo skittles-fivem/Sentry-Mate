@@ -120,6 +120,8 @@ fn session(car: CarId, key: &str, start: u64, rate: f64) -> Session {
         updated_ms: 0,
         pdf: false,
         pdf_bytes: 0,
+        pdf_read: 0,
+        taxed: None,
     }
 }
 

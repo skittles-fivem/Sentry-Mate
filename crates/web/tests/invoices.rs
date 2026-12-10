@@ -117,6 +117,8 @@ fn seed(w: &World) {
         updated_ms: 0,
         pdf: false,
         pdf_bytes: 0,
+        pdf_read: 0,
+        taxed: None,
     };
     w.engine
         .invoice_upsert(&[s("tesla-1", Some(w.car), T0 + MIN, 13.95), s("tesla-2", None, T0 + 86_400_000, 4.5)])
@@ -274,4 +276,60 @@ async fn an_admin_of_some_cars_sees_only_their_cars_invoices() {
     let r = some.get("/api/v1/integrations/invoices/zip").await;
     assert_eq!(r.status, 200);
     assert!(!r.text().contains("invoice three"), "the hidden car's PDF in the zip");
+}
+
+/// A made-up invoice PDF: a plain font, its rows drawn as text, the amount right of each label.
+fn invoice_pdf(subtotal: &str, tax: &str, total: &str) -> Vec<u8> {
+    let c = format!(
+        "BT /F1 10 Tf 1 0 0 -1 435 454 Tm (Subtotal) Tj 250 0 Td ({subtotal}) Tj ET\n\
+         BT /F1 10 Tf 1 0 0 -1 435 474 Tm (Total Tax) Tj 250 0 Td ({tax}) Tj ET\n\
+         BT /F1 10 Tf 1 0 0 -1 435 494 Tm (Total Amount \\(USD\\)) Tj 250 0 Td ({total}) Tj ET\n"
+    );
+    let mut out =
+        b"%PDF-1.4\n1 0 obj\n<< /Type /Page /Resources << /Font << /F1 2 0 R >> >> /Contents 3 0 R >>\nendobj\n\
+        2 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n"
+            .to_vec();
+    out.extend_from_slice(
+        format!("3 0 obj\n<< /Length {} >>\nstream\n{c}\nendstream\nendobj\n%%EOF\n", c.len()).as_bytes(),
+    );
+    out
+}
+
+/// The tax an invoice's PDF gives is in the charge's cost, the admins' list, its totals and its CSV; a session with
+/// no PDF says its total is before tax.
+#[tokio::test]
+async fn the_tax_the_pdf_gives_is_in_the_cost_and_the_list() {
+    let w = world().await;
+    seed(&w);
+    assert!(w.engine.invoice_put_pdf("tesla-1", &invoice_pdf("13.95", "0.84", "14.79")).unwrap());
+    let mut admin = w.s.admin().await;
+    let car = format!("c{}", w.car);
+    let d = admin.get(&format!("/api/v1/cars/{car}/charges/900")).await.json();
+    assert_eq!(
+        d["cost"],
+        json!({ "amount": 14.79, "currency": "USD", "source": "tesla_invoice", "before_tax": 13.95, "tax": 0.84 })
+    );
+    assert_eq!(d["price_per_kwh"]["basis"], json!("billed_with_tax"), "{d}");
+    let i = &d["invoices"][0];
+    assert_eq!(json!([i["total"], i["before_tax"], i["tax"], i["tax_note"]]), json!([14.79, 13.95, 0.84, null]));
+    let rows = admin.get(&format!("/api/v1/cars/{car}/charges")).await.json();
+    assert_eq!(rows["items"][0]["cost"]["amount"], json!(14.79));
+
+    let l = admin.get("/api/v1/integrations/invoices").await.json();
+    let one = &l["items"][1];
+    assert_eq!(
+        json!([one["total"], one["before_tax"], one["tax"], one["tax_note"]]),
+        json!([14.79, 13.95, 0.84, null])
+    );
+    let two = &l["items"][0];
+    assert_eq!(
+        json!([two["total"], two["before_tax"], two["tax"], two["tax_note"]]),
+        json!([4.5, 4.5, null, "no_pdf"])
+    );
+    assert_eq!(l["totals"]["cost_by_currency"], json!([{ "currency": "USD", "amount": 19.29 }]));
+    let csv = admin.get("/api/v1/integrations/invoices?format=csv").await.text();
+    let head = csv.trim_start_matches('\u{feff}').lines().next().unwrap().to_string();
+    assert!(head.contains("before_tax") && head.contains(",tax,") && head.contains("tax_note"), "{head}");
+    let r = admin.get("/api/v1/integrations/tesla").await.json();
+    assert_eq!((r["invoices"]["pdfs"].clone(), r["invoices"]["pdfs_taxed"].clone()), (json!(1), json!(1)));
 }

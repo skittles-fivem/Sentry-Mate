@@ -87,3 +87,15 @@ test('the month keys are plain YYYY-MM where the language has digits of its own'
   setLocale('en-US');
   assert.deepEqual(m.map((x) => x.key), ['2026-11', '2026-10']);
 });
+
+test('an invoice cost with its tax, or before tax and why', () => {
+  setLocale('en-US');
+  assert.deepEqual(I.taxOf({ amount: 12.9, tax: 0.56, before_tax: 12.34 }), { included: true, tax: 0.56, before_tax: 12.34 });
+  assert.deepEqual(I.taxOf({ amount: 12.34, tax_note: 'no_pdf' }), { included: false, why: 'the invoice PDF is not downloaded yet' });
+  assert.deepEqual(I.taxOf({ amount: 12.34, tax_note: 'not_read' }), { included: false, why: 'the invoice PDF is not read yet' });
+  assert.equal(I.taxOf({ amount: 12.34, tax_note: 'something-new' }).why, 'the invoice PDF could not be read');
+  assert.equal(I.taxOf({ amount: 5 }), null);
+  assert.equal(I.taxOf(null), null);
+  assert.equal(I.taxNoteWords(null), '');
+  assert.equal(I.taxNoteWords('toString'), 'the invoice PDF could not be read', 'no inherited keys');
+});

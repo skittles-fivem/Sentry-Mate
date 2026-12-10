@@ -19,6 +19,10 @@
 //!   in one charge) is the charge's cost, source `tesla_invoice` (or `teslafi`), over a place price or free
 //!   Supercharging; a cost an admin typed ([`crate::costs::set_manual`]) wins over it. A session with no charge is
 //!   listed ([`Engine::invoices`]), never dropped.
+//! - **With its tax**: Tesla's charging history gives the fees before tax; the invoice's PDF is read for its subtotal,
+//!   tax and total ([`tesla::invoice_pdf`]) when it is kept, and the kept ones a server had not read yet once after
+//!   it starts ([`Engine::invoice_read_pdfs`]). A session's total is then the billed one ([`Session::billed_total`]);
+//!   one whose PDF is missing or unreadable keeps the history's, before tax, and says why ([`tax_unread`]).
 //! - **One visit read by two inputs** (a car with both the Tesla API and TeslaFi) is two sessions of one charge at
 //!   the same time: only one counts ([`counted`]), Tesla's own (it has the invoice) before TeslaFi's. The other
 //!   stays listed with the charge, its cost not used.
@@ -116,6 +120,41 @@ pub struct Session {
     /// Its size, bytes.
     #[serde(default)]
     pub pdf_bytes: u64,
+    /// The version of the PDF reader ([`PDF_READ`]) the kept PDF was last read with (0: not read yet). A server that
+    /// reads PDFs better reads every kept one again ([`Engine::invoice_read_pdfs`]).
+    #[serde(default)]
+    pub pdf_read: u32,
+    /// What the invoice billed, tax included, as its PDF prints it (none: no PDF, not read yet, or not readable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taxed: Option<Taxed>,
+}
+
+/// The amounts an invoice's PDF prints: `subtotal + tax = total` (the history's `total` is the subtotal).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Taxed {
+    pub subtotal: f64,
+    pub tax: f64,
+    pub total: f64,
+}
+
+/// The version of the PDF reader ([`tesla::invoice_pdf`]): raised when it reads more, so every server reads its kept
+/// PDFs again once ([`Engine::invoice_read_pdfs`]).
+pub const PDF_READ: u32 = 1;
+
+/// What a PDF's amounts are for a session: taken when they are its subtotal (to the cent of each fee) in its currency.
+pub fn taxed_from(s: &Session, a: &tesla::invoice_pdf::Amounts) -> Option<Taxed> {
+    let cur_ok = match (&a.currency, &s.currency) {
+        (Some(p), Some(h)) => p.eq_ignore_ascii_case(h),
+        _ => true,
+    };
+    let t = Taxed { subtotal: a.subtotal, tax: a.tax, total: a.total };
+    (cur_ok && subtotal_fits(s, &t)).then_some(t)
+}
+
+fn subtotal_fits(s: &Session, t: &Taxed) -> bool {
+    let Some(total) = s.total else { return false };
+    let slack = 0.01 * s.fees.len().max(1) as f64 + 1e-9;
+    [t.subtotal, t.tax, t.total].iter().all(|v| v.is_finite()) && t.tax >= 0.0 && (t.subtotal - total).abs() <= slack
 }
 
 impl Session {
@@ -123,6 +162,20 @@ impl Session {
     pub fn idle_fee(&self) -> Option<f64> {
         let v: Vec<f64> = self.fees.iter().filter(|f| f.kind == "idle").map(|f| f.amount).collect();
         (!v.is_empty()).then(|| crate::costs::round2(v.iter().sum()))
+    }
+
+    /// The invoice's amounts, when read and still the history's subtotal (a history read again that changed the
+    /// fees leaves them out until the PDF is read again).
+    pub fn taxed_ok(&self) -> Option<Taxed> {
+        self.taxed.filter(|t| subtotal_fits(self, t))
+    }
+
+    /// What was billed: the invoice's total with tax where its PDF gave it, else the history's total (before tax).
+    pub fn billed_total(&self) -> Option<f64> {
+        match self.taxed_ok() {
+            Some(t) => Some(t.total),
+            None => self.total,
+        }
     }
 
     /// The cost source a matched charge shows.
@@ -208,7 +261,15 @@ fn read_all(e: &Engine) -> Result<BTreeMap<String, Session>> {
 
 /// The same session with nothing new: the times this server read it set aside.
 fn same(a: &Session, b: &Session) -> bool {
-    let strip = |s: &Session| Session { first_seen_ms: 0, updated_ms: 0, pdf: false, pdf_bytes: 0, ..s.clone() };
+    let strip = |s: &Session| Session {
+        first_seen_ms: 0,
+        updated_ms: 0,
+        pdf: false,
+        pdf_bytes: 0,
+        pdf_read: 0,
+        taxed: None,
+        ..s.clone()
+    };
     strip(a) == strip(b)
 }
 
@@ -260,12 +321,16 @@ impl Engine {
                 Some(old) => {
                     let (first, pdf, bytes) = (old.first_seen_ms, old.pdf, old.pdf_bytes);
                     let kept_pdf = pdf && old.invoice_id == s.invoice_id;
+                    // (what the kept PDF says stays with it: the daily read of the history gives no tax)
+                    let (read, taxed) = if kept_pdf { (old.pdf_read, old.taxed) } else { (0, None) };
                     touched.extend(old.car.map(|c| (c, old.start_ms, old.end_ms)));
                     *old = Session {
                         first_seen_ms: first,
                         updated_ms: now,
                         pdf: kept_pdf,
                         pdf_bytes: if kept_pdf { bytes } else { 0 },
+                        pdf_read: read,
+                        taxed,
                         ..s.clone()
                     };
                     touched.extend(s.car.map(|c| (c, s.start_ms, s.end_ms)));
@@ -277,7 +342,15 @@ impl Engine {
                     }
                     all.insert(
                         s.key.clone(),
-                        Session { first_seen_ms: now, updated_ms: now, pdf: false, pdf_bytes: 0, ..s.clone() },
+                        Session {
+                            first_seen_ms: now,
+                            updated_ms: now,
+                            pdf: false,
+                            pdf_bytes: 0,
+                            pdf_read: 0,
+                            taxed: None,
+                            ..s.clone()
+                        },
                     );
                     touched.extend(s.car.map(|c| (c, s.start_ms, s.end_ms)));
                     out.new += 1;
@@ -288,12 +361,7 @@ impl Engine {
             records::put(&self.inner.db, NS, SESSIONS, &all)?;
             self.invoice_bump();
             for (car, from, to) in touched {
-                self.emit(crate::Event::Rows {
-                    car,
-                    kinds: vec!["charges"],
-                    from_ms: from.saturating_sub(TIME_SLACK_MS),
-                    to_ms: to + TIME_SLACK_MS,
-                });
+                self.emit_invoice_rows(car, from, to);
             }
             // the places' prices from invoices, with these sessions
             self.invoice_prices_soon();
@@ -301,11 +369,24 @@ impl Engine {
         Ok(out)
     }
 
-    /// Keeps a session's invoice PDF. `false`: no such session, or not a PDF (nothing kept).
+    /// The charges of a car around a session changed their cost.
+    fn emit_invoice_rows(&self, car: CarId, from: u64, to: u64) {
+        self.emit(crate::Event::Rows {
+            car,
+            kinds: vec!["charges"],
+            from_ms: from.saturating_sub(TIME_SLACK_MS),
+            to_ms: to + TIME_SLACK_MS,
+        });
+    }
+
+    /// Keeps a session's invoice PDF, and reads what it billed with tax ([`Taxed`]). `false`: no such session, or not
+    /// a PDF (nothing kept).
     pub fn invoice_put_pdf(&self, key: &str, bytes: &[u8]) -> Result<bool> {
         if !is_pdf(bytes) || bytes.len() > MAX_PDF {
             return Ok(false);
         }
+        // (read before the lock: a PDF is read in well under a millisecond, but nothing waits on it)
+        let amounts = tesla::invoice_pdf::read(bytes);
         // (it writes the db, from an input's poller or a page: none once the engine is stopping, and a stop waits for
         // one under way, [`Engine::hold_writer`])
         let Some(_writer) = self.writer() else { return Err(crate::Error::Other(crate::STOPPED_HERE.into())) };
@@ -315,9 +396,63 @@ impl Engine {
         self.inner.db.kv().put(NS, &pdf_key(key), bytes)?;
         s.pdf = true;
         s.pdf_bytes = bytes.len() as u64;
+        s.pdf_read = PDF_READ;
+        s.taxed = amounts.as_ref().and_then(|a| taxed_from(s, a));
+        let at = s.car.map(|c| (c, s.start_ms, s.end_ms));
         records::put(&self.inner.db, NS, SESSIONS, &all)?;
         self.invoice_bump();
+        if let Some((car, from, to)) = at {
+            self.emit_invoice_rows(car, from, to);
+        }
+        self.invoice_prices_soon();
         Ok(true)
+    }
+
+    /// Reads, once, the kept PDFs not read with this version of the reader ([`PDF_READ`]): what each billed with tax
+    /// ([`Taxed`]), so the costs already shown get it after an update, with nothing for anyone to do. A PDF that
+    /// cannot be read is marked read all the same (its cost stays the history's, before tax) until a newer reader.
+    /// Done in batches, each kept at once: a restart in the middle carries on where it stopped; a second run finds
+    /// nothing to do. Returns how many sessions got their tax.
+    pub fn invoice_read_pdfs(&self) -> Result<u64> {
+        const BATCH: usize = 50;
+        let mut got = 0;
+        loop {
+            let Some(_writer) = self.writer() else { return Ok(got) };
+            let _one = lock(&self.inner.invoice_write);
+            let mut all = read_all(self)?;
+            let todo: Vec<String> =
+                all.values().filter(|s| s.pdf && s.pdf_read < PDF_READ).map(|s| s.key.clone()).take(BATCH).collect();
+            if todo.is_empty() {
+                return Ok(got);
+            }
+            let mut touched: Vec<(CarId, u64, u64)> = Vec::new();
+            for key in &todo {
+                let bytes = self.inner.db.kv().get(NS, &pdf_key(key))?.filter(|b| is_pdf(b));
+                let Some(s) = all.get_mut(key) else { continue };
+                let before = s.taxed_ok();
+                s.pdf_read = PDF_READ;
+                match bytes {
+                    Some(b) => s.taxed = tesla::invoice_pdf::read(&b).and_then(|a| taxed_from(s, &a)),
+                    // (marked kept, but not there: downloaded again)
+                    None => {
+                        s.pdf = false;
+                        s.pdf_bytes = 0;
+                        s.taxed = None;
+                    }
+                }
+                if s.taxed.is_some() {
+                    got += 1;
+                }
+                if s.taxed_ok() != before {
+                    touched.extend(s.car.map(|c| (c, s.start_ms, s.end_ms)));
+                }
+            }
+            records::put(&self.inner.db, NS, SESSIONS, &all)?;
+            self.invoice_bump();
+            for (car, from, to) in touched {
+                self.emit_invoice_rows(car, from, to);
+            }
+        }
     }
 
     /// A session's PDF, when kept.
@@ -448,6 +583,7 @@ pub fn scaled(s: &Session, share: f64) -> Session {
     }
     Session {
         total: s.total.map(|t| t * share),
+        taxed: s.taxed.map(|t| Taxed { subtotal: t.subtotal * share, tax: t.tax * share, total: t.total * share }),
         kwh_billed: s.kwh_billed.map(|k| k * share),
         minutes_billed: s.minutes_billed.map(|m| m * share),
         fees: s
@@ -462,18 +598,32 @@ pub fn scaled(s: &Session, share: f64) -> Session {
 /// What sessions billed by the kWh ([`crate::records::Billed`]): the kWh billed (none when none gives any), and the
 /// price of their charging billed by the kWh at a rate the invoice gives: that rate where they share one and their
 /// fees are it times their kWh (to the cent of each fee: the unit price the invoice prints), else the fees over their
-/// kWh (credits, tiers or rates that differ; 0 for a free session).
+/// kWh (credits, tiers or rates that differ; 0 for a free session). Where an invoice's PDF gave its tax, the price is
+/// with it: each session's charging fees times its total over its subtotal, over their kWh (`with_tax`, the price
+/// before tax kept as `rate_before_tax`).
 pub fn billed_of(sessions: &[&Session]) -> Option<crate::records::Billed> {
     let kwh: f64 = sessions.iter().filter_map(|s| s.kwh_billed).filter(|k| k.is_finite() && *k > 0.0).sum();
-    let (mut paid, mut fee_kwh, mut n) = (0.0, 0.0, 0usize);
+    let (mut paid, mut paid_taxed, mut fee_kwh, mut n) = (0.0, 0.0, 0.0, 0usize);
     let mut rates: Vec<f64> = Vec::new();
-    for f in sessions.iter().flat_map(|s| s.fees.iter()) {
-        if f.kind == "charging" && f.unit.as_deref() == Some("kwh") && f.rate.is_some() {
-            let Some(u) = f.usage.filter(|u| u.is_finite() && *u > 0.0) else { continue };
-            paid += f.amount;
-            fee_kwh += u;
-            n += 1;
-            rates.extend(f.rate);
+    let mut with_tax = false;
+    for s in sessions {
+        // (the share of the session's fees its tax adds: its total over its subtotal)
+        let factor = match (s.taxed_ok(), s.total) {
+            (Some(t), Some(sub)) if sub > 0.0 => {
+                with_tax = true;
+                t.total / sub
+            }
+            _ => 1.0,
+        };
+        for f in &s.fees {
+            if f.kind == "charging" && f.unit.as_deref() == Some("kwh") && f.rate.is_some() {
+                let Some(u) = f.usage.filter(|u| u.is_finite() && *u > 0.0) else { continue };
+                paid += f.amount;
+                paid_taxed += f.amount * factor;
+                fee_kwh += u;
+                n += 1;
+                rates.extend(f.rate);
+            }
         }
     }
     let one_rate = rates
@@ -481,23 +631,58 @@ pub fn billed_of(sessions: &[&Session]) -> Option<crate::records::Billed> {
         .copied()
         .filter(|r| r.is_finite() && *r > 0.0 && rates.iter().all(|x| (x - r).abs() < 1e-9))
         .filter(|r| (r * fee_kwh - paid).abs() <= 0.005 * n as f64 + 1e-9);
-    let rate = (fee_kwh > 0.0 && paid.is_finite())
-        .then(|| one_rate.unwrap_or_else(|| (paid / fee_kwh * 100_000.0).round() / 100_000.0));
-    (kwh > 0.0).then_some(crate::records::Billed { kwh: (kwh * 1000.0).round() / 1000.0, rate })
+    let round5 = |v: f64| (v * 100_000.0).round() / 100_000.0;
+    let before = (fee_kwh > 0.0 && paid.is_finite()).then(|| one_rate.unwrap_or_else(|| round5(paid / fee_kwh)));
+    let taxed = (with_tax && fee_kwh > 0.0 && paid_taxed.is_finite()).then(|| round5(paid_taxed / fee_kwh));
+    let kwh = (kwh * 1000.0).round() / 1000.0;
+    (kwh > 0.0).then_some(match taxed {
+        Some(rate) => {
+            crate::records::Billed { kwh, rate: Some(rate), rate_before_tax: before, with_tax: true, ..NO_TAX }
+        }
+        None => crate::records::Billed { kwh, rate: before, ..NO_TAX },
+    })
 }
 
-/// The cost of a charge's sessions: those that count ([`counted`]), added up.
+/// A [`crate::records::Billed`] of nothing, with no tax.
+const NO_TAX: crate::records::Billed = crate::records::Billed {
+    kwh: 0.0,
+    rate: None,
+    with_tax: false,
+    rate_before_tax: None,
+    tax: None,
+    tax_unread: None,
+};
+
+/// Why a session's tax is not in its cost (none: it is, or it is not an invoice of Tesla's).
+pub fn tax_unread(s: &Session) -> Option<crate::records::TaxUnread> {
+    use crate::records::TaxUnread;
+    if s.source != "tesla" || s.taxed_ok().is_some() || s.total.is_none() {
+        return None;
+    }
+    Some(if !s.pdf {
+        TaxUnread::NoPdf
+    } else if s.pdf_read < PDF_READ {
+        TaxUnread::NotRead
+    } else {
+        TaxUnread::Unreadable
+    })
+}
+
+/// The cost of a charge's sessions: those that count ([`counted`]), added up, each as billed: with its tax where its
+/// invoice's PDF gave it ([`Session::billed_total`]), else the history's total before tax (`billed.tax_unread` says
+/// why).
 pub fn cost_of(sessions: &[Session]) -> Option<CostEntry> {
     let sessions = counted(sessions);
     let first = sessions.iter().find(|s| s.total.is_some() && s.currency.is_some())?;
     let currency = first.currency.clone()?;
     let mine: Vec<&Session> =
         sessions.iter().copied().filter(|s| s.total.is_some() && s.currency.as_deref() == Some(&currency)).collect();
-    let amount: f64 = mine.iter().filter_map(|s| s.total).sum();
+    let amount: f64 = mine.iter().filter_map(|s| s.billed_total()).sum();
     if !amount.is_finite() {
         return None;
     }
-    let parts: Vec<CostPart> = mine
+    let amount = crate::costs::round2(amount);
+    let mut parts: Vec<CostPart> = mine
         .iter()
         .flat_map(|s| s.fees.iter())
         .map(|f| CostPart {
@@ -513,8 +698,30 @@ pub fn cost_of(sessions: &[Session]) -> Option<CostEntry> {
             to_kwh: None,
         })
         .collect();
+    let taxes: Vec<f64> = mine.iter().filter_map(|s| s.taxed_ok().map(|t| t.tax)).collect();
+    let tax = (!taxes.is_empty()).then(|| {
+        let tax = crate::costs::round2(taxes.iter().sum());
+        crate::records::TaxSplit { before_tax: crate::costs::round2(amount - tax), tax }
+    });
+    if let Some(t) = &tax {
+        parts.push(CostPart {
+            rate: Some("Tax".into()),
+            per_kwh: 0.0,
+            kwh: 0.0,
+            cost: t.tax,
+            from_kwh: None,
+            to_kwh: None,
+        });
+    }
+    // (of sessions whose tax is not known, the first reason: no PDF, then one not read yet, then one unreadable)
+    let tax_unread = mine.iter().filter_map(|s| tax_unread(s)).min();
+    let billed = match billed_of(&mine) {
+        Some(b) => Some(crate::records::Billed { tax, tax_unread, ..b }),
+        None if tax.is_some() || tax_unread.is_some() => Some(crate::records::Billed { tax, tax_unread, ..NO_TAX }),
+        None => None,
+    };
     Some(CostEntry {
-        amount: crate::costs::round2(amount),
+        amount,
         currency,
         source: first.cost_source().to_string(),
         mode: None,
@@ -526,7 +733,7 @@ pub fn cost_of(sessions: &[Session]) -> Option<CostEntry> {
         gap_ms: 0,
         cycle: None,
         of: None,
-        billed: billed_of(&mine),
+        billed,
         at_ms: mine.iter().map(|s| s.updated_ms).max().unwrap_or(0),
     })
 }
@@ -687,6 +894,8 @@ mod tests {
             updated_ms: 0,
             pdf: false,
             pdf_bytes: 0,
+            pdf_read: 0,
+            taxed: None,
         }
     }
 

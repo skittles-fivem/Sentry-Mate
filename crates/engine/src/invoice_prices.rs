@@ -1,6 +1,7 @@
 //! Place prices from Supercharger invoices: for each place where invoiced sessions were matched to charges, a dated
-//! price marked `invoice` ([`PriceSource::Invoice`]): the median price per kWh billed (Tesla's `rateBase`) over the
-//! place's recent sessions, in their currency, from the day of the earliest of them at that price.
+//! price marked `invoice` ([`PriceSource::Invoice`]): the median price per kWh billed (Tesla's `rateBase`, with the tax
+//! where the invoice's PDF gave it: [`rate_of`]) over the place's recent sessions, in their currency, from the day
+//! of the earliest of them at that price.
 //!
 //! - **Where a session was**: Tesla's charging history gives the time and the site's name, no position, so a
 //!   session is at the place of the charge it was matched to.
@@ -10,7 +11,8 @@
 //!   median add a price from their day on. The same sessions give the same prices, however they arrived.
 //! - **A typed price always wins** ([`crate::placing::price_on`]): an invoice price is used only on days no price an
 //!   admin typed covers, and is never written over one. Charges at the place with no cost then get it (a reprice of
-//!   the charges without a cost); costs kept already stay put.
+//!   the charges without a cost); costs kept already stay put, except once per version of the PDF reader, when the
+//!   charges kept at an invoice price are priced again at it with the tax the PDFs gave ([`reprice_kept_once`]).
 //!
 //! The sessions come through [`InvoiceRates`], so this does not depend on how invoices are read or kept; the
 //! engine's own store is [`Kept`].
@@ -44,7 +46,7 @@ pub struct InvoiceRate {
     pub start_ms: u64,
     /// ISO 4217.
     pub currency: String,
-    /// The price per kWh billed for charging (`rateBase`).
+    /// The price per kWh billed for charging (`rateBase`, with the tax where known: [`rate_of`]).
     pub per_kwh: f64,
 }
 
@@ -90,14 +92,20 @@ impl InvoiceRates for Kept {
 }
 
 /// The price per kWh a session's charging was billed at: its charging fee by the kWh (the one that billed the most
-/// kWh, when there are more), none when it was billed by the minute or gives no rate.
+/// kWh, when there are more), none when it was billed by the minute or gives no rate. With the tax where the invoice's
+/// PDF gave it (the rate times its total over its subtotal), as its cost is.
 pub fn rate_of(s: &Session) -> Option<f64> {
-    s.fees
+    let rate = s
+        .fees
         .iter()
         .filter(|f| f.kind == "charging" && f.unit.as_deref() == Some("kwh"))
         .filter_map(|f| Some((f.rate.filter(|r| r.is_finite() && *r > 0.0)?, f.usage.unwrap_or(0.0))))
         .max_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(rate, _)| rate)
+        .map(|(rate, _)| rate)?;
+    Some(match (s.taxed_ok(), s.total) {
+        (Some(t), Some(sub)) if sub > 0.0 && t.total.is_finite() => rate * t.total / sub,
+        _ => rate,
+    })
 }
 
 /// A price per kWh as kept (5 decimals, as a typed price).
@@ -276,17 +284,61 @@ const PENDING: &str = "audit";
 /// The most entries kept for the audit log (the oldest go first).
 const MAX_PENDING: usize = 500;
 
+/// The reader version ([`crate::invoices::PDF_READ`]) the charges kept at an invoice price were last priced again for.
+const TAXED_COSTS: &str = "taxed-costs";
+
+fn engine_err(x: crate::query::QueryError) -> crate::Error {
+    match x {
+        crate::query::QueryError::Engine(x) => x,
+        crate::query::QueryError::Db(x) => crate::Error::Db(x),
+        other => crate::Error::Other(other.to_string()),
+    }
+}
+
+/// Once per version of the PDF reader, when every kept PDF has been read with it: the ended charges whose kept cost is
+/// a place's invoice price ([`crate::query::places::reprice_invoice_priced`]) priced again at the invoice prices as
+/// they are now, tax included. Charges priced at an invoice price before a server read the tax of its invoices kept
+/// that price before tax (a kept cost stays put when a place's prices change); this gives them the tax once, with
+/// nothing for anyone to do. Crash-safe: the version is noted only when every place is done, and a charge priced again
+/// already is left as it is the next time. Answers how many charges changed.
+fn reprice_kept_once(e: &Engine) -> Result<u64> {
+    let version = crate::invoices::PDF_READ;
+    let done: u32 = records::get(&e.inner.db, NS, TAXED_COSTS)?.unwrap_or(0);
+    if done >= version {
+        return Ok(0);
+    }
+    // (a stop in the middle of reading the PDFs leaves this for the run after the rest are read)
+    if e.invoice_sessions()?.values().any(|s| s.pdf && s.pdf_read < version) {
+        return Ok(0);
+    }
+    let cars = crate::query::all_cars(e).map_err(engine_err)?;
+    let mut n = 0;
+    for p in e.places().all() {
+        n += crate::query::places::reprice_invoice_priced(e, &cars, p.id).map_err(engine_err)?;
+    }
+    records::put(&e.inner.db, NS, TAXED_COSTS, &version)?;
+    Ok(n)
+}
+
 /// Works every place's invoice prices out again from the invoices kept ([`Kept`]) and keeps an audit entry for each
-/// place that changed. One run at a time.
+/// place that changed, then (once per reader version) prices again the charges kept at an invoice price before its
+/// tax was known ([`reprice_kept_once`]). One run at a time.
 pub fn run(e: &Engine) -> Result<()> {
     // a change from here on asks for another run
     e.inner.invoice_prices_queued.store(false, Ordering::SeqCst);
     let _one = lock(&e.inner.invoice_prices_run);
-    let up = update(e, &Kept).map_err(|x| match x {
-        crate::query::QueryError::Engine(x) => x,
-        crate::query::QueryError::Db(x) => crate::Error::Db(x),
-        other => crate::Error::Other(other.to_string()),
-    })?;
+    // first the kept invoice PDFs not read yet (an update that reads them better): their tax, in the costs and prices
+    match e.invoice_read_pdfs() {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("invoices: read the tax of {n} invoice PDF(s)"),
+        Err(err) => tracing::warn!("invoices: reading the kept PDFs: {err}"),
+    }
+    let up = update(e, &Kept).map_err(engine_err)?;
+    match reprice_kept_once(e) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("invoice prices: {n} charge(s) kept at an invoice price before its tax priced again"),
+        Err(err) => tracing::warn!("invoice prices: pricing again the charges kept at an invoice price: {err}"),
+    }
     if up.changes.is_empty() {
         return Ok(());
     }
@@ -359,6 +411,22 @@ mod tests {
         assert_eq!(p[0].price.currency, "EUR");
         assert_eq!(p[0].invoice.as_ref().unwrap().sessions, 4);
         assert!(derive(&[], "EUR").is_empty());
+    }
+
+    #[test]
+    fn the_rate_is_with_the_tax_the_invoice_gave() {
+        let mut s: Session = serde_json::from_value(serde_json::json!({
+            "key": "tesla-1", "source": "tesla", "account": "ta1", "start_ms": 1, "end_ms": 2,
+            "first_seen_ms": 0, "updated_ms": 0, "total": 10.0, "currency": "USD",
+            "fees": [{ "kind": "charging", "amount": 10.0, "rate": 0.4, "usage": 25.0, "unit": "kwh" }],
+        }))
+        .unwrap();
+        assert_eq!(rate_of(&s), Some(0.4));
+        s.taxed = Some(crate::invoices::Taxed { subtotal: 10.0, tax: 0.5, total: 10.5 });
+        assert_eq!(rate_of(&s).map(round5), Some(0.42));
+        // amounts that are not the history's subtotal are left out
+        s.taxed = Some(crate::invoices::Taxed { subtotal: 12.0, tax: 0.5, total: 12.5 });
+        assert_eq!(rate_of(&s), Some(0.4));
     }
 
     #[test]

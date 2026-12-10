@@ -58,6 +58,8 @@ struct Counts {
     /// missing then).
     unmatched_car: u64,
     pdfs: u64,
+    /// PDFs whose tax was read (the cost is with it).
+    pdfs_taxed: u64,
     waiting: u64,
 }
 
@@ -71,6 +73,7 @@ fn counts(e: &Engine, source: &str) -> Counts {
         hidden: n(&|l| l.charge.is_some() && l.hidden),
         unmatched_car: n(&|l| l.charge.is_none() && l.session.car.is_some()),
         pdfs: n(&|l| l.session.pdf),
+        pdfs_taxed: n(&|l| l.session.pdf && l.session.taxed_ok().is_some()),
         waiting: n(&|l| !l.session.pdf && l.session.invoice_id.is_some()),
     }
 }
@@ -120,6 +123,7 @@ pub fn tesla_block(e: &Engine, svc: &TeslaService, enabled: bool) -> Value {
         "unmatched_with_car": n.unmatched_car,
         "matched_hidden": n.hidden,
         "pdfs": n.pdfs,
+        "pdfs_taxed": n.pdfs_taxed,
         "pdfs_waiting": n.waiting,
         "backfill": backfill,
         "last_check_ms": last_check,
@@ -177,6 +181,7 @@ pub fn teslafi_block(e: &Engine, svc: &TeslafiService, enabled: bool) -> Value {
         "unmatched_with_car": n.unmatched_car,
         "matched_hidden": n.hidden,
         "pdfs": 0,
+        "pdfs_taxed": 0,
         "pdfs_waiting": 0,
         "backfill": backfill,
         "last_check_ms": last_check,
@@ -202,7 +207,11 @@ fn item(l: &Listed, every_car: bool) -> Value {
         "country_code": s.country_code,
         "start_ms": s.start_ms,
         "end_ms": s.end_ms,
-        "total": s.total,
+        // what was billed: with the tax where the PDF gave it, else the charging history's total (before tax)
+        "total": s.billed_total(),
+        "before_tax": s.total,
+        "tax": s.taxed_ok().map(|t| t.tax),
+        "tax_note": engine::invoices::tax_unread(s).map(engine::records::TaxUnread::word),
         "currency": s.currency,
         "kwh_billed": s.kwh_billed,
         "minutes_billed": s.minutes_billed,
@@ -248,7 +257,7 @@ async fn list(State(app): State<AppState>, Admin(v): Admin, p: Params) -> ApiRes
     let (all, p) = app.blocking(move |_| Ok((chosen(&e, &p, &v)?, p))).await?;
     let mut money: BTreeMap<String, f64> = BTreeMap::new();
     for l in &all {
-        if let (Some(t), Some(c)) = (l.session.total, &l.session.currency) {
+        if let (Some(t), Some(c)) = (l.session.billed_total(), &l.session.currency) {
             *money.entry(c.clone()).or_default() += t;
         }
     }
@@ -415,6 +424,8 @@ mod tests {
             updated_ms: 0,
             pdf: false,
             pdf_bytes: 0,
+            pdf_read: 0,
+            taxed: None,
         };
         assert_eq!(file_name(&s), "1970-01-01_Made-up-Town-1_tesla-123");
     }

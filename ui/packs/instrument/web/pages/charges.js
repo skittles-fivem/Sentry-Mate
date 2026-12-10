@@ -31,7 +31,7 @@ const PRICE_CLS = { btn: 'btn', primary: 'btn--primary', ghost: 'btn--ghost', in
 import { rpx } from '../core/display.js';
 import { srcTitle, sourceOptions, filterWord } from '../core/source.js';
 import { soldParts, soldToggle } from '../core/carswitch.js';
-import { costSourceLabel } from '../shared/invoices.js';
+import { costSourceLabel, taxNoteWords } from '../shared/invoices.js';
 import { seed, turned } from './provisional.js';
 
 export const id = 'charges';
@@ -336,9 +336,11 @@ export async function mount(ctx) {
     const why = c.cost ? from || `Cost: ${COST_SOURCE[c.cost.source] || c.cost.source}` : c.place ? 'No price: the place has no price' : 'No price: not a saved place';
     const ppk = c.cost && c.price_per_kwh?.value != null
       ? `${format({ amount: c.price_per_kwh.value, currency: c.cost.currency }, 'price_energy')}` : '';
-    const BASIS = { grid: ', per kWh of grid energy', billed: ', the invoice’s rate per kWh billed', billed_total: ', worked out: the invoice total over the kWh billed', pack: ', per kWh added' };
+    const BASIS = { grid: ', per kWh of grid energy', billed: ', the invoice’s rate per kWh billed', billed_with_tax: ', the invoice’s rate per kWh billed, tax included', billed_total: ', worked out: the invoice total over the kWh billed', pack: ', per kWh added' };
     const basis = c.price_per_kwh?.value != null ? BASIS[c.price_per_kwh.basis] || BASIS.pack : '';
-    return h('span', { class: 'cell-text cell-num', title: why + basis, cover: 'inv.charges.cost-source' },
+    // an invoice's cost with its tax, or before tax (its PDF not read)
+    const tax = c.cost?.tax != null ? '; tax included' : c.cost?.tax_note ? `; before tax (${taxNoteWords(c.cost.tax_note)})` : '';
+    return h('span', { class: 'cell-text cell-num', title: why + basis + tax, cover: 'inv.charges.cost-source' },
       isAdmin() ? h('a', { class: ['main', 'cost-link', !c.cost && 'is-missing'], href: edit, title: c.cost ? `${from ? `${from}. ` : ''}Change the cost of this charge` : 'Set a cost for this charge', 'aria-label': c.cost ? `${txt}, change the cost` : 'No price, set a cost' }, txt, icon('settings', 'ico--sm cost-pen'))
         : h('span', { class: ['main', !c.cost && 'faint'] }, txt),
       ppk ? h('span', { class: 'sub' }, ppk) : null);

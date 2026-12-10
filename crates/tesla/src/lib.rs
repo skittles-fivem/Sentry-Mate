@@ -13,6 +13,7 @@ pub mod auth;
 pub mod convert;
 pub mod hosts;
 pub mod http;
+pub mod invoice_pdf;
 pub mod invoices;
 pub mod poller;
 pub mod pull;
