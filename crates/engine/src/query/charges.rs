@@ -263,11 +263,12 @@ fn fallback_named(
 
 /// Gives a charge view with no place and no address the name [`fallback_name`] finds.
 fn name_unnamed(e: &Engine, c: &Car, ch: &Charge, x: &Ctx, v: &mut ChargeView) -> QResult<()> {
-    if v.place.is_none() && v.address.short.is_none() {
-        if let Some((name, from)) = fallback_named(e, c.id, ch, &x.towns)? {
-            v.address.short = Some(name);
-            v.name_from = from;
-        }
+    if v.place.is_none()
+        && v.address.short.is_none()
+        && let Some((name, from)) = fallback_named(e, c.id, ch, &x.towns)?
+    {
+        v.address.short = Some(name);
+        v.name_from = from;
     }
     Ok(())
 }
