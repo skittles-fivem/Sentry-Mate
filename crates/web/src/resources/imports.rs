@@ -2723,19 +2723,22 @@ fn repair_round(app: &AppState, all: &Imports, e: &Engine) -> ApiResult<Option<e
     // with a car to correct, it begins once no TeslaFi or TeslaMate import runs (one that starts later waits for the
     // pass: it looks at the flag under the same lock); without one, the pass only notes itself done, beside any import
     let needed = e.teslafi_utc_needed().map_err(ApiError::server)?;
-    while needed {
-        if e.is_stopping() {
-            return Ok(None);
-        }
-        {
-            let st = all.lock();
-            let busy = st.live.keys().chain(st.discarded.iter()).any(|id| st.jobs.get(id).is_none_or(|j| !j.is_can()));
-            if !busy {
-                all.repairing.store(true, Ordering::SeqCst);
-                break;
+    if needed {
+        loop {
+            if e.is_stopping() {
+                return Ok(None);
             }
+            {
+                let st = all.lock();
+                let busy =
+                    st.live.keys().chain(st.discarded.iter()).any(|id| st.jobs.get(id).is_none_or(|j| !j.is_can()));
+                if !busy {
+                    all.repairing.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
     }
     struct Clear<'a>(&'a AtomicBool);
     impl Drop for Clear<'_> {
