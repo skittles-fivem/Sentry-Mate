@@ -307,8 +307,14 @@ fn reprice_kept_once(e: &Engine) -> Result<u64> {
     if done >= version {
         return Ok(0);
     }
+    let sessions = e.invoice_sessions()?;
+    // (a server with no invoices has nothing priced from one: nothing to do, and nothing written, so a server no one
+    // set up stays empty)
+    if sessions.is_empty() {
+        return Ok(0);
+    }
     // (a stop in the middle of reading the PDFs leaves this for the run after the rest are read)
-    if e.invoice_sessions()?.values().any(|s| s.pdf && s.pdf_read < version) {
+    if sessions.values().any(|s| s.pdf && s.pdf_read < version) {
         return Ok(0);
     }
     let cars = crate::query::all_cars(e).map_err(engine_err)?;

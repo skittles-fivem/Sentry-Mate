@@ -178,15 +178,17 @@ fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     hay[from..].windows(needle.len()).position(|w| w == needle).map(|p| p + from)
 }
 
+/// A search kept while still ahead: where it was searched from, and what it found there (if anything).
+type Ahead = Option<(usize, Option<usize>)>;
+
 /// Every `N G obj ... endobj` of the file, by number (a later one of a number wins, as an update would).
 fn objects(b: &[u8]) -> HashMap<u32, Obj<'_>> {
     let mut out = HashMap::new();
     let mut at = 0;
     // The next `endobj` and `stream` at or after a place, kept while still ahead: each part of the file is searched
     // once, however many `obj` come before one `endobj` (the whole file read in one pass).
-    let (mut next_end, mut next_stream): (Option<(usize, Option<usize>)>, Option<(usize, Option<usize>)>) =
-        (None, None);
-    let next = |cache: &mut Option<(usize, Option<usize>)>, word: &[u8], from: usize| -> Option<usize> {
+    let (mut next_end, mut next_stream): (Ahead, Ahead) = (None, None);
+    let next = |cache: &mut Ahead, word: &[u8], from: usize| -> Option<usize> {
         match *cache {
             // (searched from at or before `from`, and what it found, if anything, is not behind it)
             Some((searched, found)) if searched <= from && found.is_none_or(|f| f >= from) => found,
