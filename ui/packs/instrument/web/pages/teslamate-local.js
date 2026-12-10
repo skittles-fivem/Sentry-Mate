@@ -19,9 +19,9 @@
 // Two ways to show it: the whole section (the page's "All settings" for an admin of some cars, and the read-only page
 // of a non-admin), or one connection's page (`part`: 'mqtt' or 'database', ?conn=teslamate_mqtt or teslamate_db,
 // pages/conn-detail.js): then `parts` holds its status, its settings (Pause and Remove in a row of actions, the form of
-// the part opened, the other part's form folded under it), its cars and what came in (in Activity), `fix(row)` the
-// button that goes with the connection's trouble, and `remove()` the Remove button's own confirm, for the row of the list
-// of connections. Both pages hold both forms; each leads with its own.
+// the part opened, the other part's form folded under it), its cars and what came in (in Activity), and `fix(row)` the
+// button that goes with the connection's trouble. Remove is only there (a list of connections has none). Both pages hold
+// both forms; each leads with its own.
 //
 // API: GET/PUT/PATCH/DELETE integrations/teslamate, POST integrations/teslamate/test, PUT integrations/teslamate/cars,
 // POST integrations/teslamate/pull ("Pull now": the database catch-up run now, pull-now.js).
@@ -49,9 +49,10 @@ const PART_NAME = { mqtt: 'MQTT', database: 'database' };
 /**
  * The Local TeslaMate section. Returns { el, load() } (load reads and paints; the page awaits it before ready()).
  * With `part` ('mqtt' or 'database'): one connection's page, { parts: { status, settings, cars, activity },
- * load(), fix(row), focus(name), remove() } (remove(), once loaded: true once removed).
+ * load(), fix(row), focus(name) }. `onRemoved` is called after a Remove (the page stays, showing the steps to add it
+ * again; the lists of connections are read again by it).
  */
-export function teslamateSection(ctx, { cars = [], part: scope = null } = {}) {
+export function teslamateSection(ctx, { cars = [], part: scope = null, onRemoved = null } = {}) {
   const admin = ctx.admin;
   // an admin of some cars only reads, and matches their own cars (the server answers 403 to the rest)
   const every = admin && ctx.me?.cars === 'all';
@@ -214,18 +215,19 @@ export function teslamateSection(ctx, { cars = [], part: scope = null } = {}) {
       await after(r, t.paused ? 'Local TeslaMate resumed.' : 'Local TeslaMate paused.');
     } }, icon(t.paused ? 'live' : 'moon', 'ico--sm'), t.paused ? 'Resume' : 'Pause');
   }
-  // Remove: the one confirm (the password asked, saying the history stays), from the button in the row of actions or
-  // from the row of the list of connections (remove(), the page not opened); true once it is removed. Both connections
-  // go: one TeslaMate is one setting.
+  // Remove, in the row of actions (the only Remove: a list of connections has none): the password asked, saying the
+  // history stays; once removed, the page shows the steps to add it again, and onRemoved has the lists of connections
+  // read again (its rows stay, as not set up). Both connections go: one TeslaMate is one setting.
   async function remove() {
-    // null: nothing to remove here (not read, or already removed): no dialog was opened
-    if (!every || !t?.enabled) return null;
+    if (!every || !t?.enabled) return;
     const r = await askPassword(ctx, {
       title: 'Remove the local TeslaMate?', danger: true, submit: 'Remove',
       intro: h('p', { class: 'note' }, 'Reading stops at once, for MQTT and the database catch-up both, and the sealed settings, passwords included, are deleted. The history already stored from it stays, marked as data from local TeslaMate.'),
       run: guarded((cred) => ctx.api.send('DELETE', TM_BASE, withPw(cred))),
     });
-    return after(r, 'Local TeslaMate removed. Its history stays.');
+    const done = await after(r, 'Local TeslaMate removed. Its history stays.');
+    if (done) onRemoved?.();
+    return done;
   }
   function removeButton() {
     return h('button', { class: 'btn btn--sm btn--danger ta-remove', type: 'button', onclick: () => remove() }, icon('x', 'ico--sm'), 'Remove');
@@ -410,5 +412,5 @@ export function teslamateSection(ctx, { cars = [], part: scope = null } = {}) {
       h('p', { class: 'setting-note' }, `A TeslaMate car is read only once it is matched to a car here${every ? ' or to a new car' : ''}. A suggestion has the same VIN prefix as a car here; it is not saved until you press Save matches (local TeslaMate is read without whole VINs, so its cars are never matched automatically).`));
   }
 
-  return parts ? { parts, load, fix, focus, remove, titles: { activity: 'Messages today and the last catch-up' } } : { el, load };
+  return parts ? { parts, load, fix, focus, titles: { activity: 'Messages today and the last catch-up' } } : { el, load };
 }

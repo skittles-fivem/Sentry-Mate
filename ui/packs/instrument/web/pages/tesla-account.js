@@ -149,11 +149,10 @@ const limitedNote = (until, tz, cls = 'setting-note') => h('p', { class: [cls, '
  * Returns { el, load() } (load reads everything and paints; the page awaits it before ready()).
  */
 // With `account` (an id): that account's own page (?conn=tesla:<id>, pages/conn-detail.js), { parts: { status, settings,
-// cars, shared, activity }, load(), fix(row), remove() }: what its status card does not say already, Replace
+// cars, shared, activity }, load(), fix(row) }: what its status card does not say already, Replace
 // token, Pause and Remove in its row of actions, its name in a form of its own (Save asks the password), when its
 // position is asked for; its cars; folded away, what is set for every Tesla account (how often Tesla is asked, the hosts,
-// the invoices); and its facts (region, requests today, hosts) in Activity. remove() (once loaded) asks the same confirm
-// as its Remove button, for the row of the list of connections: true once removed. The whole section (`el`) is for an admin of some cars and a non-admin
+// the invoices); and its facts (region, requests today, hosts) in Activity. The whole section (`el`) is for an admin of some cars and a non-admin
 // only, so it has no control that changes an account. With `add`: the page to add one (?add=tesla),
 // `onAdded(id)` once one is added. `onGone` is called after a Remove.
 export function teslaSection(ctx, { cars = [], account: scope = null, add = false, onAdded = null, onGone = null } = {}) {
@@ -517,8 +516,8 @@ export function teslaSection(ctx, { cars = [], account: scope = null, add = fals
       const f = field({ label: 'New refresh token', name: 'refresh_token', path: 'refresh_token', type: 'textarea', required: true, hint: 'Checked with Tesla before it replaces the old one.', attrs: { spellcheck: 'false', autocomplete: 'off', rows: '3' } });
       return patch(`New token for ${a.label}`, 'For an account Tesla stopped taking (sign in again), or a token you renewed elsewhere. The old token is deleted.', 'Check with Tesla and replace', (v) => ({ refresh_token: v.refresh_token.trim() }), [f], 'Token replaced and checked with Tesla.')();
     } }, icon('lock', 'ico--sm'), 'Replace token');
-    // Remove: the one confirm (the password asked, saying the history stays), from the button in the row of actions or
-    // from the row of the list of connections (remove(), the page not opened); true once it is removed
+    // Remove, in the row of actions (the only Remove: a list of connections has none): the password asked, saying the
+    // history stays; once removed, onGone (the page goes back to the Overview)
     const removeIt = async () => {
       const r = await askPassword(ctx, {
         title: `Remove ${a.label}?`, danger: true, submit: 'Remove the account',
@@ -534,7 +533,7 @@ export function teslaSection(ctx, { cars = [], account: scope = null, add = fals
     const locSeg = h('div', { class: 'seg', role: 'group', 'aria-label': `When ${a.label}'s car positions are asked for` },
       LOCATION.map(([v, l, why]) => h('button', { class: 'seg-btn', type: 'button', title: why, 'aria-pressed': String(a.location === v),
         onclick: () => (a.location === v ? null : patch(`Position: ${l.toLowerCase()}?`, why, 'Save', () => ({ location: v }), [], 'When the position is asked for: saved.')()) }, l)));
-    return { pauseBtn, tokenBtn, removeBtn, removeIt, locSeg };
+    return { pauseBtn, tokenBtn, removeBtn, locSeg };
   }
 
   /* ---------- an account's cars: match each one, and what the server does for it now */
@@ -620,13 +619,7 @@ export function teslaSection(ctx, { cars = [], account: scope = null, add = fals
       h('p', { class: 'setting-note' }, `A car is read only once it is matched to a car here${every ? ' or to a new car' : ''}. A new vehicle whose whole VIN is that of exactly one car here (known from an import of its history, or from a Tesla or TeslaFi car already matched to it), a car no other Tesla vehicle is matched to or left out, is matched automatically by VIN and read at once. A suggestion only has the same VIN prefix as a car here; it is not saved until you press Save matches.`));
   }
 
-  // Remove from the list of connections (only an admin who sees every car: the server answers 403 to another)
-  const remove = async () => {
-    const a = every && scope ? accounts.find((x) => x.id === scope) : null;
-    // null: nothing to remove here (not read, or already removed): no dialog was opened
-    return a ? controls(a).removeIt() : null;
-  };
-  return parts ? { parts, load, fix, remove, gone: () => gone, titles: { shared: 'For every Tesla account: how often Tesla is asked, the hosts, the invoices', activity: 'Its requests today' } } : { el, load };
+  return parts ? { parts, load, fix, gone: () => gone, titles: { shared: 'For every Tesla account: how often Tesla is asked, the hosts, the invoices', activity: 'Its requests today' } } : { el, load };
 }
 
 /** Status rows for Data health: what the server does for one car (null when no Tesla vehicle reads it). */

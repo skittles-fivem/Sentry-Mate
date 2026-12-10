@@ -118,11 +118,10 @@ const zoneOk = (z) => !z || !ZONES.length || ZONES.includes(z) || z === 'UTC';
 /**
  * The TeslaFi section. Returns { el, load() } (load reads and paints; the page awaits it before ready()).
  * With `account` (an id): that account's own page (?conn=teslafi:<id>, pages/conn-detail.js), { parts: { status,
- * settings, cars, shared, activity }, load(), fix(row), remove() }: what its status card does not say already,
+ * settings, cars, shared, activity }, load(), fix(row) }: what its status card does not say already,
  * Replace token, Pause, Re-date and Remove in its row of actions, its name and zone in a form of their own (Save asks
  * the password); its car; folded away, what is set for every TeslaFi account (the pace, the host, the invoices); and its
- * facts (requests today, last good answer) in Activity. remove() (once loaded) asks the same confirm as its Remove
- * button, for the row of the list of connections: true once removed. The whole section (`el`) is for an admin of some cars and a
+ * facts (requests today, last good answer) in Activity. The whole section (`el`) is for an admin of some cars and a
  * non-admin only, so it has no control that changes an account. `gone` when the account is not there (removed); `onGone`
  * is called after a Remove. With `add`: the page to add a token (?add=teslafi), `onAdded(id)` once one is added.
  */
@@ -464,8 +463,8 @@ export function teslafiSection(ctx, { cars = [], account: scope = null, add = fa
         return `Dated again: ${num(sum('samples'))} samples, ${num(sum('drives'))} drives and ${num(sum('charges'))} charges. What was built from them is being built again.${failed}`;
       });
     } }, icon('clock', 'ico--sm'), 'Re-date stored data');
-    // Remove: the one confirm (the password asked, saying the history stays), from the button in the row of actions or
-    // from the row of the list of connections (remove(), the page not opened); true once it is removed
+    // Remove, in the row of actions (the only Remove: a list of connections has none): the password asked, saying the
+    // history stays; once removed, onGone (the page goes back to the Overview)
     const removeIt = async () => {
       const r = await askPassword(ctx, {
         title: `Remove ${a.label}?`, danger: true, submit: 'Remove',
@@ -477,7 +476,7 @@ export function teslafiSection(ctx, { cars = [], account: scope = null, add = fa
       return done;
     };
     const removeBtn = h('button', { class: 'btn btn--sm btn--danger ta-remove', type: 'button', onclick: () => removeIt() }, icon('x', 'ico--sm'), 'Remove');
-    return { pauseBtn, tokenBtn, redateBtn, removeBtn, removeIt };
+    return { pauseBtn, tokenBtn, redateBtn, removeBtn };
   }
 
   function carsTable(a) {
@@ -537,11 +536,5 @@ export function teslafiSection(ctx, { cars = [], account: scope = null, add = fa
       h('p', { class: 'setting-note' }, `TeslaFi's data goes to a car only once it is matched to a car here${every ? ' or to a new car' : ''}. A car whose whole VIN is that of exactly one car here (known from an import of its history, or from a Tesla or TeslaFi car already matched to it), a car no other TeslaFi car is matched to or left out, is matched automatically by VIN and read at once. A suggestion only has the same VIN prefix as a car here; it is not saved until you press Save matches. Any other new car on the TeslaFi account is added here unmatched, and its polls never go to the car matched before.`));
   }
 
-  // Remove from the list of connections (only an admin who sees every car: the server answers 403 to another)
-  const remove = async () => {
-    const a = every && scope ? accounts.find((x) => x.id === scope) : null;
-    // null: nothing to remove here (not read, or already removed): no dialog was opened
-    return a ? controls(a).removeIt() : null;
-  };
-  return parts ? { parts, load, fix, remove, gone: () => gone, titles: { shared: 'For every TeslaFi account: how often it is asked, the host, the invoices', activity: 'Its requests today' } } : { el, load };
+  return parts ? { parts, load, fix, gone: () => gone, titles: { shared: 'For every TeslaFi account: how often it is asked, the host, the invoices', activity: 'Its requests today' } } : { el, load };
 }

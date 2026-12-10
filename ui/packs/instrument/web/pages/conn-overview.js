@@ -5,9 +5,8 @@
 //
 // Admins only (the API answers 403 to anyone else). Follows `connections` events (live events, polling every
 // 10 s only while the live stream is down); every text is changed in place, so the rows never go away and come
-// back, and the times ("12 s ago", "in 30 s") tick each second. For an admin who sees every car, a row of what can be
-// removed (an account, a Wall Connector, the local TeslaMate) has Remove beside it (the page's removeButton): an old
-// server goes without its page being opened.
+// back, and the times ("12 s ago", "in 30 s") tick each second. A row has no Remove: a connection is removed on its own
+// page (opened from its row), in its row of actions.
 //
 // API: GET integrations/overview (at the start and after a reconnect), then `connections` events.
 
@@ -171,8 +170,7 @@ export function todayCount(c, midnightMs) {
   return { count: hourly.reduce((n, x) => n + (x.hour_ms + HOUR > midnightMs ? (x.count || 0) : 0), 0), utc: false };
 }
 
-// `removeButton(c)`: the row's Remove button (null where it has none); it goes beside the row's link, never inside it
-function connRow(onLink, onOpen, opens, removeButton = null) {
+function connRow(onLink, onOpen, opens) {
   let c = null;
   const st = h('div', { class: 'co-c co-st' });
   const lt = light('off'), word = h('span', { class: 'co-word' }), reason = h('span', { class: 'co-s co-reason' });
@@ -210,21 +208,9 @@ function connRow(onLink, onOpen, opens, removeButton = null) {
   };
   const viewHref = () => (can() ? buildUrl('settings-integrations', { query: { conn: c.id } }) : c?.link || '#');
   const el = h('a', { class: 'co-row', href: '#', onclick: open }, st, name, contact.el, today.el, ok.el, up.el, spc);
-  // the row as listed: its link, and its Remove beside it (made again only when its label or removability changes)
-  const acts = h('div', { class: 'co-acts' });
-  const item = h('div', { class: 'co-item' }, el, acts);
-  let actsKey = null;
-  function paintActs() {
-    const b = removeButton ? removeButton(c) : null;
-    const key = b ? `${c.id}|${c.label}` : '';
-    if (key === actsKey) return;
-    actsKey = key;
-    replace(acts, b);
-  }
 
   function paint(next, day = null) {
     c = next;
-    paintActs();
     setAttr(el, 'href', viewHref());
     if (can()) setAttr(el, 'title', 'Open to see what comes in on it, live');
     else el.removeAttribute('title');
@@ -289,7 +275,7 @@ function connRow(onLink, onOpen, opens, removeButton = null) {
     err.classList.toggle('is-none', !c.last_error);
     setAttr(err, 'title', c.last_error ? `${at(c.last_error.at_ms)} ${zone()} (${c.last_error.code})` : '');
   }
-  return { el: item, link: el, paint, tick };
+  return { el, paint, tick };
 }
 
 /* ---------------------------------------------------------------------- one problem */
@@ -331,9 +317,7 @@ function probRow(connOf, onLink) {
  * row); other links navigate. Returns { el, load() (the first read, before the page is ready), start() }.
  */
 // `onData(d)`: each overview read or event, as it comes (the page keeps its list of connections by it)
-// `removeButton(c)`: a row's Remove button, or null for a row that has none (none given: no row has one, and the table
-// keeps no room for it); the page gives it only to an admin who sees every car, the only one the server lets remove
-export function connectionsOverview(ctx, { onLocal, onOpen = null, opens = null, onData = null, removeButton = null }) {
+export function connectionsOverview(ctx, { onLocal, onOpen = null, opens = null, onData = null }) {
   let data = null, readAt = null, failedAt = null, failErr = null;
   const now = () => ctx.api.now();
 
@@ -369,9 +353,8 @@ export function connectionsOverview(ctx, { onLocal, onOpen = null, opens = null,
   const el = h('div', { class: 'co-wrap' },
     panel({ title: 'Connections', icon: 'pulse', cls: 'co-panel', side: fresh },
       totalsEl,
-      h('p', { class: 'note co-note' }, 'Every connection the server keeps. Idle means quiet as expected (the car asleep or parked), not broken. Open a row to see what comes in on it, live, with a link to its settings. It changes here as it changes on the server.',
-        removeButton ? ' Remove on a row takes an old connection away (your password is asked; the history it stored stays).' : ''),
-      h('div', { class: ['co-table', removeButton && 'co-table--acts'] }, head, list)),
+      h('p', { class: 'note co-note' }, 'Every connection the server keeps. Idle means quiet as expected (the car asleep or parked), not broken. Open a row to see what comes in on it, live, with a link to its settings. It changes here as it changes on the server.'),
+      h('div', { class: 'co-table' }, head, list)),
     panel({ title: 'Problems in the last 7 days', icon: 'warn', cls: 'co-prob-panel', side: probCount, cover: 'conn.overview.problems' },
       probBox.el, probEmpty,
       note('A problem begins when a connection goes to Problem and ends when it leaves it. Times on this computer’s clock.')));
@@ -384,7 +367,7 @@ export function connectionsOverview(ctx, { onLocal, onOpen = null, opens = null,
     // the same connections in the same order: change the rows in place; else build the list again
     const ids = conns.map((c) => c.id);
     if (ids.join('\n') !== [...rows.keys()].join('\n')) {
-      const next = new Map(ids.map((id) => [id, rows.get(id) || connRow(onLink, onOpen, opens, removeButton)]));
+      const next = new Map(ids.map((id) => [id, rows.get(id) || connRow(onLink, onOpen, opens)]));
       rows.clear(); for (const [k, v] of next) rows.set(k, v);
       replace(list, [...rows.values()].map((r) => r.el));
     }
@@ -445,7 +428,7 @@ export function connectionsOverview(ctx, { onLocal, onOpen = null, opens = null,
     load();
     ctx.every(1000, tick);
   }
-  // read again now (a connection was removed from a row): its row goes at once, not at the next event or poll
+  // read again now (a connection was removed on its own page): its row goes at once, not at the next event or poll
   async function refresh() {
     try {
       const d = await ctx.api.get(PATH, null, { fresh: true });

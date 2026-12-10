@@ -79,11 +79,10 @@ function carsField(cars, selected = []) {
 /**
  * The Wall Connector section. Returns { el, load() } (load reads and paints; the page awaits it before ready()).
  * With `id`: that connector's own page (?conn=wall_connector:<id>, pages/conn-detail.js), { parts: { status, settings,
- * shared, activity }, load(), fix(row), remove() }: its state and readings now; Pause, Open report and Remove
+ * shared, activity }, load(), fix(row) }: its state and readings now; Pause, Open report and Remove
  * in its row of actions; its name, address, cars and place in a form of their own with Test (the address typed) and
  * Save (the password asked); how every connector is read, folded away; its lifetime counters with what came in.
- * remove() (once loaded) asks the same confirm as its Remove button, for the row of the list of connections: true once
- * removed. The whole section (`el`) is for an admin
+ * The whole section (`el`) is for an admin
  * of some cars and a non-admin only, so it has no control that changes a connector. With `add`: the page to add one
  * (?add=wall_connector), `onAdded(id)` once one is added. `onGone` is called after a Remove.
  */
@@ -348,8 +347,8 @@ export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = f
     const pauseBtn = h('button', { class: 'btn btn--sm', type: 'button', onclick: patch(c.paused ? `Resume ${c.name}?` : `Pause ${c.name}?`,
       c.paused ? 'It is read again from now on.' : 'Nothing is asked of it until you resume it. The sessions already stored stay.',
       c.paused ? 'Resume' : 'Pause', () => ({ paused: !c.paused }), [], c.paused ? `${c.name} resumed.` : `${c.name} paused.`) }, icon(c.paused ? 'live' : 'moon', 'ico--sm'), c.paused ? 'Resume' : 'Pause');
-    // Remove: the one confirm (the password asked, saying the charges stay), from the button in the row of actions or
-    // from the row of the list of connections (remove(), the page not opened); true once it is removed
+    // Remove, in the row of actions (the only Remove: a list of connections has none): the password asked, saying the
+    // charges stay; once removed, onGone (the page goes back to the Overview)
     const removeIt = async () => {
       const r = await askPassword(ctx, {
         title: `Remove ${c.name}?`, danger: true, submit: 'Remove',
@@ -361,7 +360,7 @@ export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = f
       return done;
     };
     const removeBtn = h('button', { class: 'btn btn--sm btn--danger ta-remove', type: 'button', onclick: () => removeIt() }, icon('x', 'ico--sm'), 'Remove');
-    return { pauseBtn, removeBtn, removeIt };
+    return { pauseBtn, removeBtn };
   }
 
   // the lifetime counters, as the connector counts them
@@ -417,11 +416,5 @@ export function wallConnectorSection(ctx, { cars = [], id: scope = null, add = f
     ];
   }
 
-  // Remove from the list of connections (only an admin who sees every car: the server answers 403 to another)
-  const remove = async () => {
-    const c = every && scope ? (ov?.items || []).find((x) => x.id === scope) : null;
-    // null: nothing to remove here (not read, or already removed): no dialog was opened
-    return c ? controls(c).removeIt() : null;
-  };
-  return parts ? { parts, load, fix, remove, gone: () => gone, titles: { shared: 'For every Wall Connector: how it is read', activity: 'Lifetime' } } : { el, load };
+  return parts ? { parts, load, fix, gone: () => gone, titles: { shared: 'For every Wall Connector: how it is read', activity: 'Lifetime' } } : { el, load };
 }
