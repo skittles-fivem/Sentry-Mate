@@ -208,6 +208,65 @@ fn local_times_go_to_utc_through_dst() {
     assert!(teslafi::import(csv.as_bytes(), &mut s, &bad).is_err());
 }
 
+/// A made-up zone lookup: a box in the US Midwest is Chicago's zone, anywhere else nothing.
+fn midwest(lat: f64, lon: f64) -> Option<&'static str> {
+    ((36.0..43.0).contains(&lat) && (-91.0..-87.0).contains(&lon)).then_some("America/Chicago")
+}
+
+/// The owner's case: a car with no zone of its own (a new one, or one with no position yet) on a server whose default
+/// zone is still UTC. TeslaFi's wall times are Central (CDT, 5 h behind UTC in September); read as UTC every charge
+/// was stored 5 h early and no Supercharger invoice (made when the cable came out) found it. Read in the zone of the
+/// car's first position they land right; the car's own zone and the owner's setting still win, and rows with no
+/// position the lookup knows keep the default.
+#[test]
+fn a_car_with_no_zone_is_read_where_its_rows_were_not_in_utc() {
+    let mut g = Gen::new(VIN1);
+    (g.lat, g.lon) = (40.1, -89.2);
+    g.poll(local("2026-09-12 10:40:00"), Doing::Asleep);
+    for m in 49..=55 {
+        g.poll(local(&format!("2026-09-12 10:{m}:00")), Doing::Charge(60.0, true));
+    }
+    g.poll(local("2026-09-12 10:56:00"), Doing::ChargeDone);
+    g.poll(local("2026-09-12 11:10:00"), Doing::Parked);
+    let csv = g.take_csv();
+    let o = Options { zone_at: Some(midwest), ..Options::default() };
+
+    let mut s = Store::new(&[(VIN1, 3)]);
+    let r = run(&mut s, csv.as_bytes(), &o);
+    assert_eq!((r.time_zone.as_deref(), r.time_zone_from.as_deref()), (Some("America/Chicago"), Some("position")));
+    assert_eq!(s.positions.keys().next().unwrap().1, utc("2026-09-12 15:40:00"), "10:40 CDT is 15:40 UTC");
+    let c = s.charges_of(3);
+    assert_eq!(c.len(), 1, "{c:?}");
+    assert_eq!(c[0].start_ms, utc("2026-09-12 15:49:00"), "not 5 h early: {:?}", c[0]);
+    assert!(c[0].end_ms >= utc("2026-09-12 15:55:00") && c[0].end_ms <= utc("2026-09-12 15:56:00"), "{:?}", c[0]);
+
+    // without the lookup (or with a position it doesn't know): the default, as before
+    let mut s = Store::new(&[(VIN1, 3)]);
+    let r = run(&mut s, csv.as_bytes(), &Options::default());
+    assert_eq!((r.time_zone.as_deref(), r.time_zone_from.as_deref()), (Some("UTC"), Some("default")));
+    assert_eq!(s.charges_of(3)[0].start_ms, utc("2026-09-12 10:49:00"));
+    let mut far = Gen::new(VIN1);
+    far.poll(local("2026-09-12 10:40:00"), Doing::Asleep);
+    let mut s = Store::new(&[(VIN1, 3)]);
+    let r = run(&mut s, far.take_csv().as_bytes(), &o);
+    assert_eq!((r.time_zone.as_deref(), r.time_zone_from.as_deref()), (Some("UTC"), Some("default")));
+
+    // rows without a VIN keep the default (they are compared with other cars' rows, read in those cars' zones)
+    let no_vin = csv.replace(VIN1, "");
+    let mut s = Store::new(&[(VIN1, 3)]);
+    let r = run(&mut s, no_vin.as_bytes(), &o);
+    assert_eq!((r.time_zone.as_deref(), r.time_zone_from.as_deref()), (Some("UTC"), Some("default")));
+
+    // the car's own zone wins over its rows' position, the owner's setting over both
+    let mut s = Store::new(&[(VIN1, 3)]);
+    s.zones.insert(3, "America/New_York".into());
+    let r = run(&mut s, csv.as_bytes(), &o);
+    assert_eq!((r.time_zone.as_deref(), r.time_zone_from.as_deref()), (Some("America/New_York"), Some("car")));
+    let mut s = Store::new(&[(VIN1, 3)]);
+    let r = run(&mut s, csv.as_bytes(), &Options { time_zone: Some("Europe/Berlin".into()), ..o.clone() });
+    assert_eq!(r.time_zone_from.as_deref(), Some("setting"));
+}
+
 #[test]
 fn a_second_import_adds_nothing_and_a_partial_month_adds_the_rest() {
     let mut g = Gen::new(VIN1);

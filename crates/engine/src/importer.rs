@@ -199,6 +199,14 @@ fn err(e: impl std::fmt::Display) -> SinkError {
     e.to_string().into()
 }
 
+/// A car's zone for an import whose times are local wall time: the owner's or its position's, `None` when it would
+/// only be the server's default (UTC unless set: the import then reads the times where the rows were, before that).
+pub(crate) fn car_zone_of(engine: &Engine, car: CarId) -> Option<String> {
+    let c = engine.inner.db.car(car).ok().flatten()?;
+    let (z, from) = engine.inner.car_zone(&c);
+    (from != crate::tz::ZoneSource::Default).then_some(z)
+}
+
 /// The import state kept for a car.
 pub fn import_state(db: &db::Db, car: CarId) -> Result<Option<ImportState>> {
     records::get(db, NS, &format!("car/{car}/import"))
@@ -547,7 +555,7 @@ impl import::Sink for DbSink<'_> {
         if self.lots.contains_key(&car) {
             return None;
         }
-        self.engine.inner.db.car(car).ok().flatten().map(|c| self.engine.inner.car_zone(&c).0)
+        car_zone_of(self.engine, car)
     }
 
     fn places(&mut self, rows: Vec<PlaceRow>) -> Result<(), SinkError> {
@@ -702,7 +710,7 @@ impl import::Sink for ReplaySink<'_> {
     }
 
     fn time_zone(&mut self, car: CarId) -> Option<String> {
-        self.engine.inner.db.car(car).ok().flatten().map(|c| self.engine.inner.car_zone(&c).0)
+        car_zone_of(self.engine, car)
     }
 
     fn places(&mut self, _: Vec<PlaceRow>) -> Result<(), SinkError> {

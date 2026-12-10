@@ -53,7 +53,7 @@ const isTf = (j) => j?.kind === TF || j?.report?.kind === TF;
 const KIND_WORDS = { teslamate: 'TeslaMate backup', teslafi: 'TeslaFi data download', [CAN]: 'Sentry Six Manager CAN export' };
 // IANA zones this browser knows (for the TeslaFi time zone box); the server takes any IANA name
 const ZONES = (() => { try { return Intl.supportedValuesOf('timeZone'); } catch { return []; } })();
-const FROM_WORDS = { detected: 'found in the file', default: 'the usual when the file does not tell', setting: 'your choice', car: 'the matched car\'s zone' };
+const FROM_WORDS = { detected: 'found in the file', default: 'the usual when the file does not tell', setting: 'your choice', car: 'the matched car\'s zone', position: 'where the car was in the file' };
 
 const STATUS = {
   uploading: { label: 'Uploading', tone: 'live', text: 'The file is going up to the server in chunks.' },

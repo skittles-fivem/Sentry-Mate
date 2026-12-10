@@ -176,7 +176,7 @@ impl import::Sink for CountSink<'_> {
             None => Default::default(),
         };
         let zone = match suggested {
-            Some(c) => self.engine.db().car(c).map_err(sink_err)?.map(|c| self.engine.car_zone(&c).0),
+            Some(c) => crate::importer::car_zone_of(self.engine, c),
             None => None,
         };
         // rows that need a car are read in the zone of the one car suggested so far (they are compared with it)
@@ -184,13 +184,17 @@ impl import::Sink for CountSink<'_> {
             None if tm.needs_match => {
                 let s: BTreeSet<CarId> = self.cars.iter().filter_map(|c| c.suggested).collect();
                 match s.iter().collect::<Vec<_>>().as_slice() {
-                    [one] => self.engine.db().car(**one).map_err(sink_err)?.map(|c| self.engine.car_zone(&c).0),
+                    [one] => crate::importer::car_zone_of(self.engine, **one),
                     _ => None,
                 }
             }
             z => z,
         };
-        self.zones.insert(id, zone.unwrap_or_else(|| self.engine.inner.default_zone()));
+        // (none: a new car, or one whose zone would only be the server's default: the import reads its times where its
+        // first rows were, as the run will, before that default)
+        if let Some(z) = zone {
+            self.zones.insert(id, z);
+        }
         Ok(Some(Target { car: id, state }))
     }
 
@@ -552,6 +556,7 @@ fn teslafi_options(e: &Engine, s: &TeslafiSettings) -> import::teslafi::Options 
         temperature: s.temperature_unit,
         time_zone: s.time_zone.clone(),
         default_time_zone: e.inner.default_zone(),
+        zone_at: Some(crate::tz::zone_at),
         ..import::teslafi::Options::default()
     }
 }

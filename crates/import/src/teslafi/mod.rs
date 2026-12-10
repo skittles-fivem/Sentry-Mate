@@ -10,8 +10,9 @@
 //! [`Sink`] a TeslaMate import fills, in Sentry Mate's types and units: miles and Fahrenheit are converted by what the
 //! file shows (`odometerF` beside `odometer`, `inside_tempF` beside `inside_temp`, the `gui_*_units` columns) or by
 //! what the owner says ([`Options`]). TeslaFi writes local wall time without a zone: [`Options::time_zone`], else the
-//! car's own time zone ([`Sink::time_zone`]), else [`Options::default_time_zone`] turns it into UTC, the repeated
-//! hour of autumn read in the order of the rows.
+//! car's own time zone ([`Sink::time_zone`]), else the zone its first position is in ([`Options::zone_at`]), else
+//! [`Options::default_time_zone`] turns it into UTC, the repeated hour of autumn read in the order of the
+//! rows.
 //!
 //! **Re-runnable.** Each car's [`State`] (kept inside its [`ImportState`]) lists the stretches of time already
 //! imported, with what was still under way at their edges. A row inside a stretch is passed over, so importing the
@@ -96,8 +97,12 @@ pub struct Options {
     pub temperature: Option<Temperature>,
     /// The time zone TeslaFi's times are in (IANA, e.g. `America/Chicago`); `None`: the car's.
     pub time_zone: Option<String>,
-    /// When neither the owner nor the car says.
+    /// When neither the owner nor the car says, and no position of the car's first rows gives one ([`Self::zone_at`]).
     pub default_time_zone: String,
+    /// The IANA zone a position (latitude, longitude) is in, looked up where the program keeps the boundaries;
+    /// `None`: not looked up. A car (known by its VIN) with no zone of its own is then read in the zone of the first
+    /// position its rows show, not in the server's default (UTC unless set) while its rows tell where it was.
+    pub zone_at: Option<fn(f64, f64) -> Option<&'static str>>,
     /// Rows per batch handed to the sink.
     pub batch_rows: usize,
     /// Rows waiting across all cars before every car's batches are handed over.
@@ -121,6 +126,7 @@ impl Default for Options {
             temperature: None,
             time_zone: None,
             default_time_zone: "UTC".into(),
+            zone_at: None,
             batch_rows: 2048,
             max_buffered_rows: 16_384,
             max_line: 1 << 20,
@@ -264,7 +270,7 @@ pub struct Report {
     /// The units, when every file was read in the same ones (else the first, with a warning).
     pub units: Option<Units>,
     /// The time zone the rows were read in (the first car's, when cars differ), and where it came from: `setting`,
-    /// `car` or `default`.
+    /// `car`, `position` (where the car's first rows were) or `default`.
     pub time_zone: Option<String>,
     pub time_zone_from: Option<String>,
     /// Rows in the hour the clocks go back (read in row order) and wall times the clocks skip (passed over).
@@ -577,6 +583,14 @@ fn row_vin(row: &Row<'_>) -> Option<String> {
     row.text(Col::Vin).filter(|v| vin_info(v).is_some()).map(|v| v.trim().to_ascii_uppercase())
 }
 
+/// A row's position (latitude, longitude), when it shows one (0, 0 is none, as TeslaFi writes a car it can't place).
+fn row_position(row: &Row<'_>) -> Option<(f64, f64)> {
+    let num = |c| row.text(c).and_then(|v| v.trim().parse::<f64>().ok()).filter(|x| x.is_finite());
+    let (lat, lon) = (num(Col::Latitude)?, num(Col::Longitude)?);
+    ((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) && (lat != 0.0 || lon != 0.0))
+        .then_some((lat, lon))
+}
+
 fn id_key(row: &Row<'_>) -> Option<String> {
     row.text(Col::VehicleId).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).map(|v| format!("id:{v}"))
 }
@@ -671,6 +685,9 @@ struct Importer<'a> {
     groups: Vec<(Group, usize)>,
     /// The VIN rows of a file's first lines show for a vehicle id or a name (`id:…`, `name:…`), for rows without one.
     hints: HashMap<String, String>,
+    /// The first position a file's first lines show for each VIN (`vin:…`): the zone a car with none of its own is
+    /// read in ([`Options::zone_at`]).
+    first_at: HashMap<String, (f64, f64)>,
     slots: Vec<Slot>,
     report: Report,
     bad: BTreeMap<&'static str, u64>,
@@ -808,6 +825,7 @@ impl<'a> Importer<'a> {
             keys: HashMap::new(),
             groups: Vec::new(),
             hints: HashMap::new(),
+            first_at: HashMap::new(),
             slots: Vec::new(),
             report: Report::default(),
             bad: BTreeMap::new(),
@@ -1112,10 +1130,20 @@ impl Importer<'_> {
             f.split(&t);
             let row = Row::Csv { h, f: &f, line: &t };
             let Some(vin) = row_vin(&row) else { continue };
+            if let Some(at) = row_position(&row) {
+                self.first_at.entry(format!("vin:{vin}")).or_insert(at);
+            }
             for k in [id_key(&row), name_key(&row)].into_iter().flatten() {
                 self.hints.entry(k).or_insert_with(|| vin.clone());
             }
         }
+    }
+
+    /// The zone of the first position the rows of a VIN (`vin:…`) show ([`Options::zone_at`]).
+    fn position_zone(&self, vin_key: &str) -> Option<chrono_tz::Tz> {
+        let look = self.o.zone_at?;
+        let &(lat, lon) = self.first_at.get(vin_key)?;
+        look(lat, lon).and_then(parse_tz)
     }
 
     /// The group a row belongs to and the slot its rows go to (asked of the sink the first time), `None` when it
@@ -1200,7 +1228,14 @@ impl Importer<'_> {
             (Some(z), _, _) => (parse_tz(z).unwrap_or(chrono_tz::UTC), "setting"),
             (None, Some(z), _) => (z, "car"),
             (None, None, Some(z)) if parse_tz(&z).is_some() => (parse_tz(&z).unwrap_or(chrono_tz::UTC), "car"),
-            _ => (parse_tz(&self.o.default_time_zone).unwrap_or(chrono_tz::UTC), "default"),
+            // (a car the sink has no zone for: a new one, or one with no zone set and no position: where its first
+            // rows were, before the server's default, which is UTC unless set and would read local times hours off;
+            // rows without a VIN keep the default, as before: they are compared with the rows of cars whose zones
+            // may not be known yet, and with rows an earlier import stored)
+            _ => match vin_key.as_deref().filter(|_| !tm.needs_match).and_then(|k| self.position_zone(k)) {
+                Some(z) => (z, "position"),
+                None => (parse_tz(&self.o.default_time_zone).unwrap_or(chrono_tz::UTC), "default"),
+            },
         };
         if self.report.time_zone.is_none() {
             self.report.time_zone = Some(tz.name().to_string());
