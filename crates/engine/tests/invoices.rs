@@ -668,7 +668,7 @@ fn the_cost_is_what_the_invoice_billed_with_its_tax() {
     .unwrap();
     // made up: 12.60 of charging (31.5 kWh at 0.40) and 2.00 idle, 0.88 tax on the invoice
     let s = session("tesla-101", Some(k.car), T0, T0 + 30 * MIN, 14.6);
-    k.engine.invoice_upsert(&[s.clone()]).unwrap();
+    k.engine.invoice_upsert(std::slice::from_ref(&s)).unwrap();
     // no PDF yet: the history's figure, said to be before tax
     assert_eq!(taxed_view(&k, 101).0, json!([14.6, null, null, "no_pdf"]));
     assert!(k.engine.invoice_put_pdf("tesla-101", &invoice_pdf("14.60", "0.88", "15.48")).unwrap());
@@ -758,7 +758,7 @@ fn the_pdfs_kept_before_an_update_are_read_once_by_themselves() {
     )
     .unwrap();
     let s = session("tesla-131", Some(k.car), T0, T0 + 30 * MIN, 14.6);
-    k.engine.invoice_upsert(&[s.clone()]).unwrap();
+    k.engine.invoice_upsert(std::slice::from_ref(&s)).unwrap();
     assert!(k.engine.invoice_put_pdf("tesla-131", &invoice_pdf("14.60", "0.88", "15.48")).unwrap());
     // as a server before this one kept it: the PDF, never read
     let mut all: serde_json::Value =
@@ -817,7 +817,7 @@ fn charges_kept_at_an_invoice_price_before_its_tax_get_it_once_after_an_update()
     )
     .unwrap();
     let s = session("tesla-141", Some(k.car), t, t + 30 * MIN, 14.6);
-    k.engine.invoice_upsert(&[s.clone()]).unwrap();
+    k.engine.invoice_upsert(std::slice::from_ref(&s)).unwrap();
     // as a server before this one: the place's price before tax (0.40), and the slow charge's cost kept at it (an
     // admin's Reprice keeps it, as the end of a charge does)
     engine::invoice_prices::run(&k.engine).unwrap();

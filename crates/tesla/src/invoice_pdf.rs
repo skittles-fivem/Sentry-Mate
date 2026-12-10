@@ -1369,7 +1369,7 @@ mod tests {
         // one stream of 2 MiB (a few kB in the file), named 150,000 times by the page: read once
         let s = flate_stream(&vec![b' '; MAX_INFLATED as usize]);
         let refs = format!("[{}]", "2 0 R ".repeat(150_000));
-        assert_eq!(read(&file_of(&refs, &[s.clone()])), None);
+        assert_eq!(read(&file_of(&refs, std::slice::from_ref(&s))), None);
         // and by a thousand pages: the file's budget runs out after a few
         let mut pdf = file_of("2 0 R", &[s]);
         for i in 0..1000 {
