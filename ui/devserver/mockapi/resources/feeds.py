@@ -22,7 +22,7 @@ DEFAULT_LIMIT = 100
 
 # connection kind: (pace in ms, offset in ms)
 PACE = {"teslafi": 60_000, "tesla": 30_000, "teslamate_mqtt": 2_000, "mqtt": 5_000, "tiles": 20_000,
-        "geocoding": 180_000, "wall_connector": 5_000}
+        "geocoding": 180_000, "wall_connector": 5_000, "mqtt_broker": 60_000}
 
 TM_TOPICS = [("battery_level", lambda x: str(40 + int(x * 50))), ("state", lambda x: "online" if x < 0.7 else "asleep"),
              ("speed", lambda x: str(int(x * 110))), ("odometer", lambda x: f"{48_200 + x * 30:.1f}"),
@@ -40,7 +40,7 @@ MQTT_TOPICS = ["state", "soc", "range_km", "speed_kmh", "power_kw", "odometer_km
 
 
 def kind_of(cid):
-    if cid in ("teslamate_mqtt", "mqtt", "tiles", "geocoding"):
+    if cid in ("teslamate_mqtt", "mqtt", "mqtt_broker", "tiles", "geocoding"):
         return cid
     for p in ("tesla:", "teslafi:", "wall_connector:"):
         if cid.startswith(p) and 0 < len(cid) - len(p) <= 64:
@@ -70,6 +70,9 @@ def _known(req, cid, kind):
         return cid.split(":", 1)[1] in req.store.teslafi["accounts"]
     if kind == "wall_connector":
         return cid.split(":", 1)[1] in req.store.wallconnectors["items"]
+    if kind == "mqtt_broker":
+        from .mqtt_broker import set_up
+        return set_up(req)
     return True
 
 
@@ -166,6 +169,18 @@ def _item(req, cid, kind, i, car):
             f.update(energy_wh=4_210_000 + i * 3, charge_starts=812 + i // 720, uptime_s=i * 5)
         elif k == "wifi_status":
             f.update(wifi_signal_strength=50 + int(x * 40), wifi_rssi=-70 + int(x * 25), internet=True)
+    elif kind == "mqtt_broker":
+        # sign-ins, refusals and disconnects: made-up clients and documentation addresses, never a password
+        k = "connected" if i % 3 == 0 else "disconnected" if i % 3 == 1 else "refused"
+        bridge = i % 2 == 0
+        it.update(kind=k, status=None, car=None)
+        f.update(login="b1" if bridge else "b2", client_id=f"{'canbridge' if bridge else 'sentryusb'}-{i % 7}",
+                 ip=f"192.0.2.{20 + i % 5}")
+        if k == "refused":
+            it.update(ok=False, code="wrong_password", message="Wrong user name or password")
+            f.pop("login")
+        elif k == "disconnected":
+            it.update(code="lost")
     elif kind == "geocoding":
         it.update(kind="lookup", car=None)
         if x > 0.95:

@@ -1,0 +1,120 @@
+// Sentry Mate shared module: mqttbroker.js (the built-in MQTT broker: its words and rules).
+// Canonical source: ui/shared/mqttbroker.js. ui/tools/sync_shared.py copies it into each pack's web/shared/;
+// edit it here, never in a pack.
+//
+// The server's own MQTT broker, over TLS on the web port, for the CAN Bridge app and Sentry USB (docs/ui-api.md,
+// "Integrations: Built-in MQTT broker"). Pure data and functions (no DOM).
+//
+//   MB_BASE                 the API address
+//   MB_ACCESS               { access: [label, what it may do] }
+//   MB_DEFAULT              the default prefixes: a bridge's, a reader's
+//   mbPrefixProblem(text)   what is wrong with a topic prefix (Sentry USB's rule), or null
+//   mbCarPrefixProblem(t)   the same for a car's prefix (under sentrymate/), or null
+//   mbUrl(scheme, host, port)   "mqtts://host:port" (an IPv6 address in brackets), or null
+//   mbPin(sha256)           the pin as Sentry USB shows it ("AB:CD:..." upper case), or null
+//   mbPinHex(sha256)        the pin as 64 hex digits (the CAN Bridge app takes any form), or null
+//   mbTopics(prefix)        the topics of a prefix in the CAN Bridge's layout, for a preview
+//   mbAccessText(login)     what a login may do, in words
+//   mbClientsText(n)        "2 clients connected"
+//   mbErrorText(e)          the words of an error of these routes
+//   mbUsbPrefixHint(usb)    the line under Sentry USB's prefix: the others it may read, or that it may read none
+
+export const MB_BASE = 'integrations/mqtt-broker';
+
+export const MB_ACCESS = {
+  bridge: ['Publish and read under its prefix', 'For the CAN Bridge app: it publishes its signals and status under its prefix, and may read them back.'],
+  read: ['Read only', 'For Sentry USB: it reads under its prefixes and publishes nothing.'],
+};
+
+export const MB_DEFAULT = { bridge: 'screenmate', read: ['screenmate', 'sentrymate'] };
+
+const PREFIX_RE = /^[A-Za-z0-9_\-/]{1,64}$/;
+
+/** Sentry USB's prefix rule: 1 to 64 of A-Z a-z 0-9 _ - /, not starting or ending with /, no empty level. */
+export function mbPrefixProblem(text) {
+  const p = String(text ?? '').trim();
+  if (!p) return 'Type a topic prefix, such as screenmate.';
+  if (!PREFIX_RE.test(p)) return 'A prefix is at most 64 characters of A-Z a-z 0-9 _ - and /.';
+  if (p.startsWith('/') || p.endsWith('/') || p.includes('//')) return 'A prefix does not start or end with /, and has no empty level.';
+  return null;
+}
+
+/** A car's prefix: Sentry USB's rule, under sentrymate/ (Sentry Mate's own topics). */
+export function mbCarPrefixProblem(text) {
+  const p = String(text ?? '').trim();
+  const bad = mbPrefixProblem(p);
+  if (bad) return bad;
+  if (!p.startsWith('sentrymate/') || p === 'sentrymate/') return 'A car\'s prefix starts with sentrymate/ and a name, such as sentrymate/red-car.';
+  return null;
+}
+
+/** An address to paste: `scheme://host:port`, an IPv6 address in brackets; null without a host or port. */
+export function mbUrl(scheme, host, port) {
+  if (!host || port == null) return null;
+  const h = String(host);
+  const name = h.includes(':') && !h.startsWith('[') ? `[${h}]` : h;
+  return `${scheme}://${name}:${port}`;
+}
+
+const hexOf = (sha) => String(sha ?? '').replace(/[^0-9a-fA-F]/g, '').toLowerCase();
+
+/** The pin as colon hex, upper case (as Sentry USB shows it); null unless 64 hex digits. */
+export function mbPin(sha256) {
+  const x = hexOf(sha256);
+  return x.length === 64 ? x.toUpperCase().match(/../g).join(':') : null;
+}
+
+/** The pin as 64 hex digits, lower case; null unless 64 hex digits. */
+export function mbPinHex(sha256) {
+  const x = hexOf(sha256);
+  return x.length === 64 ? x : null;
+}
+
+/** The topics of a prefix in the CAN Bridge's layout (what Sentry USB reads first). */
+export function mbTopics(prefix) {
+  const p = String(prefix || 'screenmate');
+  return [
+    [`${p}/status`, 'Retained: the stream\'s counters every 10 s, "offline" once it stops'],
+    [`${p}/json/BMSminPackTemperature`, 'The pack\'s lowest temperature: { name, message, bus, value, unit, label, ts }'],
+    [`${p}/json/BMSmaxPackTemperature`, 'The pack\'s highest temperature'],
+    [`${p}/json/<Signal>`, 'Every other signal, the same shape'],
+    [`${p}/signal/<Signal>`, 'The value as text (or its DBC name)'],
+  ];
+}
+
+/** What a login may do, in words. */
+export function mbAccessText(l) {
+  if (!l) return '';
+  if (l.access === 'bridge') return `Publish and read under ${l.prefix || MB_DEFAULT.bridge}`;
+  const list = (l.read && l.read.length ? l.read : MB_DEFAULT.read).join(', ');
+  return `Read only under ${list}`;
+}
+
+export const mbClientsText = (n) => (n ? `${n} ${n === 1 ? 'client' : 'clients'} connected` : 'No client connected');
+
+const ERRORS = {
+  mqtt_broker_off: 'Turn the built-in MQTT broker on first.',
+  no_such_login: 'That login is not there any more: the page was read again.',
+  stale_version: 'Someone changed the broker meanwhile: the page was read again. Make your change once more.',
+  moved: 'This server\'s data moved to another server: its broker is off here.',
+  not_allowed: 'Only an admin who sees every car can read or change the built-in MQTT broker.',
+};
+
+/**
+ * The hint under Sentry USB's topic prefix (`paste.sentry_usb`): a warning when its read-only login may read none of
+ * the prefixes there are (pasted, its subscription would be refused), else the other prefixes it may read; or null.
+ */
+export function mbUsbPrefixHint(usb) {
+  if (!usb) return null;
+  if (usb.username && usb.prefix_readable === false) {
+    return 'The read-only login may not read this prefix: remove it and add one whose prefixes include it.';
+  }
+  const others = (usb.prefixes || []).filter((p) => p !== usb.prefix);
+  return others.length ? `or ${others.join(', ')}` : null;
+}
+
+/** The words of an error of these routes. */
+export function mbErrorText(e) {
+  if (!e) return '';
+  return ERRORS[e.code] || e.message || 'It did not work. Try again.';
+}

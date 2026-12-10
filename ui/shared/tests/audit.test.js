@@ -13,6 +13,7 @@ const SAMPLE = {
   car: 'car:c1', drive: 'drive:c1:d9', charge: 'charge:c1:ch3', update: 'update:c1:u2', trip: 'trip:t1', place: 'place:p1',
   import: 'import:i1', 'import-hold': 'import-hold:h1', export: 'export:e1', move: 'move:m1', account: 'account:a1', session: 'session:s1', key: 'key:c1:k1',
   token: 'token:c1:tk1', server: 'server:release', settings: 'settings:mqtt', tesla: 'tesla:ta1', teslafi: 'teslafi:tf1', 'wall-connector': 'wall-connector:wc1',
+  'mqtt-broker': 'mqtt-broker:b1',
   teslamate: 'teslamate:local', 'stream-deck': 'stream-deck:link', 'live-link': 'live-link:c1', 'ui-pack': 'ui-pack:horizon',
   connection: 'connection:smo:c1',
 };
@@ -102,6 +103,10 @@ test('items name the thing and link to it', () => {
   assert.equal(A.auditItem({ target: 'tesla:ta1' }, CTX).hash, '#tesla-ta1');
   assert.equal(A.auditItem({ target: 'teslafi:tf1:v2' }, CTX).hash, '#teslafi-tf1');
   assert.equal(A.auditItem({ target: 'wall-connector:wc1' }, CTX).hash, '#wall-connector-wc1');
+  // the built-in MQTT broker: its settings and its logins, on its page
+  assert.deepEqual(A.auditItem({ target: 'settings:mqtt_broker' }, CTX), { text: 'Built-in MQTT broker', route: ['settings-integrations', {}], hash: '#mqtt-broker', faint: false });
+  assert.deepEqual(A.auditItem({ target: 'mqtt-broker:b1' }, CTX), { text: 'A login of the built-in MQTT broker', route: ['settings-integrations', {}], hash: '#mqtt-broker', faint: false });
+  assert.equal(A.actionLabel('mqtt-broker-login-added'), 'Added an MQTT broker login');
   // a car's live stream switch is in the car's CAN Bridge settings, not on Settings: Integrations
   assert.deepEqual(A.auditItem({ target: 'live-link:c1' }, CTX), { text: 'The live stream of BingBong', route: ['settings-cars', { car: 'c1' }], hash: '#live-stream', faint: false });
   assert.deepEqual(A.auditItem({ target: 'live-link:c1' }, {}), { text: 'A car’s live stream', route: ['settings-cars', {}], hash: null, faint: false });

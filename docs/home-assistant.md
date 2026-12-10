@@ -9,6 +9,10 @@ takes you from an empty Home Assistant to working devices.
 The link only reports. Home Assistant can read the cars, but it can't lock them, wake them or change any setting
 through Sentry Mate ([Never commands](#never-commands)).
 
+Sentry Mate also has a broker of its own, for the CAN Bridge app and Sentry USB
+([sentry-usb-and-can-bridge.md](sentry-usb-and-can-bridge.md)). It is not for Home Assistant yet: the publishing below
+goes to a broker you run (Mosquitto, Home Assistant's add-on), not to the built-in one.
+
 The host names, addresses and car below are made up: `broker.example`, `https://sm.example` (the Sentry Mate server),
 `192.0.2.10` and "Car 1" (`c1`). Use your own.
 

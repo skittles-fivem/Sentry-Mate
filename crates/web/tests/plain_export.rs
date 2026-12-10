@@ -19,6 +19,8 @@ const TESLA_REFRESH: &str = "made-up-tesla-refresh-EU-0f1e2d3c4b5a69788796a5b4c3
 const TESLA_ACCESS: &str = "made-up-tesla-access-eyJhbGciOiJub25lIn0.e30.c2lnbmF0dXJl";
 const TESLAFI_TOKEN: &str = "madeupteslafitoken0123456789abcdef";
 const TM_MQTT_PASSWORD: &str = "made-up-teslamate-mqtt-password-7731";
+/// A built-in broker login's password hash (made up).
+const BROKER_LOGIN_SHA256: &str = "5eed00000000000000000000000000000000000000000000000000000000c0de";
 const TM_DB_PASSWORD: &str = "made-up-teslamate-db-password-4402";
 const BROKER_PASSWORD: &str = "made-up-broker-password-9150";
 const GEOCODE_KEY: &str = "madeupgeocodeapikey5521";
@@ -158,6 +160,23 @@ async fn old_server() -> Old {
         version: 1,
     };
     db.set_setting(web::resources::mqtt::KEY, serde_json::to_value(&broker).unwrap()).unwrap();
+    // the built-in MQTT broker on, with a login (its password's hash is a secret too)
+    let built_in = web::resources::mqtt_broker::Stored {
+        version: 2,
+        enabled: true,
+        next_id: 1,
+        logins: vec![web::resources::mqtt_broker::StoredLogin {
+            id: "b1".into(),
+            name: "CAN Bridge".into(),
+            username: "can-bridge".into(),
+            password_sha256: BROKER_LOGIN_SHA256.into(),
+            access: "bridge".into(),
+            prefix: Some("screenmate".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    db.set_setting(web::resources::mqtt_broker::KEY, serde_json::to_value(&built_in).unwrap()).unwrap();
     let mut server = web::resources::settings::ServerSettings::default();
     server.geocode.url = Some(format!("https://geo.example/v1?key={GEOCODE_KEY}"));
     server.tiles.online_url = Some(format!("https://tiles.example/{{z}}/{{x}}/{{y}}.png?api_key={TILES_KEY}"));
@@ -197,6 +216,7 @@ fn secrets_of(o: &Old) -> Vec<(String, Vec<u8>)> {
         TESLA_ACCESS,
         TESLAFI_TOKEN,
         TM_MQTT_PASSWORD,
+        BROKER_LOGIN_SHA256,
         TM_DB_PASSWORD,
         BROKER_PASSWORD,
         GEOCODE_KEY,
@@ -468,6 +488,10 @@ async fn a_plain_export_holds_no_secret_and_restores_on_a_new_server() {
     assert_eq!(m.settings.password, None);
     assert_eq!(m.settings.broker, "192.0.2.41");
     assert_eq!(m.ha_url.as_deref(), Some("https://192.0.2.42/ha"));
+    // the built-in broker: off, no login
+    let b: web::resources::mqtt_broker::Stored =
+        serde_json::from_value(db.setting("mqtt_broker").unwrap().unwrap()).unwrap();
+    assert!(!b.enabled && b.logins.is_empty(), "{b:?}");
     let srv: web::resources::settings::ServerSettings =
         serde_json::from_value(db.setting("server").unwrap().unwrap()).unwrap();
     assert_eq!(srv.geocode.url.as_deref(), Some("https://geo.example/v1"));

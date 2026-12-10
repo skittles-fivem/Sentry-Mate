@@ -1,0 +1,399 @@
+"""The built-in MQTT broker (docs/ui-api.md, "Integrations: Built-in MQTT broker"): MQTT over TLS on the web port, for
+the CAN Bridge app and Sentry USB. Admins who see every car only, reads included.
+
+Everything is made up and in memory: no broker runs here. Off and not set up at the start (nothing stored, as on the
+real server); turning it on makes its setting. While it is on, each login a client is "connected" with (made-up client
+ids and 192.0.2.x addresses) once it is a minute old, so the page has something to show. Passwords are `smq_` and
+made-up random text, shown once; only their SHA-256 is kept.
+
+Every change asks for the admin's own password again (`confirm_password`, and the two-step `code`), and is audited.
+Helpers for the other resources: `network_rows`, `overview_row`, `set_up`.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import re
+import secrets
+
+from ..errors import ApiError, bad_input, conflict, invalid, not_allowed, not_found
+from .tesla import _only, _str, reconfirm
+
+BASE = "/api/v1/integrations/mqtt-broker"
+MAX_LOGINS = 16
+MAX_READ = 8
+OWN = "sentrymate"
+BRIDGE = "screenmate"
+PREFIX_RX = re.compile(r"[A-Za-z0-9_\-/]{1,64}")
+EVERY_CAR = ("Only an admin who sees every car can read or change the built-in MQTT broker: its logins read every "
+             "car's topics.")
+LIMITS = {"clients": 32, "logins": MAX_LOGINS, "sessions_per_login": 4, "subscriptions": 32, "packet_bytes": 65536,
+          "retained": 4096, "messages_per_s": 12000, "qos": 1}
+
+
+def _t(req):
+    st = req.store
+    if not hasattr(st, "mqtt_broker"):
+        st.mqtt_broker = None
+    return st
+
+
+def set_up(req):
+    return _t(req).mqtt_broker is not None
+
+
+def _every(req):
+    if req.account is None or req.account["cars"] != "all":
+        raise not_allowed(EVERY_CAR)
+
+
+def prefix_ok(p):
+    return (isinstance(p, str) and PREFIX_RX.fullmatch(p) is not None and not p.startswith("/")
+            and not p.endswith("/") and "//" not in p)
+
+
+def _overlap(a, b):
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def _slug(name, taken, base_prefix=""):
+    s = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:32].strip("-")
+    out = s
+    n = 2
+    while out in taken:
+        out = f"{s}-{n}"
+        n += 1
+    return out
+
+
+def _clients(req, b):
+    """Made-up clients: one per login older than a minute, while it is on."""
+    if not b["enabled"]:
+        return []
+    out = []
+    for i, l in enumerate(b["logins"]):
+        if req.now - l["created_ms"] < 60_000:
+            continue
+        kind = "canbridge" if l["access"] == "bridge" else "sentryusb"
+        out.append({"login": l["id"], "username": l["username"], "client_id": f"{kind}-{l['id']}",
+                    "ip": f"192.0.2.{20 + i}", "since_ms": l["created_ms"] + 60_000,
+                    "subscriptions": 0 if l["access"] == "bridge" else 3})
+    return out
+
+
+def _cars_view(req, b):
+    streams = getattr(req.store, "live_streams", {}) or {}
+    out = []
+    for car, prefix in sorted(b["topics"]["cars"].items()):
+        on = car in streams
+        out.append({"car": car, "prefix": prefix, "live": b["enabled"] and b["topics"]["enabled"] and on,
+                    "stream_on": on})
+    return out
+
+
+def view(req):
+    b = _t(req).mqtt_broker
+    from .integrations import cert_sha256
+    names = list(req.store.cert_names)
+    host = next((n for n in names if n != "localhost"), names[0] if names else None)
+    port = 443
+    url = (lambda s: f"{s}://[{host}]:{port}" if host and ":" in host else f"{s}://{host}:{port}" if host else None)
+    sha = cert_sha256(req.store)
+    if b is None:
+        b = {"enabled": False, "version": 0, "enabled_ms": None, "logins": [], "topics": {"enabled": False, "cars": {}}}
+        set_up_now = False
+    else:
+        set_up_now = True
+    clients = _clients(req, b)
+    bridge = next((l for l in b["logins"] if l["access"] == "bridge"), None)
+    reader = next((l for l in b["logins"] if l["access"] == "read"), None)
+    prefixes = [l["prefix"] for l in b["logins"] if l["access"] == "bridge"] + list(b["topics"]["cars"].values())
+    # Sentry USB's: the prefixes its read-only login may read (as the server)
+    readable = lambda p: reader is not None and any(p == r or p.startswith(r + "/") for r in reader["read"])
+    usb_prefixes = [p for p in prefixes if readable(p)] if reader else prefixes
+    usb_prefix = (usb_prefixes or prefixes or [BRIDGE])[0]
+    on = b["enabled"]
+    return {
+        "enabled": on, "set_up": set_up_now, "version": b["version"], "enabled_ms": b["enabled_ms"], "port": port,
+        "hosts": names, "certificate": {"sha256": sha, "own": bool(getattr(req.store, "cert_own", False))},
+        "logins": [_login(l, sum(1 for c in clients if c["login"] == l["id"])) for l in b["logins"]],
+        "topics": {"enabled": b["topics"]["enabled"], "cars": _cars_view(req, b)},
+        "status": {
+            "running": on, "clients": clients,
+            "messages_per_min": 240 * len(clients) if on else 0,
+            "messages_in": (req.now - (b["enabled_ms"] or req.now)) // 250 if on and clients else 0,
+            "messages_out": (req.now - (b["enabled_ms"] or req.now)) // 500 if on and clients else 0,
+            "retained": 2 * len(clients) + 3 * len(b["topics"]["cars"]) if on else 0,
+            "dropped": 0, "refused": 0, "auth_failures": 0, "last_error": None,
+        },
+        "limits": dict(LIMITS),
+        "paste": {
+            "can_bridge": {"url": url("ssl"), "pin": sha, "prefix": bridge["prefix"] if bridge else BRIDGE,
+                           "username": bridge["username"] if bridge else None},
+            "sentry_usb": {"url": url("mqtts"), "pin": sha, "prefix": usb_prefix, "prefixes": usb_prefixes,
+                           "prefix_readable": reader is None or readable(usb_prefix),
+                           "username": reader["username"] if reader else None},
+        },
+    }
+
+
+def _login(l, connected):
+    return {"id": l["id"], "name": l["name"], "username": l["username"], "access": l["access"],
+            "prefix": l["prefix"] if l["access"] == "bridge" else None,
+            "read": list(l["read"]) if l["access"] == "read" else [], "created_ms": l["created_ms"],
+            "connected": connected}
+
+
+def _password():
+    return "smq_" + base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
+
+
+def _sha(p):
+    return hashlib.sha256(p.encode()).hexdigest()
+
+
+# ------------------------------------------------------------------ routes
+
+
+def get(req):
+    _every(req)
+    return view(req)
+
+
+def _topics(req, body, cur):
+    if not isinstance(body, dict):
+        raise bad_input({"topics": "An object."})
+    extra = sorted(set(body) - {"enabled", "cars"})
+    if extra:
+        raise bad_input({"topics": f"Unknown field {extra[0]}."})
+    t = {"enabled": cur["enabled"], "cars": dict(cur["cars"])}
+    if "enabled" in body:
+        if not isinstance(body["enabled"], bool):
+            raise bad_input({"topics.enabled": "true or false."})
+        t["enabled"] = body["enabled"]
+    if "cars" in body:
+        if not isinstance(body["cars"], list):
+            raise bad_input({"topics.cars": "A list."})
+        out = {}
+        for item in body["cars"]:
+            car = item.get("car") if isinstance(item, dict) else None
+            if not isinstance(car, str) or not req.ds.exists(car):
+                raise invalid({"topics.cars": "No such car."})
+            given = item.get("prefix")
+            if given is not None and not isinstance(given, str):
+                raise bad_input({"topics.cars": "A prefix is text."})
+            p = given or cur["cars"].get(car)
+            if p is None:
+                name = req.store.car_meta(car)["name"]
+                slug = _slug(name, set()) or car
+                p = f"{OWN}/{slug}"
+                n = 2
+                while any(_overlap(p, q) for q in out.values()):
+                    p = f"{OWN}/{slug}-{n}"
+                    n += 1
+            elif not prefix_ok(p) or not p.startswith(OWN + "/"):
+                raise invalid({"topics.cars": "A car's prefix is sentrymate/ and a name of A-Z a-z 0-9 _ - "
+                                              "(at most 64 characters)."})
+            if any(_overlap(p, q) for q in out.values()):
+                raise invalid({"topics.cars": "Two cars can't share a prefix."})
+            out[car] = p
+        t["cars"] = out
+    return t
+
+
+def put(req):
+    body = req.json()
+    _only(body, ("version", "enabled", "topics", "confirm_password", "code"))
+    _every(req)
+    v = body.get("version")
+    if not isinstance(v, int) or isinstance(v, bool):
+        raise bad_input({"version": "Send the version you loaded."})
+    enabled = body.get("enabled")
+    if enabled is not None and not isinstance(enabled, bool):
+        raise bad_input({"enabled": "true or false."})
+    reconfirm(req, body)
+    st = _t(req)
+    with st.lock:
+        cur = st.mqtt_broker
+        cur_v = cur["version"] if cur else 0
+        if v != cur_v:
+            raise ApiError(409, "stale_version", "Someone changed this since you loaded it. Load it again.",
+                           extra={"version": cur_v})
+        b = dict(cur) if cur else {"version": 0, "enabled": False, "enabled_ms": None, "next_id": 0, "logins": [],
+                                   "topics": {"enabled": False, "cars": {}}}
+        was_on = b["enabled"]
+        topics_before = b["topics"]
+        if enabled is not None:
+            if enabled and not was_on:
+                b["enabled_ms"] = req.now
+            b["enabled"] = enabled
+        if "topics" in body:
+            b["topics"] = _topics(req, body["topics"], b["topics"])
+        if cur is None and not b["enabled"]:
+            return view(req)
+        b["version"] = cur_v + 1
+        st.mqtt_broker = b
+        st.rev += 1
+    if was_on != b["enabled"]:
+        if b["enabled"]:
+            st.record(req.account, "mqtt-broker-enabled", "settings:mqtt_broker",
+                      "Turned the built-in MQTT broker on (MQTT over TLS on the web port).")
+        else:
+            st.record(req.account, "mqtt-broker-disabled", "settings:mqtt_broker",
+                      "Turned the built-in MQTT broker off: its clients were disconnected.")
+    if b["topics"] != topics_before:
+        cars = ", ".join(f"{c} as {p}" for c, p in sorted(b["topics"]["cars"].items())) or "no car"
+        st.record(req.account, "mqtt-broker-changed", "settings:mqtt_broker",
+                  f"Changed Sentry Mate's CAN topics on the built-in MQTT broker: "
+                  f"{'on' if b['topics']['enabled'] else 'off'}, {cars}.")
+    return view(req)
+
+
+def delete(req):
+    body = req.json(required=False)
+    _only(body, ("confirm_password", "code"))
+    _every(req)
+    reconfirm(req, body)
+    st = _t(req)
+    with st.lock:
+        before = st.mqtt_broker
+        st.mqtt_broker = None
+        st.rev += 1
+    if before is not None:
+        n = len(before["logins"])
+        st.record(req.account, "mqtt-broker-disabled", "settings:mqtt_broker",
+                  f"Turned the built-in MQTT broker off and removed it: its {n} login{'' if n == 1 else 's'} and "
+                  "settings are deleted.")
+    return {"deleted": True}
+
+
+def add_login(req):
+    body = req.json()
+    _only(body, ("name", "access", "prefix", "read", "confirm_password", "code"))
+    _every(req)
+    name = (_str(body, "name") or "").strip()
+    if not name or len(name) > 64:
+        raise invalid({"name": "1 to 64 characters."})
+    access = _str(body, "access")
+    if access not in ("bridge", "read"):
+        raise invalid({"access": "bridge or read."})
+    prefix = _str(body, "prefix")
+    read = body.get("read")
+    if read is not None and not (isinstance(read, list) and all(isinstance(x, str) for x in read)):
+        raise bad_input({"read": "A list of topic prefixes."})
+    if access == "read" and prefix is not None:
+        raise invalid({"prefix": "A read-only login has `read`, a list of prefixes."})
+    if access == "bridge" and read is not None:
+        raise invalid({"read": "A bridge login has one `prefix`."})
+    reconfirm(req, body)
+    st = _t(req)
+    with st.lock:
+        b = st.mqtt_broker
+        if b is None:
+            raise conflict("mqtt_broker_off", "Turn the built-in MQTT broker on first.")
+        if len(b["logins"]) >= MAX_LOGINS:
+            raise invalid({"name": "At most 16 logins: remove one first."})
+        l = {"name": name, "access": access, "prefix": None, "read": [], "created_ms": req.now}
+        if access == "bridge":
+            p = prefix or BRIDGE
+            if not prefix_ok(p):
+                raise invalid({"prefix": "A topic prefix is 1 to 64 characters of A-Z a-z 0-9 _ - /, not starting "
+                                         "or ending with /."})
+            if _overlap(p, OWN):
+                raise invalid({"prefix": "sentrymate is Sentry Mate's own: choose another prefix."})
+            if any(o["access"] == "bridge" and _overlap(o["prefix"], p) for o in b["logins"]):
+                raise invalid({"prefix": "Another bridge login publishes under this prefix: give each bridge its "
+                                         "own (screenmate-2, ...)."})
+            l["prefix"] = p
+        else:
+            lst = read if read is not None else [BRIDGE, OWN]
+            if not lst or len(lst) > MAX_READ or not all(prefix_ok(p) for p in lst):
+                raise invalid({"read": f"1 to {MAX_READ} prefixes, each 1 to 64 characters of A-Z a-z 0-9 _ - /."})
+            l["read"] = lst
+        b["next_id"] += 1
+        l["id"] = f"b{b['next_id']}"
+        l["username"] = _slug(name, {x["username"] for x in b["logins"]}) or "client"
+        pw = _password()
+        l["sha256"] = _sha(pw)
+        b["logins"].append(l)
+        b["version"] += 1
+        st.rev += 1
+    what = (f"publish and read under {l['prefix']}" if access == "bridge"
+            else f"read only under {', '.join(l['read'])}")
+    st.record(req.account, "mqtt-broker-login-added", f"mqtt-broker:{l['id']}",
+              f"Added the MQTT broker login {name} (user {l['username']}, {what}).")
+    return {"login": _login(l, 0), "password": pw, "version": b["version"], "_created": True}
+
+
+def _login_of(req):
+    b = _t(req).mqtt_broker
+    if b is None:
+        raise not_found("no_such_login", "There is no such login.")
+    l = next((x for x in b["logins"] if x["id"] == req.params["id"]), None)
+    if l is None:
+        raise not_found("no_such_login", "There is no such login.")
+    return b, l
+
+
+def reset_login(req):
+    body = req.json(required=False)
+    _only(body, ("confirm_password", "code"))
+    _every(req)
+    reconfirm(req, body)
+    st = _t(req)
+    with st.lock:
+        b, l = _login_of(req)
+        pw = _password()
+        l["sha256"] = _sha(pw)
+        b["version"] += 1
+        st.rev += 1
+    st.record(req.account, "mqtt-broker-login-reset", f"mqtt-broker:{l['id']}",
+              f"Gave the MQTT broker login {l['name']} a new password; its clients were disconnected.")
+    return {"login": _login(l, 0), "password": pw, "version": b["version"]}
+
+
+def remove_login(req):
+    body = req.json(required=False)
+    _only(body, ("confirm_password", "code"))
+    _every(req)
+    reconfirm(req, body)
+    st = _t(req)
+    with st.lock:
+        b, l = _login_of(req)
+        b["logins"] = [x for x in b["logins"] if x["id"] != l["id"]]
+        b["version"] += 1
+        st.rev += 1
+    st.record(req.account, "mqtt-broker-login-removed", f"mqtt-broker:{l['id']}",
+              f"Removed the MQTT broker login {l['name']} (user {l['username']}): its clients were disconnected.")
+    return {"deleted": True}
+
+
+# ------------------------------------------------------------------ for the other resources
+
+
+def network_rows(req):
+    """The `/network` inbound row, once it was turned on."""
+    b = _t(req).mqtt_broker
+    return [] if b is None else [{"purpose": "mqtt_broker", "port": 443, "tls": True, "enabled": b["enabled"]}]
+
+
+def overview_status(req):
+    """(status, reason, clients, last_ok_ms) of its overview row, or None before it was turned on."""
+    b = _t(req).mqtt_broker
+    if b is None:
+        return None
+    if not b["enabled"]:
+        return "off", "turned_off", [], None
+    clients = _clients(req, b)
+    if not clients:
+        return "idle", "no_clients", [], None
+    return "live", None, clients, max(c["since_ms"] for c in clients)
+
+
+def register(router):
+    allm = ("GET", "POST", "PUT", "PATCH", "DELETE")
+    router.add(BASE, GET=get, PUT=put, DELETE=delete, admin=allm)
+    router.add(BASE + "/logins", POST=add_login, admin=allm)
+    router.add(BASE + "/logins/{id}", DELETE=remove_login, admin=allm)
+    router.add(BASE + "/logins/{id}/password", POST=reset_login, admin=allm)

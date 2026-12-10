@@ -461,6 +461,24 @@ class Contract(ServerCase):
              lambda: (self.fill("/api/v1/integrations/wall-connectors/{id}", id=ctx["wall_connector"]),
                       {"version": c.get("/api/v1/integrations/wall-connectors/" + ctx["wall_connector"])["version"],
                        "confirm_password": "sentry-mate-dev"}, None)),
+            # the built-in MQTT broker: turned on with a car's CAN topics, a login added, given a new password and
+            # removed, then the broker removed (nothing of it left)
+            ("PUT", "/api/v1/integrations/mqtt-broker",
+             lambda: (None, {"version": c.get("/api/v1/integrations/mqtt-broker")["version"], "enabled": True,
+                             "topics": {"enabled": True, "cars": [{"car": "c1"}]},
+                             "confirm_password": "sentry-mate-dev"}, None)),
+            ("POST", "/api/v1/integrations/mqtt-broker/logins",
+             lambda: (None, {"name": "CAN Bridge", "access": "bridge", "confirm_password": "sentry-mate-dev"}, None)),
+            ("POST", "/api/v1/integrations/mqtt-broker/logins/{id}/password",
+             lambda: (self.fill("/api/v1/integrations/mqtt-broker/logins/{id}/password",
+                                id=c.get("/api/v1/integrations/mqtt-broker")["logins"][0]["id"]),
+                      {"confirm_password": "sentry-mate-dev"}, None)),
+            ("DELETE", "/api/v1/integrations/mqtt-broker/logins/{id}",
+             lambda: (self.fill("/api/v1/integrations/mqtt-broker/logins/{id}",
+                                id=c.get("/api/v1/integrations/mqtt-broker")["logins"][0]["id"]),
+                      {"confirm_password": "sentry-mate-dev"}, None)),
+            ("DELETE", "/api/v1/integrations/mqtt-broker",
+             lambda: (None, {"confirm_password": "sentry-mate-dev"}, None)),
             ("PUT", "/api/v1/integrations/teslamate",
              lambda: (None, {"version": c.get("/api/v1/integrations/teslamate")["version"],
                              "mqtt": {"host": "192.0.2.11", "port": 1883, "tls": False, "prefix": "teslamate"},
@@ -597,7 +615,9 @@ class Contract(ServerCase):
                      "recovery-key-shown", "recovery-key-saved",
                      "tesla-poll-changed", "tesla-account-added", "tesla-account-changed", "tesla-car-matched",
                      "tesla-account-removed", "stream-deck-link-made", "stream-deck-link-off", "live-stream-enabled",
-                     "connection-counters-cleared"):
+                     "connection-counters-cleared", "mqtt-broker-enabled", "mqtt-broker-changed",
+                     "mqtt-broker-login-added", "mqtt-broker-login-reset", "mqtt-broker-login-removed",
+                     "mqtt-broker-disabled"):
             self.assertIn(want, actions)
 
     # ------------------------------------------------------------ deliberately absent

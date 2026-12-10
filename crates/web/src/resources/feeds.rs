@@ -1,6 +1,7 @@
 //! What came in on a connection, lately, for admins: `GET /api/v1/integrations/connections/{connection}/feed`
 //! (docs/ui-api.md, "Integrations: Overview"). The live "incoming" view of a connection of the overview: each TeslaFi
-//! poll, each request to Tesla, each read of a Wall Connector, each local TeslaMate MQTT message, each message published to the MQTT broker, each
+//! poll, each request to Tesla, each read of a Wall Connector, each local TeslaMate MQTT message, each message published to the MQTT broker,
+//! each sign-in, refusal and disconnect on the built-in MQTT broker, each
 //! offline map tile served and each address lookup, newest first, from the ring the inputs keep ([`model::feed`]: the
 //! newest 2,000 per connection, in memory only).
 //!
@@ -40,6 +41,7 @@ pub fn kind_of(id: &str) -> Option<&'static str> {
     match id {
         "teslamate_mqtt" => Some("teslamate_mqtt"),
         "mqtt" => Some("mqtt"),
+        "mqtt_broker" => Some("mqtt_broker"),
         "tiles" => Some("tiles"),
         "geocoding" => Some("geocoding"),
         _ if account("tesla:") => Some("tesla"),
@@ -139,6 +141,7 @@ mod tests {
         assert_eq!(kind_of("teslafi:fa1"), Some("teslafi"));
         assert_eq!(kind_of("teslamate_mqtt"), Some("teslamate_mqtt"));
         assert_eq!(kind_of("tiles"), Some("tiles"));
+        assert_eq!(kind_of("mqtt_broker"), Some("mqtt_broker"));
         assert_eq!(kind_of("wall_connector:wc1"), Some("wall_connector"));
         assert_eq!(kind_of("smo:c1"), None);
         assert_eq!(kind_of("teslamate_db"), None);

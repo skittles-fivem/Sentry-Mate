@@ -83,6 +83,8 @@ tempfile = "3"
 # a small MQTT broker in the publisher's tests (rumqttc's packet codec)
 rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-no-provider"] }
 bytes = "1"
+# paused time in the built-in broker's keepalive tests
+tokio = { version = "1", features = ["test-util"] }
 
 [features]
 # web::testkit: a real TLS server on a temporary folder, for tests of the resource modules (and their callers)

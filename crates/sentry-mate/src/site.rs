@@ -413,6 +413,7 @@ pub fn web_state(
             certificate: Some(ingest::server::tls_dir(data).join("cert.pem")),
         }))
         .service(Arc::new(web::resources::mqtt::Publisher::new()))
+        .service(Arc::new(web::resources::mqtt_broker::BrokerService::new()))
         .service(imports)
         .service(Arc::new(
             web::moving::MoveSite::new(data.to_path_buf(), keys.to_path_buf(), env!("CARGO_PKG_VERSION"))

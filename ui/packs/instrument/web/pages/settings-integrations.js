@@ -21,11 +21,12 @@
 // Save in its form), its cars, folded away what is set for every connection of its kind, and its closed Activity (Clear counters, the counts and what came in,
 // live, read only once it is opened). Each
 // integration's settings are changed there and only there: a Tesla or TeslaFi account, the local TeslaMate (one page
-// for both of its connections), a Wall Connector, and MQTT publishing (?conn=mqtt: the broker, the cars published and
+// for both of its connections), a Wall Connector, the built-in MQTT broker (?conn=mqtt_broker, pages/mqtt-broker.js), and
+// MQTT publishing (?conn=mqtt: the broker, the cars published and
 // Home Assistant, with what is published folded away). Its back link and Back return to the Overview.
 //
 // For an admin who sees every car, All settings is a short list: each integration with its state, a link to each
-// connection's page and a way to add one (?add=tesla, ?add=teslafi, ?add=wall_connector: the add form on a page of its
+// connection's page and a way to add one (?add=tesla, ?add=teslafi, ?add=wall_connector, ?add=mqtt_broker: the add form on a page of its
 // own), then what is no connection (the API, Stream Deck, the network list, tools that work with it). Neither this list
 // nor the Overview has Remove on a row: a connection is removed on its own page, in its row of actions (only an admin
 // who sees every car: the server answers 403 to anyone else). Old links to a
@@ -57,6 +58,8 @@ import { teslafiSection } from './teslafi-account.js';
 import { teslamateSection } from './teslamate-local.js';
 import { streamDeckSection } from './stream-deck.js';
 import { wallConnectorSection } from './wall-connector.js';
+import { brokerSection } from './mqtt-broker.js';
+import { MB_BASE } from '../shared/mqttbroker.js';
 import { connectionsOverview, STATUS as CONN_STATUS, reasonText } from './conn-overview.js';
 import { connectionView } from './conn-detail.js';
 import { WC_BASE } from '../shared/wallconnector.js';
@@ -1105,11 +1108,12 @@ export async function mount(ctx) {
     wall_connector: ['Wall Connector (local network, plain HTTP)', 'Only while a Wall Connector is added and not paused: four GET reads of its own local API, never anything that changes it', null, 'wall-connector', 'Wall Connector'],
     release_check: ['Release check', 'Asks whether a newer Sentry Mate exists, when turned on.', 'settings-server'],
     upload: ['CAN Bridge uploads', 'The car’s CAN Bridge sends its logs here.', null],
+    mqtt_broker: ['Built-in MQTT broker (MQTT over TLS on the web port)', 'Only while an admin turned it on: the CAN Bridge app and Sentry USB sign in with their own logins', null, 'mqtt-broker', 'Built-in MQTT broker'],
     web: ['This app and the API', 'Browsers, apps and the API.', null],
   };
   // where a row's connection is changed: its connection's page (an admin who sees every car), else its section here,
   // or another page of Settings
-  const CONN_OF = { mqtt: 'mqtt', teslamate_mqtt: 'teslamate_mqtt', teslamate_db: 'teslamate_db' };
+  const CONN_OF = { mqtt: 'mqtt', mqtt_broker: 'mqtt_broker', teslamate_mqtt: 'teslamate_mqtt', teslamate_db: 'teslamate_db' };
   const SECTION_OF = { tesla: ['tesla', 'Tesla account'], mqtt: ['si-broker', 'MQTT broker'] };
   function changeCell(r) {
     const pp = PURPOSE[r.purpose];
@@ -1124,7 +1128,7 @@ export async function mount(ctx) {
     if (!net) { replace(netSlot, note(icon('lock', 'ico--sm'), admin ? ' The connection list could not be read.' : ' The list of connections is shown to admins. By default Sentry Mate makes no outbound connection at all.')); return; }
     const rows = [
       ...net.outbound.map((o) => ({ dir: 'Out', ...o, port: null, tls: null })),
-      ...net.inbound.map((i) => ({ dir: 'In', purpose: i.purpose, host: null, enabled: true, last_used_ms: null, port: i.port, tls: i.tls })),
+      ...net.inbound.map((i) => ({ dir: 'In', purpose: i.purpose, host: null, enabled: i.enabled ?? true, last_used_ms: null, port: i.port, tls: i.tls })),
     ];
     const t = dataTable(ctx, {
       title: 'Every connection', icon: 'globe', rows, csvName: 'network-connections', label: 'Network connections',
@@ -1206,6 +1210,7 @@ export async function mount(ctx) {
     teslamate_mqtt: () => teslamateSection(ctx, { cars: carList, part: 'mqtt', onRemoved: listsAgain }),
     teslamate_db: () => teslamateSection(ctx, { cars: carList, part: 'database', onRemoved: listsAgain }),
     wall_connector: (id) => wallConnectorSection(ctx, { cars: carList, id: id.slice('wall_connector:'.length), onGone: backFromGone }),
+    mqtt_broker: () => brokerSection(ctx, { cars: carList, onGone: backFromGone }),
     mqtt: () => mqttSettings(),
   } : {};
   // adding one, on a page of its own (?add=<kind>): its add form, then its connection's page once it is added
@@ -1213,10 +1218,12 @@ export async function mount(ctx) {
     tesla: ['Add a Tesla account', (o) => teslaSection(ctx, { cars: carList, add: true, ...o })],
     teslafi: ['Add a TeslaFi token', (o) => teslafiSection(ctx, { cars: carList, add: true, ...o })],
     wall_connector: ['Add a Wall Connector', (o) => wallConnectorSection(ctx, { cars: carList, add: true, ...o })],
+    mqtt_broker: ['Turn on the built-in MQTT broker', (o) => brokerSection(ctx, { cars: carList, add: true, ...o })],
   } : {};
   function addView(kind) {
     const [title, make] = ADD[kind];
-    const sec = make({ onAdded: (id) => { staleConns(); openConn(`${kind}:${id}`, { push: false }); } });
+    // (a connection of its kind alone, the built-in MQTT broker, is added with no id: its page is the kind)
+    const sec = make({ onAdded: (id) => { staleConns(); openConn(id == null ? kind : `${kind}:${id}`, { push: false }); } });
     const p = sec.parts;
     const el = h('div', { class: 'cd-wrap cd-wrap--own', dataset: { kind: `add-${kind}` } },
       h('div', { class: 'cd-head' },
@@ -1235,6 +1242,7 @@ export async function mount(ctx) {
     ['si-list-teslamate', 'Local TeslaMate', 'share', (c) => c.kind === 'teslamate_mqtt' || c.kind === 'teslamate_db', null, null, 'Your own TeslaMate on your network: its MQTT topics, and optionally its database to catch up. One page holds both.'],
     ['wall-connector', 'Wall Connectors', 'plug', (c) => c.kind === 'wall_connector', 'wall_connector', 'Add a Wall Connector', 'A Tesla Wall Connector (Gen 3) read over its own local API: the energy from the wall.'],
     ['si-list-mqtt', 'MQTT publishing and Home Assistant', 'share', (c) => c.kind === 'mqtt', null, null, 'Sends the cars\' values to your MQTT broker, and Home Assistant discovery. What is published is on its page.'],
+    ['si-list-mqtt-broker', 'Built-in MQTT broker', 'server', (c) => c.kind === 'mqtt_broker', 'mqtt_broker', 'Turn on the built-in MQTT broker', 'An MQTT broker inside Sentry Mate, over TLS on the web port: for the CAN Bridge app and Sentry USB when you have no broker of your own.'],
   ];
   const plainClick = (e) => e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey;
   // a connection: its link (to its page; Remove is there)
@@ -1264,7 +1272,8 @@ export async function mount(ctx) {
       ...GROUPS.map(([gid, title, ic, pick, addKind, addLabel, what]) => {
         const mine = rows.filter(pick);
         return h('div', { class: 'si-list-group', id: gid },
-          h('div', { class: 'si-list-head' }, h('h3', null, icon(ic, 'ico--sm'), title), addKind ? addLink(addKind, addLabel) : null),
+          // (the built-in MQTT broker is one: turned on once, then its row)
+          h('div', { class: 'si-list-head' }, h('h3', null, icon(ic, 'ico--sm'), title), addKind && !(addKind === 'mqtt_broker' && mine.length) ? addLink(addKind, addLabel) : null),
           h('p', { class: 'setting-note' }, what),
           mine.length ? h('div', { class: 'si-list-items' }, mine.map(listRow))
             : h('p', { class: 'faint si-list-none' }, unread(pick) ? 'Could not be read: try again in a moment.' : 'None added.'));
@@ -1432,7 +1441,7 @@ export async function mount(ctx) {
   const rowsOf = (pred) => (conns?.connections || []).filter(pred);
   // the old links that land by the list of connections: it is read again first when it is older than a few seconds
   // (or a read is under way: a connection was just added or removed)
-  const BY_LIST = new Set(['tesla', 'teslafi', 'wall-connector']);
+  const BY_LIST = new Set(['tesla', 'teslafi', 'wall-connector', 'mqtt-broker']);
   const FRESH_MS = 5000;
   const needsRead = (hash) => pages && BY_LIST.has(hash) && (!!connsReading || Date.now() - connsAt > FRESH_MS);
   // `then(res)` with where the link lands: at once when the list is fresh, else once it is read again (and only if the
@@ -1462,13 +1471,14 @@ export async function mount(ctx) {
       case 'tesla': return one('tesla', 'tesla');
       case 'teslafi': return one('teslafi', 'teslafi');
       case 'wall-connector': return one('wall_connector', 'wall_connector');
+      case 'mqtt-broker': return one('mqtt_broker', 'mqtt_broker');
       case 'teslamate': case 'teslamate-mqtt': return { conn: 'teslamate_mqtt' };
       case 'teslamate-database': return { conn: 'teslamate_db' };
       case 'mqtt': case 'broker': case 'si-broker': return { conn: 'mqtt' };
       case 'si-cars': case 'si-ha': case 'si-ha-setup': return { conn: 'mqtt', target: hash };
       case 'si-topics': case 'si-values': case 'si-entities': case 'si-events': return { conn: 'mqtt', target: hash, published: true };
       case 'network': return { tab: 'details', target: 'si-network' };
-      case 'si-network': case 'si-api': case 'stream-deck': case 'si-works': case 'si-list': case 'si-list-teslamate': case 'si-list-mqtt': return { tab: 'details', target: hash };
+      case 'si-network': case 'si-api': case 'stream-deck': case 'si-works': case 'si-list': case 'si-list-teslamate': case 'si-list-mqtt': case 'si-list-mqtt-broker': return { tab: 'details', target: hash };
       case 'overview': case 'si-overview': return { tab: 'overview' };
       default: return null;
     }
@@ -1593,12 +1603,14 @@ export async function mount(ctx) {
 async function connsFromKinds(ctx) {
   const unread = [];
   const read = (kind, p) => p.catch((e) => { if (e?.name === 'AbortError') throw e; unread.push(kind); return []; });
-  let ta, fa, wc;
+  let ta, fa, wc, mb;
   try {
-    [ta, fa, wc] = await Promise.all([
+    [ta, fa, wc, mb] = await Promise.all([
       read('tesla', ctx.api.list('integrations/tesla/accounts').all()),
       read('teslafi', ctx.api.list('integrations/teslafi/accounts').all()),
       read('wall_connector', ctx.api.get(WC_BASE).then((d) => d?.items || [])),
+      // (the built-in MQTT broker: a row once it was turned on)
+      read('mqtt_broker', ctx.api.get(MB_BASE).then((d) => (d?.set_up ? [d] : []))),
     ]);
   } catch { return null; }
   const row = (id, kind, label) => ({ id, kind, label, status: null });
@@ -1611,6 +1623,7 @@ async function connsFromKinds(ctx) {
       row('teslamate_db', 'teslamate_db', 'Local TeslaMate (database)'),
       ...wc.map((w) => row(`wall_connector:${w.id}`, 'wall_connector', `Wall Connector ${w.name || w.id}`)),
       row('mqtt', 'mqtt', 'MQTT broker'),
+      ...mb.map(() => row('mqtt_broker', 'mqtt_broker', 'Built-in MQTT broker')),
     ],
   };
 }

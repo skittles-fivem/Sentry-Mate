@@ -5,12 +5,16 @@ Made up from the dataset: every Supercharger charge of the Tesla account's cars 
 `--now-ms` has a Tesla charging session (`tesla-1000101`, ...), matched to that charge, with a made-up site name
 ("Made-up Supercharger, Hilltown"), the charging fee (billed kWh at the site's made-up rate), an idle fee on every
 fifth one and a tiny made-up PDF (every ninth one's PDF is still waiting). Two sessions of the account's third car
-(not matched to a car here) are unmatched. The session's total is the charge's cost (`cost.source: "tesla_invoice"`)
-unless an admin entered a cost, which wins (`applied: false`). TeslaFi gives no invoices (`gives_pdfs: false`): its
+(not matched to a car here) are unmatched. A session whose PDF is kept has its made-up tax read from it (`TAX_RATE`
+of its fees, as the real server reads `Subtotal`, the tax and `Total Amount` from the PDF): its `total` is with the
+tax, `before_tax` and `tax` its parts; one whose PDF is still waiting says `tax_note: "no_pdf"` and its `total` is
+before tax (crates/web/src/resources/invoices.rs). The session's total is the charge's cost (`cost.source:
+"tesla_invoice"`, with `before_tax` and `tax`, or `tax_note`) unless an admin entered a cost, which wins
+(`applied: false`). TeslaFi gives no invoices (`gives_pdfs: false`): its
 block has no sessions.
 
 Each saved place where sessions are matched to charges gets dated prices marked "invoice" (`apply_prices`, at
-start): the median price per kWh billed over a window of its ten newest sessions, from the day of the earliest
+start): the median price per kWh billed (with the tax where the PDF gave it) over a window of its ten newest sessions, from the day of the earliest
 session at it, as the real server works them out (crates/engine/src/invoice_prices.rs); a typed price wins over
 them. Supercharger Schaumburg (p36) has no typed price, so its price in force is from invoices.
 
@@ -38,6 +42,8 @@ NAMES = ("Made-up Supercharger", "Sample Supercharger")
 TESLAFI_NOTE = "TeslaFi's API gives no invoices: only the costs TeslaFi lists for its charges are taken."
 IDLE_EVERY = 5
 NO_PDF_EVERY = 9
+# the made-up tax on a session's fees, by its currency
+TAX_RATE = {"USD": 0.0725, "CAD": 0.13}
 CHECK_EVERY_MS = 6 * HOUR
 
 
@@ -77,13 +83,18 @@ def _fees(kwh, rate, idle_min, idle_rate):
 def _make(n, *, site, start, end, kwh, currency, country, idle_min, rate, car, charge):
     idle_rate = 1.0 if currency == "CAD" else 0.5
     fees = _fees(kwh, rate, idle_min, idle_rate)
-    total = round(sum(f["amount"] for f in fees), 2)
+    before_tax = round(sum(f["amount"] for f in fees), 2)
+    pdf = (n - FIRST_ID) % NO_PDF_EVERY != NO_PDF_EVERY - 1
+    # the tax is read from the PDF: none before it is downloaded
+    tax = round(before_tax * TAX_RATE.get(currency, 0.0), 2) if pdf else None
+    total = round(before_tax + tax, 2) if tax is not None else before_tax
     iid = f"tesla-{n}"
     return {
         "id": iid, "source": "tesla", "site": site, "start_ms": start, "end_ms": end, "total": total,
+        "before_tax": before_tax, "tax": tax, "tax_note": None if pdf else "no_pdf",
         "currency": currency, "kwh_billed": r(kwh, 1), "minutes_billed": round((end - start) / MIN),
         "idle_fee": fees[1]["amount"] if len(fees) > 1 else 0.0, "fees": fees,
-        "invoice_name": f"made-up-invoice-{n}.pdf", "pdf": (n - FIRST_ID) % NO_PDF_EVERY != NO_PDF_EVERY - 1,
+        "invoice_name": f"made-up-invoice-{n}.pdf", "pdf": pdf,
         "account": "ta1", "car": car, "charge": charge, "charge_hidden": False, "country_code": country,
     }
 
@@ -176,6 +187,9 @@ def place_prices(app):
         rate = next((f["rate"] for f in s["fees"] if f["kind"] == "charging" and f["unit"] == "kwh"), None)
         if rate is None:
             continue
+        # with the tax where the PDF gave it, as the session's cost is (crates/engine/src/invoice_prices.rs rate_of)
+        if s["tax"] is not None and s["before_tax"]:
+            rate = rate * s["total"] / s["before_tax"]
         if s["car"] not in by_id:
             h = app.ds.history(s["car"])
             by_id[s["car"]] = {c.id: c for c in h.charges} if h else {}
@@ -229,11 +243,19 @@ def charge_cost(app, c, f, gap_ms):
                       "from_kwh": None, "to_kwh": None})
     added = f["added"]
     cost = {"amount": s["total"], "currency": s["currency"], "source": "tesla_invoice"}
-    # the invoice's rate (its charging billed by the kWh over those kWh), else its total over the kWh billed, else
-    # over the energy added
+    if s["tax"] is not None:
+        cost.update(before_tax=s["before_tax"], tax=s["tax"])
+    elif s["tax_note"]:
+        cost["tax_note"] = s["tax_note"]
+    # the invoice's rate (its charging billed by the kWh over those kWh; with its tax where the PDF gave it), else its
+    # total over the kWh billed, else over the energy added
     by_kwh = [fee for fee in s["fees"] if fee["kind"] == "charging" and fee["unit"] == "kwh" and fee["usage"]]
     if by_kwh:
-        ppk = {"value": round(sum(x["amount"] for x in by_kwh) / sum(x["usage"] for x in by_kwh), 4), "basis": "billed"}
+        rate = sum(x["amount"] for x in by_kwh) / sum(x["usage"] for x in by_kwh)
+        if s["tax"] is not None and s["before_tax"]:
+            ppk = {"value": round(rate * s["total"] / s["before_tax"], 4), "basis": "billed_with_tax"}
+        else:
+            ppk = {"value": round(rate, 4), "basis": "billed"}
     elif s["kwh_billed"]:
         ppk = {"value": round(s["total"] / s["kwh_billed"], 4), "basis": "billed_total"}
     else:
@@ -244,8 +266,8 @@ def charge_cost(app, c, f, gap_ms):
 
 def refs(app, charge_id, manual):
     """The charge detail's `invoices`: InvoiceRef for each session matched to it."""
-    keep = ("id", "source", "site", "start_ms", "end_ms", "total", "currency", "kwh_billed", "minutes_billed",
-            "idle_fee", "fees", "invoice_name", "pdf")
+    keep = ("id", "source", "site", "start_ms", "end_ms", "total", "before_tax", "tax", "tax_note", "currency",
+            "kwh_billed", "minutes_billed", "idle_fee", "fees", "invoice_name", "pdf")
     out = []
     for i, s in enumerate(for_charge(app, charge_id)):
         x = {k: s[k] for k in keep}
@@ -280,7 +302,9 @@ def pdf_bytes(app, s):
     for fee in s["fees"]:
         unit = "kWh" if fee["unit"] == "kwh" else "min"
         lines.append(f"{fee['kind']:<10} {fee['usage']:>8} {unit} x {fee['rate']:.2f} = {fee['amount']:.2f} {s['currency']}")
-    lines += ["", f"Total:     {s['total']:.2f} {s['currency']}"]
+    lines += ["", f"Subtotal:  {s['before_tax']:.2f} {s['currency']}",
+              f"Total Tax: {(s['tax'] or 0.0):.2f} {s['currency']}",
+              f"Total Amount ({s['currency']}): {s['total']:.2f}"]
     return text_pdf("Supercharger invoice (made up)", lines, landscape=False)
 
 
@@ -328,7 +352,9 @@ def block(req, source):
         "note": TESLAFI_NOTE if source == "teslafi" else None,
         "sessions": len(rows), "matched": matched, "unmatched": len(rows) - matched,
         "unmatched_with_car": sum(1 for s in rows if not s["charge"] and s["car"]), "matched_hidden": 0,
-        "pdfs": sum(1 for s in rows if s["pdf"]), "pdfs_waiting": sum(1 for s in rows if not s["pdf"]),
+        "pdfs": sum(1 for s in rows if s["pdf"]),
+        "pdfs_taxed": sum(1 for s in rows if s["pdf"] and s["tax"] is not None),
+        "pdfs_waiting": sum(1 for s in rows if not s["pdf"]),
         "backfill": state["backfill"] if enabled or state["backfill"] == "done" else "off",
         "last_check_ms": last,
         "next_check_ms": (max(last + CHECK_EVERY_MS, req.now) if last else req.now + 5 * MIN) if enabled and accounts else None,

@@ -214,6 +214,13 @@ const COLUMNS = {
     { key: 'fields', label: 'Values', cls: 'cd-wide', render: (i) => cell(Object.entries(i.fields || {}).filter(([k]) => k !== 'took_ms').map(([k, v]) => `${words(k)}: ${v}`).join(' · ') || DASH), csv: (i) => JSON.stringify(i.fields || {}) },
     resultCol,
   ],
+  // the built-in MQTT broker: sign-ins, refusals and disconnects (never a password or a payload)
+  mqtt_broker: [
+    timeCol,
+    { key: 'kind', label: 'What', render: (i) => cell(kindWord(i.kind), i.fields.login ? `Login ${i.fields.login}` : null), csv: (i) => i.kind },
+    { key: 'client', label: 'Client', cls: 'cd-wide', render: (i) => cell(i.fields.client_id || DASH, [i.fields.ip, i.fields.topic].filter(Boolean).join(' · ') || null), csv: (i) => i.fields.client_id },
+    resultCol,
+  ],
   // any other connection with a ring (a new input): its kind and its values in one line
   other: [
     timeCol,
@@ -227,10 +234,10 @@ const COLUMNS = {
     resultCol,
   ],
 };
-const UNIT = { teslafi: ['poll', 'polls'], tesla: ['request', 'requests'], teslamate_mqtt: ['message', 'messages'], mqtt: ['message', 'messages'], tiles: ['tile', 'tiles'], geocoding: ['lookup', 'lookups'], wall_connector: ['read', 'reads'] };
+const UNIT = { teslafi: ['poll', 'polls'], tesla: ['request', 'requests'], teslamate_mqtt: ['message', 'messages'], mqtt: ['message', 'messages'], tiles: ['tile', 'tiles'], geocoding: ['lookup', 'lookups'], wall_connector: ['read', 'reads'], mqtt_broker: ['event', 'events'] };
 const unitOf = (kind, n) => (UNIT[kind] || ['item', 'items'])[n === 1 ? 0 : 1];
 const SEARCH = {
-  teslafi: 'State, data_id, code', tesla: 'Request, state, code', teslamate_mqtt: 'Topic or value', mqtt: 'Topic', tiles: 'Status or zoom', geocoding: 'Status or code', wall_connector: 'Read, value or code',
+  teslafi: 'State, data_id, code', tesla: 'Request, state, code', teslamate_mqtt: 'Topic or value', mqtt: 'Topic', tiles: 'Status or zoom', geocoding: 'Status or code', wall_connector: 'Read, value or code', mqtt_broker: 'Client, login or topic',
 };
 
 function feedView(ctx, id, kind, signal) {
@@ -615,6 +622,7 @@ const FIX = {
 const FIX_KIND = {
   mqtt: { turned_off: 'Publishing is off: nothing goes to the broker. Turn it on with Publishing below.', unreachable: 'The broker could not be reached. Check the host, the port and TLS below, then press Test.' },
   teslamate_db: { turned_off: 'The database catch-up is off: only MQTT is read. Tick it below to turn it on (optional).' },
+  mqtt_broker: { turned_off: 'The built-in broker is off: the web port serves no MQTT. Turn it on below.', no_clients: 'On, and no client is connected. Paste the settings below into the CAN Bridge app or Sentry USB.' },
 };
 const fixWords = (row, kind) => (row ? FIX_KIND[kind]?.[row.status_reason] || FIX[row.status_reason] || (row.status === 'paused' ? FIX.paused : null) : null);
 

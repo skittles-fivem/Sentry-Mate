@@ -439,6 +439,41 @@ network.
   total, share, efficiency, day or item is made from them (nor from an unknown car's), so no period it asks for, however
   narrow, shows one, and it gets no lifetime counters of a connector that may charge a car it does not see.
 
+## The built-in MQTT broker
+
+For a CAN Bridge app and a Sentry USB with no broker of their own, the server can be their MQTT broker
+([sentry-usb-and-can-bridge.md](sentry-usb-and-can-bridge.md)).
+
+- **Off until an admin turns it on**, and nothing of it is stored before (its setting is made by the first turn on and
+  deleted by Remove). While it is off the web port is exactly as without it: it offers no `mqtt` ALPN, reads nothing
+  ahead of HTTP and answers no CONNECT (HTTP refuses the bytes), so nothing of it can be probed or noted. Turned on,
+  the read that tells MQTT from HTTP/1.1 counts in the request's header wait (20 s in all, as before). Only an admin who sees every car reads or changes it, with the password asked again (and the two-step code)
+  for every change, each one in the audit log.
+- **TLS only, on the web port.** MQTT is served only inside the web port's TLS 1.3, with its certificate: no new port,
+  no plain MQTT (a plain CONNECT is closed unanswered). Clients pin the certificate's SHA-256, which the page shows; a
+  renewed certificate has a new pin, and pinned clients need it. Its exposure is the web port's: anyone who can reach
+  the web UI can try to sign in to the broker.
+- **Generated passwords, kept hashed.** Each login's password is made by the server (256 random bits), shown once, and
+  only its SHA-256 is kept (sealed by the database like every setting). Checking it takes the same time for an unknown
+  user. A wrong password is answered after 1 s, and more than 10 failed sign-ins a minute from one address (an IPv6
+  /64) are refused unchecked. A new password or a removed login disconnects its clients at once, a sign-in checked just
+  before included (the login is checked again where the connection is added), and so does turning it off.
+- **Each login only its topics.** A `bridge` login (the CAN Bridge app) publishes and reads under its own prefix
+  only; a `read` login (Sentry USB) reads its prefixes only and publishes nothing. Nobody subscribes to everything
+  (`#`), to `$SYS`, or to a filter starting with a wildcard. Sentry Mate's own topics (`sentrymate/...`) only it
+  publishes.
+- **Limits** on packet size (64 KiB), clients (32), connections per login, subscriptions, retained messages (4,096,
+  8 MiB in all; one login's clients 1,024 and 2 MiB, every login's together half, so Sentry Mate's own topics always
+  have room), queued messages per client, messages per second per client, and a CONNECT within 10 s of the handshake:
+  one client cannot take the server's memory or time. A SUBSCRIBE looks through the retained messages once per
+  distinct filter, at most 64 filters a second a client, and the retained messages waiting for a client are at most
+  one per topic however often it subscribes. A connection closed at any point (by the web port's own limits too)
+  takes its session with it. The broker sits beside the web port's own limits per address.
+- **Memory only.** Messages, retained or not, are never written to disk. What Sentry Mate publishes itself is CAN
+  values of the cars an admin chose, while their live stream is on: never a position (the live stream carries none),
+  never anything from the Tesla API or TeslaFi.
+- **A server whose data moved away** serves no MQTT.
+
 ## The release check
 
 The server can tell its admins when a newer image is published (Settings → Server and access, Server updates,
@@ -486,7 +521,8 @@ keeps it safe:
   - `tesla/accounts/<id>.json` (`tokens.refresh`, `tokens.access`), `teslafi/accounts/<id>.json` (`token.token`) and
     `teslamate-local/config.json` (`mqtt_password`, `db_password`): carried with those fields blank.
   - The database's settings: the MQTT broker's `password`, and the user, password and query of the addresses typed in
-    Settings (`geocode.url`, `tiles.online_url`, the MQTT `ha_url`). Carried with those blank.
+    Settings (`geocode.url`, `tiles.online_url`, the MQTT `ha_url`). Carried with those blank. The built-in MQTT
+    broker's logins (their password hashes) are left out and the broker comes back off.
   - `.move/`, `.moving/`, `.importing/`, `.export/` (move codes, a move's session, a restore's state, the export
     files themselves): never carried, as for every export.
   - `web/imports/<id>/backup*` (the files uploaded to import, plain or packed): left out. A TeslaMate backup holds

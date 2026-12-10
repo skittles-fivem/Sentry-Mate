@@ -802,8 +802,9 @@ fn put_in(
             moving::plain_import::read_logical(vault, logical, "settings.json").map_err(|x| e("the settings")(&x))?
         {
             let mut all: Value = serde_json::from_slice(&b).map_err(|x| e("the settings")(&x))?;
-            // MQTT publishing off (its password was left out): the setting is stored flat
-            for ptr in ["/mqtt/enabled", "/mqtt/settings/enabled"] {
+            // MQTT publishing off (its password was left out): the setting is stored flat; the built-in broker off too
+            // (its logins were left out)
+            for ptr in ["/mqtt/enabled", "/mqtt/settings/enabled", "/mqtt_broker/enabled"] {
                 if let Some(on) = all.pointer_mut(ptr) {
                     *on = json!(false);
                 }

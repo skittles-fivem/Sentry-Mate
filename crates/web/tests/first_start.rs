@@ -45,7 +45,9 @@ async fn kit(with_car: bool) -> Kit {
     engine.start().unwrap();
     let e2 = engine.clone();
     let imports = Arc::new(web::resources::imports::Imports::new());
-    let s = TestServer::start_with(move |b| b.service(Arc::new(e2)).service(imports)).await;
+    // (the built-in MQTT broker too: off, and nothing of it stored, until an admin turns it on)
+    let broker = Arc::new(web::resources::mqtt_broker::BrokerService::new());
+    let s = TestServer::start_with(move |b| b.service(Arc::new(e2)).service(imports).service(broker)).await;
     Kit { s, db, data, keys, _engine: engine, _dir: dir }
 }
 
@@ -73,12 +75,20 @@ fn first_start() -> Vec<String> {
 async fn a_server_no_one_set_up_writes_nothing_of_its_own_to_the_database() {
     let k = kit(false).await;
     web::resources::imports::spawn_rehome(&k.s.app).await.unwrap();
+    // the built-in MQTT broker's start reads its setting and writes none
+    let broker = web::resources::mqtt_broker::spawn(k.s.app.clone());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(files(&k.data.join("db")), ["kv/names.key"], "only the key the records' names are hashed with");
     moving::import::unused_but(&k.data, &k.keys, &first_start()).unwrap();
     assert!(!engine::rehome::done_once(&k.db, "strays-v1").unwrap());
 
     // the first admin: the pass is noted done (nothing imported before now is left to check)
-    let _admin = k.s.admin().await;
+    let mut admin = k.s.admin().await;
+    // reading the built-in MQTT broker writes nothing either
+    let r = admin.get("/api/v1/integrations/mqtt-broker").await;
+    assert_eq!((r.status, r.json()["enabled"].clone()), (200, serde_json::json!(false)), "{}", r.text());
+    assert!(k.db.setting("mqtt_broker").unwrap().is_none());
+    broker.abort();
     let mut noted = false;
     for _ in 0..200 {
         noted = engine::rehome::done_once(&k.db, "strays-v1").unwrap();

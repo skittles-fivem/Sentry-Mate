@@ -29,7 +29,14 @@ class Invoices(ServerCase):
             self.assertRegex(r["id"], r"^tesla-10\d{5}$")
             self.assertRegex(r["site"], r"^(Made-up|Sample) Supercharger, ")
             self.assertEqual(r["source"], "tesla")
-            self.assertAlmostEqual(r["total"], round(sum(f["amount"] for f in r["fees"]), 2), places=2)
+            # the fees are before tax; the total is with the tax the PDF gave, else the fees' (and says why)
+            self.assertAlmostEqual(r["before_tax"], round(sum(f["amount"] for f in r["fees"]), 2), places=2)
+            if r["pdf"]:
+                self.assertGreater(r["tax"], 0)
+                self.assertAlmostEqual(r["total"], r["before_tax"] + r["tax"], places=2)
+                self.assertIsNone(r["tax_note"])
+            else:
+                self.assertEqual((r["tax"], r["tax_note"], r["total"]), (None, "no_pdf", r["before_tax"]))
             self.assertIn(r["fees"][0]["kind"], ("charging", "idle", "other"))
         unmatched = [r for r in rows if r["charge"] is None]
         self.assertEqual(len(unmatched), 2)
@@ -53,7 +60,9 @@ class Invoices(ServerCase):
         s = self.matched_c1()
         base = f"/api/v1/cars/c1/charges/{s['charge']}"
         d = self.c.get(base)
-        self.assertEqual(d["cost"], {"amount": s["total"], "currency": s["currency"], "source": "tesla_invoice"})
+        self.assertEqual(d["cost"], {"amount": s["total"], "currency": s["currency"], "source": "tesla_invoice",
+                                     "before_tax": s["before_tax"], "tax": s["tax"]})
+        self.assertEqual(d["price_per_kwh"]["basis"], "billed_with_tax")
         self.assertEqual(d["cost_breakdown"]["mode"], "tesla_invoice")
         self.assertEqual(d["cost_breakdown"]["parts"][0]["rate"], "Charging")
         self.assertEqual(set(d["cost_breakdown"]["parts"][0]),
@@ -115,6 +124,7 @@ class Invoices(ServerCase):
         self.assertIsNone(t["note"])
         self.assertEqual(t["sessions"], t["matched"] + t["unmatched"])
         self.assertEqual(t["sessions"], t["pdfs"] + t["pdfs_waiting"])
+        self.assertEqual(t["pdfs_taxed"], t["pdfs"], "every kept made-up PDF gives its tax")
         self.assertEqual(t["backfill"], "done")
         self.assertGreater(t["next_check_ms"], t["last_check_ms"])
         f = self.c.get("/api/v1/integrations/teslafi")["invoices"]
@@ -167,8 +177,9 @@ class InvoicePrices(ServerCase):
         self.assertEqual(p["price"], inv[-1]["price"])
         self.assertEqual(inv[-1]["price"]["currency"], "USD")
         self.assertGreater(inv[-1]["invoice"]["sessions"], 0)
-        # a rate some session was billed at (the median is always one)
-        rates = {f["rate"] for s in self.walk(BASE, limit=100) if s["charge"] for f in s["fees"] if f["kind"] == "charging"}
+        # a rate some session was billed at, with its tax where the PDF gave it (the median is always one)
+        rates = {round(f["rate"] * (s["total"] / s["before_tax"] if s["tax"] is not None else 1.0), 5)
+                 for s in self.walk(BASE, limit=100) if s["charge"] for f in s["fees"] if f["kind"] == "charging"}
         self.assertIn(inv[-1]["price"]["per_kwh"], rates)
 
     def test_a_typed_price_wins_and_says_so(self):

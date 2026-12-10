@@ -306,6 +306,17 @@ pub fn strip_settings(settings: &mut Value) -> Vec<Stripped> {
     if !fields.is_empty() {
         out.push(Stripped { path: SETTINGS.into(), fields, what: "MQTT publishing: the broker's password".into() });
     }
+    // the built-in MQTT broker: its logins (their password hashes) left out and the broker off, as every integration
+    let mut fields = Vec::new();
+    set_if(settings, "/mqtt_broker/logins", json!([]), &mut fields, "mqtt_broker.logins");
+    set_if(settings, "/mqtt_broker/enabled", json!(false), &mut fields, "mqtt_broker.enabled");
+    if !fields.is_empty() {
+        out.push(Stripped {
+            path: SETTINGS.into(),
+            fields,
+            what: "the built-in MQTT broker: its logins (add them again) and turned off".into(),
+        });
+    }
     let mut fields = Vec::new();
     for (ptr, name) in [
         ("/server/geocode/url", "server.geocode.url"),
@@ -1171,10 +1182,22 @@ mod tests {
         assert_eq!(s.fields, ["tokens.refresh", "tokens.access", "tokens.access_expires_ms"]);
         let mut set = json!({ "mqtt": { "settings": { "password": "made-up-pw", "enabled": true },
                                          "ha_url": "https://user:pw@192.0.2.5/ha?token=made-up" },
-                              "server": { "geocode": { "url": "https://geo.example/api?key=made-up" } } });
+                              "server": { "geocode": { "url": "https://geo.example/api?key=made-up" } },
+                              "mqtt_broker": { "enabled": true, "version": 3,
+                                               "logins": [{ "id": "b1", "password_sha256": "made-up-hash" }] } });
         let s = strip_settings(&mut set);
         assert!(!set.to_string().contains("made-up"), "{set}");
         assert_eq!(set["mqtt"]["ha_url"], "https://192.0.2.5/ha");
-        assert_eq!(s.len(), 2);
+        assert_eq!(
+            (set["mqtt_broker"]["enabled"].clone(), set["mqtt_broker"]["logins"].clone()),
+            (json!(false), json!([]))
+        );
+        assert_eq!(set["mqtt_broker"]["version"], 3, "the rest kept");
+        assert_eq!(s.len(), 3);
+        assert_eq!(s[1].fields, ["mqtt_broker.logins", "mqtt_broker.enabled"]);
+        // a server with no broker set up: nothing of it added
+        let mut set = json!({ "server": {} });
+        assert!(strip_settings(&mut set).is_empty());
+        assert_eq!(set, json!({ "server": {} }));
     }
 }

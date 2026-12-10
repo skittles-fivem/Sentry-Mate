@@ -122,7 +122,10 @@ impl TestServer {
         );
         let listener = tokio::net::TcpListener::bind(bind).await.unwrap_or_else(|e| panic!("{e}"));
         let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
-        let task = tokio::spawn(crate::serve(listener, server_tls, crate::router_with(app.clone(), routes)));
+        // MQTT over TLS on the web port when the test handed in the built-in broker ([`crate::resources::mqtt_broker`])
+        let broker = app.service::<crate::resources::mqtt_broker::BrokerService>().ok().map(|b| b.broker());
+        let task =
+            tokio::spawn(crate::serve_with(listener, server_tls, crate::router_with(app.clone(), routes), broker));
         Assembled { app, addr, tls, setup_code, task }
     }
 

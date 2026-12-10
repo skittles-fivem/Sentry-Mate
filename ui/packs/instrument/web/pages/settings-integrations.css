@@ -584,3 +584,24 @@
 :root[data-phone] .cd-config .si-form, :root[data-phone] .cd-fold .si-form { grid-template-columns: minmax(0, 1fr); }
 :root[data-phone] .tm-pw { margin-left: 0; }
 :root[data-phone] .si-list-head .btn { flex: 1 1 100%; justify-content: center; }
+
+/* ---------- the built-in MQTT broker (pages/mqtt-broker.js) */
+.mb-settings { display: grid; gap: var(--s-4, 16px); }
+.mb-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2, 8px); }
+.mb-login-list, .mb-car-list, .mb-topic-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s-3, 12px); }
+.mb-login { display: grid; gap: 4px; padding-bottom: var(--s-3, 12px); border-bottom: 1px solid var(--line, rgba(127, 127, 127, .2)); }
+.mb-login:last-child { border-bottom: 0; padding-bottom: 0; }
+.mb-login-actions { display: flex; flex-wrap: wrap; gap: var(--s-2, 8px); }
+.mb-paste { display: grid; gap: var(--s-2, 8px); }
+.mb-paste-row { display: grid; grid-template-columns: minmax(9rem, max-content) minmax(0, 1fr) auto; align-items: center; gap: var(--s-2, 8px); }
+.mb-paste-row code { overflow-wrap: anywhere; }
+.mb-paste-hint { grid-column: 2 / -1; }
+.mb-h4 { margin: var(--s-3, 12px) 0 var(--s-2, 8px); font-size: 1em; }
+.mb-car { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2, 8px); }
+.mb-car-add { display: flex; flex-wrap: wrap; gap: var(--s-2, 8px); margin-top: var(--s-3, 12px); }
+.mb-tree { margin-top: var(--s-3, 12px); }
+.mb-clients { margin-top: var(--s-3, 12px); }
+@media (max-width: 560px) {
+  .mb-paste-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .mb-paste-label { grid-column: 1 / -1; }
+}

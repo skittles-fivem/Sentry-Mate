@@ -1218,6 +1218,9 @@ const MOVE_STOP_WAIT: Duration = Duration::from_secs(20);
 /// ([`site::EngineRun::quiet`]), and then for the live stream to pass on and take what it sent.
 const STOP_QUIET_WAIT: Duration = Duration::from_secs(5);
 const STOP_FORWARD_WAIT: Duration = Duration::from_secs(2);
+/// How long a stop waits at most for the built-in MQTT broker's clients to be sent their last messages (the CAN
+/// topics' `offline` status) and close, before the web port closes them.
+const BROKER_CLOSE_WAIT: Duration = Duration::from_millis(1500);
 
 impl Side {
     /// The data moved to another server: every input and everything that writes on its own stops here, the engine's
@@ -1407,6 +1410,15 @@ impl Side {
                 );
             }
             self.forward_finished = Some(done);
+        }
+        // the built-in MQTT broker off before the web port closes its connections: the CAN topics' status goes
+        // `offline` and each client is sent what was queued for it, then closed (at most a second)
+        if let Some(b) = self.app.as_ref().and_then(|a| a.service::<web::resources::mqtt_broker::BrokerService>().ok())
+            && !b.shut_down(BROKER_CLOSE_WAIT).await
+        {
+            tracing::info!(
+                "built-in MQTT broker: a client still had not closed after its goodbye; the web port closes it"
+            );
         }
         self.web = Box::pin(std::future::pending());
         for t in self.tasks.drain(..).chain(self.mqtt.take()) {
@@ -2343,6 +2355,9 @@ async fn start_web(
     let tasks = vec![
         // the live figures of the open pages (jobs, health, connections, storage) onto the live stream
         web::live::spawn(app.clone()),
+        // the built-in MQTT broker as its saved setting says (off until an admin turns it on; it writes nothing, and
+        // turns itself off when the data moved away)
+        web::resources::mqtt_broker::spawn(app.clone()),
     ];
     // what writes on its own, and the MQTT publisher: not after a move away (nothing writes or publishes there)
     let mut writers = Vec::new();
@@ -2404,7 +2419,11 @@ async fn start_web(
     if !moved {
         note_inputs_started(data, v, &app, tesla.as_deref(), teslafi.as_deref(), teslamate_local.as_deref());
     }
-    let web = Box::pin(web::serve(listener, live.tls_config()?, web::router_with(app.clone(), api::routes())));
+    // MQTT over TLS on the web port (the built-in broker): not on a server whose data moved away
+    let broker =
+        if moved { None } else { app.service::<web::resources::mqtt_broker::BrokerService>().ok().map(|b| b.broker()) };
+    let web =
+        Box::pin(web::serve_with(listener, live.tls_config()?, web::router_with(app.clone(), api::routes()), broker));
     Ok(Side {
         engine: Some(engine),
         web,

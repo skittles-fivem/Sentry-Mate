@@ -17,6 +17,42 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
+/// One CAN signal as the live stream gave it last ([`Engine::live_can_named`]): by its DBC name, as the CAN Bridge
+/// publishes signals.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamedNow {
+    pub name: &'static str,
+    /// Its message's DBC name.
+    pub message: &'static str,
+    pub unit: &'static str,
+    /// The bus it came on (the interface number).
+    pub bus: u8,
+    pub value: f64,
+    /// The DBC's name of the value (`VAL_`), if it has one.
+    pub label: Option<&'static str>,
+    /// Its frame's time (ms).
+    pub ts_ms: u64,
+}
+
+/// A car's named live signals ([`Engine::live_can_named`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveCanNamed {
+    /// Frames read since the car's live view began (it begins again after [`IDLE_MS`] without one).
+    pub frames: u64,
+    /// When the newest frame arrived here (the server's clock, ms) and how long ago that was.
+    pub arrived_ms: u64,
+    pub age_ms: u64,
+    /// The newest frame's own time (ms).
+    pub newest_frame_ms: u64,
+    /// When the car's live view began (the server's clock, ms).
+    pub began_ms: u64,
+    /// The messages and signals of the car's DBC set.
+    pub dbc_messages: usize,
+    pub dbc_signals: usize,
+    /// Every signal of the messages read, sorted by name.
+    pub signals: Vec<NamedNow>,
+}
+
 /// A car's live values are let go this long after its last frame (ms).
 pub const IDLE_MS: u64 = 10 * 60_000;
 /// Cars idle for [`IDLE_MS`] are let go at most this often (ms), not at each batch of frames.
@@ -77,11 +113,28 @@ struct CarLive {
     newest_us: u64,
     arrived_ms: u64,
     frames: u64,
+    /// Every signal of the frames read, by name, while named signals are kept ([`Engine::set_live_can_named`]).
+    named: HashMap<&'static str, NamedNow>,
+    began_ms: u64,
+    profile: dbc::Profile,
+}
+
+/// The DBC name of a signal's value, if it has one.
+fn label_of(sig: &'static dbc::Signal, value: f64) -> Option<&'static str> {
+    let values = sig.values.as_ref()?;
+    if sig.factor == 0.0 || !value.is_finite() {
+        return None;
+    }
+    let raw = ((value - sig.offset) / sig.factor).round();
+    values.get(&(raw as i64)).map(String::as_str)
 }
 
 impl CarLive {
     fn new(profile: dbc::Profile, now: u64) -> CarLive {
         CarLive {
+            named: HashMap::new(),
+            began_ms: now,
+            profile,
             builder: timeline::SampleBuilder::new(profile, timeline::SampleParams::default()),
             decoder: dbc::Decoder::new(profile, &serde_json::Value::Null),
             ids: timeline::live_message_ids(profile).into_iter().map(|(id, _)| id).collect(),
@@ -114,6 +167,8 @@ struct State {
     cars: HashMap<CarId, Arc<Mutex<CarLive>>>,
     /// When idle cars were last let go.
     swept_ms: u64,
+    /// The cars whose every signal is kept by name too ([`Engine::set_live_can_named`]): only these pay for it.
+    named: HashSet<CarId>,
 }
 
 /// The engine's live CAN view ([`crate::Inner::live_can`]).
@@ -153,7 +208,7 @@ impl Engine {
     pub fn live_can_frames(&self, car: CarId, frames: &[logfmt::Frame]) -> bool {
         let now = crate::now_ms();
         let fresh_ms = self.inner.opts.live_now_fresh_ms;
-        let car_live = {
+        let (car_live, named) = {
             let mut st = lock(&self.inner.live_can.state);
             let Some(&(profile, at)) = st.open.get(&car) else { return false };
             if now.saturating_sub(at) > OPEN_TTL_MS {
@@ -165,7 +220,8 @@ impl Engine {
                 st.swept_ms = now;
                 sweep(&mut st.cars, now);
             }
-            st.cars.entry(car).or_insert_with(|| Arc::new(Mutex::new(CarLive::new(profile, now)))).clone()
+            let named = st.named.contains(&car);
+            (st.cars.entry(car).or_insert_with(|| Arc::new(Mutex::new(CarLive::new(profile, now)))).clone(), named)
         };
         {
             // (the car's own lock alone, never with the view's: the frames of other cars go on meanwhile)
@@ -174,6 +230,9 @@ impl Engine {
             let limit_us = now.saturating_add(AHEAD_MS).saturating_mul(1000);
             let before_us = c.newest_us;
             let mut read = 0u64;
+            if !named && !c.named.is_empty() {
+                c.named.clear();
+            }
             for f in frames {
                 if !CAR_BUSES.contains(&f.bus) || !c.ids.contains(&f.id) || f.time_us > limit_us {
                     continue;
@@ -181,6 +240,25 @@ impl Engine {
                 // (frames of two buses can come a little out of order: an older one still sets its signal, but
                 // the view's time stays the newest frame's)
                 c.builder.feed(&mut c.decoder, f);
+                if named {
+                    // (asking the decoder again about a frame gives the same answer: SampleBuilder::feed)
+                    let ts_ms = f.time_us / 1000;
+                    for (sig, value) in c.decoder.decode(f) {
+                        if c.named.get(sig.name.as_str()).is_some_and(|n| n.ts_ms > ts_ms) {
+                            continue;
+                        }
+                        let n = NamedNow {
+                            name: sig.name.as_str(),
+                            message: sig.message.as_str(),
+                            unit: sig.unit.as_str(),
+                            bus: f.bus,
+                            value,
+                            label: label_of(sig, value),
+                            ts_ms,
+                        };
+                        c.named.insert(n.name, n);
+                    }
+                }
                 c.newest_us = c.newest_us.max(f.time_us);
                 read += 1;
             }
@@ -257,6 +335,38 @@ impl Engine {
             charging_held: c.charging_held,
             time_to_full_since_ms: c.time_to_full.map(|(_, since)| since),
             doing_since_ms: c.doing.map(|(_, since)| since),
+        })
+    }
+
+    /// The cars whose live views keep every signal by name too ([`Engine::live_can_named`]): those Sentry Mate
+    /// publishes CAN topics of on its built-in MQTT broker (none: nobody pays for it). Memory only; a car taken out
+    /// forgets them at its next frames.
+    pub fn set_live_can_named(&self, cars: impl IntoIterator<Item = CarId>) {
+        lock(&self.inner.live_can.state).named = cars.into_iter().collect();
+    }
+
+    /// A car's live signals by name (while [`Engine::set_live_can_named`] is on and frames came in the last
+    /// [`IDLE_MS`]): every signal of the messages its live stream carries, as the CAN Bridge publishes them.
+    pub fn live_can_named(&self, car: CarId) -> Option<LiveCanNamed> {
+        let car_live = lock(&self.inner.live_can.state).cars.get(&car)?.clone();
+        let c = lock(&car_live);
+        c.now.as_ref()?;
+        let age_ms = crate::now_ms().saturating_sub(c.arrived_ms);
+        if age_ms > IDLE_MS {
+            return None;
+        }
+        let dbc = c.profile.dbc();
+        let mut signals: Vec<NamedNow> = c.named.values().cloned().collect();
+        signals.sort_by(|a, b| a.name.cmp(b.name));
+        Some(LiveCanNamed {
+            frames: c.frames,
+            arrived_ms: c.arrived_ms,
+            age_ms,
+            newest_frame_ms: c.newest_us / 1000,
+            began_ms: c.began_ms,
+            dbc_messages: dbc.messages.len(),
+            dbc_signals: dbc.messages.values().map(|m| m.signals.len()).sum(),
+            signals,
         })
     }
 
@@ -398,6 +508,94 @@ pub(crate) mod tests {
         assert!(e.live_can_open(car).is_some());
         assert!(e.live_can_frames(car, &[inlet(t + 2_000, 0, 21.0)]));
         assert_eq!(e.live_can_now(car).unwrap().frames, 1, "a view of its own again");
+    }
+
+    /// 0x332 page 0 with made-up coolest and warmest pack temperatures (Sentry Mate's DBC reads the pack's
+    /// temperatures there: its 0x312 has no signals, the layout unknown on newer firmware).
+    fn bricks(time_us: u64, min_c: f64, max_c: f64) -> logfmt::Frame {
+        let msg = dbc::Profile::Tesla3Y.dbc().messages.get(&0x332).unwrap();
+        let (bytes, _) =
+            dbc::encode_message(msg, &[("BattBrickTempMin332", min_c), ("BattBrickTempMax332", max_c)]).unwrap();
+        frame(time_us, 0, 0x332, &bytes)
+    }
+
+    #[test]
+    fn named_signals_are_kept_only_while_asked_for_and_in_memory_only() {
+        let (_dir, e, car) = kit();
+        let t = crate::now_ms() * 1000;
+        let ids = e.live_can_open(car).unwrap();
+        assert!(ids.iter().any(|(id, _)| *id == 0x332), "the pack's temperatures are asked for");
+        assert!(e.live_can_frames(car, &[bricks(t, 12.5, 18.0)]));
+        assert_eq!(e.live_can_named(car).unwrap().signals, Vec::new(), "not kept while nobody asks");
+        // (another car asked for: not this one)
+        e.set_live_can_named([car + 1]);
+        assert!(e.live_can_frames(car, &[bricks(t + 500, 12.5, 18.0)]));
+        assert_eq!(e.live_can_named(car).unwrap().signals, Vec::new(), "only the cars asked for pay for it");
+        e.set_live_can_named([car]);
+        assert!(e.live_can_frames(car, &[bricks(t + 1_000, 12.5, 18.0), inlet(t + 1_000, 0, 20.0)]));
+        let n = e.live_can_named(car).unwrap();
+        let min = n.signals.iter().find(|s| s.name == "BattBrickTempMin332").unwrap();
+        assert_eq!(
+            (min.message, min.unit, min.bus, min.value, min.ts_ms),
+            ("ID332BattBrickMinMax", "C", 0, 12.5, (t + 1_000) / 1000)
+        );
+        assert_eq!(n.signals.iter().find(|s| s.name == "BattBrickTempMax332").unwrap().value, 18.0);
+        assert!(
+            n.signals.len() > 4,
+            "the inlet's signals too: {:?}",
+            n.signals.iter().map(|s| s.name).collect::<Vec<_>>()
+        );
+        assert!(n.signals.windows(2).all(|w| w[0].name < w[1].name), "sorted by name");
+        assert_eq!(n.frames, 4);
+        assert!(n.dbc_messages > 100 && n.dbc_signals > n.dbc_messages);
+        // an older frame does not take a newer value's place
+        assert!(e.live_can_frames(car, &[bricks(t + 500, 1.0, 2.0)]));
+        let min = e.live_can_named(car).unwrap().signals.into_iter().find(|s| s.name == "BattBrickTempMin332");
+        assert_eq!(min.unwrap().value, 12.5);
+        // turned off: forgotten at the next frames
+        e.set_live_can_named([]);
+        assert!(e.live_can_frames(car, &[inlet(t + 2_000, 0, 20.0)]));
+        assert!(e.live_can_named(car).unwrap().signals.is_empty());
+    }
+
+    /// What Sentry USB stops heating on, by name with the DBC's value names: the gear (0x118 `DI_gear`) and the charge
+    /// cable (0x25D `CP_chargeCablePresent`, `CP_chargeCableState`), made up.
+    #[test]
+    fn the_gear_and_the_charge_cable_are_named_with_their_value_names() {
+        let (_dir, e, car) = kit();
+        let t = crate::now_ms() * 1000;
+        let ids = e.live_can_open(car).unwrap();
+        assert!(ids.iter().any(|(id, _)| *id == 0x118) && ids.iter().any(|(id, _)| *id == 0x25D), "{ids:x?}");
+        e.set_live_can_named([car]);
+        let dbc = dbc::Profile::Tesla3Y.dbc();
+        let enc = |id: u32, time_us: u64, values: &[(&str, f64)]| {
+            frame(time_us, 0, id, &dbc::encode_message(&dbc.messages[&id], values).unwrap().0)
+        };
+        let named = |e: &Engine, name: &str| {
+            let s = e.live_can_named(car).unwrap().signals.into_iter().find(|s| s.name == name).unwrap();
+            (s.value, s.label)
+        };
+        assert!(e.live_can_frames(
+            car,
+            &[
+                enc(0x118, t, &[("DI_gear", 1.0)]),
+                enc(0x25D, t, &[("CP_chargeCablePresent", 1.0), ("CP_chargeCableState", 2.0)])
+            ]
+        ));
+        assert_eq!(named(&e, "DI_gear"), (1.0, Some("DI_GEAR_P")));
+        assert_eq!(named(&e, "CP_chargeCablePresent"), (1.0, Some("CABLE_PRESENT")));
+        assert_eq!(named(&e, "CP_chargeCableState"), (2.0, Some("CHARGE_CABLE_CONNECTED")));
+        // out of Park, unplugged
+        assert!(e.live_can_frames(
+            car,
+            &[
+                enc(0x118, t + 100_000, &[("DI_gear", 4.0)]),
+                enc(0x25D, t + 100_000, &[("CP_chargeCablePresent", 0.0), ("CP_chargeCableState", 1.0)])
+            ]
+        ));
+        assert_eq!(named(&e, "DI_gear"), (4.0, Some("DI_GEAR_D")));
+        assert_eq!(named(&e, "CP_chargeCablePresent"), (0.0, Some("CABLE_NOT_PRESENT")));
+        assert_eq!(named(&e, "CP_chargeCableState"), (1.0, Some("CHARGE_CABLE_NOT_CONNECTED")));
     }
 
     #[test]

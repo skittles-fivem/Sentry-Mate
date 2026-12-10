@@ -18,7 +18,7 @@ import math
 
 from ..errors import ApiError, not_allowed
 from ..util import DAY, HOUR, MIN, h01
-from . import system, tesla, teslafi, teslamate, wall_connector
+from . import mqtt_broker, system, tesla, teslafi, teslamate, wall_connector
 from .tesla import _only
 
 MAX_CAR_ROWS = 50
@@ -388,6 +388,14 @@ def _server_rows(req, now):
     else:
         c.last_ok_ms = now - now % 1000 - 1000
     out.append(c)
+
+    # the built-in MQTT broker: a row once it was turned on (the messages published to it: 4 a second per client)
+    mb = mqtt_broker.overview_status(req)
+    if mb is not None:
+        c = Conn("mqtt_broker", "mqtt_broker", "Built-in MQTT broker", "/settings/integrations#mqtt-broker", "messages")
+        c.status, c.reason, clients, c.last_ok_ms = mb
+        c.rate = (lambda a, b, n=len(clients): int(240 * 60 * n * part(a, b)))
+        out.append(c)
 
     c = Conn("release_check", "release_check", "Release check", "/settings/display#release", "requests")
     checked = st.release_checked_ms

@@ -1624,6 +1624,20 @@ mod live_tests {
             assert!(has(id), "{id:x}: {ids:x?}");
         }
         assert!(ids.contains(&(0x219, true)), "0x219 has pages");
+        // what Sentry USB's winter preconditioning reads off Sentry Mate's MQTT topics: the pack's coolest and
+        // warmest sensors (0x332), the gear (0x118 DI_gear) and the charge cable (0x25D CP_chargeCablePresent and
+        // CP_chargeCableState)
+        let dbc = dbc::Profile::Tesla3Y.dbc();
+        for (id, sig) in [
+            (0x332, "BattBrickTempMin332"),
+            (0x332, "BattBrickTempMax332"),
+            (0x118, "DI_gear"),
+            (0x25D, "CP_chargeCablePresent"),
+            (0x25D, "CP_chargeCableState"),
+        ] {
+            assert!(has(id), "{id:x} ({sig}): {ids:x?}");
+            assert!(dbc.messages[&id].signals.iter().any(|s| s.name == sig), "{id:x} has no {sig}");
+        }
         assert!(!has(0x3D8), "the elevation is never streamed");
         let t = table(dbc::Profile::Tesla3Y);
         for g in t.gps.iter().flatten() {

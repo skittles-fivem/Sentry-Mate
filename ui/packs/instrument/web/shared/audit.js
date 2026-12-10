@@ -103,6 +103,12 @@ const BY_GROUP = {
     'mqtt-changed': 'Changed MQTT',
     'mqtt-rediscovered': 'Sent MQTT again',
     'mqtt-tested': 'Tested MQTT',
+    'mqtt-broker-enabled': 'Turned the built-in MQTT broker on',
+    'mqtt-broker-disabled': 'Turned the built-in MQTT broker off',
+    'mqtt-broker-changed': 'Changed the CAN topics on the built-in MQTT broker',
+    'mqtt-broker-login-added': 'Added an MQTT broker login',
+    'mqtt-broker-login-removed': 'Removed an MQTT broker login',
+    'mqtt-broker-login-reset': 'Gave an MQTT broker login a new password',
     'tesla-account-added': 'Added a Tesla account',
     'tesla-account-removed': 'Removed a Tesla account',
     'tesla-account-paused': 'Paused a Tesla account',
@@ -212,6 +218,7 @@ const SERVER_ITEMS = { certificate: 'The certificate', release: 'Software releas
 const SETTINGS_ITEMS = {
   server: ['Server defaults', 'settings-display', null],
   mqtt: ['MQTT settings', 'settings-integrations', '#mqtt'],
+  mqtt_broker: ['Built-in MQTT broker', 'settings-integrations', '#mqtt-broker'],
   tesla: ['Tesla API pace', 'settings-integrations', '#tesla'],
   teslafi: ['TeslaFi pace', 'settings-integrations', '#teslafi'],
   'tesla-invoices': ['Tesla Supercharger invoices', 'settings-integrations', '#tesla'],
@@ -314,6 +321,7 @@ export function auditItem(row, ctx = {}) {
       return item('A connection', ['settings-integrations', { query: { conn: id } }]);
     }
     case 'stream-deck': return item(parts[0] === 'plugin' ? 'The Stream Deck plugin' : 'The Stream Deck link', ['settings-integrations', {}], '#stream-deck');
+    case 'mqtt-broker': return item('A login of the built-in MQTT broker', ['settings-integrations', {}], '#mqtt-broker');
     case 'wall-connector': return item('A Wall Connector', ['settings-integrations', {}], parts[0] ? `#wall-connector-${encodeURIComponent(parts[0])}` : '#wall-connector');
     case 'ui-pack': {
       const n = call(ctx.packName, parts[0]) || (parts[0] ? cap(words(parts[0])) : '');

@@ -900,14 +900,15 @@ async fn network(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value
     // out: for an account that sees every car only
     let every = v.sees_every_car();
     let e = app.service::<Engine>()?;
-    let (ss, m, names, sha256, own) = app
+    let (ss, m, names, sha256, own, broker) = app
         .blocking(move |app| {
             let (names, sha256) = match super::certificate::running(app) {
                 Some((n, s)) => (n, Some(s)),
                 None => (Vec::new(), None),
             };
             let own = super::certificate::own(app);
-            Ok((server::load(&e, &names)?, load(&e)?, names, sha256, own))
+            let broker = super::mqtt_broker::load(&e)?;
+            Ok((server::load(&e, &names)?, load(&e)?, names, sha256, own, broker))
         })
         .await?;
     let upload_address = super::certificate::upload_address(&app, &names);
@@ -926,6 +927,10 @@ async fn network(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value
     if let Ok(n) = app.service::<Network>() {
         inbound.push(json!({ "purpose": "web", "port": n.web_port, "tls": true }));
         inbound.push(json!({ "purpose": "upload", "port": n.upload_port, "tls": true }));
+    }
+    // the built-in MQTT broker, on the web port, once it was turned on
+    if let Some(row) = super::mqtt_broker::network_row(&app, broker.as_ref()) {
+        inbound.push(row);
     }
     let tesla = super::tesla::network_rows(&app);
     let teslafi = super::teslafi::network_rows(&app);

@@ -58,6 +58,7 @@ back to the Tesla API and the logs by itself and says so; the charts and history
 | [Cars and the bridge](docs/cars-and-bridge.md) | Supported cars, the CAN Bridge app, imports from Sentry Six Manager |
 | [Moving](docs/moving.md) | Another server in one step: a move code or an export file |
 | [Home Assistant](docs/home-assistant.md) | Every car in Home Assistant over MQTT: setup, the broker's ACL, every entity, troubleshooting |
+| [Sentry USB and the CAN Bridge](docs/sentry-usb-and-can-bridge.md) | Sentry Mate's own MQTT broker for the CAN Bridge app and Sentry USB, and the car's CAN signals on it |
 | [Commands](docs/commands.md) | Every command, setting, port, limit and file |
 | [Security](docs/security.md) | Encryption at rest, accounts, what leaves the server |
 | [Rebuilds](docs/rebuilds.md) | What makes the server work its history out again, and why it never does so twice |

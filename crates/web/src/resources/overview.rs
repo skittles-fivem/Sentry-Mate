@@ -218,6 +218,7 @@ pub enum Kind {
     TeslamateDb,
     WallConnector,
     Mqtt,
+    MqttBroker,
     ReleaseCheck,
 }
 
@@ -231,6 +232,7 @@ impl Kind {
             Kind::TeslamateDb => "teslamate_db",
             Kind::WallConnector => "wall_connector",
             Kind::Mqtt => "mqtt",
+            Kind::MqttBroker => "mqtt_broker",
             Kind::ReleaseCheck => "release_check",
         }
     }
@@ -241,12 +243,14 @@ impl Kind {
 pub enum Other {
     /// The MQTT broker the server publishes to.
     Mqtt,
+    /// The built-in MQTT broker (a row once it was turned on).
+    MqttBroker,
     /// The daily release check.
     ReleaseCheck,
 }
 
 impl Other {
-    pub const ALL: [Other; 2] = [Other::Mqtt, Other::ReleaseCheck];
+    pub const ALL: [Other; 3] = [Other::Mqtt, Other::MqttBroker, Other::ReleaseCheck];
 
     /// Its connection id (one connection each).
     pub fn id(self) -> &'static str {
@@ -256,6 +260,7 @@ impl Other {
     pub fn kind(self) -> Kind {
         match self {
             Other::Mqtt => Kind::Mqtt,
+            Other::MqttBroker => Kind::MqttBroker,
             Other::ReleaseCheck => Kind::ReleaseCheck,
         }
     }
@@ -438,9 +443,10 @@ fn collect(app: &AppState, now: u64) -> Vec<Row> {
     // the Wall Connectors: an input, but no car's (not in Input::ALL)
     rows.extend(wall_connector_rows(app));
     for o in Other::ALL {
-        rows.push(match o {
-            Other::Mqtt => mqtt_row(app, e.as_deref(), now),
-            Other::ReleaseCheck => release_row(&app.release.state()),
+        rows.extend(match o {
+            Other::Mqtt => Some(mqtt_row(app, e.as_deref(), now)),
+            Other::MqttBroker => broker_row(app, e.as_deref()),
+            Other::ReleaseCheck => Some(release_row(&app.release.state())),
         });
     }
     app.overview.observe(&rows, now);
@@ -796,6 +802,42 @@ fn mqtt_row(app: &AppState, e: Option<&Engine>, now: u64) -> Row {
         (false, _) => r.set(Status::Problem, Some(code.as_deref().map_or("not_running", error_reason))),
     }
     r
+}
+
+/// The built-in MQTT broker: a row once it was turned on (none before, and after it was removed). Live while a client
+/// is connected, idle (`no_clients`) while none is, off (`turned_off`) when turned off; its messages are the
+/// messages published to it, its errors the sign-ins refused.
+fn broker_row(app: &AppState, e: Option<&Engine>) -> Option<Row> {
+    let stored = e.and_then(|e| super::mqtt_broker::load(e).ok()).flatten()?;
+    let mut r = Row::new(
+        Other::MqttBroker.id(),
+        Kind::MqttBroker,
+        "Built-in MQTT broker",
+        "messages",
+        "/settings/integrations#mqtt-broker",
+    );
+    if !stored.enabled {
+        r.set(Status::Off, Some("turned_off"));
+        return Some(r);
+    }
+    let Ok(s) = app.service::<super::mqtt_broker::BrokerService>() else {
+        r.set(Status::Off, Some("not_running"));
+        return Some(r);
+    };
+    let st = s.broker().snapshot();
+    if !st.enabled {
+        r.set(Status::Off, Some("not_running"));
+        return Some(r);
+    }
+    r.last_error = st.last_error.map(|(code, message, at_ms)| Error { code, message, at_ms });
+    r.reading = Reading { count: Some(st.messages_in), errors: Some(st.auth_failures), ..Reading::default() };
+    if st.clients.is_empty() {
+        r.set(Status::Idle, Some("no_clients"));
+    } else {
+        r.last_ok_ms = st.clients.iter().map(|c| c.since_ms).max();
+        r.set(Status::Live, None);
+    }
+    Some(r)
 }
 
 /// A connection error code as a status reason (a broker not reached is `unreachable`).

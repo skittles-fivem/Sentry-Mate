@@ -449,3 +449,77 @@ class OffCanTopics(ServerCase):
         self.assertEqual(ents["scheduled_departure"]["device_class"], "timestamp")
         self.assertEqual(ents["update_download"]["unit"], "%")
         self.assertIn(ents["route_distance"]["unit"], ("km", "mi"))
+
+
+class BuiltInBroker(ServerCase):
+    """The built-in MQTT broker: off and not set up at the start (nothing stored), turned on with the password, logins
+    with a password shown once (never in a read), the prefix rules, Sentry Mate's CAN topics, the overview row, the
+    network row and the audit log; admins who see every car only."""
+
+    B = "/api/v1/integrations/mqtt-broker"
+    PW = {"confirm_password": "sentry-mate-dev"}
+
+    def test_1_off_until_turned_on(self):
+        b = self.c.get(self.B)
+        self.assertEqual((b["enabled"], b["set_up"], b["version"], b["logins"]), (False, False, 0, []))
+        ids = [c["id"] for c in self.c.get("/api/v1/integrations/overview")["connections"]]
+        self.assertNotIn("mqtt_broker", ids)
+        self.assertNotIn("mqtt_broker", [r["purpose"] for r in self.c.get("/api/v1/network")["inbound"]])
+        self.c.error("POST", self.B + "/logins", 409, "mqtt_broker_off",
+                     body=dict(self.PW, name="CAN Bridge", access="bridge"))
+        self.c.error("PUT", self.B, 403, "password_needed", body={"version": 0, "enabled": True})
+
+    def test_2_logins_topics_and_removal(self):
+        on = self.c.json("PUT", self.B, dict(self.PW, version=0, enabled=True))
+        self.assertTrue(on["enabled"] and on["set_up"])
+        self.assertTrue(on["paste"]["sentry_usb"]["url"].startswith("mqtts://"))
+        self.assertTrue(on["paste"]["can_bridge"]["url"].startswith("ssl://"))
+        self.c.error("PUT", self.B, 409, "stale_version", body=dict(self.PW, version=0, enabled=True))
+        r = self.c.json("POST", self.B + "/logins", dict(self.PW, name="CAN Bridge", access="bridge"), expect=201)
+        pw = r["password"]
+        self.assertTrue(pw.startswith("smq_"))
+        self.assertEqual((r["login"]["username"], r["login"]["prefix"]), ("can-bridge", "screenmate"))
+        e, _ = self.c.error("POST", self.B + "/logins", 422, "invalid",
+                            body=dict(self.PW, name="Other", access="bridge", prefix="screenmate/x"))
+        self.assertIn("prefix", e["fields"])
+        self.c.error("POST", self.B + "/logins", 422, "invalid",
+                     body=dict(self.PW, name="Other", access="bridge", prefix="sentrymate"))
+        usb = self.c.json("POST", self.B + "/logins", dict(self.PW, name="Sentry USB", access="read"), expect=201)["login"]
+        self.assertEqual(usb["read"], ["screenmate", "sentrymate"])
+        b = self.c.get(self.B)
+        self.assertNotIn(pw, str(b))
+        self.assertEqual(b["paste"]["can_bridge"]["username"], "can-bridge")
+        self.assertEqual(b["paste"]["sentry_usb"]["username"], "sentry-usb")
+        # the CAN topics of a car: its prefix from its name, kept
+        t = self.c.json("PUT", self.B, dict(self.PW, version=b["version"],
+                                            topics={"enabled": True, "cars": [{"car": "c1"}]}))
+        prefix = t["topics"]["cars"][0]["prefix"]
+        self.assertTrue(prefix.startswith("sentrymate/"), prefix)
+        self.c.error("PUT", self.B, 422, "invalid", body=dict(self.PW, version=t["version"],
+                                                               topics={"cars": [{"car": "c1", "prefix": "other/x"}]}))
+        # rows elsewhere
+        row = next(c for c in self.c.get("/api/v1/integrations/overview")["connections"] if c["id"] == "mqtt_broker")
+        self.assertEqual(row["kind"], "mqtt_broker")
+        inbound = [r for r in self.c.get("/api/v1/network")["inbound"] if r["purpose"] == "mqtt_broker"]
+        self.assertEqual(inbound, [{"purpose": "mqtt_broker", "port": 443, "tls": True, "enabled": True}])
+        feed = self.c.get("/api/v1/integrations/connections/mqtt_broker/feed?limit=5")
+        self.assertTrue(feed["items"])
+        self.assertNotIn("smq_", str(feed))
+        # a new password, a removed login, then everything removed
+        r2 = self.c.json("POST", f"{self.B}/logins/{usb['id']}/password", self.PW)
+        self.assertNotEqual(r2["password"], pw)
+        self.assertEqual(self.c.json("DELETE", f"{self.B}/logins/{usb['id']}", self.PW), {"deleted": True})
+        self.c.error("DELETE", f"{self.B}/logins/{usb['id']}", 404, "no_such_login", body=self.PW)
+        self.assertEqual(self.c.json("DELETE", self.B, self.PW), {"deleted": True})
+        self.assertFalse(self.c.get(self.B)["set_up"])
+        actions = [a["action"] for a in self.c.get("/api/v1/audit?limit=200")["items"]]
+        for a in ("mqtt-broker-enabled", "mqtt-broker-login-added", "mqtt-broker-changed", "mqtt-broker-login-reset",
+                  "mqtt-broker-login-removed", "mqtt-broker-disabled"):
+            self.assertIn(a, actions)
+        self.assertNotIn(pw, str(self.c.get("/api/v1/audit?limit=200")))
+
+    def test_3_only_an_admin_of_every_car(self):
+        some = self.limited_admin(name="broker-fleet", cars=("c1",))
+        some.error("GET", self.B, 403, "not_allowed")
+        some.error("PUT", self.B, 403, "not_allowed", body=dict(self.PW, version=0, enabled=True))
+        self.assertFalse(self.c.get(self.B)["set_up"])

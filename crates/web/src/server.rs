@@ -45,6 +45,75 @@ pub const MAX_STREAMS: u32 = 128;
 pub const PING_INTERVAL: Duration = Duration::from_secs(30);
 /// A TLS handshake record (the ClientHello) starts with this byte.
 const TLS_HANDSHAKE: u8 = 0x16;
+/// The ALPN protocol MQTT over TLS names (IANA), offered only with a broker ([`serve_with`]).
+pub const MQTT_ALPN: &[u8] = b"mqtt";
+/// An MQTT CONNECT packet starts with this byte (no HTTP method does).
+const MQTT_CONNECT: u8 = 0x10;
+
+/// A stream whose first bytes were read already (to tell MQTT from HTTP): they are read again first, then the
+/// stream's own; writes go straight to it.
+pub struct Prefixed<S> {
+    first: bytes::Bytes,
+    inner: S,
+}
+
+impl<S> Prefixed<S> {
+    pub fn new(inner: S, first: bytes::Bytes) -> Prefixed<S> {
+        Prefixed { first, inner }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Prefixed<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if !self.first.is_empty() {
+            let n = self.first.len().min(buf.remaining());
+            let chunk = self.first.split_to(n);
+            buf.put_slice(&chunk);
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Prefixed<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 /// Where a request came from, set on every request by [`serve`]. A request without it (not from [`serve`]) is
 /// refused by the guard: the API answers over TLS only.
@@ -124,9 +193,30 @@ fn take_slot(slots: &Arc<Mutex<Slots>>, ip: IpAddr) -> Option<(ConnSlot, Arc<Not
 /// connection it opened. `tls` must allow TLS 1.3 only; the web port offers `h2` and `http/1.1` with it, whatever
 /// it offered.
 pub async fn serve(listener: TcpListener, tls: Arc<rustls::ServerConfig>, app: Router) -> std::io::Result<()> {
+    serve_with(listener, tls, app, None).await
+}
+
+/// [`serve`], with the built-in MQTT broker on the same port when `mqtt` is given ([`crate::broker`]) and turned on
+/// (looked at for each connection: while it is off a connection is served exactly as by [`serve`], with no `mqtt`
+/// ALPN offered and nothing read ahead). On: after the TLS handshake, a connection whose ALPN is `mqtt`, or (with no
+/// ALPN or `http/1.1`) whose first bytes are an MQTT CONNECT (`0x10`, never the first byte of an HTTP request), is
+/// the broker's; every other one is served as without it, its bytes replayed to HTTP exactly as they came
+/// ([`Prefixed`]), and the time that first read took comes off its header wait ([`HEADER_TIMEOUT`] in all, as
+/// without it). HTTP/2 (ALPN `h2`) is never looked at. `mqtt` goes last in the ALPN list, so browsers choose as
+/// before. Plain MQTT (no TLS) is never served: its first byte is neither TLS nor HTTP, and the connection is closed
+/// as before.
+pub async fn serve_with(
+    listener: TcpListener,
+    tls: Arc<rustls::ServerConfig>,
+    app: Router,
+    mqtt: Option<Arc<crate::broker::Broker>>,
+) -> std::io::Result<()> {
     let mut tls = (*tls).clone();
     tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let mut with_mqtt = tls.clone();
+    with_mqtt.alpn_protocols.push(MQTT_ALPN.to_vec());
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let acceptor_mqtt = tokio_rustls::TlsAcceptor::from(Arc::new(with_mqtt));
     let slots = Arc::new(Mutex::new(Slots::default()));
     let mut conns = tokio::task::JoinSet::new();
     loop {
@@ -144,7 +234,10 @@ pub async fn serve(listener: TcpListener, tls: Arc<rustls::ServerConfig>, app: R
             drop(tcp);
             continue;
         };
-        let (acceptor, app) = (acceptor.clone(), app.clone());
+        // (the broker only while it is on, as it is when the connection comes)
+        let mqtt = mqtt.as_ref().filter(|b| b.enabled()).cloned();
+        let acceptor = if mqtt.is_some() { acceptor_mqtt.clone() } else { acceptor.clone() };
+        let app = app.clone();
         conns.spawn(async move {
             let run = async move {
                 let _ = tcp.set_nodelay(true);
@@ -165,6 +258,35 @@ pub async fn serve(listener: TcpListener, tls: Arc<rustls::ServerConfig>, app: R
                 let Ok(Ok(stream)) = tokio::time::timeout_at(deadline, acceptor.accept(tcp)).await else {
                     return;
                 };
+                let alpn = stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+                if alpn.as_deref() == Some(MQTT_ALPN) {
+                    if let Some(b) = &mqtt {
+                        let s2 = slot.clone();
+                        b.serve(stream, ip, move || s2.signed_in()).await;
+                    }
+                    return;
+                }
+                // (HTTP/1.1 or no ALPN: the first bytes tell an MQTT CONNECT from a request; TLS has no peek, so they
+                // are read and replayed)
+                let h2 = alpn.as_deref() == Some(b"h2".as_slice());
+                let mut first = bytes::BytesMut::new();
+                let mut stream = stream;
+                let sniff_start = tokio::time::Instant::now();
+                if !h2 && mqtt.is_some() {
+                    use tokio::io::AsyncReadExt;
+                    match tokio::time::timeout(HEADER_TIMEOUT, stream.read_buf(&mut first)).await {
+                        Ok(Ok(n)) if n > 0 => {}
+                        _ => return,
+                    }
+                    if first[0] == MQTT_CONNECT
+                        && let Some(b) = &mqtt
+                    {
+                        let s2 = slot.clone();
+                        b.serve(Prefixed::new(stream, first.freeze()), ip, move || s2.signed_in()).await;
+                        return;
+                    }
+                }
+                let stream = Prefixed::new(stream, first.freeze());
                 let conn = Conn { ip, tls: true };
                 let service = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
                     req.extensions_mut().insert(conn);
@@ -180,7 +302,7 @@ pub async fn serve(listener: TcpListener, tls: Arc<rustls::ServerConfig>, app: R
                         }
                     }
                 });
-                if stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice()) {
+                if h2 {
                     let mut http = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
                     http.timer(TokioTimer::new())
                         .max_concurrent_streams(MAX_STREAMS)
@@ -190,8 +312,10 @@ pub async fn serve(listener: TcpListener, tls: Arc<rustls::ServerConfig>, app: R
                     let _ = http.serve_connection(TokioIo::new(stream), service).await;
                 } else {
                     let mut http = hyper::server::conn::http1::Builder::new();
+                    // (the first read, to tell MQTT apart, counts in the header wait: no longer in all than without it)
+                    let header_wait = HEADER_TIMEOUT.saturating_sub(sniff_start.elapsed()).max(Duration::from_secs(1));
                     http.timer(TokioTimer::new())
-                        .header_read_timeout(HEADER_TIMEOUT)
+                        .header_read_timeout(header_wait)
                         .keep_alive(true)
                         .max_buf_size(64 * 1024);
                     let _ = http.serve_connection(TokioIo::new(stream), service).await;

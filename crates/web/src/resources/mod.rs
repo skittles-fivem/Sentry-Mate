@@ -19,6 +19,8 @@ pub mod invoices;
 pub mod live_link;
 pub mod logs;
 pub mod mqtt;
+pub mod mqtt_broker;
+pub mod mqtt_broker_topics;
 pub mod notices;
 pub mod now;
 pub mod overview;
@@ -57,6 +59,7 @@ pub fn routes() -> Router<AppState> {
         .merge(logs::routes())
         .merge(settings::routes())
         .merge(mqtt::routes())
+        .merge(mqtt_broker::routes())
         .merge(certificate::routes())
         .merge(stream_deck::routes())
         .merge(live_link::routes())

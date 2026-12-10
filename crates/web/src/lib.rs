@@ -50,6 +50,7 @@
 pub mod accounts_admin;
 pub mod audit_codes;
 pub mod auth;
+pub mod broker;
 pub mod csv;
 pub mod ctx;
 pub mod delivery;
@@ -78,7 +79,7 @@ pub use ctx::{Admin, CarParam, CarsParam, JsonBody, Viewer};
 pub use error::{ApiError, ApiResult, Fields};
 pub use events::{Event, Events, FleetChange};
 pub use query::{Page, Params};
-pub use server::{Conn, serve};
+pub use server::{Conn, serve, serve_with};
 pub use writes::{WebWrite, WebWrites};
 
 use accounts::{Accounts, Clock};

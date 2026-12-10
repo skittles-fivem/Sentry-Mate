@@ -325,6 +325,13 @@ over the end of a month is rebuilt whole on both sides. TeslaFi's own
 drive and charge lists (Drives → Drive Search And Download) are refused: they have no positions. TeslaFi's costs,
 tags and notes are not in its monthly files, so they don't come over.
 
+## Sentry USB and MQTT
+
+Sentry USB's winter preconditioning reads the pack's temperatures over MQTT, as the CAN Bridge app publishes them.
+Without a broker of your own, Sentry Mate's built-in broker serves both on the web port, and Sentry Mate can publish a
+car's CAN signals from its live stream itself, in the bridge's shapes:
+[sentry-usb-and-can-bridge.md](sentry-usb-and-can-bridge.md).
+
 ## Data sources
 
 A car's data can come from four live inputs: SMO (the CAN Bridge's logs), the Tesla API, TeslaFi's API and a local

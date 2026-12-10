@@ -16,7 +16,7 @@ import time
 from ..errors import ApiError, bad_input, conflict, invalid, not_allowed, throttled
 from ..live import now_object
 from ..util import h01, iso_utc
-from . import tesla, teslafi, teslamate, wall_connector
+from . import mqtt_broker, tesla, teslafi, teslamate, wall_connector
 from .moving import DEV_CERT_SHA256
 
 HOST_RX = re.compile(r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*")
@@ -627,7 +627,8 @@ def network(req):
              "last_used_ms": now - 6 * 3_600_000 if ss["release_check"]["enabled"] else None},
         ] + tesla.network_rows(req) + teslafi.network_rows(req) + teslamate.network_rows(req)
         + wall_connector.network_rows(req),
-        "inbound": [{"purpose": "web", "port": 443, "tls": True}, {"purpose": "upload", "port": 10100, "tls": True}],
+        "inbound": [{"purpose": "web", "port": 443, "tls": True}, {"purpose": "upload", "port": 10100, "tls": True}]
+        + mqtt_broker.network_rows(req),
         "certificate": {"names": list(req.store.cert_names), "sha256": cert_sha256(req.store),
                         "own": bool(getattr(req.store, "cert_own", False))},
         "upload_address": bridge_address(req),
