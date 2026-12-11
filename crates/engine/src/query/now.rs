@@ -52,8 +52,9 @@ pub struct InputNow {
     /// When the input's newest value was recorded: the input's own time of it (TeslaFi's time of its poll, not when
     /// this server read it).
     pub last_ms: Option<u64>,
-    /// When this server received that data (null for SMO, which has its own `received_ms` on the Now): beside
-    /// `last_ms` it tells an input that has nothing new from one whose times are read in the wrong zone.
+    /// When this server received that data (for SMO its newest log's arrival, which the Now's own `received_ms` is
+    /// not once an API input read something later): beside `last_ms` it tells an input that has nothing new from one
+    /// whose times are read in the wrong zone, by this server's clock.
     pub received_ms: Option<u64>,
 }
 
@@ -291,7 +292,8 @@ pub struct NowView {
     /// The values no CAN message carries, from the API inputs ([`off_can_now`]).
     pub off_can: OffCanView,
     /// The car's live stream as the Overview shows it ([`shown_view`]): null unless the car's Now is shown over it
-    /// (opted in) and it has sent a frame in the last 10 minutes.
+    /// (opted in) and it has sent a frame in the last 10 minutes, or it is not opted in and its stream still sends
+    /// (`hidden`, none of its values over the Now: [`hidden_over`]).
     pub live: Option<LiveState>,
     /// What the charge figures were worked out from, so the live stream's values can be put over this Now by the same
     /// rules ([`with_live`]). Not part of the answer.
@@ -303,7 +305,8 @@ pub struct NowView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LiveState {
     /// `live` while its values are over the Now (a frame arrived in the last [`crate::Options::live_now_fresh_ms`]),
-    /// `stopped` once none has (the Now's own values shown, each with its own source and age).
+    /// `stopped` once none has (the Now's own values shown, each with its own source and age); `hidden` while the
+    /// car's stream sends but its Overview switch is off ([`hidden_over`]: none of its values over the Now).
     pub state: &'static str,
     /// The newest frame's own time, and when it arrived here (ms).
     pub last_frame_ms: u64,
@@ -1383,8 +1386,15 @@ fn sentry_event_guess(
 /// on, which a long rebuild of the car can hold back. Read from memory only (no question to the judge: this is worked
 /// out for every Now sent).
 pub(crate) fn received_of(e: &Engine, c: &model::Car, meta: &records::CarMeta) -> Option<u64> {
+    smo_received_of(e, c, meta).max(meta.received_ms()).max(e.inner.live.arrived_ms(c.id))
+}
+
+/// When the car's newest SMO log arrived, by this server's clock: the records' newest log, the fast path's or the
+/// upload server's contacts. The Now's own `received_ms` is also an API input's newest reading; this is the logs'
+/// alone, so the Overview can tell whether the logs still come and how far behind they are without the car's clock.
+pub(crate) fn smo_received_of(e: &Engine, c: &model::Car, meta: &records::CarMeta) -> Option<u64> {
     let uploaded = e.contacts().and_then(|x| c.vehicle_keys.iter().filter_map(|k| x.newest_log(k)).max());
-    meta.received_ms().max(e.inner.live.arrived_ms(c.id)).max(uploaded)
+    meta.last_arrived_ms.max(e.inner.live.arrived_of(c.id, model::Input::Smo)).max(uploaded)
 }
 
 /// When a value of the Now was recorded: its own time in `times` (field name -> ms). A value with no time of its own
@@ -1738,7 +1748,8 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
             // whose car sleeps stays, with its old time); not known (no word from the integrations): each with data
             let mut v = Vec::new();
             if let Some(t) = smo_last.filter(|_| n.is_some()) {
-                v.push(InputNow { input: model::Origin::Smo.into(), last_ms: Some(t), received_ms: None });
+                let received_ms = smo_received_of(e, &c, &meta);
+                v.push(InputNow { input: model::Origin::Smo.into(), last_ms: Some(t), received_ms });
             }
             for i in model::Input::apis().filter(|i| set_up.is_none_or(|s| s.contains(*i))) {
                 let (last, received) = meta.api_times(i);
@@ -2331,6 +2342,7 @@ pub fn with_live_as(
 pub fn shown_view(e: &Engine, car: CarId) -> QResult<NowView> {
     let mut n = now_view(e, car, super::vehicle::BuildRead::Kept)?;
     if !e.live_now_on(car) {
+        hidden_over(e, car, &mut n);
         return Ok(n);
     }
     let Some(view) = e.live_can_now(car) else { return Ok(n) };
@@ -2366,6 +2378,26 @@ pub fn now_view_live(e: &Engine, car: CarId) -> QResult<(NowView, bool)> {
 #[cfg(test)]
 pub(crate) fn shown_view_tick(e: &Engine, car: CarId) -> QResult<NowView> {
     crate::live::live_reads_as(crate::live::Maker::Tick, || shown_view(e, car)).0
+}
+
+/// [`shown_view`] of a car whose Overview does not show its live stream (its **Show on the Overview** switch off):
+/// while the stream still sends (a frame arrived in the last [`crate::Options::live_now_fresh_ms`]) and the car is not
+/// sold, `live` says `hidden`, with when its newest frame came, so the page can say the stream runs but is not shown
+/// there. None of the stream's values go over the Now: they are the switch's to show.
+pub(crate) fn hidden_over(e: &Engine, car: CarId, n: &mut NowView) {
+    let o = &e.inner.opts;
+    let Some(view) = e.live_can_now(car).filter(|v| v.age_ms <= o.live_now_fresh_ms) else { return };
+    if super::fleet::is_sold(e, car) {
+        return;
+    }
+    n.live = Some(LiveState {
+        state: "hidden",
+        last_frame_ms: view.sample.t_ms,
+        arrived_ms: view.arrived_ms,
+        age_s: view.age_ms / 1000,
+        every_ms: o.live_now_every_ms,
+        every_s: o.live_now_every_ms.div_ceil(1000).max(1),
+    });
 }
 
 /// [`shown_view`]'s overlay of a car's live view on its Now (`fresh_ms`, `every_ms`: the engine's options).

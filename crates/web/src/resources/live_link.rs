@@ -3,14 +3,19 @@
 //! then).
 //!
 //! - `GET /api/v1/integrations/live-links` (admin): the live streams that are on, of the cars the admin sees
-//!   (`{ car: { id, name }, since_ms, last_frame_ms, age_ms, overview }`; `last_frame_ms`: when the car's newest live
-//!   frame arrived, from its live view in memory; `age_ms`: how long ago that was by the server's own clock, so a page
-//!   that polls this never compares `last_frame_ms` with its own clock; both `null` while nothing has arrived;
-//!   `overview`: the car's Overview shows the stream's values).
+//!   (`{ car: { id, name }, since_ms, last_frame_ms, age_ms, overview, overview_applied }`; `last_frame_ms`: when the
+//!   car's newest live frame arrived, from its live view in memory; `age_ms`: how long ago that was by the server's
+//!   own clock, so a page that polls this never compares `last_frame_ms` with its own clock; both `null` while
+//!   nothing has arrived; `overview`: the car's Overview shows the stream's values, as the switch says;
+//!   `overview_applied`: the engine has the car on, so a switch it was not told of shows as a mismatch).
 //! - `PATCH /api/v1/integrations/live-links/{car}` `{ stream, confirm_password?, code? }` (admin; the password again
-//!   to turn it on): the car's live stream on or off. Off ends a stream of its upload tokens at its next frames, lets
-//!   the car's live view go at once (so the Stream Deck is not LIVE for its last frames), and turns the Overview's
-//!   switch off with it. Audited (`live-stream-enabled`, `live-stream-disabled`).
+//!   to turn it on): the car's live stream on or off. On turns the Overview's switch on with it (an admin can turn
+//!   that off). Off ends a stream of its upload tokens at its next frames, lets the car's live view go at once (so the
+//!   Stream Deck is not LIVE for its last frames), and turns the Overview's switch off with it. Audited
+//!   (`live-stream-enabled`, `live-stream-disabled`, and the Overview's switch with it).
+//!
+//! A stream an older version turned on (its Overview switch off by that version's default) has its Overview switch
+//! turned on once by the update, audited ([`migrate_overview`]); turned off by an admin after that, it stays off.
 //! - `PATCH /api/v1/integrations/live-links/{car}` `{ overview }` (admin): the car's Overview shows the stream's values
 //!   over its Now (as frames change them, at most four times a second) or not. Only while the stream is on
 //!   (`409 live_off`), never for a sold car (`409 car_sold`; selling a car turns it off, and marking it not sold turns
@@ -54,9 +59,15 @@ struct On {
     car: String,
     since_ms: u64,
     by: String,
-    /// The car's Overview shows the stream's values (off until an admin turns it on; off with the stream).
+    /// The car's Overview shows the stream's values (on with the stream; an admin can turn it off; off with the stream,
+    /// and for a sold car).
     #[serde(default)]
     overview: bool,
+    /// The Overview switch has its value under today's rule (on with the stream): set on every item written now. An
+    /// item an older version wrote (off by its default while the stream was on) has its switch turned on once, and
+    /// this set ([`migrate_overview`]), so the update repairs it by itself and an admin's later "off" stays off.
+    #[serde(default)]
+    overview_set: bool,
 }
 
 /// A list kept in a sealed file, read once.
@@ -155,6 +166,12 @@ impl LiveStreams {
     /// change at a time, so two admins, or a sale and a switch, never lose one another's change. Answers what `f`
     /// does; nothing is saved when `f` fails. Blocking.
     fn update<R>(&self, f: impl FnOnce(&mut Vec<On>) -> ApiResult<R>) -> ApiResult<R> {
+        self.update_then(f, |_| ())
+    }
+
+    /// [`LiveStreams::update`], with `after` run once the list is saved (or `f` changed nothing), still one change at a
+    /// time: what must not happen unless the file has it (a switch turned on) goes there. Not run when the save fails.
+    fn update_then<R>(&self, f: impl FnOnce(&mut Vec<On>) -> ApiResult<R>, after: impl FnOnce(&R)) -> ApiResult<R> {
         // (the hook taken first: a change meanwhile does not wait for it)
         #[cfg(test)]
         if let Some(f) = { self.before_saving.lock().unwrap_or_else(|e| e.into_inner()).take() } {
@@ -167,6 +184,7 @@ impl LiveStreams {
         if l != read {
             self.save_locked(l)?;
         }
+        after(&r);
         Ok(r)
     }
 
@@ -188,11 +206,15 @@ impl LiveStreams {
             streams_unreadable()
         };
         let mut l = self.stream_file.all(&self.vault).map_err(unreadable)?;
-        let cleared = match l.iter_mut().find(|o| o.car == car && o.overview) {
+        // (an older version's item not yet repaired is marked set too, its switch off: the update's repair never turns
+        // on a switch of a stream that was on before the sale, once the car is not sold)
+        let cleared = match l.iter_mut().find(|o| o.car == car && (o.overview || !o.overview_set)) {
             Some(o) => {
+                let was_on = o.overview;
                 o.overview = false;
+                o.overview_set = true;
                 self.save_locked(l).map_err(unreadable)?;
-                true
+                was_on
             }
             None => false,
         };
@@ -237,14 +259,15 @@ impl LiveStreams {
 }
 
 /// The cars whose live stream is on, as the file says; a sold car's Overview switch found on in it (one a sale missed,
-/// the file not read then) is turned off first, saved and audited ([`set_overview_cars`]). When that can't be saved
-/// (the file is read, but not written), the list is answered as read with each sold car's Overview off (a sold car's
-/// never shows), a warning logged: a poll of the view never fails over it. Blocking.
+/// the file not read then) is turned off first, saved and audited ([`set_overview_cars`]), and an older version's
+/// item has its Overview switch turned on once ([`migrate_overview`]: the start could not read the file). When that
+/// can't be saved (the file is read, but not written), the list is answered as read with each sold car's Overview off
+/// (a sold car's never shows), a warning logged: a poll of the view never fails over it. Blocking.
 fn streams(app: &AppState) -> ApiResult<Vec<On>> {
     let ls = &app.live_streams;
     let l = ls.stream_file.all(&ls.vault)?;
     let sold_on = |o: &On| o.overview && ids::parse_car(&o.car).is_some_and(|c| is_sold(app, c));
-    if !l.iter().any(sold_on) {
+    if !l.iter().any(|o| sold_on(o) || !o.overview_set) {
         return Ok(l);
     }
     if let Err(err) = set_overview_cars(app) {
@@ -275,28 +298,87 @@ fn audit_sold_off(app: &AppState, car: CarId) {
 /// one a sale missed) is turned off, and audited. At the start and after each change of a switch or of a car's sale;
 /// one change of the file at a time, so the engine is told the newest switches last. Blocking.
 pub fn set_overview_cars(app: &AppState) -> ApiResult<()> {
-    let Ok(e) = app.service::<Engine>() else { return Ok(()) };
-    let sold_off = app.live_streams.update(|l| {
-        let mut sold_off = Vec::new();
-        for o in l.iter_mut().filter(|o| o.overview) {
-            if let Some(c) = ids::parse_car(&o.car).filter(|c| engine::query::fleet::is_sold(&e, *c)) {
-                o.overview = false;
-                sold_off.push(c);
+    overview_cars(app).map(|_| ())
+}
+
+/// [`set_overview_cars`], answering how many cars whose switch is on were left out because they do not exist (yet: the
+/// car directory may not list a car at the start). Blocking.
+fn overview_cars(app: &AppState) -> ApiResult<usize> {
+    let Ok(e) = app.service::<Engine>() else { return Ok(0) };
+    let sold = |c: CarId| engine::query::fleet::is_sold(&e, c);
+    let shown = |l: &[On]| -> (Vec<CarId>, usize) {
+        let wanted: Vec<CarId> = l.iter().filter(|o| o.overview).filter_map(|o| ids::parse_car(&o.car)).collect();
+        let cars: Vec<CarId> = wanted.iter().copied().filter(|c| app.car_exists(*c)).collect();
+        let missing = wanted.len() - cars.len();
+        (cars, missing)
+    };
+    let (sold_off, turned_on, missing, _) = app.live_streams.update_then(
+        |l| {
+            // (the cars the file has on, but a sold one's: told to the engine at once, as they only turn cars off)
+            let now: Vec<CarId> = shown(l).0.into_iter().filter(|c| !sold(*c)).collect();
+            let turned_on = migrate_overview(l, sold);
+            let mut sold_off = Vec::new();
+            for o in l.iter_mut().filter(|o| o.overview) {
+                if let Some(c) = ids::parse_car(&o.car).filter(|c| sold(*c)) {
+                    o.overview = false;
+                    o.overview_set = true;
+                    sold_off.push(c);
+                }
             }
-        }
-        let cars: Vec<CarId> = l
-            .iter()
-            .filter(|o| o.overview)
-            .filter_map(|o| ids::parse_car(&o.car))
-            .filter(|c| app.car_exists(*c))
-            .collect();
-        e.set_live_now_cars(cars);
-        Ok(sold_off)
-    })?;
+            let (cars, missing) = shown(l);
+            // (a car the update turns on goes to the engine only once the file has it: never shown live unsaved and
+            // unaudited, when the save fails)
+            let later = (cars != now).then_some(cars);
+            e.set_live_now_cars(now);
+            Ok((sold_off, turned_on, missing, later))
+        },
+        |(_, _, _, later)| {
+            if let Some(cars) = later {
+                e.set_live_now_cars(cars.iter().copied());
+            }
+        },
+    )?;
+    for car in turned_on {
+        audit_turned_on_by_update(app, car);
+    }
     for car in sold_off {
         audit_sold_off(app, car);
     }
-    Ok(())
+    Ok(missing)
+}
+
+/// The update's repair of the switches an older version wrote: before it, turning a car's live stream on left its
+/// Overview switch off, so an owner who turned the stream on saw nothing live on the Overview. Each item with no
+/// [`On::overview_set`] (written by an older version) has its Overview switch turned on, unless the car is sold, and
+/// is marked set, so this happens once per car (the mark is saved with the switch, in the same file): an admin who
+/// turns it off afterwards keeps it off. Answers the cars turned on (to be audited). Pure but for `sold`.
+fn migrate_overview(l: &mut [On], sold: impl Fn(CarId) -> bool) -> Vec<CarId> {
+    let mut on = Vec::new();
+    for o in l.iter_mut().filter(|o| !o.overview_set) {
+        o.overview_set = true;
+        if o.overview {
+            continue;
+        }
+        if let Some(c) = ids::parse_car(&o.car).filter(|c| !sold(*c)) {
+            o.overview = true;
+            on.push(c);
+        }
+    }
+    on
+}
+
+/// Audits a car's Overview switch turned on by the update's repair ([`migrate_overview`]), with no admin's request.
+/// Logged when it fails.
+fn audit_turned_on_by_update(app: &AppState, car: CarId) {
+    let words = format!(
+        "Showed the live stream on the Overview of {}: its live stream was on, and the Overview now shows a car's \
+         live stream with it (an admin can turn it off under Settings: Cars).",
+        app.car_name(car)
+    );
+    let details = crate::ctx::audit_details(Some(&format!("{TARGET}:{}", ids::car(car))), &words);
+    if let Err(err) = app.accounts.audit().record(None, None, "live-overview-enabled", &details) {
+        tracing::warn!("audit: {err}");
+    }
 }
 
 /// [`set_overview_cars`] after a switch's change is saved: a failure is logged, not answered (the change is saved, and
@@ -316,10 +398,64 @@ fn is_sold(app: &AppState, car: CarId) -> bool {
     app.service::<Engine>().is_ok_and(|e| engine::query::fleet::is_sold(&e, car))
 }
 
-/// At the start: the engine told which cars' Overview shows their live stream ([`set_overview_cars`]). Blocking.
+/// The first wait before the start tells the engine again, and the longest (each wait doubles up to it).
+const START_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
+const START_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+/// Tries, at the start, while a car whose switch is on is not listed by the car directory (it may list it a moment
+/// later; a car that went away for good is left after these, about a quarter of an hour).
+const START_MISSING_TRIES: u32 = 20;
+
+/// At the start: the engine told which cars' Overview shows their live stream ([`set_overview_cars`]; the update's
+/// repair of an older version's switches with it, [`migrate_overview`]). Blocking for the first try only: when the
+/// file can't be read or written, or a car whose switch is on is not listed yet, it is tried again in the background,
+/// after 1 s, doubling to a minute, until it works (a car still not listed, [`START_MISSING_TRIES`] times), or the
+/// server's web side stops. The switches' view tells whether the engine has each car on (`overview_applied`).
 pub fn start(app: &AppState) {
-    if let Err(err) = set_overview_cars(app) {
-        tracing::warn!("the cars' live streams on their Overview: {}", err.message);
+    start_with(app, START_RETRY_FIRST, START_RETRY_MAX);
+}
+
+/// [`start`] with its waits.
+fn start_with(app: &AppState, first: std::time::Duration, max: std::time::Duration) {
+    let mut missing_tries = 0;
+    if start_once(app, &mut missing_tries) {
+        return;
+    }
+    let weak = app.downgrade();
+    let spawned = std::thread::Builder::new().name("live-overview-start".into()).spawn(move || {
+        let mut wait = first;
+        loop {
+            std::thread::sleep(wait);
+            // (the server gone, or its web side stopped: nothing more to tell)
+            let Some(app) = weak.upgrade() else { return };
+            let Ok(_write) = app.web_write() else { return };
+            if start_once(&app, &mut missing_tries) {
+                tracing::info!("the cars' live streams on their Overview: told to the engine");
+                return;
+            }
+            wait = (wait * 2).min(max);
+        }
+    });
+    if let Err(err) = spawned {
+        tracing::warn!("the cars' live streams on their Overview: no thread to try again: {err}");
+    }
+}
+
+/// One try of [`start`]: whether it is done (told, with every car on found, or given up on the missing ones).
+fn start_once(app: &AppState, missing_tries: &mut u32) -> bool {
+    match overview_cars(app) {
+        Ok(0) => true,
+        Ok(n) => {
+            *missing_tries += 1;
+            let done = *missing_tries >= START_MISSING_TRIES;
+            if done {
+                tracing::warn!("the cars' live streams on their Overview: {n} car(s) with the switch on do not exist");
+            }
+            done
+        }
+        Err(err) => {
+            tracing::warn!("the cars' live streams on their Overview (tried again): {}", err.message);
+            false
+        }
     }
 }
 
@@ -393,6 +529,7 @@ pub fn car_sold(app: &AppState, car: CarId) -> ApiResult<Option<String>> {
         Ok(match l.iter_mut().find(|o| o.car == id && o.overview) {
             Some(o) => {
                 o.overview = false;
+                o.overview_set = true;
                 true
             }
             None => false,
@@ -423,13 +560,16 @@ fn answer(app: &AppState, v: &Viewer) -> ApiResult<Value> {
     // when the car's newest live frame arrived (its live view, memory only: none after 10 minutes without one)
     let engine = app.service::<Engine>().ok();
     let last = |car: CarId| engine.as_ref().and_then(|e| e.live_can_now(car)).map(|n| (n.arrived_ms, n.age_ms));
+    // whether the engine itself has the car on (a switch it was not told of yet, a start still trying: they differ)
+    let applied = |car: CarId| engine.as_ref().is_some_and(|e| e.live_now_on(car));
     let streams: Vec<Value> = streams(app)?
         .into_iter()
         .filter_map(|o| {
             let car = seen(&o.car)?;
             let (arrived, age) = last(car).unzip();
             Some(json!({ "car": { "id": o.car, "name": app.car_name(car) }, "since_ms": o.since_ms,
-                         "last_frame_ms": arrived, "age_ms": age, "overview": o.overview }))
+                         "last_frame_ms": arrived, "age_ms": age, "overview": o.overview,
+                         "overview_applied": applied(car) }))
         })
         .collect();
     Ok(json!({ "streams": streams }))
@@ -477,12 +617,14 @@ async fn switch(
         let v2 = v.clone();
         app.blocking(move |app| Ok(app.accounts.confirm(v2.signed_in(), &password, code.as_deref())?)).await?;
     }
-    let item = On { car: ids::car(id), since_ms: app.now(), by: v.name().to_string(), overview: false };
-    // (the car's name, and whether its Overview switch was on and so went off with the stream)
+    // (on with the stream: the car's Overview shows it at once, the owner's switch to turn off)
+    let item =
+        On { car: ids::car(id), since_ms: app.now(), by: v.name().to_string(), overview: true, overview_set: true };
+    // (the car's name, and whether its Overview switch changed with the stream: on with it, or on and so off with it)
     let changed = app
         .blocking(move |app| {
             // (read, changed and saved as one change: what is audited is what changed)
-            let overview_off = app.live_streams.update(|streams| {
+            let overview_changed = app.live_streams.update(|streams| {
                 let was = streams.iter().find(|o| o.car == item.car).map(|o| o.overview);
                 if was.is_some() == on {
                     return Ok(None);
@@ -495,24 +637,24 @@ async fn switch(
                 if on {
                     streams.push(item);
                 }
-                Ok(Some(was == Some(true)))
+                Ok(Some(on || was == Some(true)))
             })?;
-            if overview_off.is_some() {
+            if overview_changed.is_some() {
                 tell_engine(app);
             }
             // (turned off: the car's live view goes now, not at its stream's next frames, which may never come)
             if !on
-                && overview_off.is_some()
+                && overview_changed.is_some()
                 && let Ok(e) = app.service::<Engine>()
             {
                 e.live_can_close(id);
             }
-            Ok(overview_off.map(|off| (app.car_name(id), off)))
+            Ok(overview_changed.map(|changed| (app.car_name(id), changed)))
         })
         .await?;
-    if let Some((name, overview_off)) = changed {
+    if let Some((name, overview_changed)) = changed {
         let target = format!("{TARGET}:{}", ids::car(id));
-        if overview_off {
+        if overview_changed && !on {
             let summary = format!("Turned the live stream off on the Overview of {name}, with its live stream.");
             v.audit(&app, "live-overview-disabled", Some(&target), &summary).await?;
         }
@@ -525,6 +667,10 @@ async fn switch(
             ("live-stream-disabled", format!("Turned the live stream of {name} off."))
         };
         v.audit(&app, code, Some(&target), &summary).await?;
+        if overview_changed && on {
+            let summary = format!("Showed the live stream on the Overview of {name}, with its live stream.");
+            v.audit(&app, "live-overview-enabled", Some(&target), &summary).await?;
+        }
     }
     let out = app.blocking(move |app| answer(app, &v)).await?;
     Ok(Json(out))
@@ -555,6 +701,9 @@ async fn overview(app: AppState, v: Viewer, id: CarId, body: &JsonBody) -> ApiRe
                         Ok(false)
                     };
                 };
+                // (an admin's choice: the update's repair never turns it on again, [`migrate_overview`]; saved even
+                // when the switch already stood so)
+                o.overview_set = true;
                 if o.overview == on {
                     return Ok(false);
                 }
@@ -653,7 +802,7 @@ mod save_tests {
     use std::time::Duration;
 
     fn on(car: &str) -> On {
-        On { car: car.into(), since_ms: 1_790_000_000_000, by: "alex".into(), overview: false }
+        On { car: car.into(), since_ms: 1_790_000_000_000, by: "alex".into(), overview: false, overview_set: true }
     }
 
     /// A stream's frames are checked against the cars whose stream is on at once while a save writes the file (by the
@@ -689,6 +838,43 @@ mod save_tests {
             assert!(ls.stream_on("c2"), "after the save (cold: {cold})");
         }
     }
+
+    /// The update's repair of an older version's items: each one's Overview switch on once (not a sold car's, nor one
+    /// whose id is not a car's), every item marked; run again it changes nothing, and an item an admin turned off
+    /// after it stays off. An older file (no `overview_set`) reads as not marked.
+    #[test]
+    fn the_repair_turns_an_older_items_overview_on_once() {
+        let older: Vec<On> = serde_json::from_str(
+            r#"[{"car":"c1","since_ms":1,"by":"alex"},{"car":"c2","since_ms":1,"by":"alex","overview":false},
+                {"car":"c3","since_ms":1,"by":"alex"},{"car":"c4","since_ms":1,"by":"alex","overview":true},
+                {"car":"x","since_ms":1,"by":"alex"}]"#,
+        )
+        .unwrap();
+        assert!(older.iter().all(|o| !o.overview_set));
+        let sold = |c: CarId| ids::car(c) == "c3";
+        let mut l = older.clone();
+        let on = migrate_overview(&mut l, sold);
+        assert_eq!(on.iter().map(|c| ids::car(*c)).collect::<Vec<_>>(), ["c1", "c2"]);
+        let shown: Vec<(&str, bool)> = l.iter().map(|o| (o.car.as_str(), o.overview)).collect();
+        assert_eq!(shown, [("c1", true), ("c2", true), ("c3", false), ("c4", true), ("x", false)]);
+        assert!(l.iter().all(|o| o.overview_set));
+        // again: nothing
+        let before = l.clone();
+        assert!(migrate_overview(&mut l, sold).is_empty());
+        assert_eq!(l, before);
+        // an admin's off after it, kept through a save and a read
+        l[1].overview = false;
+        let mut read: Vec<On> = serde_json::from_slice(&serde_json::to_vec(&l).unwrap()).unwrap();
+        assert!(migrate_overview(&mut read, sold).is_empty());
+        assert!(!read[1].overview);
+        // a stream turned on now is marked from the start
+        let mut fresh = vec![on_now("c5")];
+        assert!(migrate_overview(&mut fresh, sold).is_empty());
+    }
+
+    fn on_now(car: &str) -> On {
+        On { car: car.into(), since_ms: 1, by: "alex".into(), overview: true, overview_set: true }
+    }
 }
 
 #[cfg(all(test, feature = "testkit"))]
@@ -706,9 +892,9 @@ mod race_tests {
         tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(5)).unwrap()).await.unwrap();
     }
 
-    /// Two admins switch at once: one turns c1's Overview on while the other turns c2's stream on, the second reading
-    /// the switches while the first is still writing them. Each change is read, made and written one after the
-    /// other, so neither is lost.
+    /// Two admins switch at once: one turns c1's Overview off (on with its stream) while the other turns c2's stream
+    /// on, the second reading the switches while the first is still writing them. Each change is read, made and
+    /// written one after the other, so neither is lost.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_admins_switching_at_once_lose_neither_change() {
         let s = TestServer::start(&[1, 2]).await;
@@ -725,7 +911,7 @@ mod race_tests {
         }));
         let mut a = admin.clone();
         let first =
-            tokio::spawn(async move { a.patch(&format!("{BASE}/c1"), json!({ "overview": true })).await.status });
+            tokio::spawn(async move { a.patch(&format!("{BASE}/c1"), json!({ "overview": false })).await.status });
         told(entered_rx).await;
         // the second change, up to where it waits for the first's save
         let (waits_tx, waits_rx) = mpsc::channel();
@@ -739,36 +925,65 @@ mod race_tests {
         assert_eq!((first.await.unwrap(), second.await.unwrap()), (200, 200));
         let v = admin.get(BASE).await.json();
         let of = |car: &str| v["streams"].as_array().unwrap().iter().find(|x| x["car"]["id"] == car).cloned();
-        assert_eq!(of("c1").map(|x| x["overview"].clone()), Some(json!(true)), "c1's Overview switch: {v}");
-        assert!(of("c2").is_some(), "c2's stream: {v}");
+        assert_eq!(of("c1").map(|x| x["overview"].clone()), Some(json!(false)), "c1's Overview switch: {v}");
+        assert_eq!(
+            of("c2").map(|x| x["overview"].clone()),
+            Some(json!(true)),
+            "c2's stream, its Overview with it: {v}"
+        );
     }
 
-    /// A server with an engine of one made-up car (c1), its live stream on, and the car marked sold.
-    async fn a_sold_car() -> (TestServer, crate::testkit::Client, tempfile::TempDir) {
+    /// A car directory that lists its cars only once `listed` is set (as one may not list a car yet at the start).
+    struct LateCars {
+        ids: std::collections::HashSet<CarId>,
+        listed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl crate::CarDirectory for LateCars {
+        fn exists(&self, car: CarId) -> bool {
+            self.listed.load(std::sync::atomic::Ordering::SeqCst) && self.ids.contains(&car)
+        }
+    }
+
+    /// A server with an engine of made-up cars (c1, c2...), the directory listing them once `listed` is set.
+    async fn engine_server(
+        names: &[&str],
+        listed: Arc<std::sync::atomic::AtomicBool>,
+    ) -> (TestServer, Engine, crate::testkit::Client, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
         let (v, _) = Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
         let v = Arc::new(v);
         let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
-        let car = model::Car {
-            id: 0,
-            name: "Blue".into(),
-            vehicle_keys: vec!["key-blue".into()],
-            preferred_key: None,
-            vin: None,
-            profile_setting: None,
-            time_zone: "Europe/Amsterdam".into(),
-            time_zone_typed: Some(true),
-            efficiency_wh_km: None,
-            created_ms: 1_790_000_000_000,
-            inputs: Default::default(),
-        };
-        let id = db.create_car(car).unwrap().id;
+        let mut ids = std::collections::HashSet::new();
+        for name in names {
+            let car = model::Car {
+                id: 0,
+                name: (*name).into(),
+                vehicle_keys: vec![format!("key-{}", name.to_lowercase())],
+                preferred_key: None,
+                vin: None,
+                profile_setting: None,
+                time_zone: "Europe/Amsterdam".into(),
+                time_zone_typed: Some(true),
+                efficiency_wh_km: None,
+                created_ms: 1_790_000_000_000,
+                inputs: Default::default(),
+            };
+            ids.insert(db.create_car(car).unwrap().id);
+        }
         let e = Engine::new(db, ingest::Store::new(data.join("can"), v), engine::Options::default());
-        let ids: std::collections::HashSet<CarId> = [id].into_iter().collect();
-        let s = TestServer::start_with(move |bl| bl.cars(Arc::new(crate::FixedCars(ids))).service(Arc::new(e))).await;
-        let mut admin = s.admin().await;
+        let e2 = e.clone();
+        let s =
+            TestServer::start_with(move |bl| bl.cars(Arc::new(LateCars { ids, listed })).service(Arc::new(e2))).await;
+        let admin = s.admin().await;
+        (s, e, admin, dir)
+    }
+
+    /// A server with an engine of one made-up car (c1), its live stream on, and the car marked sold.
+    async fn a_sold_car() -> (TestServer, crate::testkit::Client, tempfile::TempDir) {
+        let (s, _e, mut admin, dir) = engine_server(&["Blue"], Arc::new(true.into())).await;
         let r = admin.patch(&format!("{BASE}/c1"), json!({ "stream": true, "confirm_password": ADMIN_PASSWORD })).await;
         assert_eq!(r.status, 200, "{}", r.text());
         let r = admin.patch("/api/v1/cars/c1", json!({ "version": 1, "sold": true, "sold_date": "2026-03-14" })).await;
@@ -805,6 +1020,7 @@ mod race_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_overview_turned_on_as_the_car_is_marked_not_sold_is_not_turned_off_by_the_unsell() {
         let (s, mut admin, _dir) = a_sold_car().await;
+        let offs_before = overview_offs(&admin.get("/api/v1/audit?limit=50").await.json());
         let ls = &s.app.live_streams;
         // the un-sell held once its change of the car is saved
         let (entered_tx, entered_rx) = mpsc::channel();
@@ -836,12 +1052,225 @@ mod race_tests {
             assert_eq!(shown, Some(json!(false)), "{v}");
         }
         let audit = admin.get("/api/v1/audit?limit=50").await.json();
-        let off = audit["items"]
+        assert_eq!(overview_offs(&audit), offs_before, "nothing on from before the sale went off: {audit}");
+    }
+
+    /// The audit entries turning c1's Overview switch off.
+    fn overview_offs(audit: &Value) -> usize {
+        audit["items"]
             .as_array()
             .unwrap()
             .iter()
             .filter(|e| e["action"] == "live-overview-disabled" && e["target"] == "live-link:c1")
-            .count();
-        assert_eq!(off, 0, "nothing on from before the sale went off: {audit}");
+            .count()
+    }
+
+    /// The audit entries of `action` on `target`, and those of them with no admin (the server's own).
+    async fn audited(admin: &mut crate::testkit::Client, action: &str, target: &str) -> (usize, usize) {
+        let audit = admin.get("/api/v1/audit?limit=200").await.json();
+        let rows: Vec<&Value> = audit["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["action"] == action && e["target"] == target)
+            .collect();
+        let by_server = rows.iter().filter(|e| e["account"].is_null()).count();
+        (rows.len(), by_server)
+    }
+
+    /// Forgets what the switches' file said, as a restart does (the next read reads the file again).
+    fn forget(ls: &LiveStreams) {
+        *ls.stream_file.mem() = None;
+        *ls.on.write().unwrap() = None;
+    }
+
+    /// The switches' file as an older version wrote it: each car's stream on, no Overview switch (its default, off).
+    fn write_older_file(ls: &LiveStreams, cars: &[&str]) {
+        let items: Vec<Value> =
+            cars.iter().map(|c| json!({ "car": c, "since_ms": 1_790_000_000_000u64, "by": "alex" })).collect();
+        ls.vault.write_file(&ls.stream_file.path, STREAMS_LABEL, &serde_json::to_vec(&items).unwrap()).unwrap();
+        forget(ls);
+    }
+
+    /// The update's repair: an older version's file (c1 and c2 streaming, their Overview switches off; c3 streaming but
+    /// sold) read at the start turns c1's and c2's on, audited once each by the server, and leaves the sold c3's off;
+    /// the engine has c1 and c2 on. An admin then turns c2's off: another start (the file read again) keeps it off, and
+    /// nothing more is turned on or audited. A stream turned on now has its Overview switch on at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_update_turns_an_older_streams_overview_on_once_and_an_admins_off_stays_off() {
+        let (s, e, mut admin, _dir) = engine_server(&["Blue", "Red", "Grey", "Green"], Arc::new(true.into())).await;
+        let r = admin.patch("/api/v1/cars/c3", json!({ "version": 1, "sold": true, "sold_date": "2026-03-14" })).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        let ls = &s.app.live_streams;
+        write_older_file(ls, &["c1", "c2", "c3"]);
+        tokio::task::spawn_blocking({
+            let app = s.app.clone();
+            move || start(&app)
+        })
+        .await
+        .unwrap();
+        let ids = |l: &[&str]| l.iter().map(|c| ids::parse_car(c).unwrap()).collect::<Vec<_>>();
+        assert_eq!(e.live_now_cars(), ids(&["c1", "c2"]));
+        let v = admin.get(BASE).await.json();
+        let of = |v: &Value, car: &str| {
+            let x = v["streams"].as_array().unwrap().iter().find(|x| x["car"]["id"] == car).cloned().unwrap();
+            (x["overview"].as_bool().unwrap(), x["overview_applied"].as_bool().unwrap())
+        };
+        assert_eq!((of(&v, "c1"), of(&v, "c2"), of(&v, "c3")), ((true, true), (true, true), (false, false)), "{v}");
+        let file = ls.stream_file.all(&ls.vault).unwrap();
+        assert!(file.iter().all(|o| o.overview_set), "every item marked: {file:?}");
+        for c in ["c1", "c2"] {
+            assert_eq!(audited(&mut admin, "live-overview-enabled", &format!("live-link:{c}")).await, (1, 1), "{c}");
+        }
+        assert_eq!(audited(&mut admin, "live-overview-enabled", "live-link:c3").await, (0, 0));
+        // an admin turns c2's off; the next start keeps it off
+        let r = admin.patch(&format!("{BASE}/c2"), json!({ "overview": false })).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        forget(ls);
+        tokio::task::spawn_blocking({
+            let app = s.app.clone();
+            move || start(&app)
+        })
+        .await
+        .unwrap();
+        let v = admin.get(BASE).await.json();
+        assert_eq!((of(&v, "c1"), of(&v, "c2")), ((true, true), (false, false)), "{v}");
+        assert_eq!(e.live_now_cars(), ids(&["c1"]));
+        assert_eq!(audited(&mut admin, "live-overview-enabled", "live-link:c1").await, (1, 1), "once only");
+        assert_eq!(audited(&mut admin, "live-overview-enabled", "live-link:c2").await, (1, 1), "once only");
+        // c3 not sold any more: its switch stays as the repair left it (off)
+        let r = admin.patch("/api/v1/cars/c3", json!({ "version": 2, "sold": false })).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert_eq!(of(&admin.get(BASE).await.json(), "c3"), (false, false));
+        // a stream turned on now: its Overview with it, audited as the admin's
+        let r = admin.patch(&format!("{BASE}/c4"), json!({ "stream": true, "confirm_password": ADMIN_PASSWORD })).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert_eq!(of(&r.json(), "c4"), (true, true));
+        assert_eq!(audited(&mut admin, "live-overview-enabled", "live-link:c4").await, (1, 0));
+    }
+
+    /// An admin's "off" on an older version's item before the repair ran (the start could not read the file): the
+    /// repair never turns it on after.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_admins_off_before_the_repair_ran_is_kept() {
+        let (s, e, mut admin, _dir) = engine_server(&["Blue"], Arc::new(true.into())).await;
+        let ls = &s.app.live_streams;
+        write_older_file(ls, &["c1"]);
+        let r = admin.patch(&format!("{BASE}/c1"), json!({ "overview": false })).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        forget(ls);
+        let app = s.app.clone();
+        tokio::task::spawn_blocking(move || start(&app)).await.unwrap();
+        assert!(e.live_now_cars().is_empty());
+        assert_eq!(audited(&mut admin, "live-overview-enabled", "live-link:c1").await, (0, 0));
+    }
+
+    /// The repair's switch on can't be saved (the file read, not written: a directory where it was by the write): the
+    /// engine is not told the car, and nothing is audited, so nothing shows live that the file and the audit do not
+    /// have. Once the file writes again, the next read repairs it, and only then is the car on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repair_that_cannot_be_saved_turns_nothing_on_in_the_engine() {
+        let (s, e, mut admin, _dir) = engine_server(&["Blue"], Arc::new(true.into())).await;
+        let ls = &s.app.live_streams;
+        write_older_file(ls, &["c1"]);
+        let file = ls.stream_file.path.clone();
+        let blocked = file.clone();
+        *ls.before_write.lock().unwrap() = Some(Box::new(move || {
+            std::fs::remove_file(&blocked).unwrap();
+            std::fs::create_dir_all(blocked.join("not-empty")).unwrap();
+        }));
+        let app = s.app.clone();
+        let r = tokio::task::spawn_blocking(move || set_overview_cars(&app)).await.unwrap();
+        assert!(r.is_err(), "the save failed");
+        assert!(e.live_now_cars().is_empty(), "on in the engine, not in the file");
+        assert_eq!(audited(&mut admin, "live-overview-enabled", "live-link:c1").await, (0, 0));
+        // the file writes again: repaired then, the engine told after the save
+        std::fs::remove_dir_all(&file).unwrap();
+        write_older_file(ls, &["c1"]);
+        let app = s.app.clone();
+        tokio::task::spawn_blocking(move || set_overview_cars(&app)).await.unwrap().unwrap();
+        assert_eq!(e.live_now_cars(), vec![ids::parse_car("c1").unwrap()]);
+        assert!(ls.stream_file.all(&ls.vault).unwrap().iter().all(|o| o.overview && o.overview_set));
+        assert_eq!(audited(&mut admin, "live-overview-enabled", "live-link:c1").await, (1, 1));
+    }
+
+    /// An older version's item of a sold car, not yet repaired (the start could not read the file), the car then marked
+    /// not sold: the repair never turns on its switch after (a stream on from before the sale stays off the Overview).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unrepaired_sold_cars_switch_stays_off_once_it_is_not_sold() {
+        let (s, e, mut admin, _dir) = engine_server(&["Blue"], Arc::new(true.into())).await;
+        let r = admin.patch("/api/v1/cars/c1", json!({ "version": 1, "sold": true, "sold_date": "2026-03-14" })).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        let ls = &s.app.live_streams;
+        write_older_file(ls, &["c1"]);
+        let r = admin.patch("/api/v1/cars/c1", json!({ "version": 2, "sold": false })).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        forget(ls);
+        let app = s.app.clone();
+        tokio::task::spawn_blocking(move || start(&app)).await.unwrap();
+        let v = admin.get(BASE).await.json();
+        assert_eq!(v["streams"][0]["overview"], json!(false), "{v}");
+        assert!(e.live_now_cars().is_empty());
+        assert_eq!(audited(&mut admin, "live-overview-enabled", "live-link:c1").await, (0, 0));
+    }
+
+    /// The start can't read the switches' file: the engine is told nothing yet, and the start tries again by itself,
+    /// so once the file reads the engine has the car on, with no request; the view shows the engine's state beside the
+    /// switch (`overview_applied`) all along.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_start_tries_again_until_the_switches_reach_the_engine() {
+        let (s, e, mut admin, _dir) = engine_server(&["Blue"], Arc::new(true.into())).await;
+        let r = admin.patch(&format!("{BASE}/c1"), json!({ "stream": true, "confirm_password": ADMIN_PASSWORD })).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        // the engine not told (as after a start that could not read the file): the view shows the mismatch
+        e.set_live_now_cars([]);
+        let v = admin.get(BASE).await.json();
+        let both = |v: &Value| (v["streams"][0]["overview"].clone(), v["streams"][0]["overview_applied"].clone());
+        assert_eq!(both(&v), (json!(true), json!(false)), "{v}");
+        // a start that can't read the file
+        let ls = &s.app.live_streams;
+        let good = std::fs::read(&ls.stream_file.path).unwrap();
+        std::fs::write(&ls.stream_file.path, b"not a sealed file").unwrap();
+        forget(ls);
+        let app = s.app.clone();
+        tokio::task::spawn_blocking(move || start_with(&app, Duration::from_millis(20), Duration::from_millis(100)))
+            .await
+            .unwrap();
+        assert!(e.live_now_cars().is_empty());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(e.live_now_cars().is_empty(), "the file still can't be read");
+        // it reads again: the engine has the car on by itself
+        std::fs::write(&ls.stream_file.path, good).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while e.live_now_cars().is_empty() {
+            assert!(std::time::Instant::now() < until, "the start never tried again");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let v = admin.get(BASE).await.json();
+        assert_eq!(both(&v), (json!(true), json!(true)), "{v}");
+    }
+
+    /// The car directory lists the car a moment after the start: the start tries again until the engine has it on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_start_tries_again_while_a_car_is_not_listed_yet() {
+        let listed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (s, e, mut admin, _dir) = engine_server(&["Blue"], listed.clone()).await;
+        let r = admin.patch(&format!("{BASE}/c1"), json!({ "stream": true, "confirm_password": ADMIN_PASSWORD })).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        listed.store(false, std::sync::atomic::Ordering::SeqCst);
+        e.set_live_now_cars([]);
+        let app = s.app.clone();
+        tokio::task::spawn_blocking(move || start_with(&app, Duration::from_millis(20), Duration::from_millis(100)))
+            .await
+            .unwrap();
+        assert!(e.live_now_cars().is_empty());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(e.live_now_cars().is_empty(), "the car is not listed yet");
+        listed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while e.live_now_cars().is_empty() {
+            assert!(std::time::Instant::now() < until, "the start never tried again");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }

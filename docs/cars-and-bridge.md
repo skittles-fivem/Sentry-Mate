@@ -187,15 +187,18 @@ one gets `401 bad_token` and has to use the car's upload token.)
   moved away). Wrong tokens count with the uploads'.
 - Nothing of it is stored on the server: the values are held in memory for the Stream Deck, and a value no frame
   repeated for 5 s is gone, as from a log's second. The car's history comes from its logs as before.
-- Never stored; shown on the Overview when opted in: with the car's **Show on the Overview** switch on (an admin's,
-  only while the stream is on, off with it and when the car is sold), the car's Overview (`/now` and the `now`
-  events) shows the stream's values over its stored Now as the frames change them, up to four times a second, as the
-  Stream Deck follows them (a frame that changes no value sends nothing new; the Now goes again 2 s after the last).
-  Each value is ranked against the stored one as on the Stream Deck: the newer wins, by the frames' own time, whatever
-  the source order (an API reading newer than the newest frame shows until a newer frame), and is labelled `smo_live`
-  ("Live stream"). Ten seconds after the last frame the Overview shows the stored values again, each with its own
-  source and age (`live.state` `stopped`), and live again with the next frame. MQTT keeps publishing the stored Now
-  only.
+- Never stored; shown on the Overview: with the car's **Show on the Overview** switch on (on with the stream, and
+  turned on once by the update for a stream an older version turned on; an admin's to turn off; off with the stream
+  and when the car is sold), the car's Overview (`/now` and the `now` events) shows the stream's values over its
+  stored Now as the frames change them, up to four times a second, as the Stream Deck follows them (a frame that
+  changes no value sends nothing new; the Now goes again 2 s after the last). Each value is ranked against the stored
+  one as on the Stream Deck: the newer wins, by the frames' own time, whatever the source order (an API reading newer
+  than the newest frame shows until a newer frame), and is labelled `smo_live` ("Live stream"). Fifteen seconds after
+  the last frame (the Stream Deck's window too: the two never disagree) the Overview shows the stored values again,
+  each with its own source and age (`live.state` `stopped`), and live again with the next frame. With the switch off
+  while the stream sends, the Overview says "Live stream not shown here" (`live.state` `hidden`, none of its values,
+  sent again every 5 s while frames come).
+  MQTT keeps publishing the stored Now only.
 
 ## Did each log arrive intact
 

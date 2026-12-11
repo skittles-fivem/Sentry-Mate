@@ -46,9 +46,11 @@ amps, power in and out, the coolant inlets, the motors, 12 V, speed) turn the ca
 → Cars → the car → Uploads, tokens and keys → Live stream**. The CAN Bridge app then streams those CAN frames as it sees them, with the car's upload
 token, and the keys update within a fraction of a
 second. Kept in memory only, never stored: [`docs/cars-and-bridge.md`](docs/cars-and-bridge.md#the-live-stream).
-Its **Show on the Overview** switch, under it, puts those values on the car's Overview too, as they change (up to four
-times a second), with a green **Live** pill: shown, never stored. Ten seconds after the last frame the Overview goes
-back to the Tesla API and the logs by itself and says so; the charts and history still come from the logs.
+Its **Show on the Overview** switch, under it (on with the stream; turn it off to keep the Overview on the stored
+values), puts those values on the car's Overview too, as they change (up to four times a second), with a green
+**Live** pill: shown, never stored. Fifteen seconds after the last frame (the Stream Deck's window too) the Overview
+shows the car's other inputs again by itself and says so ("showing Tesla API / SMO"); the charts and history still come
+from the logs.
 
 ## Guides
 

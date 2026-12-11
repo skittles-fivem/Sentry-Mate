@@ -4,7 +4,7 @@
 // its upload tokens and CAN Bridge keys (with the outcome of its uploads; an admin names a key, can-key-name.js), its
 // Live stream switch (#live-stream: while it is on, the car's CAN Bridge streams its values with the car's upload
 // token; off until an admin turns it on with their password; never for a sold car) and, under it, whether the car's
-// Overview shows the stream (#live-overview: only while the stream is on, off with it), its time zone, battery
+// Overview shows the stream (#live-overview: only while the stream is on, on and off with it), its time zone, battery
 // chemistry, reference values, free Supercharging as dated ranges, and its data sources (#data-sources: the
 // live inputs' priority order, gap filling from an import, a link to the overlaps). Every change saves at once
 // (PATCH with the object's version) and a short note confirms it. The index also holds the time zone a new car
@@ -32,6 +32,7 @@ import { askPassword } from './settings-server-move.js';
 import { carThumb, pictureUrl } from './car-picture.js';
 import { readPicture, openFit, PictureError, cropText } from './car-picture-fit.js';
 import { paintOf, paintWords } from './car-paint.js';
+import { LIVE_FRESH_MS } from './live-now.js';
 
 export const id = 'settings-cars';
 export const css = true;
@@ -706,7 +707,7 @@ async function mountCar(ctx) {
 
   /* ---- Live stream: the car's CAN Bridge streams its values here as each CAN frame is seen (for the Stream Deck
      keys). Off until an admin turns it on (with their password); a sold car's is never on. Kept in memory only. */
-  const LIVE_NOW_MS = 10_000;   // a newest frame this recent: the car streams now
+  const LIVE_NOW_MS = LIVE_FRESH_MS;   // a newest frame this recent: the car streams now (the Overview's and the Stream Deck's window)
   const liveSlot = h('div', { class: 'sc-live' });
   const liveOf = () => S.live?.streams?.find((s) => s.car.id === cid) || null;
   const liveError = (e) => (e?.code === 'no_such_car' ? 'There is no such car, or your account may not see it.'
@@ -769,7 +770,9 @@ async function mountCar(ctx) {
             h('label', { for: oid }, 'Show on the Overview (updates as the values change)'))),
         h('p', { class: 'setting-note' }, !on ? 'Turn the live stream on first.'
           : sold ? 'A sold car is not read, so its Overview shows no live stream.'
-            : 'The car\'s Overview then shows the stream\'s values over the stored ones as they change (up to four times a second, the newest value winning), with a green Live pill. After 10 s without a frame it goes back to the Tesla API and the logs by itself, and says so; when frames come again, so does the pill. Shown, never stored: the charts and history still come from the logs. Every admin and watch account that sees this car sees it.'));
+            : `On with the live stream: the car's Overview shows the stream's values over the stored ones as they change (up to four times a second, the newest value winning), with a green Live pill. After ${LIVE_FRESH_MS / 1000} s without a frame it shows the car's other inputs again by itself (the pill says which: "showing Tesla API / SMO"); when frames come again, so does the pill. Shown, never stored: the charts and history still come from the logs. Every admin and watch account that sees this car sees it. Turned off, the Overview shows the stored values and says the live stream is not shown there.`),
+        // (the switch on, but the server's engine does not have the car on: a start still trying to read the switches)
+        shown && s?.overview_applied === false ? h('p', { class: 'warn sc-live-applied' }, icon('warn', 'ico--sm'), ' On here, but the server has not applied it yet (it keeps trying by itself). Reload the page in a minute.') : null);
     }
     replace(liveSlot, panel({ title: 'Live stream', icon: 'monitor', id: 'live-stream',
       side: S.live ? (on ? pill('On', { tone: 'live' }) : pill('Off')) : null },
@@ -788,7 +791,7 @@ async function mountCar(ctx) {
       got = await askPassword(ctx, {
         title: `Enable the live stream of ${car().name}?`,
         submit: 'Enable',
-        intro: h('p', { class: 'note' }, 'The car\'s CAN Bridge then streams its values here with the car\'s upload token.'),
+        intro: h('p', { class: 'note' }, 'The car\'s CAN Bridge then streams its values here with the car\'s upload token, and the car\'s Overview shows them as they change (you can turn that off below).'),
         run: async (cred) => {
           try { return await send({ confirm_password: cred.password, ...(cred.two_step ? { code: cred.two_step } : {}) }); } catch (e) {
             if (e.code === 'wrong_password' || e.code === 'wrong_two_step' || e.status === 429) throw e;

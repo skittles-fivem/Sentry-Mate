@@ -140,7 +140,8 @@ fn pushes_of(
 
 /// The car's Nows of the live values alone, each stamped as it arrives (when, and the live state it says) by a task of
 /// its own: polled between the frames instead, a Now would be stamped up to a poll late, so two a tick apart could
-/// look closer than they went. A Now of another car is kept as "other car", one missed as "lagged".
+/// look closer than they went. A Now of another car is kept as "other car" (but one with none of its stream's values,
+/// its stream `hidden` or no `live` part: a car not opted in whose stream sends, or stopped), one missed as "lagged".
 fn stamped_pushes(
     mut rx: broadcast::Receiver<Event>,
     car: CarId,
@@ -153,6 +154,12 @@ fn stamped_pushes(
             let seen = match rx.recv().await {
                 Ok(Event::Now { car: c, now, shown_only: true, .. }) if c == car => {
                     now.live.as_ref().map_or("none", |l| l.state)
+                }
+                Ok(Event::Now { now, shown_only: true, .. })
+                    if now.live.as_ref().is_none_or(|l| l.state == "hidden")
+                        && now.inputs.iter().all(|i| i.input.kind != "smo_live") =>
+                {
+                    continue;
                 }
                 Ok(Event::Now { shown_only: true, .. }) => "other car",
                 Ok(_) => continue,
@@ -373,11 +380,89 @@ fn a_car_taken_off_the_overviews_live_stream_has_its_now_sent_at_once_without_li
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             pushes_of(&mut rx, car, began, &mut got);
         }
+        // (its stream still sends: `hidden`, none of its values)
         let after: Vec<_> = got[before..].to_vec();
-        assert_eq!(after.iter().map(|(_, s)| *s).collect::<Vec<_>>(), vec!["none"], "{got:?}");
+        assert_eq!(after.iter().map(|(_, s)| *s).collect::<Vec<_>>(), vec!["hidden"], "{got:?}");
         assert!(after[0].0 - off <= 1_500, "{got:?}");
+        let n = engine::query::now::shown_view(&k.engine, car).unwrap();
+        assert_eq!(n.live.map(|l| l.state), Some("hidden"));
+        assert!(n.battery_inlet_c.is_none_or(|v| v.origin != Origin::SmoLive), "{:?}", n.battery_inlet_c);
+    });
+}
+
+/// A car whose stream sends while its Overview switch is off: `/now`'s `live` says `hidden` (when the newest frame
+/// came, nothing more) and none of the stream's values are laid over the Now, nor is the stream listed among its
+/// inputs; once no frame came for the live window it says nothing at all, and a sold car's never says it.
+#[test]
+fn a_stream_not_shown_on_the_overview_is_hidden_and_leaks_no_value() {
+    rt().block_on(async {
+        let fresh = 1_500;
+        let k = kit_with(Options { workers: 2, live_now_fresh_ms: fresh, ..Options::default() });
+        let car = api_car(&k, "XP7YGCEK0RH");
+        k.engine.idle().await;
+        assert!(k.engine.live_can_open(car).is_some());
+        // nothing yet: no live part
+        assert!(engine::query::now::shown_view(&k.engine, car).unwrap().live.is_none());
+        let t = now_ms();
+        assert!(k.engine.live_can_frames(car, &[inlet(t, 37.5)]));
+        let n = engine::query::now::shown_view(&k.engine, car).unwrap();
+        let live = n.live.clone().expect("a live part");
+        assert_eq!((live.state, live.last_frame_ms), ("hidden", t));
+        assert!(
+            n.battery_inlet_c.is_none_or(|v| v.origin != Origin::SmoLive && v.value != 37.5),
+            "{:?}",
+            n.battery_inlet_c
+        );
+        assert!(!n.inputs.iter().any(|i| i.input.kind == Origin::SmoLive.kind()), "{:?}", n.inputs);
+        let text = serde_json::to_string(&n).unwrap();
+        assert!(!text.contains("smo_live") && !text.contains("37.5"), "{text}");
+        // the same car opted in: the value is shown, as the stream's
+        k.engine.set_live_now_cars([car]);
+        let n = engine::query::now::shown_view(&k.engine, car).unwrap();
+        assert_eq!(n.live.map(|l| l.state), Some("live"));
+        assert_eq!(n.battery_inlet_c.map(|v| (v.value, v.origin)), Some((37.5, Origin::SmoLive)));
+        k.engine.set_live_now_cars([]);
+        // past the window: nothing (the stream is not known to send any more)
+        tokio::time::sleep(std::time::Duration::from_millis(fresh + 300)).await;
+        assert!(engine::query::now::shown_view(&k.engine, car).unwrap().live.is_none());
+        // a sold car's: never
+        assert!(k.engine.live_can_frames(car, &[inlet(now_ms(), 37.5)]));
+        assert_eq!(engine::query::now::shown_view(&k.engine, car).unwrap().live.map(|l| l.state), Some("hidden"));
+        let version = engine::query::fleet::car(&k.engine, car).unwrap().version;
+        let sold = serde_json::json!({ "version": version, "sold": true }).as_object().unwrap().clone();
+        engine::query::fleet::patch_car(&k.engine, car, &sold).unwrap();
+        assert!(engine::query::fleet::is_sold(&k.engine, car));
         assert!(engine::query::now::shown_view(&k.engine, car).unwrap().live.is_none());
     });
+}
+
+/// One live window for the Overview and the Stream Deck (the engine's one option), and the Overview's page keeps the
+/// same number (`LIVE_FRESH_MS` in `pages/live-now.js`; the dev server's mock too), so the two screens never disagree on
+/// whether a car is live.
+#[test]
+fn the_overview_and_the_deck_share_one_live_window_and_the_page_keeps_it() {
+    assert_eq!(Options::default().live_now_fresh_ms, engine::LIVE_FRESH_MS);
+    assert_eq!(engine::LIVE_FRESH_MS, 15_000);
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let js = std::fs::read_to_string(root.join("ui/packs/instrument/web/pages/live-now.js")).unwrap();
+    let want = format!("export const LIVE_FRESH_MS = {};", group(engine::LIVE_FRESH_MS));
+    assert!(js.contains(&want), "live-now.js should say {want}");
+    let py = std::fs::read_to_string(root.join("ui/devserver/mockapi/resources/live_links.py")).unwrap();
+    let want = format!("FRESH_MS = {}", group(engine::LIVE_FRESH_MS));
+    assert!(py.contains(&want), "the dev server's live_links.py should say {want}");
+}
+
+/// A number with `_` between each three digits, as the JS and Python sources write it: 15_000.
+fn group(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push('_');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// While the stored Now has not caught up (no log yet), the Overview's "since" is when the stream's values began to

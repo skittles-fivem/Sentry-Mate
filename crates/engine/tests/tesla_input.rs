@@ -403,6 +403,11 @@ fn one_drive_seen_by_both_is_one_row_with_both_sources_and_keeps_its_id() {
         let mut ins: Vec<&str> = now.inputs.iter().map(|i| i.input.kind).collect();
         ins.sort_unstable();
         assert_eq!(ins, vec!["smo", "tesla_api"]);
+        // SMO's own arrival (its newest log, by this server's clock), never later than the Now's (its logs' or the
+        // API's, the later)
+        let smo = now.inputs.iter().find(|i| i.input.kind == "smo").unwrap();
+        let smo_rcv = smo.received_ms.expect("SMO's newest log's arrival");
+        assert!(now.received_ms.is_some_and(|r| r >= smo_rcv), "{smo_rcv} vs {:?}", now.received_ms);
         let cabin = serde_json::to_value(now.cabin_c.unwrap()).unwrap();
         assert_eq!(cabin["sources"][0]["kind"], "tesla_api");
     });

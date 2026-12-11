@@ -272,7 +272,8 @@ def now_object(app, car_id, t):
     at = obj.get("at_ms")
     inputs = []
     if at is not None:
-        inputs.append({**S.ref("smo"), "last_ms": at, "received_ms": None})
+        # (SMO's own: when its newest log arrived, by the server's clock)
+        inputs.append({**S.ref("smo"), "last_ms": at, "received_ms": obj.get("received_ms")})
         if car_id in ("c1", "c2"):
             inputs.append({**S.ref("tesla_api"), "last_ms": at - 45_000, "received_ms": at - 40_000})
         elif offcan.api_input(app, car_id) == "teslafi_api":

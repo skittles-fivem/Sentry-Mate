@@ -1097,7 +1097,7 @@ fn live_view(age_ms: u64) -> Option<engine::live_can::LiveCanNow> {
 #[test]
 fn the_decks_live_window_holds_a_10_s_gap_and_not_16_s() {
     use web::resources::stream_deck::live_of;
-    let fresh = engine::Options::default().live_deck_fresh_ms;
+    let fresh = engine::Options::default().live_now_fresh_ms;
     assert_eq!(fresh, 15_000);
     assert!(live_of(live_view(10_000), fresh, || true).is_some(), "a 10 s gap between frames");
     assert!(live_of(live_view(16_000), fresh, || true).is_none(), "16 s without a frame");
@@ -1135,7 +1135,7 @@ const FRESH_MS: u64 = 2_000;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn when_the_cars_stream_stops_the_live_stream_goes_back_to_the_now_by_itself() {
     use web::resources::stream_deck::LIVE_RECHECK_MS;
-    let d = deck_opts('S', false, engine::Options { live_deck_fresh_ms: FRESH_MS, ..engine::Options::default() }).await;
+    let d = deck_opts('S', false, engine::Options { live_now_fresh_ms: FRESH_MS, ..engine::Options::default() }).await;
     let mut admin = d.s.admin().await;
     let token = make(&mut admin, &["c2"]).await["token"].as_str().unwrap().to_string();
     let red = live_feed_of(&d, &mut admin, "c2").await;

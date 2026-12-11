@@ -206,15 +206,11 @@ pub struct Options {
     /// often as a value on the page can be read as it changes (the Stream Deck's keys redraw at most twenty a
     /// second), and the Now is worked out once per car whoever watches, each page sent only what changed.
     pub live_now_every_ms: u64,
-    /// Its live values are over its Now while a frame arrived in the last this long (ms); after that the Now's own
-    /// values are shown again (the stream has stopped: the bridge sends every message at least once a second).
+    /// A car's live values are over its Now while a frame arrived in the last this long (ms), on the Overview and on
+    /// the Stream Deck alike: one window ([`LIVE_FRESH_MS`] by default), so the two never disagree on whether the car
+    /// is live. After that the Now's own values are shown again (the stream has stopped). A feed turned off is let go
+    /// at once ([`Engine::live_can_close`]), not after this.
     pub live_now_fresh_ms: u64,
-    /// The Stream Deck shows a car's live values over its Now while a frame arrived in the last this long (ms): the
-    /// feed goes quiet for seconds at a time while it still streams (the bridge opens its stream again every few
-    /// minutes, mobile data stalls, a value is sent only when it changes, the car wakes or falls asleep), and a
-    /// shorter window had the deck's LIVE come and go. A feed turned off is let go at once
-    /// ([`Engine::live_can_close`]), not after this.
-    pub live_deck_fresh_ms: u64,
     /// Runs of the cars' lanes of new logs going at once at most while the fast path merges or sends a car's Now
     /// ([`lane`]'s places; 2 at least): by default half the machine's cores, the rest left to the live merges and sends
     /// and the pages. While it has none under way, the lanes may take up to the machine's cores (this, when more).
@@ -251,8 +247,7 @@ impl Default for Options {
             clock: now_ms,
             live_now: true,
             live_now_every_ms: 250,
-            live_now_fresh_ms: 10_000,
-            live_deck_fresh_ms: 15_000,
+            live_now_fresh_ms: LIVE_FRESH_MS,
             lane_runs: (cores / 2).max(2),
             list_digest: true,
         }
@@ -301,6 +296,13 @@ impl Event {
         }
     }
 }
+
+/// The server's live window ([`Options::live_now_fresh_ms`], ms): a car's live stream counts as live, on the Overview
+/// and on the Stream Deck alike, while its newest frame arrived in the last 15 s. The feed goes quiet for seconds at a
+/// time while it still streams (the bridge opens its stream again every few minutes, mobile data stalls, a value is
+/// sent only when it changes, the car wakes or falls asleep), and a shorter window had LIVE come and go. The
+/// Overview's page keeps the same number (`LIVE_FRESH_MS` in `pages/live-now.js`, checked by the UI's tests).
+pub const LIVE_FRESH_MS: u64 = 15_000;
 
 /// The smallest [`Options::event_capacity`] (a smaller one is taken as this).
 pub const EVENT_CAPACITY_MIN: usize = 4;

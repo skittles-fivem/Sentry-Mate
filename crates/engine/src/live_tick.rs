@@ -25,6 +25,11 @@
 //! - and once more, with no `live` part, when its live view is let go or the car leaves the cars opted in (switch off,
 //!   stream off, sold), so a page open on it never keeps a stream it no longer shows.
 //!
+//! A car whose stream sends while its switch is off (not sold) has its Now sent with `live.state` `hidden` (the
+//! frames' times only, none of its values: [`crate::query::now::hidden_over`]) at once on its first frame after a gap,
+//! again every [`hidden_every`] while frames come (so a page keeps saying the stream runs but is not shown, under the
+//! fresh window), and once more without it when no frame came for the fresh window or its view is let go.
+//!
 //! The car's stored Now, under the live values, is read at most every [`BASE_MS`] for these Nows, and again at once
 //! after each stored Now sent ([`Engine::live_tick_forget`]: a log, an API reading), so a newer value of another input
 //! is ranked against the stream's at the next Now (newest wins, as on the Stream Deck); only the stream's values are
@@ -57,6 +62,21 @@ pub const BASE_MS: u64 = 1_000;
 pub const LIVE_REFRESH_MS: u64 = 2_000;
 /// Times a Now is worked out again when a stored Now was sent while it was worked out (its base older than it).
 const RACE_TRIES: usize = 3;
+
+/// How often a car whose stream sends while its switch is off has its `hidden` Now sent again (ms): a third of the
+/// fresh window, so a page's "not shown here" never runs out while frames still come.
+pub fn hidden_every(fresh_ms: u64) -> u64 {
+    (fresh_ms / 3).max(1)
+}
+
+/// What the tick last did of a car whose stream sends while its switch is off.
+#[derive(Debug, Clone, Copy)]
+struct Hidden {
+    /// When (the server's clock, ms).
+    at_ms: u64,
+    /// Its Now went as `hidden` (else the car is sold: nothing shown, looked at again after [`hidden_every`]).
+    shown: bool,
+}
 
 /// How the Overview's live feed is doing (for `/system/health`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
@@ -130,6 +150,8 @@ pub(crate) struct LiveTick {
     /// Each car's last Now sent with the live values over it, and when its values' times were last made current
     /// ([`crate::query::now::hold_live_times`]): between two refreshes a page is sent only the values that changed.
     sent: Mutex<HashMap<CarId, (Arc<NowView>, u64)>>,
+    /// The cars whose stream sends while their switch is off, as the tick last sent them ([`hidden_every`]).
+    hidden: Mutex<HashMap<CarId, Hidden>>,
     /// Tests: called in a tick just before it reads a car's stream.
     #[cfg(test)]
     before_view: Mutex<Option<Box<dyn Fn() + std::marker::Send>>>,
@@ -289,12 +311,19 @@ impl Engine {
         // another car's frames)
         let retry_at = |car: &CarId| lock(&t.failed).get(car).map(|f| f.saturating_add(TICK_MS)).filter(|r| *r > now);
         let mut next: Option<u64> = None;
+        let mut left_sent = Vec::new();
         for car in left {
             if let Some(retry) = retry_at(&car) {
                 next = Some(next.map_or(retry, |n| n.min(retry)));
                 continue;
             }
             self.live_tick_send(car, Send::Clear, now, 0);
+            left_sent.push(car);
+        }
+        // (the cars whose stream sends while their switch is off: `hidden`, kept current while frames come)
+        let on: HashSet<CarId> = cars.iter().copied().collect();
+        if let Some(d) = self.live_tick_hidden(now, &on, &left_sent) {
+            next = Some(next.map_or(d, |n| n.min(d)));
         }
         // (the stored Nows read of cars no longer opted in let go; the failures of those still to be sent kept)
         lock(&t.bases).retain(|car, _| cars.contains(car));
@@ -331,6 +360,73 @@ impl Engine {
                 next = Some(next.map_or(d, |n| n.min(d)));
             }
         }
+        next
+    }
+
+    /// Whether the car (its switch off) is not yet known to the tick as streaming: its frames then wake the tick.
+    pub(crate) fn live_tick_hidden_new(&self, car: CarId) -> bool {
+        !lock(&self.inner.live_tick.hidden).contains_key(&car)
+    }
+
+    /// Wakes the tick for a car whose stream starts while its switch is off (its thread started if need be).
+    pub(crate) fn live_tick_hidden_wake(&self) {
+        self.live_tick_start();
+        self.live_tick_wake();
+    }
+
+    /// The tick's part for the cars whose stream sends while their switch is off (`on`: the cars opted in; `left`:
+    /// those just sent without their live values, whose Now went already): each not sold has its Now sent as
+    /// `hidden` on its first frame after a gap, then every [`hidden_every`] while frames come, and once more (with no
+    /// `live` part) when no frame came for the fresh window or its view is let go. While nobody listens nothing is
+    /// sent, but each is remembered as if it were. Answers when the next is due by itself.
+    fn live_tick_hidden(&self, now: u64, on: &HashSet<CarId>, left: &[CarId]) -> Option<u64> {
+        let t = &self.inner.live_tick;
+        let fresh = self.inner.opts.live_now_fresh_ms;
+        let every = hidden_every(fresh);
+        let known: HashMap<CarId, Hidden> = lock(&t.hidden).clone();
+        let mut cands: HashSet<CarId> = self.live_can_cars().into_iter().collect();
+        cands.extend(known.keys().copied());
+        // (one that left the cars opted in whose Now is still to go, tried again: that Now goes first, as `hidden`)
+        let pending: HashSet<CarId> = lock(&t.pushed).keys().copied().collect();
+        cands.retain(|car| !on.contains(car) && !pending.contains(car));
+        let listening = self.listeners() > 0;
+        let send = |car: CarId| {
+            if listening {
+                self.live_tick_send(car, Send::Clear, now, 0);
+            }
+        };
+        let mut keep: HashMap<CarId, Hidden> = HashMap::new();
+        let mut next: Option<u64> = None;
+        let mut due_at = |d: u64| next = Some(next.map_or(d, |n: u64| n.min(d)));
+        for car in cands {
+            let arrived = self.live_can_arrival(car).filter(|(_, age)| *age <= fresh).map(|(a, _)| a);
+            let last = known.get(&car).copied();
+            let Some(arrived) = arrived else {
+                // (no frame for the fresh window, or its view let go: once without the `hidden` part)
+                if last.is_some_and(|h| h.shown) && !left.contains(&car) {
+                    send(car);
+                }
+                continue;
+            };
+            let h = match last {
+                Some(h) if now < h.at_ms.saturating_add(every) => h,
+                // (its Now just went, as it left the cars opted in: `hidden` already)
+                _ if left.contains(&car) => Hidden { at_ms: now, shown: true },
+                _ => {
+                    let shown = !crate::query::fleet::is_sold(self, car);
+                    if shown || last.is_some_and(|h| h.shown) {
+                        send(car);
+                    }
+                    Hidden { at_ms: now, shown }
+                }
+            };
+            keep.insert(car, h);
+            due_at(h.at_ms.saturating_add(every));
+            if h.shown {
+                due_at(arrived.saturating_add(fresh).saturating_add(1));
+            }
+        }
+        *lock(&t.hidden) = keep;
         next
     }
 
@@ -390,6 +486,8 @@ impl Engine {
             }
         };
         if !self.live_now_on(car) {
+            // (taken off while it still streams: `hidden`, with none of its values, as `/now` says it)
+            crate::query::now::hidden_over(self, car, &mut n);
             return Ok((n, stored_nows));
         }
         let Some(view) = self.live_can_now(car) else { return Ok((n, stored_nows)) };
@@ -919,6 +1017,61 @@ mod unheard_tests {
         assert!(!lock(&e.inner.live_tick.bases).contains_key(&car));
     }
 
+    /// A car whose stream sends while its switch is off: its Now goes as `hidden` on its first frame, again every
+    /// [`hidden_every`] while frames come (a page's "not shown here" never runs out while the stream sends, with the
+    /// push stream open), and once without it when the stream stops; none of its values ever go. A sold car's: never.
+    #[test]
+    fn a_stream_sending_with_its_switch_off_is_sent_as_hidden_while_it_sends_then_once_without() {
+        let fresh = 300;
+        let every = hidden_every(fresh);
+        let (_dir, e, car) = kit(fresh);
+        // (no tick thread: the test ticks)
+        e.inner.live_tick.started.store(true, Ordering::SeqCst);
+        assert!(e.live_can_open(car).is_some());
+        let mut rx = e.subscribe();
+        assert!(e.live_tick_hidden_new(car));
+        assert!(e.live_can_frames(car, &[frame_c(crate::now_ms(), 37.5)]));
+        let t0 = crate::now_ms();
+        e.live_tick_once(t0);
+        assert_eq!(nows(&mut rx), ["hidden"]);
+        assert!(!e.live_tick_hidden_new(car), "its next frames do not wake the tick each");
+        assert!(e.live_can_frames(car, &[frame_c(crate::now_ms(), 37.5)]));
+        e.live_tick_once(t0 + every - 1);
+        assert_eq!(nows(&mut rx), Vec::<&str>::new());
+        assert!(e.live_can_frames(car, &[frame_c(crate::now_ms(), 37.5)]));
+        e.live_tick_once(t0 + every);
+        assert_eq!(nows(&mut rx), ["hidden"]);
+        // no value of the stream's in any of them
+        let n = e.live_tick_view(car).unwrap().0;
+        let text = serde_json::to_string(&n).unwrap();
+        assert!(!text.contains("smo_live") && !text.contains("37.5"), "{text}");
+        // the stream stops: once without it, then nothing
+        std::thread::sleep(std::time::Duration::from_millis(fresh + 100));
+        e.live_tick_once(t0 + 10 * every);
+        e.live_tick_once(t0 + 20 * every);
+        assert_eq!(nows(&mut rx), ["none"]);
+        assert!(e.live_tick_hidden_new(car), "its next frame after the gap wakes the tick");
+        // opted in: the opted-in Nows only
+        *lock(&e.inner.live_tick.cars) = HashSet::from([car]);
+        assert!(e.live_can_frames(car, &[frame_c(crate::now_ms(), 37.5)]));
+        e.live_tick_once(t0 + 30 * every);
+        assert_eq!(nows(&mut rx), ["live"]);
+        // taken off while it sends: `hidden` once (not twice in the one tick), then as before
+        *lock(&e.inner.live_tick.cars) = HashSet::new();
+        e.live_tick_once(t0 + 31 * every);
+        e.live_tick_once(t0 + 31 * every + 1);
+        assert_eq!(nows(&mut rx), ["hidden"]);
+        // a sold car's: never
+        let version = crate::query::fleet::car(&e, car).unwrap().version;
+        let sold = serde_json::json!({ "version": version, "sold": true }).as_object().unwrap().clone();
+        crate::query::fleet::patch_car(&e, car, &sold).unwrap();
+        for i in 0..4 {
+            assert!(e.live_can_frames(car, &[frame_c(crate::now_ms(), 37.5)]));
+            e.live_tick_once(t0 + (40 + 2 * i) * every);
+        }
+        assert_eq!(nows(&mut rx), ["none"], "once without it as it was sold, then nothing");
+    }
+
     /// As the Stream Deck's live stream: newer frames that change no value (only the values' times) send nothing
     /// until [`LIVE_REFRESH_MS`] after the last Now, and a changed value goes at the next gap.
     #[test]
@@ -1046,9 +1199,9 @@ mod unheard_tests {
         }
         assert_eq!(nows(&mut rx), Vec::<&str>::new());
         assert!(lock(&e.inner.live_tick.failed).contains_key(&car), "its failure kept while it is still to be sent");
-        // a tick after: sent, without live values, and let go
+        // a tick after: sent, without live values (`hidden`: its stream still sends), and let go
         e.live_tick_once(t0 + 10 + TICK_MS);
-        assert_eq!(nows(&mut rx), ["none"]);
+        assert_eq!(nows(&mut rx), ["hidden"]);
         assert!(!lock(&e.inner.live_tick.pushed).contains_key(&car));
         assert!(!lock(&e.inner.live_tick.failed).contains_key(&car));
     }

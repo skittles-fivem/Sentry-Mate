@@ -113,7 +113,7 @@ for (const pack of PACKS) {
       assert.equal((await frame({ car: 'c1' })).status(), 200);
       await page.waitForFunction(() => /Streaming now/.test(document.querySelector('#live-stream .ll-state')?.textContent || ''), null, { timeout: 15000 });
       assert.deepEqual(await page.evaluate(() => [window.__noReload, document.querySelector('#ll-stream-c1').__same]), [1, 1], `${pack}: no reload, the switch was not drawn again`);
-      // and the other way: the newest frame is older than 10 s by the server's clock
+      // and the other way: the newest frame is older than the live window by the server's clock
       assert.equal((await frame({ car: 'c1', age_ms: 120000 })).status(), 200);
       await page.waitForFunction(() => /^Last frame /.test(document.querySelector('#live-stream .ll-state')?.textContent || ''), null, { timeout: 15000 });
       assert.match((await sw(page, 'c1')).state, /^Last frame 2 min ago$/, `${pack}: the age is the server's`);

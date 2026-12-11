@@ -23,8 +23,8 @@
 //!   `again`: the plugin opens the next at once), or when the deck link stops working (event `gone`).
 //!
 //! While a car's live feed streams ([`super::live_link`]), its values are put over the Now by the Now's own rules
-//! ([`engine::query::now::with_live`], for [`engine::Options::live_deck_fresh_ms`] after its newest frame, 15 s: the
-//! feed goes quiet for seconds while it still streams, [`live_of`]), and the answer says `live: true`. A feed turned
+//! ([`engine::query::now::with_live`], for [`engine::Options::live_now_fresh_ms`] after its newest frame, 15 s, the
+//! Overview's window too: the feed goes quiet for seconds while it still streams, [`live_of`]), and the answer says `live: true`. A feed turned
 //! off is not live from then on, at once (one whose upload token is revoked, or whose car is gone, after the window). A live stream of
 //! answers looks again every [`LIVE_RECHECK_MS`] while its last answer was live, so the keys go back to the Now's
 //! values once the car's stream stops, and every [`LIVE_AGE_MS`] while it was not, so a value that stops coming ages
@@ -540,8 +540,8 @@ fn admit(app: &AppState, ip: IpAddr, token: Option<&str>, budget: Budget) -> Api
 }
 
 /// The car's live view while its values stand in for the Now's: its newest frame arrived in the last `fresh_ms`
-/// ([`engine::Options::live_deck_fresh_ms`], by the live view's own clock) and its live stream is on (`on`, asked only
-/// then: a stream turned off is not LIVE for the frames it sent before).
+/// ([`engine::Options::live_now_fresh_ms`], the Overview's window too, by the live view's own clock) and its live
+/// stream is on (`on`, asked only then: a stream turned off is not LIVE for the frames it sent before).
 pub fn live_of(
     view: Option<engine::live_can::LiveCanNow>,
     fresh_ms: u64,
@@ -558,7 +558,7 @@ fn car_answer(app: &AppState, car: CarId, c: stats::Choice, cached: bool) -> Api
     let now = app.now();
     let e = app.service::<Engine>()?;
     let live =
-        live_of(e.live_can_now(car), e.options().live_deck_fresh_ms, || app.live_streams.stream_on(&ids::car(car)));
+        live_of(e.live_can_now(car), e.options().live_now_fresh_ms, || app.live_streams.stream_on(&ids::car(car)));
     if cached
         && live.is_none()
         && let Some((at, v)) = app.deck.mem().cache.get(&key)

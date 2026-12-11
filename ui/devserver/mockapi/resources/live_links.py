@@ -8,10 +8,12 @@ two-step sign-in on); an admin of some cars sees and changes only their cars' st
 (`last_frame_ms` and `age_ms` null) until a test says one arrived: `POST /__dev/live-frame` `{ car, age_ms?, values? }` (the dev
 server only; 409 `live_off` while the car's stream is off). The age is worked out here, by the server's clock.
 
-The car's Overview shows its stream (`overview`, `PATCH {overview}`: admin only, 409 `live_off` while the stream is
-off, 409 `car_sold` for a sold car, off with the stream and for good when the car is sold, audited `live-overview-enabled` / `-disabled`): its /now and
-`now` events then carry `live` (`{ state: live | stopped, last_frame_ms, arrived_ms, age_s, every_ms, every_s }`) and, while a
-frame came in the last 10 s, the values the stream carries stamped `smo_live` ("Live stream from the car"), the
+The car's Overview shows its stream (`overview`: on with the stream; `PATCH {overview}`: admin only, 409 `live_off`
+while the stream is off, 409 `car_sold` for a sold car, off with the stream and for good when the car is sold, audited
+`live-overview-enabled` / `-disabled`; `overview_applied` beside it, the real server's engine's state, here always the
+switch's): its /now and `now` events then carry `live` (`{ state: live | stopped, last_frame_ms, arrived_ms, age_s,
+every_ms, every_s }`; `hidden`, with no value of the stream, while the switch is off and a frame came in the last
+15 s) and, while a frame came in the last 15 s, the values the stream carries stamped `smo_live` ("Live stream from the car"), the
 input `smo_live` first. Marking a sold car not sold turns a switch still on from before the sale off first
 (audited); `POST /__dev/live-streams-file` `{ readable }` (the dev server only) stands for the real server's file of the
 switches not being readable: a sale then leaves the switch in it as it was, and marking a sold car not sold is
@@ -20,7 +22,7 @@ off, audited by the server. `--live-now live` starts with car c1's stream and Ov
 (the newest under 250 ms old, as frames come several times a second); `--live-now stopped` with its newest frame 70 s
 before the start. While a car's Overview shows its stream, its `now` events go as the server's live tick sends them:
 every 250 ms (events.LIVE_TICK_S) while its values change (a frame's `values`), every 2 s (events.LIVE_REFRESH_S)
-while only their times move, with the stopped Now once the newest frame is 10 s old
+while only their times move, with the stopped Now once the newest frame is 15 s old
 (`overview_cars`); the other featured cars' every --sse-interval-ms.
 """
 
@@ -32,7 +34,7 @@ from .tesla import _only, reconfirm
 
 BASE = "/api/v1/integrations/live-links"
 IDLE_MS = 600_000  # the real live view lets go of a car 10 minutes after its newest frame
-FRESH_MS = 10_000  # a frame this recent is live on the Overview (the server's live_now_fresh_ms)
+FRESH_MS = 15_000  # a frame this recent is live, on the Overview and the Stream Deck (the server's LIVE_FRESH_MS)
 EVERY_MS = 250  # the Overview gets the live values as they change, at most this often (live_now_every_ms)
 # the values the live stream carries (the server's live CAN view: every value of the Now read on the CAN bus but a
 # position and the bricks): put over the Now while it is fresh
@@ -82,18 +84,26 @@ def _arrived(app, cid, t):
 
 def overlay(app, cid, t, obj):
     """The Now as the Overview shows it: `live` set while the car's Overview shows its stream and a frame came in the
-    last 10 minutes; the stream's values over the stored ones while one came in the last 10 s (else the stored
-    values, each with its own source and age)."""
+    last 10 minutes; the stream's values over the stored ones while one came in the last 15 s (else the stored
+    values, each with its own source and age). The stream on and sending (a frame in the last 15 s) while the car's
+    Overview switch is off: `live` `hidden` (the frame's times only), none of the stream's values. (The server sends a
+    hidden car's Now again every 5 s while frames come; the featured car's Now pushed every --sse-interval-ms stands in
+    for it here.)"""
     obj["live"] = None
     st = app.store
     on = _streams(st).get(cid)
-    if not on or not on.get("overview") or _sold(st, cid):
+    if not on or _sold(st, cid):
         return
     at = _arrived(app, cid, t)
     if at is None or t - at > IDLE_MS:
         return
     age = max(0, t - at)
     fresh = age <= FRESH_MS
+    if not on.get("overview"):
+        if fresh:
+            obj["live"] = {"state": "hidden", "last_frame_ms": at, "arrived_ms": at, "age_s": age // 1000,
+                           "every_ms": EVERY_MS, "every_s": max(1, -(-EVERY_MS // 1000))}
+        return
     obj["live"] = {"state": "live" if fresh else "stopped", "last_frame_ms": at, "arrived_ms": at,
                    "age_s": age // 1000, "every_ms": EVERY_MS, "every_s": max(1, -(-EVERY_MS // 1000))}
     if not fresh:
@@ -176,7 +186,9 @@ def view(req):
             last, age = _last(req.app, cid, req.now)
             streams.append({"car": {"id": cid, "name": _name(st, cid)}, "since_ms": on["since_ms"],
                             "last_frame_ms": last, "age_ms": age,
-                            "overview": bool(on.get("overview")) and not _sold(st, cid)})
+                            "overview": bool(on.get("overview")) and not _sold(st, cid),
+                            # (the real server's engine has it on: here always as the switch says)
+                            "overview_applied": bool(on.get("overview")) and not _sold(st, cid)})
     return {"streams": streams}
 
 
@@ -331,7 +343,8 @@ def patch(req):
     if (cid in streams) != on:
         with st.lock:
             if on:
-                streams[cid] = {"since_ms": req.now, "by": req.account["name"]}
+                # (on with the stream: the car's Overview shows it, an admin's to turn off)
+                streams[cid] = {"since_ms": req.now, "by": req.account["name"], "overview": True}
             else:
                 shown = streams.pop(cid).get("overview")
                 _frames(st).pop(cid, None)
@@ -344,6 +357,8 @@ def patch(req):
         if on:
             st.record(req.account, "live-stream-enabled", f"live-link:{cid}",
                       f"Turned the live stream of {name} on: its upload tokens stream its values.")
+            st.record(req.account, "live-overview-enabled", f"live-link:{cid}",
+                      f"Showed the live stream on the Overview of {name}, with its live stream.")
         else:
             st.record(req.account, "live-stream-disabled", f"live-link:{cid}", f"Turned the live stream of {name} off.")
     return view(req)

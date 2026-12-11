@@ -371,8 +371,8 @@ fn audit_rows(v: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The Overview's switch: an admin's only, only while the car's stream is on (`409 live_off`), told to the engine,
-/// audited, and off again with the stream.
+/// The Overview's switch: on with the stream (told to the engine, audited with it), an admin's only to turn off and
+/// on again, only while the stream is on (`409 live_off`), and off again with the stream.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_overview_switch_is_an_admins_while_the_stream_is_on_and_goes_off_with_the_stream() {
     let p = port().await;
@@ -385,37 +385,94 @@ async fn the_overview_switch_is_an_admins_while_the_stream_is_on_and_goes_off_wi
     // one at a time, and a boolean
     let r = admin.patch(&on, json!({ "overview": true, "stream": true })).await;
     assert_eq!((r.status, r.code().as_deref()), (400, Some("bad_input")));
-    // the stream on: off on its Overview until turned on there
+    // the stream on: on its Overview with it, told to the engine
     let r = admin.patch(&on, json!({ "stream": true, "confirm_password": ADMIN_PASSWORD })).await;
     assert_eq!(r.status, 200, "{}", r.text());
-    assert_eq!(overview_of(&r.json(), "c1"), Some(false));
+    assert_eq!(overview_of(&r.json(), "c1"), Some(true));
+    assert_eq!(r.json()["streams"][0]["overview_applied"], true, "{}", r.text());
+    assert_eq!(p.engine.live_now_cars(), vec![p.cars[0]]);
     let r = admin.patch(&on, json!({ "overview": "yes" })).await;
     assert_eq!((r.status, r.code().as_deref()), (400, Some("bad_input")));
     // a watch account, even of the car: not at all
     let mut watch = p.s.watch(&mut admin, &[p.cars[0]]).await;
-    let r = watch.patch(&on, json!({ "overview": true })).await;
+    let r = watch.patch(&on, json!({ "overview": false })).await;
     assert_eq!(r.status, 403, "{}", r.text());
+    assert_eq!(p.engine.live_now_cars(), vec![p.cars[0]]);
+    // the admin: off, told to the engine; on again (no password again: the stream's was asked)
+    let r = admin.patch(&on, json!({ "overview": false })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(overview_of(&r.json(), "c1"), Some(false));
+    assert_eq!(r.json()["streams"][0]["overview_applied"], false, "{}", r.text());
     assert!(p.engine.live_now_cars().is_empty());
-    // the admin: on (no password again: the stream's was asked), told to the engine
     let r = admin.patch(&on, json!({ "overview": true })).await;
     assert_eq!(r.status, 200, "{}", r.text());
     assert_eq!(overview_of(&r.json(), "c1"), Some(true));
     assert_eq!(p.engine.live_now_cars(), vec![p.cars[0]]);
     // the same again writes nothing
     assert_eq!(admin.patch(&on, json!({ "overview": true })).await.status, 200);
-    // the stream off takes the Overview's switch with it, and on again it starts off
+    // the stream off takes the Overview's switch with it, and on again it is on again
     let r = admin.patch(&on, json!({ "stream": false })).await;
     assert_eq!(r.status, 200, "{}", r.text());
     assert!(p.engine.live_now_cars().is_empty(), "off with the stream");
     let r = admin.patch(&on, json!({ "stream": true, "confirm_password": ADMIN_PASSWORD })).await;
-    assert_eq!(overview_of(&r.json(), "c1"), Some(false), "{}", r.text());
-    assert!(p.engine.live_now_cars().is_empty());
-    // turning it off while it is off: nothing to do
+    assert_eq!(overview_of(&r.json(), "c1"), Some(true), "{}", r.text());
+    assert_eq!(p.engine.live_now_cars(), vec![p.cars[0]]);
+    // turned off, then off again: nothing to do
+    assert_eq!(admin.patch(&on, json!({ "overview": false })).await.status, 200);
     assert_eq!(admin.patch(&on, json!({ "overview": false })).await.status, 200);
     let rows = audit_rows(&admin.get("/api/v1/audit?limit=50").await.json());
     let of = |a: &str| rows.iter().filter(|(x, _)| x == a).map(|(_, t)| t.clone()).collect::<Vec<_>>();
-    assert_eq!(of("live-overview-enabled"), vec!["live-link:c1"], "{rows:?}");
-    assert_eq!(of("live-overview-disabled"), vec!["live-link:c1"], "off with the stream: {rows:?}");
+    // (on with the stream twice and by hand once; off by hand twice and with the stream once)
+    assert_eq!(of("live-overview-enabled"), vec!["live-link:c1"; 3], "{rows:?}");
+    assert_eq!(of("live-overview-disabled"), vec!["live-link:c1"; 3], "{rows:?}");
+}
+
+/// A car whose stream sends while its Overview switch is off: its `/now` says so (`live.state` `hidden`, when the
+/// newest frame came) and carries none of the stream's values, for an admin and a watch account alike; the switch on,
+/// the values are shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_not_shown_on_the_overview_is_hidden_on_the_now_with_no_values() {
+    let p = port().await;
+    let mut admin = p.s.admin().await;
+    let on = format!("{BASE}/c1");
+    let r = admin.patch(&on, json!({ "stream": true, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(admin.patch(&on, json!({ "overview": false })).await.status, 200);
+    let mut watch = p.s.watch(&mut admin, &[p.cars[0]]).await;
+    let (mut tx, rx) = http_body_util::channel::Channel::<axum::body::Bytes, axum::Error>::new(8);
+    let p = Arc::new(p);
+    let (p2, blue) = (p.clone(), p.tokens[0].clone());
+    let req = tokio::spawn(async move { call(&p2, "POST", &blue, axum::body::Body::new(rx)).await });
+    // (the battery inlet at 7.375 °C, raw 0x17B: a value the stored Now never had)
+    let frame = || format!("({:.6}) can0 321#7B01000000000000\n", (accounts::system_clock())() as f64 / 1000.0);
+    tx.send_data(frame().into()).await.unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while p.engine.live_can_now(p.cars[0]).is_none() {
+        assert!(std::time::Instant::now() < until, "the frame did not reach the live view");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    for who in [&mut admin, &mut watch] {
+        let v = who.get("/api/v1/cars/c1/now").await.json();
+        assert_eq!(v["live"]["state"], "hidden", "{v}");
+        assert!(v["live"]["arrived_ms"].as_u64().is_some(), "{v}");
+        let text = v.to_string();
+        assert!(!text.contains("smo_live"), "no value of the stream's: {v}");
+        assert_ne!(v["battery_inlet_c"]["value"].as_f64(), Some(7.375), "{v}");
+    }
+    // the switch on: the values shown
+    assert_eq!(admin.patch(&on, json!({ "overview": true })).await.status, 200);
+    tx.send_data(frame().into()).await.unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let v = admin.get("/api/v1/cars/c1/now").await.json();
+        if v["live"]["state"] == "live" && v.to_string().contains("smo_live") {
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "{v}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    drop(tx);
+    let _ = req.await;
 }
 
 /// Passes the engine's Nows on to the web server's live stream, as the server's own forwarding does (each as whole).
@@ -469,7 +526,8 @@ async fn an_opted_in_cars_now_carries_its_live_stream_to_those_who_see_the_car_o
     assert!(mine.contains("event: now") && mine.contains(r#""car":"c1""#), "the admin's page got c1's Now: {mine}");
     assert!(mine.contains(r#""kind":"smo_live""#) && mine.contains(r#""state":"live"}"#), "live values: {mine}");
     assert!(theirs.contains("retry: 3000"), "their stream opened: {theirs}");
-    assert!(!theirs.contains("c1") && !theirs.contains("battery_inlet"), "nothing of c1: {theirs}");
+    // (c1 as a JSON string: the bare letters can be part of the build's hash in the headers)
+    assert!(!theirs.contains(r#""c1""#) && !theirs.contains("battery_inlet"), "nothing of c1: {theirs}");
     // (as the values changed, up to four a second, not once every few seconds: the frames for 2.5 s of the 3 s)
     let c1_nows = mine.split("event: now").filter(|e| e.contains(r#""car":"c1""#)).count();
     assert!(c1_nows >= 4, "{c1_nows} Nows of c1: {mine}");

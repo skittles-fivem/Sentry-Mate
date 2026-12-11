@@ -123,7 +123,7 @@ function buildTopbar() {
     title: 'Menu', onclick: () => openFinder(), cover: ['shell.nav.mobile_menu', 'web.shell.menu-toggle'],
   }, icon('menu'));
   const crumbs = h('nav', { class: 'crumbs', 'aria-label': 'Breadcrumb' });
-  const fresh = h('span', { class: 'freshness', title: 'Pages update by themselves when the server has processed a new log. Logs arrive about a minute after the car records them.' },
+  const fresh = h('span', { class: 'freshness', title: 'This page is connected to the server and updates by itself as each new log or reading is processed. It does not say a car\'s values are live: the status beside the car\'s name on its Overview says that.' },
     h('span', { class: 'live-dot', 'aria-hidden': 'true' }), icon('warn', 'freshness-late'), h('span', { class: 'freshness-text' }, 'Connecting'));
   const clock = h('span', { class: 'clock', 'aria-label': "The car's local time" });
   // a phone: the car and the account in the top bar (the sidebar is hidden there)
@@ -201,9 +201,9 @@ function showFreshness(info) {
   // while the stream is down the pages read their figures every few seconds instead: the dot says which it is
   const w = liveWords(info);
   f.dataset.live = w.tone;
-  t.textContent = info.state === 'open' ? 'Live' : info.state === 'connecting' ? 'Connecting'
+  t.textContent = info.state === 'open' ? 'Connected' : info.state === 'connecting' ? 'Connecting'
     : info.state === 'reconnecting' ? `Reconnecting${info.retryInMs ? ` in ${Math.ceil(info.retryInMs / 1000)} s` : ''}`
-      : info.state === 'unsupported' ? w.text : 'Not live: reload to update';
+      : info.state === 'unsupported' ? w.text : 'Not connected: reload to update';
   freshTitle ??= f.title;
   f.title = info.state === 'open' ? freshTitle : `${w.text}. ${freshTitle}`;
 }

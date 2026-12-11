@@ -20,8 +20,9 @@ class LiveLinks(ServerCase):
     def test_1_a_stream_with_no_frame_has_no_age(self):
         self.c.json("PATCH", f"{BASE}/c1", {"stream": True, **PASSWORD})
         s = self.c.get(BASE)["streams"][0]
-        self.assertEqual(set(s), {"car", "since_ms", "last_frame_ms", "age_ms", "overview"})
-        self.assertIs(s["overview"], False)
+        self.assertEqual(set(s), {"car", "since_ms", "last_frame_ms", "age_ms", "overview", "overview_applied"})
+        # (the Overview's switch on with the stream, and applied)
+        self.assertEqual((s["overview"], s["overview_applied"]), (True, True))
         self.assertEqual((s["car"]["id"], s["last_frame_ms"], s["age_ms"]), ("c1", None, None))
 
     def test_2_a_frame_gives_the_time_it_arrived_and_its_age_by_the_servers_clock(self):
@@ -57,18 +58,22 @@ class LiveLinks(ServerCase):
     def live_of(self, car):
         return self.c.get(f"/api/v1/cars/{car}/now")["live"]
 
-    def test_5_the_overview_switch_needs_the_stream_and_goes_off_with_it(self):
+    def test_5_the_overview_switch_needs_the_stream_and_goes_on_and_off_with_it(self):
         self.c.json("PATCH", f"{BASE}/c1", {"stream": False})
         e = self.c.json("PATCH", f"{BASE}/c1", {"overview": True}, expect=409)["error"]
         self.assertEqual(e["code"], "live_off")
         self.c.json("PATCH", f"{BASE}/c1", {"overview": True, "stream": True}, expect=400)
-        self.c.json("PATCH", f"{BASE}/c1", {"stream": True, **PASSWORD})
+        s = self.c.json("PATCH", f"{BASE}/c1", {"stream": True, **PASSWORD})["streams"]
+        self.assertIs(next(x for x in s if x["car"]["id"] == "c1")["overview"], True, "on with the stream")
         self.c.json("PATCH", f"{BASE}/c1", {"overview": "yes"}, expect=400)
+        s = self.c.json("PATCH", f"{BASE}/c1", {"overview": False})["streams"]
+        self.assertEqual({k: v for k, v in next(x for x in s if x["car"]["id"] == "c1").items()
+                          if k in ("overview", "overview_applied")}, {"overview": False, "overview_applied": False})
         s = self.c.json("PATCH", f"{BASE}/c1", {"overview": True})["streams"]
         self.assertIs(next(x for x in s if x["car"]["id"] == "c1")["overview"], True)
         self.c.json("PATCH", f"{BASE}/c1", {"stream": False})
         s = self.c.json("PATCH", f"{BASE}/c1", {"stream": True, **PASSWORD})["streams"]
-        self.assertIs(next(x for x in s if x["car"]["id"] == "c1")["overview"], False, "off with the stream")
+        self.assertIs(next(x for x in s if x["car"]["id"] == "c1")["overview"], True, "on again with the stream")
         actions = [(a["action"], a.get("target")) for a in self.c.get("/api/v1/audit?limit=100")["items"]]
         self.assertIn(("live-overview-enabled", "live-link:c1"), actions)
         self.assertIn(("live-overview-disabled", "live-link:c1"), actions)
@@ -76,8 +81,18 @@ class LiveLinks(ServerCase):
     def test_6_the_now_carries_the_stream_while_its_overview_shows_it(self):
         self.c.json("PATCH", f"{BASE}/c1", {"stream": False})
         self.c.json("PATCH", f"{BASE}/c1", {"stream": True, **PASSWORD})
+        self.c.json("PATCH", f"{BASE}/c1", {"overview": False})
+        self.frame({"car": "c1", "values": {"speed_kph": 77}})
+        # the switch off while the stream sends: `hidden`, nothing of the stream's
+        n = self.c.get("/api/v1/cars/c1/now")
+        self.assertEqual(n["live"], {"state": "hidden", "last_frame_ms": NOW, "arrived_ms": NOW, "age_s": 0,
+                                     "every_ms": 250, "every_s": 1})
+        self.assertNotIn("smo_live", str(n))
+        self.assertNotEqual((n.get("speed_kph") or {}).get("value"), 77)
+        # (a frame older than the window: nothing at all)
+        self.frame({"car": "c1", "age_ms": 15_001})
+        self.assertIsNone(self.live_of("c1"))
         self.frame({"car": "c1"})
-        self.assertIsNone(self.live_of("c1"), "not shown until the switch is on")
         self.c.json("PATCH", f"{BASE}/c1", {"overview": True})
         n = self.c.get("/api/v1/cars/c1/now")
         self.assertEqual(n["live"], {"state": "live", "last_frame_ms": NOW, "arrived_ms": NOW, "age_s": 0, "every_ms": 250,
@@ -146,7 +161,9 @@ class LiveLinks(ServerCase):
         s = next(x for x in self.c.get(BASE)["streams"] if x["car"]["id"] == "c3")
         self.assertIs(s["overview"], False)
         self.frame({"car": "c3"})
-        self.assertIsNone(self.live_of("c3"))
+        # (not sold any more, its stream sending, its switch off: hidden, none of its values)
+        self.assertEqual(self.live_of("c3")["state"], "hidden")
+        self.assertNotIn("smo_live", str(self.c.get("/api/v1/cars/c3/now")))
 
     def test_10_a_sold_car_is_not_marked_not_sold_while_the_switches_cannot_be_read(self):
         self.c.json("PATCH", f"{BASE}/c3", {"stream": True, **PASSWORD})
@@ -193,7 +210,7 @@ class LiveLinks(ServerCase):
 class LiveOverviewEvents(ServerCase):
     """As the server's live tick: a car whose Overview shows its live stream gets its `now` events as the frames
     change its values, up to four a second (not every --sse-interval-ms, 2 s), then the stopped Now (the stored values
-    again, nothing of the stream) once no frame came for 10 s, and live again at the next frame."""
+    again, nothing of the stream) once no frame came for 15 s, and live again at the next frame."""
 
     def test_the_overviews_nows_follow_the_frames_then_stop_then_come_again(self):
         import threading
@@ -234,8 +251,8 @@ class LiveOverviewEvents(ServerCase):
         self.assertGreaterEqual(len(speeds), 5, c1)
         self.assertEqual(speeds[-1]["sources"], [{"kind": "smo_live", "label": "Live stream from the car"}])
         self.assertTrue(all(s["value"] > 40 for s in speeds), speeds)
-        # no frame for 10 s: the stopped Now, with nothing of the stream, at the next look
-        app.clock.advance(10_500)
+        # no frame for 15 s: the stopped Now, with nothing of the stream, at the next look
+        app.clock.advance(15_500)
         events = read_events(self.server.port, self.c.cookie,
                              lambda ev: any((n.get("live") or {}).get("state") == "stopped" for n in nows_for(ev, "c1")))
         whole = nows_for(events, "c1")[0]

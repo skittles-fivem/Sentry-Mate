@@ -3,10 +3,12 @@
 // event stream (`now` events, merged field by field), with /now read again each time the stream opens (what changed
 // while it was down, a server restart say); every value carries its own time. A car whose Overview shows
 // its CAN Bridge's live stream (`now.live`, an admin's switch) has a pill on the Now: green "Live · 4 s ago" while
-// frames come, amber "Live stream stopped ... · showing Tesla API / logs" after (live-now.js), and each value the
-// stream sent says "Live stream". The period part
-// (figures, battery chart, charging chart, activity strip) reloads when a drive, charge or parked spell
-// starts or ends (`rows` events).
+// frames come, amber "Live stream stopped ... · showing Tesla API / SMO" after (live-now.js), and each value the
+// stream sent says "Live stream". Without the stream the same place says what is shown instead: "Near-live · SMO logs
+// 11 s behind" (quick logs, by the server's clock), "Not live · newest value 4 min ago from Tesla API", asleep or offline
+// ("Not live · car asleep, newest value 2 h ago"); the top bar's "Connected" says only that the page is connected.
+// The period part (figures, battery chart, charging chart, activity strip) reloads when a drive, charge or parked
+// spell starts or ends (`rows` events).
 
 import * as state from '../shared/state.js';
 import { tyreView, tyresTitle } from '../shared/tyres.js';
@@ -35,8 +37,9 @@ import { setpointOf, driveUnits, chargePins } from './car-temps-math.js';
 import { wallNowBlock } from './wall-connector-live.js';
 import { bannerWords } from './health-test-words.js';
 import { historyRows, trailDriveId } from './provisional.js';
-import { livePill, liveNote, liveRate, isLive, liveOverdue, panelsFor, changedKeys, LIVE_FAST_MS } from './live-now.js';
+import { liveStatus, liveNote, liveRate, isLive, liveOverdue, livePollMs, panelsFor, changedKeys, behindWords, logLagS, LIVE_FAST_MS } from './live-now.js';
 import { follow } from '../shared/live.js';
+import { packVolts, packAmps, lvVolts, lvState as lvStateOf } from './pack-now.js';
 
 export const id = 'car';
 export const css = true;
@@ -230,8 +233,12 @@ export async function mount(ctx) {
 
   const head = h('div');
   const inputsSlot = h('div', { class: 'now-inputs' });
-  // what a screen reader is told of the live stream: only when it starts or stops (the pill counts each second)
+  // what a screen reader is told of the status beside the name: only when it changes after the page opened (live,
+  // stopped, near-live, not live...), never the first one (the pill itself says it) nor as its ages count
   const liveSay = h('span', { class: 'sr-only now-live-say', role: 'status' });
+  let statusShown = null; // the status's state as last drawn (near-live holds a little longer once shown)
+  let statusSaid = null;  // what was last told, or would have been (the first status is not told)
+  let statusText = null;  // the status's words as last drawn
   const banner = h('div');
   const htBanner = h('div'); // while the car runs Tesla's Service mode battery health test
   const gaugeSlot = h('section', { class: 'panel gauge-panel', 'aria-label': 'Battery and range' });
@@ -286,6 +293,15 @@ export async function mount(ctx) {
   }
 
   // the live inputs (SMO, the Tesla API) with each one's newest value, and what the car's history comes from
+  // the status's words, its age (counting each second, or each minute) in a box as wide as that age with two digits
+  // of each number: the pill does not widen and narrow as it counts, so what is beside it stays put
+  function statusWords(lp) {
+    const i = lp.age ? lp.text.indexOf(lp.age) : -1;
+    if (i < 0) return lp.text;
+    const shape = lp.age.replace(/\d+/g, (d) => '0'.repeat(Math.max(2, d.length)));
+    return [lp.text.slice(0, i), steady(h('span', { class: 'now-live-age' }, lp.age), [lp.age, shape]), lp.text.slice(i + lp.age.length)];
+  }
+
   function paintInputs() {
     const ins = now.inputs || [];
     // the key goes by the values shown, not the inputs listed: the Tesla API's last values stay on show (and in the
@@ -294,11 +310,16 @@ export async function mount(ctx) {
     // TeslaFi's data is stamped with TeslaFi's own time: old while the connection works means TeslaFi has had nothing
     // new from the car (its problem) or its times are read in the wrong zone (the account's setting)
     const dn = dataNote(ins, now.state, ctx.api.now());
-    // the car's live stream on its Overview: live, or stopped and what is shown instead (null: not shown here)
-    const lp = livePill(now.live, ctx.api.now(), ins);
-    if (liveSay.textContent !== (lp?.spoken || '')) liveSay.textContent = lp?.spoken || '';
+    // whether what is shown is live, in every case: the car's live stream (live, or stopped and what is shown
+    // instead), else near-live from quick logs, not live (the newest value's age and input), asleep or offline
+    const lp = liveStatus(now, ctx.api.now(), { prev: statusShown });
+    statusShown = lp.state; statusText = lp.text;
+    if (statusSaid != null && statusSaid !== lp.spoken) liveSay.textContent = lp.spoken;
+    statusSaid = lp.spoken;
     redraw(inputsSlot,
-      lp ? h('span', { class: 'now-live', dataset: { state: lp.state }, title: lp.title }, pill(lp.text, { tone: lp.tone })) : null,
+      h('span', { class: 'now-live', dataset: { state: lp.state }, title: lp.title }, pill(statusWords(lp), { tone: lp.tone }),
+        // (the stream sends but this Overview does not show it: where an admin turns it on)
+        lp.state === 'hidden' && ctx.admin ? panelLink(`${state.buildUrl('settings-cars', { car: cid })}#live-overview`, 'Show it here', { class: 'panel-link now-live-where', title: 'Settings: Cars, the car\'s Live stream: Show on the Overview' }) : null),
       ins.length ? inputsLine(ins, ago) : h('span', { class: 'src-inputs' }, h('span', { class: 'src-inputs-label' }, 'Live inputs'), h('span', { class: 'faint' }, 'none: no SMO log, and no API input set up for this car has sent data')),
       ctx.admin ? panelLink(`${state.buildUrl('settings-cars', { car: cid })}#data-sources`, 'Change order', { class: 'panel-link now-inputs-order', title: 'Which input wins when two cover the same time: Settings: Cars, Data sources' }) : null,
       api ? h('span', { class: 'now-inputs-key' }, 'A value marked ', h('span', { class: 'src-via' }, h('i', { class: 'src-m src-m--tesla_api' }), h('span', null, 'API')), ' came from the Tesla API; the rest from SMO.') : null,
@@ -338,9 +359,13 @@ export async function mount(ctx) {
     const pa = val(n.pack_a);
     const why = 'No reading: the battery management system’s voltage and current come only from a CAN log';
     const dir = pa == null ? 'pack current' : Math.abs(pa) < 0.05 ? 'none into or out of the pack' : pa > 0 ? 'into the pack' : 'out of the pack';
+    // the 12 V battery beside them, as the Car status row says it ("15.7 V · resting"): the voltage as the figure, its
+    // state on the line under it, so the three figures keep to their narrow columns (two panels a row on a wide screen)
+    const lv = val(n.lv_v), lvNow = lvStateOf(val(n.lv_battery_a));
     return h('div', { class: 'gauge-stats gauge-stats--pack' },
-      metric('Pack voltage', val(n.pack_v) == null ? null : aged(n.pack_v, format(val(n.pack_v), 'voltage'), n.at_ms), null, { size: 'sm', explain: 'high-voltage battery', why }),
-      metric('Pack current', pa == null ? null : aged(n.pack_a, format(Math.abs(pa), 'current'), n.at_ms), null, { size: 'sm', explain: dir, why }));
+      metric('Pack voltage', val(n.pack_v) == null ? null : aged(n.pack_v, packVolts(val(n.pack_v)), n.at_ms), null, { size: 'sm', explain: 'high-voltage battery', why }),
+      metric('Pack current', pa == null ? null : aged(n.pack_a, packAmps(pa), n.at_ms), null, { size: 'sm', explain: dir, why }),
+      metric('12 V battery', lv == null ? null : aged(n.lv_v, lvVolts(lv), n.at_ms), null, { size: 'sm', explain: lv != null && lvNow ? `low-voltage battery · ${lvNow}` : 'low-voltage battery', why: 'No reading: the 12 V battery’s voltage comes only from a CAN log' }));
   }
 
   function paintGauge() {
@@ -606,6 +631,11 @@ export async function mount(ctx) {
     const speedV = val(n.speed_kph), powerV = val(n.power_kw);
     // while the car's live stream is over the Now: the note says so instead of how long the logs take
     const liveNow = liveNote(n.live, ctx.api.now());
+    // how far behind the car the logs are (SMO's newest log's arrival, the server's clock, less its newest value's time),
+    // in the same words for the "Newest value" row, the note under it and the status beside the name
+    const lagWords = behindWords(logLagS(n)) ?? '75 s';
+    // when SMO's newest log came (the Now's own `received_ms` is an API input's reading when that came later)
+    const logRcv = (n.inputs || []).find((i) => i?.kind === 'smo')?.received_ms ?? n.received_ms;
     // while driving: the cruise / Autopilot set speed and the speed limit the car knows, beside the speed. These and
     // the drive units' power show only while driving and only as their own reading from about SMO's newest value
     // (within LIVE_MS, as the Stream Deck's): the Now keeps the last drive's when the car stops sending them (SNA or
@@ -615,9 +645,10 @@ export async function mount(ctx) {
     const smoNewest = (n.inputs || []).find((i) => i.kind === 'smo')?.last_ms ?? null;
     const live = (pair) => (drivingNow && at(pair) != null && smoNewest != null && smoNewest - at(pair) <= LIVE_MS ? val(pair) : null);
     const speedExtra = [[live(n.set_speed_kph), 'set'], [live(n.speed_limit_kph), 'limit']].filter(([x]) => x != null);
-    // the 12 V battery's state by its own current (positive charging it), as Sentry Six Manager words it
+    // the 12 V battery's state by its own current (positive charging it), as Sentry Six Manager words it (the Battery
+    // panel says the same: pack-now.js)
     const lvA = val(n.lv_battery_a);
-    const lvState = lvA == null ? null : Math.abs(lvA) < 0.2 ? 'resting' : lvA > 0 ? 'charging' : 'discharging';
+    const lvState = lvStateOf(lvA);
     const lvDcdc = val(n.lv_dcdc_a);
     // temperatures: one plain scale (0-60 °C, longer to fit a hotter reading), the normal ranges shaded (the battery's:
     // cold in blue, everyday, and the band it is warmed to for Supercharging), then the parts only the car's CAN bus
@@ -701,17 +732,17 @@ export async function mount(ctx) {
         speedV == null ? null : ['Speed', aged(n.speed_kph, h('span', { class: 'kv-pieces' }, h('span', null, format(speedV, 'speed')), speedExtra.flatMap(([x, w]) => [h('span', { class: 'faint kv-sep' }, ' · '), h('span', { class: 'faint' }, `${w} ${format(x, 'speed', { digits: 0 })}`)])), newest), { icon: 'steer', cover: 'summary.stat.speed', title: n.state === 'driving' ? 'Speed the car shows' : 'Standing still' }],
         // (the server's power is out of the pack, so below zero it flows in: shown as its size with which way it goes)
         powerV == null ? null : ['Power', aged(n.power_kw, h('span', null, format(powerV != null && powerV < -0.05 ? -powerV : powerV, 'power'), powerV != null && powerV < -0.05 ? h('span', { class: 'faint' }, n.state === 'driving' ? ' regen' : ' into the pack') : null), newest), { icon: 'bolt', title: 'Power out of the battery, or into it while it charges or regenerates. Into the pack is less than from the charger: the car uses some, and while charging it may heat the battery.' }],
-        val(n.lv_v) == null ? null : ['12 V battery', aged(n.lv_v, h('span', null, format(val(n.lv_v), 'voltage'), lvState ? h('span', { class: 'faint' }, ` · ${lvState}`) : null), newest),
+        val(n.lv_v) == null ? null : ['12 V battery', aged(n.lv_v, h('span', null, lvVolts(val(n.lv_v)), lvState ? h('span', { class: 'faint' }, ` · ${lvState}`) : null), newest),
           { icon: 'battery', title: [lvA != null ? `The 12 V battery's own current: ${Math.abs(lvA).toFixed(2)} A ${lvA >= 0 ? 'in' : 'out'}` : null, lvDcdc != null ? `the DC-DC converter gives ${lvDcdc.toFixed(1)} A` : null].filter(Boolean).join('; ') || null }],
         val(n.odometer_km) == null ? null : ['Odometer', h('a', { class: 'link', href: ctx.link('statistics'), title: 'Distance over time on Statistics' }, format(val(n.odometer_km), 'odometer')), { icon: 'odo', cover: ['summary.stat.odometer', 'overview.stat.odometer', 'overview.link.mileage'] }],
         ['Software', swValue, { icon: 'chip', cover: ['summary.stat.version', 'overview.stat.firmware', 'overview.link.updates'] }],
         ['Firmware', h('span', { class: 'car-fw-links' },
           h('a', { class: 'link', href: `${ctx.link('software')}#firmware`, title: 'The fingerprints of the modules\' firmware, as the car sends them' }, 'Module fingerprints'),
           h('a', { class: 'link', href: `${ctx.link('software')}#firmware-history`, title: 'Every fingerprint each module has had, with the version it came with, over time' }, 'History')), { icon: 'chip' }],
-        n.at_ms == null ? null : ['Newest value', agoEl(n.at_ms, tz), { icon: 'live', cover: ['nr.dash.last-update', 'summary.data.live_push'], title: `Recorded ${formatDateTime(n.at_ms, tz)}. ${liveNow ? `From the car's live stream, ${liveRate(n.live)}` : `Logs arrive about ${n.delay_s ? Math.round(n.delay_s / 60) || 1 : 1} min after the car records them`}; this page updates by itself.` }],
-        n.received_ms == null ? null : ['Log received', agoEl(n.received_ms, tz), { icon: 'upload' }],
+        n.at_ms == null ? null : ['Newest value', agoEl(n.at_ms, tz), { icon: 'live', cover: ['nr.dash.last-update', 'summary.data.live_push'], title: `Recorded ${formatDateTime(n.at_ms, tz)}. ${liveNow ? `From the car's live stream, ${liveRate(n.live)}` : `Logs arrive about ${lagWords} after the car records them`}; this page updates by itself.` }],
+        logRcv == null ? null : ['Log received', agoEl(logRcv, tz), { icon: 'upload' }],
       ]),
-      h('p', { class: 'note', dataset: { live: liveNow ? 'live' : null } }, liveNow || `Logs arrive about ${n.delay_s ? (n.delay_s < 120 ? `${Math.round(n.delay_s)} s` : dur(n.delay_s * 1000)) : '75 s'} after the car records them, and this page updates by itself; a value older than that shows its own age. `,
+      h('p', { class: 'note', dataset: { live: liveNow ? 'live' : null } }, liveNow || `Logs arrive about ${lagWords} after the car records them, and this page updates by itself; a value older than that shows its own age. `,
         h('a', { class: 'link', href: ctx.link('health'), cover: 'summary.data.prefs_snapshot' }, 'Every signal'), ` · values in your units (${unitLabel('distance')}, ${unitLabel('temperature')}, ${unitLabel('pressure')}); they change at once when you change your units.`));
 
     // why the car is awake
@@ -1260,10 +1291,12 @@ export async function mount(ctx) {
   // connection) comes so: /now is read once the stream has opened only when the car's `now` was not in what it sent
   // as it opened (the server had none of it yet, just after its start), and shown unless a `now` of the car came
   // meanwhile (that one is newer). It is merged in as the stream's whole Now is (a copy: the answer read is shared
-  // and kept). Never read while the stream is open, nor every few seconds while it is down. Read all the same while
-  // the car is plugged in or charging: the Wall Connector's live block is in /now only, never on the stream.
+  // and kept). Never read while the stream is open. While it is down, read every LIVE_FRESH_MS only while the Now
+  // has a live part (livePollMs: the car's live stream, shown or not, whose values and state move by the second),
+  // else never. Read all the same while the car is plugged in or charging: the Wall Connector's live block is in /now
+  // only, never on the stream.
   follow(ctx.api, {
-    type: 'now', match: (d) => d?.car === cid && !!d.now, load: () => nowRead(ctx), initial: now, pollMs: () => null, settle: 'nows',
+    type: 'now', match: (d) => d?.car === cid && !!d.now, load: () => ctx.api.get(`cars/${encodeURIComponent(cid)}/now`, null, { fresh: true }), initial: now, pollMs: () => livePollMs(now?.live), settle: 'nows',
     settleRead: () => now.state === 'charging' || !!val(now.charge?.plugged),
     onValue: (v, how) => { if (how === 'load' && v && ctx.alive()) takeNow(() => merge(now, JSON.parse(JSON.stringify(v)))); },
   });
@@ -1275,13 +1308,22 @@ export async function mount(ctx) {
   });
   ctx.onCleanup(() => { clearTimeout(pend); clearTimeout(rowsT); });
   // the live stream's pill counts its age each second, and turns amber by itself when frames stop (the server's
-  // "stopped" Now follows within a second); only the inputs line is drawn again, and only while the Overview shows
-  // the stream. As it turns, the whole Now is drawn (the note, the values no longer marked once the stopped Now is
-  // in). Should that Now not come (the page's stream lost it, or is down), /now is read once: the page never keeps
-  // the stream's last values as if they were current.
+  // "stopped" Now follows within a second); only the inputs line is drawn again (without a stream too: the status
+  // beside the name counts its ages). As it turns, the whole Now is drawn (the note, the values no longer marked
+  // once the stopped Now is in). Should that Now not come (the page's stream lost it, or is down), /now is read
+  // once: the page never keeps the stream's last values as if they were current.
   let wasLive = false, overdueRead = -Infinity;
   ctx.every(1000, () => {
-    if (!now?.live) { wasLive = false; return; }
+    // (without a stream the status's ages count on too, "Not live · newest value 4 min ago": the line is drawn again
+    // only when its words change, about once a minute, not each second)
+    if (!now?.live || now.live.state === 'hidden') {
+      wasLive = false;
+      if (!document.hidden && now) {
+        const s = liveStatus(now, ctx.api.now(), { prev: statusShown });
+        if (s.state !== statusShown || s.text !== statusText) paintInputs();
+      }
+      return;
+    }
     const live = liveShown();
     if (live !== wasLive) { wasLive = live; takeNow(() => {}); }
     if (!document.hidden) paintInputs();

@@ -304,8 +304,16 @@ impl Engine {
         let _ = self.inner.live_can.tx.send(car);
         if self.live_now_on(car) {
             self.live_tick_wake();
+        } else if self.live_tick_hidden_new(car) {
+            // (a car whose switch is off: its first frame after a gap has the tick send its Now as `hidden` at once)
+            self.live_tick_hidden_wake();
         }
         true
+    }
+
+    /// The cars with a live view (frames came, or a stream opened them), opted in to the Overview or not.
+    pub(crate) fn live_can_cars(&self) -> Vec<CarId> {
+        lock(&self.inner.live_can.state).cars.keys().copied().collect()
     }
 
     /// When a car's newest frame arrived and how long ago (ms, the server's clock), while frames came in the last

@@ -148,8 +148,10 @@ class Teslafi(ServerCase):
         i = tf()
         self.assertEqual((i["last_ms"], i["received_ms"]), (now - 50_000, now - 45_000))
         self.assertEqual((codes(), st()["data"]), ([], "fine"))
-        smo = next(i for i in self.c.get("/api/v1/cars/c1/now")["inputs"] if i["kind"] == "smo")
-        self.assertIsNone(smo["received_ms"])
+        n1 = self.c.get("/api/v1/cars/c1/now")
+        smo = next(i for i in n1["inputs"] if i["kind"] == "smo")
+        # SMO's own: when its newest log arrived (the server's clock), as the Now's in the mock
+        self.assertEqual(smo["received_ms"], n1["received_ms"])
         try:
             # TeslaFi has had nothing new for six hours
             a["data_age_ms"] = 6 * 3_600_000
