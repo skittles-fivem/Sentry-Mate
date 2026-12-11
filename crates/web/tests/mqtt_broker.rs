@@ -244,14 +244,16 @@ async fn an_admin_turns_it_on_adds_logins_and_the_acl_holds() {
     assert_eq!((r.status, r.code().as_deref()), (409, Some("stale_version")));
     // logins: the password shown once, never again
     let (bridge, bridge_pw) = add_login(&mut admin, json!({ "name": "CAN Bridge", "access": "bridge" })).await;
-    assert_eq!((bridge["username"].clone(), bridge["prefix"].clone()), (json!("can-bridge"), json!("screenmate")));
+    assert_eq!((bridge["username"].clone(), bridge["prefix"].clone()), (json!("can-bridge"), json!("canbridge")));
     assert!(bridge_pw.starts_with("smq_") && bridge_pw.len() == 47);
-    let (usb, usb_pw) = add_login(&mut admin, json!({ "name": "Sentry USB", "access": "read" })).await;
-    assert_eq!(usb["read"], json!(["screenmate", "sentrymate"]));
+    let (usb, usb_pw) =
+        add_login(&mut admin, json!({ "name": "Sentry USB", "access": "read", "read": ["canbridge", "sentrymate"] }))
+            .await;
+    assert_eq!(usb["read"], json!(["canbridge", "sentrymate"]));
     let r = admin
         .post(
             LOGINS,
-            json!({ "name": "Other", "access": "bridge", "prefix": "screenmate/x", "confirm_password": ADMIN_PASSWORD }),
+            json!({ "name": "Other", "access": "bridge", "prefix": "canbridge/x", "confirm_password": ADMIN_PASSWORD }),
         )
         .await;
     assert_eq!(r.status, 422, "bridges' prefixes never overlap: {}", r.text());
@@ -266,7 +268,7 @@ async fn an_admin_turns_it_on_adds_logins_and_the_acl_holds() {
     assert!(!view.text().contains(&bridge_pw) && !view.text().contains(&usb_pw), "no password in GET");
     let v = view.json();
     assert_eq!(v["logins"].as_array().unwrap().len(), 2);
-    assert_eq!(v["paste"]["can_bridge"]["prefix"], "screenmate");
+    assert_eq!(v["paste"]["can_bridge"]["prefix"], "canbridge");
     assert_eq!(v["paste"]["can_bridge"]["username"], "can-bridge");
     assert_eq!(v["paste"]["sentry_usb"]["username"], "sentry-usb");
     if let Some(url) = v["paste"]["sentry_usb"]["url"].as_str() {
@@ -280,24 +282,24 @@ async fn an_admin_turns_it_on_adds_logins_and_the_acl_holds() {
     let mut r1 = Mqtt::open(&s, None).await;
     assert_eq!(r1.connect("sentry-usb", &usb_pw, "sentryusb-1").await, 0);
     assert_eq!(
-        r1.subscribe(&["screenmate/json/BMSminPackTemperature", "screenmate/status", "#", "$SYS/#"]).await,
+        r1.subscribe(&["canbridge/json/BMSminPackTemperature", "canbridge/status", "#", "$SYS/#"]).await,
         vec![0, 0, 0x80, 0x80]
     );
     let mut b = Mqtt::open(&s, Some(b"mqtt")).await;
     assert_eq!(b.connect("can-bridge", &bridge_pw, "canbridge-1").await, 0);
-    b.publish("screenmate/status", r#"{"online":true}"#, 1, true).await;
+    b.publish("canbridge/status", r#"{"online":true}"#, 1, true).await;
     let m = r1.message().await;
-    assert_eq!((m.topic.as_str(), &m.payload[..]), ("screenmate/status", &br#"{"online":true}"#[..]));
-    b.publish("screenmate/json/BMSminPackTemperature", r#"{"value":3.5}"#, 0, false).await;
+    assert_eq!((m.topic.as_str(), &m.payload[..]), ("canbridge/status", &br#"{"online":true}"#[..]));
+    b.publish("canbridge/json/BMSminPackTemperature", r#"{"value":3.5}"#, 0, false).await;
     assert_eq!(&r1.message().await.payload[..], br#"{"value":3.5}"#);
     // outside its prefix, and a reader's publish: dropped (QoS 1 still acknowledged)
     b.publish("other/x", "1", 1, false).await;
-    r1.publish("screenmate/status", "forged", 1, false).await;
+    r1.publish("canbridge/status", "forged", 1, false).await;
     assert_eq!(r1.try_recv(300).await, None, "nothing published to the reader");
     // a late reader gets the retained status at once
     let mut r2 = Mqtt::open(&s, None).await;
     assert_eq!(r2.connect("sentry-usb", &usb_pw, "sentryusb-2").await, 0);
-    assert_eq!(r2.subscribe(&["screenmate/status"]).await, vec![0]);
+    assert_eq!(r2.subscribe(&["canbridge/status"]).await, vec![0]);
     let m = r2.message().await;
     assert!(m.retain && &m.payload[..] == br#"{"online":true}"#);
     // status: its clients
@@ -355,23 +357,28 @@ async fn an_admin_turns_it_on_adds_logins_and_the_acl_holds() {
 
 #[tokio::test]
 async fn sentry_usbs_paste_prefix_is_one_its_login_may_read() {
-    let (s, _e, _car, _dir) = server().await;
+    let (s, _e, car, _dir) = server().await;
     let mut admin = s.admin().await;
     turn_on(&mut admin).await;
     add_login(&mut admin, json!({ "name": "Second bridge", "access": "bridge", "prefix": "screenmate-2" })).await;
     let (_usb, usb_pw) = add_login(&mut admin, json!({ "name": "Sentry USB", "access": "read" })).await;
     let p = admin.get(T).await.json()["paste"]["sentry_usb"].clone();
-    // the reader reads screenmate and sentrymate: screenmate-2 is none of them, and the page says so
+    // the reader reads sentrymate (every car Sentry Mate publishes): screenmate-2 is not in it, and the page says so
     assert_eq!((p["prefix"].clone(), p["prefix_readable"].clone()), (json!("screenmate-2"), json!(false)), "{p}");
     assert_eq!(p["prefixes"], json!([]));
     let mut r = Mqtt::open(&s, None).await;
     assert_eq!(r.connect("sentry-usb", &usb_pw, "sentryusb-1").await, 0);
     assert_eq!(r.subscribe(&["screenmate-2/status"]).await, vec![0x80], "as the warning says");
-    // a reader of it: its prefix pasted, and readable
-    add_login(&mut admin, json!({ "name": "Bridge one", "access": "bridge" })).await;
+    // a car Sentry Mate publishes comes first, and the reader may read it
+    let version = admin.get(T).await.json()["version"].clone();
+    let c = format!("c{car}");
+    let r = admin
+        .put(T, json!({ "version": version, "topics": { "enabled": true, "cars": [{ "car": c }] }, "confirm_password": ADMIN_PASSWORD }))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
     let p = admin.get(T).await.json()["paste"]["sentry_usb"].clone();
-    assert_eq!((p["prefix"].clone(), p["prefix_readable"].clone()), (json!("screenmate"), json!(true)), "{p}");
-    assert_eq!(p["prefixes"], json!(["screenmate"]));
+    assert!(p["prefix"].as_str().is_some_and(|x| x.starts_with("sentrymate/")), "{p}");
+    assert_eq!(p["prefix_readable"], json!(true), "{p}");
 }
 
 #[tokio::test]
@@ -839,5 +846,118 @@ async fn the_status_goes_offline_when_the_server_stops() {
     assert!(engine.live_can_frames(car, &[bricks(now_us(), 3.0, 6.0)]));
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(svc.broker().retained("sentrymate/red-car/status"), None);
+    task.abort();
+}
+
+// ---------------------------------------------------------------- a prefix of one's own per car
+
+/// `PUT` the CAN topics' cars (`[car id, prefix or null]`), at the version there is: the answer.
+async fn put_cars(admin: &mut Client, cars: &[(CarId, Option<&str>)]) -> web::testkit::Res {
+    let version = admin.get(T).await.json()["version"].clone();
+    let cars: Vec<Value> = cars.iter().map(|(c, p)| json!({ "car": format!("c{c}"), "prefix": p })).collect();
+    admin
+        .put(T, json!({ "version": version, "topics": { "enabled": true, "cars": cars }, "confirm_password": ADMIN_PASSWORD }))
+        .await
+}
+
+#[tokio::test]
+async fn a_car_takes_any_prefix_none_overlaps_and_a_reader_gets_only_its_cars() {
+    let (s, _e, red, _dir) = server().await;
+    let blue = red + 1;
+    let mut admin = s.admin().await;
+    turn_on(&mut admin).await;
+    add_login(&mut admin, json!({ "name": "CAN Bridge", "access": "bridge" })).await;
+    // any valid prefix, not only under sentrymate
+    let r = put_cars(&mut admin, &[(red, Some("garage/red"))]).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json()["topics"]["cars"][0]["prefix"], "garage/red");
+    // never two cars one within the other, never into a bridge's prefix, never sentrymate itself or an invalid one
+    for (cars, why) in [
+        (vec![(red, Some("garage/red")), (blue, Some("garage/red/blue"))], "under the other car"),
+        (vec![(red, Some("garage")), (blue, Some("garage/blue"))], "over the other car"),
+        (vec![(red, Some("garage/red")), (blue, Some("garage/red"))], "the same"),
+        (vec![(red, Some("canbridge/red"))], "under the bridge's"),
+        (vec![(red, Some("canbridge"))], "the bridge's"),
+        (vec![(red, Some("sentrymate"))], "sentrymate itself"),
+        (vec![(red, Some("a//b"))], "an empty level"),
+        (vec![(red, Some("$SYS/red"))], "starts with $"),
+        (vec![(red, Some("/red"))], "starts with /"),
+    ] {
+        let r = put_cars(&mut admin, &cars).await;
+        assert_eq!(r.status, 422, "{why}: {}", r.text());
+    }
+    assert_eq!(admin.get(T).await.json()["topics"]["cars"][0]["prefix"], "garage/red", "unchanged");
+    // a bridge's prefix: never over or under a car's, never sentrymate; under sentrymate when no car is there
+    for p in ["garage", "garage/red/x", "garage/red", "sentrymate"] {
+        let r = admin
+            .post(
+                LOGINS,
+                json!({ "name": "Other", "access": "bridge", "prefix": p, "confirm_password": ADMIN_PASSWORD }),
+            )
+            .await;
+        assert_eq!(r.status, 422, "{p}: {}", r.text());
+    }
+    add_login(&mut admin, json!({ "name": "Other bridge", "access": "bridge", "prefix": "sentrymate/blue-car" })).await;
+    // Blue Car's default steps around the bridge's prefix
+    let r = put_cars(&mut admin, &[(red, None), (blue, None)]).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let cars = r.json()["topics"]["cars"].clone();
+    let prefixes: Vec<&str> = cars.as_array().unwrap().iter().map(|c| c["prefix"].as_str().unwrap()).collect();
+    assert_eq!(prefixes, ["garage/red", "sentrymate/blue-car-2"], "{cars}");
+    // a reader with Red Car's prefix only: Blue Car's topics, the bridges' and everything else refused
+    let (reader, pw) =
+        add_login(&mut admin, json!({ "name": "Red reader", "access": "read", "read": ["garage/red"] })).await;
+    assert_eq!(reader["read"], json!(["garage/red"]));
+    let mut r = Mqtt::open(&s, None).await;
+    assert_eq!(r.connect(reader["username"].as_str().unwrap(), &pw, "red-1").await, 0);
+    assert_eq!(
+        r.subscribe(&[
+            "garage/red/status",
+            "garage/red/#",
+            "sentrymate/blue-car-2/status",
+            "sentrymate/#",
+            "canbridge/#",
+            "garage/#",
+            "#",
+        ])
+        .await,
+        vec![0, 0, 0x80, 0x80, 0x80, 0x80, 0x80]
+    );
+    // the default reader reads sentrymate: Blue Car, not Red Car's own prefix
+    let (usb, _) = add_login(&mut admin, json!({ "name": "Sentry USB", "access": "read" })).await;
+    assert_eq!(usb["read"], json!(["sentrymate"]));
+    // the paste for Sentry USB: the first car's prefix its reader (the first one) may read
+    let p = admin.get(T).await.json()["paste"]["sentry_usb"].clone();
+    assert_eq!((p["prefix"].clone(), p["prefix_readable"].clone()), (json!("garage/red"), json!(true)), "{p}");
+}
+
+#[tokio::test]
+async fn a_cars_prefix_changed_clears_the_old_topics_and_publishes_under_the_new() {
+    let Publishing { s, engine, car, _dir, task, mut admin, mut usb, .. } = publishing().await;
+    let broker = s.app.service::<BrokerService>().unwrap().broker();
+    assert!(live(&engine, car, &mut usb).await >= 1);
+    assert!(broker.retained("sentrymate/red-car/json/BMSminPackTemperature").is_some());
+    let r = put_cars(&mut admin, &[(car, Some("sentrymate/garage-red"))]).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    // the old status: `offline`, then emptied (a live status may come before)
+    loop {
+        let p = next_on(&mut usb, "sentrymate/red-car/status", 5_000).await;
+        if &p.payload[..] == b"offline" {
+            break;
+        }
+        assert!(total_frames("sentrymate/red-car", &p).is_some(), "{p:?}");
+    }
+    let p = next_on(&mut usb, "sentrymate/red-car/status", 5_000).await;
+    assert!(p.payload.is_empty(), "{p:?}");
+    for t in ["status", "json/BMSminPackTemperature", "signal/BMSminPackTemperature"] {
+        assert_eq!(broker.retained(&format!("sentrymate/red-car/{t}")), None, "{t}");
+    }
+    // frames: under the new prefix
+    assert_eq!(usb.subscribe(&["sentrymate/garage-red/status"]).await, vec![0]);
+    assert!(engine.live_can_frames(car, &[bricks(now_us(), 3.0, 6.0)]));
+    let p = next_on(&mut usb, "sentrymate/garage-red/status", 5_000).await;
+    assert!(total_frames("sentrymate/garage-red", &p).is_some(), "{p:?}");
+    assert!(broker.retained("sentrymate/garage-red/json/BMSminPackTemperature").is_some());
+    assert_eq!(broker.retained("sentrymate/red-car/status"), None, "nothing under the old one again");
     task.abort();
 }

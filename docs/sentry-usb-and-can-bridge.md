@@ -6,9 +6,10 @@ web port, with the certificate the web UI uses. Nothing changes in docker-compos
 
 Two ways to feed Sentry USB, which can be used together:
 
-1. **The CAN Bridge app publishes** its signals to Sentry Mate's broker under `screenmate/...`, and Sentry USB reads
+1. **The CAN Bridge app publishes** its signals to Sentry Mate's broker under its own prefix (for example `canbridge/...`), and Sentry USB reads
    them there.
-2. **Sentry Mate publishes** a car's CAN signals itself, from the car's live stream, under `sentrymate/<car>/...`, in
+2. **Sentry Mate publishes** a car's CAN signals itself, from the car's live stream, under the car's own prefix
+   (`sentrymate/<car>/...` unless you choose another), in
    the same shapes, and Sentry USB reads those. The CAN Bridge app then needs no MQTT settings at all, only its live
    stream to Sentry Mate.
 
@@ -16,9 +17,14 @@ Two ways to feed Sentry USB, which can be used together:
 
 1. Settings: Integrations > **Add** > **Turn on the built-in MQTT broker**. Confirm with your password. (Only an admin
    who sees every car can.)
-2. On its page, **Add login** twice:
-   - **CAN Bridge** with access **Publish and read under its prefix**, prefix `screenmate` (path 1 only);
-   - **Sentry USB** with access **Read only**, prefixes `screenmate` and `sentrymate`.
+2. On its page, **Add login**:
+   - **Sentry USB** with access **Read only**, prefix `sentrymate` (the default: it reads every car Sentry Mate
+     publishes);
+   - for path 1 only, **CAN Bridge** with access **Publish and read under its prefix**, prefix `canbridge`.
+
+   A reader gets only the prefixes listed for it, nothing else: to keep cars apart (for example two people's cars,
+   each with their own Sentry USB), give each car its own topic prefix (see [Each car's own prefix](#each-cars-own-prefix))
+   and each reader only that car's prefix.
 
    Each password is shown once: copy it into the app right away. A lost password is replaced with **New password**.
 3. The page shows the settings to paste for each:
@@ -27,7 +33,8 @@ Two ways to feed Sentry USB, which can be used together:
    - **Sentry USB** (Sentry Mate MQTT): `mqtts://sentrymate.example:8443`, the prefix, the pin (as `AA:BB:...`), the
      user name.
 
-   The host is the name in the server's certificate and the port is the web port, the one in the web UI's address.
+   The host is the one the page was opened at (else the name in the server's certificate) and the port is the web
+   port, the one in the web UI's address.
 
 ## Sentry USB's settings
 
@@ -35,10 +42,10 @@ In Sentry USB's MQTT settings (Sentry Mate MQTT), exactly:
 
 | Setting | Value |
 |---|---|
-| MQTT URL | `mqtts://<server>:<web port>`: the host in the web UI's address (the name in the server's certificate) and the web port, for example `mqtts://sentrymate.example:8443`. Copy it from the page's **Broker** row. Not `mqtt://` or `tcp://`: plain MQTT is never served. |
+| MQTT URL | `mqtts://<server>:<web port>`: the host the page was opened at (the server as the network sees it) and the web port, for example `mqtts://sentrymate.example:8443`. Copy it from the page's **Broker** row. Not `mqtt://` or `tcp://`: plain MQTT is never served. |
 | Username | the **Read only** login's user name (the page's **User name** row, for example `sentry-usb`). |
 | Password | that login's password, shown once when the login was added (or after **New password**). |
-| Topic prefix | the page's **Topic prefix** row: `sentrymate/<car>` for path 2 (for example `sentrymate/red-car`), `screenmate` for path 1. It is always one the read-only login may read; the page warns when there is none. |
+| Topic prefix | the page's **Topic prefix** row: `sentrymate/<car>` for path 2 (for example `sentrymate/red-car`), the bridge's prefix for path 1. It is always one the read-only login may read; the page warns when there is none. |
 | Certificate pin | the page's **Certificate pin** row: the web certificate's SHA-256 as `AA:BB:...` (64 hex digits). A renewed certificate has a new pin: paste it again. |
 
 Sentry USB subscribes to the prefix's topics below and needs nothing else: no port is opened, nothing changes in
@@ -46,8 +53,8 @@ docker-compose.
 
 ## Path 1: the bridge publishes
 
-In the CAN Bridge app turn MQTT on with the CAN Bridge login and prefix `screenmate`. In Sentry USB use the Sentry USB
-login and prefix `screenmate`. The app's status comes every 10 s and its temperatures at most twice a second when they
+In the CAN Bridge app turn MQTT on with the CAN Bridge login and its prefix (`canbridge`). In Sentry USB use a login
+that may read it (the read-only login with `canbridge` among its prefixes) and prefix `canbridge`. The app's status comes every 10 s and its temperatures at most twice a second when they
 change; Sentry USB shows "CAN live" once two status messages have come with rising frame counts.
 
 Tip: the bridge can publish every signal it decodes, two messages for each changed signal. The broker takes up to
@@ -61,7 +68,8 @@ so a bridge can never crowd out Sentry Mate's own topics or another login's stat
 
 1. Turn the car's live stream on (Settings: Cars > the car > CAN Bridge > Live stream).
 2. On the broker's page, under **Sentry Mate's CAN topics**, turn them on and add the car. Its prefix is
-   `sentrymate/<the car's name>` (for example `sentrymate/red-car`); it stays the same if the car is renamed.
+   `sentrymate/<the car's name>` (for example `sentrymate/red-car`) unless you change it; it stays the same if the car
+   is renamed.
 3. In Sentry USB set the prefix to that, with the Sentry USB login.
 
 While frames arrive, Sentry Mate publishes `status` every 10 s, and every CAN signal of the live stream when it
@@ -90,6 +98,23 @@ TeslaFi, TeslaMate) is not mixed in, even when it is newer: those sources do not
 temperatures, and their other values have no CAN signal name to publish under. Sentry Mate's CAN topics also go to the
 built-in broker only, not to the broker of MQTT publishing (Home Assistant), which keeps its own layout.
 
+### Each car's own prefix
+
+Each car's prefix can be any topic prefix: edit it in the car's row (under **Sentry Mate's CAN topics**) and press
+**Save**. The rule is Sentry USB's: 1 to 64 characters of `A-Z a-z 0-9 _ - /`, not starting or ending with `/`, no
+empty level (`a//b`), at most 14 levels; not `sentrymate` itself (every car's default is under it). Two cars' prefixes
+never overlap (neither is the other or under it), and no car's prefix overlaps a bridge login's prefix, so a bridge can
+never publish into a car's topics; the page and the server refuse a prefix that would.
+
+To keep cars apart, give each car its prefix (for example `garage-a/red-car` and `garage-b/blue-car`) and add one
+read-only login per Sentry USB whose prefixes list only its own car's: a reader is refused every other topic, so it
+never sees another car. A reader of `sentrymate` reads every car whose prefix is under `sentrymate/`.
+
+When a car's prefix changes, Sentry Mate clears what it left retained under the old one (its status `offline`, then
+emptied, as when the car is taken out) and publishes under the new one from then on: change Sentry USB's prefix to
+match (and, when its login's prefixes do not include the new one, give it a login that does). Prefixes stored by older
+versions are kept as they are.
+
 ## When it doesn't connect
 
 - **"Not available"** (CONNACK 3): 32 clients are connected, or the login has 4 already. While the broker is off
@@ -100,7 +125,7 @@ built-in broker only, not to the broker of MQTT publishing (Home Assistant), whi
 - **"Not allowed"** (CONNACK 5): too many failed sign-ins from this address in the last minute (wait a minute), or a
   bridge's last-will topic outside its prefix.
 - **"Refused the subscription"**: the prefix is not one of the login's. The page's Sentry USB prefix is always one
-  its read-only login may read, and it warns when there is none (a bridge prefix such as `screenmate-2` outside the
+  its read-only login may read, and it warns when there is none (a bridge prefix such as `canbridge-2` outside the
   reader's prefixes: remove the read-only login and add it again with that prefix).
 - **A TLS or pin error**: the certificate was renewed (the pin changed: paste the new one from the page), or the client
   does not do TLS 1.3. Plain MQTT (`mqtt://`, `tcp://`) is not served.

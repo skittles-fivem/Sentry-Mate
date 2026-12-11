@@ -9,7 +9,10 @@
 //   MB_ACCESS               { access: [label, what it may do] }
 //   MB_DEFAULT              the default prefixes: a bridge's, a reader's
 //   mbPrefixProblem(text)   what is wrong with a topic prefix (Sentry USB's rule), or null
-//   mbCarPrefixProblem(t)   the same for a car's prefix (under sentrymate/), or null
+//   mbOverlap(a, b)         whether two prefixes share topics (one is the other or under it)
+//   mbCarPrefixProblem(t, { cars, bridges })   the same for a car's prefix (any prefix, not sentrymate itself, no
+//                           overlap with the other cars' or the bridges'), or null
+//   mbHereHost(hostname)    the host the page was opened at, unless a loopback one, or null
 //   mbUrl(scheme, host, port)   "mqtts://host:port" (an IPv6 address in brackets), or null
 //   mbPin(sha256)           the pin as Sentry USB shows it ("AB:CD:..." upper case), or null
 //   mbPinHex(sha256)        the pin as 64 hex digits (the CAN Bridge app takes any form), or null
@@ -26,26 +29,59 @@ export const MB_ACCESS = {
   read: ['Read only', 'For Sentry USB: it reads under its prefixes and publishes nothing.'],
 };
 
-export const MB_DEFAULT = { bridge: 'screenmate', read: ['screenmate', 'sentrymate'] };
+export const MB_DEFAULT = { bridge: 'canbridge', read: ['sentrymate'] };
 
 const PREFIX_RE = /^[A-Za-z0-9_\-/]{1,64}$/;
 
 /** Sentry USB's prefix rule: 1 to 64 of A-Z a-z 0-9 _ - /, not starting or ending with /, no empty level. */
 export function mbPrefixProblem(text) {
   const p = String(text ?? '').trim();
-  if (!p) return 'Type a topic prefix, such as screenmate.';
+  if (!p) return 'Type a topic prefix, such as sentrymate/red-car.';
   if (!PREFIX_RE.test(p)) return 'A prefix is at most 64 characters of A-Z a-z 0-9 _ - and /.';
   if (p.startsWith('/') || p.endsWith('/') || p.includes('//')) return 'A prefix does not start or end with /, and has no empty level.';
   return null;
 }
 
-/** A car's prefix: Sentry USB's rule, under sentrymate/ (Sentry Mate's own topics). */
-export function mbCarPrefixProblem(text) {
+/** Whether two prefixes share topics: one is the other, or under it. */
+export function mbOverlap(a, b) {
+  const within = (x, y) => x === y || x.startsWith(`${y}/`);
+  return within(String(a), String(b)) || within(String(b), String(a));
+}
+
+/**
+ * The read-only logins (of `logins`, as the broker lists them) that read under `prefix` but not under `before`: the
+ * ones a car moved from `before` to `prefix` is newly handed to. Their names.
+ */
+export function mbNewReaders(logins, prefix, before = null) {
+  const reads = (l, p) => p != null && (l.read || []).some((q) => mbOverlap(p, q));
+  return (logins || []).filter((l) => l.access === 'read' && reads(l, prefix) && !reads(l, before)).map((l) => l.name);
+}
+
+/** Levels of a car's prefix at most (its topics, <prefix>/json/<signal>, stay within the broker's 16). */
+export const MB_CAR_LEVELS = 14;
+
+/**
+ * A car's prefix: any prefix by Sentry USB's rule (at most 14 levels), not sentrymate itself, and overlapping
+ * (one within the other) none of `others.cars` (the other cars' prefixes) and `others.bridges` (the bridge logins').
+ */
+export function mbCarPrefixProblem(text, others = {}) {
   const p = String(text ?? '').trim();
   const bad = mbPrefixProblem(p);
   if (bad) return bad;
-  if (!p.startsWith('sentrymate/') || p === 'sentrymate/') return 'A car\'s prefix starts with sentrymate/ and a name, such as sentrymate/red-car.';
+  if (p.split('/').length > MB_CAR_LEVELS) return `A car's prefix has at most ${MB_CAR_LEVELS} levels.`;
+  if (p === 'sentrymate') return 'sentrymate itself holds every car\'s own prefix (sentrymate/<car>): choose another prefix.';
+  const car = (others.cars || []).find((q) => mbOverlap(p, q));
+  if (car) return `Another car is under ${car}: two cars' prefixes never overlap (one within the other).`;
+  const bridge = (others.bridges || []).find((q) => mbOverlap(p, q));
+  if (bridge) return `A bridge login publishes under ${bridge}: choose a prefix outside it.`;
   return null;
+}
+
+/** The host a page was opened at, when another device could reach the server by it (not a loopback name). */
+export function mbHereHost(hostname) {
+  const h = String(hostname ?? '').trim().toLowerCase();
+  if (!h || h === 'localhost' || h.endsWith('.localhost') || h.startsWith('127.') || h === '[::1]' || h === '::1') return null;
+  return h;
 }
 
 /** An address to paste: `scheme://host:port`, an IPv6 address in brackets; null without a host or port. */
@@ -72,7 +108,7 @@ export function mbPinHex(sha256) {
 
 /** The topics of a prefix in the CAN Bridge's layout (what Sentry USB reads first). */
 export function mbTopics(prefix) {
-  const p = String(prefix || 'screenmate');
+  const p = String(prefix || 'sentrymate/<car>');
   return [
     [`${p}/status`, 'Retained: the stream\'s counters every 10 s, "offline" once it stops'],
     [`${p}/json/BMSminPackTemperature`, 'The pack\'s lowest temperature: { name, message, bus, value, unit, label, ts }'],

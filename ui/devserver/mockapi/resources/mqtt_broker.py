@@ -24,7 +24,7 @@ BASE = "/api/v1/integrations/mqtt-broker"
 MAX_LOGINS = 16
 MAX_READ = 8
 OWN = "sentrymate"
-BRIDGE = "screenmate"
+BRIDGE = "canbridge"
 PREFIX_RX = re.compile(r"[A-Za-z0-9_\-/]{1,64}")
 EVERY_CAR = ("Only an admin who sees every car can read or change the built-in MQTT broker: its logins read every "
              "car's topics.")
@@ -55,6 +55,29 @@ def prefix_ok(p):
 
 def _overlap(a, b):
     return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+CAR_LEVELS = 14
+OWN_TAKEN = "sentrymate itself holds every car's own prefix (sentrymate/<car>): choose another prefix."
+
+
+def car_prefix_problem(p):
+    """Why a car's prefix may not be `p` (any prefix by Sentry USB's rule, at most 14 levels, not sentrymate itself),
+    or None."""
+    if not prefix_ok(p) or len(p.split("/")) > CAR_LEVELS:
+        return ("A car's prefix is 1 to 64 characters of A-Z a-z 0-9 _ - /, not starting or ending with /, at most "
+                "14 levels (as Sentry USB takes it).")
+    return OWN_TAKEN if p == OWN else None
+
+
+def _bridges(logins):
+    return [(l["name"], l["prefix"] or BRIDGE) for l in logins if l["access"] == "bridge"]
+
+
+def _readers_below_own(logins):
+    """The prefixes under sentrymate/ read-only logins list: a new car's default steps around them (as the server)."""
+    return [q for l in logins if l["access"] == "read" for q in (l.get("read") or [])
+            if q != OWN and q.startswith(f"{OWN}/")]
 
 
 def _slug(name, taken, base_prefix=""):
@@ -108,11 +131,11 @@ def view(req):
     clients = _clients(req, b)
     bridge = next((l for l in b["logins"] if l["access"] == "bridge"), None)
     reader = next((l for l in b["logins"] if l["access"] == "read"), None)
-    prefixes = [l["prefix"] for l in b["logins"] if l["access"] == "bridge"] + list(b["topics"]["cars"].values())
+    prefixes = list(b["topics"]["cars"].values()) + [l["prefix"] for l in b["logins"] if l["access"] == "bridge"]
     # Sentry USB's: the prefixes its read-only login may read (as the server)
     readable = lambda p: reader is not None and any(p == r or p.startswith(r + "/") for r in reader["read"])
     usb_prefixes = [p for p in prefixes if readable(p)] if reader else prefixes
-    usb_prefix = (usb_prefixes or prefixes or [BRIDGE])[0]
+    usb_prefix = (usb_prefixes or prefixes or [OWN])[0]
     on = b["enabled"]
     return {
         "enabled": on, "set_up": set_up_now, "version": b["version"], "enabled_ms": b["enabled_ms"], "port": port,
@@ -161,7 +184,7 @@ def get(req):
     return view(req)
 
 
-def _topics(req, body, cur):
+def _topics(req, body, cur, logins=()):
     if not isinstance(body, dict):
         raise bad_input({"topics": "An object."})
     extra = sorted(set(body) - {"enabled", "cars"})
@@ -176,6 +199,7 @@ def _topics(req, body, cur):
         if not isinstance(body["cars"], list):
             raise bad_input({"topics.cars": "A list."})
         out = {}
+        bridges = _bridges(logins)
         for item in body["cars"]:
             car = item.get("car") if isinstance(item, dict) else None
             if not isinstance(car, str) or not req.ds.exists(car):
@@ -183,20 +207,30 @@ def _topics(req, body, cur):
             given = item.get("prefix")
             if given is not None and not isinstance(given, str):
                 raise bad_input({"topics.cars": "A prefix is text."})
-            p = given or cur["cars"].get(car)
+            if car in out:
+                raise invalid({"topics.cars": "Each car once."})
+            p = given.strip() if given is not None else cur["cars"].get(car)
             if p is None:
                 name = req.store.car_meta(car)["name"]
                 slug = _slug(name, set()) or car
+                taken = list(out.values()) + [q for _, q in bridges] + _readers_below_own(logins)
                 p = f"{OWN}/{slug}"
                 n = 2
-                while any(_overlap(p, q) for q in out.values()):
+                while any(_overlap(p, q) for q in taken):
                     p = f"{OWN}/{slug}-{n}"
                     n += 1
-            elif not prefix_ok(p) or not p.startswith(OWN + "/"):
-                raise invalid({"topics.cars": "A car's prefix is sentrymate/ and a name of A-Z a-z 0-9 _ - "
-                                              "(at most 64 characters)."})
-            if any(_overlap(p, q) for q in out.values()):
-                raise invalid({"topics.cars": "Two cars can't share a prefix."})
+            else:
+                why = car_prefix_problem(p)
+                if why:
+                    raise invalid({"topics.cars": why})
+                other = next((q for q in out.values() if _overlap(p, q)), None)
+                if other:
+                    raise invalid({"topics.cars": f"Another car is under {other}: two cars' prefixes never overlap "
+                                                  "(one within the other)."})
+                bridge = next(((n, q) for n, q in bridges if _overlap(p, q)), None)
+                if bridge:
+                    raise invalid({"topics.cars": f"The bridge login {bridge[0]} publishes under {bridge[1]}: choose "
+                                                  "a prefix outside it."})
             out[car] = p
         t["cars"] = out
     return t
@@ -229,7 +263,7 @@ def put(req):
                 b["enabled_ms"] = req.now
             b["enabled"] = enabled
         if "topics" in body:
-            b["topics"] = _topics(req, body["topics"], b["topics"])
+            b["topics"] = _topics(req, body["topics"], b["topics"], b["logins"])
         if cur is None and not b["enabled"]:
             return view(req)
         b["version"] = cur_v + 1
@@ -300,14 +334,18 @@ def add_login(req):
             if not prefix_ok(p):
                 raise invalid({"prefix": "A topic prefix is 1 to 64 characters of A-Z a-z 0-9 _ - /, not starting "
                                          "or ending with /."})
-            if _overlap(p, OWN):
-                raise invalid({"prefix": "sentrymate is Sentry Mate's own: choose another prefix."})
+            if p == OWN:
+                raise invalid({"prefix": OWN_TAKEN})
+            car = next((q for q in b["topics"]["cars"].values() if _overlap(p, q)), None)
+            if car:
+                raise invalid({"prefix": f"Sentry Mate publishes a car's CAN topics under {car}: choose a prefix "
+                                         "outside it."})
             if any(o["access"] == "bridge" and _overlap(o["prefix"], p) for o in b["logins"]):
                 raise invalid({"prefix": "Another bridge login publishes under this prefix: give each bridge its "
-                                         "own (screenmate-2, ...)."})
+                                         "own (canbridge-2, ...)."})
             l["prefix"] = p
         else:
-            lst = read if read is not None else [BRIDGE, OWN]
+            lst = read if read is not None else [OWN]
             if not lst or len(lst) > MAX_READ or not all(prefix_ok(p) for p in lst):
                 raise invalid({"read": f"1 to {MAX_READ} prefixes, each 1 to 64 characters of A-Z a-z 0-9 _ - /."})
             l["read"] = lst

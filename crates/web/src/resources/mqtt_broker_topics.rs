@@ -157,17 +157,18 @@ impl Car {
         Car { prefix, live: false, sent: HashMap::new(), topics: HashSet::new(), status_at: None }
     }
 
-    /// Clears what it published: the signals' retained topics emptied, the status `offline` (or emptied when `gone`:
-    /// the car no longer publishes at all).
+    /// Clears what it published: a live status `offline`, the signals' retained topics emptied, and the status emptied
+    /// too when `gone` (the car no longer publishes under this prefix: taken out, or moved to another prefix).
     fn stop(&mut self, b: &crate::broker::Broker, gone: bool) {
+        let status = format!("{}/status", self.prefix);
+        if self.live {
+            b.publish_internal(&status, Bytes::from_static(OFFLINE), true);
+        }
         for t in self.topics.drain() {
             b.publish_internal(&t, Bytes::new(), true);
         }
-        let status = format!("{}/status", self.prefix);
         if gone {
             b.publish_internal(&status, Bytes::new(), true);
-        } else if self.live {
-            b.publish_internal(&status, Bytes::from_static(OFFLINE), true);
         }
         self.sent.clear();
         self.live = false;
@@ -384,6 +385,28 @@ mod tests {
         assert!(b.retained(&format!("{P}/json/BMSminPackTemperature")).is_some(), "live again: sent at once");
         car.step(&b, None, ms(141_250), 141_250);
         assert_eq!(&b.retained(&format!("{P}/status")).unwrap()[..], OFFLINE);
+    }
+
+    #[test]
+    fn a_car_leaving_its_prefix_says_offline_then_clears_everything_under_it() {
+        let b = Broker::new(crate::broker::Limits::default());
+        b.set_enabled(true);
+        let mut car = Car::new(P.into());
+        car.step(&b, Some(named(2, 0, vec![gear(1.0)])), Instant::now(), 0);
+        let before = sent(&b);
+        car.stop(&b, true);
+        // `offline`, the gear's two topics emptied, the status emptied
+        assert_eq!(sent(&b), before + 4);
+        for t in ["status", "json/DI_gear", "signal/DI_gear"] {
+            assert_eq!(b.retained(&format!("{P}/{t}")), None, "{t}");
+        }
+        // one not live (already offline): its status emptied only
+        let mut other = Car::new("garage/blue".into());
+        b.publish_internal("garage/blue/status", Bytes::from_static(OFFLINE), true);
+        let before = sent(&b);
+        other.stop(&b, true);
+        assert_eq!(sent(&b), before + 1);
+        assert_eq!(b.retained("garage/blue/status"), None);
     }
 
     #[test]

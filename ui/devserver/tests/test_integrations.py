@@ -474,18 +474,20 @@ class BuiltInBroker(ServerCase):
         self.assertTrue(on["enabled"] and on["set_up"])
         self.assertTrue(on["paste"]["sentry_usb"]["url"].startswith("mqtts://"))
         self.assertTrue(on["paste"]["can_bridge"]["url"].startswith("ssl://"))
+        # nothing chosen, no login: Sentry USB's prefix is Sentry Mate's own, as the server answers
+        self.assertEqual(on["paste"]["sentry_usb"]["prefix"], "sentrymate")
         self.c.error("PUT", self.B, 409, "stale_version", body=dict(self.PW, version=0, enabled=True))
         r = self.c.json("POST", self.B + "/logins", dict(self.PW, name="CAN Bridge", access="bridge"), expect=201)
         pw = r["password"]
         self.assertTrue(pw.startswith("smq_"))
-        self.assertEqual((r["login"]["username"], r["login"]["prefix"]), ("can-bridge", "screenmate"))
+        self.assertEqual((r["login"]["username"], r["login"]["prefix"]), ("can-bridge", "canbridge"))
         e, _ = self.c.error("POST", self.B + "/logins", 422, "invalid",
-                            body=dict(self.PW, name="Other", access="bridge", prefix="screenmate/x"))
+                            body=dict(self.PW, name="Other", access="bridge", prefix="canbridge/x"))
         self.assertIn("prefix", e["fields"])
         self.c.error("POST", self.B + "/logins", 422, "invalid",
                      body=dict(self.PW, name="Other", access="bridge", prefix="sentrymate"))
         usb = self.c.json("POST", self.B + "/logins", dict(self.PW, name="Sentry USB", access="read"), expect=201)["login"]
-        self.assertEqual(usb["read"], ["screenmate", "sentrymate"])
+        self.assertEqual(usb["read"], ["sentrymate"])
         b = self.c.get(self.B)
         self.assertNotIn(pw, str(b))
         self.assertEqual(b["paste"]["can_bridge"]["username"], "can-bridge")
@@ -495,8 +497,35 @@ class BuiltInBroker(ServerCase):
                                             topics={"enabled": True, "cars": [{"car": "c1"}]}))
         prefix = t["topics"]["cars"][0]["prefix"]
         self.assertTrue(prefix.startswith("sentrymate/"), prefix)
-        self.c.error("PUT", self.B, 422, "invalid", body=dict(self.PW, version=t["version"],
-                                                               topics={"cars": [{"car": "c1", "prefix": "other/x"}]}))
+        # any prefix of one's own, none overlapping another car's or a bridge's, never sentrymate itself
+        for cars in ([{"car": "c1", "prefix": "sentrymate"}], [{"car": "c1", "prefix": ""}],
+                     [{"car": "c1", "prefix": "canbridge/x"}], [{"car": "c1", "prefix": "a//b"}], [{"car": "c1", "prefix": "$SYS/x"}],
+                     [{"car": "c1", "prefix": "garage"}, {"car": "c2", "prefix": "garage/blue"}]):
+            e, _ = self.c.error("PUT", self.B, 422, "invalid", body=dict(self.PW, version=t["version"],
+                                                                          topics={"cars": cars}))
+            self.assertIn("topics.cars", e["fields"])
+        t = self.c.json("PUT", self.B, dict(self.PW, version=t["version"],
+                                            topics={"cars": [{"car": "c1", "prefix": "garage/red"}, {"car": "c2"}]}))
+        got = {c["car"]: c["prefix"] for c in t["topics"]["cars"]}
+        self.assertEqual(got["c1"], "garage/red")
+        self.assertTrue(got["c2"].startswith("sentrymate/"), got)
+        for bad in ("garage", "garage/red/x", got["c2"]):
+            e, _ = self.c.error("POST", self.B + "/logins", 422, "invalid",
+                                body=dict(self.PW, name="Other", access="bridge", prefix=bad))
+            self.assertIn("prefix", e["fields"])
+        # a reader of one car's prefix only; Sentry USB's paste stays a prefix its reader (the first, of sentrymate) may read
+        self.c.json("POST", self.B + "/logins", dict(self.PW, name="Red reader", access="read", read=["garage/red"]),
+                    expect=201)
+        self.assertEqual(self.c.get(self.B)["paste"]["sentry_usb"]["prefix"], got["c2"])
+        # a reader kept to one car's prefix under sentrymate/ is never handed a new car by default: c2 taken out and
+        # added again steps around the prefix that reader lists
+        self.c.json("POST", self.B + "/logins", dict(self.PW, name="Blue reader", access="read", read=[got["c2"]]),
+                    expect=201)
+        v = self.c.get(self.B)["version"]
+        v = self.c.json("PUT", self.B, dict(self.PW, version=v, topics={"cars": [{"car": "c1"}]}))["version"]
+        again = self.c.json("PUT", self.B, dict(self.PW, version=v, topics={"cars": [{"car": "c1"}, {"car": "c2"}]}))
+        c2 = next(c["prefix"] for c in again["topics"]["cars"] if c["car"] == "c2")
+        self.assertTrue(c2.startswith("sentrymate/") and c2 != got["c2"] and not c2.startswith(got["c2"] + "/"), c2)
         # rows elsewhere
         row = next(c for c in self.c.get("/api/v1/integrations/overview")["connections"] if c["id"] == "mqtt_broker")
         self.assertEqual(row["kind"], "mqtt_broker")

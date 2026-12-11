@@ -599,6 +599,9 @@
 .mb-h4 { margin: var(--s-3, 12px) 0 var(--s-2, 8px); font-size: 1em; }
 .mb-car { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2, 8px); }
 .mb-car-add { display: flex; flex-wrap: wrap; gap: var(--s-2, 8px); margin-top: var(--s-3, 12px); }
+.mb-car-prefix { width: min(20rem, 100%); font-family: var(--font-mono, monospace); }
+.mb-car-error { flex-basis: 100%; }
+.mb-car-error:empty { display: none; }
 .mb-tree { margin-top: var(--s-3, 12px); }
 .mb-clients { margin-top: var(--s-3, 12px); }
 @media (max-width: 560px) {

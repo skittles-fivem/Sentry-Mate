@@ -17,11 +17,15 @@
 //! - **Admins who see every car only**, reads too (a login reads every car's topics). Every change asks for the
 //!   admin's password again (and a two-step code when it is on), and writes its own audit entry.
 //! - **Logins**: a name, a user name made from it, and a password Sentry Mate makes (`smq_` and 256 random bits),
-//!   shown once; only its SHA-256 is kept. Access: `bridge` (publish and read under its prefix, `screenmate` by
-//!   default: the CAN Bridge app) or `read` (read only under its prefixes, `screenmate` and `sentrymate` by default:
-//!   Sentry USB). Bridge prefixes never overlap each other or `sentrymate` (Sentry Mate's own topics).
+//!   shown once; only its SHA-256 is kept. Access: `bridge` (publish and read under its prefix, `canbridge` by
+//!   default: the CAN Bridge app) or `read` (read only under its prefixes, `sentrymate` by default: Sentry USB). A
+//!   reader gets only the prefixes it lists: one car's prefix keeps it to that car.
 //! - **Sentry Mate's CAN topics** (`topics`): per car chosen, while its live stream is on, its CAN signals as the CAN
-//!   Bridge publishes them, under `sentrymate/<car>` ([`super::mqtt_broker_topics`]).
+//!   Bridge publishes them, under the car's prefix ([`super::mqtt_broker_topics`]): any prefix (Sentry USB's rule),
+//!   `sentrymate/<its name>` unless one is given (stepping around other prefixes and a reader's one-car prefix). No
+//!   two prefixes of cars and bridges overlap (one within the other), so a bridge never publishes into a car's
+//!   topics; none is `sentrymate` itself. A car's prefix changed: what it left retained under the old one is cleared
+//!   (its status `offline`, then emptied).
 //! - A server whose data moved away serves no MQTT (`main` hands the web port no broker, and [`spawn`] turns it off).
 
 use super::mqtt_broker_topics as topics;
@@ -55,8 +59,11 @@ pub const MAX_READ: usize = 8;
 /// Sentry Mate's own topics are under this.
 pub const OWN_PREFIX: &str = "sentrymate";
 /// A bridge login's prefix when none is given (the CAN Bridge app's default).
-pub const BRIDGE_PREFIX: &str = "screenmate";
+pub const BRIDGE_PREFIX: &str = "canbridge";
 const PASSWORD_PREFIX: &str = "smq_";
+/// Levels of a car's prefix at most: its topics (`<prefix>/json/<signal>`) stay within the broker's levels.
+pub const CAR_PREFIX_LEVELS: usize = topic::MAX_LEVELS - 2;
+const OWN_TAKEN: &str = "sentrymate itself holds every car's own prefix (sentrymate/<car>): choose another prefix.";
 const EVERY_CAR: &str =
     "Only an admin who sees every car can read or change the built-in MQTT broker: its logins read every car's topics.";
 
@@ -309,9 +316,9 @@ fn view(app: &AppState, s: Option<&Stored>) -> Value {
                 "stream_on": app.live_streams.stream_on(c) }))
         })
         .collect();
-    let mut prefixes: Vec<String> =
-        st.logins.iter().filter_map(|l| l.prefix.clone().filter(|_| l.access == "bridge")).collect();
-    prefixes.extend(st.topics.cars.values().cloned());
+    // the cars' own prefixes first (what Sentry USB reads from Sentry Mate), then the bridges'
+    let mut prefixes: Vec<String> = st.topics.cars.values().cloned().collect();
+    prefixes.extend(st.logins.iter().filter_map(|l| l.prefix.clone().filter(|_| l.access == "bridge")));
     // Sentry USB's prefix: the first its read-only login may read (a bridge's prefix outside the reader's would be
     // refused at its SUBSCRIBE: pasted, it would never connect), and the others it may read
     let reader = st.logins.iter().find(|l| l.access == "read");
@@ -320,7 +327,7 @@ fn view(app: &AppState, s: Option<&Stored>) -> Value {
         Some(_) => prefixes.iter().filter(|p| readable(p)).cloned().collect(),
         None => prefixes.clone(),
     };
-    let usb_prefix = usb_prefixes.first().or(prefixes.first()).cloned().unwrap_or_else(|| BRIDGE_PREFIX.to_string());
+    let usb_prefix = usb_prefixes.first().or(prefixes.first()).cloned().unwrap_or_else(|| OWN_PREFIX.to_string());
     let l = svc(app).map(|x| x.broker.limits().clone()).unwrap_or_default();
     json!({
         "enabled": st.enabled,
@@ -406,7 +413,41 @@ fn default_prefix(name: &str, car: CarId, taken: &[String]) -> String {
     p
 }
 
-fn topics_of(app: &AppState, body: &Value, cur: &TopicsSetting) -> ApiResult<TopicsSetting> {
+/// Whether a car's prefix may be `p` (Sentry USB's rule, within [`CAR_PREFIX_LEVELS`], not `sentrymate` itself): why
+/// not, if not.
+pub fn car_prefix_problem(p: &str) -> Option<&'static str> {
+    if !topic::valid_prefix(p) || p.split('/').count() > CAR_PREFIX_LEVELS {
+        return Some(
+            "A car's prefix is 1 to 64 characters of A-Z a-z 0-9 _ - /, not starting or ending with /, at most 14 levels (as Sentry USB takes it).",
+        );
+    }
+    (p == OWN_PREFIX).then_some(OWN_TAKEN)
+}
+
+/// The bridge logins' prefixes: `(login name, prefix)`.
+fn bridge_prefixes(logins: &[StoredLogin]) -> Vec<(String, String)> {
+    logins
+        .iter()
+        .filter(|l| l.access == "bridge")
+        .map(|l| (l.name.clone(), l.prefix.clone().unwrap_or_else(|| BRIDGE_PREFIX.to_string())))
+        .collect()
+}
+
+/// The prefixes read-only logins list under `sentrymate/` (one car's, as an admin gives a reader to keep it to that
+/// car): a new car's default prefix steps around them, so a reader kept to one car is never handed another by
+/// default. A reader of `sentrymate` itself reads every default prefix by design and is not stepped around.
+fn reader_prefixes_below_own(logins: &[StoredLogin]) -> Vec<String> {
+    logins
+        .iter()
+        .filter(|l| l.access == "read")
+        .flat_map(|l| l.read.iter())
+        .filter(|q| q.as_str() != OWN_PREFIX && topic::name_within(q, OWN_PREFIX))
+        .cloned()
+        .collect()
+}
+
+fn topics_of(app: &AppState, body: &Value, cur: &TopicsSetting, logins: &[StoredLogin]) -> ApiResult<TopicsSetting> {
+    let bridges = bridge_prefixes(logins);
     let Some(o) = body.as_object() else { return Err(ApiError::bad_input("topics", "An object.")) };
     if let Some(k) = o.keys().find(|k| !["enabled", "cars"].contains(&k.as_str())) {
         return Err(ApiError::bad_input("topics", &format!("Unknown field {k}.")));
@@ -433,21 +474,36 @@ fn topics_of(app: &AppState, body: &Value, cur: &TopicsSetting) -> ApiResult<Top
                 Some(_) => return Err(ApiError::bad_input("topics.cars", "A prefix is text.")),
             };
             let id = ids::car(car);
-            let taken: Vec<String> = out.values().cloned().collect();
+            if out.contains_key(&id) {
+                return Err(ApiError::invalid("topics.cars", "Each car once."));
+            }
             let prefix = match given.or_else(|| cur.cars.get(&id).cloned()) {
                 Some(p) => {
-                    if !topic::valid_prefix(&p) || !topic::name_within(&p, OWN_PREFIX) || p == OWN_PREFIX {
+                    let p = p.trim().to_string();
+                    if let Some(why) = car_prefix_problem(&p) {
+                        return Err(ApiError::invalid("topics.cars", why));
+                    }
+                    if let Some((other, q)) = out.iter().find(|(_, q)| topic::overlap(q, &p)) {
+                        let name = ids::parse_car(other).map_or_else(|| other.clone(), |c| app.car_name(c));
                         return Err(ApiError::invalid(
                             "topics.cars",
-                            "A car's prefix is sentrymate/ and a name of A-Z a-z 0-9 _ - (at most 64 characters).",
+                            &format!("{name} is under {q}: two cars' prefixes never overlap (one within the other)."),
                         ));
                     }
-                    if taken.iter().any(|t| topic::overlap(t, &p)) {
-                        return Err(ApiError::invalid("topics.cars", "Two cars can't share a prefix."));
+                    if let Some((login, q)) = bridges.iter().find(|(_, q)| topic::overlap(q, &p)) {
+                        return Err(ApiError::invalid(
+                            "topics.cars",
+                            &format!("The bridge login {login} publishes under {q}: choose a prefix outside it."),
+                        ));
                     }
                     p
                 }
-                None => default_prefix(&app.car_name(car), car, &taken),
+                None => {
+                    let mut taken: Vec<String> = out.values().cloned().collect();
+                    taken.extend(bridges.iter().map(|(_, q)| q.clone()));
+                    taken.extend(reader_prefixes_below_own(logins));
+                    default_prefix(&app.car_name(car), car, &taken)
+                }
             };
             out.insert(id, prefix);
         }
@@ -483,7 +539,7 @@ async fn change(
             s.enabled = on;
         }
         if let Some(t) = &topics_body {
-            s.topics = topics_of(app, t, &s.topics)?;
+            s.topics = topics_of(app, t, &s.topics, &s.logins)?;
         }
         if cur.is_none() && !s.enabled {
             // (nothing turned on: nothing stored)
@@ -646,8 +702,16 @@ async fn add_login(
             if !topic::valid_prefix(&p) {
                 return Err(ApiError::invalid("prefix", PREFIX_RULE));
             }
-            if topic::overlap(&p, OWN_PREFIX) {
-                return Err(ApiError::invalid("prefix", "sentrymate is Sentry Mate's own: choose another prefix."));
+            if p == OWN_PREFIX {
+                return Err(ApiError::invalid("prefix", OWN_TAKEN));
+            }
+            // (never into a car's topics: Sentry Mate publishes them)
+            if let Some((car, q)) = s.topics.cars.iter().find(|(_, q)| topic::overlap(q, &p)) {
+                let name = ids::parse_car(car).map_or_else(|| car.clone(), |c| app.car_name(c));
+                return Err(ApiError::invalid(
+                    "prefix",
+                    &format!("Sentry Mate publishes {name}'s CAN topics under {q}: choose a prefix outside it."),
+                ));
             }
             if s.logins
                 .iter()
@@ -655,12 +719,12 @@ async fn add_login(
             {
                 return Err(ApiError::invalid(
                     "prefix",
-                    "Another bridge login publishes under this prefix: give each bridge its own (screenmate-2, ...).",
+                    "Another bridge login publishes under this prefix: give each bridge its own (canbridge-2, ...).",
                 ));
             }
             l.prefix = Some(p);
         } else {
-            let list = read.unwrap_or_else(|| vec![BRIDGE_PREFIX.to_string(), OWN_PREFIX.to_string()]);
+            let list = read.unwrap_or_else(|| vec![OWN_PREFIX.to_string()]);
             if list.is_empty() || list.len() > MAX_READ || list.iter().any(|p| !topic::valid_prefix(p)) {
                 return Err(ApiError::invalid("read", &format!("1 to {MAX_READ} prefixes. {PREFIX_RULE}")));
             }
@@ -844,6 +908,61 @@ mod tests {
         assert_eq!(default_prefix("Red Car", 1, &["sentrymate/red-car".into()]), "sentrymate/red-car-2");
         assert_eq!(default_prefix("🚗", 7, &[]), "sentrymate/c7");
         assert!(topic::valid_prefix(&default_prefix(&"x".repeat(100), 1, &[])));
+        // a bridge's prefix (or one under it) is taken too
+        let taken = ["sentrymate/red-car/x".to_string(), "sentrymate/red-car-2".to_string()];
+        assert_eq!(default_prefix("Red Car", 1, &taken), "sentrymate/red-car-3");
+    }
+
+    #[test]
+    fn a_new_cars_default_steps_around_a_readers_one_car_prefix() {
+        let logins = [
+            StoredLogin {
+                name: "R1".into(),
+                access: "read".into(),
+                read: vec!["sentrymate/red-car".into()],
+                ..Default::default()
+            },
+            StoredLogin {
+                name: "All".into(),
+                access: "read".into(),
+                read: vec!["sentrymate".into(), "garage".into()],
+                ..Default::default()
+            },
+            StoredLogin {
+                name: "B".into(),
+                access: "bridge".into(),
+                prefix: Some("sentrymate/x".into()),
+                ..Default::default()
+            },
+        ];
+        // only the one-car prefix: `sentrymate` reads every default, `garage` is outside them, a bridge is no reader
+        assert_eq!(reader_prefixes_below_own(&logins), vec!["sentrymate/red-car".to_string()]);
+        assert_eq!(default_prefix("Red Car", 1, &reader_prefixes_below_own(&logins)), "sentrymate/red-car-2");
+    }
+
+    #[test]
+    fn a_cars_prefix_is_any_valid_prefix_but_sentrymate_itself() {
+        let deep = "a/".repeat(13) + "a";
+        for ok in ["sentrymate/red-car", "garage/red", "home_a/cars/one-1", "x", &deep] {
+            assert_eq!(car_prefix_problem(ok), None, "{ok}");
+        }
+        let too_deep = "a/".repeat(14) + "a";
+        for bad in ["", "sentrymate", "/a", "a/", "a//b", "a+b", "a/#", "$SYS", "a b", &"x".repeat(65), &too_deep] {
+            assert!(car_prefix_problem(bad).is_some(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_bridge_without_a_stored_prefix_has_the_default() {
+        let logins = [
+            StoredLogin { name: "A".into(), access: "bridge".into(), ..StoredLogin::default() },
+            StoredLogin { name: "B".into(), access: "bridge".into(), prefix: Some("x/y".into()), ..Default::default() },
+            StoredLogin { name: "R".into(), access: "read".into(), read: vec!["z".into()], ..Default::default() },
+        ];
+        assert_eq!(
+            bridge_prefixes(&logins),
+            vec![("A".to_string(), BRIDGE_PREFIX.to_string()), ("B".to_string(), "x/y".to_string())]
+        );
     }
 
     #[test]

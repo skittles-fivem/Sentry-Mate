@@ -168,8 +168,8 @@ def seed(ds, now):
         (30 * DAY, "admin", "wall-connector-removed", "wall-connector:wc9", None, "Removed the Wall Connector Shed: its settings and session log are deleted here."),
         # the built-in MQTT broker, tried once and removed again (the dev server starts with it not set up)
         (26 * DAY, "admin", "mqtt-broker-enabled", "settings:mqtt_broker", None, "Turned the built-in MQTT broker on (MQTT over TLS on the web port)."),
-        (26 * DAY - 2 * MIN, "admin", "mqtt-broker-login-added", "mqtt-broker:b1", None, "Added the MQTT broker login CAN Bridge (user can-bridge, publish and read under screenmate)."),
-        (26 * DAY - 3 * MIN, "admin", "mqtt-broker-login-added", "mqtt-broker:b2", None, "Added the MQTT broker login Sentry USB (user sentry-usb, read only under screenmate, sentrymate)."),
+        (26 * DAY - 2 * MIN, "admin", "mqtt-broker-login-added", "mqtt-broker:b1", None, "Added the MQTT broker login CAN Bridge (user can-bridge, publish and read under canbridge)."),
+        (26 * DAY - 3 * MIN, "admin", "mqtt-broker-login-added", "mqtt-broker:b2", None, "Added the MQTT broker login Sentry USB (user sentry-usb, read only under sentrymate)."),
         (26 * DAY - 5 * MIN, "admin", "mqtt-broker-changed", "settings:mqtt_broker", None, "Changed Sentry Mate's CAN topics on the built-in MQTT broker: on, c1 as sentrymate/comet."),
         (25 * DAY, "admin", "mqtt-broker-login-reset", "mqtt-broker:b2", None, "Gave the MQTT broker login Sentry USB a new password; its clients were disconnected."),
         (24 * DAY, "admin", "mqtt-broker-login-removed", "mqtt-broker:b1", None, "Removed the MQTT broker login CAN Bridge (user can-bridge): its clients were disconnected."),

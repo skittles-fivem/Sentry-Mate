@@ -16,7 +16,7 @@
 // integrations/mqtt-broker/logins/{id}/password, DELETE integrations/mqtt-broker/logins/{id}.
 
 import { h, replace } from '../shared/dom.js';
-import { MB_BASE, MB_ACCESS, MB_DEFAULT, mbPrefixProblem, mbUrl, mbPin, mbPinHex, mbTopics, mbAccessText, mbClientsText, mbErrorText, mbUsbPrefixHint } from '../shared/mqttbroker.js';
+import { MB_BASE, MB_ACCESS, MB_DEFAULT, mbPrefixProblem, mbCarPrefixProblem, mbNewReaders, mbUrl, mbHereHost, mbPin, mbPinHex, mbTopics, mbAccessText, mbClientsText, mbErrorText, mbUsbPrefixHint } from '../shared/mqttbroker.js';
 import { icon } from '../core/icons.js';
 import { pill, note, metric, figures } from '../core/page.js';
 import { field } from '../core/form.js';
@@ -166,8 +166,8 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
 
   async function addLogin() {
     const name = field({ label: 'Name', name: 'name', required: true, hint: 'What the login is for, such as CAN Bridge or Sentry USB. The user name is made from it.', attrs: { autocomplete: 'off', maxlength: '64' } });
-    const access = field({ label: 'Access', name: 'access', type: 'select', value: 'bridge', options: Object.entries(MB_ACCESS).map(([v, [label]]) => [v, label]), hint: `${MB_ACCESS.bridge[1]} ${MB_ACCESS.read[1]}` });
-    const prefix = field({ label: 'Topic prefix', name: 'prefix', value: MB_DEFAULT.bridge, hint: 'A bridge publishes under this (the CAN Bridge app\'s default is screenmate). A reader: its prefixes, separated by commas.', attrs: { autocomplete: 'off', spellcheck: 'false' } });
+    const access = field({ label: 'Access', name: 'access', type: 'select', value: 'read', options: Object.entries(MB_ACCESS).map(([v, [label]]) => [v, label]), hint: `${MB_ACCESS.bridge[1]} ${MB_ACCESS.read[1]}` });
+    const prefix = field({ label: 'Topic prefix', name: 'prefix', value: MB_DEFAULT.read.join(', '), hint: 'A reader (Sentry USB): the prefixes it may read, separated by commas, and nothing else: to keep cars apart, give each reader only its own car\'s prefix (shown under Sentry Mate\'s CAN topics); sentrymate reads every car whose prefix is under it. A bridge: the one prefix it publishes under, outside every car\'s.', attrs: { autocomplete: 'off', spellcheck: 'false' } });
     access.input.addEventListener('change', () => {
       prefix.input.value = access.input.value === 'read' ? MB_DEFAULT.read.join(', ') : MB_DEFAULT.bridge;
     });
@@ -213,10 +213,10 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
     await again(r, `${l.name} removed.`);
   }
 
-  async function setTopics(topics, msg) {
+  async function setTopics(topics, msg, intro = null) {
     const r = await change({
       title: 'Change Sentry Mate\'s CAN topics?', submit: 'Save',
-      intro: 'Sentry Mate publishes the chosen cars\' CAN signals from their live stream under their prefixes, in the CAN Bridge app\'s layout.',
+      intro: intro || 'Sentry Mate publishes the chosen cars\' CAN signals from their live stream under their prefixes, in the CAN Bridge app\'s layout.',
       run: (cred) => ctx.api.put(MB_BASE, withPw(cred, { version: b.version, topics })),
     });
     return again(r, msg);
@@ -257,14 +257,16 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
         h('div', { class: 'mb-login-actions' },
           h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => resetLogin(l) }, icon('reset', 'ico--sm'), 'New password'),
           h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => removeLogin(l) }, icon('x', 'ico--sm'), 'Remove')))))
-        : note('No login yet. Add one for the CAN Bridge app (publish and read under screenmate) and one for Sentry USB (read only).'));
+        : note('No login yet. Add one for Sentry USB (read only, under sentrymate; or under one car\'s prefix, to keep it to that car).'));
   }
 
   function pastePanel() {
     const p = b.paste || {};
-    const host = (b.hosts || []).find((n) => n !== 'localhost') || (b.hosts || [])[0];
-    const bridgeUrl = p.can_bridge?.url || mbUrl('ssl', host, b.port);
-    const usbUrl = p.sentry_usb?.url || mbUrl('mqtts', host, b.port);
+    // the address this page was opened at is the server as the network sees it (a name on the certificate may be
+    // an old or another address); a loopback one is no use to another device, so then the certificate's
+    const host = mbHereHost(globalThis.location?.hostname) || (b.hosts || []).find((n) => n !== 'localhost') || (b.hosts || [])[0];
+    const bridgeUrl = mbUrl('ssl', host, b.port) || p.can_bridge?.url;
+    const usbUrl = mbUrl('mqtts', host, b.port) || p.sentry_usb?.url;
     return h('div', { class: 'panel panel-pad mb-paste-panel', id: 'mqtt-broker-paste' },
       h('div', { class: 'panel-head' }, h('h3', { class: 'panel-title' }, icon('share'), 'Settings to paste')),
       note('The address is the web UI\'s host and port: no other port is opened. The pin is the web certificate\'s SHA-256; a renewed certificate has a new one, and the apps need it again.'),
@@ -277,7 +279,7 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
       h('h4', { class: 'mb-h4' }, 'Sentry USB'),
       h('div', { class: 'mb-paste' },
         pasteRow('Broker', usbUrl),
-        pasteRow('Topic prefix', p.sentry_usb?.prefix || MB_DEFAULT.bridge, mbUsbPrefixHint(p.sentry_usb)),
+        pasteRow('Topic prefix', p.sentry_usb?.prefix || 'sentrymate/<car>', mbUsbPrefixHint(p.sentry_usb)),
         pasteRow('Certificate pin', mbPin(b.certificate?.sha256)),
         pasteRow('User name', p.sentry_usb?.username ?? null, p.sentry_usb?.username ? null : 'Add a read-only login first')));
   }
@@ -288,13 +290,38 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
     const free = cars.filter((c) => !chosen.has(c.id) && !c.sold);
     const pick = h('select', { class: 'select mb-car-pick', 'aria-label': 'A car to publish' }, free.map((c) => h('option', { value: c.id }, c.name)));
     const keep = () => t.cars.map((c) => ({ car: c.car, prefix: c.prefix }));
+    const bridges = (b.logins || []).filter((l) => l.access === 'bridge').map((l) => l.prefix || MB_DEFAULT.bridge);
+    // a car's own prefix, edited in place: any prefix, none overlapping another car's or a bridge's
+    const prefixEdit = (c) => {
+      const input = h('input', { class: 'input mb-car-prefix', type: 'text', value: c.prefix, maxlength: '64', spellcheck: 'false', autocomplete: 'off', 'aria-label': `${carName(c.car)}'s topic prefix` });
+      const err = h('span', { class: 'mb-car-error form-error', role: 'alert' });
+      const save = h('button', { class: 'btn btn--sm', type: 'button', disabled: true, onclick: () => {
+        const p = input.value.trim();
+        const bad = mbCarPrefixProblem(p, { cars: t.cars.filter((x) => x.car !== c.car).map((x) => x.prefix), bridges });
+        if (bad) { err.textContent = bad; input.setAttribute('aria-invalid', 'true'); return; }
+        // the read-only logins that could not read the car before and can under the new prefix: named, so a car is
+        // never handed to another person's reader unnoticed
+        const gain = mbNewReaders(b.logins, p, c.prefix);
+        const warn = gain.length ? ` The read-only login${gain.length > 1 ? 's' : ''} ${gain.join(', ')} can read it there, and could not before.` : '';
+        setTopics({ cars: keep().map((x) => (x.car === c.car ? { ...x, prefix: p } : x)) },
+          `${carName(c.car)} publishes under ${p} now.`,
+          `${carName(c.car)} then publishes under ${p}. What it left under ${c.prefix} is cleared (its status "offline", then emptied): readers of the old prefix get nothing more, so give them the new one.${warn}`);
+      } }, 'Save');
+      input.addEventListener('input', () => {
+        err.textContent = '';
+        input.removeAttribute('aria-invalid');
+        save.disabled = input.value.trim() === c.prefix;
+      });
+      input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !save.disabled) save.click(); });
+      return [input, save, err];
+    };
     return h('div', { class: 'panel panel-pad mb-topics', id: 'mqtt-broker-topics' },
       h('div', { class: 'panel-head' }, h('h3', { class: 'panel-title' }, icon('signals'), 'Sentry Mate\'s CAN topics'),
         h('button', { class: 'btn btn--sm', type: 'button', onclick: () => setTopics({ enabled: !t.enabled }, t.enabled ? 'Sentry Mate\'s CAN topics are off.' : 'Sentry Mate\'s CAN topics are on.') },
           icon(t.enabled ? 'moon' : 'live', 'ico--sm'), t.enabled ? 'Turn off' : 'Turn on')),
       note('While a chosen car\'s live stream is on, Sentry Mate publishes its CAN signals here in the CAN Bridge app\'s layout: each signal when it changes (at most twice a second) and again every 30 s, and a status every 10 s ("offline" once the stream stops, and as the broker or the server stops). The pack\'s lowest and highest temperatures (BMSminPackTemperature, BMSmaxPackTemperature), the gear (DI_gear) and the charge cable (CP_chargeCablePresent, CP_chargeCableState) are among them, for Sentry USB. Only CAN values, never a position.'),
       t.cars.length ? h('ul', { class: 'mb-car-list' }, t.cars.map((c) => h('li', { class: 'mb-car', dataset: { car: c.car } },
-        h('b', null, carName(c.car)), ' ', code(c.prefix), ' ',
+        h('b', null, carName(c.car)), ' ', ...prefixEdit(c), ' ',
         c.live ? pill('Publishing', { tone: 'live' }) : c.stream_on ? faint('waiting for frames') : faint('its live stream is off (Settings: Cars, CAN Bridge)'),
         ' ', copyBtn(c.prefix, 'Copy prefix'),
         h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => setTopics({ cars: keep().filter((x) => x.car !== c.car) }, `${carName(c.car)} no longer publishes.`) }, icon('x', 'ico--sm'), 'Take out'))))
