@@ -13,7 +13,7 @@ workspace = true
 model = { path = "../model" }
 vault = { path = "../vault" }
 argon2 = { version = "0.5", features = ["std", "zeroize"] }
-base64 = "0.22"
+base64 = "0.23"
 getrandom = { version = "0.3", features = ["std"] }
 hex = "0.4"
 hmac = "0.12"

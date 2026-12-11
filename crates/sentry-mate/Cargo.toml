@@ -63,7 +63,7 @@ tesla = { path = "../tesla" }
 teslafi = { path = "../teslafi" }
 tmlocal = { path = "../tmlocal" }
 import = { path = "../import" }
-base64 = "0.22"
+base64 = "0.23"
 lzma-rs = "0.3"
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }

@@ -18,7 +18,7 @@ test-endpoints = []
 model = { path = "../model" }
 timeline = { path = "../timeline" }
 vault = { path = "../vault" }
-base64 = "0.22"
+base64 = "0.23"
 getrandom = { version = "0.3", features = ["std"] }
 hex = "0.4"
 hmac = "0.12"

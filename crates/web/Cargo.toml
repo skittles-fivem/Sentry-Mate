@@ -30,7 +30,7 @@ trust = { path = "../trust" }
 logfmt = { path = "../logfmt" }
 vault = { path = "../vault" }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "matched-path"] }
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 # the car's clock for the Stream Deck link's "Done at"; local dates of the Wall Connector report (weeks from Monday)
 chrono = { version = "0.4", default-features = false, features = ["std"] }
@@ -59,10 +59,10 @@ tracing = "0.1"
 zeroize = "1"
 tempfile = { version = "3", optional = true }
 
-brotli = { version = "8", default-features = false, features = ["std"] }
+brotli = { version = "9", default-features = false, features = ["std"] }
 
 [build-dependencies]
-brotli = { version = "8", default-features = false, features = ["std"] }
+brotli = { version = "9", default-features = false, features = ["std"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hex = "0.4"
 sha2 = "0.10"
