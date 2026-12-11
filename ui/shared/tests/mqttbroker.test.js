@@ -55,7 +55,7 @@ test('the hint under Sentry USB\'s prefix warns when its login may not read it',
 });
 
 test('the paste address is the host the page was opened at, unless it is a loopback one', () => {
-  assert.equal(mbHereHost('192.168.0.20'), '192.168.0.20');
+  assert.equal(mbHereHost('192.0.2.20'), '192.0.2.20');
   assert.equal(mbHereHost('Sentry.Example'), 'sentry.example');
   for (const loop of ['localhost', 'app.localhost', '127.0.0.1', '[::1]', '', null, undefined]) assert.equal(mbHereHost(loop), null, String(loop));
 });
