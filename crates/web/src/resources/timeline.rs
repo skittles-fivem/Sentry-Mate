@@ -31,10 +31,12 @@ async fn timeline(State(app): State<AppState>, CarParam(car): CarParam, p: Param
 
 async fn states(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
     let per = period(&p)?;
+    super::travel::load_towns(&app).await;
     list_answer(&app, &p, "states", move |e, pg| q::timeline::states(e, car, &per, pg)).await
 }
 
 async fn activity(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
     let per = period(&p)?;
+    super::travel::load_towns(&app).await;
     answer(&app, &p, "activity", move |e| q::timeline::activity_strip(e, car, &per, q::timeline::STRIP_SEGMENTS)).await
 }

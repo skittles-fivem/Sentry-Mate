@@ -854,3 +854,197 @@ fn charges_kept_at_an_invoice_price_before_its_tax_get_it_once_after_an_update()
     assert_eq!(k.db.kv().get("invoice-prices", "taxed-costs").unwrap(), before);
     assert_eq!(cost_of(&k, 142), Some((12.72, "USD".into(), "tariff".into())));
 }
+
+/// A charge's grid energy and where it came from, with its efficiency: `(energy_grid_kwh, energy_grid_source,
+/// efficiency_pct)` of its page.
+fn grid_of(k: &Kit, id: u64) -> (serde_json::Value, serde_json::Value, serde_json::Value) {
+    let c = j(&query::charges::charge(&k.engine, k.car, id).unwrap().charge);
+    (c["energy_grid_kwh"].clone(), c["energy_grid_source"].clone(), c["efficiency_pct"].clone())
+}
+
+/// A made-up session billed by the minute.
+fn per_minute(key: &str, car: u32, start: u64, end: u64) -> Session {
+    Session {
+        total: Some(6.0),
+        kwh_billed: None,
+        minutes_billed: Some(30.0),
+        fees: vec![Fee {
+            kind: "charging".into(),
+            amount: 6.0,
+            rate: Some(0.2),
+            usage: Some(30.0),
+            unit: Some("min".into()),
+        }],
+        ..session(key, Some(car), start, end, 6.0)
+    }
+}
+
+#[test]
+fn a_fast_charge_with_no_grid_energy_gets_the_kwh_its_invoice_billed() {
+    let rt = rt();
+    let _in = rt.enter();
+    let k = kit();
+    k.engine.start().unwrap();
+    let h = 3_600_000;
+    let at = |i: u64, id: u64| charge(k.car, id, T0 + i * h, T0 + i * h + 30 * MIN, ChargeKind::Dc, 45.0);
+    let measured = Charge { energy_used_kwh: Some(30.0), ..at(1, 162) };
+    // a short stop no input said the kind of (too little power to tell it is DC), inside a Supercharger session
+    let no_kind = Charge { kind: None, energy_added_kwh: Some(3.0), power_max_kw: Some(7.0), ..at(4, 165) };
+    k.db.replace_window::<Charge>(
+        k.car,
+        T0 - h,
+        T0 + 86_400_000,
+        &[at(0, 161), measured, at(2, 163), at(3, 164), no_kind],
+    )
+    .unwrap();
+    let billed = |i: u64, key: &str, kwh: f64| Session {
+        kwh_billed: Some(kwh),
+        fees: vec![Fee {
+            kind: "charging".into(),
+            amount: kwh * 0.4,
+            rate: Some(0.4),
+            usage: Some(kwh),
+            unit: Some("kwh".into()),
+        }],
+        ..session(key, Some(k.car), T0 + i * h, T0 + i * h + 30 * MIN, kwh * 0.4)
+    };
+    k.engine
+        .invoice_upsert(&[
+            billed(0, "tesla-161", 32.4),
+            billed(1, "tesla-162", 31.0),
+            per_minute("tesla-163", k.car, T0 + 2 * h, T0 + 2 * h + 30 * MIN),
+            billed(4, "tesla-165", 3.5),
+        ])
+        .unwrap();
+    // not measured: the kWh the invoice billed, labelled so, and the efficiency over it (30 of 32.4 kWh)
+    assert_eq!(grid_of(&k, 161), (json!(32.4), json!("invoice"), json!(92.6)));
+    // kept (an import's energy used, on a DC charge): kept, labelled as imported, and compared as such
+    assert_eq!(grid_of(&k, 162), (json!(30.0), json!("imported"), json!(100.0)));
+    let basis = |id: u64| j(&query::charges::charge(&k.engine, k.car, id).unwrap().charge)["efficiency_basis"].clone();
+    assert_eq!((basis(161), basis(162)), (json!("billed"), json!("imported")));
+    // no known kind but matched to the invoice: the billed kWh and the efficiency over it, as a DC charge's (never
+    // billed kWh beside an efficiency said to be unknown)
+    assert_eq!(grid_of(&k, 165), (json!(3.5), json!("invoice"), json!(85.7)));
+    assert_eq!(basis(165), json!("billed"));
+    // billed by the minute, or no invoice: unknown
+    assert_eq!(grid_of(&k, 163), (json!(null), json!(null), json!(null)));
+    assert_eq!(grid_of(&k, 164), (json!(null), json!(null), json!(null)));
+    // the list's rows and totals: three known, two of them from an invoice and one a DC charge's imported value
+    let page =
+        j(&query::charges::car_charges(&k.engine, k.car, &Default::default(), &query::Paging::default()).unwrap());
+    let row = page["items"].as_array().unwrap().iter().find(|r| r["id"] == json!("161")).cloned().unwrap();
+    assert_eq!((row["energy_grid_kwh"].clone(), row["energy_grid_source"].clone()), (json!(32.4), json!("invoice")));
+    let t = &page["totals"];
+    assert_eq!(
+        (t["energy_grid_known"].clone(), t["energy_grid_invoiced"].clone(), t["energy_grid_imported"].clone()),
+        (json!(3), json!(2), json!(1)),
+        "{t}"
+    );
+    assert_eq!(t["energy_grid_kwh"], json!(65.9), "{t}");
+}
+
+#[test]
+fn a_split_charges_parts_share_the_kwh_billed() {
+    let rt = rt();
+    let _in = rt.enter();
+    let k = kit();
+    k.engine.start().unwrap();
+    let a = Charge { energy_added_kwh: Some(10.0), ..charge(k.car, 171, T0, T0 + 12 * MIN, ChargeKind::Dc, 45.0) };
+    let b = Charge {
+        energy_added_kwh: Some(20.0),
+        ..charge(k.car, 172, T0 + 14 * MIN, T0 + 30 * MIN, ChargeKind::Dc, 45.0)
+    };
+    k.db.replace_window::<Charge>(k.car, T0 - 3_600_000, T0 + 86_400_000, &[a, b]).unwrap();
+    k.engine.invoice_upsert(&[session("tesla-17", Some(k.car), T0, T0 + 31 * MIN, 15.0)]).unwrap();
+    let (ga, gb) = (grid_of(&k, 171), grid_of(&k, 172));
+    assert_eq!((ga.1.clone(), gb.1.clone()), (json!("invoice"), json!("invoice")));
+    let sum = ga.0.as_f64().unwrap() + gb.0.as_f64().unwrap();
+    assert!((sum - 31.5).abs() < 0.002, "{ga:?} {gb:?}");
+    assert!(ga.0.as_f64().unwrap() < gb.0.as_f64().unwrap(), "shared by energy added");
+}
+
+#[test]
+fn charges_stored_before_the_update_get_the_invoice_grid_energy_when_read_and_nothing_is_written() {
+    let rt = rt();
+    let _in = rt.enter();
+    // (not started: nothing runs in the background while the test looks)
+    let k = kit();
+    let ch = Charge { source: Source::Teslafi, ..charge(k.car, 181, T0, T0 + 30 * MIN, ChargeKind::Dc, 45.0) };
+    k.db.replace_window::<Charge>(k.car, T0 - 3_600_000, T0 + 86_400_000, std::slice::from_ref(&ch)).unwrap();
+    k.engine.invoice_upsert(&[session("tesla-181", Some(k.car), T0, T0 + 30 * MIN, 14.6)]).unwrap();
+    let stored = (k.db.get::<Charge>(k.car, 181).unwrap(), k.db.kv().get("invoices", "sessions").unwrap());
+    assert_eq!(grid_of(&k, 181), (json!(31.5), json!("invoice"), json!(95.2)));
+    // nothing stored changed: the value is worked out on each read
+    assert_eq!((k.db.get::<Charge>(k.car, 181).unwrap(), k.db.kv().get("invoices", "sessions").unwrap()), stored);
+    assert_eq!(stored.0.and_then(|c| c.energy_used_kwh), None, "the stored row keeps no grid energy");
+    assert_eq!(grid_of(&k, 181), (json!(31.5), json!("invoice"), json!(95.2)));
+}
+
+#[test]
+fn a_dc_charges_efficiency_is_over_the_kwh_measured_at_the_charger_or_billed_when_they_fit() {
+    let rt = rt();
+    let _in = rt.enter();
+    // (not started: nothing runs in the background while the test looks)
+    let k = kit();
+    let h = 3_600_000;
+    let at = |i: u64, id: u64, added: f64| Charge {
+        energy_added_kwh: Some(added),
+        ..charge(k.car, id, T0 + i * h, T0 + i * h + 30 * MIN, ChargeKind::Dc, 45.0)
+    };
+    let rows = [
+        // an import's energy used (the car's inlet reading as TeslaMate works it out): 30.5 of 32.4 kWh
+        Charge { energy_used_kwh: Some(32.4), ..at(0, 191, 30.5) },
+        // billed by the invoice: 30.5 of 32.4 kWh
+        at(1, 192, 30.5),
+        // more into the pack than billed, and under half of it: do not fit
+        at(2, 193, 33.0),
+        at(3, 194, 10.0),
+        // no grid energy at all
+        at(4, 195, 30.5),
+    ];
+    k.db.replace_window::<Charge>(k.car, T0 - h, T0 + 86_400_000, &rows).unwrap();
+    let billed = |i: u64, key: &str| Session {
+        kwh_billed: Some(32.4),
+        fees: vec![Fee {
+            kind: "charging".into(),
+            amount: 12.96,
+            rate: Some(0.4),
+            usage: Some(32.4),
+            unit: Some("kwh".into()),
+        }],
+        ..session(key, Some(k.car), T0 + i * h, T0 + i * h + 30 * MIN, 12.96)
+    };
+    k.engine.invoice_upsert(&[billed(1, "tesla-192"), billed(2, "tesla-193"), billed(3, "tesla-194")]).unwrap();
+    let stored = k.db.get::<Charge>(k.car, 192).unwrap();
+    let eff = |id: u64| {
+        let c = j(&query::charges::charge(&k.engine, k.car, id).unwrap().charge);
+        (
+            c["efficiency_pct"].clone(),
+            c["efficiency_basis"].clone(),
+            c["losses_kwh"].clone(),
+            c["efficiency_note"].clone(),
+        )
+    };
+    assert_eq!(eff(191), (json!(94.1), json!("imported"), json!(1.9), json!(null)));
+    assert_eq!(eff(192), (json!(94.1), json!("billed"), json!(1.9), json!(null)));
+    let (pct, basis, _, note) = eff(193);
+    assert_eq!((pct, basis), (json!(null), json!(null)));
+    assert!(note.as_str().unwrap().contains("102 %"), "{note}");
+    let (pct, _, _, note) = eff(194);
+    assert_eq!(pct, json!(null));
+    assert!(note.as_str().unwrap().contains("31 %"), "{note}");
+    assert_eq!(eff(195), (json!(null), json!(null), json!(null), json!(null)));
+    // the list shows the same, and nothing stored changed (worked out when read)
+    let page =
+        j(&query::charges::car_charges(&k.engine, k.car, &Default::default(), &query::Paging::default()).unwrap());
+    let row = |id: &str| page["items"].as_array().unwrap().iter().find(|r| r["id"] == json!(id)).cloned().unwrap();
+    assert_eq!(
+        (row("191")["efficiency_pct"].clone(), row("191")["efficiency_basis"].clone()),
+        (json!(94.1), json!("imported"))
+    );
+    assert_eq!(
+        (row("192")["efficiency_pct"].clone(), row("192")["efficiency_basis"].clone()),
+        (json!(94.1), json!("billed"))
+    );
+    assert_eq!(k.db.get::<Charge>(k.car, 192).unwrap(), stored);
+}

@@ -1,0 +1,64 @@
+// How a charge's efficiency and grid energy read on the Charges list, a trip's charges and a charge's page: what
+// the efficiency is over (the server's `efficiency_basis`), where the grid energy came from (`energy_grid_source`)
+// and, without an efficiency, why. A DC charge's efficiency is the energy added over the energy used its import kept
+// (TeslaMate works that out from the car's own charger power, the power at the inlet: not the fast charger's grid
+// side) or over the kWh its Supercharger invoice billed, so it says which; an AC charge's is over the grid energy
+// the car measured. (The lists' Download CSV is the server's, with `energy_grid_source` and `efficiency_basis`.)
+// Pure: no DOM.
+// Tested by ui/tools/charge_efficiency.test.js.
+
+const BASIS = {
+  imported: { word: 'imported', explain: 'over the energy used its import kept (the car’s own reading at the inlet, not the charger’s grid side)', title: 'Energy into the pack over the energy used its import kept (the car’s own reading at the inlet; the fast charger’s grid side is not known)' },
+  billed: { word: 'billed', explain: 'billed by the invoice', title: 'Energy into the pack over the kWh the Supercharger invoice billed' },
+};
+const PLAIN = 'Energy into the pack over energy from the grid';
+export const DC_UNKNOWN = 'From grid not known (a fast charger’s grid side is not measured, and no invoice billed it by the kWh), so the efficiency is unknown.';
+const ADDED_UNKNOWN = 'Energy added not known for this charge, so the efficiency is unknown.';
+const NOT_COMPARED = 'Energy added and from grid cannot be compared for this charge, so the efficiency is unknown.';
+
+/** What a DC charge's efficiency is over (`{ word, explain, title }`), or null (AC, or no efficiency). */
+export function effBasis(c) {
+  return (c?.efficiency_pct != null && BASIS[c.efficiency_basis]) || null;
+}
+
+/**
+ * A fast charge as far as its grid energy and efficiency go: DC as listed, or a charge of no told kind whose grid
+ * energy its Supercharger invoice billed (the server matches invoices to fast charges only).
+ */
+export function isFast(c) {
+  return c?.kind === 'dc' || c?.energy_grid_source === 'invoice';
+}
+
+/**
+ * The Charges list's efficiency cell: `{ pct, word, title }` with an efficiency (`word` the DC basis's label, else
+ * null), else `{ pct: null, text, title }`: "unknown (DC)" for a DC charge, "unknown" for another fast one, "—"
+ * otherwise, with the server's `efficiency_note` as the title where it gives one.
+ */
+export function effWords(c) {
+  if (c.efficiency_pct != null) {
+    const b = effBasis(c);
+    return { pct: c.efficiency_pct, word: b ? b.word : null, title: b ? b.title : PLAIN };
+  }
+  const fast = isFast(c);
+  const text = c.kind === 'dc' ? 'unknown (DC)' : fast ? 'unknown' : '—';
+  const title = c.efficiency_note
+    || (c.energy_grid_kwh != null ? (c.energy_added_kwh == null ? ADDED_UNKNOWN : NOT_COMPARED)
+      : fast ? DC_UNKNOWN : 'No grid meter reading for this charge.');
+  return { pct: null, text, title };
+}
+
+/**
+ * The Charges list's "From the grid" card's words for the list's totals `t` over `n` charges: how many have a grid
+ * figure and where those came from, measured (by the car), a DC charge's imported energy used, or billed by an
+ * invoice, so the card never calls billed or imported kWh measured. `sess(k)` says "k sessions", `num(k)` a count.
+ */
+export function gridSummary(t, n, sess, num = String) {
+  const known = t.energy_grid_known ?? 0, invoiced = t.energy_grid_invoiced ?? 0, imported = t.energy_grid_imported ?? 0;
+  const measured = Math.max(0, known - invoiced - imported);
+  const parts = [
+    measured ? `${num(measured)} measured` : null,
+    imported ? `${num(imported)} DC as imported (the car’s inlet reading)` : null,
+    invoiced ? `${num(invoiced)} billed by Supercharger invoices` : null,
+  ].filter(Boolean);
+  return `${sess(known)} of ${num(n)}${parts.length ? `: ${parts.join(', ')}` : ''}`;
+}

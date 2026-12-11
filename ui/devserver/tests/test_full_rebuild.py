@@ -51,6 +51,20 @@ class FullRebuild(ServerCase):
         self.assertEqual(done["history"][0]["state"], "done")
         self.c.error("DELETE", "/api/v1/system/full-rebuild", 409, "full_rebuild_not_running", body={})
 
+    def test_the_days_count_up_while_the_logs_are_decoded(self):
+        self.c.json("POST", "/api/v1/cars/c1/full-rebuild", {"confirm_password": PW}, expect=202)
+        seen = []
+        for _ in range(12):
+            self.server.app.clock.advance(10_000)
+            s = self.c.get("/api/v1/system/full-rebuild")
+            if s["phase"] == "decoding":
+                seen.append((s["logs"]["done"], s["days"]["done"], s["days"]["total"], s["car_progress"]["days"]["done"]))
+        self.assertTrue(seen, "a look while decoding")
+        self.assertEqual([x[1] for x in seen], sorted(x[1] for x in seen), "never back")
+        late = seen[-1]
+        self.assertTrue(0 < late[1] < late[2], seen)
+        self.assertEqual(late[1], late[3], "the car's own days the same (one car)")
+
     def test_settings_turn_the_automatic_run_off(self):
         s = self.c.get("/api/v1/settings")
         self.assertTrue(s["full_rebuild"]["auto"])

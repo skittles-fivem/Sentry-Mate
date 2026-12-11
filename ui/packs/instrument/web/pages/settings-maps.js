@@ -12,6 +12,7 @@ import { field, showApiError } from '../core/form.js';
 import { isAdmin } from '../core/prefs.js';
 import { flash } from '../core/flash.js';
 import { ago } from '../core/fmt.js';
+import { offlineMissing } from './geonames-status.js';
 import { LABELS_TEXT, STYLES_TEXT, presetHosts, OFFLINE_ANCHOR, OFFLINE_STEPS, OFFLINE_NOTE, offlineSummary, offlineFileChoices, showOfflineHelp } from '../shared/maptiles.js';
 
 export const id = 'settings-maps';
@@ -59,7 +60,7 @@ export async function mount(ctx) {
     if (!geo) return h('p', { class: 'setting-note' }, 'Address status could not be read.');
     const od = geo.offline_data || {};
     const bits = [];
-    bits.push(od.present === false ? 'Offline place names: not installed.' : `Offline place names: ${od.name || 'bundled'}${od.places ? `, ${od.places.toLocaleString()} places` : ''}${od.built_ms ? `, built ${ago(od.built_ms)}` : ''}.`);
+    bits.push(od.present === false ? offlineMissing(od.download, ago) : `Offline place names: ${od.name || 'bundled'}${od.places ? `, ${od.places.toLocaleString()} places` : ''}${od.built_ms ? `, built ${ago(od.built_ms)}` : ''}.`);
     bits.push(` Cache: ${(geo.cache_size ?? 0).toLocaleString()} addresses already looked up.`);
     if (geo.online?.last_error) bits.push(` Last online error: ${geo.online.last_error}.`);
     const retry = geo.online?.retry_ms;
@@ -68,7 +69,7 @@ export async function mount(ctx) {
       const at = Number(retry) > 1e12 ? Number(retry) : ctx.api.now() + Number(retry);
       bits.push(at <= ctx.api.now() ? ' Next try: at the next address needed.' : ` Next try ${ago(at)}.`);
     }
-    return h('p', { class: 'setting-note' }, icon(geo.online?.last_error ? 'warn' : 'check', 'ico--sm'), ' ', bits.join(''), ' ', h('a', { href: buildUrl('health'), class: 'panel-link' }, 'Address status in Data health ›'));
+    return h('p', { class: 'setting-note' }, icon(geo.online?.last_error || od.download?.state === 'failed' ? 'warn' : 'check', 'ico--sm'), ' ', bits.join(''), ' ', h('a', { href: buildUrl('health'), class: 'panel-link' }, 'Address status in Data health ›'));
   }
   function tileStatus(t) {
     const off = maps?.tiles?.offline_data_present;

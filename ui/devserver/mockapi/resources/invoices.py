@@ -284,6 +284,32 @@ def billed_kwh(app, charge_id):
     return sum(kwh) if kwh else None
 
 
+def billed_grid_kwh(app, charge_id):
+    """A charge's grid energy from its invoices, as the server works it out when its grid side was not measured: the
+    kWh its sessions billed, when every session that counts (Tesla's before a TeslaFi twin of the same visit) billed
+    its charging by the kWh only (a kWh figure above 0, and every charging fee by the kWh); else None (by the minute,
+    mixed, or no unit). The fees' units decide, not `minutes_billed` (every made-up session has minutes)."""
+    inv = for_charge(app, charge_id)
+
+    def meet(a, b):
+        return (a["start_ms"] <= max(b["end_ms"], b["start_ms"] + 1)
+                and b["start_ms"] <= max(a["end_ms"], a["start_ms"] + 1))
+
+    def rank(s):
+        return 0 if s["source"] == "tesla" else 1
+
+    counted = [s for s in inv if not any(rank(o) < rank(s) and meet(o, s) for o in inv)]
+    if not counted:
+        return None
+    total = 0.0
+    for s in counted:
+        charging = [f for f in s["fees"] if f["kind"] == "charging"]
+        if not (s["kwh_billed"] or 0) > 0 or not charging or any(f["unit"] != "kwh" for f in charging):
+            return None
+        total += s["kwh_billed"]
+    return round(total, 3)
+
+
 # ------------------------------------------------------------------ the PDFs
 
 

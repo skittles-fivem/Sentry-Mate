@@ -14,6 +14,7 @@ pub mod efficiency;
 pub mod feeds;
 pub mod fleet;
 pub mod full_rebuild;
+pub mod geonames;
 pub mod imports;
 pub mod invoices;
 pub mod live_link;

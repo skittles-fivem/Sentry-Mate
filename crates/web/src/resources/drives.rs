@@ -191,6 +191,7 @@ async fn track(
     p: Params,
 ) -> ApiResult<Response> {
     let id = drive_id(&path)?;
+    super::travel::load_towns(&app).await;
     let gpx = p.one_of("format", &["geojson", "gpx"])? == Some("gpx");
     let simplify = p.float("simplify_m", 0.0, 10_000.0)?.filter(|m| *m > 0.0);
     let ext = p.list("extensions", Some(&["speed", "power", "soc", "accuracy"]), 4)?.unwrap_or_default();
@@ -346,6 +347,7 @@ async fn drive_stats(
     p: Params,
 ) -> ApiResult<Response> {
     let (per, exclude, now) = (period(&p)?, text(&p, "exclude_places")?, app.now());
+    super::travel::load_towns(&app).await;
     let z = crate::prefs::account_zone(&app, v.id());
     let out =
         value(&app, move |e| q::drives::drive_stats(&e.for_viewer(z.as_deref()), car, &per, exclude.as_deref(), now))

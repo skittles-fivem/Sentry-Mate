@@ -293,6 +293,8 @@ fn list(p: &Params, name: &str, max: usize) -> ApiResult<Vec<String>> {
 
 async fn now(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
     p.wants_csv()?;
+    // (the town list, for a charge or stop with no address of its own: after a restart too)
+    super::travel::load_towns(&app).await;
     let e = app.service::<Engine>()?;
     // (the live Now only reads: it holds no writer of the history, never waits for one, and answers while the history
     // stops, [`AppState::blocking_reads`])

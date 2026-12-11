@@ -16,6 +16,10 @@ class Battery(ServerCase):
                 self.assertAlmostEqual(t["driven_since_km"], t["odometer_last_km"] - t["odometer_first_km"], delta=0.01)
             if t["charging_efficiency_pct"] is not None:
                 self.assertLessEqual(t["charging_efficiency_pct"], 100)
+            # DC apart, over the grid energy measured at a fast charger (the made-up charges measure none)
+            self.assertIn("charging_efficiency_dc_pct", t)
+            if t["charging_efficiency_dc_pct"] is not None:
+                self.assertTrue(50 <= t["charging_efficiency_dc_pct"] <= 100, t)
 
     def test_the_battery_pages_now_and_the_overview_show_the_same_battery_percent(self):
         # one rule for every place the battery % is shown: the car's own figure, as the Now gives it

@@ -922,7 +922,6 @@ async fn network(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value
     let tiles_online = ss.tiles.mode == "online";
     let tile_hosts = ss.tiles.hosts();
     let tile_host = tile_hosts.first().cloned();
-    let geonames = server::host_of(places::geocode::download::DEFAULT_GEONAMES_URL);
     let mut inbound = Vec::new();
     if let Ok(n) = app.service::<Network>() {
         inbound.push(json!({ "purpose": "web", "port": n.web_port, "tls": true }));
@@ -944,7 +943,8 @@ async fn network(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value
             "hosts": if tiles_online { tile_hosts } else { Vec::new() },
             "preset": ss.tiles.chosen_id(), "enabled": tiles_online, "last_used_ms": null,
         }),
-        json!({ "purpose": "geonames_download", "host": geonames, "enabled": false, "last_used_ms": null }),
+        // the offline town list, fetched by the server itself while it is missing (`geonames`)
+        super::geonames::network_row(&app),
         json!({ "purpose": "mqtt", "host": (!mqtt_host.is_empty()).then_some(mqtt_host), "enabled": m.settings.enabled, "last_used_ms": if every { mqtt_used } else { None } }),
         super::release::network_row(&app),
     ];

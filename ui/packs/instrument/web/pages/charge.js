@@ -20,6 +20,7 @@ import { field, form } from '../core/form.js';
 import { flash } from '../core/flash.js';
 import { setPrice } from '../shared/prices.js';
 import { wallChargePanel } from './wall-connector-live.js';
+import { effBasis, effWords } from './charge-efficiency.js';
 
 const PRICE_CLS = { btn: 'btn', primary: 'btn--primary', ghost: 'btn--ghost', input: 'input', select: 'select' };
 import { emptyState } from '../core/states.js';
@@ -146,14 +147,22 @@ export async function mount(ctx) {
 
   /* ---------- the figures */
   const why = live ? 'Still charging' : imported || apiAlone ? notIn : 'Not recorded';
-  const gridKwh = c.energy_grid_kwh;
-  const drawn = ac ? metric('Energy drawn', gridKwh, 'energy', { cover: 'cd.stat.energy_used', explain: est ? estWord : 'from the supply, AC line volts × amps', why: imported || apiAlone ? notIn : why })
+  // kept only (AC's energy drawn, a DC charge's imported energy used, the cost editor's grid basis); billed kWh is
+  // shown on its own, whatever kind the charge is listed as (the server matches invoices to fast charges only)
+  const invoiced = c.energy_grid_source === 'invoice' ? c.energy_grid_kwh : null;
+  const gridKwh = invoiced == null ? c.energy_grid_kwh : null;
+  // a DC charge's kept grid energy is its import's energy used: the car's own reading at the inlet, as TeslaMate works
+  // it out, never the fast charger's grid side
+  const IMPORTED_USED = 'as imported: the car’s own reading at the inlet, not the charger’s grid side';
+  const drawn = invoiced != null ? metric('From the grid', invoiced, 'energy', { cover: 'cd.stat.energy_used', explain: c.dc_inlet_kwh != null ? `billed, from the Supercharger invoice; ${format(c.dc_inlet_kwh, 'energy')} at the inlet` : 'billed, from the Supercharger invoice' })
+    : ac ? metric('Energy drawn', gridKwh, 'energy', { cover: 'cd.stat.energy_used', explain: est ? estWord : 'from the supply, AC line volts × amps', why: imported || apiAlone ? notIn : why })
+    : dc && gridKwh != null ? metric('Energy used', gridKwh, 'energy', { cover: 'cd.stat.energy_used', explain: IMPORTED_USED })
     : dc ? metric('Delivered by the charger', c.dc_inlet_kwh, 'energy', { cover: 'cd.stat.energy_used', explain: c.fast_charger?.billed_kwh != null ? `at the inlet; the charger billed ${format(c.fast_charger.billed_kwh, 'energy')}` : "at the inlet (the charger's volts × amps); the grid side is not sent", why })
       : metric('Energy drawn', null, 'energy', { cover: 'cd.stat.energy_used', why: 'Unknown whether AC or DC' });
   const eff = metric('Efficiency', c.efficiency_pct, 'percent', {
     cover: 'cd.stat.efficiency', digits: 1,
-    explain: c.efficiency_pct != null ? `${format(c.losses_kwh, 'energy')} lost on the way${est ? ' (estimated)' : ''}${c.efficiency_pct > 100 ? '; above 100 % means a bad reading' : ''}` : null,
-    why: dc ? "DC: the charger's own losses are not on the CAN bus" : c.efficiency_note || why,
+    explain: c.efficiency_pct != null ? `${format(c.losses_kwh, 'energy')} lost${effBasis(c) ? `; ${effBasis(c).explain}` : ' on the way'}${est ? ' (estimated)' : ''}${c.efficiency_pct > 100 ? '; above 100 % means a bad reading' : ''}` : null,
+    why: c.efficiency_note || (dc || invoiced != null ? effWords(c).title : why),
   });
   const avgTemp = metric('Outside', c.outside_avg_c, 'temperature', { cover: 'cd.stat.avg_temp', explain: c.battery_avg_c != null ? `average; battery ${format(c.battery_avg_c, 'temperature')}` : 'average of the session', why });
   const socFrom = clamp(c.start_soc_pct ?? 0, 0, 100), socTo = clamp(c.end_soc_pct ?? 0, 0, 100);
@@ -301,7 +310,7 @@ export async function mount(ctx) {
     ['When', h('span', { cover: 'web.charge-cost.dates' }, `${formatDate(t0, tz, { weekday: false })} ${formatTime(t0, tz)} – ${live ? 'now' : formatTime(t1, tz)} ${zone}`, otherZone ? h('span', { class: 'faint block' }, otherZone) : null)],
     ['Charging time', h('span', { cover: 'web.charge-cost.duration' }, formatDuration(c.charging_ms), h('span', { class: 'faint block' }, 'pauses under 3 min count as one charge'))],
     ['Energy', h('span', { cover: 'web.charge-cost.energy' }, `${format(c.energy_added_kwh, 'energy')} into the pack`,
-      h('span', { class: 'faint block' }, ac && gridKwh != null ? `${format(gridKwh, 'energy')} drawn${c.losses_kwh != null ? `, ${format(c.losses_kwh, 'energy')} lost` : ''}` : dc ? `${format(c.dc_inlet_kwh, 'energy')} delivered; grid energy unknown` : 'energy drawn unknown'))],
+      h('span', { class: 'faint block' }, ac && gridKwh != null ? `${format(gridKwh, 'energy')} drawn${c.losses_kwh != null ? `, ${format(c.losses_kwh, 'energy')} lost` : ''}` : invoiced != null ? `${format(invoiced, 'energy')} billed by the Supercharger invoice (not measured)${c.losses_kwh != null ? `, ${format(c.losses_kwh, 'energy')} lost` : ''}` : dc && gridKwh != null ? `${format(gridKwh, 'energy')} used as imported (the car’s inlet reading, not the charger’s grid side)${c.losses_kwh != null ? `, ${format(c.losses_kwh, 'energy')} lost` : ''}` : dc ? `${format(c.dc_inlet_kwh, 'energy')} delivered; grid energy unknown` : 'energy drawn unknown'))],
     ['Place', price ? `${placeLabel(c)}: ${[price.per_kwh != null ? format(price.per_kwh, 'price_energy', { currency: price.currency }) : null, price.tiers?.steps?.length ? TI.tiersSummary(price.tiers, price.currency) : null, price.per_minute != null ? format(price.per_minute, 'price_time', { currency: price.currency }) : null, (price.rates || []).length ? `${price.rates.length} time rates` : null, price.session_fee ? `${formatMoney(price.session_fee, price.currency)} per session` : null].filter(Boolean).join(', ') || 'priced'}` : placeErr ? `${placeLabel(c)}: the price could not be loaded` : `${placeLabel(c)}: no price`],
   ]);
 

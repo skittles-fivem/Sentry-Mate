@@ -118,6 +118,8 @@ def totals(rows):
         "energy_added_kwh": r(sum(x["energy_added_kwh"] or 0 for x in rows), 3),
         "energy_grid_kwh": r(sum(x["energy_grid_kwh"] for x in grid_known), 3),
         "energy_grid_known": len(grid_known),
+        "energy_grid_invoiced": sum(1 for x in grid_known if x.get("energy_grid_source") == "invoice"),
+        "energy_grid_imported": sum(1 for x in grid_known if x.get("energy_grid_source") == "imported"),
         "dc_inlet_kwh": r(sum(x["dc_inlet_kwh"] or 0 for x in rows), 3),
         "cost_by_currency": [{"currency": k, "amount": round(v, 2)} for k, v in sorted(by_cur.items())],
         "unpriced": sum(1 for x in rows if x["cost"] is None),

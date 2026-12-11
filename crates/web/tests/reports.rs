@@ -302,6 +302,7 @@ async fn statistics_mileage_totals_gaps_and_compare() {
             "energy_grid_kwh",
             "grid_coverage_pct",
             "charging_efficiency_pct",
+            "charging_efficiency_dc_pct",
             "ac",
             "dc",
             "updates",

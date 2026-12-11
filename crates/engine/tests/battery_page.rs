@@ -135,7 +135,7 @@ fn state(car: CarId, source: Source, n: i64, a: u64, b: u64, s: State) -> db::St
 /// in one poll (start and end the same moment, inside a long hole in its states: it polls the car only in the
 /// evening), the charge's energy added wrongly over a wider span than its grid energy (more into the pack than came
 /// from the grid). Before them, a TeslaMate drive read in another unit (odometer 99,000 km), and after them TeslaFi
-/// alone: a DC charge that "measured" its grid side, a charge whose energy added is 6 times too high (a capacity of
+/// alone: a DC charge with an imported energy used, a charge whose energy added is 6 times too high (a capacity of
 /// ~450 kWh), and a charge of no known kind.
 fn kit() -> Kit {
     let dir = tempfile::tempdir().unwrap();
@@ -237,11 +237,19 @@ fn charging_efficiency_is_never_over_100_percent() {
         let eff = t.charging_efficiency_pct.unwrap();
         assert!((eff - want).abs() < 0.06, "{eff} against {want}: {t:#?}");
         assert!(eff <= 100.0);
+        // the DC charge (40 into the pack of 41 kept as its energy used) is counted apart, never in the AC figure
+        assert_eq!(t.charging_efficiency_dc_pct, Some(97.6), "{t:#?}");
         // each charge's own efficiency follows the same rule
         let all = query::charges::car_charges(e, k.car, &Default::default(), &Paging::first(100)).unwrap().items;
         for c in &all {
             match c.kind {
-                Some("ac") => assert!(c.efficiency_pct.is_some_and(|x| x <= 100.0), "{c:#?}"),
+                Some("ac") => {
+                    assert!(c.efficiency_pct.is_some_and(|x| x <= 100.0), "{c:#?}");
+                    assert_eq!(c.efficiency_basis, Some("car"), "{c:#?}");
+                }
+                Some("dc") => {
+                    assert_eq!((c.efficiency_pct, c.efficiency_basis), (Some(97.6), Some("imported")), "{c:#?}")
+                }
                 _ => assert_eq!((c.efficiency_pct, c.losses_kwh), (None, None), "{c:#?}"),
             }
         }

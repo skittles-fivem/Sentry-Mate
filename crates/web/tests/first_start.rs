@@ -6,6 +6,7 @@
 use engine::Engine;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use web::testkit::TestServer;
 
 struct Kit {
@@ -13,11 +14,26 @@ struct Kit {
     db: db::Db,
     data: PathBuf,
     keys: PathBuf,
+    /// How often the offline town list was asked for.
+    asked: Arc<AtomicUsize>,
     _engine: Engine,
     _dir: tempfile::TempDir,
 }
 
 async fn kit(with_car: bool) -> Kit {
+    kit_with(with_car, false).await
+}
+
+/// A fetcher of the offline town list that only notes it was asked (a server that may not fetch never asks it).
+fn noting_fetcher(asked: Arc<AtomicUsize>) -> web::resources::geonames::GeonamesFetcher {
+    web::resources::geonames::GeonamesFetcher(Arc::new(move |_, _| {
+        asked.fetch_add(1, Ordering::SeqCst);
+        Err("made-up: no network in tests".into())
+    }))
+}
+
+/// [`kit`], optionally with the move side (its data moved away once [`mark_moved`] wrote the mark).
+async fn kit_with(with_car: bool, moved: bool) -> Kit {
     let dir = tempfile::tempdir().unwrap();
     let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
     std::fs::create_dir_all(&data).unwrap();
@@ -47,8 +63,19 @@ async fn kit(with_car: bool) -> Kit {
     let imports = Arc::new(web::resources::imports::Imports::new());
     // (the built-in MQTT broker too: off, and nothing of it stored, until an admin turns it on)
     let broker = Arc::new(web::resources::mqtt_broker::BrokerService::new());
-    let s = TestServer::start_with(move |b| b.service(Arc::new(e2)).service(imports).service(broker)).await;
-    Kit { s, db, data, keys, _engine: engine, _dir: dir }
+    let asked = Arc::new(AtomicUsize::new(0));
+    let fetcher = Arc::new(noting_fetcher(asked.clone()));
+    let site =
+        moved.then(|| Arc::new(web::moving::MoveSite::new(data.clone(), keys.clone(), env!("CARGO_PKG_VERSION"))));
+    let s = TestServer::start_with(move |b| {
+        let b = b.service(Arc::new(e2)).service(imports).service(broker).service(fetcher);
+        match site {
+            Some(site) => b.service(site),
+            None => b,
+        }
+    })
+    .await;
+    Kit { s, db, data, keys, asked, _engine: engine, _dir: dir }
 }
 
 fn files(dir: &Path) -> Vec<String> {
@@ -107,4 +134,46 @@ async fn a_server_with_a_car_checks_its_imported_rows_once_as_before() {
     web::resources::imports::spawn_rehome(&k.s.app).await.unwrap();
     assert!(engine::rehome::done_once(&k.db, "strays-v1").unwrap());
     assert!(moving::import::unused_but(&k.data, &k.keys, &first_start()).is_err(), "a car is data");
+}
+
+/// The geonames folder of the server's data folder (the web folder's parent).
+fn geonames_of(k: &Kit) -> PathBuf {
+    k.s.app.dir.parent().unwrap().join("geonames")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_no_one_set_up_never_fetches_the_town_list() {
+    // no car, no admin
+    let k = kit(false).await;
+    assert!(!web::resources::geonames::tick(&k.s.app).await);
+    assert_eq!(k.asked.load(Ordering::SeqCst), 0, "nothing asked of the network");
+    assert!(!geonames_of(&k).exists(), "nothing written");
+    assert_eq!(files(&k.data.join("db")), ["kv/names.key"]);
+    // a car but still no admin: the same
+    let k = kit(true).await;
+    assert!(!web::resources::geonames::tick(&k.s.app).await);
+    assert_eq!(k.asked.load(Ordering::SeqCst), 0);
+    assert!(!geonames_of(&k).exists());
+    let net = web::resources::geonames::network_row(&k.s.app);
+    assert_eq!(net["enabled"], false, "{net}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_whose_data_moved_away_never_fetches_the_town_list() {
+    let k = kit_with(true, true).await;
+    let _admin = k.s.admin().await;
+    mark_moved(&k);
+    assert!(web::moving::data_moved(&k.s.app));
+    assert!(!web::resources::geonames::tick(&k.s.app).await);
+    assert_eq!(k.asked.load(Ordering::SeqCst), 0);
+    assert!(!geonames_of(&k).exists());
+    let st = web::resources::geonames::state(&k.s.app);
+    assert_eq!((st.state, st.allowed), (web::resources::geonames::State::Idle, false));
+}
+
+/// The move's mark in the data folder: what a server whose data moved away finds.
+fn mark_moved(k: &Kit) {
+    let mark = k.data.join(moving::old::DIR).join("moved.sealed");
+    std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
+    std::fs::write(&mark, b"made-up").unwrap();
 }

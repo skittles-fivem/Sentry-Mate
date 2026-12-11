@@ -2839,6 +2839,14 @@ impl Engine {
         if let Some(j) = job {
             j.add_total(wanted.len() as u64, bytes);
             j.counted(skipped, skipped_bytes);
+            // a full rebuild's days before its first log to decode (decoded before a restart, every log of them): final
+            // now, counted at once (every day when there is no log to decode); each day after is counted as the
+            // decoding passes its end, below
+            let first = wanted.first().and_then(|(_, name, _)| records::name_start_ms(name)).map(records::day_of);
+            match first {
+                Some(d) => j.mark_days_final(self, car, ..d),
+                None => j.mark_days_final(self, car, ..),
+            }
         }
         // the windows the logs change are rebuilt once per run of logs, not after each log (a window reaches back
         // to the last settled point, and in a rebuild on to the car's newest data: far more than a log)
@@ -3003,6 +3011,14 @@ impl Engine {
                     waiting = 0;
                     written(true)?;
                 }
+                // (a full rebuild's days from the last log's up to this one's are final, their logs in time order all
+                // decoded and written: counted now, the days of no log to decode between them too)
+                if let (Some(j), Some(from), Some(to)) = (job, run_day, day)
+                    && j.full
+                    && from < to
+                {
+                    j.mark_days_final(self, car, from..to);
+                }
                 run_day = day;
                 let read = ahead.and_then(|a| a.take(&name));
                 // (a look at the car in place lets in what waits for the car between its logs: a full rebuild's
@@ -3052,6 +3068,13 @@ impl Engine {
                 }
             }
             written(false)?;
+            // (a full rebuild's last day and those after it: every log decoded; never on a cancel or a stop above,
+            // the day under way is not final then)
+            if let (Some(j), Some(from)) = (job, run_day)
+                && j.full
+            {
+                j.mark_days_final(self, car, from..);
+            }
             Ok(false)
         });
         if hold.is_some() {

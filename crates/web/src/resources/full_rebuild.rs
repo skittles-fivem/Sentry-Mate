@@ -302,8 +302,8 @@ fn car_progress(r: &FullRecord) -> Value {
     }
     let logs = (r.logs_done.saturating_sub(r.car_base_logs), r.logs_total.saturating_sub(r.car_base_logs));
     let bytes = (r.bytes_done.saturating_sub(r.car_base_bytes), r.bytes_total.saturating_sub(r.car_base_bytes));
-    // (the car's days are counted on top of the days the step under way began with)
-    let days = (r.days_done.saturating_sub(r.base_days), r.days_total.saturating_sub(r.base_days));
+    // (the car's days are counted on top of the cars' before it, as its logs are: while decoding too)
+    let days = (r.days_done.saturating_sub(r.car_base_days), r.days_total.saturating_sub(r.car_base_days));
     let of = |(done, total): (u64, u64)| (total > 0).then(|| (100 * done.min(total)) / total);
     let percent = match r.phase {
         Phase::Decoding => of(logs),
@@ -981,14 +981,16 @@ mod tests {
             }
             1 => {
                 r.phase_at(Phase::Decoding, t);
-                r.days_done = r.base_days;
-                r.days_total = r.base_days + days;
+                r.days_done = r.car_base_days;
+                r.days_total = r.car_base_days + days;
             }
             2 => {
                 r.logs_total = r.base_logs + logs;
                 r.logs_done = r.base_logs + logs / 2;
                 r.bytes_total = r.base_bytes + 100 * logs;
                 r.bytes_done = r.base_bytes + 50 * logs;
+                // (the days whose logs are all decoded counted as the decoding passes them)
+                r.days_done = r.car_base_days + days / 2;
                 r.last_progress_ms = t;
             }
             3 => {
@@ -1001,11 +1003,11 @@ mod tests {
             }
             4 => {
                 r.phase_at(Phase::Days, t);
-                r.days_done = r.base_days;
-                r.days_total = r.base_days + days;
+                // (those worked out while decoding stay done: the step works out the rest)
+                r.days_total = r.car_base_days + days;
             }
             5 => {
-                r.days_done = r.base_days + days;
+                r.days_done = r.car_base_days + days;
                 r.last_progress_ms = t;
             }
             6 => {

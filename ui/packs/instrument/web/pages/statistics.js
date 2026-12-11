@@ -311,7 +311,7 @@ export async function mount(ctx) {
         r.charges ? h('a', { class: 'main', href: `${linkFor('charges', r)}#habits`, cover: 'statistics.link.charging_stats', title: 'Charging habits and costs of this period' }, format(r.energy_added_kwh, 'energy')) : h('span', { class: 'main faint' }, format(r.energy_added_kwh, 'energy')),
         r.energy_grid_kwh ? h('span', { class: 'sub' }, `grid ${format(r.energy_grid_kwh, 'energy')}`) : null),
       csv: column('Energy added', 'energy_added_kwh', 'energy') },
-    { key: 'grid', label: 'Energy from grid', csv: column('Energy from grid (AC)', 'energy_grid_kwh', 'energy'), cls: 'st-hide', render: null },
+    { key: 'grid', label: 'Energy from grid', csv: column('Energy from grid', 'energy_grid_kwh', 'energy'), cls: 'st-hide', render: null },
     { key: 'charges', label: 'Charges', num: true, sort: true, value: (r) => r.charges, cover: ['statistics.col.charges_count', 'statistics.link.charges'], title: 'Charges that started in the period; opens them on Charges',
       render: (r) => countLink(r.charges, 'charges', r, 'charges', 'statistics.link.charges'), csv: { label: 'Charges', value: (r) => r.charges } },
     { key: 'per_charge', label: 'Per charge', num: true, sort: true, value: (r) => r.energy_per_charge_kwh, cover: 'statistics.col.avg_energy_per_charge', title: 'Energy added per charge, on average',

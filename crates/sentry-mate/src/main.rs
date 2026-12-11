@@ -2370,6 +2370,9 @@ async fn start_web(
         writers.push(web::resources::full_rebuild::spawn_watch(app.clone()));
         // a place's prices worked out from Supercharger invoices into the audit log
         writers.push(web::resources::places::spawn_invoice_audit(app.clone()));
+        // the offline town list loaded, and fetched by itself while it is missing (only once someone set the server up
+        // and a car exists: a server nobody set up asks nothing of the network)
+        writers.push(web::resources::geonames::spawn(app.clone()));
         mqtt = Some(web::resources::mqtt::spawn(app.clone()));
     }
     // the Tesla API input reads cars only on a server that serves its data (not after a move away), and only for an

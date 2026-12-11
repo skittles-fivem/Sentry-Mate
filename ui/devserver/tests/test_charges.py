@@ -5,8 +5,8 @@ from __future__ import annotations
 from .helpers import NOW, ServerCase
 
 CHARGE = {"id", "car", "start_ms", "end_ms", "charging_ms", "plugged_ms", "kind", "fast_charger", "place", "address",
-          "position", "odometer_km", "energy_added_kwh", "energy_grid_kwh", "dc_inlet_kwh", "losses_kwh",
-          "efficiency_pct", "efficiency_note", "cost", "price_per_kwh", "start_soc_pct", "end_soc_pct", "start_range_km", "end_range_km",
+          "position", "odometer_km", "energy_added_kwh", "energy_grid_kwh", "energy_grid_source", "dc_inlet_kwh", "losses_kwh",
+          "efficiency_pct", "efficiency_basis", "efficiency_note", "cost", "price_per_kwh", "start_soc_pct", "end_soc_pct", "start_range_km", "end_range_km",
           "range_added_km", "range_per_hour_km", "power_max_kw", "power_avg_kw", "outside_avg_c", "battery_avg_c",
           "source", "has_gaps"}
 
@@ -19,8 +19,9 @@ class Charges(ServerCase):
         for x in d["items"]:
             self.assertTrue(CHARGE <= set(x), CHARGE - set(x))
         t = d["totals"]
-        self.assertEqual(set(t), {"count", "energy_added_kwh", "energy_grid_kwh", "energy_grid_known", "dc_inlet_kwh",
-                                  "cost_by_currency", "unpriced", "avg_duration_ms"})
+        self.assertEqual(set(t), {"count", "energy_added_kwh", "energy_grid_kwh", "energy_grid_known",
+                                  "energy_grid_invoiced", "energy_grid_imported", "dc_inlet_kwh", "cost_by_currency",
+                                  "unpriced", "avg_duration_ms"})
         self.assertGreater(t["count"], 500)
         currencies = {c["currency"] for c in t["cost_by_currency"]}
         self.assertEqual(currencies, {"USD", "CAD"})
@@ -33,7 +34,18 @@ class Charges(ServerCase):
         kinds = {x["kind"] for x in d["items"]}
         self.assertEqual(kinds, {"ac", "dc"})
         dc = next(x for x in d["items"] if x["kind"] == "dc")
-        self.assertIsNone(dc["energy_grid_kwh"])
+        # a fast charger's grid side is not measured: none, or the kWh its Supercharger invoice billed
+        if dc["energy_grid_source"] == "invoice":
+            self.assertGreater(dc["energy_grid_kwh"], 0)
+            # its efficiency is over the billed kWh when the two fit, labelled so
+            if dc["efficiency_pct"] is not None:
+                self.assertEqual(dc["efficiency_basis"], "billed")
+                self.assertTrue(50 <= dc["efficiency_pct"] <= 100, dc)
+            else:
+                self.assertIsNone(dc["efficiency_basis"])
+        else:
+            self.assertEqual((dc["energy_grid_kwh"], dc["energy_grid_source"]), (None, None))
+            self.assertEqual((dc["efficiency_pct"], dc["efficiency_basis"]), (None, None))
         self.assertGreater(dc["dc_inlet_kwh"], dc["energy_added_kwh"])
         self.assertEqual(dc["fast_charger"]["type"], "supercharger")
         ac = next(x for x in d["items"] if x["kind"] == "ac" and x["cost"])

@@ -15,7 +15,7 @@ from .. import derive
 from ..conventions import page
 from ..errors import bad_input
 from ..placing import eff_pid, place_obj, ref
-from ..rows import charge_estimate
+from ..rows import charge_estimate, dc_compared
 from ..util import DAY, local_date, local_ms, r
 from .battery import bms_full
 from .charges import cached_charge_row
@@ -304,7 +304,8 @@ def totals(req):
                     "odometer_last_ms": it["now"]["at_ms"], "driven_since_km": None, "not_logged_km": None,
                     "charges": 0,
                     "energy_added_kwh": 0.0, "energy_grid_kwh": 0.0, "grid_coverage_pct": None,
-                    "charging_efficiency_pct": None, "ac": {"charges": 0, "kwh": 0.0}, "dc": {"charges": 0, "kwh": 0.0},
+                    "charging_efficiency_pct": None, "charging_efficiency_dc_pct": None,
+                    "ac": {"charges": 0, "kwh": 0.0}, "dc": {"charges": 0, "kwh": 0.0},
                     "unknown_kind": {"charges": 0, "kwh": 0.0}, "updates": 0})
         return out
     key = (source, req.store.rev, derive.started(h, req.now), req.now // 10_000)
@@ -325,6 +326,10 @@ def _totals(req, h, source):
                 and x["energy_grid_kwh"] > 0 and x["energy_added_kwh"] <= x["energy_grid_kwh"]]
     grid_c = sum(x["energy_grid_kwh"] for x in compared)
     added_c = sum(x["energy_added_kwh"] for x in compared)
+    # DC apart: over the energy used their imports kept, when the two fit (as the server; never billed kWh)
+    fast = [p for p in (dc_compared(x["kind"], x["energy_added_kwh"], x["energy_grid_kwh"]) for x in with_grid
+                        if x["energy_grid_source"] == "imported") if p]
+    grid_dc = sum(g for _, g in fast)
     ac = [x for x in crows if x["kind"] == "ac"]
     dc = [x for x in crows if x["kind"] == "dc"]
     unknown = [x for x in crows if x["kind"] not in ("ac", "dc")]
@@ -337,6 +342,7 @@ def _totals(req, h, source):
         "charges": len(crows), "energy_added_kwh": r(added, 3), "energy_grid_kwh": r(grid, 3),
         "grid_coverage_pct": r(100 * len(with_grid) / len(crows), 1) if crows else None,
         "charging_efficiency_pct": r(100 * added_c / grid_c, 1) if grid_c else None,
+        "charging_efficiency_dc_pct": r(100 * sum(a for a, _ in fast) / grid_dc, 1) if grid_dc else None,
         "ac": {"charges": len(ac), "kwh": r(sum(x["energy_added_kwh"] or 0 for x in ac), 3)},
         "dc": {"charges": len(dc), "kwh": r(sum(x["energy_added_kwh"] or 0 for x in dc), 3)},
         "unknown_kind": {"charges": len(unknown), "kwh": r(sum(x["energy_added_kwh"] or 0 for x in unknown), 3)},

@@ -101,12 +101,22 @@ pub struct ChargeView {
     /// Why `energy_added_kwh` is null although the row has one (it cannot be the charge's: [`energy_added_of`]).
     pub energy_note: Option<String>,
     pub energy_grid_kwh: Option<f64>,
+    /// Where `energy_grid_kwh` came from: `measured` (the car's grid energy: an AC charge's, or one of no stored kind),
+    /// `imported` (a DC charge's, kept from an import: TeslaMate works it out from the car's own charger power, the
+    /// power at the inlet, so it is not the fast charger's grid side), or `invoice` (the kWh its Supercharger invoices
+    /// billed by the kWh, for a charge with none kept: [`grid_from_invoice`]); null when it is null.
+    pub energy_grid_source: Option<&'static str>,
     pub dc_inlet_kwh: Option<f64>,
     /// Grid energy less energy added, and their ratio: null unless both are known over the same span.
     pub losses_kwh: Option<f64>,
     pub efficiency_pct: Option<f64>,
+    /// What `efficiency_pct` compares the energy added with: `car` (an AC charge's grid energy, measured by the car),
+    /// `imported` (a DC charge's imported energy used, `energy_grid_source` `imported`) or `billed` (the kWh a fast
+    /// charge's Supercharger invoices billed: [`grid_from_invoice`]); null when there is no efficiency.
+    pub efficiency_basis: Option<&'static str>,
     /// Why `efficiency_pct` and `losses_kwh` are null although both energies are known (they were measured over
-    /// different parts of the charge), as a sentence to show with them; else null.
+    /// different parts of the charge, or a DC charge's two do not fit: [`dc_compared`]), as a sentence to show with
+    /// them; else null.
     pub efficiency_note: Option<String>,
     pub cost: Option<Cost>,
     pub price_per_kwh: Option<PricePerKwh>,
@@ -232,7 +242,90 @@ pub(crate) fn view(e: &Engine, c: &Car, ch: &Charge, x: &Ctx) -> QResult<ChargeV
     let kept = cost_live(e, c, ch, x.live == Some(ch.id))?;
     let mut v = view_with(c, ch, x, kept.as_ref());
     name_unnamed(e, c, ch, x, &mut v)?;
+    grid_from_invoice(e, c, ch, &mut v)?;
     Ok(v)
+}
+
+/// Gives a finished charge whose grid energy was not measured (a Supercharger's grid side is out of sight) the kWh
+/// its matched invoices billed by the kWh ([`Engine::invoice_grid_kwh`]), labelled `invoice`. Worked out when read,
+/// never stored, so every charge already kept gets it once the update is in; a measured value is never replaced, and
+/// an AC charge's efficiency and losses and a typed cost's grid basis stay on the measured value alone (a DC
+/// charge's efficiency is over the billed kWh, labelled `billed`: [`billed_efficiency`]).
+fn grid_from_invoice(e: &Engine, c: &Car, ch: &Charge, v: &mut ChargeView) -> QResult<()> {
+    if ch.energy_used_kwh.is_none()
+        && v.energy_grid_kwh.is_none()
+        && !v.flags.in_progress
+        && let Some(kwh) = e.invoice_grid_kwh(c.id, ch)?
+    {
+        v.energy_grid_kwh = Some(kwh);
+        v.energy_grid_source = Some("invoice");
+        billed_efficiency(v);
+    }
+    Ok(())
+}
+
+/// A DC charge's efficiency over the kWh its invoices billed ([`grid_from_invoice`]), labelled `billed`: the energy
+/// added over the billed kWh when the two fit ([`dc_compared`]), else a note saying they do not. Worked out when
+/// read, so every DC charge already kept with a matched invoice gets it once the update is in.
+///
+/// Whatever kind the charge is listed as: the invoices are matched only to a DC charge or to one no input said the
+/// kind of that lies inside a Supercharger session (`could_be` in [`crate::invoices`]), which the match shows was a
+/// fast charge; so a charge with billed kWh always has its billed efficiency (or the note why not), never billed kWh
+/// beside an efficiency said to be unknown for want of a grid reading.
+fn billed_efficiency(v: &mut ChargeView) {
+    if v.efficiency_pct.is_some() {
+        return;
+    }
+    let (added, grid) = (v.energy_added_kwh, v.energy_grid_kwh);
+    match dc_compared(Some(ChargeKind::Dc), added, grid, true) {
+        Some((a, g)) => {
+            v.losses_kwh = r(Some(g - a), 3);
+            v.efficiency_pct = r(Some(a / g * 100.0), 1);
+            v.efficiency_basis = Some("billed");
+        }
+        None if v.efficiency_note.is_none() => {
+            v.efficiency_note = dc_misfit(Some(ChargeKind::Dc), added, grid, true).map(dc_misfit_note);
+        }
+        None => {}
+    }
+}
+
+/// The lowest and highest share of a DC charge's grid energy (measured at the fast charger, or billed) that may have
+/// gone into the pack and be shown as its efficiency: more than all of it, or under half, is two values that do not
+/// belong to the same charge (or a grid figure of more than this charge), never a fast charge's real losses.
+pub(crate) const DC_EFF_MIN: f64 = 0.5;
+pub(crate) const DC_EFF_MAX: f64 = 1.0;
+
+/// A DC charge's energy added and grid energy `(added, grid)` where the two may be compared: both known, above zero
+/// and measured over the same span (`spans_ok`: [`Charge::energies_comparable`]), and their ratio between
+/// [`DC_EFF_MIN`] and [`DC_EFF_MAX`]. Kept apart from [`compared_energies`] (AC only), so the AC totals never mix in
+/// a figure measured at a fast charger or billed.
+pub(crate) fn dc_compared(
+    kind: Option<ChargeKind>,
+    added: Option<f64>,
+    grid: Option<f64>,
+    spans_ok: bool,
+) -> Option<(f64, f64)> {
+    let (a, g) = dc_pair(kind, added, grid, spans_ok)?;
+    (DC_EFF_MIN..=DC_EFF_MAX).contains(&(a / g)).then_some((a, g))
+}
+
+/// Both of a DC charge's energies: known, finite, above zero and over the same span (whatever their ratio).
+fn dc_pair(kind: Option<ChargeKind>, added: Option<f64>, grid: Option<f64>, spans_ok: bool) -> Option<(f64, f64)> {
+    let (a, g) = (added?, grid?);
+    (kind == Some(ChargeKind::Dc) && spans_ok && a.is_finite() && g.is_finite() && a > 0.0 && g > 0.0).then_some((a, g))
+}
+
+/// The ratio of a DC charge's two energies when both are known but do not fit ([`dc_compared`]); else `None`.
+fn dc_misfit(kind: Option<ChargeKind>, added: Option<f64>, grid: Option<f64>, spans_ok: bool) -> Option<f64> {
+    let (a, g) = dc_pair(kind, added, grid, spans_ok)?;
+    let ratio = a / g;
+    (!(DC_EFF_MIN..=DC_EFF_MAX).contains(&ratio)).then_some(ratio)
+}
+
+/// Why a DC charge whose two energies do not fit shows no efficiency ([`ChargeView::efficiency_note`]).
+fn dc_misfit_note(ratio: f64) -> String {
+    format!("Energy added and from grid do not fit ({:.0} %), so no efficiency is shown.", ratio * 100.0)
 }
 
 /// What a charge at no saved place and with no address of its own (TeslaFi's and the live charges keep none) is
@@ -488,6 +581,7 @@ fn filled_with(
     let (filled, got) = (&f.0, &f.1);
     let mut v = view_with(c, filled, x, kept);
     name_unnamed(e, c, filled, x, &mut v)?;
+    grid_from_invoice(e, c, filled, &mut v)?;
     if !got.is_empty() {
         v.value_sources = got.value_sources();
         v.from = got.sources(&v.from);
@@ -648,6 +742,12 @@ fn view_with(c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> ChargeV
         Some(PricePerKwh { value, basis, kwh: Some(kwh) })
     });
     let hours = ms as f64 / 3_600_000.0;
+    // AC: over the grid energy the car measured; DC: over the energy used its import kept (the car's inlet reading as
+    // the import worked it out, never the fast charger's grid side), if they fit
+    let (compared, basis) = match compared_energies(ch) {
+        Some(c) => (Some(c), "car"),
+        None => (dc_compared(kind.kind, added, grid, ch.energies_comparable()), "imported"),
+    };
     // compared only when measured over the same span
     let range_added = ch.end_range_km.zip(ch.start_range_km).map(|(b, a)| b - a);
     ChargeView {
@@ -673,10 +773,16 @@ fn view_with(c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> ChargeV
         energy_added_kwh: r(added, 3),
         energy_note: energy_note.map(str::to_string),
         energy_grid_kwh: r(grid, 3),
+        energy_grid_source: grid.map(|_| if kind.kind == Some(ChargeKind::Dc) { "imported" } else { "measured" }),
         dc_inlet_kwh: None,
-        losses_kwh: r(compared_energies(ch).map(|(a, g)| g - a), 3),
-        efficiency_pct: r(compared_energies(ch).map(|(a, g)| a / g * 100.0), 1),
-        efficiency_note: ch.energy_spans.filter(|_| grid.is_some() && added.is_some()).map(efficiency_note),
+        losses_kwh: r(compared.map(|(a, g)| g - a), 3),
+        efficiency_pct: r(compared.map(|(a, g)| a / g * 100.0), 1),
+        efficiency_basis: compared.map(|_| basis),
+        efficiency_note: ch
+            .energy_spans
+            .filter(|_| grid.is_some() && added.is_some())
+            .map(efficiency_note)
+            .or_else(|| dc_misfit(kind.kind, added, grid, ch.energies_comparable()).map(dc_misfit_note)),
         cost,
         price_per_kwh,
         start_soc_pct: r(ch.start_soc, 1),
@@ -722,9 +828,11 @@ pub(crate) fn provisional_view(c: &Car, p: &super::now::Provisional) -> ChargeVi
         energy_added_kwh: None,
         energy_note: None,
         energy_grid_kwh: None,
+        energy_grid_source: None,
         dc_inlet_kwh: None,
         losses_kwh: None,
         efficiency_pct: None,
+        efficiency_basis: None,
         efficiency_note: None,
         cost: None,
         price_per_kwh: None,
@@ -972,6 +1080,10 @@ pub struct Totals {
     pub energy_added_kwh: f64,
     pub energy_grid_kwh: f64,
     pub energy_grid_known: u64,
+    /// Of `energy_grid_known`, those whose grid energy is the kWh their Supercharger invoices billed (not measured).
+    pub energy_grid_invoiced: u64,
+    /// Of `energy_grid_known`, those whose grid energy is a DC charge's imported energy used (`imported`).
+    pub energy_grid_imported: u64,
     pub dc_inlet_kwh: Option<f64>,
     pub cost_by_currency: Vec<Money>,
     pub unpriced: u64,
@@ -1201,6 +1313,8 @@ struct Acc {
     added: f64,
     grid: f64,
     grid_known: u64,
+    grid_invoiced: u64,
+    grid_imported: u64,
     by_cur: BTreeMap<String, f64>,
     unpriced: u64,
     ms: u64,
@@ -1213,6 +1327,8 @@ impl Acc {
         if let Some(g) = v.energy_grid_kwh {
             self.grid += g;
             self.grid_known += 1;
+            self.grid_invoiced += u64::from(v.energy_grid_source == Some("invoice"));
+            self.grid_imported += u64::from(v.energy_grid_source == Some("imported"));
         }
         match &v.cost {
             Some(c) => *self.by_cur.entry(c.currency.clone()).or_default() += c.amount,
@@ -1227,6 +1343,8 @@ impl Acc {
             energy_added_kwh: r(Some(self.added), 3).unwrap_or(0.0),
             energy_grid_kwh: r(Some(self.grid), 3).unwrap_or(0.0),
             energy_grid_known: self.grid_known,
+            energy_grid_invoiced: self.grid_invoiced,
+            energy_grid_imported: self.grid_imported,
             dc_inlet_kwh: None,
             cost_by_currency: money(self.by_cur),
             unpriced: self.unpriced,
@@ -3028,7 +3146,8 @@ mod tests {
         // more into the pack than from the grid: not one span or one unit
         assert_eq!(compared_energies(&ch(ac, Some(23.1), Some(20.0))), None);
         assert_eq!(compared_energies(&ch(ac, Some(18.0), Some(0.0))), None);
-        // a DC charger's grid side is out of sight, an unknown kind may be DC
+        // AC only: a DC charge's grid energy is the fast charger's or billed, never the car's, so it is compared apart
+        // ([`dc_compared`]) and kept out of the AC totals; an unknown kind may be DC
         assert_eq!(compared_energies(&ch(Some(ChargeKind::Dc), Some(30.0), Some(31.0))), None);
         assert_eq!(compared_energies(&ch(None, Some(18.0), Some(20.0))), None);
         // no stored kind but 7 kW for the hour: AC as listed, so compared too
@@ -3036,6 +3155,32 @@ mod tests {
         assert_eq!(compared_energies(&slow), Some((6.5, 7.0)));
         assert_eq!(compared_energies(&ch(ac, None, Some(20.0))), None);
         assert_eq!(compared_energies(&ch(ac, Some(18.0), None)), None);
+    }
+
+    #[test]
+    fn dc_efficiency_when_both_known() {
+        let dc = Some(ChargeKind::Dc);
+        assert_eq!(dc_compared(dc, Some(30.5), Some(32.4), true), Some((30.5, 32.4)));
+        assert_eq!(dc_misfit(dc, Some(30.5), Some(32.4), true), None);
+        // over 100 %, or under half: they do not fit, and the note says so
+        assert_eq!(dc_compared(dc, Some(33.0), Some(32.4), true), None);
+        let over = dc_misfit(dc, Some(33.0), Some(32.4), true).unwrap();
+        assert_eq!(dc_misfit_note(over), "Energy added and from grid do not fit (102 %), so no efficiency is shown.");
+        assert_eq!(dc_compared(dc, Some(10.0), Some(32.4), true), None);
+        assert!(dc_misfit(dc, Some(10.0), Some(32.4), true).is_some());
+        // the ends count
+        assert_eq!(dc_compared(dc, Some(16.2), Some(32.4), true), Some((16.2, 32.4)));
+        assert_eq!(dc_compared(dc, Some(32.4), Some(32.4), true), Some((32.4, 32.4)));
+        // one missing, zero, or not over the same span: nothing (and no note)
+        for (a, g, spans) in [(None, Some(32.4), true), (Some(30.5), None, true), (Some(30.5), Some(0.0), true)] {
+            assert_eq!(dc_compared(dc, a, g, spans), None);
+            assert_eq!(dc_misfit(dc, a, g, spans), None);
+        }
+        assert_eq!(dc_compared(dc, Some(30.5), Some(32.4), false), None);
+        assert_eq!(dc_misfit(dc, Some(30.5), Some(32.4), false), None);
+        // AC or unknown: never here
+        assert_eq!(dc_compared(Some(ChargeKind::Ac), Some(30.5), Some(32.4), true), None);
+        assert_eq!(dc_compared(None, Some(30.5), Some(32.4), true), None);
     }
     /// The owner's three charges with no kind, made up: a long one at work, an afternoon one at home, and a 4 min
     /// flicker at the limit whose energy is the stale counter's (30.7 kWh over no % change).

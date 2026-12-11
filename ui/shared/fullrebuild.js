@@ -316,12 +316,12 @@ export function lines(s, nowMs = Date.now(), carName = (id) => id) {
   ].filter(Boolean).join(' · ');
   const left = r && !idle && Number.isFinite(s.eta_ms) ? `${durationText(s.eta_ms)} left` : '';
   const measuring = r && !idle && (s.phase === 'decoding' || s.phase === 'days') && !speed && !left ? 'Working out the speed' : '';
-  // the days are known from the start of the decoding (the car's days, counted again when their step starts), and
-  // the data from the logs' sizes: both are shown as soon as a run is under way
+  // the days are known from the start of the decoding (the car's days, counted again exactly when their step starts),
+  // and the data from the logs' sizes: both are shown as soon as a run is under way
   const count = (x, f = (v) => n(v).toLocaleString('en-US')) => (showCounts && n(x.total) ? `${f(x.done)} of ${f(x.total)}` : '');
-  // (the days are their own step, after every log is decoded: until then their count stands still, and says why)
-  const daysLater = r && ['queued', 'copying', 'decoding'].includes(s.phase);
-  const daysText = count(days) ? count(days) + (daysLater ? ' · counted once the logs are decoded' : '') : (r && s.phase !== 'switching' ? 'Counted once the logs are decoded' : '');
+  // (each day is counted as soon as every log of it is decoded, the decoding going in time order: the count climbs
+  // while the logs are decoded, and the days step works out only those left)
+  const daysText = count(days) || (r && s.phase !== 'switching' ? 'Counted as each day’s logs are decoded' : '');
   const bytesLine = count(bytes, bytesText);
   const when = st === 'idle' ? '' : idle ? '' : r ? agoText(s.last_progress_ms, nowMs) : endedText(s, nowMs);
   return [

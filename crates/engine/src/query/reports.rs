@@ -759,6 +759,10 @@ pub struct Totals {
     pub energy_grid_kwh: f64,
     pub grid_coverage_pct: Option<f64>,
     pub charging_efficiency_pct: Option<f64>,
+    /// The DC charges' efficiency: their energy added over the energy used their imports kept (TeslaMate's, worked out
+    /// from the car's inlet power, not the fast charger's grid side), over the DC charges whose two fit
+    /// ([`super::charges::dc_compared`]); kept apart from the AC figure.
+    pub charging_efficiency_dc_pct: Option<f64>,
     pub ac: KindTotal,
     pub dc: KindTotal,
     /// Charges whose kind (AC or DC) no input told: `ac`, `dc` and these add up to `charges`.
@@ -793,6 +797,8 @@ pub fn totals(e: &Engine, car: CarId, source: Option<&str>) -> QResult<Scoped<To
     let (mut charges, mut added, mut grid, mut with_grid) = (0u64, 0.0, 0.0, 0u64);
     // the efficiency: over the charges whose two energies may be compared (as each charge's own)
     let (mut added_compared, mut grid_compared) = (0.0, 0.0);
+    // and the DC charges' apart (over the energy used their imports kept)
+    let (mut added_dc, mut grid_dc) = (0.0, 0.0);
     let (mut ac, mut dc) = (KindTotal { charges: 0, kwh: 0.0 }, KindTotal { charges: 0, kwh: 0.0 });
     let mut unknown_kind = KindTotal { charges: 0, kwh: 0.0 };
     let places = e.places();
@@ -809,7 +815,13 @@ pub fn totals(e: &Engine, car: CarId, source: Option<&str>) -> QResult<Scoped<To
             added_compared += a;
             grid_compared += g;
         }
-        let k = match super::charges::kind_of(&ch, &places).kind {
+        let kind = super::charges::kind_of(&ch, &places).kind;
+        let fast = super::charges::dc_compared(kind, Some(kwh), ch.energy_used_kwh, ch.energies_comparable());
+        if let Some((a, g)) = fast {
+            added_dc += a;
+            grid_dc += g;
+        }
+        let k = match kind {
             Some(model::ChargeKind::Ac) => &mut ac,
             Some(model::ChargeKind::Dc) => &mut dc,
             None => &mut unknown_kind,
@@ -841,6 +853,7 @@ pub fn totals(e: &Engine, car: CarId, source: Option<&str>) -> QResult<Scoped<To
             energy_grid_kwh: r(Some(grid), 3).unwrap_or(0.0),
             grid_coverage_pct: r((charges > 0).then(|| with_grid as f64 / charges as f64 * 100.0), 1),
             charging_efficiency_pct: r((grid_compared > 0.0).then(|| added_compared / grid_compared * 100.0), 1),
+            charging_efficiency_dc_pct: r((grid_dc > 0.0).then(|| added_dc / grid_dc * 100.0), 1),
             ac,
             dc,
             unknown_kind,

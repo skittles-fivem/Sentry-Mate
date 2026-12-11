@@ -129,7 +129,8 @@ pub(crate) struct JobState {
     settle_until: AtomicU64,
     done: AtomicU64,
     total: AtomicU64,
-    cancel: AtomicBool,
+    /// (shared with a full rebuild's catch-up of the days it finds final: a pause or cancel stops that mid-day)
+    cancel: Arc<AtomicBool>,
     status: Mutex<JobStatus>,
     finished_ms: Mutex<Option<u64>>,
     error: Mutex<Option<String>>,
@@ -152,6 +153,9 @@ pub(crate) struct JobState {
     owner: Option<Engine>,
     /// Tests: stop as by a crash once this many logs are done (0: never).
     crash_after: AtomicU64,
+    /// A full rebuild's: the days of the car (as the shadow has them) whose logs were all decoded in this pass and
+    /// whose pack readings were worked out ([`Engine::full_days_final`]): in memory only, counted again on each start.
+    pub(crate) days_final: AtomicU64,
     /// The cars a whole rebuild put its mark on (done since, or the mark left for the next start): a stop leaves a
     /// mark on the others ([`Engine::rebuild_left_for_next_start`]).
     marked: Mutex<std::collections::BTreeSet<CarId>>,
@@ -256,6 +260,19 @@ impl JobState {
         }
     }
 
+    /// A full rebuild's: the shadow's days in `range` (record days) are final, every log of them decoded in this
+    /// pass: their pack readings are worked out now and counted ([`Engine::full_days_final`]). Nothing for any other
+    /// job.
+    pub(crate) fn mark_days_final(&self, se: &Engine, car: CarId, range: impl std::ops::RangeBounds<u32>) {
+        if !self.full {
+            return;
+        }
+        if let Some(o) = &self.owner {
+            let n = o.full_days_final(se, car, range, &self.cancel);
+            self.days_final.fetch_add(n, Ordering::SeqCst);
+        }
+    }
+
     pub(crate) fn cancel_now(&self) {
         self.cancel.store(true, Ordering::SeqCst);
     }
@@ -293,7 +310,7 @@ impl JobState {
             settle_until: AtomicU64::new(0),
             done: AtomicU64::new(0),
             total: AtomicU64::new(0),
-            cancel: AtomicBool::new(false),
+            cancel: Arc::new(AtomicBool::new(false)),
             status: Mutex::new(JobStatus::Running),
             finished_ms: Mutex::new(None),
             error: Mutex::new(None),
@@ -305,6 +322,7 @@ impl JobState {
             failed_logs: Mutex::new(Vec::new()),
             full: false,
             owner: None,
+            days_final: AtomicU64::new(0),
             crash_after: AtomicU64::new(0),
             marked: Mutex::new(std::collections::BTreeSet::new()),
         }

@@ -125,6 +125,7 @@ async fn curve(
     p: Params,
 ) -> ApiResult<Response> {
     let id = charge_id(&path)?;
+    super::travel::load_towns(&app).await;
     let fields = p.list("fields", Some(q::charges::CURVE_FIELDS), q::charges::CURVE_FIELDS.len())?.unwrap_or_default();
     let max = p.uint("max_points", 2, 20_000)?.map(|n| n as usize);
     answer(&app, &p, "charge-curve", move |e| {
@@ -204,7 +205,7 @@ async fn put_cost(
         let ch = q::charges::charge(e, car, id)?;
         let grid = match basis.as_deref() {
             Some(b) => b == "grid",
-            None => ch.charge.energy_grid_kwh.is_some(),
+            None => matches!(ch.charge.energy_grid_source, Some("measured" | "imported")),
         };
         costs::set_manual(e, car, id, m, amount, &currency, grid)?;
         q::charges::charge(e, car, id)
@@ -242,6 +243,7 @@ async fn delete_cost(
 }
 
 async fn stats_all(State(app): State<AppState>, v: Viewer, named: CarsParam, p: Params) -> ApiResult<Response> {
+    super::travel::load_towns(&app).await;
     let (query, access) = (stats_query(&p)?, v.cars().clone());
     let z = crate::prefs::account_zone(&app, v.id());
     answer(&app, &p, "charging-stats", move |e| {
@@ -253,6 +255,7 @@ async fn stats_all(State(app): State<AppState>, v: Viewer, named: CarsParam, p: 
 
 async fn stats_car(State(app): State<AppState>, v: Viewer, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
     let query = stats_query(&p)?;
+    super::travel::load_towns(&app).await;
     let z = crate::prefs::account_zone(&app, v.id());
     answer(&app, &p, "charging-stats", move |e| {
         q::charges::car_charging_stats(&e.for_viewer(z.as_deref()), car, &query)

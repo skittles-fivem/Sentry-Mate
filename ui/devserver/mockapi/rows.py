@@ -389,6 +389,33 @@ def charge_estimate(app, car_id, c, row, now):
     return {"amount": round(dp["value"] * kwh, 2), "currency": dp["currency"]}
 
 
+# the share of a DC charge's grid energy (measured at the charger, or billed) shown as its efficiency (as the server)
+DC_EFF_MIN, DC_EFF_MAX = 0.5, 1.0
+
+
+def dc_compared(kind, added, grid):
+    """(added, grid) of a DC charge whose two energies fit, else None."""
+    if kind != "dc" or not added or not grid or added <= 0 or grid <= 0:
+        return None
+    return (added, grid) if DC_EFF_MIN <= added / grid <= DC_EFF_MAX else None
+
+
+def _billed_efficiency(row):
+    """A fast charge's efficiency over the kWh its invoices billed, labelled `billed`; a note when they do not fit.
+    Whatever kind it is listed as (as the server): only a DC charge or one of no told kind is matched to an invoice."""
+    if row["efficiency_pct"] is not None:
+        return
+    added, grid = row["energy_added_kwh"], row["energy_grid_kwh"]
+    pair = dc_compared("dc", added, grid)
+    if pair:
+        row["losses_kwh"] = r(grid - added, 3)
+        row["efficiency_pct"] = r(added / grid * 100, 1)
+        row["efficiency_basis"] = "billed"
+    elif added and grid and added > 0 and grid > 0 and row["efficiency_note"] is None:
+        row["efficiency_note"] = (f"Energy added and from grid do not fit ({added / grid * 100:.0f} %), "
+                                  "so no efficiency is shown.")
+
+
 def charge_row(app, h, c, now, with_breakdown=False):
     car = h.car
     meta = app.store.car_meta(car.id)
@@ -420,9 +447,13 @@ def charge_row(app, h, c, now, with_breakdown=False):
         "odometer_km": r(getattr(c, "odo", None), 3),
         "energy_added_kwh": r(f["added"], 3),
         "energy_grid_kwh": r(f["grid"], 3),
+        # a DC charge's kept grid energy is an import's energy used (the car's inlet reading), labelled so
+        "energy_grid_source": ("imported" if dc else "measured") if f["grid"] is not None else None,
         "dc_inlet_kwh": r(f["inlet"], 3),
         "losses_kwh": r(f["grid"] - f["added"], 3) if f["grid"] is not None else None,
         "efficiency_pct": r(f["added"] / f["grid"] * 100, 1) if f["grid"] else None,
+        # what the efficiency is over: the car's grid energy (AC), a DC charge's imported energy used, or billed (below)
+        "efficiency_basis": ("car" if c.ckind == "ac" else "imported") if f["grid"] else None,
         # the server's reason when added and grid energy were measured over different spans (none here)
         "efficiency_note": None, "energy_note": None,
         "cost": cost, "price_per_kwh": ppk,
@@ -436,6 +467,16 @@ def charge_row(app, h, c, now, with_breakdown=False):
         "flags": {"in_progress": live, "gap_ms": int(f["gap_ms"]), "provisional": False},
     }
     gapfill.fill_row(app, h, c, row, lambda t: charge_row(app, h, t, now))
+    if row["energy_grid_kwh"] is None and not live:
+        # a fast charge's grid side is not measured: the kWh its Supercharger invoices billed by the kWh, worked
+        # out when read; a DC charge's efficiency is then over the billed kWh when the two fit (as the server)
+        from .resources import invoices
+        billed = invoices.billed_grid_kwh(app, c.id)
+        if billed is not None:
+            row["energy_grid_kwh"], row["energy_grid_source"] = billed, "invoice"
+            _billed_efficiency(row)
+    elif row["energy_grid_kwh"] is not None and row["energy_grid_source"] is None:
+        row["energy_grid_source"] = "imported" if dc else "measured"
     if with_breakdown:
         row["_breakdown"] = bd
     return row

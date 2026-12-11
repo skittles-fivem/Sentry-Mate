@@ -1537,6 +1537,10 @@ impl Engine {
             r.bytes_total = r.base_bytes + bt;
             r.last_progress_ms = r.last_progress_ms.max(j.last_step_ms.load(Ordering::SeqCst));
             r.logs_failed = r.car_base_failed + lock(&j.failed_logs).len() as u64;
+            // (the car's days whose logs are all decoded, each worked out as the decoding passes its end: on top of
+            // the cars before it; the days the step will go over are at least those)
+            r.days_done = r.car_base_days + j.days_final.load(Ordering::SeqCst);
+            r.days_total = r.days_total.max(r.days_done);
             for (log, why) in lock(&j.log_errors).iter() {
                 if !r.errors.iter().any(|e| e.log.as_deref() == Some(log.as_str())) {
                     r.error(r.car(), Some(log.clone()), format!("The log {log} {why}."));
@@ -2653,11 +2657,12 @@ impl Engine {
         if r.phase != Phase::Days {
             self.full_phase(Phase::Decoding)?;
             // the days the days step will go over, as the car's history has them now (counted again exactly when the
-            // step starts): the page shows them from the start
+            // step starts): the page shows them from the start; each counted as the decoding passes its end (from the
+            // car's start: a restart counts again those it decoded before, at once)
             let days = records::meta(db, car)?.days.len() as u64;
             self.full_edit(|r| {
-                r.days_done = r.base_days;
-                r.days_total = r.base_days + days;
+                r.days_done = r.car_base_days;
+                r.days_total = r.car_base_days + days;
             })?;
             let job = Arc::new(JobState::for_full(car, self, lock(&self.inner.full_crash_logs).take()));
             {
@@ -3057,13 +3062,26 @@ impl Engine {
     /// The pack's readings of every record day, worked out in the shadow (kept with it, switched in with it).
     fn full_days(&self, car: CarId, se: &Engine) -> Result<()> {
         let Some(c) = se.inner.db.car(car)? else { return Ok(()) };
-        let days: Vec<u32> = records::meta(&se.inner.db, car)?.days.into_iter().rev().collect();
-        // (a restart in this phase counts the car's days again)
+        let all: Vec<u32> = records::meta(&se.inner.db, car)?.days.into_iter().rev().collect();
+        // the days worked out already (as the decoding passed their ends, or before a restart in this step) count as
+        // done at once; only the rest are worked out here, the step's speed of those alone (a restart in this phase
+        // counts the car's days again)
+        let mut days = Vec::new();
+        for d in &all {
+            self.full_not_stopping()?;
+            let current = crate::query::battery::day_pack_current(se, &c, *d);
+            if !matches!(current, Ok(true)) {
+                days.push(*d);
+            }
+        }
+        let current = (all.len() - days.len()) as u64;
         let base = self.full_edit(|r| {
-            r.days_done = r.base_days;
-            r.days_total = r.base_days + days.len() as u64;
+            r.days_done = r.car_base_days + current;
+            r.days_total = r.car_base_days + all.len() as u64;
+            r.base_days = r.days_done;
+            r.last_progress_ms = now_ms();
         })?;
-        let base = base.base_days;
+        let base = base.days_done;
         let mut last = now_ms();
         for (i, d) in days.iter().enumerate() {
             // (looked at before each day, and the day's decoding stops at the engine's stop: a stop waits for this
@@ -3092,6 +3110,38 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// The shadow `se`'s days of `car` in `range` (record days, as the shadow has them now) whose logs are all decoded
+    /// (the decoding passed their ends): their pack readings worked out now, as the days step would (kept in the
+    /// shadow, so the step finds them done). How many were worked out; a day that failed or was stopped is not
+    /// counted and says nothing here: the days step works it out again and tells its error.
+    ///
+    /// `cancel` is the decoding job's cancel, which a pause or cancel of the rebuild sets: looked at before each day
+    /// and within a day's decoding (as the server's stop is), so a pause or cancel is not held up by a catch-up of
+    /// many days decoded before a restart; the days left are the Days step's, under its own pause and cancel.
+    pub(crate) fn full_days_final(
+        &self,
+        se: &Engine,
+        car: CarId,
+        range: impl std::ops::RangeBounds<u32>,
+        cancel: &Arc<AtomicBool>,
+    ) -> u64 {
+        let Ok(Some(c)) = se.inner.db.car(car) else { return 0 };
+        let Ok(meta) = records::meta(&se.inner.db, car) else { return 0 };
+        let mut n = 0;
+        for d in meta.days.range(range) {
+            if self.full_not_stopping().is_err() || cancel.load(Ordering::SeqCst) || self.full_cancelled() {
+                break;
+            }
+            let day = crate::query::decoding::with_cancel_or(cancel.clone(), self.inner.stopping.clone(), || {
+                crate::query::battery::day_pack_all_read(se, &c, *d)
+            });
+            if day.is_ok() {
+                n += 1;
+            }
+        }
+        n
     }
 
     /// The switch's step `step` starts: noted with the time (its progress), and a test's stop there done.
@@ -3966,6 +4016,42 @@ mod tests {
         r.mend_parts();
         r.days_done = 50;
         r.next_car_at(100);
+        assert_eq!(r.parts[1].end.map(|e| (e.days_done, e.days_total)), Some((20, 20)));
+    }
+
+    /// A car's days counted while its logs are decoded, the decoding carried on after a restart (its step's start
+    /// past the car's own): its part ends with the car's own days, from where the car began, and the days step after
+    /// it measures its speed by the days it works out itself.
+    #[test]
+    fn days_counted_while_decoding_are_the_cars_own_from_its_start() {
+        let mut r = FullRecord::begin(
+            1,
+            vec![(5, Vec::new()), (6, Vec::new())],
+            false,
+            Reason::Owner,
+            None,
+            None,
+            "v".into(),
+            10,
+        );
+        r.phase_at(Phase::Decoding, 20);
+        (r.days_done, r.days_total) = (30, 30);
+        r.next_car_at(100);
+        assert_eq!(r.car_base_days, 30);
+        r.phase_at(Phase::Decoding, 110);
+        // car 6: 8 of its 20 days counted while decoding, then a restart carries the decoding on
+        (r.days_done, r.days_total) = (38, 50);
+        r.phase_at(Phase::Decoding, 120);
+        assert_eq!(r.base_days, 38, "the step's start");
+        r.days_done = 44;
+        let mut cancelled = r.clone();
+        cancelled.end_at(FullStatus::Cancelled, 130);
+        assert_eq!(cancelled.parts[1].end.map(|e| (e.days_done, e.days_total)), Some((14, 20)), "the car's own");
+        // its days step: what it works out itself is its speed's
+        r.phase_at(Phase::Days, 140);
+        assert_eq!(r.base_days, 44);
+        r.days_done = 50;
+        r.next_car_at(200);
         assert_eq!(r.parts[1].end.map(|e| (e.days_done, e.days_total)), Some((20, 20)));
     }
 

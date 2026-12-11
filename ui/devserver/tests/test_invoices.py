@@ -85,6 +85,43 @@ class Invoices(ServerCase):
         ac = self.c.get("/api/v1/cars/c1/charges?kind=ac&limit=1")["items"][0]
         self.assertEqual(self.c.get(f"/api/v1/cars/c1/charges/{ac['id']}")["invoices"], [])
 
+    def test_a_fast_charge_with_no_grid_energy_gets_the_kwh_its_invoice_billed(self):
+        s = self.matched_c1()
+        base = f"/api/v1/cars/c1/charges/{s['charge']}"
+        d = self.c.get(base)
+        self.assertEqual((d["energy_grid_kwh"], d["energy_grid_source"]), (round(s["kwh_billed"], 3), "invoice"))
+        # a DC charge's efficiency is over the billed kWh when the two fit (50-100 %), labelled `billed`
+        ratio = d["energy_added_kwh"] / d["energy_grid_kwh"]
+        if 0.5 <= ratio <= 1.0:
+            self.assertEqual((d["efficiency_pct"], d["efficiency_basis"]), (round(ratio * 100, 1), "billed"))
+            self.assertAlmostEqual(d["losses_kwh"], d["energy_grid_kwh"] - d["energy_added_kwh"], places=3)
+        else:
+            self.assertEqual((d["efficiency_pct"], d["efficiency_basis"]), (None, None))
+            self.assertIn("do not fit", d["efficiency_note"])
+        rows = self.walk("/api/v1/cars/c1/charges", limit=200)
+        row = next(x for x in rows if x["id"] == s["charge"])
+        self.assertEqual(row["energy_grid_source"], "invoice")
+        for x in rows:
+            self.assertEqual(x["energy_grid_source"] is None, x["energy_grid_kwh"] is None, x["id"])
+        t = self.c.get("/api/v1/cars/c1/charges?limit=1")["totals"]
+        invoiced = sum(1 for x in rows if x["energy_grid_source"] == "invoice")
+        self.assertGreater(invoiced, 0)
+        self.assertEqual(t["energy_grid_invoiced"], invoiced)
+        self.assertEqual(t["energy_grid_imported"], sum(1 for x in rows if x["energy_grid_source"] == "imported"))
+        self.assertEqual(t["energy_grid_known"], sum(1 for x in rows if x["energy_grid_kwh"] is not None))
+        # billed by the minute: unknown
+        app = self.server.app
+        one = next(x for x in app.cache["invoices"] if x["id"] == s["id"])
+        fee = next(f for f in one["fees"] if f["kind"] == "charging")
+        try:
+            fee["unit"] = "min"
+            app.cache.pop("charge_rows", None)
+            d = self.c.get(base)
+            self.assertEqual((d["energy_grid_kwh"], d["energy_grid_source"]), (None, None))
+        finally:
+            fee["unit"] = "kwh"
+            app.cache.pop("charge_rows", None)
+
     def test_pdfs(self):
         s = self.matched_c1()
         for path in (f"/api/v1/cars/c1/charges/{s['charge']}/invoices/{s['id']}/pdf", f"{BASE}/{s['id']}/pdf"):

@@ -609,7 +609,7 @@ def network(req):
     if ss["geocode"].get("url"):
         geo_host = re.sub(r"^https?://([^/:]+).*$", r"\1", ss["geocode"]["url"])
     tiles_online = ss["tiles"]["mode"] == "online"
-    from .system import tile_chosen_id, tile_hosts
+    from .system import geonames_download, tile_chosen_id, tile_hosts
     hosts = tile_hosts(ss["tiles"]) if tiles_online else []
     tile_host = hosts[0] if hosts else None
     return {
@@ -619,8 +619,9 @@ def network(req):
             {"purpose": "tiles", "host": tile_host, "hosts": hosts, "preset": tile_chosen_id(ss["tiles"]),
              "enabled": tiles_online,
              "last_used_ms": now - 3 * 60_000 if tiles_online else None},
-            {"purpose": "geonames_download", "host": "download.geonames.org", "enabled": False,
-             "last_used_ms": None},
+            # the offline town list: the server downloads it by itself once a car exists (done a while ago here)
+            {"purpose": "geonames_download", "host": "download.geonames.org", "enabled": True,
+             "last_used_ms": geonames_download(req)["last_used_ms"]},
             {"purpose": "mqtt", "host": m["host"] or None, "enabled": bool(m["enabled"]),
              "last_used_ms": now - 1500 if m["enabled"] and tesla.every_car(req) else None},
             {"purpose": "release_check", "host": "api.github.com", "enabled": bool(ss["release_check"]["enabled"]),

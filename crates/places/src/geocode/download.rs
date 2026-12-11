@@ -1,4 +1,5 @@
-//! Downloads the offline address data from GeoNames, only when the owner asks (Settings → Maps and addresses).
+//! Downloads the offline address data from GeoNames: by the server itself while it is missing, once the server is set
+//! up and has a car (`web::resources::geonames`; never on a server nobody set up).
 //!
 //! Two files from `https://download.geonames.org/export/dump/`: the town list (`cities1000.zip` or
 //! `cities500.zip`) and the region names (`admin1CodesASCII.txt`). Nothing is kept until all of it checks out:

@@ -576,11 +576,10 @@ async fn saved_settings(app: &AppState) -> ApiResult<super::settings::ServerSett
     app.blocking(move |_| super::settings::load(&e, &[])).await
 }
 
-/// Whether the offline address data (GeoNames) is in the data folder.
-fn offline_addresses(app: &AppState) -> bool {
-    app.dir.parent().is_some_and(|d| {
-        places::geocode::offline::geonames_dir(d).join(places::geocode::offline::ADMIN1_FILE).is_file()
-    })
+/// Whether the offline address data (GeoNames) is in the data folder: the chosen dataset's town list and the region
+/// names.
+fn offline_addresses(app: &AppState, dataset: &str) -> bool {
+    app.dir.parent().is_some_and(|d| super::geonames::present(d, super::geonames::dataset_named(dataset)))
 }
 
 /// The data folder (the web folder's parent).
@@ -680,7 +679,7 @@ async fn maps_config(State(app): State<AppState>, _v: Viewer) -> ApiResult<Json<
     Ok(Json(json!({
         "tiles": tiles,
         "geocoding": {
-            "mode": g.mode, "credit": credit, "offline_data_present": offline_addresses(&app), "language": g.language,
+            "mode": g.mode, "credit": credit, "offline_data_present": offline_addresses(&app, &g.dataset), "language": g.language,
         },
     })))
 }
@@ -758,12 +757,14 @@ async fn geocode_status(State(app): State<AppState>, _v: Viewer) -> ApiResult<Js
     let st = saved_settings(&app).await?;
     let g = &st.geocode;
     let online = g.mode == "online";
-    let present = offline_addresses(&app);
+    let present = offline_addresses(&app, &g.dataset);
     // no address lookup runs in this server yet: nothing is cached and no online lookup has failed
     Ok(Json(json!({
         "mode": g.mode,
         "offline_data": {
             "present": present, "name": present.then(|| g.dataset.clone()), "places": null, "built_ms": null,
+            // the server fetches the list by itself while it is missing (`geonames`): how that goes
+            "download": super::geonames::status_json(&app),
         },
         "cache_size": 0,
         "rounding_m": g.rounding_m,

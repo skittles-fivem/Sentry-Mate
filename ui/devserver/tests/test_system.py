@@ -129,6 +129,10 @@ class Settings(ServerCase):
         g = self.c.get("/api/v1/geocode/status")
         self.assertEqual(g["mode"], "offline")
         self.assertTrue(g["offline_data"]["present"])
+        # the server downloads the town list by itself (in memory only): how that went
+        dl = g["offline_data"]["download"]
+        self.assertEqual(set(dl), {"state", "dataset", "tries", "last_error", "next_try_ms", "last_used_ms", "towns"})
+        self.assertEqual((dl["state"], dl["last_error"], dl["next_try_ms"]), ("done", None, None))
         n = {x["code"]: x for x in self.c.get("/api/v1/notices")["items"]}
         # a certificate the server makes is valid until 4096: only the owner's own expires
         self.assertNotIn("certificate_expiring", n)

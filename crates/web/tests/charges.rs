@@ -156,9 +156,11 @@ const CHARGE_KEYS: &[&str] = &[
     "odometer_km",
     "energy_added_kwh",
     "energy_grid_kwh",
+    "energy_grid_source",
     "dc_inlet_kwh",
     "losses_kwh",
     "efficiency_pct",
+    "efficiency_basis",
     "cost",
     "price_per_kwh",
     "start_soc_pct",
@@ -199,8 +201,16 @@ async fn charges_lists_detail_curve_cost_and_stats_of_decoded_days() {
     let kinds: Vec<&str> = items.iter().filter_map(|c| c["kind"].as_str()).collect();
     assert!(kinds.contains(&"ac") && kinds.contains(&"dc"), "{kinds:?}");
     let t = &l["totals"];
-    for key in ["count", "energy_added_kwh", "energy_grid_kwh", "energy_grid_known", "dc_inlet_kwh", "cost_by_currency"]
-    {
+    for key in [
+        "count",
+        "energy_added_kwh",
+        "energy_grid_kwh",
+        "energy_grid_known",
+        "energy_grid_invoiced",
+        "energy_grid_imported",
+        "dc_inlet_kwh",
+        "cost_by_currency",
+    ] {
         assert!(t.get(key).is_some(), "{key}: {t}");
     }
     assert_eq!(t["count"].as_u64(), Some(items.len() as u64));
@@ -285,6 +295,9 @@ async fn charges_lists_detail_curve_cost_and_stats_of_decoded_days() {
     let lines: Vec<String> =
         r.text().trim_start_matches('\u{feff}').split("\r\n").filter(|l| !l.is_empty()).map(str::to_string).collect();
     assert_eq!(lines.len(), items.len() + 1, "{lines:?}");
+    assert!(lines[0].split(',').any(|h| h == "energy_grid_source"), "where the grid energy came from: {}", lines[0]);
+    // and what each efficiency is over (car, imported or billed): the Charges and Trip tables download this CSV
+    assert!(lines[0].split(',').any(|h| h == "efficiency_basis"), "what the efficiency is over: {}", lines[0]);
 
     // several cars: every car seen, or those named
     let all = ok(&mut admin, "/api/v1/charges?cars=all&limit=500").await;

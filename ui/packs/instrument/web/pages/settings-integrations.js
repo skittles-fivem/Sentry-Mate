@@ -1099,7 +1099,7 @@ export async function mount(ctx) {
   const PURPOSE = {
     geocoding: ['Address lookup', 'Only when an admin turns online addresses on; positions are rounded first.', 'settings-maps'],
     tiles: ['Map pictures', 'Asked by each viewer’s browser when online tiles are on: the chosen map (the OpenStreetMap street map by default), its place names and roads, and the maps people may switch to.', 'settings-maps'],
-    geonames_download: ['Place-name download', 'Only when an admin asks for new offline place names.', 'settings-maps'],
+    geonames_download: ['Place-name download', 'Downloaded by itself once a car is added, when missing: the offline town list from GeoNames, through the proxy if one is set.', 'settings-maps'],
     mqtt: ['MQTT broker', 'Only while publishing is on (this page).', null],
     tesla: ['Tesla API', 'Only while a Tesla account is added and not paused: sign-in, the Owner API and its live stream (Tesla account, this page).', null],
     teslafi: ['TeslaFi API', 'Only while a TeslaFi token is added and not paused: reads your cars\' data from TeslaFi', null, 'teslafi', 'TeslaFi'],

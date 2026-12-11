@@ -314,10 +314,13 @@ def _view(req, j):
         cur = (n, b, d)
         f_dec = min(1.0, max(0.0, (within - 0.05) / 0.80))
         f_days = min(1.0, max(0.0, (within - 0.85) / 0.13))
+        # (each day counted as the decoding passes its end, as the server does; the days step finishes the rest, here
+        # the newest day)
+        d_done = max(int(max(0, d - 1) * f_dec), int(d * f_days))
         logs_done += int(n * f_dec)
         bytes_done += int(b * f_dec)  # moves with the logs
-        days_done += int(d * f_days)
-        cur_done = (int(n * f_dec), int(b * f_dec), int(d * f_days))
+        days_done += d_done
+        cur_done = (int(n * f_dec), int(b * f_dec), d_done)
     phase = None
     if state == "running" and (behind or (held and index < len(cars) and t <= slots[index])):
         phase = "queued"
@@ -347,7 +350,7 @@ def _view(req, j):
         rate, rate_logs = cur[1] / secs, cur[0] / secs
         eta = int((logs_total - logs_done) / rate_logs * 1000) if rate_logs else None
     elif phase == "days":
-        rate_days = cur[2] / (per * shares["days"] / 1000)
+        rate_days = min(cur[2], 1) / (per * shares["days"] / 1000)  # (the days left after the decoding: one here)
         eta = int((days_total - days_done) / rate_days * 1000) if rate_days else None
     elif state == "running":
         eta = int(slots[-1] + per - t)

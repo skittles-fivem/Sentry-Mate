@@ -164,16 +164,26 @@ pub(crate) fn day_pack_all_read(e: &Engine, c: &Car, d: u32) -> QResult<Option<P
     work_out_day(e, c, d)?.map_err(|why| super::QueryError::Engine(crate::Error::Store(why)))
 }
 
-/// The pack reading of one UTC record day (days since 1970): from the kept one while the day's logs are the same,
-/// else from the logs' own readings (newest log first, until one has a full-pack value): kept from an earlier read of
-/// the log ([`super::pack_logs`]), else decoded now (unless the query may not decode); and kept. A log that did not
-/// read ends it with nothing kept for the day (the inner `Err`).
-fn work_out_day(e: &Engine, c: &Car, d: u32) -> QResult<Worked> {
+/// Whether the day's pack reading kept is the one its logs give now ([`work_out_day`] would only read it back): a
+/// day with no decoded log of use has none to work out, and is so. Never decodes.
+pub(crate) fn day_pack_current(e: &Engine, c: &Car, d: u32) -> QResult<bool> {
     let rec = records::day_shared(e.db(), c.id, d)?;
+    let Some((_, stamp)) = day_logs(&rec) else { return Ok(true) };
+    Ok(records::kept::<PackDay>(e.db(), PACK_NS, &day_key(c.id, d))?.is_some_and(|k| k.stamp == stamp))
+}
+
+/// Where a day's pack reading is kept.
+fn day_key(car: CarId, d: u32) -> String {
+    format!("car/{car}/day/{d}")
+}
+
+/// The day's logs a pack reading is worked out from (newest first, at most [`LOGS_PER_DAY`]) and their stamp (what
+/// the kept reading is of); `None`: no decoded log of use that day.
+fn day_logs(rec: &records::DayRec) -> Option<(Vec<(&String, &records::LogEntry)>, String)> {
     let mut logs: Vec<(&String, &records::LogEntry)> =
         rec.logs.iter().filter(|(_, en)| en.usable && matches!(en.outcome, Outcome::Decoded { .. })).collect();
     if logs.is_empty() {
-        return Ok(Ok(None));
+        return None;
     }
     logs.sort_by(|a, b| (b.1.span().1, b.0).cmp(&(a.1.span().1, a.0)));
     logs.truncate(LOGS_PER_DAY);
@@ -184,7 +194,17 @@ fn work_out_day(e: &Engine, c: &Car, d: u32) -> QResult<Worked> {
         h.update(en.profile.as_bytes());
     }
     let stamp: String = h.finalize()[..12].iter().map(|b| format!("{b:02x}")).collect();
-    let key = format!("car/{}/day/{d}", c.id);
+    Some((logs, stamp))
+}
+
+/// The pack reading of one UTC record day (days since 1970): from the kept one while the day's logs are the same,
+/// else from the logs' own readings (newest log first, until one has a full-pack value): kept from an earlier read of
+/// the log ([`super::pack_logs`]), else decoded now (unless the query may not decode); and kept. A log that did not
+/// read ends it with nothing kept for the day (the inner `Err`).
+fn work_out_day(e: &Engine, c: &Car, d: u32) -> QResult<Worked> {
+    let rec = records::day_shared(e.db(), c.id, d)?;
+    let Some((logs, stamp)) = day_logs(&rec) else { return Ok(Ok(None)) };
+    let key = day_key(c.id, d);
     if let Some(kept) = records::kept::<PackDay>(e.db(), PACK_NS, &key)?
         && kept.stamp == stamp
     {

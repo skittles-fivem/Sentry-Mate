@@ -338,14 +338,16 @@ test('the rebuild panel from the screenshot: the bar follows the logs, days and 
   assert.equal(F.percent(old), 3, 'the logs, not the bytes, give the percent');
   assert.equal(F.fraction(old), 0.03);
   const by = (s) => Object.fromEntries(F.lines(s, NOW).map((l) => [l.key, l.text]));
-  assert.equal(by(old).days, 'Counted once the logs are decoded', 'never blank while running');
+  assert.equal(by(old).days, 'Counted as each day’s logs are decoded', 'never blank while running');
   assert.equal(by(old).rate, 'Working out the speed');
   // what it sends now
   const now = { ...old, percent: 3, days: { done: 0, total: 412 }, bytes: { done: 4.1e6, total: 134e6 },
     rate_bytes_per_s: 410e3, rate_logs_per_s: 63.4, eta_ms: 313000 };
   assert.equal(F.percent(now), 3);
   assert.equal(by(now).logs, '634 of 20,494');
-  assert.equal(by(now).days, '0 of 412 · counted once the logs are decoded', 'the days are a step of their own, after the logs');
+  assert.equal(by(now).days, '0 of 412', 'each day counted once its logs are decoded: no note that it waits');
+  assert.equal(by({ ...now, days: { done: 12, total: 412 } }).days, '12 of 412', 'climbing while the logs are decoded');
+  assert.equal(F.percent({ ...now, days: { done: 400, total: 412 } }), 3, 'the logs still give the percent while decoding');
   assert.equal(by({ ...now, phase: 'days', days: { done: 5, total: 412 } }).days, '5 of 412');
   assert.equal(by(now).bytes, '4.1 MB of 134 MB');
   assert.equal(by(now).rate, '410 kB/s · 63 logs/s · about 5 min left');
@@ -353,4 +355,12 @@ test('the rebuild panel from the screenshot: the bar follows the logs, days and 
     rate_logs_per_s: null, rate_days_per_s: 2.5, eta_ms: 124000 };
   assert.equal(F.percent(days), 25, 'then the days give it');
   assert.equal(by(days).rate, '2.5 days/s · about 2 min left');
+});
+
+test('the rebuild panel is the same in the instrument pack: its copy of fullrebuild.js is identical', async () => {
+  const { readFileSync } = await import('node:fs');
+  const here = (p) => new URL(p, import.meta.url);
+  const own = readFileSync(here('../fullrebuild.js'), 'utf8');
+  assert.equal(readFileSync(here('../../packs/instrument/web/shared/fullrebuild.js'), 'utf8'), own);
+  assert.ok(!own.includes('counted once the logs are decoded'), 'the days count while the logs are decoded');
 });

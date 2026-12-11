@@ -4,7 +4,9 @@
 // per-car /dc-curve) follow the period, the cars, the places and the shortest charge; the fast-charging
 // curve shows all of the car's DC sessions by default (the period's stand out), or the period's alone.
 // AC or DC comes from the charge port's own signal; a session without one is Unknown, never DC. DC
-// efficiency is unknown (the grid side of a fast charger is not measured), never a fake 100 %. Money
+// efficiency is added ÷ the energy used its import kept (the car's inlet reading, labelled imported) or
+// the kWh its Supercharger invoice billed (labelled billed), when both are known, else unknown (the car
+// does not see a fast charger's grid side), never a fake 100 %. Money
 // is per currency and never added across currencies.
 // Live: a charge that starts or ends ("rows" events) loads everything again.
 
@@ -33,15 +35,23 @@ import { srcTitle, sourceOptions, filterWord } from '../core/source.js';
 import { soldParts, soldToggle } from '../core/carswitch.js';
 import { costSourceLabel, taxNoteWords } from '../shared/invoices.js';
 import { seed, turned } from './provisional.js';
+import { effWords, gridSummary } from './charge-efficiency.js';
 
 export const id = 'charges';
 export const css = true;
 
 const enc = encodeURIComponent;
 const KIND = { ac: 'AC', dc: 'DC', unknown: 'Unknown' };
+// a fast charge's grid energy where it was not measured: the kWh its Supercharger invoice billed
+const INVOICE_GRID = 'Billed kWh, from the Supercharger invoice (a fast charger’s grid side is not measured)';
+const invoiceGrid = (c) => h('span', { class: 'cell-text cell-num', title: INVOICE_GRID }, h('span', { class: 'main' }, format(c.energy_grid_kwh, 'energy')), h('span', { class: 'sub' }, 'invoice'));
+// a DC charge's kept grid energy: its import's energy used (TeslaMate's, from the car's own charger power at the inlet)
+const IMPORTED_GRID = 'Energy used as its import kept it: the car’s own reading at the inlet, not the fast charger’s grid side';
+const importedGrid = (c) => h('span', { class: 'cell-text cell-num', title: IMPORTED_GRID }, h('span', { class: 'main' }, format(c.energy_grid_kwh, 'energy')), h('span', { class: 'sub' }, 'imported'));
+const gridValue = (c) => (c.energy_grid_source === 'invoice' ? invoiceGrid(c) : c.energy_grid_source === 'imported' ? importedGrid(c) : null);
 const KIND_HELP = {
   ac: 'AC: the car’s own charger turned mains power into DC. The grid energy is measured, so losses and efficiency are known.',
-  dc: 'DC: a fast charger fed the pack directly. Its grid side is not measured, so efficiency is unknown.',
+  dc: 'DC: a fast charger fed the pack directly. The car does not see its grid side: efficiency is added ÷ the energy used its import kept or the kWh its invoice billed, when both are known.',
   unknown: 'Unknown: the charge port did not say AC or DC for this session (often imported history). It is never counted as DC.',
 };
 const COST_SOURCE = { tariff: 'place price', manual: 'typed by hand', free_supercharging: 'free Supercharging', teslamate: 'imported', tesla_invoice: 'Tesla invoice', teslafi: 'from TeslaFi' };
@@ -309,8 +319,8 @@ export async function mount(ctx) {
       metric('Sessions', n, 'count', { explain: none ? 'match the filters' : `${formatNumber(priced)} priced, ${formatNumber(t.unpriced ?? 0)} without a price` }),
       metric('Energy added', none ? null : t.energy_added_kwh, 'energy', { cover: 'charges.stat.energy_added', why: 'No charge matches', explain: `into the pack, over ${sess(n)}` }),
       metric('From the grid', none || !t.energy_grid_known ? null : t.energy_grid_kwh, 'energy', {
-        cover: 'charges.stat.energy_used', why: none ? 'No charge matches' : 'No AC charge with a meter reading',
-        explain: none ? 'AC, measured' : `AC, measured on ${sess(t.energy_grid_known)} of ${formatNumber(n)}${t.dc_inlet_kwh ? `; DC at the inlet ${format(t.dc_inlet_kwh, 'energy')}` : ''}`,
+        cover: 'charges.stat.energy_used', why: none ? 'No charge matches' : 'No charge with a meter reading or a billed kWh',
+        explain: none ? 'measured' : gridSummary(t, n, sess, formatNumber) + `${t.dc_inlet_kwh ? `; DC at the inlet ${format(t.dc_inlet_kwh, 'energy')}` : ''}`,
       }),
       metric('Cost', none ? null : moneyStack(t.cost_by_currency), null, {
         cover: 'charges.stat.cost', why: none ? 'No charge matches' : 'No charge has a price',
@@ -346,12 +356,15 @@ export async function mount(ctx) {
       ppk ? h('span', { class: 'sub' }, ppk) : null);
   };
   const effCell = (c) => {
-    if (c.efficiency_pct != null) {
+    // a DC charge's says what it is over: the energy used its import kept, or the kWh its invoice billed
+    const w = effWords(c);
+    if (w.pct != null) {
       const bar = h('span', { class: 'eff-bar' }, h('i'));
-      setVars(bar, { '--w': `${Math.max(4, Math.min(100, c.efficiency_pct)).toFixed(1)}%` });
-      return h('span', { class: 'eff', title: `Energy into the pack over energy from the grid. Lost: ${format(c.losses_kwh, 'energy')}` }, bar, h('span', { class: 'eff-val' }, pct(c.efficiency_pct)));
+      setVars(bar, { '--w': `${Math.max(4, Math.min(100, w.pct)).toFixed(1)}%` });
+      return h('span', { class: 'eff', title: `${w.title}. Lost: ${format(c.losses_kwh, 'energy')}` }, bar,
+        h('span', { class: 'eff-val' }, pct(w.pct), w.word ? h('small', { class: 'faint' }, ` ${w.word}`) : null));
     }
-    return h('span', { class: 'faint nowrap', title: c.kind === 'dc' ? 'A fast charger’s grid side is not measured, so the efficiency is unknown.' : c.efficiency_note || 'No grid meter reading for this charge.' }, c.kind === 'dc' ? 'unknown (DC)' : '—');
+    return h('span', { class: 'faint nowrap', title: w.title }, w.text);
   };
   const columns = [
     multi ? { key: 'car', label: 'Car', cls: 'col-car', render: (c) => h('span', { class: 'car-name', title: carName(c.car) }, carName(c.car)), csv: (c) => carName(c.car) } : null,
@@ -379,10 +392,10 @@ export async function mount(ctx) {
       // a narrow table has no Battery column: the levels take the range's line
       h('span', { class: 'sub added-soc' }, `${pct(c.start_soc_pct)} → ${pct(c.end_soc_pct)}`)),
       csv: column('Energy added', 'energy_added_kwh', 'energy') },
-    { key: 'grid', label: 'From grid', num: true, cover: 'charges.table.energy_used', title: 'AC: measured at the car’s charger input. DC: what the charger delivered at the inlet.', render: (c) => (c.energy_grid_kwh != null ? format(c.energy_grid_kwh, 'energy')
-      : c.dc_inlet_kwh != null ? h('span', { class: 'cell-text cell-num', title: 'Not measured: a fast charger’s grid side is unknown. This is what the charger delivered at the car’s inlet.' }, h('span', { class: 'main faint' }, format(c.dc_inlet_kwh, 'energy')), h('span', { class: 'sub' }, 'at the inlet')) : h('span', { class: 'faint' }, '—')),
+    { key: 'grid', label: 'From grid', num: true, cover: 'charges.table.energy_used', title: 'AC: measured at the car’s charger input. DC: the kWh its Supercharger invoice billed, or the energy used its import kept (marked so), else what the charger delivered at the inlet.', render: (c) => (gridValue(c) || (c.energy_grid_kwh != null ? format(c.energy_grid_kwh, 'energy')
+      : c.dc_inlet_kwh != null ? h('span', { class: 'cell-text cell-num', title: 'Not measured: a fast charger’s grid side is unknown. This is what the charger delivered at the car’s inlet.' }, h('span', { class: 'main faint' }, format(c.dc_inlet_kwh, 'energy')), h('span', { class: 'sub' }, 'at the inlet')) : h('span', { class: 'faint' }, '—'))),
       csv: column('Energy from grid', 'energy_grid_kwh', 'energy') },
-    { key: 'eff', label: 'Efficiency', cover: 'charges.table.efficiency', title: 'Energy into the pack over energy from the grid (AC only)', render: effCell, csv: (c) => c.efficiency_pct },
+    { key: 'eff', label: 'Efficiency', cover: 'charges.table.efficiency', title: 'Energy into the pack over energy from the grid. DC: added ÷ the energy used its import kept or the kWh its invoice billed, when both are known', render: effCell, csv: (c) => c.efficiency_pct },
     { key: 'cost', label: 'Cost', num: true, sort: 'cost', cover: ['charges.table.cost', 'charges.link.set_cost', 'charges.table.cost_per_kwh'], title: 'The cost, then its price per kWh: of the grid energy (AC) or of the energy added (DC)', render: costCell, csv: (c) => (c.cost ? `${c.cost.amount} ${c.cost.currency}` : '') },
     { key: 'power', label: 'Power', num: true, cls: 'col-power', sort: 'power_max', cover: 'charges.table.avg_power', title: 'Average while charging (waiting time left out); the peak in each value’s title', render: (c) => h('span', { class: 'nowrap', title: [c.power_avg_kw == null ? c.power_avg_note : null, c.power_max_kw != null ? `Peak ${format(c.power_max_kw, 'power')}` : null].filter(Boolean).join('. ') || null }, format(c.power_avg_kw, 'power')),
       csv: column('Average power', 'power_avg_kw', 'power') },
@@ -397,7 +410,7 @@ export async function mount(ctx) {
     title: 'Charging sessions', icon: 'bolt', path: listPath, params: listParams(), limit: 25, columns, sort: { key: 'start', dir: 'desc' }, csvName: 'charges', cls: 'charges-table',
     cover: 'charges.table', noteCover: 'charges.text.list_help',
     note: 'The totals above count exactly the listed charges. Open a row for its curve, cost and where its data came from.',
-    noteMore: 'Narrow the list with the period, cars, places, AC or DC, text, a lowest cost and a shortest charging time. Charging time leaves out time plugged in but not charging, so average power is not diluted. Energy added is measured at the pack (estimated for a charge with Tesla API data alone, or imported); hover a row to see where its data came from. DC efficiency is unknown because a fast charger’s grid side is not measured. The CSV has every figure, also the temperatures and the odometer.',
+    noteMore: 'Narrow the list with the period, cars, places, AC or DC, text, a lowest cost and a shortest charging time. Charging time leaves out time plugged in but not charging, so average power is not diluted. Energy added is measured at the pack (estimated for a charge with Tesla API data alone, or imported); hover a row to see where its data came from. DC efficiency is added ÷ the energy used its import kept (the car’s own inlet reading, marked “imported”) or the kWh its Supercharger invoice billed (marked “billed”), when both are known. The CSV says where each grid figure came from (energy_grid_source: measured, imported or invoice) and what each efficiency is over (efficiency_basis: car, imported or billed). The CSV has every figure, also the temperatures and the odometer.',
     rowTitle: srcTitle,
     rowHref: (c) => (c.flags?.provisional ? null : state.buildUrl('charge', { car: c.car, charge: c.id })),
     onPage: (pg) => { if (pg.totals) paintSummary(pg.totals); },
@@ -421,7 +434,7 @@ export async function mount(ctx) {
       { key: 'end', label: 'Last recorded', cover: 'charges.incomplete.col.end_date', render: (c) => (c.end_ms ? formatTime(c.end_ms, shownZone(c.time_zone || tz)) : 'still going'), csv: (c) => iso(c.end_ms) },
       { key: 'why', label: 'What is missing', render: (c) => (c.flags?.in_progress || c.end_ms == null ? 'Under way; it ends when the next logs arrive' : `No data for ${formatDuration(c.flags?.gap_ms || 0)} inside it; open it to see where`) },
       { key: 'added', label: 'Added', num: true, cover: 'charges.incomplete.col.energy_added', render: (c) => format(c.energy_added_kwh, 'energy'), csv: column('Energy added', 'energy_added_kwh', 'energy') },
-      { key: 'grid', label: 'From grid', num: true, cover: 'charges.incomplete.col.energy_used', render: (c) => (c.energy_grid_kwh != null ? format(c.energy_grid_kwh, 'energy') : h('span', { class: 'faint' }, c.kind === 'dc' ? 'not measured (DC)' : '—')), csv: column('Energy from grid', 'energy_grid_kwh', 'energy') },
+      { key: 'grid', label: 'From grid', num: true, cover: 'charges.incomplete.col.energy_used', render: (c) => gridValue(c) || (c.energy_grid_kwh != null ? format(c.energy_grid_kwh, 'energy') : h('span', { class: 'faint' }, c.kind === 'dc' ? 'not measured (DC)' : '—')), csv: column('Energy from grid', 'energy_grid_kwh', 'energy') },
       { key: 'soc_a', label: 'Start %', num: true, cover: 'charges.incomplete.col.start_soc', render: (c) => pct(c.start_soc_pct), csv: (c) => c.start_soc_pct },
       { key: 'soc_b', label: 'End %', num: true, cover: 'charges.incomplete.col.end_soc', render: (c) => pct(c.end_soc_pct), csv: (c) => c.end_soc_pct },
       { key: 'duration', label: 'Charging', num: true, cover: 'charges.incomplete.col.duration', render: (c) => formatDuration(c.charging_ms), csv: (c) => (c.charging_ms == null ? null : Math.round(c.charging_ms / 60000)) },

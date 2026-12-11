@@ -522,6 +522,14 @@ impl Engine {
         Ok(cost_of(&sessions))
     }
 
+    /// The grid energy a charge has from its invoices ([`billed_grid_kwh`] of its sessions, each its share): for a
+    /// charge whose grid side was not measured. Worked out when read (never stored).
+    pub fn invoice_grid_kwh(&self, car: CarId, ch: &Charge) -> Result<Option<f64>> {
+        let sessions: Vec<Session> =
+            self.invoice_parts_of(car, ch.id)?.into_iter().map(|(s, share)| scaled(&s, share)).collect();
+        Ok(billed_grid_kwh(&sessions))
+    }
+
     /// Every session kept with the charge it went to, newest first, of the cars given (`None`: all, unmatched ones
     /// included), starting in `[from_ms, to_ms)`.
     pub fn invoices(&self, cars: Option<&[CarId]>, from_ms: u64, to_ms: u64) -> Result<Vec<Listed>> {
@@ -581,6 +589,31 @@ pub fn counted(sessions: &[Session]) -> Vec<&Session> {
         a.start_ms <= b.end_ms.max(b.start_ms + 1) && b.start_ms <= a.end_ms.max(a.start_ms + 1)
     };
     sessions.iter().filter(|s| !sessions.iter().any(|o| rank(o) < rank(s) && meet(o, s))).collect()
+}
+
+/// The grid energy a charge's sessions billed by the kWh (kWh, to 3 decimals): the sum of the kWh of the sessions that
+/// count ([`counted`]) when every one of them billed its charging by the kWh only (a kWh figure above 0, no minutes, and
+/// its charging fees all by the kWh). `None` when any is billed by the minute (or both), names no unit or kWh (a
+/// TeslaFi log), or there is none: the energy stays unknown rather than half known.
+pub fn billed_grid_kwh(sessions: &[Session]) -> Option<f64> {
+    let counted = counted(sessions);
+    if counted.is_empty() {
+        return None;
+    }
+    let mut sum = 0.0;
+    for s in counted {
+        let kwh = s.kwh_billed.filter(|k| k.is_finite() && *k > 0.0)?;
+        if s.minutes_billed.is_some_and(|m| m != 0.0) {
+            return None;
+        }
+        let mut charging = s.fees.iter().filter(|f| f.kind == "charging").peekable();
+        charging.peek()?;
+        if !charging.all(|f| f.unit.as_deref() == Some("kwh")) {
+            return None;
+        }
+        sum += kwh;
+    }
+    Some((sum * 1000.0).round() / 1000.0)
 }
 
 /// A session's part of a charge: its total, fees and what was billed times `share` (the session itself at 1).
@@ -969,6 +1002,57 @@ mod tests {
         assert_eq!(c.parts.len(), 2);
         assert!(cost_of(&[s("tesla-1", None, "EUR")]).is_none());
         assert_eq!(s("tesla-1", None, "EUR").idle_fee(), Some(1.5));
+    }
+
+    /// A made-up session billed `kwh` by the kWh (`min`: by the minute instead).
+    fn billed(key: &str, source: &str, kwh: Option<f64>, min: Option<f64>, start: u64) -> Session {
+        let fee = |unit: &str, usage: f64| Fee {
+            kind: "charging".into(),
+            amount: usage * 0.4,
+            rate: Some(0.4),
+            usage: Some(usage),
+            unit: Some(unit.into()),
+        };
+        let mut fees: Vec<Fee> = Vec::new();
+        fees.extend(kwh.map(|k| fee("kwh", k)));
+        fees.extend(min.map(|m| fee("min", m)));
+        Session {
+            source: source.into(),
+            start_ms: start,
+            end_ms: start + 1000,
+            kwh_billed: kwh,
+            minutes_billed: min,
+            fees,
+            ..s(key, Some(5.0), "USD")
+        }
+    }
+
+    #[test]
+    fn grid_energy_comes_from_sessions_billed_by_the_kwh() {
+        let two = [billed("tesla-1", "tesla", Some(12.0), None, 0), billed("tesla-2", "tesla", Some(8.5), None, 5000)];
+        assert_eq!(billed_grid_kwh(&two), Some(20.5));
+        // by the minute: unknown
+        assert_eq!(billed_grid_kwh(&[billed("tesla-1", "tesla", None, Some(30.0), 0)]), None);
+        // by the kWh and by the minute in one charge: unknown
+        let mixed =
+            [billed("tesla-1", "tesla", Some(12.0), None, 0), billed("tesla-2", "tesla", None, Some(30.0), 5000)];
+        assert_eq!(billed_grid_kwh(&mixed), None);
+        // one visit read by Tesla and TeslaFi: Tesla's kWh only
+        let twin = [
+            billed("tesla-1", "tesla", Some(12.0), None, 0),
+            Session { kwh_billed: Some(13.0), ..billed("teslafi-9", "teslafi", None, None, 100) },
+        ];
+        assert_eq!(billed_grid_kwh(&twin), Some(12.0));
+        // TeslaFi alone (no kWh, no units)
+        assert_eq!(billed_grid_kwh(&[billed("teslafi-9", "teslafi", None, None, 0)]), None);
+        // a split charge's share
+        assert_eq!(billed_grid_kwh(&[scaled(&billed("tesla-1", "tesla", Some(12.0), None, 0), 0.5)]), Some(6.0));
+        // nothing billed
+        assert_eq!(billed_grid_kwh(&[billed("tesla-1", "tesla", Some(0.0), None, 0)]), None);
+        assert_eq!(billed_grid_kwh(&[]), None);
+        // a kWh figure but no charging fee naming a unit: unknown
+        let bare = Session { fees: Vec::new(), ..billed("tesla-1", "tesla", Some(12.0), None, 0) };
+        assert_eq!(billed_grid_kwh(&[bare]), None);
     }
 
     #[test]

@@ -318,7 +318,7 @@ export async function mount(ctx) {
     title: 'Charges', icon: 'bolt', path: `cars/${enc(cid)}/charges`, params: listParams, limit: 50, csvName: 'trip-charges', cls: 'trip-table trip-table--charges',
     cover: 'trip.charges.table', sort: { key: 'start', dir: 'asc' },
     note: 'Every charge that started in the window, oldest first.',
-    noteMore: `Energy added is measured at the pack; from the grid is measured on AC only (a fast charger’s grid side is not). Hover a row to see where its data came from. ${admin ? 'Click a cost to set or change it.' : 'An admin can set costs.'}`,
+    noteMore: `Energy added is measured at the pack; from the grid is measured on AC; a fast charger’s grid side is not, so a fast charge shows the kWh its Supercharger invoice billed (marked invoice) or the energy used its import kept (the car’s own inlet reading, marked imported). The CSV says which for each (energy_grid_source). Hover a row to see where its data came from. ${admin ? 'Click a cost to set or change it.' : 'An admin can set costs.'}`,
     rowTitle: srcTitle,
     rowHref: (c) => (c.flags?.provisional ? null : state.buildUrl('charge', { car: cid, charge: c.id })),
     columns: [
@@ -331,8 +331,10 @@ export async function mount(ctx) {
       { key: 'cost', label: 'Cost', num: true, sort: 'cost', cover: ['trip.charges.cost', 'trip.charges.link.cost'], csv: (c) => (c.cost ? `${c.cost.amount} ${c.cost.currency}` : ''), render: (c) => costCell(c, cid, admin) },
       { key: 'added', label: 'Added', num: true, sort: 'energy', cover: ['trip.charges.energy_added', 'trip.charges.range_added'], title: 'Energy into the pack, then the range as the car shows it (rated) that it added', csv: column('Energy added', 'energy_added_kwh', 'energy'),
         render: (c) => h('span', { class: 'cell-text cell-num' }, h('span', { class: 'main' }, format(c.energy_added_kwh, 'energy')), c.range_added_km != null ? h('span', { class: 'sub' }, `+${format(c.range_added_km, 'range')}`) : null) },
-      { key: 'grid', label: 'From grid', num: true, cover: 'trip.charges.energy_used', title: 'Energy drawn, losses included (AC only)', csv: column('Energy from grid', 'energy_grid_kwh', 'energy'),
-        render: (c) => (c.energy_grid_kwh != null ? format(c.energy_grid_kwh, 'energy') : h('span', { class: 'cell-text cell-num', title: c.kind === 'dc' ? 'A fast charger’s grid side is not measured.' : 'No meter reading for this charge.' },
+      { key: 'grid', label: 'From grid', num: true, cover: 'trip.charges.energy_used', title: 'Energy drawn, losses included (AC); on a fast charge, the kWh its Supercharger invoice billed or the energy used its import kept', csv: column('Energy from grid', 'energy_grid_kwh', 'energy'),
+        render: (c) => (c.energy_grid_source === 'invoice' ? h('span', { class: 'cell-text cell-num', title: 'Billed kWh, from the Supercharger invoice (a fast charger’s grid side is not measured)' }, h('span', { class: 'main' }, format(c.energy_grid_kwh, 'energy')), h('span', { class: 'sub' }, 'invoice'))
+          : c.energy_grid_source === 'imported' ? h('span', { class: 'cell-text cell-num', title: 'Energy used as its import kept it: the car’s own reading at the inlet, not the fast charger’s grid side' }, h('span', { class: 'main' }, format(c.energy_grid_kwh, 'energy')), h('span', { class: 'sub' }, 'imported'))
+          : c.energy_grid_kwh != null ? format(c.energy_grid_kwh, 'energy') : h('span', { class: 'cell-text cell-num', title: c.kind === 'dc' ? 'A fast charger’s grid side is not measured.' : 'No meter reading for this charge.' },
           h('span', { class: 'main faint' }, '—'), h('span', { class: 'sub' }, c.kind === 'dc' ? 'DC: not metered' : 'no reading'))) },
       { key: 'power', label: 'Avg power', num: true, cover: 'trip.charges.power_avg', title: 'While charging, waiting time left out; the peak in each value’s title', csv: column('Average power', 'power_avg_kw', 'power'),
         render: (c) => h('span', { class: 'nowrap', title: c.power_max_kw != null ? `Peak ${format(c.power_max_kw, 'power')}` : null }, format(c.power_avg_kw, 'power')) },

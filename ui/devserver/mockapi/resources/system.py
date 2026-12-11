@@ -368,11 +368,19 @@ def map_tile(req):
     return Response(200, _tile_png(z, x, y), "image/png", {"Cache-Control": "private, max-age=86400"})
 
 
+def geonames_download(req):
+    """The server's own download of the offline town list (`offline_data.download`): done a while ago here (the
+    made-up server has a car), in memory only on the real server."""
+    g = req.store.server_settings["geocode"]
+    return {"state": "done", "dataset": g["dataset"], "tries": 0, "last_error": None, "next_try_ms": None,
+            "last_used_ms": req.app.cfg.now_ms - 40 * DAY, "towns": 48_213}
+
+
 def geocode_status(req):
     g = req.store.server_settings["geocode"]
     return {"mode": g["mode"],
             "offline_data": {"present": True, "name": g["dataset"], "places": 48_213, "built_ms": req.app.cfg.now_ms
-                             - 40 * DAY},
+                             - 40 * DAY, "download": geonames_download(req)},
             "cache_size": 1_842, "rounding_m": g["rounding_m"],
             "online": {"enabled": g["mode"] == "online", "url": g.get("url"), "last_error": None, "retry_ms": None}}
 

@@ -141,6 +141,9 @@ class Mqtt(ServerCase):
         self.assertEqual(set(out), {"geocoding", "tiles", "geonames_download", "mqtt", "release_check", "tesla",
                                     "teslafi", "teslamate_mqtt", "teslamate_db", "wall_connector"})
         self.assertFalse(out["geocoding"]["enabled"])  # offline address lookup: nothing leaves
+        # the offline town list: downloaded by the server itself once a car exists
+        self.assertTrue(out["geonames_download"]["enabled"])
+        self.assertEqual(out["geonames_download"]["host"], "download.geonames.org")
         self.assertEqual(out["tiles"]["host"], "tile.openstreetmap.org")
         self.assertEqual(out["tiles"]["hosts"], ["tile.openstreetmap.org", "server.arcgisonline.com"])
         self.assertEqual({x["purpose"] for x in net["inbound"]}, {"web", "upload"})
