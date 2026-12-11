@@ -1,0 +1,1182 @@
+{
+  "about": "The Park gate on the reads the caller took (after any wake). bcs/drive: {read: ok, value} | {read: failed} | {read: not_taken}. gate: exempt (no read needed), pass_asleep (step 1), pass (step 2), or the refusal code. Remote start also needs BCS locked and nobody in the car (precondition). Media verbs never wake and are refused precondition while the car sleeps.",
+  "cases": [
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": true,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "not_taken"
+        },
+        "verb": "lock"
+      },
+      "name": "lock, car asleep",
+      "op": "park",
+      "out": {
+        "gate": "pass_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "P",
+            "speed": 0
+          }
+        },
+        "verb": "lock"
+      },
+      "name": "lock, awake, P",
+      "op": "park",
+      "out": {
+        "gate": "pass"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "D",
+            "speed": 0
+          }
+        },
+        "verb": "lock"
+      },
+      "name": "lock, awake, D",
+      "op": "park",
+      "out": {
+        "gate": "not_in_park"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "R",
+            "speed": 3
+          }
+        },
+        "verb": "lock"
+      },
+      "name": "lock, awake, R",
+      "op": "park",
+      "out": {
+        "gate": "not_in_park"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "N",
+            "speed": 0
+          }
+        },
+        "verb": "lock"
+      },
+      "name": "lock, awake, N",
+      "op": "park",
+      "out": {
+        "gate": "not_in_park"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "SNA",
+            "speed": 0
+          }
+        },
+        "verb": "lock"
+      },
+      "name": "lock, awake, SNA, speed 0, nobody in the car",
+      "op": "park",
+      "out": {
+        "gate": "pass"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "SNA",
+            "speed": null
+          }
+        },
+        "verb": "lock"
+      },
+      "name": "lock, awake, SNA, speed absent, nobody in the car",
+      "op": "park",
+      "out": {
+        "gate": "pass"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": true
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "SNA",
+            "speed": 0
+          }
+        },
+        "verb": "lock"
+      },
+      "name": "lock, awake, SNA, speed 0, someone in the car",
+      "op": "park",
+      "out": {
+        "gate": "gear_unknown"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": null
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "SNA",
+            "speed": 0
+          }
+        },
+        "verb": "lock"
+      },
+      "name": "lock, awake, SNA, speed 0, user_present unknown",
+      "op": "park",
+      "out": {
+        "gate": "gear_unknown"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "SNA",
+            "speed": 5
+          }
+        },
+        "verb": "lock"
+      },
+      "name": "lock, awake, SNA, speed 5",
+      "op": "park",
+      "out": {
+        "gate": "gear_unknown"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "SNA",
+            "speed": 0.4
+          }
+        },
+        "verb": "lock"
+      },
+      "name": "lock, awake, SNA, speed 0.4",
+      "op": "park",
+      "out": {
+        "gate": "gear_unknown"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "Invalid",
+            "speed": 0
+          }
+        },
+        "verb": "lock"
+      },
+      "name": "lock, awake, Invalid, speed 0",
+      "op": "park",
+      "out": {
+        "gate": "pass"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": null,
+            "speed": null
+          }
+        },
+        "verb": "lock"
+      },
+      "name": "lock, awake, shift_state absent, speed absent",
+      "op": "park",
+      "out": {
+        "gate": "pass"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "P",
+            "speed": 12
+          }
+        },
+        "verb": "lock"
+      },
+      "name": "lock, awake, P, speed 12 (P wins)",
+      "op": "park",
+      "out": {
+        "gate": "pass"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "failed"
+        },
+        "verb": "lock"
+      },
+      "name": "lock, awake, GVD read failed",
+      "op": "park",
+      "out": {
+        "gate": "gear_unknown"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "not_taken"
+        },
+        "verb": "lock"
+      },
+      "name": "lock, awake, GVD not read",
+      "op": "park",
+      "out": {
+        "gate": "gear_unknown"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "failed"
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "P",
+            "speed": 0
+          }
+        },
+        "verb": "lock"
+      },
+      "name": "lock, BCS read failed",
+      "op": "park",
+      "out": {
+        "gate": "gear_unknown"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "not_taken"
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "P",
+            "speed": 0
+          }
+        },
+        "verb": "lock"
+      },
+      "name": "lock, BCS not read",
+      "op": "park",
+      "out": {
+        "gate": "gear_unknown"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "P",
+            "speed": 0
+          }
+        },
+        "verb": "climate-on"
+      },
+      "name": "climate-on (wakes), awake, P",
+      "op": "park",
+      "out": {
+        "gate": "pass"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": true,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "failed"
+        },
+        "verb": "climate-on"
+      },
+      "name": "climate-on (wakes), still asleep after the wake, GVD failed",
+      "op": "park",
+      "out": {
+        "gate": "gear_unknown"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": true,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "P",
+            "speed": 0
+          }
+        },
+        "verb": "climate-on"
+      },
+      "name": "climate-on (wakes), BCS says asleep but GVD reads P",
+      "op": "park",
+      "out": {
+        "gate": "pass"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "D",
+            "speed": 30
+          }
+        },
+        "verb": "charge-port-open"
+      },
+      "name": "charge-port-open, awake, D",
+      "op": "park",
+      "out": {
+        "gate": "not_in_park"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": true,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "not_taken"
+        },
+        "verb": "unlock"
+      },
+      "name": "unlock, asleep",
+      "op": "park",
+      "out": {
+        "gate": "pass_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "D",
+            "speed": 50
+          }
+        },
+        "verb": "wake"
+      },
+      "name": "wake: exempt, in D",
+      "op": "park",
+      "out": {
+        "gate": "exempt"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "failed"
+        },
+        "drive": {
+          "read": "failed"
+        },
+        "verb": "ping"
+      },
+      "name": "ping: exempt",
+      "op": "park",
+      "out": {
+        "gate": "exempt"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "all": true
+        },
+        "bcs": {
+          "read": "not_taken"
+        },
+        "drive": {
+          "read": "not_taken"
+        },
+        "verb": "cancel"
+      },
+      "name": "cancel: exempt",
+      "op": "park",
+      "out": {
+        "gate": "exempt"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "from_n": 1
+        },
+        "bcs": {
+          "read": "not_taken"
+        },
+        "drive": {
+          "read": "not_taken"
+        },
+        "verb": "log-sync"
+      },
+      "name": "log-sync: exempt",
+      "op": "park",
+      "out": {
+        "gate": "exempt"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "new_kid": "03396219237f75a6",
+          "new_pub": "smk1:JUO5L_EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0"
+        },
+        "bcs": {
+          "read": "not_taken"
+        },
+        "drive": {
+          "read": "not_taken"
+        },
+        "verb": "rotate-key"
+      },
+      "name": "rotate-key: exempt",
+      "op": "park",
+      "out": {
+        "gate": "exempt"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "below_dc": -50,
+          "days": 127,
+          "end": 420,
+          "how": "battery",
+          "on": true,
+          "start": 240,
+          "stop_dc": 50
+        },
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "D",
+            "speed": 80
+          }
+        },
+        "verb": "warmup-set"
+      },
+      "name": "warmup-set while driving: exempt (Pi-only)",
+      "op": "park",
+      "out": {
+        "gate": "exempt"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "end": 60,
+          "how": "battery",
+          "start": 1380,
+          "type": "battery_heat"
+        },
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "D",
+            "speed": 80
+          }
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat while driving: exempt",
+      "op": "park",
+      "out": {
+        "gate": "exempt"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "end": 60,
+          "how": "battery",
+          "item": "bh-1a2b3c4d",
+          "start": 1380,
+          "type": "battery_heat"
+        },
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "D",
+            "speed": 80
+          }
+        },
+        "verb": "sched-edit"
+      },
+      "name": "sched-edit bh- while driving: exempt",
+      "op": "park",
+      "out": {
+        "gate": "exempt"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "item": "bh-1a2b3c4d"
+        },
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "D",
+            "speed": 80
+          }
+        },
+        "verb": "sched-delete"
+      },
+      "name": "sched-delete bh- while driving: exempt",
+      "op": "park",
+      "out": {
+        "gate": "exempt"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 62,
+          "enabled": true,
+          "end": 360,
+          "lat": 37774899,
+          "lon": -122419403,
+          "name": "Home",
+          "one_time": false,
+          "start": 120,
+          "type": "charge"
+        },
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "D",
+            "speed": 80
+          }
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add charge while driving: not_in_park",
+      "op": "park",
+      "out": {
+        "gate": "not_in_park"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "item": "ch-1765300000"
+        },
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "P",
+            "speed": 0
+          }
+        },
+        "verb": "sched-delete"
+      },
+      "name": "sched-delete ch- in P",
+      "op": "park",
+      "out": {
+        "gate": "pass"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "D",
+            "speed": 80
+          }
+        },
+        "verb": "warmup-test-start"
+      },
+      "name": "warmup-test-start while driving: not_in_park",
+      "op": "park",
+      "out": {
+        "gate": "not_in_park"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "P",
+            "speed": 0
+          }
+        },
+        "verb": "warmup-test-stop"
+      },
+      "name": "warmup-test-stop in P",
+      "op": "park",
+      "out": {
+        "gate": "pass"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "P",
+            "speed": 0
+          }
+        },
+        "verb": "remote-start"
+      },
+      "name": "remote-start, P, locked, nobody in the car",
+      "op": "park",
+      "out": {
+        "gate": "pass"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": true,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "not_taken"
+        },
+        "verb": "remote-start"
+      },
+      "name": "remote-start, asleep, locked",
+      "op": "park",
+      "out": {
+        "gate": "pass_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": false,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "P",
+            "speed": 0
+          }
+        },
+        "verb": "remote-start"
+      },
+      "name": "remote-start, P, unlocked",
+      "op": "park",
+      "out": {
+        "gate": "precondition"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": true
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "P",
+            "speed": 0
+          }
+        },
+        "verb": "remote-start"
+      },
+      "name": "remote-start, P, someone in the car",
+      "op": "park",
+      "out": {
+        "gate": "precondition"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": null,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "P",
+            "speed": 0
+          }
+        },
+        "verb": "remote-start"
+      },
+      "name": "remote-start, P, lock state unknown",
+      "op": "park",
+      "out": {
+        "gate": "precondition"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": false,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "D",
+            "speed": 0
+          }
+        },
+        "verb": "remote-start"
+      },
+      "name": "remote-start, D (gate first)",
+      "op": "park",
+      "out": {
+        "gate": "not_in_park"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": true,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "not_taken"
+        },
+        "verb": "media-next"
+      },
+      "name": "media-next, asleep",
+      "op": "park",
+      "out": {
+        "gate": "precondition"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "P",
+            "speed": 0
+          }
+        },
+        "verb": "media-next"
+      },
+      "name": "media-next, awake, P",
+      "op": "park",
+      "out": {
+        "gate": "pass"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "delta": 1
+        },
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": false,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "ok",
+          "value": {
+            "shift_state": "D",
+            "speed": 40
+          }
+        },
+        "verb": "volume"
+      },
+      "name": "volume, awake, D",
+      "op": "park",
+      "out": {
+        "gate": "not_in_park"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
+          "role": "driver"
+        },
+        "bcs": {
+          "read": "ok",
+          "value": {
+            "asleep": true,
+            "locked": true,
+            "user_present": false
+          }
+        },
+        "drive": {
+          "read": "not_taken"
+        },
+        "verb": "key-add"
+      },
+      "name": "key-add (VCSEC), asleep",
+      "op": "park",
+      "out": {
+        "gate": "pass_asleep"
+      }
+    }
+  ],
+  "contract": "docs/car-control.md v1 2026-12-10",
+  "file": "park.json",
+  "fixtures": {},
+  "sections": "E.2, S.7"
+}

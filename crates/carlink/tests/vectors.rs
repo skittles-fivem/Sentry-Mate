@@ -1,0 +1,3144 @@
+//! The normative test vectors of `docs/car-control.md` B.1a, in `crates/carlink/vectors/`.
+//!
+//! Each file is built here: every case's `in`, and its `out` computed by `common::run` (this crate). Where the
+//! spec states the answer, the case also carries a hand-written expectation that the computed `out` must meet, so
+//! a file can't be regenerated with a wrong answer in it.
+//!
+//! - `vectors_are_current`: the files equal what is built here, byte for byte.
+//! - `every_vector_passes`: every case in the files, run again from its `in` (what the Pi's test does).
+//! - `regenerate` (ignored, and a no-op unless `CARLINK_REGEN=1`): writes the files:
+//!   `CARLINK_REGEN=1 cargo test -p carlink -- --ignored regenerate`.
+#![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
+
+mod common;
+
+use carlink::enc::{self, b64url};
+use carlink::envelope::{self, Kind};
+use carlink::{keys, registry};
+use common::*;
+use ed25519_dalek::Signer;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+const CONTRACT: &str = "docs/car-control.md v1 2026-12-10";
+
+struct File {
+    name: &'static str,
+    sections: &'static str,
+    about: &'static str,
+    fixtures: Value,
+    cases: Vec<Value>,
+}
+
+impl File {
+    fn new(name: &'static str, sections: &'static str, about: &'static str) -> File {
+        File { name, sections, about, fixtures: json!({}), cases: Vec::new() }
+    }
+
+    /// One case. `expect`: keys the computed `out` must have with these values (`null`: no expectation).
+    fn case(&mut self, name: &str, op: &str, input: Value, expect: Value) {
+        assert!(!self.cases.iter().any(|c| c["name"] == name), "{}: case name {name} twice", self.name);
+        let out = run(op, &input);
+        if let Some(e) = expect.as_object() {
+            for (k, v) in e {
+                assert_eq!(&out[k], v, "{} / {name}: `{k}` (whole out: {out})", self.name);
+            }
+        }
+        self.cases.push(json!({"name": name, "op": op, "in": input, "out": out}));
+    }
+
+    fn text(&self) -> String {
+        let v = json!({"file": self.name, "contract": CONTRACT, "sections": self.sections, "about": self.about,
+                       "fixtures": self.fixtures, "cases": self.cases});
+        let mut t = serde_json::to_string_pretty(&v).unwrap();
+        t.push('\n');
+        t
+    }
+}
+
+fn ok() -> Value {
+    json!({"result": "ok"})
+}
+fn res(r: &str) -> Value {
+    json!({"result": r})
+}
+
+fn keys_fixture() -> Value {
+    json!({
+        "sm": {"seed": SM_SEED, "pub": enc::hex_lower(&pub_of("sm")), "kid": kid_of("sm")},
+        "pi": {"seed": PI_SEED, "pub": enc::hex_lower(&pub_of("pi")), "kid": kid_of("pi")},
+        "sm2": {"seed": SM2_SEED, "pub": enc::hex_lower(&pub_of("sm2")), "kid": kid_of("sm2")},
+        "vin": VIN, "vin_h": vin_h(), "car": "c1"
+    })
+}
+
+/// The 8 small-order Ed25519 points (canonical encodings).
+const SMALL_ORDER: [(&str, &str); 8] = [
+    ("identity (order 1)", "0100000000000000000000000000000000000000000000000000000000000000"),
+    ("order 2 (y = -1)", "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+    ("order 4 (y = 0, x positive)", "0000000000000000000000000000000000000000000000000000000000000000"),
+    ("order 4 (y = 0, x negative)", "0000000000000000000000000000000000000000000000000000000000000080"),
+    ("order 8 (a)", "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"),
+    ("order 8 (b)", "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"),
+    ("order 8 (c)", "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"),
+    ("order 8 (d)", "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa"),
+];
+
+/// p + k as a little-endian encoding with the sign bit `sign` (a non-canonical y when it decodes).
+fn p_plus(k: u8, sign: bool) -> [u8; 32] {
+    let mut b = [0xffu8; 32];
+    b[0] = 0xed + k; // p = 2^255 - 19: ed ff .. ff 7f
+    b[31] = if sign { 0xff } else { 0x7f };
+    b
+}
+
+fn fp_file() -> File {
+    let mut f = File::new(
+        "fp.json",
+        "B.1, B.1a",
+        "Key text (smk1:/spk1:), kid, fingerprint, and the refusals of a pasted key text. parse_key_text takes the \
+         text exactly (a UI trims surrounding whitespace before). A key both sides pin must be a canonical \
+         encoding of a point that is not of small order (check_public).",
+    );
+    f.fixtures = keys_fixture();
+    for (side, name) in [("sm", "sm"), ("pi", "pi"), ("sm", "sm2")] {
+        let seed = match name {
+            "sm" => SM_SEED,
+            "pi" => PI_SEED,
+            _ => SM2_SEED,
+        };
+        f.case(
+            &format!("{name} key text, kid and fingerprint"),
+            "key_text",
+            json!({"side": side, "seed": seed}),
+            Value::Null,
+        );
+    }
+    let sm_text = keys::key_text(keys::Side::Sm, &pub_of("sm"));
+    let pi_text = keys::key_text(keys::Side::Pi, &pub_of("pi"));
+    let fp = run("key_text", &json!({"side": "sm", "seed": SM_SEED}))["fingerprint"].as_str().unwrap().to_string();
+    assert_eq!(fp.len(), 39);
+    assert!(fp.split('-').count() == 8 && fp.split('-').all(|g| g.len() == 4));
+    f.case("an SM key where an SM key belongs", "parse_key_text", json!({"expect": "sm", "text": sm_text}), ok());
+    f.case("a Pi key where a Pi key belongs", "parse_key_text", json!({"expect": "pi", "text": pi_text}), ok());
+    f.case(
+        "an SM key pasted where the Pi key belongs",
+        "parse_key_text",
+        json!({"expect": "pi", "text": sm_text}),
+        json!({"result": "is_sm_key", "message": "This is a Sentry Mate key; paste the Pi key here"}),
+    );
+    f.case(
+        "a Pi key pasted where the SM key belongs",
+        "parse_key_text",
+        json!({"expect": "sm", "text": pi_text}),
+        res("is_pi_key"),
+    );
+    let body = &sm_text[5..];
+    f.case(
+        "an unknown prefix",
+        "parse_key_text",
+        json!({"expect": "sm", "text": format!("smk2:{body}")}),
+        res("bad_prefix"),
+    );
+    f.case(
+        "an upper-case prefix",
+        "parse_key_text",
+        json!({"expect": "sm", "text": format!("SMK1:{body}")}),
+        res("bad_prefix"),
+    );
+    f.case("no prefix", "parse_key_text", json!({"expect": "sm", "text": body}), res("bad_prefix"));
+    f.case(
+        "with = padding",
+        "parse_key_text",
+        json!({"expect": "sm", "text": format!("{sm_text}=")}),
+        res("bad_base64"),
+    );
+    f.case(
+        "with a trailing newline",
+        "parse_key_text",
+        json!({"expect": "sm", "text": format!("{sm_text}\n")}),
+        res("bad_base64"),
+    );
+    f.case(
+        "with a space inside",
+        "parse_key_text",
+        json!({"expect": "sm", "text": format!("smk1:{} {}", &body[..10], &body[10..])}),
+        res("bad_base64"),
+    );
+    f.case(
+        "standard base64 alphabet (+/)",
+        "parse_key_text",
+        json!({"expect": "sm", "text": "smk1:+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+/+"}),
+        res("bad_base64"),
+    );
+    f.case(
+        "31 bytes",
+        "parse_key_text",
+        json!({"expect": "sm", "text": format!("smk1:{}", b64url(&pub_of("sm")[..31]))}),
+        res("bad_length"),
+    );
+    let mut b33 = pub_of("sm").to_vec();
+    b33.push(0);
+    f.case(
+        "33 bytes",
+        "parse_key_text",
+        json!({"expect": "sm", "text": format!("smk1:{}", b64url(&b33))}),
+        res("bad_length"),
+    );
+    // the last character of 32 bytes carries 2 unused bits; set one
+    let mut chars: Vec<char> = body.chars().collect();
+    let last = chars.pop().unwrap();
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let idx = alphabet.find(last).unwrap();
+    let flipped = alphabet.chars().nth(idx ^ 1).unwrap();
+    let noncanon: String = chars.iter().collect::<String>() + &flipped.to_string();
+    f.case(
+        "non-zero trailing bits in the last character",
+        "parse_key_text",
+        json!({"expect": "sm", "text": format!("smk1:{noncanon}")}),
+        res("bad_base64"),
+    );
+    for (label, hex) in SMALL_ORDER {
+        let pk = enc::hex_decode(hex).unwrap();
+        f.case(&format!("weak key: {label}"), "check_public", json!({"pub": hex}), res("weak_key"));
+        f.case(
+            &format!("weak key as spk1 text: {label}"),
+            "parse_key_text",
+            json!({"expect": "pi", "text": format!("spk1:{}", b64url(&pk))}),
+            res("weak_key"),
+        );
+    }
+    // non-canonical encodings: y = p + k (k = 0..18) with either sign bit, and y = 1 / y = p - 1 with the sign bit
+    for k in 0..19u8 {
+        for sign in [false, true] {
+            let b = p_plus(k, sign);
+            let hex = enc::hex_lower(&b);
+            let out = run("check_public", &json!({"pub": hex}));
+            let r = out["result"].as_str().unwrap();
+            assert!(r == "non_canonical_key" || r == "not_a_point", "y = p + {k}: {r}");
+            f.case(
+                &format!("y = p + {k}{}", if sign { ", sign bit set" } else { "" }),
+                "check_public",
+                json!({"pub": hex}),
+                Value::Null,
+            );
+        }
+    }
+    let mut id_neg = enc::hex_decode(SMALL_ORDER[0].1).unwrap();
+    id_neg[31] |= 0x80;
+    f.case(
+        "identity with the sign bit set (x = 0; dalek decodes it, so non_canonical_key, see the README)",
+        "check_public",
+        json!({"pub": enc::hex_lower(&id_neg)}),
+        res("non_canonical_key"),
+    );
+    // a y that is not on the curve
+    let mut y = [0u8; 32];
+    let mut found = false;
+    for k in 2..64u8 {
+        y[0] = k;
+        if ed25519_dalek::VerifyingKey::from_bytes(&y).is_err() {
+            found = true;
+            break;
+        }
+    }
+    assert!(found);
+    f.case("not a point (no x for this y)", "check_public", json!({"pub": enc::hex_lower(&y)}), res("not_a_point"));
+    f.case("the SM test key", "check_public", json!({"pub": enc::hex_lower(&pub_of("sm"))}), ok());
+    f
+}
+
+fn hash_file() -> File {
+    let mut f = File::new(
+        "hash.json",
+        "B.1, B.1a",
+        "vin_h, actor and idem. hashed_hex / hmac_msg_hex are the exact bytes hashed (or HMAC'd), for debugging. \
+         vin_h takes the VIN trimmed of ASCII whitespace and upper-cased; anything but 17 ASCII letters and digits \
+         then is refused (bad_vin).",
+    );
+    f.fixtures = json!({"actor_secret": ACTOR_SECRET, "vin": VIN});
+    f.case("vin_h", "vin_h", json!({"vin": VIN}), json!({"vin_h": vin_h()}));
+    f.case(
+        "vin_h of a lower-case VIN with whitespace",
+        "vin_h",
+        json!({"vin": format!(" {}\n", VIN.to_lowercase())}),
+        json!({"vin_h": vin_h()}),
+    );
+    f.case("a 16-character VIN", "vin_h", json!({"vin": &VIN[..16]}), res("bad_vin"));
+    f.case("an 18-character VIN", "vin_h", json!({"vin": format!("{VIN}1")}), res("bad_vin"));
+    f.case("a VIN with punctuation", "vin_h", json!({"vin": format!("{}!", &VIN[..16])}), res("bad_vin"));
+    f.case(
+        "a VIN with an inner space",
+        "vin_h",
+        json!({"vin": format!("{} {}", &VIN[..8], &VIN[9..])}),
+        res("bad_vin"),
+    );
+    for a in [1u64, 42, 1000, u64::MAX] {
+        f.case(&format!("actor of account {a}"), "actor", json!({"secret": ACTOR_SECRET, "account": a}), Value::Null);
+    }
+    for (a, car, k) in [
+        (1u64, "c1", "k3VgV0bM9yq2T8wZ"),
+        (42, "c7", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        (42, "c7", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB"),
+        (7, "c1", &keys::scheduler_key(12, 1_765_390_000_000)),
+    ] {
+        f.case(
+            &format!("idem of account {a}, {car}, key {k}"),
+            "idem",
+            json!({"account": a, "car": car, "key": k}),
+            json!({"key_format_ok": true}),
+        );
+    }
+    f.case(
+        "an Idempotency-Key of 15 characters (refused by SM's HTTP check)",
+        "idem",
+        json!({"account": 1, "car": "c1", "key": "k3VgV0bM9yq2T8w"}),
+        json!({"key_format_ok": false}),
+    );
+    f.case(
+        "an Idempotency-Key with a dot",
+        "idem",
+        json!({"account": 1, "car": "c1", "key": "k3VgV0bM9yq2T8w.z"}),
+        json!({"key_format_ok": false}),
+    );
+    f
+}
+
+/// A valid status payload (D.7) for the vectors.
+fn status_payload(extra: &[(&str, Value)]) -> Value {
+    let mut v = json!({"v":1,"car":"c1","vin_h": vin_h(),"pi_kid": kid_of("pi"),"sm_kid": kid_of("sm"),
+        "conn":"AAECAwQFBgcICQoL","prev_conn":"DA0ODxAREhMUFRYX","n":88,"pi_ms":1765390000000u64,
+        "clock_synced":true,"control_on":true,"allow":["charging","comfort","security"],
+        "ble":"connected","rssi":-58,"session":{"vcsec":true,"infotainment":false},
+        "vehicle":{"asleep":true,"user_present":false,"gear":"P","gear_age_ms":42000,
+            "bcs":{"locked":true,"doors_open":0,"frunk_open":false,"trunk_open":false,"charge_port_open":false,"age_ms":4000}},
+        "busy":null,"last_seq":1043,"access_used_hour":0,"car_code_slots":2,"car_code_required":false,
+        "verbs":["wake","lock","set-charge-limit"],
+        "warmup":{"state":"heating","test":false,"how":"battery","pack_min_dc":-82,"pack_max_dc":-40,
+                  "in_window":true,"plugged_in":true,"since_ms":1765389000000u64,"age_ms":12000},
+        "sched_ver":412,"version":"1.4.0","log_n":5512});
+    for (k, x) in extra {
+        v[*k] = x.clone();
+    }
+    v
+}
+
+fn items() -> Vec<Value> {
+    vec![
+        json!({"id":"ch-1765300000","type":"charge","ver":410,"origin":"car","at_ms":1765380000000u64,
+               "name":"Home","days":62,"start":120,"end":360,"one_time":false,"enabled":true,"lat":37774899,"lon":-122419403}),
+        json!({"id":"ch-18446744073709551615","type":"charge","ver":411,"origin":"app","at_ms":1765381000000u64,
+               "days":1,"end":300,"one_time":true,"enabled":false,"lat":-33868800,"lon":151209300}),
+        json!({"id":"pc-1765300500","type":"precond","ver":398,"origin":"sm","at_ms":1765370000000u64,
+               "days":62,"precondition_time":450,"one_time":false,"enabled":true,"lat":37774899,"lon":-122419403}),
+        json!({"id":"ld","type":"legacy_departure","ver":12,"origin":"car","at_ms":1765000000000u64,
+               "enabled":false,"minutes":420,"precond":"off","off_peak":"off","off_peak_end":360}),
+        json!({"id":"bh-1a2b3c4d","type":"battery_heat","ver":405,"origin":"pi","at_ms":1765375000000u64,
+               "days":127,"start":1380,"end":60,"how":"battery","enabled":true,"name":"Night"}),
+        json!({"id":"wu","type":"warmup","ver":412,"origin":"pi","at_ms":1765389990000u64,
+               "on":true,"below_dc":-50,"stop_dc":50,"how":"battery","start":240,"end":420,"days":127}),
+    ]
+}
+
+fn sched_payload(extra: &[(&str, Value)]) -> Value {
+    let mut v = json!({"v":1,"car":"c1","vin_h": vin_h(),"pi_kid": kid_of("pi"),"n":231,"ver":412,"pi_ms":1765390000000u64,
+        "origin":"car","at_ms":1765389990000u64,"shared":true,"tz":"Europe/Amsterdam",
+        "car_read":{"state":"asleep","ok_ms":1765386400000u64},"items": items()});
+    for (k, x) in extra {
+        v[*k] = x.clone();
+    }
+    v
+}
+
+fn req_payload(extra: &[(&str, Value)]) -> Value {
+    let mut v = json!({"v":1,"car":"c1","vin_h": vin_h(),"id":"01JF3Q8V7Y5K2M9N4P6R8T0W2X","seq":1043,
+        "verb":"set-charge-limit","args":{"pct":80},"tier":0,"issued_ms":1765390000000u64,
+        "exec_deadline_ms":1765390040000u64,"actor": keys::actor(&seed(ACTOR_SECRET), 42),
+        "idem": keys::idem(42, "c1", "k3VgV0bM9yq2T8wZ")});
+    for (k, x) in extra {
+        if x.is_null() {
+            v.as_object_mut().unwrap().remove(*k);
+        } else {
+            v[*k] = x.clone();
+        }
+    }
+    v
+}
+
+fn res_payload() -> Value {
+    json!({"v":1,"car":"c1","id":"01JF3Q8V7Y5K2M9N4P6R8T0W2X","seq":1043,"status":"done","code":"ok","msg":"",
+        "at_ms":1765390003100u64,"took_ms":3100,"woke":false,"attempts":1,
+        "before":{"limit_pct":90},"after":{"limit_pct":80},"log_n":5512})
+}
+
+fn will_payload() -> Value {
+    json!({"v":1,"car":"c1","conn":"AAECAwQFBgcICQoL","online":false})
+}
+
+/// The log lines of log.json: entries 1..=5, each `prev` the hash of the one before.
+fn log_lines() -> Vec<String> {
+    let mut prev = carlink::log::GENESIS.to_string();
+    let mut lines = Vec::new();
+    let bodies = [
+        r#""kind":"pair","sm_kid":"KID""#.replace("KID", &kid_of("sm")),
+        r#""kind":"boot","version":"1.4.0""#.to_string(),
+        r#""kind":"cmd","id":"01JF3Q8V7Y5K2M9N4P6R8T0W2X","verb":"set-charge-limit","actor":"ACTOR","seq":1043,"status":"done","code":"ok","cc_slot":null"#
+            .replace("ACTOR", &keys::actor(&seed(ACTOR_SECRET), 42)),
+        r#""kind":"sched","ver":412,"origin":"pi","items_changed":["bh-1a2b3c4d"]"#.to_string(),
+        r#""kind":"relock","id":"01JF3Q8V7Y5K2M9N4P6R8T0W2Y""#.to_string(),
+    ];
+    for (n, body) in bodies.iter().enumerate() {
+        let line =
+            format!(r#"{{"n":{},"prev":"{prev}","at_ms":{},{body}}}"#, n + 1, 1_765_390_000_000u64 + n as u64 * 1000);
+        prev = carlink::log::entry_hash(line.as_bytes());
+        lines.push(line);
+    }
+    lines
+}
+
+fn log_payload() -> Value {
+    json!({"v":1,"car":"c1","first_n":1,"entries": log_lines().iter().map(|l| b64url(l.as_bytes())).collect::<Vec<_>>()})
+}
+
+fn text(v: &Value) -> String {
+    serde_json::to_string(v).unwrap()
+}
+
+fn encoding_file() -> File {
+    let mut f = File::new(
+        "encoding.json",
+        "B.1a, D.1, D.6, D.7, S.5",
+        "Canonical encodings: strict base64url, lowercase hex, upper-case ULIDs, car slugs, schedule item ids, car \
+         schedule ids above 2^53, the D.1 number and JSON rules (json: strict parse of a payload's bytes, given as \
+         text or hex), which fields may be negative (schema: a payload's schema check by type), the result and status \
+         schema edges, and res_kept: for a result that passed schema, the sched SM keeps (null: dropped) and \
+         before/after after the D.6 filter, given the verb of the command it answers.",
+    );
+    f.fixtures = keys_fixture();
+    for (name, t, e) in [
+        ("empty", "", "ok"),
+        ("one byte", "_w", "ok"),
+        ("two bytes", "__8", "ok"),
+        ("three bytes", "____", "ok"),
+        ("padding", "_w==", "bad_base64"),
+        ("one = of padding", "__8=", "bad_base64"),
+        ("a space", "__ 8", "bad_base64"),
+        ("a newline", "____\n", "bad_base64"),
+        ("standard alphabet +", "+w", "bad_base64"),
+        ("standard alphabet /", "/w", "bad_base64"),
+        ("a character outside base64", "_*", "bad_base64"),
+        ("non-zero trailing bits (one byte, last char x)", "_x", "bad_base64"),
+        ("non-zero trailing bits (two bytes, last char 9)", "__9", "bad_base64"),
+        ("an impossible length (1 mod 4)", "_____", "bad_base64"),
+    ] {
+        f.case(&format!("b64url: {name}"), "b64url_decode", json!({"text": t}), res(e));
+    }
+    f.case(
+        "b64url: encode 12 bytes (a conn)",
+        "b64url_encode",
+        json!({"hex": "000102030405060708090a0b"}),
+        json!({"text": "AAECAwQFBgcICQoL"}),
+    );
+    f.case("b64url: encode ff fb", "b64url_encode", json!({"hex": "fffb"}), json!({"text": "__s"}));
+    f.case("hex: lower case", "hex_decode", json!({"text": "00ff9a"}), ok());
+    f.case("hex: upper case refused", "hex_decode", json!({"text": "00FF9A"}), res("bad_hex"));
+    f.case("hex: odd length", "hex_decode", json!({"text": "0ff"}), res("bad_hex"));
+    for (name, t, e) in [
+        ("upper case", "01JF3Q8V7Y5K2M9N4P6R8T0W2X", "ok"),
+        ("lower case", "01jf3q8v7y5k2m9n4p6r8t0w2x", "bad_ulid"),
+        ("one lower-case letter", "01JF3Q8V7Y5K2M9N4P6R8T0W2x", "bad_ulid"),
+        ("25 characters", "01JF3Q8V7Y5K2M9N4P6R8T0W2", "bad_ulid"),
+        ("27 characters", "01JF3Q8V7Y5K2M9N4P6R8T0W2XA", "bad_ulid"),
+        ("letter I", "01JF3Q8V7Y5K2M9N4P6R8T0W2I", "bad_ulid"),
+        ("letter L", "01JF3Q8V7Y5K2M9N4P6R8T0W2L", "bad_ulid"),
+        ("letter O", "01JF3Q8V7Y5K2M9N4P6R8T0W2O", "bad_ulid"),
+        ("letter U", "01JF3Q8V7Y5K2M9N4P6R8T0W2U", "bad_ulid"),
+        ("first character above 7 (still the D.5 regex)", "8ZZZZZZZZZZZZZZZZZZZZZZZZZ", "ok"),
+    ] {
+        f.case(&format!("ulid: {name}"), "ulid", json!({"text": t}), res(e));
+    }
+    for (t, e) in [
+        ("c1", "ok"),
+        ("c9999999999", "ok"),
+        ("c10000000000", "bad_slug"),
+        ("c0", "bad_slug"),
+        ("c01", "bad_slug"),
+        ("C1", "bad_slug"),
+        ("c", "bad_slug"),
+        ("c1/", "bad_slug"),
+        ("c+", "bad_slug"),
+        ("c#", "bad_slug"),
+        ("c-1", "bad_slug"),
+    ] {
+        f.case(&format!("car slug {t:?}"), "car_slug", json!({"text": t}), res(e));
+    }
+    f.case("car slug of id 1", "car_slug_of_id", json!({"id": 1}), json!({"text": "c1"}));
+    f.case("car slug of id 1234567", "car_slug_of_id", json!({"id": 1234567}), json!({"text": "c1234567"}));
+    f.case("car slug of id 0", "car_slug_of_id", json!({"id": 0}), res("bad_id"));
+    for (t, e) in [
+        ("ch-1765300000", "ok"),
+        ("pc-1765300500", "ok"),
+        ("ch-18446744073709551615", "ok"),
+        ("ch-18446744073709551616", "bad_item_id"),
+        ("ch-9007199254740993", "ok"),
+        ("ch-0", "bad_item_id"),
+        ("ch-01", "bad_item_id"),
+        ("ch-", "bad_item_id"),
+        ("pc-1a", "bad_item_id"),
+        ("lc", "ok"),
+        ("ld", "ok"),
+        ("wu", "ok"),
+        ("LC", "bad_item_id"),
+        ("bh-1a2b3c4d", "ok"),
+        ("bh-1A2B3C4D", "bad_item_id"),
+        ("bh-1a2b3c4", "bad_item_id"),
+        ("bh-1a2b3c4d5", "bad_item_id"),
+        ("cc-1a2b3c4d", "bad_item_id"),
+        ("xx-1", "bad_item_id"),
+    ] {
+        f.case(&format!("item id {t:?}"), "item_id", json!({"text": t}), res(e));
+    }
+    for (t, z, e) in [
+        ("0", true, "ok"),
+        ("0", false, "bad_sched_id"),
+        ("1", false, "ok"),
+        ("9007199254740992", false, "ok"),
+        ("9007199254740993", false, "ok"),
+        ("18446744073709551615", false, "ok"),
+        ("18446744073709551616", false, "bad_sched_id"),
+        ("99999999999999999999", false, "bad_sched_id"),
+        ("123456789012345678901", false, "bad_sched_id"),
+        ("01", true, "bad_sched_id"),
+        ("00", true, "bad_sched_id"),
+        ("-1", true, "bad_sched_id"),
+        ("+1", true, "bad_sched_id"),
+        (" 1", true, "bad_sched_id"),
+        ("", true, "bad_sched_id"),
+    ] {
+        f.case(&format!("sched_id {t:?} (zero_ok {z})"), "sched_id", json!({"text": t, "zero_ok": z}), res(e));
+    }
+    f.case(
+        "sched_id 2^53 + 1 stays exact",
+        "sched_id",
+        json!({"text": "9007199254740993", "zero_ok": false}),
+        json!({"value": "9007199254740993", "above_2_53": true}),
+    );
+    let refused = |c: &str| json!({"result": "refused", "code": c});
+    for (name, t, e) in [
+        ("an integer", r#"{"pct":80}"#, ok()),
+        ("80.0", r#"{"pct":80.0}"#, refused("bad_number")),
+        ("8e1", r#"{"pct":8e1}"#, refused("bad_number")),
+        ("8E1", r#"{"pct":8E1}"#, refused("bad_number")),
+        ("1e2 in an array", r#"{"a":[1e2]}"#, refused("bad_number")),
+        ("080", r#"{"pct":080}"#, refused("bad_number")),
+        ("00", r#"{"pct":00}"#, refused("bad_number")),
+        ("-0", r#"{"delta":-0}"#, refused("bad_number")),
+        ("-0.0", r#"{"delta":-0.0}"#, refused("bad_number")),
+        ("0", r#"{"pct":0}"#, ok()),
+        ("-1", r#"{"delta":-1}"#, ok()),
+        ("2^53-1", r#"{"n":9007199254740991}"#, ok()),
+        ("-(2^53-1)", r#"{"n":-9007199254740991}"#, ok()),
+        ("2^53", r#"{"n":9007199254740992}"#, refused("number_out_of_range")),
+        ("-(2^53)", r#"{"n":-9007199254740992}"#, refused("number_out_of_range")),
+        ("20 digits", r#"{"n":12345678901234567890}"#, refused("number_out_of_range")),
+        ("+1", r#"{"n":+1}"#, refused("bad_json")),
+        ("a bare minus", r#"{"n":-}"#, refused("bad_json")),
+        ("NaN", r#"{"n":NaN}"#, refused("bad_json")),
+        ("Infinity", r#"{"n":Infinity}"#, refused("bad_json")),
+        ("a duplicate key", r#"{"a":1,"a":1}"#, refused("duplicate_key")),
+        ("a duplicate key in a nested object", r#"{"args":{"pct":80,"pct":90}}"#, refused("duplicate_key")),
+        ("a duplicate key in an object in an array", r#"{"items":[{"id":"wu","id":"wu"}]}"#, refused("duplicate_key")),
+        ("a duplicate key spelled with an escape", r#"{"car":"c1","\u0063ar":"c2"}"#, refused("duplicate_key")),
+        (
+            "two car keys (status car + vehicle as car)",
+            r#"{"v":1,"car":"c1","car":{"asleep":true}}"#,
+            refused("duplicate_key"),
+        ),
+        ("the same key in two objects", r#"{"a":{"k":1},"b":{"k":1}}"#, ok()),
+        ("a lone high surrogate", r#"{"msg":"\ud800"}"#, refused("lone_surrogate")),
+        ("a lone low surrogate", r#"{"msg":"\udc00"}"#, refused("lone_surrogate")),
+        ("a high surrogate then a non-surrogate escape", r#"{"msg":"\ud800\u0041"}"#, refused("lone_surrogate")),
+        ("a surrogate pair in the wrong order", r#"{"msg":"\ude00\ud83d"}"#, refused("lone_surrogate")),
+        ("a surrogate pair", r#"{"msg":"\ud83d\ude00"}"#, ok()),
+        ("an array at the top", r#"[1]"#, refused("not_object")),
+        ("a string at the top", r#""x""#, refused("not_object")),
+        ("a trailing comma", r#"{"a":1,}"#, refused("bad_json")),
+        ("text after the object", r#"{"a":1}x"#, refused("bad_json")),
+        ("whitespace around", " \t\r\n{ \"a\" : 1 } \n", ok()),
+        ("a raw control character in a string", "{\"msg\":\"a\u{1}b\"}", refused("bad_json")),
+        ("a raw tab in a string", "{\"msg\":\"a\tb\"}", refused("bad_json")),
+        ("a single-quoted string", r#"{'a':1}"#, refused("bad_json")),
+        ("an unknown escape", r#"{"msg":"\q"}"#, refused("bad_json")),
+        ("a non-ASCII key and value", r#"{"name":"Zuhause Süd"}"#, ok()),
+        ("U+FEFF inside a string (not a BOM)", "{\"msg\":\"\u{feff}x\"}", ok()),
+    ] {
+        f.case(&format!("json: {name}"), "json", json!({"text": t}), e);
+    }
+    f.case("json: a UTF-8 BOM", "json", json!({"hex": "efbbbf7b2261223a317d"}), refused("bom"));
+    f.case("json: invalid UTF-8", "json", json!({"hex": "7b226d7367223a22ff227d"}), refused("bad_utf8"));
+    f.case("json: an overlong UTF-8 encoding", "json", json!({"hex": "7b226d7367223a22c0af227d"}), refused("bad_utf8"));
+    f.case(
+        "json: a UTF-8 encoded surrogate",
+        "json",
+        json!({"hex": "7b226d7367223a22eda080227d"}),
+        refused("bad_utf8"),
+    );
+    // depth = the top object plus the nested arrays; serde_json's default recursion limit refuses 128 levels, and
+    // the generator checks that it agrees on every edge
+    let nest = |levels: usize| format!("{{\"a\":{}1{}}}", "[".repeat(levels - 1), "]".repeat(levels - 1));
+    for (levels, accepted) in [(127, true), (128, false), (129, false)] {
+        let t = nest(levels);
+        assert_eq!(serde_json::from_str::<Value>(&t).is_ok(), accepted, "serde_json disagrees at depth {levels}");
+        let (name, want) = if accepted {
+            (format!("json: nesting of {levels}"), ok())
+        } else {
+            (format!("json: nesting of {levels} (too deep)"), refused("too_deep"))
+        };
+        f.case(&name, "json", json!({"text": t}), want);
+    }
+    // which fields may be negative (D.1)
+    let schema = |t: &str, p: &Value| json!({"t": t, "payload": text(p)});
+    let rf = |field: &str| json!({"result": "refused", "field": field});
+    f.case("negative: status rssi -58", "schema", schema("status", &status_payload(&[])), ok());
+    f.case("negative: status warmup pack temperatures", "schema", schema("status", &status_payload(&[])), ok());
+    f.case(
+        "negative: status last_seq -1 refused",
+        "schema",
+        schema("status", &status_payload(&[("last_seq", json!(-1))])),
+        rf("last_seq"),
+    );
+    f.case("negative: status n -1 refused", "schema", schema("status", &status_payload(&[("n", json!(-1))])), rf("n"));
+    f.case(
+        "negative: status pi_ms -1 refused",
+        "schema",
+        schema("status", &status_payload(&[("pi_ms", json!(-1))])),
+        rf("pi_ms"),
+    );
+    f.case("negative: sched lat/lon and warm-up temperatures", "schema", schema("sched", &sched_payload(&[])), ok());
+    f.case(
+        "negative: sched ver -1 refused",
+        "schema",
+        schema("sched", &sched_payload(&[("ver", json!(-1))])),
+        rf("ver"),
+    );
+    f.case(
+        "negative: res took_ms -1 refused",
+        "schema",
+        schema("res", &{
+            let mut r = res_payload();
+            r["took_ms"] = json!(-1);
+            r
+        }),
+        rf("took_ms"),
+    );
+    f.case(
+        "negative: res before value -3 (the result passes; the value is dropped by the D.6 filter)",
+        "res_kept",
+        json!({"verb": "set-charge-limit", "payload": text(&{
+            let mut r = res_payload();
+            r["before"] = json!({"limit_pct": -3});
+            r
+        })}),
+        json!({"result": "ok", "before": {}, "after": {"limit_pct": 80}}),
+    );
+    f.case("negative: req seq -1 refused", "schema", schema("req", &req_payload(&[("seq", json!(-1))])), rf("seq"));
+    f.case("negative: req tier -1 refused", "schema", schema("req", &req_payload(&[("tier", json!(-1))])), rf("tier"));
+    f.case(
+        "negative: req issued_ms -1 refused",
+        "schema",
+        schema("req", &req_payload(&[("issued_ms", json!(-1))])),
+        rf("issued_ms"),
+    );
+    f.case(
+        "unknown top-level keys are ignored (status)",
+        "schema",
+        schema("status", &status_payload(&[("future_key", json!({"x":1}))])),
+        ok(),
+    );
+    f.case(
+        "unknown top-level keys are ignored (req)",
+        "schema",
+        schema("req", &req_payload(&[("future_key", json!(1))])),
+        ok(),
+    );
+    f.case(
+        "null equals absent: status prev_conn null",
+        "schema",
+        schema("status", &status_payload(&[("prev_conn", Value::Null)])),
+        ok(),
+    );
+    res_and_status_cases(&mut f);
+    f
+}
+
+/// D.6 result and D.7 status schema edges, and what SM keeps of a result (`res_kept`).
+fn res_and_status_cases(f: &mut File) {
+    let schema = |t: &str, p: &Value| json!({"t": t, "payload": text(p)});
+    let rf = |field: &str, why: &str| json!({"result": "refused", "field": field, "why": why});
+    let res = |set: &[(&str, Value)], drop: &[&str]| {
+        let mut r = res_payload();
+        for (k, x) in set {
+            r[*k] = x.clone();
+        }
+        for k in drop {
+            r.as_object_mut().unwrap().remove(*k);
+        }
+        r
+    };
+    let accepted = json!({"v":1,"car":"c1","id":"01JF3Q8V7Y5K2M9N4P6R8T0W2X","seq":1043,"status":"accepted",
+        "code":"ok","at_ms":1765390000100u64});
+    let with = |base: &Value, k: &str, x: Value| {
+        let mut r = base.clone();
+        r[k] = x;
+        r
+    };
+    f.case("res: accepted", "schema", schema("res", &accepted), ok());
+    for k in ["took_ms", "log_n"] {
+        f.case(
+            &format!("res: accepted with the final-only key {k}"),
+            "schema",
+            schema("res", &with(&accepted, k, json!(1))),
+            rf(k, "not_on_accepted"),
+        );
+    }
+    f.case(
+        "res: accepted with before",
+        "schema",
+        schema("res", &with(&accepted, "before", json!({}))),
+        rf("before", "not_on_accepted"),
+    );
+    f.case(
+        "res: final without log_n",
+        "schema",
+        schema("res", &res(&[], &["log_n"])),
+        rf("log_n", "missing_or_not_a_non_negative_integer"),
+    );
+    f.case(
+        "res: final with log_n 0",
+        "schema",
+        schema("res", &res(&[("log_n", json!(0))], &[])),
+        rf("log_n", "out_of_range"),
+    );
+    f.case(
+        "res: final without after",
+        "schema",
+        schema("res", &res(&[], &["after"])),
+        rf("after", "missing_or_not_an_object"),
+    );
+    // sched on results (D.6): checked and kept only on done / refused changed_on_pi of an S verb, else ignored
+    let sched = json!({"ver": 413, "item": "bh-1a2b3c4d"});
+    let s_done = res(&[("sched", sched.clone()), ("before", json!({})), ("after", json!({}))], &[]);
+    let rk = |name: &str, f: &mut File, verb: &str, p: &Value, e: Value| {
+        f.case(&format!("res_kept: {name}"), "res_kept", json!({"verb": verb, "payload": text(p)}), e);
+    };
+    rk(
+        "sched on done of sched-edit is kept",
+        f,
+        "sched-edit",
+        &s_done,
+        json!({"result": "ok", "sched": sched, "before": {}, "after": {}}),
+    );
+    rk(
+        "sched on done of a non-S verb is dropped",
+        f,
+        "set-charge-limit",
+        &s_done,
+        json!({"result": "ok", "sched": null}),
+    );
+    rk(
+        "sched on done of warmup-test-start is dropped (only the four D.6 verbs)",
+        f,
+        "warmup-test-start",
+        &s_done,
+        json!({"result": "ok", "sched": null}),
+    );
+    let conflict = with(&with(&s_done, "status", json!("refused")), "code", json!("changed_on_pi"));
+    rk(
+        "sched on refused changed_on_pi of sched-delete is kept",
+        f,
+        "sched-delete",
+        &conflict,
+        json!({"result": "ok", "sched": sched}),
+    );
+    let failed = with(&with(&s_done, "status", json!("failed")), "code", json!("timeout"));
+    rk("sched on failed is dropped", f, "sched-edit", &failed, json!({"result": "ok", "sched": null}));
+    let bad_failed = with(&failed, "sched", json!({"ver": 0, "item": "nope"}));
+    rk(
+        "a malformed sched on failed is ignored, not a refusal",
+        f,
+        "sched-edit",
+        &bad_failed,
+        json!({"result": "ok", "sched": null}),
+    );
+    rk(
+        "sched on accepted is ignored, not a refusal",
+        f,
+        "sched-edit",
+        &with(&accepted, "sched", sched.clone()),
+        json!({"result": "ok", "sched": null}),
+    );
+    f.case(
+        "res: sched ver 0 on done refused (S.2: ver >= 1)",
+        "schema",
+        schema("res", &with(&s_done, "sched", json!({"ver": 0, "item": "bh-1a2b3c4d"}))),
+        rf("sched.ver", "out_of_range"),
+    );
+    f.case(
+        "res: sched read_back false on a car-item done",
+        "schema",
+        schema("res", &with(&s_done, "sched", json!({"ver": 412, "item": "ch-1765300000", "read_back": false}))),
+        ok(),
+    );
+    f.case(
+        "res: sched read_back true refused",
+        "schema",
+        schema("res", &with(&s_done, "sched", json!({"ver": 412, "item": "ch-1765300000", "read_back": true}))),
+        rf("sched.read_back", "only_false"),
+    );
+    f.case(
+        "res: sched read_back on changed_on_pi refused",
+        "schema",
+        schema("res", &with(&conflict, "sched", json!({"ver": 412, "item": "ch-1765300000", "read_back": false}))),
+        rf("sched.read_back", "only_on_done"),
+    );
+    rk(
+        "before/after keys outside the verb's whitelist are dropped",
+        f,
+        "set-charge-limit",
+        &res(&[("before", json!({"limit_pct": 90, "locked": true})), ("after", json!({"limit_pct": "x-y"}))], &[]),
+        json!({"result": "ok", "before": {"limit_pct": 90}, "after": {}}),
+    );
+    rk(
+        "a before/after null is kept (the Pi could not read it)",
+        f,
+        "set-charge-limit",
+        &res(&[("after", json!({"limit_pct": null}))], &[]),
+        json!({"result": "ok", "before": {"limit_pct": 90}, "after": {"limit_pct": null}}),
+    );
+    // status (D.7, S.5)
+    let st = |k: &str, x: Value| status_payload(&[(k, x)]);
+    f.case(
+        "status: allow with internal refused (only the I.7 group names)",
+        "schema",
+        schema("status", &st("allow", json!(["comfort", "internal"]))),
+        rf("allow", "unknown_group"),
+    );
+    for g in ["basic", "system"] {
+        f.case(
+            &format!("status: allow with {g} refused (not a Pi switch)"),
+            "schema",
+            schema("status", &st("allow", json!([g]))),
+            rf("allow", "unknown_group"),
+        );
+    }
+    f.case(
+        "status: allow with every switchable group",
+        "schema",
+        schema(
+            "status",
+            &st(
+                "allow",
+                json!([
+                    "security",
+                    "access",
+                    "charging",
+                    "comfort",
+                    "schedules",
+                    "alerts",
+                    "media",
+                    "software",
+                    "admin"
+                ]),
+            ),
+        ),
+        ok(),
+    );
+    let wu = |state: &str, how: Option<&str>| {
+        let mut w = status_payload(&[])["warmup"].clone();
+        w["state"] = json!(state);
+        match how {
+            Some(h) => w["how"] = json!(h),
+            None => {
+                w.as_object_mut().unwrap().remove("how");
+            }
+        }
+        st("warmup", w)
+    };
+    f.case("status: warmup waiting without how", "schema", schema("status", &wu("waiting", None)), ok());
+    f.case(
+        "status: warmup waiting with how refused (S.5: only while heating)",
+        "schema",
+        schema("status", &wu("waiting", Some("battery"))),
+        rf("warmup.how", "only_while_heating"),
+    );
+    f.case(
+        "status: warmup off with how refused",
+        "schema",
+        schema("status", &wu("off", Some("climate"))),
+        rf("warmup.how", "only_while_heating"),
+    );
+    f.case(
+        "status: warmup heating without how refused",
+        "schema",
+        schema("status", &wu("heating", None)),
+        rf("warmup.how", "missing_while_heating"),
+    );
+    f.case(
+        "status: warmup heating with how heat refused",
+        "schema",
+        schema("status", &wu("heating", Some("heat"))),
+        rf("warmup.how", "not_in_list"),
+    );
+}
+
+/// The P-256 point of a fixed made-up scalar, base64url uncompressed (for `key-add`).
+fn p256_pub(scalar: u8) -> (String, String) {
+    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    let sk = p256::SecretKey::from_slice(&[scalar; 32]).unwrap();
+    let pt = sk.public_key().to_encoded_point(false);
+    let cpt = sk.public_key().to_encoded_point(true);
+    (b64url(pt.as_bytes()), b64url(cpt.as_bytes()))
+}
+
+fn envelope_file() -> File {
+    let mut f = File::new(
+        "envelope.json",
+        "D.1, D.2, D.6 to D.9, I.3, G.6",
+        "seal: the signed message bytes (tag, 0x00, payload) and the signature (Ed25519, deterministic) for a \
+         payload; envelope is how this crate writes the outer object (any key order and whitespace is accepted). \
+         open: what a receiver does with an MQTT payload that arrived on the topic of type t, with the pinned key \
+         of `pinned` (or pinned_pub/pinned_kid): drop codes, checked in this order: too_large, bad_outer (detail: \
+         json, keys, v, type), wrong_type, wrong_kid, bad_outer (detail: p, sig, sig_length), bad_signature, \
+         bad_payload (detail: the json code), \
+         bad_version. legacy_verify_accepts (only on the crafted Ed25519 cases) says what a non-strict verify \
+         would have answered: informative, it is why verify_strict is the rule.",
+    );
+    f.fixtures = keys_fixture();
+    let payloads = [
+        ("req", "sm", text(&req_payload(&[]))),
+        ("res", "pi", text(&res_payload())),
+        ("status", "pi", text(&status_payload(&[]))),
+        ("log", "pi", text(&log_payload())),
+        ("sched", "pi", text(&sched_payload(&[]))),
+        ("will", "pi", text(&will_payload())),
+    ];
+    for (t, signer, p) in &payloads {
+        f.case(&format!("schema of the {t} payload"), "schema", json!({"t": t, "payload": p}), ok());
+        f.case(&format!("seal {t}"), "seal", json!({"signer": signer, "t": t, "payload": {"text": p}}), Value::Null);
+        let env = run("seal", &json!({"signer": signer, "t": t, "payload": {"text": p}}))["envelope"].clone();
+        f.case(
+            &format!("open {t}"),
+            "open",
+            json!({"t": t, "pinned": signer, "envelope": {"text": env}}),
+            json!({"result": "ok", "payload": p}),
+        );
+    }
+    let sm = key("sm");
+    let pi = key("pi");
+    let res_p = text(&res_payload()).into_bytes();
+    let res_env = envelope::seal(Kind::Res, &pi, &res_p);
+    let o = envelope::read_outer(&res_env).ok().unwrap();
+    let drop = |code: &str| json!({"result": "drop", "code": code});
+    let dropd = |code: &str, d: &str| json!({"result": "drop", "code": code, "detail": d});
+    let env_text = |b: &[u8]| json!({"text": String::from_utf8(b.to_vec()).unwrap()});
+    // the type is bound to the signature
+    let retag = envelope::outer("status", &o.kid, &o.p, &o.sig);
+    f.case(
+        "res bytes and signature presented as a status (t changed)",
+        "open",
+        json!({"t": "status", "pinned": "pi", "envelope": env_text(&retag)}),
+        drop("bad_signature"),
+    );
+    f.case(
+        "a res on the status topic",
+        "open",
+        json!({"t": "status", "pinned": "pi", "envelope": env_text(&res_env)}),
+        drop("wrong_type"),
+    );
+    let unknown_t = envelope::outer("pair", &o.kid, &o.p, &o.sig);
+    f.case(
+        "an unknown t",
+        "open",
+        json!({"t": "res", "pinned": "pi", "envelope": env_text(&unknown_t)}),
+        drop("wrong_type"),
+    );
+    f.case(
+        "a res verified with the SM key (wrong kid)",
+        "open",
+        json!({"t": "res", "pinned": "sm", "envelope": env_text(&res_env)}),
+        drop("wrong_kid"),
+    );
+    let forged_kid =
+        envelope::outer("res", &kid_of("pi"), &b64url(&res_p), &b64url(&envelope::sign(Kind::Res, &sm, &res_p)));
+    f.case(
+        "signed by another key under the pinned kid",
+        "open",
+        json!({"t": "res", "pinned": "pi", "envelope": env_text(&forged_kid)}),
+        drop("bad_signature"),
+    );
+    // outer object
+    let (k, p, sg) = (&o.kid, &o.p, &o.sig);
+    let outer_cases: Vec<(&str, String, Value)> = vec![
+        (
+            "keys in another order with whitespace",
+            format!("{{ \"sig\" : \"{sg}\",\n \"p\":\"{p}\", \"kid\":\"{k}\", \"t\":\"res\", \"v\":1 }}"),
+            ok(),
+        ),
+        (
+            "an extra outer key",
+            format!(r#"{{"v":1,"t":"res","kid":"{k}","p":"{p}","sig":"{sg}","x":1}}"#),
+            dropd("bad_outer", "keys"),
+        ),
+        (
+            "a missing outer key (sig)",
+            format!(r#"{{"v":1,"t":"res","kid":"{k}","p":"{p}"}}"#),
+            dropd("bad_outer", "keys"),
+        ),
+        (
+            "a missing outer key (v)",
+            format!(r#"{{"t":"res","kid":"{k}","p":"{p}","sig":"{sg}"}}"#),
+            dropd("bad_outer", "keys"),
+        ),
+        (
+            "a duplicate outer key",
+            format!(r#"{{"v":1,"t":"res","t":"res","kid":"{k}","p":"{p}","sig":"{sg}"}}"#),
+            dropd("bad_outer", "json"),
+        ),
+        (
+            "a duplicate outer key replacing a missing one",
+            format!(r#"{{"v":1,"t":"res","kid":"{k}","p":"{p}","p":"{p}"}}"#),
+            dropd("bad_outer", "json"),
+        ),
+        ("v 2", format!(r#"{{"v":2,"t":"res","kid":"{k}","p":"{p}","sig":"{sg}"}}"#), dropd("bad_outer", "v")),
+        (
+            "v as a string",
+            format!(r#"{{"v":"1","t":"res","kid":"{k}","p":"{p}","sig":"{sg}"}}"#),
+            dropd("bad_outer", "v"),
+        ),
+        ("v 1.0", format!(r#"{{"v":1.0,"t":"res","kid":"{k}","p":"{p}","sig":"{sg}"}}"#), dropd("bad_outer", "json")),
+        ("t as a number", format!(r#"{{"v":1,"t":1,"kid":"{k}","p":"{p}","sig":"{sg}"}}"#), dropd("bad_outer", "type")),
+        ("sig null", format!(r#"{{"v":1,"t":"res","kid":"{k}","p":"{p}","sig":null}}"#), dropd("bad_outer", "type")),
+        (
+            "p with = padding",
+            format!(r#"{{"v":1,"t":"res","kid":"{k}","p":"{p}=","sig":"{sg}"}}"#),
+            dropd("bad_outer", "p"),
+        ),
+        (
+            "p with a standard-alphabet character (+)",
+            format!(r#"{{"v":1,"t":"res","kid":"{k}","p":"+{}","sig":"{sg}"}}"#, &p[1..]),
+            dropd("bad_outer", "p"),
+        ),
+        (
+            "sig with whitespace",
+            format!(r#"{{"v":1,"t":"res","kid":"{k}","p":"{p}","sig":"{} {}"}}"#, &sg[..40], &sg[40..]),
+            dropd("bad_outer", "sig"),
+        ),
+        (
+            "sig of 63 bytes",
+            format!(
+                r#"{{"v":1,"t":"res","kid":"{k}","p":"{p}","sig":"{}"}}"#,
+                b64url(&enc::b64url_decode(sg).unwrap()[..63])
+            ),
+            dropd("bad_outer", "sig_length"),
+        ),
+        (
+            "sig of 65 bytes",
+            format!(
+                r#"{{"v":1,"t":"res","kid":"{k}","p":"{p}","sig":"{}"}}"#,
+                b64url(&[enc::b64url_decode(sg).unwrap(), vec![0]].concat())
+            ),
+            dropd("bad_outer", "sig_length"),
+        ),
+        ("an array outer", format!(r#"[1,"res","{k}","{p}","{sg}"]"#), dropd("bad_outer", "json")),
+        (
+            "kid in upper case",
+            format!(r#"{{"v":1,"t":"res","kid":"{}","p":"{p}","sig":"{sg}"}}"#, k.to_uppercase()),
+            drop("wrong_kid"),
+        ),
+    ];
+    for (name, t, e) in outer_cases {
+        f.case(&format!("outer: {name}"), "open", json!({"t": "res", "pinned": "pi", "envelope": {"text": t}}), e);
+    }
+    // the payload (signed correctly, refused after the signature)
+    let signed_bad = |bytes: &[u8]| {
+        let env = envelope::seal(Kind::Res, &pi, bytes);
+        json!({"t": "res", "pinned": "pi", "envelope": {"text": String::from_utf8(env).unwrap()}})
+    };
+    let base = text(&res_payload());
+    f.case(
+        "payload: a duplicate inner key",
+        "open",
+        signed_bad(base.replacen("\"code\":\"ok\"", "\"code\":\"ok\",\"code\":\"ok\"", 1).as_bytes()),
+        dropd("bad_payload", "duplicate_key"),
+    );
+    f.case(
+        "payload: a duplicate key inside before",
+        "open",
+        signed_bad(base.replacen("{\"limit_pct\":90}", "{\"limit_pct\":90,\"limit_pct\":91}", 1).as_bytes()),
+        dropd("bad_payload", "duplicate_key"),
+    );
+    let mut bom = vec![0xEF, 0xBB, 0xBF];
+    bom.extend_from_slice(base.as_bytes());
+    f.case("payload: a BOM", "open", signed_bad(&bom), dropd("bad_payload", "bom"));
+    f.case(
+        "payload: an unpaired surrogate",
+        "open",
+        signed_bad(base.replacen("\"msg\":\"\"", "\"msg\":\"\\ud83d\"", 1).as_bytes()),
+        dropd("bad_payload", "lone_surrogate"),
+    );
+    f.case(
+        "payload: a float",
+        "open",
+        signed_bad(base.replacen("\"attempts\":1", "\"attempts\":1.0", 1).as_bytes()),
+        dropd("bad_payload", "bad_number"),
+    );
+    f.case("payload: v 2", "open", signed_bad(base.replacen("\"v\":1", "\"v\":2", 1).as_bytes()), drop("bad_version"));
+    f.case("payload: v missing", "open", signed_bad(base.replacen("\"v\":1,", "", 1).as_bytes()), drop("bad_version"));
+    f.case(
+        "payload: invalid UTF-8",
+        "open",
+        signed_bad(&[b"{\"v\":1,\"msg\":\"".as_slice(), &[0xff], b"\"}"].concat()),
+        dropd("bad_payload", "bad_utf8"),
+    );
+    f.case("payload: not an object", "open", signed_bad(b"[1]"), dropd("bad_payload", "not_object"));
+    f.case(
+        "payload: an unknown top-level key (accepted)",
+        "open",
+        signed_bad(base.replacen("\"v\":1", "\"v\":1,\"future\":[1,2]", 1).as_bytes()),
+        ok(),
+    );
+    // size caps: each type at its cap and one byte over
+    for (t, signer, p) in &payloads {
+        let kind = Kind::from_name(t).unwrap();
+        let k = key(signer);
+        let mut pv: Value = serde_json::from_str(p).unwrap();
+        let fit = |pv: &Value| envelope::seal(kind, &k, text(pv).as_bytes()).len();
+        pv["pad"] = json!("");
+        let mut pad = (kind.cap() - fit(&pv)) * 3 / 4 + 3;
+        pv["pad"] = json!("x".repeat(pad));
+        while fit(&pv) > kind.cap() {
+            pad -= 1;
+            pv["pad"] = json!("x".repeat(pad));
+        }
+        let env = envelope::seal(kind, &k, text(&pv).as_bytes());
+        let spaces = kind.cap() - env.len();
+        let at_cap = format!("{{{}{}", " ".repeat(spaces), &String::from_utf8(env).unwrap()[1..]);
+        assert_eq!(at_cap.len(), kind.cap());
+        let over = format!("{{ {}", &at_cap[1..]);
+        f.case(
+            &format!("size: {t} at its cap ({} bytes)", kind.cap()),
+            "open",
+            json!({"t": t, "pinned": signer, "envelope": {"text": at_cap}}),
+            ok(),
+        );
+        f.case(
+            &format!("size: {t} one byte over its cap"),
+            "open",
+            json!({"t": t, "pinned": signer, "envelope": {"text": over}}),
+            drop("too_large"),
+        );
+    }
+    // a full sched: 64 items with 32-character non-ASCII names fits 64 KiB (K.1)
+    let mut big = Vec::new();
+    for n in 0..63u64 {
+        big.push(json!({"id": format!("ch-{}", 1_765_300_000 + n), "type":"charge","ver":412,"origin":"car","at_ms":1765380000000u64,
+            "name": "Ålesund–Zürich ☃ Ladestation 東京".chars().cycle().take(32).collect::<String>(),
+            "days":127,"start":0,"end":1439,"one_time":false,"enabled":true,"lat":-89999999,"lon":-179999999}));
+    }
+    big.push(items().pop().unwrap());
+    let big_p = text(&sched_payload(&[("items", json!(big))]));
+    let big_env = envelope::seal(Kind::Sched, &pi, big_p.as_bytes());
+    assert!(big_env.len() <= Kind::Sched.cap(), "{}", big_env.len());
+    f.case(
+        "size: a sched of 64 items with 32-character non-ASCII names",
+        "open",
+        json!({"t": "sched", "pinned": "pi", "envelope": {"text": String::from_utf8(big_env).unwrap()}}),
+        ok(),
+    );
+    f.case("schema: the sched of 64 items", "schema", json!({"t": "sched", "payload": big_p}), ok());
+    // Ed25519 edge cases (on a req signed by the SM key, verified with the pinned SM key)
+    let req_p = text(&req_payload(&[])).into_bytes();
+    let msg = envelope::signed_message(Kind::Req, &req_p);
+    let good = envelope::sign(Kind::Req, &sm, &req_p);
+    let with_sig =
+        |sig: &[u8]| String::from_utf8(envelope::outer("req", &kid_of("sm"), &b64url(&req_p), &b64url(sig))).unwrap();
+    let ed = |name: &str, f: &mut File, env: String, pin: Option<&str>, e: Value| {
+        let mut input = json!({"t": "req", "pinned": "sm", "envelope": {"text": env}, "show_legacy": true});
+        if let Some(pk) = pin {
+            input["pinned_pub"] = json!(pk);
+            input["pinned_kid"] = json!(kid_of("sm"));
+        }
+        f.case(&format!("ed25519: {name}"), "open", input, e);
+    };
+    ed("the good signature", &mut f, with_sig(&good), None, json!({"result": "ok", "legacy_verify_accepts": true}));
+    for (label, byte, bitn) in [("R", 0usize, 0u8), ("R", 31, 7), ("S", 32, 0), ("S", 63, 4)] {
+        let mut b = good;
+        b[byte] ^= 1 << bitn;
+        ed(
+            &format!("one bit flipped in {label} (byte {byte}, bit {bitn})"),
+            &mut f,
+            with_sig(&b),
+            None,
+            json!({"result": "drop", "code": "bad_signature", "legacy_verify_accepts": false}),
+        );
+    }
+    let mut flipped_p = req_p.clone();
+    let at = flipped_p.len() - 3;
+    flipped_p[at] ^= 1;
+    let env = String::from_utf8(envelope::outer("req", &kid_of("sm"), &b64url(&flipped_p), &b64url(&good))).unwrap();
+    ed(
+        "one bit flipped in the payload",
+        &mut f,
+        env,
+        None,
+        json!({"result": "drop", "code": "bad_signature", "legacy_verify_accepts": false}),
+    );
+    let ver_tag_sig = sm.sign(&envelope::signed_message(Kind::Res, &req_p)).to_bytes();
+    ed(
+        "the payload signed under the res tag, sent as req",
+        &mut f,
+        with_sig(&ver_tag_sig),
+        None,
+        json!({"result": "drop", "code": "bad_signature"}),
+    );
+    let no_tag = sm.sign(&req_p).to_bytes();
+    ed(
+        "the bare payload signed (no tag)",
+        &mut f,
+        with_sig(&no_tag),
+        None,
+        json!({"result": "drop", "code": "bad_signature"}),
+    );
+    ed(
+        "non-canonical S (S + L)",
+        &mut f,
+        with_sig(&s_plus_l(&good)),
+        None,
+        json!({"result": "drop", "code": "bad_signature"}),
+    );
+    let mut high = good;
+    high[63] |= 0xe0;
+    ed("S with the top 3 bits set", &mut f, with_sig(&high), None, json!({"result": "drop", "code": "bad_signature"}));
+    let identity = enc::hex_decode(SMALL_ORDER[0].1).unwrap().try_into().unwrap();
+    let small_r = sig_with_r(&seed(SM_SEED), &identity, &msg);
+    ed(
+        "small-order R (identity) satisfying the cofactorless equation",
+        &mut f,
+        with_sig(&small_r),
+        None,
+        json!({"result": "drop", "code": "bad_signature", "legacy_verify_accepts": true}),
+    );
+    let nc_identity = p_plus(1, false);
+    let nc_r = sig_with_r(&seed(SM_SEED), &nc_identity, &msg);
+    ed(
+        "non-canonical R (identity encoded as y = p + 1; also small order, so it overlaps the small-order R case)",
+        &mut f,
+        with_sig(&nc_r),
+        None,
+        json!({"result": "drop", "code": "bad_signature"}),
+    );
+    // weak pinned keys, isolated: R = [r]B (large order, canonical) and S = r, with k = H(R ‖ A ‖ M) a multiple of
+    // the key's order, so [k]A is the identity and the cofactorless equation holds. Only the check on A refuses
+    // these: `legacy_verify_accepts: true` proves it (the generator asserts it).
+    for ((label, hex), order) in SMALL_ORDER.iter().zip([1u64, 2, 4, 4, 8, 8, 8, 8]) {
+        let a: [u8; 32] = enc::hex_decode(hex).unwrap().try_into().unwrap();
+        ed(
+            &format!("weak pinned key ({label}), R = [r]B, S = r, k = 0 mod {order}"),
+            &mut f,
+            with_sig(&sig_for_weak_key(&a, order, &msg)),
+            Some(hex),
+            json!({"result": "drop", "code": "bad_signature", "legacy_verify_accepts": true}),
+        );
+    }
+    ed(
+        "non-canonical pinned key (identity as y = p + 1), R = [r]B, S = r",
+        &mut f,
+        with_sig(&sig_for_weak_key(&nc_identity, 1, &msg)),
+        Some(&enc::hex_lower(&nc_identity)),
+        json!({"result": "drop", "code": "bad_signature", "legacy_verify_accepts": true}),
+    );
+    let zero_sig = [0u8; 64];
+    ed(
+        "an all-zero signature",
+        &mut f,
+        with_sig(&zero_sig),
+        None,
+        json!({"result": "drop", "code": "bad_signature", "legacy_verify_accepts": false}),
+    );
+    f
+}
+
+/// Valid args per wire verb (the base case), for the registry.
+fn base_args(verb: &str) -> Value {
+    let (p256, _) = p256_pub(7);
+    match verb {
+        "door-open" | "door-close" => json!({"door": "fl"}),
+        "tonneau" => json!({"action": "close"}),
+        "set-charge-limit" => json!({"pct": 80}),
+        "set-charging-amps" => json!({"amps": 16}),
+        "nearby-chargers" => json!({"count": 5, "radius_km": 50}),
+        "climate-set-temp" => json!({"driver_dc": 215}),
+        "defrost-max"
+        | "battery-precondition"
+        | "steering-heater"
+        | "bioweapon-mode"
+        | "guest-mode"
+        | "keep-accessory"
+        | "low-power-mode" => json!({"on": true}),
+        "seat-heater" => json!({"seat": "fl", "level": 2}),
+        "seat-cooler" => json!({"seat": "fr", "level": 1}),
+        "auto-seat-climate" => json!({"seat": "fl", "on": true}),
+        "climate-keeper" => json!({"mode": "keep"}),
+        "cabin-overheat" => json!({"on": true, "fan_only": false}),
+        "cop-temp" => json!({"level": "medium"}),
+        "sunroof" => json!({"action": "close"}),
+        "volume" => json!({"abs_x10": 55}),
+        "speed-limit-set" => json!({"mph": 65}),
+        "speed-limit-activate" | "speed-limit-deactivate" | "speed-limit-clear-pin" => json!({"pin": "0420"}),
+        "valet-mode" => json!({"on": true, "pin": "0420"}),
+        "pin-to-drive" => json!({"on": true, "pin": "0420"}),
+        "sw-update-schedule" => json!({"offset_s": 3600}),
+        "set-vehicle-name" => json!({"name": "Test car"}),
+        "key-add" => json!({"pub": p256, "role": "driver"}),
+        "key-remove" => json!({"pub": p256}),
+        "key-temporary" => json!({"pub": p256, "seconds": 3600}),
+        "sched-add" => {
+            json!({"base_version": 412, "type": "charge", "name": "Home", "days": 62, "start": 120, "end": 360,
+                              "one_time": false, "enabled": true, "lat": 37774899, "lon": -122419403})
+        }
+        "sched-edit" => {
+            json!({"base_version": 412, "item": "ch-1765300000", "type": "charge", "days": 62, "start": 120,
+                               "one_time": false, "enabled": true, "lat": 37774899, "lon": -122419403})
+        }
+        "sched-delete" => json!({"base_version": 412, "item": "ch-1765300000"}),
+        "warmup-set" => json!({"base_version": 412, "on": true, "below_dc": -50, "stop_dc": 50, "how": "battery",
+                               "start": 240, "end": 420, "days": 127}),
+        "cancel" => json!({"all": true}),
+        "log-sync" => json!({"from_n": 5500}),
+        "rotate-key" => json!({"new_pub": keys::key_text(keys::Side::Sm, &pub_of("sm2")), "new_kid": kid_of("sm2")}),
+        "scheduled-charging" => json!({"enabled": true, "minutes": 120}),
+        "scheduled-departure" => {
+            json!({"enabled": true, "minutes": 420, "precond": "weekdays", "off_peak": "off", "off_peak_end": 360})
+        }
+        "charge-schedule-add" => {
+            json!({"sched_id": "0", "days": 62, "start": 120, "lat": 37774899, "lon": -122419403, "enabled": true, "one_time": false})
+        }
+        "precondition-schedule-add" => {
+            json!({"sched_id": "1765300500", "days": 62, "precondition_time": 450, "lat": 37774899, "lon": -122419403, "enabled": true, "one_time": false})
+        }
+        "charge-schedule-remove" | "precondition-schedule-remove" => json!({"sched_id": "1765300000"}),
+        "charge-schedule-remove-batch" | "precondition-schedule-remove-batch" => {
+            json!({"home": true, "work": false, "other": false})
+        }
+        _ => json!({}),
+    }
+}
+
+fn with(base: &Value, k: &str, v: Value) -> Value {
+    let mut b = base.clone();
+    if v.is_null() {
+        b.as_object_mut().unwrap().remove(k);
+    } else {
+        b[k] = v;
+    }
+    b
+}
+
+fn registry_file() -> File {
+    let mut f = File::new(
+        "registry.json",
+        "E.1 to E.4, S.3, S.7, L, D.3",
+        "verb: every registry row (wire verbs and internal rows): group, tier, wake, window, state keys, CAN \
+         signals, evidence, phase, backend, admin_only_verb. For verbs whose tier, group or wake depends on args, \
+         the row's tier is the highest and args cases give each value. name: how an envelope's verb name is \
+         classified (blocked_verb, unknown_verb for reserved, internal and unknown names). args: the args \
+         validator and, when valid, tier(), group(), wake(), the Pi-only, Park-exempt and opening flags, and \
+         est_ms (D.3: 3000 VCSEC, 5000 infotainment, null when no BLE send; see the README). On \
+         bad_args, field and why are informative (SM's 400 names the field; the Pi sends only bad_args).",
+    );
+    for v in registry::VERBS {
+        f.case(&format!("verb {}", v.name), "verb", json!({"verb": v.name}), Value::Null);
+    }
+    for (n, class) in registry::BLOCKED
+        .iter()
+        .map(|n| (*n, "blocked_verb"))
+        .chain(registry::RESERVED.iter().map(|n| (*n, "reserved (unknown_verb)")))
+    {
+        f.case(&format!("name {n}"), "name", json!({"verb": n}), json!({"class": class}));
+    }
+    for n in ["charge-schedule-add", "scheduled-charging", "precondition-schedule-remove-batch"] {
+        f.case(
+            &format!("name {n}"),
+            "name",
+            json!({"verb": n}),
+            json!({"class": "internal (unknown_verb on the wire)"}),
+        );
+    }
+    for n in ["key-add-owner", "Lock", "lock ", "navigation_share", ""] {
+        f.case(&format!("name {n:?}"), "name", json!({"verb": n}), json!({"class": "unknown_verb"}));
+    }
+    f.case("name lock", "name", json!({"verb": "lock"}), json!({"class": "verb"}));
+    // every verb's base args
+    for v in registry::VERBS {
+        f.case(&format!("{} base args", v.name), "args", json!({"verb": v.name, "args": base_args(v.name)}), ok());
+        if v.custom.is_none() {
+            let extra = with(&base_args(v.name), "zz_unknown", json!(1));
+            f.case(
+                &format!("{} unknown arg key", v.name),
+                "args",
+                json!({"verb": v.name, "args": extra}),
+                json!({"result": "bad_args", "field": "zz_unknown"}),
+            );
+        }
+    }
+    let bad = |field: &str| json!({"result": "bad_args", "field": field});
+    let okt = |tier: u8, group: &str| json!({"result": "ok", "tier": tier, "group": group});
+    let mut a = |name: &str, verb: &str, args: Value, e: Value| {
+        f.case(name, "args", json!({"verb": verb, "args": args}), e);
+    };
+    // ranges (K.1)
+    for (pct, e) in [(49, bad("pct")), (50, ok()), (100, ok()), (101, bad("pct")), (-1, bad("pct"))] {
+        a(&format!("set-charge-limit pct {pct}"), "set-charge-limit", json!({"pct": pct}), e);
+    }
+    a("set-charge-limit pct as a string", "set-charge-limit", json!({"pct": "80"}), bad("pct"));
+    a("set-charge-limit pct true", "set-charge-limit", json!({"pct": true}), bad("pct"));
+    a("set-charge-limit pct null (absent)", "set-charge-limit", json!({"pct": null}), bad("pct"));
+    for (amps, e) in [(0, bad("amps")), (1, ok()), (80, ok()), (81, bad("amps"))] {
+        a(&format!("set-charging-amps {amps}"), "set-charging-amps", json!({"amps": amps}), e);
+    }
+    for (c, r, e) in [
+        (0, 50, bad("count")),
+        (1, 1, ok()),
+        (10, 200, ok()),
+        (11, 50, bad("count")),
+        (5, 0, bad("radius_km")),
+        (5, 201, bad("radius_km")),
+    ] {
+        a(&format!("nearby-chargers count {c} radius {r}"), "nearby-chargers", json!({"count": c, "radius_km": r}), e);
+    }
+    for (d, e) in [(149, bad("driver_dc")), (150, ok()), (280, ok()), (281, bad("driver_dc"))] {
+        a(&format!("climate-set-temp driver_dc {d}"), "climate-set-temp", json!({"driver_dc": d}), e);
+    }
+    a(
+        "climate-set-temp passenger_dc 149",
+        "climate-set-temp",
+        json!({"driver_dc": 200, "passenger_dc": 149}),
+        bad("passenger_dc"),
+    );
+    a(
+        "climate-set-temp passenger_dc 281",
+        "climate-set-temp",
+        json!({"driver_dc": 200, "passenger_dc": 281}),
+        bad("passenger_dc"),
+    );
+    a("climate-set-temp passenger_dc 280", "climate-set-temp", json!({"driver_dc": 200, "passenger_dc": 280}), ok());
+    a("climate-set-temp passenger_dc null", "climate-set-temp", json!({"driver_dc": 200, "passenger_dc": null}), ok());
+    a("defrost-max on 1 (not a bool)", "defrost-max", json!({"on": 1}), bad("on"));
+    a("defrost-max on missing", "defrost-max", json!({}), bad("on"));
+    a("seat-heater 3r level 3", "seat-heater", json!({"seat": "3r", "level": 3}), ok());
+    a("seat-heater rc level 0", "seat-heater", json!({"seat": "rc", "level": 0}), ok());
+    a("seat-heater level 4", "seat-heater", json!({"seat": "fl", "level": 4}), bad("level"));
+    a("seat-heater seat xx", "seat-heater", json!({"seat": "xx", "level": 1}), bad("seat"));
+    a("seat-heater seat FL (case)", "seat-heater", json!({"seat": "FL", "level": 1}), bad("seat"));
+    a("seat-cooler rl", "seat-cooler", json!({"seat": "rl", "level": 1}), bad("seat"));
+    a("cabin-overheat without fan_only", "cabin-overheat", json!({"on": true}), bad("fan_only"));
+    a("cop-temp max", "cop-temp", json!({"level": "max"}), bad("level"));
+    for (m, t) in [("off", 0), ("keep", 0), ("dog", 1), ("camp", 0)] {
+        a(&format!("climate-keeper {m}"), "climate-keeper", json!({"mode": m}), okt(t, "comfort"));
+    }
+    a("climate-keeper dogs", "climate-keeper", json!({"mode": "dogs"}), bad("mode"));
+    for (act, t) in [("open", 2), ("close", 1), ("stop", 0)] {
+        a(&format!("tonneau {act}"), "tonneau", json!({"action": act}), okt(t, "access"));
+    }
+    a("tonneau vent", "tonneau", json!({"action": "vent"}), bad("action"));
+    for (act, t, g) in [("vent", 2, "access"), ("open", 2, "access"), ("close", 0, "comfort")] {
+        a(&format!("sunroof {act}"), "sunroof", json!({"action": act}), okt(t, g));
+    }
+    a("sunroof tilt", "sunroof", json!({"action": "tilt"}), bad("action"));
+    a("door-open rc", "door-open", json!({"door": "rc"}), bad("door"));
+    a("door-close rr", "door-close", json!({"door": "rr"}), okt(1, "access"));
+    for (v, e) in [
+        (json!({"abs_x10": 0}), ok()),
+        (json!({"abs_x10": 110}), ok()),
+        (json!({"abs_x10": 111}), bad("abs_x10")),
+        (json!({"delta": -1}), ok()),
+        (json!({"delta": 1}), ok()),
+        (json!({"delta": 0}), bad("delta")),
+        (json!({"delta": 2}), bad("delta")),
+        (json!({"delta": -2}), bad("delta")),
+        (json!({"abs_x10": 50, "delta": 1}), bad("")),
+        (json!({}), bad("")),
+        (json!({"abs_x10": null, "delta": -1}), ok()),
+    ] {
+        a(&format!("volume {v}"), "volume", v, e);
+    }
+    for (mph, e) in [(49, bad("mph")), (50, ok()), (120, ok()), (121, bad("mph"))] {
+        a(&format!("speed-limit-set mph {mph}"), "speed-limit-set", json!({"mph": mph}), e);
+    }
+    for (pin, e) in [
+        (json!("0000"), ok()),
+        (json!("123"), bad("pin")),
+        (json!("12345"), bad("pin")),
+        (json!(1234), bad("pin")),
+        (json!("12a4"), bad("pin")),
+        (json!("１２３４"), bad("pin")),
+    ] {
+        a(&format!("speed-limit-activate pin {pin}"), "speed-limit-activate", json!({"pin": pin}), e);
+    }
+    a("valet-mode on without pin", "valet-mode", json!({"on": true}), bad("pin"));
+    a("valet-mode off without pin", "valet-mode", json!({"on": false}), okt(2, "admin"));
+    a("valet-mode off with pin", "valet-mode", json!({"on": false, "pin": "0420"}), ok());
+    a("pin-to-drive off without pin", "pin-to-drive", json!({"on": false}), bad("pin"));
+    for (s, e) in [(0, ok()), (86400, ok()), (86401, bad("offset_s"))] {
+        a(&format!("sw-update-schedule offset_s {s}"), "sw-update-schedule", json!({"offset_s": s}), e);
+    }
+    for (name, n, e) in [
+        ("20 characters", "A".repeat(20), ok()),
+        ("21 characters", "A".repeat(21), bad("name")),
+        ("empty", String::new(), bad("name")),
+        ("all spaces", "   ".into(), bad("name")),
+        ("a no-break space only", "\u{a0}".into(), bad("name")),
+        ("a newline", "Blue\ncar".into(), bad("name")),
+        ("a bidi override U+202E", "Blue\u{202e}rac".into(), bad("name")),
+        ("a bidi isolate U+2066", "Blue\u{2066}car".into(), bad("name")),
+        ("a zero-width space U+200B (Cf)", "Blue\u{200b}car".into(), bad("name")),
+        ("a soft hyphen U+00AD (Cf)", "Blue\u{ad}car".into(), bad("name")),
+        ("a line separator U+2028", "Blue\u{2028}car".into(), bad("name")),
+        ("DEL (Cc)", "Blue\u{7f}car".into(), bad("name")),
+        ("a C1 control U+0085", "Blue\u{85}car".into(), bad("name")),
+        ("20 precomposed Å (20 scalar values)", "Å".repeat(20), ok()),
+        ("21 precomposed Å (21 scalar values)", "Å".repeat(21), bad("name")),
+        // Text that is not in NFC and whose length differs before and after NFC is left out on purpose: see the
+        // README ("Names and NFC"). This one is valid either way (20 as sent, 10 after NFC).
+        ("10 decomposed Å (A + U+030A: 20 as sent, 10 after NFC)", "A\u{30a}".repeat(10), ok()),
+        ("an emoji (one scalar value)", "Car 🚗".into(), ok()),
+        ("leading and trailing spaces", " Car ".into(), ok()),
+    ] {
+        a(&format!("set-vehicle-name {name}"), "set-vehicle-name", json!({"name": n}), e);
+    }
+    let (p256, p256c) = p256_pub(7);
+    let mut off_curve = enc::b64url_decode(&p256).unwrap();
+    off_curve[64] ^= 1;
+    for (name, args, e) in [
+        ("role owner", json!({"pub": p256, "role": "owner"}), bad("role")),
+        ("role fm", json!({"pub": p256, "role": "fm"}), bad("role")),
+        ("role ROLE_OWNER", json!({"pub": p256, "role": "ROLE_OWNER"}), bad("role")),
+        ("role charging_manager", json!({"pub": p256, "role": "charging_manager"}), ok()),
+        ("role vehicle_monitor", json!({"pub": p256, "role": "vehicle_monitor"}), ok()),
+        ("a compressed point", json!({"pub": p256c, "role": "driver"}), bad("pub")),
+        ("a point off the curve", json!({"pub": b64url(&off_curve), "role": "driver"}), bad("pub")),
+        ("padded base64url", json!({"pub": format!("{p256}="), "role": "driver"}), bad("pub")),
+        (
+            "an Ed25519 key text",
+            json!({"pub": keys::key_text(keys::Side::Sm, &pub_of("sm")), "role": "driver"}),
+            bad("pub"),
+        ),
+    ] {
+        a(&format!("key-add {name}"), "key-add", args, e);
+    }
+    for (s, e) in [(59, bad("seconds")), (60, ok()), (604800, ok()), (604801, bad("seconds"))] {
+        a(&format!("key-temporary seconds {s}"), "key-temporary", json!({"pub": p256, "seconds": s}), e);
+    }
+    // system verbs
+    a("ping with an arg", "ping", json!({"x": 1}), bad("x"));
+    let ulid = "01JF3Q8V7Y5K2M9N4P6R8T0W2X";
+    let ids = |n: usize| json!(vec![ulid; n]);
+    for (name, args, e) in [
+        ("ids 1", json!({"ids": ids(1)}), ok()),
+        ("ids 32", json!({"ids": ids(32)}), ok()),
+        ("ids 33", json!({"ids": ids(33)}), bad("ids")),
+        ("ids empty", json!({"ids": []}), bad("ids")),
+        ("ids lower case", json!({"ids": ["01jf3q8v7y5k2m9n4p6r8t0w2x"]}), bad("ids")),
+        ("all false", json!({"all": false}), bad("all")),
+        ("ids and all", json!({"ids": ids(1), "all": true}), bad("")),
+        ("neither", json!({}), bad("")),
+    ] {
+        a(&format!("cancel {name}"), "cancel", args, e);
+    }
+    for (n, e) in [(0, bad("from_n")), (1, ok()), (9007199254740991i64, ok())] {
+        a(&format!("log-sync from_n {n}"), "log-sync", json!({"from_n": n}), e);
+    }
+    a(
+        "rotate-key with a kid that does not match",
+        "rotate-key",
+        json!({"new_pub": keys::key_text(keys::Side::Sm, &pub_of("sm2")), "new_kid": kid_of("sm")}),
+        bad("new_kid"),
+    );
+    a(
+        "rotate-key with a Pi key text",
+        "rotate-key",
+        json!({"new_pub": keys::key_text(keys::Side::Pi, &pub_of("sm2")), "new_kid": kid_of("sm2")}),
+        bad("new_pub"),
+    );
+    a(
+        "rotate-key with a weak key",
+        "rotate-key",
+        json!({"new_pub": format!("smk1:{}", b64url(&[0u8; 32])), "new_kid": "0000000000000000"}),
+        bad("new_pub"),
+    );
+    a(
+        "rotate-key with an upper-case kid",
+        "rotate-key",
+        json!({"new_pub": keys::key_text(keys::Side::Sm, &pub_of("sm2")), "new_kid": kid_of("sm2").to_uppercase()}),
+        bad("new_kid"),
+    );
+    // S verbs (S.3)
+    let add = base_args("sched-add");
+    let heat = json!({"base_version": 412, "type": "battery_heat", "days": 127, "start": 1380, "end": 60, "how": "battery", "enabled": true});
+    let pre = json!({"base_version": 412, "type": "precond", "days": 62, "precondition_time": 450, "one_time": false, "enabled": true, "lat": 1, "lon": -1});
+    let wu = base_args("warmup-set");
+    for (name, args, e) in [
+        (
+            "charge",
+            add.clone(),
+            json!({"result": "ok", "tier": 0, "wake": "if_asleep", "pi_only": false, "park_exempt": false}),
+        ),
+        ("charge with only start", with(&add, "end", Value::Null), ok()),
+        ("charge with only end", with(&add, "start", Value::Null), ok()),
+        ("charge with neither start nor end", with(&with(&add, "start", Value::Null), "end", Value::Null), bad("")),
+        ("charge start == end", with(&add, "end", json!(120)), bad("end")),
+        ("charge days 0", with(&add, "days", json!(0)), bad("days")),
+        ("charge days 1", with(&add, "days", json!(1)), ok()),
+        ("charge days 127", with(&add, "days", json!(127)), ok()),
+        ("charge days 128", with(&add, "days", json!(128)), bad("days")),
+        ("charge minutes 1439", with(&add, "end", json!(1439)), ok()),
+        ("charge minutes 1440", with(&add, "end", json!(1440)), bad("end")),
+        ("charge name 32", with(&add, "name", json!("N".repeat(32))), ok()),
+        ("charge name 33", with(&add, "name", json!("N".repeat(33))), bad("name")),
+        ("charge without name", with(&add, "name", Value::Null), ok()),
+        ("charge lat 90000000", with(&add, "lat", json!(90000000)), ok()),
+        ("charge lat 90000001", with(&add, "lat", json!(90000001)), bad("lat")),
+        ("charge lat -90000001", with(&add, "lat", json!(-90000001)), bad("lat")),
+        ("charge lon -180000000", with(&add, "lon", json!(-180000000)), ok()),
+        ("charge lon 180000001", with(&add, "lon", json!(180000001)), bad("lon")),
+        ("charge with an unknown field", with(&add, "color", json!("red")), bad("color")),
+        ("charge with a field of another type (how)", with(&add, "how", json!("battery")), bad("how")),
+        ("charge with item", with(&add, "item", json!("ch-1")), bad("item")),
+        ("type legacy_charge", with(&add, "type", json!("legacy_charge")), bad("type")),
+        ("type warmup", with(&add, "type", json!("warmup")), bad("type")),
+        ("base_version -1", with(&add, "base_version", json!(-1)), bad("base_version")),
+        ("base_version 0", with(&add, "base_version", json!(0)), ok()),
+        ("base_version 2^53-1", with(&add, "base_version", json!(9007199254740991i64)), ok()),
+        ("base_version missing", with(&add, "base_version", Value::Null), bad("base_version")),
+        ("precond", pre.clone(), ok()),
+        ("precond without precondition_time", with(&pre, "precondition_time", Value::Null), bad("precondition_time")),
+        (
+            "battery_heat (Pi-only)",
+            heat.clone(),
+            json!({"result": "ok", "tier": 0, "wake": "none", "pi_only": true, "park_exempt": true}),
+        ),
+        ("battery_heat start == end", with(&heat, "end", json!(1380)), bad("end")),
+        ("battery_heat without end", with(&heat, "end", Value::Null), bad("end")),
+        ("battery_heat how heat", with(&heat, "how", json!("heat")), bad("how")),
+        ("battery_heat with lat", with(&heat, "lat", json!(1)), bad("lat")),
+    ] {
+        a(&format!("sched-add {name}"), "sched-add", args, e);
+    }
+    let edit = base_args("sched-edit");
+    for (name, args, e) in [
+        ("charge enabled", edit.clone(), json!({"result": "ok", "tier": 0, "wake": "if_asleep"})),
+        ("charge disabled (T1)", with(&edit, "enabled", json!(false)), json!({"result": "ok", "tier": 1})),
+        ("item wu", with(&edit, "item", json!("wu")), bad("item")),
+        ("item ch-0", with(&edit, "item", json!("ch-0")), bad("item")),
+        ("item ch-01", with(&edit, "item", json!("ch-01")), bad("item")),
+        ("item bh-1A2B3C4D", with(&edit, "item", json!("bh-1A2B3C4D")), bad("item")),
+        ("item missing", with(&edit, "item", Value::Null), bad("item")),
+        ("type precond for a ch- item", with(&edit, "type", json!("precond")), bad("type")),
+        ("type missing", with(&edit, "type", Value::Null), bad("type")),
+        ("a partial edit (no days)", with(&edit, "days", Value::Null), bad("days")),
+        (
+            "battery_heat item",
+            json!({"base_version": 412, "item": "bh-1a2b3c4d", "type": "battery_heat", "days": 127, "start": 1380, "end": 60, "how": "climate", "enabled": true}),
+            json!({"result": "ok", "tier": 0, "wake": "none", "pi_only": true}),
+        ),
+        (
+            "battery_heat item disabled (T1)",
+            json!({"base_version": 412, "item": "bh-1a2b3c4d", "type": "battery_heat", "days": 127, "start": 1380, "end": 60, "how": "climate", "enabled": false}),
+            json!({"result": "ok", "tier": 1, "pi_only": true}),
+        ),
+        (
+            "lc",
+            json!({"base_version": 412, "item": "lc", "type": "legacy_charge", "enabled": true, "minutes": 1439}),
+            json!({"result": "ok", "tier": 0}),
+        ),
+        (
+            "lc minutes 1440",
+            json!({"base_version": 412, "item": "lc", "type": "legacy_charge", "enabled": true, "minutes": 1440}),
+            bad("minutes"),
+        ),
+        (
+            "ld",
+            json!({"base_version": 412, "item": "ld", "type": "legacy_departure", "enabled": false, "minutes": 420, "precond": "all", "off_peak": "weekdays", "off_peak_end": 360}),
+            json!({"result": "ok", "tier": 1}),
+        ),
+        (
+            "ld precond sometimes",
+            json!({"base_version": 412, "item": "ld", "type": "legacy_departure", "enabled": true, "minutes": 420, "precond": "sometimes", "off_peak": "off", "off_peak_end": 360}),
+            bad("precond"),
+        ),
+        (
+            "pc item",
+            json!({"base_version": 412, "item": "pc-1765300500", "type": "precond", "days": 62, "precondition_time": 450, "one_time": false, "enabled": true, "lat": 1, "lon": 1}),
+            ok(),
+        ),
+    ] {
+        a(&format!("sched-edit {name}"), "sched-edit", args, e);
+    }
+    for (name, item, e) in [
+        ("ch-", "ch-1765300000", json!({"result": "ok", "tier": 1, "wake": "if_asleep", "pi_only": false})),
+        ("pc-", "pc-1765300500", json!({"result": "ok", "tier": 1, "wake": "if_asleep"})),
+        (
+            "bh-",
+            "bh-1a2b3c4d",
+            json!({"result": "ok", "tier": 1, "wake": "none", "pi_only": true, "park_exempt": true}),
+        ),
+        ("lc", "lc", bad("item")),
+        ("ld", "ld", bad("item")),
+        ("wu", "wu", bad("item")),
+        ("ch-0", "ch-0", bad("item")),
+    ] {
+        a(&format!("sched-delete {name}"), "sched-delete", json!({"base_version": 412, "item": item}), e);
+    }
+    a(
+        "sched-delete with type",
+        "sched-delete",
+        json!({"base_version": 412, "item": "ch-1", "type": "charge"}),
+        bad("type"),
+    );
+    for (name, args, e) in [
+        (
+            "on (T0, Pi-only)",
+            wu.clone(),
+            json!({"result": "ok", "tier": 0, "group": "schedules", "wake": "none", "pi_only": true, "park_exempt": true}),
+        ),
+        ("off (T1)", with(&wu, "on", json!(false)), json!({"result": "ok", "tier": 1})),
+        ("below_dc -301", with(&wu, "below_dc", json!(-301)), bad("below_dc")),
+        ("below_dc -300", with(&wu, "below_dc", json!(-300)), ok()),
+        ("below_dc 100 (stop 110)", with(&with(&wu, "below_dc", json!(100)), "stop_dc", json!(110)), ok()),
+        ("below_dc 101", with(&wu, "below_dc", json!(101)), bad("below_dc")),
+        ("stop_dc -201", with(&with(&wu, "below_dc", json!(-300)), "stop_dc", json!(-201)), bad("stop_dc")),
+        ("stop_dc -200 (below -300)", with(&with(&wu, "below_dc", json!(-300)), "stop_dc", json!(-200)), ok()),
+        ("stop_dc 250", with(&wu, "stop_dc", json!(250)), ok()),
+        ("stop_dc 251", with(&wu, "stop_dc", json!(251)), bad("stop_dc")),
+        ("stop_dc = below_dc + 9", with(&with(&wu, "below_dc", json!(-50)), "stop_dc", json!(-41)), bad("stop_dc")),
+        ("stop_dc = below_dc + 10", with(&with(&wu, "below_dc", json!(-50)), "stop_dc", json!(-40)), ok()),
+        ("start == end", with(&wu, "end", json!(240)), bad("end")),
+        ("crossing midnight", with(&with(&wu, "start", json!(1380)), "end", json!(60)), ok()),
+        ("how heat", with(&wu, "how", json!("heat")), bad("how")),
+        ("days 0", with(&wu, "days", json!(0)), bad("days")),
+        ("without base_version", with(&wu, "base_version", Value::Null), bad("base_version")),
+        ("with item", with(&wu, "item", json!("wu")), bad("item")),
+    ] {
+        a(&format!("warmup-set {name}"), "warmup-set", args, e);
+    }
+    a("warmup-test-start with how", "warmup-test-start", json!({"how": "battery"}), bad("how"));
+    a(
+        "warmup-test-start",
+        "warmup-test-start",
+        json!({}),
+        json!({"result": "ok", "tier": 0, "group": "comfort", "wake": "if_asleep", "park_exempt": false}),
+    );
+    // internal rows keep their arg rules (S.3 reuses them)
+    a("charge-schedule-remove sched_id 0", "charge-schedule-remove", json!({"sched_id": "0"}), bad("sched_id"));
+    a(
+        "charge-schedule-remove sched_id above 2^53",
+        "charge-schedule-remove",
+        json!({"sched_id": "9007199254740993"}),
+        ok(),
+    );
+    a(
+        "charge-schedule-remove sched_id as a number",
+        "charge-schedule-remove",
+        json!({"sched_id": 1765300000}),
+        bad("sched_id"),
+    );
+    a(
+        "charge-schedule-remove-batch all false",
+        "charge-schedule-remove-batch",
+        json!({"home": false, "work": false, "other": false}),
+        bad(""),
+    );
+    a(
+        "scheduled-departure off_peak sometimes",
+        "scheduled-departure",
+        json!({"enabled": true, "minutes": 1, "precond": "off", "off_peak": "sometimes", "off_peak_end": 1}),
+        bad("off_peak"),
+    );
+    // opening verbs (I.4)
+    a(
+        "unlock is an opening verb",
+        "unlock",
+        json!({}),
+        json!({"result": "ok", "tier": 2, "opening": true, "wake": "none"}),
+    );
+    a("lock is not", "lock", json!({}), json!({"result": "ok", "tier": 0, "opening": false}));
+    a(
+        "wake is Park-exempt",
+        "wake",
+        json!({}),
+        json!({"result": "ok", "park_exempt": true, "wake": "is_wake", "group": "basic"}),
+    );
+    a("media-next never wakes", "media-next", json!({}), json!({"result": "ok", "wake": "none_refused_if_asleep"}));
+    f
+}
+
+fn park_file() -> File {
+    let mut f = File::new(
+        "park.json",
+        "E.2, S.7",
+        "The Park gate on the reads the caller took (after any wake). bcs/drive: {read: ok, value} | {read: \
+         failed} | {read: not_taken}. gate: exempt (no read needed), pass_asleep (step 1), pass (step 2), or the \
+         refusal code. Remote start also needs BCS locked and nobody in the car (precondition). Media verbs never \
+         wake and are refused precondition while the car sleeps.",
+    );
+    let bcs = |asleep: bool, up: Value, locked: Value| json!({"read": "ok", "value": {"asleep": asleep, "user_present": up, "locked": locked}});
+    let awake = bcs(false, json!(false), json!(true));
+    let asleep = bcs(true, json!(false), json!(true));
+    let drv = |shift: Value, speed: Value| json!({"read": "ok", "value": {"shift_state": shift, "speed": speed}});
+    let failed = json!({"read": "failed"});
+    let none = json!({"read": "not_taken"});
+    let mut p = |name: &str, verb: &str, args: Value, b: Value, d: Value, gate: &str| {
+        f.case(name, "park", json!({"verb": verb, "args": args, "bcs": b, "drive": d}), json!({"gate": gate}));
+    };
+    p("lock, car asleep", "lock", json!({}), asleep.clone(), none.clone(), "pass_asleep");
+    p("lock, awake, P", "lock", json!({}), awake.clone(), drv(json!("P"), json!(0)), "pass");
+    p("lock, awake, D", "lock", json!({}), awake.clone(), drv(json!("D"), json!(0)), "not_in_park");
+    p("lock, awake, R", "lock", json!({}), awake.clone(), drv(json!("R"), json!(3)), "not_in_park");
+    p("lock, awake, N", "lock", json!({}), awake.clone(), drv(json!("N"), json!(0)), "not_in_park");
+    p(
+        "lock, awake, SNA, speed 0, nobody in the car",
+        "lock",
+        json!({}),
+        awake.clone(),
+        drv(json!("SNA"), json!(0)),
+        "pass",
+    );
+    p(
+        "lock, awake, SNA, speed absent, nobody in the car",
+        "lock",
+        json!({}),
+        awake.clone(),
+        drv(json!("SNA"), Value::Null),
+        "pass",
+    );
+    p(
+        "lock, awake, SNA, speed 0, someone in the car",
+        "lock",
+        json!({}),
+        bcs(false, json!(true), json!(true)),
+        drv(json!("SNA"), json!(0)),
+        "gear_unknown",
+    );
+    p(
+        "lock, awake, SNA, speed 0, user_present unknown",
+        "lock",
+        json!({}),
+        bcs(false, Value::Null, json!(true)),
+        drv(json!("SNA"), json!(0)),
+        "gear_unknown",
+    );
+    p("lock, awake, SNA, speed 5", "lock", json!({}), awake.clone(), drv(json!("SNA"), json!(5)), "gear_unknown");
+    p("lock, awake, SNA, speed 0.4", "lock", json!({}), awake.clone(), drv(json!("SNA"), json!(0.4)), "gear_unknown");
+    p("lock, awake, Invalid, speed 0", "lock", json!({}), awake.clone(), drv(json!("Invalid"), json!(0)), "pass");
+    p(
+        "lock, awake, shift_state absent, speed absent",
+        "lock",
+        json!({}),
+        awake.clone(),
+        drv(Value::Null, Value::Null),
+        "pass",
+    );
+    p("lock, awake, P, speed 12 (P wins)", "lock", json!({}), awake.clone(), drv(json!("P"), json!(12)), "pass");
+    p("lock, awake, GVD read failed", "lock", json!({}), awake.clone(), failed.clone(), "gear_unknown");
+    p("lock, awake, GVD not read", "lock", json!({}), awake.clone(), none.clone(), "gear_unknown");
+    p("lock, BCS read failed", "lock", json!({}), failed.clone(), drv(json!("P"), json!(0)), "gear_unknown");
+    p("lock, BCS not read", "lock", json!({}), none.clone(), drv(json!("P"), json!(0)), "gear_unknown");
+    p("climate-on (wakes), awake, P", "climate-on", json!({}), awake.clone(), drv(json!("P"), json!(0)), "pass");
+    p(
+        "climate-on (wakes), still asleep after the wake, GVD failed",
+        "climate-on",
+        json!({}),
+        asleep.clone(),
+        failed.clone(),
+        "gear_unknown",
+    );
+    p(
+        "climate-on (wakes), BCS says asleep but GVD reads P",
+        "climate-on",
+        json!({}),
+        asleep.clone(),
+        drv(json!("P"), json!(0)),
+        "pass",
+    );
+    p(
+        "charge-port-open, awake, D",
+        "charge-port-open",
+        json!({}),
+        awake.clone(),
+        drv(json!("D"), json!(30)),
+        "not_in_park",
+    );
+    p("unlock, asleep", "unlock", json!({}), asleep.clone(), none.clone(), "pass_asleep");
+    p("wake: exempt, in D", "wake", json!({}), awake.clone(), drv(json!("D"), json!(50)), "exempt");
+    p("ping: exempt", "ping", json!({}), failed.clone(), failed.clone(), "exempt");
+    p("cancel: exempt", "cancel", json!({"all": true}), none.clone(), none.clone(), "exempt");
+    p("log-sync: exempt", "log-sync", json!({"from_n": 1}), none.clone(), none.clone(), "exempt");
+    p("rotate-key: exempt", "rotate-key", base_args("rotate-key"), none.clone(), none.clone(), "exempt");
+    p(
+        "warmup-set while driving: exempt (Pi-only)",
+        "warmup-set",
+        base_args("warmup-set"),
+        awake.clone(),
+        drv(json!("D"), json!(80)),
+        "exempt",
+    );
+    let heat = json!({"base_version": 412, "type": "battery_heat", "days": 127, "start": 1380, "end": 60, "how": "battery", "enabled": true});
+    p(
+        "sched-add battery_heat while driving: exempt",
+        "sched-add",
+        heat,
+        awake.clone(),
+        drv(json!("D"), json!(80)),
+        "exempt",
+    );
+    p(
+        "sched-edit bh- while driving: exempt",
+        "sched-edit",
+        json!({"base_version": 412, "item": "bh-1a2b3c4d", "type": "battery_heat", "days": 127, "start": 1380, "end": 60, "how": "battery", "enabled": true}),
+        awake.clone(),
+        drv(json!("D"), json!(80)),
+        "exempt",
+    );
+    p(
+        "sched-delete bh- while driving: exempt",
+        "sched-delete",
+        json!({"base_version": 412, "item": "bh-1a2b3c4d"}),
+        awake.clone(),
+        drv(json!("D"), json!(80)),
+        "exempt",
+    );
+    p(
+        "sched-add charge while driving: not_in_park",
+        "sched-add",
+        base_args("sched-add"),
+        awake.clone(),
+        drv(json!("D"), json!(80)),
+        "not_in_park",
+    );
+    p(
+        "sched-delete ch- in P",
+        "sched-delete",
+        base_args("sched-delete"),
+        awake.clone(),
+        drv(json!("P"), json!(0)),
+        "pass",
+    );
+    p(
+        "warmup-test-start while driving: not_in_park",
+        "warmup-test-start",
+        json!({}),
+        awake.clone(),
+        drv(json!("D"), json!(80)),
+        "not_in_park",
+    );
+    p("warmup-test-stop in P", "warmup-test-stop", json!({}), awake.clone(), drv(json!("P"), json!(0)), "pass");
+    p(
+        "remote-start, P, locked, nobody in the car",
+        "remote-start",
+        json!({}),
+        awake.clone(),
+        drv(json!("P"), json!(0)),
+        "pass",
+    );
+    p("remote-start, asleep, locked", "remote-start", json!({}), asleep.clone(), none.clone(), "pass_asleep");
+    p(
+        "remote-start, P, unlocked",
+        "remote-start",
+        json!({}),
+        bcs(false, json!(false), json!(false)),
+        drv(json!("P"), json!(0)),
+        "precondition",
+    );
+    p(
+        "remote-start, P, someone in the car",
+        "remote-start",
+        json!({}),
+        bcs(false, json!(true), json!(true)),
+        drv(json!("P"), json!(0)),
+        "precondition",
+    );
+    p(
+        "remote-start, P, lock state unknown",
+        "remote-start",
+        json!({}),
+        bcs(false, json!(false), Value::Null),
+        drv(json!("P"), json!(0)),
+        "precondition",
+    );
+    p(
+        "remote-start, D (gate first)",
+        "remote-start",
+        json!({}),
+        bcs(false, json!(false), json!(false)),
+        drv(json!("D"), json!(0)),
+        "not_in_park",
+    );
+    p("media-next, asleep", "media-next", json!({}), asleep.clone(), none.clone(), "precondition");
+    p("media-next, awake, P", "media-next", json!({}), awake.clone(), drv(json!("P"), json!(0)), "pass");
+    p("volume, awake, D", "volume", json!({"delta": 1}), awake.clone(), drv(json!("D"), json!(40)), "not_in_park");
+    p("key-add (VCSEC), asleep", "key-add", base_args("key-add"), asleep.clone(), none.clone(), "pass_asleep");
+    f
+}
+
+fn cc_file() -> File {
+    let mut f = File::new(
+        "cc.json",
+        "B.5, D.2, I.3",
+        "totp: RFC 6238 (HMAC-SHA-1, 6 digits, 30 s) codes for the RFC's own SHA-1 secret, cut to 6 digits. \
+         car_code: one check of a slot at Pi time now_ms (slot null: an unknown slot) and the slot after it: \
+         locked first; else the greatest of the steps now+1, now, now-1 above last_step whose code matches is \
+         accepted; else a failure, kept with the failures of the last 15 min (a failure at t counts while t + \
+         900000 > now), and the fifth locks the slot until now + 900000 (that answer is still car_code_wrong; the \
+         failures are cleared). A slot is locked while now < locked_until_ms. cc_rule: the D.2 presence rule.",
+    );
+    f.fixtures = json!({"secret": CC_SECRET});
+    for (t, code) in [
+        (59u64, "287082"),
+        (1111111109, "081804"),
+        (1111111111, "050471"),
+        (1234567890, "005924"),
+        (2000000000, "279037"),
+        (20000000000, "353130"),
+    ] {
+        f.case(&format!("totp at {t} s"), "totp", json!({"secret": CC_SECRET, "unix_s": t}), json!({"code": code}));
+    }
+    let now: u64 = 1_765_390_000_000; // step 58846333
+    let step = now / 1000 / 30;
+    let sec = enc::hex_decode(CC_SECRET).unwrap();
+    let code = |st: u64| carlink::carcode::code_for_step(&sec, st);
+    let slot = |last: Value, failures: Value, locked: Value| json!({"secret": CC_SECRET, "last_step": last, "failures": failures, "locked_until_ms": locked});
+    let fresh = slot(Value::Null, json!([]), Value::Null);
+    let mut c = |name: &str, slot: Value, code: String, now: u64, e: &str| {
+        f.case(name, "car_code", json!({"slot": slot, "code": code, "now_ms": now}), json!({"result": e}));
+    };
+    c("the current step", fresh.clone(), code(step), now, "ok");
+    c("the step before", fresh.clone(), code(step - 1), now, "ok");
+    c("the step after", fresh.clone(), code(step + 1), now, "ok");
+    c("two steps before", fresh.clone(), code(step - 2), now, "car_code_wrong");
+    c("two steps after", fresh.clone(), code(step + 2), now, "car_code_wrong");
+    c(
+        "a step already used (reused code)",
+        slot(json!(step), json!([]), Value::Null),
+        code(step),
+        now,
+        "car_code_wrong",
+    );
+    c(
+        "a step older than the last used",
+        slot(json!(step), json!([]), Value::Null),
+        code(step - 1),
+        now,
+        "car_code_wrong",
+    );
+    c("the next step after the last used", slot(json!(step), json!([]), Value::Null), code(step + 1), now, "ok");
+    c("an unknown slot", Value::Null, code(step), now, "car_code_wrong");
+    c("a wrong code, first failure", fresh.clone(), "000000".into(), now, "car_code_wrong");
+    let four = json!([now - 600_000, now - 300_000, now - 120_000, now - 1000]);
+    c(
+        "the fifth failure in 15 min locks the slot",
+        slot(Value::Null, four.clone(), Value::Null),
+        "000000".into(),
+        now,
+        "car_code_wrong",
+    );
+    let four_old = json!([now - 900_000, now - 300_000, now - 120_000, now - 1000]);
+    c(
+        "a failure exactly 15 min old no longer counts",
+        slot(Value::Null, four_old, Value::Null),
+        "000000".into(),
+        now,
+        "car_code_wrong",
+    );
+    c("the right code while locked", slot(Value::Null, json!([]), json!(now + 1)), code(step), now, "car_code_locked");
+    c(
+        "a wrong code while locked (not counted)",
+        slot(Value::Null, json!([]), json!(now + 600_000)),
+        "000000".into(),
+        now,
+        "car_code_locked",
+    );
+    c("the lock has just ended", slot(Value::Null, json!([]), json!(now)), code(step), now, "ok");
+    c(
+        "the right code after four failures (failures kept)",
+        slot(Value::Null, four, Value::Null),
+        code(step),
+        now,
+        "ok",
+    );
+    for tier in 0..=2u8 {
+        for cc in [false, true] {
+            for sw in [false, true] {
+                let e = match (tier, cc, sw) {
+                    (2, true, _) => "verify",
+                    (2, false, true) => "car_code_needed",
+                    (_, true, _) => "bad_args",
+                    _ => "none",
+                };
+                f.case(
+                    &format!("cc_rule tier {tier}, cc {cc}, Pi switch {sw}"),
+                    "cc_rule",
+                    json!({"tier": tier, "cc": cc, "pi_switch": sw}),
+                    json!({"rule": e}),
+                );
+            }
+        }
+    }
+    f
+}
+
+fn sched_file() -> File {
+    let mut f = File::new(
+        "sched.json",
+        "S.2 to S.4, B.1a",
+        "sched_message: the S.2 schema of a sched payload (after D.1); any invalid item drops the whole message. \
+         days_active: whether a window is active at a weekday (0 = Sunday) and minute in the item's zone; the day \
+         bit names the day the window starts, start is inside, end is not. days_to_protocol: the protocol's \
+         days_of_week. f_from_dc / dc_from_f: round half away from zero (JS: Math.sign(x) * \
+         Math.round(Math.abs(x))). micro_degrees: the car's f32 (given by its bits) widened to f64, x 1e6, rounded \
+         half away. latlon_equal: within 20 micro-degrees (inclusive). mirror: SM's S.4 action.",
+    );
+    let p = |extra: &[(&str, Value)]| json!({"payload": text(&sched_payload(extra))});
+    let rf = |field: &str| json!({"result": "refused", "field": field});
+    f.case("a full sched", "sched_message", p(&[]), ok());
+    f.case(
+        "sharing off",
+        "sched_message",
+        json!({"payload": text(&{
+            let mut v = sched_payload(&[("shared", json!(false)), ("items", json!([])), ("origin", json!("pi"))]);
+            v.as_object_mut().unwrap().remove("car_read");
+            v
+        })}),
+        ok(),
+    );
+    f.case("sharing off with items", "sched_message", p(&[("shared", json!(false))]), rf("items"));
+    f.case("car_read never, no ok_ms", "sched_message", p(&[("car_read", json!({"state": "never"}))]), ok());
+    f.case(
+        "car_read never with ok_ms",
+        "sched_message",
+        p(&[("car_read", json!({"state": "never", "ok_ms": 1}))]),
+        rf("car_read.ok_ms"),
+    );
+    f.case(
+        "car_read ok without ok_ms",
+        "sched_message",
+        p(&[("car_read", json!({"state": "ok"}))]),
+        rf("car_read.ok_ms"),
+    );
+    f.case(
+        "car_read unaddressable 2, truncated",
+        "sched_message",
+        p(&[("car_read", json!({"state": "ok", "ok_ms": 1765386400000u64, "unaddressable": 2, "truncated": true}))]),
+        ok(),
+    );
+    f.case(
+        "car_read unaddressable 0 (must be absent)",
+        "sched_message",
+        p(&[("car_read", json!({"state": "ok", "ok_ms": 1, "unaddressable": 0}))]),
+        rf("car_read.unaddressable"),
+    );
+    f.case("tz with a space", "sched_message", p(&[("tz", json!("Europe/Amster dam"))]), rf("tz"));
+    f.case("origin unknown", "sched_message", p(&[("origin", json!("user"))]), rf("origin"));
+    let mut it = items();
+    it[4]["ver"] = json!(413);
+    f.case("an item ver above the list ver", "sched_message", p(&[("items", json!(it))]), rf("items[4]"));
+    let mut it = items();
+    it.swap(0, 2);
+    f.case("items out of order (precond before charge)", "sched_message", p(&[("items", json!(it))]), rf("items[1]"));
+    let mut it = items();
+    it.swap(0, 1);
+    f.case("charge ids not ascending numerically", "sched_message", p(&[("items", json!(it))]), rf("items[1]"));
+    let mut it = items();
+    it.insert(1, it[0].clone());
+    f.case("a duplicate id", "sched_message", p(&[("items", json!(it))]), rf("items[1]"));
+    let mut it = items();
+    it[4]["id"] = json!("bh-1A2B3C4D");
+    f.case("an upper-case bh- id", "sched_message", p(&[("items", json!(it))]), rf("items[4]"));
+    let mut it = items();
+    it[0]["type"] = json!("precond");
+    f.case("a type that does not match the id", "sched_message", p(&[("items", json!(it))]), rf("items[0]"));
+    let mut it = items();
+    it.pop();
+    f.case("wu missing", "sched_message", p(&[("items", json!(it))]), rf("items"));
+    let mut it = items();
+    it[0].as_object_mut().unwrap().remove("start");
+    it[0].as_object_mut().unwrap().remove("end");
+    f.case("a charge item with neither start nor end", "sched_message", p(&[("items", json!(it))]), rf("items[0]."));
+    let mut it = items();
+    it[0]["color"] = json!("red");
+    f.case("an item with an unknown key", "sched_message", p(&[("items", json!(it))]), rf("items[0].color"));
+    let mut it = items();
+    it[0]["name"] = json!("N".repeat(33));
+    f.case("an item name of 33", "sched_message", p(&[("items", json!(it))]), rf("items[0].name"));
+    let mut it = items();
+    it[5]["below_dc"] = json!(-301);
+    f.case("wu below_dc -301", "sched_message", p(&[("items", json!(it))]), rf("items[5].below_dc"));
+    let mut it = items();
+    it[0]["lat"] = json!(37774899.0);
+    f.case(
+        "a float lat",
+        "sched_message",
+        json!({"payload": text(&sched_payload(&[("items", json!(it))])).replace("37774899.0", "37774899.0")}),
+        json!({"result": "refused", "why": "bad_number"}),
+    );
+    let heat = |n: u32| json!({"id": format!("bh-{n:08x}"), "type": "battery_heat", "ver": 1, "origin": "pi", "at_ms": 1, "days": 1, "start": 0, "end": 1, "how": "battery", "enabled": true});
+    let mut many: Vec<Value> = (0..17).map(heat).collect();
+    many.push(items().pop().unwrap());
+    f.case("17 battery_heat items", "sched_message", p(&[("items", json!(many))]), rf("items"));
+    let mut sixteen: Vec<Value> = (0..16).map(heat).collect();
+    sixteen.push(items().pop().unwrap());
+    f.case("16 battery_heat items", "sched_message", p(&[("items", json!(sixteen))]), ok());
+    // days
+    let mut d = |name: &str, days: u64, start: u64, end: u64, wd: u64, minute: u64, e: bool| {
+        f.case(
+            name,
+            "days_active",
+            json!({"days": days, "start": start, "end": end, "weekday": wd, "minute": minute}),
+            json!({"active": e}),
+        );
+    };
+    d("weekdays 02:00-06:00, Monday 03:00", 62, 120, 360, 1, 180, true);
+    d("weekdays 02:00-06:00, Sunday 03:00", 62, 120, 360, 0, 180, false);
+    d("weekdays 02:00-06:00, Monday 06:00 (end excluded)", 62, 120, 360, 1, 360, false);
+    d("weekdays 02:00-06:00, Monday 02:00 (start included)", 62, 120, 360, 1, 120, true);
+    d("Friday 23:00-01:00, Friday 23:30", 32, 1380, 60, 5, 1410, true);
+    d("Friday 23:00-01:00, Saturday 00:30 (the window started Friday)", 32, 1380, 60, 6, 30, true);
+    d("Friday 23:00-01:00, Saturday 23:30 (Saturday not set)", 32, 1380, 60, 6, 1410, false);
+    d("Friday 23:00-01:00, Friday 00:30 (that belongs to Thursday)", 32, 1380, 60, 5, 30, false);
+    d("Saturday 23:00-01:00, Sunday 00:30 (wraps the week)", 64, 1380, 60, 0, 30, true);
+    d("Sunday 23:00-01:00, Monday 00:59", 1, 1380, 60, 1, 59, true);
+    d("Sunday 23:00-01:00, Monday 01:00", 1, 1380, 60, 1, 60, false);
+    for days in [1u64, 2, 62, 64, 65, 127] {
+        f.case(
+            &format!("days {days} to days_of_week"),
+            "days_to_protocol",
+            json!({"days": days}),
+            json!({"days_of_week": days}),
+        );
+    }
+    // temperatures (B.1a): negative halves round away from zero
+    for (dc, fv) in [
+        (-225i64, -9i64),
+        (-175, 1),
+        (-275, -18),
+        (25, 37),
+        (-25, 28),
+        (-400, -40),
+        (-178, 0),
+        (-300, -22),
+        (100, 50),
+        (-200, -4),
+        (250, 77),
+        (0, 32),
+        (-50, 23),
+        (50, 41),
+    ] {
+        f.case(&format!("f_from_dc {dc}"), "f_from_dc", json!({"dc": dc}), json!({"f": fv}));
+    }
+    for (fv, dc) in [
+        (-40i64, -400i64),
+        (0, -178),
+        (32, 0),
+        (-22, -300),
+        (50, 100),
+        (-4, -200),
+        (77, 250),
+        (-9, -228),
+        (1, -172),
+        (212, 1000),
+        (33, 6),
+        (31, -6),
+    ] {
+        f.case(&format!("dc_from_f {fv}"), "dc_from_f", json!({"f": fv}), json!({"dc": dc}));
+    }
+    // a touched-then-untouched field never drifts: an untouched field is sent with its original dc (B.1a); the
+    // pair below shows why: dc -225 -> -9 °F -> -228 dc
+    f.case("round trip drift: dc_from_f(f_from_dc(-225))", "dc_from_f", json!({"f": -9}), json!({"dc": -228}));
+    // coordinates
+    for (name, v) in [
+        ("37.7749", 37.7749f32),
+        ("-122.4194", -122.4194f32),
+        ("1/128 (an exact half after x 1e6)", 0.0078125f32),
+        ("-1/128 (a negative exact half)", -0.0078125f32),
+        ("90", 90.0f32),
+        ("-180", -180.0f32),
+        ("0", 0.0f32),
+    ] {
+        f.case(
+            &format!("micro_degrees {name}"),
+            "micro_degrees",
+            json!({"f32_bits": format!("{:08x}", v.to_bits())}),
+            Value::Null,
+        );
+    }
+    assert_eq!(carlink::sched::micro_degrees(0.0078125), 7813);
+    assert_eq!(carlink::sched::micro_degrees(-0.0078125), -7813);
+    for (a, b, e) in [
+        (37774899i64, 37774919i64, true),
+        (37774899, 37774920, false),
+        (37774899, 37774884, true),
+        (-122419403, -122419423, true),
+        (-122419403, -122419424, false),
+    ] {
+        f.case(&format!("latlon_equal {a} {b}"), "latlon_equal", json!({"a": a, "b": b}), json!({"equal": e}));
+    }
+    // S.4
+    let st_items = items();
+    let stored = json!({"shared": true, "tz": "Europe/Amsterdam", "items": st_items});
+    let with_m = json!({"last_n": 231, "last_ver": 412, "stored": stored});
+    let no_m = json!({"last_n": 231, "last_ver": 412, "stored": null});
+    let m = |n: u64, ver: u64, shared: bool, tz: &str, items: Vec<Value>| json!({"n": n, "ver": ver, "shared": shared, "tz": tz, "items": items});
+    let mut changed = items();
+    changed[0]["start"] = json!(150);
+    let mut mc = |name: &str, mirror: &Value, msg: Value, e: &str| {
+        f.case(name, "mirror", json!({"mirror": mirror, "msg": msg}), json!({"action": e}));
+    };
+    mc("a higher ver replaces", &with_m, m(232, 413, true, "Europe/Amsterdam", changed.clone()), "accept");
+    mc(
+        "a higher ver with an item gone replaces (the deletion propagates)",
+        &with_m,
+        m(232, 413, true, "Europe/Amsterdam", items()[1..].to_vec()),
+        "accept",
+    );
+    mc(
+        "the same ver, same content, new n (heartbeat)",
+        &with_m,
+        m(232, 412, true, "Europe/Amsterdam", items()),
+        "accept",
+    );
+    mc(
+        "the same ver with different items",
+        &with_m,
+        m(232, 412, true, "Europe/Amsterdam", changed.clone()),
+        "conflict",
+    );
+    mc("the same ver with another tz", &with_m, m(232, 412, true, "Europe/Berlin", items()), "conflict");
+    mc("the same ver with shared false", &with_m, m(232, 412, false, "Europe/Amsterdam", items()), "conflict");
+    mc("a lower ver", &with_m, m(232, 411, true, "Europe/Amsterdam", items()), "conflict");
+    mc("n not greater (an old retained copy)", &with_m, m(231, 413, true, "Europe/Amsterdam", changed.clone()), "drop");
+    mc("n lower", &with_m, m(230, 412, true, "Europe/Amsterdam", items()), "drop");
+    mc(
+        "no mirror: the retained copy already counted rebuilds it (n and ver equal)",
+        &no_m,
+        m(231, 412, true, "Europe/Amsterdam", items()),
+        "accept",
+    );
+    mc("no mirror: higher", &no_m, m(240, 420, true, "Europe/Amsterdam", items()), "accept");
+    mc("no mirror: n lower", &no_m, m(230, 412, true, "Europe/Amsterdam", items()), "drop");
+    mc("no mirror: ver lower", &no_m, m(231, 411, true, "Europe/Amsterdam", items()), "conflict");
+    mc(
+        "never received (marks 0)",
+        &json!({"last_n": 0, "last_ver": 0, "stored": null}),
+        m(1, 1, true, "Europe/Amsterdam", items()),
+        "accept",
+    );
+    f
+}
+
+fn log_file() -> File {
+    let mut f = File::new(
+        "log.json",
+        "D.8",
+        "lines: entries 1 to 5 exactly as the Pi writes them (without the newline). entry_hash: SHA-256 of the \
+         line bytes. log_batch: SM's check of a batch (first_n, entries as base64url of the line bytes, \
+         prev_hash: the hash of entry first_n - 1 when known, null when not; entry 1's prev is 64 zeros): ok with \
+         the last entry's hash, or the first issue as <issue>@<n> (break: prev is not the hash of entry n - 1). \
+         seal: the batch as a signed t:log envelope.",
+    );
+    let lines = log_lines();
+    f.fixtures = json!({"lines": lines, "keys": keys_fixture()});
+    for (n, l) in lines.iter().enumerate() {
+        f.case(&format!("hash of entry {}", n + 1), "entry_hash", json!({"line": l}), Value::Null);
+    }
+    let b64: Vec<String> = lines.iter().map(|l| b64url(l.as_bytes())).collect();
+    f.case(
+        "the batch 1..5",
+        "log_batch",
+        json!({"first_n": 1, "entries": b64, "prev_hash": null}),
+        json!({"result": "ok", "last_hash": carlink::log::entry_hash(lines[4].as_bytes())}),
+    );
+    f.case(
+        "entries 3..5 with the hash of entry 2",
+        "log_batch",
+        json!({"first_n": 3, "entries": b64[2..], "prev_hash": carlink::log::entry_hash(lines[1].as_bytes())}),
+        ok(),
+    );
+    f.case(
+        "entries 3..5 with no known prev",
+        "log_batch",
+        json!({"first_n": 3, "entries": b64[2..], "prev_hash": null}),
+        ok(),
+    );
+    f.case(
+        "entries 3..5 with a wrong prev (a gap)",
+        "log_batch",
+        json!({"first_n": 3, "entries": b64[2..], "prev_hash": carlink::log::entry_hash(lines[0].as_bytes())}),
+        res("break@3"),
+    );
+    // entry 3 re-serialised: same content, keys in another order
+    let v: Value = serde_json::from_str(&lines[2]).unwrap();
+    let reser = serde_json::to_string(&v).unwrap();
+    assert_ne!(reser, lines[2]);
+    let mut b = b64.clone();
+    b[2] = b64url(reser.as_bytes());
+    f.case(
+        "entry 3 re-serialised (key order changed) breaks the chain at 4",
+        "log_batch",
+        json!({"first_n": 1, "entries": b, "prev_hash": null}),
+        res("break@4"),
+    );
+    let mut b = b64.clone();
+    b[2] = b64url(format!("{} ", lines[2]).as_bytes());
+    f.case(
+        "entry 3 with a trailing space breaks the chain at 4",
+        "log_batch",
+        json!({"first_n": 1, "entries": b, "prev_hash": null}),
+        res("break@4"),
+    );
+    let bad1 = lines[0].replace(carlink::log::GENESIS, &"1".repeat(64));
+    let mut b = b64.clone();
+    b[0] = b64url(bad1.as_bytes());
+    f.case(
+        "entry 1 whose prev is not 64 zeros",
+        "log_batch",
+        json!({"first_n": 1, "entries": b, "prev_hash": null}),
+        res("break@1"),
+    );
+    let b: Vec<String> = vec![b64[0].clone(), b64[1].clone(), b64[3].clone()];
+    f.case(
+        "entries 1, 2, 4 (a missing entry)",
+        "log_batch",
+        json!({"first_n": 1, "entries": b, "prev_hash": null}),
+        res("wrong_n@3"),
+    );
+    let mut b = b64.clone();
+    b[1] = b64url(lines[1].replacen("\"kind\":\"boot\"", "\"kind\":\"boot\",\"kind\":\"boot\"", 1).as_bytes());
+    f.case(
+        "an entry with a duplicate key",
+        "log_batch",
+        json!({"first_n": 1, "entries": b, "prev_hash": null}),
+        res("duplicate_key@2"),
+    );
+    let mut b = b64.clone();
+    b[1] = format!("{}=", b64[1]);
+    f.case(
+        "an entry with base64 padding",
+        "log_batch",
+        json!({"first_n": 1, "entries": b, "prev_hash": null}),
+        res("bad_base64@2"),
+    );
+    let mut b = b64.clone();
+    b[1] = b64url(lines[1].replace("\"boot\"", "\"reboot\"").as_bytes());
+    f.case("an unknown kind", "log_batch", json!({"first_n": 1, "entries": b, "prev_hash": null}), res("bad_entry@2"));
+    let b21: Vec<String> = (0..21).map(|_| b64[0].clone()).collect();
+    f.case("21 entries", "log_batch", json!({"first_n": 1, "entries": b21, "prev_hash": null}), res("bad_batch"));
+    f.case(
+        "the batch as a signed log",
+        "seal",
+        json!({"signer": "pi", "t": "log", "payload": {"text": text(&log_payload())}}),
+        Value::Null,
+    );
+    f
+}
+
+fn checks_file() -> File {
+    let mut f = File::new(
+        "checks.json",
+        "I.3, D.2, D.3, D.5, E.3",
+        "The Pi's checks of a req envelope, in the I.3 order, from the raw MQTT payload. fixtures.state is the \
+         Pi's state and fixtures.lookups its stateful answers; a case's in.state / in.lookups replace keys of \
+         them. lookups: id_cache (no | received | results), car_code (the answer of the B.5 check of cc), caps_ok \
+         (I.4 would allow it), idem_earlier (the earlier id with the same idem within 10 min), executor_busy, \
+         store_queue_full. out: drop (silent; check names which), republish_cached, final (the only result: no \
+         accepted), or accept. persist_seq: the outcome comes after the seq check, so last_seq and the received \
+         entry are persisted (one fsynced write) before acting. in.payload is the signed payload, for reading.",
+    );
+    f.fixtures = json!({"state": base_state(), "lookups": base_lookups(), "keys": keys_fixture()});
+    let sm = key("sm");
+    let base = req_payload(&[]);
+    let seal = |p: &str| String::from_utf8(envelope::seal(Kind::Req, &sm, p.as_bytes())).unwrap();
+    let mut c = |name: &str, payload: String, env: Option<String>, state: Value, lookups: Value, e: Value| {
+        let env = env.unwrap_or_else(|| seal(&payload));
+        let mut input = json!({"payload": payload, "envelope": {"text": env}});
+        if !state.is_null() {
+            input["state"] = state;
+        }
+        if !lookups.is_null() {
+            input["lookups"] = lookups;
+        }
+        f.case(name, "i3", input, e);
+    };
+    let p = |extra: &[(&str, Value)]| text(&req_payload(extra));
+    let n = Value::Null;
+    let accept = |tier: u8| json!({"result": "accept", "tier": tier, "pi_only": false, "persist_seq": true});
+    let refused = |code: &str| json!({"result": "final", "status": "refused", "code": code, "persist_seq": true});
+    let dropw = |w: &str| json!({"result": "drop", "check": w, "persist_seq": false});
+    c("a good set-charge-limit", text(&base), None, n.clone(), n.clone(), accept(0));
+    // before the signature
+    let pi_signed = String::from_utf8(envelope::outer(
+        "req",
+        &kid_of("sm"),
+        &b64url(text(&base).as_bytes()),
+        &b64url(&envelope::sign(Kind::Req, &key("pi"), text(&base).as_bytes())),
+    ))
+    .unwrap();
+    c(
+        "signed by the Pi key under the SM kid",
+        text(&base),
+        Some(pi_signed),
+        n.clone(),
+        n.clone(),
+        dropw("bad_signature"),
+    );
+    let env2 = String::from_utf8(envelope::seal(Kind::Req, &key("sm2"), text(&base).as_bytes())).unwrap();
+    c(
+        "signed by another SM key (its own kid)",
+        text(&base),
+        Some(env2.clone()),
+        n.clone(),
+        n.clone(),
+        dropw("wrong_kid"),
+    );
+    c(
+        "after rotate-key: the new kid pinned",
+        text(&base),
+        Some(env2),
+        json!({"sm_kid": kid_of("sm2"), "sm_pub": enc::hex_lower(&pub_of("sm2"))}),
+        n.clone(),
+        accept(0),
+    );
+    let big = p(&[("pad", json!("x".repeat(3100)))]);
+    c("over 4 KiB", big, None, n.clone(), n.clone(), dropw("too_large"));
+    c(
+        "a duplicate key in args",
+        text(&base).replacen("{\"pct\":80}", "{\"pct\":80,\"pct\":100}", 1),
+        None,
+        n.clone(),
+        n.clone(),
+        dropw("bad_payload"),
+    );
+    c("v 2", p(&[("v", json!(2))]), None, n.clone(), n.clone(), dropw("bad_version"));
+    // before the seq
+    c("another car", p(&[("car", json!("c2"))]), None, n.clone(), n.clone(), dropw("wrong_car"));
+    c("another vin_h", p(&[("vin_h", json!("0000000000000000"))]), None, n.clone(), n.clone(), dropw("wrong_vin_h"));
+    c(
+        "a lower-case id",
+        p(&[("id", json!("01jf3q8v7y5k2m9n4p6r8t0w2x"))]),
+        None,
+        n.clone(),
+        n.clone(),
+        dropw("bad_id"),
+    );
+    c("seq 0", p(&[("seq", json!(0))]), None, json!({"last_seq": 0}), n.clone(), dropw("bad_seq"));
+    c("seq as a string", p(&[("seq", json!("1043"))]), None, n.clone(), n.clone(), dropw("bad_seq"));
+    c("seq 2^53-1", p(&[("seq", json!(9007199254740991i64))]), None, n.clone(), n.clone(), accept(0));
+    c(
+        "a cached id: re-publish (even with an old seq)",
+        p(&[("seq", json!(5))]),
+        None,
+        n.clone(),
+        json!({"id_cache": "results"}),
+        json!({"result": "republish_cached", "persist_seq": false}),
+    );
+    c(
+        "a received id with no final (Pi restarted)",
+        text(&base),
+        None,
+        n.clone(),
+        json!({"id_cache": "received"}),
+        json!({"result": "final", "status": "failed", "code": "internal", "persist_seq": false}),
+    );
+    c("seq equal to last_seq (replay)", text(&base), None, json!({"last_seq": 1043}), n.clone(), dropw("old_seq"));
+    c("seq below last_seq", text(&base), None, json!({"last_seq": 2000}), n.clone(), dropw("old_seq"));
+    // signed results, in order
+    c("clock not synced", text(&base), None, json!({"clock_synced": false}), n.clone(), refused("clock_unsynced"));
+    c(
+        "clock not synced beats an expired deadline",
+        text(&base),
+        None,
+        json!({"clock_synced": false, "now_ms": 1765390050000u64}),
+        n.clone(),
+        refused("clock_unsynced"),
+    );
+    c(
+        "issued 5001 ms ahead of the Pi",
+        text(&base),
+        None,
+        json!({"now_ms": 1765389994999u64}),
+        n.clone(),
+        refused("clock_skew"),
+    );
+    c("issued 5000 ms ahead of the Pi", text(&base), None, json!({"now_ms": 1765389995000u64}), n.clone(), accept(0));
+    c("issued_ms missing", p(&[("issued_ms", n.clone())]), None, n.clone(), n.clone(), refused("bad_args"));
+    c(
+        "deadline passed by 1 ms",
+        text(&base),
+        None,
+        json!({"now_ms": 1765390040001u64}),
+        n.clone(),
+        json!({"result": "final", "status": "expired", "code": "expired"}),
+    );
+    c("now equal to the deadline", text(&base), None, json!({"now_ms": 1765390040000u64}), n.clone(), accept(0));
+    c(
+        "expired beats a BLOCK name",
+        p(&[("verb", json!("summon"))]),
+        None,
+        json!({"now_ms": 1765390040001u64}),
+        n.clone(),
+        json!({"status": "expired"}),
+    );
+    c(
+        "BLOCK: summon",
+        p(&[("verb", json!("summon")), ("args", json!({}))]),
+        None,
+        n.clone(),
+        n.clone(),
+        refused("blocked_verb"),
+    );
+    c(
+        "BLOCK: key-remove-all",
+        p(&[("verb", json!("key-remove-all")), ("args", json!({}))]),
+        None,
+        n.clone(),
+        n.clone(),
+        refused("blocked_verb"),
+    );
+    c(
+        "reserved: navigation-share",
+        p(&[("verb", json!("navigation-share")), ("args", json!({}))]),
+        None,
+        n.clone(),
+        n.clone(),
+        refused("unknown_verb"),
+    );
+    c(
+        "internal row: charge-schedule-add",
+        p(&[("verb", json!("charge-schedule-add")), ("args", base_args("charge-schedule-add"))]),
+        None,
+        n.clone(),
+        n.clone(),
+        refused("unknown_verb"),
+    );
+    c("an unknown name", p(&[("verb", json!("open-sesame"))]), None, n.clone(), n.clone(), refused("unknown_verb"));
+    c(
+        "a verb this build does not support",
+        text(&base),
+        None,
+        json!({"supported": ["wake", "lock"]}),
+        n.clone(),
+        refused("unknown_verb"),
+    );
+    c("verb not a string", p(&[("verb", json!(7))]), None, n.clone(), n.clone(), refused("bad_args"));
+    c("window 0", p(&[("exec_deadline_ms", json!(1765390000000u64))]), None, n.clone(), n.clone(), refused("bad_args"));
+    c(
+        "deadline before issued",
+        p(&[("exec_deadline_ms", json!(1765389999999u64))]),
+        None,
+        json!({"now_ms": 1765389996000u64}),
+        n.clone(),
+        refused("bad_args"),
+    );
+    c(
+        "window 40001 ms for a 40 s verb",
+        p(&[("exec_deadline_ms", json!(1765390040001u64))]),
+        None,
+        n.clone(),
+        n.clone(),
+        refused("bad_args"),
+    );
+    c(
+        "window 120 s for battery-precondition (75 s)",
+        p(&[
+            ("verb", json!("battery-precondition")),
+            ("args", json!({"on": true})),
+            ("exec_deadline_ms", json!(1765390120000u64)),
+        ]),
+        None,
+        n.clone(),
+        n.clone(),
+        refused("bad_args"),
+    );
+    c(
+        "window 75 s for battery-precondition",
+        p(&[
+            ("verb", json!("battery-precondition")),
+            ("args", json!({"on": true})),
+            ("exec_deadline_ms", json!(1765390075000u64)),
+        ]),
+        None,
+        n.clone(),
+        n.clone(),
+        accept(0),
+    );
+    c(
+        "an actor not matching the regex",
+        p(&[("actor", json!("u-3F9A0C1D2E4B"))]),
+        None,
+        n.clone(),
+        n.clone(),
+        refused("bad_args"),
+    );
+    c(
+        "actor sys without idem",
+        p(&[("actor", json!("sys")), ("idem", n.clone())]),
+        None,
+        n.clone(),
+        n.clone(),
+        accept(0),
+    );
+    c("actor sys with idem", p(&[("actor", json!("sys"))]), None, n.clone(), n.clone(), refused("bad_args"));
+    c("actor u- without idem", p(&[("idem", n.clone())]), None, n.clone(), n.clone(), refused("bad_args"));
+    c("actor sched-12 with idem", p(&[("actor", json!("sched-12"))]), None, n.clone(), n.clone(), accept(0));
+    c("actor sched-0", p(&[("actor", json!("sched-0"))]), None, n.clone(), n.clone(), refused("bad_args"));
+    c(
+        "idem in upper case",
+        p(&[("idem", json!(keys::idem(42, "c1", "k3VgV0bM9yq2T8wZ").to_uppercase()))]),
+        None,
+        n.clone(),
+        n.clone(),
+        refused("bad_args"),
+    );
+    c("args missing", p(&[("args", n.clone())]), None, n.clone(), n.clone(), refused("bad_args"));
+    c(
+        "args with an unknown key",
+        p(&[("args", json!({"pct": 80, "force": true}))]),
+        None,
+        n.clone(),
+        n.clone(),
+        refused("bad_args"),
+    );
+    c("args out of range", p(&[("args", json!({"pct": 49}))]), None, n.clone(), n.clone(), refused("bad_args"));
+    c("an unknown top-level key (ignored)", p(&[("future", json!({"x": 1}))]), None, n.clone(), n.clone(), accept(0));
+    c("cc null equals absent", p(&[("cc", Value::Null)]), None, n.clone(), n.clone(), accept(0));
+    let unlock = |extra: &[(&str, Value)]| {
+        let mut e = vec![
+            ("verb", json!("unlock")),
+            ("args", json!({})),
+            ("tier", json!(2)),
+            ("exec_deadline_ms", json!(1765390025000u64)),
+        ];
+        e.extend_from_slice(extra);
+        text(&req_payload(&e))
+    };
+    c("unlock with tier 1", unlock(&[("tier", json!(1))]), None, n.clone(), n.clone(), refused("tier_too_low"));
+    c("unlock with tier 0", unlock(&[("tier", json!(0))]), None, n.clone(), n.clone(), refused("tier_too_low"));
+    c("set-charge-limit with tier 1", p(&[("tier", json!(1))]), None, n.clone(), n.clone(), refused("bad_args"));
+    c("tier 3", unlock(&[("tier", json!(3))]), None, n.clone(), n.clone(), refused("bad_args"));
+    c("tier -1", p(&[("tier", json!(-1))]), None, n.clone(), n.clone(), refused("bad_args"));
+    c("tier missing", p(&[("tier", n.clone())]), None, n.clone(), n.clone(), refused("bad_args"));
+    c(
+        "tonneau stop tier 0",
+        p(&[("verb", json!("tonneau")), ("args", json!({"action": "stop"}))]),
+        None,
+        n.clone(),
+        n.clone(),
+        accept(0),
+    );
+    c(
+        "tonneau open tier 0 (too low)",
+        p(&[("verb", json!("tonneau")), ("args", json!({"action": "open"}))]),
+        None,
+        n.clone(),
+        n.clone(),
+        refused("tier_too_low"),
+    );
+    let cc = json!({"slot": "cc-1a2b3c4d", "code": "123456"});
+    let honk = text(&req_payload(&[
+        ("verb", json!("honk")),
+        ("args", json!({})),
+        ("tier", json!(1)),
+        ("exec_deadline_ms", json!(1765390025000u64)),
+        ("cc", cc.clone()),
+    ]));
+    c("cc on a T1 verb", honk, None, n.clone(), n.clone(), refused("bad_args"));
+    c(
+        "cc with a bad slot",
+        unlock(&[("cc", json!({"slot": "cc-1A2B3C4D", "code": "123456"}))]),
+        None,
+        n.clone(),
+        n.clone(),
+        refused("bad_args"),
+    );
+    c(
+        "cc with a 5-digit code",
+        unlock(&[("cc", json!({"slot": "cc-1a2b3c4d", "code": "12345"}))]),
+        None,
+        n.clone(),
+        n.clone(),
+        refused("bad_args"),
+    );
+    c(
+        "cc with the code as a number",
+        unlock(&[("cc", json!({"slot": "cc-1a2b3c4d", "code": 123456}))]),
+        None,
+        n.clone(),
+        n.clone(),
+        refused("bad_args"),
+    );
+    c(
+        "cc with an extra key",
+        unlock(&[("cc", json!({"slot": "cc-1a2b3c4d", "code": "123456", "x": 1}))]),
+        None,
+        n.clone(),
+        n.clone(),
+        refused("bad_args"),
+    );
+    c("control off", text(&base), None, json!({"control_on": false}), n.clone(), refused("control_off"));
+    c(
+        "bad args beat control off",
+        p(&[("args", json!({"pct": 49}))]),
+        None,
+        json!({"control_on": false}),
+        n.clone(),
+        refused("bad_args"),
+    );
+    c("group off", text(&base), None, json!({"allow": ["comfort"]}), n.clone(), refused("group_off"));
+    c(
+        "sunroof close needs comfort, not access",
+        p(&[("verb", json!("sunroof")), ("args", json!({"action": "close"}))]),
+        None,
+        json!({"allow": ["comfort"]}),
+        n.clone(),
+        accept(0),
+    );
+    let wake = p(&[("verb", json!("wake")), ("args", json!({}))]);
+    c(
+        "wake with only schedules allowed",
+        wake.clone(),
+        None,
+        json!({"allow": ["schedules"]}),
+        n.clone(),
+        refused("group_off"),
+    );
+    c("wake with nothing allowed", wake.clone(), None, json!({"allow": []}), n.clone(), refused("group_off"));
+    c("wake with comfort allowed", wake, None, json!({"allow": ["comfort"]}), n.clone(), accept(0));
+    let ping = text(&req_payload(&[
+        ("verb", json!("ping")),
+        ("args", json!({})),
+        ("actor", json!("sys")),
+        ("idem", n.clone()),
+        ("exec_deadline_ms", json!(1765390025000u64)),
+    ]));
+    c("ping with nothing allowed (system)", ping.clone(), None, json!({"allow": []}), n.clone(), accept(0));
+    c("ping while the executor is busy", ping, None, n.clone(), json!({"executor_busy": true}), accept(0));
+    c("unlock, T2 without cc, Pi switch off", unlock(&[]), None, n.clone(), n.clone(), accept(2));
+    c(
+        "unlock, T2 without cc, Pi switch on",
+        unlock(&[]),
+        None,
+        json!({"car_code_switch": true}),
+        n.clone(),
+        refused("car_code_needed"),
+    );
+    c(
+        "unlock with cc, switch off: verified anyway (wrong)",
+        unlock(&[("cc", cc.clone())]),
+        None,
+        n.clone(),
+        json!({"car_code": "car_code_wrong"}),
+        refused("car_code_wrong"),
+    );
+    c(
+        "unlock with cc, switch on: locked slot",
+        unlock(&[("cc", cc.clone())]),
+        None,
+        json!({"car_code_switch": true}),
+        json!({"car_code": "car_code_locked"}),
+        refused("car_code_locked"),
+    );
+    c(
+        "unlock with a good cc",
+        unlock(&[("cc", cc.clone())]),
+        None,
+        json!({"car_code_switch": true}),
+        n.clone(),
+        accept(2),
+    );
+    c(
+        "group off beats the car code",
+        unlock(&[]),
+        None,
+        json!({"car_code_switch": true, "allow": ["comfort"]}),
+        n.clone(),
+        refused("group_off"),
+    );
+    c(
+        "car code beats the caps",
+        unlock(&[]),
+        None,
+        json!({"car_code_switch": true}),
+        json!({"caps_ok": false}),
+        refused("car_code_needed"),
+    );
+    c("Pi caps reached", text(&base), None, n.clone(), json!({"caps_ok": false}), refused("rate_limited"));
+    c(
+        "the same idem as an earlier id",
+        text(&base),
+        None,
+        n.clone(),
+        json!({"idem_earlier": "01JF3Q8V7Y5K2M9N4P6R8T0W2W"}),
+        refused("duplicate_of:01JF3Q8V7Y5K2M9N4P6R8T0W2W"),
+    );
+    c(
+        "caps beat the idem duplicate",
+        text(&base),
+        None,
+        n.clone(),
+        json!({"caps_ok": false, "idem_earlier": "01JF3Q8V7Y5K2M9N4P6R8T0W2W"}),
+        refused("rate_limited"),
+    );
+    c("executor busy", text(&base), None, n.clone(), json!({"executor_busy": true}), refused("busy"));
+    c(
+        "idem duplicate beats busy",
+        text(&base),
+        None,
+        n.clone(),
+        json!({"executor_busy": true, "idem_earlier": "01JF3Q8V7Y5K2M9N4P6R8T0W2W"}),
+        refused("duplicate_of:01JF3Q8V7Y5K2M9N4P6R8T0W2W"),
+    );
+    let wu = text(&req_payload(&[
+        ("verb", json!("warmup-set")),
+        ("args", base_args("warmup-set")),
+        ("exec_deadline_ms", json!(1765390025000u64)),
+    ]));
+    c(
+        "warmup-set while the executor is busy (Pi-only: queued)",
+        wu.clone(),
+        None,
+        n.clone(),
+        json!({"executor_busy": true}),
+        json!({"result": "accept", "tier": 0, "pi_only": true}),
+    );
+    c(
+        "warmup-set with the schedule-store queue full",
+        wu.clone(),
+        None,
+        n.clone(),
+        json!({"store_queue_full": true}),
+        refused("busy"),
+    );
+    c(
+        "warmup-set with schedules not allowed",
+        wu,
+        None,
+        json!({"allow": ["comfort"]}),
+        n.clone(),
+        refused("group_off"),
+    );
+    let edit_off = text(&req_payload(&[
+        ("verb", json!("sched-edit")),
+        ("tier", json!(1)),
+        ("exec_deadline_ms", json!(1765390075000u64)),
+        (
+            "args",
+            json!({"base_version": 412, "item": "bh-1a2b3c4d", "type": "battery_heat", "days": 127, "start": 1380, "end": 60, "how": "battery", "enabled": false}),
+        ),
+    ]));
+    c(
+        "sched-edit disabling a bh- item (T1, Pi-only)",
+        edit_off,
+        None,
+        n.clone(),
+        n.clone(),
+        json!({"result": "accept", "tier": 1, "pi_only": true}),
+    );
+    let rot = text(&req_payload(&[
+        ("verb", json!("rotate-key")),
+        ("args", base_args("rotate-key")),
+        ("tier", json!(2)),
+        ("actor", json!("u-000000000000")),
+        ("exec_deadline_ms", json!(1765390060000u64)),
+    ]));
+    c(
+        "rotate-key (T2), switch on, no cc",
+        rot.clone(),
+        None,
+        json!({"car_code_switch": true}),
+        n.clone(),
+        refused("car_code_needed"),
+    );
+    c("rotate-key (T2), switch off", rot, None, n.clone(), n.clone(), accept(2));
+    f
+}
+
+fn all_files() -> Vec<File> {
+    vec![
+        fp_file(),
+        hash_file(),
+        encoding_file(),
+        envelope_file(),
+        registry_file(),
+        park_file(),
+        cc_file(),
+        sched_file(),
+        log_file(),
+        checks_file(),
+    ]
+}
+
+fn dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vectors")
+}
+
+#[test]
+#[ignore]
+fn regenerate() {
+    // Only with CARLINK_REGEN=1: the weekly `--include-ignored` run must never rewrite the files while the other
+    // tests read them (or hide stale files from `vectors_are_current`).
+    if std::env::var("CARLINK_REGEN").as_deref() != Ok("1") {
+        return;
+    }
+    std::fs::create_dir_all(dir()).unwrap();
+    for f in all_files() {
+        std::fs::write(dir().join(f.name), f.text()).unwrap();
+    }
+}
+
+#[test]
+fn vectors_are_current() {
+    let mut stale = Vec::new();
+    for f in all_files() {
+        let on_disk = std::fs::read_to_string(dir().join(f.name)).unwrap_or_default().replace("\r\n", "\n");
+        if on_disk != f.text() {
+            stale.push(f.name);
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "vectors differ from what the code gives (CARLINK_REGEN=1 cargo test -p carlink -- --ignored regenerate): {stale:?}"
+    );
+}
+
+#[test]
+fn every_vector_passes() {
+    let mut count = 0;
+    for f in all_files() {
+        let text = std::fs::read_to_string(dir().join(f.name)).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        for c in v["cases"].as_array().unwrap() {
+            let out = run(c["op"].as_str().unwrap(), &c["in"]);
+            assert_eq!(out, c["out"], "{} / {}", f.name, c["name"]);
+            count += 1;
+        }
+    }
+    assert!(count > 500, "{count}");
+}
+
+/// The T2 rows are exactly those of the E.3 notes.
+#[test]
+fn the_t2_rows_are_the_listed_ones() {
+    let listed = [
+        "unlock",
+        "remote-start",
+        "frunk-open",
+        "trunk-open",
+        "door-open",
+        "tonneau open",
+        "windows-vent",
+        "sunroof vent",
+        "sunroof open",
+        "sentry-off",
+        "homelink",
+        "speed-limit-activate",
+        "speed-limit-deactivate",
+        "speed-limit-clear-pin",
+        "valet-mode",
+        "valet-reset-pin",
+        "pin-to-drive",
+        "pin-to-drive-reset",
+        "sw-update-schedule",
+        "key-add",
+        "key-remove",
+        "key-temporary",
+        "rotate-key",
+    ];
+    let mut found = Vec::new();
+    for v in registry::VERBS.iter().filter(|v| !v.internal) {
+        let cases: Vec<(String, Value)> = match v.name {
+            "tonneau" => {
+                ["open", "close", "stop"].iter().map(|a| (format!("tonneau {a}"), json!({"action": a}))).collect()
+            }
+            "sunroof" => {
+                ["vent", "open", "close"].iter().map(|a| (format!("sunroof {a}"), json!({"action": a}))).collect()
+            }
+            _ => vec![(v.name.to_string(), base_args(v.name))],
+        };
+        for (label, args) in cases {
+            let a = args.as_object().cloned().unwrap();
+            registry::validate_args(v, &a).unwrap();
+            if registry::tier(v, &a) == 2 {
+                found.push(label);
+            }
+        }
+    }
+    let mut want: Vec<String> = listed.iter().map(|s| s.to_string()).collect();
+    want.sort();
+    found.sort();
+    assert_eq!(found, want);
+}
+
+/// Admin-only verbs (E.4) and the groups of E.4.
+#[test]
+fn admin_only_and_groups() {
+    for v in registry::VERBS {
+        let want = matches!(v.name, "remote-start" | "pin-to-drive" | "pin-to-drive-reset")
+            || matches!(v.group, registry::Group::Software | registry::Group::Admin | registry::Group::System);
+        assert_eq!(registry::admin_only_verb(v.name), want, "{}", v.name);
+        assert_eq!(v.backend(), "pi");
+    }
+    for n in registry::BLOCKED.iter().chain(registry::RESERVED) {
+        assert!(registry::row(n).is_none(), "{n} is in the registry");
+    }
+    let s_verbs: Vec<&str> = registry::VERBS.iter().filter(|v| v.s_verb).map(|v| v.name).collect();
+    assert_eq!(
+        s_verbs,
+        ["sched-add", "sched-edit", "sched-delete", "warmup-set", "warmup-test-start", "warmup-test-stop"]
+    );
+    let internal: Vec<&str> = registry::VERBS.iter().filter(|v| v.internal).map(|v| v.name).collect();
+    assert_eq!(internal.len(), 8, "{internal:?}");
+}
+
+/// A sealed envelope opens; the same bytes under any other type's tag do not (K.1).
+#[test]
+fn the_tag_binds_the_type() {
+    let pi = key("pi");
+    let p = br#"{"v":1}"#;
+    for k in Kind::ALL {
+        let env = envelope::seal(k, &pi, p);
+        let o = envelope::read_outer(&env).ok().unwrap();
+        for other in Kind::ALL {
+            let re = envelope::outer(other.name(), &o.kid, &o.p, &o.sig);
+            let r = envelope::open(other, &re, &kid_of("pi"), &pi.verifying_key());
+            assert_eq!(r.is_ok(), other == k, "{k:?} as {other:?}");
+        }
+    }
+}
+
+/// D.3 `est_ms`: 3000 for VCSEC, 5000 for infotainment, none without a BLE send.
+#[test]
+fn est_ms_per_d3() {
+    let none = serde_json::Map::new();
+    let est = |verb: &str, args: Value| registry::est_ms(registry::row(verb).unwrap(), &obj(&args));
+    assert_eq!(est("wake", json!({})), Some(3000));
+    assert_eq!(est("set-charge-limit", json!({"pct": 80})), Some(5000));
+    assert_eq!(est("ping", json!({})), None);
+    assert_eq!(est("warmup-set", json!({})), None);
+    assert_eq!(est("sched-delete", json!({"base_version": 1, "item": "bh-1a2b3c4d"})), None);
+    assert_eq!(est("sched-delete", json!({"base_version": 1, "item": "ch-1765300000"})), Some(5000));
+    for v in registry::VERBS {
+        let e = registry::est_ms(v, &none);
+        assert!(matches!(e, None | Some(3000) | Some(5000)), "{}", v.name);
+        if v.group == registry::Group::Media {
+            assert_eq!(e, Some(5000), "{}", v.name);
+        }
+    }
+}

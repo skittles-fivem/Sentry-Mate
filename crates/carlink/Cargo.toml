@@ -1,0 +1,22 @@
+[package]
+name = "carlink"
+description = "Car control wire contract between Sentry Mate and Sentry USB (docs/car-control.md): signed envelopes, canonical encodings, the verb registry, the Park gate and the Pi's check order, with normative test vectors"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.22"
+# Car-control signing only (docs/car-control.md D.1): verify_strict on both sides, the same library the Pi uses.
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+hex = "0.4"
+hmac = "0.12"
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = { version = "0.10", default-features = false }
+sha2 = "0.10"
