@@ -237,8 +237,23 @@ pub fn check_res(m: &Map<String, Value>) -> Result<(), SchemaError> {
     Ok(())
 }
 
+/// Status `warmup.state` values (S.5).
+pub const WARMUP_STATES: &[&str] = &[
+    "off",
+    "not_configured",
+    "no_data",
+    "unplugged",
+    "not_in_park",
+    "outside_window",
+    "waiting",
+    "heating",
+    "cooldown",
+    "done",
+    "error",
+];
+
 /// D.7 status schema. Required: everything of the D.7 example except `prev_conn`, `rssi`, `busy`, `warmup`,
-/// `sched_ver`. Inside `vehicle`, every value may be `null` (unknown), and `bcs` may be `null` (never read).
+/// `sched_ver`, `relock_s`. Inside `vehicle`, every value may be `null` (unknown), and `bcs` may be `null` (never read).
 pub fn check_status(m: &Map<String, Value>) -> Result<(), SchemaError> {
     car(m)?;
     for k in ["vin_h", "pi_kid", "sm_kid"] {
@@ -322,19 +337,32 @@ pub fn check_status(m: &Map<String, Value>) -> Result<(), SchemaError> {
     }
     need_uint(m, "log_n", 0)?;
     opt_uint(m, "sched_ver")?;
+    if let Some(r) = get(m, "relock_s")
+        && !uint(r).is_some_and(|r| (30..=300).contains(&r))
+    {
+        return Err(err("relock_s", "out_of_range"));
+    }
     if let Some(w) = get(m, "warmup") {
         let w = w.as_object().ok_or_else(|| err("warmup", "not_an_object"))?;
         let state = need_str(w, "state")?;
-        if !["off", "waiting", "heating"].contains(&state) {
+        if !WARMUP_STATES.contains(&state) {
             return Err(err("warmup.state", "not_in_list"));
         }
         need_bool(w, "test")?;
         // S.5: `how` is the method in use while heating, absent otherwise
         match (state, get(w, "how")) {
-            ("heating", Some(h)) if h.as_str().is_some_and(|h| ["battery", "climate", "defrost"].contains(&h)) => {}
+            ("heating", Some(h)) if h.as_str().is_some_and(|h| crate::registry::HOW.contains(&h)) => {}
             ("heating", Some(_)) => return Err(err("warmup.how", "not_in_list")),
             ("heating", None) => return Err(err("warmup.how", "missing_while_heating")),
             (_, Some(_)) => return Err(err("warmup.how", "only_while_heating")),
+            (_, None) => {}
+        }
+        // S.5: `msg` (the Pi's error text, at most 200 scalar values) only with `state` `error`
+        match (state, get(w, "msg")) {
+            ("error", Some(t)) if t.as_str().is_some_and(|t| t.chars().count() <= 200) => {}
+            ("error", Some(t)) if t.is_string() => return Err(err("warmup.msg", "too_long")),
+            ("error", Some(_)) => return Err(err("warmup.msg", "not_a_string")),
+            (_, Some(_)) => return Err(err("warmup.msg", "only_on_error")),
             (_, None) => {}
         }
         for k in ["pack_min_dc", "pack_max_dc"] {

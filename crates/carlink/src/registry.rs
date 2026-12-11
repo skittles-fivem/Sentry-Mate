@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 
 use crate::enc::{self, ItemId};
 use crate::json::MAX_INT;
+use crate::sched::DAY_NAMES;
 
 /// The only backend in v1 (L).
 pub const BACKEND: &str = "pi";
@@ -103,6 +104,9 @@ pub enum Wake {
     IfAsleep,
     /// Never wakes; refused `precondition` if the car is asleep (media verbs).
     NoneRefusedIfAsleep,
+    /// Never wakes; while BCS says asleep the answer is `done`/`already` with nothing sent (`sentry-off`: Sentry
+    /// Mode keeps a car awake, so an asleep car has it off). Awake, it is an infotainment send.
+    NoneAlreadyIfAsleep,
     /// System verbs: nothing to wake.
     NotApplicable,
 }
@@ -114,6 +118,7 @@ impl Wake {
             Wake::None => "none",
             Wake::IfAsleep => "if_asleep",
             Wake::NoneRefusedIfAsleep => "none_refused_if_asleep",
+            Wake::NoneAlreadyIfAsleep => "none_already_if_asleep",
             Wake::NotApplicable => "not_applicable",
         }
     }
@@ -136,6 +141,9 @@ pub enum Kind {
     Name(usize),
     /// A car schedule id string (`zero_ok`: `"0"` = new).
     SchedId(bool),
+    /// Per-day clock times (`battery_heat` `times`): an object whose keys are day names (`sun` … `sat`) and whose
+    /// values are 0..=1439.
+    Times,
     /// 1..=32 ULID strings.
     Ulids,
     /// `smk1:` key text.
@@ -287,20 +295,34 @@ use Wake as W;
 
 const MINUTES: Kind = K::Int(0, 1439);
 const DAYS: Kind = K::Int(1, 127);
+/// `days` of the car's own schedules (`charge`, `precond` and their internal add rows): 0 is allowed only with
+/// `one_time` true, the car's own rule ([`days_rule`]).
+const CAR_DAYS: Kind = K::Int(0, 127);
 const LAT: Kind = K::Int(-90_000_000, 90_000_000);
 const LON: Kind = K::Int(-180_000_000, 180_000_000);
+/// Schedule names (B.1a "Names"): 1..=40 scalar values.
+const SCHED_NAME: Kind = K::Name(40);
+/// Deci-°C for 32..=100 °F (`battery_heat` `target_dc`/`start_below_dc`, warm-up `target_dc`).
+const DC_32_100: Kind = K::Int(0, 378);
 const MODES: &[&str] = &["off", "all", "weekdays"];
-const HOW: &[&str] = &["battery", "climate", "defrost"];
-const DOORS: &[&str] = &["fl", "fr", "rl", "rr"];
+/// The warm-up's heating methods (S.3): manual battery preconditioning, cabin climate, Max preconditioning.
+pub const HOW: &[&str] = &["manual", "climate", "max"];
+/// The warm-up modes (S.3): keep in range, warm once.
+const WARMUP_MODES: &[&str] = &["range", "once"];
+/// Doors by the car's own driver/passenger names (VCSEC `frontDriverDoor` … `rearPassengerDoor`).
+const DOORS: &[&str] = &["driver_front", "passenger_front", "driver_rear", "passenger_rear"];
 const ON: &[Arg] = &[req("on", K::Bool)];
 const PIN: &[Arg] = &[req("pin", K::Pin)];
 const ROLES: &[&str] = &["driver", "charging_manager", "vehicle_monitor"];
+/// Key form factors for `key-add`/`key-temporary` (KeyFormFactor 6, 7, 9).
+const FORMS: &[&str] = &["ios_device", "android_device", "cloud_key"];
 const WARMUP_STATE_CAN: &[&str] =
     &["UI_batteryPreconditioningRequest", "UI_hvacReqUserPowerState", "UI_hvacReqManualDefogState"];
 
 const CHARGE_SCHED_ADD: &[Arg] = &[
-    req("sched_id", K::SchedId(true)),
-    req("days", DAYS),
+    req("sched_id", K::SchedId(false)),
+    opt("name", SCHED_NAME),
+    req("days", CAR_DAYS),
     opt("start", MINUTES),
     opt("end", MINUTES),
     req("lat", LAT),
@@ -309,8 +331,9 @@ const CHARGE_SCHED_ADD: &[Arg] = &[
     req("one_time", K::Bool),
 ];
 const PRECOND_SCHED_ADD: &[Arg] = &[
-    req("sched_id", K::SchedId(true)),
-    req("days", DAYS),
+    req("sched_id", K::SchedId(false)),
+    opt("name", SCHED_NAME),
+    req("days", CAR_DAYS),
     req("precondition_time", MINUTES),
     req("lat", LAT),
     req("lon", LON),
@@ -350,11 +373,17 @@ pub static VERBS: &[Verb] = &[
         .can(&["VCRIGHT_trunkLatchStatus", "VCLEFT_liftgateState"], "CAN"),
     v("door-open", G::Access, 2, W::None, 25, "P3")
         .keys(&["doors_open"])
-        .can(&["VCLEFT_frontDoorState", "VCLEFT_rearDoorState"], "CAN")
+        .can(
+            &["VCLEFT_frontDoorState", "VCLEFT_rearDoorState", "VCRIGHT_frontDoorState", "VCRIGHT_rearDoorState"],
+            "CAN",
+        )
         .args(&[req("door", K::Enum(DOORS))]),
     v("door-close", G::Access, 1, W::None, 40, "P3")
         .keys(&["doors_open"])
-        .can(&["VCLEFT_frontDoorState", "VCLEFT_rearDoorState"], "CAN")
+        .can(
+            &["VCLEFT_frontDoorState", "VCLEFT_rearDoorState", "VCRIGHT_frontDoorState", "VCRIGHT_rearDoorState"],
+            "CAN",
+        )
         .args(&[req("door", K::Enum(DOORS))]),
     v("tonneau", G::Access, 2, W::None, 40, "P3")
         .keys(&["tonneau_open"])
@@ -366,7 +395,7 @@ pub static VERBS: &[Verb] = &[
     v("charge-port-close", G::Charging, 1, W::IfAsleep, 40, "P1")
         .keys(&["charge_port_open"])
         .can(&["CP_chargeDoorOpen"], "CAN"),
-    v("charge-cable-unlatch", G::Charging, 1, W::IfAsleep, 40, "P1")
+    v("charge-cable-unlatch", G::Charging, 1, W::IfAsleep, 40, "P2")
         .keys(&["cable_latched"])
         .can(&["CP_latchState"], "CAN"),
     v("charge-start", G::Charging, 0, W::IfAsleep, 40, "P1")
@@ -396,6 +425,7 @@ pub static VERBS: &[Verb] = &[
     v("charge-schedule-add", G::Internal, 0, W::IfAsleep, 40, "P1")
         .ev("GVD.ChargeSched")
         .args(CHARGE_SCHED_ADD)
+        .check(charge_add_rule)
         .internal(G::Charging),
     v("charge-schedule-remove", G::Internal, 0, W::IfAsleep, 40, "P1")
         .ev("GVD.ChargeSched")
@@ -406,9 +436,6 @@ pub static VERBS: &[Verb] = &[
         .args(BATCH)
         .check(one_flag)
         .internal(G::Charging),
-    v("nearby-chargers", G::Charging, 0, W::IfAsleep, 40, "P3")
-        .ev("reply only")
-        .args(&[req("count", K::Int(1, 10)), req("radius_km", K::Int(1, 200))]),
     v("climate-on", G::Comfort, 0, W::IfAsleep, 40, "P1").keys(&["hvac_on"]).can(&["UI_hvacReqUserPowerState"], "CAN"),
     v("climate-off", G::Comfort, 0, W::IfAsleep, 40, "P1").keys(&["hvac_on"]).can(&["UI_hvacReqUserPowerState"], "CAN"),
     v("climate-set-temp", G::Comfort, 0, W::IfAsleep, 40, "P1")
@@ -452,6 +479,7 @@ pub static VERBS: &[Verb] = &[
     v("precondition-schedule-add", G::Internal, 0, W::IfAsleep, 40, "P1")
         .ev("GVD.PrecondSched")
         .args(PRECOND_SCHED_ADD)
+        .check(days_rule)
         .internal(G::Comfort),
     v("precondition-schedule-remove", G::Internal, 0, W::IfAsleep, 40, "P1")
         .ev("GVD.PrecondSched")
@@ -469,7 +497,9 @@ pub static VERBS: &[Verb] = &[
         .ev("GVD.Closures")
         .args(&[req("action", K::Enum(&["vent", "open", "close"]))]),
     v("sentry-on", G::Security, 0, W::IfAsleep, 40, "P1").keys(&["sentry_on"]).can(&["UIsentryMode284"], "CAN"),
-    v("sentry-off", G::Security, 2, W::IfAsleep, 40, "P1").keys(&["sentry_on"]).can(&["UIsentryMode284"], "CAN"),
+    v("sentry-off", G::Security, 2, W::NoneAlreadyIfAsleep, 40, "P1")
+        .keys(&["sentry_on"])
+        .can(&["UIsentryMode284"], "CAN"),
     v("honk", G::Alerts, 1, W::IfAsleep, 25, "P2").can(&["VCFRONT_hornOn"], "CAN"),
     v("flash", G::Alerts, 1, W::IfAsleep, 25, "P2").can(&["VCFRONT_hazardLightRequest"], "CAN (indirect)"),
     v("homelink", G::Access, 2, W::IfAsleep, 40, "P3").can(&["UI_a040_HomelinkTransmit"], "CAN"),
@@ -523,13 +553,18 @@ pub static VERBS: &[Verb] = &[
         .args(&[req("offset_s", K::Int(0, 86400))]),
     v("sw-update-cancel", G::Software, 1, W::IfAsleep, 40, "P4").keys(&["update_state"]).ev("GVD.SwUpdate"),
     v("set-vehicle-name", G::Admin, 1, W::IfAsleep, 40, "P4").ev("GVD").args(&[req("name", K::Name(20))]),
-    v("key-add", G::Admin, 2, W::None, 90, "P4")
-        .ev("VCSEC whitelist info")
-        .args(&[req("pub", K::P256), req("role", K::Enum(ROLES))]),
+    v("key-add", G::Admin, 2, W::None, 90, "P4").ev("VCSEC whitelist info").args(&[
+        req("pub", K::P256),
+        req("role", K::Enum(ROLES)),
+        req("form", K::Enum(FORMS)),
+    ]),
     v("key-remove", G::Admin, 2, W::None, 40, "P4").ev("whitelist info").args(&[req("pub", K::P256)]),
-    v("key-temporary", G::Admin, 2, W::None, 40, "P4")
-        .ev("whitelist info")
-        .args(&[req("pub", K::P256), req("seconds", K::Int(60, 604_800))]),
+    v("key-temporary", G::Admin, 2, W::None, 90, "P4").ev("whitelist info").args(&[
+        req("pub", K::P256),
+        req("seconds", K::Int(60, 604_800)),
+        req("role", K::Enum(ROLES)),
+        req("form", K::Enum(FORMS)),
+    ]),
     v("sched-add", G::Schedules, 0, W::IfAsleep, 75, "PS").ev("the next sched with the new item").custom(sched_add),
     v("sched-edit", G::Schedules, 1, W::IfAsleep, 75, "PS").ev("the next sched showing the edit").custom(sched_edit),
     v("sched-delete", G::Schedules, 1, W::IfAsleep, 75, "PS")
@@ -542,7 +577,7 @@ pub static VERBS: &[Verb] = &[
         .s(),
     v("warmup-test-stop", G::Comfort, 0, W::IfAsleep, 40, "PS")
         .keys(&["warmup_state"])
-        .can(WARMUP_STATE_CAN, "CAN per saved how; then status warmup.state")
+        .can(WARMUP_STATE_CAN, "status warmup.state; CAN informative only")
         .s(),
     v("ping", G::System, 0, W::NotApplicable, 25, "P1").ev("reply"),
     v("cancel", G::System, 0, W::NotApplicable, 25, "P1")
@@ -567,8 +602,9 @@ pub const BLOCKED: &[&str] = &[
     "come-to-me",
 ];
 
-/// Reserved for the later Fleet API phase (L): refused `unknown_verb`, never used for anything else.
-pub const RESERVED: &[&str] = &["navigation-share", "boombox", "calendar-sync"];
+/// Reserved (L): the later Fleet API phase, and `nearby-chargers` until a typed result field exists. Refused
+/// `unknown_verb`, never used for anything else.
+pub const RESERVED: &[&str] = &["navigation-share", "boombox", "calendar-sync", "nearby-chargers"];
 
 /// What a verb name is.
 #[derive(Clone, Copy, Debug)]
@@ -683,7 +719,7 @@ pub fn est_ms(verb: &Verb, args: &Map<String, Value>) -> Option<u64> {
     }
     match wake(verb, args) {
         Wake::IsWake | Wake::None => Some(3000),
-        Wake::IfAsleep | Wake::NoneRefusedIfAsleep => Some(5000),
+        Wake::IfAsleep | Wake::NoneRefusedIfAsleep | Wake::NoneAlreadyIfAsleep => Some(5000),
         Wake::NotApplicable => None,
     }
 }
@@ -696,6 +732,24 @@ pub fn opening(verb: &Verb, args: &Map<String, Value>) -> bool {
         "tonneau" => s(args, "action") == Some("open"),
         "sunroof" => matches!(s(args, "action"), Some("open" | "vent")),
         _ => false,
+    }
+}
+
+/// The GVD.Charge `charging_state` values that mean a charge cable is plugged in (E.3 `charge-cable-unlatch`).
+pub const CABLE_PLUGGED: &[&str] = &["NoPower", "Starting", "Charging", "Complete", "Stopped", "Calibrating"];
+
+/// The cable check of the two verbs that send `ChargePortDoorOpen` (E.3), on the GVD.Charge read taken for this
+/// command, as the car names it (`None` when the field is absent or the read failed). `charge-cable-unlatch` needs a
+/// plugged-in state; `charge-port-open` needs `Disconnected` exactly, because the same car message also releases a
+/// plugged-in cable (which would stop charging behind the T1 tier of `charge-cable-unlatch`). Anything else, an
+/// unknown or unreadable state included, refuses `precondition` with nothing sent (fail closed). Other verbs: no
+/// check (`None`).
+pub fn cable_check(verb: &str, charging_state: Option<&str>) -> Option<&'static str> {
+    let plugged = charging_state.is_some_and(|c| CABLE_PLUGGED.contains(&c));
+    match verb {
+        "charge-cable-unlatch" if !plugged => Some("precondition"),
+        "charge-port-open" if charging_state != Some("Disconnected") => Some("precondition"),
+        _ => None,
     }
 }
 
@@ -749,6 +803,15 @@ fn check_kind(kind: Kind, v: &Value) -> Result<(), &'static str> {
         K::Pin => v.as_str().filter(|x| enc::is_digits(x, 4)).map(|_| ()).ok_or("bad_pin"),
         K::Name(n) => v.as_str().filter(|x| name_ok(x, n)).map(|_| ()).ok_or("bad_name"),
         K::SchedId(zero_ok) => v.as_str().and_then(|x| enc::sched_id(x, zero_ok)).map(|_| ()).ok_or("bad_sched_id"),
+        K::Times => match v.as_object() {
+            Some(m) => m.iter().try_for_each(|(k, v)| {
+                if !DAY_NAMES.contains(&k.as_str()) {
+                    return Err("unknown_day");
+                }
+                check_kind(MINUTES, v)
+            }),
+            None => Err("not_an_object"),
+        },
         K::Ulids => match v.as_array() {
             Some(a) if (1..=32).contains(&a.len()) && a.iter().all(|x| x.as_str().is_some_and(enc::is_ulid)) => Ok(()),
             _ => Err("bad_ids"),
@@ -780,9 +843,8 @@ pub fn is_format_char(c: char) -> bool {
 
 /// A display name (`set-vehicle-name`, schedule `name`): 1..=`max` Unicode scalar values as sent, no control
 /// (Cc), format (Cf, which includes bidi) or line/paragraph separator (U+2028/U+2029) characters, not all
-/// whitespace (Unicode White_Space). Counted as sent, not normalised here (no NFC library in this crate): SM sends
-/// names in NFC, where the two counts agree. Text whose count changes under NFC is an open point for spec v1.1 and
-/// has no vector (vectors/README.md, "Names and NFC").
+/// whitespace (Unicode White_Space). Counted as scalar values as received (B.1a), never normalised: SM sends names
+/// in NFC.
 pub fn name_ok(text: &str, max: usize) -> bool {
     let n = text.chars().count();
     (1..=max).contains(&n)
@@ -829,8 +891,8 @@ fn rotate_rule(args: &Map<String, Value>) -> Result<(), ArgError> {
 // --- S.3 field sets ---------------------------------------------------------------------------------------------
 
 const CHARGE_ITEM: &[Arg] = &[
-    opt("name", K::Name(32)),
-    req("days", DAYS),
+    opt("name", SCHED_NAME),
+    req("days", CAR_DAYS),
     opt("start", MINUTES),
     opt("end", MINUTES),
     req("one_time", K::Bool),
@@ -839,26 +901,34 @@ const CHARGE_ITEM: &[Arg] = &[
     req("lon", LON),
 ];
 const PRECOND_ITEM: &[Arg] = &[
-    opt("name", K::Name(32)),
-    req("days", DAYS),
+    opt("name", SCHED_NAME),
+    req("days", CAR_DAYS),
     req("precondition_time", MINUTES),
     req("one_time", K::Bool),
     req("enabled", K::Bool),
     req("lat", LAT),
     req("lon", LON),
 ];
+/// `battery_heat` (S.3, the Pi's model): a start time, optionally capped by `max_minutes` (absent: the car ends
+/// by itself, the Pi stops it after 120 min), no end and no method (always manual battery preconditioning).
 const HEAT_ITEM: &[Arg] = &[
-    opt("name", K::Name(32)),
+    opt("name", SCHED_NAME),
     req("days", DAYS),
     req("start", MINUTES),
-    req("end", MINUTES),
-    req("how", K::Enum(HOW)),
+    opt("max_minutes", K::Int(5, 120)),
+    req("one_time", K::Bool),
+    opt("times", K::Times),
+    opt("target_dc", DC_32_100),
+    opt("start_below_dc", DC_32_100),
     req("enabled", K::Bool),
 ];
+/// The warm-up (`wu`, `warmup-set`): all three temperatures are kept whatever the mode.
 const WARMUP_ITEM: &[Arg] = &[
     req("on", K::Bool),
-    req("below_dc", K::Int(-300, 100)),
-    req("stop_dc", K::Int(-200, 250)),
+    req("mode", K::Enum(WARMUP_MODES)),
+    req("low_dc", K::Int(-289, 267)),
+    req("high_dc", K::Int(-262, 378)),
+    req("target_dc", DC_32_100),
     req("how", K::Enum(HOW)),
     req("start", MINUTES),
     req("end", MINUTES),
@@ -878,30 +948,66 @@ pub fn item_fields(item_type: &str) -> Option<&'static [Arg]> {
     })
 }
 
-/// The rules across an item's fields (S.3): `charge` needs `start` or `end` and not both equal; `battery_heat`
-/// and `warmup` need `start != end`; `warmup` needs `stop_dc ≥ below_dc + 10`.
+/// `days` of a car schedule (`charge`, `precond`, their internal add rows): 0 only with `one_time` true.
+fn days_rule(f: &Map<String, Value>) -> Result<(), ArgError> {
+    if f.get("days").and_then(Value::as_i64) == Some(0) && b(f, "one_time") != Some(true) {
+        return Err(bad("days", "zero_needs_one_time"));
+    }
+    Ok(())
+}
+
+/// `charge-schedule-add`: the `charge` item rules (`start` or `end`, not equal; `days` 0 only with `one_time`).
+fn charge_add_rule(f: &Map<String, Value>) -> Result<(), ArgError> {
+    item_rules("charge", f)
+}
+
+/// The rules across an item's fields (S.3), shared by the S verbs and the `sched` message items:
+/// - `charge`: `start` or `end` (not both equal); `days` 0 only with `one_time`;
+/// - `precond`: `days` 0 only with `one_time`;
+/// - `battery_heat`: `target_dc ≥ start_below_dc` when both are present;
+/// - `warmup`: `start != end`, `high_dc ≥ low_dc + 27` (5 °F).
 fn item_rules(item_type: &str, f: &Map<String, Value>) -> Result<(), ArgError> {
     let int = |k: &str| f.get(k).and_then(Value::as_i64);
     match item_type {
-        "charge" => match (int("start"), int("end")) {
-            (None, None) => Err(bad("", "start_or_end_needed")),
-            (Some(a), Some(b)) if a == b => Err(bad("end", "equals_start")),
+        "charge" => {
+            days_rule(f)?;
+            match (int("start"), int("end")) {
+                (None, None) => Err(bad("", "start_or_end_needed")),
+                (Some(a), Some(b)) if a == b => Err(bad("end", "equals_start")),
+                _ => Ok(()),
+            }
+        }
+        "precond" => days_rule(f),
+        "battery_heat" => match (int("target_dc"), int("start_below_dc")) {
+            (Some(t), Some(s)) if t < s => Err(bad("target_dc", "below_start_below")),
             _ => Ok(()),
         },
-        "battery_heat" | "warmup" => {
+        "warmup" => {
             if int("start") == int("end") {
                 return Err(bad("end", "equals_start"));
             }
-            if item_type == "warmup"
-                && let (Some(below), Some(stop)) = (int("below_dc"), int("stop_dc"))
-                && stop < below + 10
+            if let (Some(low), Some(high)) = (int("low_dc"), int("high_dc"))
+                && high < low + 27
             {
-                return Err(bad("stop_dc", "below_plus_10"));
+                return Err(bad("high_dc", "below_plus_27"));
             }
             Ok(())
         }
         _ => Ok(()),
     }
+}
+
+/// S command args only (not `sched` items): a `battery_heat` `times` must be in its canonical form, so what SM
+/// sends is exactly what the Pi stores: only days set in `days`, no value equal to `start`, at least one key.
+fn canonical_times(f: &Map<String, Value>) -> Result<(), ArgError> {
+    let Some(times) = f.get("times").and_then(Value::as_object) else { return Ok(()) };
+    let days = f.get("days").and_then(Value::as_i64).unwrap_or(0);
+    let start = f.get("start").and_then(Value::as_i64);
+    let canonical = !times.is_empty()
+        && times.iter().all(|(k, v)| {
+            DAY_NAMES.iter().position(|d| d == k).is_some_and(|bit| days & (1 << bit) != 0) && v.as_i64() != start
+        });
+    if canonical { Ok(()) } else { Err(bad("times", "not_normalized")) }
 }
 
 /// Validates an item's fields for its type (the S.3 rules shared by the S verbs and the `sched` message items).
@@ -912,16 +1018,25 @@ pub fn validate_item_fields(item_type: &str, f: &Map<String, Value>, extra_keys:
     item_rules(item_type, f)
 }
 
+/// [`validate_item_fields`] plus the rules for S command args only (canonical `times`).
+fn validate_item_args(item_type: &str, f: &Map<String, Value>, extra_keys: &[&str]) -> Result<(), ArgError> {
+    validate_item_fields(item_type, f, extra_keys)?;
+    if item_type == "battery_heat" {
+        canonical_times(f)?;
+    }
+    Ok(())
+}
+
 const BASE_VERSION: Arg = req("base_version", K::Int(0, MAX_INT));
 
 fn sched_add(args: &Map<String, Value>) -> Result<(), ArgError> {
     check_fields(&[BASE_VERSION, req("type", K::Enum(&["charge", "precond", "battery_heat"]))], args, &ALL_ITEM_KEYS)?;
     let t = s(args, "type").unwrap_or_default();
-    validate_item_fields(t, args, &["base_version", "type"])
+    validate_item_args(t, args, &["base_version", "type"])
 }
 
 /// Every key any item type uses (so the first pass of `sched_add`/`sched_edit` refuses only keys no type has).
-const ALL_ITEM_KEYS: [&str; 19] = [
+const ALL_ITEM_KEYS: [&str; 24] = [
     "name",
     "days",
     "start",
@@ -935,10 +1050,15 @@ const ALL_ITEM_KEYS: [&str; 19] = [
     "precond",
     "off_peak",
     "off_peak_end",
+    "max_minutes",
+    "times",
+    "target_dc",
+    "start_below_dc",
     "how",
     "on",
-    "below_dc",
-    "stop_dc",
+    "mode",
+    "low_dc",
+    "high_dc",
     "item",
     "type",
 ];
@@ -957,7 +1077,7 @@ fn sched_edit(args: &Map<String, Value>) -> Result<(), ArgError> {
         Some(v) if v.as_str() != Some(item.item_type()) => return Err(bad("type", "does_not_match_item")),
         _ => {}
     }
-    validate_item_fields(item.item_type(), args, &["base_version", "item", "type"])
+    validate_item_args(item.item_type(), args, &["base_version", "item", "type"])
 }
 
 fn sched_delete(args: &Map<String, Value>) -> Result<(), ArgError> {
@@ -973,6 +1093,70 @@ fn sched_delete(args: &Map<String, Value>) -> Result<(), ArgError> {
 }
 
 fn warmup_set(args: &Map<String, Value>) -> Result<(), ArgError> {
-    check_fields(&[BASE_VERSION], args, &["on", "below_dc", "stop_dc", "how", "start", "end", "days"])?;
+    check_fields(
+        &[BASE_VERSION],
+        args,
+        &["on", "mode", "low_dc", "high_dc", "target_dc", "how", "start", "end", "days"],
+    )?;
     validate_item_fields("warmup", args, &["base_version"])
+}
+
+/// The resend class of a verb (I.5): whether a send that got no usable answer from the car may be sent again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resend {
+    /// Sending it twice leaves the car as sending it once: resent while the deadline allows.
+    Safe,
+    /// Not idempotent (or a one-shot action): never resent after a send with no usable answer.
+    Once,
+}
+
+impl Resend {
+    pub fn name(self) -> &'static str {
+        match self {
+            Resend::Safe => "safe",
+            Resend::Once => "once",
+        }
+    }
+}
+
+/// `resend(verb, args)` (I.5, E.3 "resend"). `volume` depends on args: `delta` is `once`, `abs_x10` is `safe`;
+/// `tonneau` `open`/`close` are `once`, `stop` is `safe`. Every powered motion (trunk, doors, charge-port close,
+/// windows, sunroof, tonneau) is `once`: if the first frame worked but its answer was lost and a person or the car's
+/// pinch protection stopped or reversed the motion, a resend would start it again. Latch releases (`frunk-open`,
+/// `charge-port-open`, `charge-cable-unlatch`), stops and state setters stay `safe`.
+/// For system verbs and Pi-only cases (no BLE send) the class is `safe` and unused.
+pub fn resend(verb: &Verb, args: &Map<String, Value>) -> Resend {
+    match verb.name {
+        "auto-secure"
+        | "remote-start"
+        | "honk"
+        | "flash"
+        | "homelink"
+        | "media-toggle"
+        | "media-next"
+        | "media-prev"
+        | "media-fav-next"
+        | "media-fav-prev"
+        | "speed-limit-activate"
+        | "speed-limit-deactivate"
+        | "speed-limit-clear-pin"
+        | "valet-mode"
+        | "valet-reset-pin"
+        | "pin-to-drive"
+        | "pin-to-drive-reset"
+        | "sw-update-schedule"
+        | "key-add"
+        | "key-temporary"
+        | "trunk-open"
+        | "trunk-close"
+        | "door-open"
+        | "door-close"
+        | "charge-port-close"
+        | "windows-vent"
+        | "windows-close"
+        | "sunroof" => Resend::Once,
+        "tonneau" if matches!(s(args, "action"), Some("open" | "close")) => Resend::Once,
+        "volume" if args.get("delta").is_some_and(|v| !v.is_null()) => Resend::Once,
+        _ => Resend::Safe,
+    }
 }

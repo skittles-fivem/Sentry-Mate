@@ -28,7 +28,8 @@ pub struct Drive {
     /// `shift_state` as the car names it (`P`, `R`, `N`, `D`, `SNA`, `Invalid`), `None` when absent.
     #[serde(default)]
     pub shift_state: Option<String>,
-    /// `speed`, `None` when absent.
+    /// The speed the gate reads (E.2): `max(|speed|, |speed_float|)` over the GVD.Drive fields present (102, 106),
+    /// unrounded; `None` only when both are absent. Only exactly 0 is still; NaN or infinity is moving.
     #[serde(default)]
     pub speed: Option<f64>,
 }
@@ -79,7 +80,8 @@ pub fn gate(verb: &Verb, args: &Map<String, Value>, bcs: &Read<Bcs>, drive: &Rea
     if bcs.asleep && w == Wake::NoneRefusedIfAsleep {
         return Gate::Refuse("precondition");
     }
-    let passed = if bcs.asleep && w == Wake::None {
+    // (`sentry-off` never wakes either: asleep, the Pi answers `done`/`already` with nothing sent)
+    let passed = if bcs.asleep && matches!(w, Wake::None | Wake::NoneAlreadyIfAsleep) {
         Gate::PassAsleep
     } else {
         // step 2: GVD.Drive
@@ -102,4 +104,76 @@ pub fn gate(verb: &Verb, args: &Map<String, Value>, bcs: &Read<Bcs>, drive: &Rea
         return Gate::Refuse("precondition");
     }
     passed
+}
+
+/// What a stop of heating the Pi itself started does (E.2 "stop rule").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeatStop {
+    /// Send the stop.
+    Send,
+    /// Send nothing; the Pi records the heating as no longer its own.
+    Release,
+}
+
+impl HeatStop {
+    pub fn word(self) -> &'static str {
+        match self {
+            HeatStop::Send => "send",
+            HeatStop::Release => "release",
+        }
+    }
+}
+
+/// E.2's stop rule for heating the Pi started, on reads the caller took for this stop (each finished at most 2000 ms
+/// before the send; the stop itself is not gated). `manual` (battery preconditioning only) is always stopped.
+/// `climate` and `max` (cabin climate, defrost) are stopped only when the reads positively show the car parked: BCS
+/// asleep, or GVD.Drive `P`. Anything else (R/N/D, `SNA`, `Invalid`, an absent gear, a failed or missing read)
+/// counts as out of P and releases them with nothing sent, because switching off climate or defrost in a moving
+/// car could surprise the driver and reduce visibility.
+pub fn heat_stop(how: &str, bcs: &Read<Bcs>, drive: &Read<Drive>) -> HeatStop {
+    if how == "manual" {
+        return HeatStop::Send;
+    }
+    let asleep = matches!(bcs, Read::Ok { value } if value.asleep);
+    let in_p = matches!(drive, Read::Ok { value } if value.shift_state.as_deref() == Some("P"));
+    if asleep || in_p { HeatStop::Send } else { HeatStop::Release }
+}
+
+/// Whether the reads may be used for a send (E.2 "Freshness at send"). Every time here is on the Pi's **monotonic**
+/// clock (`CLOCK_BOOTTIME`, ms), never the wall clock, which can step (a first NTP sync, a step from the car's
+/// clock) and would make a stale read look fresh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fresh {
+    /// Both reads may be used.
+    Fresh,
+    /// The BCS read finished more than 2000 ms before the send: take it again.
+    NeedBcs,
+    /// The GVD.Drive read did not start after `accepted` was sent, or finished more than 2000 ms before the send:
+    /// take it again.
+    NeedDrive,
+}
+
+impl Fresh {
+    pub fn word(self) -> &'static str {
+        match self {
+            Fresh::Fresh => "ok",
+            Fresh::NeedBcs => "need_bcs",
+            Fresh::NeedDrive => "need_drive",
+        }
+    }
+}
+
+/// The freshness rule of E.2. All inputs are on the Pi's monotonic clock (see [`Fresh`]). Each read used finished at
+/// most 2000 ms before the send (exactly 2000 passes), and the GVD.Drive read started strictly after `accepted_ms`
+/// (taken when the `accepted` publish call returned). `drive` is `None` when the gate needs no GVD.Drive read
+/// (step 1). A stale or too-early read is taken again, never used.
+pub fn reads_fresh(accepted_ms: u64, send_ms: u64, bcs_finished_ms: u64, drive: Option<(u64, u64)>) -> Fresh {
+    let fresh = |finished: u64| finished.saturating_add(2000) >= send_ms;
+    if !fresh(bcs_finished_ms) {
+        return Fresh::NeedBcs;
+    }
+    match drive {
+        Some((started, finished)) if started <= accepted_ms || !fresh(finished) => Fresh::NeedDrive,
+        _ => Fresh::Fresh,
+    }
 }

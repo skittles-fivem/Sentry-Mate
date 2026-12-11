@@ -1,5 +1,5 @@
 {
-  "about": "verb: every registry row (wire verbs and internal rows): group, tier, wake, window, state keys, CAN signals, evidence, phase, backend, admin_only_verb. For verbs whose tier, group or wake depends on args, the row's tier is the highest and args cases give each value. name: how an envelope's verb name is classified (blocked_verb, unknown_verb for reserved, internal and unknown names). args: the args validator and, when valid, tier(), group(), wake(), the Pi-only, Park-exempt and opening flags, and est_ms (D.3: 3000 VCSEC, 5000 infotainment, null when no BLE send; see the README). On bad_args, field and why are informative (SM's 400 names the field; the Pi sends only bad_args).",
+  "about": "verb: every registry row (wire verbs and internal rows): group, tier, wake, window, state keys, CAN signals, evidence, phase, backend, admin_only_verb. For verbs whose tier, group or wake depends on args, the row's tier is the highest and args cases give each value. name: how an envelope's verb name is classified (blocked_verb, unknown_verb for reserved, internal and unknown names). args: the args validator and, when valid, tier(), group(), wake(), the Pi-only, Park-exempt and opening flags, and est_ms (D.3: 3000 VCSEC, 5000 infotainment, null when no BLE send; see the README), and resend (I.5: safe or once; a send with no usable answer is sent again only for safe; powered motions are once). cable_check: the GVD.Charge charging_state check of charge-port-open and charge-cable-unlatch (null = absent or unreadable): ok or precondition. On bad_args, field and why are informative (SM's 400 names the field; the Pi sends only bad_args).",
   "cases": [
     {
       "in": {
@@ -254,13 +254,15 @@
           {
             "name": "door",
             "required": true,
-            "rule": "Enum([\"fl\", \"fr\", \"rl\", \"rr\"])"
+            "rule": "Enum([\"driver_front\", \"passenger_front\", \"driver_rear\", \"passenger_rear\"])"
           }
         ],
         "backend": "pi",
         "can": [
           "VCLEFT_frontDoorState",
-          "VCLEFT_rearDoorState"
+          "VCLEFT_rearDoorState",
+          "VCRIGHT_frontDoorState",
+          "VCRIGHT_rearDoorState"
         ],
         "evidence": "CAN",
         "group": "access",
@@ -288,13 +290,15 @@
           {
             "name": "door",
             "required": true,
-            "rule": "Enum([\"fl\", \"fr\", \"rl\", \"rr\"])"
+            "rule": "Enum([\"driver_front\", \"passenger_front\", \"driver_rear\", \"passenger_rear\"])"
           }
         ],
         "backend": "pi",
         "can": [
           "VCLEFT_frontDoorState",
-          "VCLEFT_rearDoorState"
+          "VCLEFT_rearDoorState",
+          "VCRIGHT_frontDoorState",
+          "VCRIGHT_rearDoorState"
         ],
         "evidence": "CAN",
         "group": "access",
@@ -411,7 +415,7 @@
         "evidence": "CAN",
         "group": "charging",
         "internal": false,
-        "phase": "P1",
+        "phase": "P2",
         "s_verb": false,
         "state_keys": [
           "cable_latched"
@@ -645,12 +649,17 @@
           {
             "name": "sched_id",
             "required": true,
-            "rule": "SchedId(true)"
+            "rule": "SchedId(false)"
+          },
+          {
+            "name": "name",
+            "required": false,
+            "rule": "Name(40)"
           },
           {
             "name": "days",
             "required": true,
-            "rule": "Int(1, 127)"
+            "rule": "Int(0, 127)"
           },
           {
             "name": "start",
@@ -762,40 +771,6 @@
         "tier": 1,
         "wake": "if_asleep",
         "was": "charging",
-        "window_s": 40
-      }
-    },
-    {
-      "in": {
-        "verb": "nearby-chargers"
-      },
-      "name": "verb nearby-chargers",
-      "op": "verb",
-      "out": {
-        "admin_only_verb": false,
-        "args": [
-          {
-            "name": "count",
-            "required": true,
-            "rule": "Int(1, 10)"
-          },
-          {
-            "name": "radius_km",
-            "required": true,
-            "rule": "Int(1, 200)"
-          }
-        ],
-        "backend": "pi",
-        "can": [],
-        "evidence": "reply only",
-        "group": "charging",
-        "internal": false,
-        "phase": "P3",
-        "s_verb": false,
-        "state_keys": [],
-        "tier": 0,
-        "wake": "if_asleep",
-        "was": null,
         "window_s": 40
       }
     },
@@ -1242,12 +1217,17 @@
           {
             "name": "sched_id",
             "required": true,
-            "rule": "SchedId(true)"
+            "rule": "SchedId(false)"
+          },
+          {
+            "name": "name",
+            "required": false,
+            "rule": "Name(40)"
           },
           {
             "name": "days",
             "required": true,
-            "rule": "Int(1, 127)"
+            "rule": "Int(0, 127)"
           },
           {
             "name": "precondition_time",
@@ -1487,7 +1467,7 @@
           "sentry_on"
         ],
         "tier": 2,
-        "wake": "if_asleep",
+        "wake": "none_already_if_asleep",
         "was": null,
         "window_s": 40
       }
@@ -2170,6 +2150,11 @@
             "name": "role",
             "required": true,
             "rule": "Enum([\"driver\", \"charging_manager\", \"vehicle_monitor\"])"
+          },
+          {
+            "name": "form",
+            "required": true,
+            "rule": "Enum([\"ios_device\", \"android_device\", \"cloud_key\"])"
           }
         ],
         "backend": "pi",
@@ -2233,6 +2218,16 @@
             "name": "seconds",
             "required": true,
             "rule": "Int(60, 604800)"
+          },
+          {
+            "name": "role",
+            "required": true,
+            "rule": "Enum([\"driver\", \"charging_manager\", \"vehicle_monitor\"])"
+          },
+          {
+            "name": "form",
+            "required": true,
+            "rule": "Enum([\"ios_device\", \"android_device\", \"cloud_key\"])"
           }
         ],
         "backend": "pi",
@@ -2246,7 +2241,7 @@
         "tier": 2,
         "wake": "none",
         "was": null,
-        "window_s": 40
+        "window_s": 90
       }
     },
     {
@@ -2385,7 +2380,7 @@
           "UI_hvacReqUserPowerState",
           "UI_hvacReqManualDefogState"
         ],
-        "evidence": "CAN per saved how; then status warmup.state",
+        "evidence": "status warmup.state; CAN informative only",
         "group": "comfort",
         "internal": false,
         "phase": "PS",
@@ -2621,6 +2616,16 @@
     },
     {
       "in": {
+        "verb": "nearby-chargers"
+      },
+      "name": "name nearby-chargers",
+      "op": "name",
+      "out": {
+        "class": "reserved (unknown_verb)"
+      }
+    },
+    {
+      "in": {
         "verb": "charge-schedule-add"
       },
       "name": "name charge-schedule-add",
@@ -2722,6 +2727,7 @@
         "opening": false,
         "park_exempt": true,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "is_wake"
@@ -2755,6 +2761,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "none"
@@ -2788,6 +2795,7 @@
         "opening": true,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 2,
         "wake": "none"
@@ -2821,6 +2829,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 1,
         "wake": "none"
@@ -2854,6 +2863,7 @@
         "opening": true,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "none"
@@ -2887,6 +2897,7 @@
         "opening": true,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 2,
         "wake": "none"
@@ -2920,6 +2931,7 @@
         "opening": true,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "none"
@@ -2953,6 +2965,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 1,
         "wake": "none"
@@ -2986,6 +2999,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "none"
@@ -3009,7 +3023,7 @@
     {
       "in": {
         "args": {
-          "door": "fl"
+          "door": "driver_front"
         },
         "verb": "door-open"
       },
@@ -3021,6 +3035,7 @@
         "opening": true,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "none"
@@ -3029,7 +3044,7 @@
     {
       "in": {
         "args": {
-          "door": "fl",
+          "door": "driver_front",
           "zz_unknown": 1
         },
         "verb": "door-open"
@@ -3045,7 +3060,7 @@
     {
       "in": {
         "args": {
-          "door": "fl"
+          "door": "driver_front"
         },
         "verb": "door-close"
       },
@@ -3057,6 +3072,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 1,
         "wake": "none"
@@ -3065,7 +3081,7 @@
     {
       "in": {
         "args": {
-          "door": "fl",
+          "door": "driver_front",
           "zz_unknown": 1
         },
         "verb": "door-close"
@@ -3093,6 +3109,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 1,
         "wake": "none"
@@ -3127,6 +3144,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -3160,6 +3178,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
@@ -3193,6 +3212,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
@@ -3226,6 +3246,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -3259,6 +3280,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -3294,6 +3316,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -3330,6 +3353,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -3367,6 +3391,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -3408,6 +3433,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -3440,8 +3466,9 @@
           "enabled": true,
           "lat": 37774899,
           "lon": -122419403,
+          "name": "Home",
           "one_time": false,
-          "sched_id": "0",
+          "sched_id": "1765300000",
           "start": 120
         },
         "verb": "charge-schedule-add"
@@ -3454,6 +3481,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -3466,8 +3494,9 @@
           "enabled": true,
           "lat": 37774899,
           "lon": -122419403,
+          "name": "Home",
           "one_time": false,
-          "sched_id": "0",
+          "sched_id": "1765300000",
           "start": 120,
           "zz_unknown": 1
         },
@@ -3496,6 +3525,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -3534,6 +3564,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
@@ -3559,44 +3590,6 @@
     },
     {
       "in": {
-        "args": {
-          "count": 5,
-          "radius_km": 50
-        },
-        "verb": "nearby-chargers"
-      },
-      "name": "nearby-chargers base args",
-      "op": "args",
-      "out": {
-        "est_ms": 5000,
-        "group": "charging",
-        "opening": false,
-        "park_exempt": false,
-        "pi_only": false,
-        "result": "ok",
-        "tier": 0,
-        "wake": "if_asleep"
-      }
-    },
-    {
-      "in": {
-        "args": {
-          "count": 5,
-          "radius_km": 50,
-          "zz_unknown": 1
-        },
-        "verb": "nearby-chargers"
-      },
-      "name": "nearby-chargers unknown arg key",
-      "op": "args",
-      "out": {
-        "field": "zz_unknown",
-        "result": "bad_args",
-        "why": "unknown_field"
-      }
-    },
-    {
-      "in": {
         "args": {},
         "verb": "climate-on"
       },
@@ -3608,6 +3601,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -3641,6 +3635,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -3676,6 +3671,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -3712,6 +3708,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -3748,6 +3745,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -3785,6 +3783,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -3823,6 +3822,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -3861,6 +3861,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -3898,6 +3899,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -3934,6 +3936,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -3970,6 +3973,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -4007,6 +4011,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -4044,6 +4049,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -4086,6 +4092,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -4128,6 +4135,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -4166,6 +4174,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
@@ -4202,6 +4211,7 @@
         "opening": true,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "if_asleep"
@@ -4235,6 +4245,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -4270,6 +4281,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -4304,6 +4316,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -4337,9 +4350,10 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 2,
-        "wake": "if_asleep"
+        "wake": "none_already_if_asleep"
       }
     },
     {
@@ -4370,6 +4384,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
@@ -4403,6 +4418,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
@@ -4436,6 +4452,7 @@
         "opening": true,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "if_asleep"
@@ -4469,6 +4486,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 0,
         "wake": "none_refused_if_asleep"
@@ -4502,6 +4520,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 0,
         "wake": "none_refused_if_asleep"
@@ -4535,6 +4554,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 0,
         "wake": "none_refused_if_asleep"
@@ -4568,6 +4588,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 0,
         "wake": "none_refused_if_asleep"
@@ -4601,6 +4622,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 0,
         "wake": "none_refused_if_asleep"
@@ -4636,6 +4658,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "none_refused_if_asleep"
@@ -4672,6 +4695,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
@@ -4708,6 +4732,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
@@ -4744,6 +4769,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
@@ -4780,6 +4806,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
@@ -4816,6 +4843,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "if_asleep"
@@ -4852,6 +4880,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "if_asleep"
@@ -4888,6 +4917,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "if_asleep"
@@ -4925,6 +4955,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "if_asleep"
@@ -4960,6 +4991,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "if_asleep"
@@ -4996,6 +5028,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "if_asleep"
@@ -5031,6 +5064,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "if_asleep"
@@ -5066,6 +5100,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "if_asleep"
@@ -5100,6 +5135,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
@@ -5135,6 +5171,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
@@ -5159,6 +5196,7 @@
     {
       "in": {
         "args": {
+          "form": "ios_device",
           "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
           "role": "driver"
         },
@@ -5172,6 +5210,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "none"
@@ -5180,6 +5219,7 @@
     {
       "in": {
         "args": {
+          "form": "ios_device",
           "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
           "role": "driver",
           "zz_unknown": 1
@@ -5209,6 +5249,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 2,
         "wake": "none"
@@ -5233,7 +5274,9 @@
     {
       "in": {
         "args": {
+          "form": "android_device",
           "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
+          "role": "driver",
           "seconds": 3600
         },
         "verb": "key-temporary"
@@ -5246,6 +5289,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "none"
@@ -5254,7 +5298,9 @@
     {
       "in": {
         "args": {
+          "form": "android_device",
           "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
+          "role": "driver",
           "seconds": 3600,
           "zz_unknown": 1
         },
@@ -5292,6 +5338,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -5320,6 +5367,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -5341,6 +5389,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
@@ -5350,13 +5399,15 @@
       "in": {
         "args": {
           "base_version": 412,
-          "below_dc": -50,
           "days": 127,
           "end": 420,
-          "how": "battery",
+          "high_dc": 50,
+          "how": "manual",
+          "low_dc": -50,
+          "mode": "range",
           "on": true,
           "start": 240,
-          "stop_dc": 50
+          "target_dc": 156
         },
         "verb": "warmup-set"
       },
@@ -5368,6 +5419,7 @@
         "opening": false,
         "park_exempt": true,
         "pi_only": true,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "none"
@@ -5386,6 +5438,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -5419,6 +5472,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -5452,6 +5506,7 @@
         "opening": false,
         "park_exempt": true,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "not_applicable"
@@ -5487,6 +5542,7 @@
         "opening": false,
         "park_exempt": true,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "not_applicable"
@@ -5523,6 +5579,7 @@
         "opening": false,
         "park_exempt": true,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "not_applicable"
@@ -5560,6 +5617,7 @@
         "opening": false,
         "park_exempt": true,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 2,
         "wake": "not_applicable"
@@ -5612,6 +5670,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -5632,6 +5691,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -5742,6 +5802,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -5762,6 +5823,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -5778,112 +5840,6 @@
       "op": "args",
       "out": {
         "field": "amps",
-        "result": "bad_args",
-        "why": "out_of_range"
-      }
-    },
-    {
-      "in": {
-        "args": {
-          "count": 0,
-          "radius_km": 50
-        },
-        "verb": "nearby-chargers"
-      },
-      "name": "nearby-chargers count 0 radius 50",
-      "op": "args",
-      "out": {
-        "field": "count",
-        "result": "bad_args",
-        "why": "out_of_range"
-      }
-    },
-    {
-      "in": {
-        "args": {
-          "count": 1,
-          "radius_km": 1
-        },
-        "verb": "nearby-chargers"
-      },
-      "name": "nearby-chargers count 1 radius 1",
-      "op": "args",
-      "out": {
-        "est_ms": 5000,
-        "group": "charging",
-        "opening": false,
-        "park_exempt": false,
-        "pi_only": false,
-        "result": "ok",
-        "tier": 0,
-        "wake": "if_asleep"
-      }
-    },
-    {
-      "in": {
-        "args": {
-          "count": 10,
-          "radius_km": 200
-        },
-        "verb": "nearby-chargers"
-      },
-      "name": "nearby-chargers count 10 radius 200",
-      "op": "args",
-      "out": {
-        "est_ms": 5000,
-        "group": "charging",
-        "opening": false,
-        "park_exempt": false,
-        "pi_only": false,
-        "result": "ok",
-        "tier": 0,
-        "wake": "if_asleep"
-      }
-    },
-    {
-      "in": {
-        "args": {
-          "count": 11,
-          "radius_km": 50
-        },
-        "verb": "nearby-chargers"
-      },
-      "name": "nearby-chargers count 11 radius 50",
-      "op": "args",
-      "out": {
-        "field": "count",
-        "result": "bad_args",
-        "why": "out_of_range"
-      }
-    },
-    {
-      "in": {
-        "args": {
-          "count": 5,
-          "radius_km": 0
-        },
-        "verb": "nearby-chargers"
-      },
-      "name": "nearby-chargers count 5 radius 0",
-      "op": "args",
-      "out": {
-        "field": "radius_km",
-        "result": "bad_args",
-        "why": "out_of_range"
-      }
-    },
-    {
-      "in": {
-        "args": {
-          "count": 5,
-          "radius_km": 201
-        },
-        "verb": "nearby-chargers"
-      },
-      "name": "nearby-chargers count 5 radius 201",
-      "op": "args",
-      "out": {
-        "field": "radius_km",
         "result": "bad_args",
         "why": "out_of_range"
       }
@@ -5918,6 +5874,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -5938,6 +5895,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -6006,6 +5964,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -6027,6 +5986,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -6076,6 +6036,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -6097,6 +6058,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -6211,6 +6173,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -6231,6 +6194,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -6251,6 +6215,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
@@ -6271,6 +6236,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -6306,6 +6272,7 @@
         "opening": true,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "none"
@@ -6326,6 +6293,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 1,
         "wake": "none"
@@ -6346,6 +6314,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "none"
@@ -6381,6 +6350,7 @@
         "opening": true,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "if_asleep"
@@ -6401,6 +6371,7 @@
         "opening": true,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "if_asleep"
@@ -6421,6 +6392,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -6459,11 +6431,11 @@
     {
       "in": {
         "args": {
-          "door": "rr"
+          "door": "driver_front"
         },
         "verb": "door-close"
       },
-      "name": "door-close rr",
+      "name": "door-close driver_front",
       "op": "args",
       "out": {
         "est_ms": 3000,
@@ -6471,9 +6443,118 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 1,
         "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "door": "passenger_front"
+        },
+        "verb": "door-close"
+      },
+      "name": "door-close passenger_front",
+      "op": "args",
+      "out": {
+        "est_ms": 3000,
+        "group": "access",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "once",
+        "result": "ok",
+        "tier": 1,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "door": "driver_rear"
+        },
+        "verb": "door-close"
+      },
+      "name": "door-close driver_rear",
+      "op": "args",
+      "out": {
+        "est_ms": 3000,
+        "group": "access",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "once",
+        "result": "ok",
+        "tier": 1,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "door": "passenger_rear"
+        },
+        "verb": "door-close"
+      },
+      "name": "door-close passenger_rear",
+      "op": "args",
+      "out": {
+        "est_ms": 3000,
+        "group": "access",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "once",
+        "result": "ok",
+        "tier": 1,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "door": "fl"
+        },
+        "verb": "door-open"
+      },
+      "name": "door-open fl (v1.1 name, refused)",
+      "op": "args",
+      "out": {
+        "field": "door",
+        "result": "bad_args",
+        "why": "not_in_list"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "door": "rr"
+        },
+        "verb": "door-close"
+      },
+      "name": "door-close rr (v1.1 name, refused)",
+      "op": "args",
+      "out": {
+        "field": "door",
+        "result": "bad_args",
+        "why": "not_in_list"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "door": "DRIVER_FRONT"
+        },
+        "verb": "door-open"
+      },
+      "name": "door-open DRIVER_FRONT (case)",
+      "op": "args",
+      "out": {
+        "field": "door",
+        "result": "bad_args",
+        "why": "not_in_list"
       }
     },
     {
@@ -6491,6 +6572,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "none_refused_if_asleep"
@@ -6511,6 +6593,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "none_refused_if_asleep"
@@ -6546,6 +6629,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 0,
         "wake": "none_refused_if_asleep"
@@ -6566,6 +6650,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 0,
         "wake": "none_refused_if_asleep"
@@ -6661,6 +6746,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 0,
         "wake": "none_refused_if_asleep"
@@ -6696,6 +6782,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
@@ -6716,6 +6803,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
@@ -6751,6 +6839,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "if_asleep"
@@ -6861,6 +6950,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "if_asleep"
@@ -6882,6 +6972,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "if_asleep"
@@ -6917,6 +7008,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "if_asleep"
@@ -6937,6 +7029,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "if_asleep"
@@ -6972,6 +7065,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
@@ -7172,6 +7266,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
@@ -7199,7 +7294,7 @@
         },
         "verb": "set-vehicle-name"
       },
-      "name": "set-vehicle-name 10 decomposed Å (A + U+030A: 20 as sent, 10 after NFC)",
+      "name": "set-vehicle-name 10 decomposed Å (A + U+030A: 20 scalar values as sent)",
       "op": "args",
       "out": {
         "est_ms": 5000,
@@ -7207,9 +7302,25 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "name": "ÅÅÅÅÅÅÅÅÅÅÅ"
+        },
+        "verb": "set-vehicle-name"
+      },
+      "name": "set-vehicle-name 11 decomposed Å (22 scalar values as sent)",
+      "op": "args",
+      "out": {
+        "field": "name",
+        "result": "bad_args",
+        "why": "bad_name"
       }
     },
     {
@@ -7227,6 +7338,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
@@ -7247,6 +7359,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
@@ -7255,6 +7368,7 @@
     {
       "in": {
         "args": {
+          "form": "ios_device",
           "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
           "role": "owner"
         },
@@ -7271,6 +7385,7 @@
     {
       "in": {
         "args": {
+          "form": "ios_device",
           "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
           "role": "fm"
         },
@@ -7287,6 +7402,7 @@
     {
       "in": {
         "args": {
+          "form": "ios_device",
           "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
           "role": "ROLE_OWNER"
         },
@@ -7303,6 +7419,7 @@
     {
       "in": {
         "args": {
+          "form": "ios_device",
           "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
           "role": "charging_manager"
         },
@@ -7316,6 +7433,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "none"
@@ -7324,6 +7442,7 @@
     {
       "in": {
         "args": {
+          "form": "ios_device",
           "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
           "role": "vehicle_monitor"
         },
@@ -7337,6 +7456,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "none"
@@ -7345,6 +7465,103 @@
     {
       "in": {
         "args": {
+          "form": "android_device",
+          "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
+          "role": "driver"
+        },
+        "verb": "key-add"
+      },
+      "name": "key-add form android_device",
+      "op": "args",
+      "out": {
+        "est_ms": 3000,
+        "group": "admin",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "once",
+        "result": "ok",
+        "tier": 2,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "form": "cloud_key",
+          "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
+          "role": "driver"
+        },
+        "verb": "key-add"
+      },
+      "name": "key-add form cloud_key",
+      "op": "args",
+      "out": {
+        "est_ms": 3000,
+        "group": "admin",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "once",
+        "result": "ok",
+        "tier": 2,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "form": "nfc_card",
+          "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
+          "role": "driver"
+        },
+        "verb": "key-add"
+      },
+      "name": "key-add form nfc_card",
+      "op": "args",
+      "out": {
+        "field": "form",
+        "result": "bad_args",
+        "why": "not_in_list"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "form": "unknown",
+          "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
+          "role": "driver"
+        },
+        "verb": "key-add"
+      },
+      "name": "key-add form unknown",
+      "op": "args",
+      "out": {
+        "field": "form",
+        "result": "bad_args",
+        "why": "not_in_list"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
+          "role": "driver"
+        },
+        "verb": "key-add"
+      },
+      "name": "key-add without form",
+      "op": "args",
+      "out": {
+        "field": "form",
+        "result": "bad_args",
+        "why": "missing"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "form": "ios_device",
           "pub": "Ax4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlu",
           "role": "driver"
         },
@@ -7361,6 +7578,7 @@
     {
       "in": {
         "args": {
+          "form": "ios_device",
           "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKI",
           "role": "driver"
         },
@@ -7377,6 +7595,7 @@
     {
       "in": {
         "args": {
+          "form": "ios_device",
           "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM=",
           "role": "driver"
         },
@@ -7393,6 +7612,7 @@
     {
       "in": {
         "args": {
+          "form": "ios_device",
           "pub": "smk1:A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
           "role": "driver"
         },
@@ -7409,7 +7629,9 @@
     {
       "in": {
         "args": {
+          "form": "ios_device",
           "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
+          "role": "driver",
           "seconds": 59
         },
         "verb": "key-temporary"
@@ -7425,7 +7647,9 @@
     {
       "in": {
         "args": {
+          "form": "ios_device",
           "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
+          "role": "driver",
           "seconds": 60
         },
         "verb": "key-temporary"
@@ -7438,6 +7662,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "none"
@@ -7446,7 +7671,9 @@
     {
       "in": {
         "args": {
+          "form": "ios_device",
           "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
+          "role": "driver",
           "seconds": 604800
         },
         "verb": "key-temporary"
@@ -7459,6 +7686,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 2,
         "wake": "none"
@@ -7467,7 +7695,9 @@
     {
       "in": {
         "args": {
+          "form": "ios_device",
           "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
+          "role": "driver",
           "seconds": 604801
         },
         "verb": "key-temporary"
@@ -7478,6 +7708,784 @@
         "field": "seconds",
         "result": "bad_args",
         "why": "out_of_range"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "form": "cloud_key",
+          "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
+          "role": "charging_manager",
+          "seconds": 3600
+        },
+        "verb": "key-temporary"
+      },
+      "name": "key-temporary role charging_manager",
+      "op": "args",
+      "out": {
+        "est_ms": 3000,
+        "group": "admin",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "once",
+        "result": "ok",
+        "tier": 2,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "form": "ios_device",
+          "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
+          "role": "vehicle_monitor",
+          "seconds": 3600
+        },
+        "verb": "key-temporary"
+      },
+      "name": "key-temporary role vehicle_monitor",
+      "op": "args",
+      "out": {
+        "est_ms": 3000,
+        "group": "admin",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "once",
+        "result": "ok",
+        "tier": 2,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "form": "ios_device",
+          "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
+          "role": "owner",
+          "seconds": 3600
+        },
+        "verb": "key-temporary"
+      },
+      "name": "key-temporary role owner",
+      "op": "args",
+      "out": {
+        "field": "role",
+        "result": "bad_args",
+        "why": "not_in_list"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "form": "ios_device",
+          "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
+          "role": "fm",
+          "seconds": 3600
+        },
+        "verb": "key-temporary"
+      },
+      "name": "key-temporary role fm",
+      "op": "args",
+      "out": {
+        "field": "role",
+        "result": "bad_args",
+        "why": "not_in_list"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "form": "nfc_card",
+          "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
+          "role": "driver",
+          "seconds": 3600
+        },
+        "verb": "key-temporary"
+      },
+      "name": "key-temporary form nfc_card",
+      "op": "args",
+      "out": {
+        "field": "form",
+        "result": "bad_args",
+        "why": "not_in_list"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "form": "ios_device",
+          "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
+          "seconds": 3600
+        },
+        "verb": "key-temporary"
+      },
+      "name": "key-temporary without role",
+      "op": "args",
+      "out": {
+        "field": "role",
+        "result": "bad_args",
+        "why": "missing"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
+          "role": "driver",
+          "seconds": 3600
+        },
+        "verb": "key-temporary"
+      },
+      "name": "key-temporary without form",
+      "op": "args",
+      "out": {
+        "field": "form",
+        "result": "bad_args",
+        "why": "missing"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "delta": 1
+        },
+        "verb": "volume"
+      },
+      "name": "resend: volume delta 1 is once",
+      "op": "args",
+      "out": {
+        "est_ms": 5000,
+        "group": "media",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "once",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none_refused_if_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "abs_x10": 50
+        },
+        "verb": "volume"
+      },
+      "name": "resend: volume abs_x10 50 is safe",
+      "op": "args",
+      "out": {
+        "est_ms": 5000,
+        "group": "media",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none_refused_if_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "verb": "honk"
+      },
+      "name": "resend: honk is once",
+      "op": "args",
+      "out": {
+        "est_ms": 5000,
+        "group": "alerts",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "once",
+        "result": "ok",
+        "tier": 1,
+        "wake": "if_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "verb": "lock"
+      },
+      "name": "resend: lock is safe",
+      "op": "args",
+      "out": {
+        "est_ms": 3000,
+        "group": "security",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "verb": "remote-start"
+      },
+      "name": "resend: remote-start is once",
+      "op": "args",
+      "out": {
+        "est_ms": 3000,
+        "group": "access",
+        "opening": true,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "once",
+        "result": "ok",
+        "tier": 2,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "verb": "unlock"
+      },
+      "name": "resend: unlock is safe",
+      "op": "args",
+      "out": {
+        "est_ms": 3000,
+        "group": "access",
+        "opening": true,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 2,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "verb": "media-next"
+      },
+      "name": "resend: media-next is once",
+      "op": "args",
+      "out": {
+        "est_ms": 5000,
+        "group": "media",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "once",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none_refused_if_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "pct": 80
+        },
+        "verb": "set-charge-limit"
+      },
+      "name": "resend: set-charge-limit is safe",
+      "op": "args",
+      "out": {
+        "est_ms": 5000,
+        "group": "charging",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "if_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "form": "ios_device",
+          "pub": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
+          "role": "driver"
+        },
+        "verb": "key-add"
+      },
+      "name": "resend: key-add is once",
+      "op": "args",
+      "out": {
+        "est_ms": 3000,
+        "group": "admin",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "once",
+        "result": "ok",
+        "tier": 2,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "verb": "trunk-open"
+      },
+      "name": "resend: trunk-open is once",
+      "op": "args",
+      "out": {
+        "est_ms": 3000,
+        "group": "access",
+        "opening": true,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "once",
+        "result": "ok",
+        "tier": 2,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "verb": "trunk-close"
+      },
+      "name": "resend: trunk-close is once",
+      "op": "args",
+      "out": {
+        "est_ms": 3000,
+        "group": "access",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "once",
+        "result": "ok",
+        "tier": 1,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "verb": "trunk-stop"
+      },
+      "name": "resend: trunk-stop is safe",
+      "op": "args",
+      "out": {
+        "est_ms": 3000,
+        "group": "access",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "door": "driver_front"
+        },
+        "verb": "door-open"
+      },
+      "name": "resend: door-open is once",
+      "op": "args",
+      "out": {
+        "est_ms": 3000,
+        "group": "access",
+        "opening": true,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "once",
+        "result": "ok",
+        "tier": 2,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "door": "passenger_rear"
+        },
+        "verb": "door-close"
+      },
+      "name": "resend: door-close is once",
+      "op": "args",
+      "out": {
+        "est_ms": 3000,
+        "group": "access",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "once",
+        "result": "ok",
+        "tier": 1,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "action": "open"
+        },
+        "verb": "tonneau"
+      },
+      "name": "resend: tonneau open is once",
+      "op": "args",
+      "out": {
+        "est_ms": 3000,
+        "group": "access",
+        "opening": true,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "once",
+        "result": "ok",
+        "tier": 2,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "action": "close"
+        },
+        "verb": "tonneau"
+      },
+      "name": "resend: tonneau close is once",
+      "op": "args",
+      "out": {
+        "est_ms": 3000,
+        "group": "access",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "once",
+        "result": "ok",
+        "tier": 1,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "action": "stop"
+        },
+        "verb": "tonneau"
+      },
+      "name": "resend: tonneau stop is safe",
+      "op": "args",
+      "out": {
+        "est_ms": 3000,
+        "group": "access",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "action": "vent"
+        },
+        "verb": "sunroof"
+      },
+      "name": "resend: sunroof vent is once",
+      "op": "args",
+      "out": {
+        "est_ms": 5000,
+        "group": "access",
+        "opening": true,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "once",
+        "result": "ok",
+        "tier": 2,
+        "wake": "if_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "action": "close"
+        },
+        "verb": "sunroof"
+      },
+      "name": "resend: sunroof close is once",
+      "op": "args",
+      "out": {
+        "est_ms": 5000,
+        "group": "comfort",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "once",
+        "result": "ok",
+        "tier": 0,
+        "wake": "if_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "verb": "windows-vent"
+      },
+      "name": "resend: windows-vent is once",
+      "op": "args",
+      "out": {
+        "est_ms": 5000,
+        "group": "access",
+        "opening": true,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "once",
+        "result": "ok",
+        "tier": 2,
+        "wake": "if_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "verb": "windows-close"
+      },
+      "name": "resend: windows-close is once",
+      "op": "args",
+      "out": {
+        "est_ms": 5000,
+        "group": "comfort",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "once",
+        "result": "ok",
+        "tier": 0,
+        "wake": "if_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "verb": "charge-port-close"
+      },
+      "name": "resend: charge-port-close is once",
+      "op": "args",
+      "out": {
+        "est_ms": 5000,
+        "group": "charging",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "once",
+        "result": "ok",
+        "tier": 1,
+        "wake": "if_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "verb": "charge-port-open"
+      },
+      "name": "resend: charge-port-open is safe",
+      "op": "args",
+      "out": {
+        "est_ms": 5000,
+        "group": "charging",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "if_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "verb": "charge-cable-unlatch"
+      },
+      "name": "resend: charge-cable-unlatch is safe",
+      "op": "args",
+      "out": {
+        "est_ms": 5000,
+        "group": "charging",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 1,
+        "wake": "if_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "verb": "frunk-open"
+      },
+      "name": "resend: frunk-open is safe",
+      "op": "args",
+      "out": {
+        "est_ms": 3000,
+        "group": "access",
+        "opening": true,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 2,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "charging_state": "Disconnected",
+        "verb": "charge-port-open"
+      },
+      "name": "cable_check: charge-port-open, Disconnected",
+      "op": "cable_check",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "charging_state": "Charging",
+        "verb": "charge-port-open"
+      },
+      "name": "cable_check: charge-port-open, Charging",
+      "op": "cable_check",
+      "out": {
+        "result": "precondition"
+      }
+    },
+    {
+      "in": {
+        "charging_state": "Complete",
+        "verb": "charge-port-open"
+      },
+      "name": "cable_check: charge-port-open, Complete",
+      "op": "cable_check",
+      "out": {
+        "result": "precondition"
+      }
+    },
+    {
+      "in": {
+        "charging_state": "NoPower",
+        "verb": "charge-port-open"
+      },
+      "name": "cable_check: charge-port-open, NoPower",
+      "op": "cable_check",
+      "out": {
+        "result": "precondition"
+      }
+    },
+    {
+      "in": {
+        "charging_state": "Unknown",
+        "verb": "charge-port-open"
+      },
+      "name": "cable_check: charge-port-open, Unknown",
+      "op": "cable_check",
+      "out": {
+        "result": "precondition"
+      }
+    },
+    {
+      "in": {
+        "charging_state": null,
+        "verb": "charge-port-open"
+      },
+      "name": "cable_check: charge-port-open, unreadable",
+      "op": "cable_check",
+      "out": {
+        "result": "precondition"
+      }
+    },
+    {
+      "in": {
+        "charging_state": "Charging",
+        "verb": "charge-cable-unlatch"
+      },
+      "name": "cable_check: charge-cable-unlatch, Charging",
+      "op": "cable_check",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "charging_state": "Stopped",
+        "verb": "charge-cable-unlatch"
+      },
+      "name": "cable_check: charge-cable-unlatch, Stopped",
+      "op": "cable_check",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "charging_state": "Calibrating",
+        "verb": "charge-cable-unlatch"
+      },
+      "name": "cable_check: charge-cable-unlatch, Calibrating",
+      "op": "cable_check",
+      "out": {
+        "result": "ok"
+      }
+    },
+    {
+      "in": {
+        "charging_state": "Disconnected",
+        "verb": "charge-cable-unlatch"
+      },
+      "name": "cable_check: charge-cable-unlatch, Disconnected",
+      "op": "cable_check",
+      "out": {
+        "result": "precondition"
+      }
+    },
+    {
+      "in": {
+        "charging_state": "Unknown",
+        "verb": "charge-cable-unlatch"
+      },
+      "name": "cable_check: charge-cable-unlatch, Unknown",
+      "op": "cable_check",
+      "out": {
+        "result": "precondition"
+      }
+    },
+    {
+      "in": {
+        "charging_state": null,
+        "verb": "charge-cable-unlatch"
+      },
+      "name": "cable_check: charge-cable-unlatch, unreadable",
+      "op": "cable_check",
+      "out": {
+        "result": "precondition"
+      }
+    },
+    {
+      "in": {
+        "charging_state": "Charging",
+        "verb": "charge-port-close"
+      },
+      "name": "cable_check: charge-port-close, Charging",
+      "op": "cable_check",
+      "out": {
+        "result": "ok"
       }
     },
     {
@@ -7512,6 +8520,7 @@
         "opening": false,
         "park_exempt": true,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "not_applicable"
@@ -7565,6 +8574,7 @@
         "opening": false,
         "park_exempt": true,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "not_applicable"
@@ -7727,6 +8737,7 @@
         "opening": false,
         "park_exempt": true,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "not_applicable"
@@ -7747,6 +8758,7 @@
         "opening": false,
         "park_exempt": true,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "not_applicable"
@@ -7840,6 +8852,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -7868,6 +8881,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -7896,6 +8910,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -7968,6 +8983,60 @@
       "out": {
         "field": "days",
         "result": "bad_args",
+        "why": "zero_needs_one_time"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 0,
+          "enabled": true,
+          "end": 360,
+          "lat": 37774899,
+          "lon": -122419403,
+          "name": "Home",
+          "one_time": true,
+          "start": 120,
+          "type": "charge"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add charge days 0 one_time",
+      "op": "args",
+      "out": {
+        "est_ms": 5000,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "if_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": -1,
+          "enabled": true,
+          "end": 360,
+          "lat": 37774899,
+          "lon": -122419403,
+          "name": "Home",
+          "one_time": false,
+          "start": 120,
+          "type": "charge"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add charge days -1",
+      "op": "args",
+      "out": {
+        "field": "days",
+        "result": "bad_args",
         "why": "out_of_range"
       }
     },
@@ -7995,6 +9064,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -8024,6 +9094,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -8077,6 +9148,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -8115,14 +9187,14 @@
           "end": 360,
           "lat": 37774899,
           "lon": -122419403,
-          "name": "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN",
+          "name": "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN",
           "one_time": false,
           "start": 120,
           "type": "charge"
         },
         "verb": "sched-add"
       },
-      "name": "sched-add charge name 32",
+      "name": "sched-add charge name 40",
       "op": "args",
       "out": {
         "est_ms": 5000,
@@ -8130,6 +9202,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -8144,14 +9217,38 @@
           "end": 360,
           "lat": 37774899,
           "lon": -122419403,
-          "name": "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN",
+          "name": "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN",
           "one_time": false,
           "start": 120,
           "type": "charge"
         },
         "verb": "sched-add"
       },
-      "name": "sched-add charge name 33",
+      "name": "sched-add charge name 41",
+      "op": "args",
+      "out": {
+        "field": "name",
+        "result": "bad_args",
+        "why": "bad_name"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 62,
+          "enabled": true,
+          "end": 360,
+          "lat": 37774899,
+          "lon": -122419403,
+          "name": "",
+          "one_time": false,
+          "start": 120,
+          "type": "charge"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add charge name empty",
       "op": "args",
       "out": {
         "field": "name",
@@ -8182,6 +9279,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -8211,6 +9309,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -8288,6 +9387,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -8349,7 +9449,7 @@
           "days": 62,
           "enabled": true,
           "end": 360,
-          "how": "battery",
+          "how": "manual",
           "lat": 37774899,
           "lon": -122419403,
           "name": "Home",
@@ -8488,6 +9588,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -8517,6 +9618,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -8567,6 +9669,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -8597,10 +9700,111 @@
       "in": {
         "args": {
           "base_version": 412,
+          "days": 0,
+          "enabled": true,
+          "lat": 1,
+          "lon": -1,
+          "one_time": false,
+          "precondition_time": 450,
+          "type": "precond"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add precond days 0",
+      "op": "args",
+      "out": {
+        "field": "days",
+        "result": "bad_args",
+        "why": "zero_needs_one_time"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 0,
+          "enabled": true,
+          "lat": 1,
+          "lon": -1,
+          "one_time": true,
+          "precondition_time": 450,
+          "type": "precond"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add precond days 0 one_time",
+      "op": "args",
+      "out": {
+        "est_ms": 5000,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "if_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 62,
+          "enabled": true,
+          "lat": 1,
+          "lon": -1,
+          "name": "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN",
+          "one_time": false,
+          "precondition_time": 450,
+          "type": "precond"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add precond name 40",
+      "op": "args",
+      "out": {
+        "est_ms": 5000,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "if_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 62,
+          "enabled": true,
+          "lat": 1,
+          "lon": -1,
+          "one_time": false,
+          "precondition_time": 450,
+          "start": 60,
+          "type": "precond"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add precond with start",
+      "op": "args",
+      "out": {
+        "field": "start",
+        "result": "bad_args",
+        "why": "unknown_field"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
           "days": 127,
           "enabled": true,
-          "end": 60,
-          "how": "battery",
+          "one_time": false,
           "start": 1380,
           "type": "battery_heat"
         },
@@ -8614,6 +9818,7 @@
         "opening": false,
         "park_exempt": true,
         "pi_only": true,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "none"
@@ -8625,19 +9830,19 @@
           "base_version": 412,
           "days": 127,
           "enabled": true,
-          "end": 1380,
-          "how": "battery",
+          "end": 60,
+          "one_time": false,
           "start": 1380,
           "type": "battery_heat"
         },
         "verb": "sched-add"
       },
-      "name": "sched-add battery_heat start == end",
+      "name": "sched-add battery_heat with end (v1.2: no end)",
       "op": "args",
       "out": {
         "field": "end",
         "result": "bad_args",
-        "why": "equals_start"
+        "why": "unknown_field"
       }
     },
     {
@@ -8646,16 +9851,36 @@
           "base_version": 412,
           "days": 127,
           "enabled": true,
-          "how": "battery",
+          "how": "manual",
+          "one_time": false,
           "start": 1380,
           "type": "battery_heat"
         },
         "verb": "sched-add"
       },
-      "name": "sched-add battery_heat without end",
+      "name": "sched-add battery_heat with how (v1.2: no how)",
       "op": "args",
       "out": {
-        "field": "end",
+        "field": "how",
+        "result": "bad_args",
+        "why": "unknown_field"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "one_time": false,
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat without start",
+      "op": "args",
+      "out": {
+        "field": "start",
         "result": "bad_args",
         "why": "missing"
       }
@@ -8666,19 +9891,17 @@
           "base_version": 412,
           "days": 127,
           "enabled": true,
-          "end": 60,
-          "how": "heat",
           "start": 1380,
           "type": "battery_heat"
         },
         "verb": "sched-add"
       },
-      "name": "sched-add battery_heat how heat",
+      "name": "sched-add battery_heat without one_time",
       "op": "args",
       "out": {
-        "field": "how",
+        "field": "one_time",
         "result": "bad_args",
-        "why": "not_in_list"
+        "why": "missing"
       }
     },
     {
@@ -8687,9 +9910,34 @@
           "base_version": 412,
           "days": 127,
           "enabled": true,
-          "end": 60,
-          "how": "battery",
+          "one_time": true,
+          "start": 1380,
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat one_time true",
+      "op": "args",
+      "out": {
+        "est_ms": null,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": true,
+        "pi_only": true,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
           "lat": 1,
+          "one_time": false,
           "start": 1380,
           "type": "battery_heat"
         },
@@ -8701,6 +9949,658 @@
         "field": "lat",
         "result": "bad_args",
         "why": "unknown_field"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "max_minutes": 5,
+          "one_time": false,
+          "start": 1380,
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat max_minutes 5",
+      "op": "args",
+      "out": {
+        "est_ms": null,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": true,
+        "pi_only": true,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "max_minutes": 120,
+          "one_time": false,
+          "start": 1380,
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat max_minutes 120",
+      "op": "args",
+      "out": {
+        "est_ms": null,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": true,
+        "pi_only": true,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "one_time": false,
+          "start": 1380,
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat max_minutes null (absent)",
+      "op": "args",
+      "out": {
+        "est_ms": null,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": true,
+        "pi_only": true,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "max_minutes": 4,
+          "one_time": false,
+          "start": 1380,
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat max_minutes 4",
+      "op": "args",
+      "out": {
+        "field": "max_minutes",
+        "result": "bad_args",
+        "why": "out_of_range"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "max_minutes": 121,
+          "one_time": false,
+          "start": 1380,
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat max_minutes 121",
+      "op": "args",
+      "out": {
+        "field": "max_minutes",
+        "result": "bad_args",
+        "why": "out_of_range"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "one_time": false,
+          "start": 1380,
+          "times": {
+            "fri": 6,
+            "mon": 2,
+            "sat": 7,
+            "sun": 1,
+            "thu": 5,
+            "tue": 3,
+            "wed": 4
+          },
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat times for all 7 days",
+      "op": "args",
+      "out": {
+        "est_ms": null,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": true,
+        "pi_only": true,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "one_time": false,
+          "start": 1380,
+          "times": {
+            "mon": 1440
+          },
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat times mon 1440",
+      "op": "args",
+      "out": {
+        "field": "times",
+        "result": "bad_args",
+        "why": "out_of_range"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "one_time": false,
+          "start": 1380,
+          "times": {
+            "monday": 300
+          },
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat times monday",
+      "op": "args",
+      "out": {
+        "field": "times",
+        "result": "bad_args",
+        "why": "unknown_day"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 2,
+          "enabled": true,
+          "one_time": false,
+          "start": 1380,
+          "times": {
+            "tue": 300
+          },
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat times for a day not in days",
+      "op": "args",
+      "out": {
+        "field": "times",
+        "result": "bad_args",
+        "why": "not_normalized"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "one_time": false,
+          "start": 1380,
+          "times": {
+            "mon": 1380
+          },
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat times value equal to start",
+      "op": "args",
+      "out": {
+        "field": "times",
+        "result": "bad_args",
+        "why": "not_normalized"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "one_time": false,
+          "start": 1380,
+          "times": {},
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat times {}",
+      "op": "args",
+      "out": {
+        "field": "times",
+        "result": "bad_args",
+        "why": "not_normalized"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "one_time": false,
+          "start": 1380,
+          "times": [
+            300
+          ],
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat times not an object",
+      "op": "args",
+      "out": {
+        "field": "times",
+        "result": "bad_args",
+        "why": "not_an_object"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "one_time": false,
+          "start": 1380,
+          "target_dc": 0,
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat target_dc 0",
+      "op": "args",
+      "out": {
+        "est_ms": null,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": true,
+        "pi_only": true,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "one_time": false,
+          "start": 1380,
+          "target_dc": 378,
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat target_dc 378",
+      "op": "args",
+      "out": {
+        "est_ms": null,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": true,
+        "pi_only": true,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "one_time": false,
+          "start": 1380,
+          "target_dc": -1,
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat target_dc -1",
+      "op": "args",
+      "out": {
+        "field": "target_dc",
+        "result": "bad_args",
+        "why": "out_of_range"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "one_time": false,
+          "start": 1380,
+          "target_dc": 379,
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat target_dc 379",
+      "op": "args",
+      "out": {
+        "field": "target_dc",
+        "result": "bad_args",
+        "why": "out_of_range"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "one_time": false,
+          "start": 1380,
+          "start_below_dc": 0,
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat start_below_dc 0",
+      "op": "args",
+      "out": {
+        "est_ms": null,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": true,
+        "pi_only": true,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "one_time": false,
+          "start": 1380,
+          "start_below_dc": 378,
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat start_below_dc 378",
+      "op": "args",
+      "out": {
+        "est_ms": null,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": true,
+        "pi_only": true,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "one_time": false,
+          "start": 1380,
+          "start_below_dc": -1,
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat start_below_dc -1",
+      "op": "args",
+      "out": {
+        "field": "start_below_dc",
+        "result": "bad_args",
+        "why": "out_of_range"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "one_time": false,
+          "start": 1380,
+          "start_below_dc": 379,
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat start_below_dc 379",
+      "op": "args",
+      "out": {
+        "field": "start_below_dc",
+        "result": "bad_args",
+        "why": "out_of_range"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "one_time": false,
+          "start": 1380,
+          "start_below_dc": 100,
+          "target_dc": 100,
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat target_dc = start_below_dc",
+      "op": "args",
+      "out": {
+        "est_ms": null,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": true,
+        "pi_only": true,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "one_time": false,
+          "start": 1380,
+          "start_below_dc": 100,
+          "target_dc": 99,
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat target_dc < start_below_dc",
+      "op": "args",
+      "out": {
+        "field": "target_dc",
+        "result": "bad_args",
+        "why": "below_start_below"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "name": "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN",
+          "one_time": false,
+          "start": 1380,
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat name 40",
+      "op": "args",
+      "out": {
+        "est_ms": null,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": true,
+        "pi_only": true,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "name": "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN",
+          "one_time": false,
+          "start": 1380,
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat name 41",
+      "op": "args",
+      "out": {
+        "field": "name",
+        "result": "bad_args",
+        "why": "bad_name"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "name": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+          "one_time": false,
+          "start": 1380,
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat name 40 emoji",
+      "op": "args",
+      "out": {
+        "est_ms": null,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": true,
+        "pi_only": true,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "name": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+          "one_time": false,
+          "start": 1380,
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat name 41 emoji",
+      "op": "args",
+      "out": {
+        "field": "name",
+        "result": "bad_args",
+        "why": "bad_name"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "enabled": true,
+          "name": "",
+          "one_time": false,
+          "start": 1380,
+          "type": "battery_heat"
+        },
+        "verb": "sched-add"
+      },
+      "name": "sched-add battery_heat name empty",
+      "op": "args",
+      "out": {
+        "field": "name",
+        "result": "bad_args",
+        "why": "bad_name"
       }
     },
     {
@@ -8726,6 +10626,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -8754,6 +10655,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
@@ -8946,9 +10848,8 @@
           "base_version": 412,
           "days": 127,
           "enabled": true,
-          "end": 60,
-          "how": "climate",
-          "item": "bh-1a2b3c4d",
+          "item": "bh-1765380000",
+          "one_time": false,
           "start": 1380,
           "type": "battery_heat"
         },
@@ -8962,6 +10863,7 @@
         "opening": false,
         "park_exempt": true,
         "pi_only": true,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "none"
@@ -8973,9 +10875,8 @@
           "base_version": 412,
           "days": 127,
           "enabled": false,
-          "end": 60,
-          "how": "climate",
-          "item": "bh-1a2b3c4d",
+          "item": "bh-1765380000",
+          "one_time": false,
           "start": 1380,
           "type": "battery_heat"
         },
@@ -8989,6 +10890,7 @@
         "opening": false,
         "park_exempt": true,
         "pi_only": true,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "none"
@@ -9013,6 +10915,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -9059,6 +10962,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
@@ -9109,6 +11013,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -9130,6 +11035,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
@@ -9151,6 +11057,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "if_asleep"
@@ -9160,7 +11067,7 @@
       "in": {
         "args": {
           "base_version": 412,
-          "item": "bh-1a2b3c4d"
+          "item": "bh-1765380000"
         },
         "verb": "sched-delete"
       },
@@ -9172,6 +11079,7 @@
         "opening": false,
         "park_exempt": true,
         "pi_only": true,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "none"
@@ -9262,13 +11170,15 @@
       "in": {
         "args": {
           "base_version": 412,
-          "below_dc": -50,
           "days": 127,
           "end": 420,
-          "how": "battery",
+          "high_dc": 50,
+          "how": "manual",
+          "low_dc": -50,
+          "mode": "range",
           "on": true,
           "start": 240,
-          "stop_dc": 50
+          "target_dc": 156
         },
         "verb": "warmup-set"
       },
@@ -9280,6 +11190,7 @@
         "opening": false,
         "park_exempt": true,
         "pi_only": true,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "none"
@@ -9289,13 +11200,15 @@
       "in": {
         "args": {
           "base_version": 412,
-          "below_dc": -50,
           "days": 127,
           "end": 420,
-          "how": "battery",
+          "high_dc": 50,
+          "how": "manual",
+          "low_dc": -50,
+          "mode": "range",
           "on": false,
           "start": 240,
-          "stop_dc": 50
+          "target_dc": 156
         },
         "verb": "warmup-set"
       },
@@ -9307,6 +11220,7 @@
         "opening": false,
         "park_exempt": true,
         "pi_only": true,
+        "resend": "safe",
         "result": "ok",
         "tier": 1,
         "wake": "none"
@@ -9316,258 +11230,494 @@
       "in": {
         "args": {
           "base_version": 412,
-          "below_dc": -301,
           "days": 127,
           "end": 420,
-          "how": "battery",
+          "high_dc": 50,
+          "how": "manual",
+          "low_dc": -50,
+          "mode": "once",
           "on": true,
           "start": 240,
-          "stop_dc": 50
+          "target_dc": 156
         },
         "verb": "warmup-set"
       },
-      "name": "warmup-set below_dc -301",
+      "name": "warmup-set mode once",
+      "op": "args",
+      "out": {
+        "est_ms": null,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": true,
+        "pi_only": true,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "end": 420,
+          "high_dc": 50,
+          "how": "manual",
+          "low_dc": -50,
+          "on": true,
+          "start": 240,
+          "target_dc": 156
+        },
+        "verb": "warmup-set"
+      },
+      "name": "warmup-set mode missing",
+      "op": "args",
+      "out": {
+        "field": "mode",
+        "result": "bad_args",
+        "why": "missing"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "end": 420,
+          "high_dc": 50,
+          "how": "manual",
+          "low_dc": -50,
+          "mode": "twice",
+          "on": true,
+          "start": 240,
+          "target_dc": 156
+        },
+        "verb": "warmup-set"
+      },
+      "name": "warmup-set mode twice",
+      "op": "args",
+      "out": {
+        "field": "mode",
+        "result": "bad_args",
+        "why": "not_in_list"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "end": 420,
+          "high_dc": 50,
+          "how": "manual",
+          "low_dc": -290,
+          "mode": "range",
+          "on": true,
+          "start": 240,
+          "target_dc": 156
+        },
+        "verb": "warmup-set"
+      },
+      "name": "warmup-set low_dc -290",
+      "op": "args",
+      "out": {
+        "field": "low_dc",
+        "result": "bad_args",
+        "why": "out_of_range"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "end": 420,
+          "high_dc": 50,
+          "how": "manual",
+          "low_dc": -289,
+          "mode": "range",
+          "on": true,
+          "start": 240,
+          "target_dc": 156
+        },
+        "verb": "warmup-set"
+      },
+      "name": "warmup-set low_dc -289",
+      "op": "args",
+      "out": {
+        "est_ms": null,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": true,
+        "pi_only": true,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "end": 420,
+          "high_dc": 378,
+          "how": "manual",
+          "low_dc": 267,
+          "mode": "range",
+          "on": true,
+          "start": 240,
+          "target_dc": 156
+        },
+        "verb": "warmup-set"
+      },
+      "name": "warmup-set low_dc 267 (high 378)",
+      "op": "args",
+      "out": {
+        "est_ms": null,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": true,
+        "pi_only": true,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "end": 420,
+          "high_dc": 378,
+          "how": "manual",
+          "low_dc": 268,
+          "mode": "range",
+          "on": true,
+          "start": 240,
+          "target_dc": 156
+        },
+        "verb": "warmup-set"
+      },
+      "name": "warmup-set low_dc 268",
+      "op": "args",
+      "out": {
+        "field": "low_dc",
+        "result": "bad_args",
+        "why": "out_of_range"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "end": 420,
+          "high_dc": 378,
+          "how": "manual",
+          "low_dc": -50,
+          "mode": "range",
+          "on": true,
+          "start": 240,
+          "target_dc": 156
+        },
+        "verb": "warmup-set"
+      },
+      "name": "warmup-set high_dc 378",
+      "op": "args",
+      "out": {
+        "est_ms": null,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": true,
+        "pi_only": true,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "end": 420,
+          "high_dc": 379,
+          "how": "manual",
+          "low_dc": -50,
+          "mode": "range",
+          "on": true,
+          "start": 240,
+          "target_dc": 156
+        },
+        "verb": "warmup-set"
+      },
+      "name": "warmup-set high_dc 379",
+      "op": "args",
+      "out": {
+        "field": "high_dc",
+        "result": "bad_args",
+        "why": "out_of_range"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "end": 420,
+          "high_dc": -24,
+          "how": "manual",
+          "low_dc": -50,
+          "mode": "range",
+          "on": true,
+          "start": 240,
+          "target_dc": 156
+        },
+        "verb": "warmup-set"
+      },
+      "name": "warmup-set high_dc = low_dc + 26",
+      "op": "args",
+      "out": {
+        "field": "high_dc",
+        "result": "bad_args",
+        "why": "below_plus_27"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "end": 420,
+          "high_dc": -23,
+          "how": "manual",
+          "low_dc": -50,
+          "mode": "range",
+          "on": true,
+          "start": 240,
+          "target_dc": 156
+        },
+        "verb": "warmup-set"
+      },
+      "name": "warmup-set high_dc = low_dc + 27",
+      "op": "args",
+      "out": {
+        "est_ms": null,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": true,
+        "pi_only": true,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "end": 420,
+          "high_dc": 33,
+          "how": "manual",
+          "low_dc": 6,
+          "mode": "range",
+          "on": true,
+          "start": 240,
+          "target_dc": 156
+        },
+        "verb": "warmup-set"
+      },
+      "name": "warmup-set 33 F to 38 F (6 to 33 dc, a gap of 27)",
+      "op": "args",
+      "out": {
+        "est_ms": null,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": true,
+        "pi_only": true,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "end": 420,
+          "high_dc": 50,
+          "how": "manual",
+          "low_dc": -50,
+          "mode": "range",
+          "on": true,
+          "start": 240,
+          "target_dc": -1
+        },
+        "verb": "warmup-set"
+      },
+      "name": "warmup-set target_dc -1",
+      "op": "args",
+      "out": {
+        "field": "target_dc",
+        "result": "bad_args",
+        "why": "out_of_range"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "end": 420,
+          "high_dc": 50,
+          "how": "manual",
+          "low_dc": -50,
+          "mode": "range",
+          "on": true,
+          "start": 240,
+          "target_dc": 0
+        },
+        "verb": "warmup-set"
+      },
+      "name": "warmup-set target_dc 0",
+      "op": "args",
+      "out": {
+        "est_ms": null,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": true,
+        "pi_only": true,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "end": 420,
+          "high_dc": 50,
+          "how": "manual",
+          "low_dc": -50,
+          "mode": "range",
+          "on": true,
+          "start": 240,
+          "target_dc": 378
+        },
+        "verb": "warmup-set"
+      },
+      "name": "warmup-set target_dc 378",
+      "op": "args",
+      "out": {
+        "est_ms": null,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": true,
+        "pi_only": true,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "end": 420,
+          "high_dc": 50,
+          "how": "manual",
+          "low_dc": -50,
+          "mode": "range",
+          "on": true,
+          "start": 240,
+          "target_dc": 379
+        },
+        "verb": "warmup-set"
+      },
+      "name": "warmup-set target_dc 379",
+      "op": "args",
+      "out": {
+        "field": "target_dc",
+        "result": "bad_args",
+        "why": "out_of_range"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "end": 420,
+          "high_dc": 50,
+          "how": "manual",
+          "low_dc": -50,
+          "mode": "range",
+          "on": true,
+          "start": 240
+        },
+        "verb": "warmup-set"
+      },
+      "name": "warmup-set target_dc missing",
+      "op": "args",
+      "out": {
+        "field": "target_dc",
+        "result": "bad_args",
+        "why": "missing"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "below_dc": -50,
+          "days": 127,
+          "end": 420,
+          "high_dc": 50,
+          "how": "manual",
+          "low_dc": -50,
+          "mode": "range",
+          "on": true,
+          "start": 240,
+          "target_dc": 156
+        },
+        "verb": "warmup-set"
+      },
+      "name": "warmup-set with below_dc (v1.1 name)",
       "op": "args",
       "out": {
         "field": "below_dc",
         "result": "bad_args",
-        "why": "out_of_range"
+        "why": "unknown_field"
       }
     },
     {
       "in": {
         "args": {
           "base_version": 412,
-          "below_dc": -300,
-          "days": 127,
-          "end": 420,
-          "how": "battery",
-          "on": true,
-          "start": 240,
-          "stop_dc": 50
-        },
-        "verb": "warmup-set"
-      },
-      "name": "warmup-set below_dc -300",
-      "op": "args",
-      "out": {
-        "est_ms": null,
-        "group": "schedules",
-        "opening": false,
-        "park_exempt": true,
-        "pi_only": true,
-        "result": "ok",
-        "tier": 0,
-        "wake": "none"
-      }
-    },
-    {
-      "in": {
-        "args": {
-          "base_version": 412,
-          "below_dc": 100,
-          "days": 127,
-          "end": 420,
-          "how": "battery",
-          "on": true,
-          "start": 240,
-          "stop_dc": 110
-        },
-        "verb": "warmup-set"
-      },
-      "name": "warmup-set below_dc 100 (stop 110)",
-      "op": "args",
-      "out": {
-        "est_ms": null,
-        "group": "schedules",
-        "opening": false,
-        "park_exempt": true,
-        "pi_only": true,
-        "result": "ok",
-        "tier": 0,
-        "wake": "none"
-      }
-    },
-    {
-      "in": {
-        "args": {
-          "base_version": 412,
-          "below_dc": 101,
-          "days": 127,
-          "end": 420,
-          "how": "battery",
-          "on": true,
-          "start": 240,
-          "stop_dc": 50
-        },
-        "verb": "warmup-set"
-      },
-      "name": "warmup-set below_dc 101",
-      "op": "args",
-      "out": {
-        "field": "below_dc",
-        "result": "bad_args",
-        "why": "out_of_range"
-      }
-    },
-    {
-      "in": {
-        "args": {
-          "base_version": 412,
-          "below_dc": -300,
-          "days": 127,
-          "end": 420,
-          "how": "battery",
-          "on": true,
-          "start": 240,
-          "stop_dc": -201
-        },
-        "verb": "warmup-set"
-      },
-      "name": "warmup-set stop_dc -201",
-      "op": "args",
-      "out": {
-        "field": "stop_dc",
-        "result": "bad_args",
-        "why": "out_of_range"
-      }
-    },
-    {
-      "in": {
-        "args": {
-          "base_version": 412,
-          "below_dc": -300,
-          "days": 127,
-          "end": 420,
-          "how": "battery",
-          "on": true,
-          "start": 240,
-          "stop_dc": -200
-        },
-        "verb": "warmup-set"
-      },
-      "name": "warmup-set stop_dc -200 (below -300)",
-      "op": "args",
-      "out": {
-        "est_ms": null,
-        "group": "schedules",
-        "opening": false,
-        "park_exempt": true,
-        "pi_only": true,
-        "result": "ok",
-        "tier": 0,
-        "wake": "none"
-      }
-    },
-    {
-      "in": {
-        "args": {
-          "base_version": 412,
-          "below_dc": -50,
-          "days": 127,
-          "end": 420,
-          "how": "battery",
-          "on": true,
-          "start": 240,
-          "stop_dc": 250
-        },
-        "verb": "warmup-set"
-      },
-      "name": "warmup-set stop_dc 250",
-      "op": "args",
-      "out": {
-        "est_ms": null,
-        "group": "schedules",
-        "opening": false,
-        "park_exempt": true,
-        "pi_only": true,
-        "result": "ok",
-        "tier": 0,
-        "wake": "none"
-      }
-    },
-    {
-      "in": {
-        "args": {
-          "base_version": 412,
-          "below_dc": -50,
-          "days": 127,
-          "end": 420,
-          "how": "battery",
-          "on": true,
-          "start": 240,
-          "stop_dc": 251
-        },
-        "verb": "warmup-set"
-      },
-      "name": "warmup-set stop_dc 251",
-      "op": "args",
-      "out": {
-        "field": "stop_dc",
-        "result": "bad_args",
-        "why": "out_of_range"
-      }
-    },
-    {
-      "in": {
-        "args": {
-          "base_version": 412,
-          "below_dc": -50,
-          "days": 127,
-          "end": 420,
-          "how": "battery",
-          "on": true,
-          "start": 240,
-          "stop_dc": -41
-        },
-        "verb": "warmup-set"
-      },
-      "name": "warmup-set stop_dc = below_dc + 9",
-      "op": "args",
-      "out": {
-        "field": "stop_dc",
-        "result": "bad_args",
-        "why": "below_plus_10"
-      }
-    },
-    {
-      "in": {
-        "args": {
-          "base_version": 412,
-          "below_dc": -50,
-          "days": 127,
-          "end": 420,
-          "how": "battery",
-          "on": true,
-          "start": 240,
-          "stop_dc": -40
-        },
-        "verb": "warmup-set"
-      },
-      "name": "warmup-set stop_dc = below_dc + 10",
-      "op": "args",
-      "out": {
-        "est_ms": null,
-        "group": "schedules",
-        "opening": false,
-        "park_exempt": true,
-        "pi_only": true,
-        "result": "ok",
-        "tier": 0,
-        "wake": "none"
-      }
-    },
-    {
-      "in": {
-        "args": {
-          "base_version": 412,
-          "below_dc": -50,
           "days": 127,
           "end": 240,
-          "how": "battery",
+          "high_dc": 50,
+          "how": "manual",
+          "low_dc": -50,
+          "mode": "range",
           "on": true,
           "start": 240,
-          "stop_dc": 50
+          "target_dc": 156
         },
         "verb": "warmup-set"
       },
@@ -9583,13 +11733,15 @@
       "in": {
         "args": {
           "base_version": 412,
-          "below_dc": -50,
           "days": 127,
           "end": 60,
-          "how": "battery",
+          "high_dc": 50,
+          "how": "manual",
+          "low_dc": -50,
+          "mode": "range",
           "on": true,
           "start": 1380,
-          "stop_dc": 50
+          "target_dc": 156
         },
         "verb": "warmup-set"
       },
@@ -9601,6 +11753,7 @@
         "opening": false,
         "park_exempt": true,
         "pi_only": true,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "none"
@@ -9610,17 +11763,79 @@
       "in": {
         "args": {
           "base_version": 412,
-          "below_dc": -50,
           "days": 127,
           "end": 420,
-          "how": "heat",
+          "high_dc": 50,
+          "how": "climate",
+          "low_dc": -50,
+          "mode": "range",
           "on": true,
           "start": 240,
-          "stop_dc": 50
+          "target_dc": 156
         },
         "verb": "warmup-set"
       },
-      "name": "warmup-set how heat",
+      "name": "warmup-set how climate",
+      "op": "args",
+      "out": {
+        "est_ms": null,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": true,
+        "pi_only": true,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "end": 420,
+          "high_dc": 50,
+          "how": "max",
+          "low_dc": -50,
+          "mode": "range",
+          "on": true,
+          "start": 240,
+          "target_dc": 156
+        },
+        "verb": "warmup-set"
+      },
+      "name": "warmup-set how max",
+      "op": "args",
+      "out": {
+        "est_ms": null,
+        "group": "schedules",
+        "opening": false,
+        "park_exempt": true,
+        "pi_only": true,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 127,
+          "end": 420,
+          "high_dc": 50,
+          "how": "battery",
+          "low_dc": -50,
+          "mode": "range",
+          "on": true,
+          "start": 240,
+          "target_dc": 156
+        },
+        "verb": "warmup-set"
+      },
+      "name": "warmup-set how battery (v1.1 name)",
       "op": "args",
       "out": {
         "field": "how",
@@ -9632,13 +11847,39 @@
       "in": {
         "args": {
           "base_version": 412,
-          "below_dc": -50,
-          "days": 0,
+          "days": 127,
           "end": 420,
-          "how": "battery",
+          "high_dc": 50,
+          "how": "defrost",
+          "low_dc": -50,
+          "mode": "range",
           "on": true,
           "start": 240,
-          "stop_dc": 50
+          "target_dc": 156
+        },
+        "verb": "warmup-set"
+      },
+      "name": "warmup-set how defrost (v1.1 name)",
+      "op": "args",
+      "out": {
+        "field": "how",
+        "result": "bad_args",
+        "why": "not_in_list"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "base_version": 412,
+          "days": 0,
+          "end": 420,
+          "high_dc": 50,
+          "how": "manual",
+          "low_dc": -50,
+          "mode": "range",
+          "on": true,
+          "start": 240,
+          "target_dc": 156
         },
         "verb": "warmup-set"
       },
@@ -9653,13 +11894,15 @@
     {
       "in": {
         "args": {
-          "below_dc": -50,
           "days": 127,
           "end": 420,
-          "how": "battery",
+          "high_dc": 50,
+          "how": "manual",
+          "low_dc": -50,
+          "mode": "range",
           "on": true,
           "start": 240,
-          "stop_dc": 50
+          "target_dc": 156
         },
         "verb": "warmup-set"
       },
@@ -9675,14 +11918,16 @@
       "in": {
         "args": {
           "base_version": 412,
-          "below_dc": -50,
           "days": 127,
           "end": 420,
-          "how": "battery",
+          "high_dc": 50,
+          "how": "manual",
           "item": "wu",
+          "low_dc": -50,
+          "mode": "range",
           "on": true,
           "start": 240,
-          "stop_dc": 50
+          "target_dc": 156
         },
         "verb": "warmup-set"
       },
@@ -9697,7 +11942,7 @@
     {
       "in": {
         "args": {
-          "how": "battery"
+          "how": "manual"
         },
         "verb": "warmup-test-start"
       },
@@ -9722,9 +11967,280 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "days": 62,
+          "enabled": true,
+          "lat": 37774899,
+          "lon": -122419403,
+          "name": "Home",
+          "one_time": false,
+          "sched_id": "1765300000",
+          "start": 120
+        },
+        "verb": "charge-schedule-add"
+      },
+      "name": "charge-schedule-add with name",
+      "op": "args",
+      "out": {
+        "est_ms": 5000,
+        "group": "internal",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "if_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "days": 62,
+          "enabled": true,
+          "lat": 37774899,
+          "lon": -122419403,
+          "one_time": false,
+          "sched_id": "1765300000",
+          "start": 120
+        },
+        "verb": "charge-schedule-add"
+      },
+      "name": "charge-schedule-add without name",
+      "op": "args",
+      "out": {
+        "est_ms": 5000,
+        "group": "internal",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "if_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "days": 62,
+          "enabled": true,
+          "lat": 37774899,
+          "lon": -122419403,
+          "name": "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN",
+          "one_time": false,
+          "sched_id": "1765300000",
+          "start": 120
+        },
+        "verb": "charge-schedule-add"
+      },
+      "name": "charge-schedule-add name 41",
+      "op": "args",
+      "out": {
+        "field": "name",
+        "result": "bad_args",
+        "why": "bad_name"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "days": 62,
+          "enabled": true,
+          "lat": 37774899,
+          "lon": -122419403,
+          "name": "Home",
+          "one_time": false,
+          "sched_id": "0",
+          "start": 120
+        },
+        "verb": "charge-schedule-add"
+      },
+      "name": "charge-schedule-add sched_id 0",
+      "op": "args",
+      "out": {
+        "field": "sched_id",
+        "result": "bad_args",
+        "why": "bad_sched_id"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "days": 62,
+          "enabled": true,
+          "end": 120,
+          "lat": 37774899,
+          "lon": -122419403,
+          "name": "Home",
+          "one_time": false,
+          "sched_id": "1765300000",
+          "start": 120
+        },
+        "verb": "charge-schedule-add"
+      },
+      "name": "charge-schedule-add start == end",
+      "op": "args",
+      "out": {
+        "field": "end",
+        "result": "bad_args",
+        "why": "equals_start"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "days": 0,
+          "enabled": true,
+          "lat": 37774899,
+          "lon": -122419403,
+          "name": "Home",
+          "one_time": true,
+          "sched_id": "1765300000",
+          "start": 120
+        },
+        "verb": "charge-schedule-add"
+      },
+      "name": "charge-schedule-add days 0 one_time",
+      "op": "args",
+      "out": {
+        "est_ms": 5000,
+        "group": "internal",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "if_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "days": 0,
+          "enabled": true,
+          "lat": 37774899,
+          "lon": -122419403,
+          "name": "Home",
+          "one_time": false,
+          "sched_id": "1765300000",
+          "start": 120
+        },
+        "verb": "charge-schedule-add"
+      },
+      "name": "charge-schedule-add days 0 not one_time",
+      "op": "args",
+      "out": {
+        "field": "days",
+        "result": "bad_args",
+        "why": "zero_needs_one_time"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "days": 62,
+          "enabled": true,
+          "lat": 37774899,
+          "lon": -122419403,
+          "one_time": false,
+          "precondition_time": 450,
+          "sched_id": "1765300500",
+          "start": 60
+        },
+        "verb": "precondition-schedule-add"
+      },
+      "name": "precondition-schedule-add with start",
+      "op": "args",
+      "out": {
+        "field": "start",
+        "result": "bad_args",
+        "why": "unknown_field"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "days": 62,
+          "enabled": true,
+          "lat": 37774899,
+          "lon": -122419403,
+          "name": "Work",
+          "one_time": false,
+          "precondition_time": 450,
+          "sched_id": "1765300500"
+        },
+        "verb": "precondition-schedule-add"
+      },
+      "name": "precondition-schedule-add with name",
+      "op": "args",
+      "out": {
+        "est_ms": 5000,
+        "group": "internal",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "if_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "days": 0,
+          "enabled": true,
+          "lat": 37774899,
+          "lon": -122419403,
+          "one_time": true,
+          "precondition_time": 450,
+          "sched_id": "1765300500"
+        },
+        "verb": "precondition-schedule-add"
+      },
+      "name": "precondition-schedule-add days 0 one_time",
+      "op": "args",
+      "out": {
+        "est_ms": 5000,
+        "group": "internal",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 0,
+        "wake": "if_asleep"
+      }
+    },
+    {
+      "in": {
+        "args": {
+          "days": 0,
+          "enabled": true,
+          "lat": 37774899,
+          "lon": -122419403,
+          "one_time": false,
+          "precondition_time": 450,
+          "sched_id": "1765300500"
+        },
+        "verb": "precondition-schedule-add"
+      },
+      "name": "precondition-schedule-add days 0 not one_time",
+      "op": "args",
+      "out": {
+        "field": "days",
+        "result": "bad_args",
+        "why": "zero_needs_one_time"
       }
     },
     {
@@ -9757,6 +12273,7 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "if_asleep"
@@ -9826,6 +12343,7 @@
         "opening": true,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 2,
         "wake": "none"
@@ -9844,9 +12362,29 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "none"
+      }
+    },
+    {
+      "in": {
+        "args": {},
+        "verb": "sentry-off"
+      },
+      "name": "sentry-off never wakes (none_already_if_asleep)",
+      "op": "args",
+      "out": {
+        "est_ms": 5000,
+        "group": "security",
+        "opening": false,
+        "park_exempt": false,
+        "pi_only": false,
+        "resend": "safe",
+        "result": "ok",
+        "tier": 2,
+        "wake": "none_already_if_asleep"
       }
     },
     {
@@ -9862,6 +12400,7 @@
         "opening": false,
         "park_exempt": true,
         "pi_only": false,
+        "resend": "safe",
         "result": "ok",
         "tier": 0,
         "wake": "is_wake"
@@ -9880,13 +12419,14 @@
         "opening": false,
         "park_exempt": false,
         "pi_only": false,
+        "resend": "once",
         "result": "ok",
         "tier": 0,
         "wake": "none_refused_if_asleep"
       }
     }
   ],
-  "contract": "docs/car-control.md v1 2026-12-10",
+  "contract": "docs/car-control.md v1.2 2026-12-11",
   "file": "registry.json",
   "fixtures": {},
   "sections": "E.1 to E.4, S.3, S.7, L, D.3"

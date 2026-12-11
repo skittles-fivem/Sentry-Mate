@@ -58,6 +58,24 @@ pub fn latlon_equal(a: i64, b: i64) -> bool {
     (a - b).abs() <= LATLON_TOLERANCE
 }
 
+/// At most this many `battery_heat` items in a `sched` message (S.2); 64 items in all.
+pub const MAX_BATTERY_HEAT: usize = 20;
+
+/// The longest schedule name (B.1a "Names"), in scalar values.
+pub const MAX_NAME: usize = 40;
+
+/// A car schedule's `name` as the Pi publishes it (S.2 "Car field values"): every Cc, Cf, U+2028 and U+2029
+/// removed, then cut to [`MAX_NAME`] scalar values; `None` (no `name` key, "Unnamed") when nothing or only
+/// White_Space is left. The result always passes the S.3 name rule.
+pub fn normalise_car_name(name: &str) -> Option<String> {
+    let kept: String = name
+        .chars()
+        .filter(|c| !(c.is_control() || registry::is_format_char(*c) || matches!(c, '\u{2028}' | '\u{2029}')))
+        .take(MAX_NAME)
+        .collect();
+    (!kept.chars().all(char::is_whitespace)).then_some(kept)
+}
+
 /// The keys every `sched` item has besides its type's fields.
 const ITEM_COMMON: [&str; 5] = ["id", "type", "ver", "origin", "at_ms"];
 const ORIGINS: [&str; 4] = ["pi", "car", "app", "sm"];
@@ -175,8 +193,8 @@ pub fn check_sched(m: &Map<String, Value>) -> Result<(), SchedError> {
             _ => {}
         }
     }
-    if heat > 16 {
-        return Err(err("items", "more_than_16_battery_heat"));
+    if heat > MAX_BATTERY_HEAT {
+        return Err(err("items", "more_than_20_battery_heat"));
     }
     if wu != 1 {
         return Err(err("items", "wu_missing"));

@@ -1,10 +1,16 @@
-# Car-control test vectors (contract v1, 2026-12-10)
+# Car-control test vectors (contract v1.2, 2026-12-11)
 
 These files are the normative test vectors of `docs/car-control.md` (section B.1a and the cases K names). Both
 sides, Sentry Mate (`crates/carlink`) and the Sentry USB Pi, must produce the same `out` for every case. When a
-vector and the spec disagree, that is a spec bug: raise it, and don't quietly match one side. Where v1 of the spec
-leaves a point open, the vectors follow the reading listed under "Interpretations of v1" below; those are the
-points to settle in v1.1.
+vector and the spec disagree, that is a spec bug: raise it, and don't quietly match one side. The readings below
+("Readings the vectors encode") are all written into the spec's prose as of v1.2; `docs/car-control-answers.md`
+lists the Pi team's questions Q1 to Q98 and where each answer now lives.
+
+**Copying into the Pi repo (I.8).** Copy this whole folder unchanged into the Pi repo as
+`crates/carlink/vectors/`, and write the Sentry Mate commit it was copied from into `vectors/SOURCE` (one line, the
+full commit hash); the Pi's CI fails when a copied file differs from that commit (`SOURCE` and `pi-extra/` are not
+checked). The Pi's own extra cases go in `vectors/pi-extra/` in the same case format and op names; a Sentry Mate PR
+copies them into this folder's `pi-extra/`, and Sentry Mate then runs them too (`pi_extra_vectors_pass`).
 
 All data is made up. The keys come from fixed 32-byte test seeds. The VIN `XP7YGCEK0RB000042` is not a real car.
 Never use these seeds or secrets for anything real.
@@ -15,12 +21,12 @@ Never use these seeds or secrets for anything real.
 |---|---|---|
 | `fp.json` | B.1 | Key text (`smk1:`/`spk1:`), kid, fingerprint (8 groups of 4), refusals of a pasted key, weak (small-order) keys, non-canonical encodings (y >= p), points not on the curve |
 | `hash.json` | B.1 | `vin_h`, `actor`, `idem` (with the exact bytes hashed) |
-| `encoding.json` | B.1a, D.1, D.6, D.7, S.5 | Strict base64url, lowercase hex, upper-case ULIDs, car slugs, schedule item ids, car `sched_id` above 2^53, strict JSON (numbers, duplicate keys, BOM, surrogates, depth), which fields may be negative, the result and status schema edges, and what SM keeps of a result (`res_kept`) |
+| `encoding.json` | B.1a, D.1, D.6, D.7, S.5 | Strict base64url, lowercase hex, upper-case ULIDs, car slugs, schedule item ids, car `sched_id` above 2^53, carlink login names, TLS pins, strict JSON (numbers, duplicate keys, BOM, surrogates, depth), which fields may be negative, the result and status schema edges, and what SM keeps of a result (`res_kept`) |
 | `envelope.json` | D.1 to D.9 | `seal` for every message type; `open` refusals: outer object, type binding, kid, size caps (exactly at the cap and 1 byte over, per type), payload rules, and Ed25519 edge cases |
-| `registry.json` | E.1 to E.4, S.3, D.3 | Every registry row as data, name classes (BLOCK, reserved, internal), and the args validator with tier, group, wake, Pi-only, Park-exempt, opening and `est_ms` |
-| `park.json` | E.2, S.7 | The Park gate |
-| `cc.json` | B.5, D.2 | TOTP (RFC 6238 SHA-1 secret, 6 digits), the car-code slot check (reuse, window, lockout), and the `cc` presence rule |
-| `sched.json` | S.2 to S.4, B.1a | The `sched` message schema, `days` (bit 0 = Sunday, windows that cross midnight), the °F/°C deci rules, micro-degrees, `latlon_equal`, and the S.4 mirror action |
+| `registry.json` | E.1 to E.4, S.3, D.3 | Every registry row as data, name classes (BLOCK, reserved, internal), and the args validator with tier, group, wake, Pi-only, Park-exempt, opening, `est_ms` and the resend class, and the `charge-port-open`/`charge-cable-unlatch` cable check |
+| `park.json` | E.2, S.7 | The Park gate, the freshness of its reads at a send, and the stop rule for heating the Pi started |
+| `cc.json` | B.5, D.2 | TOTP (RFC 6238 SHA-1 secret, 6 digits), the car-code slot check (reuse, window, lockout, the clock-step clamp), and the `cc` presence rule |
+| `sched.json` | S.2 to S.4, B.1a | The `sched` message schema, `days` (bit 0 = Sunday, windows that cross midnight), the °F/°C deci rules, micro-degrees, `latlon_equal`, the S.4 mirror action, and the Pi's car-name normalisation |
 | `log.json` | D.8 | The hash chain, batch checks, and a signed log |
 | `checks.json` | I.3 | The full I.3 check order on raw req envelopes, with drop/final/accept and whether seq is persisted |
 
@@ -31,7 +37,7 @@ Each file is one JSON object:
 ```
 {
   "file": "envelope.json",
-  "contract": "docs/car-control.md v1 2026-12-10",
+  "contract": "docs/car-control.md v1.2 2026-12-11",
   "sections": "...",
   "about": "what the ops in this file mean, in a few lines",
   "fixtures": { ... shared inputs (keys, state) ... },
@@ -67,6 +73,8 @@ secret `3132333435363738393031323334353637383930` ("12345678901234567890").
 - **check_public** `{pub (hex)}` → `{result}`. Checks run in this order: `not_a_point`, `non_canonical_key` (the encoding is not what the point recompresses to), then `weak_key` (small order). The decoding is `curve25519-dalek`'s (`CompressedEdwardsY::decompress`), which both sides use through `ed25519-dalek`. One case depends on it: "identity with the sign bit set" (x = 0 with the sign bit 1). dalek decodes it to the identity, whose canonical encoding differs, so the answer is `non_canonical_key`; a decoder that follows RFC 8032 5.1.3 step 4 to the letter would answer `not_a_point`. Both are refusals; the vector records dalek's word.
 - **vin_h / actor / idem**: the B.1 helpers. `hashed_hex`/`hmac_msg_hex` are the exact input bytes. `key_format_ok` says whether SM's HTTP layer accepts the Idempotency-Key.
 - **b64url_decode / b64url_encode / hex_decode / ulid / car_slug / car_slug_of_id / item_id / sched_id**: the B.1a encodings.
+- **login_car** `{text}` → `{car}`: the car slug of a carlink broker login name (`^carlink-(c[1-9][0-9]{0,9})-[0-9a-f]{8}$`), or `null`.
+- **spki_pin** `{text}` → `{pin}`: a pasted TLS pin (SHA-256 of the leaf's DER SubjectPublicKeyInfo) as stored, 64 lowercase hex, after removing `:` and ASCII whitespace and accepting either case; `null` when refused.
 - **json** `{text|hex}` → `ok` or `refused` + `code` (`bom`, `bad_utf8`, `bad_json`, `duplicate_key`, `bad_number`, `number_out_of_range`, `lone_surrogate`, `too_deep`, `not_object`). Depth: at most 127 levels, the top object counting as level 1. That is exactly where `serde_json::from_slice` with its default recursion limit stops (it refuses 128), so a Pi parsing with serde_json and then applying the other rules agrees; the generator checks serde_json on the 127/128/129 edges.
 - **schema** `{t, payload}` → the D.6 to D.9 schema check of a payload (after the D.1 parse): `ok`, or `refused` + informative `field`/`why`. A refused payload is dropped whole.
 - **res_kept** `{verb, payload}` → for a `res` that passed `schema`: `sched` (the `sched` object SM keeps, or `null`) and `before`/`after` after SM's D.6 filter. `verb` is the verb of the command the result answers (SM knows it from the `id`).
@@ -81,12 +89,15 @@ secret `3132333435363738393031323334353637383930` ("12345678901234567890").
   7. `bad_payload` (detail: the `json` code of the payload bytes);
   8. `bad_version` (payload `v` not 1).
   Every vector has a single fault, but follow this order anyway.
-- **verb / name / args**: the registry (E.3). `args` returns `bad_args` with an informative `field`/`why`; the Pi sends only `bad_args`. On `ok` it gives `tier`, `group`, `wake`, `pi_only`, `park_exempt`, `opening` and `est_ms` (D.3; `null` when no BLE send is made).
+- **verb / name / args**: the registry (E.3). `args` returns `bad_args` with an informative `field`/`why`; the Pi sends only `bad_args`. On `ok` it gives `tier`, `group`, `wake`, `pi_only`, `park_exempt`, `opening`, `est_ms` (D.3; `null` when no BLE send is made) and `resend` (I.5: `safe` or `once`; every powered motion is `once`).
+- **cable_check** `{verb, charging_state}` (the GVD.Charge `charging_state` as the car names it; `null` when absent or the read failed) → `{result}`: `ok` or `precondition` (E.3: `charge-port-open` only on `Disconnected`, `charge-cable-unlatch` only on a plugged-in state; other verbs `ok`).
 - **park** `{verb, args, bcs, drive}`: each read is `{"read":"ok","value":{...}}`, `{"read":"failed"}` or `{"read":"not_taken"}` → `{gate}`: `exempt`, `pass_asleep`, `pass`, `not_in_park`, `gear_unknown`, `precondition`.
+- **fresh** `{accepted_ms, send_ms, bcs_finished_ms, drive_started_ms, drive_finished_ms}` (Pi ms on the monotonic clock, D.4; the drive times `null` when the gate needs no GVD.Drive read) → `{result}`: `ok`, `need_bcs` or `need_drive` (E.2 "Freshness at send": every read used finished at most 2000 ms before the send, exactly 2000 passes; GVD.Drive started strictly after `accepted_ms`). A stale read is taken again, never used.
+- **heat_stop** `{how, bcs, drive}` (reads as in `park`) → `{stop}`: `send` or `release` (E.2 stop rule for heating the Pi started: `manual` is always sent; `climate`/`max` are sent only when BCS says asleep or GVD.Drive shows `P`, and released with nothing sent otherwise, failed reads included).
 - **totp / car_code / cc_rule**: B.5. `car_code` returns the slot after the check (`last_step`, `failures` as Pi ms, `locked_until_ms`). Compare the code in constant time and without stopping at the first matching step.
-- **sched_message / days_active / days_to_protocol / f_from_dc / dc_from_f / micro_degrees / latlon_equal / mirror**: section S.
-- **entry_hash / log_batch**: D.8. Issues are reported as `<issue>@<n>`.
-- **i3** `{payload, envelope, state?, lookups?}`: the Pi's I.3 checks. `state` and `lookups` replace keys of `fixtures.state` / `fixtures.lookups`. `payload` is only for reading; the input is `envelope`. Out: `drop` + `check` (silent), `republish_cached`, `final` + `status` + `code` (sent as the only result), or `accept` + `tier` + `pi_only`. `persist_seq` is true when the seq check has passed, so last_seq is persisted before acting.
+- **sched_message / days_active / days_to_protocol / f_from_dc / dc_from_f / micro_degrees / latlon_equal / mirror / car_name**: section S. `car_name` `{name}` → `{name}`: the name the Pi publishes for a car schedule (`null`: no `name` key).
+- **entry_hash / log_batch**: D.8. Issues are reported as `<issue>@<n>`. An entry line over 2048 bytes is `bad_entry`.
+- **i3** `{payload, envelope, state?, lookups?}`: the Pi's I.3 checks. `state` and `lookups` replace keys of `fixtures.state` / `fixtures.lookups`. `payload` is only for reading; the input is `envelope`. Out: `drop` + `check` (silent), `republish_cached`, `final` + `status` + `code` (sent as the only result), or `accept` + `tier` + `pi_only`. `persist_seq` is true when the seq check has passed, so last_seq is persisted before acting. `lookups.id_cache` is `no`, `in_progress`, `accepted`, `final` or `orphaned` (D.5); `idem_earlier` returns only ids that were accepted (refusals and I.3 `expired` record no `idem`).
 
 ## Ed25519: what both sides must refuse
 
@@ -105,10 +116,10 @@ Verification is `ed25519-dalek` `verify_strict` with the pinned key. A key both 
 `legacy_verify_accepts` is informative only and records what a non-strict verify (`ed25519-dalek` `verify`) would
 answer. Don't implement anything that accepts those cases.
 
-## Interpretations of v1
+## Readings the vectors encode
 
-The vectors follow these readings where v1 is silent or unclear. Each is a point for the v1.1 clarification. If
-the Pi team reads one differently, raise it in `docs/car-control-questions.md` rather than diverging.
+Each of these is in the spec's prose (v1.1, extended in v1.2). If the Pi team reads one differently, raise it in
+`docs/car-control-questions.md` rather than diverging.
 
 **Encoding and envelope**
 
@@ -125,30 +136,30 @@ the Pi team reads one differently, raise it in `docs/car-control-questions.md` r
 8. `before`/`after` values: bool, null, a short enum string, or an integer 0..=2^53−1 (these fields are not on D.1's list of fields that may be negative). Anything else, a negative integer included, is dropped by SM's filter; the result itself is not refused.
 9. Result `sched`: checked and kept only on `done`, and on `refused` with `changed_on_pi`, of the S verbs (`sched-add`, `sched-edit`, `sched-delete`, `warmup-set`). There `ver ≥ 1` (S.2), `item` is an item id, and `read_back` may only be `false` and only on `done`. On every other result (`accepted` included) and for every other verb it is ignored without being checked: never a refusal, always dropped.
 10. Status `allow` may hold only the 9 group names a Pi switch turns on (I.7): `security`, `access`, `charging`, `comfort`, `schedules`, `alerts`, `media`, `software`, `admin`. `basic`, `system`, `internal` or anything else refuses the status.
-11. Status `warmup.how` is required while `state` is `heating` and refused in any other state (S.5 "absent otherwise").
-12. Status: every `vehicle` value may be `null`; `gear_age_ms` only with `gear`; `doors_open` ≤ 15; `car_code_slots` ≤ 16; `version` at most 32 characters.
+11. Status `warmup`: `state` is one of `off`, `not_configured`, `no_data`, `unplugged`, `not_in_park`, `outside_window`, `waiting`, `heating`, `cooldown`, `done`, `error`; `how` (`manual`, `climate`, `max`) is required while `heating` and refused in any other state; `msg` (at most 200 scalar values) only with `error`.
+12. Status: every `vehicle` value may be `null` and a member the Pi has not read is absent; `gear_age_ms` only with `gear`; `doors_open` ≤ 15 (bit 0 driver front, 1 passenger front, 2 driver rear, 3 passenger rear); `car_code_slots` ≤ 16; `version` at most 32 characters; optional `relock_s` 30..=300. Senders omit empty optional fields (`busy`, `gear`); a receiver takes `null` as absent.
 
 **Commands (I.3, E, B.5)**
 
 13. Bad fields needed before the id-cache step (`v`, `car`, `vin_h`, `id`, `seq`) are a silent drop (`checks.json` `check`: `wrong_car`, `wrong_vin_h`, `bad_id`, `bad_seq`). Every other bad field is checked at its own I.3 step and answers `bad_args`: a missing `issued_ms`, `tier` outside 0..=2, a `tier` above the verb's, a malformed `cc`, a `verb` that is not a string.
-14. I.3 order: envelope; car; vin_h; id and seq format; id cache (`republish_cached`, or a restart = `failed`/`internal`); seq replay (drop); `clock_unsynced`; `clock_skew` (> 5000 ms ahead); `expired` (now > deadline; now = deadline passes); verb name (`blocked_verb`, or `unknown_verb` for reserved, internal, unknown or unsupported); window (0 < deadline − issued ≤ the verb's window, else `bad_args`); actor; idem (absent exactly when the actor is `sys`); args; tier (`tier_too_low`); `cc` presence; `control_off`; `group_off`; car code; `rate_limited`; `duplicate_of:<id>`; `busy` (Pi-only verbs are busy only when the schedule-store queue is full; `cancel`, `ping`, `log-sync` never). seq is persisted for every outcome after the replay check.
+14. I.3 order: envelope; car; vin_h; id and seq format; id cache (`in_progress` = silent drop, `accepted` or `final` = `republish_cached` of the latest cached result, `orphaned` = the restart answer `failed`/`internal`); seq replay (drop); `clock_unsynced`; `clock_skew` (> 5000 ms ahead); `expired` (now > deadline; now = deadline passes); verb name (`blocked_verb`, or `unknown_verb` for reserved, internal, unknown or unsupported); window (0 < deadline − issued ≤ the verb's window, else `bad_args`); actor; idem (absent exactly when the actor is `sys`); args; tier (`tier_too_low`); 14a the actor binding (`ping`, `cancel`, `log-sync` need `sys`, and `sys` is refused with any other verb; `rotate-key` needs a `u-` actor; a `sched-` actor is refused with a system verb, an S verb or a tier-2 command: `bad_args`); `cc` presence; `control_off` (`ping`, `cancel`, `log-sync` exempt); `group_off`; car code; `rate_limited` (never for `cancel`); `duplicate_of:<id>`; `busy` (Pi-only verbs are busy only when the schedule-store queue is full; `cancel`, `ping`, `log-sync` never). seq is persisted for every outcome after the replay check.
 15. `wake` is refused `group_off` when the only group on is `schedules` (E.4: `schedules` never implies `basic`).
 16. `cc`: on a T0/T1 verb it is `bad_args`. On a T2 verb a `cc` is always verified, even with the Pi's switch off; a T2 verb without `cc` is `car_code_needed` only when the switch is on.
-17. Car code: ±1 step; the accepted step must be greater than the slot's `last_step`, and the greatest matching step wins; a reused step is a failure; a failure exactly 900 s old no longer counts; the 5th failure within 15 min locks the slot for 15 min (that answer is still `car_code_wrong`, and the failures are cleared); attempts while locked are not counted; the slot unlocks once now ≥ `locked_until`; an unknown slot is `car_code_wrong` and is not counted.
-18. Park gate: a failed or missing BCS read is `gear_unknown`; a gear other than P/R/N/D (SNA, invalid, none) passes only if speed is absent or 0 and `user_present` is exactly false; P passes at any speed; media verbs while asleep are `precondition`; remote-start needs `locked` true and `user_present` false, checked after the gate; Pi-only cases, system verbs and `wake` are exempt; freshness of the reads is the caller's job.
-19. Tier, group and wake by args: tonneau stop 0, close 1, open 2; sunroof close is T0 in `comfort`, vent/open T2 in `access`; climate-keeper `dog` is T1; `sched-edit` with `enabled:false` is T1; `sched-delete` is T1; `warmup-set` with `on:false` is T1. `battery_heat` items and `warmup-set` never wake, are Pi-only and are Park-exempt.
-20. Args: `volume` takes exactly one of `abs_x10` or `delta`, and `delta` is ±1; `cancel` takes exactly one of `ids` (1..=32, duplicates allowed) or `all:true`; `rotate-key`'s `new_kid` must equal kid(`new_pub`); `key-add` needs an uncompressed P-256 point on the curve.
-21. Internal rows `charge-schedule-add` / `precondition-schedule-add` take exactly the E.3 args: no `name` (E.3 lists none, although S.3 items carry one). Open point: whether the Pi writes an S.3 item's `name` to the car, and through which arg.
-22. `est_ms` (D.3) is per verb: 3000 for VCSEC verbs (wake `none`, and `wake` itself), 5000 for infotainment verbs (wake `if-asleep`, and the media verbs, which E.1 lists with wake `none` but which need the infotainment session); `null` for system verbs and Pi-only cases. The wake sent before an infotainment verb uses that verb's 5000.
+17. Car code: ±1 step; the accepted step must be greater than the slot's `last_step`, and the greatest matching step wins; a reused step is a failure; a failure exactly 900 s old no longer counts; the 5th failure within 15 min locks the slot for 15 min (that answer is still `car_code_wrong`, and the failures are cleared); attempts while locked are not counted; the slot unlocks once now ≥ `locked_until`; an unknown slot is `car_code_wrong` and is not counted. First, the clock-step clamp: a failure stamped more than 900 s after now is re-stamped to now, and a lock is cut to at most now + 900 s; `last_step` never moves back. A verified step is used up at once, even when a later I.3 step refuses (the `car_code` lookup in `checks.json` has already updated the slot).
+18. Park gate: a failed or missing BCS read is `gear_unknown`; a gear other than P/R/N/D (SNA, invalid, none) passes only if speed is absent or 0 and `user_present` is exactly false; P passes at any speed; media verbs while asleep are `precondition`; remote-start needs `locked` true and `user_present` false, checked after the gate; Pi-only cases, system verbs and `wake` are exempt; `sentry-off` never wakes and passes step 1 while asleep (the Pi then answers `done`/`already` with nothing sent); `speed` is max(|speed|, |speed_float|) and only exactly 0 is still. Freshness of the reads (op `fresh`): each read finished at most 2000 ms before the send, and GVD.Drive started strictly after `accepted` was published. Heating stops (op `heat_stop`): `manual` always sent, `climate`/`max` only on a positive P or asleep reading.
+19. Tier, group and wake by args: tonneau stop 0, close 1, open 2; sunroof close is T0 in `comfort`, vent/open T2 in `access`; climate-keeper `dog` is T1; `sched-edit` with `enabled:false` is T1; `sched-delete` is T1; `warmup-set` with `on:false` is T1. `battery_heat` items and `warmup-set` never wake, are Pi-only and are Park-exempt. `resend`: `once` for the verbs E.3 lists (`volume` with `delta`, `tonneau` open/close and every powered motion included), `safe` otherwise (`trunk-stop`, `tonneau` stop and the latch releases included).
+20. Args: `volume` takes exactly one of `abs_x10` or `delta`, and `delta` is ±1; `cancel` takes exactly one of `ids` (1..=32, duplicates allowed) or `all:true`; `rotate-key`'s `new_kid` must equal kid(`new_pub`); `key-add` and `key-temporary` need an uncompressed P-256 point on the curve, a `role` (`driver`, `charging_manager`, `vehicle_monitor`) and a `form` (`ios_device`, `android_device`, `cloud_key`); doors are `driver_front`, `passenger_front`, `driver_rear`, `passenger_rear`.
+21. Internal rows `charge-schedule-add` / `precondition-schedule-add` take the S.3 field set of their type plus `sched_id` (never `"0"`: the Pi chooses the id first), `name` included (the Pi writes it to the car).
+22. `est_ms` (D.3) is per verb: 3000 for VCSEC verbs (wake `none`, and `wake` itself, `is_wake`), 5000 for infotainment verbs (wake `if_asleep`, the media verbs with wake `none_refused_if_asleep`, which never wake but need the infotainment session, and `sentry-off`, `none_already_if_asleep`); `null` for system verbs and Pi-only cases. The wake sent before an infotainment verb uses that verb's 5000.
 
 **Names and NFC**
 
-23. E.3 and S.3 count names "after NFC". Neither side's crate set has an NFC library approved (adding one is a new dependency), so this crate counts scalar values as sent, and SM always sends names in NFC, where the two counts agree. The vectors only use names whose count is the same before and after NFC. Open point for v1.1: whether the Pi normalises (and counts) or refuses text that is not in NFC. Refused: Cc, Cf (Unicode 16.0 list), U+2028, U+2029, and all-whitespace names. Leading and trailing spaces are allowed.
+23. Names are counted in Unicode scalar values as received, never normalised; SM sends names in NFC. Schedule names are 1..=40, `set-vehicle-name` 1..=20. Refused: Cc, Cf (Unicode 16.0 list), U+2028, U+2029, and all-whitespace names; an empty `name` is refused (omit the key instead). Leading and trailing spaces are allowed. `car_name` is the Pi's normalisation of a name the car reports (S.2).
 
 **Schedules (S)**
 
-24. `sched-add` and `sched-edit` carry the type's full field set (no partial edits). Charge items need at least one of `start`/`end`, and `start ≠ end`; `battery_heat` needs both. `sched-delete` accepts only `ch-`, `pc-` and `bh-` items.
-25. `sched` message: `tz` always required; `car_read` present exactly when `shared` is true, with `ok_ms` absent only when its state is `never`; `unaddressable` absent rather than 0; at most 64 items, unique and strictly in S.2 order (charge ids numerically), at most 16 `battery_heat` and exactly one `wu`; each item's `ver` is 1..=the list `ver`.
+24. `sched-add` and `sched-edit` carry the type's full field set (no partial edits). Charge items need at least one of `start`/`end`, and `start ≠ end`; charge and precond `days` is 0..=127 and 0 only with `one_time`. `battery_heat` (v1.2): `start`, optional `max_minutes` 5..=120, `one_time`, optional `times` (day keys `sun`..`sat`, values 0..=1439; in S command args only in canonical form, else `bad_args` with detail `not_normalized`; details are never result codes), optional `target_dc`/`start_below_dc` 0..=378 with `target_dc ≥ start_below_dc`, no `end`, no `how`. Warm-up (`wu`, `warmup-set`): `mode` `range`/`once`, `low_dc` −289..=267, `high_dc` ≤ 378 and ≥ `low_dc` + 27, `target_dc` 0..=378, `how` `manual`/`climate`/`max`, `start` ≠ `end`. `sched-delete` accepts only `ch-`, `pc-` and `bh-` items.
+25. `sched` message: `tz` always required; `car_read` present exactly when `shared` is true, with `ok_ms` absent only when its state is `never`; `unaddressable` absent rather than 0; at most 64 items, unique and strictly in S.2 order (charge ids numerically), at most 20 `battery_heat` (`bh-` ids sort numerically) and exactly one `wu`; each item's `ver` is 1..=the list `ver`.
 26. S.4 mirror: an `n` not above the last one is dropped; a higher `ver` replaces the mirror; the same `ver` with identical content is accepted; the same `ver` with other content, or a lower `ver`, is a conflict; with no mirror stored, the same `n` and `ver` as the last received is accepted (rebuild from the retained copy).
 27. `days_to_protocol` is the identity (bit 0 = Sunday). **The Pi team must confirm this against vehicle-command's `days_of_week` before shipping**; if it differs, the vectors change. A window that crosses midnight belongs to the day it starts on.
 28. Temperatures: conversions round half away from zero (dc −225 → −9 °F → −228 dc). A field the user did not touch is resent with its original dc value.

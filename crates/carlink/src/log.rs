@@ -10,6 +10,8 @@ use crate::json::{self, JsonError};
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 /// At most 20 entries per batch.
 pub const MAX_BATCH: usize = 20;
+/// The longest entry line (D.8), in bytes.
+pub const MAX_LINE: usize = 2048;
 /// Entry kinds (D.8).
 pub const KINDS: [&str; 9] = ["cmd", "dropped", "kill", "pair", "rotate", "relock", "car_code", "boot", "sched"];
 
@@ -66,6 +68,9 @@ pub fn check_batch(first_n: u64, entries: &[String], prev_hash: Option<&str>) ->
     for (i, e) in entries.iter().enumerate() {
         let n = first_n + i as u64;
         let line = b64url_decode(e).ok_or(LogIssue::BadBase64(n))?;
+        if line.len() > MAX_LINE {
+            return Err(LogIssue::BadEntry(n));
+        }
         let m = parse_entry(&line).map_err(|j| LogIssue::BadJson(n, j))?;
         let got_n = m.get("n").and_then(json::uint);
         let prev = m.get("prev").and_then(Value::as_str);

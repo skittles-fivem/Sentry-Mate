@@ -1,5 +1,5 @@
 {
-  "about": "totp: RFC 6238 (HMAC-SHA-1, 6 digits, 30 s) codes for the RFC's own SHA-1 secret, cut to 6 digits. car_code: one check of a slot at Pi time now_ms (slot null: an unknown slot) and the slot after it: locked first; else the greatest of the steps now+1, now, now-1 above last_step whose code matches is accepted; else a failure, kept with the failures of the last 15 min (a failure at t counts while t + 900000 > now), and the fifth locks the slot until now + 900000 (that answer is still car_code_wrong; the failures are cleared). A slot is locked while now < locked_until_ms. cc_rule: the D.2 presence rule.",
+  "about": "totp: RFC 6238 (HMAC-SHA-1, 6 digits, 30 s) codes for the RFC's own SHA-1 secret, cut to 6 digits. car_code: one check of a slot at Pi time now_ms (slot null: an unknown slot) and the slot after it: locked first; else the greatest of the steps now+1, now, now-1 above last_step whose code matches is accepted; else a failure, kept with the failures of the last 15 min (a failure at t counts while t + 900000 > now), and the fifth locks the slot until now + 900000 (that answer is still car_code_wrong; the failures are cleared). A slot is locked while now < locked_until_ms. Before all that, the clock-step clamp (B.5 rule 4): a failure stamped more than 900000 ms after now is re-stamped to now, and locked_until_ms is cut to at most now + 900000; last_step is never moved back. A verified step is used up at once (it stays in last_step even when a later I.3 step refuses the envelope). cc_rule: the D.2 presence rule.",
   "cases": [
     {
       "in": {
@@ -468,6 +468,110 @@
     },
     {
       "in": {
+        "code": "000000",
+        "now_ms": 1765390000000,
+        "slot": {
+          "failures": [
+            1765393600000
+          ],
+          "last_step": null,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      },
+      "name": "clock stepped back: a failure stamped now + 1 h is re-stamped to now",
+      "op": "car_code",
+      "out": {
+        "result": "car_code_wrong",
+        "slot_after": {
+          "failures": [
+            1765390000000,
+            1765390000000
+          ],
+          "last_step": null,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      }
+    },
+    {
+      "in": {
+        "code": "000000",
+        "now_ms": 1765390000000,
+        "slot": {
+          "failures": [
+            1765390600000
+          ],
+          "last_step": null,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      },
+      "name": "clock stepped back: a failure 10 min ahead is kept as stamped",
+      "op": "car_code",
+      "out": {
+        "result": "car_code_wrong",
+        "slot_after": {
+          "failures": [
+            1765390600000,
+            1765390000000
+          ],
+          "last_step": null,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      }
+    },
+    {
+      "in": {
+        "code": "678805",
+        "now_ms": 1765390000000,
+        "slot": {
+          "failures": [],
+          "last_step": null,
+          "locked_until_ms": 1765393600000,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      },
+      "name": "clock stepped back: a lock until now + 1 h is cut to now + 900000",
+      "op": "car_code",
+      "out": {
+        "result": "car_code_locked",
+        "slot_after": {
+          "failures": [],
+          "last_step": null,
+          "locked_until_ms": 1765390900000,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      }
+    },
+    {
+      "in": {
+        "code": "678805",
+        "now_ms": 1765390000000,
+        "slot": {
+          "failures": [],
+          "last_step": 58846433,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      },
+      "name": "clock stepped back: last_step 100 steps ahead is kept (the current code is refused)",
+      "op": "car_code",
+      "out": {
+        "result": "car_code_wrong",
+        "slot_after": {
+          "failures": [
+            1765390000000
+          ],
+          "last_step": 58846433,
+          "locked_until_ms": null,
+          "secret": "3132333435363738393031323334353637383930"
+        }
+      }
+    },
+    {
+      "in": {
         "cc": false,
         "pi_switch": false,
         "tier": 0
@@ -611,7 +715,7 @@
       }
     }
   ],
-  "contract": "docs/car-control.md v1 2026-12-10",
+  "contract": "docs/car-control.md v1.2 2026-12-11",
   "file": "cc.json",
   "fixtures": {
     "secret": "3132333435363738393031323334353637383930"

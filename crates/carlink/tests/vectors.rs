@@ -20,7 +20,7 @@ use ed25519_dalek::Signer;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
-const CONTRACT: &str = "docs/car-control.md v1 2026-12-10";
+const CONTRACT: &str = "docs/car-control.md v1.2 2026-12-11";
 
 struct File {
     name: &'static str,
@@ -312,9 +312,9 @@ fn status_payload(extra: &[(&str, Value)]) -> Value {
         "ble":"connected","rssi":-58,"session":{"vcsec":true,"infotainment":false},
         "vehicle":{"asleep":true,"user_present":false,"gear":"P","gear_age_ms":42000,
             "bcs":{"locked":true,"doors_open":0,"frunk_open":false,"trunk_open":false,"charge_port_open":false,"age_ms":4000}},
-        "busy":null,"last_seq":1043,"access_used_hour":0,"car_code_slots":2,"car_code_required":false,
+        "last_seq":1043,"access_used_hour":0,"car_code_slots":2,"car_code_required":false,
         "verbs":["wake","lock","set-charge-limit"],
-        "warmup":{"state":"heating","test":false,"how":"battery","pack_min_dc":-82,"pack_max_dc":-40,
+        "warmup":{"state":"heating","test":false,"how":"manual","pack_min_dc":-82,"pack_max_dc":-40,
                   "in_window":true,"plugged_in":true,"since_ms":1765389000000u64,"age_ms":12000},
         "sched_ver":412,"version":"1.4.0","log_n":5512});
     for (k, x) in extra {
@@ -333,10 +333,11 @@ fn items() -> Vec<Value> {
                "days":62,"precondition_time":450,"one_time":false,"enabled":true,"lat":37774899,"lon":-122419403}),
         json!({"id":"ld","type":"legacy_departure","ver":12,"origin":"car","at_ms":1765000000000u64,
                "enabled":false,"minutes":420,"precond":"off","off_peak":"off","off_peak_end":360}),
-        json!({"id":"bh-1a2b3c4d","type":"battery_heat","ver":405,"origin":"pi","at_ms":1765375000000u64,
-               "days":127,"start":1380,"end":60,"how":"battery","enabled":true,"name":"Night"}),
-        json!({"id":"wu","type":"warmup","ver":412,"origin":"pi","at_ms":1765389990000u64,
-               "on":true,"below_dc":-50,"stop_dc":50,"how":"battery","start":240,"end":420,"days":127}),
+        json!({"id":"bh-1765380000","type":"battery_heat","ver":405,"origin":"pi","at_ms":1765375000000u64,
+               "days":127,"start":1380,"max_minutes":60,"one_time":false,"times":{"sat":420,"sun":420},
+               "target_dc":100,"start_below_dc":0,"enabled":true,"name":"Night"}),
+        json!({"id":"wu","type":"warmup","ver":412,"origin":"pi","at_ms":1765389990000u64,"on":true,"mode":"range",
+               "low_dc":-50,"high_dc":50,"target_dc":156,"how":"manual","start":240,"end":420,"days":127}),
     ]
 }
 
@@ -375,17 +376,28 @@ fn will_payload() -> Value {
     json!({"v":1,"car":"c1","conn":"AAECAwQFBgcICQoL","online":false})
 }
 
-/// The log lines of log.json: entries 1..=5, each `prev` the hash of the one before.
+/// The log lines of log.json: entries 1..=9 (one of each D.8 kind), each `prev` the hash of the one
+/// before. Optional fields are omitted, never `null` (D.1).
 fn log_lines() -> Vec<String> {
     let mut prev = carlink::log::GENESIS.to_string();
     let mut lines = Vec::new();
     let bodies = [
-        r#""kind":"pair","sm_kid":"KID""#.replace("KID", &kid_of("sm")),
+        r#""kind":"pair","what":"paired","sm_kid":"KID","pi_kid":"PIKID""#
+            .replace("KID", &kid_of("sm"))
+            .replace("PIKID", &kid_of("pi")),
         r#""kind":"boot","version":"1.4.0""#.to_string(),
-        r#""kind":"cmd","id":"01JF3Q8V7Y5K2M9N4P6R8T0W2X","verb":"set-charge-limit","actor":"ACTOR","seq":1043,"status":"done","code":"ok","cc_slot":null"#
+        r#""kind":"cmd","id":"01JF3Q8V7Y5K2M9N4P6R8T0W2X","verb":"set-charge-limit","actor":"ACTOR","seq":1043,"status":"done","code":"ok""#
             .replace("ACTOR", &keys::actor(&seed(ACTOR_SECRET), 42)),
-        r#""kind":"sched","ver":412,"origin":"pi","items_changed":["bh-1a2b3c4d"]"#.to_string(),
-        r#""kind":"relock","id":"01JF3Q8V7Y5K2M9N4P6R8T0W2Y""#.to_string(),
+        r#""kind":"sched","ver":412,"origin":"pi","items_changed":["bh-1765380000"]"#.to_string(),
+        r#""kind":"relock","id":"01JF3Q8V7Y5K2M9N4P6R8T0W2Y","why":"no_door","status":"done","code":"ok","attempts":1"#
+            .to_string(),
+        r#""kind":"dropped","count":3,"from_ms":1765389000000,"to_ms":1765389060000,"reasons":{"bad_signature":2,"old_seq":1}"#
+            .to_string(),
+        r#""kind":"kill","what":"cancel","ids":["01JF3Q8V7Y5K2M9N4P6R8T0W2Z"]"#.to_string(),
+        r#""kind":"rotate","old_kid":"OLD","new_kid":"NEW","id":"01JF3Q8V7Y5K2M9N4P6R8T0W30""#
+            .replace("OLD", &kid_of("sm"))
+            .replace("NEW", &kid_of("sm2")),
+        r#""kind":"car_code","what":"slot_added","slot":"cc-0a1b2c3d""#.to_string(),
     ];
     for (n, body) in bodies.iter().enumerate() {
         let line =
@@ -411,7 +423,9 @@ fn encoding_file() -> File {
         "Canonical encodings: strict base64url, lowercase hex, upper-case ULIDs, car slugs, schedule item ids, car \
          schedule ids above 2^53, the D.1 number and JSON rules (json: strict parse of a payload's bytes, given as \
          text or hex), which fields may be negative (schema: a payload's schema check by type), the result and status \
-         schema edges, and res_kept: for a result that passed schema, the sched SM keeps (null: dropped) and \
+         schema edges, login_car (the car slug in a carlink broker login name, or null), spki_pin (a pasted TLS \
+         pin as stored: 64 lowercase hex, or null when refused), and res_kept: for a result that passed schema, the \
+         sched SM keeps (null: dropped) and \
          before/after after the D.6 filter, given the verb of the command it answers.",
     );
     f.fixtures = keys_fixture();
@@ -489,10 +503,15 @@ fn encoding_file() -> File {
         ("ld", "ok"),
         ("wu", "ok"),
         ("LC", "bad_item_id"),
-        ("bh-1a2b3c4d", "ok"),
+        ("bh-1765380000", "ok"),
+        ("bh-18446744073709551615", "ok"),
+        ("bh-9007199254740993", "ok"),
+        ("bh-18446744073709551616", "bad_item_id"),
+        ("bh-0", "bad_item_id"),
+        ("bh-01", "bad_item_id"),
+        ("bh-", "bad_item_id"),
+        ("bh-1a2b3c4d", "bad_item_id"),
         ("bh-1A2B3C4D", "bad_item_id"),
-        ("bh-1a2b3c4", "bad_item_id"),
-        ("bh-1a2b3c4d5", "bad_item_id"),
         ("cc-1a2b3c4d", "bad_item_id"),
         ("xx-1", "bad_item_id"),
     ] {
@@ -516,6 +535,38 @@ fn encoding_file() -> File {
         ("", true, "bad_sched_id"),
     ] {
         f.case(&format!("sched_id {t:?} (zero_ok {z})"), "sched_id", json!({"text": t, "zero_ok": z}), res(e));
+    }
+    // B.1a "Carlink login name": the car slug inside a broker login name
+    for (t, car) in [
+        ("carlink-c1-0a1b2c3d", json!("c1")),
+        ("carlink-c1234567890-ffffffff", json!("c1234567890")),
+        ("carlink-c01-0a1b2c3d", Value::Null),
+        ("carlink-c1-0A1B2C3D", Value::Null),
+        ("carlink-c1-0a1b2c3", Value::Null),
+        ("carlink-c1-0a1b2c3d4", Value::Null),
+        ("carlink-c0-0a1b2c3d", Value::Null),
+        ("carlink-c1", Value::Null),
+        ("xcarlink-c1-0a1b2c3d", Value::Null),
+        ("carlink-c1-0a1b2c3d ", Value::Null),
+        ("carlink-c12345678901-0a1b2c3d", Value::Null),
+    ] {
+        f.case(&format!("login name {t:?}"), "login_car", json!({"text": t}), json!({"car": car}));
+    }
+    // B.2, I.2: the TLS pin (SHA-256 of the leaf certificate's SubjectPublicKeyInfo, 64 hex characters)
+    let pin = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    let pairs: Vec<String> = (0..32).map(|i| pin[i * 2..i * 2 + 2].to_uppercase()).collect();
+    for (name, t, want) in [
+        ("colon-separated upper-case pairs", pairs.join(":"), json!(pin)),
+        ("64 lowercase hex characters", pin.to_string(), json!(pin)),
+        ("pairs separated by spaces", pairs.join(" "), json!(pin)),
+        ("with a trailing newline", format!("{pin}\n"), json!(pin)),
+        ("63 hex characters", pin[..63].to_string(), Value::Null),
+        ("65 hex characters", format!("{pin}0"), Value::Null),
+        ("a g", format!("g{}", &pin[1..]), Value::Null),
+        ("base64 text", "n4bQgYhMfWWaL-qgxVrQFaO_TxsrC4Is0V1sFbDwCgg".to_string(), Value::Null),
+        ("empty", String::new(), Value::Null),
+    ] {
+        f.case(&format!("spki pin: {name}"), "spki_pin", json!({"text": t}), json!({"pin": want}));
     }
     f.case(
         "sched_id 2^53 + 1 stays exact",
@@ -662,6 +713,42 @@ fn encoding_file() -> File {
         ok(),
     );
     f.case(
+        "negative: an unknown status key holding [-1] is ignored",
+        "schema",
+        schema("status", &status_payload(&[("x", json!([-1]))])),
+        ok(),
+    );
+    f.case(
+        "negative: status vehicle.bcs.doors_open -1 refused",
+        "schema",
+        schema("status", &{
+            let mut s = status_payload(&[]);
+            s["vehicle"]["bcs"]["doors_open"] = json!(-1);
+            s
+        }),
+        rf("vehicle.bcs.doors_open"),
+    );
+    f.case(
+        "negative: a sched item with days -1 refused",
+        "schema",
+        schema("sched", &{
+            let mut s = sched_payload(&[]);
+            s["items"][0]["days"] = json!(-1);
+            s
+        }),
+        rf("items[0].days"),
+    );
+    f.case(
+        "negative: a wu item with low_dc -289 (the lowest)",
+        "schema",
+        schema("sched", &{
+            let mut s = sched_payload(&[]);
+            s["items"][5]["low_dc"] = json!(-289);
+            s
+        }),
+        ok(),
+    );
+    f.case(
         "null equals absent: status prev_conn null",
         "schema",
         schema("status", &status_payload(&[("prev_conn", Value::Null)])),
@@ -726,7 +813,7 @@ fn res_and_status_cases(f: &mut File) {
         rf("after", "missing_or_not_an_object"),
     );
     // sched on results (D.6): checked and kept only on done / refused changed_on_pi of an S verb, else ignored
-    let sched = json!({"ver": 413, "item": "bh-1a2b3c4d"});
+    let sched = json!({"ver": 413, "item": "bh-1765380000"});
     let s_done = res(&[("sched", sched.clone()), ("before", json!({})), ("after", json!({}))], &[]);
     let rk = |name: &str, f: &mut File, verb: &str, p: &Value, e: Value| {
         f.case(&format!("res_kept: {name}"), "res_kept", json!({"verb": verb, "payload": text(p)}), e);
@@ -780,7 +867,7 @@ fn res_and_status_cases(f: &mut File) {
     f.case(
         "res: sched ver 0 on done refused (S.2: ver >= 1)",
         "schema",
-        schema("res", &with(&s_done, "sched", json!({"ver": 0, "item": "bh-1a2b3c4d"}))),
+        schema("res", &with(&s_done, "sched", json!({"ver": 0, "item": "bh-1765380000"}))),
         rf("sched.ver", "out_of_range"),
     );
     f.case(
@@ -868,7 +955,7 @@ fn res_and_status_cases(f: &mut File) {
     f.case(
         "status: warmup waiting with how refused (S.5: only while heating)",
         "schema",
-        schema("status", &wu("waiting", Some("battery"))),
+        schema("status", &wu("waiting", Some("manual"))),
         rf("warmup.how", "only_while_heating"),
     );
     f.case(
@@ -889,6 +976,93 @@ fn res_and_status_cases(f: &mut File) {
         schema("status", &wu("heating", Some("heat"))),
         rf("warmup.how", "not_in_list"),
     );
+    f.case(
+        "status: warmup heating with how defrost refused (v1.2: manual, climate, max)",
+        "schema",
+        schema("status", &wu("heating", Some("defrost"))),
+        rf("warmup.how", "not_in_list"),
+    );
+    f.case("status: warmup heating with how max", "schema", schema("status", &wu("heating", Some("max"))), ok());
+    for state in carlink::msg::WARMUP_STATES {
+        let how = (*state == "heating").then_some("manual");
+        f.case(&format!("status: warmup state {state}"), "schema", schema("status", &wu(state, how)), ok());
+    }
+    f.case(
+        "status: warmup state cool refused",
+        "schema",
+        schema("status", &wu("cool", None)),
+        rf("warmup.state", "not_in_list"),
+    );
+    f.case(
+        "status: warmup cooldown with how refused",
+        "schema",
+        schema("status", &wu("cooldown", Some("manual"))),
+        rf("warmup.how", "only_while_heating"),
+    );
+    let wu_msg = |state: &str, msg: String| {
+        let mut s = wu(state, None);
+        s["warmup"]["msg"] = json!(msg);
+        s
+    };
+    f.case(
+        "status: warmup error with a msg of 200 characters",
+        "schema",
+        schema("status", &wu_msg("error", "\u{e9}".repeat(200))),
+        ok(),
+    );
+    f.case(
+        "status: warmup error with a msg of 201 characters refused",
+        "schema",
+        schema("status", &wu_msg("error", "\u{e9}".repeat(201))),
+        rf("warmup.msg", "too_long"),
+    );
+    f.case(
+        "status: warmup waiting with a msg refused (only on error)",
+        "schema",
+        schema("status", &wu_msg("waiting", "x".to_string())),
+        rf("warmup.msg", "only_on_error"),
+    );
+    // D.1: senders omit empty optional fields; a receiver takes null as absent
+    f.case("status: busy null (as absent)", "schema", schema("status", &st("busy", Value::Null)), ok());
+    f.case(
+        "status: busy with id and verb",
+        "schema",
+        schema("status", &st("busy", json!({"id": "01JF3Q8V7Y5K2M9N4P6R8T0W2X", "verb": "lock"}))),
+        ok(),
+    );
+    f.case(
+        "status: vehicle gear null and no gear_age_ms",
+        "schema",
+        schema("status", &{
+            let mut s = status_payload(&[]);
+            s["vehicle"]["gear"] = Value::Null;
+            s["vehicle"].as_object_mut().unwrap().remove("gear_age_ms");
+            s
+        }),
+        ok(),
+    );
+    // D.7: a member of vehicle the Pi has not read is absent (a build with no BLE executor)
+    f.case(
+        "status: from a system-verbs-only Pi",
+        "schema",
+        schema("status", &{
+            let mut s = status_payload(&[]);
+            s["session"] = json!({"vcsec": false, "infotainment": false});
+            s.as_object_mut().unwrap().remove("rssi");
+            s["vehicle"] = json!({"gear": "P", "gear_age_ms": 1000});
+            s["verbs"] = json!(["ping", "cancel", "log-sync", "rotate-key"]);
+            s
+        }),
+        ok(),
+    );
+    f.case("status: vehicle {}", "schema", schema("status", &st("vehicle", json!({}))), ok());
+    f.case("status: allow empty", "schema", schema("status", &st("allow", json!([]))), ok());
+    // D.7 relock_s (I.6): the Pi's auto-relock window
+    for (r, want) in
+        [(30, ok()), (300, ok()), (29, rf("relock_s", "out_of_range")), (301, rf("relock_s", "out_of_range"))]
+    {
+        f.case(&format!("status: relock_s {r}"), "schema", schema("status", &st("relock_s", json!(r))), want);
+    }
 }
 
 /// The P-256 point of a fixed made-up scalar, base64url uncompressed (for `key-add`).
@@ -1138,24 +1312,45 @@ fn envelope_file() -> File {
             drop("too_large"),
         );
     }
-    // a full sched: 64 items with 32-character non-ASCII names fits 64 KiB (K.1)
+    // the largest sched (S.2, K.1): 43 charge items, 20 battery_heat items with every field at its longest and all 7
+    // `times`, and `wu`, every name 40 x U+1F600; it fits 64 KiB with raw UTF-8 and with every character escaped
+    let name: String = "\u{1F600}".repeat(40);
     let mut big = Vec::new();
-    for n in 0..63u64 {
-        big.push(json!({"id": format!("ch-{}", 1_765_300_000 + n), "type":"charge","ver":412,"origin":"car","at_ms":1765380000000u64,
-            "name": "Ålesund–Zürich ☃ Ladestation 東京".chars().cycle().take(32).collect::<String>(),
-            "days":127,"start":0,"end":1439,"one_time":false,"enabled":true,"lat":-89999999,"lon":-179999999}));
+    for n in 0..43u64 {
+        big.push(
+            json!({"id": format!("ch-{}", 18_446_744_073_709_551_572u64 + n), "type":"charge","ver":9007199254740991u64,
+            "origin":"car","at_ms":9007199254740991u64,"name": name,
+            "days":127,"start":1438,"end":1439,"one_time":false,"enabled":true,"lat":-89999999,"lon":-179999999}),
+        );
     }
-    big.push(items().pop().unwrap());
-    let big_p = text(&sched_payload(&[("items", json!(big))]));
-    let big_env = envelope::seal(Kind::Sched, &pi, big_p.as_bytes());
-    assert!(big_env.len() <= Kind::Sched.cap(), "{}", big_env.len());
-    f.case(
-        "size: a sched of 64 items with 32-character non-ASCII names",
-        "open",
-        json!({"t": "sched", "pinned": "pi", "envelope": {"text": String::from_utf8(big_env).unwrap()}}),
-        ok(),
-    );
-    f.case("schema: the sched of 64 items", "schema", json!({"t": "sched", "payload": big_p}), ok());
+    for n in 0..20u64 {
+        big.push(json!({"id": format!("bh-{}", 18_446_744_073_709_551_596u64 + n), "type":"battery_heat",
+            "ver":9007199254740991u64,"origin":"app","at_ms":9007199254740991u64,"name": name,"days":127,"start":1439,
+            "max_minutes":120,"one_time":false,
+            "times":{"sun":1438,"mon":1438,"tue":1438,"wed":1438,"thu":1438,"fri":1438,"sat":1438},
+            "target_dc":378,"start_below_dc":378,"enabled":false}));
+    }
+    big.push(json!({"id":"wu","type":"warmup","ver":9007199254740991u64,"origin":"app","at_ms":9007199254740991u64,
+        "on":false,"mode":"range","low_dc":-289,"high_dc":-262,"target_dc":378,"how":"climate","start":1438,"end":1439,"days":127}));
+    let big_v = sched_payload(&[("items", json!(big)), ("ver", json!(9007199254740991u64))]);
+    let big_raw = text(&big_v);
+    let big_esc = big_raw.replace('\u{1F600}', "\\ud83d\\ude00");
+    for (label, big_p) in [("raw UTF-8", &big_raw), ("every name character escaped", &big_esc)] {
+        let big_env = envelope::seal(Kind::Sched, &pi, big_p.as_bytes());
+        assert!(big_env.len() <= Kind::Sched.cap(), "{label}: {}", big_env.len());
+        f.case(
+            &format!("size: the largest sched ({label}, {} bytes)", big_env.len()),
+            "open",
+            json!({"t": "sched", "pinned": "pi", "envelope": {"text": String::from_utf8(big_env).unwrap()}}),
+            ok(),
+        );
+        f.case(
+            &format!("schema: the largest sched ({label})"),
+            "schema",
+            json!({"t": "sched", "payload": big_p}),
+            ok(),
+        );
+    }
     // Ed25519 edge cases (on a req signed by the SM key, verified with the pinned SM key)
     let req_p = text(&req_payload(&[])).into_bytes();
     let msg = envelope::signed_message(Kind::Req, &req_p);
@@ -1272,11 +1467,10 @@ fn envelope_file() -> File {
 fn base_args(verb: &str) -> Value {
     let (p256, _) = p256_pub(7);
     match verb {
-        "door-open" | "door-close" => json!({"door": "fl"}),
+        "door-open" | "door-close" => json!({"door": "driver_front"}),
         "tonneau" => json!({"action": "close"}),
         "set-charge-limit" => json!({"pct": 80}),
         "set-charging-amps" => json!({"amps": 16}),
-        "nearby-chargers" => json!({"count": 5, "radius_km": 50}),
         "climate-set-temp" => json!({"driver_dc": 215}),
         "defrost-max"
         | "battery-precondition"
@@ -1299,9 +1493,9 @@ fn base_args(verb: &str) -> Value {
         "pin-to-drive" => json!({"on": true, "pin": "0420"}),
         "sw-update-schedule" => json!({"offset_s": 3600}),
         "set-vehicle-name" => json!({"name": "Test car"}),
-        "key-add" => json!({"pub": p256, "role": "driver"}),
+        "key-add" => json!({"pub": p256, "role": "driver", "form": "ios_device"}),
         "key-remove" => json!({"pub": p256}),
-        "key-temporary" => json!({"pub": p256, "seconds": 3600}),
+        "key-temporary" => json!({"pub": p256, "seconds": 3600, "role": "driver", "form": "android_device"}),
         "sched-add" => {
             json!({"base_version": 412, "type": "charge", "name": "Home", "days": 62, "start": 120, "end": 360,
                               "one_time": false, "enabled": true, "lat": 37774899, "lon": -122419403})
@@ -1311,8 +1505,8 @@ fn base_args(verb: &str) -> Value {
                                "one_time": false, "enabled": true, "lat": 37774899, "lon": -122419403})
         }
         "sched-delete" => json!({"base_version": 412, "item": "ch-1765300000"}),
-        "warmup-set" => json!({"base_version": 412, "on": true, "below_dc": -50, "stop_dc": 50, "how": "battery",
-                               "start": 240, "end": 420, "days": 127}),
+        "warmup-set" => json!({"base_version": 412, "on": true, "mode": "range", "low_dc": -50, "high_dc": 50,
+                               "target_dc": 156, "how": "manual", "start": 240, "end": 420, "days": 127}),
         "cancel" => json!({"all": true}),
         "log-sync" => json!({"from_n": 5500}),
         "rotate-key" => json!({"new_pub": keys::key_text(keys::Side::Sm, &pub_of("sm2")), "new_kid": kid_of("sm2")}),
@@ -1321,7 +1515,7 @@ fn base_args(verb: &str) -> Value {
             json!({"enabled": true, "minutes": 420, "precond": "weekdays", "off_peak": "off", "off_peak_end": 360})
         }
         "charge-schedule-add" => {
-            json!({"sched_id": "0", "days": 62, "start": 120, "lat": 37774899, "lon": -122419403, "enabled": true, "one_time": false})
+            json!({"sched_id": "1765300000", "name": "Home", "days": 62, "start": 120, "lat": 37774899, "lon": -122419403, "enabled": true, "one_time": false})
         }
         "precondition-schedule-add" => {
             json!({"sched_id": "1765300500", "days": 62, "precondition_time": 450, "lat": 37774899, "lon": -122419403, "enabled": true, "one_time": false})
@@ -1353,7 +1547,10 @@ fn registry_file() -> File {
          the row's tier is the highest and args cases give each value. name: how an envelope's verb name is \
          classified (blocked_verb, unknown_verb for reserved, internal and unknown names). args: the args \
          validator and, when valid, tier(), group(), wake(), the Pi-only, Park-exempt and opening flags, and \
-         est_ms (D.3: 3000 VCSEC, 5000 infotainment, null when no BLE send; see the README). On \
+         est_ms (D.3: 3000 VCSEC, 5000 infotainment, null when no BLE send; see the README), and resend (I.5: \
+         safe or once; a send with no usable answer is sent again only for safe; powered motions are once). \
+         cable_check: the GVD.Charge charging_state check of charge-port-open and charge-cable-unlatch (null = \
+         absent or unreadable): ok or precondition. On \
          bad_args, field and why are informative (SM's 400 names the field; the Pi sends only bad_args).",
     );
     for v in registry::VERBS {
@@ -1406,16 +1603,6 @@ fn registry_file() -> File {
     for (amps, e) in [(0, bad("amps")), (1, ok()), (80, ok()), (81, bad("amps"))] {
         a(&format!("set-charging-amps {amps}"), "set-charging-amps", json!({"amps": amps}), e);
     }
-    for (c, r, e) in [
-        (0, 50, bad("count")),
-        (1, 1, ok()),
-        (10, 200, ok()),
-        (11, 50, bad("count")),
-        (5, 0, bad("radius_km")),
-        (5, 201, bad("radius_km")),
-    ] {
-        a(&format!("nearby-chargers count {c} radius {r}"), "nearby-chargers", json!({"count": c, "radius_km": r}), e);
-    }
     for (d, e) in [(149, bad("driver_dc")), (150, ok()), (280, ok()), (281, bad("driver_dc"))] {
         a(&format!("climate-set-temp driver_dc {d}"), "climate-set-temp", json!({"driver_dc": d}), e);
     }
@@ -1456,7 +1643,12 @@ fn registry_file() -> File {
     }
     a("sunroof tilt", "sunroof", json!({"action": "tilt"}), bad("action"));
     a("door-open rc", "door-open", json!({"door": "rc"}), bad("door"));
-    a("door-close rr", "door-close", json!({"door": "rr"}), okt(1, "access"));
+    for d in ["driver_front", "passenger_front", "driver_rear", "passenger_rear"] {
+        a(&format!("door-close {d}"), "door-close", json!({"door": d}), okt(1, "access"));
+    }
+    a("door-open fl (v1.1 name, refused)", "door-open", json!({"door": "fl"}), bad("door"));
+    a("door-close rr (v1.1 name, refused)", "door-close", json!({"door": "rr"}), bad("door"));
+    a("door-open DRIVER_FRONT (case)", "door-open", json!({"door": "DRIVER_FRONT"}), bad("door"));
     for (v, e) in [
         (json!({"abs_x10": 0}), ok()),
         (json!({"abs_x10": 110}), ok()),
@@ -1508,9 +1700,9 @@ fn registry_file() -> File {
         ("a C1 control U+0085", "Blue\u{85}car".into(), bad("name")),
         ("20 precomposed Å (20 scalar values)", "Å".repeat(20), ok()),
         ("21 precomposed Å (21 scalar values)", "Å".repeat(21), bad("name")),
-        // Text that is not in NFC and whose length differs before and after NFC is left out on purpose: see the
-        // README ("Names and NFC"). This one is valid either way (20 as sent, 10 after NFC).
-        ("10 decomposed Å (A + U+030A: 20 as sent, 10 after NFC)", "A\u{30a}".repeat(10), ok()),
+        // B.1a counts scalar values as received (no NFC); SM sends NFC. This one is 20 as sent.
+        ("10 decomposed Å (A + U+030A: 20 scalar values as sent)", "A\u{30a}".repeat(10), ok()),
+        ("11 decomposed Å (22 scalar values as sent)", "A\u{30a}".repeat(11), bad("name")),
         ("an emoji (one scalar value)", "Car 🚗".into(), ok()),
         ("leading and trailing spaces", " Car ".into(), ok()),
     ] {
@@ -1519,26 +1711,109 @@ fn registry_file() -> File {
     let (p256, p256c) = p256_pub(7);
     let mut off_curve = enc::b64url_decode(&p256).unwrap();
     off_curve[64] ^= 1;
+    let ka = |role: &str, form: &str| json!({"pub": p256, "role": role, "form": form});
     for (name, args, e) in [
-        ("role owner", json!({"pub": p256, "role": "owner"}), bad("role")),
-        ("role fm", json!({"pub": p256, "role": "fm"}), bad("role")),
-        ("role ROLE_OWNER", json!({"pub": p256, "role": "ROLE_OWNER"}), bad("role")),
-        ("role charging_manager", json!({"pub": p256, "role": "charging_manager"}), ok()),
-        ("role vehicle_monitor", json!({"pub": p256, "role": "vehicle_monitor"}), ok()),
-        ("a compressed point", json!({"pub": p256c, "role": "driver"}), bad("pub")),
-        ("a point off the curve", json!({"pub": b64url(&off_curve), "role": "driver"}), bad("pub")),
-        ("padded base64url", json!({"pub": format!("{p256}="), "role": "driver"}), bad("pub")),
+        ("role owner", ka("owner", "ios_device"), bad("role")),
+        ("role fm", ka("fm", "ios_device"), bad("role")),
+        ("role ROLE_OWNER", ka("ROLE_OWNER", "ios_device"), bad("role")),
+        ("role charging_manager", ka("charging_manager", "ios_device"), ok()),
+        ("role vehicle_monitor", ka("vehicle_monitor", "ios_device"), ok()),
+        ("form android_device", ka("driver", "android_device"), ok()),
+        ("form cloud_key", ka("driver", "cloud_key"), ok()),
+        ("form nfc_card", ka("driver", "nfc_card"), bad("form")),
+        ("form unknown", ka("driver", "unknown"), bad("form")),
+        ("without form", json!({"pub": p256, "role": "driver"}), bad("form")),
+        ("a compressed point", json!({"pub": p256c, "role": "driver", "form": "ios_device"}), bad("pub")),
+        (
+            "a point off the curve",
+            json!({"pub": b64url(&off_curve), "role": "driver", "form": "ios_device"}),
+            bad("pub"),
+        ),
+        ("padded base64url", json!({"pub": format!("{p256}="), "role": "driver", "form": "ios_device"}), bad("pub")),
         (
             "an Ed25519 key text",
-            json!({"pub": keys::key_text(keys::Side::Sm, &pub_of("sm")), "role": "driver"}),
+            json!({"pub": keys::key_text(keys::Side::Sm, &pub_of("sm")), "role": "driver", "form": "ios_device"}),
             bad("pub"),
         ),
     ] {
         a(&format!("key-add {name}"), "key-add", args, e);
     }
+    let kt = |s: i64, role: &str, form: &str| json!({"pub": p256, "seconds": s, "role": role, "form": form});
     for (s, e) in [(59, bad("seconds")), (60, ok()), (604800, ok()), (604801, bad("seconds"))] {
-        a(&format!("key-temporary seconds {s}"), "key-temporary", json!({"pub": p256, "seconds": s}), e);
+        a(&format!("key-temporary seconds {s}"), "key-temporary", kt(s, "driver", "ios_device"), e);
     }
+    for (name, args, e) in [
+        ("role charging_manager", kt(3600, "charging_manager", "cloud_key"), ok()),
+        ("role vehicle_monitor", kt(3600, "vehicle_monitor", "ios_device"), ok()),
+        ("role owner", kt(3600, "owner", "ios_device"), bad("role")),
+        ("role fm", kt(3600, "fm", "ios_device"), bad("role")),
+        ("form nfc_card", kt(3600, "driver", "nfc_card"), bad("form")),
+        ("without role", json!({"pub": p256, "seconds": 3600, "form": "ios_device"}), bad("role")),
+        ("without form", json!({"pub": p256, "seconds": 3600, "role": "driver"}), bad("form")),
+    ] {
+        a(&format!("key-temporary {name}"), "key-temporary", args, e);
+    }
+    // resend class (I.5): a send with no usable answer is sent again only for `safe` verbs
+    let rs = |r: &str| json!({"result": "ok", "resend": r});
+    a("resend: volume delta 1 is once", "volume", json!({"delta": 1}), rs("once"));
+    a("resend: volume abs_x10 50 is safe", "volume", json!({"abs_x10": 50}), rs("safe"));
+    a("resend: honk is once", "honk", json!({}), rs("once"));
+    a("resend: lock is safe", "lock", json!({}), rs("safe"));
+    a("resend: remote-start is once", "remote-start", json!({}), rs("once"));
+    a("resend: unlock is safe", "unlock", json!({}), rs("safe"));
+    a("resend: media-next is once", "media-next", json!({}), rs("once"));
+    a("resend: set-charge-limit is safe", "set-charge-limit", json!({"pct": 80}), rs("safe"));
+    a("resend: key-add is once", "key-add", base_args("key-add"), rs("once"));
+    // powered motions are once (a resend after a lost answer could restart a motion a person or the pinch
+    // protection stopped); latch releases and stops stay safe
+    for (verb, args, r) in [
+        ("trunk-open", json!({}), "once"),
+        ("trunk-close", json!({}), "once"),
+        ("trunk-stop", json!({}), "safe"),
+        ("door-open", json!({"door": "driver_front"}), "once"),
+        ("door-close", json!({"door": "passenger_rear"}), "once"),
+        ("tonneau", json!({"action": "open"}), "once"),
+        ("tonneau", json!({"action": "close"}), "once"),
+        ("tonneau", json!({"action": "stop"}), "safe"),
+        ("sunroof", json!({"action": "vent"}), "once"),
+        ("sunroof", json!({"action": "close"}), "once"),
+        ("windows-vent", json!({}), "once"),
+        ("windows-close", json!({}), "once"),
+        ("charge-port-close", json!({}), "once"),
+        ("charge-port-open", json!({}), "safe"),
+        ("charge-cable-unlatch", json!({}), "safe"),
+        ("frunk-open", json!({}), "safe"),
+    ] {
+        let action = args.get("action").and_then(Value::as_str).map(|x| format!(" {x}")).unwrap_or_default();
+        a(&format!("resend: {verb}{action} is {r}"), verb, args, rs(r));
+    }
+    // the cable check of the two verbs that send ChargePortDoorOpen (E.3): fail closed on an unknown state
+    for (verb, state, want) in [
+        ("charge-port-open", json!("Disconnected"), "ok"),
+        ("charge-port-open", json!("Charging"), "precondition"),
+        ("charge-port-open", json!("Complete"), "precondition"),
+        ("charge-port-open", json!("NoPower"), "precondition"),
+        ("charge-port-open", json!("Unknown"), "precondition"),
+        ("charge-port-open", Value::Null, "precondition"),
+        ("charge-cable-unlatch", json!("Charging"), "ok"),
+        ("charge-cable-unlatch", json!("Stopped"), "ok"),
+        ("charge-cable-unlatch", json!("Calibrating"), "ok"),
+        ("charge-cable-unlatch", json!("Disconnected"), "precondition"),
+        ("charge-cable-unlatch", json!("Unknown"), "precondition"),
+        ("charge-cable-unlatch", Value::Null, "precondition"),
+        ("charge-port-close", json!("Charging"), "ok"),
+    ] {
+        let st = state.as_str().unwrap_or("unreadable");
+        f.case(
+            &format!("cable_check: {verb}, {st}"),
+            "cable_check",
+            json!({"verb": verb, "charging_state": state}),
+            res(want),
+        );
+    }
+    let mut a = |name: &str, verb: &str, args: Value, e: Value| {
+        f.case(name, "args", json!({"verb": verb, "args": args}), e);
+    };
     // system verbs
     a("ping with an arg", "ping", json!({"x": 1}), bad("x"));
     let ulid = "01JF3Q8V7Y5K2M9N4P6R8T0W2X";
@@ -1584,7 +1859,8 @@ fn registry_file() -> File {
     );
     // S verbs (S.3)
     let add = base_args("sched-add");
-    let heat = json!({"base_version": 412, "type": "battery_heat", "days": 127, "start": 1380, "end": 60, "how": "battery", "enabled": true});
+    let heat = json!({"base_version": 412, "type": "battery_heat", "days": 127, "start": 1380, "one_time": false, "enabled": true});
+    let bad_why = |field: &str, why: &str| json!({"result": "bad_args", "field": field, "why": why});
     let pre = json!({"base_version": 412, "type": "precond", "days": 62, "precondition_time": 450, "one_time": false, "enabled": true, "lat": 1, "lon": -1});
     let wu = base_args("warmup-set");
     for (name, args, e) in [
@@ -1597,14 +1873,17 @@ fn registry_file() -> File {
         ("charge with only end", with(&add, "start", Value::Null), ok()),
         ("charge with neither start nor end", with(&with(&add, "start", Value::Null), "end", Value::Null), bad("")),
         ("charge start == end", with(&add, "end", json!(120)), bad("end")),
-        ("charge days 0", with(&add, "days", json!(0)), bad("days")),
+        ("charge days 0", with(&add, "days", json!(0)), bad_why("days", "zero_needs_one_time")),
+        ("charge days 0 one_time", with(&with(&add, "days", json!(0)), "one_time", json!(true)), ok()),
+        ("charge days -1", with(&add, "days", json!(-1)), bad_why("days", "out_of_range")),
         ("charge days 1", with(&add, "days", json!(1)), ok()),
         ("charge days 127", with(&add, "days", json!(127)), ok()),
         ("charge days 128", with(&add, "days", json!(128)), bad("days")),
         ("charge minutes 1439", with(&add, "end", json!(1439)), ok()),
         ("charge minutes 1440", with(&add, "end", json!(1440)), bad("end")),
-        ("charge name 32", with(&add, "name", json!("N".repeat(32))), ok()),
-        ("charge name 33", with(&add, "name", json!("N".repeat(33))), bad("name")),
+        ("charge name 40", with(&add, "name", json!("N".repeat(40))), ok()),
+        ("charge name 41", with(&add, "name", json!("N".repeat(41))), bad("name")),
+        ("charge name empty", with(&add, "name", json!("")), bad("name")),
         ("charge without name", with(&add, "name", Value::Null), ok()),
         ("charge lat 90000000", with(&add, "lat", json!(90000000)), ok()),
         ("charge lat 90000001", with(&add, "lat", json!(90000001)), bad("lat")),
@@ -1612,7 +1891,7 @@ fn registry_file() -> File {
         ("charge lon -180000000", with(&add, "lon", json!(-180000000)), ok()),
         ("charge lon 180000001", with(&add, "lon", json!(180000001)), bad("lon")),
         ("charge with an unknown field", with(&add, "color", json!("red")), bad("color")),
-        ("charge with a field of another type (how)", with(&add, "how", json!("battery")), bad("how")),
+        ("charge with a field of another type (how)", with(&add, "how", json!("manual")), bad("how")),
         ("charge with item", with(&add, "item", json!("ch-1")), bad("item")),
         ("type legacy_charge", with(&add, "type", json!("legacy_charge")), bad("type")),
         ("type warmup", with(&add, "type", json!("warmup")), bad("type")),
@@ -1622,15 +1901,80 @@ fn registry_file() -> File {
         ("base_version missing", with(&add, "base_version", Value::Null), bad("base_version")),
         ("precond", pre.clone(), ok()),
         ("precond without precondition_time", with(&pre, "precondition_time", Value::Null), bad("precondition_time")),
+        ("precond days 0", with(&pre, "days", json!(0)), bad_why("days", "zero_needs_one_time")),
+        ("precond days 0 one_time", with(&with(&pre, "days", json!(0)), "one_time", json!(true)), ok()),
+        ("precond name 40", with(&pre, "name", json!("N".repeat(40))), ok()),
+        ("precond with start", with(&pre, "start", json!(60)), bad_why("start", "unknown_field")),
         (
             "battery_heat (Pi-only)",
             heat.clone(),
             json!({"result": "ok", "tier": 0, "wake": "none", "pi_only": true, "park_exempt": true}),
         ),
-        ("battery_heat start == end", with(&heat, "end", json!(1380)), bad("end")),
-        ("battery_heat without end", with(&heat, "end", Value::Null), bad("end")),
-        ("battery_heat how heat", with(&heat, "how", json!("heat")), bad("how")),
+        ("battery_heat with end (v1.2: no end)", with(&heat, "end", json!(60)), bad_why("end", "unknown_field")),
+        ("battery_heat with how (v1.2: no how)", with(&heat, "how", json!("manual")), bad_why("how", "unknown_field")),
+        ("battery_heat without start", with(&heat, "start", Value::Null), bad_why("start", "missing")),
+        ("battery_heat without one_time", with(&heat, "one_time", Value::Null), bad_why("one_time", "missing")),
+        ("battery_heat one_time true", with(&heat, "one_time", json!(true)), ok()),
         ("battery_heat with lat", with(&heat, "lat", json!(1)), bad("lat")),
+        ("battery_heat max_minutes 5", with(&heat, "max_minutes", json!(5)), ok()),
+        ("battery_heat max_minutes 120", with(&heat, "max_minutes", json!(120)), ok()),
+        ("battery_heat max_minutes null (absent)", with(&heat, "max_minutes", json!(null)), ok()),
+        ("battery_heat max_minutes 4", with(&heat, "max_minutes", json!(4)), bad_why("max_minutes", "out_of_range")),
+        (
+            "battery_heat max_minutes 121",
+            with(&heat, "max_minutes", json!(121)),
+            bad_why("max_minutes", "out_of_range"),
+        ),
+        (
+            "battery_heat times for all 7 days",
+            with(&heat, "times", json!({"sun": 1, "mon": 2, "tue": 3, "wed": 4, "thu": 5, "fri": 6, "sat": 7})),
+            ok(),
+        ),
+        ("battery_heat times mon 1440", with(&heat, "times", json!({"mon": 1440})), bad_why("times", "out_of_range")),
+        ("battery_heat times monday", with(&heat, "times", json!({"monday": 300})), bad_why("times", "unknown_day")),
+        (
+            "battery_heat times for a day not in days",
+            with(&with(&heat, "days", json!(2)), "times", json!({"tue": 300})),
+            bad_why("times", "not_normalized"),
+        ),
+        (
+            "battery_heat times value equal to start",
+            with(&heat, "times", json!({"mon": 1380})),
+            bad_why("times", "not_normalized"),
+        ),
+        ("battery_heat times {}", with(&heat, "times", json!({})), bad_why("times", "not_normalized")),
+        ("battery_heat times not an object", with(&heat, "times", json!([300])), bad_why("times", "not_an_object")),
+        ("battery_heat target_dc 0", with(&heat, "target_dc", json!(0)), ok()),
+        ("battery_heat target_dc 378", with(&heat, "target_dc", json!(378)), ok()),
+        ("battery_heat target_dc -1", with(&heat, "target_dc", json!(-1)), bad_why("target_dc", "out_of_range")),
+        ("battery_heat target_dc 379", with(&heat, "target_dc", json!(379)), bad_why("target_dc", "out_of_range")),
+        ("battery_heat start_below_dc 0", with(&heat, "start_below_dc", json!(0)), ok()),
+        ("battery_heat start_below_dc 378", with(&heat, "start_below_dc", json!(378)), ok()),
+        (
+            "battery_heat start_below_dc -1",
+            with(&heat, "start_below_dc", json!(-1)),
+            bad_why("start_below_dc", "out_of_range"),
+        ),
+        (
+            "battery_heat start_below_dc 379",
+            with(&heat, "start_below_dc", json!(379)),
+            bad_why("start_below_dc", "out_of_range"),
+        ),
+        (
+            "battery_heat target_dc = start_below_dc",
+            with(&with(&heat, "target_dc", json!(100)), "start_below_dc", json!(100)),
+            ok(),
+        ),
+        (
+            "battery_heat target_dc < start_below_dc",
+            with(&with(&heat, "target_dc", json!(99)), "start_below_dc", json!(100)),
+            bad_why("target_dc", "below_start_below"),
+        ),
+        ("battery_heat name 40", with(&heat, "name", json!("N".repeat(40))), ok()),
+        ("battery_heat name 41", with(&heat, "name", json!("N".repeat(41))), bad("name")),
+        ("battery_heat name 40 emoji", with(&heat, "name", json!("\u{1F600}".repeat(40))), ok()),
+        ("battery_heat name 41 emoji", with(&heat, "name", json!("\u{1F600}".repeat(41))), bad("name")),
+        ("battery_heat name empty", with(&heat, "name", json!("")), bad("name")),
     ] {
         a(&format!("sched-add {name}"), "sched-add", args, e);
     }
@@ -1648,12 +1992,12 @@ fn registry_file() -> File {
         ("a partial edit (no days)", with(&edit, "days", Value::Null), bad("days")),
         (
             "battery_heat item",
-            json!({"base_version": 412, "item": "bh-1a2b3c4d", "type": "battery_heat", "days": 127, "start": 1380, "end": 60, "how": "climate", "enabled": true}),
+            json!({"base_version": 412, "item": "bh-1765380000", "type": "battery_heat", "days": 127, "start": 1380, "one_time": false, "enabled": true}),
             json!({"result": "ok", "tier": 0, "wake": "none", "pi_only": true}),
         ),
         (
             "battery_heat item disabled (T1)",
-            json!({"base_version": 412, "item": "bh-1a2b3c4d", "type": "battery_heat", "days": 127, "start": 1380, "end": 60, "how": "climate", "enabled": false}),
+            json!({"base_version": 412, "item": "bh-1765380000", "type": "battery_heat", "days": 127, "start": 1380, "one_time": false, "enabled": false}),
             json!({"result": "ok", "tier": 1, "pi_only": true}),
         ),
         (
@@ -1689,7 +2033,7 @@ fn registry_file() -> File {
         ("pc-", "pc-1765300500", json!({"result": "ok", "tier": 1, "wake": "if_asleep"})),
         (
             "bh-",
-            "bh-1a2b3c4d",
+            "bh-1765380000",
             json!({"result": "ok", "tier": 1, "wake": "none", "pi_only": true, "park_exempt": true}),
         ),
         ("lc", "lc", bad("item")),
@@ -1712,32 +2056,109 @@ fn registry_file() -> File {
             json!({"result": "ok", "tier": 0, "group": "schedules", "wake": "none", "pi_only": true, "park_exempt": true}),
         ),
         ("off (T1)", with(&wu, "on", json!(false)), json!({"result": "ok", "tier": 1})),
-        ("below_dc -301", with(&wu, "below_dc", json!(-301)), bad("below_dc")),
-        ("below_dc -300", with(&wu, "below_dc", json!(-300)), ok()),
-        ("below_dc 100 (stop 110)", with(&with(&wu, "below_dc", json!(100)), "stop_dc", json!(110)), ok()),
-        ("below_dc 101", with(&wu, "below_dc", json!(101)), bad("below_dc")),
-        ("stop_dc -201", with(&with(&wu, "below_dc", json!(-300)), "stop_dc", json!(-201)), bad("stop_dc")),
-        ("stop_dc -200 (below -300)", with(&with(&wu, "below_dc", json!(-300)), "stop_dc", json!(-200)), ok()),
-        ("stop_dc 250", with(&wu, "stop_dc", json!(250)), ok()),
-        ("stop_dc 251", with(&wu, "stop_dc", json!(251)), bad("stop_dc")),
-        ("stop_dc = below_dc + 9", with(&with(&wu, "below_dc", json!(-50)), "stop_dc", json!(-41)), bad("stop_dc")),
-        ("stop_dc = below_dc + 10", with(&with(&wu, "below_dc", json!(-50)), "stop_dc", json!(-40)), ok()),
+        ("mode once", with(&wu, "mode", json!("once")), ok()),
+        ("mode missing", with(&wu, "mode", Value::Null), bad_why("mode", "missing")),
+        ("mode twice", with(&wu, "mode", json!("twice")), bad_why("mode", "not_in_list")),
+        ("low_dc -290", with(&wu, "low_dc", json!(-290)), bad_why("low_dc", "out_of_range")),
+        ("low_dc -289", with(&wu, "low_dc", json!(-289)), ok()),
+        ("low_dc 267 (high 378)", with(&with(&wu, "low_dc", json!(267)), "high_dc", json!(378)), ok()),
+        (
+            "low_dc 268",
+            with(&with(&wu, "low_dc", json!(268)), "high_dc", json!(378)),
+            bad_why("low_dc", "out_of_range"),
+        ),
+        ("high_dc 378", with(&wu, "high_dc", json!(378)), ok()),
+        ("high_dc 379", with(&wu, "high_dc", json!(379)), bad_why("high_dc", "out_of_range")),
+        (
+            "high_dc = low_dc + 26",
+            with(&with(&wu, "low_dc", json!(-50)), "high_dc", json!(-24)),
+            bad_why("high_dc", "below_plus_27"),
+        ),
+        ("high_dc = low_dc + 27", with(&with(&wu, "low_dc", json!(-50)), "high_dc", json!(-23)), ok()),
+        ("33 F to 38 F (6 to 33 dc, a gap of 27)", with(&with(&wu, "low_dc", json!(6)), "high_dc", json!(33)), ok()),
+        ("target_dc -1", with(&wu, "target_dc", json!(-1)), bad_why("target_dc", "out_of_range")),
+        ("target_dc 0", with(&wu, "target_dc", json!(0)), ok()),
+        ("target_dc 378", with(&wu, "target_dc", json!(378)), ok()),
+        ("target_dc 379", with(&wu, "target_dc", json!(379)), bad_why("target_dc", "out_of_range")),
+        ("target_dc missing", with(&wu, "target_dc", Value::Null), bad_why("target_dc", "missing")),
+        ("with below_dc (v1.1 name)", with(&wu, "below_dc", json!(-50)), bad_why("below_dc", "unknown_field")),
         ("start == end", with(&wu, "end", json!(240)), bad("end")),
         ("crossing midnight", with(&with(&wu, "start", json!(1380)), "end", json!(60)), ok()),
-        ("how heat", with(&wu, "how", json!("heat")), bad("how")),
+        ("how climate", with(&wu, "how", json!("climate")), ok()),
+        ("how max", with(&wu, "how", json!("max")), ok()),
+        ("how battery (v1.1 name)", with(&wu, "how", json!("battery")), bad_why("how", "not_in_list")),
+        ("how defrost (v1.1 name)", with(&wu, "how", json!("defrost")), bad_why("how", "not_in_list")),
         ("days 0", with(&wu, "days", json!(0)), bad("days")),
         ("without base_version", with(&wu, "base_version", Value::Null), bad("base_version")),
         ("with item", with(&wu, "item", json!("wu")), bad("item")),
     ] {
         a(&format!("warmup-set {name}"), "warmup-set", args, e);
     }
-    a("warmup-test-start with how", "warmup-test-start", json!({"how": "battery"}), bad("how"));
+    a("warmup-test-start with how", "warmup-test-start", json!({"how": "manual"}), bad("how"));
     a(
         "warmup-test-start",
         "warmup-test-start",
         json!({}),
         json!({"result": "ok", "tier": 0, "group": "comfort", "wake": "if_asleep", "park_exempt": false}),
     );
+    // internal rows: the S.3 field set of their type plus sched_id (E.3); the Pi always chooses the id first
+    let csa = base_args("charge-schedule-add");
+    let psa = base_args("precondition-schedule-add");
+    for (name, verb, args, e) in [
+        ("charge-schedule-add with name", "charge-schedule-add", csa.clone(), ok()),
+        ("charge-schedule-add without name", "charge-schedule-add", with(&csa, "name", Value::Null), ok()),
+        (
+            "charge-schedule-add name 41",
+            "charge-schedule-add",
+            with(&csa, "name", json!("N".repeat(41))),
+            bad_why("name", "bad_name"),
+        ),
+        (
+            "charge-schedule-add sched_id 0",
+            "charge-schedule-add",
+            with(&csa, "sched_id", json!("0")),
+            bad_why("sched_id", "bad_sched_id"),
+        ),
+        (
+            "charge-schedule-add start == end",
+            "charge-schedule-add",
+            with(&csa, "end", json!(120)),
+            bad_why("end", "equals_start"),
+        ),
+        (
+            "charge-schedule-add days 0 one_time",
+            "charge-schedule-add",
+            with(&with(&csa, "days", json!(0)), "one_time", json!(true)),
+            ok(),
+        ),
+        (
+            "charge-schedule-add days 0 not one_time",
+            "charge-schedule-add",
+            with(&csa, "days", json!(0)),
+            bad_why("days", "zero_needs_one_time"),
+        ),
+        (
+            "precondition-schedule-add with start",
+            "precondition-schedule-add",
+            with(&psa, "start", json!(60)),
+            bad_why("start", "unknown_field"),
+        ),
+        ("precondition-schedule-add with name", "precondition-schedule-add", with(&psa, "name", json!("Work")), ok()),
+        (
+            "precondition-schedule-add days 0 one_time",
+            "precondition-schedule-add",
+            with(&with(&psa, "days", json!(0)), "one_time", json!(true)),
+            ok(),
+        ),
+        (
+            "precondition-schedule-add days 0 not one_time",
+            "precondition-schedule-add",
+            with(&psa, "days", json!(0)),
+            bad_why("days", "zero_needs_one_time"),
+        ),
+    ] {
+        a(name, verb, args, e);
+    }
     // internal rows keep their arg rules (S.3 reuses them)
     a("charge-schedule-remove sched_id 0", "charge-schedule-remove", json!({"sched_id": "0"}), bad("sched_id"));
     a(
@@ -1773,6 +2194,12 @@ fn registry_file() -> File {
     );
     a("lock is not", "lock", json!({}), json!({"result": "ok", "tier": 0, "opening": false}));
     a(
+        "sentry-off never wakes (none_already_if_asleep)",
+        "sentry-off",
+        json!({}),
+        json!({"result": "ok", "tier": 2, "wake": "none_already_if_asleep", "est_ms": 5000, "park_exempt": false}),
+    );
+    a(
         "wake is Park-exempt",
         "wake",
         json!({}),
@@ -1789,7 +2216,11 @@ fn park_file() -> File {
         "The Park gate on the reads the caller took (after any wake). bcs/drive: {read: ok, value} | {read: \
          failed} | {read: not_taken}. gate: exempt (no read needed), pass_asleep (step 1), pass (step 2), or the \
          refusal code. Remote start also needs BCS locked and nobody in the car (precondition). Media verbs never \
-         wake and are refused precondition while the car sleeps.",
+         wake and are refused precondition while the car sleeps. sentry-off never wakes; asleep it passes step 1 (the \
+         Pi answers done/already with nothing sent). speed is max(|speed|, |speed_float|); only exactly 0 is still. \
+         fresh: E.2's freshness rule at a send (Pi monotonic ms): ok, need_bcs or need_drive (take that read again). \
+         heat_stop: E.2's stop rule for heating the Pi started: send, or release (nothing sent; climate/max \
+         without a positive P or asleep reading).",
     );
     let bcs = |asleep: bool, up: Value, locked: Value| json!({"read": "ok", "value": {"asleep": asleep, "user_present": up, "locked": locked}});
     let awake = bcs(false, json!(false), json!(true));
@@ -1839,6 +2270,7 @@ fn park_file() -> File {
     );
     p("lock, awake, SNA, speed 5", "lock", json!({}), awake.clone(), drv(json!("SNA"), json!(5)), "gear_unknown");
     p("lock, awake, SNA, speed 0.4", "lock", json!({}), awake.clone(), drv(json!("SNA"), json!(0.4)), "gear_unknown");
+    p("lock, awake, SNA, speed -0.4", "lock", json!({}), awake.clone(), drv(json!("SNA"), json!(-0.4)), "gear_unknown");
     p("lock, awake, Invalid, speed 0", "lock", json!({}), awake.clone(), drv(json!("Invalid"), json!(0)), "pass");
     p(
         "lock, awake, shift_state absent, speed absent",
@@ -1892,7 +2324,7 @@ fn park_file() -> File {
         drv(json!("D"), json!(80)),
         "exempt",
     );
-    let heat = json!({"base_version": 412, "type": "battery_heat", "days": 127, "start": 1380, "end": 60, "how": "battery", "enabled": true});
+    let heat = json!({"base_version": 412, "type": "battery_heat", "days": 127, "start": 1380, "one_time": false, "enabled": true});
     p(
         "sched-add battery_heat while driving: exempt",
         "sched-add",
@@ -1904,7 +2336,7 @@ fn park_file() -> File {
     p(
         "sched-edit bh- while driving: exempt",
         "sched-edit",
-        json!({"base_version": 412, "item": "bh-1a2b3c4d", "type": "battery_heat", "days": 127, "start": 1380, "end": 60, "how": "battery", "enabled": true}),
+        json!({"base_version": 412, "item": "bh-1765380000", "type": "battery_heat", "days": 127, "start": 1380, "one_time": false, "enabled": true}),
         awake.clone(),
         drv(json!("D"), json!(80)),
         "exempt",
@@ -1912,7 +2344,7 @@ fn park_file() -> File {
     p(
         "sched-delete bh- while driving: exempt",
         "sched-delete",
-        json!({"base_version": 412, "item": "bh-1a2b3c4d"}),
+        json!({"base_version": 412, "item": "bh-1765380000"}),
         awake.clone(),
         drv(json!("D"), json!(80)),
         "exempt",
@@ -1987,6 +2419,55 @@ fn park_file() -> File {
     p("media-next, awake, P", "media-next", json!({}), awake.clone(), drv(json!("P"), json!(0)), "pass");
     p("volume, awake, D", "volume", json!({"delta": 1}), awake.clone(), drv(json!("D"), json!(40)), "not_in_park");
     p("key-add (VCSEC), asleep", "key-add", base_args("key-add"), asleep.clone(), none.clone(), "pass_asleep");
+    p(
+        "sentry-off, asleep (answered already, nothing sent)",
+        "sentry-off",
+        json!({}),
+        asleep.clone(),
+        none.clone(),
+        "pass_asleep",
+    );
+    p("sentry-off, awake, D", "sentry-off", json!({}), awake.clone(), drv(json!("D"), json!(0)), "not_in_park");
+    p("sentry-off, awake, P", "sentry-off", json!({}), awake.clone(), drv(json!("P"), json!(0)), "pass");
+    // E.2 "Freshness at send" (Pi ms): every read used finished at most 2000 ms before the send; GVD.Drive
+    // started strictly after `accepted` was published
+    let mut fr = |name: &str, bcs_fin: u64, drive: Option<(u64, u64)>, want: &str| {
+        let (ds, df) = drive.map_or((Value::Null, Value::Null), |(s, e)| (json!(s), json!(e)));
+        f.case(
+            &format!("fresh: {name}"),
+            "fresh",
+            json!({"accepted_ms": 100_000, "send_ms": 110_000, "bcs_finished_ms": bcs_fin, "drive_started_ms": ds,
+                   "drive_finished_ms": df}),
+            json!({"result": want}),
+        );
+    };
+    fr("BCS 2000 ms old", 108_000, Some((105_000, 109_000)), "ok");
+    fr("BCS 2001 ms old", 107_999, Some((105_000, 109_000)), "need_bcs");
+    fr("drive started at accepted", 109_000, Some((100_000, 109_000)), "need_drive");
+    fr("drive started 1 ms after accepted", 109_000, Some((100_001, 109_000)), "ok");
+    fr("drive 2001 ms old", 109_000, Some((105_000, 107_999)), "need_drive");
+    fr("drive 2000 ms old", 109_000, Some((105_000, 108_000)), "ok");
+    fr("asleep, no drive read (step 1)", 109_500, None, "ok");
+    fr("stale BCS and stale drive (BCS first)", 100_000, Some((99_000, 100_000)), "need_bcs");
+    // E.2 stop rule for heating the Pi started: manual always stopped; climate/max only on a positive P or asleep
+    let mut hs = |name: &str, how: &str, b: Value, d: Value, want: &str| {
+        f.case(
+            &format!("heat_stop: {how}, {name}"),
+            "heat_stop",
+            json!({"how": how, "bcs": b, "drive": d}),
+            json!({"stop": want}),
+        );
+    };
+    for how in ["manual", "climate", "max"] {
+        let parked = if how == "manual" { "send" } else { "release" };
+        hs("P", how, awake.clone(), drv(json!("P"), json!(0)), "send");
+        hs("asleep", how, asleep.clone(), none.clone(), "send");
+        hs("D", how, awake.clone(), drv(json!("D"), json!(30)), parked);
+        hs("SNA at standstill", how, awake.clone(), drv(json!("SNA"), json!(0)), parked);
+        hs("gear absent", how, awake.clone(), drv(Value::Null, Value::Null), parked);
+        hs("drive read failed", how, awake.clone(), failed.clone(), parked);
+        hs("no reads", how, failed.clone(), none.clone(), parked);
+    }
     f
 }
 
@@ -1999,7 +2480,10 @@ fn cc_file() -> File {
          locked first; else the greatest of the steps now+1, now, now-1 above last_step whose code matches is \
          accepted; else a failure, kept with the failures of the last 15 min (a failure at t counts while t + \
          900000 > now), and the fifth locks the slot until now + 900000 (that answer is still car_code_wrong; the \
-         failures are cleared). A slot is locked while now < locked_until_ms. cc_rule: the D.2 presence rule.",
+         failures are cleared). A slot is locked while now < locked_until_ms. Before all that, the clock-step clamp \
+         (B.5 rule 4): a failure stamped more than 900000 ms after now is re-stamped to now, and locked_until_ms is \
+         cut to at most now + 900000; last_step is never moved back. A verified step is used up at once (it stays \
+         in last_step even when a later I.3 step refuses the envelope). cc_rule: the D.2 presence rule.",
     );
     f.fixtures = json!({"secret": CC_SECRET});
     for (t, code) in [
@@ -2075,6 +2559,38 @@ fn cc_file() -> File {
         now,
         "ok",
     );
+    // B.5 rule 4, I.4: after the Pi's clock stepped back, stored times more than their window ahead are brought
+    // back (failures to now, a lock to at most now + 900000); last_step is never moved back
+    let mut c2 = |name: &str, slot: Value, code: String, e: Value| {
+        f.case(name, "car_code", json!({"slot": slot, "code": code, "now_ms": now}), e);
+    };
+    c2(
+        "clock stepped back: a failure stamped now + 1 h is re-stamped to now",
+        slot(Value::Null, json!([now + 3_600_000]), Value::Null),
+        "000000".into(),
+        json!({"result": "car_code_wrong", "slot_after": {"secret": CC_SECRET, "last_step": null,
+               "failures": [now, now], "locked_until_ms": null}}),
+    );
+    c2(
+        "clock stepped back: a failure 10 min ahead is kept as stamped",
+        slot(Value::Null, json!([now + 600_000]), Value::Null),
+        "000000".into(),
+        json!({"result": "car_code_wrong", "slot_after": {"secret": CC_SECRET, "last_step": null,
+               "failures": [now + 600_000, now], "locked_until_ms": null}}),
+    );
+    c2(
+        "clock stepped back: a lock until now + 1 h is cut to now + 900000",
+        slot(Value::Null, json!([]), json!(now + 3_600_000)),
+        code(step),
+        json!({"result": "car_code_locked", "slot_after": {"secret": CC_SECRET, "last_step": null,
+               "failures": [], "locked_until_ms": now + 900_000}}),
+    );
+    c2(
+        "clock stepped back: last_step 100 steps ahead is kept (the current code is refused)",
+        slot(json!(step + 100), json!([]), Value::Null),
+        code(step),
+        json!({"result": "car_code_wrong"}),
+    );
     for tier in 0..=2u8 {
         for cc in [false, true] {
             for sw in [false, true] {
@@ -2105,7 +2621,9 @@ fn sched_file() -> File {
          bit names the day the window starts, start is inside, end is not. days_to_protocol: the protocol's \
          days_of_week. f_from_dc / dc_from_f: round half away from zero (JS: Math.sign(x) * \
          Math.round(Math.abs(x))). micro_degrees: the car's f32 (given by its bits) widened to f64, x 1e6, rounded \
-         half away. latlon_equal: within 20 micro-degrees (inclusive). mirror: SM's S.4 action.",
+         half away. latlon_equal: within 20 micro-degrees (inclusive). mirror: SM's S.4 action. car_name: the \
+         Pi's normalisation of a car schedule name (S.2): Cc, Cf, U+2028, U+2029 removed, cut to 40, null (no name \
+         key) when nothing or only White_Space is left.",
     );
     let p = |extra: &[(&str, Value)]| json!({"payload": text(&sched_payload(extra))});
     let rf = |field: &str| json!({"result": "refused", "field": field});
@@ -2177,11 +2695,27 @@ fn sched_file() -> File {
     it[0]["color"] = json!("red");
     f.case("an item with an unknown key", "sched_message", p(&[("items", json!(it))]), rf("items[0].color"));
     let mut it = items();
-    it[0]["name"] = json!("N".repeat(33));
-    f.case("an item name of 33", "sched_message", p(&[("items", json!(it))]), rf("items[0].name"));
+    it[0]["name"] = json!("N".repeat(41));
+    f.case("an item name of 41", "sched_message", p(&[("items", json!(it))]), rf("items[0].name"));
     let mut it = items();
-    it[5]["below_dc"] = json!(-301);
-    f.case("wu below_dc -301", "sched_message", p(&[("items", json!(it))]), rf("items[5].below_dc"));
+    it[5]["below_dc"] = json!(-50);
+    f.case(
+        "wu with below_dc (v1.1 field) refused",
+        "sched_message",
+        p(&[("items", json!(it))]),
+        rf("items[5].below_dc"),
+    );
+    let mut it = items();
+    it[5]["high_dc"] = json!(-24);
+    f.case(
+        "wu high_dc = low_dc + 26 refused",
+        "sched_message",
+        p(&[("items", json!(it))]),
+        json!({"result": "refused", "field": "items[5].high_dc", "why": "below_plus_27"}),
+    );
+    let mut it = items();
+    it[5]["low_dc"] = json!(-289);
+    f.case("wu with a negative low_dc", "sched_message", p(&[("items", json!(it))]), ok());
     let mut it = items();
     it[0]["lat"] = json!(37774899.0);
     f.case(
@@ -2190,13 +2724,93 @@ fn sched_file() -> File {
         json!({"payload": text(&sched_payload(&[("items", json!(it))]))}),
         json!({"result": "refused", "why": "bad_number"}),
     );
-    let heat = |n: u32| json!({"id": format!("bh-{n:08x}"), "type": "battery_heat", "ver": 1, "origin": "pi", "at_ms": 1, "days": 1, "start": 0, "end": 1, "how": "battery", "enabled": true});
-    let mut many: Vec<Value> = (0..17).map(heat).collect();
+    let heat = |n: u64| json!({"id": format!("bh-{}", n + 1), "type": "battery_heat", "ver": 1, "origin": "pi", "at_ms": 1, "days": 1, "start": 0, "one_time": false, "enabled": true});
+    let mut many: Vec<Value> = (0..21).map(heat).collect();
     many.push(items().pop().unwrap());
-    f.case("17 battery_heat items", "sched_message", p(&[("items", json!(many))]), rf("items"));
-    let mut sixteen: Vec<Value> = (0..16).map(heat).collect();
-    sixteen.push(items().pop().unwrap());
-    f.case("16 battery_heat items", "sched_message", p(&[("items", json!(sixteen))]), ok());
+    f.case("21 battery_heat items", "sched_message", p(&[("items", json!(many))]), rf("items"));
+    let mut twenty: Vec<Value> = (0..20).map(heat).collect();
+    twenty.push(items().pop().unwrap());
+    f.case("20 battery_heat items", "sched_message", p(&[("items", json!(twenty))]), ok());
+    // bh- ids sort numerically (S.2)
+    let wu_item = items().pop().unwrap();
+    f.case(
+        "bh-9 before bh-10 (numeric order)",
+        "sched_message",
+        p(&[("items", json!([heat(8), heat(9), wu_item.clone()]))]),
+        ok(),
+    );
+    f.case(
+        "bh-10 before bh-9 refused",
+        "sched_message",
+        p(&[("items", json!([heat(9), heat(8), wu_item.clone()]))]),
+        json!({"result": "refused", "field": "items[1]", "why": "out_of_order"}),
+    );
+    let mut it = items();
+    it[4]["id"] = json!("bh-01765380000");
+    f.case("a bh- id with a leading zero", "sched_message", p(&[("items", json!(it))]), rf("items[4]"));
+    // battery_heat fields (S.3, v1.2)
+    let mut it = items();
+    it[4]["end"] = json!(60);
+    f.case("a battery_heat item with end refused", "sched_message", p(&[("items", json!(it))]), rf("items[4].end"));
+    let mut it = items();
+    it[4]["how"] = json!("manual");
+    f.case("a battery_heat item with how refused", "sched_message", p(&[("items", json!(it))]), rf("items[4].how"));
+    let mut it = items();
+    it[4]["times"] = json!({"mon": 1380, "tue": 300});
+    it[4]["days"] = json!(1);
+    f.case(
+        "a battery_heat item with times not in canonical form (accepted; only keys and values are checked)",
+        "sched_message",
+        p(&[("items", json!(it))]),
+        ok(),
+    );
+    let mut it = items();
+    it[4]["times"] = json!({"monday": 300});
+    f.case(
+        "a battery_heat item with an unknown day in times refused",
+        "sched_message",
+        p(&[("items", json!(it))]),
+        json!({"result": "refused", "field": "items[4].times", "why": "unknown_day"}),
+    );
+    let mut it = items();
+    it[4]["name"] = json!("N".repeat(40));
+    f.case("a battery_heat item name of 40", "sched_message", p(&[("items", json!(it))]), ok());
+    // car items: days 0 only with one_time (the car's own rule)
+    let mut it = items();
+    it[1]["days"] = json!(0);
+    f.case("a one-time charge item with days 0", "sched_message", p(&[("items", json!(it))]), ok());
+    let mut it = items();
+    it[0]["days"] = json!(0);
+    f.case(
+        "a weekly charge item with days 0 refused",
+        "sched_message",
+        p(&[("items", json!(it))]),
+        json!({"result": "refused", "field": "items[0].days", "why": "zero_needs_one_time"}),
+    );
+    // S.2 "Car field values": the Pi's normalisation of a car schedule name before publishing
+    let mut cn = |name: &str, input: String, want: Value| {
+        f.case(&format!("car name: {name}"), "car_name", json!({"name": input}), json!({"name": want}));
+    };
+    cn("plain", "Home".into(), json!("Home"));
+    cn("U+202E removed", "Home\u{202e}".into(), json!("Home"));
+    cn("a zero-width space removed", "a\u{200b}b".into(), json!("ab"));
+    cn("a ZWJ emoji sequence loses the ZWJ", "\u{1F468}\u{200D}\u{1F469}".into(), json!("\u{1F468}\u{1F469}"));
+    cn("41 characters cut to 40", "N".repeat(41), json!("N".repeat(40)));
+    cn("a soft hyphen only (absent)", "\u{ad}".into(), Value::Null);
+    cn("spaces only (absent)", "   ".into(), Value::Null);
+    cn("empty (absent)", String::new(), Value::Null);
+    cn(
+        "41 characters with one Cf inside: 40 after stripping",
+        format!("{}\u{200b}{}", "N".repeat(20), "N".repeat(20)),
+        json!("N".repeat(40)),
+    );
+    cn(
+        "42 characters with one Cf inside: cut to 40",
+        format!("{}\u{200b}{}", "N".repeat(20), "N".repeat(21)),
+        json!("N".repeat(40)),
+    );
+    cn("a newline and a line separator removed", "Ho\nme\u{2028}".into(), json!("Home"));
+    cn("leading and trailing spaces kept", " Home ".into(), json!(" Home "));
     // days
     let mut d = |name: &str, days: u64, start: u64, end: u64, wd: u64, minute: u64, e: bool| {
         f.case(
@@ -2257,6 +2871,13 @@ fn sched_file() -> File {
         (212, 1000),
         (33, 6),
         (31, -6),
+        (38, 33),
+        (40, 44),
+        (70, 211),
+        (60, 156),
+        (100, 378),
+        (-20, -289),
+        (80, 267),
     ] {
         f.case(&format!("dc_from_f {fv}"), "dc_from_f", json!({"f": fv}), json!({"dc": dc}));
     }
@@ -2348,7 +2969,8 @@ fn log_file() -> File {
     let mut f = File::new(
         "log.json",
         "D.8",
-        "lines: entries 1 to 5 exactly as the Pi writes them (without the newline). entry_hash: SHA-256 of the \
+        "lines: entries 1 to 9 exactly as the Pi writes them (without the newline; one of each D.8 kind, optional \
+         fields omitted). An entry line is at most 2048 bytes (longer: bad_entry). entry_hash: SHA-256 of the \
          line bytes. log_batch: SM's check of a batch (first_n, entries as base64url of the line bytes, \
          prev_hash: the hash of entry first_n - 1 when known, null when not; entry 1's prev is 64 zeros): ok with \
          the last entry's hash, or the first issue as <issue>@<n> (break: prev is not the hash of entry n - 1). \
@@ -2361,25 +2983,25 @@ fn log_file() -> File {
     }
     let b64: Vec<String> = lines.iter().map(|l| b64url(l.as_bytes())).collect();
     f.case(
-        "the batch 1..5",
+        "the batch 1..9",
         "log_batch",
         json!({"first_n": 1, "entries": b64, "prev_hash": null}),
-        json!({"result": "ok", "last_hash": carlink::log::entry_hash(lines[4].as_bytes())}),
+        json!({"result": "ok", "last_hash": carlink::log::entry_hash(lines[8].as_bytes())}),
     );
     f.case(
-        "entries 3..5 with the hash of entry 2",
+        "entries 3..9 with the hash of entry 2",
         "log_batch",
         json!({"first_n": 3, "entries": b64[2..], "prev_hash": carlink::log::entry_hash(lines[1].as_bytes())}),
         ok(),
     );
     f.case(
-        "entries 3..5 with no known prev",
+        "entries 3..9 with no known prev",
         "log_batch",
         json!({"first_n": 3, "entries": b64[2..], "prev_hash": null}),
         ok(),
     );
     f.case(
-        "entries 3..5 with a wrong prev (a gap)",
+        "entries 3..9 with a wrong prev (a gap)",
         "log_batch",
         json!({"first_n": 3, "entries": b64[2..], "prev_hash": carlink::log::entry_hash(lines[0].as_bytes())}),
         res("break@3"),
@@ -2439,6 +3061,37 @@ fn log_file() -> File {
     let mut b = b64.clone();
     b[1] = b64url(lines[1].replace("\"boot\"", "\"reboot\"").as_bytes());
     f.case("an unknown kind", "log_batch", json!({"first_n": 1, "entries": b, "prev_hash": null}), res("bad_entry@2"));
+    // D.8: an entry line is at most 2048 bytes
+    let sized = |len: usize| {
+        let head =
+            format!(r#"{{"n":1,"prev":"{}","at_ms":1765390000000,"kind":"boot","version":""#, carlink::log::GENESIS);
+        let line = format!("{head}{}\"}}", "x".repeat(len - head.len() - 2));
+        assert_eq!(line.len(), len);
+        b64url(line.as_bytes())
+    };
+    f.case(
+        "an entry line of 2048 bytes",
+        "log_batch",
+        json!({"first_n": 1, "entries": [sized(2048)], "prev_hash": null}),
+        json!({"result": "ok"}),
+    );
+    f.case(
+        "an entry line of 2049 bytes",
+        "log_batch",
+        json!({"first_n": 1, "entries": [sized(2049)], "prev_hash": null}),
+        res("bad_entry@1"),
+    );
+    // D.1: senders omit empty optional fields, but a receiver takes `null` as absent
+    let with_null = format!(
+        r#"{{"n":1,"prev":"{}","at_ms":1765390000000,"kind":"cmd","id":"01JF3Q8V7Y5K2M9N4P6R8T0W2X","seq":1043,"status":"done","code":"ok","cc_slot":null}}"#,
+        carlink::log::GENESIS
+    );
+    f.case(
+        "an entry with cc_slot null (accepted as absent)",
+        "log_batch",
+        json!({"first_n": 1, "entries": [b64url(with_null.as_bytes())], "prev_hash": null}),
+        json!({"result": "ok"}),
+    );
     let b21: Vec<String> = (0..21).map(|_| b64[0].clone()).collect();
     f.case("21 entries", "log_batch", json!({"first_n": 1, "entries": b21, "prev_hash": null}), res("bad_batch"));
     f.case(
@@ -2456,8 +3109,9 @@ fn checks_file() -> File {
         "I.3, D.2, D.3, D.5, E.3",
         "The Pi's checks of a req envelope, in the I.3 order, from the raw MQTT payload. fixtures.state is the \
          Pi's state and fixtures.lookups its stateful answers; a case's in.state / in.lookups replace keys of \
-         them. lookups: id_cache (no | received | results), car_code (the answer of the B.5 check of cc), caps_ok \
-         (I.4 would allow it), idem_earlier (the earlier id with the same idem within 10 min), executor_busy, \
+         them. lookups: id_cache (no | in_progress | accepted | final | orphaned, D.5), car_code (the answer of the \
+         B.5 check of cc; a verified step is already used up in the slot), caps_ok (I.4 would allow it), \
+         idem_earlier (the earlier accepted id with the same idem whose record still blocks), executor_busy, \
          store_queue_full. out: drop (silent; check names which), republish_cached, final (the only result: no \
          accepted), or accept. persist_seq: the outcome comes after the seq check, so last_seq and the received \
          entry are persisted (one fsynced write) before acting. in.payload is the signed payload, for reading.",
@@ -2542,19 +3196,35 @@ fn checks_file() -> File {
     c("seq as a string", p(&[("seq", json!("1043"))]), None, n.clone(), n.clone(), dropw("bad_seq"));
     c("seq 2^53-1", p(&[("seq", json!(9007199254740991i64))]), None, n.clone(), n.clone(), accept(0));
     c(
-        "a cached id: re-publish (even with an old seq)",
+        "an id with a cached final: re-publish it (even with an old seq)",
         p(&[("seq", json!(5))]),
         None,
         n.clone(),
-        json!({"id_cache": "results"}),
+        json!({"id_cache": "final"}),
         json!({"result": "republish_cached", "persist_seq": false}),
     );
     c(
-        "a received id with no final (Pi restarted)",
+        "an id with only accepted cached (this process): re-publish accepted",
         text(&base),
         None,
         n.clone(),
-        json!({"id_cache": "received"}),
+        json!({"id_cache": "accepted"}),
+        json!({"result": "republish_cached", "persist_seq": false}),
+    );
+    c(
+        "an id still in progress with no signed result: silent drop",
+        text(&base),
+        None,
+        n.clone(),
+        json!({"id_cache": "in_progress"}),
+        dropw("in_progress"),
+    );
+    c(
+        "an orphaned id (received before a restart, accepted sent, no final): restart answer",
+        text(&base),
+        None,
+        n.clone(),
+        json!({"id_cache": "orphaned"}),
         json!({"result": "final", "status": "failed", "code": "internal", "persist_seq": false}),
     );
     c("seq equal to last_seq (replay)", text(&base), None, json!({"last_seq": 1043}), n.clone(), dropw("old_seq"));
@@ -2688,8 +3358,14 @@ fn checks_file() -> File {
         refused("bad_args"),
     );
     c(
-        "actor sys without idem",
-        p(&[("actor", json!("sys")), ("idem", n.clone())]),
+        "actor sys without idem (ping)",
+        text(&req_payload(&[
+            ("verb", json!("ping")),
+            ("args", json!({})),
+            ("actor", json!("sys")),
+            ("idem", n.clone()),
+            ("exec_deadline_ms", json!(1765390025000u64)),
+        ])),
         None,
         n.clone(),
         n.clone(),
@@ -2940,7 +3616,7 @@ fn checks_file() -> File {
         ("exec_deadline_ms", json!(1765390075000u64)),
         (
             "args",
-            json!({"base_version": 412, "item": "bh-1a2b3c4d", "type": "battery_heat", "days": 127, "start": 1380, "end": 60, "how": "battery", "enabled": false}),
+            json!({"base_version": 412, "item": "bh-1765380000", "type": "battery_heat", "days": 127, "start": 1380, "one_time": false, "enabled": false}),
         ),
     ]));
     c(
@@ -2966,7 +3642,163 @@ fn checks_file() -> File {
         n.clone(),
         refused("car_code_needed"),
     );
+    let rot2 = rot.clone();
     c("rotate-key (T2), switch off", rot, None, n.clone(), n.clone(), accept(2));
+    let rot_same = text(&req_payload(&[
+        ("verb", json!("rotate-key")),
+        ("args", json!({"new_pub": keys::key_text(keys::Side::Sm, &pub_of("sm")), "new_kid": kid_of("sm")})),
+        ("tier", json!(2)),
+        ("actor", json!("u-000000000000")),
+        ("exec_deadline_ms", json!(1765390060000u64)),
+    ]));
+    c("rotate-key to the pinned key (the Pi answers done/already)", rot_same, None, n.clone(), n.clone(), accept(2));
+    // I.3 order of the bad-field checks (D.2): clock, then issued_ms, then the deadline, then the rest
+    c(
+        "exec_deadline_ms missing",
+        p(&[("exec_deadline_ms", n.clone())]),
+        None,
+        n.clone(),
+        n.clone(),
+        refused("bad_args"),
+    );
+    c(
+        "clock not synced and issued_ms missing",
+        p(&[("issued_ms", n.clone())]),
+        None,
+        json!({"clock_synced": false}),
+        n.clone(),
+        refused("clock_unsynced"),
+    );
+    let expired = json!({"result": "final", "status": "expired", "code": "expired", "persist_seq": true});
+    c(
+        "deadline passed and args missing",
+        p(&[("args", n.clone())]),
+        None,
+        json!({"now_ms": 1765390040001u64}),
+        n.clone(),
+        expired.clone(),
+    );
+    c(
+        "deadline passed and verb missing",
+        p(&[("verb", n.clone())]),
+        None,
+        json!({"now_ms": 1765390040001u64}),
+        n.clone(),
+        expired,
+    );
+    // I.3 step 16: ping, cancel and log-sync pass the master switch; rotate-key does not
+    let sys = |verb: &str, args: Value| {
+        text(&req_payload(&[
+            ("verb", json!(verb)),
+            ("args", args),
+            ("actor", json!("sys")),
+            ("idem", Value::Null),
+            ("exec_deadline_ms", json!(1765390025000u64)),
+        ]))
+    };
+    let off = json!({"control_on": false});
+    c("ping with the master switch off", sys("ping", json!({})), None, off.clone(), n.clone(), accept(0));
+    c(
+        "cancel all with the master switch off",
+        sys("cancel", json!({"all": true})),
+        None,
+        off.clone(),
+        n.clone(),
+        accept(0),
+    );
+    c(
+        "log-sync with the master switch off",
+        sys("log-sync", json!({"from_n": 1})),
+        None,
+        off.clone(),
+        n.clone(),
+        accept(0),
+    );
+    c("rotate-key with the master switch off", rot2.clone(), None, off.clone(), n.clone(), refused("control_off"));
+    // I.3 step 14a: the actor fits the verb
+    c(
+        "set-charge-limit with actor sys",
+        p(&[("actor", json!("sys")), ("idem", n.clone())]),
+        None,
+        n.clone(),
+        n.clone(),
+        refused("bad_args"),
+    );
+    let ping_u = text(&req_payload(&[
+        ("verb", json!("ping")),
+        ("args", json!({})),
+        ("exec_deadline_ms", json!(1765390025000u64)),
+    ]));
+    c("ping with a u- actor and an idem", ping_u, None, n.clone(), n.clone(), refused("bad_args"));
+    c(
+        "unlock (T2) with a sched- actor",
+        unlock(&[("actor", json!("sched-12"))]),
+        None,
+        n.clone(),
+        n.clone(),
+        refused("bad_args"),
+    );
+    let del_sched = text(&req_payload(&[
+        ("verb", json!("sched-delete")),
+        ("args", json!({"base_version": 412, "item": "ch-1765300000"})),
+        ("tier", json!(1)),
+        ("actor", json!("sched-12")),
+        ("exec_deadline_ms", json!(1765390075000u64)),
+    ]));
+    c("sched-delete with a sched- actor", del_sched, None, n.clone(), n.clone(), refused("bad_args"));
+    let rot_sys = text(&req_payload(&[
+        ("verb", json!("rotate-key")),
+        ("args", base_args("rotate-key")),
+        ("tier", json!(2)),
+        ("actor", json!("sched-12")),
+        ("exec_deadline_ms", json!(1765390060000u64)),
+    ]));
+    c("rotate-key with a sched- actor", rot_sys, None, n.clone(), n.clone(), refused("bad_args"));
+    // I.4: caps are counted at accept; cancel is never refused by a cap
+    c(
+        "cancel with the caps reached",
+        sys("cancel", json!({"all": true})),
+        None,
+        n.clone(),
+        json!({"caps_ok": false}),
+        accept(0),
+    );
+    c(
+        "ping with the caps reached",
+        sys("ping", json!({})),
+        None,
+        n.clone(),
+        json!({"caps_ok": false}),
+        refused("rate_limited"),
+    );
+    // B.5: a verified code is used up at once, even when a later step refuses
+    c(
+        "a good car code, then the caps refuse (the step stays used)",
+        unlock(&[("cc", cc.clone())]),
+        None,
+        json!({"car_code_switch": true}),
+        json!({"caps_ok": false}),
+        refused("rate_limited"),
+    );
+    // E.3: key-temporary has a 90 s window (time for the key card tap)
+    let ktemp = |deadline: u64| {
+        text(&req_payload(&[
+            ("verb", json!("key-temporary")),
+            ("args", base_args("key-temporary")),
+            ("tier", json!(2)),
+            ("exec_deadline_ms", json!(deadline)),
+        ]))
+    };
+    c("key-temporary with a 90 s window", ktemp(1765390090000), None, n.clone(), n.clone(), accept(2));
+    c("key-temporary with a 91 s window", ktemp(1765390091000), None, n.clone(), n.clone(), refused("bad_args"));
+    c(
+        "nearby-chargers (reserved in v1.2)",
+        p(&[("verb", json!("nearby-chargers")), ("args", json!({"count": 5, "radius_km": 50}))]),
+        None,
+        n.clone(),
+        n.clone(),
+        refused("unknown_verb"),
+    );
     f
 }
 
@@ -3132,13 +3964,32 @@ fn est_ms_per_d3() {
     assert_eq!(est("set-charge-limit", json!({"pct": 80})), Some(5000));
     assert_eq!(est("ping", json!({})), None);
     assert_eq!(est("warmup-set", json!({})), None);
-    assert_eq!(est("sched-delete", json!({"base_version": 1, "item": "bh-1a2b3c4d"})), None);
+    assert_eq!(est("sched-delete", json!({"base_version": 1, "item": "bh-1765380000"})), None);
     assert_eq!(est("sched-delete", json!({"base_version": 1, "item": "ch-1765300000"})), Some(5000));
     for v in registry::VERBS {
         let e = registry::est_ms(v, &none);
         assert!(matches!(e, None | Some(3000) | Some(5000)), "{}", v.name);
         if v.group == registry::Group::Media {
             assert_eq!(e, Some(5000), "{}", v.name);
+        }
+    }
+}
+
+/// The Pi team's extra cases (`vectors/pi-extra/*.json`, I.8): the same file and case format and op names as the
+/// normative files. Sentry Mate runs them too; a case whose `out` differs from ours is a question for the spec,
+/// never silently matched.
+#[test]
+fn pi_extra_vectors_pass() {
+    let extra = dir().join("pi-extra");
+    let Ok(rd) = std::fs::read_dir(&extra) else { return };
+    let mut paths: Vec<PathBuf> =
+        rd.map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+    paths.sort();
+    for path in paths {
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for c in v["cases"].as_array().unwrap() {
+            let out = run(c["op"].as_str().unwrap(), &c["in"]);
+            assert_eq!(out, c["out"], "{} / {}", path.display(), c["name"]);
         }
     }
 }

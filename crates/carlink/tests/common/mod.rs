@@ -237,8 +237,10 @@ struct Fake {
 impl Lookups for Fake {
     fn id_cache(&self, _id: &str) -> Cached {
         match s(&self.l, "id_cache") {
-            "received" => Cached::Received,
-            "results" => Cached::Results,
+            "in_progress" => Cached::InProgress,
+            "accepted" => Cached::Accepted,
+            "final" => Cached::Final,
+            "orphaned" => Cached::Orphaned,
             _ => Cached::No,
         }
     }
@@ -369,6 +371,8 @@ pub fn run(op: &str, x: &Value) -> Value {
             Some(id) => json!({"result": "ok", "type": id.item_type(), "pi_only": id.pi_only()}),
             None => json!({"result": "bad_item_id"}),
         },
+        "login_car" => json!({"car": enc::car_of_login(s(x, "text"))}),
+        "spki_pin" => json!({"pin": enc::parse_spki_pin(s(x, "text")).map(|p| enc::spki_pin_text(&p))}),
         "sched_id" => match enc::sched_id(s(x, "text"), x["zero_ok"].as_bool().unwrap()) {
             Some(n) => json!({"result": "ok", "value": n.to_string(), "above_2_53": n > (1u64 << 53)}),
             None => json!({"result": "bad_sched_id"}),
@@ -462,15 +466,28 @@ pub fn run(op: &str, x: &Value) -> Value {
                 Ok(()) => json!({"result": "ok", "tier": registry::tier(v, &a), "group": registry::group(v, &a).name(),
                                  "wake": registry::wake(v, &a).name(), "pi_only": registry::pi_only(v, &a),
                                  "park_exempt": registry::park_exempt(v, &a), "opening": registry::opening(v, &a),
-                                 "est_ms": registry::est_ms(v, &a)}),
+                                 "est_ms": registry::est_ms(v, &a), "resend": registry::resend(v, &a).name()}),
                 Err(e) => json!({"result": "bad_args", "field": e.field, "why": e.why}),
             }
+        }
+        "cable_check" => {
+            let code = registry::cable_check(s(x, "verb"), x["charging_state"].as_str());
+            json!({"result": code.unwrap_or("ok")})
         }
         // park.json
         "park" => {
             let v = registry::row(s(x, "verb")).unwrap();
             let g = park::gate(v, &obj(&x["args"]), &read_of::<Bcs>(&x["bcs"]), &read_of::<Drive>(&x["drive"]));
             json!({"gate": g.word()})
+        }
+        "heat_stop" => {
+            let h = park::heat_stop(s(x, "how"), &read_of::<Bcs>(&x["bcs"]), &read_of::<Drive>(&x["drive"]));
+            json!({"stop": h.word()})
+        }
+        "fresh" => {
+            let drive =
+                (!x["drive_started_ms"].is_null()).then(|| (u(x, "drive_started_ms"), u(x, "drive_finished_ms")));
+            json!({"result": park::reads_fresh(u(x, "accepted_ms"), u(x, "send_ms"), u(x, "bcs_finished_ms"), drive).word()})
         }
         // cc.json
         "totp" => {
@@ -494,6 +511,7 @@ pub fn run(op: &str, x: &Value) -> Value {
                 Err(e) => json!({"result": "refused", "field": e.field, "why": e.why}),
             },
         },
+        "car_name" => json!({"name": sched::normalise_car_name(s(x, "name"))}),
         "days_active" => {
             json!({"active": sched::days_active(u(x, "days") as u8, u(x, "start") as u16, u(x, "end") as u16,
                                                            u(x, "weekday") as u8, u(x, "minute") as u16)})

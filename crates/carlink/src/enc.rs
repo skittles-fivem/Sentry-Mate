@@ -125,14 +125,14 @@ pub enum ItemId {
     LegacyCharge,
     /// `ld`: legacy scheduled departure.
     LegacyDeparture,
-    /// `bh-<8 hex>`: a battery-heat schedule on the Pi.
-    BatteryHeat([u8; 4]),
+    /// `bh-<id>`: a battery-heat schedule on the Pi (the Pi's own u64 id in decimal; sorts numerically).
+    BatteryHeat(u64),
     /// `wu`: the battery warm-up.
     Warmup,
 }
 
 impl ItemId {
-    /// Reads an item id: `^(ch|pc)-[1-9][0-9]{0,19}$|^(lc|ld|wu)$|^bh-[0-9a-f]{8}$`, the decimal ≤ u64 max.
+    /// Reads an item id: `^(ch|pc|bh)-[1-9][0-9]{0,19}$|^(lc|ld|wu)$`, the decimal ≤ u64 max (never `0`).
     pub fn parse(text: &str) -> Option<ItemId> {
         match text {
             "lc" => return Some(ItemId::LegacyCharge),
@@ -146,11 +146,8 @@ impl ItemId {
         if let Some(d) = text.strip_prefix("pc-") {
             return sched_id(d, false).map(ItemId::Precond);
         }
-        if let Some(h) = text.strip_prefix("bh-")
-            && is_hex_of_len(h, 8)
-        {
-            let b = hex_decode(h)?;
-            return Some(ItemId::BatteryHeat([b[0], b[1], b[2], b[3]]));
+        if let Some(d) = text.strip_prefix("bh-") {
+            return sched_id(d, false).map(ItemId::BatteryHeat);
         }
         None
     }
@@ -179,7 +176,7 @@ impl ItemId {
             ItemId::Precond(n) => format!("pc-{n}"),
             ItemId::LegacyCharge => "lc".into(),
             ItemId::LegacyDeparture => "ld".into(),
-            ItemId::BatteryHeat(b) => format!("bh-{}", hex_lower(&b)),
+            ItemId::BatteryHeat(n) => format!("bh-{n}"),
             ItemId::Warmup => "wu".into(),
         }
     }
@@ -204,4 +201,28 @@ pub fn is_idempotency_key(text: &str) -> bool {
 pub fn is_tz(text: &str) -> bool {
     (1..=64).contains(&text.len())
         && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'/' | b'-'))
+}
+
+/// The car slug in a carlink broker login name (B.1a, B.2): `^carlink-(c[1-9][0-9]{0,9})-[0-9a-f]{8}$`, the 8 hex
+/// characters random and lower case. `None` for any other text.
+pub fn car_of_login(name: &str) -> Option<&str> {
+    let (car, hex) = name.strip_prefix("carlink-")?.rsplit_once('-')?;
+    (is_car_slug(car) && is_hex_of_len(hex, 8)).then_some(car)
+}
+
+/// Reads a TLS pin (B.2, I.2): the SHA-256 of the leaf certificate's DER `SubjectPublicKeyInfo` as 64 hex
+/// characters. `:` and ASCII whitespace are removed and either case is accepted; anything else (another length, a
+/// character that is not hex, base64 text) is refused.
+pub fn parse_spki_pin(text: &str) -> Option<[u8; 32]> {
+    let hex: String =
+        text.chars().filter(|c| *c != ':' && !c.is_ascii_whitespace()).map(|c| c.to_ascii_lowercase()).collect();
+    if !is_hex_of_len(&hex, 64) {
+        return None;
+    }
+    hex_decode(&hex)?.try_into().ok()
+}
+
+/// The stored and sent form of a TLS pin: 64 lowercase hex characters (SM shows it as colon-separated pairs).
+pub fn spki_pin_text(pin: &[u8; 32]) -> String {
+    hex_lower(pin)
 }

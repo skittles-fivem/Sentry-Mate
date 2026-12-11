@@ -104,8 +104,13 @@ impl CodeResult {
 /// Order: locked → `Locked`; else the code is compared with the steps now−1, now, now+1 and the greatest matching
 /// step above `last_step` is accepted; otherwise it is a failure: kept with the failures of the last 15 min, and
 /// the fifth one locks the slot for 15 min from now (that answer is still `Wrong`).
+///
+/// First, the clock-step clamp (B.5 rule 4, I.4): a failure stamped more than its 15-min window after `now_ms` is re-stamped to `now_ms`, and a
+/// lock ending after `now_ms + 900000` is cut to that. `last_step` is never moved back (that would allow a replay):
+/// the slot refuses codes until the clock reaches it again.
 pub fn check(slot: Option<&mut Slot>, code: &str, now_ms: u64) -> CodeResult {
     let Some(slot) = slot else { return CodeResult::Wrong };
+    clamp(slot, now_ms);
     if slot.locked_until_ms.is_some_and(|t| now_ms < t) {
         return CodeResult::Locked;
     }
@@ -131,6 +136,18 @@ pub fn check(slot: Option<&mut Slot>, code: &str, now_ms: u64) -> CodeResult {
         slot.failures.clear();
     }
     CodeResult::Wrong
+}
+
+/// The clamp of [`check`]: stored times more than their window ahead of `now_ms` are brought back.
+pub fn clamp(slot: &mut Slot, now_ms: u64) {
+    for t in &mut slot.failures {
+        if *t > now_ms + FAIL_WINDOW_MS {
+            *t = now_ms;
+        }
+    }
+    if let Some(until) = slot.locked_until_ms.as_mut() {
+        *until = (*until).min(now_ms + LOCK_MS);
+    }
 }
 
 /// What D.2 says to do about `cc` for an envelope that passed the tier check.

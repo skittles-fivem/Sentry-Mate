@@ -3,7 +3,8 @@
 //!
 //! What the function does not do (the caller's part, in this order): persist `last_seq = seq` and the `received`
 //! cache entry in one fsynced write for every outcome that [`Outcome::persists_seq`]; publish the signed result
-//! (only the final for a refusal, `accepted` first otherwise); count the Pi caps only for `Accept`.
+//! (only the final for a refusal, `accepted` first otherwise); count the Pi caps and record the `idem` only for
+//! `Accept` (persisted before `accepted` is published).
 
 use ed25519_dalek::VerifyingKey;
 use serde_json::{Map, Value};
@@ -39,14 +40,20 @@ pub struct Pi<'a> {
     pub car_code_switch: bool,
 }
 
-/// What the id cache holds for an id (D.5).
+/// What the id cache holds for an id (D.5, I.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cached {
+    /// Not in the cache: go on to the seq check.
     No,
-    /// `received`, no final yet (the Pi restarted mid-command).
-    Received,
-    /// Results cached.
-    Results,
+    /// Received in this process, no signed result yet: silent drop (`in_progress`); the first delivery publishes.
+    InProgress,
+    /// This process, `accepted` cached, no final yet: re-publish `accepted`.
+    Accepted,
+    /// A final is cached: re-publish the final.
+    Final,
+    /// Received before this restart with no final (whether or not `accepted` was sent): the D.3 restart answer,
+    /// then cached as the final.
+    Orphaned,
 }
 
 /// The Pi's stateful answers, asked only when their check is reached.
@@ -56,7 +63,8 @@ pub trait Lookups {
     fn car_code(&mut self, slot: &str, code: &str, now_ms: u64) -> CodeResult;
     /// The Pi caps (I.4) would allow this envelope (nothing counted here).
     fn caps_ok(&self, verb: &Verb, args: &Map<String, Value>) -> bool;
-    /// The earlier id with the same `idem` within 10 min, if any.
+    /// The earlier id with the same `idem` whose record still blocks (`earlier_recv_ms + 600000 > now`, Pi receive
+    /// times). Only accepted envelopes record an `idem` (D.5); refusals and I.3 `expired` record nothing.
     fn idem_earlier(&self, idem: &str) -> Option<String>;
     /// The serial executor is running a car command.
     fn executor_busy(&self) -> bool;
@@ -71,7 +79,7 @@ pub enum Outcome {
     Drop(&'static str),
     /// The id is cached: re-publish the latest cached signed result verbatim (D.5).
     Republish,
-    /// The id is `received` with no final: answer the signed final `failed`/`internal`, "Pi restarted during the
+    /// The id was received before a restart with no final: answer the signed final `failed`/`internal`, "Pi restarted during the
     /// command; it may have happened" (D.3). Never run again.
     Restarted,
     /// The only result: a signed final with this status (`refused` or `expired`) and code. No `accepted`.
@@ -111,6 +119,25 @@ pub fn group_allowed(allow: &[Group], g: Group) -> bool {
     }
 }
 
+/// System verbs that pass the master switch (I.3 step 16, I.7): none touches the car or changes trust.
+pub const SWITCH_EXEMPT: [&str; 3] = ["ping", "cancel", "log-sync"];
+
+/// I.3 step 14a, the actor binding: `ping`, `cancel` and `log-sync` need `sys`, and `sys` is refused with every
+/// other verb; `rotate-key` needs a `u-` actor (the acting admin); a `sched-` actor is refused with a system verb,
+/// an S verb, or a tier-2 command (J.10).
+pub fn actor_fits(verb: &Verb, tier: u8, actor: &str) -> bool {
+    if SWITCH_EXEMPT.contains(&verb.name) {
+        return actor == "sys";
+    }
+    if actor == "sys" {
+        return false;
+    }
+    if verb.name == "rotate-key" {
+        return actor.starts_with("u-");
+    }
+    !(actor.starts_with("sched-") && (verb.group == Group::System || verb.s_verb || tier == 2))
+}
+
 /// `cc` read strictly: an object with exactly `slot` (`^cc-[0-9a-f]{8}$`) and `code` (`^[0-9]{6}$`).
 fn read_cc(v: &Value) -> Option<(&str, &str)> {
     let o = v.as_object()?;
@@ -141,8 +168,9 @@ pub fn check_req<L: Lookups>(pi: &Pi, l: &mut L, bytes: &[u8]) -> Outcome {
         return Outcome::Drop("bad_seq");
     };
     match l.id_cache(id) {
-        Cached::Results => return Outcome::Republish,
-        Cached::Received => return Outcome::Restarted,
+        Cached::InProgress => return Outcome::Drop("in_progress"),
+        Cached::Accepted | Cached::Final => return Outcome::Republish,
+        Cached::Orphaned => return Outcome::Restarted,
         Cached::No => {}
     }
     if seq <= pi.last_seq {
@@ -193,6 +221,10 @@ pub fn check_req<L: Lookups>(pi: &Pi, l: &mut L, bytes: &[u8]) -> Outcome {
         Some(t) if (0..=2).contains(&t) && t < i64::from(need) => return Outcome::refuse("tier_too_low"),
         _ => return Outcome::refuse("bad_args"),
     }
+    // step 14a: the actor fits the verb
+    if !actor_fits(verb, need, actor) {
+        return Outcome::refuse("bad_args");
+    }
     let cc = match present(m, "cc") {
         None => None,
         Some(v) => match read_cc(v) {
@@ -204,7 +236,7 @@ pub fn check_req<L: Lookups>(pi: &Pi, l: &mut L, bytes: &[u8]) -> Outcome {
     if rule == CcRule::BadArgs {
         return Outcome::refuse("bad_args");
     }
-    if !pi.control_on {
+    if !pi.control_on && !SWITCH_EXEMPT.contains(&verb.name) {
         return Outcome::refuse("control_off");
     }
     if !group_allowed(pi.allow, registry::group(verb, args)) {
@@ -218,7 +250,7 @@ pub fn check_req<L: Lookups>(pi: &Pi, l: &mut L, bytes: &[u8]) -> Outcome {
         (CcRule::Needed, _) => return Outcome::refuse("car_code_needed"),
         _ => {}
     }
-    if !l.caps_ok(verb, args) {
+    if verb.name != "cancel" && !l.caps_ok(verb, args) {
         return Outcome::refuse("rate_limited");
     }
     if let Some(i) = idem

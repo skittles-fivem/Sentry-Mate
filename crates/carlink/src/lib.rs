@@ -1,5 +1,5 @@
 //! The car-control wire contract between Sentry Mate (SM) and Sentry USB (the Pi in the car), per
-//! `docs/car-control.md` v1 (J.1).
+//! `docs/car-control.md` v1.2 (J.1).
 //!
 //! - [`envelope`]: the signed envelope (D.1): Ed25519 over `"sentrymate-cmd/v1/" ‖ t ‖ 0x00 ‖ payload`, checked
 //!   with `ed25519_dalek::VerifyingKey::verify_strict`; size caps; the order of the drop checks.
@@ -28,4 +28,4 @@ pub mod registry;
 pub mod sched;
 
 /// The contract version these rules implement (`docs/car-control.md`).
-pub const CONTRACT: &str = "v1 2026-12-10";
+pub const CONTRACT: &str = "v1.2 2026-12-11";
