@@ -440,7 +440,10 @@ async fn a_move_is_one_to_one_the_old_server_stops_every_input_and_the_new_one_s
     assert_eq!(account(&t_new, &tesla_id)["rate_limited_until_ms"], wait, "the wait came with the data: {t_new}");
     assert_eq!(account(&t_new, &tesla_id)["polls_today"], 7, "{t_new}");
     assert_eq!(account(&f_new, &teslafi_id)["polls_today"], 5, "{f_new}");
-    assert!(proxied.lock().unwrap().is_empty(), "both waited out the wait: {:?}", proxied.lock().unwrap());
+    // (the new server, set up with a car, may fetch the offline town list by itself: only Tesla and TeslaFi must wait)
+    let api: Vec<String> =
+        proxied.lock().unwrap().iter().filter(|l| !l.contains("download.geonames.org")).cloned().collect();
+    assert!(api.is_empty(), "both waited out the wait: {api:?}");
     let tm_new = new.get("/api/v1/integrations/teslamate").await.json();
     assert_eq!(tm_new["mqtt"], tm["mqtt"], "the same local TeslaMate settings");
 
@@ -568,7 +571,10 @@ async fn a_move_is_one_to_one_the_old_server_stops_every_input_and_the_new_one_s
         !later.iter().any(|e| matches!(e, Ev::Connect(_) | Ev::Subscribe)),
         "the restarted old server connected to the broker: {later:?}"
     );
-    assert!(proxied.lock().unwrap().is_empty());
+    // (only the new server may fetch the town list; that a moved server fetches nothing is the next test's)
+    let api: Vec<String> =
+        proxied.lock().unwrap().iter().filter(|l| !l.contains("download.geonames.org")).cloned().collect();
+    assert!(api.is_empty(), "{api:?}");
     again.abort();
     new_server.abort();
 }
