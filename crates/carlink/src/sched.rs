@@ -221,9 +221,9 @@ pub fn mirror_action(m: &Mirror, n: u64, ver: u64, shared: bool, tz: &str, items
             if n <= m.last_n {
                 return MirrorAction::Drop;
             }
-            if ver > m.last_ver {
-                MirrorAction::Accept
-            } else if ver == m.last_ver && *s_shared == shared && s_tz == tz && s_items.as_slice() == items {
+            if ver > m.last_ver
+                || (ver == m.last_ver && *s_shared == shared && s_tz == tz && s_items.as_slice() == items)
+            {
                 MirrorAction::Accept
             } else {
                 MirrorAction::Conflict
