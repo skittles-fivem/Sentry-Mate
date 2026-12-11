@@ -155,7 +155,7 @@ pub fn mul_mod_l(a: &[u64; 5], b: &[u8]) -> [u64; 5] {
 
 pub fn to_bytes32(x: &[u64; 5]) -> [u8; 32] {
     let mut o = [0u8; 32];
-    for (chunk, limb) in o.chunks_exact_mut(8).zip(x) {
+    for (chunk, limb) in o.as_chunks_mut::<8>().0.iter_mut().zip(x) {
         chunk.copy_from_slice(&limb.to_le_bytes());
     }
     o
@@ -163,8 +163,8 @@ pub fn to_bytes32(x: &[u64; 5]) -> [u8; 32] {
 
 pub fn from_bytes32(b: &[u8; 32]) -> [u64; 5] {
     let mut r = [0u64; 5];
-    for (limb, chunk) in r.iter_mut().zip(b.chunks_exact(8)) {
-        *limb = u64::from_le_bytes(chunk.try_into().unwrap());
+    for (limb, chunk) in r.iter_mut().zip(b.as_chunks::<8>().0) {
+        *limb = u64::from_le_bytes(*chunk);
     }
     r
 }

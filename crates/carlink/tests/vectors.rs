@@ -2187,7 +2187,7 @@ fn sched_file() -> File {
     f.case(
         "a float lat",
         "sched_message",
-        json!({"payload": text(&sched_payload(&[("items", json!(it))])).replace("37774899.0", "37774899.0")}),
+        json!({"payload": text(&sched_payload(&[("items", json!(it))]))}),
         json!({"result": "refused", "why": "bad_number"}),
     );
     let heat = |n: u32| json!({"id": format!("bh-{n:08x}"), "type": "battery_heat", "ver": 1, "origin": "pi", "at_ms": 1, "days": 1, "start": 0, "end": 1, "how": "battery", "enabled": true});
