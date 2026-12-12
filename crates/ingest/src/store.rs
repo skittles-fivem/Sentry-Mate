@@ -728,13 +728,16 @@ impl Inner {
                 let _ = std::fs::remove_file(&pf.tmp);
                 return Err(e);
             }
-            std::fs::rename(&pf.tmp, &pf.file)?;
-            if let Some(d) = pf.file.parent() {
-                sync_dir(d);
-            }
+            vault::disk::rename(&pf.tmp, &pf.file)?;
             self.forget_pack(&pf);
             self.stop_at(PackStop::Renamed)?;
         }
+        // the pack's name on the disk before the files it stands for go (also one a pass before put there and did not
+        // get to sync): an error keeps them
+        if let Some(d) = pf.file.parent() {
+            vault::disk::sync_dir(d)?;
+        }
+        vault::disk::sync_dir(&car_dir)?;
         for (name, sealed_len) in &loose {
             self.stop_at(PackStop::Removed(report.files))?;
             remove_if_there(&car_dir.join(name))?;
@@ -876,7 +879,7 @@ impl Inner {
             Some(n) => n,
             None if !car_dir.exists() => {
                 if starting {
-                    std::fs::create_dir_all(car_dir)?;
+                    vault::disk::make_dirs(car_dir)?;
                     self.save_logs(key, 0)?;
                 }
                 0
@@ -1136,7 +1139,15 @@ impl Inner {
                 let _ = d.sync_all();
             }
         }
-        std::fs::rename(tmp, &p.file)?;
+        // the car's first file: its folder's own entry is on the disk before the upload is said to be complete (an error
+        // leaves the part whole, sealed by the next chunk)
+        if !replacing && self.logs_of(&p.key, &p.car_dir, false)? == 0 {
+            vault::disk::sync_dir(&self.dir)?;
+            if let Some(data) = self.dir.parent() {
+                vault::disk::sync_dir(data)?;
+            }
+        }
+        vault::disk::rename(tmp, &p.file)?;
         discard(None);
         if let Ok(d) = std::fs::File::open(&p.car_dir) {
             let _ = d.sync_all();

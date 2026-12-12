@@ -160,7 +160,7 @@ impl Journal {
     pub(crate) fn create(ctx: &Ctx, path: &Path, generation: u64) -> Result<Journal> {
         let label = ctx.label(path);
         let dir = path.parent().ok_or_else(|| Error::invalid("a journal needs a folder"))?;
-        std::fs::create_dir_all(dir)?;
+        vault::disk::make_dirs_for_write(dir)?;
         let tmp = with_suffix(path, ".new");
         remove_if_exists(&tmp)?;
         // made here, owner-only like every other db file (the vault would make it with the default mode)
@@ -169,7 +169,7 @@ impl Journal {
         let mut head = header(Kind::Journal);
         head.extend_from_slice(&generation.to_be_bytes());
         rec.append(&frame(&head))?;
-        std::fs::rename(&tmp, path)?;
+        vault::disk::rename(&tmp, path)?;
         sync_dir(dir);
         Ok(Journal { rec, bytes: 0, entries: 0 })
     }

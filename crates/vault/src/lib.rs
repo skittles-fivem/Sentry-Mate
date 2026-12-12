@@ -18,6 +18,7 @@
 //! while it runs (the key is in memory then). Losing both the key file and the recovery key loses the data, by design.
 
 pub mod chunks;
+pub mod disk;
 pub mod records;
 pub mod stream;
 

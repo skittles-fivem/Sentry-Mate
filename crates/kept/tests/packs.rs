@@ -468,3 +468,25 @@ fn with_the_upload_and_a_pack_that_is_not_it_the_upload_wins_and_the_pack_is_mad
     assert_eq!(g.files(), ["backup"]);
     assert!(g.read().unwrap() == text);
 }
+
+/// A pack a stopped call wrote whole (maybe stopped just before its sync): on the disk, its name too, before the
+/// upload goes; a sync that fails keeps the upload.
+#[test]
+fn an_upload_goes_only_once_its_pack_is_on_the_disk() {
+    use vault::disk::{Op, watch};
+    for stop in [Stop::TempWritten, Stop::Renamed] {
+        let f = folder();
+        f.upload(&dump(1));
+        assert!(matches!(f.pack_stopping(stop), Err(Error::TestStop)));
+        let w = watch(f.upload.parent().unwrap());
+        w.stop_at(|op| matches!(op, Op::Sync(_)).then(|| std::io::Error::other("no space left on device")));
+        assert!(matches!(f.pack_small(), Err(Error::Io(_))), "{stop:?}");
+        assert!(f.upload.exists(), "{stop:?}");
+        w.stop_at(|op| matches!(op, Op::SyncDir(_)).then(|| std::io::Error::other("no space left on device")));
+        assert!(matches!(f.pack_small(), Err(Error::Io(_))), "{stop:?}");
+        assert!(f.upload.exists(), "{stop:?}");
+        w.end();
+        assert!(matches!(f.pack_small().unwrap(), Outcome::Packed { .. }), "{stop:?}");
+        assert!(!f.upload.exists(), "{stop:?}");
+    }
+}

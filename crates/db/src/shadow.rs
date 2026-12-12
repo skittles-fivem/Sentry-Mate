@@ -15,10 +15,21 @@
 //!   shadow's copy of the car's folder is made the same way. A sealed note (`db/adopt`) is written once the copy is
 //!   complete, under the lock, just before the first rename, and removed after the second, so a crash between them
 //!   is finished on the next open ([`finish_adopt`]): either the old folder or the new one is in place, never
-//!   neither nor half of one.
+//!   neither nor half of one. An error between them is undone at once (`Swap`), and a note that outlives its switch
+//!   never replaces a folder in use: the car may have been written since. A note an older server left is of a copy
+//!   it never synced: the car's old folder is kept or put back (`settle`), or the new one where that server deleted
+//!   the old one, and the engine makes the car again.
+//! - **A power cut** ([`vault::disk`]): what is copied is on the disk, folders and all, before anything stands on it:
+//!   each file as it is copied (so the passes the car is in use for sync their own, the one under its lock only what
+//!   it copies), a new shadow's before [`Db::shadow`] returns, everything before the note. A sync that fails stops
+//!   the switch before its note, the history in use as it was. The old folder is deleted only once the new one is in
+//!   place on the disk.
+//! - **Its removal** ([`Db::remove_shadow`]): renamed into the db's trash first, which every open empties, so a shadow
+//!   is there whole or not at all. A disk too full for that (the shadow may be what filled it) has its fleet's files
+//!   deleted first, then the rest, in place: a shadow without them is none ([`shadow_there`]).
 
 use crate::error::{Error, Result};
-use crate::file::{Ctx, Kind, check_header, header, remove_if_exists, sync_dir};
+use crate::file::{Ctx, Kind, check_header, header, remove_if_exists};
 use crate::fleet::FleetOp;
 use crate::plain::Stamp;
 use crate::{Crash, Db, Options, Tally, lock};
@@ -26,11 +37,15 @@ use model::{CarId, Stream};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use vault::disk;
 
 /// Unlocked passes over the car's folder after the first, at most, before the one under its lock.
 const MORE_PASSES: usize = 3;
 /// What a pass may copy and still be the last unlocked one: the pass under the lock copies about as much again.
 const SETTLED_COPY_BYTES: u64 = 8 << 20;
+/// And how many files: each is synced on its own, so under the lock it is their number that counts, not their size
+/// (a hard disk syncs some tens a second).
+pub const SETTLED_COPY_FILES: usize = 32;
 
 /// How a shadow's copy of a car went ([`Db::shadow_report`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -67,6 +82,10 @@ struct Note {
     car: CarId,
     /// The shadow's folder, under the data folder.
     from: String,
+    /// What the shadow holds was on the disk before this was written: not so of a note an older server wrote (which
+    /// reads this one as its own, leaving this out).
+    #[serde(default)]
+    synced: bool,
 }
 
 /// The files of the fleet, the places and the settings (each a snapshot and a journal).
@@ -92,6 +111,17 @@ fn not_found(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::NotFound
 }
 
+/// A copy that could not be put on the disk, said so (nothing was switched).
+fn not_on_disk(e: Error) -> Error {
+    match e {
+        Error::Io(e) => Error::Io(std::io::Error::new(
+            e.kind(),
+            format!("the car's new history could not be written to the disk, so the car keeps the one it has: {e}"),
+        )),
+        e => e,
+    }
+}
+
 /// The copy of a car's folder (or of some of it) into a shadow, made in two passes so the car's lock is held only
 /// for the second: the first copies every file while the car is in use and notes what each was when copied (its
 /// inode, size and modification time: a journal grows in place, every other file is replaced whole by a rename);
@@ -107,6 +137,8 @@ struct Mirror {
     /// The sources found by the last pass.
     seen: HashSet<PathBuf>,
     bytes: u64,
+    /// The files copied in all.
+    copies: usize,
 }
 
 impl Mirror {
@@ -128,7 +160,7 @@ impl Mirror {
             Err(e) if !settled && not_found(&e) => return Ok(()),
             Err(e) => return Err(e.into()),
         };
-        std::fs::create_dir_all(to)?;
+        disk::make_dirs(to)?;
         self.dirs.insert(from.to_path_buf(), to.to_path_buf());
         self.seen.insert(from.to_path_buf());
         let mut wrote = false;
@@ -138,7 +170,10 @@ impl Mirror {
                 Err(e) if !settled && not_found(&e) => continue,
                 Err(e) => return Err(e.into()),
             };
-            let ty = e.file_type()?;
+            let ty = match e.file_type() {
+                Err(e) if !settled && not_found(&e) => continue,
+                r => r?,
+            };
             let (src, dst) = (e.path(), to.join(e.file_name()));
             if ty.is_dir() {
                 if !skip(&src) {
@@ -155,7 +190,7 @@ impl Mirror {
                 continue;
             }
             ctx.copy_pause();
-            let n = match std::fs::copy(&src, &dst) {
+            let n = match disk::copy(&src, &dst) {
                 Ok(n) => n,
                 Err(e) if !settled && not_found(&e) => {
                     self.seen.remove(&src);
@@ -164,6 +199,7 @@ impl Mirror {
                 Err(e) => return Err(e.into()),
             };
             self.bytes += n;
+            self.copies += 1;
             copied(self.bytes);
             wrote = true;
             let kept =
@@ -171,9 +207,52 @@ impl Mirror {
             self.files.insert(src, (dst, kept.then_some(before)));
         }
         if wrote {
-            sync_dir(to);
+            disk::sync_dir(to)?;
         }
         Ok(())
+    }
+
+    /// Whether what was copied since `before` (the bytes and the files copied then) is little enough for the next
+    /// pass to be the one under the car's lock.
+    fn settled_since(&self, before: (u64, usize)) -> bool {
+        self.bytes - before.0 <= SETTLED_COPY_BYTES && self.copies - before.1 <= SETTLED_COPY_FILES
+    }
+
+    fn so_far(&self) -> (u64, usize) {
+        (self.bytes, self.copies)
+    }
+
+    /// Whether more than a little of `from` (a folder of the car's) is new or changed since the last pass, from its
+    /// files' stamps alone: `left` is what may still be found (bytes, files), taken from as it is.
+    fn more_than(&self, from: &Path, left: &mut (u64, usize)) -> Result<bool> {
+        let entries = match std::fs::read_dir(from) {
+            Ok(r) => r,
+            Err(e) if not_found(&e) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        for e in entries {
+            let e = e?;
+            let (ty, src) = (e.file_type()?, e.path());
+            if ty.is_dir() {
+                if self.more_than(&src, left)? {
+                    return Ok(true);
+                }
+                continue;
+            }
+            if !ty.is_file() || e.file_name().to_string_lossy().ends_with(".tmp") {
+                continue;
+            }
+            let Some(now) = crate::plain::stamp(&src)? else { continue };
+            if self.files.get(&src).is_some_and(|(_, s)| *s == Some(now)) {
+                continue;
+            }
+            let len = e.metadata()?.len();
+            if left.1 == 0 || left.0 < len {
+                return Ok(true);
+            }
+            *left = (left.0 - len, left.1 - 1);
+        }
+        Ok(false)
     }
 
     /// Starts a pass: what it finds is all there is.
@@ -202,7 +281,7 @@ impl Mirror {
             }
         }
         for d in touched.iter().filter(|d| d.exists()) {
-            sync_dir(d);
+            disk::sync_dir(d)?;
         }
         Ok(())
     }
@@ -211,22 +290,38 @@ impl Mirror {
     /// `real` into the shadow's `new`, then (`settled`) what is no longer there removed.
     fn streams(&mut self, ctx: &Ctx, real: &Path, new: &Path, settled: bool, copied: &dyn Fn(u64)) -> Result<()> {
         self.begin();
-        for (part, keep) in [("seg", &(|p: &Path| !smo_series(p)) as &dyn Fn(&Path) -> bool), ("aside", &|_| true)] {
-            let entries = match std::fs::read_dir(real.join(part)) {
-                Ok(r) => r,
-                Err(e) if not_found(&e) => continue,
-                Err(e) => return Err(e.into()),
-            };
-            for e in entries {
-                let p = e?.path();
-                if p.is_dir() && keep(&p) {
-                    let to = new.join(part).join(p.file_name().unwrap_or_default());
-                    self.pass(ctx, &p, &to, &|_| false, settled, copied)?;
-                }
-            }
+        for (part, p) in stream_folders(real)? {
+            let to = new.join(part).join(p.file_name().unwrap_or_default());
+            self.pass(ctx, &p, &to, &|_| false, settled, copied)?;
         }
         if settled { self.prune() } else { Ok(()) }
     }
+}
+
+/// The folders of a car's folder `real` a switch takes along (each with the part it is in): the series the shadow does
+/// not make and the files put aside.
+fn stream_folders(real: &Path) -> Result<Vec<(&'static str, PathBuf)>> {
+    let mut out = Vec::new();
+    for part in ["seg", "aside"] {
+        let entries = match std::fs::read_dir(real.join(part)) {
+            Ok(r) => r,
+            Err(e) if not_found(&e) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        for e in entries {
+            let p = e?.path();
+            if p.is_dir() && !(part == "seg" && smo_series(&p)) {
+                out.push((part, p));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether there is a shadow at `dir` to open: one whose fleet's files are gone is being removed
+/// ([`Db::remove_shadow`]: they go first, on a disk too full for a rename).
+fn shadow_there(dir: &Path) -> bool {
+    ["fleet.snap", "fleet.log"].iter().any(|f| dir.join("db").join(f).exists())
 }
 
 /// Whether a series folder (`seg/<series>.<stream>`) holds SMO's points.
@@ -247,27 +342,206 @@ fn read_note(ctx: &Ctx, db_dir: &Path) -> Result<Option<Note>> {
     serde_json::from_slice(body).map(Some).map_err(|e| Error::Damaged { file: label, why: e.to_string() })
 }
 
-/// Finishes a switch a crash cut off between its renames (from [`Db::open`], before anything reads a car): the
-/// shadow's folder is put in place when it is still there; the note goes.
-pub(crate) fn finish_adopt(ctx: &Ctx, db_dir: &Path) -> Result<()> {
-    let Some(n) = read_note(ctx, db_dir)? else { return Ok(()) };
-    let from = ctx.data.join(&n.from).join("db").join("cars").join(n.car.to_string());
-    let to = db_dir.join("cars").join(n.car.to_string());
-    if from.exists() {
-        if to.exists() {
-            let old = db_dir.join("trash").join(format!("{}-replaced", n.car));
-            std::fs::create_dir_all(db_dir.join("trash"))?;
-            if old.exists() {
-                std::fs::remove_dir_all(&old)?;
-            }
-            std::fs::rename(&to, &old)?;
-        }
-        std::fs::rename(&from, &to)?;
-        sync_dir(&db_dir.join("cars"));
+/// Finishes or undoes a switch a crash cut off (from [`Db::open`], before anything reads a car): the car's folder is
+/// put in its place ([`settle`]), then the note goes. The inner error: not all of that is on the disk, so what waits
+/// in the trash must stay there, and the note too, for the next open (or [`Db::finish_pending_adopt`]): never an error
+/// of the open itself, whatever the disk refuses (a full one the renames). A car whose folder could not be put in its
+/// place is neither read nor written until it is ([`Ctx::check_there`]).
+pub(crate) fn finish_adopt(ctx: &Ctx, db_dir: &Path) -> Result<std::io::Result<()>> {
+    let Some(n) = read_note(ctx, db_dir)? else {
+        ctx.set_away(None);
+        return Ok(Ok(()));
+    };
+    let settled = settle(ctx, db_dir, &n);
+    ctx.set_away(settled.is_err().then_some(n.car));
+    if let Err(e) = &settled {
+        tracing::warn!("car {}'s folder could not be put back in its place after a switch was cut off: {e}", n.car);
     }
-    remove_if_exists(&note_file(db_dir))?;
-    sync_dir(db_dir);
+    // (the caller empties the trash after this: the folder is in its place on the disk first, also when the rename was
+    // done before, its sync maybe not)
+    let done = settled.and_then(|()| keep_late(ctx, db_dir, n.car)).and_then(|()| disk::sync_dir(&db_dir.join("cars")));
+    Ok(done.and_then(|()| drop_note(db_dir)))
+}
+
+/// Puts the one right folder of the car of the note `n` in its place. An error: which one is there is not settled.
+///
+/// - With the folder in use still in its place, the switch did nothing yet: it stays, whatever the shadow has. (The
+///   note may have outlived its switch, when it could not be removed, and the car been written since: the shadow may
+///   be older, or a later one, half made.)
+/// - With it moved out, the new one is put in, or, that failing, the old one back.
+/// - A note with no [`Note::synced`] says nothing of the new folder: its server never synced the copies, so a power cut
+///   may have emptied any file of it. The old folder is the one known to be good: it is kept, or put back, also over
+///   the new one (moved back to the shadow, so the run reads as one that never touched the car).
+/// - A folder with no file from before the note was made after the old one was moved out (the second rename failed and
+///   the server wrote on). An older server's next try deleted the old folder and put that one in the trash instead:
+///   then the new folder has the car's only whole history, and is kept, or put in place.
+///
+/// What was stored after the note in a folder that does not stay waits at [`late`], to be kept with the car.
+fn settle(ctx: &Ctx, db_dir: &Path, n: &Note) -> std::io::Result<()> {
+    let shadow_cars = ctx.data.join(&n.from).join("db").join("cars");
+    let (new, real) = (shadow_cars.join(n.car.to_string()), db_dir.join("cars").join(n.car.to_string()));
+    let old = replaced(db_dir, n.car);
+    let noted = std::fs::metadata(note_file(db_dir))?.modified()?;
+    let from_before = |dir: &Path| any_file(dir, &|m| Ok(m.modified()? < noted));
+    let old_whole = old.exists() && from_before(&old)?;
+    let new_in = || {
+        disk::rename(&new, &real)?;
+        if old.exists() && !old_whole { to_late(db_dir, n.car, &old) } else { Ok(()) }
+    };
+    if !real.exists() {
+        if !new.exists() {
+            return if old.exists() { disk::rename(&old, &real) } else { Ok(()) };
+        }
+        if !old_whole {
+            return new_in();
+        }
+        // (the old one written since the note: the switch was undone, and that did not get to the disk)
+        if !n.synced || any_file(&old, &|m| Ok(m.modified()? > noted))? {
+            return disk::rename(&old, &real);
+        }
+        return new_in().or_else(|_| disk::rename(&old, &real));
+    }
+    if n.synced || !shadow_cars.is_dir() {
+        // (the shadow gone with the note there: the note came back, of a switch done long before)
+        return Ok(());
+    }
+    if !new.exists() {
+        if !old_whole {
+            return if old.exists() { to_late(db_dir, n.car, &old) } else { Ok(()) };
+        }
+        newer_to_late(&real, &late(db_dir, n.car), noted)?;
+        disk::rename(&real, &new)?;
+        return disk::rename(&old, &real);
+    }
+    // (the one in the trash, if any, is of a switch before, its removal undone by the power cut)
+    if from_before(&real)? {
+        return Ok(());
+    }
+    to_late(db_dir, n.car, &real)?;
+    if old_whole { disk::rename(&old, &real) } else { new_in() }
+}
+
+/// Where what a car stored after its switch was cut off waits for the car's folder to be back in its place.
+fn late(db_dir: &Path, car: CarId) -> PathBuf {
+    db_dir.join("trash").join(format!("{car}-late"))
+}
+
+/// Puts `from` at [`late`], in a folder of its own there when something waits there already.
+fn to_late(db_dir: &Path, car: CarId, from: &Path) -> std::io::Result<()> {
+    let late = late(db_dir, car);
+    let to = if late.exists() {
+        (1..).map(|i| late.join(format!("more-{i}"))).find(|p| !p.exists()).unwrap_or_default()
+    } else {
+        late
+    };
+    disk::make_dirs(&db_dir.join("trash"))?;
+    disk::rename(from, &to)
+}
+
+/// Moves the files under `dir` written after `noted` to the same places under `to` (not SMO's series: those are made
+/// again from the logs). Cut off, the rest is moved the next time.
+fn newer_to_late(dir: &Path, to: &Path, noted: std::time::SystemTime) -> std::io::Result<()> {
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let (m, from, to) = (e.metadata()?, e.path(), to.join(e.file_name()));
+        if m.is_dir() && !smo_series(&from) {
+            newer_to_late(&from, &to, noted)?;
+        } else if m.is_file() && m.modified()? > noted {
+            to.parent().map_or(Ok(()), disk::make_dirs)?;
+            disk::rename(&from, &to)?;
+        }
+    }
     Ok(())
+}
+
+/// What waits at [`late`] kept with the car's files put aside, not merged: its files open only under their own names.
+fn keep_late(ctx: &Ctx, db_dir: &Path, car: CarId) -> std::io::Result<()> {
+    let late = late(db_dir, car);
+    if !late.exists() {
+        return Ok(());
+    }
+    let noted = std::fs::metadata(note_file(db_dir))?.modified()?;
+    let ms = noted.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let aside = db_dir.join("cars").join(car.to_string()).join("aside");
+    let to = aside.join(format!("{ms}-after-a-switch"));
+    disk::make_dirs(&aside)?;
+    disk::sync_dirs(&late)?;
+    disk::rename(&late, &to)?;
+    tracing::warn!("what car {car} stored after its switch was cut off is kept in {}", ctx.label(&to));
+    disk::sync_dir(&aside)
+}
+
+/// Whether `is` any file under `dir`.
+fn any_file(dir: &Path, is: &dyn Fn(&std::fs::Metadata) -> std::io::Result<bool>) -> std::io::Result<bool> {
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let m = e.metadata()?;
+        if (m.is_dir() && any_file(&e.path(), is)?) || (m.is_file() && is(&m)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The note removed, and that on the disk.
+fn drop_note(db_dir: &Path) -> std::io::Result<()> {
+    disk::remove_file(&note_file(db_dir))?;
+    disk::sync_dir(db_dir)
+}
+
+/// The car was removed: no switch of it is owed any more.
+pub(crate) fn forget_switch(ctx: &Ctx, db_dir: &Path, car: CarId) {
+    if let Ok(Some(n)) = read_note(ctx, db_dir)
+        && n.car == car
+    {
+        if let Err(e) = drop_note(db_dir) {
+            tracing::warn!("the note of the removed car {car}'s switch stays: {e}");
+        }
+        ctx.set_away(None);
+    }
+}
+
+/// A switch from before its note until its new folder is in place, the car's lock held: dropped before that (an error,
+/// or a panic), it puts back what was moved and takes the note away, so the car goes on with the history it has and
+/// nothing is left that would swap it later. Where the disk refuses that too, the note stays with the folder in use in
+/// its place ([`settle`] keeps it), or with neither there, and then the car waits ([`Ctx::check_there`]).
+struct Swap<'a> {
+    ctx: &'a Ctx,
+    db_dir: &'a Path,
+    car: CarId,
+    real: &'a Path,
+    new: &'a Path,
+    old: &'a Path,
+    /// Nothing to put back: the new folder is in place, or a test's crash leaves all as it is.
+    left: bool,
+}
+
+impl Drop for Swap<'_> {
+    fn drop(&mut self) {
+        if self.left {
+            return;
+        }
+        if !self.real.exists()
+            && self.old.exists()
+            && let Err(e) = disk::rename(self.old, self.real)
+        {
+            tracing::error!("car {}'s folder could not be put back after its switch failed: {e}", self.car);
+            self.ctx.set_away(Some(self.car));
+            return;
+        }
+        let undone = || {
+            disk::sync_dir(&self.db_dir.join("cars"))?;
+            drop_note(self.db_dir)
+        };
+        if let Err(e) = undone() {
+            tracing::warn!("car {}'s switch failed and its note could not be taken away: {e}", self.car);
+        }
+    }
+}
+
+/// Where a switch puts the car's old folder until the new one is in place.
+fn replaced(db_dir: &Path, car: CarId) -> PathBuf {
+    db_dir.join("trash").join(format!("{car}-replaced"))
 }
 
 impl Db {
@@ -305,14 +579,25 @@ impl Db {
     /// lock, what changed since the last pass: the car's data waits for the copy only that long.
     pub fn shadow_report(&self, name: &str, car: CarId) -> Result<(Db, ShadowReport)> {
         let dir = self.shadow_dir(name)?;
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir)?;
+        if read_note(&self.inner.ctx, &self.inner.dir)?.is_some() {
+            return Err(Error::invalid("a switch is under way"));
         }
+        self.discard_shadow(name, &dir)?;
         if self.car(car)?.is_none() {
             return Err(Error::NoSuchCar(car));
         }
+        // (the note of a switch before is gone on the disk too before there is a copy, half made, that it would put
+        // in the car's place if it came back: an older server does that whatever is there)
+        disk::sync_dir(&self.inner.dir).map_err(|e| not_on_disk(e.into()))?;
+        let report = self.copy_to_shadow(&dir, car).map_err(not_on_disk)?;
+        let db = Db::open(&dir, self.inner.ctx.vault.clone(), self.shadow_options())?;
+        Ok((db, report))
+    }
+
+    /// The copy of [`Db::shadow_report`], all of it on the disk as this returns.
+    fn copy_to_shadow(&self, dir: &Path, car: CarId) -> Result<ShadowReport> {
         let to = dir.join("db");
-        std::fs::create_dir_all(to.join("cars"))?;
+        disk::make_dirs(&to.join("cars"))?;
         let mut bytes = 0;
         // each shared table under its own lock, so no journal is copied half-written
         let copy = |part: &str| -> Result<u64> {
@@ -320,7 +605,7 @@ impl Db {
             for suffix in ["snap", "log"] {
                 let f = self.inner.dir.join(format!("{part}.{suffix}"));
                 if f.exists() {
-                    n += std::fs::copy(&f, to.join(format!("{part}.{suffix}")))?;
+                    n += disk::copy(&f, &to.join(format!("{part}.{suffix}")))?;
                 }
             }
             Ok(n)
@@ -342,11 +627,11 @@ impl Db {
         m.pass(&self.inner.ctx, &src, &dst, &smo_series, false, &|_| {})?;
         // (again while what changed meanwhile is more than a little: the pass under the lock takes only the rest)
         for _ in 0..MORE_PASSES {
-            let before = m.bytes;
+            let before = m.so_far();
             m.begin();
             m.pass(&self.inner.ctx, &src, &dst, &smo_series, false, &|_| {})?;
             passes += 1;
-            if m.bytes - before <= SETTLED_COPY_BYTES {
+            if m.settled_since(before) {
                 break;
             }
         }
@@ -363,15 +648,20 @@ impl Db {
         }
         let locked_ms = u64::try_from(locked.elapsed().as_millis()).unwrap_or(u64::MAX);
         bytes += m.bytes;
-        sync_dir(&to);
-        let db = Db::open(&dir, self.inner.ctx.vault.clone(), self.shadow_options())?;
-        Ok((db, ShadowReport { bytes, passes, locked_ms, locked_bytes: m.bytes - before }))
+        disk::sync_dir(&to)?;
+        Ok(ShadowReport { bytes, passes, locked_ms, locked_bytes: m.bytes - before })
+    }
+
+    /// This db's folders on the disk (its files are as they are written, but an error of a folder's sync is not told
+    /// then): for a shadow, before anything stands on what it holds.
+    pub fn sync_folders(&self) -> Result<()> {
+        disk::sync_dirs(&self.inner.dir).map_err(|e| not_on_disk(e.into()))
     }
 
     /// The shadow in `<data>/<name>`, when there is one (a full rebuild carried on after a restart).
     pub fn open_shadow(&self, name: &str) -> Result<Option<Db>> {
         let dir = self.shadow_dir(name)?;
-        if !dir.join("db").exists() {
+        if !shadow_there(&dir) {
             return Ok(None);
         }
         Db::open(&dir, self.inner.ctx.vault.clone(), self.shadow_options()).map(Some)
@@ -380,23 +670,59 @@ impl Db {
     /// Whether the shadow in `<data>/<name>` still has `car`'s folder (`None`: no shadow there), from the folders
     /// alone, without opening it.
     pub fn shadow_car_folder(&self, name: &str, car: CarId) -> Result<Option<bool>> {
-        let dir = self.shadow_dir(name)?.join("db");
-        if !dir.exists() {
+        let dir = self.shadow_dir(name)?;
+        if !shadow_there(&dir) {
             return Ok(None);
         }
-        Ok(Some(dir.join("cars").join(car.to_string()).exists()))
+        Ok(Some(dir.join("db").join("cars").join(car.to_string()).exists()))
     }
 
-    /// Removes the shadow in `<data>/<name>` (none there is fine). A switch under way keeps it until it is done.
+    /// Takes whatever is at a shadow's place away: renamed into the trash, that on the disk, then deleted. Cut off
+    /// anywhere, it is there whole or not at all (what is left in the trash goes here the next time, or at the next
+    /// open, an older server's too). On a disk with no room for the trash's folder or the rename it is deleted in
+    /// place, its fleet's files first: without them it is none, so cut off there it is not there either.
+    fn discard_shadow(&self, name: &str, dir: &Path) -> Result<()> {
+        let trash = self.inner.dir.join("trash");
+        let gone = trash.join(format!("shadow{name}"));
+        if gone.exists() {
+            // (its rename may not be on the disk yet)
+            disk::sync_dir(self.data_dir())?;
+            disk::remove_tree(&gone)?;
+        }
+        if dir.exists() {
+            let moved = disk::make_dirs(&trash).and_then(|()| disk::rename(dir, &gone));
+            match moved {
+                Ok(()) => {
+                    disk::sync_dir(&trash)?;
+                    disk::sync_dir(self.data_dir())?;
+                }
+                Err(e) if disk::is_full(&e) => {
+                    tracing::warn!("the disk is full: the copy {name} is deleted in place ({e})");
+                    let db = dir.join("db");
+                    for f in ["fleet.snap", "fleet.log"] {
+                        disk::remove_file(&db.join(f))?;
+                    }
+                    if let Err(e) = disk::sync_dir(&db) {
+                        // (room has to be made first: without it nothing can be written any more)
+                        tracing::warn!("the copy {name}'s folder could not be synced as it goes: {e}");
+                    }
+                    disk::remove_tree(dir)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+            disk::remove_tree(&gone)?;
+        }
+        Ok(())
+    }
+
+    /// Removes the shadow in `<data>/<name>` (none there is fine), never leaving a part of it there
+    /// ([`Db::discard_shadow`]). A switch under way keeps it until it is done.
     pub fn remove_shadow(&self, name: &str) -> Result<()> {
         let dir = self.shadow_dir(name)?;
         if read_note(&self.inner.ctx, &self.inner.dir)?.is_some_and(|n| n.from == name) {
             return Err(Error::invalid("a switch from this shadow is under way"));
         }
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir)?;
-        }
-        Ok(())
+        self.discard_shadow(name, &dir)
     }
 
     /// Bytes a shadow's folder takes on disk (0 when there is none).
@@ -451,19 +777,56 @@ impl Db {
             let mut sdata = shadow_slot.lock();
             sdata.unload();
             let new_seg = new.join("seg");
-            std::fs::create_dir_all(&new_seg)?;
+            disk::make_dirs(&new_seg)?;
             for e in std::fs::read_dir(&new_seg)? {
                 let p = e?.path();
                 if p.is_dir() && !smo_series(&p) {
-                    std::fs::remove_dir_all(&p)?;
+                    disk::remove_tree(&p)?;
                 }
             }
         }
         // (the files put aside, a repair after the shadow was copied: never lost with the folder that is swapped out)
         let mut m = Mirror::default();
         let copied = |b: u64| progress(AdoptProgress::Copied(b));
-        m.streams(ctx, &real, &new, false, &copied)?;
+        m.streams(ctx, &real, &new, false, &copied).map_err(not_on_disk)?;
         Ok(AdoptPrep { mirror: m, from_rel })
+    }
+
+    /// The copy of [`Db::adopt_prepare`] brought up to date, the car still in use: what changed in its folder since,
+    /// copied again until a pass finds no more than a little (a few passes at most). Asked as late as can be before
+    /// the car's lock is taken for [`Db::adopt_finish`], which then has little to copy under it.
+    pub fn adopt_again(
+        &self,
+        car: CarId,
+        shadow: &Db,
+        prep: &mut AdoptPrep,
+        progress: &dyn Fn(AdoptProgress),
+    ) -> Result<()> {
+        let (real, new) = (self.car_dir(car), shadow.car_dir(car));
+        let copied = |b: u64| progress(AdoptProgress::Copied(b));
+        for _ in 0..=MORE_PASSES {
+            let before = prep.mirror.so_far();
+            prep.mirror.streams(&self.inner.ctx, &real, &new, false, &copied).map_err(not_on_disk)?;
+            if prep.mirror.settled_since(before) {
+                break;
+            }
+            // (files written a moment ago are copied, but not yet known to stay as they are ([`SETTLED_NS`]): with no
+            // wait here a fast disk gets through every pass within that moment, and copies them all under the lock)
+            std::thread::sleep(std::time::Duration::from_nanos(u64::try_from(SETTLED_NS).unwrap_or(0)));
+        }
+        Ok(())
+    }
+
+    /// Whether [`Db::adopt_finish`] would have more than a little to copy now (more than [`SETTLED_COPY_FILES`]
+    /// files, or 8 MB), from the files' stamps alone: the car's lock is better let go and [`Db::adopt_again`] asked.
+    pub fn adopt_much_left(&self, car: CarId, prep: &AdoptPrep) -> Result<bool> {
+        let mut left = (SETTLED_COPY_BYTES, SETTLED_COPY_FILES);
+        for (_, p) in stream_folders(&self.car_dir(car))? {
+            if prep.mirror.more_than(&p, &mut left)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The rest of [`Db::adopt_car_with`] after [`Db::adopt_prepare`] (the caller holds the car's lock, so nothing
@@ -488,38 +851,52 @@ impl Db {
         let ctx = &self.inner.ctx;
         let (real, new) = (self.car_dir(car), shadow.car_dir(car));
         let copied = |b: u64| progress(AdoptProgress::Copied(b));
-        let trash = self.inner.dir.join("trash");
-        std::fs::create_dir_all(&trash)?;
-        let old = trash.join(format!("{car}-replaced"));
-        if old.exists() {
-            std::fs::remove_dir_all(&old)?;
+        let old = replaced(&self.inner.dir, car);
+        if read_note(ctx, &self.inner.dir)?.is_some() {
+            return Err(Error::invalid("a switch before this one is not finished"));
         }
+        // (all the renames need is there before the note, the one out of the car's place too: an old folder a switch
+        // before this one left there is gone for good)
+        let trash = self.inner.dir.join("trash");
+        disk::make_dirs(&trash)
+            .and_then(|()| disk::remove_tree(&old))
+            .and_then(|()| disk::sync_dir(&trash))
+            .map_err(|e| not_on_disk(e.into()))?;
         let slot = self.inner.cars.get(car);
         let mut data = slot.lock();
         if data.removed || !self.inner.fleet.read()?.contains(car) {
             return Err(Error::NoSuchCar(car));
         }
         data.unload();
-        m.streams(ctx, &real, &new, true, &copied)?;
+        m.streams(ctx, &real, &new, true, &copied).map_err(not_on_disk)?;
+        // (every file is synced already, the folders too but for an error nobody was told: told here)
+        shadow.sync_folders()?;
         progress(AdoptProgress::Swapping(m.bytes));
         let mut b = header(Kind::Meta);
         b.extend_from_slice(
-            &serde_json::to_vec(&Note { car, from: from_rel }).map_err(|e| Error::Corrupt(e.to_string()))?,
+            &serde_json::to_vec(&Note { car, from: from_rel, synced: true })
+                .map_err(|e| Error::Corrupt(e.to_string()))?,
         );
-        // (the note only now, the shadow complete: a crash before it leaves the car's folder as it was)
-        ctx.write_atomic(&note_file(&self.inner.dir), &b)?;
-        if old.exists() {
-            std::fs::remove_dir_all(&old)?;
+        // (the note only now, the shadow complete and on the disk: a crash before it leaves the car's folder as it
+        // was; and the renames only once the note is on the disk for sure. An error from here on is undone as it is
+        // returned: [`Swap`])
+        let note = note_file(&self.inner.dir);
+        let mut swap = Swap { ctx, db_dir: &self.inner.dir, car, real: &real, new: &new, old: &old, left: false };
+        ctx.write_atomic(&note, &b).and_then(|()| Ok(disk::sync_dir(&self.inner.dir)?)).map_err(not_on_disk)?;
+        if swap.real.exists() {
+            disk::rename(swap.real, swap.old).map_err(|e| not_on_disk(e.into()))?;
         }
-        if real.exists() {
-            std::fs::rename(&real, &old)?;
+        if let Err(e) = ctx.crash_point(Crash::BetweenSwapRenames) {
+            swap.left = true;
+            ctx.set_away(Some(car));
+            return Err(e);
         }
-        ctx.crash_point(Crash::BetweenSwapRenames)?;
-        std::fs::rename(&new, &real)?;
-        sync_dir(&self.inner.dir.join("cars"));
-        remove_if_exists(&note_file(&self.inner.dir))?;
-        sync_dir(&self.inner.dir);
+        disk::rename(swap.new, swap.real).map_err(|e| not_on_disk(e.into()))?;
+        swap.left = true;
+        drop(swap);
         ctx.plain.forget_under(&real);
+        disk::sync_dir(&self.inner.dir.join("cars"))?;
+        drop_note(&self.inner.dir)?;
         self.inner.fleet.write(ctx, u64::from(car), |f| {
             let Some(e) = f.get(car) else { return Ok((None, ())) };
             let mut e = e.clone();
@@ -532,9 +909,7 @@ impl Db {
         shadow.inner.cars.forget(car);
         self.inner.cars.forget(car);
         self.inner.versions.bump(car, true, true);
-        if old.exists() {
-            std::fs::remove_dir_all(&old)?;
-        }
+        disk::remove_tree(&old)?;
         Ok(())
     }
 
@@ -543,18 +918,22 @@ impl Db {
         Ok(read_note(&self.inner.ctx, &self.inner.dir)?.is_some())
     }
 
-    /// Finishes a switch whose renames were cut off while this db stayed open (an open does it otherwise): the
-    /// shadow's folder put in place when it is still there, the car's cached data dropped and its counts read
-    /// again. Whether there was one.
+    /// Finishes or undoes a switch whose renames were cut off while this db stayed open (an open does it otherwise,
+    /// [`finish_adopt`]): the car's folder in its place, its cached data dropped and its counts read again. Whether
+    /// there was one: [`Db::shadow_car_folder`] then tells which of the two it was.
     pub fn finish_pending_adopt(&self) -> Result<bool> {
         let Some(n) = read_note(&self.inner.ctx, &self.inner.dir)? else { return Ok(false) };
-        {
+        let done = {
             let slot = self.inner.cars.get(n.car);
             let mut data = slot.lock();
             data.unload();
-            finish_adopt(&self.inner.ctx, &self.inner.dir)?;
+            finish_adopt(&self.inner.ctx, &self.inner.dir)?
+        };
+        // (also when the note stays: the folder may be another)
+        if self.inner.ctx.check_there(n.car).is_ok() {
+            self.reload_car(n.car)?;
         }
-        self.reload_car(n.car)?;
+        done?;
         Ok(true)
     }
 

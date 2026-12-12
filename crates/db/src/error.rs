@@ -48,6 +48,11 @@ impl Error {
         }
     }
 
+    /// Whether the disk had no room for it.
+    pub fn is_full(&self) -> bool {
+        matches!(self, Error::Io(e) | Error::Vault(vault::Error::Io(e)) if vault::disk::is_full(e))
+    }
+
     /// Whether this is damage (as opposed to a passing I/O error or a bad request).
     pub fn is_damage(&self) -> bool {
         matches!(self, Error::Damaged { .. } | Error::Version { .. } | Error::Corrupt(_))

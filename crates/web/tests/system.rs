@@ -1504,3 +1504,57 @@ async fn the_full_rebuild_notice_is_announced_when_it_comes_and_goes() {
     web::resources::full_rebuild::announce_notices(&k.s.app, &mut again);
     assert_eq!((again, notices(&mut rx)), (shown, Vec::<String>::new()));
 }
+
+/// A car a failed full rebuild left half switched is told of, and never said to have kept its history, whatever run
+/// ends after it; a run of it is planned by itself once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_half_switched_car_is_told_of_until_it_is_whole() {
+    use engine::full::{FullStatus, Hold, HoldKind, Reason, SwitchStep, SwitchTest};
+    let k = seeded().await;
+    let mut admin = k.s.admin().await;
+    let e = k.engine.clone();
+    e.set_full_rebuild_auto(false);
+    e.full_rebuild_retry_base_ms(1);
+    e.full_rebuild_switch_test(Some((SwitchStep::Records, SwitchTest::PanicMidway(100))));
+    e.full_rebuild(Some(k.id), Reason::Owner, None).unwrap();
+    let done = |e: &Engine| {
+        for _ in 0..60_000 {
+            if !e.full_rebuild_status().unwrap().unwrap().running() {
+                return;
+            }
+            e.full_rebuild_tick();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("the full rebuild did not end");
+    };
+    tokio::task::block_in_place(|| done(&e));
+    e.full_rebuild_switch_test(None);
+    assert!(e.full_rebuild_status().unwrap().unwrap().switch_unfinished);
+    let codes = |v: &Value| {
+        let items = v["items"].as_array().unwrap();
+        items.iter().filter_map(|n| n["code"].as_str().filter(|c| c.starts_with("full_"))).map(String::from).collect()
+    };
+    let n: Vec<String> = codes(&ok(&mut admin, "/api/v1/notices").await);
+    assert_eq!(n, ["full_rebuild_failed"], "told of once");
+    // a run of it cancelled before it began
+    let hold = Some(Hold { kind: HoldKind::Paused, until_ms: None });
+    e.full_rebuild_for(vec![(k.id, Vec::new())], false, Reason::Owner, None, hold).unwrap();
+    assert!(e.cancel_full_rebuild().unwrap());
+    assert_eq!(e.full_rebuild_status().unwrap().unwrap().status, FullStatus::Cancelled);
+    web::resources::full_rebuild::watch_once(&k.s.app);
+    let entries = full_entries(&k.s.app);
+    let end = entries.iter().find(|e| e.contains("cancelled")).unwrap();
+    assert!(end.contains("still half switched") && !end.contains("kept its history"), "{end}");
+    let v = ok(&mut admin, "/api/v1/notices").await;
+    let n = v["items"].as_array().unwrap().iter().find(|n| n["code"] == "full_rebuild_offered").unwrap();
+    let m = n["message"].as_str().unwrap();
+    assert!(m.contains("that history is not whole") && !m.contains("decodes the stored logs differently"), "{m}");
+    // planned by itself, then whole: told of no more
+    e.set_full_rebuild_auto(true);
+    e.set_full_rebuild_grace_ms(0);
+    web::resources::full_rebuild::watch_once(&k.s.app);
+    tokio::task::block_in_place(|| done(&e));
+    assert_eq!(e.full_rebuild_status().unwrap().unwrap().status, FullStatus::Done);
+    let n: Vec<String> = codes(&ok(&mut admin, "/api/v1/notices").await);
+    assert!(n.is_empty(), "{n:?}");
+}

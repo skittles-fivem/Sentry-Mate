@@ -189,6 +189,8 @@ fn project(r: &FullRecord, seg: &[usize]) -> FullRecord {
         v.car_started_ms = queued_since;
         v.phase_started_ms = queued_since;
         v.switch_step = None;
+        v.switch_records_done = false;
+        v.switch_remake = false;
         v.switch_waiting_for = None;
         v.switch_bytes = 0;
         v.switch_attempts = 0;

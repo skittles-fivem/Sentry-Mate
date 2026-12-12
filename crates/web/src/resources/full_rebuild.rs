@@ -624,7 +624,7 @@ pub fn notices(app: &AppState) -> Vec<Notice> {
             }];
         }
         Some(r) if r.status == FullStatus::Failed => {
-            return vec![Notice {
+            let mut out = vec![Notice {
                 code: "full_rebuild_failed",
                 level: "warning",
                 message: format!(
@@ -643,30 +643,57 @@ pub fn notices(app: &AppState) -> Vec<Notice> {
                 fix_link: Some(LINK),
                 detail: None,
             }];
+            // (a car an earlier run left so is told of too, whatever this one says of its own)
+            let told = r.car().filter(|_| r.switch_unfinished);
+            let half = stale.iter().copied().filter(|c| Some(*c) != told && is_half(&e, *c)).collect();
+            out.extend(offered(app, &e, half));
+            return out;
         }
         _ => {}
     }
+    offered(app, &e, stale).into_iter().collect()
+}
+
+/// Whether a run left the car half switched, and none made it whole since.
+fn is_half(e: &Engine, car: CarId) -> bool {
+    e.full_half_switched(car).unwrap_or(false)
+}
+
+/// The notice that offers a full rebuild of these cars (`None`: there are none), the ones left half switched first.
+fn offered(app: &AppState, e: &Engine, stale: Vec<CarId>) -> Option<Notice> {
     if stale.is_empty() {
-        return Vec::new();
+        return None;
     }
-    let names: Vec<String> = stale.iter().map(|c| app.car_name(*c)).collect();
-    let causes = e.stale_causes(&stale);
-    let why = causes.first().map(|c| format!(" ({})", c.text)).unwrap_or_default();
-    vec![Notice {
-        code: "full_rebuild_offered",
-        level: "warning",
-        message: format!(
+    let names = |cars: &[CarId]| cars.iter().map(|c| app.car_name(*c)).collect::<Vec<_>>().join(", ");
+    let (half, old): (Vec<CarId>, Vec<CarId>) = stale.iter().copied().partition(|c| is_half(e, *c));
+    let mut said = Vec::new();
+    if !half.is_empty() {
+        said.push(format!(
+            "A full rebuild ended while {} was switched to its new history, so that history is not whole: start a full \
+             rebuild of it again to make it whole.",
+            names(&half)
+        ));
+    }
+    if !old.is_empty() {
+        let why = e.stale_causes(&old).first().map(|c| format!(" ({})", c.text)).unwrap_or_default();
+        said.push(format!(
             "This server decodes the stored logs differently from the one that made the history of {}{why}: a full \
              rebuild makes it again.",
-            names.join(", ")
-        ),
+            names(&old)
+        ));
+    }
+    let causes = e.stale_causes(&stale);
+    Some(Notice {
+        code: "full_rebuild_offered",
+        level: "warning",
+        message: said.join(" "),
         since_ms: None,
         fix_link: Some(LINK),
         detail: Some(json!({
             "cars": stale.iter().map(|c| ids::car(*c)).collect::<Vec<_>>(),
             "causes": causes_json(&causes),
         })),
-    }]
+    })
 }
 
 /// Why a full rebuild runs, for a notice: " (server updated: positions are worked out differently, and 1 more)".
@@ -684,7 +711,7 @@ fn lower_first(s: &str) -> String {
 }
 
 /// A car's end in a run (`r.parts[i]`), in words for its audit entry: as a run of that car alone says it.
-fn part_words(app: &AppState, r: &FullRecord, i: usize) -> Option<String> {
+fn part_words(app: &AppState, e: &Engine, r: &FullRecord, i: usize) -> Option<String> {
     let p = r.parts.get(i)?;
     let end = p.end?;
     let name = app.car_name(p.car);
@@ -709,6 +736,16 @@ fn part_words(app: &AppState, r: &FullRecord, i: usize) -> Option<String> {
             "Full rebuild of {name} failed during its switch (start it again to make the car whole): {}.",
             error()
         ),
+        // (a run before this one left it so, and this one ended before it began the car)
+        FullStatus::Failed if is_half(e, p.car) => format!(
+            "Full rebuild of {name} failed, the car still half switched by a run before (start it again to make the car \
+             whole): {}.",
+            error()
+        ),
+        FullStatus::Cancelled if is_half(e, p.car) => format!(
+            "Full rebuild of {name} cancelled, the car still half switched by a run before (start it again to make the \
+             car whole)."
+        ),
         FullStatus::Failed => format!("Full rebuild of {name} failed (the old history was kept): {}.", error()),
         FullStatus::Cancelled => format!("Full rebuild of {name} cancelled (the car kept its history)."),
         FullStatus::Running => return None,
@@ -716,10 +753,16 @@ fn part_words(app: &AppState, r: &FullRecord, i: usize) -> Option<String> {
 }
 
 /// The run's own end in words, for its entry on no car (the full admins'), as a run of more than one car.
-fn run_words(app: &AppState, r: &FullRecord) -> Option<String> {
+fn run_words(app: &AppState, e: &Engine, r: &FullRecord) -> Option<String> {
     let took = r.finished_ms.map_or(0, |f| f.saturating_sub(r.started_ms));
     let mins = took.div_ceil(60_000);
     let of = of_words(app, r);
+    let half: Vec<String> = r.cars.iter().filter(|c| is_half(e, **c)).map(|c| app.car_name(*c)).collect();
+    let half = if half.is_empty() {
+        String::new()
+    } else {
+        format!(" Still half switched, start it again to make it whole: {}.", half.join(", "))
+    };
     Some(match r.status {
         FullStatus::Done => format!(
             "Full rebuild of {of} done in {mins} min: {} logs decoded again{}.",
@@ -735,11 +778,11 @@ fn run_words(app: &AppState, r: &FullRecord) -> Option<String> {
             r.error.as_deref().unwrap_or("no reason given").trim_end_matches('.')
         ),
         FullStatus::Failed => format!(
-            "Full rebuild of {of} failed (the old history was kept): {}.",
+            "Full rebuild of {of} failed (the old history was kept): {}.{half}",
             r.error.as_deref().unwrap_or("no reason given").trim_end_matches('.')
         ),
         FullStatus::Cancelled => {
-            format!("Full rebuild of {of} cancelled (the cars not switched yet kept their history).")
+            format!("Full rebuild of {of} cancelled (the cars not switched yet kept their history).{half}")
         }
         FullStatus::Running => return None,
     })
@@ -754,7 +797,7 @@ fn audit_ends(app: &AppState, e: &Engine) {
             if p.audited_end {
                 continue;
             }
-            let Some(summary) = part_words(app, r, i) else { continue };
+            let Some(summary) = part_words(app, e, r, i) else { continue };
             let details = crate::ctx::audit_details(Some(&target("car", Some(p.car), "")), &summary);
             match app.accounts.audit().record(None, None, "car-full-rebuild", &details) {
                 Ok(()) => {
@@ -766,7 +809,7 @@ fn audit_ends(app: &AppState, e: &Engine) {
         if r.running() || r.audited_end {
             continue;
         }
-        let written = match run_words(app, r).filter(|_| of_many(r)) {
+        let written = match run_words(app, e, r).filter(|_| of_many(r)) {
             Some(summary) => {
                 let details = crate::ctx::audit_details(None, &summary);
                 app.accounts.audit().record(None, None, "car-full-rebuild", &details)

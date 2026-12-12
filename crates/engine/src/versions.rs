@@ -211,6 +211,11 @@ impl Cause {
         Cause::new("preferred_key", "The car's preferred CAN key changed: each second's source follows it")
     }
 
+    /// A full rebuild ended with the car half switched to its new history.
+    pub fn switch_unfinished() -> Cause {
+        Cause::new("switch_unfinished", "The car's switch to its new history was not finished: it is made again")
+    }
+
     /// Imported rows moved to or from the car.
     pub fn import_moved() -> Cause {
         Cause::new("import_moved", "Imported rows moved to or from the car")

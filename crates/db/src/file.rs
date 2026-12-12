@@ -108,6 +108,9 @@ pub(crate) struct Ctx {
     /// like) once it is synced (tests: a slow disk), in milliseconds.
     write_pause_ms: std::sync::atomic::AtomicU64,
     pub opts: crate::Options,
+    /// The car (plus one; 0: none) whose folder in use is not settled: a switch's renames stopped part way and could
+    /// not be undone or finished ([`crate::shadow`]). It is neither read nor written until they are.
+    away: std::sync::atomic::AtomicU64,
     /// Day snapshots read last, opened and unpacked.
     pub plain: crate::plain::PlainCache,
     /// Indexes of the months' packs of days, and the packs opened last.
@@ -124,6 +127,7 @@ impl Ctx {
             copy_pause_ms: Default::default(),
             write_pause_ms: Default::default(),
             opts,
+            away: Default::default(),
             plain,
             packs: Default::default(),
         }
@@ -139,6 +143,21 @@ impl Ctx {
         if let Ok(mut c) = self.crash.lock() {
             *c = at;
         }
+    }
+
+    pub(crate) fn set_away(&self, car: Option<model::CarId>) {
+        self.away.store(car.map_or(0, |c| u64::from(c) + 1), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// An error for a car whose folder is not in its place ([`Ctx::away`]).
+    pub(crate) fn check_there(&self, car: model::CarId) -> Result<()> {
+        if self.away.load(std::sync::atomic::Ordering::SeqCst) == u64::from(car) + 1 {
+            return Err(Error::Io(std::io::Error::other(format!(
+                "car {car}'s history is not in its place: its switch to a new one was cut off and the disk refused to \
+                 put either back. It is tried again"
+            ))));
+        }
+        Ok(())
     }
 
     pub(crate) fn set_copy_pause(&self, ms: u64) {
@@ -173,7 +192,7 @@ impl Ctx {
         let label = self.label(file);
         let sealed = self.vault.seal(&label, plain)?;
         let dir = file.parent().ok_or_else(|| Error::invalid("a file needs a folder"))?;
-        std::fs::create_dir_all(dir)?;
+        vault::disk::make_dirs_for_write(dir)?;
         let tmp = with_suffix(file, ".tmp");
         {
             let mut f = private_create(&tmp)?;
@@ -185,7 +204,7 @@ impl Ctx {
             std::thread::sleep(std::time::Duration::from_millis(ms));
         }
         self.crash_point(Crash::BeforeRename)?;
-        std::fs::rename(&tmp, file)?;
+        vault::disk::rename(&tmp, file)?;
         sync_dir(dir);
         Ok(())
     }
@@ -197,7 +216,7 @@ impl Ctx {
         let label = self.label(file);
         let sealed = self.vault.seal(&label, plain)?;
         let dir = file.parent().ok_or_else(|| Error::invalid("a file needs a folder"))?;
-        std::fs::create_dir_all(dir)?;
+        vault::disk::make_dirs_for_write(dir)?;
         let tmp = with_suffix(file, ".tmp");
         {
             let mut f = private_create(&tmp)?;
@@ -214,7 +233,7 @@ impl Ctx {
             return Err(e);
         }
         self.crash_point(Crash::BeforeRename)?;
-        std::fs::rename(&tmp, file)?;
+        vault::disk::rename(&tmp, file)?;
         sync_dir(dir);
         Ok(())
     }

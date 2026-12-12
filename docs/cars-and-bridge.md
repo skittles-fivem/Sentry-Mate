@@ -368,7 +368,12 @@ decoded again with the server's DBC sets and decoder, the APIs' stored data is f
 value is dropped. It is built beside the history in use (in `.full-rebuild` in the data folder, which a move or an
 export never takes along; it needs about as much free disk as the car's history without its CAN samples) and each
 car switches to it when it is done: until then the pages show the old history, and a failure, a cancel or a restart
-before the switch leaves the old one as it was (a restart carries on with it). The stored logs, their signatures,
+before the switch leaves the old one as it was (a restart carries on with it). A power cut loses nothing either: the
+new history, with the APIs' and imports' data copied into it, is on the disk before the car switches to it, the old
+one is deleted only once the new one is in its place there, and a disk that is full or fails to write it stops the
+switch with the old one kept, and with what the car stores until the next try. Where the power went during a switch by
+an older server, which did not write its copy to the disk first, the car's old history is put back at the start and
+the car is rebuilt again. The stored logs, their signatures,
 the APIs' data and imports are never changed, and what you entered stays: charge costs, places and prices, typed
 versions and firmware names, drive purposes, car settings, overlap choices, sold status and source order. An import
 is kept as the rows it left (its file is not kept on the server).

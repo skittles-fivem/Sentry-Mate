@@ -321,6 +321,7 @@ fn a_stop_after_the_shadow_went_is_a_car_switched_not_decoded_again() {
         rec["status"] = serde_json::json!("running");
         rec["phase"] = serde_json::json!("switching");
         rec["index"] = serde_json::json!(0);
+        rec["switch_step"] = serde_json::json!("records");
         rec["finished_ms"] = serde_json::Value::Null;
         k.db.kv().put("engine", "full-rebuild", &serde_json::to_vec(&rec).unwrap()).unwrap();
         let again = Engine::new(k.db.clone(), k.store.clone(), Options { workers: 2, ..Options::default() });
@@ -357,6 +358,7 @@ fn a_stop_after_the_shadow_went_still_owes_the_whole_rebuild_a_key_change_asked(
         rec["status"] = serde_json::json!("running");
         rec["phase"] = serde_json::json!("switching");
         rec["index"] = serde_json::json!(0);
+        rec["switch_step"] = serde_json::json!("records");
         rec["finished_ms"] = serde_json::Value::Null;
         rec["switch_redo"] = serde_json::json!(true);
         k.db.kv().put("engine", "full-rebuild", &serde_json::to_vec(&rec).unwrap()).unwrap();
@@ -3141,4 +3143,1008 @@ fn a_stop_waits_for_the_full_rebuilds_worker_to_end() {
         let r = e.full_rebuild_status().unwrap().unwrap();
         assert!(r.running() && r.phase == Phase::Decoding, "the run is not left for the next start: {r:#?}");
     });
+}
+
+// ---- a power cut and a kill in a full rebuild: what a start after them finds and makes of it
+
+use vault::disk::{Op, Watch, watch};
+
+/// Everything of the car a page reads, to tell one history from another: its points by input, its drives and charges,
+/// its days' records and its record's version, inputs and logs (not when things were worked out).
+fn history(db: &db::Db, car: u32) -> std::collections::BTreeMap<String, String> {
+    let mut all = std::collections::BTreeMap::new();
+    for s in [model::Stream::Smo, model::Stream::TeslaApi, model::Stream::Teslamate] {
+        let p = db.read_points::<model::Sample>(car, s, 0, T0_MS + 100 * 86_400_000).unwrap();
+        all.insert(format!("points {s:?}"), format!("{} {}", p.len(), hex::encode(Sha256::digest(format!("{p:?}")))));
+    }
+    let q = db::Query::default();
+    for d in db.list::<model::Drive>(car, &q).unwrap().items {
+        all.insert(format!("drive {}", d.id), format!("{:?} {} {}", d.source, d.start_ms, d.end_ms));
+    }
+    for c in db.list::<model::Charge>(car, &q).unwrap().items {
+        all.insert(format!("charge {}", c.id), format!("{} {}", c.start_ms, c.end_ms));
+    }
+    for key in db.kv().keys("engine").unwrap() {
+        if key.starts_with(&format!("car/{car}/day/")) || key.starts_with(&format!("car/{car}/fw/")) {
+            all.insert(key, String::new());
+        }
+    }
+    let m: serde_json::Value =
+        serde_json::from_slice(&db.kv().get("engine", &format!("car/{car}")).unwrap().unwrap()).unwrap();
+    for k in ["version", "decoded", "days", "api_days", "api_last_ms"] {
+        all.insert(format!("record {k}"), m[k].to_string());
+    }
+    all
+}
+
+/// A car with logs, API data and an import's samples, made once by a full rebuild: its kit, and its history then.
+async fn rebuilt() -> (Kit, u32, std::collections::BTreeMap<String, String>) {
+    let k = kit();
+    send_all(&k).await;
+    k.engine.idle().await;
+    let car = the_car(&k);
+    store_api(&k.engine, car, T0_MS + 5 * 3_600_000, 30);
+    let t = T0_MS - 3 * 86_400_000;
+    let old: Vec<model::Sample> = (0..50u64)
+        .map(|i| model::Sample { t_ms: t + i * 60_000, soc: Some(60.0), ..model::Sample::default() })
+        .collect();
+    k.db.write_points(car, model::Stream::Teslamate, t, t + 86_400_000, &old).unwrap();
+    k.engine.idle().await;
+    k.engine.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+    assert_eq!(full_done(&k.engine).await.status, FullStatus::Done);
+    let h = history(&k.db, car);
+    assert!(h["points TeslaApi"].starts_with("30 ") && h["points Teslamate"].starts_with("50 "), "{h:#?}");
+    (k, car, h)
+}
+
+/// Waits until the run's worker is gone with the run left as it stands, and everything else of the engine is done.
+async fn worker_killed(e: &Engine) {
+    for _ in 0..60_000 {
+        if e.full_worker_alive().unwrap() == Some(false) {
+            e.stopping();
+            let e = e.clone();
+            tokio::task::spawn_blocking(move || e.stop_writers(std::time::Duration::from_secs(20))).await.unwrap();
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("the worker never stopped: {:#?}", e.full_rebuild_status().unwrap());
+}
+
+/// The server started again over the same data folder: everything opened anew.
+fn started_again(k: Kit) -> Kit {
+    let Kit { _dir: dir, store, judge, engine, db } = k;
+    drop((store, judge, engine, db));
+    let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+    let v = Arc::new(vault::Vault::open(&data, &keys).unwrap());
+    let store = Store::with_limits(data.join("can"), v.clone(), 0, 200_000, |_| u64::MAX);
+    let db = db::Db::open(&data, v, db::Options::default()).unwrap();
+    let engine = Engine::new(db.clone(), store.clone(), Options { workers: 2, ..Options::default() });
+    let judge = Judge::new(store.clone()).on_judged(engine.listener());
+    Kit { _dir: dir, store, judge, engine, db }
+}
+
+/// Stops every step on the disk from the `n`th (from 0) that `at` picks on, as a kill of the server there does.
+fn killed_at(w: &Watch, n: u64, at: impl Fn(&Op) -> bool + Send + Sync + 'static) {
+    let (met, dead) = (AtomicU64::new(0), std::sync::atomic::AtomicBool::new(false));
+    w.stop_at(move |op| {
+        if at(op) && met.fetch_add(1, Ordering::SeqCst) == n {
+            dead.store(true, Ordering::SeqCst);
+        }
+        dead.load(Ordering::SeqCst).then(|| std::io::Error::other("stopped as by a crash, for a test"))
+    });
+}
+
+/// The run's record as the db has it, changed by `f`.
+fn edit_record(db: &db::Db, f: impl FnOnce(&mut serde_json::Value)) {
+    let mut rec: serde_json::Value =
+        serde_json::from_slice(&db.kv().get("engine", "full-rebuild").unwrap().unwrap()).unwrap();
+    f(&mut rec);
+    db.kv().put("engine", "full-rebuild", &serde_json::to_vec(&rec).unwrap()).unwrap();
+}
+
+/// The run's record as a server from before copies were synced and shadows removed whole wrote it.
+fn as_an_older_server(db: &db::Db) {
+    edit_record(db, |r| {
+        r["seed"].as_object_mut().unwrap().remove("on_disk");
+        r.as_object_mut().unwrap().remove("switch_records_done");
+    });
+}
+
+/// The power goes (what was not synced is lost) at each point of a run, or the server is killed half way through
+/// removing the shadow: the next start ends with the history a run never cut gives, nothing of the inputs' lost.
+fn power_cut_in_a_full_rebuild(what: &str) {
+    let rt = rt();
+    rt.block_on(async {
+        let (k, car, whole) = rebuilt().await;
+        // (so a run said to be done with the old history in place is told)
+        k.engine.set_car_version(car, "of an older server").unwrap();
+        let data = k._dir.path().join("data");
+        let w = watch(&data);
+        let d = data.join("db");
+        match what {
+            "in the seed's copy" => killed_at(&w, 5, |o| matches!(o, Op::Copy(_))),
+            // (past the copy: the kept keys being copied in)
+            "the seed copied, the phase not left" => killed_at(
+                &w,
+                3,
+                |o| matches!(o, Op::Rename(_, to) if to.to_string_lossy().contains(".full-rebuild/db/kv")),
+            ),
+            "decoding" => k.engine.full_rebuild_crash_at(Some(Phase::Decoding)),
+            "the copy on the disk, not noted" => {
+                killed_at(&w, 0, move |o| matches!(o, Op::Rename(_, to) if *to == d.join("adopt")));
+            }
+            "between the renames" => k.db.crash_at(Some(db::Crash::BetweenSwapRenames)),
+            "switched, the old folder going" => {
+                let old = d.join(format!("trash/{car}-replaced"));
+                killed_at(&w, 2, move |o| matches!(o, Op::Remove(p) if p.starts_with(&old)));
+            }
+            "half way through the records" => {
+                k.engine.full_rebuild_switch_test(Some((SwitchStep::Records, SwitchTest::CrashMidway)));
+            }
+            // (wherever it is while it goes)
+            _ => killed_at(&w, 9, |o| {
+                matches!(o, Op::Remove(p) if p.to_string_lossy().contains(".full-rebuild")
+                    && p.extension().is_some_and(|x| x == "kv"))
+            }),
+        }
+        k.engine.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        worker_killed(&k.engine).await;
+        if what.starts_with("half way through removing") {
+            w.end();
+        } else {
+            w.power_cut();
+        }
+        let k = started_again(k);
+        assert!(!k.db.adopt_pending().unwrap(), "{what}");
+        assert!(k.engine.full_rebuild_status().unwrap().unwrap().running(), "{what}");
+        k.engine.start().unwrap();
+        let r = full_done(&k.engine).await;
+        assert_eq!(r.status, FullStatus::Done, "{what}: {r:#?}");
+        assert_eq!(history(&k.db, car), whole, "{what}");
+        assert_eq!(k.db.shadow_bytes(engine::full::SHADOW), 0, "{what}");
+        let again = k.engine.full_rebuild_windows();
+        match what {
+            // (switched before the kill: what follows is all that is left)
+            "half way through removing the shadow" | "half way through the records" => {
+                assert_eq!(again, 0, "{what}: the car was decoded again");
+            }
+            _ => {}
+        }
+    });
+}
+
+macro_rules! cases {
+    ($run:ident: $($name:ident = $what:literal,)*) => {
+        $(#[test]
+        fn $name() {
+            $run($what);
+        })*
+    };
+}
+
+cases! { power_cut_in_a_full_rebuild:
+    a_power_cut_in_the_seeds_copy = "in the seed's copy",
+    a_power_cut_after_the_seeds_copy = "the seed copied, the phase not left",
+    a_power_cut_as_the_decoding_starts = "decoding",
+    a_power_cut_before_the_switchs_note = "the copy on the disk, not noted",
+    a_power_cut_between_the_switchs_renames = "between the renames",
+    a_power_cut_after_the_switch = "switched, the old folder going",
+    a_power_cut_half_way_through_the_switchs_records = "half way through the records",
+    a_kill_half_way_through_removing_the_shadow = "half way through removing the shadow",
+}
+
+/// What an older server left when it was killed while it removed the shadow, file by file, its record still saying
+/// the car is switching: a switch that was done is never done again from what is left, and a shadow dropped by a
+/// cancel is never switched to nor taken for a switch that was done.
+fn an_older_servers_half_removed_shadow(what: &str) {
+    let rt = rt();
+    rt.block_on(async {
+        let (k, car, whole) = rebuilt().await;
+        k.engine.set_car_version(car, "of an older server").unwrap();
+        let shadow = k._dir.path().join("data").join(engine::full::SHADOW);
+        let w = watch(&k._dir.path().join("data"));
+        let s = shadow.clone();
+        match what {
+            "half way through the records" => {
+                k.engine.full_rebuild_switch_test(Some((SwitchStep::Records, SwitchTest::CrashMidway)));
+            }
+            _ if what.starts_with("switched") => {
+                killed_at(&w, 0, move |o| matches!(o, Op::Rename(from, _) if *from == s));
+            }
+            _ if what.starts_with("cancelled") => k.engine.full_rebuild_crash_at(Some(Phase::Switching)),
+            _ => k.engine.full_rebuild_crash_at(Some(Phase::Days)),
+        }
+        k.engine.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        worker_killed(&k.engine).await;
+        w.end();
+        let k = started_again(k);
+        as_an_older_server(&k.db);
+        let half = |dir: std::path::PathBuf, ext: &str| {
+            let mut files = Vec::new();
+            let mut dirs = vec![dir];
+            while let Some(d) = dirs.pop() {
+                for e in std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path()) {
+                    if e.is_dir() {
+                        dirs.push(e);
+                    } else if e.extension().is_some_and(|x| x == ext) {
+                        files.push(e);
+                    }
+                }
+            }
+            files.sort();
+            assert!(files.len() > 1, "{what}: {files:?}");
+            for f in files.iter().step_by(2) {
+                std::fs::remove_file(f).unwrap();
+            }
+        };
+        match what {
+            _ if what.ends_with("half the records gone") => half(shadow.join("db/kv"), "kv"),
+            "switched, its fleet gone" => {
+                for f in ["fleet.snap", "fleet.log"] {
+                    let _ = std::fs::remove_file(shadow.join("db").join(f));
+                }
+            }
+            _ if what.ends_with("all gone") => std::fs::remove_dir_all(&shadow).unwrap(),
+            "cancelled, the car's folder gone" => {
+                std::fs::remove_dir_all(shadow.join(format!("db/cars/{car}"))).unwrap();
+            }
+            "cancelled, half the car's folder gone" => half(shadow.join(format!("db/cars/{car}")), "log"),
+            _ => {}
+        }
+        k.engine.start().unwrap();
+        let r = full_done(&k.engine).await;
+        assert_eq!(r.status, FullStatus::Done, "{what}: {r:#?}");
+        assert_eq!(history(&k.db, car), whole, "{what}");
+        assert_eq!(k.db.shadow_bytes(engine::full::SHADOW), 0, "{what}");
+        if what.starts_with("cancelled") {
+            assert!(k.engine.full_rebuild_windows() > 0, "{what}: taken for a car switched, its old history kept");
+        }
+    });
+}
+
+cases! { an_older_servers_half_removed_shadow:
+    an_older_servers_switched_shadow_without_half_its_records = "switched, half the records gone",
+    an_older_servers_switched_shadow_without_its_fleet = "switched, its fleet gone",
+    an_older_servers_switched_shadow_gone = "switched, all gone",
+    an_older_servers_switch_half_way_through_its_records = "half way through the records",
+    an_older_servers_cancelled_shadow_without_the_cars_folder = "cancelled, the car's folder gone",
+    an_older_servers_cancelled_shadow_without_half_the_cars_folder = "cancelled, half the car's folder gone",
+    an_older_servers_cancelled_shadow_gone = "cancelled, all gone",
+    an_older_servers_decoding_shadow_without_half_its_records = "decoding, half the records gone",
+}
+
+/// A cancel of a run that stopped before its switch touched the car, the server killed while the shadow goes: the run
+/// is cancelled, never taken for a switch that was done, and what is left of the shadow goes at the next start.
+#[test]
+fn a_kill_while_a_cancel_removes_the_shadow_leaves_the_run_cancelled() {
+    let rt = rt();
+    rt.block_on(async {
+        let (k, car, _) = rebuilt().await;
+        k.engine.set_car_version(car, "of an older server").unwrap();
+        let before = history(&k.db, car);
+        k.engine.full_rebuild_crash_at(Some(Phase::Switching));
+        k.engine.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        for _ in 0..60_000 {
+            if k.engine.full_worker_alive().unwrap() == Some(false) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let w = watch(&k._dir.path().join("data"));
+        killed_at(&w, 2, |o| matches!(o, Op::Remove(p) if p.to_string_lossy().contains(".full-rebuild")));
+        let _ = k.engine.cancel_full_rebuild();
+        w.end();
+        let k = started_again(k);
+        let r = k.engine.full_rebuild_status().unwrap().unwrap();
+        assert_eq!(r.status, FullStatus::Cancelled, "{r:#?}");
+        k.engine.start().unwrap();
+        k.engine.idle().await;
+        assert_eq!(k.db.shadow_bytes(engine::full::SHADOW), 0);
+        assert_eq!(history(&k.db, car), before);
+    });
+}
+
+/// A disk that fails the sync of the switch's copy: the run fails, says why in plain words, and the car keeps the
+/// history it has.
+#[test]
+fn a_copy_that_cannot_be_put_on_the_disk_fails_the_run_and_keeps_the_history() {
+    let rt = rt();
+    rt.block_on(async {
+        let (k, car, _) = rebuilt().await;
+        k.engine.set_car_version(car, "of an older server").unwrap();
+        let before = history(&k.db, car);
+        let w = watch(&k._dir.path().join("data"));
+        k.engine.full_rebuild_hold_at(Some(Phase::Switching));
+        k.engine.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        while k.engine.full_rebuild_status().unwrap().unwrap().phase != Phase::Switching {
+            assert!(k.engine.full_rebuild_status().unwrap().unwrap().running());
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        w.stop_at(|o| matches!(o, Op::Sync(_)).then(|| std::io::Error::other("no space left on device")));
+        k.engine.full_rebuild_hold_at(None);
+        let r = full_done(&k.engine).await;
+        w.end();
+        assert_eq!(r.status, FullStatus::Failed, "{r:#?}");
+        let why = r.error.unwrap();
+        assert!(why.contains("the car keeps the one it has") && why.contains("no space left on device"), "{why}");
+        assert!(!r.switch_unfinished);
+        assert_eq!(history(&k.db, car), before);
+        assert_eq!(k.db.shadow_bytes(engine::full::SHADOW), 0);
+    });
+}
+
+/// Where an older server left a switch that can't be gone on from, and what is asked of the run by then or while the
+/// car is made again: the car ends on a whole new history every time, never half switched, and only then is the run
+/// cancelled or paused.
+fn an_older_servers_switch_made_whole(left: &str, asked: &str) {
+    let what = format!("{left}, {asked}");
+    let rt = rt();
+    rt.block_on(async {
+        let (k, car, whole) = rebuilt().await;
+        k.engine.set_car_version(car, "of an older server").unwrap();
+        let crash = match left {
+            "its records half switched, tried again" | "its shadow's pack records gone" => SwitchTest::CrashMidway,
+            _ => SwitchTest::Crash,
+        };
+        match left {
+            "cancelled as it was to swap" => k.engine.full_rebuild_crash_at(Some(Phase::Switching)),
+            _ => k.engine.full_rebuild_switch_test(Some((SwitchStep::Records, crash))),
+        }
+        k.engine.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        worker_killed(&k.engine).await;
+        let k = started_again(k);
+        as_an_older_server(&k.db);
+        let shadow = k._dir.path().join("data").join(engine::full::SHADOW);
+        let mut step = "waiting_for_lock";
+        match left {
+            "cancelled as it was to swap" => {
+                std::fs::remove_dir_all(shadow.join(format!("db/cars/{car}"))).unwrap();
+                step = "swapping";
+            }
+            // (every day's record there, something else of the car gone)
+            "its shadow's pack records gone" => {
+                let sdb = k.db.open_shadow(engine::full::SHADOW).unwrap().unwrap();
+                let pack = sdb.kv().keys("battery").unwrap();
+                assert!(!pack.is_empty());
+                for key in pack {
+                    sdb.kv().delete("battery", &key).unwrap();
+                }
+                step = "records";
+            }
+            _ => {}
+        }
+        edit_record(&k.db, |r| {
+            r["switch_step"] = serde_json::json!(step);
+            if asked == "an update that changes the decoding" {
+                r["version"] = serde_json::json!("another");
+            }
+        });
+        k.engine.set_full_rebuild_grace_ms(0);
+        let ask = |what: &str| match what {
+            "cancelled" => assert!(k.engine.cancel_full_rebuild().unwrap()),
+            _ => drop(k.engine.full_rebuild_when(engine::full::When::Pause).unwrap()),
+        };
+        match asked {
+            "cancelled" | "paused" => ask(asked),
+            "cancelled meanwhile" | "paused meanwhile" => k.engine.full_rebuild_hold_at(Some(Phase::Decoding)),
+            _ => {}
+        }
+        k.engine.start().unwrap();
+        if let Some(asked) = asked.strip_suffix(" meanwhile") {
+            for _ in 0..60_000 {
+                if k.engine.full_rebuild_status().unwrap().unwrap().phase == Phase::Decoding {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(k.engine.full_rebuild_status().unwrap().unwrap().phase, Phase::Decoding, "{what}");
+            ask(asked);
+            k.engine.full_rebuild_hold_at(None);
+        }
+        let r = full_done(&k.engine).await;
+        let end = if asked.starts_with("cancelled") { FullStatus::Cancelled } else { FullStatus::Done };
+        assert_eq!(r.status, end, "{what}: {r:#?}");
+        assert!(!r.switch_unfinished, "{what}");
+        assert_eq!(history(&k.db, car), whole, "{what}");
+        assert_eq!(k.db.shadow_bytes(engine::full::SHADOW), 0, "{what}");
+        assert!(k.engine.version_stale().is_empty(), "{what}");
+        assert!(k.engine.full_rebuild_windows() > 0, "{what}: gone on from a shadow not to be trusted");
+    });
+}
+
+macro_rules! left_by_an_older_server {
+    ($($name:ident = $left:literal, $asked:literal;)*) => {
+        $(#[test]
+        fn $name() {
+            an_older_servers_switch_made_whole($left, $asked);
+        })*
+    };
+}
+
+left_by_an_older_server! {
+    an_older_servers_switch_tried_again_goes_on = "its records half switched, tried again", "nothing";
+    an_older_servers_switch_tried_again_then_cancelled = "its records half switched, tried again", "cancelled";
+    an_older_servers_switch_tried_again_then_paused = "its records half switched, tried again", "paused";
+    an_older_servers_switch_cancelled_while_made_again = "its records half switched, tried again", "cancelled meanwhile";
+    an_older_servers_switch_paused_while_made_again = "its records half switched, tried again", "paused meanwhile";
+    an_older_servers_switch_tried_again_then_updated =
+        "its records half switched, tried again", "an update that changes the decoding";
+    an_older_servers_swap_tried_again_then_cancelled = "swapped alone, tried again", "cancelled";
+    an_older_servers_cancel_as_it_was_to_swap = "cancelled as it was to swap", "nothing";
+    an_older_servers_shadow_without_its_pack_records = "its shadow's pack records gone", "nothing";
+}
+
+/// A kill while a car is made again for an older server's half switch: the next start still owes it whole, the cancel
+/// asked before the kill or not.
+#[test]
+fn a_kill_while_a_half_switched_car_is_made_again_still_owes_it() {
+    let rt = rt();
+    rt.block_on(async {
+        let (k, car, whole) = rebuilt().await;
+        k.engine.set_car_version(car, "of an older server").unwrap();
+        k.engine.full_rebuild_switch_test(Some((SwitchStep::Records, SwitchTest::CrashMidway)));
+        k.engine.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        worker_killed(&k.engine).await;
+        let mut k = started_again(k);
+        as_an_older_server(&k.db);
+        edit_record(&k.db, |r| r["switch_step"] = serde_json::json!("waiting_for_lock"));
+        assert!(k.engine.cancel_full_rebuild().unwrap());
+        for at in [Phase::Copying, Phase::Decoding, Phase::Switching] {
+            k.engine.full_rebuild_crash_at(Some(at));
+            k.engine.start().unwrap();
+            worker_killed(&k.engine).await;
+            k = started_again(k);
+            assert!(k.engine.full_rebuild_status().unwrap().unwrap().running(), "{at:?}");
+        }
+        k.engine.start().unwrap();
+        assert_eq!(full_done(&k.engine).await.status, FullStatus::Cancelled);
+        assert_eq!(history(&k.db, car), whole);
+    });
+}
+
+/// A disk filled by a full rebuild's copy: nothing more is written on it, no folder made and nothing renamed, until
+/// something goes.
+fn full_until_something_goes(w: &Watch, from: impl Fn(&Op) -> bool + Send + Sync + 'static) {
+    let full = std::sync::atomic::AtomicBool::new(false);
+    w.stop_at(move |op| {
+        if matches!(op, Op::Remove(_)) {
+            full.store(false, Ordering::SeqCst);
+        } else if from(op) {
+            full.store(true, Ordering::SeqCst);
+        }
+        (full.load(Ordering::SeqCst) && !matches!(op, Op::SyncDir(_)))
+            .then(|| std::io::Error::from(std::io::ErrorKind::StorageFull))
+    });
+}
+
+#[test]
+fn a_copy_that_fills_the_disk_goes_and_the_run_ends_failed() {
+    let rt = rt();
+    rt.block_on(async {
+        let (k, car, _) = rebuilt().await;
+        k.engine.set_car_version(car, "of an older server").unwrap();
+        let before = history(&k.db, car);
+        let _ = std::fs::remove_dir_all(k._dir.path().join("data/db/trash"));
+        let w = watch(&k._dir.path().join("data"));
+        let n = AtomicU64::new(0);
+        full_until_something_goes(&w, move |o| matches!(o, Op::Copy(_)) && n.fetch_add(1, Ordering::SeqCst) == 4);
+        k.engine.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        let r = full_done(&k.engine).await;
+        w.end();
+        assert_eq!(r.status, FullStatus::Failed, "{r:#?}");
+        assert!(!r.switch_unfinished);
+        assert_eq!(k.db.shadow_bytes(engine::full::SHADOW), 0, "the copy stays on the full disk");
+        assert_eq!(history(&k.db, car), before);
+        assert_eq!(k.engine.rebuild_history().unwrap()[0].state, "failed");
+    });
+}
+
+/// A run stopped at any phase before its switch, the disk full since: a cancel takes its copy away and ends it.
+#[test]
+fn a_cancel_frees_a_full_disk() {
+    for at in [Phase::Decoding, Phase::Switching] {
+        let rt = rt();
+        rt.block_on(async {
+            let (k, car, _) = rebuilt().await;
+            k.engine.set_car_version(car, "of an older server").unwrap();
+            let before = history(&k.db, car);
+            k.engine.full_rebuild_crash_at(Some(at));
+            k.engine.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+            for _ in 0..60_000 {
+                if k.engine.full_worker_alive().unwrap() == Some(false) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(k.db.shadow_bytes(engine::full::SHADOW) > 0);
+            let _ = std::fs::remove_dir_all(k._dir.path().join("data/db/trash"));
+            let w = watch(&k._dir.path().join("data"));
+            let n = AtomicU64::new(0);
+            full_until_something_goes(&w, move |_| n.fetch_add(1, Ordering::SeqCst) == 0);
+            assert!(k.engine.cancel_full_rebuild().unwrap(), "{at:?}");
+            w.end();
+            let r = k.engine.full_rebuild_status().unwrap().unwrap();
+            assert_eq!(r.status, FullStatus::Cancelled, "{at:?}: {r:#?}");
+            assert_eq!(k.db.shadow_bytes(engine::full::SHADOW), 0, "{at:?}: the copy stays on the full disk");
+            let k = started_again(k);
+            k.engine.start().unwrap();
+            k.engine.idle().await;
+            assert_eq!(history(&k.db, car), before, "{at:?}");
+        });
+    }
+}
+
+/// An import that stores a file a day for hundreds of days while the switch waits for the car: copied and synced with
+/// the car let go, at most a few files of it under the hold, and all of it in the new history.
+#[test]
+fn many_files_stored_while_the_switch_waits_are_not_copied_under_its_hold() {
+    let rt = rt();
+    rt.block_on(async {
+        let (k, car, _) = rebuilt().await;
+        let w = watch(&k._dir.path().join("data"));
+        k.engine.full_rebuild_switch_test(Some((SwitchStep::WaitingForLock, SwitchTest::Hold)));
+        k.engine.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        at_step(&k.engine, SwitchStep::WaitingForLock);
+        for d in 0..200u64 {
+            let t = T0_MS - (d + 10) * 86_400_000;
+            let one = [model::Sample { t_ms: t, soc: Some(50.0), ..model::Sample::default() }];
+            k.db.write_points(car, model::Stream::Teslamate, t, t + 86_400_000, &one).unwrap();
+        }
+        let (held, free) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let (h, f, e) = (held.clone(), free.clone(), k.engine.clone());
+        w.stop_at(move |op| {
+            if matches!(op, Op::Sync(p) if p.to_string_lossy().contains("teslamate")) {
+                if e.car_lock_held_for_tests(car) { &h } else { &f }.fetch_add(1, Ordering::SeqCst);
+            }
+            None
+        });
+        k.engine.full_rebuild_switch_test(None);
+        assert_eq!(full_done(&k.engine).await.status, FullStatus::Done);
+        w.end();
+        let (held, free) = (held.load(Ordering::SeqCst), free.load(Ordering::SeqCst));
+        assert!(held <= db::SETTLED_COPY_FILES as u64, "{held} files synced with the car held, {free} without");
+        assert!(free >= 100, "{free}");
+        let n = k.db.read_points::<model::Sample>(car, model::Stream::Teslamate, 0, T0_MS).unwrap().len();
+        assert_eq!(n, 250);
+    });
+}
+
+/// A switch whose first rename fails, its note staying: what an input stores until the switch is tried again is in the
+/// new history.
+#[test]
+fn api_data_stored_between_a_failed_swap_and_its_retry_is_kept() {
+    let rt = rt();
+    rt.block_on(async {
+        let (k, car, whole) = rebuilt().await;
+        let e = k.engine.clone();
+        e.full_rebuild_retry_base_ms(1);
+        let w = watch(&k._dir.path().join("data"));
+        w.stop_at(|o| match o {
+            Op::Rename(_, to) if to.to_string_lossy().ends_with("-replaced") => Some(std::io::Error::other("refused")),
+            Op::Remove(p) if p.ends_with("db/adopt") => Some(std::io::Error::other("refused")),
+            _ => None,
+        });
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        for _ in 0..60_000 {
+            if e.full_worker_alive().unwrap() != Some(true) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(k.db.adopt_pending().unwrap());
+        assert_eq!(e.full_rebuild_status().unwrap().unwrap().switch_attempts, 1);
+        store_api(&e, car, T0_MS + 9 * 3_600_000, 20);
+        w.end();
+        let r = full_done_ticking(&e).await;
+        assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+        let h = history(&k.db, car);
+        assert!(h["points TeslaApi"].starts_with("50 "), "stored meanwhile and lost: {}", h["points TeslaApi"]);
+        assert_eq!(h["points Smo"], whole["points Smo"]);
+    });
+}
+
+/// A disk with no room for as long as more than a part of the shadow's copy is on it, from the `n`th file copied on:
+/// nothing is written, no folder made, nothing renamed.
+fn filled_by_the_copy(w: &Watch, data: &std::path::Path, n: u64, times: u64) {
+    let cars = data.join(engine::full::SHADOW).join("db/cars");
+    let (copied, filled) = (AtomicU64::new(0), AtomicU64::new(0));
+    let full = std::sync::atomic::AtomicBool::new(n == 0);
+    w.stop_at(move |op| {
+        if matches!(op, Op::Copy(p) if p.starts_with(&cars)) && copied.fetch_add(1, Ordering::SeqCst) + 1 == n {
+            copied.store(0, Ordering::SeqCst);
+            full.store(filled.fetch_add(1, Ordering::SeqCst) < times, Ordering::SeqCst);
+        }
+        if !cars.exists() {
+            full.store(false, Ordering::SeqCst);
+        }
+        (full.load(Ordering::SeqCst) && !matches!(op, Op::SyncDir(_) | Op::Remove(_)))
+            .then(|| std::io::Error::from(std::io::ErrorKind::StorageFull))
+    });
+}
+
+/// A car left half switched by an older server, its records half done: stopped, the run's record as that server had it.
+async fn half_switched() -> (Kit, u32, std::collections::BTreeMap<String, String>) {
+    let (k, car, whole) = rebuilt().await;
+    k.engine.set_car_version(car, "of an older server").unwrap();
+    k.engine.full_rebuild_switch_test(Some((SwitchStep::Records, SwitchTest::CrashMidway)));
+    k.engine.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+    worker_killed(&k.engine).await;
+    let k = started_again(k);
+    as_an_older_server(&k.db);
+    let _ = std::fs::remove_dir_all(k._dir.path().join("data/db/trash"));
+    (k, car, whole)
+}
+
+/// A half switched car made again, its copy filling the disk twice: the copy goes each time, the attempt is counted,
+/// and the car is whole once there is room.
+#[test]
+fn a_half_switched_cars_copy_that_fills_the_disk_gives_its_room_back() {
+    let rt = rt();
+    rt.block_on(async {
+        let (k, car, whole) = half_switched().await;
+        let data = k._dir.path().join("data");
+        let w = watch(&data);
+        filled_by_the_copy(&w, &data, 3, 2);
+        k.engine.full_rebuild_retry_base_ms(1);
+        k.engine.start().unwrap();
+        for _ in 0..60_000 {
+            if k.engine.full_worker_alive().unwrap() != Some(true) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(k.db.shadow_bytes(engine::full::SHADOW), 0, "the copy stays on the full disk");
+        let r = k.engine.full_rebuild_status().unwrap().unwrap();
+        assert!(r.running() && r.switch_attempts == 1, "{r:#?}");
+        let r = full_done_ticking(&k.engine).await;
+        w.end();
+        assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+        assert_eq!(r.switch_attempts, 0);
+        assert!(r.errors.len() >= 2, "{r:#?}");
+        assert_eq!(history(&k.db, car), whole);
+    });
+}
+
+/// The same run stopped with its copy filling the disk and the record saying it copies, or decodes: a cancel, a pause
+/// and the next start all free the disk and go on; the car is whole before the run ends.
+#[test]
+fn a_half_switched_car_on_a_disk_its_copy_filled_goes_on_whatever_is_asked() {
+    for at in [Phase::Copying, Phase::Decoding] {
+        for asked in ["nothing", "cancelled", "paused"] {
+            let rt = rt();
+            rt.block_on(async {
+                let (mut k, car, whole) = half_switched().await;
+                k.engine.full_rebuild_crash_at(Some(Phase::Decoding));
+                k.engine.start().unwrap();
+                worker_killed(&k.engine).await;
+                k = started_again(k);
+                edit_record(&k.db, |r| {
+                    assert_eq!(r["switch_remake"], serde_json::json!(true));
+                    r["phase"] = serde_json::to_value(at).unwrap();
+                });
+                let _ = std::fs::remove_dir_all(k._dir.path().join("data/db/trash"));
+                assert!(k.db.shadow_bytes(engine::full::SHADOW) > 0);
+                let data = k._dir.path().join("data");
+                let w = watch(&data);
+                filled_by_the_copy(&w, &data, 0, 0);
+                match asked {
+                    "cancelled" => assert!(k.engine.cancel_full_rebuild().unwrap()),
+                    "paused" => drop(k.engine.full_rebuild_when(When::Pause).unwrap()),
+                    _ => {}
+                }
+                k.engine.full_rebuild_retry_base_ms(1);
+                k.engine.start().unwrap();
+                let r = full_done_ticking(&k.engine).await;
+                w.end();
+                let end = if asked == "cancelled" { FullStatus::Cancelled } else { FullStatus::Done };
+                assert_eq!(r.status, end, "{at:?}, {asked}: {r:#?}");
+                assert_eq!(history(&k.db, car), whole, "{at:?}, {asked}");
+            });
+        }
+    }
+}
+
+/// A power cut in an older server's switch, its copy never synced, this server the first to start after it: the car's
+/// old folder is in use again, and the car is made again from it, never read as switched.
+fn an_older_servers_switch_cut_by_the_power(left: &str, asked: &str) {
+    let what = format!("{left}, {asked}");
+    let rt = rt();
+    rt.block_on(async {
+        let (k, car, whole) = rebuilt().await;
+        k.engine.set_car_version(car, "of an older server").unwrap();
+        let before = history(&k.db, car);
+        let data = k._dir.path().join("data");
+        let d = data.join("db");
+        let (real, old) = (d.join(format!("cars/{car}")), d.join(format!("trash/{car}-replaced")));
+        let new = data.join(engine::full::SHADOW).join(format!("db/cars/{car}"));
+        let w = watch(&data);
+        let o = old.clone();
+        killed_at(&w, 0, move |op| matches!(op, Op::Rename(_, to) if *to == o));
+        k.engine.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        worker_killed(&k.engine).await;
+        w.end();
+        assert!(k.db.adopt_pending().unwrap(), "{what}");
+        as_an_older_server(&k.db);
+        if left == "switching its records" {
+            edit_record(&k.db, |r| r["switch_step"] = serde_json::json!("records"));
+        }
+        // the note as that server writes it, its copy's files emptied by the power cut
+        let v = vault::Vault::open(&data, &k._dir.path().join("keys")).unwrap();
+        let b = v.read_file(&d.join("adopt"), "db/adopt").unwrap().unwrap();
+        let mark = b",\"synced\":true";
+        let i = b.windows(mark.len()).position(|x| x == mark).unwrap();
+        v.write_file(&d.join("adopt"), "db/adopt", &[&b[..i], &b[i + mark.len()..]].concat()).unwrap();
+        let mut dirs = vec![new.join("seg")];
+        while let Some(dir) = dirs.pop() {
+            for e in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+                if e.is_dir() { dirs.push(e) } else { std::fs::write(e, b"").unwrap() }
+            }
+        }
+        if left != "noted" {
+            std::fs::create_dir_all(d.join("trash")).unwrap();
+            std::fs::rename(&real, &old).unwrap();
+        }
+        if !["noted", "between its renames"].contains(&left) {
+            std::fs::rename(&new, &real).unwrap();
+        }
+        let k = started_again(k);
+        assert!(!k.db.adopt_pending().unwrap(), "{what}");
+        // (its records are the old ones still: whole as it was)
+        assert_eq!(history(&k.db, car), before, "{what}");
+        match asked {
+            "cancelled" => assert!(k.engine.cancel_full_rebuild().unwrap()),
+            "paused" => drop(k.engine.full_rebuild_when(When::Pause).unwrap()),
+            _ => {}
+        }
+        k.engine.start().unwrap();
+        // (with the records' step begun it can't be told that they are the old ones: made whole first)
+        let touched = left == "switching its records";
+        if asked == "paused" && !touched {
+            k.engine.idle().await;
+            assert!(k.engine.full_rebuild_status().unwrap().unwrap().running(), "{what}");
+            assert_eq!(history(&k.db, car), before, "{what}");
+            k.engine.full_rebuild_when(When::Now).unwrap();
+        }
+        let r = full_done(&k.engine).await;
+        if asked == "cancelled" {
+            assert_eq!(r.status, FullStatus::Cancelled, "{what}: {r:#?}");
+            assert_eq!(history(&k.db, car), if touched { whole } else { before }, "{what}");
+        } else {
+            assert_eq!(r.status, FullStatus::Done, "{what}: {r:#?}");
+            assert!(k.engine.full_rebuild_windows() > 0, "{what}: read as switched");
+            assert_eq!(history(&k.db, car), whole, "{what}");
+        }
+        assert_eq!(k.db.shadow_bytes(engine::full::SHADOW), 0, "{what}");
+    });
+}
+
+macro_rules! cut_by_the_power {
+    ($($name:ident = $left:literal;)*) => {
+        $(#[test]
+        fn $name() {
+            for asked in ["nothing", "cancelled", "paused"] {
+                an_older_servers_switch_cut_by_the_power($left, asked);
+            }
+        })*
+    };
+}
+
+cut_by_the_power! {
+    an_older_servers_switch_cut_by_the_power_at_its_note = "noted";
+    an_older_servers_switch_cut_by_the_power_between_its_renames = "between its renames";
+    an_older_servers_switch_cut_by_the_power_after_its_renames = "both renames done";
+    an_older_servers_switch_cut_by_the_power_its_records_begun = "switching its records";
+}
+
+/// The run after one that left its car half switched (its records half done, or not begun) can't leave it so: a cancel
+/// takes effect once the car is whole, also when a run cancelled before it began came between them.
+#[test]
+fn a_cancel_of_the_run_that_finishes_a_half_switched_car_leaves_it_whole() {
+    for (test, between) in
+        [(SwitchTest::PanicMidway(100), false), (SwitchTest::Panic(100), false), (SwitchTest::Panic(100), true)]
+    {
+        let rt = rt();
+        rt.block_on(async {
+            let (k, car, whole) = rebuilt().await;
+            let e = k.engine.clone();
+            e.set_car_version(car, "of an older server").unwrap();
+            e.full_rebuild_retry_base_ms(1);
+            e.full_rebuild_switch_test(Some((SwitchStep::Records, test)));
+            e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+            let r = full_done_ticking(&e).await;
+            e.full_rebuild_switch_test(None);
+            assert!(r.status == FullStatus::Failed && r.switch_unfinished, "{r:#?}");
+            if between {
+                let hold = Some(engine::full::Hold { kind: engine::full::HoldKind::Paused, until_ms: None });
+                e.full_rebuild_for(vec![(car, Vec::new())], false, engine::full::Reason::Owner, None, hold).unwrap();
+                assert!(e.cancel_full_rebuild().unwrap());
+                assert_eq!(full_done(&e).await.status, FullStatus::Cancelled);
+            }
+            e.full_rebuild_hold_at(Some(Phase::Decoding));
+            e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+            for _ in 0..60_000 {
+                if e.full_rebuild_status().unwrap().unwrap().phase == Phase::Decoding {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(e.cancel_full_rebuild().unwrap());
+            e.full_rebuild_hold_at(None);
+            let r = full_done_ticking(&e).await;
+            assert_eq!(r.status, FullStatus::Cancelled, "{r:#?}");
+            assert_eq!(history(&k.db, car), whole, "{test:?}, {between}");
+            let keys = k.db.kv().keys("engine").unwrap();
+            assert!(!keys.iter().any(|x| x.ends_with("/full_carry") || x.ends_with("/full_half")), "{keys:?}");
+            // (and the next run of the car is one as any other: a cancel ends it)
+            e.full_rebuild_hold_at(Some(Phase::Decoding));
+            e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+            assert!(!e.full_rebuild_status().unwrap().unwrap().switch_unfinished);
+            e.cancel_full_rebuild().unwrap();
+            e.full_rebuild_hold_at(None);
+            assert_eq!(full_done_ticking(&e).await.status, FullStatus::Cancelled);
+        });
+    }
+}
+
+/// A car left half switched by a run that failed (its records half done): stopped there, with what it was whole.
+async fn failed_half_switched() -> (Kit, u32, std::collections::BTreeMap<String, String>) {
+    let (k, car, whole) = rebuilt().await;
+    let e = k.engine.clone();
+    e.full_rebuild_retry_base_ms(1);
+    e.full_rebuild_switch_test(Some((SwitchStep::Records, SwitchTest::PanicMidway(100))));
+    e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+    let r = full_done_ticking(&e).await;
+    e.full_rebuild_switch_test(None);
+    assert!(r.status == FullStatus::Failed && r.switch_unfinished, "{r:#?}");
+    (k, car, whole)
+}
+
+/// A half switched car is still owed its rebuild when another run ends without making it: one cancelled before its
+/// turn, or one of another car. It is out of date until it is whole, also after a restart, and planned by itself
+/// once, even with this version's plan made already.
+#[test]
+fn a_half_switched_car_stays_owed_whatever_other_run_ends() {
+    for (between, older) in [("cancelled", false), ("another car's", false), ("none", true), ("none", false)] {
+        let what = format!("{between}, an older server's: {older}");
+        let rt = rt();
+        rt.block_on(async {
+            let (k, car, whole) = failed_half_switched().await;
+            let e = k.engine.clone();
+            assert_eq!(k.db.shadow_bytes(engine::full::SHADOW), 0, "{what}: the copy nothing goes on from stays");
+            assert_eq!(e.version_stale(), vec![car], "{what}");
+            let other =
+                k.db.create_car(model::Car {
+                    id: 0,
+                    name: "Other".into(),
+                    vehicle_keys: Vec::new(),
+                    preferred_key: None,
+                    vin: None,
+                    profile_setting: None,
+                    time_zone: "UTC".into(),
+                    time_zone_typed: Some(true),
+                    efficiency_wh_km: None,
+                    created_ms: T0_MS,
+                    inputs: Default::default(),
+                })
+                .unwrap()
+                .id;
+            let owner = engine::full::Reason::Owner;
+            match between {
+                "cancelled" => {
+                    e.full_rebuild_hold_at(Some(Phase::Decoding));
+                    let asks = vec![(other, Vec::new()), (car, Vec::new())];
+                    e.full_rebuild_for(asks, false, owner, None, None).unwrap();
+                    for _ in 0..60_000 {
+                        if e.full_rebuild_status().unwrap().unwrap().phase == Phase::Decoding {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    assert!(e.cancel_full_rebuild().unwrap());
+                    e.full_rebuild_hold_at(None);
+                    assert_eq!(full_done(&e).await.status, FullStatus::Cancelled);
+                }
+                "another car's" => {
+                    e.full_rebuild(Some(other), owner, None).unwrap();
+                    assert_eq!(full_done(&e).await.status, FullStatus::Done);
+                }
+                _ => {}
+            }
+            assert_eq!(e.version_stale(), vec![car], "{what}");
+            // (this version's plan is made already: a plain restart plans nothing for that)
+            k.db.kv()
+                .put("engine", "full-auto", &serde_json::to_vec(&engine::full::derived_version()).unwrap())
+                .unwrap();
+            if older {
+                // (only the run's record and the records' carry say it, as a server from before the note leaves it)
+                k.db.kv().delete("engine", &format!("car/{car}/full_half")).unwrap();
+            }
+            drop(e);
+            let k = started_again(k);
+            k.engine.start().unwrap();
+            k.engine.idle().await;
+            let e = k.engine.clone();
+            assert_eq!(e.version_stale(), vec![car], "{what}");
+            assert_eq!(e.stale_causes(&[car]), [engine::versions::Cause::switch_unfinished()], "{what}");
+            let (r, planned) = e.full_rebuild_auto_plan(600_000).unwrap().expect("not planned");
+            assert_eq!((r.cars, planned), (vec![car], vec![car]), "{what}");
+            assert!(e.full_rebuild_auto_plan(600_000).unwrap().is_none(), "{what}: planned twice");
+            // cancelled, it is not planned by itself again, and still offered
+            assert!(e.cancel_full_rebuild().unwrap());
+            assert!(e.full_rebuild_auto_plan(600_000).unwrap().is_none(), "{what}: planned again");
+            assert_eq!(e.version_stale(), vec![car], "{what}");
+            e.full_rebuild(Some(car), owner, None).unwrap();
+            assert_eq!(full_done(&e).await.status, FullStatus::Done, "{what}");
+            assert_eq!(history(&k.db, car), whole, "{what}");
+            assert!(e.version_stale().is_empty() && !e.full_half_switched(car).unwrap(), "{what}");
+        });
+    }
+}
+
+/// A run that failed for good making a half switched car again keeps no copy (nothing goes on from it), and one an
+/// older server kept goes at the start.
+#[test]
+fn a_half_switched_cars_remake_that_fails_keeps_no_copy() {
+    let rt = rt();
+    rt.block_on(async {
+        let (k, car, whole) = half_switched().await;
+        edit_record(&k.db, |r| r["fail_at"] = serde_json::to_value(Phase::Decoding).unwrap());
+        k.engine.full_rebuild_retry_base_ms(1);
+        k.engine.start().unwrap();
+        let r = full_done_ticking(&k.engine).await;
+        assert!(r.status == FullStatus::Failed && r.switch_unfinished, "{r:#?}");
+        assert_eq!(k.db.shadow_bytes(engine::full::SHADOW), 0);
+        drop(k.db.shadow(engine::full::SHADOW, car).unwrap());
+        assert!(k.db.shadow_bytes(engine::full::SHADOW) > 0);
+        let k = started_again(k);
+        k.engine.start().unwrap();
+        k.engine.idle().await;
+        assert_eq!(k.db.shadow_bytes(engine::full::SHADOW), 0, "kept over the start");
+        k.engine.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        assert_eq!(full_done(&k.engine).await.status, FullStatus::Done);
+        assert_eq!(history(&k.db, car), whole);
+    });
+}
+
+/// A disk that refuses both renames back and in until the run has failed for good: once it takes them, the car is in
+/// use again with no run asked for and no restart, also while a run planned meanwhile waits.
+#[test]
+fn a_car_not_in_its_place_is_put_there_after_its_run_failed() {
+    for planned in [false, true] {
+        let rt = rt();
+        rt.block_on(async {
+            let (k, car, whole) = rebuilt().await;
+            let e = k.engine.clone();
+            e.full_rebuild_retry_base_ms(1);
+            let data = k._dir.path().join("data");
+            let real = data.join(format!("db/cars/{car}"));
+            let w = watch(&data);
+            w.stop_at(move |o| matches!(o, Op::Rename(_, to) if *to == real).then(|| std::io::Error::other("refused")));
+            e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+            let r = full_done_ticking(&e).await;
+            assert!(r.status == FullStatus::Failed && r.switch_unfinished, "{r:#?}");
+            e.full_rebuild_tick();
+            assert!(k.db.adopt_pending().unwrap() && !k.db.car_folder_exists(car));
+            if planned {
+                let (r, _) = e.full_rebuild_auto_plan(600_000).unwrap().expect("not planned");
+                assert!(r.running());
+            }
+            w.end();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            e.full_rebuild_tick();
+            assert!(!k.db.adopt_pending().unwrap() && k.db.car_folder_exists(car));
+            store_api(&e, car, T0_MS + 9 * 3_600_000, 20);
+            if planned {
+                e.full_rebuild_when(When::Now).unwrap();
+            } else {
+                assert_eq!(k.db.shadow_bytes(engine::full::SHADOW), 0, "the failed run's copy stays");
+                e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+            }
+            assert_eq!(full_done(&e).await.status, FullStatus::Done);
+            let h = history(&k.db, car);
+            assert!(h["points TeslaApi"].starts_with("50 "), "{}", h["points TeslaApi"]);
+            assert_eq!((&h["points Smo"], &h["points Teslamate"]), (&whole["points Smo"], &whole["points Teslamate"]));
+        });
+    }
 }

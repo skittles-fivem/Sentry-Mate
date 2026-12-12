@@ -124,7 +124,7 @@ pub use readonly::{DayRead, Reader, TRIES as READ_TRIES};
 pub use rows::{Cursor, Item, MAX_PAGE, Order, Page, Query, StateRow, Table, Tally, Totals, UpdateRow};
 pub use salvage::{JournalPart, Salvage, SnapshotPart};
 pub use segment::{DAY_MS, DayInfo, END_MS, Fields, Point, keeping_days, soc_basis_of};
-pub use shadow::{AdoptPrep, AdoptProgress, ShadowReport};
+pub use shadow::{AdoptPrep, AdoptProgress, SETTLED_COPY_FILES, ShadowReport};
 
 use cars::{CarData, OpenCars};
 use file::{Ctx, Which};
@@ -613,11 +613,19 @@ impl Db {
         let cars = OpenCars::new(open_cars_for(opts.max_open_cars, vault::open_files_limit()), opts.max_open_bytes);
         let ctx = Arc::new(Ctx::new(vault, data.to_path_buf(), opts));
         // a switch to a shadow's car a crash cut off (before the trash goes: the old folder waits there)
-        shadow::finish_adopt(&ctx, &dir)?;
-        // cars removed before a crash finished deleting them
+        let placed = shadow::finish_adopt(&ctx, &dir)?;
+        // cars (and a shadow) removed before a crash finished deleting them, once what was renamed out of the way is
+        // so on the disk too
         let trash = dir.join("trash");
         if trash.exists() {
-            std::fs::remove_dir_all(&trash)?;
+            match placed.and_then(|()| vault::disk::sync_dir(data)) {
+                Ok(()) => vault::disk::remove_tree(&trash)?,
+                // (never a server that does not start for it: what is there may be the only copy on the disk, so it
+                // stays until an open that can tell)
+                Err(e) => tracing::warn!(
+                    "what waits in the db's trash stays, the disk refused to write what it waits for: {e}"
+                ),
+            }
         }
         let files = Files::named(&dir, "fleet");
         if !files.snap.exists() && !files.log.exists() && std::fs::read_dir(dir.join("cars"))?.next().is_some() {
@@ -810,6 +818,7 @@ impl Db {
         }
         data.unload();
         data.removed = true;
+        shadow::forget_switch(&self.inner.ctx, &self.inner.dir, id);
         let dir = self.car_dir(id);
         if dir.exists() {
             let mut rnd = [0u8; 8];
@@ -948,6 +957,7 @@ impl Db {
             }
             data.known = true;
         }
+        self.inner.ctx.check_there(car)?;
         let dir = self.car_dir(car);
         // (tests: a hold by compaction counted, [`Db::compaction_holds_for_tests`])
         let holds = &self.inner.compaction_holds;

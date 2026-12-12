@@ -277,7 +277,8 @@ impl Db {
             folder = base.join(format!("{stamp}-{n}"));
             n += 1;
         }
-        std::fs::create_dir_all(&folder)?;
+        // (the table's only files go there: the new folders on the disk first)
+        vault::disk::make_dirs(&folder)?;
         for p in present {
             let name = p.file_name().unwrap_or_default();
             std::fs::rename(p, folder.join(name))?;

@@ -615,6 +615,7 @@ pub(crate) fn discard(data: &Path, keys: &Path) -> io::Result<()> {
         let gone = data.join(BEING_REMOVED);
         remove_all(&gone)?;
         std::fs::rename(data.join(STAGING), &gone)?;
+        sync_dir(data);
         remove_all(&gone)?;
     }
     remove_all(&data.join(BEING_MADE))?;

@@ -899,6 +899,7 @@ async fn with_the_old_server_gone_the_copy_opens_with_the_recovery_key() {
     let o1 = opts();
     let stop = o1.stop.clone();
     let (d, k) = (data.clone(), keys.clone());
+    let w = vault::disk::watch(&data);
     let run = tokio::task::spawn_blocking(move || pull::run(&d, &k, &o1));
     let t0 = Instant::now();
     while pull::status(&data, &keys).unwrap().is_some_and(|s| s.progress.files_done < 5) {
@@ -915,6 +916,11 @@ async fn with_the_old_server_gone_the_copy_opens_with_the_recovery_key() {
     let r = run.await.unwrap();
     // the old server stopped long before the pause's 2 s settle ended: the move can't have finished
     assert_eq!(r.unwrap_err().code, "stopped");
+    // every folder the copy made is in its own folder on the disk
+    w.end();
+    let ops = w.ops();
+    assert!(ops.iter().any(|o| matches!(o, vault::disk::Op::MakeDir(_))), "{ops:?}");
+    assert_eq!(vault::disk::Watch::at_risk(&ops).1, Default::default());
     // a wrong recovery key is refused, nothing changed
     let wrong = "SMRK-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000";
     assert!(pull::force_finish(&data, &keys, wrong).is_err());

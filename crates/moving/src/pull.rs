@@ -885,6 +885,7 @@ fn discard(data: &Path, keys: &Path) -> io::Result<()> {
         let gone = data.join(BEING_REMOVED);
         crate::import::remove_all(&gone)?;
         std::fs::rename(data.join(STAGING), &gone)?;
+        crate::import::sync_dir(data);
         crate::import::remove_all(&gone)?;
     }
     crate::import::remove_all(&keys.join(STAGING))
@@ -1476,7 +1477,7 @@ impl<'a> Pull<'a> {
                     drop(st);
                     let _ = crate::import::remove_all(&self.copy_dir());
                     let _ = crate::import::remove_all(&self.staging().join(PARTS));
-                    std::fs::create_dir_all(self.copy_dir()).map_err(Problem::io)?;
+                    vault::disk::make_dirs(&self.copy_dir()).map_err(Problem::io)?;
                     std::fs::create_dir_all(self.staging().join(PARTS)).map_err(Problem::io)?;
                     st = lock(&self.st);
                     st.parts.clear();
@@ -2329,14 +2330,15 @@ impl<'a> Pull<'a> {
                 drop(file);
                 let dst = self.copy_dir().join(&t.p);
                 if let Some(parent) = dst.parent() {
-                    std::fs::create_dir_all(parent)?;
+                    // (each new folder's own entry on the disk too, not only the file's)
+                    vault::disk::make_dirs(parent)?;
                 }
                 if dst.is_dir() {
                     std::fs::remove_dir_all(&dst)?;
                 }
                 std::fs::rename(&part_path, &dst)?;
                 if let Some(parent) = dst.parent() {
-                    crate::import::sync_dir(parent);
+                    vault::disk::sync_dir(parent)?;
                 }
                 self.settled(&t.p, f);
                 done.files += 1;

@@ -130,6 +130,7 @@ impl Db {
             let slot = self.inner.cars.get(id);
             let car = slot.lock();
             if !car.removed {
+                ctx.check_there(id)?;
                 let mut files = Vec::new();
                 walk(&self.car_dir(id), &mut files)?;
                 for f in files {
@@ -200,6 +201,8 @@ impl Db {
         let r = restore_into(&staging, &vault, archive);
         match r {
             Ok(mut report) => {
+                // (each file is synced as it is written; their folders here, before this is the db)
+                vault::disk::sync_dirs(&staging)?;
                 if dir.exists() {
                     std::fs::remove_dir_all(&dir)?;
                 }

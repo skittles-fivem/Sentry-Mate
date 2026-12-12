@@ -648,3 +648,38 @@ async fn through_the_api_a_packed_log_keeps_its_state_and_check_and_a_failed_one
     t.up.judge.rejudge_all(KEY).await.unwrap();
     assert_eq!(status(&t, &names).await, f);
 }
+
+/// A new car's folder is on the disk, in its own folder too, before its first log is said to be complete: also one made
+/// by a server that stopped before it got that far. Later logs need no more than their own folder.
+#[tokio::test]
+async fn a_new_cars_folder_is_on_the_disk_before_its_first_log_is_complete() {
+    use vault::disk::{Op, watch};
+    for there in [false, true] {
+        let t = setup();
+        let can = t.dir.path().join("data/can");
+        if there {
+            std::fs::create_dir_all(t.car()).unwrap();
+        }
+        let w = watch(&can);
+        put(&t.store, &name(1), &log_bytes(1, 500)).await;
+        let ops = w.ops();
+        let placed = ops.iter().position(|o| matches!(o, Op::Rename(_, to) if *to == t.car().join(name(1)))).unwrap();
+        let made = ops.iter().position(|o| *o == Op::MakeDir(t.car()));
+        assert_eq!(made.is_none(), there);
+        assert!(ops[made.unwrap_or(0)..placed].contains(&Op::SyncDir(can.clone())), "{there}: {ops:#?}");
+        put(&t.store, &name(2), &log_bytes(2, 500)).await;
+        assert!(!w.ops()[ops.len()..].contains(&Op::SyncDir(can.clone())));
+        // a disk that can't: not complete, and the next chunk asked for completes it
+        w.end();
+        let other = name(3).replace(KEY, "abcdef654321");
+        let w = watch(&can);
+        let top = can.clone();
+        w.stop_at(move |o| (*o == Op::SyncDir(top.clone())).then(|| std::io::Error::other("failing")));
+        let b = log_bytes(3, 500);
+        let hash = sha(&b);
+        let send = || t.store.receive(&other, Bytes::copy_from_slice(&b), 0, b.len() as u64, &hash);
+        assert!(send().await.is_err());
+        w.end();
+        assert!(send().await.unwrap().complete);
+    }
+}

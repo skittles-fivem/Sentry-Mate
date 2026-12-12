@@ -604,6 +604,15 @@ impl Kv {
         })
     }
 
+    /// Every write and removal made so far on the disk: a record is as it is put, but a removed one's file may come
+    /// back after a power cut until this.
+    pub fn sync_folders(&self) -> Result<()> {
+        if self.dir.exists() {
+            vault::disk::sync_dirs(&self.dir)?;
+        }
+        Ok(())
+    }
+
     /// The namespace's bundle files of the split in use.
     fn bundle_files(&self, dir: &Path) -> Result<Vec<PathBuf>> {
         let Some(l) = self.split(dir)? else { return Ok(Vec::new()) };

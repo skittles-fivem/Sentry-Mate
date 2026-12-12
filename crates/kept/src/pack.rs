@@ -105,12 +105,9 @@ fn remove_if_there(p: &Path) -> io::Result<()> {
     }
 }
 
-fn sync_dir(file: &Path) {
-    if let Some(d) = file.parent()
-        && let Ok(d) = std::fs::File::open(d)
-    {
-        let _ = d.sync_all();
-    }
+/// The folder of `file` synced: before an upload goes for its pack, so an error keeps the upload.
+fn sync_dir(file: &Path) -> io::Result<()> {
+    vault::disk::sync_dir(file.parent().unwrap_or(file))
 }
 
 /// Why reading the upload ended early.
@@ -294,8 +291,12 @@ pub fn pack(vault: &Vault, upload: &Path, label: &str, o: &Options<'_>) -> Resul
         if o.stop_at == Some(Stop::Renamed) {
             return Err(Error::TestStop);
         }
+        // the pack and its name on the disk before the upload goes: an earlier call may have been stopped just
+        // before it synced either
+        vault::disk::sync_file(&packed)?;
+        sync_dir(&packed)?;
         std::fs::remove_file(upload)?;
-        sync_dir(upload);
+        sync_dir(upload)?;
         Ok(Outcome::Packed { before_bytes, after_bytes })
     };
     if let Ok(m) = std::fs::metadata(&packed) {
@@ -306,7 +307,7 @@ pub fn pack(vault: &Vault, upload: &Path, label: &str, o: &Options<'_>) -> Resul
             Ok(Compared::Stopped) => Ok(Outcome::Stopped),
             Err(e @ Error::Damaged { .. }) => {
                 std::fs::remove_file(&packed)?;
-                sync_dir(&packed);
+                sync_dir(&packed)?;
                 Err(e)
             }
             Err(e) => Err(e),
@@ -408,7 +409,6 @@ pub fn pack(vault: &Vault, upload: &Path, label: &str, o: &Options<'_>) -> Resul
         return Err(Error::TestStop);
     }
     let after_bytes = std::fs::metadata(&tmp)?.len();
-    std::fs::rename(&tmp, &packed)?;
-    sync_dir(&packed);
+    vault::disk::rename(&tmp, &packed)?;
     finish(after_bytes)
 }
