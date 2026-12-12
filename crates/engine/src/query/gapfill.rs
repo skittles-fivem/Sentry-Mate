@@ -18,7 +18,8 @@ use std::rc::Rc;
 
 const DAY: u64 = 86_400_000;
 
-/// Days of import samples kept read at once (a list walks its rows in time order).
+/// Days of import samples kept read at once (a list walks its rows in time order), unless told
+/// ([`Gaps::for_days_apart`]).
 const KEPT_DAYS: usize = 6;
 
 /// A site's day of samples, kept read.
@@ -37,13 +38,23 @@ pub(crate) struct Gaps<'e> {
     /// Each import site's sample days (UTC day starts).
     days: Vec<(ImportSite, BTreeSet<u64>)>,
     kept: RefCell<Vec<Kept>>,
+    /// How many of them at most.
+    keep: usize,
 }
 
 impl<'e> Gaps<'e> {
     /// Filling for an answer with `filter` (`source=`): on only for `source=all`, while the car's setting says so,
     /// for a car with imported samples.
     pub(crate) fn new(e: &'e Engine, car: CarId, filter: Option<SourceFilter>) -> QResult<Gaps<'e>> {
-        let mut g = Gaps { e, car, on: false, sites: Sites::default(), days: Vec::new(), kept: RefCell::default() };
+        let mut g = Gaps {
+            e,
+            car,
+            on: false,
+            sites: Sites::default(),
+            days: Vec::new(),
+            kept: RefCell::default(),
+            keep: KEPT_DAYS,
+        };
         if filter.is_some() {
             return Ok(g);
         }
@@ -68,6 +79,14 @@ impl<'e> Gaps<'e> {
         Ok(g)
     }
 
+    /// This filling for a thread that works out whole days mostly not beside each other: only the days one of them
+    /// reads are kept (its own and those its margin reaches, of each import), as each holds a day of whole samples.
+    pub(crate) fn for_days_apart(mut self) -> Gaps<'e> {
+        let margin = usize::try_from(self.e.inner.opts.fuse.margin_ms().div_ceil(DAY)).unwrap_or(1);
+        self.keep = (self.days.len() * (1 + 2 * margin)).clamp(1, KEPT_DAYS);
+        self
+    }
+
     /// A key of what the filling rests on besides the imported samples themselves (whether it is on, which import
     /// shows where, the import days): with the car's imported data version, what a kept fill was made from.
     pub(crate) fn key(&self) -> u64 {
@@ -90,7 +109,7 @@ impl<'e> Gaps<'e> {
         let pts = self.e.db().read_points::<Sample>(self.car, Stream::of_site(site), day, day + DAY)?;
         let v = Rc::new(pts);
         let mut kept = self.kept.borrow_mut();
-        if kept.len() >= KEPT_DAYS {
+        if kept.len() >= self.keep {
             kept.remove(0);
         }
         kept.push(((site, day), v.clone()));
@@ -309,6 +328,27 @@ fn charge_word(f: &'static str) -> &'static str {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// A thread that works out whole days not beside each other keeps only the import days one of them reads.
+    #[test]
+    fn filling_for_days_apart_keeps_fewer_import_days_and_reads_the_same() {
+        use super::super::dayparts::tests::{a_car, engine};
+        let (_dir, e) = engine();
+        let car = a_car(&e);
+        let day0 = 1_780_000_000_000 / DAY * DAY;
+        let pts: Vec<Sample> =
+            (0..240).map(|h| Sample { t_ms: day0 + h * DAY / 24, soc: Some(h as f64), ..Sample::default() }).collect();
+        e.db().write_points(car, Source::Teslamate, day0, day0 + 10 * DAY, &pts).unwrap();
+        let (usual, apart) = (Gaps::new(&e, car, None).unwrap(), Gaps::new(&e, car, None).unwrap().for_days_apart());
+        for d in 0..10 {
+            let (a, b) = (day0 + d * DAY, day0 + (d + 1) * DAY);
+            let got = apart.import(a, b).unwrap();
+            assert_eq!(got, usual.import(a, b).unwrap());
+            assert_eq!(got[0].1.len(), 24);
+        }
+        assert_eq!(usual.kept.borrow().len(), 6);
+        assert_eq!(apart.kept.borrow().len(), 3);
+    }
 
     #[test]
     fn filled_rows_keep_their_word_and_name_the_import() {

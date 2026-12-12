@@ -503,7 +503,8 @@ fn tesla_day(rng: &mut Rng, d: &Day, sentry: Option<u64>) -> Vec<Sample> {
     out.into_values().collect()
 }
 
-/// Walks the events of `[from, to)` a day at a time (the car's state carried from day to day).
+/// Walks the events of `[from, to)` a day at a time (the car's state carried from day to day, and from the events
+/// before `from`, whose rows and samples are no day's: each is dropped once made, as a year of them takes gigabytes).
 fn each_day(
     c: &mut Car0,
     events: &[Event],
@@ -514,6 +515,18 @@ fn each_day(
     mut f: impl FnMut(u64, Day) -> Result<(), Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut i = 0;
+    while let Some(e) = events.get(i) {
+        match *e {
+            Event::Drive { start, mins, to } if start < from => {
+                drive_of(c, start, mins, to, drive_step, &mut Day::default())
+            }
+            Event::Charge { start, mins, dc, target } if start < from => {
+                charge_of(c, start, mins, dc, target, charge_step, &mut Day::default())
+            }
+            _ => break,
+        }
+        i += 1;
+    }
     let mut day = from;
     while day < to {
         let mut d = Day::default();

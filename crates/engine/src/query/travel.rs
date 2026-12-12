@@ -17,6 +17,7 @@ use super::drives::{Best, each, page_of};
 use super::reports::{LONGEST_DRIVE_MS, drive_from, overlapping, still_unknown};
 use super::system::Shown;
 use super::towns::Town;
+use super::workers::Ended;
 use super::{
     CarRef, Money, Paging, Period, PlaceBrief, QResult, QueryError, car_of, cmp_key, money, place_ref, r, read_after,
 };
@@ -981,7 +982,8 @@ pub fn visit_days(e: &Engine, cars: &[CarId], q: &VisitsQuery, paging: &Paging) 
 const TRACK_KEPT_DAYS: usize = 12;
 
 /// The points of each drive's track (`(car, drive id, ..)`, in their order; none for a drive gone meanwhile): read
-/// on all cores, each a run of drives that follow one another, keeping the days it read decoded.
+/// in the process's few places ([`super::workers`]), a run of drives that follow one another at a time, each keeping
+/// the days it read decoded. A cancelled query ends at its next drive.
 fn drive_tracks(
     e: &Engine,
     drives: &[(CarId, u64, u64, u64, model::Source)],
@@ -992,6 +994,8 @@ fn drive_tracks(
             let mut gaps: Vec<(CarId, super::gapfill::Gaps<'_>)> = Vec::new();
             let mut out = Vec::with_capacity(part.len());
             for &(car, id, ..) in part {
+                super::dayparts::held(e);
+                super::decoding::go_on()?;
                 if !gaps.iter().any(|(c, _)| *c == car) {
                     gaps.push((car, super::gapfill::Gaps::new(e, car, None)?));
                 }
@@ -1005,18 +1009,13 @@ fn drive_tracks(
             Ok(out)
         })
     };
-    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    if threads < 2 || drives.len() < 2 * threads {
-        return run(drives);
-    }
-    let size = drives.len().div_ceil(threads);
-    let parts: Vec<QResult<Vec<Vec<super::drives::TrackPoint>>>> = std::thread::scope(|sc| {
-        let handles: Vec<_> = drives.chunks(size).map(|part| sc.spawn(move || run(part))).collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| Err(QueryError::Engine(crate::Error::Store("a track failed".into())))))
-            .collect()
-    });
+    // (a dozen drives at least, whose days are mostly the same ones, and at most: some two weeks' of them)
+    let runs: Vec<_> = drives.chunks(super::workers::run_len(drives.len(), 12, 64)).collect();
+    let parts = match super::workers::run(runs.len(), |_: &mut Option<()>, i| run(runs[i])) {
+        Ok(v) => v,
+        Err(Ended::Cancelled) => return Err(super::decoding::stopped()),
+        Err(Ended::Panicked(_)) => return Err(QueryError::Engine(crate::Error::Store("a track failed".into()))),
+    };
     let mut out = Vec::with_capacity(drives.len());
     for p in parts {
         out.extend(p?);
@@ -1107,4 +1106,46 @@ pub fn tracks(e: &Engine, cars: &[CarId], period: &Period, max_points: Option<u6
         });
     }
     Ok(Tracks { cars: cars.iter().map(|&c| CarRef(c)).collect(), from_ms: a, to_ms: end, points, drives: out })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::super::dayparts::tests::{a_car, engine, until};
+    use super::super::{dayparts, decoding, workers};
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Many drives' tracks wait for a place, are read in short runs of drives (so whoever waits for one of their
+    /// places waits for no more than that), and end at the next drive once their query is cancelled.
+    #[test]
+    fn tracks_are_read_in_short_runs_in_the_places_and_stop_at_the_next_drive() {
+        let (_dir, e) = engine();
+        let car = a_car(&e);
+        // (none of them kept: a drive gone meanwhile has an empty track)
+        let drives: Vec<_> = (1..=2000).map(|id| (car, id, 0, 0, model::Source::Live)).collect();
+        let p = workers::own_places(2);
+        std::thread::scope(|s| {
+            let taken = p.all_taken();
+            let asked = s.spawn(|| workers::in_places(p, || drive_tracks(&e, &drives)));
+            until(|| p.waiting() == (1, 0));
+            assert_eq!(p.pieces_begun(), 0);
+            drop(taken);
+            assert_eq!(asked.join().unwrap().unwrap().len(), 2000);
+        });
+        assert_eq!(p.pieces_begun(), 2000_usize.div_ceil(64));
+
+        // a single run, cancelled at its first drive
+        let flag = Arc::new(AtomicBool::new(false));
+        dayparts::hold(&e, true);
+        std::thread::scope(|s| {
+            let asked = s.spawn(|| {
+                workers::in_places(p, || decoding::with_cancel(flag.clone(), || drive_tracks(&e, &drives[..10])))
+            });
+            until(|| dayparts::held_now(&e) == 1);
+            flag.store(true, Ordering::SeqCst);
+            assert!(asked.join().unwrap().is_err(), "the other drives were read");
+        });
+    }
 }

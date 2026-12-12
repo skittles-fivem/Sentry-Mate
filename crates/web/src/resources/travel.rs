@@ -5,7 +5,7 @@
 //! the drives as they are read; the lists keep only their page while they read, the summary and the groups keep
 //! counters and one entry per group. `/tracks` shares `max_points` over the drives and never sends more.
 
-use super::now::{answer, list_answer, period, text};
+use super::now::{answer, list_answer, period, run_stoppable, text};
 use super::statistics::cars_of;
 use crate::{ApiResult, AppState, CarsParam, Params, Viewer};
 use axum::Router;
@@ -164,5 +164,8 @@ async fn days(State(app): State<AppState>, v: Viewer, named: CarsParam, p: Param
 
 async fn tracks(State(app): State<AppState>, v: Viewer, named: CarsParam, p: Params) -> ApiResult<Response> {
     let (per, max, access) = (period(&p)?, p.uint("max_points", 2, 200_000)?, v.cars().clone());
-    answer(&app, &p, "tracks", move |e| q::travel::tracks(e, &cars_of(e, &access, &named)?, &per, max)).await
+    // (stopped at its next drive once its request is gone: other pages wait for the places its drives are read in)
+    p.wants_csv()?;
+    let value = run_stoppable(&app, move |e| q::travel::tracks(e, &cars_of(e, &access, &named)?, &per, max)).await?;
+    crate::csv::answer(&p, "tracks", value)
 }

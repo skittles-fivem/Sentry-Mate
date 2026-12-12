@@ -490,7 +490,7 @@ fn make_fill(e: &Engine, car: CarId, ch: &Charge, fill: &super::gapfill::Gaps, s
 }
 
 /// Makes ready the fills of the live charges of `car` starting in `[a, b)` that are not kept in memory: those kept
-/// across restarts are taken, the rest are filled on as many threads as the machine has (each with its own days of
+/// across restarts are taken, the rest are filled a few stretches at a time (each with its own days of
 /// import samples, a stretch of neighbouring charges each), so that the pass over the rows that follows finds them
 /// all kept.
 pub(crate) fn prefill(e: &Engine, car: CarId, a: u64, b: u64, fill: &super::gapfill::Gaps) -> QResult<()> {

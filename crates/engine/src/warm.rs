@@ -3,7 +3,7 @@
 //! the logs waiting are decoded) for every car, most recently active first, and after an import for the cars it
 //! brought rows to. It runs the answers themselves (a year of the series, the battery level, the projected range, the
 //! temperatures, the statistics by month), so what it keeps is exactly what a request would keep; their per-day work
-//! uses every core.
+//! goes a few days at a time, after any page's ([`crate::query::workers`]).
 //!
 //! One pass at a time; a car asked for meanwhile waits for the next pass. A failure only means a page makes the part
 //! itself.
@@ -102,7 +102,9 @@ fn passes(e: &Engine) {
             let t = std::time::Instant::now();
             // (a car whose working out panics is that car's failure alone: the pass goes on with the other cars, and
             // later passes still run)
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| warm_car(e, car))) {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::query::workers::in_background(|| warm_car(e, car))
+            })) {
                 Ok(Ok(())) => tracing::debug!("car {car}: long periods worked out in {:?}", t.elapsed()),
                 Ok(Err(err)) => tracing::debug!("car {car}: long periods not worked out ahead: {err}"),
                 Err(p) => tracing::error!(
@@ -283,6 +285,28 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         false
+    }
+
+    /// A pass works in the process's places, behind any page that waits for one.
+    #[test]
+    fn a_pass_waits_for_a_place_in_the_background() {
+        use crate::query::workers;
+        let (_dir, e, cars) = engine_with_days(1, 3, 30);
+        lock(&e.inner.warm).cars.insert(cars[0]);
+        let p = workers::own_places(1);
+        std::thread::scope(|s| {
+            let taken = p.all_taken();
+            let pass = s.spawn(|| workers::in_places(p, || passes(&e)));
+            let t = Instant::now();
+            while p.waiting() != (0, 1) {
+                assert!(t.elapsed() < Duration::from_secs(20), "the pass waits as {:?}", p.waiting());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(series_kept(&e, cars[0]), 0);
+            drop(taken);
+            pass.join().unwrap();
+        });
+        assert!(series_kept(&e, cars[0]) > 0);
     }
 
     /// A panic while a car's long periods are worked out: the pass goes on with the other cars, ends, and a later

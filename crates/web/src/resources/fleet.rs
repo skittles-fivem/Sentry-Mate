@@ -64,15 +64,7 @@ async fn run_list<T: Serialize + Send + 'static>(
     app: &AppState,
     f: impl FnOnce(&Engine) -> q::QResult<T> + Send + 'static,
 ) -> ApiResult<Value> {
-    let e = app.service::<Engine>()?;
-    // (a writer of the history and a place among the web side's writes, as [`run`] holds them)
-    let write = app.web_write()?;
-    crate::heavy::cancellable(app.history_writer()?, move || {
-        let _write = write;
-        let t = f(&e).map_err(super::now::failed)?;
-        serde_json::to_value(t).map_err(ApiError::server)
-    })
-    .await
+    super::now::run_stoppable(app, f).await
 }
 
 /// Every car the account sees, in id order.

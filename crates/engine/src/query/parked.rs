@@ -12,6 +12,7 @@
 //! of the spells whose energy is known: unknown time (no data) is not time the drain is known for.
 
 use super::system::Shown;
+use super::workers::Ended;
 use super::{Paging, Period, PlaceBrief, QResult, Scoped, car_of, paginate, place_ref, r, scoped};
 use crate::Engine;
 use crate::pipeline::all_rows;
@@ -562,38 +563,30 @@ fn stamp(days: &[(u64, u64)], lo: u64, hi: u64) -> u64 {
     h.finish()
 }
 
-/// Runs `f` over `jobs` split into stretches in order, one to each thread the machine has (a stretch of neighbours
-/// shares its days of samples; a few jobs run here), and gives what each stretch gave, in order.
+/// Runs `f` over `jobs` split into stretches in order, in the process's few places ([`super::workers`]; a stretch of
+/// neighbours shares its days of samples), and gives what each stretch gave, in order.
 pub(crate) fn spread<J: Sync, V: Send>(jobs: &[J], f: impl Fn(&[J]) -> QResult<Vec<V>> + Sync) -> QResult<Vec<V>> {
-    /// Jobs a thread takes at least (fewer are not worth one).
-    const MIN_PER_THREAD: usize = 4;
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    let n = cores.min(jobs.len() / MIN_PER_THREAD).max(1);
-    if n == 1 {
+    /// Jobs of a stretch at least (fewer are not worth a thread: under twice as many are one stretch, worked out
+    /// here), and at most (about a day's samples each: whoever waits for a place waits for a stretch to end).
+    const MIN: usize = 4;
+    const MAX: usize = 16;
+    if jobs.is_empty() {
         return f(jobs);
     }
-    let per = jobs.len().div_ceil(n);
-    // (each thread under the query's cancel flag: a cancelled query, or the engine stopping under its background
-    // work, ends there too)
-    let flag = super::decoding::flag();
-    std::thread::scope(|s| {
-        let f = &f;
-        let hs: Vec<_> = jobs
-            .chunks(per)
-            .map(|part| {
-                let flag = flag.clone();
-                s.spawn(move || super::decoding::carried(flag, || f(part)))
-            })
-            .collect();
-        let mut out = Vec::with_capacity(jobs.len());
-        for h in hs {
-            out.extend(
-                h.join()
-                    .map_err(|_| super::QueryError::Engine(crate::Error::Damaged("reading samples failed".into())))??,
-            );
+    let per = if jobs.len() < 2 * MIN { jobs.len() } else { super::workers::run_len(jobs.len(), MIN, MAX) };
+    let parts: Vec<&[J]> = jobs.chunks(per).collect();
+    let got = match super::workers::run(parts.len(), |_: &mut Option<()>, i| f(parts[i])) {
+        Ok(v) => v,
+        Err(Ended::Cancelled) => return Err(super::decoding::stopped()),
+        Err(Ended::Panicked(_)) => {
+            return Err(super::QueryError::Engine(crate::Error::Damaged("reading samples failed".into())));
         }
-        Ok(out)
-    })
+    };
+    let mut out = Vec::with_capacity(jobs.len());
+    for v in got {
+        out.extend(v?);
+    }
+    Ok(out)
 }
 
 /// [`Sampler::at`] for each of `asks` (time, from, to), kept across answers while the days it reads stay the same.
@@ -622,7 +615,11 @@ fn nearest(e: &Engine, car: CarId, asks: &[(u64, u64, u64)]) -> QResult<HashMap<
     }
     let found = spread(&todo, |part| {
         let mut s = Sampler::new(e, car, Source::Live, &END_FIELDS)?;
-        part.iter().map(|k| Ok((*k, s.at(k.0, k.1, k.2)?))).collect()
+        let mut one = |k: &(u64, u64, u64, u64)| {
+            super::decoding::go_on()?;
+            Ok((*k, s.at(k.0, k.1, k.2)?))
+        };
+        part.iter().map(&mut one).collect()
     })?;
     let mut m = lock(&kept.near);
     if m.len() >= KEPT_MAX {
@@ -666,7 +663,11 @@ fn read_all_whole(e: &Engine, car: CarId, spells: &mut [Spell]) -> QResult<()> {
             }
         }
     }
-    let found = spread(&todo, |part| part.iter().map(|k| Ok((*k, read_whole(e, car, k.0, k.1)?))).collect())?;
+    let one = |k: &(u64, u64, u64)| {
+        super::decoding::go_on()?;
+        Ok((*k, read_whole(e, car, k.0, k.1)?))
+    };
+    let found = spread(&todo, |part| part.iter().map(one).collect())?;
     for (k, w) in found {
         got.insert(k, w);
         let mut m = lock(&kept.whole);
@@ -708,6 +709,34 @@ fn read_whole(e: &Engine, car: CarId, start: u64, end: u64) -> QResult<Whole> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stretches of a long list are short, run no more at once than there are places, and come back in order; a
+    /// cancelled query's are not begun.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_long_list_is_spread_over_the_places_in_short_stretches() {
+        use super::super::{decoding, workers};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let p = workers::own_places(3);
+        let jobs: Vec<usize> = (0..1000).collect();
+        let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let long = AtomicUsize::new(0);
+        let twice = |part: &[usize]| {
+            most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            long.fetch_max(part.len(), Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            now.fetch_sub(1, Ordering::SeqCst);
+            Ok(part.iter().map(|j| j * 2).collect())
+        };
+        let got = workers::in_places(p, || spread(&jobs, twice)).unwrap();
+        assert_eq!(got, jobs.iter().map(|j| j * 2).collect::<Vec<_>>());
+        assert!(most.load(Ordering::SeqCst) <= 3, "{most:?} at once");
+        assert!(long.load(Ordering::SeqCst) <= 16, "{long:?} in one stretch");
+        let begun = p.pieces_begun();
+        let gone = Arc::new(AtomicBool::new(true));
+        assert!(workers::in_places(p, || decoding::with_cancel(gone, || spread(&jobs, twice))).is_err());
+        assert_eq!(p.pieces_begun(), begun);
+    }
 
     #[test]
     fn energy_from_the_counter_then_the_pack_then_the_range() {

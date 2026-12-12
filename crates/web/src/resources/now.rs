@@ -190,6 +190,24 @@ pub(crate) async fn heavy_answer<T: Serialize + Send + 'static>(
     answer_as(app, Some(v), p, name, f).await
 }
 
+/// [`run`] of a query that decodes no log (so it waits for no turn: [`crate::heavy`]) but may go over a long period or
+/// every car, stopped once its request is gone, at its next day, drive or car ([`crate::heavy::cancellable`]). One
+/// stopped by the history stopping answers `503 stopping`.
+pub(crate) async fn run_stoppable<T: Serialize + Send + 'static>(
+    app: &AppState,
+    f: impl FnOnce(&Engine) -> q::QResult<T> + Send + 'static,
+) -> ApiResult<Value> {
+    let e = app.service::<Engine>()?;
+    // (a writer of the history and a place among the web side's writes, as [`run`] holds them)
+    let write = app.web_write()?;
+    crate::heavy::cancellable(app.history_writer()?, move || {
+        let _write = write;
+        let t = f(&e).map_err(failed)?;
+        serde_json::to_value(t).map_err(ApiError::server)
+    })
+    .await
+}
+
 async fn answer_as<T: Serialize + Send + 'static>(
     app: &AppState,
     heavy: Option<&Viewer>,
@@ -335,7 +353,11 @@ async fn series(State(app): State<AppState>, CarParam(car): CarParam, p: Params)
         source: text(&p, "source")?,
     };
     let now_ms = app.now();
-    answer(&app, &p, "series", move |e| q::series::series(e, car, &query, now_ms)).await
+    // (no turn to wait for: most are answered from the days kept, at once, and the days a long period still has to
+    // make go through the engine's own few places)
+    p.wants_csv()?;
+    let value = run_stoppable(&app, move |e| q::series::series(e, car, &query, now_ms)).await?;
+    crate::csv::answer(&p, "series", value)
 }
 
 async fn signals_latest(

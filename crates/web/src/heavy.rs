@@ -11,7 +11,7 @@
 //!
 //! The lists over the cars (`/cars`, `/fleet/attention`, `/fleet/summary`) decode nothing and take no turn, but are
 //! stopped the same way once their request is gone ([`cancellable`]): their loop over the cars looks at the flag
-//! before each car.
+//! before each car. So are `/series`, which looks at it before each day it works out, and `/tracks`, before each drive.
 
 use crate::{ApiError, ApiResult};
 use accounts::AccountId;

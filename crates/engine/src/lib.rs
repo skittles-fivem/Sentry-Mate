@@ -614,6 +614,8 @@ pub(crate) struct Inner {
     /// Every day's part of a long period held before it is made, and how many are held (tests: a stop meanwhile).
     pub(crate) parts_hold: std::sync::atomic::AtomicBool,
     pub(crate) parts_held: std::sync::atomic::AtomicUsize,
+    /// The day parts being made now, each once ([`query::dayparts`]).
+    pub(crate) parts_making: query::dayparts::Making,
     /// The cars whose days' pack readings are being worked out ([`query::pack_logs`]).
     pub(crate) packs: query::pack_logs::Fills,
     /// The SMO samples of the days being worked on, by car ([`hot`]).
@@ -1127,6 +1129,7 @@ impl Engine {
                 warm: Mutex::default(),
                 parts_hold: std::sync::atomic::AtomicBool::new(false),
                 parts_held: std::sync::atomic::AtomicUsize::new(0),
+                parts_making: Default::default(),
                 packs: Default::default(),
                 hot: Mutex::new(hot::Hot::default()),
                 compaction: Mutex::default(),
@@ -2586,6 +2589,19 @@ impl Engine {
     #[doc(hidden)]
     pub fn lane_bulk_permits_for_tests(&self, permits: Option<u64>) {
         self.inner.lane_bulk_permits.store(permits.unwrap_or(u64::MAX), Ordering::SeqCst);
+    }
+
+    /// Holds every day's part of a long period, and every drive's track of `/tracks`, before it is made, or lets them
+    /// go on (tests: a request dropped meanwhile).
+    #[doc(hidden)]
+    pub fn hold_day_parts_for_tests(&self, held: bool) {
+        query::dayparts::hold(self, held);
+    }
+
+    /// [`Engine::hold_day_parts_for_tests`]: how many are held now.
+    #[doc(hidden)]
+    pub fn day_parts_held_for_tests(&self) -> usize {
+        query::dayparts::held_now(self)
     }
 
     /// Holds the look at every car (the start's, [`Engine::reconcile`] of no car) after its quick hand-off of the

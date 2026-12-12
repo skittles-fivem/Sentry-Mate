@@ -217,3 +217,110 @@ async fn long_periods_are_their_hours_and_follow_a_day_written_again_and_a_resta
         assert_eq!(a, b, "{p}");
     }
 }
+
+/// A drive of the first hour, its figures left out.
+fn drive(car: CarId) -> model::Drive {
+    model::Drive {
+        id: 1,
+        car,
+        start_ms: DAY0 + H,
+        end_ms: DAY0 + 2 * H,
+        start: None,
+        end: None,
+        start_place: None,
+        end_place: None,
+        start_address: None,
+        end_address: None,
+        start_odometer_km: None,
+        end_odometer_km: None,
+        distance_km: Some(5.0),
+        speed_max_kmh: None,
+        power_max_kw: None,
+        power_min_kw: None,
+        energy_used_kwh: None,
+        start_soc: None,
+        end_soc: None,
+        start_range_km: None,
+        end_range_km: None,
+        outside_temp_avg_c: None,
+        inside_temp_avg_c: None,
+        ascent_m: None,
+        descent_m: None,
+        source: Source::Live,
+        inputs: model::Inputs::SMO,
+        rules_version: 0,
+    }
+}
+
+/// A long period's request that goes away stops its work (the days being made end, nothing more is kept; the same for
+/// the drives of `/tracks`), and one answered from what is kept is answered at once, waiting for no log-decoding turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_request_stops_its_days_or_drives_and_a_kept_one_waits_for_no_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+    let v = Arc::new(v);
+    let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+    let car = db
+        .create_car(Car {
+            id: 0,
+            name: "Long".into(),
+            vehicle_keys: Vec::new(),
+            preferred_key: None,
+            vin: None,
+            profile_setting: None,
+            time_zone: "UTC".into(),
+            time_zone_typed: Some(true),
+            efficiency_wh_km: None,
+            created_ms: 1_790_000_000_000,
+            inputs: Default::default(),
+        })
+        .unwrap()
+        .id;
+    db.write_points(car, Source::Live, DAY0, END, &live()).unwrap();
+    db.upsert(car, &[drive(car)]).unwrap();
+    let engine = Engine::new(db.clone(), ingest::Store::new(data.join("can"), v), engine::Options::default());
+    let s = server(&engine, &db).await;
+    let mut admin = s.admin().await;
+    let path = format!("/api/v1/cars/c{car}/series?from_ms={DAY0}&to_ms={END}&max_points=100");
+    let held = async |some: bool| {
+        for _ in 0..2000 {
+            if (engine.day_parts_held_for_tests() > 0) == some {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        false
+    };
+
+    engine.hold_day_parts_for_tests(true);
+    for p in [path.clone(), format!("/api/v1/tracks?cars=c{car}&from_ms={DAY0}&to_ms={END}")] {
+        let mut c = s.client();
+        c.cookies = admin.cookies.clone();
+        let q = p.clone();
+        let asked = tokio::spawn(async move { c.get(&q).await.status });
+        let came = held(true).await;
+        asked.abort();
+        let _ = asked.await;
+        let ended = came && held(false).await;
+        if !ended {
+            // (let go first: work still held would keep the failed test from ending)
+            engine.hold_day_parts_for_tests(false);
+        }
+        assert!(came, "{p}: never came to its work");
+        assert!(ended, "{p}: went on after its request was dropped");
+    }
+    engine.hold_day_parts_for_tests(false);
+    assert!(db.kv().keys("day-parts").unwrap().is_empty(), "a dropped request kept a day");
+
+    // asked again: answered, then from what is kept, with every log-decoding turn taken
+    let first = ok(&mut admin, &path).await;
+    let mut turns = Vec::new();
+    for i in 0..web::heavy::RUNNING {
+        turns.push(s.app.heavy.turn(1000 + i as u64).await.unwrap());
+    }
+    let t = std::time::Instant::now();
+    assert_eq!(ok(&mut admin, &path).await, first);
+    assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+}

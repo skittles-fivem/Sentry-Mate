@@ -53,6 +53,7 @@ pub mod trips;
 #[cfg(test)]
 mod under_way_tests;
 pub mod vehicle;
+pub(crate) mod workers;
 
 use crate::Engine;
 use base64::Engine as _;

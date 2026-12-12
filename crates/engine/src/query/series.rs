@@ -419,7 +419,7 @@ pub fn series(e: &Engine, car: CarId, q: &SeriesQuery, now_ms: u64) -> QResult<S
             car,
             "series-day",
             &whole,
-            || super::gapfill::Gaps::new(e, car, source),
+            || Ok(super::gapfill::Gaps::new(e, car, source)?.for_days_apart()),
             |gaps, d| Ok(day_part(&day_chunk(e, car, &ctx, gaps, d, d + DAY)?, d)),
         )?;
         let mut kept = kept.into_iter().zip(whole.iter().map(|x| x.0)).peekable();
@@ -431,6 +431,8 @@ pub fn series(e: &Engine, car: CarId, q: &SeriesQuery, now_ms: u64) -> QResult<S
             let part = match part {
                 Some(p) => p,
                 None => {
+                    // (a day of whole samples too: in a place, as the days kept are; a cancelled query ends here)
+                    let _place = super::workers::here()?;
                     let (x, y) = (day.max(a), day.saturating_add(DAY).min(b));
                     std::sync::Arc::new(day_part(&day_chunk(e, car, &ctx, &gaps, x, y)?, day))
                 }
@@ -461,6 +463,8 @@ pub fn series(e: &Engine, car: CarId, q: &SeriesQuery, now_ms: u64) -> QResult<S
         }
     } else {
         for day in days {
+            // (a day at a time in a place of the process's few; a cancelled query ends here)
+            let _place = super::workers::here()?;
             let (x, y) = (day.max(a), day.saturating_add(DAY).min(b));
             let chunk = day_chunk(e, car, &ctx, &gaps, x, y)?;
             for (s, tag) in &chunk {
@@ -569,8 +573,10 @@ fn day_chunk(
         }
         let tag_of = |t: u64| timeline::fuse::inputs_at(&lf.marks, t);
         if source.is_none() {
-            let g = gaps.samples(pts, x, y, SERIES_COVER_MS, super::gapfill::Own::Always)?;
-            for p in g.samples.iter() {
+            let mut g = gaps.samples(pts, x, y, SERIES_COVER_MS, super::gapfill::Own::Always)?;
+            let samples = std::mem::take(&mut g.samples);
+            chunk.reserve_exact(samples.len());
+            for p in samples {
                 let mut tag = Tag::default();
                 for (_, site, mask) in g.at(p.t_ms) {
                     tag.imported[site.index()] |= mask;
@@ -578,7 +584,7 @@ fn day_chunk(
                 if tag.imported.iter().all(|m| *m != u64::MAX) {
                     tag.live = tag_of(p.t_ms);
                 }
-                chunk.push((p.clone(), tag));
+                chunk.push((p, tag));
             }
         } else {
             chunk.extend(pts.into_iter().map(|p| {

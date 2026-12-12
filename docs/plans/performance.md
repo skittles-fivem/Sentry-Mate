@@ -613,11 +613,12 @@ software 2, places 2, health 18, series 27 ms.
    temperatures are summed from **parts kept per UTC day** (`query/dayparts.rs`: per hour for the series, per quarter
    hour for the others; in memory and in the key/value store, namespace `day-parts`), each stamped with its day's
    files (and the days beside it), the import sites, the flips, the gap filling switch: a day written again is worked
-   out again, the others never. Days not kept are worked out on every core.
+   out again, the others never. Days not kept are worked out a few at a time for the whole process (`query/workers.rs`),
+   each once however many answers ask for it.
 4. **Lists that read every row's samples.** A live charge's import-filled values are worked out once and kept (in
    memory and in `charge-fill`; `FILL_VERSION` in `query/charges.rs` takes a new number when the rules change); the
    statistics no longer run the whole `/parked` answer; parked spells' sample reads are kept while their days stay
-   the same; `/tracks` reads its drives on every core with one gap filling per car; health keeps its chain gaps while
+   the same; `/tracks` reads its drives in the same few places with one gap filling per car; health keeps its chain gaps while
    the keys' records stay the same.
 5. **The battery page decoded logs and waited its turn.** The days' pack readings are worked out ahead
    (`query/pack_logs.rs`: after the start once the engine is idle, every 10 minutes, and when an answer finds a day not
