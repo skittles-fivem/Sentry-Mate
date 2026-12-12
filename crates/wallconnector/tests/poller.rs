@@ -723,6 +723,14 @@ async fn an_open_session_the_poller_goes_on_with_is_written_as_it_was_saved_not_
     s.start();
     assert!(until(|| s.status(&c.id).session.is_some_and(|o| o.id == x.id)).await, "{:?}", s.status(&c.id));
     s.stop();
+    // (a reading under way when its task is stopped is still taken in: nothing is compared before it has been)
+    let (mut seen, mut same) = (format!("{:?}", s.status(&c.id)), 0);
+    while same < 5 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let next = format!("{:?}", s.status(&c.id));
+        same = if next == seen { same + 1 } else { 0 };
+        seen = next;
+    }
     // as saved (another part number reads what the poller wrote as it was): not the corrected phases, power and energy
     s.store().note(&c.id, |c| c.identity.part_number = Some("TEST-PART-01".into())).unwrap();
     let one = s.session(&c.id, x.id).unwrap();
