@@ -323,8 +323,8 @@ test('an admin of some cars is offered no change of a connection, and a trouble 
       const status = await page.locator('#si-conn .cd-status').innerText();
       assert.match(status, /What to do/, status);
       assert.ok(await page.$('#si-conn .cd-fix.is-warn'), 'a problem is told as one');
-      // the database's page leads with the catch-up's form, MQTT folded under it
-      const first = await page.$eval('#si-conn .cd-config .tm-part > .panel, #si-conn .cd-config .tm-part > details', (el) => el.id || el.className);
+      // the database's page leads (under "Pull now") with the catch-up's form, MQTT folded under it
+      const first = await page.$eval('#si-conn .cd-config .tm-part > .panel:not(.tm-pull), #si-conn .cd-config .tm-part > details', (el) => el.id || el.className);
       assert.equal(first, 'teslamate-database', `the catch-up's form first: ${first}`);
       assert.equal(await page.$eval('.tm-mqtt-fold', (d) => d.open), false, 'MQTT folded under it');
       // the error is said once in the status card (its own words, one full stop)
@@ -434,7 +434,7 @@ test('old links land by the connections as they are now: after one is added or r
       for (const want of ['teslafi:fa2', 'teslamate_mqtt', 'teslamate_db', 'wall_connector:wc1', 'mqtt']) assert.ok(rows.includes(want), `overview unread: a row for ${want}: ${rows}`);
       assert.ok(!rows.some((r) => r.startsWith('tesla:')), 'the removed Tesla account is not listed');
       const adds = await page.$$eval('#si-list [data-add]', (as) => as.map((a) => a.dataset.add));
-      assert.deepEqual(adds.sort(), ['tesla', 'teslafi', 'wall_connector'], 'every add page');
+      assert.deepEqual(adds.sort(), ['mqtt_broker', 'tesla', 'teslafi', 'wall_connector'], 'every add page');
       assert.match(await page.locator('#si-list').innerText(), /could not be read/i, 'it says the states could not be read');
       await page.locator('#si-list .si-list-row[data-conn="teslafi:fa2"]').click();
       await page.waitForFunction(() => /conn=teslafi(:|%3A)fa2/.test(location.search), null, { timeout: 10000 });

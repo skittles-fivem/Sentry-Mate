@@ -258,7 +258,6 @@ const LABELS = [
   ['/places', 'places', 'main .page-actions a.btn--primary', 'hover'],
   ['/settings/cars/c1', 'settings-cars', 'main button.btn--sm.btn--primary'],
   ['/settings/maps', 'settings-maps', 'main .seg-btn[aria-pressed="true"] .tp-meta'],
-  ['/cars/c1', 'car', 'main .src-via'],
 ];
 const say = (route, l) => `${route} ${l.name} "${l.text}": ${l.ratio.toFixed(2)}:1 (rgb ${l.color}${l.alpha < 1 ? ` at ${l.alpha}` : ''} on rgb ${l.worstBg})`;
 

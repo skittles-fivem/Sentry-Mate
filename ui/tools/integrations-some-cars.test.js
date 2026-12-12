@@ -100,7 +100,7 @@ for (const pack of PACKS) {
           // each row is a link to its page; each kind that can have several has a way to add one
           for (const id of rows) assert.match(await page.$eval(`#si-list .si-list-row[data-conn="${id}"]`, (a) => a.getAttribute('href')), /[?&]conn=/, `${pack}: ${id} links its page`);
           const adds = await page.$$eval('#si-list [data-add]', (as) => as.map((a) => [a.dataset.add, a.getAttribute('href')]));
-          assert.deepEqual(adds.map(([k]) => k).sort(), ['tesla', 'teslafi', 'wall_connector'], `${pack}: the add links: ${adds}`);
+          assert.deepEqual(adds.map(([k]) => k).sort(), ['mqtt_broker', 'tesla', 'teslafi', 'wall_connector'], `${pack}: the add links: ${adds}`);
           for (const [k, href] of adds) assert.match(href, new RegExp(`[?&]add=${k}`), `${pack}: add ${k} links its page`);
           assert.equal(await page.$('#si-details #si-broker'), null, `${pack}: every car: no broker form in the list`);
           all.push(...errors);
@@ -174,7 +174,8 @@ for (const pack of PACKS) {
           const where = `${pack}: some cars, ${id}`;
           assert.ok(o.text.includes(SENTENCE), `${where}: says why`);
           assert.ok(!o.options.includes('A new car'), `${where}: no new car in the picker`);
-          for (const b of o.buttons) assert.ok(/^(Save matches|Download|CSV of the month)/.test(b) || b === '', `${where}: no change offered, found "${b}"`);
+          // (a Tesla account's own cars may be read now: the server takes it for the cars they see)
+          for (const b of o.buttons) assert.ok(/^(Save matches|Download|CSV of the month)/.test(b) || b === '' || (id === 'tesla' && /^(Pull now|Wake and read)$/.test(b)), `${where}: no change offered, found "${b}"`);
           assert.equal(o.forms, 0, `${where}: no form`);
           assert.ok(!/\bnull\b|undefined|NaN/.test(o.text), `${where}: no null in the text`);
           assert.ok(!/Requests today|Connections set up|Last good answer|Messages today|Caught up|Last sync/.test(o.text), `${where}: no activity shown`);
