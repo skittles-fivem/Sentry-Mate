@@ -374,6 +374,8 @@ pub fn check_status(m: &Map<String, Value>) -> Result<(), SchemaError> {
         }
         need_bool(w, "in_window")?;
         opt_bool(w, "plugged_in")?;
+        // S.5: a Stop holds automatic heating back until the next window
+        opt_bool(w, "held")?;
         need_uint(w, "since_ms", 0)?;
         opt_uint(w, "age_ms")?;
     }

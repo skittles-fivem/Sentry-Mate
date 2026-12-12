@@ -80,7 +80,8 @@ pub fn gate(verb: &Verb, args: &Map<String, Value>, bcs: &Read<Bcs>, drive: &Rea
     if bcs.asleep && w == Wake::NoneRefusedIfAsleep {
         return Gate::Refuse("precondition");
     }
-    // (`sentry-off` never wakes either: asleep, the Pi answers `done`/`already` with nothing sent)
+    // (`sentry-off` and `warmup-test-stop` never wake either: asleep, the Pi answers `done`/`already` with nothing
+    // sent)
     let passed = if bcs.asleep && matches!(w, Wake::None | Wake::NoneAlreadyIfAsleep) {
         Gate::PassAsleep
     } else {
@@ -113,6 +114,9 @@ pub enum HeatStop {
     Send,
     /// Send nothing; the Pi records the heating as no longer its own.
     Release,
+    /// BCS says asleep: send nothing (and never wake); a sleeping car is not heating, so the Pi records the heating
+    /// as ended.
+    Nothing,
 }
 
 impl HeatStop {
@@ -120,23 +124,24 @@ impl HeatStop {
         match self {
             HeatStop::Send => "send",
             HeatStop::Release => "release",
+            HeatStop::Nothing => "nothing",
         }
     }
 }
 
 /// E.2's stop rule for heating the Pi started, on reads the caller took for this stop (each finished at most 2000 ms
-/// before the send; the stop itself is not gated). `manual` (battery preconditioning only) is always stopped.
-/// `climate` and `max` (cabin climate, defrost) are stopped only when the reads positively show the car parked: BCS
-/// asleep, or GVD.Drive `P`. Anything else (R/N/D, `SNA`, `Invalid`, an absent gear, a failed or missing read)
-/// counts as out of P and releases them with nothing sent, because switching off climate or defrost in a moving
-/// car could surprise the driver and reduce visibility.
+/// before the send; the stop itself is not gated and never wakes the car). BCS asleep: there is nothing to stop,
+/// whatever the method. Otherwise `manual` (battery preconditioning only) is always stopped, a failed BCS read
+/// included, and `climate` and `max` (cabin climate, defrost) are stopped only when GVD.Drive positively shows `P`.
+/// Anything else (R/N/D, `SNA`, `Invalid`, an absent gear, a failed or missing read) counts as out of P and
+/// releases them with nothing sent, because switching off climate or defrost in a moving car could surprise the
+/// driver and reduce visibility.
 pub fn heat_stop(how: &str, bcs: &Read<Bcs>, drive: &Read<Drive>) -> HeatStop {
-    if how == "manual" {
-        return HeatStop::Send;
+    if matches!(bcs, Read::Ok { value } if value.asleep) {
+        return HeatStop::Nothing;
     }
-    let asleep = matches!(bcs, Read::Ok { value } if value.asleep);
     let in_p = matches!(drive, Read::Ok { value } if value.shift_state.as_deref() == Some("P"));
-    if asleep || in_p { HeatStop::Send } else { HeatStop::Release }
+    if how == "manual" || in_p { HeatStop::Send } else { HeatStop::Release }
 }
 
 /// Whether the reads may be used for a send (E.2 "Freshness at send"). Every time here is on the Pi's **monotonic**

@@ -7,7 +7,8 @@
 //! - `vectors_are_current`: the files equal what is built here, byte for byte.
 //! - `every_vector_passes`: every case in the files, run again from its `in` (what the Pi's test does).
 //! - `regenerate` (ignored, and a no-op unless `CARLINK_REGEN=1`): writes the files:
-//!   `CARLINK_REGEN=1 cargo test -p carlink -- --ignored regenerate`.
+//!   `CARLINK_REGEN=1 cargo test -p carlink -- --ignored regenerate`, and `SHA256SUMS` over them and `README.md`
+//!   (so run it after editing the README too).
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
 mod common;
@@ -18,9 +19,10 @@ use carlink::{keys, registry};
 use common::*;
 use ed25519_dalek::Signer;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
-const CONTRACT: &str = "docs/car-control.md v1.2 2026-12-11";
+const CONTRACT: &str = "docs/car-control.md v1.3 2026-12-11";
 
 struct File {
     name: &'static str,
@@ -998,6 +1000,31 @@ fn res_and_status_cases(f: &mut File) {
         "schema",
         schema("status", &wu("cooldown", Some("manual"))),
         rf("warmup.how", "only_while_heating"),
+    );
+    // S.5 `held`: a Stop holds automatic heating back until the next window, in any state
+    let wu_held = |state: &str, how: Option<&str>, held: Value| {
+        let mut s = wu(state, how);
+        s["warmup"]["held"] = held;
+        s
+    };
+    f.case("status: warmup waiting, held", "schema", schema("status", &wu_held("waiting", None, json!(true))), ok());
+    f.case(
+        "status: warmup heating, held (the off of the Stop failed)",
+        "schema",
+        schema("status", &wu_held("heating", Some("manual"), json!(true))),
+        ok(),
+    );
+    f.case(
+        "status: warmup held null (as absent)",
+        "schema",
+        schema("status", &wu_held("waiting", None, Value::Null)),
+        ok(),
+    );
+    f.case(
+        "status: warmup held 1 refused (not a bool)",
+        "schema",
+        schema("status", &wu_held("waiting", None, json!(1))),
+        rf("held", "not_a_bool"),
     );
     let wu_msg = |state: &str, msg: String| {
         let mut s = wu(state, None);
@@ -2216,11 +2243,11 @@ fn park_file() -> File {
         "The Park gate on the reads the caller took (after any wake). bcs/drive: {read: ok, value} | {read: \
          failed} | {read: not_taken}. gate: exempt (no read needed), pass_asleep (step 1), pass (step 2), or the \
          refusal code. Remote start also needs BCS locked and nobody in the car (precondition). Media verbs never \
-         wake and are refused precondition while the car sleeps. sentry-off never wakes; asleep it passes step 1 (the \
-         Pi answers done/already with nothing sent). speed is max(|speed|, |speed_float|); only exactly 0 is still. \
+         wake and are refused precondition while the car sleeps. sentry-off and warmup-test-stop never wake; asleep they \
+         pass step 1 (the Pi answers done/already with nothing sent). speed is max(|speed|, |speed_float|); only exactly 0 is still. \
          fresh: E.2's freshness rule at a send (Pi monotonic ms): ok, need_bcs or need_drive (take that read again). \
-         heat_stop: E.2's stop rule for heating the Pi started: send, or release (nothing sent; climate/max \
-         without a positive P or asleep reading).",
+         heat_stop: E.2's stop rule for heating the Pi started: send, release (nothing sent, no longer the \
+         Pi's; climate/max without a positive P reading), or nothing (BCS asleep: nothing sent, recorded as ended).",
     );
     let bcs = |asleep: bool, up: Value, locked: Value| json!({"read": "ok", "value": {"asleep": asleep, "user_present": up, "locked": locked}});
     let awake = bcs(false, json!(false), json!(true));
@@ -2374,6 +2401,9 @@ fn park_file() -> File {
         "not_in_park",
     );
     p("warmup-test-stop in P", "warmup-test-stop", json!({}), awake.clone(), drv(json!("P"), json!(0)), "pass");
+    // (never wakes: asleep, the Pi answers done/already with nothing sent)
+    p("warmup-test-stop, asleep", "warmup-test-stop", json!({}), asleep.clone(), none.clone(), "pass_asleep");
+    p("warmup-test-stop, D", "warmup-test-stop", json!({}), awake.clone(), drv(json!("D"), json!(30)), "not_in_park");
     p(
         "remote-start, P, locked, nobody in the car",
         "remote-start",
@@ -2449,7 +2479,8 @@ fn park_file() -> File {
     fr("drive 2000 ms old", 109_000, Some((105_000, 108_000)), "ok");
     fr("asleep, no drive read (step 1)", 109_500, None, "ok");
     fr("stale BCS and stale drive (BCS first)", 100_000, Some((99_000, 100_000)), "need_bcs");
-    // E.2 stop rule for heating the Pi started: manual always stopped; climate/max only on a positive P or asleep
+    // E.2 stop rule for heating the Pi started: asleep, nothing to stop; else manual always stopped, climate/max only
+    // on a positive P
     let mut hs = |name: &str, how: &str, b: Value, d: Value, want: &str| {
         f.case(
             &format!("heat_stop: {how}, {name}"),
@@ -2461,11 +2492,13 @@ fn park_file() -> File {
     for how in ["manual", "climate", "max"] {
         let parked = if how == "manual" { "send" } else { "release" };
         hs("P", how, awake.clone(), drv(json!("P"), json!(0)), "send");
-        hs("asleep", how, asleep.clone(), none.clone(), "send");
+        hs("asleep", how, asleep.clone(), none.clone(), "nothing");
+        hs("asleep, an older P read", how, asleep.clone(), drv(json!("P"), json!(0)), "nothing");
         hs("D", how, awake.clone(), drv(json!("D"), json!(30)), parked);
         hs("SNA at standstill", how, awake.clone(), drv(json!("SNA"), json!(0)), parked);
         hs("gear absent", how, awake.clone(), drv(Value::Null, Value::Null), parked);
         hs("drive read failed", how, awake.clone(), failed.clone(), parked);
+        hs("BCS failed, P", how, failed.clone(), drv(json!("P"), json!(0)), "send");
         hs("no reads", how, failed.clone(), none.clone(), parked);
     }
     f
@@ -2616,7 +2649,8 @@ fn sched_file() -> File {
     let mut f = File::new(
         "sched.json",
         "S.2 to S.4, B.1a",
-        "sched_message: the S.2 schema of a sched payload (after D.1); any invalid item drops the whole message. \
+        "sched_message: the S.2 schema of a sched payload (after D.1); any invalid item drops the whole message \
+         (the Pi leaves its own invalid items out and counts them in pi_invalid). \
          days_active: whether a window is active at a weekday (0 = Sunday) and minute in the item's zone; the day \
          bit names the day the window starts, start is inside, end is not. days_to_protocol: the protocol's \
          days_of_week. f_from_dc / dc_from_f: round half away from zero (JS: Math.sign(x) * \
@@ -2663,6 +2697,17 @@ fn sched_file() -> File {
         "sched_message",
         p(&[("car_read", json!({"state": "ok", "ok_ms": 1, "unaddressable": 0}))]),
         rf("car_read.unaddressable"),
+    );
+    f.case("pi_invalid 2 (Pi schedules left out of items)", "sched_message", p(&[("pi_invalid", json!(2))]), ok());
+    f.case("pi_invalid null is absent", "sched_message", p(&[("pi_invalid", Value::Null)]), ok());
+    f.case("pi_invalid 0 (must be absent)", "sched_message", p(&[("pi_invalid", json!(0))]), rf("pi_invalid"));
+    f.case("pi_invalid negative", "sched_message", p(&[("pi_invalid", json!(-1))]), rf("pi_invalid"));
+    f.case("pi_invalid not an integer", "sched_message", p(&[("pi_invalid", json!("2"))]), rf("pi_invalid"));
+    f.case(
+        "sharing off with pi_invalid",
+        "sched_message",
+        p(&[("shared", json!(false)), ("items", json!([])), ("car_read", Value::Null), ("pi_invalid", json!(1))]),
+        rf("pi_invalid"),
     );
     f.case("tz with a space", "sched_message", p(&[("tz", json!("Europe/Amster dam"))]), rf("tz"));
     f.case("origin unknown", "sched_message", p(&[("origin", json!("user"))]), rf("origin"));
@@ -3833,16 +3878,35 @@ fn regenerate() {
     for f in all_files() {
         std::fs::write(dir().join(f.name), f.text()).unwrap();
     }
+    std::fs::write(dir().join(SUMS), sums_text()).unwrap();
+}
+
+const SUMS: &str = "SHA256SUMS";
+
+/// A file of the folder as git stores it (LF), whatever line ends this checkout has.
+fn read_lf(name: &str) -> String {
+    std::fs::read_to_string(dir().join(name)).unwrap_or_default().replace("\r\n", "\n")
+}
+
+/// `SHA256SUMS` (I.8): `sha256sum` lines for `README.md` and the case files, by name, hashed over the LF bytes git
+/// stores. Itself and `pi-extra/` are not listed.
+fn sums_text() -> String {
+    let mut files: Vec<(&str, String)> = all_files().iter().map(|f| (f.name, f.text())).collect();
+    files.push(("README.md", read_lf("README.md")));
+    files.sort();
+    files.iter().map(|(name, text)| format!("{}  {name}\n", enc::hex_lower(&Sha256::digest(text)))).collect()
 }
 
 #[test]
 fn vectors_are_current() {
     let mut stale = Vec::new();
     for f in all_files() {
-        let on_disk = std::fs::read_to_string(dir().join(f.name)).unwrap_or_default().replace("\r\n", "\n");
-        if on_disk != f.text() {
+        if read_lf(f.name) != f.text() {
             stale.push(f.name);
         }
+    }
+    if read_lf(SUMS) != sums_text() {
+        stale.push(SUMS);
     }
     assert!(
         stale.is_empty(),
@@ -3981,15 +4045,22 @@ fn est_ms_per_d3() {
 #[test]
 fn pi_extra_vectors_pass() {
     let extra = dir().join("pi-extra");
-    let Ok(rd) = std::fs::read_dir(&extra) else { return };
+    let rd = std::fs::read_dir(&extra).unwrap();
     let mut paths: Vec<PathBuf> =
         rd.map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
     paths.sort();
+    let (mut count, mut differ) = (0, Vec::new());
     for path in paths {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         for c in v["cases"].as_array().unwrap() {
             let out = run(c["op"].as_str().unwrap(), &c["in"]);
-            assert_eq!(out, c["out"], "{} / {}", path.display(), c["name"]);
+            count += 1;
+            if out != c["out"] {
+                differ.push(format!("{} / {}: ours {out}, the Pi's {}", path.display(), c["name"], c["out"]));
+            }
         }
     }
+    println!("{count} pi-extra cases");
+    assert!(differ.is_empty(), "{} of {count} differ:\n{}", differ.len(), differ.join("\n"));
+    assert!(count >= 727, "{count}");
 }

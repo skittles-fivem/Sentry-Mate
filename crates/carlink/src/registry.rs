@@ -105,7 +105,8 @@ pub enum Wake {
     /// Never wakes; refused `precondition` if the car is asleep (media verbs).
     NoneRefusedIfAsleep,
     /// Never wakes; while BCS says asleep the answer is `done`/`already` with nothing sent (`sentry-off`: Sentry
-    /// Mode keeps a car awake, so an asleep car has it off). Awake, it is an infotainment send.
+    /// Mode keeps a car awake, so an asleep car has it off; `warmup-test-stop`: a sleeping car is not heating).
+    /// Awake, it is an infotainment send.
     NoneAlreadyIfAsleep,
     /// System verbs: nothing to wake.
     NotApplicable,
@@ -575,7 +576,7 @@ pub static VERBS: &[Verb] = &[
         .keys(&["warmup_state"])
         .can(WARMUP_STATE_CAN, "CAN per saved how; then status warmup.state")
         .s(),
-    v("warmup-test-stop", G::Comfort, 0, W::IfAsleep, 40, "PS")
+    v("warmup-test-stop", G::Comfort, 0, W::NoneAlreadyIfAsleep, 40, "PS")
         .keys(&["warmup_state"])
         .can(WARMUP_STATE_CAN, "status warmup.state; CAN informative only")
         .s(),
@@ -710,8 +711,8 @@ pub fn park_exempt(verb: &Verb, args: &Map<String, Value>) -> bool {
 
 /// D.3 `est_ms`: the time one BLE send of this verb may take, for the check `now + est_ms ≤ exec_deadline_ms`
 /// before the wake, every retry and the action. 3000 for a VCSEC verb (wake `none`, and `wake` itself), 5000 for an
-/// infotainment verb (wake `if-asleep`, and the media verbs, which need the infotainment session although they
-/// never wake). `None`: no BLE send (system verbs, Pi-only cases). Per verb, so the wake sent before an
+/// infotainment verb (wake `if-asleep`, and the media verbs, `sentry-off` and `warmup-test-stop`, which need the
+/// infotainment session although they never wake). `None`: no BLE send (system verbs, Pi-only cases). Per verb, so the wake sent before an
 /// infotainment verb is checked with 5000.
 pub fn est_ms(verb: &Verb, args: &Map<String, Value>) -> Option<u64> {
     if pi_only(verb, args) {

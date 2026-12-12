@@ -128,6 +128,8 @@ pub fn check_sched(m: &Map<String, Value>) -> Result<(), SchedError> {
     let shared = m.get("shared").and_then(Value::as_bool).ok_or_else(|| err("shared", "missing_or_not_a_bool"))?;
     let items = m.get("items").and_then(Value::as_array).ok_or_else(|| err("items", "missing_or_not_an_array"))?;
     let car_read = m.get("car_read").filter(|v| !v.is_null());
+    // how many of the Pi's own schedules fail S.3 and were left out of `items`
+    let pi_invalid = m.get("pi_invalid").filter(|v| !v.is_null());
     if !shared {
         if !items.is_empty() {
             return Err(err("items", "not_empty_while_not_shared"));
@@ -135,7 +137,13 @@ pub fn check_sched(m: &Map<String, Value>) -> Result<(), SchedError> {
         if car_read.is_some() {
             return Err(err("car_read", "present_while_not_shared"));
         }
+        if pi_invalid.is_some() {
+            return Err(err("pi_invalid", "present_while_not_shared"));
+        }
         return Ok(());
+    }
+    if pi_invalid.is_some_and(|v| crate::json::uint(v).is_none_or(|n| n == 0)) {
+        return Err(err("pi_invalid", "out_of_range"));
     }
     let cr = car_read.and_then(Value::as_object).ok_or_else(|| err("car_read", "missing_or_not_an_object"))?;
     let state = cr.get("state").and_then(Value::as_str).unwrap_or_default();
