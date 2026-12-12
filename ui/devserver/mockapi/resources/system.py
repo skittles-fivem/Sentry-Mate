@@ -418,6 +418,10 @@ def notices(req):
             items += full_notices(req)  # (they name the cars of the run: any car)
         from .repair import notices as repair_notices
         items += repair_notices(req)
+        from .car_control_settings import notices as control_notices
+        items += control_notices(req)
+        from .car_commands import notices as command_notices
+        items += command_notices(req)
     if req.is_admin and req.account["cars"] != "all":
         # as the server: a car's notices only when every car they name is one this admin sees
         def cars_named(n):

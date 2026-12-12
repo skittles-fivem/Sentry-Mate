@@ -21,6 +21,10 @@
 //! nothing and [`figures`] says `"other"` with no numbers (as on other systems). Only a server built for Linux with
 //! glibc (a development build, or one built by its owner) runs it.
 
+mod clock;
+
+pub use clock::clock_synced;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 

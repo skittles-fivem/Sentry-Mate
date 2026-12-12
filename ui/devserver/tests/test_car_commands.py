@@ -1,0 +1,284 @@
+"""Car control: the Controls tab's routes (docs/ui-api.md, "Car control: Commands")."""
+
+from __future__ import annotations
+
+import itertools
+import json
+import threading
+import time
+import unittest
+
+from mockapi import config
+from mockapi.resources import car_commands
+
+from .helpers import Running, ServerCase
+from .test_live import read_events
+
+B = "/api/v1/cars/c1"
+KEYS = itertools.count(1)
+
+
+class Case(ServerCase):
+    def scenario(self, name):
+        self.c.json("POST", "/__dev/control", {"scenario": name})
+
+    def post(self, verb, args=None, expect=202, key=None, c=None, **more):
+        key = key or f"test-key-{next(KEYS):012d}"
+        return (c or self.c).json("POST", B + "/commands", {"verb": verb, "args": args or {}, **more}, expect=expect,
+                                  headers={"Idempotency-Key": key})
+
+    def refused(self, status, code, verb, args=None, c=None, **more):
+        e, _ = (c or self.c).error("POST", B + "/commands", status, code, body={"verb": verb, "args": args or {}, **more},
+                                   headers={"Idempotency-Key": f"test-key-{next(KEYS):012d}"})
+        return e
+
+    def end(self, cid, c=None):
+        """The command once it is final and what confirms it came."""
+        for _ in range(80):
+            d = (c or self.c).get(f"{B}/commands/{cid}")
+            if d["status"] not in ("queued", "accepted") and (d["status"] != "done" or d["confirm"]):
+                return d
+            time.sleep(0.05)
+        self.fail(f"no final: {d}")
+
+
+class Off(ServerCase):
+    def test_a_server_nobody_set_up(self):
+        d = self.c.get(B + "/control")
+        self.assertEqual((d["role"], d["verbs"], d["reachability"]["control"]), ("admin", [], "unpaired"))
+        self.assertEqual((d["car_state"], d["pending"], d["banners"]), ({}, [], [{"code": "unpaired", "at_ms": None}]))
+        self.assertEqual(self.c.get(B + "/commands")["items"], [])
+        self.assertEqual(self.c.get(B + "/control/pi-log"), {"items": [], "more": False, "next": None, "gaps": []})
+        e, _ = self.c.error("POST", B + "/commands", 403, "not_allowed", body={"verb": "lock", "args": {}},
+                            headers={"Idempotency-Key": "0123456789abcdef"})
+        self.assertEqual(e["reason"], "control_off")
+        self.c.error("POST", "/__dev/control", 409, "control_flag_needed", body={"scenario": "ok"})
+
+
+class Commands(Case):
+    server_args = {"control": "ok", "freeze_clock": False}
+
+    def setUp(self):
+        self.scenario("ok")
+
+    def test_the_flag_and_the_scenarios_agree(self):
+        self.assertEqual(set(config.CONTROL), set(car_commands.SCENARIOS))
+        self.c.error("POST", "/__dev/control", 422, "invalid", body={"scenario": "nonsense"})
+
+    def test_an_admin_of_some_cars_is_not_told_of_the_others_accounts(self):
+        a = self.post("lock")
+        self.end(a["id"])
+        self.assertEqual(self.c.get(f"{B}/commands/{a['id']}")["actor"], {"kind": "account", "name": "admin", "hidden": False})
+        some = self.limited_admin()
+        self.assertEqual(some.get(f"{B}/commands/{a['id']}")["actor"], {"kind": "account", "name": None, "hidden": True})
+    def test_a_command_from_sent_to_confirmed(self):
+        a = self.post("sentry-off", expect=202)
+        self.assertEqual((a["status"], a["tier"], a["replayed"]), ("queued", 2, False))
+        self.assertEqual(self.c.get(B + "/control")["pending"], [a["id"]])
+        self.assertEqual(self.refused(409, "busy", "lock")["code"], "busy")
+        d = self.end(a["id"])
+        self.assertEqual((d["status"], d["code"], d["confirm"]["state"], d["after"]), ("done", "ok", "confirmed", {"sentry_on": False}))
+        v = self.c.get(B + "/control")["car_state"]["sentry_on"]
+        self.assertEqual((v["value"], v["source"]), (False, "can"))
+        row = self.c.get(B + "/commands?limit=1")["items"][0]
+        self.assertEqual((row["id"], row["actor"]["kind"]), (a["id"], "account"))
+        self.assertEqual(self.c.get(B + "/control/pi-log?limit=1")["items"][0]["id"], a["id"])
+
+    def test_wait_answers_when_the_status_moves(self):
+        a = self.post("flash")
+        self.assertEqual(self.c.get(f"{B}/commands/{a['id']}?wait=5")["status"], "accepted")
+        self.assertEqual(self.c.get(f"{B}/commands/{a['id']}?wait=5")["status"], "done")
+
+    def test_the_same_key_sends_once(self):
+        a = self.post("charge-start", key="the-same-key-0001")
+        again = self.post("charge-start", key="the-same-key-0001")
+        self.assertEqual((again["id"], again["replayed"]), (a["id"], True))
+        self.c.error("POST", B + "/commands", 409, "idempotency_mismatch", body={"verb": "charge-stop", "args": {}},
+                     headers={"Idempotency-Key": "the-same-key-0001"})
+
+    def test_what_is_refused_before_it_is_sent(self):
+        self.c.error("POST", B + "/commands", 400, "bad_input", body={"verb": "lock", "args": {}})
+        self.refused(400, "unknown_verb", "ping")
+        self.refused(400, "unknown_verb", "sched-add")
+        self.assertIn("pct", self.refused(400, "bad_args", "set-charge-limit", {"pct": 20})["fields"])
+        e = self.refused(400, "bad_args", "set-charge-limit", {"pct": 20})
+        self.assertEqual((e["field"], e["why"]), ("pct", "out_of_range"))
+        self.assertEqual(self.refused(400, "bad_args", "valet-mode", {"on": True, "pin": "12"})["why"], "bad_pin")
+        self.assertEqual(self.refused(400, "bad_args", "lock", car_code="123456")["why"], "not_for_this_command")
+        self.c.error("GET", B + "/control", 401, "session_only", headers={"Authorization": "Bearer x"})
+        self.c.error("GET", "/api/v1/cars/c1/commands/01JF0000000000000000000000", 404, "not_found")
+        for scenario, code in (("offline", "pi_offline"), ("pi-off", "pi_control_off"), ("ble-down", "ble_down"),
+                               ("driving", "not_in_park"), ("clock", "clock_skew"), ("skew", "clock_skew"),
+                               ("server-clock", "server_clock")):
+            self.scenario(scenario)
+            self.refused(409, code, "lock")
+        self.scenario("off")
+        self.assertEqual(self.refused(403, "not_allowed", "lock")["reason"], "car_off")
+        self.scenario("ble-down")
+        self.post("wake")
+
+    def test_the_banners(self):
+        """Why buttons are off, in the server's order and with its codes (routes.rs control_view)."""
+        for scenario, word, codes in (
+                ("ok", "on", []), ("offline", "on", ["pi_offline"]), ("never-heard", "on", ["pi_offline"]),
+                ("ble-down", "on", ["ble_down"]), ("driving", "on", ["not_in_park"]), ("clock", "on", ["clock"]),
+                ("skew", "on", ["clock"]), ("server-clock", "on", ["server_clock"]), ("pi-off", "on", ["pi_control_off"]),
+                ("off", "car_off", ["control_off"]), ("takeover", "on", ["takeover"]),
+                ("takeover-off", "takeover", ["control_off", "takeover"]), ("bad-signature", "on", ["bad_signature"]),
+                ("needs-repair", "needs_repair", ["needs_repair"]), ("unpaired", "unpaired", ["unpaired"])):
+            self.scenario(scenario)
+            # (the made-up log has a command of nobody here, but where no log came)
+            codes = codes if scenario in ("unpaired", "never-heard") else [*codes, "not_in_history"]
+            d = self.c.get(B + "/control")
+            self.assertEqual((d["reachability"]["control"], [b["code"] for b in d["banners"]]), (word, codes), scenario)
+
+    def test_the_log_goes_back_a_segment(self):
+        d = self.c.get(B + "/control/pi-log?limit=4")
+        self.assertEqual([e["flags"] for e in d["items"][:2]], [["not_in_history"], []])
+        self.assertEqual({g["kind"] for g in d["gaps"]}, {"rotated", "gap"})
+        seen, n = list(d["items"]), d["next"]
+        while n:
+            d = self.c.get(f"{B}/control/pi-log?limit=4&segment={n['segment']}&before_n={n['before_n']}")
+            seen += d["items"]
+            n = d["next"]
+        keys = [(e["segment"], e["n"]) for e in seen]
+        self.assertEqual(keys, sorted(set(keys), reverse=True))
+        self.assertEqual(keys[-2:], [(1, 2), (1, 1)])
+
+    def test_an_unknown_command_in_the_log_is_acknowledged(self):
+        def codes():
+            return [n["code"] for n in self.c.get("/api/v1/notices")["items"] if n["code"].startswith("car_")]
+        self.assertEqual(codes(), ["car_command_not_in_history"])
+        self.assertEqual(self.c.get("/api/v1/notices")["items"][-1]["fix_link"], "/cars/c1/controls")
+        self.assertEqual(self.c.get(B + "/control")["banners"][-1]["ids"], ["01JF0000000000000000000000"])
+        self.c.json("POST", B + "/control/acknowledge", {})
+        self.assertEqual(codes(), [])
+        self.assertEqual(self.c.get(B + "/control")["banners"], [])
+        self.assertEqual(self.c.get(B + "/control/pi-log?limit=1")["items"][0]["flags"], ["not_in_history"])
+
+    def test_one_that_ran_after_it_was_cancelled(self):
+        self.scenario("late")
+        a = self.post("climate-on")
+        for _ in range(80):
+            d = self.c.get(f"{B}/commands/{a['id']}")
+            if d["late"]:
+                break
+            time.sleep(0.05)
+        self.assertEqual((d["status"], d["late"], d["late_status"]), ("cancelled", True, "done"))
+
+    def test_what_comes_back(self):
+        for scenario, status, code in (("refused", "refused", "car_refused"), ("timeout", "failed", "timeout"),
+                                       ("restarted", "failed", "internal"), ("already", "done", "already")):
+            self.scenario(scenario)
+            d = self.end(self.post("climate-on")["id"])
+            self.assertEqual((d["status"], d["code"]), (status, code), scenario)
+        self.scenario("unconfirmed")
+        self.assertEqual(self.end(self.post("climate-on")["id"])["confirm"]["state"], "unconfirmed")
+
+    def test_no_answer_is_unknown_and_holds_the_verb(self):
+        self.scenario("silent")
+        a = self.post("lock")
+        self.c.json("POST", "/__dev/advance-clock", {"ms": 41_000})
+        self.assertEqual(self.c.get(f"{B}/commands/{a['id']}")["status"], "unknown")
+        self.refused(409, "pending_unknown", "lock")
+        self.c.json("POST", "/__dev/advance-clock", {"ms": 121_000})
+        self.post("lock")
+
+    def test_the_steps_of_a_risky_command(self):
+        self.scenario("steps")
+        d = self.c.get(B + "/control")["steps"]
+        self.assertEqual(d, {"password": True, "code": True, "car_code": True, "set_by_admin": ["password", "car_code"]})
+        self.assertEqual(self.refused(403, "step_needed", "unlock")["needs"], ["password", "code", "car_code"])
+        self.refused(403, "step_failed", "unlock", confirm={"password": "wrong", "code": "111111"}, car_code="123456")
+        right = {"password": "sentry-mate-dev", "code": "111111"}
+        self.assertEqual(self.end(self.post("unlock", confirm=right, car_code="654321")["id"])["code"], "car_code_wrong")
+        self.assertEqual(self.end(self.post("unlock", confirm=right, car_code="123456")["id"])["status"], "done")
+        self.post("climate-on")  # a command that is not risky never asks
+
+    def test_a_code_the_sentry_usb_asks_for(self):
+        self.scenario("pi-car-code")
+        self.assertEqual(self.end(self.post("unlock")["id"])["code"], "car_code_needed")
+        self.assertTrue(self.c.get(B + "/control")["steps"]["car_code"])
+        self.assertEqual(self.refused(403, "step_needed", "unlock")["needs"], ["car_code"])
+
+    def test_pins_and_keys_are_not_kept(self):
+        self.post("valet-mode", {"on": True, "pin": "4821"})
+        self.assertNotIn("4821", json.dumps(self.c.get(B + "/commands")))
+
+    def test_the_bad_signature_is_acknowledged(self):
+        self.scenario("bad-signature")
+        self.assertEqual([b["code"] for b in self.c.get(B + "/control")["banners"]], ["bad_signature", "not_in_history"])
+        # nothing new goes out before, and the settings say what the Sentry USB's own switches are all the same
+        self.refused(409, "bad_signature", "lock")
+        pi = self.c.get("/api/v1/settings/car-control")["cars"][0]["pi"]
+        self.assertEqual((pi["control_on"], pi["car_code_required"], pi["remote_start"]), (True, False, True))
+        self.c.json("POST", B + "/control/acknowledge", {})
+        self.assertEqual(self.c.get(B + "/control")["banners"], [])
+        self.post("lock")
+
+    def test_the_settings_say_the_sentry_usbs_own_switches(self):
+        def pi(name):
+            self.scenario(name)
+            return self.c.get("/api/v1/settings/car-control")["cars"][0]["pi"]
+        self.assertIsNone(pi("never-heard"))
+        self.assertFalse(pi("pi-off")["control_on"])
+        self.assertEqual(pi("few")["allow"], ["security", "comfort"])
+        self.assertEqual((pi("steps")["car_code_required"], pi("steps")["car_code_slots"]), (True, 2))
+        self.assertFalse(pi("offline")["online"])
+
+    def test_events(self):
+        self.scenario("ok")
+        def told(events):
+            return [(e["data"]["status"], (e["data"]["confirm"] or {}).get("state")) for e in events if e["event"] == "command"]
+        threading.Timer(0.4, lambda: self.post("climate-on")).start()
+        got = told(read_events(self.server.port, self.c.cookie, lambda es: len(told(es)) >= 3, seconds=6))
+        self.assertEqual(got, [("accepted", None), ("done", None), ("done", "confirmed")])
+
+
+class Driver(Case):
+    server_args = {"control": "ok", "role": "watch", "freeze_clock": False}
+
+    def test_a_driver_sees_its_own_commands_only(self):
+        self.scenario("ok")
+        d = self.c.get(B + "/control")
+        self.assertEqual(d["role"], "driver")
+        verbs = {v["verb"] for v in d["verbs"]}
+        self.assertLessEqual({"lock", "unlock", "climate-on", "flash", "wake"}, verbs)
+        self.assertFalse(verbs & {"honk", "remote-start", "valet-mode", "pin-to-drive", "volume"})
+        rows = self.c.get(B + "/commands")["items"]
+        self.assertEqual([r["verb"] for r in rows], ["trunk-open", "climate-set-temp"])
+        self.assertTrue(all(r["actor"] is None for r in rows))
+        log = self.c.get(B + "/control/pi-log")["items"]
+        self.assertEqual({e["id"] for e in log}, {r["id"] for r in rows})
+        self.assertEqual(self.refused(403, "not_allowed", "honk")["reason"], "group_not_granted")
+        self.assertEqual(self.refused(403, "not_allowed", "valet-mode", {"on": False})["reason"], "admin_only")
+        self.c.error("POST", B + "/control/acknowledge", 403, "not_allowed", body={})
+
+    def test_a_driver_is_not_told_what_another_is_doing(self):
+        self.scenario("ok")
+        admin = self.server.client()
+        admin.json("POST", "/api/v1/session", {"name": "admin", "password": "sentry-mate-dev"})
+        a = self.post("sentry-off", c=admin)
+        self.assertNotIn("verb", self.refused(409, "busy", "lock"))
+        self.assertEqual(self.refused(409, "busy", "lock", c=admin)["verb"], "sentry-off")
+        self.end(a["id"], c=admin)
+
+    def test_a_viewer_sees_the_car_and_no_commands(self):
+        self.scenario("viewer")
+        d = self.c.get(B + "/control")
+        self.assertEqual((d["role"], d["verbs"]), ("viewer", []))
+        self.assertTrue(d["car_state"]["locked"]["value"])
+        self.assertEqual(self.c.get(B + "/commands")["items"], [])
+        self.assertEqual(self.c.get(B + "/control/pi-log")["items"], [])
+
+    def test_without_a_grant_the_car_is_not_there(self):
+        self.scenario("no-permission")
+        self.assertEqual(self.c.get("/api/v1/account/car-control")["cars"], [])
+        for path in ("/control", "/commands", "/control/pi-log"):
+            self.c.error("GET", B + path, 404, "no_such_car")
+        # (it may see the car, so a command is refused, not hidden: docs/ui-api.md, "Who sees what")
+        self.assertEqual(self.refused(403, "not_allowed", "lock")["reason"], "group_not_granted")
+
+
+if __name__ == "__main__":
+    unittest.main()

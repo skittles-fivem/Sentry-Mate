@@ -7,7 +7,7 @@
 //! own ([`move_notices`]): a move code waiting, a new server copying this one, the data moved away; the Tesla API
 //! input its own (a Tesla account that needs a new sign-in or that Tesla refuses), for admins, and so do TeslaFi and
 //! the local TeslaMate (its broker refused, a password refused, a pin that does not match, the broker gone quiet, a
-//! database catch-up failed); the release check its own (a newer build published), for admins.
+//! database catch-up failed); car control its own (another admin came to see a car with control on); the release check its own (a newer build published), for admins.
 
 use crate::{ApiResult, AppState};
 use axum::Router;
@@ -17,6 +17,7 @@ use axum::routing::get;
 use base64::Engine as _;
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 /// Where the notices look (handed over with `Builder::service`).
@@ -43,7 +44,7 @@ pub struct Notice {
     pub level: &'static str,
     pub message: String,
     pub since_ms: Option<u64>,
-    pub fix_link: Option<&'static str>,
+    pub fix_link: Option<Cow<'static, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<Value>,
 }
@@ -77,6 +78,9 @@ async fn list(State(app): State<AppState>, v: crate::Viewer, q: crate::Params) -
                 out.extend(super::wall_connector::notices(app));
             }
             if v.is_admin() {
+                out.extend(crate::control::settings::notices(app, &v));
+                out.extend(crate::control::service::notices(app, &v));
+                out.extend(crate::control::sched::notices(app, &v));
                 out.extend(super::release::notices(app, crate::prefs::account_zone(app, v.id()).as_deref()));
                 if v.sees_every_car() {
                     // (a full rebuild's notices name the cars of the run: any car)
@@ -115,7 +119,7 @@ fn cars_named(n: &Notice) -> Vec<model::CarId> {
 /// (`moving`), the data moved away (`moved`). `paused`: the uploads wait for the last round now.
 pub fn move_notices(data: &Path, vault: &vault::Vault, now_ms: u64, paused: bool) -> Vec<Notice> {
     let Ok(st) = moving::old::status(data, vault) else { return Vec::new() };
-    let link = Some("/settings/server#move");
+    let link = Some(Cow::Borrowed("/settings/server#move"));
     if let Some(m) = &st.moved {
         let done = m.switched_ms.is_some();
         let words = if done { "You can turn it off." } else { "Keep it on until the new server says it took over." };
@@ -124,7 +128,7 @@ pub fn move_notices(data: &Path, vault: &vault::Vault, now_ms: u64, paused: bool
             level: "warning",
             message: format!("This server's data moved to {}. It takes no uploads. {words}", m.to),
             since_ms: Some(m.at_ms),
-            fix_link: link,
+            fix_link: link.clone(),
             detail: Some(json!({ "to": m.to, "at_ms": m.at_ms, "switched_ms": m.switched_ms })),
         }];
     }
@@ -176,7 +180,7 @@ pub fn plain_restore_notice(data: &Path, vault: &vault::Vault, now_ms: u64) -> O
              integrations came across turned off. Add again: {list}."
         ),
         since_ms: Some(n.at_ms),
-        fix_link: Some("/settings/integrations"),
+        fix_link: Some("/settings/integrations".into()),
         detail: Some(json!({ "items": n.add_again, "at_ms": n.at_ms })),
     })
 }
@@ -202,7 +206,7 @@ pub fn notices(s: &Sources, now_ms: u64) -> Vec<Notice> {
                           in place (or remove cert.pem to have one made) and restart the server."
                     .into(),
                 since_ms: Some(expires_ms),
-                fix_link: Some("/settings/server"),
+                fix_link: Some("/settings/server".into()),
                 detail: Some(json!({ "expires_ms": expires_ms, "days": 0 })),
             });
         } else if days < CERTIFICATE_WARN_DAYS {
@@ -214,7 +218,7 @@ pub fn notices(s: &Sources, now_ms: u64) -> Vec<Notice> {
                     if days == 1 { "" } else { "s" }
                 ),
                 since_ms: Some(expires_ms.saturating_sub(CERTIFICATE_WARN_DAYS * DAY_MS)),
-                fix_link: Some("/settings/server"),
+                fix_link: Some("/settings/server".into()),
                 detail: Some(json!({ "expires_ms": expires_ms, "days": days })),
             });
         }
@@ -231,7 +235,7 @@ pub fn notices(s: &Sources, now_ms: u64) -> Vec<Notice> {
                       the recovery key. Keep the keys folder apart from the data folder."
                 .into(),
             since_ms: modified_ms(key),
-            fix_link: Some("/settings/server"),
+            fix_link: Some("/settings/server".into()),
             detail: None,
         });
     }
@@ -245,7 +249,7 @@ pub fn notices(s: &Sources, now_ms: u64) -> Vec<Notice> {
                       read it (chmod 600)."
                 .into(),
             since_ms: modified_ms(key),
-            fix_link: Some("/settings/server"),
+            fix_link: Some("/settings/server".into()),
             detail: None,
         });
     }
@@ -259,7 +263,7 @@ pub fn notices(s: &Sources, now_ms: u64) -> Vec<Notice> {
                       this server (a password manager, paper), then delete RECOVERY-KEY.txt from the keys folder."
                 .into(),
             since_ms: modified_ms(r),
-            fix_link: Some("/settings/server"),
+            fix_link: Some("/settings/server".into()),
             detail: None,
         });
     }

@@ -17,6 +17,7 @@
 // integrations/mqtt-broker/logins/{id}/password, DELETE integrations/mqtt-broker/logins/{id}.
 
 import { h, replace } from '../shared/dom.js';
+import { buildUrl } from '../shared/state.js';
 import { MB_BASE, MB_ACCESS, MB_DEFAULT, mbPrefixProblem, mbCarPrefixProblem, mbNewReaders, mbManaged, mbUrl, mbHereHost, mbPin, mbPinHex, mbTopics, mbAccessText, mbClientsText, mbErrorText, mbUsbPrefixHint } from '../shared/mqttbroker.js';
 import { icon } from '../core/icons.js';
 import { pill, note, metric, figures } from '../core/page.js';
@@ -24,6 +25,7 @@ import { field } from '../core/form.js';
 import { errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
 import { openDialog } from '../core/dialog.js';
+import { copyBtn, pasteRow } from '../core/copy.js';
 import { dateTime, ago, num, tzName } from '../core/fmt.js';
 import { askPassword, STAY } from './settings-server-move.js';
 
@@ -36,28 +38,6 @@ const withPw = (cred, body = {}) => ({ ...body, confirm_password: cred.password,
 const code = (t) => h('code', { class: 'si-code' }, t);
 const faint = (t) => h('span', { class: 'faint' }, t);
 const when = (ms) => (ms ? h('span', { title: at(ms) }, ago(ms)) : faint('never'));
-
-/** A Copy button for a value (the clipboard on HTTPS, else the value is selected for Ctrl+C). */
-function copyBtn(value, label = 'Copy') {
-  return h('button', {
-    class: 'btn btn--sm btn--ghost mb-copy', type: 'button', disabled: !value || undefined,
-    onclick: async (e) => {
-      try { await navigator.clipboard.writeText(value); flash('Copied.'); } catch {
-        const row = e.currentTarget.closest('.mb-paste-row');
-        const c = row?.querySelector('code');
-        if (c) { const r = document.createRange(); r.selectNodeContents(c); const s = getSelection(); s.removeAllRanges(); s.addRange(r); }
-        flash('This browser did not allow copying; the text is selected: press Ctrl+C.', { kind: 'info' });
-      }
-    },
-  }, label);
-}
-
-/** One line to paste: its label, the value, Copy. */
-const pasteRow = (label, value, hint = null) => h('div', { class: 'mb-paste-row' },
-  h('span', { class: 'mb-paste-label' }, label),
-  value != null ? code(String(value)) : faint('not known yet'),
-  value != null ? copyBtn(String(value)) : null,
-  hint ? h('span', { class: 'mb-paste-hint faint' }, hint) : null);
 
 /** The password of a login, shown this once. */
 function passwordDialog(login, password) {
@@ -256,7 +236,7 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
         h('div', { class: 'mb-login-name' }, h('b', null, l.name), ' ', code(l.username), ' ', l.connected ? pill(mbClientsText(l.connected), { tone: 'live' }) : faint('not connected')),
         h('div', { class: 'faint' }, mbAccessText(l, l.car ? carName(l.car) : null), ` · added ${at(l.created_ms)}`),
         // (car control's own login: made and removed where the Sentry USB is paired)
-        mbManaged(l) ? h('div', { class: 'faint mb-login-managed' }, icon('lock', 'ico--sm'), ' Made by Car control') : h('div', { class: 'mb-login-actions' },
+        mbManaged(l) ? h('div', { class: 'faint mb-login-managed' }, icon('lock', 'ico--sm'), ' Made by ', h('a', { class: 'link', href: buildUrl('settings-car-control', { query: { car: l.car } }) }, 'Car control')) : h('div', { class: 'mb-login-actions' },
           h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => resetLogin(l) }, icon('reset', 'ico--sm'), 'New password'),
           h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => removeLogin(l) }, icon('x', 'ico--sm'), 'Remove')))))
         : note('No login yet. Add one for Sentry USB (read only, under sentrymate; or under one car\'s prefix, to keep it to that car).'));

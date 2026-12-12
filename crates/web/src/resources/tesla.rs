@@ -97,7 +97,7 @@ pub fn load_settings(e: &Engine) -> TeslaSettings {
 }
 
 /// A time in words, UTC to the minute: `2026-11-24 14:05 UTC`.
-fn utc_minute(ms: u64) -> String {
+pub(crate) fn utc_minute(ms: u64) -> String {
     let day = engine::tz::date_str(ms, engine::tz::zone("UTC"));
     format!("{day} {:02}:{:02} UTC", (ms / 3_600_000) % 24, (ms / 60_000) % 60)
 }
@@ -291,7 +291,7 @@ pub fn rate_notice(a: &Account, until_ms: u64, since_ms: Option<u64>) -> Notice 
             utc_minute(until_ms)
         ),
         since_ms,
-        fix_link: Some("/settings/integrations#tesla"),
+        fix_link: Some("/settings/integrations#tesla".into()),
         detail: Some(json!({ "account": a.id, "until_ms": until_ms })),
     }
 }
@@ -310,7 +310,7 @@ pub fn notice(a: &Account) -> Option<Notice> {
                 a.label
             ),
             since_ms,
-            fix_link: Some("/settings/integrations#tesla"),
+            fix_link: Some("/settings/integrations#tesla".into()),
             detail,
         }),
         AccountState::Error => Some(Notice {
@@ -322,7 +322,7 @@ pub fn notice(a: &Account) -> Option<Notice> {
                 a.last_error.as_ref().map_or("Tesla refuses it", |e| e.message.as_str())
             ),
             since_ms,
-            fix_link: Some("/settings/integrations#tesla"),
+            fix_link: Some("/settings/integrations#tesla".into()),
             detail,
         }),
         _ => None,

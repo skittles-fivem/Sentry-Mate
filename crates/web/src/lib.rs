@@ -177,6 +177,10 @@ pub struct Inner {
     pub live_streams: resources::live_link::LiveStreams,
     /// What car control signs with ([`control::keys`]): in the data folder (`dir`'s parent), nothing before a pairing.
     pub control_keys: control::keys::KeyStore,
+    /// The car commands under way and what is known of the cars' links ([`control::service`]).
+    pub control: control::service::Service,
+    /// What the schedules of the cars and their Pis keep in memory ([`control::sched`]).
+    pub control_sched: control::sched::Scheds,
     /// The web side's own writes to the data folder under way ([`writes`]): a stop of the web side waits for them.
     pub web_writes: WebWrites,
     services: HashMap<std::any::TypeId, Arc<dyn Any + Send + Sync>>,
@@ -309,7 +313,13 @@ impl Builder {
         self
     }
 
-    pub fn build(self) -> std::io::Result<AppState> {
+    pub fn build(mut self) -> std::io::Result<AppState> {
+        let control = control::service::Service::default();
+        // (before the broker starts. A test's own command service stands alone: the real one tells the schedules nothing)
+        if !self.services.contains_key(&std::any::TypeId::of::<control::sched::commands::Link>()) {
+            control.set_onward(Arc::new(control::sched::link::Joined));
+            self = self.service(Arc::new(control::sched::link::commands()));
+        }
         std::fs::create_dir_all(&self.dir)?;
         let mut key = [0u8; 32];
         getrandom::fill(&mut key).map_err(std::io::Error::other)?;
@@ -349,6 +359,8 @@ impl Builder {
             deck,
             live_streams,
             control_keys,
+            control,
+            control_sched: control::sched::Scheds::default(),
             web_writes: self.web_writes,
             services: self.services,
         })))

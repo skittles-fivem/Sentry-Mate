@@ -47,7 +47,7 @@ function fixOf(n) {
 function fixWords(n) {
   if (TESLA.has(n.code)) return 'Open the Tesla account';
   if (isTmNotice(n)) return TM_NOTICE_ACTION;
-  return fixLabel(n.fix_link);
+  return fixLabel(fixOf(n));
 }
 
 // a damaged drives table (admins only): Repair puts what reads back, reads the imports' kept uploads again and makes

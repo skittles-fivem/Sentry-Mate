@@ -578,7 +578,7 @@ pub fn notices(app: &AppState) -> Vec<Notice> {
                 level,
                 message,
                 since_ms: p.since_ms,
-                fix_link: Some(FIX_LINK),
+                fix_link: Some(FIX_LINK.into()),
                 detail: Some(json!({ "connector": p.connector, "kind": p.kind, "value": p.detail })),
             }
         })

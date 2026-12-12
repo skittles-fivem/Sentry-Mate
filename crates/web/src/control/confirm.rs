@@ -1,0 +1,610 @@
+//! Whether a command had its effect (docs/car-control.md, H.3): what a verb sets ([`target`]), which CAN signals of the
+//! car show it ([`Shown`]), and what a frame, or the Pi's own `after`, says of it ([`look`]).
+//!
+//! The CAN frames come from another device than the Pi (the CAN Bridge), so one that came after the command was sent and
+//! shows the target is evidence of its own: `confirmed`. The Pi's own word is never called that.
+//!
+//! The signals and their values are those of `Model3CAN.dbc`. A verb the car's frames can't prove has none, whatever the
+//! registry lists for it: `door-open`, `door-close` and `homelink` (`VCLEFT_*DoorState` and `UI_a040_HomelinkTransmit`
+//! are in messages whose layout on today's cars is not known, 0x122 and 0x123 in `override.dbc`, and the base has no
+//! `VCRIGHT_*DoorState`), `lock` (the latches of `VCLEFT_*LatchStatus` say a door is shut, not locked),
+//! `speed-limit-activate` and `-deactivate` (`UI_limitMode` has no value for Speed Limit Mode).
+
+use super::store::{Before, Confirm, Row};
+use crate::AppState;
+use engine::Engine;
+use model::CarId;
+use serde_json::{Map, Value, json};
+
+/// The watch for a frame after `done`.
+pub const WINDOW_MS: u64 = 20_000;
+/// How long the Pi's list may take to show an edit, and a status to say that the warm-up stopped.
+const LIST_WINDOW_MS: u64 = 30 * 60_000;
+const STOP_WINDOW_MS: u64 = 150_000;
+/// A frame that comes late (kept by the sender while it had no connection) tells nothing when it is of this long
+/// before the command.
+const LATE_FRAME_MS: i64 = 2000;
+/// The car's charging limit counts this long (E.3).
+const AMPS_MS: u64 = 10 * 60_000;
+/// A signal's value before the command counts for "already" when it is at most this old.
+pub const BASELINE_MS: u64 = 10_000;
+
+/// Every signal looked at: for [`Shown`], the Park gate and the charging limit.
+pub const SIGNALS: &[&str] = &[
+    "DI_gear",
+    "DI_driveBlocked",
+    "VCFRONT_frunkLatchStatus",
+    "VCRIGHT_trunkLatchStatus",
+    "CP_chargeDoorOpen",
+    "CP_latchState",
+    "CP_hvChargeStatus",
+    "CP_acChargeCurrentLimit",
+    "BMS_uiChargeStatus",
+    "UI_chargeTerminationPct",
+    "UI_acChargeCurrentLimit",
+    "UI_hvacReqUserPowerState",
+    "UI_hvacReqTempSetpointLeft",
+    "UI_hvacReqTempSetpointRight",
+    "UI_hvacReqManualDefogState",
+    "UI_batteryPreconditioningRequest",
+    "UI_frontLeftSeatHeatReq",
+    "UI_frontRightSeatHeatReq",
+    "UI_rearLeftSeatHeatReq",
+    "UI_rearCenterSeatHeatReq",
+    "UI_rearRightSeatHeatReq",
+    "UI_hvacReqKeepClimateOn",
+    "UIsentryMode284",
+    "VCFRONT_hornOn",
+    "VCFRONT_hazardLightRequest",
+    "UI_accessoryPowerRequest",
+    "UI_speedLimit",
+    "UIvaletMode284",
+    "UI_PINToDriveEnabled",
+];
+
+/// What a signal must be.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Want {
+    /// One of these (a list of the DBC's values).
+    Of(&'static [i64]),
+    /// This, give or take the second.
+    Near(f64, f64),
+}
+
+impl Want {
+    pub fn is(&self, v: f64) -> bool {
+        match self {
+            Want::Of(list) => list.iter().any(|w| (*w as f64 - v).abs() < 1e-6),
+            Want::Near(w, by) => (w - v).abs() <= *by,
+        }
+    }
+}
+
+/// The signals that show a command's effect.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shown {
+    /// The first of them that came decides.
+    First(Vec<(&'static str, Want)>),
+    /// Every one of them.
+    All(Vec<(&'static str, Want)>),
+}
+
+impl Shown {
+    pub fn signals(&self) -> impl Iterator<Item = &'static str> + '_ {
+        let (Shown::First(l) | Shown::All(l)) = self;
+        l.iter().map(|(s, _)| *s)
+    }
+
+    /// What the car's frames say: `of` gives a signal's value and when it came, for those that count. `None`: nothing
+    /// yet; else whether it is the target, and when the frame that decided came.
+    pub fn says(&self, of: impl Fn(&str) -> Option<(f64, u64)>) -> Option<(bool, u64)> {
+        match self {
+            Shown::First(l) => l.iter().find_map(|(s, w)| of(s).map(|(v, at)| (w.is(v), at))),
+            Shown::All(l) => {
+                let all: Option<Vec<(bool, u64)>> = l.iter().map(|(s, w)| of(s).map(|(v, at)| (w.is(v), at))).collect();
+                let all = all?;
+                Some((all.iter().all(|a| a.0), all.iter().map(|a| a.1).max()?))
+            }
+        }
+    }
+}
+
+fn str_of<'a>(args: &'a Map<String, Value>, k: &str) -> Option<&'a str> {
+    args.get(k).and_then(Value::as_str)
+}
+
+fn on(args: &Map<String, Value>) -> Option<bool> {
+    args.get("on").and_then(Value::as_bool)
+}
+
+fn num(args: &Map<String, Value>, k: &str) -> Option<f64> {
+    args.get(k).and_then(Value::as_f64)
+}
+
+fn bit(b: bool) -> Want {
+    Want::Of(if b { &[1] } else { &[0] })
+}
+
+/// The signals that show `verb`'s effect (`None`: the car's frames can't). `right_hand`: where the driver sits, when
+/// known. `warm_up`: how the battery warm-up heats (`manual`, `climate`, `max`), when known.
+pub fn shown(verb: &str, args: &Map<String, Value>, right_hand: Option<bool>, warm_up: Option<&str>) -> Option<Shown> {
+    const OPEN: Want = Want::Of(&[1, 5]);
+    const SHUT: Want = Want::Of(&[2]);
+    const CLIMATE_ON: Want = Want::Of(&[1, 2]);
+    let one = |s: &'static str, w: Want| Some(Shown::First(vec![(s, w)]));
+    match verb {
+        "remote-start" => one("DI_driveBlocked", Want::Of(&[0])),
+        "frunk-open" => one("VCFRONT_frunkLatchStatus", OPEN),
+        "trunk-open" => one("VCRIGHT_trunkLatchStatus", OPEN),
+        "trunk-close" => one("VCRIGHT_trunkLatchStatus", SHUT),
+        "charge-port-open" => one("CP_chargeDoorOpen", bit(true)),
+        "charge-port-close" => one("CP_chargeDoorOpen", bit(false)),
+        "charge-cable-unlatch" => one("CP_latchState", Want::Of(&[1])),
+        "charge-start" => {
+            Some(Shown::First(vec![("BMS_uiChargeStatus", Want::Of(&[3])), ("CP_hvChargeStatus", Want::Of(&[5]))]))
+        }
+        "charge-stop" => Some(Shown::First(vec![
+            ("BMS_uiChargeStatus", Want::Of(&[0, 1, 4, 5])),
+            ("CP_hvChargeStatus", Want::Of(&[0, 1, 2])),
+        ])),
+        "set-charge-limit" => one("UI_chargeTerminationPct", Want::Near(num(args, "pct")?, 0.5)),
+        "set-charging-amps" => one("UI_acChargeCurrentLimit", Want::Near(num(args, "amps")?, 0.4)),
+        "climate-on" => one("UI_hvacReqUserPowerState", CLIMATE_ON),
+        // (3, 4: only cabin overheat protection)
+        "climate-off" => one("UI_hvacReqUserPowerState", Want::Of(&[0, 3, 4])),
+        "climate-set-temp" => {
+            let near = |dc: f64| Want::Near(dc / 10.0, 0.26);
+            let mut all = vec![("UI_hvacReqTempSetpointLeft", near(num(args, "driver_dc")?))];
+            if right_hand == Some(true) {
+                all[0].0 = "UI_hvacReqTempSetpointRight";
+            }
+            if let Some(p) = num(args, "passenger_dc") {
+                // (which side is whose must be known)
+                let other = if right_hand? { "UI_hvacReqTempSetpointLeft" } else { "UI_hvacReqTempSetpointRight" };
+                all.push((other, near(p)));
+            }
+            Some(Shown::All(all))
+        }
+        "defrost-max" => one("UI_hvacReqManualDefogState", Want::Of(if on(args)? { &[2] } else { &[0, 1] })),
+        "battery-precondition" => one("UI_batteryPreconditioningRequest", bit(on(args)?)),
+        "warmup-test-start" => match warm_up? {
+            "manual" => one("UI_batteryPreconditioningRequest", bit(true)),
+            "climate" => one("UI_hvacReqUserPowerState", CLIMATE_ON),
+            "max" => one("UI_hvacReqManualDefogState", Want::Of(&[2])),
+            _ => None,
+        },
+        "seat-heater" => {
+            let signal = match str_of(args, "seat")? {
+                "fl" => "UI_frontLeftSeatHeatReq",
+                "fr" => "UI_frontRightSeatHeatReq",
+                "rl" => "UI_rearLeftSeatHeatReq",
+                "rc" => "UI_rearCenterSeatHeatReq",
+                "rr" => "UI_rearRightSeatHeatReq",
+                _ => return None,
+            };
+            one(signal, Want::Near(num(args, "level")?, 0.0))
+        }
+        "climate-keeper" => {
+            let mode: &'static [i64] = match str_of(args, "mode")? {
+                "off" => &[0],
+                "keep" => &[1],
+                "dog" => &[2],
+                "camp" => &[3],
+                _ => return None,
+            };
+            one("UI_hvacReqKeepClimateOn", Want::Of(mode))
+        }
+        "sentry-on" => one("UIsentryMode284", bit(true)),
+        "sentry-off" => one("UIsentryMode284", bit(false)),
+        "honk" => one("VCFRONT_hornOn", bit(true)),
+        // (not the driver's own button, a crash, an alarm or Autopilot)
+        "flash" => one("VCFRONT_hazardLightRequest", Want::Of(&[2, 3, 4, 8])),
+        "keep-accessory" => one("UI_accessoryPowerRequest", bit(on(args)?)),
+        "speed-limit-set" => one("UI_speedLimit", Want::Near(num(args, "mph")? * 1.609_344, 1.0)),
+        "valet-mode" => one("UIvaletMode284", bit(on(args)?)),
+        "pin-to-drive" => one("UI_PINToDriveEnabled", bit(on(args)?)),
+        _ => None,
+    }
+}
+
+/// What a verb sets its own state keys to (D.6); empty for one with no target.
+pub fn target(verb: &str, args: &Map<String, Value>) -> Map<String, Value> {
+    let arg = |k: &str| args.get(k).cloned().unwrap_or(Value::Null);
+    let action = str_of(args, "action");
+    let set = match verb {
+        "wake" => json!({ "asleep": false }),
+        "lock" => json!({ "locked": true }),
+        "unlock" => json!({ "locked": false }),
+        "auto-secure" => json!({ "locked": true, "doors_open": 0 }),
+        "frunk-open" => json!({ "frunk_open": true }),
+        "trunk-open" => json!({ "trunk_open": true }),
+        "trunk-close" => json!({ "trunk_open": false }),
+        "tonneau" if action == Some("open") => json!({ "tonneau_open": true }),
+        "tonneau" if action == Some("close") => json!({ "tonneau_open": false }),
+        "charge-port-open" => json!({ "charge_port_open": true }),
+        "charge-port-close" => json!({ "charge_port_open": false }),
+        "charge-cable-unlatch" => json!({ "cable_latched": false }),
+        "charge-start" => json!({ "charging": true }),
+        "charge-stop" => json!({ "charging": false }),
+        "set-charge-limit" => json!({ "limit_pct": arg("pct") }),
+        "set-charging-amps" => json!({ "amps": arg("amps") }),
+        "climate-on" => json!({ "hvac_on": true }),
+        "climate-off" => json!({ "hvac_on": false }),
+        "climate-set-temp" => json!({ "set_dc": arg("driver_dc") }),
+        "defrost-max" => json!({ "defrost_on": arg("on") }),
+        "battery-precondition" => json!({ "precond_on": arg("on") }),
+        "auto-seat-climate" => json!({ "auto_seat": arg("on") }),
+        "steering-heater" => json!({ "wheel_heat": arg("on") }),
+        "bioweapon-mode" => json!({ "bioweapon": arg("on") }),
+        "valet-mode" => json!({ "valet_on": arg("on") }),
+        "seat-heater" => json!({ "seat_level": arg("level") }),
+        "seat-cooler" => json!({ "seat_cool": arg("level") }),
+        "climate-keeper" => json!({ "keeper": arg("mode") }),
+        "cabin-overheat" => json!({ "cop": match (on(args), args.get("fan_only") == Some(&json!(true))) {
+            (Some(true), true) => "fan_only",
+            (Some(true), false) => "on",
+            _ => "off",
+        } }),
+        "cop-temp" => json!({ "cop_level": arg("level") }),
+        "windows-close" => json!({ "windows_open": false }),
+        "sunroof" if action == Some("close") => json!({ "sunroof_pct": 0 }),
+        "sentry-on" => json!({ "sentry_on": true }),
+        "sentry-off" => json!({ "sentry_on": false }),
+        "volume" if args.contains_key("abs_x10") => json!({ "volume": arg("abs_x10") }),
+        "speed-limit-set" => json!({ "limit_mph": arg("mph") }),
+        "speed-limit-activate" => json!({ "limit_on": true }),
+        "speed-limit-deactivate" => json!({ "limit_on": false }),
+        "warmup-test-start" => json!({ "warmup_state": "heating" }),
+        _ => Value::Null,
+    };
+    let Value::Object(set) = set else { return Map::new() };
+    set
+}
+
+/// Whether what the Pi read (`before`, `after`) is the verb's target. `door-open` and `door-close` have none in D.6 (a
+/// door is one bit of `doors_open`): read here from that bit.
+pub fn at_target(verb: &str, args: &Map<String, Value>, state: Option<&Map<String, Value>>) -> bool {
+    let Some(state) = state else { return false };
+    if matches!(verb, "door-open" | "door-close") {
+        let bit = match str_of(args, "door") {
+            Some("driver_front") => 1,
+            Some("passenger_front") => 2,
+            Some("driver_rear") => 4,
+            Some("passenger_rear") => 8,
+            _ => return false,
+        };
+        let open = state.get("doors_open").and_then(Value::as_u64).map(|d| d & bit != 0);
+        return open == Some(verb == "door-open");
+    }
+    let want = target(verb, args);
+    !want.is_empty() && want.iter().all(|(k, v)| !v.is_null() && state.get(k) == Some(v))
+}
+
+/// Whether a command is an edit of the Pi's list (S.3), which its list shows ([`super::service::in_pi_list`]).
+fn is_edit(verb: &str) -> bool {
+    matches!(verb, "sched-add" | "sched-edit" | "sched-delete" | "warmup-set")
+}
+
+fn signals(row: &Row, warm_up: Option<&str>) -> Option<Shown> {
+    shown(&row.verb, &row.args, row.right_hand, row.warm_up.as_deref().or(warm_up))
+}
+
+/// Whether the car has its wheel on the right, when it is known.
+fn right_hand(e: &Engine, car: CarId) -> Option<bool> {
+    let detail = engine::query::fleet::car(e, car).ok()?;
+    serde_json::to_value(detail).ok()?.pointer("/config/right_hand_drive/value")?.as_bool()
+}
+
+/// What a command's signals are right before it is sent, and what else [`shown`] needs to know.
+pub fn baseline(app: &AppState, car: CarId, row: &mut Row) {
+    let Ok(e) = app.service::<Engine>() else { return };
+    if row.verb == "climate-set-temp" {
+        row.right_hand = right_hand(&e, car);
+    }
+    let Some(s) = signals(row, None) else { return };
+    let now = app.now();
+    row.baseline = s
+        .signals()
+        .filter_map(|name| {
+            let w = e.live_can_watched(car, name)?;
+            Some(Before { signal: name.into(), value: w.value, recv_ms: now.saturating_sub(w.age_ms) })
+        })
+        .collect();
+}
+
+/// A final came: whether the effect is looked for, and what is known of it already.
+pub fn start(row: &mut Row) {
+    if row.status != "done" {
+        (row.looking, row.confirm) = (false, None);
+        return;
+    }
+    let at_ms = row.final_ms.unwrap_or_default();
+    let is = |state: &str, source: Option<&str>| {
+        Some(Confirm { state: state.into(), source: source.map(Into::into), at_ms })
+    };
+    if is_edit(&row.verb) || row.verb == "warmup-test-stop" {
+        (row.looking, row.confirm) = (true, is("waiting", None));
+        return;
+    }
+    let shown = signals(row, None);
+    let recent = |s: &str| {
+        let b = row.baseline.iter().find(|b| b.signal == s)?;
+        (row.sent_ms.saturating_sub(b.recv_ms) <= BASELINE_MS).then_some((b.value, b.recv_ms))
+    };
+    let was = shown.as_ref().and_then(|s| s.says(recent)).is_some_and(|(there, _)| there);
+    if was && at_target(&row.verb, &row.args, row.before.as_ref()) {
+        (row.looking, row.confirm) = (false, is("already", Some("can")));
+    } else if row.code.as_deref() == Some("already") {
+        (row.looking, row.confirm) = (false, is("already", Some("pi")));
+    } else {
+        // (the warm-up's signal depends on how it heats, which the Pi says once it does)
+        row.looking = shown.is_some() || row.verb == "warmup-test-start";
+        row.confirm = if at_target(&row.verb, &row.args, row.after.as_ref()) {
+            is("reported", Some("pi"))
+        } else if row.looking {
+            is("waiting", None)
+        } else {
+            None
+        };
+    }
+}
+
+/// Whether the car's frames are looked at for a command: from when it is sent, as a horn may be silent again before the
+/// Pi says it is done.
+pub fn looked_at(row: &Row) -> bool {
+    row.looking || (row.in_flight() && signals(row, None).is_some())
+}
+
+/// Something to say of a command that is looked at.
+pub struct Look {
+    pub confirm: Option<Confirm>,
+    /// Looked at further.
+    pub looking: bool,
+}
+
+/// Looks at the car's frames, and at the Pi's last status (and when it came), for a command's effect. `None`: nothing
+/// new. A frame that shows it while the command still runs is noted in the row ([`Row::can_at`]).
+pub fn look(app: &AppState, car: CarId, row: &mut Row, status: Option<(&Map<String, Value>, u64)>) -> Option<Look> {
+    let e = app.service::<Engine>().ok()?;
+    let (now, done_ms) = (app.now(), row.final_ms.unwrap_or_default());
+    let say = |state: &str, source: Option<&str>, at_ms: u64, looking: bool| {
+        let confirm = Some(Confirm { state: state.into(), source: source.map(Into::into), at_ms });
+        Some(Look { confirm, looking })
+    };
+    let over = |after: u64| row.looking && now.saturating_sub(done_ms) > after;
+    if is_edit(&row.verb) {
+        return if over(LIST_WINDOW_MS) { say("unconfirmed", None, now, false) } else { None };
+    }
+    let warm = status.and_then(|(v, at)| Some((v.get("warmup")?.as_object()?, at)));
+    let warm_is = |k: &str| warm.and_then(|(w, _)| w.get(k)).and_then(Value::as_str);
+    if row.verb == "warmup-test-stop" {
+        return match warm {
+            Some((_, at)) if row.looking && at > done_ms && warm_is("state") != Some("heating") => {
+                say("reported", Some("pi"), at, false)
+            }
+            _ if over(STOP_WINDOW_MS) => say("unconfirmed", None, now, false),
+            _ => None,
+        };
+    }
+    // (when a frame came here by this server's clock; only one that came after the command was sent tells something)
+    let frame = |name: &str, since: u64| {
+        let w = e.live_can_watched(car, name)?;
+        let came = now.saturating_sub(w.age_ms);
+        let own = came as i64 - w.lag_ms;
+        (came >= since && own + LATE_FRAME_MS >= row.sent_ms as i64).then_some((w.value, came))
+    };
+    let shown = signals(row, warm_is("how"));
+    let says = |since: u64| shown.as_ref().and_then(|s| s.says(|name| frame(name, since)));
+    if row.can_at.is_none()
+        && let Some((true, at)) = says(row.sent_ms)
+    {
+        row.can_at = Some(at);
+    }
+    if !row.looking {
+        return None;
+    }
+    if let Some(at) = row.can_at {
+        return say("confirmed", Some("can"), at, false);
+    }
+    let waiting = row.confirm.as_ref().is_some_and(|c| c.state == "waiting");
+    if row.verb == "warmup-test-start"
+        && waiting
+        && let Some((_, at)) = warm.filter(|(_, at)| *at > done_ms && warm_is("state") == Some("heating"))
+    {
+        return say("reported", Some("pi"), at, true);
+    }
+    if !over(WINDOW_MS) {
+        return None;
+    }
+    // what the Pi read stands, unless a frame after it shows otherwise; without any frames of the car there is nothing
+    // to compare with
+    let contradicts = says(done_ms).is_some();
+    if contradicts || (waiting && e.live_can_now(car).is_some()) {
+        return say("unconfirmed", None, now, false);
+    }
+    Some(Look { confirm: row.confirm.clone().filter(|_| !waiting), looking: false })
+}
+
+/// The gear the car's frames show (P, R, N or D; `None` for anything else), and how long ago the frame came.
+pub fn gear(app: &AppState, car: CarId) -> Option<(&'static str, u64)> {
+    let w = app.service::<Engine>().ok()?.live_can_watched(car, "DI_gear")?;
+    let gear = match w.value as i64 {
+        1 => "P",
+        2 => "R",
+        3 => "N",
+        4 => "D",
+        _ => return None,
+    };
+    Some((gear, w.age_ms))
+}
+
+/// The most the car charges with now, as its frames of the last ten minutes say (E.3).
+pub fn amps_max(app: &AppState, car: CarId) -> Option<u64> {
+    let w = app.service::<Engine>().ok()?.live_can_watched(car, "CP_acChargeCurrentLimit")?;
+    (w.age_ms <= AMPS_MS && w.value >= 1.0).then_some(w.value as u64)
+}
+
+/// The car's state as its frames show it: what each state key (D.6) is, and how long ago the frame came.
+pub fn can_state(app: &AppState, car: CarId) -> Vec<(&'static str, Value, u64)> {
+    let Ok(e) = app.service::<Engine>() else { return Vec::new() };
+    let mut out: Vec<(&'static str, Value, u64)> = Vec::new();
+    if let Some((g, age)) = gear(app, car) {
+        out.push(("gear", json!(g), age));
+    }
+    if let Some(a) = amps_max(app, car) {
+        let age = e.live_can_watched(car, "CP_acChargeCurrentLimit").map_or(0, |w| w.age_ms);
+        out.push(("amps_max", json!(a), age));
+    }
+    let on = |v: i64, yes: &[i64], no: &[i64]| match (yes.contains(&v), no.contains(&v)) {
+        (true, _) => Some(json!(true)),
+        (_, true) => Some(json!(false)),
+        _ => None,
+    };
+    let mut read = |key: &'static str, signal: &str, of: &dyn Fn(f64, i64) -> Option<Value>| {
+        if let Some(w) = e.live_can_watched(car, signal)
+            && let Some(v) = of(w.value, w.value as i64)
+        {
+            out.push((key, v, w.age_ms));
+        }
+    };
+    read("frunk_open", "VCFRONT_frunkLatchStatus", &|_, v| on(v, &[1, 5], &[2]));
+    read("trunk_open", "VCRIGHT_trunkLatchStatus", &|_, v| on(v, &[1, 5], &[2]));
+    read("charge_port_open", "CP_chargeDoorOpen", &|_, v| on(v, &[1], &[0]));
+    read("cable_latched", "CP_latchState", &|_, v| on(v, &[2], &[1]));
+    read("charging", "BMS_uiChargeStatus", &|_, v| on(v, &[3], &[0, 1, 4, 5]));
+    read("limit_pct", "UI_chargeTerminationPct", &|f, _| Some(json!(f.round() as i64)));
+    read("amps", "UI_acChargeCurrentLimit", &|f, _| Some(json!(f.round() as i64)));
+    read("hvac_on", "UI_hvacReqUserPowerState", &|_, v| on(v, &[1, 2], &[0, 3, 4]));
+    // (the driver's)
+    let side =
+        if right_hand(&e, car) == Some(true) { "UI_hvacReqTempSetpointRight" } else { "UI_hvacReqTempSetpointLeft" };
+    read("set_dc", side, &|f, _| Some(json!((f * 10.0).round() as i64)));
+    read("defrost_on", "UI_hvacReqManualDefogState", &|_, v| on(v, &[2], &[0, 1]));
+    read("precond_on", "UI_batteryPreconditioningRequest", &|_, v| on(v, &[1], &[0]));
+    read("keeper", "UI_hvacReqKeepClimateOn", &|_, v| {
+        let i = usize::try_from(v).ok()?;
+        ["off", "keep", "dog", "camp"].get(i).map(|m| json!(m))
+    });
+    read("sentry_on", "UIsentryMode284", &|_, v| on(v, &[1], &[0]));
+    read("valet_on", "UIvaletMode284", &|_, v| on(v, &[1], &[0]));
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use carlink::registry::{Kind, VERBS};
+
+    fn args(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    fn says(verb: &str, a: Value, frames: &[(&str, f64)]) -> Option<bool> {
+        let of = |s: &str| frames.iter().find(|f| f.0 == s).map(|f| (f.1, 5));
+        shown(verb, &args(a), Some(false), Some("max"))?.says(of).map(|s| s.0)
+    }
+
+    #[test]
+    fn every_signal_is_the_cars_and_its_value_the_verbs() {
+        for (verb, a, signal, yes, no) in [
+            ("frunk-open", json!({}), "VCFRONT_frunkLatchStatus", 1.0, 2.0),
+            ("trunk-open", json!({}), "VCRIGHT_trunkLatchStatus", 5.0, 2.0),
+            ("trunk-close", json!({}), "VCRIGHT_trunkLatchStatus", 2.0, 4.0),
+            ("charge-port-close", json!({}), "CP_chargeDoorOpen", 0.0, 1.0),
+            ("charge-cable-unlatch", json!({}), "CP_latchState", 1.0, 2.0),
+            ("charge-start", json!({}), "BMS_uiChargeStatus", 3.0, 2.0),
+            ("charge-start", json!({}), "CP_hvChargeStatus", 5.0, 1.0),
+            ("charge-stop", json!({}), "BMS_uiChargeStatus", 5.0, 3.0),
+            ("set-charge-limit", json!({ "pct": 80 }), "UI_chargeTerminationPct", 80.1, 81.0),
+            ("set-charging-amps", json!({ "amps": 16 }), "UI_acChargeCurrentLimit", 16.0, 17.0),
+            ("climate-on", json!({}), "UI_hvacReqUserPowerState", 2.0, 4.0),
+            ("climate-off", json!({}), "UI_hvacReqUserPowerState", 0.0, 1.0),
+            ("climate-set-temp", json!({ "driver_dc": 215 }), "UI_hvacReqTempSetpointLeft", 21.5, 22.0),
+            ("defrost-max", json!({ "on": true }), "UI_hvacReqManualDefogState", 2.0, 1.0),
+            ("battery-precondition", json!({ "on": false }), "UI_batteryPreconditioningRequest", 0.0, 1.0),
+            ("warmup-test-start", json!({}), "UI_hvacReqManualDefogState", 2.0, 0.0),
+            ("seat-heater", json!({ "seat": "rc", "level": 2 }), "UI_rearCenterSeatHeatReq", 2.0, 3.0),
+            ("climate-keeper", json!({ "mode": "dog" }), "UI_hvacReqKeepClimateOn", 2.0, 3.0),
+            ("sentry-off", json!({}), "UIsentryMode284", 0.0, 1.0),
+            ("honk", json!({}), "VCFRONT_hornOn", 1.0, 0.0),
+            ("flash", json!({}), "VCFRONT_hazardLightRequest", 3.0, 1.0),
+            ("keep-accessory", json!({ "on": true }), "UI_accessoryPowerRequest", 1.0, 0.0),
+            ("speed-limit-set", json!({ "mph": 75 }), "UI_speedLimit", 121.0, 75.0),
+        ] {
+            assert_eq!(says(verb, a.clone(), &[(signal, yes)]), Some(true), "{verb} {signal}");
+            assert_eq!(says(verb, a.clone(), &[(signal, no)]), Some(false), "{verb} {signal}");
+            assert_eq!(says(verb, a, &[]), None, "{verb}");
+        }
+        let a = || json!({ "driver_dc": 200, "passenger_dc": 230 });
+        let left = ("UI_hvacReqTempSetpointLeft", 20.0);
+        assert_eq!(says("climate-set-temp", a(), &[left]), None, "both sides");
+        assert_eq!(says("climate-set-temp", a(), &[left, ("UI_hvacReqTempSetpointRight", 23.0)]), Some(true));
+        // the car's own decoder knows every one
+        let dbc = dbc::Profile::Tesla3Y.dbc();
+        for s in SIGNALS {
+            assert!(dbc.messages.values().any(|m| m.signals.iter().any(|x| x.name == *s)), "{s}");
+        }
+    }
+
+    #[test]
+    fn a_verb_the_frames_cannot_prove_has_no_signal() {
+        for verb in [
+            "lock",
+            "unlock",
+            "door-open",
+            "homelink",
+            "speed-limit-activate",
+            "wake",
+            "trunk-stop",
+            "media-next",
+            "sched-add",
+        ] {
+            assert_eq!(shown(verb, &Map::new(), Some(false), None), None, "{verb}");
+        }
+        let temps = args(json!({ "driver_dc": 200, "passenger_dc": 230 }));
+        assert_eq!(shown("climate-set-temp", &temps, None, None), None, "which side the driver sits is not known");
+        assert_eq!(shown("warmup-test-start", &Map::new(), None, None), None);
+    }
+
+    #[test]
+    fn every_signal_a_verb_names_is_watched() {
+        for v in VERBS.iter().filter(|v| !v.internal) {
+            let mut a = Map::new();
+            for x in v.args {
+                let val = match x.kind {
+                    Kind::Int(lo, _) => json!(lo),
+                    Kind::Bool | Kind::True => json!(true),
+                    Kind::Enum(l) => json!(l[0]),
+                    _ => json!("x"),
+                };
+                a.insert(x.name.into(), val);
+            }
+            for how in ["manual", "climate", "max"] {
+                if let Some(s) = shown(v.name, &a, Some(false), Some(how)) {
+                    assert!(s.signals().all(|s| SIGNALS.contains(&s)), "{}", v.name);
+                }
+            }
+            // a target is told in the verb's own state keys
+            assert!(target(v.name, &a).keys().all(|k| v.state_keys.contains(&k.as_str())), "{}", v.name);
+        }
+    }
+
+    #[test]
+    fn the_pis_own_word() {
+        let s = |v: Value| args(v);
+        assert!(at_target("sentry-on", &Map::new(), Some(&s(json!({ "sentry_on": true })))));
+        assert!(!at_target("sentry-on", &Map::new(), Some(&s(json!({ "sentry_on": null })))));
+        assert!(!at_target("sentry-on", &Map::new(), None));
+        assert!(!at_target("honk", &Map::new(), Some(&Map::new())), "no target: never said to be at it");
+        let pct = s(json!({ "pct": 80 }));
+        assert!(at_target("set-charge-limit", &pct, Some(&s(json!({ "limit_pct": 80 })))));
+        let half = s(json!({ "locked": true }));
+        assert!(!at_target("auto-secure", &Map::new(), Some(&half)), "every key");
+        let door = s(json!({ "door": "driver_rear" }));
+        assert!(at_target("door-open", &door, Some(&s(json!({ "doors_open": 6 })))));
+        assert!(at_target("door-close", &door, Some(&s(json!({ "doors_open": 2 })))));
+        let cop = s(json!({ "on": true, "fan_only": true }));
+        assert!(at_target("cabin-overheat", &cop, Some(&s(json!({ "cop": "fan_only" })))));
+    }
+}

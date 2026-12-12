@@ -83,8 +83,10 @@ const HOVER_LINES = 10; // hover findings listed per size in the readable report
 const ROUTES = {
   fleet: ['/'],
   car: ['/cars/{car}'],
+  controls: ['/cars/{car}/controls'],
   timeline: ['/cars/{car}/timeline'],
   'signals-chart': ['/cars/{car}/signals-chart'],
+  schedules: ['/cars/{car}/schedules'],
   drives: ['/cars/{car}/drives'],
   drive: ['/cars/{car}/drives/{drive}'],
   trip: ['/cars/{car}/trip'],
@@ -106,6 +108,7 @@ const ROUTES = {
     '/settings/integrations?conn=tesla:ta1', '/settings/integrations?conn=teslafi:fa1', '/settings/integrations?conn=teslamate_mqtt',
     '/settings/integrations?conn=teslamate_db', '/settings/integrations?conn=mqtt', '/settings/integrations?conn=wall_connector:wc1',
     '/settings/integrations?add=tesla', '/settings/integrations?add=teslafi', '/settings/integrations?add=wall_connector'],
+  'settings-car-control': ['/settings/car-control', '/settings/car-control?car={car}'],
   'settings-server': ['/settings/server'],
   import: ['/settings/import'],
   health: ['/cars/{car}/health', '/system'],

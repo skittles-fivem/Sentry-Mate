@@ -207,7 +207,10 @@ fn every_trouble_has_its_notice() {
     assert_eq!(cases.len(), Trouble::ALL.len());
     for (trouble, error, code, part) in cases {
         let n = notice(&Problem { trouble, error, since_ms: Some(1_000) }, 1_000 + 3 * 3_600_000);
-        assert_eq!((n.code, n.level, n.fix_link), (code, "warning", Some("/settings/integrations#teslamate")));
+        assert_eq!(
+            (n.code, n.level, n.fix_link.as_deref()),
+            (code, "warning", Some("/settings/integrations#teslamate"))
+        );
         assert_eq!(n.since_ms, Some(1_000));
         assert_eq!(n.detail.as_ref().unwrap()["part"], part);
         assert!(!n.message.contains(".."), "{}", n.message);

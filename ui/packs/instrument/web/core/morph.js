@@ -51,7 +51,9 @@ export function morph(el, to) {
   }
   if (el.nodeName === 'BUTTON' || el.nodeName === 'INPUT' || el.nodeName === 'SELECT' || el.nodeName === 'TEXTAREA') {
     if (el.isEqualNode(to)) return el;
+    const had = document.activeElement === el;
     el.replaceWith(to);
+    if (had) to.focus({ preventScroll: true });   // (the focus stays in its place: a new button had none)
     return to;
   }
   syncAttrs(el, to);

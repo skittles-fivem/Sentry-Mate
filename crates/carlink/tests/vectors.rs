@@ -4062,5 +4062,5 @@ fn pi_extra_vectors_pass() {
     }
     println!("{count} pi-extra cases");
     assert!(differ.is_empty(), "{} of {count} differ:\n{}", differ.len(), differ.join("\n"));
-    assert!(count >= 727, "{count}");
+    assert!(count >= 1001, "{count}");
 }

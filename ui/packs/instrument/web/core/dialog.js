@@ -96,10 +96,12 @@ export function openDialog({ title, body = null, actions = [{ label: 'Close', va
               // the dialog stays and takes no second press while the action runs
               dialogBusy(dlg.firstChild, true);
               for (const x of dlg.querySelectorAll('.dialog-actions button')) x.setAttribute('aria-disabled', 'true');
-              let keep;
+              let keep = false;
               try { keep = await a.onClick(); } finally {
                 dialogBusy(dlg.firstChild, false);
                 for (const x of dlg.querySelectorAll('.dialog-actions button')) x.removeAttribute('aria-disabled');
+                // (its page was left meanwhile: there is nothing to put right in it any more)
+                if (keep === false && dlg.hasAttribute('data-page-left')) closeLeft(dlg);
               }
               if (keep === false) return;
             }
@@ -121,12 +123,32 @@ export function openDialog({ title, body = null, actions = [{ label: 'Close', va
       if (cancelled && dlg.hasAttribute('data-busy') && dlg.isConnected) { cancelled = false; dlg.showModal(); return; }
       dlg.remove();
       resolve(result);
-      giveBack(back);
+      if (!dlg.hasAttribute('data-left') && !dlg.hasAttribute('data-page-left')) giveBack(back);   // (the next page has the focus already)
     });
     document.body.append(dlg);
     dlg.showModal();
     if (first) first.focus();
   });
+}
+
+/**
+ * The page is left: the questions it had open go with it, answered with nothing (Back with a dialog open would leave
+ * them over the next page). One whose request is running stays until it ends: its answer is shown only there.
+ * A request that ended with the page has no answer: its dialog goes then (closeLeft(), in core/form.js too), and so
+ * does one whose action (onClick) ends without being done: the page that has it says so in a note.
+ */
+export function closeDialogs() {
+  for (const dlg of [...document.querySelectorAll('dialog.dialog[open]')].reverse()) {
+    if (dlg.hasAttribute('data-busy')) dlg.setAttribute('data-page-left', ''); else closeLeft(dlg);
+  }
+}
+
+/** Closes the dialog around an element, whose page was left: the focus stays with the next page. */
+export function closeLeft(inside) {
+  const dlg = inside?.closest?.('dialog');
+  if (!dlg?.open) return;
+  dlg.setAttribute('data-left', '');
+  dlg.close();
 }
 
 /** Ask before something that cannot be undone. Resolves true or false. `text`: a sentence, or elements (a list, a

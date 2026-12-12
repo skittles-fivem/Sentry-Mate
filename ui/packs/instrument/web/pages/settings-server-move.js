@@ -87,13 +87,13 @@ export function keyBox(key, file, look = 'su') {
  * The person's own password again (and the two-step code when the account asks for one) before a dangerous
  * action. run(credentials) does the call and returns its answer; the dialog stays open on a wrong password.
  */
-export function askPassword(ctx, { title, intro, submit, danger = false, extra = [], run }) {
+export function askPassword(ctx, { title, intro, submit, danger = false, extra = [], noCode = false, run }) {
   const me = ctx.me || {};
   const pass = field({ label: 'Your password', name: 'password', type: 'password', required: true,
     hint: `The password you sign in with as ${me.name || 'this account'}.`, attrs: { autocomplete: 'current-password' } });
   const two = field({ label: 'Code from your authenticator app', name: 'two_step', hint: CODE_HINT,
     attrs: codeAttrs() });
-  two.el.hidden = !(me.two_step || me.two_step_required);
+  two.el.hidden = noCode || !(me.two_step || me.two_step_required);
   let result = null;
   const f = form({
     fields: [...extra, pass, two], submit,

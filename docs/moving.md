@@ -119,6 +119,8 @@ TeslaMate or the MQTT broker, or to send logs as a CAN Bridge. Keep it like a ph
   import brought is carried, and so are its job and report; upload the backup again to import it again;
 - the cars' VIN tags (keyed with the old server's own key, so a VIN is never stored): they match nothing on the new
   server, which makes them again (the manifest's `stripped` says "VIN tags are re-made on the new server");
+- of car control: the pairings with their keys, each Sentry USB's own log, its link and its schedule list (the new
+  server pairs again, and the Sentry USB sends them again). The history of the commands is carried;
 - CAN logs still being uploaded (the bridge sends them again), the connections overview's counters, temporary files;
 - any file this version does not know (never carried on a guess: it is named in `unknown`), any file of a kept folder
   that is in one of the server's own sealed or packed formats but not one this export opens (carried, it would be the

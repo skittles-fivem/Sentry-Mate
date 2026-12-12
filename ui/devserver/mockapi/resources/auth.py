@@ -518,6 +518,8 @@ def create_account(req):
     with st.lock:
         st.accounts[a["id"]] = a
     st.record(req.account, "account-created", f"account:{a['id']}", f"Made the account {a['name']} ({a['role']}).")
+    from .car_control_settings import account_changed
+    account_changed(req, a, None)
     out = account_view(a, st)
     out["_created"] = True
     return out
@@ -569,7 +571,7 @@ def patch_account(req):
         _reconfirm(req, given)
     if body.get("role") == "watch" and a["role"] == "admin" and len(_admins(st)) == 1:
         raise conflict("last_admin", "This is the last admin account. Make another admin first.")
-    old_cars = a["cars"]
+    old_cars, old_role = a["cars"], a["role"]
     with st.lock:
         if "name" in body:
             a["name"] = body["name"].strip()
@@ -595,6 +597,8 @@ def patch_account(req):
         st.record(req.account, "account-changed", target, f"Changed the account {a['name']}: name.")
     if cars is not None and cars != old_cars:
         req.app.events.account_cars_changed(a, old_cars, cars, st.get_prefs(a))
+    from .car_control_settings import account_changed
+    account_changed(req, a, (old_role, old_cars))
     return account_view(a, st)
 
 
@@ -615,6 +619,8 @@ def delete_account(req):
                 st.end_session(tok)
                 req.app.events.end_session(tok)
     st.record(req.account, "account-removed", f"account:{a['id']}", f"Removed the account {a['name']}.")
+    from .car_control_settings import account_removed
+    account_removed(req, a["id"])
     return {"deleted": True, "id": a["id"]}
 
 

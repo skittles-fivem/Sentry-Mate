@@ -278,7 +278,7 @@ pub fn rate_notice(a: &Account, until_ms: u64, since_ms: Option<u64>) -> Notice 
             utc_minute(until_ms)
         ),
         since_ms,
-        fix_link: Some("/settings/integrations#teslafi"),
+        fix_link: Some("/settings/integrations#teslafi".into()),
         detail: Some(json!({ "account": a.id, "until_ms": until_ms })),
     }
 }
@@ -329,7 +329,7 @@ pub fn data_notice(a: &Account, health: teslafi::DataHealth) -> Option<Notice> {
                 utc_minute(last_data_ms)
             ),
             since_ms: Some(last_data_ms),
-            fix_link: Some("/settings/integrations#teslafi"),
+            fix_link: Some("/settings/integrations#teslafi".into()),
             detail: detail(json!({ "last_data_ms": last_data_ms, "age_ms": age_ms })),
         }),
         teslafi::DataHealth::TimeOffset { skew_ms, behind } => Some(Notice {
@@ -345,7 +345,7 @@ pub fn data_notice(a: &Account, health: teslafi::DataHealth) -> Option<Notice> {
                 if behind { "old" } else { "to come" }
             ),
             since_ms: None,
-            fix_link: Some("/settings/integrations#teslafi"),
+            fix_link: Some("/settings/integrations#teslafi".into()),
             detail: detail(json!({ "skew_ms": skew_ms, "behind": behind })),
         }),
     }
@@ -368,7 +368,7 @@ pub fn notice(a: &Account) -> Option<Notice> {
                 a.label
             ),
             since_ms,
-            fix_link: Some("/settings/integrations#teslafi"),
+            fix_link: Some("/settings/integrations#teslafi".into()),
             detail,
         }),
         AccountState::Error => Some(Notice {
@@ -380,7 +380,7 @@ pub fn notice(a: &Account) -> Option<Notice> {
                 a.last_error.as_ref().map_or("TeslaFi answers with errors", |e| e.message.as_str())
             ),
             since_ms,
-            fix_link: Some("/settings/integrations#teslafi"),
+            fix_link: Some("/settings/integrations#teslafi".into()),
             detail,
         }),
         _ => None,
@@ -1428,7 +1428,7 @@ mod tests {
         assert!(n.message.contains("2027-01-15 02:00 UTC"), "{}", n.message);
         assert!(n.message.contains("the problem is on TeslaFi's side"), "{}", n.message);
         assert_eq!(n.since_ms, Some(last));
-        assert_eq!(n.fix_link, Some("/settings/integrations#teslafi"));
+        assert_eq!(n.fix_link.as_deref(), Some("/settings/integrations#teslafi"));
         assert_eq!(n.detail, Some(json!({ "account": "fa1", "last_data_ms": last, "age_ms": 6 * 3_600_000 })));
         assert!(data_notice(&account(), teslafi::DataHealth::Fine).is_none());
     }

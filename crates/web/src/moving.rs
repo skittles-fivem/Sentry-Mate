@@ -1316,6 +1316,16 @@ impl moving::plain::Logical for DbParts {
         out.settings(serde_json::to_value(settings).map_err(|err| moving::Error::Malformed(err.to_string()))?);
         let kv = db.kv();
         for u in kv.usage().map_err(|err| bad("the key/value store", err))? {
+            // (what is of a car's pairing, which is not in this file either: the history of the commands is)
+            if u.namespace == crate::control::sched::NS
+                || crate::control::store::OF_PAIRINGS.contains(&u.namespace.as_str())
+            {
+                out.leave(
+                    &u.namespace,
+                    "car control: what came of the cars' paired Sentry USBs (their own logs, links and schedule lists)",
+                );
+                continue;
+            }
             for k in kv.keys(&u.namespace).map_err(|err| bad("the key/value store", err))? {
                 if let Some(v) = kv.get(&u.namespace, &k).map_err(|err| bad("the key/value store", err))? {
                     out.kv(&u.namespace, &k, &v)?;

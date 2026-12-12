@@ -106,15 +106,23 @@ impl Viewer {
     /// [`target`]`("place", None, "p3")`) and a sentence. A change a handler records itself is not recorded again
     /// by the guard.
     pub async fn audit(&self, app: &AppState, action: &str, target: Option<&str>, summary: &str) -> ApiResult<()> {
-        self.0.audited.store(true, Ordering::Relaxed);
+        let (v, action, target, summary) =
+            (self.clone(), action.to_string(), target.map(str::to_string), summary.to_string());
+        self.mark_audited();
+        app.blocking_writes(move |app| v.record(app, &action, target.as_deref(), &summary)).await
+    }
+
+    /// [`Viewer::audit`] for work already off the async threads: an entry written with the change it is about, which a
+    /// browser that goes away can't stop in between.
+    pub fn record(&self, app: &AppState, action: &str, target: Option<&str>, summary: &str) -> ApiResult<()> {
+        self.mark_audited();
         // every code is in the table, with an item when the table says it has one (tests/audit_log.rs walks them)
         debug_assert!(
             crate::audit_codes::find(action).is_some_and(|c| c.item.is_none() || target.is_some()),
             "audit code {action} with target {target:?}: not as crate::audit_codes says"
         );
-        let (who, ip) = (self.name().to_string(), self.client().address);
-        let (action, details) = (action.to_string(), audit_details(target, summary));
-        app.blocking_writes(move |app| Ok(app.accounts.audit().record(Some(&who), Some(ip), &action, &details)?)).await
+        let details = audit_details(target, summary);
+        Ok(app.accounts.audit().record(Some(self.name()), Some(self.client().address), action, &details)?)
     }
 
     pub(crate) fn audited(&self) -> bool {

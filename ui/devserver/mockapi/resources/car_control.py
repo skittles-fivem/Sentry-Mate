@@ -129,6 +129,8 @@ def view(req, car):
         "pi": {"key": "spk1:" + _b64(d["key"]), "kid": kid(d["key"]), "fingerprint": fingerprint(d["key"]),
                "pinned_ms": d["pinned_ms"]} if d else None,
         "verified_ms": d["verified_ms"] if d else None,
+        # (the code a Pi refused the check of its key with: this made-up one never does)
+        "ping_refused": None,
         "login": _login(req, d["login"]) if d else None,
         "started": {"login": _login(req, s["login"]), "started_ms": s["started_ms"],
                     "expires_ms": s["started_ms"] + STARTED_MS} if s else None,
@@ -212,6 +214,8 @@ def read_key(req):
 
 
 NEEDS_REPAIR = ("needs_repair", "This server has no command key for this car (restored or moved). Pair it again.")
+NOT_STARTED = ("pairing_not_started", "No pairing is waiting for the Pi's key (one not finished within 30 minutes is "
+                                      "removed): start it again.")
 NOT_PAIRED = ("not_paired", "This car is not paired with a Sentry USB.")
 LOGIN_REMOVED = ("login_removed", "The Pi's login went with the built-in MQTT broker when that was removed. Pair the "
                                   "car again.")
@@ -241,8 +245,7 @@ def pin(req):
         if d["state"] == "needs_repair":
             raise conflict(*NEEDS_REPAIR)
     elif not s:
-        raise conflict("pairing_not_started", "No pairing is waiting for the Pi's key (one not finished within 30 "
-                                              "minutes is removed): start it again.")
+        raise conflict(*NOT_STARTED)
     login = (d if body.get("replace") else s)["login"]
     if login != body["login"]:
         raise conflict("pairing_changed", "This car's pairing was started again since: the Pi has the other one's "
@@ -263,6 +266,8 @@ def pin(req):
         st.record(req.account, "car-link-paired", f"car:{car}",
                   f"Paired {name} with its Sentry USB: Sentry Mate's fingerprint {fingerprint(SM_KEY)}, the Pi's "
                   f"{fingerprint(key)}.")
+        from .car_control_settings import paired
+        paired(st, req.account, car, not d)
     st.rev += 1
     return view(req, car)
 
@@ -293,9 +298,11 @@ def new_password(req):
 
 
 def unpair(req):
-    """The password alone, never a two-step code."""
+    """The password alone, never a two-step code. `started`: only the pairing not finished goes."""
     body = req.json(required=False)
-    _only(body, ("confirm_password",))
+    _only(body, ("started", "confirm_password"))
+    if body.get("started") is not None and not isinstance(body["started"], bool):
+        raise bad_input({"started": "true or false."})
     account = req.account
     req.account = {"password": account.get("password", DEV_PASSWORD)}
     try:
@@ -303,6 +310,18 @@ def unpair(req):
     finally:
         req.account = account
     car, st = req.params["car"], req.store
+    if body.get("started"):
+        p = _cars(req).get(car)
+        if not p or not p["started"]:
+            raise conflict(*NOT_STARTED)
+        login = p["started"]["login"]
+        p["started"] = None
+        _remove_logins(st, lambda l: l["username"] == login)
+        _cars(req)
+        st.rev += 1
+        st.record(req.account, "car-link-removed", f"car:{car}", "Cancelled the unfinished pairing of "
+                  f"{st.car_meta(car)['name']} with its Sentry USB: its login was removed.")
+        return {"deleted": True}
     if _cars(req).pop(car, None) is None:
         raise conflict(*NOT_PAIRED)
     _remove_logins(st, lambda l: l["car"] == car)

@@ -3,7 +3,10 @@
 // GET /about, GET /release; Check now and the release check's switch for an admin, POST /release/check, PATCH /settings release_check), the check of the address in this browser against the
 // server's host names and port, and their own sessions (sign out one, all others, or here) beside the audit log
 // for an admin, in one panel (each scrolling in its own box; the rules of access are the hover title of its "?").
-// Admins also get the accounts (roles, car lists, two-step sign-in), the audit log (each entry
+// An account that can send a car commands gets Car commands: what its own risky ones ask for first (GET/PUT
+// /account/car-control; car control: shared/carcontrol.js), with what each step that is off leaves open.
+// Admins also get the accounts (roles, car lists, two-step sign-in; once car control is set up also Car control, what
+// the account may do with each car: pages/car-control-access.js), the audit log (each entry
 // links to the item it changed), where the certificate (its names: Change names), the recovery key and
 // backups stand, the move to another server (a move code or an export file:
 // pages/settings-server-move.js) with Storage beside it: the space on disk by kind and what compaction saved
@@ -41,6 +44,8 @@ import { movePanel, showRecoveryKey, newRecoveryKey, markKeySaved, askPassword }
 import { fullRebuild } from './full-rebuild.js';
 import { follow, jobOf } from '../shared/live.js';
 import { morphChildren } from '../core/morph.js';
+import { CC_SETTINGS, CC_OWN, CC_RISK, CC_PI, ccInUse } from '../shared/carcontrol.js';
+import { accessDialog, askControl, riskBox, ccWords } from './car-control-access.js';
 
 export const id = 'settings-server';
 export const css = true;
@@ -102,7 +107,7 @@ export async function mount(ctx) {
   const admin = ctx.admin;
   const me = ctx.me || {};
   const query = ctx.query || {};
-  const S = { twoStep: null, policy: null, settings: null, network: null, notices: [], accounts: [], cars: [], sessions: [], trips: [], storage: null, storageErr: null, about: null, release: null };
+  const S = { twoStep: null, policy: null, settings: null, network: null, notices: [], accounts: [], cars: [], sessions: [], trips: [], carCommands: null, controlUsed: false, storage: null, storageErr: null, about: null, release: null };
 
   async function loadAccounts() { S.accounts = admin ? await ctx.api.list('accounts', { limit: 500 }).all({ max: 5000 }) : []; }
   async function loadSessions() { S.sessions = await ctx.api.list('me/sessions', { limit: 500 }).all({ max: 5000 }); }
@@ -120,6 +125,8 @@ export async function mount(ctx) {
       ctx.api.get('release').then((r) => { S.release = r; }).catch(() => {}),
       ctx.api.get('me/two-step').then((t) => { S.twoStep = t; }).catch(() => {}),
       admin ? ctx.api.get('two-step-policy').then((p) => { S.policy = p; }).catch(() => {}) : null,
+      ctx.api.get(CC_OWN).then((c) => { S.carCommands = c; }).catch(() => {}),
+      admin ? ctx.api.get(CC_SETTINGS).then((c) => { S.controlUsed = ccInUse(c); }).catch(() => {}) : null,
     ]);
     Object.assign(S, { settings, network, notices: notices?.items || [], cars });
   } catch (e) { if (!ctx.alive()) return; ctx.fail(e); return; }
@@ -394,7 +401,7 @@ export async function mount(ctx) {
       body: h('div', { class: 'ss-newcert' },
         h('p', null, 'Enter this SHA-256 in each CAN Bridge app\'s upload settings now: until then it refuses this server.'),
         h('div', { class: 'ss-fact ss-fact--big' }, h('p', { class: 'ss-fact-label' }, 'New SHA-256'), v, copyValue(out.sha256, v)),
-        pin ? [h('p', null, 'Enter this pin on each paired Sentry USB (Sentry Mate control > Broker): until then it cannot connect. It is not the SHA-256 above.'),
+        pin ? [h('p', null, 'Enter this pin on each paired Sentry USB (', CC_PI.link, '): until then it cannot connect. It is not the SHA-256 above.'),
           h('div', { class: 'ss-fact ss-fact--big' }, h('p', { class: 'ss-fact-label' }, 'New pin for Sentry USB'), pin, copyValue(out.tls_pin, pin))] : null,
         h('p', { class: 'note' }, 'Reload this page to accept the new certificate in this browser.')),
       actions: [{ label: 'Done', value: true, kind: 'primary', focus: true }],
@@ -453,6 +460,7 @@ export async function mount(ctx) {
       { key: 'created_ms', label: `Made (${zone})`, sort: true, render: (a) => date(a.created_ms, tz), csv: timeColumn(`Made (${isoNote})`, 'created_ms', tz) },
       { key: 'act', label: 'Change', csv: false, render: (a) => h('div', { class: 'row ss-acts' },
         h('button', { class: 'btn btn--sm', type: 'button', onclick: () => editAccount(a) }, 'Edit'),
+        S.controlUsed ? h('button', { class: 'btn btn--sm', type: 'button', 'aria-label': `Car control of ${a.name}`, title: `What ${a.name} may do with each car`, onclick: () => accessDialog(ctx, { account: a, carName: (c) => carName.get(c) || c }) }, 'Car control') : null,
         h('button', { class: 'btn btn--sm btn--ghost', type: 'button', disabled: a.id === me.id,
           title: a.id === me.id ? 'You cannot remove the account you are signed in with' : null, onclick: () => removeAccount(a) }, 'Remove')) },
     ],
@@ -596,6 +604,7 @@ export async function mount(ctx) {
     me.two_step = true;
     await loadTwoStep();
     paintTwoStep();
+    paintCarCommands();
     if (admin) refreshAccounts();
     flash('Two-step sign-in is on.');
     await recoveryDialog(r.codes, 'Your recovery codes');
@@ -642,6 +651,7 @@ export async function mount(ctx) {
     me.two_step = false;
     await loadTwoStep();
     paintTwoStep();
+    paintCarCommands();
     if (admin) refreshAccounts();
     flash('Two-step sign-in is off.');
   }
@@ -698,6 +708,52 @@ export async function mount(ctx) {
   }
   paintTwoStep();
   const twoPanel = panel({ title: 'Two-step sign-in', icon: 'lock', pad: true }, tsBody);
+
+  /* ---------------------------------------------------------------- car commands (one's own steps before a risky one) */
+  // only for who can send a car commands: a driver, and an admin once car control is set up (a viewer sends none)
+  const carCmdBox = h('div', { class: 'ss-carcmd-body' });
+  const controls = () => (S.carCommands?.cars || []).filter((c) => c.role === 'driver' || (c.role === 'admin' && S.controlUsed));
+  function paintCarCommands() {
+    const mine = controls();
+    if (!mine.length) return;
+    const c = S.carCommands;
+    const two = !!(S.twoStep ? S.twoStep.enabled : c.two_step);
+    const names = (list) => list.map((x) => carName.get(x.car) || x.car).join(', ');
+    const step = (key, label) => {
+      // an admin's minimum on every car of theirs is ticked and can't be taken off here; on some cars it is said
+      const asked = mine.filter((x) => x.min[key]);
+      const all = asked.length === mine.length;
+      const box = riskBox({ label, risk: CC_RISK[key], checked: all || c.steps[key], disabled: all, name: `cc-own-${key}`,
+        extra: asked.length ? h('p', { class: 'note' }, all ? 'Required by an admin.' : `Required by an admin on ${names(asked)}.`) : null,
+        onchange: (on) => saveOwnStep(key, on) });
+      return box.el;
+    };
+    const needsTwo = mine.filter((x) => x.min.code);
+    const coded = mine.filter((x) => x.car_code);
+    replace(carCmdBox,
+      h('p', { class: 'note' }, 'Before your own risky commands, such as unlock, Sentry Mate always asks you to confirm. It can ask for more. This counts for you, on every car.'),
+      h('div', { class: 'cc-groups' }, step('password', 'Ask for my password'), two || c.steps.code ? step('code', 'Ask for my 2FA code') : null),
+      two ? null : c.steps.code
+        ? h('p', { class: 'warn cc-line' }, icon('warn', 'ico--sm'), needsTwo.length ? `Your risky commands are refused until you set up two-step sign-in: you ask for a 2FA code, and so does an admin on ${names(needsTwo)}.` : 'Your risky commands are refused until you set up two-step sign-in, or turn this off.')
+        : needsTwo.length
+        ? h('p', { class: 'warn cc-line' }, icon('warn', 'ico--sm'), `An admin asks for a 2FA code on ${names(needsTwo)}. Turn two-step sign-in on first: until then your risky commands are refused there.`)
+        : h('p', { class: 'note' }, 'To be asked for a 2FA code, turn two-step sign-in on first.'),
+      coded.length ? h('p', { class: 'note' }, `${names(coded)}: risky commands also ask for the car code, from the slot you were given on its Sentry USB.`) : null);
+  }
+  async function saveOwnStep(key, on) {
+    const what = key === 'password' ? 'your password' : 'a 2FA code';
+    const r = await askControl(ctx, {
+      title: on ? `Ask for ${what} before risky commands?` : `Stop asking for ${what}?`, submit: on ? 'Turn on' : 'Turn off', less: on,
+      intro: on ? CC_RISK[key].on : CC_RISK[key].off,
+      run: (cred) => ctx.api.put(CC_OWN, { steps: { [key]: on }, ...cred }),
+    });
+    if (!ctx.alive()) return;
+    if (r && !r.failed) { S.carCommands = r; flash(on ? `Your risky commands now ask for ${what}.` : `Your risky commands no longer ask for ${what}.`); }
+    if (r?.failed) flash(ccWords(r.failed), { kind: 'error' });
+    paintCarCommands();
+  }
+  paintCarCommands();
+  const carCmdPanel = controls().length ? panel({ title: 'Car commands', icon: 'car', pad: true, cls: 'ss-carcmd', id: 'car-commands' }, carCmdBox) : null;
 
   /* ---------------------------------------------------------------- your sessions */
   const focusSession = query.session || null;
@@ -1143,7 +1199,7 @@ export async function mount(ctx) {
     pageHead({ title: ctx.info.title, purpose: ctx.info.purpose }),
     h('div', { class: 'settings-stack ss' },
       // the short panels and the certificate in as few rows as the width allows (ss-top in settings-server.css)
-      h('div', { class: ['ss-top', admin && 'ss-top--admin'] }, updatesPanel, hostPanel, twoPanel, admin ? safety : null),
+      h('div', { class: ['ss-top', admin && 'ss-top--admin'] }, updatesPanel, hostPanel, twoPanel, admin ? safety : null, carCmdPanel),
       accountsTable ? [goneNote, accountsTable.el] : null,
       duo,
       // open, each of its own (none folded)
@@ -1159,7 +1215,7 @@ export async function mount(ctx) {
   };
   const toHash = () => {
     const id = (globalThis.location?.hash || '').slice(1);
-    const el = id ? [storagePanel, fullPanel, move?.el].find((x) => x && (x.id === id || x.querySelector(`[id="${CSS.escape(id)}"]`))) : null;
+    const el = id ? [storagePanel, fullPanel, move?.el, carCmdPanel].find((x) => x && (x.id === id || x.querySelector(`[id="${CSS.escape(id)}"]`))) : null;
     if (el) requestAnimationFrame(() => { if (ctx.alive()) landOn(el); });
   };
   ctx.on(globalThis, 'hashchange', toHash);

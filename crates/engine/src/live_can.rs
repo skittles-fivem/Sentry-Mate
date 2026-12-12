@@ -98,6 +98,18 @@ pub struct LiveCanNow {
     pub doing_since_ms: Option<u64>,
 }
 
+/// A watched signal as it stands ([`Engine::live_can_watched`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WatchedNow {
+    pub value: f64,
+    /// The frame's own time (ms).
+    pub ts_ms: u64,
+    /// How long ago the frame arrived here.
+    pub age_ms: u64,
+    /// How long after its own time the frame arrived (negative: the sender's clock is ahead).
+    pub lag_ms: i64,
+}
+
 struct CarLive {
     builder: timeline::SampleBuilder,
     decoder: dbc::Decoder,
@@ -115,6 +127,8 @@ struct CarLive {
     frames: u64,
     /// Every signal of the frames read, by name, while named signals are kept ([`Engine::set_live_can_named`]).
     named: HashMap<&'static str, NamedNow>,
+    /// The watched signals ([`Engine::watch_live_can`]): value, frame time and arrival (ms).
+    watched: HashMap<&'static str, (f64, u64, u64)>,
     began_ms: u64,
     profile: dbc::Profile,
 }
@@ -133,6 +147,7 @@ impl CarLive {
     fn new(profile: dbc::Profile, now: u64) -> CarLive {
         CarLive {
             named: HashMap::new(),
+            watched: HashMap::new(),
             began_ms: now,
             profile,
             builder: timeline::SampleBuilder::new(profile, timeline::SampleParams::default()),
@@ -169,6 +184,9 @@ struct State {
     swept_ms: u64,
     /// The cars whose every signal is kept by name too ([`Engine::set_live_can_named`]): only these pay for it.
     named: HashSet<CarId>,
+    /// The cars some signals are watched of, and which ([`Engine::watch_live_can`]).
+    watched: HashSet<CarId>,
+    watch: &'static [&'static str],
 }
 
 /// The engine's live CAN view ([`crate::Inner::live_can`]).
@@ -208,7 +226,7 @@ impl Engine {
     pub fn live_can_frames(&self, car: CarId, frames: &[logfmt::Frame]) -> bool {
         let now = crate::now_ms();
         let fresh_ms = self.inner.opts.live_now_fresh_ms;
-        let (car_live, named) = {
+        let (car_live, named, watch) = {
             let mut st = lock(&self.inner.live_can.state);
             let Some(&(profile, at)) = st.open.get(&car) else { return false };
             if now.saturating_sub(at) > OPEN_TTL_MS {
@@ -221,7 +239,9 @@ impl Engine {
                 sweep(&mut st.cars, now);
             }
             let named = st.named.contains(&car);
-            (st.cars.entry(car).or_insert_with(|| Arc::new(Mutex::new(CarLive::new(profile, now)))).clone(), named)
+            let watch: &[&str] = if st.watched.contains(&car) { st.watch } else { &[] };
+            let live = st.cars.entry(car).or_insert_with(|| Arc::new(Mutex::new(CarLive::new(profile, now)))).clone();
+            (live, named, watch)
         };
         {
             // (the car's own lock alone, never with the view's: the frames of other cars go on meanwhile)
@@ -233,6 +253,9 @@ impl Engine {
             if !named && !c.named.is_empty() {
                 c.named.clear();
             }
+            if watch.is_empty() && !c.watched.is_empty() {
+                c.watched.clear();
+            }
             for f in frames {
                 if !CAR_BUSES.contains(&f.bus) || !c.ids.contains(&f.id) || f.time_us > limit_us {
                     continue;
@@ -240,6 +263,15 @@ impl Engine {
                 // (frames of two buses can come a little out of order: an older one still sets its signal, but
                 // the view's time stays the newest frame's)
                 c.builder.feed(&mut c.decoder, f);
+                if !watch.is_empty() {
+                    let ts_ms = f.time_us / 1000;
+                    for (sig, value) in c.decoder.decode(f) {
+                        let name = sig.name.as_str();
+                        if watch.contains(&name) && c.watched.get(name).is_none_or(|w| w.1 <= ts_ms) {
+                            c.watched.insert(name, (value, ts_ms, now));
+                        }
+                    }
+                }
                 if named {
                     // (asking the decoder again about a frame gives the same answer: SampleBuilder::feed)
                     let ts_ms = f.time_us / 1000;
@@ -378,6 +410,28 @@ impl Engine {
         })
     }
 
+    /// The cars whose live views keep the signals `names` beside their values, with when each arrived
+    /// ([`Engine::live_can_watched`]): what car control confirms its commands with. Apart from
+    /// [`Engine::set_live_can_named`], whose cars the MQTT topics choose. Memory only; a car taken out forgets them at
+    /// its next frames.
+    pub fn watch_live_can(&self, cars: impl IntoIterator<Item = CarId>, names: &'static [&'static str]) {
+        let mut st = lock(&self.inner.live_can.state);
+        st.watched = cars.into_iter().collect();
+        st.watch = names;
+    }
+
+    /// The newest value of a watched signal ([`Engine::watch_live_can`]) that a car's live stream carried, while
+    /// frames came in the last [`IDLE_MS`].
+    pub fn live_can_watched(&self, car: CarId, name: &str) -> Option<WatchedNow> {
+        let car_live = lock(&self.inner.live_can.state).cars.get(&car)?.clone();
+        let c = lock(&car_live);
+        let now = crate::now_ms();
+        let &(value, ts_ms, arrived) = c.watched.get(name)?;
+        let age_ms = now.saturating_sub(arrived);
+        let lag_ms = arrived as i64 - ts_ms as i64;
+        (now.saturating_sub(c.arrived_ms) <= IDLE_MS).then_some(WatchedNow { value, ts_ms, age_ms, lag_ms })
+    }
+
     /// A car's live stream was turned off:
     /// its live view is let go now, not once its newest frame is old, and the view's listeners are told the car, so
     /// the Stream Deck shows the Now again at once. Its frames are not read until a stream opens it again
@@ -444,6 +498,26 @@ pub(crate) mod tests {
     fn inlet(time_us: u64, bus: u8, c: f64) -> logfmt::Frame {
         let raw = ((c + 40.0) / 0.125) as u16;
         frame(time_us, bus, 0x321, &[raw as u8, (raw >> 8) as u8 & 0x03, 0, 0, 0, 0, 0, 0])
+    }
+
+    #[test]
+    fn a_watched_signal_is_kept_with_its_arrival() {
+        let (_dir, e, car) = kit();
+        assert!(e.live_can_open(car).is_some());
+        let t = crate::now_ms() * 1000;
+        let mut d = dbc::Decoder::new(dbc::Profile::Tesla3Y, &serde_json::Value::Null);
+        let name = d.decode(&inlet(t, 0, 20.0))[0].0.name.as_str();
+        let names: &'static [&'static str] = Box::leak(Box::new([name]));
+        assert!(e.live_can_frames(car, &[inlet(t, 0, 20.0)]));
+        assert_eq!(e.live_can_watched(car, name), None, "not watched");
+        e.watch_live_can([car], names);
+        assert!(e.live_can_frames(car, &[inlet(t + 1000, 0, 25.0), inlet(t, 0, 20.0)]));
+        let w = e.live_can_watched(car, name).unwrap();
+        assert!(w.age_ms < 5_000 && w.ts_ms == t / 1000 + 1, "the newest frame's: {w:?}");
+        assert_eq!(e.live_can_watched(car, "no such signal"), None);
+        e.watch_live_can([], names);
+        assert!(e.live_can_frames(car, &[inlet(t + 2000, 0, 25.0)]));
+        assert_eq!(e.live_can_watched(car, name), None);
     }
 
     #[test]

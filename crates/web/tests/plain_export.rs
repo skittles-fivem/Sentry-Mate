@@ -182,6 +182,12 @@ async fn old_server() -> Old {
     server.tiles.online_url = Some(format!("https://tiles.example/{{z}}/{{x}}/{{y}}.png?api_key={TILES_KEY}"));
     db.set_setting(web::resources::settings::KEY, serde_json::to_value(&server).unwrap()).unwrap();
     db.kv().put("drives", "c1/purpose/7", b"to the office").unwrap();
+    // (the Pis' signed schedule lists: of pairings, which are left out too)
+    db.kv().put(web::control::sched::NS, "c1", b"{}").unwrap();
+    // car control's history, and what is of the pairing with a Sentry USB
+    db.kv().put("car-commands", "c1/00497222", b"[]").unwrap();
+    db.kv().put("car-links", "c1", b"{\"pairing\":\"made-up-pairing-6613\"}").unwrap();
+    db.kv().put("car-pi-log", "c1/000001/0000000000", b"[]").unwrap();
     db.add_place(model::Place {
         id: 0,
         name: "Home".into(),
@@ -385,6 +391,8 @@ async fn a_plain_export_holds_no_secret_and_restores_on_a_new_server() {
     assert!(!find(&file, old_tag.as_bytes()), "a VIN tag keyed with the old server's key");
     let left = e["left_out"].to_string();
     assert!(left.contains("uploaded to import"), "{left}");
+    assert!(!find(&file, b"made-up-pairing-6613"), "a car's link");
+    assert!(find(&file, b"their own logs, links and schedule lists"), "and the manifest says so");
     // the audit says which kind was made
     let audit = o.admin.get("/api/v1/audit?action=export-made").await;
     assert!(audit.text().contains("plain_no_secrets"), "{}", audit.text());
@@ -499,6 +507,11 @@ async fn a_plain_export_holds_no_secret_and_restores_on_a_new_server() {
     let tmc = tmlocal::Store::new(&data, v.clone());
     assert!(tmc.get().unwrap().paused, "the local TeslaMate paused");
     assert_eq!(db.kv().get("drives", "c1/purpose/7").unwrap().as_deref(), Some(&b"to the office"[..]));
+    assert_eq!(db.kv().get(web::control::sched::NS, "c1").unwrap(), None);
+    assert_eq!(db.kv().get("car-commands", "c1/00497222").unwrap().as_deref(), Some(&b"[]"[..]));
+    for (ns, key) in [("car-links", "c1"), ("car-pi-log", "c1/000001/0000000000")] {
+        assert_eq!(db.kv().get(ns, key).unwrap(), None, "{ns}");
+    }
     assert_eq!(db.places().unwrap().len(), 1);
     let tesla: Value = serde_json::from_slice(
         &v.read_file(&data.join("tesla/accounts/ta1.json"), "tesla/accounts/ta1.json").unwrap().unwrap(),

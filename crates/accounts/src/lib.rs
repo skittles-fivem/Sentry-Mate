@@ -1306,6 +1306,27 @@ impl Accounts {
         self.confirm_own_password(by, password, false).map(|_| ())
     }
 
+    /// Asks for a code of the account's authenticator app alone, used up by this: never a recovery code, and
+    /// `TwoStepOff` when the account has no two-step sign-in. For a car command that asks for a code and no password
+    /// (docs/car-control.md, G.4); everything else: [`Accounts::confirm`].
+    pub fn confirm_code_only(&self, by: &SignedIn, code: &str) -> Result<()> {
+        let s = self.summary(by.account.id).ok_or(Error::NotSignedIn)?;
+        if !self.with_account(s.id, |l| Ok(l.secrets.totp.is_some()))? {
+            return Err(Error::TwoStepOff);
+        }
+        let keys = self.code_keys(&s.key, &by.client);
+        self.throttle.begin(&keys, self.now())?;
+        // (six digits are never a recovery code)
+        let six = code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit());
+        if !six || self.use_code(&s, code, self.now())?.is_none() {
+            let summary = "Typed a wrong two-step code to confirm a change.";
+            self.record_on(Some(&s.name), Some(&by.client), "confirm-failed", &account_target(s.id), summary)?;
+            return Err(Error::WrongCode);
+        }
+        self.throttle.success(&keys);
+        Ok(())
+    }
+
     // ---- accounts
 
     pub fn account(&self, id: AccountId) -> Option<AccountView> {

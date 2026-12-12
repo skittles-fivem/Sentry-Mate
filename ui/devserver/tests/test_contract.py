@@ -16,6 +16,8 @@ import http.client
 import json
 import re
 
+from mockapi.resources import car_commands, schedules
+
 from . import apidoc
 from .helpers import NOW, Client, Running, ServerCase
 
@@ -59,6 +61,7 @@ def _all_strings(obj, out):
 
 
 # served as the real server does (docs/ui-api.md names it in prose, "Asking again before a change", with no row of its own)
+# the Schedules tab's routes, until docs/ui-api.md has their rows (they come with the server's half)
 UNLISTED: set = set()
 
 # a made-up Sentry USB's public key (RFC 8032's second test vector) and its fingerprint
@@ -99,7 +102,17 @@ class Contract(ServerCase):
         # a CAN log of c1, and a connection that keeps a ring of what came in
         cls.ids["name"] = c.get("/api/v1/cars/c1/logs?limit=1")["items"][0]["name"]
         cls.ids["connection"] = "tesla:ta1"
+        # a command sent to c1 before, as car control keeps it
+        x = car_commands._state(cls.server.app)
+        cls.ids["command"] = car_commands._row(x, {"kind": "account", "id": "a1"}, "flash", {},
+                                               cls.server.app.clock.now() - 3_600_000)["id"]
+        x["log"][-1]["status"] = "done"
         cls.bodies = []
+        cls.GET_IDS = dict(cls.GET_IDS, **{"/api/v1/cars/{car}/commands/{id}": {"id": cls.ids["command"]}})
+        # a server of its own with the schedules of a paired car: here c1 is paired only by the writes below
+        other = Running(schedules="ready")
+        cls.addClassCleanup(other.close)
+        cls.sched = other.client()
         # a Stream Deck link, for the routes its token opens
         cls.deck_token = c.json("POST", "/api/v1/integrations/stream-deck",
                                 {"cars": ["c1"], "confirm_password": "sentry-mate-dev"}, expect=201)["token"]
@@ -189,7 +202,7 @@ class Contract(ServerCase):
                 continue
             if pattern == "/api/v1/cars/{car}/charges/{charge}/invoices/{invoice}/pdf":
                 path = self.fill(pattern, charge=self.invoice_charge)
-            st, hd, raw, data = self.call("GET", path)
+            st, hd, raw, data = self.call("GET", path, client=self.sched if pattern.endswith("/schedules") else None)
             if pattern in PDF_OR_ZIP:
                 if st != 200 or hd.get("content-type") != PDF_OR_ZIP[pattern] or not raw.startswith(
                         b"%PDF-1.4" if "pdf" in PDF_OR_ZIP[pattern] else b"PK") \
@@ -279,6 +292,19 @@ class Contract(ServerCase):
             problems.append(f"GET /api/v1/events: {r.status} {r.getheader('Content-Type')} {head[:40]!r}")
 
     # ------------------------------------------------------------ every write, with a recipe
+    def command(self):
+        """Its Sentry USB is heard, and the car is on (the recipe before): a command goes out."""
+        app = self.server.app
+        car_commands._state(app).update(scenario="ok", set_ms=app.clock.now())
+        return None, {"verb": "climate-on", "args": {}}, {"Idempotency-Key": "contract-climate-on"}
+
+    def schedule_command(self):
+        """Its Sentry USB has shared its schedules: a change of one goes out (the car need not be reached for it)."""
+        app = self.server.app
+        app.store.schedules = schedules.State(app.store, "ready")
+        return None, {"verb": "sched-delete", "args": {"base_version": 412, "item": "bh-1765380000"}}, \
+            {"Idempotency-Key": "contract-sched-delete"}
+
     def recipes(self):
         """(method, pattern) -> function returning (path, body, headers) for a valid call. In run order."""
         ctx = self.ctx = {}
@@ -487,6 +513,22 @@ class Contract(ServerCase):
                              "confirm_password": "sentry-mate-dev"}, None)),
             ("POST", "/api/v1/cars/{car}/control/pairing/password",
              lambda: (None, {"confirm_password": "sentry-mate-dev"}, None)),
+            ("PUT", "/api/v1/settings/car-control",
+             lambda: (None, {"version": c.get("/api/v1/settings/car-control")["version"], "enabled": True,
+                             "cars": {"c1": {"enabled": True, "groups": ["comfort", "schedules"]}},
+                             "confirm_password": "sentry-mate-dev"}, None)),
+            ("PUT", "/api/v1/account/car-control",
+             lambda: (None, {"steps": {"password": True}, "confirm_password": "sentry-mate-dev"}, None)),
+            ("PUT", "/api/v1/accounts/{account}/car-control",
+             lambda: ("/api/v1/accounts/a2/car-control",
+                      {"version": c.get("/api/v1/accounts/a2/car-control")["version"],
+                       "cars": {"c1": {"role": "driver", "groups": ["comfort"]}},
+                       "confirm_password": "sentry-mate-dev"}, None)),
+            ("POST", "/api/v1/cars/{car}/control/acknowledge", lambda: (None, {}, None)),
+            ("POST", "/api/v1/cars/{car}/commands", self.command),
+            ("POST", "/api/v1/cars/{car}/schedules/commands", self.schedule_command),
+            ("POST", "/api/v1/cars/{car}/control/off", lambda: (None, {"confirm_password": "sentry-mate-dev"}, None)),
+            ("POST", "/api/v1/car-control/off", lambda: (None, {"confirm_password": "sentry-mate-dev"}, None)),
             ("DELETE", "/api/v1/cars/{car}/control/pairing",
              lambda: (None, {"confirm_password": "sentry-mate-dev"}, None)),
             ("DELETE", "/api/v1/integrations/mqtt-broker/logins/{id}",
@@ -640,15 +682,19 @@ class Contract(ServerCase):
     # ------------------------------------------------------------ deliberately absent
     def test_deliberately_absent(self):
         for m, path in (("POST", "/api/v1/cars/c1/wake"), ("POST", "/api/v1/cars/c1/command"),
-                        ("POST", "/api/v1/cars/c1/commands/honk"), ("POST", "/api/v1/cars/c1/logging/pause"),
+                        ("POST", "/api/v1/cars/c1/honk"), ("POST", "/api/v1/cars/c1/logging/pause"),
                         ("POST", "/api/v1/cars/c1/charge/start"), ("GET", "/api/v1/tesla/vehicles"),
                         ("GET", "/api/v1/tesla/token"), ("POST", "/api/v1/tesla/sign-in"), ("GET", "/api/v1/vehicles"),
                         ("GET", "/api/v1/sql"), ("POST", "/api/v1/sql"), ("GET", "/api/v1/db/indexes"),
                         ("GET", "/api/v1/cars/c1/vin")):
             self.c.error(m, path, 404, "not_found")
         words = re.compile(r"/(wake|wake_up|commands?|vehicles|sql|db|vin|tokens?)(/|$)")
+        # car control's own (docs/car-control.md): the one way to send a car a command, through its Sentry USB
+        control = ("/api/v1/cars/{car}/commands", "/api/v1/cars/{car}/commands/{id}",
+                   "/api/v1/cars/{car}/schedules/commands")
         for r in self.server.app.router.routes:
-            self.assertIsNone(words.search(r.pattern), r.pattern)
+            if r.pattern not in control:
+                self.assertIsNone(words.search(r.pattern), r.pattern)
             # the Tesla API input lives under /integrations/tesla only (its accounts, the sign-in, status)
             if "tesla" in r.pattern:
                 self.assertTrue(r.pattern.startswith("/api/v1/integrations/tesla"), r.pattern)

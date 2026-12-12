@@ -414,6 +414,7 @@ pub fn web_state(
         }))
         .service(Arc::new(web::resources::mqtt::Publisher::new()))
         .service(Arc::new(web::resources::mqtt_broker::BrokerService::new()))
+        .service(Arc::new(web::control::service::ServerClock(heap::clock_synced)))
         .service(imports)
         .service(Arc::new(
             web::moving::MoveSite::new(data.to_path_buf(), keys.to_path_buf(), env!("CARGO_PKG_VERSION"))

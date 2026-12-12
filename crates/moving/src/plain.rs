@@ -364,6 +364,8 @@ pub struct LogicalOut<'a> {
     kv_len: u64,
     /// Key/value entries of VIN tags left out.
     vin_tags: u64,
+    /// The namespaces the caller leaves out, and why.
+    left: Vec<Stripped>,
 }
 
 /// A key/value key that holds VIN tags (`car/<id>/vin_tags`).
@@ -386,6 +388,11 @@ impl LogicalOut<'_> {
     /// The database's settings, `key -> value` (their secrets are blanked here).
     pub fn settings(&mut self, settings: Value) {
         self.settings = Some(settings);
+    }
+
+    /// Says in the manifest that the entries of a namespace are not in the file.
+    pub fn leave(&mut self, ns: &str, what: &str) {
+        self.left.push(Stripped { path: KV.into(), fields: vec![ns.into()], what: what.into() });
     }
 
     /// One entry of the database's key/value store.
@@ -927,6 +934,7 @@ fn make(
         kv: None,
         kv_len: 0,
         vin_tags: 0,
+        left: Vec::new(),
     };
     let mut failed = None;
     let c = collect(data, dir, hid, vault, gate, wait, watch, counts, true, &mut || {
@@ -944,6 +952,7 @@ fn make(
     let settings_rel = format!("{LOGICAL}/settings.sealed");
     let mut settings = lo.settings.take().unwrap_or_else(|| json!({}));
     stripped.extend(strip_settings(&mut settings));
+    stripped.append(&mut lo.left);
     let settings = serde_json::to_vec_pretty(&settings).map_err(|e| Error::Malformed(e.to_string()))?;
     vault.write_file(&dir.join(&settings_rel), &format!("{SNAPSHOTS}/{hid}/{settings_rel}"), &settings)?;
     let kv_rel = format!("{LOGICAL}/kv.sealed");

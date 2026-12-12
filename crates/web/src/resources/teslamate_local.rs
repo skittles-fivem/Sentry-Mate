@@ -176,7 +176,7 @@ pub fn notice(p: &Problem, now_ms: u64) -> Notice {
         level: "warning",
         message,
         since_ms: p.since_ms,
-        fix_link: Some(FIX_LINK),
+        fix_link: Some(FIX_LINK.into()),
         detail: Some(json!({ "part": part, "error": p.error.as_ref().map(|e| e.code.clone()) })),
     }
 }

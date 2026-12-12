@@ -8,7 +8,7 @@
 //! | `POST .../pairing/key` | `{ pi_key }` -> `{ kid, fingerprint }`: a pasted key read, nothing kept |
 //! | `PUT .../pairing` | `{ pi_key, fingerprint, fingerprint_matches: true, login, replace?, confirm_password, code? }`: the Pi's key pinned |
 //! | `POST .../pairing/password` | `{ confirm_password, code? }`: a new broker password for the Pi, shown once |
-//! | `DELETE .../pairing` | `{ confirm_password }` (never a two-step code): unpaired, the Pi cut off now |
+//! | `DELETE .../pairing` | `{ started?, confirm_password }` (never a two-step code): unpaired, the Pi cut off now; with `started` only the one not finished goes |
 //!
 //! - **Kept** in the database setting [`KEY`], with each car's logins in the broker's own setting: both change together,
 //!   under the settings' lock ([`changing`]). Nothing is stored before the first pairing starts.
@@ -21,10 +21,14 @@
 //!   connection ([`at_start`]), and before every change ([`tidy`]). Only pairing again ends it. While that can't be
 //!   told at a start (the disk, or a setting that can't be read) no car-control login signs in; it is tried again until
 //!   it can.
+//! - Pairing turns no control on: a car paired for the first time, or again after it was unpaired, starts with its
+//!   control off ([`super::settings`]); a pairing that needs a repair turns it off until an admin turns it back on. The
+//!   Pi forgets its car codes when it is paired again, so every car-code slot known here goes too.
 //! - Verifying the Pi (its first signed status, then a `ping`, B.2 step 4) is the command service's: it says what came
 //!   of it with [`verified`] and [`key_mismatch`].
 
 use super::keys::KeyError;
+use super::settings as control;
 use crate::accounts_admin::confirm_password;
 use crate::ctx::{Admin, audit_details, target};
 use crate::resources::mqtt_broker::{self as broker, StoredLogin};
@@ -282,6 +286,8 @@ async fn changing<R: Send + 'static>(
             let mut both = Both { pairings: load(&e)?, broker: broker::load(&e)?, numbers: None, unread: None };
             let before = (both.pairings.clone(), both.broker.clone());
             let did = tidy_here(app, &mut both);
+            // (the control settings first: after a crash between the two, the next look does both)
+            super::settings::needs_repair_off(&e, app.now(), &both.pairings.cars)?;
             commit(app, &e, (&before.0, &before.1), &mut both)?;
             if both.unread.is_none() && app.service::<broker::BrokerService>().is_ok_and(|b| b.hold_links(false)) {
                 // (left out since the start until now)
@@ -289,6 +295,9 @@ async fn changing<R: Send + 'static>(
             }
             let before = (both.pairings.clone(), both.broker.clone());
             let r = f(app, &mut both).and_then(|r| commit(app, &e, (&before.0, &before.1), &mut both).map(|()| r));
+            // (a repair needed, an unpairing or a pairing made again ends what was under way)
+            super::service::rights_changed(app);
+            super::sched::settle_up(app, &e);
             (r, did)
         };
         let name = |car: &str| ids::parse_car(car).map_or_else(|| car.to_string(), |c| app.car_name(c));
@@ -399,7 +408,7 @@ pub async fn key_mismatch(app: &AppState, car: CarId, of: &Paired) -> ApiResult<
     if now_so {
         app.blocking_writes(move |app| {
             let said = format!(
-                "What the Sentry USB of {} sent is not signed by the key it was paired with: nothing is sent to it.",
+                "What the Sentry USB of {} sent is not signed by the key it was paired with. It gets no commands.",
                 app.car_name(car)
             );
             record(app, "car-link-bad-signature", &ids::car(car), &said)
@@ -427,6 +436,15 @@ fn of_login<'a>(b: Option<&'a broker::Stored>, username: &str) -> Option<&'a Sto
     b?.logins.iter().find(|l| l.is_carlink() && l.username == username)
 }
 
+/// A car's pairing in one word, as the API says it.
+pub(super) fn state(p: Option<&Pairing>, now: u64) -> ApiResult<Value> {
+    Ok(match p {
+        Some(Pairing { paired: Some(d), .. }) => serde_json::to_value(d.state)?,
+        Some(Pairing { started: Some(s), .. }) if !s.expired(now) => json!("awaiting_pi_key"),
+        _ => json!("unpaired"),
+    })
+}
+
 /// The whole answer of `GET` and of every change.
 fn view(app: &AppState, car: CarId) -> ApiResult<Value> {
     let e = app.service::<Engine>()?;
@@ -440,12 +458,8 @@ fn view(app: &AppState, car: CarId) -> ApiResult<Value> {
             json!({ "id": l.id, "username": l.username, "disabled": l.disabled, "connected": client.is_some() })
         })
     };
+    let state = state(Some(&p), app.now())?;
     let started = p.started.filter(|s| !s.expired(app.now()));
-    let state = match (&p.paired, &started) {
-        (Some(d), _) => serde_json::to_value(d.state)?,
-        (None, Some(_)) => json!("awaiting_pi_key"),
-        (None, None) => json!("unpaired"),
-    };
     let key = if p.paired.is_some() || started.is_some() { app.control_keys.command_key().ok() } else { None };
     let pi = |d: &Paired| {
         let print = parse_key_text(Side::Pi, &d.pi_pub).ok().map(|k| fingerprint(&k));
@@ -454,6 +468,7 @@ fn view(app: &AppState, car: CarId) -> ApiResult<Value> {
     Ok(json!({
         "car": slug,
         "state": state,
+        "ping_refused": super::service::ping_refused(app, car),
         "vin_h": started.as_ref().map(|s| &s.vin_h).or(p.paired.as_ref().map(|d| &d.vin_h)),
         "sentry_mate": key.map(|k| json!({ "key": k.text(), "kid": k.kid(), "fingerprint": k.fingerprint() })),
         "pi": p.paired.as_ref().map(pi),
@@ -519,7 +534,9 @@ async fn start(
         })
         .await?;
     broker::reconfirm(&app, &v, &body, &headers).await?;
+    let by = v.clone();
     let (login, print) = changing(&app, move |app, both| {
+        control::unchanged(app, &by)?;
         // (a key made here replaces one that was missing: the cars paired with that one are marked already)
         broker::broker_on(both.broker.as_ref())?;
         let key = app.control_keys.make_command_key(app.now())?;
@@ -563,15 +580,22 @@ async fn read_key(Admin(v): Admin, CarParam(_): CarParam, body: JsonBody) -> Api
     Ok(Json(json!({ "kid": kid(&key), "fingerprint": fingerprint(&key) })))
 }
 
-fn needs_repair() -> ApiError {
+pub(super) fn needs_repair() -> ApiError {
     ApiError::conflict(
         "needs_repair",
         "This server has no command key for this car (restored or moved). Pair it again.",
     )
 }
 
-fn not_paired() -> ApiError {
+pub(super) fn not_paired() -> ApiError {
     ApiError::conflict("not_paired", "This car is not paired with a Sentry USB.")
+}
+
+fn not_started() -> ApiError {
+    ApiError::conflict(
+        "pairing_not_started",
+        "No pairing is waiting for the Pi's key (one not finished within 30 minutes is removed): start it again.",
+    )
 }
 
 /// Whether `PUT` can pin a key: a pairing was started, or with `replace` there is one whose key can be replaced, and it
@@ -582,12 +606,7 @@ fn may_pin(p: Option<&Pairing>, b: Option<&broker::Stored>, replace: bool, login
         (true, _, Some(d)) => &d.login,
         (false, Some(s), _) => &s.login,
         (true, _, None) => return Err(not_paired()),
-        (false, None, _) => {
-            return Err(ApiError::conflict(
-                "pairing_not_started",
-                "No pairing is waiting for the Pi's key (one not finished within 30 minutes is removed): start it again.",
-            ));
-        }
+        (false, None, _) => return Err(not_started()),
     };
     if its != login {
         return Err(ApiError::conflict(
@@ -630,15 +649,20 @@ async fn pin(
     })
     .await?;
     broker::reconfirm(&app, &v, &body, &headers).await?;
-    let (changed, sm_print) = changing(&app, move |app, both| {
+    let by = v.clone();
+    let (changed, sm_print, settings) = changing(&app, move |app, both| {
+        control::unchanged(app, &by)?;
         let slug = ids::car(car);
+        let mut settings = None;
         may_pin(both.pairings.cars.get(&slug), both.broker.as_ref(), replace, &login)?;
         let print = app.control_keys.command_key()?.fingerprint();
         let p = both.pairings.cars.entry(slug.clone()).or_default();
         let (login, sm_kid, vin_h) = match (replace, p.paired.clone(), p.started.clone()) {
-            (true, Some(d), _) if d.pi_pub == text => return Ok((false, print)),
+            (true, Some(d), _) if d.pi_pub == text => return Ok((false, print, None)),
             (true, Some(d), _) => (d.login, d.sm_kid, d.vin_h),
             (false, _, Some(s)) => {
+                let first = p.paired.is_none();
+                settings = Some(control::paired(&*app.service::<Engine>()?, app.now(), &slug, first)?);
                 p.started = None;
                 both.numbers = Some((slug.clone(), Numbers::Restart));
                 (s.login, s.sm_kid, s.vin_h)
@@ -656,10 +680,12 @@ async fn pin(
             verified_ms: None,
         });
         if !replace {
+            // (what the older pairing's Pi still does ends with it)
+            super::service::leaving(app, car);
             // (with the older login goes the schedule list the broker kept of it)
             both.remove_logins(|l| l.car.as_deref() == Some(&*slug) && l.username != login);
         }
-        Ok((true, print))
+        Ok((true, print, settings))
     })
     .await?;
     if !changed {
@@ -676,6 +702,9 @@ async fn pin(
         )
     };
     v.audit(&app, code, Some(&target("car", Some(car), "")), &said).await?;
+    if let Some(settings) = settings {
+        app.blocking_writes(move |app| control::audit(app, &v, &settings)).await?;
+    }
     viewed(&app, car).await
 }
 
@@ -716,7 +745,9 @@ async fn new_password(
     broker::reconfirm(&app, &v, &body, &headers).await?;
     let password = broker::new_password()?;
     let hash = broker::sha256_hex(&password);
-    let username = changing(&app, move |_, both| {
+    let by = v.clone();
+    let username = changing(&app, move |app, both| {
+        control::unchanged(app, &by)?;
         let name = login_to_reset(both.pairings.cars.get(&ids::car(car)))?;
         let logins = both.broker.iter_mut().flat_map(|b| &mut b.logins);
         let l = logins.into_iter().find(|l| l.is_carlink() && l.username == name).ok_or_else(login_removed)?;
@@ -733,7 +764,8 @@ async fn new_password(
 }
 
 /// `DELETE /cars/{car}/control/pairing` (B.7): the Pi's login, its pinned key and the car's command numbers go now. The
-/// password alone: an emergency off is one field.
+/// password alone: an emergency off is one field. With `started: true` only the pairing that was started and not finished
+/// goes, with its login: the one the car has keeps working.
 async fn unpair(
     State(app): State<AppState>,
     Admin(v): Admin,
@@ -741,22 +773,40 @@ async fn unpair(
     headers: HeaderMap,
     body: JsonBody,
 ) -> ApiResult<Json<Value>> {
-    body.only(&["confirm_password"])?;
+    body.only(&["started", "confirm_password"])?;
+    let cancel = body.bool("started")? == Some(true);
     let password = confirm_password(Some(&body), &headers)?;
     let v2 = v.clone();
     app.blocking(move |app| Ok(app.accounts.confirm_password_only(v2.signed_in(), &password)?)).await?;
-    changing(&app, move |_, both| {
+    let by = v.clone();
+    changing(&app, move |app, both| {
+        control::unchanged(app, &by)?;
         let slug = ids::car(car);
+        if cancel {
+            let p = both.pairings.cars.get_mut(&slug).ok_or_else(not_started)?;
+            let started = p.started.take().ok_or_else(not_started)?;
+            if p.paired.is_none() {
+                both.pairings.cars.remove(&slug);
+            }
+            both.remove_logins(|l| l.username == started.login);
+            return Ok(());
+        }
         let there = both.pairings.cars.remove(&slug).is_some();
         let logins = both.remove_logins(|l| l.car.as_deref() == Some(&*slug));
         if !there && logins == 0 {
             return Err(not_paired());
         }
+        super::service::leaving(app, car);
         both.numbers = Some((slug, Numbers::Forget));
         Ok(())
     })
     .await?;
-    let said = format!("Unpaired {} from its Sentry USB: its broker login was removed.", app.car_name_now(car).await);
+    let name = app.car_name_now(car).await;
+    let said = if cancel {
+        format!("Cancelled the unfinished pairing of {name} with its Sentry USB: its login was removed.")
+    } else {
+        format!("Unpaired {name} from its Sentry USB: its broker login was removed.")
+    };
     v.audit(&app, "car-link-removed", Some(&target("car", Some(car), "")), &said).await?;
     Ok(Json(json!({ "deleted": true })))
 }

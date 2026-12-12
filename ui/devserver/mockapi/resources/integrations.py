@@ -676,7 +676,7 @@ def post_certificate(req):
     if not body.get("paired_pis") and car_control.pins_certificate(req):
         raise ApiError(409, "paired_pis",
                        "Paired Pis pin this certificate. After renewing, enter the new pin on each Pi (Sentry Mate "
-                       "control > Broker): until then it can't connect.")
+                       "control > Pairing > Change broker password): until then it can't connect.")
     _reauth(req, body)
     with st.lock:
         st.cert_made = getattr(st, "cert_made", 0) + 1

@@ -239,6 +239,10 @@ fn a_damaged_bundle_is_reported_and_takes_no_record_with_it() {
     let key = want.keys().next().unwrap();
     let t2 = TestDb { db: t.try_reopen(Options::default()).unwrap(), ..t };
     assert!(matches!(t2.db.kv().get("engine", key), Err(Error::Damaged { .. })), "not read as missing");
+    // the keys that can be read are found beside it, and a whole listing says that it is none
+    t2.db.kv().put("engine", "after it", b"x").unwrap();
+    assert!(t2.db.kv().keys("engine").is_err());
+    assert_eq!(t2.db.kv().keys_readable("engine").unwrap(), ["after it"]);
     // a record written now is read from its own file, and a compaction refuses rather than write over the bundle
     t2.db.kv().put("engine", key, b"new").unwrap();
     assert_eq!(t2.db.kv().get("engine", key).unwrap().as_deref(), Some(&b"new"[..]));

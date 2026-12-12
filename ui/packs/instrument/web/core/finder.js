@@ -5,11 +5,13 @@
 
 import * as state from '../shared/state.js';
 import { h, replace } from '../shared/dom.js';
-import { GROUPS, PAGES, pagesIn } from './pages.js';
+import { GROUPS, pagesIn } from './pages.js';
+import { inMenu } from './control-access.js';
 import { icon } from './icons.js';
 import { carLink } from './carswitch.js';
+import { isAdmin } from './prefs.js';
 
-let dlg = null, input = null, list = null, active = -1, items = [];
+let dlg = null, input = null, list = null, count = null, active = -1, items = [];
 
 const norm = (s) => String(s || '').toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '');
 
@@ -36,12 +38,15 @@ function score(p, q) {
   return s;
 }
 
+// a group's pages that this account has in the menu while `car` is the selected one
+const shown = (group, car) => pagesIn(group, { admin: isAdmin() }).filter((p) => inMenu(p, car));
+
 function render() {
   const q = norm(input.value.trim());
-  const here = state.current().page;
+  const here = state.current().page, car = state.current().car || state.lastCar() || null;
   items = [];
   const groups = GROUPS.map((g) => {
-    const pages = pagesIn(g.id).map((p) => ({ p, s: score(p, q) })).filter((x) => x.s > 0);
+    const pages = shown(g.id, car).map((p) => ({ p, s: score(p, q) })).filter((x) => x.s > 0);
     if (q) pages.sort((a, b) => b.s - a.s);
     if (!pages.length) return null;
     return h('div', { class: 'menu-group', role: 'group', 'aria-label': g.title },
@@ -58,6 +63,9 @@ function render() {
       }));
   }).filter(Boolean);
   replace(list, groups.length ? groups : h('p', { class: 'menu-empty' }, `No page matches "${input.value.trim()}". Try a word such as cost, drain, tyres or tax.`));
+  // the pages this account has in the menu for this car, whatever is typed
+  const n = GROUPS.reduce((sum, g) => sum + shown(g.id, car).length, 0);
+  count.textContent = `${n} ${n === 1 ? 'page' : 'pages'}`;
   setActive(q && items.length ? 0 : -1);
 }
 
@@ -94,7 +102,7 @@ function build() {
     list,
     h('div', { class: 'sw-foot' },
       h('span', { class: 'sw-keys' }, h('span', { class: 'kbd' }, '↑'), h('span', { class: 'kbd' }, '↓'), ' choose', h('span', { class: 'sw-sep' }, '·'), h('span', { class: 'kbd' }, 'Enter'), ' open', h('span', { class: 'sw-sep' }, '·'), h('span', { class: 'kbd' }, 'Esc'), ' close'),
-      h('span', null, `${PAGES.filter((p) => p.group).length} pages`)));
+      count = h('span')));
   dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
   document.body.append(dlg);
 }

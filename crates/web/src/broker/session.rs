@@ -311,11 +311,7 @@ where
         tokio::select! {
             biased;
             () = kill.notify.notified() => {
-                let why = kill.why();
-                if why == KillWhy::Off {
-                    farewell(&broker, &mut s, &mut rx, l.write_wait).await;
-                }
-                break End::Killed(why);
+                break End::Killed(kill.why());
             }
             () = tokio::time::sleep_until(last_read + keepalive) => break End::Timeout,
             r = s.read_buf(&mut buf) => {
@@ -356,6 +352,22 @@ where
             }
         }
     };
+    match end {
+        End::Killed(KillWhy::Off) => farewell(&broker, &mut s, &mut rx, l.write_wait).await,
+        // (a control link whose login goes: the cancel that was sent right before is what ends its Pi's work)
+        End::Killed(KillWhy::Removed) if car.is_some() => {
+            farewell(&broker, &mut s, &mut rx, l.write_wait).await;
+            let close = async {
+                // (what it still sends is read away: closed over it, what was just written could be lost)
+                let _ = s.shutdown().await;
+                while s.read_buf(&mut buf).await.is_ok_and(|n| n > 0) {
+                    buf.clear();
+                }
+            };
+            let _ = tokio::time::timeout(FAREWELL_WAIT, close).await;
+        }
+        _ => {}
+    }
     ending.will = end.will();
     drop(ending);
     broker.note(note("disconnected", matches!(end, End::Disconnect), Some(end.code()), None));
@@ -412,7 +424,7 @@ impl Drop for Ending {
     }
 }
 
-/// A connection turned off sends what was queued for it within this, in all.
+/// A connection turned off (or a control link whose login goes) sends what was queued for it within this, in all.
 const FAREWELL_WAIT: Duration = Duration::from_secs(1);
 
 /// Turned off: what was queued for the client already (Sentry Mate's `offline` status among it: [`Broker::turn_off_with`])

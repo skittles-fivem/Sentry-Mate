@@ -6,7 +6,7 @@
 // still under way is sent once. list() walks cursor pages; pager() loads one page at a time for a "Show
 // more" button. send() changes something and adds the CSRF header. Every call takes { signal }, and
 // scope() gives a page its own client whose abort() cancels everything it started. Errors are ApiError
-// { status, code, message, fields }; a 401 also tells on('unauthorized') listeners (the frame shows
+// { status, code, message, fields }; a 401 (but session_only) also tells on('unauthorized') listeners (the frame shows
 // sign-in), a 403 two_step_setup tells on('two_step_setup') listeners (the frame shows the set-up page). events() follows /api/v1/events and reconnects with backoff. now() is the server's clock,
 // estimated from response headers, for period presets and "5 min ago". Each answer's X-Sentry-Mate-Build goes to
 // build.js (a tab open across an update loads its next page in full).
@@ -28,7 +28,7 @@ export const API_BASE = '/api/v1';
 export const CSRF_HEADER = 'X-Sentry-Mate';
 // Headers the server's clock is read from: an exact one if the server sends it, else the standard Date.
 export const NOW_HEADER = 'X-Sentry-Mate-Now-Ms';
-export const EVENT_TYPES = Object.freeze(['now', 'nows', 'fleet', 'rows', 'prefs', 'notice', 'job', 'health', 'connections', 'storage', 'feed']);
+export const EVENT_TYPES = Object.freeze(['now', 'nows', 'fleet', 'rows', 'prefs', 'notice', 'job', 'health', 'connections', 'storage', 'feed', 'command', 'carlink', 'sched']);
 // The service worker answers a read with this header at once from its memory, when it has the answer, and
 // marks that answer with STALE_HEADER (its age in ms). Without it (or without a worker) the read is fresh.
 export const STALE_OK_HEADER = 'X-Sentry-Mate-Stale-Ok';
@@ -267,6 +267,8 @@ export function createClient(options = {}) {
     });
     // the code the answer itself carried (null for a proxy's bare 502 page): err.code falls back to a default
     err.sentCode = e.code || null;
+    // the whole error object, for what a code carries beside its words (a car command's reason, needs, retry_after_s)
+    err.detail = e;
     return err;
   }
 
@@ -347,11 +349,15 @@ export function createClient(options = {}) {
       }
       try {
         if (res.status === 401) {
+          const err = await toError(res, method, path);
+          // car control refuses a request with an Authorization header (a reverse proxy's own): no session ended
+          if (err.code === 'session_only') throw err;
           clearCache();
           // the routers' note that this browser is signed in (prefetch.js signedInHint) is no longer true
           try { globalThis.localStorage?.removeItem('sentrymate.signed-in'); } catch { /* storage off */ }
           forgetAllOrients(); // and the pack numbering kept under each car's id
           emit('unauthorized', { method, path });
+          throw err;
         }
         if (res.status === 304 && etag) return NOT_MODIFIED;
         if (!res.ok) {

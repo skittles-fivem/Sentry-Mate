@@ -33,6 +33,7 @@ import { noticesLoaded } from './notices.js';
 import { errorState, statePanel, loadingPage } from './states.js';
 import { showPending } from './flash.js';
 import { fieldIdsFromStart } from './form.js';
+import { closeDialogs } from './dialog.js';
 import { getMe, getPrefs, isAdmin } from './prefs.js';
 import { holdSnap } from './snap.js';
 import { watchLinks, warmModules, prefetchApi, pageSheet, pageSheetsOff, setStale, signedInHint } from '../shared/prefetch.js';
@@ -203,6 +204,7 @@ function unmountCurrent(keep = false) {
     for (const f of m.cleanups.splice(0).reverse()) { try { f(); } catch (e) { console.error(e); } }
   };
   if (keep) return finish;
+  closeDialogs();
   finish();
   return null;
 }

@@ -632,7 +632,7 @@ pub fn notices_of(app: &AppState, sees: impl Fn(model::CarId) -> bool) -> Vec<su
                 first.file
             ),
             since_ms: damaged.iter().map(|d| d.since_ms).min(),
-            fix_link: Some(NOTICE_LINK),
+            fix_link: Some(NOTICE_LINK.into()),
             detail: Some(json!({
                 "files": damaged.iter().map(|d| json!({
                     "car": ids::car(d.car), "file": d.file, "why": d.why, "since_ms": d.since_ms,
@@ -658,7 +658,7 @@ pub fn notices_of(app: &AppState, sees: impl Fn(model::CarId) -> bool) -> Vec<su
                 said.join("; ")
             ),
             since_ms: r.finished_ms,
-            fix_link: Some(NOTICE_LINK),
+            fix_link: Some(NOTICE_LINK.into()),
             detail: Some(repair_json(car, &r)),
         });
     }
@@ -675,7 +675,7 @@ pub fn notices_of(app: &AppState, sees: impl Fn(model::CarId) -> bool) -> Vec<su
                 level: "warning",
                 message: format!("The rebuild of {of} from the stored logs failed: {}.", why_failed(&j)),
                 since_ms: j.finished_ms,
-                fix_link: Some(NOTICE_LINK),
+                fix_link: Some(NOTICE_LINK.into()),
                 detail: Some(json!({ "car": j.car.map(ids::car), "job": j.id.to_string(), "kind": j.kind })),
             });
         }

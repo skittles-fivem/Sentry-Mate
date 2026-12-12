@@ -189,6 +189,10 @@
 .ss-audit .tbl-box-end { height: 1px; margin-top: -1px; }
 .ss-gone { display: flex; align-items: center; gap: round(0.375rem, var(--e)); margin: 0; }
 
+/* one's own steps before a risky car command, across under the short panels */
+.ss-top > .ss-carcmd { grid-column: 1 / -1; }
+.ss-carcmd-body { display: flex; flex-direction: column; gap: round(0.75rem, var(--e)); }
+
 /* the account dialog */
 .ss-carpick { display: flex; flex-direction: column; gap: round(0.5rem, var(--e)); margin-top: round(0.5rem, var(--e)); }
 .ss-carlist { display: flex; flex-direction: column; gap: round(0.375rem, var(--e)); max-height: round(14rem, var(--e)); overflow-y: auto; padding: round(0.5rem, var(--e)) round(0.625rem, var(--e)); border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-sunken); }

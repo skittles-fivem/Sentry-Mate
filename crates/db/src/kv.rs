@@ -292,6 +292,12 @@ impl Kv {
         self.reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Whether nothing was ever kept in this store. Looking makes nothing, unlike the first read by name, which makes
+    /// the key the files are named with.
+    pub fn unused(&self) -> bool {
+        self.names.get().is_none() && !self.dir.join("names.key").exists()
+    }
+
     fn name_key(&self) -> Result<&[u8; 32]> {
         if let Some(k) = self.names.get() {
             return Ok(k);
@@ -629,6 +635,18 @@ impl Kv {
 
     /// Every key of a namespace (this reads each of its files: for listing now and then, not every request).
     pub fn keys(&self, ns: &str) -> Result<Vec<String>> {
+        self.keys_but(ns, Err)
+    }
+
+    /// [`Kv::keys`] without those of a damaged file: one record that can't be read hides no other.
+    pub fn keys_readable(&self, ns: &str) -> Result<Vec<String>> {
+        self.keys_but(ns, |e| match e {
+            Error::Damaged { .. } | Error::Corrupt(_) => Ok(()),
+            e => Err(e),
+        })
+    }
+
+    fn keys_but(&self, ns: &str, skip: impl Fn(Error) -> Result<()>) -> Result<Vec<String>> {
         let dir = self.dir.join(self.hash(&["namespace", ns])?);
         let rd = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
@@ -639,8 +657,10 @@ impl Kv {
         let _shared = self.gate.read().map_err(|_| Error::invalid("kv lock"))?;
         let mut keys: BTreeMap<String, bool> = BTreeMap::new();
         for f in self.bundle_files(&dir)? {
-            if let Some(b) = self.bundle(&f, ns)? {
-                keys.extend(b.at.keys().map(|k| (k.clone(), true)));
+            match self.bundle(&f, ns) {
+                Ok(Some(b)) => keys.extend(b.at.keys().map(|k| (k.clone(), true))),
+                Ok(None) => {}
+                Err(e) => skip(e)?,
             }
         }
         for e in rd {
@@ -648,11 +668,13 @@ impl Kv {
             if path.extension().is_none_or(|x| x != "kv") {
                 continue;
             }
-            if let Some(b) = self.ctx.read(&path)? {
-                let (n, k, what) = self.parse(&path, &b)?;
-                if n == ns {
+            let read = self.ctx.read(&path).and_then(|b| b.map(|b| self.parse(&path, &b)).transpose());
+            match read {
+                Ok(Some((n, k, what))) if n == ns => {
                     keys.insert(k, matches!(what, Loose::Value(_)));
                 }
+                Ok(_) => {}
+                Err(e) => skip(e)?,
             }
         }
         Ok(keys.into_iter().filter(|(_, there)| *there).map(|(k, _)| k).collect())

@@ -5,7 +5,7 @@
 
 import { h, replace } from '../shared/dom.js';
 import { icon } from './icons.js';
-import { dialogBusy } from './dialog.js';
+import { closeLeft, dialogBusy } from './dialog.js';
 
 // field ids: numbered from 0 again for each page build (the router calls fieldIdsFromStart), so a page built
 // again on a live refresh gives its fields the same ids, and the page swapped in looks the same as the one it
@@ -88,7 +88,10 @@ export function form({ fields, submit = 'Save', onSubmit, extra = null, cls = nu
       const bad = fields.find((x) => x.input.checkValidity && !x.input.checkValidity());
       if (bad) { bad.setError(bad.input.validationMessage); bad.input.focus(); return; }
       f.busy(true);
-      try { await onSubmit(values(), f); } catch (err) { showApiError(f, err); } finally { f.busy(false); }
+      try { await onSubmit(values(), f); } catch (err) {
+        // (the page was left, and the request ended with it: nothing more comes into this dialog)
+        if (err?.name === 'AbortError' && el.closest('dialog[data-page-left]')) closeLeft(el); else showApiError(f, err);
+      } finally { f.busy(false); }
     },
   }, fields.map((x) => x.el), extra, message, h('div', { class: 'form-actions' }, btn, secondary));
   f.el = el;

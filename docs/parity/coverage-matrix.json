@@ -12,9 +12,17 @@
    "name": "Car overview",
    "route": "/cars/{car}"
   },
+  "controls": {
+   "name": "Controls",
+   "route": "/cars/{car}/controls"
+  },
   "timeline": {
    "name": "Timeline",
    "route": "/cars/{car}/timeline"
+  },
+  "schedules": {
+   "name": "Schedules",
+   "route": "/cars/{car}/schedules"
   },
   "drives": {
    "name": "Drives",
@@ -79,6 +87,10 @@
   "settings-integrations": {
    "name": "Settings: Integrations",
    "route": "/settings/integrations"
+  },
+  "settings-car-control": {
+   "name": "Settings: Car control",
+   "route": "/settings/car-control"
   },
   "settings-server": {
    "name": "Settings: Server and access",

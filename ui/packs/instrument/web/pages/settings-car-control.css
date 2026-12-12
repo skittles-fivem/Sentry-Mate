@@ -1,0 +1,70 @@
+/* Settings: Car control (pages/settings-car-control.js, car-control-pairing.js). The dialog of one account's access is
+   also on Settings: Server and access: its look (.cc-access and what is in it) is in app.css. */
+.cc-one { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
+.cc-one > div:empty { display: none; }
+.cc .panel > * + * { margin-top: round(0.75rem, var(--e)); }
+.cc .panel > .panel-head + * { margin-top: 0; }
+.cc-title { margin-top: round(0.5rem, var(--e)); font-family: var(--font-display); font-size: 1.375rem; font-weight: 600; overflow-wrap: anywhere; scroll-margin-top: calc(var(--topbar-h, 4rem) + 1rem); }
+.cc-sub { font-size: 0.9375rem; font-weight: 600; }
+.cc .panel p { max-width: round(48rem, var(--e)); }
+
+/* a switch with its password dialog: how it stands on the left, the button on the right */
+.cc-switch { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: round(0.75rem, var(--e)) round(1.5rem, var(--e)); }
+.cc-state { flex: 1 1 round(16rem, var(--e)); min-width: 0; color: var(--text-2); }
+.cc-state .pill { margin-right: round(0.375rem, var(--e)); vertical-align: middle; }
+.pill--bad { --dot: var(--danger); color: var(--danger-ink); }
+/* what the Sentry USB says of its own switches */
+.cc-pi { display: flex; flex-direction: column; gap: round(0.5rem, var(--e)); padding-top: round(0.75rem, var(--e)); border-top: 1px solid var(--line); }
+.cc-pi > .kv { max-width: round(34rem, var(--e)); }
+.cc-pi dd { white-space: normal; }
+.cc-pi .note.warn { color: var(--warm-ink); }
+
+/* the cars */
+.cc-cars { margin: 0; padding: 0; list-style: none; }
+.cc-cars.is-long { max-height: round(22rem, var(--e)); overflow: hidden auto; }
+.cc-cars > li + li { border-top: 1px solid var(--line); }
+.cc-carlink { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.375rem, var(--e)) round(0.625rem, var(--e)); padding: round(0.625rem, var(--e)); border-radius: round(0.5rem, var(--e)); color: var(--text); }
+.cc-carlink b { font-weight: 500; overflow-wrap: anywhere; min-width: 0; }
+.cc-carlink:hover { background: var(--glass); }
+.cc-carlink[aria-current] { background: var(--glass-3); box-shadow: inset round(0.1875rem, var(--e)) 0 0 var(--live); }
+.cc-carlink-state { display: flex; flex-wrap: wrap; gap: round(0.375rem, var(--e)); margin-left: auto; }
+
+/* pairing */
+.cc-pairing { display: flex; flex-direction: column; gap: round(1rem, var(--e)); }
+.cc-pairing > .kv { max-width: round(30rem, var(--e)); }
+.cc-alert { display: flex; gap: round(0.625rem, var(--e)); align-items: flex-start; padding: round(0.75rem, var(--e)) round(0.875rem, var(--e)); border: 1px solid var(--warm-line); border-radius: var(--radius-sm); background: var(--warm-soft); color: var(--text); }
+.cc-alert > .ico { flex: none; width: round(1.125rem, var(--e)); height: round(1.25rem, var(--e)); color: var(--warm-ink); }
+.cc-alert > div { display: flex; flex-direction: column; align-items: flex-start; gap: round(0.625rem, var(--e)); min-width: 0; }
+.cc-alert--bad { border-color: color-mix(in srgb, var(--danger) 45%, transparent); background: var(--danger-soft); }
+.cc-alert--bad > .ico { color: var(--danger-ink); }
+.cc-prints { display: flex; flex-wrap: wrap; gap: round(0.875rem, var(--e)) round(2rem, var(--e)); }
+.cc-steps { display: flex; flex-direction: column; gap: round(1.5rem, var(--e)); margin: 0; padding: 0; list-style: none; counter-reset: step; }
+.cc-steps > li { position: relative; display: flex; flex-direction: column; gap: round(0.5rem, var(--e)); min-width: 0; padding-left: round(2.25rem, var(--e)); counter-increment: step; }
+.cc-steps > li::before { content: counter(step); position: absolute; left: 0; top: 0; display: grid; place-items: center; width: round(1.5rem, var(--e)); height: round(1.5rem, var(--e)); border-radius: 50%; background: var(--glass-3); color: var(--text); font-size: max(0.8125rem, var(--fs-floor)); font-weight: 600; }
+.cc-steps h3 { font-size: 0.9375rem; font-weight: 600; line-height: round(1.5rem, var(--e)); }
+.cc-vin { color: var(--text-2); }
+.cc-host { display: grid; gap: round(0.5rem, var(--e)); max-width: round(34rem, var(--e)); }
+.cc-lost { grid-column: 2 / -1; color: var(--warm-ink); }
+
+/* what may be sent, beside what is asked first where both fit */
+.cc-pair { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); align-items: start; }
+@container page (min-width: 70rem) { .cc-pair { grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); } }
+/* the changes not saved yet stay in view while the boxes above them are ticked */
+.cc-foot { position: sticky; bottom: round(0.75rem, var(--e)); z-index: 5; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: round(0.75rem, var(--e)); margin-top: var(--gap); padding: round(0.75rem, var(--e)) round(1rem, var(--e)); border: 1px solid var(--live-line); border-radius: var(--radius-sm); background: var(--panel-solid); box-shadow: var(--shadow); }
+.cc-foot:empty { display: none; }
+.cc-unsaved { flex: 1 1 round(16rem, var(--e)); min-width: 0; color: var(--text-2); overflow-wrap: anywhere; }
+
+/* who can do what */
+.cc-name { gap: round(0.375rem, var(--e)); }
+.cc-mark--all, .cc-mark--view { color: var(--live-ink); }
+.cc-mark--some { color: var(--warm-ink); }
+.cc-mark--none { color: var(--text-3); }
+.cc-block { display: block; font-size: max(0.78125rem, var(--fs-floor)); }
+.cc-whonote { margin-top: round(0.625rem, var(--e)); }
+.cc-trust { color: var(--text-2); }
+.cc-trust b { color: var(--text); font-weight: 600; }
+
+:root[data-phone] .cc-switch .btn, :root[data-phone] .cc-foot .btn { flex: 1 1 auto; justify-content: center; }
+:root[data-phone] .cc-carlink-state { flex: 1 0 100%; margin-left: 0; }
+/* above the phone's bar at the bottom */
+:root[data-phone] .cc-foot { bottom: calc(var(--dock-h, 4rem) + round(0.5rem, var(--e))); }

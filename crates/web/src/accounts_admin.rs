@@ -20,6 +20,7 @@
 //! `422`.
 
 use crate::auth::{parse_role, role_str};
+use crate::control::settings as control;
 use crate::ctx::{Admin, JsonBody, Viewer, cars_json, split_details};
 use crate::error::{ApiError, ApiResult, Fields};
 use crate::events::Event;
@@ -136,12 +137,12 @@ fn load(app: &AppState, id: AccountId) -> ApiResult<(AccountView, CarAccess)> {
 /// Whether `v` may know of an account that sees `cars`: an admin who sees every car each one, an admin of some cars
 /// one that sees only cars they see (another account's list would name cars they do not see, and one that sees
 /// every car is not theirs to know of or change). Any other answers as one that does not exist.
-fn account_seen(v: &Viewer, cars: &CarAccess) -> bool {
+pub(crate) fn account_seen(v: &Viewer, cars: &CarAccess) -> bool {
     v.sees_every_car() || matches!(cars, CarAccess::Only(set) if set.iter().all(|c| v.sees(*c)))
 }
 
 /// Account `id` for `v` ([`account_seen`]): `404 no_such_account` as for one that does not exist.
-fn seen_account(app: &AppState, v: &Viewer, id: AccountId) -> ApiResult<()> {
+pub(crate) fn seen_account(app: &AppState, v: &Viewer, id: AccountId) -> ApiResult<()> {
     let cars = app.accounts.car_access(id).map_err(|_| ApiError::not_found("no_such_account"))?;
     if app.accounts.account(id).is_some() && account_seen(v, &cars) {
         Ok(())
@@ -282,6 +283,7 @@ async fn create(
     let v2 = v.clone();
     let out = app
         .blocking_writes(move |app| {
+            let _writer = control::account_changing(app)?;
             let new = NewAccount { name: &name, password: &password, role, cars };
             let a = app.accounts.create_account(v2.signed_in(), Confirm::new(&confirm, code.as_deref()), new).map_err(
                 |e| match e {
@@ -291,6 +293,7 @@ async fn create(
                     e => e.into(),
                 },
             )?;
+            control::account_changed(app, &v2, a.id, None);
             let cars = app.accounts.car_access(a.id)?;
             Ok(account_json(app, &a, &cars))
         })
@@ -338,78 +341,85 @@ async fn patch(
     let code = confirm_code(Some(&body), &headers)?;
     v.mark_audited();
     let v2 = v.clone();
-    let (out, cars_changed, password_changed) = app
-        .blocking_writes(move |app| {
-            // one change at a time: the version is compared and the change made under one lock, so of two changes
-            // sent with the same version one wins and the other gets 409
-            let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
-            let (a, now_cars) = load(app, id)?;
-            let current = version_of(&a, &now_cars);
-            if version != current {
-                return Err(ApiError::stale_version(current));
+    app.blocking_writes(move |app| {
+        let _writer = control::account_changing(app)?;
+        // one change at a time: the version is compared and the change made under one lock, so of two changes
+        // sent with the same version one wins and the other gets 409
+        let one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+        let (a, now_cars) = load(app, id)?;
+        let current = version_of(&a, &now_cars);
+        if version != current {
+            return Err(ApiError::stale_version(current));
+        }
+        if let Some(n) = &name
+            && n.trim() != a.name
+        {
+            return Err(ApiError::invalid("name", "Names can't be changed: add a new account instead."));
+        }
+        let changes = role.is_some_and(|r| r != a.role)
+            || cars.as_ref().is_some_and(|c| CarAccess::from_list(c.clone()) != now_cars)
+            || password.is_some();
+        let confirm = if changes { confirm? } else { Zeroizing::new(String::new()) };
+        // the code is used up by the first change; the others in this request ask for the password only
+        let once = CodeOnce::default();
+        let confirm = Confirm::in_request(&confirm, code.as_deref(), &once);
+        // what would be refused is refused before the first step: the steps are saved one by one
+        if role.is_some_and(|r| r != a.role)
+            && a.role == accounts::Role::Admin
+            && app.accounts.list(None, usize::MAX).iter().filter(|x| x.role == accounts::Role::Admin).count() <= 1
+        {
+            return Err(accounts::Error::LastAdmin.into());
+        }
+        // another account's password first: it is the step that can still fail (the hashing is busy), and then
+        // nothing else has changed. One's own last: each step checks the acting password again, and after a new
+        // own password the one typed would no longer be it.
+        let own = id == v2.id();
+        let password_changed = std::cell::Cell::new(false);
+        let set_password = |app: &AppState| -> ApiResult<()> {
+            if let Some(p) = &password {
+                app.accounts.set_password(v2.signed_in(), confirm, id, p).map_err(|e| match e {
+                    accounts::Error::WeakPassword(why) => ApiError::invalid("password", why),
+                    e => e.into(),
+                })?;
+                password_changed.set(true);
             }
-            if let Some(n) = &name
-                && n.trim() != a.name
-            {
-                return Err(ApiError::invalid("name", "Names can't be changed: add a new account instead."));
-            }
-            let changes = role.is_some_and(|r| r != a.role)
-                || cars.as_ref().is_some_and(|c| CarAccess::from_list(c.clone()) != now_cars)
-                || password.is_some();
-            let confirm = if changes { confirm? } else { Zeroizing::new(String::new()) };
-            // the code is used up by the first change; the others in this request ask for the password only
-            let once = CodeOnce::default();
-            let confirm = Confirm::in_request(&confirm, code.as_deref(), &once);
-            // what would be refused is refused before the first step: the steps are saved one by one
-            if role.is_some_and(|r| r != a.role)
-                && a.role == accounts::Role::Admin
-                && app.accounts.list(None, usize::MAX).iter().filter(|x| x.role == accounts::Role::Admin).count() <= 1
-            {
-                return Err(accounts::Error::LastAdmin.into());
-            }
-            // another account's password first: it is the step that can still fail (the hashing is busy), and then
-            // nothing else has changed. One's own last: each step checks the acting password again, and after a new
-            // own password the one typed would no longer be it.
-            let own = id == v2.id();
-            let set_password = |app: &AppState| -> ApiResult<()> {
-                if let Some(p) = &password {
-                    app.accounts.set_password(v2.signed_in(), confirm, id, p).map_err(|e| match e {
-                        accounts::Error::WeakPassword(why) => ApiError::invalid("password", why),
-                        e => e.into(),
-                    })?;
-                }
-                Ok(())
-            };
+            Ok(())
+        };
+        let steps = || -> ApiResult<()> {
             if !own {
                 set_password(app)?;
             }
-            let mut cars_changed = false;
             if let Some(r) = role
                 && r != a.role
             {
                 app.accounts.set_role(v2.signed_in(), confirm, id, r)?;
-                cars_changed = true;
             }
             if let Some(c) = cars
                 && CarAccess::from_list(c.clone()) != now_cars
             {
                 app.accounts.set_cars(v2.signed_in(), confirm, id, c)?;
-                cars_changed = true;
             }
-            if own {
-                set_password(app)?;
-            }
-            let (a, cars) = load(app, id)?;
-            Ok((account_json(app, &a, &cars), cars_changed, password.is_some()))
-        })
-        .await?;
-    if cars_changed {
-        app.events.publish(Event::AccountCars { account: id });
-    }
-    if password_changed {
-        app.events.publish(Event::SessionsEnded { account: id });
-    }
-    Ok(Json(out))
+            if own { set_password(app) } else { Ok(()) }
+        };
+        let done = steps();
+        // what was saved is told here and at once, also when a later step failed, and whether or not the browser
+        // that asked is still there
+        let (now, cars) = load(app, id)?;
+        drop(one);
+        let changed = now.role != a.role || cars != now_cars;
+        if changed {
+            app.events.publish(Event::AccountCars { account: id });
+        }
+        if password_changed.get() {
+            app.events.publish(Event::SessionsEnded { account: id });
+        }
+        if changed {
+            control::account_changed(app, &v2, id, Some((a.role, now_cars)));
+        }
+        done?;
+        Ok(Json(account_json(app, &now, &cars)))
+    })
+    .await
 }
 
 async fn remove(
@@ -430,11 +440,13 @@ async fn remove(
     v.mark_audited();
     let v2 = v.clone();
     app.blocking_writes(move |app| {
+        let _writer = control::account_changing(app)?;
         app.accounts.remove_account(v2.signed_in(), Confirm::new(&confirm, code.as_deref()), id)?;
+        app.events.publish(Event::SessionsEnded { account: id });
+        control::account_removed(app, &v2, id);
         app.prefs.remove(id)
     })
     .await?;
-    app.events.publish(Event::SessionsEnded { account: id });
     Ok(Json(json!({ "deleted": true, "id": ids::account(id) })))
 }
 

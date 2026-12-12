@@ -16,13 +16,14 @@ import { liveWords } from '../shared/live.js';
 import { format } from '../shared/units.js';
 import { icon, brandMark } from './icons.js';
 import { GROUPS, pagesIn, pageInfo } from './pages.js';
+import { inMenu, refreshAccess } from './control-access.js';
 import { periodPicker, setPeriodShown } from './period.js';
 import { openFinder } from './finder.js';
 import { openCarSwitcher, carLink, SWITCH_KEYS } from './carswitch.js';
 import { accountMenu, toggleAccountMenu, roleText } from './account.js';
 import { initNotices, loadNotices, onNotices } from './notices.js';
 import { initFlash } from './flash.js';
-import { applyPrefs, getMe, onPrefs } from './prefs.js';
+import { applyPrefs, getMe, isAdmin, onPrefs } from './prefs.js';
 import { onSession } from './session.js';
 import { signedInHint } from '../shared/prefetch.js';
 import { refreshAgo, stateLabel, carMeta } from './fmt.js';
@@ -54,6 +55,7 @@ function buildSidebar() {
         p.id === 'fleet' ? h('span', { class: 'nav-count', id: 'nav-fleet-count' }) : null);
       if (p.id === 'places') cover(a, 'shell.nav.geofences', 'web.shell.geofences-nav');
       if (p.id === 'settings-cars') cover(a, 'shell.nav.settings', 'web.shell.settings-nav');
+      a.hidden = !!(p.needs || p.admin); // (shown once the car and the session are known, see showAllowed())
       navLinks.set(p.id, a);
       return a;
     }));
@@ -414,6 +416,14 @@ export function initFrame() {
   });
 }
 
+/** The menu entries that depend on the account: the admins' own, and what it may do with the selected car. */
+function showAllowed() {
+  for (const [id, a] of els.navLinks || []) {
+    const p = pageInfo(id);
+    if (p?.needs || p?.admin) a.hidden = (p.admin && !isAdmin()) || !inMenu(p, shown.car?.id ?? null);
+  }
+}
+
 /** The router tells the frame what page is shown: { s (state), info, car, period, tz }. */
 export async function update({ s, info, car, period, tz = null }) {
   const page = info?.id || s.page;
@@ -434,11 +444,13 @@ export async function update({ s, info, car, period, tz = null }) {
   setPeriodShown(period, tz);
   shown = { car, tz: tz || (car ? car.time_zone : null), page };
   tickClock();
+  showAllowed();
+  if (s.page !== 'sign-in' && s.page !== 'setup') refreshAccess().then((changed) => { if (changed) showAllowed(); });
   if (car) showCarInSidebar(car);
   else if (s.page !== 'sign-in' && s.page !== 'setup') {
     const my = s;
     const c = await lastCarForSidebar();
     // a page without a car shows the last car's clock
-    if (state.current() === my) { showCarInSidebar(c); shown.car = c; if (c) { shown.tz = c.time_zone; tickClock(); } }
+    if (state.current() === my) { showCarInSidebar(c); shown.car = c; if (c) { shown.tz = c.time_zone; tickClock(); } showAllowed(); }
   }
 }

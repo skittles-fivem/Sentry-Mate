@@ -7,9 +7,9 @@ checks that against the document.
 
 from __future__ import annotations
 
-from . import (auth, battery, canlogs, car_control, car_picture, charges, drives, feeds, firmware, fleet, fullrebuild, imports, integrations, invoices, live,
+from . import (auth, battery, canlogs, car_commands, car_control, car_control_settings, car_picture, charges, drives, feeds, firmware, fleet, fullrebuild, imports, integrations, invoices, live,
                live_links, mqtt_broker,
-               moving, overview, places, reports, repair, series, software, stream_deck, system, tesla, teslafi, teslamate,
+               moving, overview, places, reports, repair, schedules, series, software, stream_deck, system, tesla, teslafi, teslamate,
                timeline, travel, wall_connector)
 
 
@@ -19,7 +19,8 @@ def SSE(req):  # noqa: N802 - a marker: the HTTP layer streams /api/v1/events it
 
 MODULES = [auth, fleet, car_picture, live, series, timeline, drives, charges, battery, reports, travel, software, firmware,
            places, integrations, tesla, teslafi, invoices, teslamate, overview, feeds, system, canlogs, fullrebuild, imports, repair,
-           moving, stream_deck, live_links, wall_connector, mqtt_broker, car_control]
+           moving, stream_deck, live_links, wall_connector, mqtt_broker, car_control, car_control_settings, car_commands,
+           schedules]
 
 
 def register_all(router):

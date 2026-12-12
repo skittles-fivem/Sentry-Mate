@@ -102,6 +102,11 @@ pub enum Event {
     /// streams that see `car` (every stream when none), only admins' when `admins_only`, only those of admins who see
     /// every car when `every_car` (the Supercharger invoices' fetching: of every car's sessions).
     Live { name: &'static str, car: Option<CarId>, admins_only: bool, every_car: bool, data: Arc<Value> },
+    /// A car command's state ([`crate::control::service`]): to the admins who see the car and to `account`, who sent
+    /// it.
+    Command { car: CarId, account: Option<AccountId>, data: Arc<Value> },
+    /// The state of the link to a car's Sentry USB: to every account with a control role on the car.
+    CarLink { car: CarId, data: Arc<Value> },
     /// The newest item of each connection's ring ([`model::feed`]): sent as `feed` `{ seqs }` only to admins who see
     /// every car (the rings are about any car; an admin of some cars has no connection feeds).
     Feed { newest: Arc<Vec<model::feed::Newest>> },
@@ -110,6 +115,10 @@ pub enum Event {
     /// their own view alone, at the looks' own pace, never the `job` event of every car's run (which goes out when any
     /// car's progress moves: their own change sent at once only while a car they may not see is busy).
     FullRebuildLook,
+    /// A car's schedules, its warm-up or a command about them changed ([`crate::control::sched`]): sent as `sched` to
+    /// who may see them. `news`: not only the commands of `changed` (id and account), which each account is told of
+    /// its own alone.
+    Sched { car: CarId, news: bool, data: Arc<Value>, changed: Arc<Vec<(String, String)>> },
     /// The two-step rules changed: every stream checks its session again (one that is now limited to setting up
     /// two-step sign-in, or not let in from where it is, ends).
     PolicyChanged,
@@ -537,6 +546,11 @@ impl St {
         Some(signed.cars)
     }
 
+    /// Whether the account has a control role on the car now.
+    fn control_role(&self, car: CarId) -> bool {
+        crate::control::service::has_role(&self.app, self.v.id(), car)
+    }
+
     /// The frames for one event (none when it isn't for this stream); `Err` ends the stream.
     async fn frames(&mut self, e: &Event) -> Result<Vec<Bytes>, ()> {
         let me = self.v.id();
@@ -618,10 +632,26 @@ impl St {
             {
                 vec![frame(name, self.next_id(), data)]
             }
+            // car control (docs/car-control.md, G.1): a command to the admins who see the car and to who sent it, as
+            // long as it has a control role on the car
+            Event::Command { car, account, data }
+                if self.access.allows(*car) && (self.admin || (*account == Some(me) && self.control_role(*car))) =>
+            {
+                vec![frame("command", self.next_id(), data)]
+            }
+            // and its Sentry USB's link to whoever has a control role on the car
+            Event::CarLink { car, data } if self.access.allows(*car) && self.control_role(*car) => {
+                vec![frame("carlink", self.next_id(), data)]
+            }
             Event::Feed { newest } if self.admin && matches!(self.access, CarAccess::All) => {
                 let seqs: serde_json::Map<String, Value> =
                     newest.iter().map(|n| (n.connection.clone(), Value::from(n.all))).collect();
                 vec![frame("feed", self.next_id(), &json!({ "seqs": seqs }))]
+            }
+            Event::Sched { car, news, data, changed } if self.access.allows(*car) => {
+                let who = (me, self.admin);
+                let shown = crate::control::sched::event_for(&self.app, who, *car, (*news, data), changed).await;
+                shown.map(|d| frame("sched", self.next_id(), &d)).into_iter().collect()
             }
             Event::Prefs { account } if *account == me => self.prefs_frame().await.into_iter().collect(),
             Event::DefaultsChanged => self.prefs_frame().await.into_iter().collect(),

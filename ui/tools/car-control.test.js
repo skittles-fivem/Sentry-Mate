@@ -1,0 +1,189 @@
+// Car control's pages in every built-in pack, in Chromium on the dev API server (--carlink-login: car c1 is paired):
+//   - before an admin paired a car or set car control up: no "Car commands" panel and no "Car control" button on Settings: Server and
+//     access; "Car control" is in the settings list for an admin, and for a watch-only account it is not, and the page
+//     itself says it is for admins;
+//   - "Car commands" offers no 2FA code to an account without two-step sign-in, and once that step is on anyway it is
+//     there to be turned off, with what it stops;
+//   - the line under a step follows its box, and a step an admin asks for on every car is ticked and locked;
+//   - the question that turns a car's control on names the switches on the Sentry USB, which pairing leaves off;
+//   - cancelling a pairing that would replace another leaves that one as it is.
+// Run: node --test ui/tools/car-control.test.js. Skipped when Playwright is not installed.
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('path');
+const { spawn } = require('child_process');
+
+const { BUILTIN_PACKS } = require('./builtin-packs');
+const UI_DIR = path.dirname(__dirname);
+const REPO_DIR = path.dirname(UI_DIR);
+const PASSWORD = 'sentry-mate-dev';
+let playwright = null;
+try { playwright = require('playwright'); } catch { /* not installed: skip */ }
+
+function devServer(pack, args = []) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('python3', [path.join(UI_DIR, 'devserver', 'serve.py'), '--pack', path.join(UI_DIR, 'packs', pack),
+      '--port', '0', '--freeze-clock', ...args], { cwd: REPO_DIR, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '', err = '';
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`no dev server in 60 s: ${err}`)); }, 60000);
+    child.stderr.on('data', (d) => { err = (err + d).slice(-5000); });
+    child.stdout.on('data', (d) => {
+      out += d;
+      const m = /listening on (http:\/\/\S+?)\/?\s/.exec(out);
+      if (m) {
+        clearTimeout(timer);
+        resolve({ origin: m[1], stop: () => new Promise((r) => { child.once('exit', r); child.kill('SIGTERM'); }) });
+      }
+    });
+    child.once('exit', (code) => { clearTimeout(timer); reject(new Error(`the dev server stopped (${code}): ${err}`)); });
+  });
+}
+
+async function open(page, server, id, query = '') {
+  await page.goto(`${server.origin}/settings/${id}${query}`);
+  await page.waitForFunction((x) => document.documentElement.dataset.ready === `settings-${x}`, id, { timeout: 30000 });
+}
+
+/** A change sent to the API as the page sends it, with the version read first. */
+const change = (page, at, body) => page.evaluate(async ([at, body]) => {
+  const url = `/api/v1/${at}`;
+  const { version } = await (await fetch(url)).json();
+  const r = await fetch(url, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Sentry-Mate': '1' }, body: JSON.stringify({ ...(version === undefined ? {} : { version }), ...body }) });
+  if (!r.ok) throw new Error(`${at}: ${r.status} ${await r.text()}`);
+}, [at, { ...body, confirm_password: PASSWORD }]);
+
+/** Everything said under the box named `name`. */
+const step = (page, name) => page.locator('.cc-step').filter({ has: page.locator(`input[name="${name}"]`) });
+
+for (const pack of BUILTIN_PACKS) {
+  test(`${pack}: car control's pages`, { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async (t) => {
+    const browser = await playwright.chromium.launch();
+    const fresh = await devServer(pack);
+    const server = await devServer(pack, ['--carlink-login']);
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const errors = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    try {
+      await t.test('nothing on Server and access before car control is set up', async () => {
+        await open(page, fresh, 'server');
+        assert.equal(await page.locator('#car-commands').count(), 0);
+        assert.equal(await page.getByRole('button', { name: /^Car control/ }).count(), 0);
+        assert.ok(await page.locator('a.nav-link[href$="/settings/car-control"]:not([hidden])').count() > 0, 'in the settings list');
+      });
+      await t.test('the question that turns a car on', async () => {
+        await open(page, server, 'car-control', '?car=c1');
+        await page.getByRole('button', { name: 'Turn on for this car' }).click();
+        const says = await page.locator('dialog[open]').innerText();
+        assert.match(says, /Accept commands from Sentry Mate/);
+        assert.match(says, /The car code is off for this car/);
+        await page.locator('dialog[open]').getByRole('button', { name: 'Cancel' }).click();
+      });
+      await t.test('a pairing cancelled leaves the one before', async () => {
+        await page.evaluate(async (confirm_password) => {
+          const r = await fetch('/api/v1/cars/c1/control/pairing', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Sentry-Mate': '1' }, body: JSON.stringify({ confirm_password }) });
+          if (!r.ok) throw new Error(await r.text());
+        }, PASSWORD);
+        await open(page, server, 'car-control', '?car=c1');
+        await page.getByRole('button', { name: 'Cancel the new pairing' }).click();
+        const dialog = page.locator('dialog[open]');
+        assert.match(await dialog.innerText(), /The pairing this car has stays as it is/);
+        await dialog.locator('input[name="password"]').fill(PASSWORD);
+        await dialog.getByRole('button', { name: 'Cancel the pairing' }).click();
+        await page.getByRole('button', { name: 'Cancel the new pairing' }).waitFor({ state: 'detached' });
+        const p = await page.evaluate(async () => (await fetch('/api/v1/cars/c1/control/pairing')).json());
+        assert.deepEqual([p.state, p.started], ['verified', null]);
+      });
+      await t.test('what is changed elsewhere shows without a reload, and what is ticked stays', async () => {
+        await change(page, 'settings/car-control', { enabled: true, cars: { c1: { enabled: true, groups: ['access'] } } });
+        await open(page, server, 'car-control', '?car=c1');
+        await page.locator('[name="min-password"]').click();
+        await page.locator('.cc-unsaved').waitFor();
+        await page.evaluate(async (confirm_password) => {
+          const r = await fetch('/api/v1/cars/c1/control/off', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Sentry-Mate': '1' }, body: JSON.stringify({ confirm_password }) });
+          if (!r.ok) throw new Error(await r.text());
+        }, PASSWORD);
+        await page.locator('.cc-one').getByRole('button', { name: 'Turn on for this car' }).waitFor({ timeout: 15000 });
+        assert.equal(await page.locator('.cc-unsaved').count(), 1);
+      });
+      await t.test("one's own steps", async () => {
+        await change(page, 'settings/car-control', { enabled: true, cars: { c1: { enabled: true, groups: ['access'] } } });
+        await open(page, server, 'server');
+        const password = step(page, 'cc-own-password');
+        assert.match(await password.innerText(), /Off: /);
+        assert.equal(await step(page, 'cc-own-code').count(), 0, 'no 2FA code without two-step sign-in');
+        // asked for by an admin on every car: ticked, and not to be taken off here
+        const cars = await page.evaluate(async () => (await (await fetch('/api/v1/settings/car-control')).json()).cars.map((c) => c.car));
+        await change(page, 'settings/car-control', { cars: Object.fromEntries(cars.map((c) => [c, { min: { password: true } }])) });
+        // (turned on with two-step sign-in on, which was turned off since)
+        await page.route('**/api/v1/account/car-control', async (route) => {
+          const headers = { ...route.request().headers() };
+          delete headers['if-none-match'];   // (a 304 has no body to change)
+          const r = await route.fetch({ headers });
+          const own = await r.json();
+          await route.fulfill({ response: r, json: { ...own, steps: { ...own.steps, code: true } } });
+        });
+        await open(page, server, 'server');
+        const box = password.locator('input');
+        assert.deepEqual([await box.isChecked(), await box.isDisabled()], [true, true]);
+        assert.match(await password.innerText(), /Required by an admin\./);
+        assert.doesNotMatch(await password.innerText(), /Off: /);
+        // the step that can't be met now: there to be turned off
+        const code = step(page, 'cc-own-code').locator('input');
+        assert.deepEqual([await code.isChecked(), await code.isDisabled()], [true, false]);
+        assert.match(await page.locator('#car-commands').innerText(), /refused until you set up two-step sign-in, or turn this off/);
+      });
+      await t.test('what an account may do: its dialog goes with the page while it is saved', async () => {
+        const dialog = page.locator('dialog[open]');
+        await page.goto(`${server.origin}/settings/car-control`);
+        await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-car-control');
+        await page.locator('a.nav-link[href$="/settings/server"]:visible').first().click();
+        await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-server');
+        let asked;
+        const came = new Promise((r) => { asked = r; });
+        await page.route('**/accounts/*/car-control', async (route) => {
+          if (route.request().method() === 'PUT') asked(); else await route.continue();   // (the PUT gets no answer)
+        });
+        const role = page.locator('.cc-dialog .cc-role select').first();
+        // (the first account with a role to choose: an admin's dialog has none)
+        for (const b of await page.getByRole('button', { name: /^Car control/ }).all()) {
+          await b.click();
+          await dialog.waitFor();
+          if (await role.count()) break;
+          await dialog.getByRole('button', { name: 'Close' }).first().click();
+          await dialog.waitFor({ state: 'detached' });
+        }
+        await role.selectOption(await role.inputValue() === 'viewer' ? 'none' : 'viewer');
+        await dialog.getByRole('button', { name: 'Save', exact: true }).click();
+        await dialog.locator('[name="password"]').fill(PASSWORD);
+        await dialog.last().getByRole('button', { name: 'Save', exact: true }).click();
+        await came;
+        await page.goBack();
+        await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-car-control');
+        await page.locator('.flash-note', { hasText: /you left the page .* may have been saved/ }).waitFor();
+        assert.equal(await dialog.count(), 0);
+        await page.unrouteAll({ behavior: 'ignoreErrors' });
+      });
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+      await fresh.stop();
+      await server.stop();
+    }
+    const watch = await devServer(pack, ['--carlink-login', '--role', 'watch']);
+    try {
+      await t.test('a watch-only account', async () => {
+        const p = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+        await open(p, watch, 'server');
+        assert.equal(await p.locator('a.nav-link[href$="/settings/car-control"]:not([hidden])').count(), 0);
+        assert.equal(await p.locator('#car-commands').count(), 0);
+        await open(p, watch, 'car-control');
+        assert.match(await p.locator('main').innerText(), /Only an admin can see and change car control/);
+      });
+    } finally {
+      await watch.stop();
+      await browser.close();
+    }
+  });
+}

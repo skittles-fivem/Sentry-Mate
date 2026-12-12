@@ -99,6 +99,8 @@ class App:
         self.events = EventHub(self)
         self.router = Router()
         resources.register_all(self.router)
+        resources.car_commands.start(self)
+        resources.schedules.start(self)
         self.packs = Packs(cfg.pack)
         self.web_root = os.path.realpath(os.path.join(cfg.pack, "web"))
         # Which build of the interface the server runs (X-Sentry-Mate-Build on every answer, as the real server).
@@ -262,6 +264,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 except ApiError as e:
                     return self.send_error_obj(e)
                 return self.send(200, json_bytes(out), "application/json; charset=utf-8", api=True)
+            if path == "/__dev/control":  # the dev server only: what the car and its Sentry USB do from now on
+                if method != "POST":
+                    return self.send(405, b"", None, {"Allow": "POST"}, api=True)
+                try:
+                    out = resources.car_commands.dev_scenario(self.app, self.read_body())
+                except ApiError as e:
+                    return self.send_error_obj(e)
+                return self.send(200, json_bytes(out), "application/json; charset=utf-8", api=True)
+            if path == "/__dev/schedules":  # the dev server only: the car or its Pi changes a schedule (README.md)
+                if method != "POST":
+                    return self.send(405, b"", None, {"Allow": "POST"}, api=True)
+                try:
+                    out = resources.schedules.dev(self.app, self.read_body())
+                except ApiError as e:
+                    return self.send_error_obj(e)
+                return self.send(200, json_bytes(out), "application/json; charset=utf-8", api=True)
             if path == "/__dev/advance-clock":  # the dev server only: the virtual clock moves forward (README.md)
                 if method != "POST":
                     return self.send(405, b"", None, {"Allow": "POST"}, api=True)
@@ -331,6 +349,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     resources.moving.refuses_changes(app.store, app.clock.now()):
                 raise ApiError(409, "moved", "This server's data moved to another server: it takes no changes. "
                                              "Reading still works. To use it again: Settings, Server, Undo the move.")
+            resources.car_control_settings.refuse_token(path, self.headers, parse_query(query_string))
             if m not in route.public and session is None:
                 raise not_signed_in()
             account = session["account"] if session else None

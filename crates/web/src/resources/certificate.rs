@@ -126,8 +126,8 @@ fn refuse_if_pinned(app: &AppState, told: bool) -> ApiResult<()> {
     }
     Err(ApiError::conflict(
         "paired_pis",
-        "Paired Pis pin this certificate. After renewing, enter the new pin on each Pi (Sentry Mate control > Broker): \
-         until then it can't connect.",
+        "Paired Pis pin this certificate. After renewing, enter the new pin on each Pi (Sentry Mate control > Pairing > \
+         Change broker password): until then it can't connect.",
     ))
 }
 

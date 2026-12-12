@@ -12,6 +12,9 @@
 //   words     extra words the finder matches ('drain', 'cost')
 //   car       'required' (the route has {car}), 'optional' (works with or without), or null
 //   period    the default period preset when the URL and the tab have none; null: the page has no period
+//   needs     'control' or 'schedules': in the menu only while the account has a control role on the selected car, or may
+//             see its schedules (core/control-access.js)
+//   admin     true: for admins only, so it is not in anyone else's menu (its module says so to who opens its address)
 //   parent    the list a detail page belongs to (breadcrumb)
 //   sections  what the page will hold (shown on pages not built yet)
 
@@ -34,6 +37,11 @@ export const PAGES = Object.freeze([
     purpose: 'What the car is doing now, why it is awake, and the last day at a glance.',
     words: 'now live battery range map tyres tires doors sentry awake charging status',
     sections: ['Header', 'Map', 'State', 'Why the car is awake', 'Status flags', 'Tyres', 'Battery and range', 'Charging now', 'Live tiles', 'Software', 'Data age and units', 'Window controls', 'Window summary', 'Battery chart', 'Charging chart', 'Activity strip'] },
+  { id: 'controls', title: 'Controls', group: 'cars', icon: 'lock', car: 'required', period: null, needs: 'control',
+    desc: 'Lock, climate, charging and more, sent to the car.',
+    purpose: 'Send a command to the car through the Sentry USB in it, and see what became of it.',
+    words: 'control command lock unlock sentry climate heat seat charge port trunk frunk windows horn honk flash wake remote',
+    sections: ['Link to the car', 'Commands', 'Recent commands', 'On the Sentry USB', 'How this is protected'] },
   { id: 'timeline', title: 'Timeline', group: 'cars', icon: 'timeline', car: 'required', period: '7d',
     desc: 'Drives, charges, parked time and gaps in one list.',
     purpose: 'Everything the car did, as one list and one strip: drives, charges, parked spells, gaps and updates.',
@@ -45,6 +53,11 @@ export const PAGES = Object.freeze([
     purpose: 'Put any signals of the car on one timeline: numbers as lines, named states as coloured bands. Drag to move, scroll or pinch to zoom.',
     words: 'signals can chart plot graph decoded bms state raw values zoom pan scroll compare',
     sections: ['Signal picker', 'Timeline', 'Buttons and presets', 'Cursor readout'] },
+  { id: 'schedules', title: 'Schedules', group: 'cars', icon: 'calendar', car: 'required', period: null, needs: 'schedules',
+    desc: 'Charging, preconditioning and battery heat by the clock.',
+    purpose: 'When the car charges, warms up and heats its battery by itself. Changes go through the Sentry USB in the car.',
+    words: 'schedule charge charging precondition departure battery heat warm warm-up winter timer plan alarm',
+    sections: ['Battery warm-up', 'Charging', 'Preconditioning', 'Battery heat', 'Scheduled charging and departure', 'Recent changes'] },
   { id: 'drives', title: 'Drives', group: 'driving', icon: 'route', car: 'required', period: '30d',
     desc: 'Find and compare drives; driving patterns.',
     purpose: 'Find and compare drives, and see driving patterns.',
@@ -134,6 +147,11 @@ export const PAGES = Object.freeze([
     purpose: 'Where maps and addresses come from, for everyone on this server.',
     words: 'map tiles satellite offline map file pmtiles online tile server credit attribution place names roads overlay styles address lookup geocoding nominatim rounding address language outside links release notes',
     sections: ['Map tiles', 'Place names and roads', 'Maps people can switch to', 'Offline map file', 'Address lookup', 'Address language', 'Outside links'] },
+  { id: 'settings-car-control', title: 'Settings: Car control', nav: 'Car control', group: 'setup', icon: 'lock', car: null, period: null, admin: true,
+    desc: 'Pair a car’s Sentry USB, and say which commands are on and who may send them.',
+    purpose: 'Which cars can be sent commands through their Sentry USB, which commands, who may send them, and what is asked first. Everything is off until you turn it on.',
+    words: 'control commands lock unlock climate remote start pair pairing sentry usb pi key fingerprint car code password who may permissions driver viewer',
+    sections: ['Every car', 'Cars', 'Pairing', 'What may be sent', 'Who can do what', 'How it is protected'] },
   { id: 'settings-server', title: 'Settings: Server and access', nav: 'Server and access', group: 'setup', icon: 'server', car: null, period: null,
     desc: 'Accounts, access, how the server is reached and its updates.',
     purpose: 'Who can sign in, what they may see, how the server is reached, and its updates.',
@@ -166,5 +184,5 @@ export const PAGES = Object.freeze([
 const BY_ID = new Map(PAGES.map((p) => [p.id, p]));
 /** The registry entry of a page id (or undefined). */
 export const pageInfo = (id) => BY_ID.get(id);
-/** The pages of a menu group, in order. */
-export const pagesIn = (group) => PAGES.filter((p) => p.group === group);
+/** The pages of a menu group, in order; with admin false, without the admins' own. */
+export const pagesIn = (group, { admin = true } = {}) => PAGES.filter((p) => p.group === group && (admin || !p.admin));

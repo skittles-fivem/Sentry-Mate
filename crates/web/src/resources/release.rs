@@ -298,7 +298,7 @@ pub fn notices(app: &AppState, account_zone: Option<&str>) -> Vec<Notice> {
             n.summary_in(app.release.now(), &viewer_offset(app, account_zone))
         ),
         since_ms: n.date_ms,
-        fix_link: Some("/help#about"),
+        fix_link: Some("/help#about".into()),
         detail: Some(json!({ "version": n.short, "commit": n.commit, "build": n.build, "changes": n.changes,
                              "notes_url": n.compare_url })),
     }]

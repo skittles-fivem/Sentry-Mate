@@ -1009,6 +1009,7 @@ fn feed_sink(app: &AppState) -> Arc<dyn Fn(Note) + Send + Sync> {
     let audited: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
     Arc::new(move |n: Note| {
         let Some(app) = weak.upgrade() else { return };
+        app.control.note(app.now(), &n);
         if let Some(link) = n.link.as_ref().filter(|_| matches!(n.kind, "publish_refused" | "subscribe_refused")) {
             let now = Instant::now();
             let mut last = audited.lock().unwrap_or_else(|p| p.into_inner());
@@ -1068,6 +1069,8 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
         let b = s.broker();
         b.set_clock(app.clock.clone());
         b.set_notes(feed_sink(&app));
+        // (before anybody is let in: nothing a car's Sentry USB sends is missed)
+        let from_pis = crate::control::service::begin(&app, &b);
         // (a login of a car this server no longer has the command key for is turned off before it could sign in; while
         // that can't be told, car control's logins are left out)
         s.hold_links(true);
@@ -1086,6 +1089,7 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
         }
         tokio::select! {
             () = topics::run(app.downgrade(), e.clone(), s.clone()) => {}
+            () = crate::control::service::run(app.downgrade(), from_pis) => {}
             () = moved_away(&mut moved) => {}
         }
         s.apply(None, false);

@@ -27,10 +27,17 @@ RELEASE_CHECK = ("off", "newer", "up_to_date", "error", "never", "checking")
 # --full-rebuild: the full rebuild the server starts with (resources/fullrebuild.py)
 FULL_REBUILD = ("none", "running", "failed", "offered", "planned", "paused", "switch-waiting", "switch-copying", "switch-stopped",
                 "switch-failed")
+# --schedules: what car c1's Schedules tab shows (resources/schedules.py)
+SCHEDULES = ("none", "ready", "empty", "older", "trouble", "offline", "no-ble", "asleep", "driving", "clock", "control-off",
+             "pi-off", "sharing-off", "waiting")
 HEALTH_TEST = ("none", "done", "ongoing")
 GPS_FIT = ("none", "disagree", "running", "done", "history")
 CAN_IMPORT = ("none", "running")
 ALLOCATOR = ("glibc", "other")
+# --control: what the paired Sentry USB of car c1 does (resources/car_commands.py SCENARIOS)
+CONTROL = ("ok", "asleep", "offline", "never-heard", "ble-down", "driving", "refused", "unknown", "silent", "restarted",
+           "timeout", "already", "unconfirmed", "steps", "pi-car-code", "off", "pi-off", "takeover", "takeover-off",
+           "bad-signature", "clock", "skew", "server-clock", "late", "unpaired", "needs-repair", "few", "viewer", "no-permission", "comfort-only")
 TESLAMATE_TROUBLE = ("none", "connection_refused", "auth_failed", "pin_mismatch", "quiet", "catchup_failed")
 
 
@@ -59,6 +66,8 @@ class Config:
     verbose: bool = False
     own_certificate: bool = False
     carlink_login: bool = False
+    control: str = "none"
+    schedules: str = "none"
     map_tiles: str = "online"
     release_check: str = "off"
     teslamate_trouble: str = "none"
@@ -72,6 +81,10 @@ class Config:
     live_now: str = "none"
     can_import: str = "none"
     allocator: str = "glibc"
+
+    def __post_init__(self):
+        # (either one needs its car paired with a Sentry USB)
+        self.carlink_login = self.carlink_login or self.control != "none" or self.schedules != "none"
 
 
 def parse_args(argv=None) -> Config:
@@ -124,6 +137,12 @@ def parse_args(argv=None) -> Config:
     ap.add_argument("--carlink-login", action="store_true",
                     help="the built-in MQTT broker is on from the start, with the login car control made for the first "
                          "car's paired Sentry USB (shown read-only on the broker's page) beside a CAN Bridge's")
+    ap.add_argument("--control", metavar="SCENARIO", choices=("none", *CONTROL), default="none",
+                    help="car control is set up for car c1, and its Sentry USB behaves as this says (README.md; the list "
+                         "with what each does: mockapi/resources/car_commands.py); implies --carlink-login")
+    ap.add_argument("--schedules", choices=SCHEDULES, default="none",
+                    help="car c1 is paired and its control is on (as --carlink-login), with the schedules of its car "
+                         "and its Pi in this state; the watch account may look at them")
     ap.add_argument("--map-tiles", choices=MAP_TILES, default="online",
                     help="map tiles at start: online (OpenStreetMap, the default here), none (a new server: offline with "
                          "no map file, every map shows its 'No map tiles yet' note) or offline (a made-up offline map file)")
@@ -201,7 +220,8 @@ def parse_args(argv=None) -> Config:
                   freeze_clock=a.freeze_clock, sse_interval_ms=max(200, a.sse_interval_ms),
                   rows_every_s=a.rows_every_s, rebuild_running=a.rebuild_running, health_list_max=a.health_list_max,
                   gps_fit=a.gps_fit, verbose=a.verbose,
-                  own_certificate=a.own_certificate, carlink_login=a.carlink_login, map_tiles=a.map_tiles,
+                  own_certificate=a.own_certificate, map_tiles=a.map_tiles,
+                  carlink_login=a.carlink_login, control=a.control, schedules=a.schedules,
                   release_check=a.release_check, teslamate_trouble=a.teslamate_trouble,
                   full_rebuild=a.full_rebuild, drives=a.drives, health_test=a.health_test,
                   now_scene=a.now_scene, pack_bricks=a.pack_bricks, provisional=a.provisional,

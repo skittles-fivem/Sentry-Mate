@@ -26,7 +26,8 @@ test('every page id builds a URL that parses back to the same page and ids', () 
     for (const k of ['car', 'drive', 'charge']) assert.equal(back[k], args[k] ?? null, `${href} ${k}`);
   }
   assert.ok(S.PAGE_IDS.includes('settings-integrations'));
-  assert.equal(S.PAGE_IDS.length, 27, '25 pages plus sign-in and set-up');
+  assert.ok(S.PAGE_IDS.includes('settings-car-control'));
+  assert.equal(S.PAGE_IDS.length, 30, '28 pages plus sign-in and set-up');
 });
 
 test('old addresses of moved sections lead to where they are now', () => {

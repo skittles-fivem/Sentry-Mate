@@ -1,0 +1,53 @@
+{
+  "about": [
+    "The fields the Controls and Schedules pages, the menu and the notices bar read of the server's answers and events (docs/ui-api.md, car control). Three tests hold it:",
+    "crates/web/tests/carlink_e2e.rs: the real server gives every one of them; ui/devserver/tests/test_control_fields.py: so does the dev server; ui/shared/tests/control-fields.test.js: the pages read nothing that is not here.",
+    "`a[].b`: b of each item of the list a. `a.*.b`: b of every value of a. `x?`: not in every answer (else it is there whenever what holds it is, if only as null). Each was seen at least once."
+  ],
+  "control": [
+    "role", "verbs[].verb", "verbs[].tier", "verbs[].group",
+    "steps.password", "steps.code", "steps.car_code", "steps.set_by_admin",
+    "reachability.control", "reachability.online", "reachability.status_age_ms", "reachability.ble", "reachability.rssi", "reachability.session",
+    "reachability.clock_synced", "reachability.clock_skew_ms", "reachability.server_clock_ok", "reachability.control_on", "reachability.takeover_ms",
+    "car_state.*.value", "car_state.*.source", "car_state.*.age_ms", "car_state.asleep?", "car_state.gear?", "car_state.amps_max?",
+    "pi.version", "pi.allow", "pi.clock_synced", "pi.car_code_required", "pi.relock_s", "pi.verbs",
+    "pending", "banners[].code", "banners[].at_ms", "banners[].address?", "banners[].ids?"
+  ],
+  "commands": ["items", "more"],
+  "command": [
+    "id", "verb", "args", "tier", "group", "status", "code", "msg", "sent_ms", "accepted_ms", "final_ms", "exec_deadline_ms", "took_ms", "before", "after",
+    "confirm.state", "confirm.source", "confirm.at_ms", "late", "late_status", "conflict", "sched.ver", "sched.item", "sched.read_back?", "in_pi_log", "actor.kind", "actor.name", "actor.hidden"
+  ],
+  "sent": ["id", "status", "verb", "tier", "exec_deadline_ms"],
+  "pi_log": [
+    "items[].segment", "items[].n", "items[].at_ms", "items[].kind", "items[].flags", "items[].id?", "items[].verb?", "items[].status?", "items[].code?",
+    "items[].dropped?", "items[].count?", "items[].what?", "items[].ids?", "items[].more?", "items[].version?", "items[].origin?",
+    "next.segment", "next.before_n", "gaps[].seg", "gaps[].kind", "gaps[].from_n", "gaps[].to_n"
+  ],
+  "schedules": [
+    "level", "shared", "ver", "tz", "recv_ms", "car_read.state", "car_read.ok_ms?", "car_read.as_of_ms", "car_read.unaddressable?", "car_read.truncated?",
+    "items[].id", "items[].type", "items[].ver", "items[].origin", "items[].at_ms", "items[].name?", "pi_invalid?", "updating",
+    "warmup.settings.on", "warmup.status_age_ms", "warmup.status.state", "warmup.status.how?", "warmup.status.test", "warmup.status.held?", "warmup.status.msg?",
+    "warmup.status.in_window", "warmup.status.plugged_in?", "warmup.status.pack_min_dc?", "warmup.status.pack_max_dc?", "warmup.status.age_ms?",
+    "pending[].id", "pending[].verb", "pending[].item", "pending[].status", "pending[].ver", "pending[].read_back", "pending[].outcome", "pending[].code", "pending[].msg", "pending[].args",
+    "pending[].at_ms", "pending[].deadline_ms", "pending[].you",
+    "verbs[].verb", "recent[].ver", "recent[].origin", "recent[].at_ms", "recent[].first", "recent[].added", "recent[].changed", "recent[].removed", "recent[].names", "recent[].you", "recent[].by?", "recent[].by?.name", "recent[].by?.hidden",
+    "pi.online", "pi.ble", "pi.control_on"
+  ],
+  "own": ["cars[].car", "cars[].sched", "cars[].paired"],
+  "notices": ["items[].code", "items[].level", "items[].message", "items[].since_ms", "items[].fix_link"],
+  "event command": [
+    "car", "id", "verb", "status", "code", "msg", "at_ms", "confirm.state", "confirm.source", "late", "late_status", "conflict", "sched.ver", "sched.item", "sched.read_back?"
+  ],
+  "event carlink": ["car", "online", "ble", "session", "clock_synced", "control_on", "car_code_required", "status_age_ms", "takeover_ms", "bad_signature_ms"],
+  "event sched": ["car", "ver", "shared", "warmup_status.state", "warmup_status.plugged_in?"],
+  "error bad_args": ["code", "message", "field", "why", "fields"],
+  "error not_allowed": ["code", "message", "reason"],
+  "error step_needed": ["code", "message", "needs"],
+  "error t2_locked": ["code", "message", "until_ms"],
+  "error rate_limited": ["code", "message", "retry_after_s"],
+  "error busy": ["code", "message", "verb?"],
+  "error not_in_park": ["code", "message", "gear"],
+  "error clock_skew": ["code", "message", "skew_ms"],
+  "error changed_on_pi": ["code", "message"]
+}

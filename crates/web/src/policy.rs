@@ -2,7 +2,8 @@
 //!
 //! The order: TLS only (`403 https_only`), a request rate per address (`429 throttled`), the CSRF header on every
 //! change (`X-Sentry-Mate: 1`, else `403 csrf`; sign-in and setup too), on a server whose data moved away every
-//! change but those of [`OPEN_WHEN_MOVED`] (`409 moved`), the session (`401 not_signed_in`), an
+//! change but those of [`OPEN_WHEN_MOVED`] (`409 moved`), on car control's routes no token in place of the session's
+//! cookie ([`session_only`], `401 session_only`), the session (`401 not_signed_in`), an
 //! account whose required two-step sign-in is not set up yet reaches only its own pages, the role (`403
 //! not_allowed`), and every car the request names: the `{car}` of the path, each car of `cars=`, and `car=`
 //! (`404 no_such_car`, the same for a car that doesn't exist and one the account may not see).
@@ -16,7 +17,8 @@
 //!   CAN Bridge keys, `settings/mqtt`, `network`, `system/*`, imports, logs, the two-step rule, `integrations/*`, car control's
 //!   pairing).
 //! - **Changing** is for admins, except [`WATCH_WRITES`] (saved trips, the places preview, the pack list's own
-//!   choice): a route nobody listed is admin-only, so a new route can't forget it.
+//!   choice, an account's own car-control steps) and [`CONTROL_WRITES`] (car commands, whose handler checks what the
+//!   account may do): a route nobody listed is admin-only, so a new route can't forget it.
 //!
 //! After the handler, a change that succeeded and that the handler did not record in the audit log itself is
 //! recorded as a plain `change` entry (who, from where, "Changed <route words>"): a safety net, every change route
@@ -70,11 +72,47 @@ pub const ADMIN_READS: &[&str] = &[
 ];
 
 /// Reads only an admin may make, of exactly these routes (not what is under them).
-pub const ADMIN_READS_EXACT: &[&str] = &["/settings/mqtt"];
+pub const ADMIN_READS_EXACT: &[&str] = &["/settings/mqtt", "/settings/car-control"];
 
 /// Changes a watch account may make (method, route pattern below `/api/v1`).
-pub const WATCH_WRITES: &[(&str, &str)] =
-    &[("POST", "/trips"), ("PATCH", "/trips/{trip}"), ("DELETE", "/trips/{trip}"), ("POST", "/places/preview")];
+pub const WATCH_WRITES: &[(&str, &str)] = &[
+    ("POST", "/trips"),
+    ("PATCH", "/trips/{trip}"),
+    ("DELETE", "/trips/{trip}"),
+    ("POST", "/places/preview"),
+    ("PUT", "/account/car-control"),
+];
+
+/// Car commands (method, route pattern below `/api/v1`): for every signed-in account as far as the guard goes; the
+/// handler asks [`crate::control::perm::may`].
+pub const CONTROL_WRITES: &[(&str, &str)] =
+    &[("POST", "/cars/{car}/commands"), ("POST", "/cars/{car}/schedules/commands")];
+
+/// Car control's routes (`p` below `/api/v1`): only a browser's session opens them. A request that brings a token, in
+/// `Authorization` or as `?token=`, is refused even with a good cookie beside it, so that no token made for reading
+/// ever comes near a command.
+pub fn session_only(p: &str) -> bool {
+    [
+        "/cars/{car}/commands",
+        "/cars/{car}/control",
+        "/cars/{car}/schedules",
+        "/car-control",
+        "/settings/car-control",
+        "/account/car-control",
+        "/accounts/{account}/car-control",
+    ]
+    .iter()
+    .any(|r| under(p, r))
+}
+
+/// Whether a request brings a token: an `Authorization` header, or `token` in its query (empty or not).
+fn brings_token(parts: &http::request::Parts) -> bool {
+    let named = |pair: &str| {
+        let name = pair.split('=').next().unwrap_or("");
+        percent_encoding::percent_decode_str(name).decode_utf8_lossy().eq_ignore_ascii_case("token")
+    };
+    parts.headers.contains_key(header::AUTHORIZATION) || parts.uri.query().unwrap_or("").split('&').any(named)
+}
 
 fn under(path: &str, rule: &str) -> bool {
     path == rule || path.strip_prefix(rule).is_some_and(|rest| rest.starts_with('/'))
@@ -111,7 +149,8 @@ pub fn access(method: &Method, pattern: &str) -> Access {
         }
         return Access::Signed;
     }
-    if WATCH_WRITES.iter().any(|(wm, wp)| *wm == m && *wp == p) { Access::Signed } else { Access::Admin }
+    let signed = WATCH_WRITES.iter().chain(CONTROL_WRITES).any(|(wm, wp)| *wm == m && *wp == p);
+    if signed { Access::Signed } else { Access::Admin }
 }
 
 /// The changes a server whose data moved away still takes (route patterns below `/api/v1`, and what is under them):
@@ -219,6 +258,14 @@ pub async fn guard(State(app): State<AppState>, req: Request, next: Next) -> Res
             "moved",
             "This server's data moved to another server: it takes no changes. Reading still works. To use it again: \
              Settings, Server, Undo the move.",
+        )
+        .into_response();
+    }
+    if session_only(pattern.strip_prefix("/api/v1").unwrap_or(&pattern)) && brings_token(&parts) {
+        return ApiError::new(
+            401,
+            "session_only",
+            "Car control takes no token: sign in to Sentry Mate in a browser and use it there.",
         )
         .into_response();
     }
@@ -459,6 +506,39 @@ mod tests {
         assert_eq!(access(&post, "/api/v1/integrations/stream-deck"), Admin);
         assert_eq!(access(&g, "/api/v1/cars/{car}/control/pairing"), Admin);
         assert_eq!(access(&Method::DELETE, "/api/v1/cars/{car}/control/pairing"), Admin);
+        // car control: the commands' own handler says who may; the settings, grants and switches are an admin's
+        for (m, p) in CONTROL_WRITES {
+            assert!(!WATCH_WRITES.contains(&(*m, *p)) && !token_route(p) && session_only(p), "{p}");
+            assert_eq!(access(&m.parse().unwrap(), &format!("/api/v1{p}")), Signed);
+        }
+        assert_eq!(access(&g, "/api/v1/settings/car-control"), Admin);
+        assert_eq!(access(&Method::PUT, "/api/v1/settings/car-control"), Admin);
+        assert_eq!(access(&g, "/api/v1/accounts/{account}/car-control"), Admin);
+        assert_eq!(access(&Method::PUT, "/api/v1/accounts/{account}/car-control"), Admin);
+        assert_eq!(access(&post, "/api/v1/car-control/off"), Admin);
+        assert_eq!(access(&post, "/api/v1/cars/{car}/control/off"), Admin);
+        assert_eq!(access(&g, "/api/v1/account/car-control"), Signed);
+        assert_eq!(access(&Method::PUT, "/api/v1/account/car-control"), Signed);
+    }
+
+    #[test]
+    fn car_control_takes_no_token() {
+        for p in ["/cars/{car}/control/pairing", "/cars/{car}/control", "/cars/{car}/schedules", "/car-control/off"] {
+            assert!(session_only(p) && !token_route(p), "{p}");
+        }
+        for p in ["/cars/{car}", "/cars/{car}/controls", "/accounts/{account}", "/settings/mqtt", "/deck/now"] {
+            assert!(!session_only(p), "{p}");
+        }
+        let brings = |uri: &str, auth: bool| {
+            let mut r = http::Request::builder().uri(uri);
+            if auth {
+                r = r.header(header::AUTHORIZATION, "Bearer x");
+            }
+            brings_token(&r.body(()).unwrap().into_parts().0)
+        };
+        assert!(brings("/x", true) && brings("/x?token=a", false) && brings("/x?a=1&token", false));
+        assert!(brings("/x?%74oken=a", false) && brings("/x?Token=", false));
+        assert!(!brings("/x", false) && !brings("/x?tokens=1&a=token", false));
     }
 
     #[test]

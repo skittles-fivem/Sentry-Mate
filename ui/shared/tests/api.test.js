@@ -84,6 +84,18 @@ test('a 401 tells the frame to show sign-in', async () => {
   assert.deepEqual(seen, ['me', 'me/preferences']);
 });
 
+test('car control refusing a request for its Authorization header ends no session', async () => {
+  let n = 0;
+  const api = createClient({ fetch: fakeFetch((url) => (url.includes('car-control') ? json(401, { error: { code: 'session_only', message: 'No token.' } }) : json(200, { n: ++n }))) });
+  const seen = [];
+  api.on('unauthorized', (d) => seen.push(d.path));
+  await api.get('about', null, { maxAgeMs: 60000 });
+  await assert.rejects(api.get('account/car-control'), (e) => e.status === 401 && e.code === 'session_only');
+  assert.deepEqual(await api.get('about', null, { maxAgeMs: 60000 }), { n: 1 }, 'what was kept is still there');
+  await assert.rejects(api.put('account/car-control', {}), (e) => e.code === 'session_only');
+  assert.deepEqual(seen, []);
+});
+
 test('a 401 forgets the sign-in note and the pack numbering kept under each car id, nothing else', async () => {
   const store = { 'sentrymate.signed-in': '1', 'sentrymate.pack-orient.c1': 'x', 'sentrymate.pack-orient.c2': 'x', 'sentrymate.theme': 'dark' };
   const real = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');

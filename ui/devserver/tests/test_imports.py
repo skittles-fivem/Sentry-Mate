@@ -485,11 +485,11 @@ class ImportHolds(ServerCase):
         c.error("POST", "/api/v1/import-holds", 400, "bad_input", body={"holds": [ids[0], ids[0]], "match": "c2"})
         c.error("POST", "/api/v1/import-holds", 422, "invalid", body={"holds": ids, "match": "c99"})
         self.assertEqual({h["status"] for h in c.get("/api/v1/import-holds")["items"] if h["hold"] in ids}, {"waiting"})
-        before = len(c.get("/api/v1/audit?limit=200")["items"])
+        before = len(c.get("/api/v1/audit?limit=500")["items"])
         out = c.json("POST", "/api/v1/import-holds", {"holds": ids, "match": "c2"})
         self.assertEqual((out["count"], out["move"]["rows"], out["move"]["to_name"]), (40, 844, "Maple"))
         self.assertEqual({h["status"] for h in out["holds"]}, {"assigned"})
-        log = c.get("/api/v1/audit?limit=200")["items"]
+        log = c.get("/api/v1/audit?limit=500")["items"]
         self.assertEqual(len(log), before + 1, "one audit entry for the whole group")
         self.assertEqual(log[0]["action"], "import-rows-moved")
         self.assertIn("844 rows", log[0]["summary"])
@@ -513,18 +513,18 @@ class ImportHolds(ServerCase):
         bare = [h["hold"] for h in strays if not h["suggest"]]
         self.assertEqual((len(fit), len(bare)), (27, 3))
         self.assertEqual({h["suggest"]["car"] for h in strays if h["suggest"]}, {"c2"})
-        before = len(c.get("/api/v1/audit?limit=200")["items"])
+        before = len(c.get("/api/v1/audit?limit=500")["items"])
         # one that fits no car stops the whole request: 409, nothing given, nothing logged
         c.error("POST", "/api/v1/import-holds", 409, "not_suggested", body={"holds": fit + bare[:1], "match": "c2", "suggested": True})
         c.error("POST", "/api/v1/import-holds", 409, "not_suggested", body={"holds": fit[:1], "match": "c1", "suggested": True})
         c.error("POST", "/api/v1/import-holds", 422, "invalid", body={"holds": fit[:1], "match": "new", "suggested": True})
         c.error("POST", "/api/v1/import-holds", 400, "bad_input", body={"holds": fit[:1], "match": "c2", "suggested": "yes"})
         self.assertEqual({h["status"] for h in c.get("/api/v1/import-holds")["items"] if h["hold"] in fit + bare}, {"waiting"})
-        self.assertEqual(len(c.get("/api/v1/audit?limit=200")["items"]), before)
+        self.assertEqual(len(c.get("/api/v1/audit?limit=500")["items"]), before)
         # the ones that fit go in one request and one entry
         out = c.json("POST", "/api/v1/import-holds", {"holds": fit, "match": "c2", "suggested": True})
         self.assertEqual((out["count"], out["move"]["to_name"]), (27, "Maple"))
-        log = c.get("/api/v1/audit?limit=200")["items"]
+        log = c.get("/api/v1/audit?limit=500")["items"]
         self.assertEqual((len(log), log[0]["action"]), (before + 1, "import-rows-moved"))
         self.assertIn("27 lots", log[0]["summary"])
 

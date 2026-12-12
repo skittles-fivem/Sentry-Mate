@@ -1420,6 +1420,60 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
 .form-row--check { gap: round(0.25rem, var(--e)); }
 .check { display: inline-flex; align-items: center; gap: round(0.5rem, var(--e)); color: var(--text); cursor: pointer; }
 .check input { width: round(1rem, var(--e)); height: round(1rem, var(--e)); margin: 0; accent-color: var(--live); }
+/* values to copy into another app (core/copy.js): a label, the value, Copy; on a phone the label on a line of its own */
+.mb-paste { display: grid; gap: round(0.5rem, var(--e)); }
+.mb-paste-row { display: grid; grid-template-columns: minmax(round(9rem, var(--e)), max-content) minmax(0, 1fr) auto; align-items: center; gap: round(0.5rem, var(--e)); }
+.mb-paste-row > code { justify-self: start; font-family: var(--font-mono); font-size: max(0.8125rem, var(--fs-floor)); padding: 0 round(0.25rem, var(--e)); border-radius: round(0.25rem, var(--e)); background: var(--glass-2); overflow-wrap: anywhere; }
+.mb-paste-hint { grid-column: 2 / -1; font-size: max(0.78125rem, var(--fs-floor)); }
+@container page (max-width: 36rem) {
+  .mb-paste-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .mb-paste-label, .mb-paste-hint { grid-column: 1 / -1; }
+}
+/* car control: what its pages and the dialog of one account's access share (pages/car-control-access.js) */
+.cc-access, .cc-car-form, .cc-grant, .cc-part { display: flex; flex-direction: column; gap: round(0.75rem, var(--e)); min-width: 0; }
+.cc-intro { margin-bottom: round(1rem, var(--e)); }
+.cc-grant { gap: round(1.25rem, var(--e)); }
+.cc-grant:empty { display: none; }
+.cc-part { gap: round(0.625rem, var(--e)); padding-top: round(1rem, var(--e)); border-top: 1px solid var(--line); }
+.cc-part > .select, .cc-role > .select { width: 100%; max-width: round(28rem, var(--e)); }
+.cc-part > .form-row { max-width: round(28rem, var(--e)); }
+.cc-part-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: round(0.5rem, var(--e)); }
+.cc-part h4, .cc-car-name { color: var(--text); font-size: 0.9375rem; font-weight: 600; }
+.cc-role { display: flex; flex-direction: column; gap: round(0.375rem, var(--e)); }
+.cc-car { border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-sunken); }
+.cc-car > summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: round(0.25rem, var(--e)) round(0.625rem, var(--e)); padding: round(0.75rem, var(--e)) round(0.875rem, var(--e)); cursor: pointer; }
+.cc-car > summary b { color: var(--text); font-weight: 600; }
+.cc-car > .cc-car-form { padding: 0 round(0.875rem, var(--e)) round(0.875rem, var(--e)); }
+.cc-said { min-width: 0; overflow-wrap: anywhere; }
+.cc-groups { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(round(16rem, var(--e)), 100%), 1fr)); gap: round(1rem, var(--e)) round(1.5rem, var(--e)); align-items: start; }
+.cc-group, .cc-step { display: flex; flex-direction: column; align-items: flex-start; gap: round(0.25rem, var(--e)); min-width: 0; }
+.cc-group .check, .cc-step .check { color: var(--text); font-weight: 500; }
+/* the words under a box start where its label does */
+.cc-group > :is(.note, .cc-more), .cc-step > :is(.note, div) { margin-left: round(1.5rem, var(--e)); }
+.cc-step .note + .note { margin-top: round(0.25rem, var(--e)); }
+.cc-step .note.warn { color: var(--warm-ink); }
+.cc-more > summary { width: fit-content; cursor: pointer; color: var(--text-2); font-size: max(0.78125rem, var(--fs-floor)); }
+.cc-more > summary:hover { color: var(--text); }
+.cc-more[open] > summary { margin-bottom: round(0.5rem, var(--e)); }
+.cc-more > .note { margin-bottom: round(0.75rem, var(--e)); }
+.cc-more h5 { margin: round(0.75rem, var(--e)) 0 round(0.25rem, var(--e)); color: var(--text-2); font-size: max(0.8125rem, var(--fs-floor)); font-weight: 600; }
+.cc-verbs { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
+.cc-verb { display: flex; align-items: center; justify-content: space-between; gap: round(0.625rem, var(--e)); padding: round(0.25rem, var(--e)) 0; color: var(--text); }
+.cc-verb + .cc-verb { border-top: 1px solid var(--line); }
+.cc-verb-pick { flex: none; width: round(9.5rem, var(--e)); }
+.cc-verbs--ticks { gap: round(0.375rem, var(--e)); }
+.cc-verbs--ticks > li { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.375rem, var(--e)); }
+.cc-verbs--ticks .check { font-weight: 400; }
+.cc-verbs--ticks .check:has(input:disabled) { color: var(--text-3); cursor: default; }
+.cc-plain { display: flex; flex-direction: column; gap: round(0.375rem, var(--e)); margin: 0; padding-left: round(1.125rem, var(--e)); list-style: disc; overflow-wrap: anywhere; }
+.cc-line { display: flex; align-items: center; gap: round(0.375rem, var(--e)); }
+.cc-line > .ico { flex: none; }
+.cc-acts { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.5rem, var(--e)); }
+.cc-print { display: block; color: var(--text); font-size: 1rem; line-height: 1.6; }
+.cc-print > span { white-space: nowrap; }
+.cc-compare { display: flex; flex-direction: column; gap: round(0.25rem, var(--e)); min-height: round(3.5rem, var(--e)); }
+.cc-key { overflow-wrap: anywhere; }
+:root[data-phone] .cc-verb-pick { width: round(8.5rem, var(--e)); }
 .input--area { height: auto; min-height: round(5rem, var(--e)); padding: round(0.5rem, var(--e)) round(0.75rem, var(--e)); resize: vertical; }
 .auth-note .ico { vertical-align: round(-0.125rem, var(--e)); }
 .auth-brand .brand-name { font-size: 1.125rem; }

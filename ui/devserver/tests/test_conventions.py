@@ -316,7 +316,8 @@ class Audit(ServerCase):
         top = self.c.get("/api/v1/audit?limit=1")["items"][0]
         self.assertEqual((top["target"], top["car"]), (f"drive:c1:{d['id']}", "c1"))
         self.c.json("DELETE", f"/api/v1/cars/c1/drives/{d['id']}/purpose")
-        settings_rows = [e for e in self.c.get("/api/v1/audit?limit=500")["items"] if (e["target"] or "").startswith("account:")]
+        settings_rows = [e for e in self.c.get("/api/v1/audit?limit=500")["items"] if (e["target"] or "").startswith("account:")
+                         and not e["action"].startswith("car-control-")]  # (these name the car they are about)
         self.assertTrue(settings_rows and all(e["car"] is None for e in settings_rows))
 
     def test_certificate_names_follow_the_running_certificate(self):

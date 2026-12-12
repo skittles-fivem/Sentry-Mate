@@ -605,7 +605,7 @@ pub fn notices(app: &AppState) -> Vec<Notice> {
                     of_words(app, r)
                 ),
                 since_ms: Some(r.started_ms),
-                fix_link: Some(LINK),
+                fix_link: Some(LINK.into()),
                 detail: Some(json!({ "causes": causes_json(&r.causes) })),
             }];
         }
@@ -619,7 +619,7 @@ pub fn notices(app: &AppState) -> Vec<Notice> {
                     of_words(app, r)
                 ),
                 since_ms: Some(r.started_ms),
-                fix_link: Some(LINK),
+                fix_link: Some(LINK.into()),
                 detail: Some(json!({ "causes": causes_json(&r.causes) })),
             }];
         }
@@ -640,7 +640,7 @@ pub fn notices(app: &AppState) -> Vec<Notice> {
                 .trim_end()
                 .to_string(),
                 since_ms: r.finished_ms,
-                fix_link: Some(LINK),
+                fix_link: Some(LINK.into()),
                 detail: None,
             }];
             // (a car an earlier run left so is told of too, whatever this one says of its own)
@@ -688,7 +688,7 @@ fn offered(app: &AppState, e: &Engine, stale: Vec<CarId>) -> Option<Notice> {
         level: "warning",
         message: said.join(" "),
         since_ms: None,
-        fix_link: Some(LINK),
+        fix_link: Some(LINK.into()),
         detail: Some(json!({
             "cars": stale.iter().map(|c| ids::car(*c)).collect::<Vec<_>>(),
             "causes": causes_json(&causes),

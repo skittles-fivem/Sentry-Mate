@@ -4,6 +4,9 @@ connection test and the list of outside connections."""
 
 from __future__ import annotations
 
+import json
+import os
+
 from .helpers import ServerCase
 
 
@@ -565,6 +568,145 @@ class CarControlPairing(ServerCase):
         self.assertEqual(self.c.get(self.P)["state"], "unpaired")
         links = [l for l in self.c.get("/api/v1/integrations/mqtt-broker")["logins"] if l["kind"] == "carlink"]
         self.assertEqual([l["car"] for l in links], ["c1"])
+
+
+class CarControlSettings(ServerCase):
+    """Car control's switches, grants and steps: off until turned on, the code only for what allows more, never a token,
+    the admin's cars alone, and the verbs of the server's own registry."""
+
+    S, PW = "/api/v1/settings/car-control", {"confirm_password": "sentry-mate-dev"}
+    OWN, OF = "/api/v1/account/car-control", "/api/v1/accounts/a2/car-control"
+    server_args = {"carlink_login": True}
+
+    def put(self, path, body, client=None, **kw):
+        c = client or self.c
+        return c.json("PUT", path, dict(self.PW, version=c.get(path)["version"], **body), **kw)
+
+    def refused(self, path, body, status, code):
+        return self.c.error("PUT", path, status, code, body=dict(self.PW, version=self.c.get(path)["version"], **body))
+
+    def car(self, car="c1"):
+        return next(x for x in self.c.get(self.S)["cars"] if x["car"] == car)
+
+    def test_the_verbs_are_the_servers(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), *[".."] * 3, "crates", "carlink", "vectors",
+                            "registry.json")
+        with open(path, encoding="utf-8") as f:
+            rows = [(c["in"]["verb"], c["out"]) for c in json.load(f)["cases"] if c["op"] == "verb"]
+        want = {(v, o["group"], o["tier"], o["admin_only_verb"]) for v, o in rows
+                if not o["internal"] and o["group"] not in ("basic", "system")}
+        have = {(v["verb"], g["group"], v["tier"], v["admin_only"]) for g in self.c.get(self.S)["groups"]
+                for v in g["verbs"]}
+        self.assertEqual(have, want)
+
+    def test_the_pages(self):
+        """What the pages show and send, as they send it (pages/settings-car-control.js, car-control-access.js)."""
+        status, _, body = self.c.request("GET", "/settings/car-control?car=c1")
+        self.assertEqual(status, 200)
+        self.assertIn(b"<html", body)
+        for f in ("pages/settings-car-control.js", "pages/settings-car-control.css", "pages/car-control-pairing.js",
+                  "pages/car-control-access.js", "core/copy.js", "shared/carcontrol.js"):
+            self.assertEqual(self.c.request("GET", "/" + f)[0], 200, f)
+        # a watch-only account: nothing of the settings, and no car commands until a grant says driver
+        w = self.server.client()
+        w.cookie = "sentry-mate=out"
+        w.json("POST", "/api/v1/session", {"name": "watch", "password": "sentry-mate-dev"})
+        w.error("GET", self.S, 403, "not_allowed")
+        self.put(self.OF, {"cars": {"c1": {"role": "none"}}})
+        self.assertFalse([x for x in w.get(self.OWN)["cars"] if x["role"] == "driver"])
+        grant = {"role": "driver", "groups": ["alerts", "charging", "comfort"], "allow": ["lock", "sentry-on"], "deny": [],
+                 "sched": "none", "t2": False, "cc_slot": None, "min": {"password": False, "code": False},
+                 "expires_ms": None}
+        self.put(self.OF, {"cars": {"c1": grant}})
+        self.assertEqual([x["role"] for x in w.get(self.OWN)["cars"]], ["driver"])
+        # the same grant read back, as the dialog compares it
+        g = self.c.get(self.OF)["cars"][0]["grant"]
+        self.assertEqual({k: g[k] for k in grant}, grant)
+        self.put(self.OF, {"cars": {"c1": {"role": "viewer", "groups": [], "allow": [], "deny": [], "sched": "view",
+                                           "t2": False, "cc_slot": None, "min": grant["min"], "expires_ms": None}}})
+        self.assertEqual([x["role"] for x in w.get(self.OWN)["cars"]], ["viewer"])
+        # one's own slot, and only one's own
+        self.put("/api/v1/accounts/a1/car-control", {"admin_cc": {"c1": "cc-1a2b3c4d"}})
+        self.put("/api/v1/accounts/a1/car-control", {"admin_cc": {"c1": None}})
+        self.put(self.OF, {"cars": {"c1": {"role": "none"}}})
+
+    def test_settings_grants_and_steps(self):
+        st = self.server.app.store
+        v = self.c.get(self.S)
+        self.assertEqual((v["enabled"], self.car()["enabled"], self.car()["pairing"]), (False, False, "verified"))
+        self.assertEqual(self.c.json("POST", "/api/v1/car-control/off", self.PW), {"enabled": False})
+        self.refused(self.S, {"cars": {"c2": {"enabled": True}}}, 409, "not_paired")
+        self.refused(self.S, {"cars": {"c1": {"groups": ["basic"]}}}, 400, "bad_input")
+        self.refused(self.S, {"cars": {"c99": {}}}, 404, "no_such_car")
+        self.put(self.S, {"enabled": True, "cars": {"c1": {"enabled": True, "groups": ["comfort", "access"]}}})
+        self.c.error("PUT", self.S, 409, "stale_version", body=dict(self.PW, version=1))
+        # a token, even with a session beside it
+        self.c.error("GET", self.S, 401, "session_only", headers={"Authorization": "Bearer x"})
+        self.c.error("POST", "/api/v1/cars/c1/control/off?token=x", 401, "session_only", body=self.PW)
+        # a grant, whole
+        for bad, field in (({"role": "driver", "allow": ["remote-start"]}, "allow"),
+                           ({"role": "driver", "groups": ["schedules"]}, "groups"),
+                           ({"role": "viewer", "sched": "edit"}, "sched"), ({}, "role")):
+            e, _ = self.refused(self.OF, {"cars": {"c1": bad}}, 400, "bad_input")
+            self.assertIn(f"cars.c1.{field}", e["fields"])
+        self.refused("/api/v1/accounts/a1/car-control", {"cars": {"c1": {"role": "driver"}}}, 403, "not_allowed")
+        r = self.put(self.OF, {"cars": {"c1": {"role": "driver", "groups": ["comfort"], "min": {"password": True}}}})
+        self.assertEqual((r["cars"][0]["role"], r["cars"][0]["steps"]["password"]), ("driver", True))
+        self.assertEqual([w["role"] for w in self.car()["who"] if w["account"] == "a2"], ["driver"])
+        # less is the password alone, more a code too
+        st.accounts["a1"]["two_step"] = True
+        try:
+            self.put(self.S, {"cars": {"c1": {"min": {"code": True}}}})
+            self.refused(self.S, {"cars": {"c1": {"min": {"code": False}}}}, 401, "wrong_code")
+            self.put(self.S, {"cars": {"c1": {"min": {"code": False}}}, "code": "000000"})
+            self.c.json("PUT", self.OWN, dict(self.PW, steps={"code": True}))
+            self.c.error("PUT", self.OWN, 401, "wrong_code", body=dict(self.PW, steps={"code": False}))
+            self.c.json("POST", "/api/v1/cars/c1/control/off", self.PW)
+            self.refused(self.S, {"cars": {"c1": {"enabled": True}}}, 401, "wrong_code")
+        finally:
+            st.accounts["a1"]["two_step"] = False
+        self.put(self.S, {"cars": {"c1": {"enabled": True}}})
+        # what it had on a car goes with the car, at once
+        slot = {"role": "driver", "groups": ["comfort"], "cc_slot": "cc-1a2b3c4d"}
+        self.put(self.OF, {"cars": {"c1": slot}})
+        self.put("/api/v1/accounts/a1/car-control", {"admin_cc": {"c1": "cc-5e6f7a8b"}})
+        a2 = self.c.get("/api/v1/accounts/a2")
+        old = a2["cars"]
+        for cars in (["c2"], old):
+            a2 = self.c.json("PATCH", "/api/v1/accounts/a2", dict(self.PW, version=a2["version"], cars=cars))
+        self.assertEqual([(r["role"], r["grant"]) for r in self.c.get(self.OF)["cars"] if r["car"] == "c1"], [(None, None)])
+        # an admin of this car alone is told that there are others, not who gave a grant; pairing again ends the slots
+        if old != "all":
+            self.put(self.OF, {"cars": {"c1": slot}})
+            local = self.limited_admin("local", cars=tuple(old))
+            row = next(x for x in local.get(self.S)["cars"] if x["car"] == "c1")
+            self.assertTrue(row["others"])
+            self.assertEqual([w["grant"]["by"] for w in row["who"] if w["account"] == "a2"], [None])
+            self.assertFalse(self.car()["others"])
+            i = next(a["id"] for a in self.c.get("/api/v1/accounts")["items"] if a["name"] == "local")
+            self.c.json("DELETE", f"/api/v1/accounts/{i}", self.PW)
+        url = "/api/v1/cars/c1/control/pairing"
+        self.c.json("POST", url, self.PW, expect=201)
+        self.c.json("DELETE", url, dict(self.PW, started=True))
+        self.c.error("DELETE", url, 409, "pairing_not_started", body=dict(self.PW, started=True))
+        v = self.c.json("POST", url, self.PW, expect=201)
+        key = v["pi"]["key"]
+        self.c.json("PUT", url, dict(self.PW, pi_key=key, fingerprint=v["pi"]["fingerprint"], fingerprint_matches=True,
+                                     login=v["started"]["login"]["username"]))
+        self.assertEqual((self.car()["enabled"], st.car_control["cars"]["c1"]["admin_cc"]), (True, {}))
+        self.assertEqual([g["cc_slot"] for g in st.car_control["cars"]["c1"]["grants"].values() if g["cc_slot"]], [])
+        # an admin of another car does not see this one; given it, the others are told
+        other = self.limited_admin("fleet", cars=("c2",))
+        self.assertEqual([x["car"] for x in other.get(self.S)["cars"]], ["c2"])
+        other.error("POST", "/api/v1/cars/c1/control/off", 404, "no_such_car", body=self.PW)
+        a = next(a for a in self.c.get("/api/v1/accounts")["items"] if a["name"] == "fleet")
+        self.c.json("PATCH", f"/api/v1/accounts/{a['id']}", dict(self.PW, version=a["version"], cars=["c1", "c2"]))
+        told = [n for n in self.c.get("/api/v1/notices")["items"] if n["code"] == "car_control_admin_gained"]
+        self.assertEqual([n["detail"] for n in told], [{"car": "c1", "account": a["id"]}])
+        # unpaired and paired again: off
+        self.c.json("DELETE", f"/api/v1/accounts/{a['id']}", self.PW)
+        self.c.json("POST", "/api/v1/car-control/off", self.PW)
+        self.assertFalse(self.c.get(self.S)["enabled"])
 
 
 class BuiltInBroker(ServerCase):

@@ -1,7 +1,7 @@
 //! Keys and the hashes of B.1 / B.1a: `smk1:`/`spk1:` key text, `kid`, the fingerprint, `vin_h`, `actor` and
 //! `idem`.
 
-use ed25519_dalek::VerifyingKey;
+pub use ed25519_dalek::VerifyingKey;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 

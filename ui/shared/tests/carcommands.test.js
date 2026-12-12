@@ -1,0 +1,458 @@
+// The Controls tab's rules and words (shared/carcommands.js; docs/car-control.md, H).
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import * as cc from '../carcommands.js';
+
+const T = 1_790_000_000_000;
+const VERBS = [['wake', 0, 'basic'], ['lock', 0, 'security'], ['sentry-off', 2, 'security'], ['unlock', 2, 'access'], ['climate-on', 0, 'comfort'], ['climate-keeper', 1, 'comfort'], ['sunroof', 2, 'access'], ['tonneau', 2, 'access'],
+  ['cabin-overheat', 0, 'comfort'], ['door-open', 2, 'access'], ['set-charge-limit', 0, 'charging']].map(([verb, tier, group]) => ({ verb, tier, group }));
+const answer = (over = {}) => ({
+  role: 'admin', verbs: VERBS, steps: { password: false, code: false, car_code: false, set_by_admin: [] },
+  reachability: { control: 'on', online: true, status_age_ms: 12_000, ble: 'connected', rssi: -58, clock_synced: true, clock_skew_ms: 100, control_on: true, ...over.reach },
+  car_state: { gear: { value: 'P', source: 'pi', age_ms: 42_000 }, asleep: { value: false, source: 'pi', age_ms: 60_000 }, locked: { value: true, source: 'pi', age_ms: 9000 }, ...over.state },
+  pi: { version: '1', allow: [], relock_s: 45 }, pending: [], banners: over.banners || [], ...over.top,
+});
+const read = (over) => cc.readControl(answer(over), T);
+const codes = (over, opt) => { const c = read(over); return cc.banners(c, c.state, T, opt).map((b) => b.code); };
+
+test('every state has its banner, and turns off what it should', () => {
+  assert.deepEqual(codes({}), []);
+  for (const [over, code, blocks] of [
+    [{ reach: { control: 'unpaired', status_age_ms: null } }, 'unpaired', 'all'], [{ reach: { control: 'needs_repair' } }, 'needs_repair', 'all'],
+    [{ reach: { control: 'car_off' } }, 'control_off', 'all'], [{ reach: { control: 'off' } }, 'control_off', 'all'], [{ reach: { control: 'takeover' } }, 'control_off', 'all'],
+    [{ reach: { control_on: false } }, 'pi_control_off', 'all'], [{ reach: { status_age_ms: 75_001 } }, 'pi_offline', 'all'], [{ reach: { status_age_ms: null } }, 'pi_offline', 'all'],
+    [{ reach: { ble: 'error' } }, 'ble_down', 'not-wake'], [{ state: { gear: { value: 'D', source: 'can', age_ms: 2000 } } }, 'not_in_park', 'not-wake'],
+    [{ reach: { clock_synced: false } }, 'clock', 'all'], [{ reach: { clock_skew_ms: -12_000 }, banners: [{ code: 'clock', at_ms: T }] }, 'clock', 'all'], [{ banners: [{ code: 'not_in_park', at_ms: T }], state: { gear: { value: 'P', source: 'pi', age_ms: 9e6 } } }, 'not_in_park', 'not-wake'], [{ reach: { server_clock_ok: false } }, 'server_clock', 'all'],
+    [{ reach: { takeover_ms: T - 3_600_000 } }, 'takeover', null], [{ banners: [{ code: 'bad_signature' }] }, 'bad_signature', 'all'],
+  ]) {
+    const c = read(over), list = cc.banners(c, c.state, T);
+    assert.deepEqual(list.map((b) => [b.code, b.blocks]), [[code, blocks]], code);
+    assert.equal(!!cc.blockedBy(list, 'lock'), blocks != null);
+    assert.equal(!!cc.blockedBy(list, 'wake'), blocks === 'all');
+  }
+  assert.deepEqual(codes({ reach: { takeover_ms: T - 86_400_001 } }), [], 'a day later it is over');
+  assert.deepEqual(codes({ reach: { clock_skew_ms: 12_000 } }), [], 'one late status says nothing: the server calls it off after two');
+  assert.deepEqual(codes({ banners: [{ code: 'not_in_park', at_ms: T }], state: { gear: { value: 'P', source: 'can', age_ms: 1000 } } }), [], 'a live gear is newer');
+  assert.deepEqual(codes({ reach: { ble: 'error' }, state: { gear: { value: 'R', source: 'pi', age_ms: 3000 } } }), ['ble_down', 'not_in_park']);
+});
+
+test('an address is for admins, and only an admin can acknowledge', () => {
+  const c = read({ banners: [{ code: 'takeover', at_ms: T - 1000, address: '192.0.2.44' }, { code: 'bad_signature' }] });
+  const text = (admin) => cc.banners(c, c.state, T, { admin, formatTime: () => '14:02' });
+  assert.match(text(true).find((b) => b.code === 'takeover').title, /at 14:02 \(from 192\.0\.2\.44\)$/);
+  assert.doesNotMatch(text(false).find((b) => b.code === 'takeover').title, /192/);
+  assert.deepEqual([true, false].map((a) => text(a).find((b) => b.code === 'bad_signature').ack), [true, false]);
+});
+
+test('a wrong signature is told at once, and gone once an admin looked at it', () => {
+  const told = cc.withLink(read({}), { car: 'c1', online: true, status_age_ms: 0, bad_signature_ms: T - 5 }, T);
+  assert.deepEqual(told.banners.filter((b) => b.code === 'bad_signature'), [{ code: 'bad_signature', at_ms: T - 5 }]);
+  assert.equal(cc.blockedBy(cc.banners(told, told.state, T), 'wake').code, 'bad_signature');
+  assert.deepEqual(cc.withLink(told, { car: 'c1', online: true, status_age_ms: 0, bad_signature_ms: null }, T).banners, []);
+  assert.deepEqual(cc.withLink(told, { car: 'c1', online: true, status_age_ms: 0 }, T).banners, told.banners, 'not said: as it was');
+});
+
+test('the labels: ages count, and only CAN is called live', () => {
+  const c = read({});
+  const chip = (id, c2 = c, t = T) => cc.chips(c2, c2.state, t).find((x) => x.id === id);
+  assert.equal(chip('pi').text, 'Online · 12 s');
+  assert.equal(chip('pi', c, T + 5000).text, 'Online · 17 s');
+  assert.equal(chip('pi', c, T + 3 * 3_600_000).text, 'Offline · last heard 3 h ago');
+  assert.equal(chip('ble').text, 'Connected (−58 dBm)');
+  assert.equal(chip('car').text, 'Parked · Sentry USB, Bluetooth, 42 s ago');
+  assert.equal(chip('clock'), undefined);
+  const d = read({ state: { gear: { value: 'D', source: 'can', age_ms: 2000 } } });
+  assert.equal(chip('car', d).text, 'In Drive · Live CAN, 2 s ago');
+  const s = read({ state: { asleep: { value: true, source: 'pi', age_ms: 9000 } } });
+  assert.match(chip('car', s).text, /^Asleep/);
+  assert.equal(cc.sourceText('smo'), 'Car log');
+});
+
+test('what an account may use: rows without a verb go, args decide the tier', () => {
+  const verbs = read({}).verbs, rows = (id) => cc.sectionsFor(verbs).find((s) => s.id === id)?.rows.map((r) => r.id);
+  assert.deepEqual(cc.sectionsFor(verbs).map((s) => s.id), ['security', 'climate', 'charging', 'access']);
+  assert.deepEqual(rows('security'), ['lock', 'sentry']);
+  assert.deepEqual(cc.sectionsFor([]), []);
+  const tier = (verb, args) => cc.actionOf(verbs, verb, args)?.tier;
+  assert.deepEqual([tier('climate-keeper', { mode: 'dog' }), tier('climate-keeper', { mode: 'camp' })], [1, 0]);
+  assert.deepEqual([tier('tonneau', { action: 'open' }), tier('tonneau', { action: 'close' }), tier('tonneau', { action: 'stop' })], [2, 1, 0]);
+  assert.deepEqual([tier('sunroof', { action: 'close' }), tier('sunroof', { action: 'vent' })], [0, 2]);
+  assert.equal(cc.actionOf(verbs, 'honk'), null);
+  // a driver with comfort alone gets the sunroof's close only
+  const comfort = [{ verb: 'sunroof', tier: 0, group: 'comfort' }];
+  assert.equal(cc.actionOf(comfort, 'sunroof', { action: 'open' }), null);
+  assert.deepEqual(cc.sectionsFor(comfort).map((s) => s.id), ['climate']);
+  // what the Sentry USB leaves off or does not know is not offered
+  const few = read({ top: { pi: { allow: ['security'], verbs: ['wake', 'lock', 'climate-on'] } } });
+  assert.deepEqual(few.verbs.map((v) => v.verb), ['wake', 'lock']);
+  assert.deepEqual(few.off_groups, ['comfort']);
+  // no status yet (a restart): nothing is told, so nothing is hidden
+  assert.equal(read({ top: { pi: { allow: [], verbs: [] } } }).verbs.length, VERBS.length);
+});
+
+test('unlock stands apart from lock', () => {
+  const at = (verb) => cc.SECTIONS.flatMap((s) => s.rows.map((r) => [s, r])).find(([, r]) => r.actions?.some((a) => a.verb === verb));
+  assert.notEqual(at('lock')[0].id, at('unlock')[0].id);
+  assert.equal(at('unlock')[1].apart, true);
+  assert.equal(at('unlock')[0].rows.at(-1).id, 'unlock');
+});
+
+test('a command from pressed to confirmed, in words', () => {
+  const c = cc.readCommand({ id: 'A', verb: 'lock', args: {}, status: 'queued', sent_ms: T, exec_deadline_ms: T + 30_000 });
+  const state = (x, t = T + 1000, o) => cc.progress(x, t, o).state;
+  assert.equal(state(c), 'queued');
+  assert.equal(state(c, T + 3001), 'no_answer');
+  assert.equal(state(c, T + 40_001), 'unknown');
+  const a = cc.readCommand({ id: 'A', status: 'accepted', code: 'ok', at_ms: T + 300, confirm: null }, c);
+  assert.equal(a.verb, 'lock');
+  assert.match(cc.progress(a, T + 400, { asleep: true }).text, /Waking the car/);
+  const d = cc.readCommand({ id: 'A', status: 'done', code: 'ok', at_ms: T + 1000, confirm: null }, a);
+  assert.equal(state(d), 'done');
+  assert.equal(cc.progress(cc.readCommand({ id: 'A', confirm: { state: 'confirmed', source: 'can' } }, d), T).text, 'Confirmed by the car: locked (Live CAN).');
+  assert.equal(state(cc.readCommand({ id: 'A', confirm: { state: 'unconfirmed' } }, d)), 'unconfirmed');
+  // an event that comes late never takes a final back
+  assert.equal(cc.readCommand({ id: 'A', status: 'accepted' }, d).status, 'done');
+  const end = (status, code, msg = '', verb = 'lock', after) => cc.progress(cc.readCommand({ id: 'B', verb, status, code, msg, after }), T);
+  assert.match(end('done', 'already').text, /^No change needed: locked already/);
+  const done = (confirm, o = {}) => cc.progress(cc.readCommand({ id: 'C', verb: 'unlock', status: 'done', code: 'ok', after: { locked: false }, confirm: confirm && { state: confirm }, ...o }), T).state;
+  assert.deepEqual(['reported', 'in_pi_list', 'waiting', null].map((x) => done(x)), ['reported', 'in_pi_list', 'done', 'done'], 'what is still looked for is not said to be there');
+  const late = (o) => cc.resultWords(cc.readCommand({ id: 'D', verb: 'lock', status: 'cancelled', code: 'cancelled', ...o }), T).text;
+  assert.deepEqual([late({ late: true, late_status: 'done' }), late({ late: true, late_status: 'refused' }), late({ late: false })], ['Ran after it was cancelled', 'Cancelled', 'Cancelled']);
+  assert.equal(end('refused', 'car_refused', 'no_key').text, 'The car said: no_key');
+  assert.equal(end('failed', 'internal', 'Pi restarted during the command; it may have happened').state, 'may_have_happened');
+  assert.equal(end('failed', 'ble_error', 'no answer; it may have happened').tone, 'warm');
+  assert.equal(end('cancelled', 'cancelled').state, 'cancelled');
+  assert.match(end('refused', 'other', 'something new').text, /something new/);
+  assert.match(cc.failText({ code: 'duplicate_of:01J' }, { carCodeSent: true }), /Wait for a new code/);
+  assert.doesNotMatch(cc.failText({ code: 'not_in_park' }, { carCodeSent: true }), /new code/);
+});
+
+test('what waits while a command is under way', () => {
+  const sent = { ...cc.readCommand({ id: 'A', verb: 'climate-on', tier: 0, status: 'queued', sent_ms: T, exec_deadline_ms: T + 30_000 }), group: 'comfort' };
+  const held = (c, verb, group, t, heard) => !!cc.heldBy([c], { verb, group }, t, heard);
+  assert.equal(held(sent, 'climate-off', 'comfort', T), true);
+  assert.equal(held(sent, 'lock', 'security', T), false);
+  assert.equal(held({ ...sent, tier: 2 }, 'lock', 'security', T), true);
+  const late = T + 41_000;
+  assert.equal(held(sent, 'climate-off', 'comfort', late), false, 'only the same verb is held once it is unknown');
+  assert.equal(held(sent, 'climate-on', 'comfort', late), true);
+  assert.equal(held(sent, 'climate-on', 'comfort', late, late), false, 'a fresh status ends it');
+  assert.equal(held(sent, 'climate-on', 'comfort', late + 120_000), false);
+});
+
+test('the question names the car and what happens', () => {
+  const c = read({});
+  const q = (verb, args = {}) => cc.confirmText(cc.actionOf([{ verb, tier: 2 }], verb, args), 'Comet', c);
+  assert.equal(q('unlock').title, 'Unlock Comet?');
+  assert.match(q('unlock').text, /within 45 seconds/);
+  assert.equal(q('charge-port-close').title, 'Close the charge port on Comet?');
+  assert.equal(q('sentry-off').title, 'Turn Sentry Mode off for Comet?');
+  assert.match(q('climate-keeper', { mode: 'dog' }).text, /temperature alerts depend on the car/);
+  assert.match(q('frunk-open').text, /can’t be closed from here/);
+});
+
+test('what is typed for a command is put right and checked', () => {
+  const bad = (a) => Object.keys(cc.checkArgs(a).errors);
+  assert.deepEqual([bad({ pin: '0123' }), bad({ pin: '123' }), bad({ pin: '12a4' }), bad({ on: false })], [[], ['pin'], ['pin'], []]);
+  assert.deepEqual(cc.checkArgs({ name: '  Cafe\u0301 ' }), { args: { name: 'Café' }, errors: {} });
+  assert.deepEqual([bad({ name: ' ' }), bad({ name: 'x'.repeat(21) }), bad({ name: '😀'.repeat(20) }), bad({ name: 'a\u200bb' })], [['name'], ['name'], [], ['name']]);
+  const key = `B${'Ab-_'.repeat(21)}xy`;
+  assert.equal(cc.checkArgs({ pub: ` ${key.slice(0, 40).replace(/-/g, '+').replace(/_/g, '/')}\n${key.slice(40)}= ` }).args.pub, key);
+  assert.deepEqual([bad({ pub: key }), bad({ pub: key.slice(1) }), bad({ pub: `A${key.slice(1)}` })], [[], ['pub'], ['pub']]);
+});
+
+test('a value the server does not take is said under its field', () => {
+  const e = (detail, fields) => cc.argErrors({ code: 'bad_args', detail, fields });
+  assert.deepEqual(e({ field: 'amps', why: 'at most 32 in this car now' }, { amps: 'at most 32 in this car now' }), { amps: 'At most 32 in this car now.' });
+  assert.deepEqual(e({ field: 'days', why: 'out_of_range' }), { days: 'This is outside what is allowed.' }, 'the schedules\' route has no `fields`');
+  assert.equal(e({}), null);
+  for (const why of ['some_new_word', 'unknown_field', null]) assert.deepEqual(e({ field: 'x', why }), { x: 'This value can’t be sent.' });
+});
+
+test('refusals and steps in plain words', () => {
+  assert.match(cc.refusal({ code: 't2_locked', detail: { until_ms: T + 20 * 60_000 } }, T), /for another 20 min\.$/);
+  assert.match(cc.refusal({ code: 't2_locked' }), /for 1 hour\.$/);
+  assert.match(cc.refusal({ code: 'busy', detail: { verb: 'lock' } }), /“Lock”/);
+  assert.match(cc.refusal({ code: 'not_in_park', detail: { gear: 'R' } }), /in Reverse/);
+  assert.match(cc.refusal({ code: 'clock_skew', detail: { skew_ms: -12_000 } }), /off by 12 s/);
+  assert.equal(cc.refusal({ code: 'bad_args', detail: { field: 'amps', why: 'at most 32 in this car now' } }), 'At most 32 in this car now. Nothing was sent.');
+  assert.match(cc.refusal({ code: 'not_allowed', detail: { reason: 't2_not_granted' } }), /open the car/);
+  assert.match(cc.refusal({ code: 'rate_limited', detail: { retry_after_s: 120 } }), /in 2 min/);
+  assert.match(cc.refusal({ code: 'pi_offline' }), /offline. Nothing was sent/);
+  assert.match(cc.stepsText(read({})).line, /confirmation only/);
+  const on = cc.stepsText(read({ top: { steps: { password: true, code: false, car_code: true } } }));
+  assert.match(on.line, /your password and the car code/);
+  assert.equal(on.risks.length, 1);
+});
+
+test('the log of the Sentry USB: every kind, and what cannot be read', () => {
+  const r = (e) => cc.piLogText(e);
+  assert.deepEqual(r({ kind: 'relock', status: 'failed', dropped: 'restart' }), { what: 'Lock the car again by itself', result: 'Dropped. The car may be unlocked.', tone: 'danger' });
+  assert.equal(r({ kind: 'cmd', verb: 'lock', status: 'done' }).what, 'Lock');
+  assert.equal(r({ kind: 'cmd', status: 'what' }).result, 'Unreadable entry');
+  assert.equal(r({ kind: 'new' }).what, 'Unreadable entry');
+  for (const kind of ['dropped', 'kill', 'pair', 'rotate', 'car_code', 'boot', 'sched']) assert.notEqual(r({ kind }).what, 'Unreadable entry', kind);
+});
+
+test('every row sends args the registry takes, and a command finds its row again', () => {
+  const row = (id) => cc.SECTIONS.flatMap((s) => s.rows).find((r) => r.id === id);
+  assert.deepEqual(cc.argsOf(row('temp'), 210), { driver_dc: 210, passenger_dc: 210 });
+  assert.deepEqual(cc.argsOf(row('cop'), 'fan_only'), { on: true, fan_only: true });
+  assert.deepEqual(cc.argsOf(row('seat-heat'), 2, 'fl'), { seat: 'fl', level: 2 });
+  assert.deepEqual(cc.argsOf(row('door'), 'door-open', 'driver_rear'), { door: 'driver_rear' });
+  assert.equal(cc.rowOf('steering-heater', { on: true }), 'wheel');
+  assert.equal(cc.rowOf('door-close', { door: 'driver_rear' }), 'door');
+  assert.equal(cc.rowOf('sunroof', { action: 'vent' }), 'sunroof');
+  assert.equal(cc.rowOf('ping'), null);
+});
+
+test('values of the Overview are used when they are fresher', () => {
+  const p = (value, at_ms, kind) => ({ value, at_ms, sources: [{ kind }] });
+  const now = cc.nowValues({ gear: p('D', T, 'smo'), flags: { sentry: p(true, T, 'smo_live') }, charge: { limit_pct: p(79.6, T - 99_000, 'smo') } });
+  assert.equal(now.gear, undefined, 'a gear of a log is no gear now');
+  const v = cc.freshest({ sentry_on: { value: false, source: 'pi', at_ms: T - 5 }, limit_pct: { value: 80, source: 'pi', at_ms: T - 5 } }, now);
+  assert.deepEqual([v.sentry_on.value, cc.sourceText(v.sentry_on.source), v.limit_pct.source], [true, 'Live CAN', 'pi']);
+});
+
+test('an event says how a command ended that ran after it was cancelled', () => {
+  const c = cc.readCommand({ car: 'c1', id: 'a', verb: 'climate-on', status: 'cancelled', code: 'cancelled', msg: '', at_ms: T, confirm: null, late: true, late_status: 'done', conflict: false, sched: null });
+  assert.equal(c.late_status, 'done');
+  assert.equal(cc.resultWords(c, T).text, 'Ran after it was cancelled');
+});
+
+test('a command of the log, whose args are not there, is named for what is known of it', () => {
+  for (const verb of ['seat-heater', 'seat-cooler', 'auto-seat-climate', 'climate-keeper', 'cabin-overheat', 'cop-temp']) assert.match(cc.commandName(verb), /^Change /, verb);
+  assert.equal(cc.commandName('seat-heater', { seat: 'fl', level: 2 }).startsWith('Change'), false);
+});
+
+test('a question asked again starts with what was given', () => {
+  const fieldsOf = (verb) => cc.SECTIONS.flatMap((s) => s.rows).flatMap((r) => r.actions || []).find((a) => a.verb === verb).fields;
+  const start = (verb, args) => Object.fromEntries(fieldsOf(verb).map((f) => [f.name, cc.fieldStart(f, args)]));
+  assert.deepEqual(start('key-add', { pub: 'ab', role: 'vehicle_monitor', form: 'cloud' }), { pub: 'ab', role: 'vehicle_monitor', form: 'cloud' });
+  assert.equal(start('sw-update-schedule', { offset_s: 43200 }).offset_s, '43200');
+  // (nothing given yet: the first choice)
+  assert.deepEqual([start('sw-update-schedule', {}).offset_s, start('key-add', undefined).pub], ['0', null]);
+});
+
+test('a press without an answer goes out again with its key, a new press with a new one', () => {
+  let n = 0, t = 0;
+  const keys = cc.keyBook(() => `key-${++n}`, { now: () => t });
+  const on = { verb: 'honk', args: {} }, temp = (v) => ({ verb: 'climate-set-temp', args: { driver_dc: v } });
+  assert.equal(keys.keyFor(on), 'key-1');
+  keys.lost(on, 'key-1');
+  assert.deepEqual([keys.keyFor({ verb: 'honk', args: {} }), keys.keyFor(temp(200))], ['key-1', 'key-2']);
+  keys.lost(temp(200), 'key-2');
+  assert.deepEqual([keys.keyFor(temp(210)), keys.keyFor(temp(200))], ['key-3', 'key-2']);
+  keys.settled(on);
+  assert.equal(keys.keyFor(on), 'key-4', 'answered: the next one is another command');
+  // the server has forgotten it: lost twice does not make it last longer
+  t = 5 * 60000; keys.lost(temp(200), 'key-2');
+  t = 9 * 60000;
+  assert.equal(keys.keyFor(temp(200)), 'key-5');
+  // what it became, in the history read after it
+  const press = { verb: 'valet-mode', args: { on: true, pin: '1234' }, at_ms: 1000 };
+  const c = (id, args, sent_ms, verb = 'valet-mode') => ({ id, verb, args, sent_ms });
+  const list = [c('a', { on: true, pin: '••••' }, 900000, 'honk'), c('b', { on: false, pin: '••••' }, 1500), c('c', { on: true, pin: '••••' }, 1500), c('old', { on: true, pin: '••••' }, -60000)];
+  assert.equal(cc.arrived(press, list, () => false)?.id, 'c');
+  assert.equal(cc.arrived(press, list, (id) => id === 'c'), null);
+});
+
+/** A server that keeps keys as the real one does. `how`: what becomes of each next POST ('ok' | 'lost' | 'down' | an error). */
+function keyServer() {
+  const ran = [], known = new Map(), keys = [], clock = { ms: 1000 };
+  let n = 0, how = 'ok';
+  const none = () => Object.assign(new Error('network'), { status: 0, code: 'network' });
+  const post = async (path, body, { headers }) => {
+    const key = headers['Idempotency-Key'];
+    keys.push([body.verb, key]);
+    if (typeof how === 'object') throw Object.assign(new Error('x'), how);
+    if (how === 'down') throw none();
+    const replayed = known.has(key);
+    if (!replayed) { known.set(key, `id-${known.size + 1}`); ran.push(body.verb); }
+    if (how === 'lost') throw none();
+    return { id: known.get(key), status: 'queued', replayed };
+  };
+  const sender = cc.commandSender({ post, newKey: () => `key-${++n}`, now: () => clock.ms });
+  const press = async (verb, answer = 'ok', about = 'heat', more = {}) => {
+    how = answer; clock.ms += 1000;
+    return sender.send({ path: 'p', verb, args: {}, about, ...more }).catch((e) => e);
+  };
+  return { ran, sender, press, clock, keysOf: (verb) => [...new Set(keys.filter(([v]) => v === verb).map(([, k]) => k))] };
+}
+
+test('a lost Stop, then Start, then Stop: the second Stop is sent', async () => {
+  for (const start of ['ok', 'lost']) {
+    const s = keyServer();
+    await s.press('stop', 'lost');
+    await s.press('start', start);
+    const d = await s.press('stop');
+    assert.deepEqual([d.replayed, d.earlier_ms], [false, null], start);
+    assert.equal(s.keysOf('stop').length, 2);
+    assert.deepEqual(s.ran, ['stop', 'start', 'stop']);
+  }
+  // and the other way round
+  const s = keyServer();
+  for (const [verb, how] of [['start', 'lost'], ['stop', 'ok'], ['start', 'ok']]) await s.press(verb, how);
+  assert.deepEqual(s.ran, ['start', 'stop', 'start']);
+});
+
+test('the same press again after a lost answer is not sent twice, and is told as the one before', async () => {
+  const s = keyServer();
+  const at = s.clock.ms + 1000;
+  await s.press('homelink', 'lost', 'homelink');
+  // (another thing of the car, and a press that the server refused, leave it the same press)
+  await s.press('honk', 'ok', 'alert');
+  const again = await s.press('homelink', 'ok', 'homelink');
+  assert.deepEqual([again.replayed, again.earlier_ms, s.keysOf('homelink').length], [true, at, 1]);
+  assert.deepEqual(s.ran, ['homelink', 'honk']);
+  assert.equal((await s.press('homelink', 'ok', 'homelink')).earlier_ms, null, 'answered: the next press is a new one');
+  assert.deepEqual(s.ran, ['homelink', 'honk', 'homelink']);
+  const t = keyServer();
+  await t.press('trunk-open', 'lost', 'trunk');
+  await t.press('trunk-close', { status: 409, code: 'busy', sentCode: 'busy' }, 'trunk');
+  await t.press('trunk-open', 'ok', 'trunk');
+  assert.deepEqual([t.ran, t.keysOf('trunk-open').length], [['trunk-open'], 1]);
+});
+
+test('its own second try is the same press, not an earlier one', async () => {
+  let n = 0;
+  const sender = cc.commandSender({ newKey: () => `key-${++n}`, post: async () => { if (n++ === 1) throw Object.assign(new Error('x'), { status: 0 }); return { id: 'a', replayed: true }; } });
+  assert.equal((await sender.send({ path: 'p', verb: 'honk', args: {} })).earlier_ms, null);
+});
+
+/** A sender whose POSTs wait: posts[i] = { verb, key, answer(d), lose() }. */
+function heldServer(opts = {}) {
+  const posts = [];
+  let n = 0;
+  const post = (path, body, { headers }) => new Promise((answer, reject) => {
+    posts.push({ verb: body.verb, key: headers['Idempotency-Key'], answer, refuse: reject, lose: () => reject(Object.assign(new Error('network'), { status: 0, code: 'network' })) });
+  });
+  const sender = cc.commandSender({ post, newKey: () => `key-${++n}`, now: () => 1000, ...opts });
+  return { posts, send: (verb, about) => sender.send({ path: 'p', verb, args: {}, about }).catch((e) => e), turn: () => new Promise((r) => setTimeout(r, 5)) };
+}
+
+test('a press still being sent is never sent again once a newer one about the same thing is made', async () => {
+  const row = (id) => cc.aboutOf(cc.SECTIONS.flatMap((s) => s.rows).find((r) => r.id === id));
+  for (const [older, newer, a, b] of [['warmup-test-start', 'warmup-test-stop', 'heat', 'heat'], ['lock', 'unlock', row('lock'), row('unlock')],
+    ['auto-secure', 'unlock', row('auto-secure'), row('unlock')], ['unlock', 'auto-secure', row('unlock'), row('auto-secure')], ['door-open', 'auto-secure', row('door'), row('auto-secure')]]) {
+    for (const how of ['answered', 'under way', 'refused', 'between two tries']) {
+      const s = heldServer({ tries: 3, waitMs: how === 'between two tries' ? 20 : 0 }), say = `${older}, ${newer} ${how}`;
+      const first = s.send(older, a);
+      if (how === 'between two tries') { s.posts[0].lose(); await s.turn(); }
+      const second = s.send(newer, b);
+      if (how === 'answered') { s.posts[1].answer({ id: '2', replayed: false }); await second; }
+      if (how === 'refused') { s.posts[1].refuse(Object.assign(new Error('busy'), { status: 409, code: 'busy', sentCode: 'busy' })); await second; }
+      s.posts[0].lose();
+      const e = await Promise.race([first, new Promise((r) => setTimeout(r, 200, 'sent again'))]);
+      assert.deepEqual([e.superseded, s.posts.map((p) => p.verb)], [true, [older, newer]], say);
+      assert.match(cc.refusal(e), /may or may not have arrived/);
+      // and the same press again is a new command
+      s.send(older, a);
+      assert.equal(s.posts[2].verb, older, say);
+      assert.notEqual(s.posts[2].key, s.posts[0].key, say);
+    }
+  }
+});
+
+test('a press about another thing leaves the retry as it is', async () => {
+  const s = heldServer();
+  const first = s.send('lock', 'locked');
+  s.send('honk', 'alert');
+  s.posts[0].lose();
+  await s.turn();
+  assert.deepEqual([s.posts.map((p) => p.verb), s.posts[2].key], [['lock', 'honk', 'lock'], s.posts[0].key]);
+  s.posts[2].answer({ id: '1', replayed: true });
+  const d = await first;
+  assert.deepEqual([d.earlier_ms, d.either], [null, false]);
+});
+
+test('a press whose own first try arrived is not told as an earlier one', async () => {
+  const ran = new Set(), hows = ['down', 'down', 'lost', 'ok'];   // (press 1 never arrives; press 2 does, its answer is lost)
+  let n = 0;
+  const none = () => Object.assign(new Error('network'), { status: 0, code: 'network' });
+  const post = async (path, body, { headers }) => {
+    const how = hows.shift(), key = headers['Idempotency-Key'], replayed = ran.has(key);
+    if (how === 'down') throw none();
+    ran.add(key);
+    if (how === 'lost') throw none();
+    return { id: key, replayed };
+  };
+  const sender = cc.commandSender({ post, newKey: () => `key-${++n}`, now: () => 1000 });
+  const press = () => sender.send({ path: 'p', verb: 'homelink', args: {}, about: 'homelink' });
+  await assert.rejects(press());
+  const d = await press();
+  assert.deepEqual([d.replayed, d.earlier_ms, d.either, ran.size], [true, null, true, 1]);
+  assert.doesNotMatch(cc.eitherText('Done.'), /Nothing new|Press again/);
+});
+
+test('a press found in the list lets its key go', async () => {
+  const s = keyServer(), what = { path: 'p', verb: 'stop', args: {} };
+  await s.press('stop', 'lost', 'heat', { before: new Set(['old']) });
+  assert.equal(s.sender.arrived(what, { id: 'old', deadline_ms: 9e9 }), false, 'known before it');
+  assert.equal(s.sender.arrived(what, { id: 'x', deadline_ms: 5 }), false, 'of long before it');
+  assert.equal(s.sender.arrived({ ...what, verb: 'start' }, { id: 'x', deadline_ms: 9e9 }), false);
+  assert.equal(s.sender.arrived(what, { id: 'id-1', deadline_ms: 9e9 }), true);
+  assert.equal(s.sender.arrived(what, { id: 'id-1', deadline_ms: 9e9 }), false);
+  await s.press('stop');
+  assert.deepEqual(s.ran, ['stop', 'stop']);
+});
+
+test('a 5xx that is not the server\'s own is no answer', async () => {
+  const bare = { status: 502, code: 'server_error', sentCode: null }, own = { status: 503, code: 'starting', sentCode: 'starting' };
+  assert.deepEqual([bare, own, { status: 0 }, { status: 409, sentCode: null }, { name: 'AbortError' }, null].map(cc.noAnswer), [true, false, true, false, false, false]);
+  for (const [e, n] of [[bare, 1], [own, 2]]) {
+    const s = keyServer();
+    await s.press('honk', e);
+    await s.press('honk');
+    assert.equal(s.keysOf('honk').length, n, e.code);
+  }
+  assert.match(cc.refusal(bare), /may have been sent/);
+});
+
+test('lock and unlock are about one thing, and the garage door about itself', () => {
+  const row = (id) => cc.SECTIONS.flatMap((s) => s.rows).find((r) => r.id === id);
+  assert.deepEqual(['lock', 'unlock', 'auto-secure', 'windows', 'windows-close', 'homelink'].map((id) => cc.aboutOf(row(id))), ['locked', 'locked', ['locked', 'doors_open'], 'windows_open', 'windows_open', 'homelink']);
+  assert.equal(cc.earlierText('7:17 AM', 'Done.', true), 'Nothing new was sent: your press of 7:17 AM had arrived. Done. Press again to send a new one.');
+});
+
+test('who sent it is not a removed account when it is only not told', () => {
+  const who = (actor) => cc.actorText(cc.readCommand({ id: 'a', verb: 'lock', status: 'done', actor }));
+  assert.equal(who({ kind: 'account', name: 'driver-a', hidden: false }), 'driver-a');
+  assert.equal(who({ kind: 'account', name: null, hidden: true }), 'Another account');
+  assert.equal(who({ kind: 'account', name: null, hidden: false }), 'A removed account');
+});
+
+test('what a banner says out loud does not count up', () => {
+  const c = cc.readControl({ reachability: { control: 'on', online: false, status_age_ms: 120000 } }, T);
+  const said = (t) => { const b = cc.banners(c, {}, t).find((x) => x.code === 'pi_offline'); return [`${b.title} ${b.text}`, b.age]; };
+  const [a, b] = [said(T), said(T + 60000)];
+  assert.equal(a[0], b[0]);
+  assert.deepEqual([a[1], b[1]], ['Last heard 2 min ago.', 'Last heard 3 min ago.']);
+});
+
+test('a key the server has answered never comes back, whatever is refused around it', async () => {
+  for (const order of ['unlock refused first', 'lock answered first']) {
+    const s = heldServer({ tries: 1 });
+    const lost = s.send('lock', 'locked');
+    s.posts[0].lose();
+    await lost;
+    const again = s.send('lock', 'locked'), other = s.send('unlock', 'locked');
+    assert.equal(s.posts[1].key, s.posts[0].key);
+    const refuse = async () => { s.posts[2].refuse(Object.assign(new Error('no'), { status: 403, code: 'step_failed', sentCode: 'step_failed' })); await other; };
+    const answer = async () => { s.posts[1].answer({ id: '1', replayed: false }); await again; };
+    for (const step of order === 'unlock refused first' ? [refuse, answer] : [answer, refuse]) await step();
+    s.send('lock', 'locked');
+    assert.notEqual(s.posts[3].key, s.posts[0].key, order);
+  }
+});
+
+test('a press is not sent again by itself long after it was made', async () => {
+  const clock = { ms: 1000 }, s = heldServer({ tries: 3, now: () => clock.ms });
+  const first = s.send('homelink', 'homelink');
+  clock.ms += 60000;   // the browser gave up on it
+  s.posts[0].lose();
+  assert.equal((await first).status, 0);
+  assert.equal(s.posts.length, 1);
+  s.send('homelink', 'homelink');   // the person presses again: the same key, so it can't run twice
+  assert.equal(s.posts[1].key, s.posts[0].key);
+});
