@@ -58,6 +58,7 @@ class Config:
     gps_fit: str = "none"
     verbose: bool = False
     own_certificate: bool = False
+    carlink_login: bool = False
     map_tiles: str = "online"
     release_check: str = "off"
     teslamate_trouble: str = "none"
@@ -120,6 +121,9 @@ def parse_args(argv=None) -> Config:
     ap.add_argument("--verbose", action="store_true", help="log every request to stderr")
     ap.add_argument("--own-certificate", action="store_true",
                     help="run with the owner's own certificate (expiring in 12 days): no new one can be made here")
+    ap.add_argument("--carlink-login", action="store_true",
+                    help="the built-in MQTT broker is on from the start, with the login car control made for the first "
+                         "car's paired Sentry USB (shown read-only on the broker's page) beside a CAN Bridge's")
     ap.add_argument("--map-tiles", choices=MAP_TILES, default="online",
                     help="map tiles at start: online (OpenStreetMap, the default here), none (a new server: offline with "
                          "no map file, every map shows its 'No map tiles yet' note) or offline (a made-up offline map file)")
@@ -197,7 +201,7 @@ def parse_args(argv=None) -> Config:
                   freeze_clock=a.freeze_clock, sse_interval_ms=max(200, a.sse_interval_ms),
                   rows_every_s=a.rows_every_s, rebuild_running=a.rebuild_running, health_list_max=a.health_list_max,
                   gps_fit=a.gps_fit, verbose=a.verbose,
-                  own_certificate=a.own_certificate, map_tiles=a.map_tiles,
+                  own_certificate=a.own_certificate, carlink_login=a.carlink_login, map_tiles=a.map_tiles,
                   release_check=a.release_check, teslamate_trouble=a.teslamate_trouble,
                   full_rebuild=a.full_rebuild, drives=a.drives, health_test=a.health_test,
                   now_scene=a.now_scene, pack_bricks=a.pack_bricks, provisional=a.provisional,

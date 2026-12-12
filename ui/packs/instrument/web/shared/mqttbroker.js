@@ -8,7 +8,7 @@
 //   MB_BASE                 the API address
 //   MB_ACCESS               { access: [label, what it may do] }
 //   MB_DEFAULT              the default prefixes: a bridge's, a reader's
-//   mbPrefixProblem(text)   what is wrong with a topic prefix (Sentry USB's rule), or null
+//   mbPrefixProblem(text)   what is wrong with a topic prefix (Sentry USB's rule, and never car control's), or null
 //   mbOverlap(a, b)         whether two prefixes share topics (one is the other or under it)
 //   mbCarPrefixProblem(t, { cars, bridges })   the same for a car's prefix (any prefix, not sentrymate itself, no
 //                           overlap with the other cars' or the bridges'), or null
@@ -17,7 +17,8 @@
 //   mbPin(sha256)           the pin as Sentry USB shows it ("AB:CD:..." upper case), or null
 //   mbPinHex(sha256)        the pin as 64 hex digits (the CAN Bridge app takes any form), or null
 //   mbTopics(prefix)        the topics of a prefix in the CAN Bridge's layout, for a preview
-//   mbAccessText(login)     what a login may do, in words
+//   mbAccessText(login, carName)   what a login may do, in words (carName: the name of a car-control login's car)
+//   mbManaged(login)        whether car control made the login (kind carlink): shown, never changed here
 //   mbClientsText(n)        "2 clients connected"
 //   mbErrorText(e)          the words of an error of these routes
 //   mbUsbPrefixHint(usb)    the line under Sentry USB's prefix: the others it may read, or that it may read none
@@ -33,12 +34,16 @@ export const MB_DEFAULT = { bridge: 'canbridge', read: ['sentrymate'] };
 
 const PREFIX_RE = /^[A-Za-z0-9_\-/]{1,64}$/;
 
-/** Sentry USB's prefix rule: 1 to 64 of A-Z a-z 0-9 _ - /, not starting or ending with /, no empty level. */
+/**
+ * Sentry USB's prefix rule: 1 to 64 of A-Z a-z 0-9 _ - /, not starting or ending with /, no empty level; and not
+ * sentrymate-cmd or under it (car control's own topics).
+ */
 export function mbPrefixProblem(text) {
   const p = String(text ?? '').trim();
   if (!p) return 'Type a topic prefix, such as sentrymate/red-car.';
   if (!PREFIX_RE.test(p)) return 'A prefix is at most 64 characters of A-Z a-z 0-9 _ - and /.';
   if (p.startsWith('/') || p.endsWith('/') || p.includes('//')) return 'A prefix does not start or end with /, and has no empty level.';
+  if (p.split('/')[0] === 'sentrymate-cmd') return 'sentrymate-cmd is kept for car control: choose another prefix.';
   return null;
 }
 
@@ -118,9 +123,13 @@ export function mbTopics(prefix) {
   ];
 }
 
+/** Whether car control made a login (for a paired Sentry USB): the broker's page shows it and changes nothing of it. */
+export const mbManaged = (l) => l?.kind === 'carlink';
+
 /** What a login may do, in words. */
-export function mbAccessText(l) {
+export function mbAccessText(l, carName = null) {
   if (!l) return '';
+  if (mbManaged(l)) return `Car control of ${carName || l.car || 'a car'} only: it gets that car's commands and answers them`;
   if (l.access === 'bridge') return `Publish and read under ${l.prefix || MB_DEFAULT.bridge}`;
   const list = (l.read && l.read.length ? l.read : MB_DEFAULT.read).join(', ');
   return `Read only under ${list}`;
@@ -134,6 +143,7 @@ const ERRORS = {
   stale_version: 'Someone changed the broker meanwhile: the page was read again. Make your change once more.',
   moved: 'This server\'s data moved to another server: its broker is off here.',
   not_allowed: 'Only an admin who sees every car can read or change the built-in MQTT broker.',
+  car_control_login: 'Car control made this login: it is changed and removed there, not here.',
 };
 
 /**

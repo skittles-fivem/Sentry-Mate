@@ -317,6 +317,14 @@ pub fn strip_settings(settings: &mut Value) -> Vec<Stripped> {
             what: "the built-in MQTT broker: its logins (add them again) and turned off".into(),
         });
     }
+    // car control's pairings: of no use without the command key, which stays (and what a VIN's hash tells is the VIN)
+    if settings.as_object_mut().is_some_and(|o| o.remove("car_control_pairing").is_some()) {
+        out.push(Stripped {
+            path: SETTINGS.into(),
+            fields: vec!["car_control_pairing".into()],
+            what: "car control: the cars paired with a Sentry USB (pair them again)".into(),
+        });
+    }
     let mut fields = Vec::new();
     for (ptr, name) in [
         ("/server/geocode/url", "server.geocode.url"),
@@ -1184,8 +1192,10 @@ mod tests {
                                          "ha_url": "https://user:pw@192.0.2.5/ha?token=made-up" },
                               "server": { "geocode": { "url": "https://geo.example/api?key=made-up" } },
                               "mqtt_broker": { "enabled": true, "version": 3,
-                                               "logins": [{ "id": "b1", "password_sha256": "made-up-hash" }] } });
+                                               "logins": [{ "id": "b1", "password_sha256": "made-up-hash" }] },
+                              "car_control_pairing": { "cars": { "c1": { "paired": { "vin_h": "made-up-vin-hash" } } } } });
         let s = strip_settings(&mut set);
+        assert!(set.get("car_control_pairing").is_none(), "{set}");
         assert!(!set.to_string().contains("made-up"), "{set}");
         assert_eq!(set["mqtt"]["ha_url"], "https://192.0.2.5/ha");
         assert_eq!(
@@ -1193,7 +1203,9 @@ mod tests {
             (json!(false), json!([]))
         );
         assert_eq!(set["mqtt_broker"]["version"], 3, "the rest kept");
-        assert_eq!(s.len(), 3);
+        assert_eq!(s.len(), 4);
+        assert!(s.iter().any(|x| x.fields == ["car_control_pairing"] && x.what.contains("pair them again")));
+        let s: Vec<_> = s.into_iter().filter(|x| x.fields != ["car_control_pairing"]).collect();
         assert_eq!(s[1].fields, ["mqtt_broker.logins", "mqtt_broker.enabled"]);
         // a server with no broker set up: nothing of it added
         let mut set = json!({ "server": {} });

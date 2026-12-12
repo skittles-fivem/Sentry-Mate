@@ -11,6 +11,8 @@ workspace = true
 
 [dependencies]
 accounts = { path = "../accounts" }
+# the car-control wire contract (docs/car-control.md): car slugs, and its envelopes
+carlink = { path = "../carlink" }
 engine = { path = "../engine" }
 db = { path = "../db" }
 ingest = { path = "../ingest" }

@@ -280,6 +280,8 @@ async fn a_whole_move_while_a_bridge_keeps_uploading() {
         .await
         .unwrap();
     assert!(r.complete);
+    // car control's key and command numbers stay on the old server
+    assert!(old.data.join(common::CARLINK).join("command-key").exists() && !data.join(common::CARLINK).exists());
     // the move's staging is gone, the note is there
     assert!(!data.join(pull::STAGING).exists() && !keys.join(pull::STAGING).exists());
     let note = pull::moved_in(&data, &v).unwrap();

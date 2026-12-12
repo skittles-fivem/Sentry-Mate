@@ -310,6 +310,21 @@ class NewCertificate(ServerCase):
         self.c.json("POST", path, {"password": "sentry-mate-dev"})
 
 
+class NewCertificatePairedPi(ServerCase):
+    """A paired Sentry USB pins the certificate: said first, then made with the new pin in the answer."""
+
+    server_args = {"carlink_login": True}
+
+    def test_said_first(self):
+        path, pw = "/api/v1/network/certificate", {"password": "sentry-mate-dev"}
+        pin = self.c.get("/api/v1/cars/c1/control/pairing")["broker"]["tls_pin"]
+        self.c.error("POST", path, 409, "paired_pis", body={"password": "nope"})
+        self.c.error("POST", path, 400, "bad_input", body=dict(pw, paired_pis="yes"))
+        made = self.c.json("POST", path, dict(pw, paired_pis=True))
+        self.assertNotEqual(made["tls_pin"], pin)
+        self.assertEqual(self.c.get("/api/v1/cars/c1/control/pairing")["broker"]["tls_pin"], made["tls_pin"])
+
+
 class SomeCarsIntegrations(ServerCase):
     """The MQTT link publishes every car: an admin of some cars may not read its settings, change them or test the
     broker; nothing is saved or recorded for them. The status (without the publisher's figures) stays theirs."""
@@ -452,6 +467,104 @@ class OffCanTopics(ServerCase):
         self.assertEqual(ents["scheduled_departure"]["device_class"], "timestamp")
         self.assertEqual(ents["update_download"]["unit"], "%")
         self.assertIn(ents["route_distance"]["unit"], ("km", "mi"))
+
+
+class BrokerWithCarLink(ServerCase):
+    """The login car control made (`--carlink-login`): listed, read-only here, never Sentry USB's reader to paste."""
+
+    B = "/api/v1/integrations/mqtt-broker"
+    PW = {"confirm_password": "sentry-mate-dev"}
+    server_args = {"carlink_login": True}
+
+    def test_a_car_control_login_is_listed_and_not_changed_here(self):
+        b = self.c.get(self.B)
+        link = next(l for l in b["logins"] if l["kind"] == "carlink")
+        bridge = next(l for l in b["logins"] if l["access"] == "bridge")
+        self.assertEqual((link["car"], link["access"], link["prefix"], link["read"]), ("c1", "carlink", None, []))
+        self.assertRegex(link["username"], r"^carlink-c1-[0-9a-f]{8}$")
+        self.assertEqual((bridge["kind"], bridge["car"]), (None, None))
+        self.assertIsNone(b["paste"]["sentry_usb"]["username"])
+        self.assertIn(link["id"], [c["login"] for c in b["status"]["clients"]])
+        self.c.error("POST", f"{self.B}/logins/{link['id']}/password", 409, "car_control_login", body=self.PW)
+        self.c.error("DELETE", f"{self.B}/logins/{link['id']}", 409, "car_control_login", body=self.PW)
+        for body in ({"access": "bridge", "prefix": "sentrymate-cmd"}, {"access": "bridge", "prefix": "sentrymate-cmd/c1"},
+                     {"access": "read", "read": ["sentrymate", "sentrymate-cmd/c1"]}):
+            self.c.error("POST", self.B + "/logins", 422, "invalid", body=dict(self.PW, name="Other", **body))
+        self.c.error("PUT", self.B, 422, "invalid", body=dict(
+            self.PW, version=b["version"], topics={"cars": [{"car": "c1", "prefix": "sentrymate-cmd/c1"}]}))
+        self.assertEqual(self.c.get(self.B)["logins"], b["logins"])
+
+
+class CarControlPairing(ServerCase):
+    """Pairing a car with its Sentry USB: nothing kept before, the steps in order, the password at each change (the
+    password alone to unpair), one not finished in 30 minutes gone, and a server without its command key."""
+
+    P = "/api/v1/cars/c2/control/pairing"
+    PW = {"confirm_password": "sentry-mate-dev"}
+    KEY = "spk1:PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw"
+    PRINT = "JZGG-N4R5-6OHJ-RESL-KJIS-Y4EW-5KRL-YHMU"
+    VIN = "5YJ3E1EA0NF000001"
+    server_args = {"carlink_login": True}
+
+    def pin(self, login="x", **more):
+        return dict(self.PW, pi_key=self.KEY, fingerprint_matches=True, login=login,
+                    fingerprint=self.PRINT, **more)
+
+    def start(self):
+        return self.c.json("POST", self.P, dict(self.PW, vin=self.VIN), expect=201)
+
+    def test_pairing(self):
+        c1 = self.c.get("/api/v1/cars/c1/control/pairing")
+        self.assertEqual((c1["state"], c1["login"]["connected"]), ("verified", True))
+        v = self.c.get(self.P)
+        self.assertEqual((v["state"], v["sentry_mate"], v["pi"], v["started"]), ("unpaired", None, None, None))
+        self.c.error("PUT", self.P, 409, "pairing_not_started", body=self.pin())
+        self.c.error("DELETE", self.P, 409, "not_paired", body=self.PW)
+        self.c.error("POST", self.P, 422, "invalid", body=self.PW)
+        self.c.error("POST", self.P, 422, "invalid", body=dict(self.PW, vin="7SAYGDEE0SF000001"))
+        self.c.error("POST", self.P, 403, "password_needed", body={"vin": self.VIN})
+        s = self.start()
+        self.assertEqual(s["state"], "awaiting_pi_key")
+        self.assertRegex(s["started"]["login"]["username"], r"^carlink-c2-[0-9a-f]{8}$")
+        self.assertRegex(s["sentry_mate"]["fingerprint"], r"^([A-Z2-7]{4}-){7}[A-Z2-7]{4}$")
+        self.assertRegex(s["broker"]["tls_pin"], r"^([0-9A-F]{2}:){31}[0-9A-F]{2}$")
+        self.assertNotIn(s["password"], str(self.c.get(self.P)))
+        r = self.c.json("POST", self.P + "/key", {"pi_key": self.KEY})
+        for bad, reason in (("smk1:AAAA", "is_sm_key"), ("AAAA", "bad_prefix"), ("spk1:AAAA", "bad_length")):
+            e, _ = self.c.error("POST", self.P + "/key", 422, "invalid", body={"pi_key": bad})
+            self.assertEqual(e["reason"], reason)
+        self.assertEqual(r["fingerprint"], self.PRINT)
+        mine = s["started"]["login"]["username"]
+        self.c.error("PUT", self.P, 422, "invalid", body=dict(self.pin(mine), fingerprint_matches=False))
+        self.c.error("PUT", self.P, 422, "invalid", body=dict(self.pin(mine), fingerprint="another"))
+        self.c.error("PUT", self.P, 409, "pairing_changed", body=self.pin("carlink-c2-00000000"))
+        p = self.c.json("PUT", self.P, self.pin(mine))
+        self.assertEqual((p["state"], p["pi"]["fingerprint"], p["started"]), ("pinned", r["fingerprint"], None))
+        self.server.app.clock.advance(21_000)
+        self.assertEqual(self.c.get(self.P)["state"], "verified")
+        n = self.c.json("POST", self.P + "/password", self.PW)
+        self.assertEqual(n["username"], p["login"]["username"])
+        self.assertNotEqual(n["password"], s["password"])
+        # restored without the command key
+        from mockapi.resources import car_control
+        car_control.needs_repair(self.server.app.store, "c2")
+        v = self.c.get(self.P)
+        self.assertEqual((v["state"], v["sentry_mate"], v["login"]["disabled"]), ("needs_repair", None, True))
+        self.c.error("POST", self.P + "/password", 409, "needs_repair", body=self.PW)
+        self.c.error("PUT", self.P, 409, "needs_repair", body=self.pin(replace=True))
+        self.assertEqual(self.c.json("DELETE", self.P, self.PW), {"deleted": True})
+        self.assertEqual(self.c.get(self.P)["state"], "unpaired")
+        # the broker removed after it started: the login it made is gone
+        gone = self.start()["started"]["login"]["username"]
+        self.server.app.store.mqtt_broker["logins"] = [l for l in self.server.app.store.mqtt_broker["logins"]
+                                                       if l["username"] != gone]
+        self.c.error("PUT", self.P, 409, "login_removed", body=self.pin(gone))
+        # one not finished
+        self.start()
+        self.server.app.clock.advance(31 * 60_000)
+        self.assertEqual(self.c.get(self.P)["state"], "unpaired")
+        links = [l for l in self.c.get("/api/v1/integrations/mqtt-broker")["logins"] if l["kind"] == "carlink"]
+        self.assertEqual([l["car"] for l in links], ["c1"])
 
 
 class BuiltInBroker(ServerCase):

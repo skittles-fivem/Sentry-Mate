@@ -961,3 +961,123 @@ async fn a_cars_prefix_changed_clears_the_old_topics_and_publishes_under_the_new
     assert_eq!(broker.retained("sentrymate/red-car/status"), None, "nothing under the old one again");
     task.abort();
 }
+
+struct Login {
+    id: String,
+    username: String,
+    password: String,
+}
+
+#[tokio::test]
+async fn car_controls_login_is_listed_read_only_and_kept_to_its_car() {
+    let (s, e, car, _dir) = server().await;
+    let c = format!("c{car}");
+    let mut admin = s.admin().await;
+    // nothing is made while the broker is off, and nothing stored
+    let pairing = format!("/api/v1/cars/{c}/control/pairing");
+    let start = json!({ "vin": "5YJYGCEK0RF000001", "confirm_password": ADMIN_PASSWORD });
+    let r = admin.post(&pairing, start.clone()).await;
+    assert_eq!((r.status, r.code().as_deref()), (409, Some("mqtt_broker_off")), "{}", r.text());
+    assert!(!stored(&e));
+    turn_on(&mut admin).await;
+    let _publishing = web::resources::mqtt_broker::spawn(s.app.clone());
+    let (usb, usb_pw) = add_login(&mut admin, json!({ "name": "Sentry USB", "access": "read" })).await;
+    let r = admin.post(&pairing, start).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let r = r.json();
+    let of = |v: &Value| v.as_str().unwrap().to_string();
+    let login = &r["started"]["login"];
+    let l = Login { id: of(&login["id"]), username: of(&login["username"]), password: of(&r["password"]) };
+    assert_eq!(carlink::enc::car_of_login(&l.username), Some(c.as_str()));
+    assert!(l.password.starts_with("smq_") && l.password.len() == 47);
+    // listed with its kind and car, never with its password; not what Sentry USB's reader is told to paste
+    let view = admin.get(T).await;
+    assert!(!view.text().contains(&l.password));
+    let v = view.json();
+    let row = v["logins"].as_array().unwrap().iter().find(|x| x["id"] == json!(l.id)).unwrap().clone();
+    assert_eq!((&row["kind"], &row["car"], &row["access"]), (&json!("carlink"), &json!(c), &json!("carlink")));
+    assert_eq!((&row["prefix"], &row["read"]), (&Value::Null, &json!([])));
+    assert_eq!((&usb["kind"], &usb["car"]), (&Value::Null, &Value::Null));
+    assert_eq!(v["paste"]["sentry_usb"]["username"], "sentry-usb");
+    // not changed here
+    let pw = json!({ "confirm_password": ADMIN_PASSWORD });
+    let r = admin.post(&format!("{LOGINS}/{}/password", l.id), pw.clone()).await;
+    assert_eq!((r.status, r.code().as_deref()), (409, Some("car_control_login")), "{}", r.text());
+    let r = admin.delete(&format!("{LOGINS}/{}", l.id), pw.clone()).await;
+    assert_eq!((r.status, r.code().as_deref()), (409, Some("car_control_login")), "{}", r.text());
+    // no login and no car gets a prefix there
+    for (body, field) in [
+        (json!({ "name": "X", "access": "bridge", "prefix": "sentrymate-cmd" }), "prefix"),
+        (json!({ "name": "X", "access": "bridge", "prefix": format!("sentrymate-cmd/{c}") }), "prefix"),
+        (json!({ "name": "X", "access": "read", "read": ["sentrymate", "sentrymate-cmd"] }), "read"),
+        (json!({ "name": "X", "access": "read", "read": ["sentrymate-cmd/c9/req"] }), "read"),
+        (json!({ "name": "X", "access": "carlink" }), "access"),
+    ] {
+        let mut b = body.clone();
+        b["confirm_password"] = json!(ADMIN_PASSWORD);
+        let r = admin.post(LOGINS, b).await;
+        assert_eq!(r.status, 422, "{body}: {}", r.text());
+        assert!(r.json().to_string().contains(&format!("\"{field}\"")), "{body}: {}", r.text());
+    }
+    let version = admin.get(T).await.json()["version"].clone();
+    let topics = json!({ "cars": [{ "car": c, "prefix": format!("sentrymate-cmd/{c}") }] });
+    let r = admin.put(T, json!({ "version": version, "topics": topics, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 422, "{}", r.text());
+    // over TLS on the web port: its commands reach it, what it says reaches Sentry Mate
+    let broker = s.app.service::<BrokerService>().unwrap().broker();
+    let mut rx = broker.subscribe_internal("sentrymate-cmd");
+    let (req, status) = (format!("sentrymate-cmd/{c}/req"), format!("sentrymate-cmd/{c}/status"));
+    let mut pi = Mqtt::open(&s, None).await;
+    assert_eq!(pi.connect(&l.username, &l.password, "pi-1").await, 0);
+    assert_eq!(pi.subscribe(&[&req]).await, vec![0]);
+    assert_eq!(broker.publish_internal_qos(&req, Bytes::from_static(b"go"), 1, false, Some(&l.id)).subscribers, 1);
+    assert_eq!(&pi.message().await.payload[..], b"go");
+    pi.publish(&status, "up", 0, false).await;
+    let m = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.unwrap().unwrap();
+    assert_eq!((m.login_id.as_str(), m.topic.as_str(), &m.payload[..]), (l.id.as_str(), status.as_str(), &b"up"[..]));
+    let mut r = Mqtt::open(&s, None).await;
+    assert_eq!(r.connect("sentry-usb", &usb_pw, "sentryusb-1").await, 0);
+    assert_eq!(r.subscribe(&["sentrymate-cmd/#", &status, "sentrymate/#"]).await, vec![0x80, 0x80, 0]);
+    // what it may not: closed, twice within the minute, one audit entry
+    pi.send(&Packet::Subscribe { pkid: 9, filters: vec![("sentrymate-cmd/#".into(), 0)] }).await;
+    assert_eq!(pi.recv().await, None);
+    let mut pi = Mqtt::open(&s, None).await;
+    assert_eq!(pi.connect(&l.username, &l.password, "pi-1").await, 0);
+    pi.send(&Packet::Publish(Publish {
+        dup: false,
+        qos: 0,
+        retain: true,
+        topic: status.clone(),
+        pkid: 0,
+        payload: Bytes::from_static(b"kept?"),
+    }))
+    .await;
+    assert_eq!(pi.recv().await, None);
+    let mut refused = Vec::new();
+    for _ in 0..200 {
+        let rows = admin.get("/api/v1/audit?limit=500").await.json()["items"].as_array().unwrap().clone();
+        refused = rows.into_iter().filter(|r| r["action"] == "car-link-refused").collect();
+        if !refused.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    let r0 = &refused[0];
+    assert_eq!((&r0["target"], &r0["car"], &r0["account"]), (&json!(format!("car:{c}")), &json!(c), &Value::Null));
+    assert!(r0["summary"].as_str().unwrap().contains("sentrymate-cmd/#"), "{r0}");
+    // stored with its kind and car, and only the hash of its password; loaded again as it is
+    let raw = e.db().setting("mqtt_broker").unwrap().unwrap();
+    let st = raw["logins"].as_array().unwrap().iter().find(|x| x["id"] == json!(l.id)).unwrap().clone();
+    assert_eq!((&st["kind"], &st["car"]), (&json!("carlink"), &json!(c)));
+    assert!(!raw.to_string().contains(&l.password));
+    // removed by car control (unpaired): disconnected now, another kind left alone
+    let mut pi = Mqtt::open(&s, None).await;
+    assert_eq!(pi.connect(&l.username, &l.password, "pi-1").await, 0);
+    assert_eq!(admin.delete(&pairing, json!({ "confirm_password": ADMIN_PASSWORD })).await.status, 200);
+    assert_eq!(pi.recv().await, None);
+    let mut pi = Mqtt::open(&s, None).await;
+    assert_eq!(pi.connect(&l.username, &l.password, "pi-1").await, 4);
+    assert_eq!(admin.get(T).await.json()["logins"].as_array().unwrap().len(), 1);
+}

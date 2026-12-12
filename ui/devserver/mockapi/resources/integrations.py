@@ -658,10 +658,13 @@ def post_certificate(req):
     """A new self-signed certificate for localhost and the saved host names (as the real server makes it): the
     password again (and the two-step code), refused while a move or restore runs, or with the owner's own
     certificate (`cert_own` on the store). A made-up SHA-256, new each time."""
+    from . import car_control
     from .moving import _only, _reauth, _old_phase
     st = req.store
     body = req.json(required=False) or {}
-    _only(body, ("password", "two_step"))
+    _only(body, ("password", "two_step", "paired_pis"))
+    if body.get("paired_pis") is not None and not isinstance(body["paired_pis"], bool):
+        raise bad_input({"paired_pis": "Must be true or false."})
     _refuse_if_moving(req, _old_phase)
     # before the password, so a two-step code is not used up on a request that can't work
     if getattr(st, "cert_own", False):
@@ -670,6 +673,10 @@ def post_certificate(req):
                        "into key.sealed at start), so it does not replace it. To change it, put the new cert.pem and "
                        "key.pem in data/tls and start the server again; for a certificate the server makes, delete "
                        "data/tls/cert.pem and start it again.")
+    if not body.get("paired_pis") and car_control.pins_certificate(req):
+        raise ApiError(409, "paired_pis",
+                       "Paired Pis pin this certificate. After renewing, enter the new pin on each Pi (Sentry Mate "
+                       "control > Broker): until then it can't connect.")
     _reauth(req, body)
     with st.lock:
         st.cert_made = getattr(st, "cert_made", 0) + 1
@@ -679,7 +686,8 @@ def post_certificate(req):
         st.cert_sha256 = ":".join(hexd[i:i + 2] for i in range(0, 64, 2))
     st.record(req.account, "certificate-made", "server:certificate",
               f"Made a new certificate for {', '.join(names)}; its SHA-256 starts {st.cert_sha256[:11]}.")
-    return {"names": list(names), "sha256": st.cert_sha256, "upload_address": bridge_address(req)}
+    return {"names": list(names), "sha256": st.cert_sha256, "tls_pin": car_control.tls_pin(st.cert_sha256),
+            "upload_address": bridge_address(req)}
 
 
 def _refuse_if_moving(req, old_phase):

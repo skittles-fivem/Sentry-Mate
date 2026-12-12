@@ -51,6 +51,7 @@ pub mod accounts_admin;
 pub mod audit_codes;
 pub mod auth;
 pub mod broker;
+pub mod control;
 pub mod csv;
 pub mod ctx;
 pub mod delivery;
@@ -174,6 +175,8 @@ pub struct Inner {
     pub deck: resources::stream_deck::Deck,
     /// The cars' live stream switches ([`resources::live_link`]): their sealed file in `dir`.
     pub live_streams: resources::live_link::LiveStreams,
+    /// What car control signs with ([`control::keys`]): in the data folder (`dir`'s parent), nothing before a pairing.
+    pub control_keys: control::keys::KeyStore,
     /// The web side's own writes to the data folder under way ([`writes`]): a stop of the web side waits for them.
     pub web_writes: WebWrites,
     services: HashMap<std::any::TypeId, Arc<dyn Any + Send + Sync>>,
@@ -323,6 +326,8 @@ impl Builder {
         let overview = resources::overview::Tracker::open(&self.dir, self.vault.clone());
         let deck = resources::stream_deck::Deck::open(&self.dir, self.vault.clone());
         let live_streams = resources::live_link::LiveStreams::open(&self.dir, self.vault.clone());
+        let data = self.dir.parent().unwrap_or(&self.dir);
+        let control_keys = control::keys::KeyStore::new(data, self.vault.clone());
         Ok(AppState(Arc::new(Inner {
             accounts: self.accounts,
             vault: self.vault,
@@ -343,6 +348,7 @@ impl Builder {
             overview,
             deck,
             live_streams,
+            control_keys,
             web_writes: self.web_writes,
             services: self.services,
         })))
@@ -573,6 +579,7 @@ pub fn router_with(app: AppState, extra: Router<AppState>) -> Router {
         .merge(packs::routes())
         .merge(moving::routes())
         .merge(recovery::routes())
+        .merge(control::routes())
         .merge(resources::routes())
         // (an integration's settings changed: the engine reads again which API inputs each car has set up)
         .route_layer(axum::middleware::from_fn_with_state(app.clone(), resources::fleet::after_integration_change))

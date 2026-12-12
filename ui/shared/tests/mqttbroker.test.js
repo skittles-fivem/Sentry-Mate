@@ -1,7 +1,7 @@
 // Tests for mqttbroker.js: the words and rules of the built-in MQTT broker's page.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { MB_BASE, MB_ACCESS, MB_DEFAULT, mbPrefixProblem, mbCarPrefixProblem, mbUrl, mbPin, mbPinHex, mbTopics, mbAccessText, mbClientsText, mbErrorText, mbUsbPrefixHint, mbHereHost, mbOverlap, mbNewReaders, MB_CAR_LEVELS } from '../mqttbroker.js';
+import { MB_BASE, MB_ACCESS, MB_DEFAULT, mbPrefixProblem, mbCarPrefixProblem, mbUrl, mbPin, mbPinHex, mbTopics, mbAccessText, mbClientsText, mbErrorText, mbUsbPrefixHint, mbHereHost, mbOverlap, mbNewReaders, mbManaged, MB_CAR_LEVELS } from '../mqttbroker.js';
 
 test('prefixes follow Sentry USB\'s rule', () => {
   for (const ok of ['screenmate', 'sentrymate/red-car', 'a_b-c/d9', 'x'.repeat(64)]) assert.equal(mbPrefixProblem(ok), null, ok);
@@ -43,6 +43,24 @@ test('words for access, clients, topics and errors', () => {
   assert.equal(mbErrorText({ code: 'mqtt_broker_off' }), 'Turn the built-in MQTT broker on first.');
   assert.equal(mbErrorText({ code: 'other', message: 'Said so.' }), 'Said so.');
   assert.equal(mbErrorText(null), '');
+});
+
+test('a login car control made is shown, not changed here', () => {
+  const link = { id: 'b3', kind: 'carlink', car: 'c1', access: 'carlink', prefix: null, read: [] };
+  assert.ok(mbManaged(link));
+  for (const other of [{ kind: null, access: 'read', read: [] }, { access: 'bridge' }, null, undefined]) assert.equal(mbManaged(other), false);
+  assert.match(mbAccessText(link, 'Comet'), /^Car control of Comet only/);
+  assert.match(mbAccessText(link), /^Car control of c1 only/);
+  assert.deepEqual(mbNewReaders([{ name: 'Link', ...link }], 'sentrymate/red-car'), []);
+  assert.match(mbErrorText({ code: 'car_control_login' }), /Car control made this login/);
+});
+
+test('no login and no car takes car control\'s topics', () => {
+  for (const bad of ['sentrymate-cmd', 'sentrymate-cmd/c1', ' sentrymate-cmd/x ']) {
+    assert.match(mbPrefixProblem(bad), /kept for car control/, bad);
+    assert.match(mbCarPrefixProblem(bad), /kept for car control/, bad);
+  }
+  assert.equal(mbPrefixProblem('sentrymate-cmd2'), null, 'a name that only begins the same');
 });
 
 test('the hint under Sentry USB\'s prefix warns when its login may not read it', () => {

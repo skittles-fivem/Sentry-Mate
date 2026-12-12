@@ -367,6 +367,8 @@ export async function mount(ctx) {
   const nextNames = () => ['localhost', ...(S.settings.host_names || []).filter((n) => n.toLowerCase() !== 'localhost')];
   async function makeCertificate() {
     const names = nextNames();
+    // a paired Sentry USB pins the certificate: the server says so first, and goes on once it was read
+    let told = false;
     const out = await askPassword(ctx, {
       title: 'Make a new certificate',
       intro: h('div', { class: 'ss-newcert' },
@@ -376,18 +378,24 @@ export async function mount(ctx) {
           h('li', null, h('b', null, 'Browsers ask again '), 'to accept the new certificate, on every device that opens these pages.'),
           h('li', null, h('b', null, 'The names in it: '), h('span', { class: 'ss-newcert-names' }, names.map((n, i) => [i ? ', ' : '', h('code', { class: 'mono' }, n)])), '. Change them first with Change names, if one is missing.'))),
       submit: 'Make a new certificate', danger: true,
-      run: (cred) => ctx.api.post('network/certificate', cred),
+      run: (cred) => ctx.api.post('network/certificate', told ? { ...cred, paired_pis: true } : cred).catch((e) => {
+        if (e.code === 'paired_pis') { told = true; e.message += ' To go on, press Make a new certificate again.'; }
+        throw e;
+      }),
     });
     if (!out || !ctx.alive()) return;
     try { S.network = await ctx.api.get('network'); } catch { S.network = { ...(S.network || {}), certificate: { names: out.names, sha256: out.sha256 }, upload_address: out.upload_address }; }
     if (!ctx.alive()) return;
     readCert(); paintCert(); paintHosting();
     const v = shaGroups(out.sha256);
+    const pin = told && out.tls_pin ? shaGroups(out.tls_pin) : null;
     await openDialog({
       title: 'The new certificate is in use', wide: true,
       body: h('div', { class: 'ss-newcert' },
         h('p', null, 'Enter this SHA-256 in each CAN Bridge app\'s upload settings now: until then it refuses this server.'),
         h('div', { class: 'ss-fact ss-fact--big' }, h('p', { class: 'ss-fact-label' }, 'New SHA-256'), v, copyValue(out.sha256, v)),
+        pin ? [h('p', null, 'Enter this pin on each paired Sentry USB (Sentry Mate control > Broker): until then it cannot connect. It is not the SHA-256 above.'),
+          h('div', { class: 'ss-fact ss-fact--big' }, h('p', { class: 'ss-fact-label' }, 'New pin for Sentry USB'), pin, copyValue(out.tls_pin, pin))] : null,
         h('p', { class: 'note' }, 'Reload this page to accept the new certificate in this browser.')),
       actions: [{ label: 'Done', value: true, kind: 'primary', focus: true }],
     });

@@ -61,6 +61,10 @@ def _all_strings(obj, out):
 # served as the real server does (docs/ui-api.md names it in prose, "Asking again before a change", with no row of its own)
 UNLISTED: set = set()
 
+# a made-up Sentry USB's public key (RFC 8032's second test vector) and its fingerprint
+PI_KEY = "spk1:PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw"
+PI_PRINT = "JZGG-N4R5-6OHJ-RESL-KJIS-Y4EW-5KRL-YHMU"
+
 
 class Contract(ServerCase):
     server_args = {"health_test": "ongoing"}  # c1 has a battery health test going on, c2 one that ran through
@@ -473,6 +477,18 @@ class Contract(ServerCase):
              lambda: (self.fill("/api/v1/integrations/mqtt-broker/logins/{id}/password",
                                 id=c.get("/api/v1/integrations/mqtt-broker")["logins"][0]["id"]),
                       {"confirm_password": "sentry-mate-dev"}, None)),
+            # a car paired with its Sentry USB, given a new broker password, and unpaired
+            ("POST", "/api/v1/cars/{car}/control/pairing",
+             lambda: (None, {"vin": "7SAYGDEE0SF000001", "confirm_password": "sentry-mate-dev"}, None)),
+            ("POST", "/api/v1/cars/{car}/control/pairing/key", lambda: (None, {"pi_key": PI_KEY}, None)),
+            ("PUT", "/api/v1/cars/{car}/control/pairing",
+             lambda: (None, {"pi_key": PI_KEY, "fingerprint": PI_PRINT, "fingerprint_matches": True,
+                             "login": c.get("/api/v1/cars/c1/control/pairing")["started"]["login"]["username"],
+                             "confirm_password": "sentry-mate-dev"}, None)),
+            ("POST", "/api/v1/cars/{car}/control/pairing/password",
+             lambda: (None, {"confirm_password": "sentry-mate-dev"}, None)),
+            ("DELETE", "/api/v1/cars/{car}/control/pairing",
+             lambda: (None, {"confirm_password": "sentry-mate-dev"}, None)),
             ("DELETE", "/api/v1/integrations/mqtt-broker/logins/{id}",
              lambda: (self.fill("/api/v1/integrations/mqtt-broker/logins/{id}",
                                 id=c.get("/api/v1/integrations/mqtt-broker")["logins"][0]["id"]),
@@ -617,7 +633,8 @@ class Contract(ServerCase):
                      "tesla-account-removed", "stream-deck-link-made", "stream-deck-link-off", "live-stream-enabled",
                      "connection-counters-cleared", "mqtt-broker-enabled", "mqtt-broker-changed",
                      "mqtt-broker-login-added", "mqtt-broker-login-reset", "mqtt-broker-login-removed",
-                     "mqtt-broker-disabled"):
+                     "mqtt-broker-disabled", "car-link-pairing-started", "car-link-paired", "car-link-password-reset",
+                     "car-link-removed"):
             self.assertIn(want, actions)
 
     # ------------------------------------------------------------ deliberately absent

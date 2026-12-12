@@ -17,7 +17,7 @@ use web::testkit::{Client, TestServer};
 
 struct Seeded {
     s: TestServer,
-    _engine: Engine,
+    engine: Engine,
     cars: Vec<String>,
     ids: Vec<CarId>,
     _dir: tempfile::TempDir,
@@ -100,7 +100,7 @@ async fn seeded_cars(
             }))
     })
     .await;
-    Seeded { s, _engine: engine, cars: ids.iter().map(|c| format!("c{c}")).collect(), ids, _dir: dir }
+    Seeded { s, engine, cars: ids.iter().map(|c| format!("c{c}")).collect(), ids, _dir: dir }
 }
 
 async fn ok(c: &mut Client, path: &str) -> Value {
@@ -186,7 +186,7 @@ async fn the_default_time_zone_for_new_cars() {
     .unwrap();
     let s = ok(&mut admin, "/api/v1/settings").await;
     assert_eq!(s["default_time_zone"], "Europe/Berlin", "the first one stays: {s}");
-    assert_eq!(t._engine.default_time_zone(), "Europe/Berlin");
+    assert_eq!(t.engine.default_time_zone(), "Europe/Berlin");
     let v = s["version"].as_u64().unwrap();
     for bad in [json!("Mars/Olympus_Mons"), json!(""), json!("CST6CDT; x")] {
         let r = admin.patch("/api/v1/settings", json!({ "version": v, "default_time_zone": bad })).await;
@@ -195,11 +195,11 @@ async fn the_default_time_zone_for_new_cars() {
     }
     let r = admin.patch("/api/v1/settings", json!({ "version": v, "default_time_zone": 5 })).await;
     assert_eq!(r.status, 400, "{}", r.text());
-    assert_eq!(t._engine.default_time_zone(), "Europe/Berlin");
+    assert_eq!(t.engine.default_time_zone(), "Europe/Berlin");
     let r = admin.patch("/api/v1/settings", json!({ "version": v, "default_time_zone": " America/Chicago " })).await;
     assert_eq!(r.status, 200, "{}", r.text());
     assert_eq!(r.json()["default_time_zone"], "America/Chicago");
-    assert_eq!(t._engine.default_time_zone(), "America/Chicago", "new cars start in it from now on");
+    assert_eq!(t.engine.default_time_zone(), "America/Chicago", "new cars start in it from now on");
     assert_eq!(ok(&mut admin, "/api/v1/settings").await["default_time_zone"], "America/Chicago");
     let audit = ok(&mut admin, "/api/v1/audit").await.to_string();
     assert!(audit.contains("default time zone"), "{audit}");
@@ -666,7 +666,7 @@ fn made_up_car(e: &Engine, name: &str) -> CarId {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_cars_that_publish() {
     let t = seeded_cars(0, |b, _, _| b).await;
-    let (one, two) = (made_up_car(&t._engine, "Car 1"), made_up_car(&t._engine, "Car 2"));
+    let (one, two) = (made_up_car(&t.engine, "Car 1"), made_up_car(&t.engine, "Car 2"));
     let (c1, c2) = (format!("c{one}"), format!("c{two}"));
     let mut admin = t.s.admin().await;
     let version = |m: &Value| m["version"].as_u64().unwrap();
@@ -1301,9 +1301,32 @@ async fn a_new_certificate() {
     assert_eq!(r.status, 400, "{}", r.text());
     assert_eq!(ok(&mut admin, "/api/v1/network").await["certificate"]["sha256"], json!(old), "nothing changed");
 
+    // a paired Sentry USB pins this certificate: said first, before the password is checked
+    let paired = json!({ "cars": { "c1": { "paired": {
+        "state": "pinned", "login": "carlink-c1-00000000", "sm_kid": "0011223344556677", "vin_h": "0011223344556677",
+        "pi_pub": "spk1:", "pi_kid": "0011223344556677", "pinned_ms": 1 } } } });
+    let db = t.engine.db();
+    db.set_setting(web::control::pairing::KEY, paired.clone()).unwrap();
+    for body in [json!({ "password": "not it" }), json!({ "password": pw, "paired_pis": false })] {
+        let r = admin.post(path, body).await;
+        assert_eq!((r.status, r.code()), (409, Some("paired_pis".into())), "{}", r.text());
+    }
+    let r = admin.post(path, json!({ "password": "not it", "paired_pis": true })).await;
+    assert_eq!((r.status, r.code()), (403, Some("wrong_password".into())), "{}", r.text());
+    assert_eq!(ok(&mut admin, "/api/v1/network").await["certificate"]["sha256"], json!(old), "nothing changed");
+    // (one that needs a repair gets the new pin when it is paired again)
+    let mut repair = paired;
+    repair["cars"]["c1"]["paired"]["state"] = json!("needs_repair");
+    db.set_setting(web::control::pairing::KEY, repair).unwrap();
+    let r = admin.post(path, json!({ "password": "not it" })).await;
+    assert_eq!((r.status, r.code()), (403, Some("wrong_password".into())), "{}", r.text());
+    db.remove_setting(web::control::pairing::KEY).unwrap();
+
     let r = admin.post(path, json!({ "password": pw })).await;
     assert_eq!(r.status, 200, "{}", r.text());
     let made = r.json();
+    let pin = made["tls_pin"].as_str().unwrap();
+    assert!(carlink::enc::parse_spki_pin(pin).is_some() && made["sha256"] != pin, "{made}");
     assert_eq!(made["names"], json!(["localhost", "nas.example"]));
     assert_eq!(made["upload_address"], json!("https://nas.example:10100/api/can/logs"));
     let new = made["sha256"].as_str().unwrap().to_string();
@@ -1483,7 +1506,7 @@ async fn once_the_history_is_stopping_a_request_that_may_write_is_refused_and_re
     let t = bare().await;
     let mut admin = t.s.admin().await;
     let v1 = ok(&mut admin, "/api/v1/settings").await["version"].as_u64().unwrap();
-    t._engine.stopping();
+    t.engine.stopping();
     for r in [
         admin.get("/api/v1/settings").await,
         admin.patch("/api/v1/settings", json!({ "version": v1, "range": "ideal" })).await,
@@ -1491,7 +1514,7 @@ async fn once_the_history_is_stopping_a_request_that_may_write_is_refused_and_re
         assert_eq!((r.status, r.code().as_deref()), (503, Some("stopping")), "{}", r.text());
         assert!(r.header("retry-after").is_some(), "no Retry-After");
     }
-    assert_eq!(t._engine.writers_running(), 0, "a refused request holds a writer");
+    assert_eq!(t.engine.writers_running(), 0, "a refused request holds a writer");
     let mut again = t.s.sign_in_admin().await;
     ok(&mut again, "/api/v1/integrations/overview").await;
 }

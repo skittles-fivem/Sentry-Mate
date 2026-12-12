@@ -12,6 +12,10 @@ use std::sync::Arc;
 use vault::{Kdf, Vault};
 
 pub const KEY: &str = "abc123";
+/// Car control's folder (`web::control::keys::DIR`), never carried anywhere.
+pub const CARLINK: &str = ".carlink";
+/// In a file of it, in the clear.
+pub const CARLINK_MARK: &[u8] = b"made-up car control mark";
 pub const APP: &str = "0.4.1";
 
 pub struct Server {
@@ -102,6 +106,17 @@ pub async fn fill(s: &Server) {
     std::fs::write(s.data.join("db/fleet.snap.tmp"), b"half").unwrap();
     std::fs::write(s.data.join("notes (1).txt"), b"someone's note").unwrap();
     std::fs::write(s.data.join(".lock"), b"").unwrap();
+    // car control's key and command numbers (docs/car-control.md, B.4): a copy of the data can't send commands
+    std::fs::create_dir_all(s.data.join(CARLINK)).unwrap();
+    let sealed = v.seal("carlink/command-key", &[7u8; 32]).unwrap();
+    for (name, bytes) in [
+        ("command-key", sealed.as_slice()),
+        ("command-key.json", CARLINK_MARK),
+        ("actor-secret", sealed.as_slice()),
+        ("seq-c1", b"41"),
+    ] {
+        std::fs::write(s.data.join(CARLINK).join(name), bytes).unwrap();
+    }
     #[cfg(unix)]
     std::os::unix::fs::symlink("/etc/hostname", s.data.join("can/link")).unwrap();
 }

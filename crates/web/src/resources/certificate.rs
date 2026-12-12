@@ -8,7 +8,9 @@
 //! and is recorded in the audit log (`certificate-made`). Refused (`409`) while a move or a restore is under way here
 //! (`setup_busy`), while a move code waits or a new server copies from here (`move_under_way`: the new server pins
 //! this certificate), and when the server runs with its owner's own certificate (`own_certificate`). Both are checked
-//! before the password too, so a two-step code is not used up on a request that can't work.
+//! before the password too, so a two-step code is not used up on a request that can't work. While a car is paired with
+//! its Sentry USB, which pins this certificate's key, it asks first (`409 paired_pis`, until `paired_pis: true`
+//! says it was read) and answers the new pin (docs/car-control.md, G.1).
 
 use super::notices::Sources;
 use super::settings;
@@ -59,11 +61,27 @@ pub fn running(app: &AppState) -> Option<(Vec<String>, String)> {
 
 /// SHA-256 of the first certificate of a PEM file.
 fn leaf_sha256(pem: &str) -> Option<[u8; 32]> {
+    Some(Sha256::digest(leaf_der(pem)?).into())
+}
+
+fn leaf_der(pem: &str) -> Option<Vec<u8>> {
     use base64::Engine as _;
     let body = pem.split("-----BEGIN CERTIFICATE-----").nth(1)?.split("-----END CERTIFICATE-----").next()?;
     let b64: String = body.chars().filter(|c| !c.is_whitespace()).collect();
-    let der = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
-    Some(Sha256::digest(der).into())
+    base64::engine::general_purpose::STANDARD.decode(b64).ok()
+}
+
+/// The TLS pin of the certificate the server runs with: SHA-256 of its whole `SubjectPublicKeyInfo` (docs/car-control.md,
+/// B.1a), not of the certificate ([`running`]). It changes with the certificate's key. `None` when unknown.
+pub fn spki_pin(app: &AppState) -> Option<[u8; 32]> {
+    let src = app.service::<Sources>().ok()?;
+    spki_sha256(&std::fs::read_to_string(src.certificate.as_ref()?).ok()?)
+}
+
+fn spki_sha256(pem: &str) -> Option<[u8; 32]> {
+    let der = rustls::pki_types::CertificateDer::from(leaf_der(pem)?);
+    let cert = rustls::server::ParsedCertificate::try_from(&der).ok()?;
+    Some(Sha256::digest(cert.subject_public_key_info()).into())
 }
 
 /// `AB:CD:...`.
@@ -101,28 +119,42 @@ fn refuse_if_moving(app: &AppState) -> ApiResult<()> {
     Ok(())
 }
 
-/// `POST /network/certificate` `{ password, two_step? }` -> `{ names, sha256, upload_address }`.
+/// `409` while a paired Sentry USB pins this certificate, unless the admin was told (`told`).
+fn refuse_if_pinned(app: &AppState, told: bool) -> ApiResult<()> {
+    if told || !crate::control::pairing::pins_certificate(app)? {
+        return Ok(());
+    }
+    Err(ApiError::conflict(
+        "paired_pis",
+        "Paired Pis pin this certificate. After renewing, enter the new pin on each Pi (Sentry Mate control > Broker): \
+         until then it can't connect.",
+    ))
+}
+
+/// `POST /network/certificate` `{ password, two_step?, paired_pis? }` -> `{ names, sha256, tls_pin, upload_address }`.
 async fn renew(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> ApiResult<Json<Value>> {
-    body.only(&["password", "two_step"])?;
+    body.only(&["password", "two_step", "paired_pis"])?;
+    let told = body.bool("paired_pis")?.unwrap_or(false);
     // before the password is checked too, so a two-step code is not used up on a change that can't be made
     let maker = app.service::<Certificates>()?;
     let m2 = maker.clone();
     app.blocking(move |app| {
         refuse_if_moving(app)?;
-        if m2.0.own_certificate() { Err(own_certificate()) } else { Ok(()) }
+        if m2.0.own_certificate() { Err(own_certificate()) } else { refuse_if_pinned(app, told) }
     })
     .await?;
     crate::moving::confirm(&app, &v, &body).await?;
     let e = app.service::<Engine>()?;
-    let (names, sha) = app
+    let (names, sha, pin) = app
         .blocking(move |app| {
             refuse_if_moving(app)?;
+            refuse_if_pinned(app, told)?;
             let names = settings::load(&e, &settings::cert_names(app))?.host_names;
             maker.0.renew(&names).map_err(|r| match r {
                 Refused::OwnCertificate => own_certificate(),
                 Refused::Failed(m) => ApiError::server(format!("making a new certificate: {m}")),
             })?;
-            Ok((settings::cert_names(app), sha_now(app)))
+            Ok((settings::cert_names(app), sha_now(app), spki_pin(app).map(|h| colon_hex(&h))))
         })
         .await?;
     let sha = sha.unwrap_or_default();
@@ -135,7 +167,7 @@ async fn renew(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> 
     )
     .await?;
     let address = upload_address(&app, &names);
-    Ok(Json(json!({ "names": names, "sha256": sha, "upload_address": address })))
+    Ok(Json(json!({ "names": names, "sha256": sha, "tls_pin": pin, "upload_address": address })))
 }
 
 /// Whether the server runs with its owner's own certificate (`/network`'s `certificate.own`): false without the

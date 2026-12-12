@@ -1241,10 +1241,9 @@ impl Accounts {
 
     // ---- asking for the password again
 
-    /// Checks the acting account's own password again (throttled like a sign-in), and its two-step code when that
-    /// is on (used up; once per request, see [`CodeOnce`]); with `admin`, it must be an admin whose two-step setup
-    /// isn't pending.
-    fn confirm_actor(&self, by: &SignedIn, confirm: Confirm<'_>, admin: bool) -> Result<Summary> {
+    /// Checks the acting account's own password again (throttled like a sign-in): the account, and whether its
+    /// two-step sign-in is on. With `admin`, it must be an admin whose two-step setup isn't pending.
+    fn confirm_own_password(&self, by: &SignedIn, password: &str, admin: bool) -> Result<(Summary, bool)> {
         let s = self.summary(by.account.id).ok_or(Error::NotSignedIn)?;
         if admin && (s.role != Role::Admin || by.two_step_setup_only) {
             return Err(Error::NotAllowed);
@@ -1257,7 +1256,7 @@ impl Accounts {
         self.throttle.begin(&keys, self.now())?;
         let (phc, two_step) =
             self.with_account(s.id, |l| Ok((Zeroizing::new(l.secrets.password.clone()), l.secrets.totp.is_some())))?;
-        let ok = self.hasher.verify(&phc, confirm.password);
+        let ok = self.hasher.verify(&phc, password);
         drop(pass);
         drop(one);
         if !ok {
@@ -1266,8 +1265,16 @@ impl Accounts {
             return Err(Error::WrongPassword);
         }
         self.throttle.success(&keys);
+        let two_step = two_step || s.two_step;
+        Ok((s, two_step))
+    }
+
+    /// [`Self::confirm_own_password`], and the account's two-step code when that is on (used up; once per request, see
+    /// [`CodeOnce`]).
+    fn confirm_actor(&self, by: &SignedIn, confirm: Confirm<'_>, admin: bool) -> Result<Summary> {
+        let (s, two_step) = self.confirm_own_password(by, confirm.password, admin)?;
         let given = confirm.once.is_some_and(|o| o.0.load(Ordering::SeqCst));
-        if (two_step || s.two_step) && !given {
+        if two_step && !given {
             let keys = self.code_keys(&s.key, &by.client);
             self.throttle.begin(&keys, self.now())?;
             let used = match confirm.code {
@@ -1291,6 +1298,12 @@ impl Accounts {
     /// (the vault's recovery key, interfaces for everyone).
     pub fn confirm(&self, by: &SignedIn, password: &str, code: Option<&str>) -> Result<()> {
         self.confirm_actor(by, Confirm::new(password, code), false).map(|_| ())
+    }
+
+    /// Asks for the password alone, whether or not two-step sign-in is on: only for a change that takes rights away
+    /// (a kill switch), so that an emergency off is one field. Everything else: [`Accounts::confirm`].
+    pub fn confirm_password_only(&self, by: &SignedIn, password: &str) -> Result<()> {
+        self.confirm_own_password(by, password, false).map(|_| ())
     }
 
     // ---- accounts

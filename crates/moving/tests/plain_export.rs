@@ -100,6 +100,9 @@ async fn a_plain_export_holds_no_secret_reads_back_from_any_byte_and_restores() 
     for s in SECRETS {
         assert!(!find(&all, s.as_bytes()), "{s} is in the file");
     }
+    // car control's key and command numbers
+    assert!(old.data.join(CARLINK).join("command-key.json").exists());
+    assert!(!find(&all, CARLINK_MARK) && !find(&all, b"carlink") && !snap.manifest().contains("carlink"));
     assert!(!find(&all, b"made-up-geo-key") && !find(&all, b"$argon2id$"));
     let key_pem = old.vault.read_file(&old.data.join("tls/key.sealed"), "tls/key").unwrap().unwrap();
     assert!(!find(&all, &key_pem[30..80]), "the TLS key");
@@ -175,6 +178,7 @@ async fn a_plain_export_holds_no_secret_reads_back_from_any_byte_and_restores() 
     let open = |d: &Path, vault: &Vault, p: &str| vault.read_file(&d.join(p), &moving::plain::label_of(p)).unwrap();
     assert_eq!(open(&new.data, &v, "accounts/cars-1.sealed"), open(&old.data, &old.vault, "accounts/cars-1.sealed"));
     assert!(open(&new.data, &v, "accounts/account-1.sealed").is_none());
+    assert!(!new.data.join(CARLINK).exists());
     assert!(!new.data.join("tokens").exists() && !new.data.join("tokens.json").exists());
     let t = String::from_utf8(open(&new.data, &v, "tesla/accounts/ta1.json").unwrap().to_vec()).unwrap();
     assert!(t.contains("Family") && !t.contains("made-up"), "{t}");

@@ -6,6 +6,9 @@ real server); turning it on makes its setting. While it is on, each login a clie
 ids and 192.0.2.x addresses) once it is a minute old, so the page has something to show. Passwords are `smq_` and
 made-up random text, shown once; only their SHA-256 is kept.
 
+Car control's logins (`kind: "carlink"`) are made where a Sentry USB is paired (`car_control`), not here: `--carlink-login` starts with
+one (`carlink_login`). They are listed, and refused a new password or a removal.
+
 Every change asks for the admin's own password again (`confirm_password`, and the two-step `code`), and is audited.
 Helpers for the other resources: `network_rows`, `overview_row`, `set_up`.
 """
@@ -35,8 +38,30 @@ LIMITS = {"clients": 32, "logins": MAX_LOGINS, "sessions_per_login": 4, "subscri
 def _t(req):
     st = req.store
     if not hasattr(st, "mqtt_broker"):
-        st.mqtt_broker = None
+        st.mqtt_broker = _with_carlink(req) if req.app.cfg.carlink_login else None
     return st
+
+
+def carlink_login(b, car, name, now_ms):
+    """The login car control makes for a car's paired Sentry USB, added to the broker `b`: (login, password)."""
+    b["next_id"] += 1
+    pw = _password()
+    l = {"id": f"b{b['next_id']}", "name": f"Car control: {name}"[:64], "username": f"carlink-{car}-{secrets.token_hex(4)}",
+         "kind": "carlink", "car": car, "access": "carlink", "prefix": None, "read": [], "created_ms": now_ms,
+         "sha256": _sha(pw)}
+    b["logins"].append(l)
+    b["version"] += 1
+    return l, pw
+
+
+def _with_carlink(req):
+    """A broker turned on two days ago, with a CAN Bridge's login and the first car's control link."""
+    at = req.app.cfg.now_ms - 2 * 86_400_000
+    b = {"version": 2, "enabled": True, "enabled_ms": at, "next_id": 1, "topics": {"enabled": False, "cars": {}},
+         "logins": [{"id": "b1", "name": "CAN Bridge", "username": "can-bridge", "access": "bridge", "prefix": BRIDGE,
+                     "read": [], "created_ms": at, "sha256": _sha(_password())}]}
+    carlink_login(b, "c1", req.store.car_meta("c1")["name"], at)
+    return b
 
 
 def set_up(req):
@@ -57,6 +82,14 @@ def _overlap(a, b):
     return a == b or a.startswith(b + "/") or b.startswith(a + "/")
 
 
+CMD = "sentrymate-cmd"
+CMD_TAKEN = "sentrymate-cmd is kept for car control: choose another prefix."
+
+
+def _is_cmd(p):
+    return p.split("/")[0] == CMD
+
+
 CAR_LEVELS = 14
 OWN_TAKEN = "sentrymate itself holds every car's own prefix (sentrymate/<car>): choose another prefix."
 
@@ -67,6 +100,8 @@ def car_prefix_problem(p):
     if not prefix_ok(p) or len(p.split("/")) > CAR_LEVELS:
         return ("A car's prefix is 1 to 64 characters of A-Z a-z 0-9 _ - /, not starting or ending with /, at most "
                 "14 levels (as Sentry USB takes it).")
+    if _is_cmd(p):
+        return CMD_TAKEN
     return OWN_TAKEN if p == OWN else None
 
 
@@ -96,12 +131,12 @@ def _clients(req, b):
         return []
     out = []
     for i, l in enumerate(b["logins"]):
-        if req.now - l["created_ms"] < 60_000:
+        if req.now - l["created_ms"] < 60_000 or l.get("disabled"):
             continue
-        kind = "canbridge" if l["access"] == "bridge" else "sentryusb"
+        kind = {"bridge": "canbridge", "carlink": "sentryusb-control"}.get(l["access"], "sentryusb")
         out.append({"login": l["id"], "username": l["username"], "client_id": f"{kind}-{l['id']}",
                     "ip": f"192.0.2.{20 + i}", "since_ms": l["created_ms"] + 60_000,
-                    "subscriptions": 0 if l["access"] == "bridge" else 3})
+                    "subscriptions": {"bridge": 0, "carlink": 1}.get(l["access"], 3)})
     return out
 
 
@@ -163,6 +198,7 @@ def view(req):
 
 def _login(l, connected):
     return {"id": l["id"], "name": l["name"], "username": l["username"], "access": l["access"],
+            "kind": l.get("kind"), "car": l.get("car"), "disabled": bool(l.get("disabled")),
             "prefix": l["prefix"] if l["access"] == "bridge" else None,
             "read": list(l["read"]) if l["access"] == "read" else [], "created_ms": l["created_ms"],
             "connected": connected}
@@ -336,6 +372,8 @@ def add_login(req):
                                          "or ending with /."})
             if p == OWN:
                 raise invalid({"prefix": OWN_TAKEN})
+            if _is_cmd(p):
+                raise invalid({"prefix": CMD_TAKEN})
             car = next((q for q in b["topics"]["cars"].values() if _overlap(p, q)), None)
             if car:
                 raise invalid({"prefix": f"Sentry Mate publishes a car's CAN topics under {car}: choose a prefix "
@@ -348,6 +386,8 @@ def add_login(req):
             lst = read if read is not None else [OWN]
             if not lst or len(lst) > MAX_READ or not all(prefix_ok(p) for p in lst):
                 raise invalid({"read": f"1 to {MAX_READ} prefixes, each 1 to 64 characters of A-Z a-z 0-9 _ - /."})
+            if any(_is_cmd(p) for p in lst):
+                raise invalid({"read": CMD_TAKEN})
             l["read"] = lst
         b["next_id"] += 1
         l["id"] = f"b{b['next_id']}"
@@ -374,6 +414,12 @@ def _login_of(req):
     return b, l
 
 
+def _not_carlink(l):
+    if l.get("kind") == "carlink":
+        raise conflict("car_control_login", "Car control made this login for a paired Sentry USB: it is changed and "
+                                            "removed there, not here.")
+
+
 def reset_login(req):
     body = req.json(required=False)
     _only(body, ("confirm_password", "code"))
@@ -382,6 +428,7 @@ def reset_login(req):
     st = _t(req)
     with st.lock:
         b, l = _login_of(req)
+        _not_carlink(l)
         pw = _password()
         l["sha256"] = _sha(pw)
         b["version"] += 1
@@ -399,6 +446,7 @@ def remove_login(req):
     st = _t(req)
     with st.lock:
         b, l = _login_of(req)
+        _not_carlink(l)
         b["logins"] = [x for x in b["logins"] if x["id"] != l["id"]]
         b["version"] += 1
         st.rev += 1

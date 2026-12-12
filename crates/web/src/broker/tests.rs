@@ -750,3 +750,418 @@ async fn a_connect_checked_before_its_login_changed_is_not_kept() {
     assert!(matches!(b.admit(&c, ip), Err(Refusal { code: 3, .. })));
     assert_eq!(b.snapshot().clients.len(), 0);
 }
+
+// ---- car control's logins (docs/car-control.md, C)
+
+const CAR_REQ: &str = "sentrymate-cmd/c1/req";
+
+fn link(id: &str, car: &str) -> Login {
+    login(id, &format!("carlink-{car}-{id}"), &format!("{id}-pass"), Access::CarLink { car: car.into() })
+}
+
+/// The bridge and the reader (and one of everything a reader may list), and the links of two cars.
+fn link_kit() -> (Arc<Broker>, Arc<Mutex<Vec<Note>>>) {
+    let b = Broker::new(quick());
+    b.set_logins(vec![bridge(), reader(), link("l1", "c1"), link("l2", "c2")]);
+    b.set_enabled(true);
+    let notes: Arc<Mutex<Vec<Note>>> = Arc::default();
+    let n2 = notes.clone();
+    b.set_notes(Arc::new(move |n| lock(&n2).push(n)));
+    (b, notes)
+}
+
+fn will(topic: &str, retain: bool) -> Option<Will> {
+    Some(Will { topic: topic.into(), payload: Bytes::from_static(b"gone"), qos: 0, retain })
+}
+
+async fn link_up(b: &Arc<Broker>, id: &str, car: &str, client_id: &str) -> Client {
+    let mut c = open(b);
+    let w = will(&format!("sentrymate-cmd/{car}/will"), false);
+    let (user, pass) = (format!("carlink-{car}-{id}"), format!("{id}-pass"));
+    c.send(&connect_packet(Some(&user), Some(&pass), client_id, w, 30)).await;
+    assert_eq!(c.recv().await, connack(0), "{id} signs in");
+    c
+}
+
+async fn next_in(rx: &mut Inbox) -> InternalMsg {
+    tokio::time::timeout(Duration::from_secs(60), rx.recv()).await.expect("within 60 s").expect("still subscribed")
+}
+
+fn kinds(notes: &Arc<Mutex<Vec<Note>>>, kind: &str) -> Vec<Note> {
+    lock(notes).iter().filter(|n| n.kind == kind).cloned().collect()
+}
+
+#[tokio::test]
+async fn a_command_reaches_its_cars_link_only_at_qos_1() {
+    let (b, _) = link_kit();
+    let send =
+        |p: &'static str| b.publish_internal_qos(CAR_REQ, Bytes::from_static(p.as_bytes()), 1, false, Some("l1"));
+    assert_eq!(send("0").subscribers, 0, "no one connected");
+    let mut one = link_up(&b, "l1", "c1", "pi-1").await;
+    let mut two = link_up(&b, "l2", "c2", "pi-2").await;
+    assert_eq!(send("1").subscribers, 0, "connected, not subscribed yet");
+    assert!(!b.subscribed("l1", CAR_REQ));
+    assert_eq!(subscribe(&mut one, &[(CAR_REQ, 1)]).await, vec![1]);
+    assert_eq!(subscribe(&mut two, &[("sentrymate-cmd/c2/req", 1)]).await, vec![1]);
+    assert!(b.subscribed("l1", CAR_REQ) && !b.subscribed("l2", CAR_REQ));
+    assert_eq!(b.client_for_login("l1").map(|c| (c.client_id, c.subs)), Some(("pi-1".to_string(), 1)));
+    assert_eq!(b.client_for_login("b1"), None);
+    assert_eq!(send("2").subscribers, 1);
+    let p = one.publish_of().await;
+    assert_eq!((p.topic.as_str(), &p.payload[..], p.qos, p.retain), (CAR_REQ, &b"2"[..], 1, false));
+    one.send(&Packet::PubAck(p.pkid)).await;
+    assert!(two.quiet().await, "another car's link never gets it");
+    // never retained, never to another car's login or to none named, never by the way the CAN topics go out
+    assert_eq!(b.publish_internal_qos(CAR_REQ, Bytes::from_static(b"3"), 1, true, Some("l1")).subscribers, 0);
+    for link in [Some("l2"), Some("b1"), Some("gone"), None] {
+        assert_eq!(b.publish_internal_qos(CAR_REQ, Bytes::from_static(b"3"), 1, false, link).subscribers, 0);
+    }
+    assert!(!b.publish_internal(CAR_REQ, Bytes::from_static(b"3"), true));
+    assert_eq!(b.publish_internal_qos("sentrymate-cmd/+/req", Bytes::new(), 1, false, Some("l1")).subscribers, 0);
+    assert!(one.quiet().await && two.quiet().await && b.snapshot().retained == 0);
+    // nothing waits for a link that is gone, nor for a broker turned off
+    one.send(&Packet::Disconnect).await;
+    assert!(one.closed().await);
+    assert_eq!(send("4").subscribers, 0);
+    let mut one = link_up(&b, "l1", "c1", "pi-1").await;
+    subscribe(&mut one, &[(CAR_REQ, 1)]).await;
+    assert!(one.quiet().await, "what was sent meanwhile is not kept for it");
+    b.set_enabled(false);
+    assert_eq!(send("5").subscribers, 0);
+}
+
+#[tokio::test]
+async fn what_a_link_publishes_goes_to_sentry_mate_alone_with_its_login() {
+    let (b, _) = link_kit();
+    let mut rx = b.subscribe_internal("sentrymate-cmd");
+    let mut usb = signed(&b, "usb", "usb-pass", "usb-1").await;
+    let mut br = signed(&b, "bridge", "bridge-pass", "canbridge-1").await;
+    assert_eq!(
+        subscribe(&mut usb, &[("sentrymate-cmd/#", 0), ("sentrymate-cmd/c1/status", 1), ("sentrymate/#", 0)]).await,
+        vec![0x80, 0x80, 0]
+    );
+    let mut one = link_up(&b, "l1", "c1", "pi-1").await;
+    for (i, leaf) in ["status", "res", "log", "sched"].iter().enumerate() {
+        let topic = format!("sentrymate-cmd/c1/{leaf}");
+        one.send(&publish(&topic, leaf, 1, false, i as u16 + 1)).await;
+        assert_eq!(one.recv().await, Some(Packet::PubAck(i as u16 + 1)));
+        let m = next_in(&mut rx).await;
+        assert_eq!((m.login_id.as_str(), m.topic, &m.payload[..]), ("l1", topic, leaf.as_bytes()));
+    }
+    // (another login's publish there is dropped, as any outside its prefix, and its connection goes on)
+    br.send(&publish("sentrymate-cmd/c1/sched", "forged", 1, true, 7)).await;
+    assert_eq!(br.recv().await, Some(Packet::PubAck(7)));
+    br.send(&publish("screenmate/status", "on", 1, false, 8)).await;
+    assert_eq!(br.recv().await, Some(Packet::PubAck(8)));
+    assert!(usb.quiet().await && rx.try_recv().is_err());
+    assert_eq!(b.snapshot().retained, 0);
+    // the will, once its connection is lost: with the login and connection that set it
+    drop(one);
+    let m = next_in(&mut rx).await;
+    assert_eq!((m.login_id.as_str(), m.topic.as_str(), &m.payload[..]), ("l1", "sentrymate-cmd/c1/will", &b"gone"[..]));
+    // a subscriber of one car gets that car's only; one that went away is in nobody's way
+    drop(rx);
+    let mut of_two = b.subscribe_internal("sentrymate-cmd/c2");
+    let mut one = link_up(&b, "l1", "c1", "pi-1").await;
+    let mut two = link_up(&b, "l2", "c2", "pi-2").await;
+    one.send(&publish("sentrymate-cmd/c1/status", "1", 1, false, 1)).await;
+    assert_eq!(one.recv().await, Some(Packet::PubAck(1)));
+    two.send(&publish("sentrymate-cmd/c2/status", "2", 1, false, 1)).await;
+    assert_eq!(next_in(&mut of_two).await.login_id, "l2");
+}
+
+#[tokio::test]
+async fn a_links_refused_publish_or_subscribe_closes_its_connection() {
+    let (b, notes) = link_kit();
+    let mut rx = b.subscribe_internal("sentrymate-cmd");
+    let refused_publishes = [
+        publish("sentrymate-cmd/c1/res", "x", 1, true, 1),
+        publish("sentrymate-cmd/c1/status", "x", 0, true, 0),
+        publish("sentrymate-cmd/c1/log", "x", 1, true, 1),
+        publish("sentrymate-cmd/c1/res", "x", 2, false, 1),
+        publish("sentrymate-cmd/c2/res", "x", 1, false, 1),
+        publish("sentrymate-cmd/c1/req", "x", 1, false, 1),
+        publish("sentrymate-cmd/c1/will", "x", 0, false, 0),
+        publish("sentrymate/red/status", "x", 0, false, 0),
+    ];
+    for (i, p) in refused_publishes.iter().enumerate() {
+        let mut c = link_up(&b, "l1", "c1", "pi-1").await;
+        c.send(p).await;
+        assert_eq!(c.recv().await, None, "closed, and not acknowledged: {p:?}");
+        // nothing of it got through; its will did (it did not say goodbye)
+        assert_eq!(next_in(&mut rx).await.topic, "sentrymate-cmd/c1/will");
+        assert_eq!(kinds(&notes, "publish_refused").len(), i + 1);
+    }
+    let n = kinds(&notes, "publish_refused").pop().unwrap();
+    assert_eq!(n.topic.as_deref(), Some("sentrymate/red/status"));
+    assert_eq!(n.link.map(|l| (l.login_id, l.car)), Some(("l1".to_string(), "c1".to_string())));
+    for filters in [
+        vec!["sentrymate-cmd/c1/#"],
+        vec!["sentrymate-cmd/c2/req"],
+        vec!["#"],
+        vec![CAR_REQ, "sentrymate-cmd/c1/res"],
+        vec!["sentrymate/#"],
+    ] {
+        let mut c = link_up(&b, "l1", "c1", "pi-1").await;
+        let filters: Vec<(String, u8)> = filters.iter().map(|f| (f.to_string(), 1)).collect();
+        c.send(&Packet::Subscribe { pkid: 1, filters: filters.clone() }).await;
+        assert!(c.closed().await, "{filters:?}");
+        assert_eq!(next_in(&mut rx).await.topic, "sentrymate-cmd/c1/will");
+    }
+    assert_eq!(kinds(&notes, "subscribe_refused").len(), 5);
+    let ended = kinds(&notes, "disconnected");
+    assert!(ended.iter().all(|n| n.code == Some("not_allowed")), "{ended:?}");
+    assert_eq!((b.snapshot().refused_publish, b.snapshot().refused_subscribe), (8, 5));
+    assert!(b.client_for_login("l1").is_none());
+    // a will anywhere else, or retained: CONNACK 5
+    for w in [
+        will("sentrymate-cmd/c1/will", true),
+        will("sentrymate-cmd/c2/will", false),
+        will("sentrymate-cmd/c1/status", false),
+    ] {
+        assert_eq!(
+            code_of(&b, connect_packet(Some("carlink-c1-l1"), Some("l1-pass"), "pi-1", w, 30)).await,
+            connack(5)
+        );
+    }
+    // another login's will there: refused as any outside its prefix
+    let w = will("sentrymate-cmd/c1/will", false);
+    assert_eq!(code_of(&b, connect_packet(Some("bridge"), Some("bridge-pass"), "w", w, 30)).await, connack(5));
+}
+
+#[tokio::test]
+async fn a_link_has_one_connection_and_a_new_one_takes_its_place() {
+    let (b, notes) = link_kit();
+    let mut rx = b.subscribe_internal("sentrymate-cmd");
+    let mut old = link_up(&b, "l1", "c1", "pi-1").await;
+    subscribe(&mut old, &[(CAR_REQ, 1)]).await;
+    old.send(&publish("sentrymate-cmd/c1/status", "old", 1, false, 1)).await;
+    assert_eq!(old.recv().await, Some(Packet::PubAck(1)));
+    let first = next_in(&mut rx).await;
+    assert!(kinds(&notes, "taken_over").is_empty());
+    // another client id: the older one's place all the same, its will handed over before anything of the new one
+    let mut new = link_up(&b, "l1", "c1", "pi-again").await;
+    assert!(old.closed().await);
+    new.send(&publish("sentrymate-cmd/c1/status", "new", 1, false, 1)).await;
+    let w = next_in(&mut rx).await;
+    assert_eq!((w.topic.as_str(), w.conn), ("sentrymate-cmd/c1/will", first.conn), "the old connection's will");
+    let m = next_in(&mut rx).await;
+    assert_eq!(&m.payload[..], b"new");
+    assert_ne!(m.conn, first.conn);
+    let t = kinds(&notes, "taken_over");
+    assert_eq!(t.len(), 1);
+    assert_eq!((t[0].client_id.as_deref(), t[0].ip), (Some("pi-again"), IP.parse().ok()));
+    assert_eq!(t[0].link, Some(LinkNote { login_id: "l1".into(), car: "c1".into(), conn: m.conn }));
+    // it is subscribed to nothing it did not ask for itself
+    assert!(!b.subscribed("l1", CAR_REQ));
+    assert_eq!(b.publish_internal_qos(CAR_REQ, Bytes::from_static(b"x"), 1, false, Some("l1")).subscribers, 0);
+    assert_eq!(b.client_for_login("l1").map(|c| c.client_id), Some("pi-again".to_string()));
+    // the same client id is a takeover too; a connection after a goodbye is not, nor another car's
+    let again = link_up(&b, "l1", "c1", "pi-again").await;
+    assert_eq!(kinds(&notes, "taken_over").len(), 2);
+    let _two = link_up(&b, "l2", "c2", "pi-2").await;
+    let mut again = again;
+    again.send(&Packet::Disconnect).await;
+    assert!(again.closed().await);
+    let _third = link_up(&b, "l1", "c1", "pi-again").await;
+    assert_eq!(kinds(&notes, "taken_over").len(), 2);
+    // the others have their connections as before, without that note
+    let _u1 = signed(&b, "usb", "usb-pass", "usb-1").await;
+    let _u2 = signed(&b, "usb", "usb-pass", "usb-2").await;
+    let _u1 = signed(&b, "usb", "usb-pass", "usb-1").await;
+    assert_eq!(b.snapshot().clients.iter().filter(|c| c.login == "b2").count(), 2);
+    assert_eq!(kinds(&notes, "taken_over").len(), 2);
+}
+
+#[tokio::test]
+async fn a_replaced_links_late_messages_are_not_taken() {
+    let (b, _) = link_kit();
+    let l1 = link("l1", "c1");
+    let admit = |id: &str| {
+        let Packet::Connect(c) = connect_packet(Some("carlink-c1-l1"), Some("l1-pass"), id, None, 30) else {
+            unreachable!()
+        };
+        b.admit(&c, IP.parse().unwrap()).ok().unwrap()
+    };
+    let Packet::Publish(p) = publish("sentrymate-cmd/c1/sched", "s", 1, true, 1) else { unreachable!() };
+    let old = admit("pi-1");
+    assert!(b.publish_from(&p, old.conn, &old.key, &l1));
+    let new = admit("pi-1");
+    assert!(new.replaced && !old.replaced);
+    b.clear_retained("sentrymate-cmd/c1/sched");
+    assert!(!b.publish_from(&p, old.conn, &old.key, &l1), "read from the old connection after it was replaced");
+    assert_eq!(b.retained_msg("sentrymate-cmd/c1/sched", "l1"), None);
+    assert!(b.publish_from(&p, new.conn, &new.key, &l1));
+    // nor after its login went
+    b.set_logins(vec![bridge()]);
+    assert!(!b.publish_from(&p, new.conn, &new.key, &l1));
+    assert_eq!(b.retained_msg("sentrymate-cmd/c1/sched", "l1"), None);
+}
+
+#[tokio::test]
+async fn each_logins_sched_is_kept_for_sentry_mate_until_it_goes() {
+    const SCHED: &str = "sentrymate-cmd/c1/sched";
+    let (b, _) = link_kit();
+    b.set_clock(Arc::new(|| 1_000));
+    let mut one = link_up(&b, "l1", "c1", "pi-1").await;
+    one.send(&publish(SCHED, "v1", 1, true, 1)).await;
+    one.send(&publish(SCHED, "v2", 1, true, 2)).await;
+    one.send(&publish(SCHED, "not kept", 1, false, 3)).await;
+    for i in 1..=3 {
+        assert_eq!(one.recv().await, Some(Packet::PubAck(i)));
+    }
+    let kept = b.retained_msg(SCHED, "l1").unwrap();
+    assert_eq!((kept.login_id.as_str(), &kept.payload[..], kept.recv_ms), ("l1", &b"v2"[..], 1_000));
+    // a subscriber made later gets it first
+    let mut rx = b.subscribe_internal("sentrymate-cmd");
+    assert_eq!(next_in(&mut rx).await, kept);
+    // an empty one clears it and is handed to nobody
+    one.send(&publish(SCHED, "", 1, true, 4)).await;
+    assert_eq!(one.recv().await, Some(Packet::PubAck(4)));
+    assert!(b.retained_msg(SCHED, "l1").is_none() && rx.try_recv().is_err());
+    one.send(&publish(SCHED, "v3", 1, true, 5)).await;
+    assert_eq!(one.recv().await, Some(Packet::PubAck(5)));
+    assert_eq!(&next_in(&mut rx).await.payload[..], b"v3");
+    // a new password closes the connection and keeps it; the login removed takes it along, not another car's
+    let mut two = link_up(&b, "l2", "c2", "pi-2").await;
+    two.send(&publish("sentrymate-cmd/c2/sched", "two", 1, true, 1)).await;
+    assert_eq!(two.recv().await, Some(Packet::PubAck(1)));
+    let new_pw = Login { password_sha256: sha2::Sha256::digest("other").into(), ..link("l1", "c1") };
+    b.set_logins(vec![new_pw.clone(), link("l2", "c2")]);
+    assert!(one.closed().await && b.retained_msg(SCHED, "l1").is_some());
+    b.set_logins(vec![link("l3", "c1"), link("l2", "c2")]);
+    assert!(b.retained_msg(SCHED, "l1").is_none() && b.retained_msg("sentrymate-cmd/c2/sched", "l2").is_some());
+    // paired again: each of the car's two logins has its own, and neither replaces or clears the other's
+    b.set_logins(vec![new_pw, link("l3", "c1"), link("l2", "c2")]);
+    let mut one = open(&b);
+    one.send(&connect_packet(Some("carlink-c1-l1"), Some("other"), "pi-1", None, 30)).await;
+    assert_eq!(one.recv().await, connack(0));
+    let mut three = link_up(&b, "l3", "c1", "pi-1").await;
+    one.send(&publish(SCHED, "old", 1, true, 1)).await;
+    assert_eq!(one.recv().await, Some(Packet::PubAck(1)));
+    let of = |l: &str| b.retained_msg(SCHED, l).map(|m| m.payload);
+    three.send(&publish(SCHED, "", 1, true, 1)).await;
+    assert_eq!(three.recv().await, Some(Packet::PubAck(1)));
+    assert_eq!((of("l1").as_deref(), of("l3")), (Some(&b"old"[..]), None));
+    three.send(&publish(SCHED, "new", 1, true, 2)).await;
+    assert_eq!(three.recv().await, Some(Packet::PubAck(2)));
+    assert_eq!((of("l1").as_deref(), of("l3").as_deref()), (Some(&b"old"[..]), Some(&b"new"[..])));
+    b.set_logins(vec![link("l3", "c1"), link("l2", "c2")]);
+    assert_eq!((of("l1"), of("l3").as_deref()), (None, Some(&b"new"[..])));
+    b.clear_retained(SCHED);
+    assert!(of("l3").is_none() && b.retained_msg("sentrymate-cmd/c2/sched", "l2").is_some());
+    // off: forgotten, and the subscriber still there once it is on again
+    b.set_enabled(false);
+    b.set_enabled(true);
+    assert_eq!(b.snapshot().retained, 0);
+    while rx.try_recv().is_ok() {}
+    let mut two = link_up(&b, "l2", "c2", "pi-2").await;
+    two.send(&publish("sentrymate-cmd/c2/status", "up", 1, false, 1)).await;
+    assert_eq!(&next_in(&mut rx).await.payload[..], b"up");
+}
+
+#[tokio::test]
+async fn a_sched_of_64_kib_is_taken_whatever_the_bridges_keep() {
+    let b = Broker::new(Limits { retained_max: 2, retained_per_login: 1, ..quick() });
+    b.set_logins(vec![bridge(), link("l1", "c1")]);
+    b.set_enabled(true);
+    let mut br = signed(&b, "bridge", "bridge-pass", "canbridge-1").await;
+    br.send(&publish("screenmate/status", "1", 1, true, 1)).await;
+    assert_eq!(br.recv().await, Some(Packet::PubAck(1)));
+    assert!(b.publish_internal("sentrymate/red/status", Bytes::from_static(b"{}"), true));
+    let mut one = link_up(&b, "l1", "c1", "pi-1").await;
+    let cap = carlink::envelope::Kind::Sched.cap();
+    one.send(&publish("sentrymate-cmd/c1/sched", &"x".repeat(cap), 1, true, 1)).await;
+    assert_eq!(one.recv().await, Some(Packet::PubAck(1)));
+    assert_eq!(b.retained_msg("sentrymate-cmd/c1/sched", "l1").map(|m| m.payload.len()), Some(cap));
+    // the bridge's own limit stays as it was
+    br.send(&publish("screenmate/status", &"x".repeat(cap), 1, true, 2)).await;
+    assert!(br.closed().await);
+}
+
+/// Every Pi of a car has the same client id (`smpi-<car>`), and anyone may know it.
+#[tokio::test]
+async fn a_links_client_id_is_in_nobodys_way() {
+    let (b, notes) = link_kit();
+    b.set_logins(vec![bridge(), reader(), link("l1", "c1"), link("l2", "c2"), link("l3", "c1")]);
+    let mut usb = signed(&b, "usb", "usb-pass", "smpi-c1").await;
+    let mut other = link_up(&b, "l2", "c2", "smpi-c1").await;
+    let mut pi = link_up(&b, "l1", "c1", "smpi-c1").await;
+    // the car being paired again: the new login beside the old one, whichever came first
+    let mut new = link_up(&b, "l3", "c1", "smpi-c1").await;
+    for c in [&mut pi, &mut new] {
+        assert_eq!(subscribe(c, &[(CAR_REQ, 1)]).await, vec![1]);
+    }
+    assert!(kinds(&notes, "taken_over").is_empty());
+    // a command is for the login it is sent to alone
+    let send = |l: &str| b.publish_internal_qos(CAR_REQ, Bytes::from_static(b"go"), 1, false, Some(l)).subscribers;
+    assert_eq!(send("l1"), 1);
+    assert_eq!(&pi.publish_of().await.payload[..], b"go");
+    assert!(new.quiet().await);
+    let ids: Vec<String> = b.snapshot().clients.into_iter().map(|c| c.client_id).collect();
+    assert_eq!(ids, ["smpi-c1"; 4]);
+    // the pinned one gone, the other is no stand-in for it
+    pi.send(&Packet::Disconnect).await;
+    assert!(pi.closed().await);
+    assert_eq!(send("l1"), 0);
+    assert!(new.quiet().await && usb.quiet().await && other.quiet().await);
+    // another login's client id is refused as before when neither is a link
+    assert_eq!(code_of(&b, connect_packet(Some("bridge"), Some("bridge-pass"), "smpi-c1", None, 30)).await, connack(2));
+}
+
+#[tokio::test]
+async fn a_link_that_sends_too_fast_is_read_slower_and_loses_nothing() {
+    let b = Broker::new(Limits { link_rate_msgs: 20.0, link_burst_msgs: 5.0, ..quick() });
+    b.set_logins(vec![link("l1", "c1"), link("l2", "c2")]);
+    b.set_enabled(true);
+    let mut rx = b.subscribe_internal("sentrymate-cmd");
+    let mut two = link_up(&b, "l2", "c2", "smpi-c2").await;
+    let start = std::time::Instant::now();
+    for i in 1..=15 {
+        // (a retained one counts too)
+        two.send(&publish("sentrymate-cmd/c2/sched", &i.to_string(), 1, i % 2 == 0, i)).await;
+    }
+    // another car's goes on meanwhile
+    let mut one = link_up(&b, "l1", "c1", "smpi-c1").await;
+    one.send(&publish("sentrymate-cmd/c1/status", "up", 1, false, 1)).await;
+    assert_eq!(one.recv().await, Some(Packet::PubAck(1)));
+    for i in 1..=15 {
+        assert_eq!(two.recv().await, Some(Packet::PubAck(i)));
+    }
+    assert!(start.elapsed() >= Duration::from_millis(400), "15 at 20 a second after 5 at once: {:?}", start.elapsed());
+    let mut got = Vec::new();
+    while let Ok(m) = rx.try_recv() {
+        if m.login_id == "l2" {
+            got.push(String::from_utf8(m.payload.to_vec()).unwrap());
+        }
+    }
+    assert_eq!(got, (1..=15).map(|i| i.to_string()).collect::<Vec<_>>());
+    assert_eq!(b.snapshot().dropped_rate, 0);
+}
+
+#[tokio::test]
+async fn a_message_sentry_mate_has_no_room_for_is_not_acknowledged() {
+    let b = Broker::new(Limits { link_queue_len: 8, link_queue_bytes: 100, ..quick() });
+    b.set_logins(vec![link("l1", "c1"), link("l2", "c2")]);
+    b.set_enabled(true);
+    let mut rx = b.subscribe_internal("sentrymate-cmd");
+    let mut one = link_up(&b, "l1", "c1", "smpi-c1").await;
+    let mut two = link_up(&b, "l2", "c2", "smpi-c2").await;
+    for _ in 0..8 {
+        one.send(&publish("sentrymate-cmd/c1/log", "x", 1, false, 1)).await;
+        assert_eq!(one.recv().await, Some(Packet::PubAck(1)));
+    }
+    one.send(&publish("sentrymate-cmd/c1/res", "late", 1, false, 2)).await;
+    assert_eq!(one.recv().await, None, "closed, so it is sent again");
+    assert_eq!(b.snapshot().last_error.map(|e| e.0).as_deref(), Some("internal_full"));
+    // another car's has its own room, in bytes too
+    two.send(&publish("sentrymate-cmd/c2/log", &"x".repeat(90), 1, false, 1)).await;
+    assert_eq!(two.recv().await, Some(Packet::PubAck(1)));
+    two.send(&publish("sentrymate-cmd/c2/log", &"x".repeat(90), 1, false, 2)).await;
+    assert_eq!(two.recv().await, None);
+    while rx.try_recv().is_ok() {}
+    let mut one = link_up(&b, "l1", "c1", "smpi-c1").await;
+    one.send(&publish("sentrymate-cmd/c1/res", "late", 1, false, 2)).await;
+    assert_eq!(one.recv().await, Some(Packet::PubAck(2)));
+    assert_eq!(&next_in(&mut rx).await.payload[..], b"late");
+}

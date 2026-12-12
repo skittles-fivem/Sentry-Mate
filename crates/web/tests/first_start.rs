@@ -115,6 +115,9 @@ async fn a_server_no_one_set_up_writes_nothing_of_its_own_to_the_database() {
     let r = admin.get("/api/v1/integrations/mqtt-broker").await;
     assert_eq!((r.status, r.json()["enabled"].clone()), (200, serde_json::json!(false)), "{}", r.text());
     assert!(k.db.setting("mqtt_broker").unwrap().is_none());
+    // nor does car control: nothing is paired, and there is no key
+    assert!(k.db.setting(web::control::pairing::KEY).unwrap().is_none());
+    assert!(!k.data.join(".carlink").exists() && !k.s.dir.path().join("data/.carlink").exists());
     broker.abort();
     let mut noted = false;
     for _ in 0..200 {

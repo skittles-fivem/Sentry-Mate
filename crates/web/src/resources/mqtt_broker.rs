@@ -20,6 +20,10 @@
 //!   shown once; only its SHA-256 is kept. Access: `bridge` (publish and read under its prefix, `canbridge` by
 //!   default: the CAN Bridge app) or `read` (read only under its prefixes, `sentrymate` by default: Sentry USB). A
 //!   reader gets only the prefixes it lists: one car's prefix keeps it to that car.
+//! - **Car control's logins** (`kind: "carlink"`, one car's: docs/car-control.md, C.2) are made when a Pi is paired
+//!   ([`crate::control::pairing`]), never here: this page lists them and refuses to change or remove them
+//!   (`car_control_login`). What they may not do closes their connection, audited `car-link-refused` (at most once a
+//!   minute a login). No prefix of another login or of a car is `sentrymate-cmd` or under it.
 //! - **Sentry Mate's CAN topics** (`topics`): per car chosen, while its live stream is on, its CAN signals as the CAN
 //!   Bridge publishes them, under the car's prefix ([`super::mqtt_broker_topics`]): any prefix (Sentry USB's rule),
 //!   `sentrymate/<its name>` unless one is given (stepping around other prefixes and a reader's one-car prefix). No
@@ -30,8 +34,8 @@
 
 use super::mqtt_broker_topics as topics;
 use crate::accounts_admin::{confirm_code, confirm_password};
-use crate::broker::acl::Access;
-use crate::broker::{Broker, Limits, Login, Note, topic};
+use crate::broker::acl::{Access, is_cmd};
+use crate::broker::{Broker, Limits, LinkNote, Login, Note, topic};
 use crate::ctx::{Admin, target};
 use crate::{ApiError, ApiResult, AppState, JsonBody, Viewer, ids};
 use axum::extract::{Path, State};
@@ -45,8 +49,9 @@ use model::CarId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The database setting it is kept under (absent until it is first turned on).
 pub const KEY: &str = "mqtt_broker";
@@ -64,6 +69,7 @@ const PASSWORD_PREFIX: &str = "smq_";
 /// Levels of a car's prefix at most: its topics (`<prefix>/json/<signal>`) stay within the broker's levels.
 pub const CAR_PREFIX_LEVELS: usize = topic::MAX_LEVELS - 2;
 const OWN_TAKEN: &str = "sentrymate itself holds every car's own prefix (sentrymate/<car>): choose another prefix.";
+const CMD_TAKEN: &str = "sentrymate-cmd is kept for car control: choose another prefix.";
 const EVERY_CAR: &str =
     "Only an admin who sees every car can read or change the built-in MQTT broker: its logins read every car's topics.";
 
@@ -86,14 +92,26 @@ pub struct StoredLogin {
     pub username: String,
     /// SHA-256 of the password, hex.
     pub password_sha256: String,
-    /// `bridge` or `read`.
+    /// Empty (an admin's login, as every one stored before car control), or [`CARLINK`].
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    /// A car-control login's car (`c1`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub car: Option<String>,
+    /// `bridge` or `read` (`carlink` for a car-control login).
     pub access: String,
     /// A bridge's prefix.
     pub prefix: Option<String>,
     /// A reader's prefixes.
     pub read: Vec<String>,
     pub created_ms: u64,
+    /// A car-control login that may not sign in until its car is paired again (docs/car-control.md, B.4).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
 }
+
+/// The `kind` of a login car control made for a paired Pi.
+pub const CARLINK: &str = "carlink";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -104,18 +122,35 @@ pub struct TopicsSetting {
 }
 
 impl StoredLogin {
-    fn access(&self) -> Access {
-        if self.access == "bridge" {
-            Access::Bridge { prefix: self.prefix.clone().unwrap_or_else(|| BRIDGE_PREFIX.to_string()) }
-        } else {
-            Access::Read { prefixes: self.read.clone() }
+    /// Whether car control made it (for a paired Pi).
+    pub fn is_carlink(&self) -> bool {
+        self.kind == CARLINK
+    }
+
+    /// What it may do. `None` for a kind this version does not know, or a car-control login without a car: it can't
+    /// sign in (never taken for another kind).
+    fn access(&self) -> Option<Access> {
+        match self.kind.as_str() {
+            "" if self.access == "bridge" => {
+                Some(Access::Bridge { prefix: self.prefix.clone().unwrap_or_else(|| BRIDGE_PREFIX.to_string()) })
+            }
+            "" if self.access == CARLINK => None,
+            "" => Some(Access::Read { prefixes: self.read.clone() }),
+            CARLINK => {
+                let car = self.car.clone().filter(|c| carlink::enc::is_car_slug(c))?;
+                Some(Access::CarLink { car })
+            }
+            _ => None,
         }
     }
 
     fn login(&self) -> Option<Login> {
+        if self.disabled {
+            return None;
+        }
         let mut h = [0u8; 32];
         hex::decode_to_slice(&self.password_sha256, &mut h).ok()?;
-        Some(Login { id: self.id.clone(), username: self.username.clone(), password_sha256: h, access: self.access() })
+        Some(Login { id: self.id.clone(), username: self.username.clone(), password_sha256: h, access: self.access()? })
     }
 }
 
@@ -127,6 +162,8 @@ pub struct BrokerService {
     pub(crate) changed: tokio::sync::Notify,
     /// The settings as last applied (the publisher's cars, the overview row).
     applied: Mutex<Option<Stored>>,
+    /// Car control's logins left out of the running broker ([`BrokerService::hold_links`]).
+    links_held: AtomicBool,
 }
 
 impl Default for BrokerService {
@@ -146,6 +183,7 @@ impl BrokerService {
             topics: RwLock::new(topics::Config::default()),
             changed: tokio::sync::Notify::new(),
             applied: Mutex::new(None),
+            links_held: AtomicBool::new(false),
         }
     }
 
@@ -154,11 +192,19 @@ impl BrokerService {
         self.broker.clone()
     }
 
+    /// Leaves car control's logins out of the running broker from the next [`BrokerService::apply`] on, whatever is
+    /// stored, or lets them in again: at a start, until their pairings were checked ([`crate::control::pairing`]).
+    /// Whether they were left out before.
+    pub(crate) fn hold_links(&self, held: bool) -> bool {
+        self.links_held.swap(held, Ordering::SeqCst)
+    }
+
     /// Makes the broker what the setting says (its logins, on or off, the CAN topics' cars). `serving`: false on a
     /// server whose data moved away (off whatever the setting says).
     pub fn apply(&self, s: Option<&Stored>, serving: bool) {
-        let logins: Vec<Login> =
-            s.map(|s| s.logins.iter().filter_map(StoredLogin::login).collect()).unwrap_or_default();
+        let held = self.links_held.load(Ordering::SeqCst);
+        let logins = s.iter().flat_map(|s| &s.logins).filter(|l| !(held && l.is_carlink()));
+        let logins: Vec<Login> = logins.filter_map(StoredLogin::login).collect();
         self.broker.set_logins(logins);
         let on = serving && s.is_some_and(|s| s.enabled);
         if on {
@@ -234,12 +280,12 @@ pub fn load(e: &Engine) -> ApiResult<Option<Stored>> {
     }))
 }
 
-fn save(e: &Engine, s: &Stored) -> ApiResult<()> {
+pub(crate) fn save(e: &Engine, s: &Stored) -> ApiResult<()> {
     e.db().set_setting(KEY, serde_json::to_value(s)?).map_err(db_err("saving the MQTT broker settings"))
 }
 
 /// The admin's password again (and two-step code), off the async threads.
-async fn reconfirm(app: &AppState, v: &Viewer, body: &JsonBody, headers: &HeaderMap) -> ApiResult<()> {
+pub(crate) async fn reconfirm(app: &AppState, v: &Viewer, body: &JsonBody, headers: &HeaderMap) -> ApiResult<()> {
     let password = confirm_password(Some(body), headers)?;
     let code = confirm_code(Some(body), headers)?;
     let v2 = v.clone();
@@ -263,15 +309,42 @@ async fn changing<R: Send + 'static>(
                 e.db().remove_setting(KEY).map_err(db_err("removing the MQTT broker settings"))?;
             }
         }
-        if let Ok(s) = app.service::<BrokerService>() {
-            s.apply(after.as_ref(), !crate::moving::data_moved(app));
-        }
+        apply_now(app, after.as_ref());
         Ok((before, after, r))
     })
     .await
 }
 
+/// The running broker made what was just saved (off on a server whose data moved away).
+pub(crate) fn apply_now(app: &AppState, s: Option<&Stored>) {
+    if let Ok(b) = svc(app) {
+        b.apply(s, !crate::moving::data_moved(app));
+    }
+}
+
 // ---- reading
+
+/// Where a car's Pi reaches the broker: `mqtts://<host>:<web port>`, the host the first name of the certificate another
+/// machine can dial (`None`: it has none).
+pub(crate) fn pi_address(app: &AppState) -> Option<String> {
+    let mut names = super::certificate::running(app)?.0;
+    names.retain(|n| dialable(n));
+    let port = app.service::<super::mqtt::Network>().ok()?.web_port;
+    Some(format!("mqtts://{}:{port}", host_of(&names)?))
+}
+
+/// Whether a certificate's name is one host another machine can reach: no wildcard, not this machine to itself.
+fn dialable(name: &str) -> bool {
+    let n = name.trim_end_matches('.').to_ascii_lowercase();
+    if let Ok(ip) = n.parse::<std::net::IpAddr>() {
+        return !ip.to_canonical().is_loopback() && !ip.is_unspecified();
+    }
+    !(n.is_empty()
+        || n.contains('*')
+        || n.contains(char::is_whitespace)
+        || n == "localhost"
+        || n.ends_with(".localhost"))
+}
 
 /// The first name of the certificate other than `localhost`, as a URL's host (an IPv6 address in brackets).
 fn host_of(names: &[String]) -> Option<String> {
@@ -282,6 +355,7 @@ fn host_of(names: &[String]) -> Option<String> {
 fn login_json(l: &StoredLogin, connected: usize) -> Value {
     json!({
         "id": l.id, "name": l.name, "username": l.username, "access": l.access,
+        "kind": Some(&l.kind).filter(|k| !k.is_empty()), "car": l.car, "disabled": l.disabled,
         "prefix": if l.access == "bridge" { l.prefix.clone() } else { None },
         "read": if l.access == "read" { l.read.clone() } else { Vec::new() },
         "created_ms": l.created_ms, "connected": connected,
@@ -420,6 +494,9 @@ pub fn car_prefix_problem(p: &str) -> Option<&'static str> {
         return Some(
             "A car's prefix is 1 to 64 characters of A-Z a-z 0-9 _ - /, not starting or ending with /, at most 14 levels (as Sentry USB takes it).",
         );
+    }
+    if is_cmd(p) {
+        return Some(CMD_TAKEN);
     }
     (p == OWN_PREFIX).then_some(OWN_TAKEN)
 }
@@ -609,14 +686,14 @@ async fn remove(
 // ---- logins
 
 /// A password: `smq_` and 256 random bits, URL-safe base64.
-fn new_password() -> ApiResult<String> {
+pub(crate) fn new_password() -> ApiResult<String> {
     use base64::Engine as _;
     let mut b = [0u8; 32];
     getrandom::fill(&mut b).map_err(|e| ApiError::server(format!("a password: {e}")))?;
     Ok(format!("{PASSWORD_PREFIX}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)))
 }
 
-fn sha256_hex(p: &str) -> String {
+pub(crate) fn sha256_hex(p: &str) -> String {
     use sha2::Digest;
     hex::encode(sha2::Sha256::digest(p.as_bytes()))
 }
@@ -705,6 +782,9 @@ async fn add_login(
             if p == OWN_PREFIX {
                 return Err(ApiError::invalid("prefix", OWN_TAKEN));
             }
+            if is_cmd(&p) {
+                return Err(ApiError::invalid("prefix", CMD_TAKEN));
+            }
             // (never into a car's topics: Sentry Mate publishes them)
             if let Some((car, q)) = s.topics.cars.iter().find(|(_, q)| topic::overlap(q, &p)) {
                 let name = ids::parse_car(car).map_or_else(|| car.clone(), |c| app.car_name(c));
@@ -727,6 +807,9 @@ async fn add_login(
             let list = read.unwrap_or_else(|| vec![OWN_PREFIX.to_string()]);
             if list.is_empty() || list.len() > MAX_READ || list.iter().any(|p| !topic::valid_prefix(p)) {
                 return Err(ApiError::invalid("read", &format!("1 to {MAX_READ} prefixes. {PREFIX_RULE}")));
+            }
+            if list.iter().any(|p| is_cmd(p)) {
+                return Err(ApiError::invalid("read", CMD_TAKEN));
             }
             l.read = list;
         }
@@ -756,6 +839,73 @@ async fn add_login(
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
 
+/// Car control's own login: changed and removed where the Pi is paired, not here.
+fn not_carlink(l: &StoredLogin) -> ApiResult<()> {
+    if l.is_carlink() {
+        return Err(ApiError::conflict(
+            "car_control_login",
+            "Car control made this login for a paired Sentry USB: it is changed and removed there, not here.",
+        ));
+    }
+    Ok(())
+}
+
+/// A login just made, with its password: to be shown once, never logged (no `Debug`).
+pub struct NewLogin {
+    pub id: String,
+    pub username: String,
+    pub password: String,
+}
+
+/// `409 mqtt_broker_off`: a pairing needs the broker on.
+pub(crate) fn broker_on(s: Option<&Stored>) -> ApiResult<()> {
+    match s {
+        Some(s) if s.enabled => Ok(()),
+        _ => Err(ApiError::conflict("mqtt_broker_off", "Turn the built-in MQTT broker on first.")),
+    }
+}
+
+/// Car control's login for a car's Pi (docs/car-control.md, B.2), added to `s`: user name `carlink-<car>-<8 hex>`,
+/// access to the car's own control topics only. The caller ([`crate::control::pairing`]) asked for the password again,
+/// saves `s`, removes the car's older login and writes the audit entry.
+pub(crate) fn carlink_login(app: &AppState, s: &mut Stored, car: CarId) -> ApiResult<NewLogin> {
+    let slug = ids::car(car);
+    broker_on(Some(s))?;
+    if !carlink::enc::is_car_slug(&slug) || !app.car_exists(car) {
+        return Err(ApiError::not_found("no_such_car"));
+    }
+    // (this car's older one goes once the new one is paired: it takes no second place)
+    if s.logins.iter().filter(|l| !(l.is_carlink() && l.car.as_ref() == Some(&slug))).count() >= MAX_LOGINS {
+        return Err(ApiError::conflict(
+            "too_many_logins",
+            "The built-in MQTT broker has 16 logins already: remove one first.",
+        ));
+    }
+    let password = new_password()?;
+    let username = loop {
+        let mut b = [0u8; 4];
+        getrandom::fill(&mut b).map_err(|e| ApiError::server(format!("a user name: {e}")))?;
+        let u = format!("{CARLINK}-{slug}-{}", hex::encode(b));
+        if s.logins.iter().all(|l| l.username != u) {
+            break u;
+        }
+    };
+    s.next_id += 1;
+    let id = format!("b{}", s.next_id);
+    s.logins.push(StoredLogin {
+        id: id.clone(),
+        name: format!("Car control: {}", app.car_name(car)).chars().take(64).collect(),
+        username: username.clone(),
+        password_sha256: sha256_hex(&password),
+        kind: CARLINK.to_string(),
+        car: Some(slug),
+        access: CARLINK.to_string(),
+        created_ms: app.now(),
+        ..StoredLogin::default()
+    });
+    Ok(NewLogin { id, username, password })
+}
+
 /// `POST .../logins/{id}/password` `{ confirm_password, code? }` -> `{ login, password }`: a new password, shown
 /// once; the login's clients are disconnected (they sign in again with it).
 async fn reset_login(
@@ -774,6 +924,7 @@ async fn reset_login(
     let (_, after, ()) = changing(&app, move |_, cur| {
         let mut s = cur.ok_or_else(|| ApiError::not_found("no_such_login"))?;
         let l = s.logins.iter_mut().find(|l| l.id == id2).ok_or_else(|| ApiError::not_found("no_such_login"))?;
+        not_carlink(l)?;
         l.password_sha256 = hash;
         s.version += 1;
         Ok((Some(s), ()))
@@ -804,6 +955,7 @@ async fn remove_login(
     let (_, _, gone) = changing(&app, move |_, cur| {
         let mut s = cur.ok_or_else(|| ApiError::not_found("no_such_login"))?;
         let i = s.logins.iter().position(|l| l.id == id2).ok_or_else(|| ApiError::not_found("no_such_login"))?;
+        not_carlink(&s.logins[i])?;
         let gone = s.logins.remove(i);
         s.version += 1;
         Ok((Some(s), gone))
@@ -824,11 +976,52 @@ pub fn network_row(app: &AppState, s: Option<&Stored>) -> Option<Value> {
     Some(json!({ "purpose": "mqtt_broker", "port": port, "tls": true, "enabled": s.enabled }))
 }
 
-/// What happens on the broker, into its connection's list of what came in ([`model::feed`]: no password, ever).
+/// A car-control login's refusals are audited this far apart at least.
+const LINK_REFUSED_EVERY: Duration = Duration::from_secs(60);
+
+/// The audit entry of a car's control link that was closed for what its login may not do (`car-link-refused`).
+fn audit_link_refused(app: AppState, n: &Note, link: &LinkNote) {
+    let what = if n.kind == "publish_refused" { "publish on" } else { "subscribe to" };
+    // (the topic is whatever the client sent)
+    let topic: String = n.topic.as_deref().unwrap_or_default().chars().take(120).collect();
+    let (ip, login, car) = (n.ip, n.login.clone().unwrap_or_default(), link.car.clone());
+    tokio::spawn(async move {
+        let wrote = app
+            .blocking_writes(move |app| {
+                let name = ids::parse_car(&car).map_or_else(|| car.clone(), |c| app.car_name(c));
+                let summary = format!(
+                    "Closed the car-control connection of {name}: its login {login} tried to {what} {topic}, which it may not."
+                );
+                let details = crate::ctx::audit_details(Some(&format!("car:{car}")), &summary);
+                Ok(app.accounts.audit().record(None, ip, "car-link-refused", &details)?)
+            })
+            .await;
+        if let Err(e) = wrote {
+            tracing::warn!("a refused car-control connection could not be written to the audit log: {e:?}");
+        }
+    });
+}
+
+/// What happens on the broker, into its connection's list of what came in ([`model::feed`]: no password, ever); a
+/// refusal of a car's control link into the audit log too.
 fn feed_sink(app: &AppState) -> Arc<dyn Fn(Note) + Send + Sync> {
     let weak = app.downgrade();
+    let audited: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
     Arc::new(move |n: Note| {
         let Some(app) = weak.upgrade() else { return };
+        if let Some(link) = n.link.as_ref().filter(|_| matches!(n.kind, "publish_refused" | "subscribe_refused")) {
+            let now = Instant::now();
+            let mut last = audited.lock().unwrap_or_else(|p| p.into_inner());
+            last.retain(|_, at| now.duration_since(*at) < LINK_REFUSED_EVERY);
+            let due = !last.contains_key(&link.login_id);
+            if due {
+                last.insert(link.login_id.clone(), now);
+            }
+            drop(last);
+            if due {
+                audit_link_refused(app.clone(), &n, link);
+            }
+        }
         let mut e = model::feed::Entry::new(app.now(), n.kind).ok(n.ok);
         if let Some(c) = n.code {
             e = e.code(c);
@@ -875,11 +1068,18 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
         let b = s.broker();
         b.set_clock(app.clock.clone());
         b.set_notes(feed_sink(&app));
-        let e2 = e.clone();
-        let stored = tokio::task::spawn_blocking(move || load(&e2)).await;
-        match stored {
-            Ok(Ok(st)) => s.apply(st.as_ref(), true),
-            _ => tracing::warn!("the MQTT broker settings could not be read: the broker stays off"),
+        // (a login of a car this server no longer has the command key for is turned off before it could sign in; while
+        // that can't be told, car control's logins are left out)
+        s.hold_links(true);
+        crate::control::pairing::at_start(&app).await;
+        // (under the settings' lock: a change made meanwhile is never put back)
+        let (e2, s2) = (e.clone(), s.clone());
+        let applied = tokio::task::spawn_blocking(move || {
+            let _one = super::settings::CHANGES.lock().unwrap_or_else(|p| p.into_inner());
+            load(&e2).map(|st| s2.apply(st.as_ref(), true))
+        });
+        if !matches!(applied.await, Ok(Ok(()))) {
+            tracing::warn!("the MQTT broker settings could not be read: the broker stays off");
         }
         if s.applied().is_some_and(|x| x.enabled) {
             tracing::info!("built-in MQTT broker: on, MQTT over TLS on the web port");
@@ -947,8 +1147,44 @@ mod tests {
             assert_eq!(car_prefix_problem(ok), None, "{ok}");
         }
         let too_deep = "a/".repeat(14) + "a";
-        for bad in ["", "sentrymate", "/a", "a/", "a//b", "a+b", "a/#", "$SYS", "a b", &"x".repeat(65), &too_deep] {
+        for bad in [
+            "",
+            "sentrymate",
+            "sentrymate-cmd",
+            "sentrymate-cmd/c1",
+            "/a",
+            "a/",
+            "a//b",
+            "a+b",
+            "a/#",
+            "$SYS",
+            "a b",
+            &"x".repeat(65),
+            &too_deep,
+        ] {
             assert!(car_prefix_problem(bad).is_some(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_pi_is_given_a_name_it_can_dial() {
+        for ok in ["nas.example", "nas", "192.0.2.7", "2001:db8::7"] {
+            assert!(dialable(ok), "{ok}");
+        }
+        for bad in [
+            "localhost",
+            "LOCALHOST.",
+            "a.localhost",
+            "*.example.com",
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "0.0.0.0",
+            "::",
+            "a b",
+            "",
+        ] {
+            assert!(!dialable(bad), "{bad}");
         }
     }
 
@@ -985,5 +1221,50 @@ mod tests {
         let b = l.login().unwrap();
         assert_eq!(b.access, Access::Bridge { prefix: "screenmate".into() });
         assert_eq!(hex::encode(b.password_sha256), sha256_hex("pw"));
+    }
+
+    #[test]
+    fn settings_stored_before_car_control_load_and_are_kept_as_they_were() {
+        let old = json!({
+            "version": 4, "enabled": true, "enabled_ms": 5, "next_id": 2,
+            "logins": [
+                { "id": "b1", "name": "CAN Bridge", "username": "can-bridge", "password_sha256": sha256_hex("a"),
+                  "access": "bridge", "prefix": "canbridge", "read": [], "created_ms": 6 },
+                { "id": "b2", "name": "Sentry USB", "username": "sentry-usb", "password_sha256": sha256_hex("b"),
+                  "access": "read", "prefix": null, "read": ["sentrymate"], "created_ms": 7 },
+            ],
+            "topics": { "enabled": true, "cars": { "c1": "sentrymate/red-car" } },
+        });
+        let s: Stored = serde_json::from_value(old.clone()).unwrap();
+        assert!(s.logins.iter().all(|l| l.kind.is_empty() && l.car.is_none() && !l.is_carlink()));
+        assert_eq!(s.logins[0].login().unwrap().access, Access::Bridge { prefix: "canbridge".into() });
+        assert_eq!(s.logins[1].login().unwrap().access, Access::Read { prefixes: vec!["sentrymate".into()] });
+        assert_eq!(serde_json::to_value(&s).unwrap(), old, "written back the same: an older version reads it too");
+    }
+
+    #[test]
+    fn a_car_control_login_is_its_cars_link_or_nothing() {
+        let l = |kind: &str, access: &str, car: Option<&str>| StoredLogin {
+            id: "b3".into(),
+            username: "carlink-c1-0a1b2c3d".into(),
+            password_sha256: sha256_hex("pw"),
+            kind: kind.into(),
+            access: access.into(),
+            car: car.map(str::to_string),
+            ..StoredLogin::default()
+        };
+        let a = l(CARLINK, CARLINK, Some("c1"));
+        assert_eq!(a.login().unwrap().access, Access::CarLink { car: "c1".into() });
+        let back: StoredLogin = serde_json::from_value(serde_json::to_value(&a).unwrap()).unwrap();
+        assert_eq!(back, a);
+        for (kind, access, car) in [
+            (CARLINK, CARLINK, None),
+            (CARLINK, CARLINK, Some("c1/#")),
+            (CARLINK, CARLINK, Some("c01")),
+            ("", CARLINK, Some("c1")),
+            ("something-newer", "read", None),
+        ] {
+            assert_eq!(l(kind, access, car).login(), None, "{kind} {access} {car:?}: can't sign in");
+        }
     }
 }

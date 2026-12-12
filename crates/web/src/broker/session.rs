@@ -3,10 +3,11 @@
 //!
 //! How it ends says whether its will is published: not after its DISCONNECT, nor when the broker was turned off or
 //! its login removed; after a lost connection, a keepalive timeout, a broken packet, a queue that stayed full, and
-//! when another connection with its client id took over (the new one publishes it, before it goes on).
+//! when another connection with its client id took over (the new one publishes it, before it goes on); and after a
+//! car's control link was closed for doing what its login may not.
 
 use super::codec::{self, Packet, ProtoError, Publish};
-use super::{Admitted, Broker, KillWhy, Note, Out, topic};
+use super::{Admitted, Broker, KillWhy, LinkNote, Note, Out, topic};
 use bytes::{Bytes, BytesMut};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
@@ -23,6 +24,8 @@ enum End {
     Lost,
     Timeout,
     Protocol,
+    /// A car's control link did what its login may not.
+    Refused,
     Killed(KillWhy),
 }
 
@@ -33,6 +36,7 @@ impl End {
             End::Lost => "lost",
             End::Timeout => "timeout",
             End::Protocol => "protocol_error",
+            End::Refused => "not_allowed",
             End::Killed(KillWhy::TakenOver) => "taken_over",
             End::Killed(KillWhy::Removed) => "removed",
             End::Killed(KillWhy::Off) => "turned_off",
@@ -43,7 +47,7 @@ impl End {
 
     /// Whether its will is published by it (a takeover's and a slow client's were published already).
     fn will(self) -> bool {
-        matches!(self, End::Lost | End::Timeout | End::Protocol)
+        matches!(self, End::Lost | End::Timeout | End::Protocol | End::Refused)
     }
 }
 
@@ -126,6 +130,7 @@ where
         client_id,
         ip: Some(ip),
         topic: None,
+        link: None,
     };
     let first = tokio::time::timeout(l.connect_wait, read_packet(&mut s, &mut buf, l.max_packet)).await;
     let c = match first {
@@ -151,7 +156,8 @@ where
             return;
         }
     };
-    let Admitted { conn, client_id, login, mut rx, queued, kill } = a;
+    let Admitted { conn, client_id, key, login, mut rx, queued, kill, replaced } = a;
+    let car = login.access.car();
     let note = |kind: &'static str, ok: bool, code: Option<&'static str>, topic: Option<String>| Note {
         kind,
         ok,
@@ -160,9 +166,14 @@ where
         client_id: Some(client_id.clone()),
         ip: Some(ip),
         topic,
+        link: car.map(|car| LinkNote { login_id: login.id.clone(), car: car.to_string(), conn }),
     };
     // (from here the session goes when this ends, however it ends)
-    let mut ending = Ending { broker: broker.clone(), conn, client_id: client_id.clone(), will: true };
+    let mut ending = Ending { broker: broker.clone(), conn, key: key.clone(), will: true };
+    if replaced {
+        // (before its CONNACK: whoever is told knows of it before its first message)
+        broker.note(note("taken_over", false, None, None));
+    }
     if !write(&mut s, &Packet::ConnAck { session_present: false, code: 0 }, l.write_wait).await {
         return;
     }
@@ -174,24 +185,31 @@ where
     let mut local = Pending::default();
     let mut inflight: HashSet<u16> = HashSet::new();
     let mut next_pkid: u16 = 0;
-    let mut msgs = Bucket::new(l.rate_msgs, l.burst_msgs);
-    let mut bytes = Bucket::new(l.rate_bytes, l.burst_bytes);
+    let (mut msgs, mut bytes) = if car.is_some() {
+        (Bucket::new(l.link_rate_msgs, l.link_burst_msgs), Bucket::new(l.link_rate_bytes, l.link_burst_bytes))
+    } else {
+        (Bucket::new(l.rate_msgs, l.burst_msgs), Bucket::new(l.rate_bytes, l.burst_bytes))
+    };
     let mut scans = Bucket::new(SCANS_PER_S, SCANS_BURST);
     let mut told_refusal = false;
+    // (a control link's `sched` may be 64 KiB by itself: room for its topic and packet id beside it)
+    let max_packet = if car.is_some() { l.max_packet + topic::MAX_TOPIC + 4 } else { l.max_packet };
     let end: End = 'conn: loop {
         // the whole packets read already (those that came with the CONNECT too), before waiting for more
         loop {
-            let p = match codec::take(&mut buf, l.max_packet) {
+            let p = match codec::take(&mut buf, max_packet) {
                 Ok(Some(p)) => p,
                 Ok(None) => break,
                 Err(_) => break 'conn End::Protocol,
             };
             match p {
                 Packet::Publish(p) => {
-                    if p.qos > 1 || !topic::valid_name(&p.topic) {
+                    // (a control link's is refused below instead: allowed, it is none of these)
+                    if car.is_none() && (p.qos > 1 || !topic::valid_name(&p.topic)) {
                         break 'conn End::Protocol;
                     }
-                    if !login.access.may_publish(&p.topic) {
+                    let len = (p.payload.len() + p.topic.len()) as f64;
+                    if !login.access.may_publish_with(&p.topic, p.qos, p.retain) {
                         broker.counters.refused_publish.fetch_add(1, Ordering::Relaxed);
                         if !told_refusal {
                             told_refusal = true;
@@ -201,13 +219,23 @@ where
                                 format!("{} may not publish on {}.", login.username, p.topic),
                             );
                         }
-                    } else if !(p.retain || msgs.take(1.0)) || !bytes.take((p.payload.len() + p.topic.len()) as f64) {
+                        if car.is_some() {
+                            break 'conn End::Refused;
+                        }
+                    } else if car.is_none() && (!(p.retain || msgs.take(1.0)) || !bytes.take(len)) {
                         broker.counters.dropped_rate.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        broker.publish_from(&p, &login.id);
+                    } else if !broker.publish_from(&p, conn, &key, &login) {
+                        break 'conn gone(&kill);
                     }
                     if p.qos == 1 && !write(&mut s, &Packet::PubAck(p.pkid), l.write_wait).await {
                         break 'conn End::Lost;
+                    }
+                    if car.is_some() {
+                        // (what a Pi sends is never dropped for its rate: the next one is read later)
+                        let wait = msgs.wait(1.0).max(bytes.wait(len));
+                        if !wait.is_zero() {
+                            tokio::time::sleep(wait).await;
+                        }
                     }
                 }
                 Packet::PubAck(id) => {
@@ -223,6 +251,14 @@ where
                             None => distinct.push((f.clone(), (*q).min(1))),
                         }
                     }
+                    if car.is_some()
+                        && let Some((f, _)) = distinct.iter().find(|(f, _)| !login.access.may_subscribe(f))
+                    {
+                        broker.counters.refused_subscribe.fetch_add(1, Ordering::Relaxed);
+                        broker.note(note("subscribe_refused", false, Some("not_allowed"), Some(f.clone())));
+                        broker.error("subscribe_refused", format!("{} may not subscribe to {f}.", login.username));
+                        break 'conn End::Refused;
+                    }
                     let wait = scans.wait(distinct.len() as f64);
                     if !wait.is_zero() {
                         tokio::time::sleep(wait).await;
@@ -231,9 +267,12 @@ where
                     for (f, q) in distinct {
                         let ok = topic::valid_filter(&f)
                             && login.access.may_subscribe(&f)
-                            && broker.subscribe(conn, &client_id, &f, q, |t, p, q| local.add(t, p, q));
+                            && broker.subscribe(conn, &key, &f, q, |t, p, q| local.add(t, p, q));
                         if ok {
                             granted.push((f, q));
+                        } else if car.is_some() {
+                            // (allowed above: its connection was replaced or closed meanwhile)
+                            break 'conn gone(&kill);
                         } else {
                             broker.counters.refused_subscribe.fetch_add(1, Ordering::Relaxed);
                             broker.note(note("subscribe_refused", false, Some("not_allowed"), Some(f.clone())));
@@ -252,7 +291,7 @@ where
                 }
                 Packet::Unsubscribe { pkid, filters } => {
                     for f in &filters {
-                        broker.unsubscribe(conn, &client_id, f);
+                        broker.unsubscribe(conn, &key, f);
                     }
                     if !write(&mut s, &Packet::UnsubAck(pkid), l.write_wait).await {
                         break 'conn End::Lost;
@@ -322,6 +361,14 @@ where
     broker.note(note("disconnected", matches!(end, End::Disconnect), Some(end.code()), None));
 }
 
+/// Why a control link's connection ends whose message was not taken: closed by the broker already, or not served.
+fn gone(kill: &super::Kill) -> End {
+    match kill.why() {
+        KillWhy::None => End::Lost,
+        why => End::Killed(why),
+    }
+}
+
 /// The retained messages SUBSCRIBEs asked for, waiting to go out: each topic once (a topic asked for again while it
 /// waits keeps its place, with the newer message and the higher QoS), so they are never more than the retained
 /// messages there are, however often a client subscribes without reading.
@@ -355,13 +402,13 @@ impl Pending {
 struct Ending {
     broker: Arc<Broker>,
     conn: u64,
-    client_id: String,
+    key: String,
     will: bool,
 }
 
 impl Drop for Ending {
     fn drop(&mut self) {
-        self.broker.end(self.conn, &self.client_id, self.will);
+        self.broker.end(self.conn, &self.key, self.will);
     }
 }
 

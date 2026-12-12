@@ -39,7 +39,7 @@ async fn every_kind_of_file_round_trips_into_a_new_server() {
     for never in ["vault.json", ".lock", "db/fleet.snap.tmp", "notes (1).txt", "can/link"] {
         assert!(!before.contains_key(never), "{never} is not carried");
     }
-    assert!(!before.keys().any(|k| k.ends_with(".sealing")));
+    assert!(!before.keys().any(|k| k.ends_with(".sealing") || k.contains("carlink")));
 
     let file = old.dir.path().join("x.smexport");
     std::fs::write(&file, export(&old, APP)).unwrap();
@@ -55,6 +55,10 @@ async fn every_kind_of_file_round_trips_into_a_new_server() {
     assert!(!new.keys.join(moving::import::RECOVERY_FILE).exists(), "the first start's recovery key opens nothing now");
     assert!(!new.data.join(moving::import::STAGING).exists() && !new.keys.join(moving::import::STAGING).exists());
 
+    assert!(
+        old.data.join(CARLINK).join("command-key").exists() && !new.data.join(CARLINK).exists(),
+        "car control's key"
+    );
     let after = carried(&new.data);
     assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
     for (path, (bytes, mt)) in &before {

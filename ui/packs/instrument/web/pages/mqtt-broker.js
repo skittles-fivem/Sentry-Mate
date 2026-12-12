@@ -4,7 +4,8 @@
 //
 // Its own page (pages/conn-detail.js) shows: the status (on or off, the clients connected, messages a minute,
 // refusals), then its settings, led by the row of actions (Turn off or on, Remove: a danger button); the logins
-// (Add login: a name and its access; the password is shown once, in a dialog with Copy; New password; Remove); the
+// (Add login: a name and its access; the password is shown once, in a dialog with Copy; New password; Remove; one
+// car control made for a paired Sentry USB is shown without either); the
 // settings to paste into the CAN Bridge app and into Sentry USB (address, pin, prefix, user name, each with Copy);
 // and Sentry Mate's own CAN topics (on or off, the cars and their prefixes, the topics they get).
 //
@@ -16,7 +17,7 @@
 // integrations/mqtt-broker/logins/{id}/password, DELETE integrations/mqtt-broker/logins/{id}.
 
 import { h, replace } from '../shared/dom.js';
-import { MB_BASE, MB_ACCESS, MB_DEFAULT, mbPrefixProblem, mbCarPrefixProblem, mbNewReaders, mbUrl, mbHereHost, mbPin, mbPinHex, mbTopics, mbAccessText, mbClientsText, mbErrorText, mbUsbPrefixHint } from '../shared/mqttbroker.js';
+import { MB_BASE, MB_ACCESS, MB_DEFAULT, mbPrefixProblem, mbCarPrefixProblem, mbNewReaders, mbManaged, mbUrl, mbHereHost, mbPin, mbPinHex, mbTopics, mbAccessText, mbClientsText, mbErrorText, mbUsbPrefixHint } from '../shared/mqttbroker.js';
 import { icon } from '../core/icons.js';
 import { pill, note, metric, figures } from '../core/page.js';
 import { field } from '../core/form.js';
@@ -253,8 +254,9 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
         h('button', { class: 'btn btn--sm', type: 'button', onclick: () => addLogin(), disabled: rows.length >= (b.limits?.logins ?? 16) || undefined }, icon('plus', 'ico--sm'), 'Add login')),
       rows.length ? h('ul', { class: 'mb-login-list' }, rows.map((l) => h('li', { class: 'mb-login', dataset: { login: l.id } },
         h('div', { class: 'mb-login-name' }, h('b', null, l.name), ' ', code(l.username), ' ', l.connected ? pill(mbClientsText(l.connected), { tone: 'live' }) : faint('not connected')),
-        h('div', { class: 'faint' }, mbAccessText(l), ` · added ${at(l.created_ms)}`),
-        h('div', { class: 'mb-login-actions' },
+        h('div', { class: 'faint' }, mbAccessText(l, l.car ? carName(l.car) : null), ` · added ${at(l.created_ms)}`),
+        // (car control's own login: made and removed where the Sentry USB is paired)
+        mbManaged(l) ? h('div', { class: 'faint mb-login-managed' }, icon('lock', 'ico--sm'), ' Made by Car control') : h('div', { class: 'mb-login-actions' },
           h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => resetLogin(l) }, icon('reset', 'ico--sm'), 'New password'),
           h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => removeLogin(l) }, icon('x', 'ico--sm'), 'Remove')))))
         : note('No login yet. Add one for Sentry USB (read only, under sentrymate; or under one car\'s prefix, to keep it to that car).'));
