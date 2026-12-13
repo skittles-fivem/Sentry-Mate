@@ -3179,7 +3179,12 @@ fn history(db: &db::Db, car: u32) -> std::collections::BTreeMap<String, String> 
 
 /// A car with logs, API data and an import's samples, made once by a full rebuild: its kit, and its history then.
 async fn rebuilt() -> (Kit, u32, std::collections::BTreeMap<String, String>) {
-    let k = kit();
+    rebuilt_with(Options { workers: 2, ..Options::default() }).await
+}
+
+/// [`rebuilt`] by an engine with other options.
+async fn rebuilt_with(opts: Options) -> (Kit, u32, std::collections::BTreeMap<String, String>) {
+    let k = kit_with(opts);
     send_all(&k).await;
     k.engine.idle().await;
     let car = the_car(&k);
@@ -3213,13 +3218,18 @@ async fn worker_killed(e: &Engine) {
 
 /// The server started again over the same data folder: everything opened anew.
 fn started_again(k: Kit) -> Kit {
+    started_with(k, Options { workers: 2, ..Options::default() })
+}
+
+/// [`started_again`] with other options.
+fn started_with(k: Kit, opts: Options) -> Kit {
     let Kit { _dir: dir, store, judge, engine, db } = k;
     drop((store, judge, engine, db));
     let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
     let v = Arc::new(vault::Vault::open(&data, &keys).unwrap());
     let store = Store::with_limits(data.join("can"), v.clone(), 0, 200_000, |_| u64::MAX);
     let db = db::Db::open(&data, v, db::Options::default()).unwrap();
-    let engine = Engine::new(db.clone(), store.clone(), Options { workers: 2, ..Options::default() });
+    let engine = Engine::new(db.clone(), store.clone(), opts);
     let judge = Judge::new(store.clone()).on_judged(engine.listener());
     Kit { _dir: dir, store, judge, engine, db }
 }
@@ -3254,9 +3264,15 @@ fn as_an_older_server(db: &db::Db) {
 /// The power goes (what was not synced is lost) at each point of a run, or the server is killed half way through
 /// removing the shadow: the next start ends with the history a run never cut gives, nothing of the inputs' lost.
 fn power_cut_in_a_full_rebuild(what: &str) {
+    power_cut_in_a_run(what, false);
+}
+
+/// [`power_cut_in_a_full_rebuild`] (`late`: the copy's writes not waited for until it is switched to).
+fn power_cut_in_a_run(what: &str, late: bool) {
     let rt = rt();
     rt.block_on(async {
-        let (k, car, whole) = rebuilt().await;
+        let opts = || if late { late_syncs() } else { Options { workers: 2, ..Options::default() } };
+        let (k, car, whole) = rebuilt_with(opts()).await;
         // (so a run said to be done with the old history in place is told)
         k.engine.set_car_version(car, "of an older server").unwrap();
         let data = k._dir.path().join("data");
@@ -3295,7 +3311,7 @@ fn power_cut_in_a_full_rebuild(what: &str) {
         } else {
             w.power_cut();
         }
-        let k = started_again(k);
+        let k = started_with(k, opts());
         assert!(!k.db.adopt_pending().unwrap(), "{what}");
         assert!(k.engine.full_rebuild_status().unwrap().unwrap().running(), "{what}");
         k.engine.start().unwrap();
@@ -4147,4 +4163,210 @@ fn a_car_not_in_its_place_is_put_there_after_its_run_failed() {
             assert_eq!((&h["points Smo"], &h["points Teslamate"]), (&whole["points Smo"], &whole["points Teslamate"]));
         });
     }
+}
+
+// ---- a copy whose writes are not waited for (`engine::FullSync::Late`)
+
+fn late_syncs() -> Options {
+    Options { workers: 2, full_sync: engine::FullSync::Late, ..Options::default() }
+}
+
+fn power_cut_in_a_late_run(what: &str) {
+    power_cut_in_a_run(what, true);
+}
+
+cases! { power_cut_in_a_late_run:
+    late_a_power_cut_in_the_seeds_copy = "in the seed's copy",
+    late_a_power_cut_after_the_seeds_copy = "the seed copied, the phase not left",
+    late_a_power_cut_as_the_decoding_starts = "decoding",
+    late_a_power_cut_before_the_switchs_note = "the copy on the disk, not noted",
+    late_a_power_cut_between_the_switchs_renames = "between the renames",
+    late_a_power_cut_after_the_switch = "switched, the old folder going",
+    late_a_power_cut_half_way_through_the_switchs_records = "half way through the records",
+    late_a_kill_half_way_through_removing_the_shadow = "half way through removing the shadow",
+}
+
+/// What the record says of the copy under way: on the disk, worked on without waiting for the disk, and whether
+/// the car's writes are waited for now.
+fn seed_says(k: &Kit) -> (bool, bool, bool) {
+    let rec: serde_json::Value =
+        serde_json::from_slice(&k.db.kv().get("engine", "full-rebuild").unwrap().unwrap()).unwrap();
+    let s = &rec["seed"];
+    (s["on_disk"] == true, s["unsynced"] == true, rec["sync_each"] == true)
+}
+
+/// A run killed at `at`, its copy not on the disk (by this server's own crash, nothing settled): the kit, its car and
+/// the history a whole run gives.
+async fn killed_late(at: Phase) -> (Kit, u32, std::collections::BTreeMap<String, String>, Arc<Watch>) {
+    let (k, car, whole) = rebuilt_with(late_syncs()).await;
+    k.engine.set_car_version(car, "of an older server").unwrap();
+    let w = watch(&k._dir.path().join("data"));
+    k.engine.full_rebuild_crash_at(Some(at));
+    k.engine.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+    worker_killed(&k.engine).await;
+    (k, car, whole, w)
+}
+
+/// The power goes with the logs decoded and nothing of them on the disk: the car is made again from its copy, its
+/// writes waited for this time, so a second cut as late in the run goes on from what was done.
+#[test]
+fn late_a_power_cut_before_the_copy_is_on_the_disk_makes_the_car_again_waiting_for_the_disk() {
+    let rt = rt();
+    rt.block_on(async {
+        let (k, car, whole, w) = killed_late(Phase::Days).await;
+        assert_eq!(seed_says(&k), (false, true, false));
+        assert!(w.power_cut() > 0, "everything was waited for");
+        let k = started_with(k, late_syncs());
+        let w = watch(&k._dir.path().join("data"));
+        k.engine.full_rebuild_crash_at(Some(Phase::Days));
+        k.engine.start().unwrap();
+        worker_killed(&k.engine).await;
+        assert!(k.engine.full_rebuild_windows() > 0, "the car was not decoded again");
+        assert_eq!(seed_says(&k), (true, false, true));
+        w.power_cut();
+        let k = started_with(k, late_syncs());
+        k.engine.start().unwrap();
+        let r = full_done(&k.engine).await;
+        assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+        assert_eq!(k.engine.full_rebuild_windows(), 0, "decoded a third time");
+        assert_eq!(history(&k.db, car), whole);
+        // (of that car alone)
+        assert!(!seed_says(&k).2);
+    });
+}
+
+/// The server killed, the machine not: nothing tells that from a disk that went and came back, so the car is made
+/// again from its copy, and what is switched to is on the disk before its switch begins.
+#[test]
+fn late_a_kill_alone_makes_the_car_again_and_the_switch_begins_with_everything_on_the_disk() {
+    let rt = rt();
+    rt.block_on(async {
+        let (k, car, whole, w) = killed_late(Phase::Days).await;
+        let k = started_with(k, late_syncs());
+        k.engine.full_rebuild_crash_at(Some(Phase::Switching));
+        k.engine.start().unwrap();
+        worker_killed(&k.engine).await;
+        assert!(k.engine.full_rebuild_windows() > 0, "gone on from a copy not on the disk");
+        assert_eq!(seed_says(&k), (true, false, true));
+        w.power_cut();
+        let k = started_with(k, late_syncs());
+        k.engine.start().unwrap();
+        let r = full_done(&k.engine).await;
+        assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+        assert_eq!(k.engine.full_rebuild_windows(), 0);
+        assert_eq!(history(&k.db, car), whole);
+    });
+}
+
+/// A run never stopped has all of its copy on the disk as its switch begins.
+#[test]
+fn late_everything_is_on_the_disk_before_the_switch() {
+    let rt = rt();
+    rt.block_on(async {
+        let (k, car, whole, w) = killed_late(Phase::Switching).await;
+        assert_eq!(seed_says(&k), (true, false, false));
+        let shadow = k._dir.path().join("data").join(engine::full::SHADOW);
+        let (content, entry) = Watch::at_risk(&w.ops());
+        // (a record removed since is at no risk)
+        let lost: Vec<_> = content.iter().chain(&entry).filter(|p| p.starts_with(&shadow) && p.exists()).collect();
+        assert!(lost.is_empty(), "{lost:#?}");
+        w.power_cut();
+        let k = started_with(k, late_syncs());
+        k.engine.start().unwrap();
+        let r = full_done(&k.engine).await;
+        assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+        assert_eq!(k.engine.full_rebuild_windows(), 0);
+        assert_eq!(history(&k.db, car), whole);
+    });
+}
+
+/// A stop of the server, and a pause, put the copy on the disk: the machine may then be off, and the run goes on from
+/// where it was, its writes not waited for again.
+#[test]
+fn late_a_stop_or_a_pause_puts_the_copy_on_the_disk() {
+    let rt = rt();
+    rt.block_on(async {
+        for pause in [false, true] {
+            let (k, car, whole) = rebuilt_with(late_syncs()).await;
+            k.engine.set_car_version(car, "of an older server").unwrap();
+            let w = watch(&k._dir.path().join("data"));
+            k.engine.full_rebuild_hold_at(Some(Phase::Days));
+            k.engine.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+            while k.engine.full_rebuild_status().unwrap().unwrap().phase != Phase::Days {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(seed_says(&k), (false, true, false));
+            if pause {
+                k.engine.full_rebuild_when(When::Pause).unwrap();
+                k.engine.full_rebuild_hold_at(None);
+            } else {
+                k.engine.stopping();
+            }
+            while k.engine.full_rebuild_worker() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            k.engine.stopping();
+            let e = k.engine.clone();
+            tokio::task::spawn_blocking(move || e.stop_writers(std::time::Duration::from_secs(20))).await.unwrap();
+            assert_eq!(seed_says(&k), (true, false, false), "pause: {pause}");
+            w.power_cut();
+            let k = started_with(k, late_syncs());
+            k.engine.start().unwrap();
+            if pause {
+                k.engine.full_rebuild_when(When::Now).unwrap();
+            }
+            let r = full_done(&k.engine).await;
+            assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+            assert_eq!(k.engine.full_rebuild_windows(), 0, "pause {pause}: decoded again");
+            assert_eq!(history(&k.db, car), whole);
+        }
+    });
+}
+
+/// A disk that fails as the copy is put on it: the run fails and says so, the car keeps its history, and the copy,
+/// which a second sync would call whole, is not gone on from.
+#[test]
+fn late_a_copy_that_cannot_be_put_on_the_disk_is_not_switched_to() {
+    let rt = rt();
+    rt.block_on(async {
+        let (k, car, _) = rebuilt_with(late_syncs()).await;
+        k.engine.set_car_version(car, "of an older server").unwrap();
+        let before = history(&k.db, car);
+        let w = watch(&k._dir.path().join("data"));
+        w.stop_at(|o| {
+            matches!(o, Op::Sync(p) | Op::SyncAll(p) if p.to_string_lossy().contains(".full-rebuild"))
+                .then(|| std::io::Error::other("the disk failed"))
+        });
+        k.engine.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        let r = full_done(&k.engine).await;
+        w.end();
+        assert_eq!(r.status, FullStatus::Failed, "{r:#?}");
+        assert!(r.error.unwrap().contains("the disk failed"));
+        assert_eq!(history(&k.db, car), before);
+        assert_eq!(k.db.shadow_bytes(engine::full::SHADOW), 0);
+        // (the disk mended: made from a new copy)
+        k.engine.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        assert_eq!(full_done(&k.engine).await.status, FullStatus::Done);
+    });
+}
+
+/// A server from before copies were written so finds one not on the disk, its record read without the new fields: it
+/// takes the copy for one not to be trusted and makes it again (here: this server given that record).
+#[test]
+fn late_an_older_server_makes_a_copy_not_on_the_disk_again() {
+    let rt = rt();
+    rt.block_on(async {
+        let (k, car, whole, w) = killed_late(Phase::Days).await;
+        w.end();
+        let k = started_again(k);
+        edit_record(&k.db, |r| {
+            r["seed"].as_object_mut().unwrap().remove("unsynced");
+            r.as_object_mut().unwrap().remove("sync_each");
+        });
+        k.engine.start().unwrap();
+        let r = full_done(&k.engine).await;
+        assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+        assert!(k.engine.full_rebuild_windows() > 0, "gone on from a copy not on the disk");
+        assert_eq!(history(&k.db, car), whole);
+    });
 }

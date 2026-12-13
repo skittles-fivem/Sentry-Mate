@@ -170,6 +170,7 @@ impl Journal {
         head.extend_from_slice(&generation.to_be_bytes());
         rec.append(&frame(&head))?;
         vault::disk::rename(&tmp, path)?;
+        rec.moved(path);
         sync_dir(dir);
         Ok(Journal { rec, bytes: 0, entries: 0 })
     }

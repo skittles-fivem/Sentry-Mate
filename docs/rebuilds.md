@@ -40,7 +40,7 @@ thing that does that, how far each one reaches, and the server updates that chan
 ## The rules every rebuild follows
 
 - **At most once per version.** A version-triggered full rebuild is planned once per version. The version a car's
-  history was made with is written when its switch is done; a run cut off by a restart carries on where it was.
+  history was made with is written when its switch is done; a run cut off by a restart carries on where it was (one cut off by a kill or a power cut starts its car over: [a full rebuild](cars-and-bridge.md#when-the-history-is-wrong-a-full-rebuild)).
 - **Never stacked.** One full rebuild at a time: an admin's ask while one runs, or a new version found while one runs,
   joins it. One rebuild job per car at a time: asks for a car whose job has not started join it; asks while it runs
   are one job after it.

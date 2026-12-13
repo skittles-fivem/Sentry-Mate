@@ -91,9 +91,8 @@ pub fn allocated(m: &std::fs::Metadata) -> u64 {
 }
 
 pub(crate) fn sync_dir(dir: &Path) {
-    if let Ok(d) = std::fs::File::open(dir) {
-        let _ = d.sync_all();
-    }
+    // (an error is not this write's: whoever stands on the folder syncs it again and is told, `vault::disk`)
+    let _ = vault::disk::sync_dir(dir);
 }
 
 /// Settings every part of the db shares.
@@ -197,7 +196,7 @@ impl Ctx {
         {
             let mut f = private_create(&tmp)?;
             f.write_all(&sealed)?;
-            f.sync_all()?;
+            vault::disk::sync_written(&f, &tmp)?;
         }
         let ms = self.write_pause_ms.load(std::sync::atomic::Ordering::Relaxed);
         if ms > 0 {
@@ -221,7 +220,7 @@ impl Ctx {
         {
             let mut f = private_create(&tmp)?;
             f.write_all(&sealed)?;
-            f.sync_all()?;
+            vault::disk::sync_written(&f, &tmp)?;
         }
         let read_back = || -> Result<()> {
             let sealed = std::fs::read(&tmp)?;

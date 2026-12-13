@@ -378,6 +378,14 @@ the APIs' data and imports are never changed, and what you entered stays: charge
 versions and firmware names, drive purposes, car settings, overlap choices, sold status and source order. An import
 is kept as the rows it left (its file is not kept on the server).
 
+While the new history is made, its files are not waited for on the disk one by one, which on a hard disk took most of
+a full rebuild's time: they are put on the disk all at once, before the switch and whenever the rebuild is paused or
+the server is stopped. If the power goes or the server is killed before that, the car's rebuild starts over from its
+copy at the next start (this time waiting for each file, so a second power cut costs only the last moments), and the
+pages keep the old history meanwhile. This is done on a Linux 5.8 or newer with the data folder on one of the server's
+own disks (ext4, XFS, Btrfs, F2FS, ZFS or bcachefs); on a network share, or a file system run by a program (Unraid's
+`/mnt/user`, mergerfs), and on an older Linux each file is waited for, as before.
+
 The server notes the decoding each car's history was made with. When a newer server decodes the stored logs
 differently (a decoder fix, a corrected DBC signal), it rebuilds those cars fully by itself after its start, with a
 notice; with Settings: Server and access "Rebuild automatically" off, the notice offers it instead. A history made

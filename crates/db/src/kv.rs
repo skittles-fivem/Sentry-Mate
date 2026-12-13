@@ -799,7 +799,7 @@ impl Kv {
             use std::io::Write;
             let mut f = crate::file::private_create(&tmp)?;
             f.write_all(&sealed)?;
-            f.sync_all()?;
+            vault::disk::sync_written(&f, &tmp)?;
         }
         let back = self.read_bundle(&tmp, &label, ns)?;
         let same = back.is_some_and(|b| {
@@ -810,7 +810,7 @@ impl Kv {
             return Err(Error::Damaged { file: label, why: "the bundle written doesn't read back the same".into() });
         }
         self.ctx.crash_point(crate::Crash::BeforeRename)?;
-        std::fs::rename(&tmp, file)?;
+        vault::disk::rename(&tmp, file)?;
         if let Some(d) = file.parent() {
             sync_dir(d);
         }

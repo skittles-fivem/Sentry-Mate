@@ -1041,12 +1041,12 @@ impl Engine {
         if let Some(m) = &mine
             && others.iter().all(|(_, e, _)| e.key == m.key)
         {
-            let merged = if others.is_empty() {
-                m.samples.to_vec()
+            // (most logs: written as they are, never copied first)
+            if others.is_empty() {
+                self.write_smo_points(car, a, b, m.samples)?;
             } else {
-                merge_points(self.smo_points(car, a, b)?, m.samples)
-            };
-            self.write_smo_points(car, a, b, &merged)?;
+                self.write_smo_points(car, a, b, &merge_points(self.smo_points(car, a, b)?, m.samples))?;
+            }
             return Ok(());
         }
         let mut cands: Vec<(Rank, (u64, u64), Vec<Sample>)> = Vec::new();

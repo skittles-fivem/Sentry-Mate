@@ -284,17 +284,7 @@ fn open_record(
 }
 
 fn sync_dir(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        let dir = match path.parent() {
-            Some(d) if !d.as_os_str().is_empty() => d,
-            _ => Path::new("."),
-        };
-        File::open(dir)?.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+    crate::disk::sync_dir(path.parent().unwrap_or(path))
 }
 
 /// Makes (or empties) a file readable by its owner only, opened to read and write.
@@ -309,10 +299,10 @@ fn create_private(path: &Path) -> io::Result<File> {
     o.open(path)
 }
 
-fn write_synced(file: &mut File, at: u64, bytes: &[u8]) -> io::Result<()> {
+fn write_synced(file: &mut File, path: &Path, at: u64, bytes: &[u8]) -> io::Result<()> {
     file.seek(SeekFrom::Start(at))?;
     file.write_all(bytes)?;
-    file.sync_data()
+    if crate::disk::sync_is_held(path)? { Ok(()) } else { file.sync_data() }
 }
 
 /// A growing sealed file opened to read only ([`Vault::records_read`]). It has no way to add to the file:
@@ -454,6 +444,8 @@ impl RecordsReader {
 /// A growing sealed file opened to add to it ([`Vault::records`]); it reads back too.
 pub struct Records {
     read: RecordsReader,
+    /// Where the file is (for a folder whose syncs are held: [`crate::disk::hold_syncs`]).
+    path: PathBuf,
     /// The tag of the last whole record (16 zeros when there is none): what the next record follows.
     last_tag: [u8; TAG],
     /// A write failed: bytes after the last whole record may be left over, cut off before the next write.
@@ -501,12 +493,17 @@ impl Records {
                 (read, tag)
             }
         };
-        Ok(Records { read, last_tag, dirty: false, broken: false })
+        Ok(Records { read, path: path.to_path_buf(), last_tag, dirty: false, broken: false })
     }
 
     /// Plaintext bytes in the whole records.
     pub fn plain_len(&self) -> u64 {
         self.read.plain_len
+    }
+
+    /// The file was renamed `to`, this handle still on it.
+    pub fn moved(&mut self, to: &Path) {
+        self.path = to.to_path_buf();
     }
 
     /// Adds `data`, sealed in records of up to 64 KiB, and syncs it. Nothing is counted until it is on disk: when a
@@ -539,7 +536,7 @@ impl Records {
             }
             self.dirty = false;
         }
-        if let Err(e) = write_synced(&mut r.file, r.end, &out) {
+        if let Err(e) = write_synced(&mut r.file, &self.path, r.end, &out) {
             self.dirty = true;
             return Err(e);
         }
@@ -579,7 +576,7 @@ impl Records {
             }
             self.dirty = false;
         }
-        if let Err(e) = write_synced(&mut r.file, r.end, &out) {
+        if let Err(e) = write_synced(&mut r.file, &self.path, r.end, &out) {
             self.dirty = true;
             return Err(e);
         }
@@ -639,8 +636,8 @@ fn write_converted(
     file.write_all(&out)?;
     end += out.len() as u64;
     file.set_permissions(old.file.metadata()?.permissions())?;
-    file.sync_all()?;
-    std::fs::rename(tmp, path)?;
+    crate::disk::sync_written(&file, tmp)?;
+    crate::disk::rename(tmp, path)?;
     sync_dir(path)?;
     let format = Format::V2;
     let read = RecordsReader { file, cipher: Some(cipher), format, label, plain_len, count, end, shared: false };

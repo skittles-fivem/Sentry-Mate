@@ -1521,7 +1521,8 @@ fn a_full_rebuild_cut_off_while_decoding_still_counts_every_log() {
 fn cut_off_while_decoding(hold: bool) {
     let rt = rt();
     rt.block_on(async {
-        let opts = || Options { full_hold_records: hold, ..Options::default() };
+        // (each write waited for: a copy whose writes are held is made again after a kill, `late_…` in full_rebuild_stops)
+        let opts = || Options { full_hold_records: hold, full_sync: engine::FullSync::Each, ..Options::default() };
         let k = kit_with(Options { workers: 2, ..opts() });
         for i in 0..DAY.len() as u64 {
             send(&k, i).await;

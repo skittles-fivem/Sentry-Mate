@@ -135,6 +135,19 @@ pub enum NewKeys {
     Wait,
 }
 
+/// Whether a full rebuild waits for the disk at each write to the copy of a car it makes beside the history in use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FullSync {
+    /// All at once before the copy is switched to, where that is safe: on a file system of this machine's own
+    /// ([`vault::disk::own_file_system`]). Everywhere else at each write.
+    #[default]
+    Auto,
+    /// All at once, whatever the file system (tests).
+    Late,
+    /// At each write.
+    Each,
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     /// Logs worked on at once (each on its own car). Uploads never wait on them.
@@ -162,6 +175,8 @@ pub struct Options {
     /// window per log beside an API input): the same history, ids included ([`full`], `full_by_day`). `false`:
     /// as before, for the comparison.
     pub full_by_day: bool,
+    /// Whether a full rebuild waits for the disk at each write to the copy it makes ([`FullSync`]).
+    pub full_sync: FullSync,
     /// Such a full rebuild holds the records each log changes (its day's record, the car's counts, the windows noted
     /// dirty, the day's firmware notes) in memory and writes them once per day, around the day's window, instead of
     /// reading and writing them whole for every log ([`records::Hold`]): the same records. `false`: as before, for
@@ -236,6 +251,7 @@ impl Default for Options {
             fuse: timeline::FuseParams::default(),
             window_batch: 64,
             full_by_day: true,
+            full_sync: FullSync::Auto,
             full_hold_records: true,
             positions_by_day: true,
             rebuild_settle_ms: 3_000,

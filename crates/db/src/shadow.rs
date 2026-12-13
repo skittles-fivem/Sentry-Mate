@@ -20,7 +20,8 @@
 //!   it never synced: the car's old folder is kept or put back (`settle`), or the new one where that server deleted
 //!   the old one, and the engine makes the car again.
 //! - **A power cut** ([`vault::disk`]): what is copied is on the disk, folders and all, before anything stands on it:
-//!   each file as it is copied (so the passes the car is in use for sync their own, the one under its lock only what
+//!   each file as it is copied, unless its folder's syncs are held ([`disk::hold_syncs`]: then before its switch, by
+//!   who holds them) (so the passes the car is in use for sync their own, the one under its lock only what
 //!   it copies), a new shadow's before [`Db::shadow`] returns, everything before the note. A sync that fails stops
 //!   the switch before its note, the history in use as it was. The old folder is deleted only once the new one is in
 //!   place on the disk.
@@ -546,7 +547,7 @@ fn replaced(db_dir: &Path, car: CarId) -> PathBuf {
 
 impl Db {
     /// The data folder this db is in.
-    fn data_dir(&self) -> &Path {
+    pub fn data_dir(&self) -> &Path {
         &self.inner.ctx.data
     }
 

@@ -41,6 +41,14 @@
 //! ([`FullRecord::switch_remake`]), as a switch under way is finished; so is one a run before left half switched
 //! ([`Engine::full_half_switched`]).
 //!
+//! **Its writes** are not waited for one by one while the copy is made, decoded and worked out (most of a run's time
+//! on a hard disk): they are put on the disk all at once before the switch, and when the run stops part way (a pause,
+//! a stop of the server), [`Engine::full_settle`]. Until then the run's record says the copy is not on the disk
+//! ([`Seed::unsynced`]), and whoever finds that (after a kill, a power cut or a failed disk) makes the car again from
+//! its copy, its writes waited for that time. So it is only where one sync covers the file system
+//! ([`vault::disk::whole_syncs`]); elsewhere each write is waited for. The history in use, the run's record and the
+//! switch are never written so.
+//!
 //! **Versions** ([`derived_version`]): the decoder's version, the timeline's rules and a digest of the DBC sets the
 //! history was made with are kept per car (in its record's meta). A server whose decoding differs finds the cars made
 //! with another at its start ([`Engine::version_stale`]); their logs are then not decoded again in place for that
@@ -428,6 +436,12 @@ struct Seed {
     /// server seeded (or wrote the record of since).
     #[serde(default)]
     on_disk: bool,
+    /// The copy is being worked on with its writes not waited for ([`vault::disk::hold_syncs`]), not settled yet: any
+    /// of it may be lost, so it is gone on from only by the worker that writes it. Found so by another (the server
+    /// killed, the power gone, the disk failed as it was settled), the car is made again from its copy. `on_disk` is
+    /// then not set, so an older server does the same.
+    #[serde(default)]
+    unsynced: bool,
 }
 
 /// A full rebuild as it is kept (and answered).
@@ -510,6 +524,10 @@ pub struct FullRecord {
     /// switched (its history is not whole until then).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) switch_remake: bool,
+    /// The copy of the car under way was lost with its writes not on the disk ([`Seed::unsynced`]): what is made now
+    /// waits for the disk as it goes, so one power cut after another never starts the car over each time.
+    #[serde(default)]
+    sync_each: bool,
     /// The step of the switch under way (while switching), each noted as it starts.
     #[serde(default)]
     pub switch_step: Option<SwitchStep>,
@@ -616,6 +634,7 @@ impl FullRecord {
             switch_redo: false,
             switch_records_done: false,
             switch_remake: false,
+            sync_each: false,
             switch_step: None,
             switch_waiting_for: None,
             switch_bytes: 0,
@@ -921,6 +940,7 @@ impl FullRecord {
         self.switch_redo = false;
         self.switch_records_done = false;
         self.switch_remake = false;
+        self.sync_each = false;
         self.switch_step = None;
         self.switch_waiting_for = None;
         self.switch_bytes = 0;
@@ -1184,6 +1204,8 @@ pub(crate) struct Full {
     put_failed_until: u64,
     /// When a switch's renames no run is on are tried again ([`Engine::full_owed_renames`]).
     renames_again_ms: u64,
+    /// The copy's writes not waited for, while it is made ([`Seed::unsynced`]).
+    held: Option<vault::disk::HeldSyncs>,
     /// When the switch's progress was last written.
     switch_noted_ms: u64,
 }
@@ -2862,9 +2884,62 @@ impl Engine {
         Ok(())
     }
 
+    /// One car ([`Engine::full_car_steps`]). Its copy is made with its writes not waited for where that is safe
+    /// ([`Engine::full_hold`]): left part way (a pause, a stop of the server), it is put on the disk, so it is gone on
+    /// from even after the machine was off.
+    fn full_car(&self, car: CarId, r: &FullRecord) -> Result<bool> {
+        let res = self.full_car_steps(car, r);
+        let left = match &res {
+            Ok(done) => !done && !self.full_get()?.is_none_or(|r| r.cancel),
+            Err(_) => self.is_stopping(),
+        };
+        if left && let Err(err) = self.full_settle() {
+            tracing::warn!("full rebuild: car {car}'s copy is made again when the run goes on: {err}");
+        }
+        // (given up, or stopped as by a crash: never gone on from)
+        let held = lock(&self.inner.full).held.take();
+        drop(held);
+        res
+    }
+
+    /// From here on what is written to the copy of the car under way is not waited for, each write on its own, but put
+    /// on the disk all at once before anything stands on it ([`Engine::full_settle`]): a copy can always be made again,
+    /// and on a hard disk most of a full rebuild was that waiting. Whether it is so (to be noted before anything is
+    /// written: [`Seed::unsynced`]); not where one sync would not cover it ([`vault::disk::whole_syncs`]), nor for a
+    /// car whose copy was lost so before.
+    fn full_hold(&self, r: &FullRecord) -> bool {
+        let data = self.inner.db.data_dir();
+        let late = !r.sync_each
+            && match self.inner.opts.full_sync {
+                crate::FullSync::Each => false,
+                crate::FullSync::Late => true,
+                crate::FullSync::Auto => vault::disk::whole_syncs(data),
+            };
+        // (the one before let go first: the folder is another's now)
+        let before = lock(&self.inner.full).held.take();
+        drop(before);
+        if late {
+            let held = vault::disk::hold_syncs(&data.join(SHADOW));
+            lock(&self.inner.full).held = Some(held);
+        }
+        late
+    }
+
+    /// The copy under way on the disk, all of it, its writes waited for from here on, and noted so. After an error (or
+    /// a kill meanwhile) its record still says it is not, so it is never gone on from.
+    fn full_settle(&self) -> Result<()> {
+        let Some(held) = lock(&self.inner.full).held.take() else { return Ok(()) };
+        let began = std::time::Instant::now();
+        held.settle()
+            .map_err(|err| crate::Error::Other(format!("the new history could not be put on the disk: {err}")))?;
+        tracing::info!("full rebuild: the new history put on the disk in {} ms", began.elapsed().as_millis());
+        self.full_edit(|r| (r.seed.on_disk, r.seed.unsynced) = (true, false))?;
+        Ok(())
+    }
+
     /// One car, from where its record is (a restart carries on). Whether it was switched (else it stopped: a
     /// cancel or a hold).
-    fn full_car(&self, car: CarId, r: &FullRecord) -> Result<bool> {
+    fn full_car_steps(&self, car: CarId, r: &FullRecord) -> Result<bool> {
         let db = &self.inner.db;
         // a switch whose renames were cut off in this process (a restart's open does it otherwise): its new folder
         // put in place before anything reads the car
@@ -2975,6 +3050,8 @@ impl Engine {
             return Ok(false);
         }
         self.full_runtime_there()?;
+        // (what the switch puts in the place of the history in use is on the disk first)
+        self.full_settle()?;
         self.full_phase(Phase::Switching)?;
         self.full_switch(car, &se)
     }
@@ -2996,9 +3073,20 @@ impl Engine {
             // (never opened: a copy cut off may not open)
             return Ok(CarAt::Copy);
         }
+        if r.seed.unsynced {
+            tracing::info!(
+                "full rebuild: car {car}'s copy was left with its last writes not on the disk: it is made again"
+            );
+            self.full_edit(|r| r.sync_each = true)?;
+            return Ok(CarAt::Copy);
+        }
         if !r.seed.on_disk {
             tracing::info!("full rebuild: car {car}'s copy was made by an older server: it is made again");
             return Ok(CarAt::Copy);
+        }
+        // (on the disk as it was left: gone on from without waiting for the disk again, noted before it is opened)
+        if r.phase != Phase::Switching && self.full_hold(r) {
+            self.full_edit(|r| (r.seed.on_disk, r.seed.unsynced) = (false, true))?;
         }
         Ok(match db.open_shadow(SHADOW) {
             Ok(Some(s)) if s.car(car)?.is_some() => CarAt::Shadow(s),
@@ -3367,6 +3455,8 @@ impl Engine {
         // newest moved). What is stored before the last pass is in the copy, and is built in again: never missed.
         let seed_dirty = records::api_dirty(db, car)?;
         let seed_last = api_lasts(&self.full_inputs_now(car)?);
+        let record = self.full_get()?.ok_or_else(|| crate::Error::Other("the full rebuild's record is gone".into()))?;
+        let held = self.full_hold(&record);
         let (shadow, report) = db.shadow_report(SHADOW, car)?;
         // (tests: what comes in the instant after the copy's last pass)
         let hook = lock(&self.inner.full_seed_hook).clone();
@@ -3406,11 +3496,13 @@ impl Engine {
             let _by = se.held_by(car, "its full rebuild clearing its copy's history");
             se.clear_window(car, 0, u64::MAX)?;
         }
-        // (all of it on the disk before the record says the car is past its copying)
+        // (all of it on the disk before the record says the car is past its copying; noted, while its writes are held)
         shadow.sync_folders()?;
         self.full_edit(|r| {
             r.bytes_copied = bytes;
-            r.seed = Seed { api_last: seed_last.clone(), api_dirty: Some(seed_dirty.clone()), on_disk: true };
+            let unsynced = held;
+            r.seed =
+                Seed { api_last: seed_last.clone(), api_dirty: Some(seed_dirty.clone()), on_disk: !unsynced, unsynced };
             (r.switch_step, r.switch_records_done) = (None, false);
             // (a car started again from its copy: its logs are counted from the cars before it)
             r.logs_done = r.car_base_logs;

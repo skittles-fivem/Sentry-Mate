@@ -736,7 +736,7 @@ fn write_checked(
         let sealed = ctx.vault.seal(label, &build(&parts)?)?;
         let mut f = private_create(tmp)?;
         f.write_all(&sealed)?;
-        f.sync_all()?;
+        vault::disk::sync_written(&f, tmp)?;
     }
     let check = || -> Result<()> {
         // what is on disk now, opened as the pack will be
@@ -782,7 +782,7 @@ fn write_checked(
         return Err(e);
     }
     ctx.crash_point(Crash::BeforeRename)?;
-    std::fs::rename(tmp, file)?;
+    vault::disk::rename(tmp, file)?;
     sync_dir(file.parent().unwrap_or(file));
     Ok(())
 }
@@ -822,7 +822,7 @@ fn replace_checked(
         let sealed = ctx.vault.seal(label, &build(parts)?)?;
         let mut f = private_create(&tmp)?;
         f.write_all(&sealed)?;
-        f.sync_all()?;
+        vault::disk::sync_written(&f, &tmp)?;
     }
     let read_back = || -> Result<()> {
         // what is on disk now, opened as the pack will be
@@ -835,7 +835,7 @@ fn replace_checked(
         return Err(e);
     }
     ctx.crash_point(Crash::BeforeRename)?;
-    std::fs::rename(&tmp, file)?;
+    vault::disk::rename(&tmp, file)?;
     sync_dir(file.parent().unwrap_or(file));
     ctx.packs.forget(file);
     Ok(())

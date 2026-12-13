@@ -1341,7 +1341,7 @@ impl Db {
                 return Ok(None);
             }
             file::remove_if_exists(&aside)?;
-            std::fs::rename(&f, &aside)?;
+            vault::disk::rename(&f, &aside)?;
             file::sync_dir(&folder);
             Ok(Some(span))
         })
