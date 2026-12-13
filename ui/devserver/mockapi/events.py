@@ -494,6 +494,8 @@ class EventHub:
         that opens still gets it whole."""
         app = self.app
         obj = now_object(app, car_id, t)
+        # (in /now only, never on the stream, as the server)
+        obj.pop("wall_connector", None)
         old = self.last.get(car_id)
         mono = time.monotonic()
         held = (refresh_s is not None and old is not None and sans_times(old) == sans_times(obj)

@@ -34,7 +34,7 @@ import { dataNote } from '../shared/teslafi-data.js';
 import { vehicleInfoPanel } from './vehicle-info.js';
 import { batteryRange, batteryHigh, coldSpell, snowVariant, COLD, COLD_BUCKET_MS, COLD_LOOKBACK_MS, BATTERY_RANGE, SUPERCHARGE_BAND } from './battery-temp.js';
 import { setpointOf, driveUnits, chargePins } from './car-temps-math.js';
-import { wallNowBlock } from './wall-connector-live.js';
+import { wallNowBlock, wallReadMs, wallOld } from './wall-connector-live.js';
 import { bannerWords } from './health-test-words.js';
 import { historyRows, trailDriveId } from './provisional.js';
 import { liveStatus, liveNote, liveRate, isLive, liveOverdue, livePollMs, panelsFor, changedKeys, behindWords, logLagS, LIVE_FAST_MS } from './live-now.js';
@@ -1299,6 +1299,27 @@ export async function mount(ctx) {
     type: 'now', match: (d) => d?.car === cid && !!d.now, load: () => ctx.api.get(`cars/${encodeURIComponent(cid)}/now`, null, { fresh: true }), initial: now, pollMs: () => livePollMs(now?.live), settle: 'nows',
     settleRead: () => now.state === 'charging' || !!val(now.charge?.plugged),
     onValue: (v, how) => { if (how === 'load' && v && ctx.alive()) takeNow(() => merge(now, JSON.parse(JSON.stringify(v)))); },
+  });
+  // the Wall Connector's block is in /now only, so nothing on the stream ever changes it: it is read by itself while the
+  // car is plugged in or charging and the page is in view (wallReadMs), at once when that begins or the page is looked
+  // at again, and only that block is taken from the answer (the stream's values are the newer ones). One whose reading
+  // is too old (the server or the connector stopped answering), or of a car unplugged since, goes: never shown as now.
+  let wallRead = performance.now(), wallBusy = false, wallOn, wallTurned = -Infinity, wallDue = false;
+  const takeWall = (wc) => { if (JSON.stringify(wc ?? null) !== JSON.stringify(now.wall_connector ?? null)) takeNow(() => { now.wall_connector = wc ?? null; }, ['wall_connector']); };
+  ctx.every(1000, () => {
+    if (!now || document.hidden) return;
+    const on = now.state === 'charging' ? 'charging' : val(now.charge?.plugged) ? 'plugged' : null;
+    if (!on) { wallOn = null; wallDue = false; takeWall(null); return; }
+    const t = performance.now();
+    // (owed until a read begins: one under way as the charge starts is from before it)
+    if (wallOn !== undefined && wallOn !== on) { wallTurned = t; wallDue = true; }
+    wallOn = on;
+    if (wallOld(now.wall_connector, ctx.api.now())) takeWall(null);
+    if (wallBusy || (!wallDue && t - wallRead < wallReadMs(now.wall_connector, t - wallTurned))) return;
+    wallBusy = true; wallDue = false; wallRead = t;
+    ctx.api.get(`cars/${encodeURIComponent(cid)}/now`, null, { fresh: true })
+      .then((v) => { if (v && ctx.alive() && wallOn) takeWall(wallOld(v.wall_connector, ctx.api.now()) ? null : v.wall_connector); })
+      .catch(() => {}).finally(() => { wallBusy = false; });
   });
   let rowsT = 0;
   ctx.events('rows', (ev) => {

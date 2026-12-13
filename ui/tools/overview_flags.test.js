@@ -281,3 +281,62 @@ test('the columns line up: both lists of Doors and modes share theirs, each name
     }
   } finally { await server.stop(); await browser.close(); }
 });
+
+test('the Wall Connector\'s figures follow the charge on a page left open: read again by themselves, gone once too old or unplugged', { skip, timeout: 180000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer([]);
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    // the connector as the page opens: plugged in, nothing drawn yet
+    let wall = { current_a: 0, power_kw: 0, contactor_closed: false };
+    let reads = 0;
+    await page.route(/\/api\/v1\/cars\/c2\/now(\?|$)/, async (route) => {
+      const { 'if-none-match': _, ...headers } = route.request().headers();   // (whole each time, never a 304)
+      const res = await route.fetch({ headers });
+      const body = await res.json();
+      const held = body.data ?? body;
+      reads += 1;
+      assert.ok(held.wall_connector, 'the mock car charges at a connector');
+      held.wall_connector = wall && { ...held.wall_connector, ...wall, at_ms: held.wall_connector.at_ms - (wall.old_ms || 0) };
+      const { etag: __, ...out } = res.headers();
+      await route.fulfill({ status: 200, headers: out, json: body });
+    });
+    await page.goto(`${server.origin}/cars/c2`);
+    await page.waitForFunction(() => document.documentElement.dataset.ready === 'car' && document.querySelector('.wc-live-grid'), null, { timeout: 30000 });
+    const shows = (re) => page.waitForFunction((src) => new RegExp(src).test((document.querySelector('.wc-live-grid')?.innerText || '').replace(/\s+/g, ' ')), re.source, { timeout: 15000 });
+    await shows(/Amps at the wall 0\.0 A/);
+    // the charge begins: the amps and power follow with no reload
+    wall = { current_a: 48, power_kw: 11.6, contactor_closed: true };
+    await shows(/Amps at the wall 48 A.*Power from the wall (11\.6|12) kW/);
+    const before = reads;
+    await page.waitForTimeout(11_000);
+    assert.ok(reads - before >= 1 && reads - before <= 4, `about one read each 5 s: ${reads - before} in 11 s`);
+    // a reading minutes old is not shown as now
+    wall = { current_a: 48, power_kw: 11.6, contactor_closed: true, old_ms: 10 * 60_000 };
+    await page.waitForFunction(() => !document.querySelector('.wc-live'), null, { timeout: 15000 });
+    await page.close();
+
+    // plugged in while the page is open, the connector's answer coming some seconds later: shown well within a minute
+    const p2 = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    let plugged = false, since = 0;
+    await p2.route(/\/api\/v1\/cars\/c2\/now(\?|$)/, async (route) => {
+      const { 'if-none-match': _, ...headers } = route.request().headers();
+      const res = await route.fetch({ headers });
+      const body = await res.json();
+      const held = body.data ?? body;
+      if (!plugged) { held.state = 'parked'; held.charge.plugged.value = false; }
+      if (!plugged || Date.now() - since < 8000) held.wall_connector = null;
+      const { etag: __, ...out } = res.headers();
+      await route.fulfill({ status: 200, headers: out, json: body });
+    });
+    // (the stream is down, so the page's Now comes from the reads alone; it opens once the car is plugged in)
+    let stream = false;
+    await p2.route(/\/api\/v1\/events/, (route) => (stream ? route.continue() : route.abort()));
+    await p2.goto(`${server.origin}/cars/c2`);
+    await p2.waitForFunction(() => document.documentElement.dataset.ready === 'car', null, { timeout: 30000 });
+    await p2.waitForTimeout(2500);
+    assert.equal(await p2.locator('.wc-live').count(), 0, 'not plugged in: no block');
+    plugged = true; stream = true; since = Date.now();
+    await p2.waitForFunction(() => document.querySelector('.wc-live'), null, { timeout: 50_000 });
+  } finally { await server.stop(); await browser.close(); }
+});

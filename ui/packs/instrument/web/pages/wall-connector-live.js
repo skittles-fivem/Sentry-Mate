@@ -12,6 +12,16 @@ import { icon } from '../core/icons.js';
 import { panel, metric, kv } from '../core/page.js';
 import { wcPercent, WC_SOURCE } from '../shared/wallconnector.js';
 
+/**
+ * How often the block is read while the car is plugged in: as the connector itself is (5 s). Without one, once a minute,
+ * but every 10 s in the first three minutes after the car was plugged in or began to charge (`sinceMs`): an idle
+ * connector is asked once a minute, so the server has its block only some time after.
+ */
+export const wallReadMs = (wc, sinceMs = Infinity) => (wc ? 5000 : sinceMs < 180_000 ? 10_000 : 60_000);
+
+/** Whether a block's reading is too old to be shown as now (the server gives none older than two minutes). */
+export const wallOld = (wc, nowMs) => !!wc && Number.isFinite(wc.at_ms) && nowMs - wc.at_ms > 150_000;
+
 /** The block for the Charging now card (null when no connector shows this charge). */
 export function wallNowBlock(wc) {
   if (!wc) return null;
