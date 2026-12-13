@@ -137,8 +137,9 @@
 .why-list li { display: flex; flex-direction: column; padding-left: round(0.75rem, var(--e)); border-left: round(0.125rem, var(--e)) solid var(--warm-line); }
 .why-list b { font-weight: 600; }
 .why-list span { font-size: max(0.78125rem, var(--fs-floor)); color: var(--text-2); }
-.flag-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, round(12.5rem, var(--e))), 1fr)); gap: round(0.5rem, var(--e)) round(1.5rem, var(--e)); margin: 0 0 round(0.875rem, var(--e)); font-size: max(0.8125rem, var(--fs-floor)); }
-.flag-grid--modes { grid-template-columns: repeat(auto-fill, minmax(min(100%, round(15rem, var(--e))), 1fr)); padding-top: round(0.875rem, var(--e)); border-top: 1px solid var(--line); }
+/* both lists of the card share these columns, wide enough for the longest name and its value with its input on one line */
+.flag-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, round(17rem, var(--e))), 1fr)); gap: round(0.5rem, var(--e)) round(1.5rem, var(--e)); margin: 0 0 round(0.875rem, var(--e)); font-size: max(0.8125rem, var(--fs-floor)); }
+.flag-grid--modes { padding-top: round(0.875rem, var(--e)); border-top: 1px solid var(--line); }
 .flag { display: flex; justify-content: space-between; align-items: baseline; gap: round(0.75rem, var(--e)); min-width: 0; }
 .flag dt { color: var(--text-3); min-width: 0; }
 .flag dd { margin: 0; color: var(--text); font-weight: 500; text-align: right; white-space: nowrap; }

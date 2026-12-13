@@ -1916,7 +1916,7 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
 .wc-live { display: flex; flex-direction: column; gap: round(0.625rem, var(--e)); margin-top: round(1rem, var(--e)); padding-top: round(1rem, var(--e)); border-top: 1px solid var(--line); min-width: 0; }
 .wc-live-head { display: flex; align-items: center; flex-wrap: wrap; gap: round(0.25rem, var(--e)) round(0.625rem, var(--e)); margin: 0; }
 .wc-live-head .ico { color: var(--text-3); }
-.wc-live-grid, .wc-charge-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, round(7.25rem, var(--e))), 1fr)); gap: round(1rem, var(--e)) round(1.125rem, var(--e)); min-width: 0; }
+.wc-charge-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, round(7.25rem, var(--e))), 1fr)); gap: round(1rem, var(--e)) round(1.125rem, var(--e)); min-width: 0; }
 .wc-live-grid .metric-value, .wc-charge-grid .metric-value { white-space: normal; }
 .wc-charge { margin-bottom: var(--gap); display: flex; flex-direction: column; gap: round(1rem, var(--e)); }
 .wc-charge > .panel-head { margin: 0; }

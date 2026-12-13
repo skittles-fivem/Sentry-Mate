@@ -18,7 +18,7 @@ export function wallNowBlock(wc) {
   const phases = wc.phases;
   return h('div', { class: 'wc-live', dataset: { source: 'wall_connector' }, 'aria-label': `At the Wall Connector ${wc.name}` },
     h('p', { class: 'wc-live-head' }, icon('plug', 'ico--sm'), h('b', null, wc.name || 'Wall Connector'), h('span', { class: 'faint' }, wc.source || WC_SOURCE)),
-    h('div', { class: 'wc-live-grid' },
+    h('div', { class: 'wc-live-grid charge-grid' },
       metric('Amps at the wall', wc.current_a, 'current', { size: 'sm', why: 'No reading', explain: phases ? `${phases} ${phases === 1 ? 'phase' : 'phases'}` : null }),
       metric('Volts at the wall', wc.voltage_v, 'voltage', { size: 'sm', why: 'No reading' }),
       metric('Power from the wall', wc.power_kw, 'power', { size: 'sm', why: 'No reading' }),

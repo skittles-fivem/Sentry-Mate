@@ -236,3 +236,48 @@ test('never seen: the display, keep accessory power, the power state, parking br
     }
   } finally { await server.stop(); await browser.close(); }
 });
+
+test('the columns line up: both lists of Doors and modes share theirs, each name on one line beside a value marked Live stream, and the Wall Connector\'s figures sit under the charge\'s', { skip, timeout: 180000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer([]);
+  try {
+    for (const viewport of [{ width: 3840, height: 2000 }, { width: 2560, height: 1300 }, { width: 1920, height: 1000 }, { width: 1440, height: 900 }, { width: 1024, height: 900 }, { width: 390, height: 844 }]) {
+      const at = `${viewport.width} px`;
+      const context = await browser.newContext({ viewport });
+      const page = await context.newPage();
+      await page.goto(`${server.origin}/cars/c2`);
+      await page.waitForFunction(() => document.documentElement.dataset.ready === 'car' && document.querySelector('.flag-grid--modes') && document.querySelector('.wc-live-grid'), null, { timeout: 30000 });
+      const r = await page.evaluate(() => {
+        // the widest a row gets: every value with the mark of a car that streams
+        for (const dd of document.querySelectorAll('.flag-grid dd')) {
+          if (dd.querySelector('.src-via')) continue;
+          const m = document.createElement('span');
+          m.className = 'src-via src-via--live';
+          m.innerHTML = '<i class="src-m src-m--smo_live"></i><span>Live stream</span>';
+          dd.append(' ', m);
+        }
+        const cols = (el) => getComputedStyle(el).gridTemplateColumns;
+        const doors = [...document.querySelectorAll('.flag-grid')];
+        const charge = [...document.querySelectorAll('.charge-grid')];
+        const lines = (el) => { const g = document.createRange(); g.selectNodeContents(el); return new Set([...g.getClientRects()].map((x) => Math.round(x.top))).size; };
+        return {
+          doors: doors.map(cols), charge: charge.map(cols),
+          lefts: doors.map((d) => [...new Set([...d.children].map((c) => Math.round(c.getBoundingClientRect().left)))]),
+          wrapped: [...document.querySelectorAll('.flag-grid dt')].filter((dt) => lines(dt) > 1).map((dt) => dt.textContent),
+          over: [...document.querySelectorAll('.flag')].filter((f) => f.scrollWidth > f.clientWidth + 1).map((f) => f.textContent),
+          wide: document.documentElement.scrollWidth > window.innerWidth,
+        };
+      });
+      assert.equal(r.doors.length, 2, at);
+      assert.equal(r.doors[0], r.doors[1], `${at}: the two door lists`);
+      assert.deepEqual(r.lefts[0], r.lefts[1], `${at}: where the names begin`);
+      assert.equal(r.charge.length, 2, at);
+      assert.equal(r.charge[0], r.charge[1], `${at}: the charge and its Wall Connector`);
+      assert.deepEqual(r.wrapped, [], `${at}: names on more than one line`);
+      assert.deepEqual(r.over, [], `${at}: rows wider than their column`);
+      assert.equal(r.wide, false, `${at}: nothing wider than the window`);
+      if (process.env.SHOT_DIR) await page.locator('.now-row--3').screenshot({ path: path.join(process.env.SHOT_DIR, `align-${viewport.width}.png`) });
+      await context.close();
+    }
+  } finally { await server.stop(); await browser.close(); }
+});
