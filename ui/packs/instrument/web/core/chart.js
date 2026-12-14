@@ -106,6 +106,8 @@ export function mountPlot(target, make, data, ctx, onBuild = null, label = null)
   const destroy = () => {
     if (!target) return;
     cancelNear?.(); clearTimeout(later); ro?.disconnect(); off?.(); offTheme?.(); u?.destroy(); u = null;
+    cancelNear = ro = off = offTheme = null;
+    ctx.dropCleanup?.(destroy); // (an Overview left open draws its charts again every few minutes)
     if (target.__smPlot === plot) delete target.__smPlot;
     target = null; make = null; cur = null; data = null; onBuild = null;
   };

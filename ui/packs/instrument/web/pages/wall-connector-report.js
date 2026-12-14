@@ -83,9 +83,13 @@ export async function mount(ctx) {
   const totalsSlot = h('div'), carsSlot = h('div'), chartSlot = h('div'), sessionsSlot = h('div'), connSlot = h('div');
   root.append(head, totalsSlot, carsSlot, chartSlot, sessionsSlot, connSlot);
 
+  let loads = 0;
   async function load() {
-    try { rep = await ctx.api.get(PATH, params()); } catch (e) { if (e?.name !== 'AbortError') flash(errorWords(e).text, { kind: 'error' }); return; }
-    if (!ctx.alive()) return;
+    const my = ++loads;
+    let got;
+    try { got = await ctx.api.get(PATH, params()); } catch (e) { if (my !== loads) return; if (e?.name !== 'AbortError') flash(errorWords(e).text, { kind: 'error' }); return; }
+    if (!ctx.alive() || my !== loads) return; // (an answer overtaken by a newer read)
+    rep = got;
     paint();
   }
 
@@ -309,5 +313,11 @@ export async function mount(ctx) {
   }
 
   paint();
-  ctx.events('rows', (ev) => { if ((ev.data?.kinds || []).includes('charges')) { ctx.movePeriod(); load(); } });
+  // (a burst loads once, and words that keep coming, as in a rebuild, never put it off)
+  let rowsT = 0;
+  ctx.events('rows', (ev) => {
+    if (rowsT || !(ev.data?.kinds || []).includes('charges')) return;
+    rowsT = setTimeout(() => { rowsT = 0; if (!ctx.alive()) return; ctx.movePeriod(); load(); }, 2000);
+  });
+  ctx.onCleanup(() => clearTimeout(rowsT));
 }

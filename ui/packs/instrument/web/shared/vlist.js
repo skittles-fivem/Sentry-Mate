@@ -264,9 +264,12 @@ export function windowList(opts) {
       return pg;
     },
     /** The rows in view loaded again; the old ones stay on screen until the new ones are in. */
-    async refresh() {
+    // filters: the list's filters changed with it (a period that moved on): the places kept to go on from belong to the old
+    // ones, so a chunk scrolled to before the new rows are in is asked for by its offset
+    async refresh({ filters = false } = {}) {
       if (total == null) return this.start();
       fresh();
+      if (filters) cursors = new Map();
       const my = gen;
       const { first, last } = want();
       const a = Math.floor(first / limit) * limit;

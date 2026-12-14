@@ -788,10 +788,14 @@ async function mountCar(ctx) {
     } finally { reloadBtn.disabled = false; }
   }
 
+  // open into another day: the period's days move on in place (the signals put on the chart stay)
+  ctx.onDay(async () => { ctx.movePeriod(); await Promise.all([refreshHealth(), gapsTable.reload(ctx.params)]); });
+
   // the car's rows changed (a burst of them, once it has passed): its gaps and totals, read again in place
   onRows(ctx.api, { car: cid, waitMs: 1000, run: () => {
     if (!ctx.alive()) return;
-    gapsTable.reload();
+    ctx.movePeriod();
+    gapsTable.reload(ctx.params);
     loadTotals().catch(() => {});
   } });
 

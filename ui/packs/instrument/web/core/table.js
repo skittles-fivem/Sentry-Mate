@@ -591,7 +591,7 @@ export function windowTable(ctx, opts) {
       return restart();
     },
     /** The rows in view again (a live change), with nothing moving until they are in (p: filters to change first, as a period that moved on). */
-    refresh(p) { if (p) params = { ...params, ...p }; paintCsv(); return list.refresh().then((pg) => { if (pg) { total = pg.total; paintCount(); } return pg; }); },
+    refresh(p) { if (p) params = { ...params, ...p }; paintCsv(); return list.refresh({ filters: !!p }).then((pg) => { if (pg) { total = pg.total; paintCount(); } return pg; }); },
     total: () => total ?? 0,
     params: () => query(),
   };

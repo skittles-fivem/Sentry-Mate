@@ -905,14 +905,16 @@ export async function mount(ctx) {
   }
 
   /* ---------- today, newest first (beside the map on large screens) */
-  async function paintToday() {
+  // quiet (a new day): a read that fails leaves the rows as they are; says whether it was read
+  async function paintToday(quiet = false) {
     try {
       const pg = await todayRead(ctx);
       if (!ctx.alive()) return;
       redraw(todaySlot,
         h('div', { class: 'panel-head' }, h('h2', { class: 'panel-title' }, icon('timeline'), 'Today, newest first'), panelLink(state.buildUrl('timeline', { car: cid, period: { preset: '24h' } }), 'Timeline')),
         h('div', { class: 'today-tl-body' }, h('div', { class: 'tl-list today-tl-list' }, pg.items.length ? pg.items.map((r) => timelineRow(r, { car: cid, tz, compact: true })) : h('p', { class: 'note today-empty' }, 'Nothing yet today.'))));
-    } catch { replace(todaySlot); }
+      return true;
+    } catch { if (!quiet) replace(todaySlot); return false; }
   }
 
   /* ---------- the period: figures, charts, strip */
@@ -927,6 +929,11 @@ export async function mount(ctx) {
     let chargesErr = null;
     const [stats, series, act, charges] = await Promise.all([reads[0].catch((e) => { if (quiet) throw e; return null; }), reads[1], reads[2], reads[3].catch((e) => { if (quiet) throw e; chargesErr = e; return { items: [] }; })]);
     if (!ctx.alive()) return;
+    const inPeriod = chargesIn(charges.items, from, to);
+    let curveErr = null;
+    const curves = await Promise.all(curveReads(ctx, inPeriod).map((c) => c.catch((e) => { if (quiet) throw e; curveErr = e; return null; })));
+    if (!ctx.alive()) return;
+    const draw = { plots: {}, legends: [] }; // (this drawing's charts and chips: the ones on screen keep theirs until the swap)
     if (p !== ctx.period) ctx.movePeriod(p); // (its data is in: the top bar's days and the charts change together)
     // the range in the viewer's choice, sample by sample: ideal where the car gives it, else rated, so a period that
     // mixes the two (a Model 3/Y's CAN gives no ideal range; an API input may) has no gaps
@@ -980,9 +987,11 @@ export async function mount(ctx) {
 
     await loadUPlot();
     if (!ctx.alive()) return;
-    batteryChart(battEl, packEl, battLegend, series, rs, from, to);
-    await chargingChart(chgEl, supEl, chgLegend, curveNote, chargesIn(charges.items, from, to), from, to, chargesErr);
+    batteryChart(draw, battEl, packEl, battLegend, series, rs, from, to);
+    chargingChart(draw, chgEl, supEl, chgLegend, curveNote, inPeriod, curves, from, to, chargesErr || curveErr, !!chargesErr);
     });
+    // (a line shown or hidden on the old charts while these were built)
+    for (const l of draw.legends) l.sync();
   }
 
   // a legend whose entries show and hide their series, with the value at the cursor: textsAt(i) gives the
@@ -1007,6 +1016,7 @@ export async function mount(ctx) {
     });
     replace(host, chips);
     return {
+      sync() { chips.forEach((c, k) => { const on = lineOn(entries[k].key); if ((c.getAttribute('aria-pressed') === 'true') === on) return; c.setAttribute('aria-pressed', String(on)); plots[entries[k].plot]?.u?.setSeries(entries[k].index, { show: on }); }); },
       show(i) { const texts = i == null ? null : textsAt(i); chips.forEach((c, k) => { c.querySelector('.legend-val').textContent = i == null ? (entries[k].idle || '') : (texts[k] ?? '—'); }); },
     };
   }
@@ -1035,7 +1045,6 @@ export async function mount(ctx) {
     c.restore();
   };
 
-  const plots = {};
   let chgRows = [];
   // the pack's voltage or current anywhere in the series (only the car's own logs have them)
   const hasPack = (series) => ['pack_v', 'pack_a'].some((f) => (series.values?.[f] || []).some((v) => v != null));
@@ -1043,7 +1052,7 @@ export async function mount(ctx) {
   // 720 s or less) has no `.min` or `.max`, and its one value is its lowest and highest, so its mean stands in
   const bucketEnd = (series, f, end, i) => series.values[`${f}.${end}`]?.[i] ?? series.values[f]?.[i] ?? null;
   // the battery's level and range above, the pack's own voltage and current under them on the same time axis
-  function batteryChart(el, packEl, legendHost, series, rs, from, to) {
+  function batteryChart({ plots, legends }, el, packEl, legendHost, series, rs, from, to) {
     const xs = series.t_ms.map((t) => t / 1000);
     // asleep is not unknown: the battery holds while the car sleeps, so its line goes on through asleep
     // buckets; it breaks only where nothing is known
@@ -1068,7 +1077,6 @@ export async function mount(ctx) {
     // a car with no logs of its own (the Tesla API only) or a period of imported history alone has neither: no plot
     const pack = hasPack(series);
     packEl.hidden = !pack;
-    if (!pack) delete plots.pack;
     const entries = [
       { key: 'soc', label: 'Battery', color: '--c-soc', plot: 'batt', index: 1, idle: s0 != null ? `${pct(s0)} – ${pct(s1)}` : 'no data' },
       { key: 'range', label: rs.label, color: '--live', plot: 'batt', index: 2, idle: r0 != null ? `${formatNumber(r0, { maximumFractionDigits: 0 })} – ${formatNumber(r1, { maximumFractionDigits: 0 })} ${unitLabel('range')}` : 'no data' },
@@ -1078,6 +1086,7 @@ export async function mount(ctx) {
       ] : []),
     ];
     const leg = legendChips(legendHost, entries, plots, xs.length, (i) => [pct(soc[i]), format(rangeKm[i], 'range'), ...(pack ? [format(volts[i], 'voltage'), format(amps[i], 'current')] : [])]);
+    legends.push(leg);
     const base = (width, height, showX) => {
       const c = colors();
       return {
@@ -1128,12 +1137,9 @@ export async function mount(ctx) {
     }), [xs, volts, amps], ctx, null, 'Battery voltage and current over the period, the current positive into the pack');
   }
 
-  async function chargingChart(el, supEl, legendHost, noteEl, charges, from, to, failed = null) {
+  function chargingChart({ plots, legends }, el, supEl, legendHost, noteEl, charges, curves, from, to, failed = null, noCharges = false) {
     // the curves of the charges in the period, on one time axis, broken between sessions
     const sorted = [...charges].sort((a, b) => a.start_ms - b.start_ms).slice(-10);
-    let curveErr = null;
-    const curves = await Promise.all(curveReads(ctx, charges).map((p) => p.catch((e) => { curveErr = e; return null; })));
-    if (!ctx.alive()) return;
     const T = [], P = [], E = [], V = [], A = [], HT = [];
     let addedInWin = 0;
     chgRows = [];
@@ -1161,7 +1167,7 @@ export async function mount(ctx) {
       if (last != null) { T.push(last + 1); P.push(null); E.push(null); HT.push(null); V.push(null); A.push(null); }
     });
     for (const x of [el, supEl, legendHost]) x.hidden = !T.length;
-    noteEl.textContent = !T.length && (failed || curveErr) ? `The ${failed ? 'charges' : 'charging curves'} of this period could not be loaded: ${(failed || curveErr).message}`
+    noteEl.textContent = !T.length && failed ? `The ${noCharges ? 'charges' : 'charging curves'} of this period could not be loaded: ${failed.message}`
       : !T.length ? 'No charging in this period. Choose a longer period in the period picker to see past charges here.' : `${sorted.length} ${sorted.length === 1 ? 'charge' : 'charges'} in the period${charges.length > 10 ? ' (the 10 newest)' : ''}. For a DC charge, volts and amps are the charger’s own. Battery heating is the heater’s power.`;
     if (!T.length) return;
     const maxOf = (a) => Math.max(0, ...a.filter((v) => v != null));
@@ -1173,6 +1179,7 @@ export async function mount(ctx) {
       { key: 'amps', label: 'Amps', color: '--live', plot: 'sup', index: 2, idle: span(A, 'current') },
     ];
     const leg = legendChips(legendHost, entries, plots, T.length, (i) => [format(P[i], 'power'), format(HT[i], 'power'), format(E[i], 'energy'), format(V[i], 'voltage'), format(A[i], 'current')]);
+    legends.push(leg);
     const css = cssVar;
     const xs = T.length ? T : [from / 1000, to / 1000];
     const empty = (n) => (T.length ? n : [null, null]);
@@ -1341,20 +1348,24 @@ export async function mount(ctx) {
   // a period that ends now moves on while the page is open, also when nothing starts or ends (a long charge, a car
   // parked all day): about one point of its charts at a time (periodStepMs), at once when the page is looked at again
   // after longer. It waits while the charts are being read: the pointer on them moved in the last 30 s, text of them is
-  // selected, or the period picker is open. A try that failed is made again a minute later.
-  let readAt = -Infinity, todayOf = dayKey(ctx.api.now(), tz);
+  // selected (5 min at most), or the period picker is open. A try that failed is made again a minute later.
+  let readAt = -Infinity, todayOf = dayKey(ctx.api.now(), tz), todayTry = -Infinity;
   for (const t of ['pointermove', 'pointerdown', 'keydown']) ctx.on(windowSlot, t, () => { readAt = performance.now(); }, { passive: true });
   const reading = () => {
     if (performance.now() - readAt < 30_000 || document.querySelector('.period-pop:popover-open')) return true;
     const s = globalThis.getSelection?.();
-    return !!s && !s.isCollapsed && windowSlot.contains(s.anchorNode);
+    return performance.now() - readAt < 5 * 60_000 && !!s && !s.isCollapsed && windowSlot.contains(s.anchorNode);
   };
   const moveOn = () => {
     if (document.hidden) return;
     const today = dayKey(ctx.api.now(), tz);
-    if (today !== todayOf) { todayOf = today; paintToday(); }
+    if (today !== todayOf && performance.now() - todayTry > 60_000) {
+      todayTry = performance.now();
+      paintToday(true).then((ok) => { if (ok) todayOf = today; });
+    }
     const p = ctx.periodNow();
-    if (!p || drawing || p.to_ms - ctx.period.to_ms < periodStepMs(p) || performance.now() - drawnTry < 60_000 || reading()) return;
+    // (either way: a clock of this computer that was ahead is put right by the server's answers)
+    if (!p || drawing || Math.abs(p.to_ms - ctx.period.to_ms) < periodStepMs(p) || performance.now() - drawnTry < 60_000 || reading()) return;
     drawWindow(true);
   };
   ctx.every(5000, moveOn);

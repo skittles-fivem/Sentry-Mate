@@ -109,16 +109,18 @@ function periodOf(s, info, tz, { warming = false } = {}) {
 }
 
 // A page whose period ends now ("Last 30 days") and that stays open into another day is built again for the new days,
-// once nobody is using it: no key, pointer or scroll for DAY_REST_MS, no dialog or menu open, nothing half typed.
+// once nobody is using it: no key, pointer or scroll for DAY_REST_MS (FIELD_REST_MS with a field in use), no dialog or
+// menu open, no text half written.
 const DAY_LOOK_MS = 15000;
 const DAY_REST_MS = 60000;
+const FIELD_REST_MS = 600000; // a field keeps the focus long after it was used: it holds the page back this long
 let usedAt = -Infinity;
 for (const t of ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchmove']) globalThis.addEventListener?.(t, () => { usedAt = performance.now(); }, { passive: true, capture: true });
 function inUse() {
   if (performance.now() - usedAt < DAY_REST_MS || scrolling()) return true;
   if (document.querySelector('dialog[open], [popover]:popover-open')) return true;
   const a = document.activeElement;
-  if (a?.matches?.('input, textarea, select, [contenteditable]') && frame.view().contains(a)) return true;
+  if (performance.now() - usedAt < FIELD_REST_MS && a?.matches?.('input, textarea, select, [contenteditable]') && frame.view().contains(a)) return true;
   return [...frame.view().querySelectorAll('textarea')].some((x) => x.value !== x.defaultValue);
 }
 
@@ -555,12 +557,16 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
 
   let shownOnce = false, refreshAsked = false, refreshWaits = false;
   const moves = !!info.period && periodMoves(s.period);
+  let onDay = null;
   const ctx = {
     id, info, view, state: s, query: s.query, car, carId: s.car, tz, period,
     params: period ? periodParams(period) : {},
     api: scope, me: getMe(), prefs: getPrefs(), admin: isAdmin(),
     alive,
     onCleanup(f) { cleanups.push(f); return f; },
+    dropCleanup(f) { const i = cleanups.indexOf(f); if (i >= 0) cleanups.splice(i, 1); },
+    // (a page that must not be built again for a new day, for what was put on it: f reads it again in place)
+    onDay(f) { onDay = f; },
     on(target, type, f, opts) { const off = on(target, type, f, opts); cleanups.push(off); return off; },
     every(ms, f) { const t = setInterval(() => { if (alive()) f(); }, ms); cleanups.push(() => clearInterval(t)); return t; },
     events(types, f) { return scope.events((ev) => { if (alive()) f(ev); }, { types: [].concat(types) }); },
@@ -646,9 +652,23 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
   // the days of a page left open overnight (the Overview moves its own period; a drive's or charge's page only
   // carries one)
   if (moves && !info.movesPeriod && !info.parent) {
-    const look = () => {
-      if (!shownOnce || document.hidden || !api.network().ok || dayKey(api.now(), tz) === dayKey(ctx.period.to_ms, tz) || inUse()) return;
-      ctx.refresh();
+    // (the day it was built for, not its period's: rows read again since may have moved that on, with the page's head
+    // and the rest still as built)
+    let day = dayKey(api.now(), tz), asking = false;
+    const due = () => alive() && shownOnce && !document.hidden && dayKey(api.now(), tz) !== day && !inUse();
+    const look = async () => {
+      if (asking || !due()) return;
+      // a computer just woken may not reach the server yet, and a page built then would be an error in place of this one:
+      // one small read first, asked again at the next look when it fails
+      asking = true;
+      try {
+        await scope.get(s.car ? api.apiPath`cars/${s.car}` : 'maps/config', null, { fresh: true, timeoutMs: 10000 });
+        if (!due()) return;
+        if (!onDay) { ctx.refresh(); return; }
+        const d = dayKey(api.now(), tz);
+        await onDay();
+        day = d;
+      } catch { /* at the next look */ } finally { asking = false; }
     };
     ctx.every(DAY_LOOK_MS, look);
     ctx.on(document, 'visibilitychange', look);

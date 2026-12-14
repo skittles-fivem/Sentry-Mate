@@ -151,21 +151,36 @@ test('a custom period with an end stays as it was chosen', { skip, timeout: 1800
 
 test('other pages are built again for the new days once the page is open into another day and nobody uses it', { skip, timeout: 240000 }, async () => {
   await run(async ({ open }) => {
-    for (const [url, id, read] of [['/cars/c1/battery', 'battery', /^cars\/c1\//], ['/cars/c1/drives', 'drives', /^cars\/c1\/drives$/], ['/cars/c1/logbook', 'logbook', /^cars\/c1\/logbook$/]]) {
+    for (const [url, id, read] of [['/cars/c1/health', 'health', /^cars\/c1\/gaps$/], ['/cars/c1/battery', 'battery', /^cars\/c1\//], ['/cars/c1/drives', 'drives', /^cars\/c1\/drives$/], ['/cars/c1/logbook', 'logbook', /^cars\/c1\/logbook$/]]) {
       const { page, errors, asked, pass, until } = await open(url, id, { live: id !== 'drives' }); // (a live change would read the drives again, up to now)
       const was = await days(page);
       // a field being typed in holds it back
       if (id === 'drives') {
         await page.locator('main input[type="search"], main input[type="text"]').first().focus();
-        await pass(24 * HOUR);
+        await pass(24 * HOUR, 'main');
+        await page.evaluate(() => { window.__skew += 2 * 60_000; });
         await page.waitForTimeout(17_000);
         assert.equal(await days(page), was, 'not while a field is in use');
-        await page.evaluate(() => document.activeElement.blur());
+        // (the focus stays in it: after ten minutes unused it holds nothing back)
+        // the server cannot be reached (a computer just woken): the page stays as it is, never an error in its place
+        await page.route(/\/api\/v1\//, (route) => route.abort());
+        await page.evaluate(() => { window.__skew += 10 * 60_000; });
+        await page.waitForTimeout(17_000);
+        assert.equal(await page.evaluate(() => document.documentElement.dataset.ready), id, 'no error in its place');
+        assert.equal(await days(page), was, 'nor the new days');
+        await page.unroute(/\/api\/v1\//);
       } else await pass(24 * HOUR);
+      if (id === 'health') {
+        await page.locator('button[data-plot]').first().click();
+        await page.waitForSelector('.hl-plot .scrub-chip');
+        await page.evaluate(() => document.activeElement?.blur?.());
+        await page.evaluate(() => { window.__skew += 2 * 60_000; });
+      }
       await until(async () => (await days(page)) !== was, `${id}: the top bar names the new days`, 30_000);
       const now = await page.evaluate(() => Date.now());
       await until(() => asked.some((a) => read.test(a.path) && a.q.to_ms && Math.abs(+a.q.to_ms - asked.reduce((m, x) => Math.max(m, +x.q.to_ms || 0), 0)) < MIN), `${id}: read up to now`);
       assert.ok(now);
+      if (id === 'health') assert.equal(await page.locator('.hl-plot .scrub-chip').count(), 1, 'the signal on the chart stays');
       await page.waitForTimeout(1500);
       assert.equal(await page.evaluate(() => document.documentElement.dataset.ready), id);
       assert.deepEqual(errors, [], id);
