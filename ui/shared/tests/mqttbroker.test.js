@@ -8,9 +8,6 @@ test('prefixes follow Sentry USB\'s rule', () => {
   for (const bad of ['', '  ', '/screenmate', 'screenmate/', 'a//b', 'a+b', 'a#', 'a b', 'x'.repeat(65), '$SYS']) assert.ok(mbPrefixProblem(bad), bad);
 });
 
-test('the addresses to paste, IPv6 in brackets', () => {
-});
-
 test('the pin in both forms', () => {
   const hex = 'ab'.repeat(32);
   const colons = hex.match(/../g).join(':');

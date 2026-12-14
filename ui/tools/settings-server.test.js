@@ -143,6 +143,7 @@ test('instrument: Settings: Server, the upload address from the host name the pa
       const d = await res.json();
       d.certificate.names = ['localhost', '192.0.2.10', 'home.example.com', 'sentry-mate.local'];
       d.upload_address = 'https://192.0.2.10:10100/api/can/logs';
+      d.reached = { host: new URL(route.request().url()).host, proxied: false }; // (asked for by the other name above)
       await route.fulfill({ response: res, json: d });
     });
     const port = new URL(server.origin).port;

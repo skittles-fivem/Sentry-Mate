@@ -96,7 +96,7 @@ test('the address to enter on another device', { skip: !playwright && 'Playwrigh
     });
     await t.test('the built-in broker\'s settings to paste', async () => {
       const page = await open();
-      await page.goto(`${origin}/settings/integrations?add=mqtt_broker`);
+      await page.goto(`${origin}/settings/integrations?conn=mqtt_broker`);
       await page.locator('#mqtt-broker-paste').waitFor();
       const text = await page.locator('#mqtt-broker-paste').innerText();
       assert.ok(text.includes(`ssl://opened-at.example:${port}`) && text.includes(`mqtts://opened-at.example:${port}`), text);
