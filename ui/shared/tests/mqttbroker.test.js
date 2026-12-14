@@ -1,7 +1,7 @@
 // Tests for mqttbroker.js: the words and rules of the built-in MQTT broker's page.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { MB_BASE, MB_ACCESS, MB_DEFAULT, mbPrefixProblem, mbCarPrefixProblem, mbUrl, mbPin, mbPinHex, mbTopics, mbAccessText, mbClientsText, mbErrorText, mbUsbPrefixHint, mbHereHost, mbOverlap, mbNewReaders, mbManaged, MB_CAR_LEVELS } from '../mqttbroker.js';
+import { MB_BASE, MB_ACCESS, MB_DEFAULT, mbPrefixProblem, mbCarPrefixProblem, mbUrl, mbPin, mbPinHex, mbTopics, mbAccessText, mbClientsText, mbErrorText, mbUsbPrefixHint, mbHereHost, mbAtHere, mbOverlap, mbNewReaders, mbManaged, MB_CAR_LEVELS } from '../mqttbroker.js';
 
 test('prefixes follow Sentry USB\'s rule', () => {
   for (const ok of ['screenmate', 'sentrymate/red-car', 'a_b-c/d9', 'x'.repeat(64)]) assert.equal(mbPrefixProblem(ok), null, ok);
@@ -109,4 +109,13 @@ test('a car moved to another prefix names the read-only logins newly handed it',
   assert.deepEqual(mbNewReaders(logins, 'garage/red', 'sentrymate/red-car'), ['Garage']);
   assert.deepEqual(mbNewReaders(logins, 'home/red', 'sentrymate/red-car'), []);
   assert.deepEqual(mbNewReaders(null, 'x'), []);
+});
+
+test('an address to enter elsewhere has the host the page was opened at', () => {
+  assert.equal(mbAtHere('mqtts://192.0.2.57:10101', '192.0.2.3'), 'mqtts://192.0.2.3:10101');
+  assert.equal(mbAtHere('https://old.example:10100/api/can/logs', 'Nas.Example'), 'https://nas.example:10100/api/can/logs');
+  assert.equal(mbAtHere('mqtts://[2001:db8::1]:10101', '192.0.2.3'), 'mqtts://192.0.2.3:10101');
+  assert.equal(mbAtHere('mqtts://192.0.2.57:10101', '[2001:db8::3]'), 'mqtts://[2001:db8::3]:10101');
+  for (const loop of ['localhost', '127.0.0.1', '[::1]', '']) assert.equal(mbAtHere('mqtts://192.0.2.57:10101', loop), 'mqtts://192.0.2.57:10101');
+  assert.equal(mbAtHere(null, '192.0.2.3'), null);
 });

@@ -19,7 +19,7 @@ import { h, replace } from '../shared/dom.js';
 import { buildUrl } from '../shared/state.js';
 import { ccCarPath, ccBrokerUrl, CC_KILL, CC_PI } from '../shared/carcontrol.js';
 import { failText } from '../shared/carcommands.js';
-import { mbHereHost } from '../shared/mqttbroker.js';
+import { mbHereHost, mbAtHere } from '../shared/mqttbroker.js';
 import { icon } from '../core/icons.js';
 import { note, kv } from '../core/page.js';
 import { field } from '../core/form.js';
@@ -176,9 +176,12 @@ export function pairingPart(ctx, { car, name, keep, webPort, piOn, onChange }) {
   }
 
   /* ---------- drawing */
-  // the broker's address: the server's own, or made with a host name typed here
+  // the broker's address, at the host this page was opened at (what reaches the server now: the server's own is its
+  // certificate's first name, which can be an old address), or made with a host name typed here
   function brokerRow() {
-    if (p.broker.url) return pasteRow('Broker', p.broker.url);
+    const here = ccBrokerUrl(mbHereHost(globalThis.location?.hostname), webPort());
+    const url = mbAtHere(p.broker.url, globalThis.location?.hostname) || here;
+    if (url) return pasteRow('Broker', url, here ? 'The address you opened Sentry Mate at. The Sentry USB must reach it too.' : null);
     if (keep.host === undefined) keep.host = mbHereHost(globalThis.location?.hostname) || '';
     const f = field({ label: 'Host name of this server', name: 'broker_host', value: keep.host, hint: 'This server’s certificate names no address another machine can reach. Type the name or address the Sentry USB reaches this server at (with :port, if it is another port).', attrs: { autocomplete: 'off', spellcheck: 'false', placeholder: 'sentry-mate.example' } });
     const line = h('div');

@@ -33,6 +33,7 @@ import { carThumb, pictureUrl } from './car-picture.js';
 import { readPicture, openFit, PictureError, cropText } from './car-picture-fit.js';
 import { paintOf, paintWords } from './car-paint.js';
 import { LIVE_FRESH_MS } from './live-now.js';
+import { mbAtHere } from '../shared/mqttbroker.js';
 
 export const id = 'settings-cars';
 export const css = true;
@@ -106,7 +107,7 @@ async function showSecret(t, titleText, after) {
     body: [
       h('p', null, 'In the CAN Bridge app, open ', h('b', null, 'Second Sentry Six Manager'), ' and fill in these three fields. ', h('b', null, 'The token is shown only now:'), ' the server keeps only a check value, so nobody can read it back later. If it is lost, make a new one and revoke this one.'),
       h('div', { class: 'sc-app' },
-        row('Server address', app.address, 'Where the app sends its logs: this server\'s upload port, over HTTPS.'),
+        row('Server address', mbAtHere(app.address, globalThis.location?.hostname), 'Where the app sends its logs: the address you opened Sentry Mate at, on this server\'s upload port, over HTTPS.'),
         row('Token', app.token || t.secret, 'Lets the app upload. Keep it like a password.', true),
         row('Certificate SHA-256', app.certificate_sha256, 'The app trusts this server by this fingerprint, so it needs no certificate authority. It stays the same across restarts, updates and moves.')),
       h('p', { class: 'note' }, after),
