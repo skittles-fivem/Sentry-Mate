@@ -565,7 +565,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
     alive,
     onCleanup(f) { cleanups.push(f); return f; },
     dropCleanup(f) { const i = cleanups.indexOf(f); if (i >= 0) cleanups.splice(i, 1); },
-    // (a page that must not be built again for a new day, for what was put on it: f reads it again in place)
+    // f runs just before the page is built again for a new day: what the reader put on it is kept for the next one
     onDay(f) { onDay = f; },
     on(target, type, f, opts) { const off = on(target, type, f, opts); cleanups.push(off); return off; },
     every(ms, f) { const t = setInterval(() => { if (alive()) f(); }, ms); cleanups.push(() => clearInterval(t)); return t; },
@@ -654,7 +654,9 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
   if (moves && !info.movesPeriod && !info.parent) {
     // (the day it was built for, not its period's: rows read again since may have moved that on, with the page's head
     // and the rest still as built)
-    let day = dayKey(api.now(), tz), asking = false;
+    // (its period may be from a moment before a midnight, and ends later than now when it has not begun)
+    const day = dayKey(Math.min(period.to_ms, api.now()), tz);
+    let asking = false;
     const due = () => alive() && shownOnce && !document.hidden && dayKey(api.now(), tz) !== day && !inUse();
     const look = async () => {
       if (asking || !due()) return;
@@ -664,10 +666,8 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
       try {
         await scope.get(s.car ? api.apiPath`cars/${s.car}` : 'maps/config', null, { fresh: true, timeoutMs: 10000 });
         if (!due()) return;
-        if (!onDay) { ctx.refresh(); return; }
-        const d = dayKey(api.now(), tz);
-        await onDay();
-        day = d;
+        onDay?.();
+        ctx.refresh();
       } catch { /* at the next look */ } finally { asking = false; }
     };
     ctx.every(DAY_LOOK_MS, look);

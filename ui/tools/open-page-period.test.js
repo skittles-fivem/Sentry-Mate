@@ -180,7 +180,11 @@ test('other pages are built again for the new days once the page is open into an
       const now = await page.evaluate(() => Date.now());
       await until(() => asked.some((a) => read.test(a.path) && a.q.to_ms && Math.abs(+a.q.to_ms - asked.reduce((m, x) => Math.max(m, +x.q.to_ms || 0), 0)) < MIN), `${id}: read up to now`);
       assert.ok(now);
-      if (id === 'health') assert.equal(await page.locator('.hl-plot .scrub-chip').count(), 1, 'the signal on the chart stays');
+      if (id === 'health') {
+        await page.waitForTimeout(2000);
+        assert.equal(await page.locator('.hl-plot .scrub-chip').count(), 1, 'the signal on the chart stays');
+        assert.ok(await page.locator('.hl-plot .hl-scrub canvas').count() > 0, 'and is drawn');
+      }
       await page.waitForTimeout(1500);
       assert.equal(await page.evaluate(() => document.documentElement.dataset.ready), id);
       assert.deepEqual(errors, [], id);

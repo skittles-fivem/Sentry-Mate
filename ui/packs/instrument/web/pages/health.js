@@ -251,6 +251,10 @@ function kindsTable(ctx, kinds, total, { title, csvName, coverIds }) {
 
 /* ================================================================== car */
 
+// the signals on the chart of a page being built again for another day (see ctx.onDay): { car, at, chosen, view }
+let keptPlot = null;
+const MIN_FROM_END_MS = 60_000;
+
 async function mountCar(ctx) {
   const { car, tz, period } = ctx;
   const cid = car.id;
@@ -723,7 +727,7 @@ async function mountCar(ctx) {
     h('p', { class: 'note' }, 'Each line is the mean of a stretch with its lowest and highest values shaded; the line breaks where nothing is known. Drag to move, scroll or pinch to zoom.'));
   const plotSlot = h('div', { class: 'hl-plot' }, plotEmpty, plotBody);
   const plotPanel = panel({ title: 'Signals over time', icon: 'stats', cls: 'hl-plot-panel', side: sigInfo }, plotSlot);
-  let scrub = null, scrubStarting = null, plotLanes = [];
+  let scrub = null, scrubStarting = null, plotLanes = [], firstView = null;
 
   const lanesOf = () => chosen.map((n, i) => { const row = signals.find((x) => x.series === n); return row ? signalLane(row, i) : unknownSignalLane(n, i); });
   const openLink = () => {
@@ -746,7 +750,7 @@ async function mountCar(ctx) {
     const bounds = [Math.min(from, to - HOUR), to];
     const span = Math.min(bounds[1] - bounds[0], 3 * 24 * HOUR);
     return mountScrub(plotBox, ctx, {
-      tz, bounds, view: [bounds[1] - span, bounds[1]], lanes: plotLanes, label: `${car.name}: the chosen signals over time`,
+      tz, bounds, view: firstView || [bounds[1] - span, bounds[1]], lanes: plotLanes, label: `${car.name}: the chosen signals over time`,
       load: laneLoader(ctx, base, () => plotLanes),
       onView: () => openLink(),
     });
@@ -780,7 +784,8 @@ async function mountCar(ctx) {
   async function reloadAll(say) {
     reloadBtn.disabled = true;
     try {
-      await Promise.all([refreshHealth(), gapsTable.reload(), loadTotals(), loadStorage(), loadSignals()]);
+      ctx.movePeriod();
+      await Promise.all([refreshHealth(), gapsTable.reload(ctx.params), loadTotals(), loadStorage(), loadSignals()]);
       readAt = ctx.api.now(); paintReadAt();
       if (say && ctx.alive()) flash('Read again.', { kind: 'info' });
     } catch (e) {
@@ -788,8 +793,11 @@ async function mountCar(ctx) {
     } finally { reloadBtn.disabled = false; }
   }
 
-  // open into another day: the period's days move on in place (the signals put on the chart stay)
-  ctx.onDay(async () => { ctx.movePeriod(); await Promise.all([refreshHealth(), gapsTable.reload(ctx.params)]); });
+  // built again for another day: the signals put on the chart come along, and its view unless it stood at the newest end
+  ctx.onDay(() => {
+    const v = scrub?.getView();
+    keptPlot = chosen.length ? { car: cid, at: performance.now(), chosen: [...chosen], view: v && v[1] < (ctx.params.to_ms ?? Infinity) - MIN_FROM_END_MS ? v : null } : null;
+  });
 
   // the car's rows changed (a burst of them, once it has passed): its gaps and totals, read again in place
   onRows(ctx.api, { car: cid, waitMs: 1000, run: () => {
@@ -815,6 +823,13 @@ async function mountCar(ctx) {
     return;
   }
   if (!ctx.alive()) return;
+  const kept = keptPlot;
+  keptPlot = null;
+  if (kept?.car === cid && performance.now() - kept.at < 60_000) {
+    firstView = kept.view;
+    try { await Promise.all(kept.chosen.map((n) => plot(signals.find((x) => x.series === n) || { series: n }))); } catch { /* the chart can be put together again by hand */ }
+    if (!ctx.alive()) return;
+  }
   ctx.ready();
 }
 

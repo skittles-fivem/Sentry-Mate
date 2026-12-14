@@ -710,7 +710,7 @@ export async function mount(ctx) {
   let echoUntil = 0;
   async function reloadAll(say) {
     reloadBtn.disabled = true;
-    try { await Promise.all([table.reload(), fleetTable.reload(), loadFirmware(), fhTable.reload()]); await fpPaint; if (say && ctx.alive()) flash('Loaded again.', { kind: 'info' }); } finally { reloadBtn.disabled = false; }
+    try { ctx.movePeriod(); await Promise.all([table.reload(ctx.params), fleetTable.reload(), loadFirmware(), fhTable.reload()]); await fpPaint; if (say && ctx.alive()) flash('Loaded again.', { kind: 'info' }); } finally { reloadBtn.disabled = false; }
   }
 
   ctx.events('rows', (ev) => {

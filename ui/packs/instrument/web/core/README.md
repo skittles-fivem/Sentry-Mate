@@ -103,7 +103,7 @@ answers can come first the same way.
 | `ready()` | Sets `<html data-ready="<id>">`. Call once, after the first render with data. |
 | `fail(err, { retry })` | Shows the error state (cause and a way out) and sets `data-ready="error:<id>"`. `retry: null` hides Try again. |
 | `onCleanup(fn)`, `on(target, type, fn)`, `every(ms, fn)`, `events(types, fn)` | Clean-up, listeners, timers and live events that end with the page. |
-| `dropCleanup(fn)`, `onDay(fn)` | Takes a clean-up back once its part is gone (a chart taken down). `onDay`: the page left open into another day calls `fn` (read the period again in place) instead of being built again: for a page that holds what the reader put on it. |
+| `dropCleanup(fn)`, `onDay(fn)` | Takes a clean-up back once its part is gone (a chart taken down). `onDay`: `fn` runs just before a page left open into another day is built again, to keep what the reader put on it for the new one (Data health's chart). |
 | `setTitle(...parts)` | The tab title: `setTitle('Drive Nov 15, 12:17 PM')` gives `Drive Nov 15, 12:17 PM · Comet · Sentry Mate`. |
 | `setCrumbs([{ label, href }])` | The breadcrumb in the top bar (the router sets a usual one). |
 | `frame.carChanged(car)` | (`core/frame.js`) After a page renamed a car or changed its time zone: the sidebar car card and the top-bar clock follow at once. |
