@@ -387,6 +387,28 @@ test('a stream that stopped: the amber pill names what is shown instead, no valu
   }
 });
 
+test('on a phone the status has the same room with and without its age, so what is below does not move', { skip: !playwright && 'Playwright is not installed', timeout: 120000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer();
+  try {
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true });
+    const { page } = await overview(context, server.origin);
+    await page.waitForSelector('.now-live .steady');
+    // (in one go: the page draws it again each second)
+    const heights = await page.evaluate(() => {
+      const box = document.querySelector('.now-inputs'), was = box.innerHTML;
+      const of = (change) => { box.innerHTML = was; change(box.querySelector('.now-live .steady')); return box.getBoundingClientRect().height; };
+      const all = [of(() => {}), of((el) => el.remove()), ...['just now', '59 min ago', '1 h ago'].map((t) => of((el) => { el.textContent = t; }))];
+      box.innerHTML = was;
+      return all;
+    });
+    assert.equal(new Set(heights).size, 1, heights.join());
+  } finally {
+    await server.stop();
+    await browser.close();
+  }
+});
+
 test('the Overview switch: under the Live stream switch, disabled until the stream is on, on with it, off and on at a click, off with the stream', { skip: !playwright && 'Playwright is not installed', timeout: 240000 }, async () => {
   const browser = await playwright.chromium.launch();
   const server = await devServer();

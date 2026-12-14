@@ -275,6 +275,8 @@
 :root[data-phone] .charge-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 :root[data-phone] .flag dd { white-space: normal; overflow-wrap: anywhere; }
 :root[data-phone] .now-hero .map-panel:fullscreen > .map { height: auto; flex: 1 1 auto; }
+/* the status has one line or two as its words change (an age comes and goes): room for both, so what is below stays put */
+:root[data-phone] .now-live { align-items: center; min-height: calc(2 * round(1.3 * max(0.78125rem, var(--fs-floor)), 2px) + 2 * round(0.1875rem, var(--e)) + 2px); }
 :root[data-phone] .now-head .page-sub > span:has(> .trim-src) { display: inline-flex; align-items: baseline; justify-content: space-between; }
 :root[data-phone] .now-head .page-sub .trim-src { width: calc-size(fit-content, round(up, size, 1px)); }
 /* the Firmware row: the fingerprints now and their history (both on Software) */
