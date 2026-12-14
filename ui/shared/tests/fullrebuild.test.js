@@ -30,6 +30,23 @@ test('the panel always has the same eight lines', () => {
   assert.equal(F.tone(running, NOW), 'wait');
 });
 
+test('a car after another never reads all done before its logs are counted', () => {
+  const next = {
+    ...running, percent: 0, logs: { done: 1200, total: 1200 }, bytes: { done: 250e6, total: 250e6 }, rate_bytes_per_s: null, eta_ms: null,
+    car_progress: { logs: { done: 0, total: 0 }, days: { done: 0, total: 0 }, bytes: { done: 0, total: 0 }, percent: null },
+  };
+  const by = (s) => Object.fromEntries(F.lines(s, NOW).map((l) => [l.key, l.text]));
+  for (const phase of ['queued', 'copying', 'decoding']) {
+    assert.equal(by({ ...next, phase }).logs, '1,200 so far', phase);
+    assert.equal(by({ ...next, phase }).bytes, '250 MB so far', phase);
+  }
+  assert.equal(F.percent(next), 0);
+  // counted, and a car with no logs in the steps after
+  const counted = { ...next, logs: { done: 1200, total: 4800 }, car_progress: { ...next.car_progress, logs: { done: 0, total: 3600 } } };
+  assert.equal(by(counted).logs, '1,200 of 4,800');
+  assert.equal(by({ ...next, phase: 'days' }).logs, '1,200 of 1,200');
+});
+
 test('a stalled run, a failed one and one done with problems say so', () => {
   const stalled = { ...running, last_progress_ms: NOW - 5 * 60000 };
   assert.equal(F.tone(stalled, NOW), 'warn');

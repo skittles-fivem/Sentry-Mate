@@ -156,9 +156,26 @@ pub(crate) struct JobState {
     /// A full rebuild's: the days of the car (as the shadow has them) whose logs were all decoded in this pass and
     /// whose pack readings were worked out ([`Engine::full_days_final`]): in memory only, counted again on each start.
     pub(crate) days_final: AtomicU64,
+    /// A full rebuild's: the car's logs that need no work (decoded by this rebuild before a restart), and their bytes,
+    /// once the car's logs are counted ([`JobState::counted`]); `None` until then, the totals not known yet.
+    before: Mutex<Option<(u64, u64)>>,
     /// The cars a whole rebuild put its mark on (done since, or the mark left for the next start): a stop leaves a
     /// mark on the others ([`Engine::rebuild_left_for_next_start`]).
     marked: Mutex<std::collections::BTreeSet<CarId>>,
+}
+
+/// Where a full rebuild's car under way stands, the logs decoded before a restart counted in
+/// ([`JobState::full_counts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FullCounts {
+    pub(crate) days: u64,
+    pub(crate) logs_done: u64,
+    pub(crate) logs_total: u64,
+    pub(crate) bytes_done: u64,
+    pub(crate) bytes_total: u64,
+    /// The logs and bytes of them decoded before a restart: the speed is of the rest.
+    pub(crate) logs_before: u64,
+    pub(crate) bytes_before: u64,
 }
 
 /// How a job's wait to start ended ([`Engine::job_wait`]).
@@ -195,6 +212,9 @@ impl JobState {
                 // lasts until the test lets it go)
                 let pause = std::time::Duration::from_millis(o.inner.full_log_pause_ms.load(Ordering::SeqCst));
                 let began = std::time::Instant::now();
+                while o.inner.full_hold_after_logs.load(Ordering::SeqCst) == done {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
                 while began.elapsed() < pause && o.inner.full_log_pause_ms.load(Ordering::SeqCst) > 0 {
                     std::thread::sleep(pause.saturating_sub(began.elapsed()).min(std::time::Duration::from_millis(5)));
                 }
@@ -253,8 +273,9 @@ impl JobState {
     }
 
     /// A full rebuild's: the logs of the car that need no work (decoded by this rebuild before a restart), told
-    /// to the rebuild's own engine once they are counted.
+    /// to the rebuild's own engine once they are counted (after [`JobState::add_total`]: the totals are known now).
     pub(crate) fn counted(&self, skipped: u64, skipped_bytes: u64) {
+        *lock(&self.before) = Some((skipped, skipped_bytes));
         if let Some(o) = &self.owner {
             o.full_counted(skipped, skipped_bytes);
         }
@@ -275,6 +296,23 @@ impl JobState {
 
     pub(crate) fn cancel_now(&self) {
         self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// A full rebuild's: where its car stands, `None` until the car's logs are counted. The days are read first: a day
+    /// is counted after its logs, so a look never has more days than its logs allow.
+    pub(crate) fn full_counts(&self) -> Option<FullCounts> {
+        let days = self.days_final.load(Ordering::SeqCst);
+        let (logs, bytes) = (*lock(&self.before))?;
+        let (done, total, bytes_done, bytes_total) = self.counts();
+        Some(FullCounts {
+            days,
+            logs_done: logs + done,
+            logs_total: logs + total,
+            bytes_done: bytes + bytes_done,
+            bytes_total: bytes + bytes_total,
+            logs_before: logs,
+            bytes_before: bytes,
+        })
     }
 
     pub(crate) fn counts(&self) -> (u64, u64, u64, u64) {
@@ -323,6 +361,7 @@ impl JobState {
             full: false,
             owner: None,
             days_final: AtomicU64::new(0),
+            before: Mutex::new(None),
             crash_after: AtomicU64::new(0),
             marked: Mutex::new(std::collections::BTreeSet::new()),
         }

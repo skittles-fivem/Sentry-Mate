@@ -727,6 +727,8 @@ pub(crate) struct Inner {
     pub(crate) noted_windows: Mutex<Option<Vec<NotedWindow>>>,
     /// Tests: a wait after each log a full rebuild decodes.
     pub(crate) full_log_pause_ms: AtomicU64,
+    /// Tests: a full rebuild's decoding waits after this many logs (0: nowhere) until it is changed.
+    pub(crate) full_hold_after_logs: AtomicU64,
     /// Tests: a wait before each batch of rows a TeslaMate or TeslaFi import writes.
     pub(crate) import_batch_pause_ms: AtomicU64,
     next_working: AtomicU64,
@@ -1191,6 +1193,7 @@ impl Engine {
                 key_car_fail: Mutex::new(None),
                 noted_windows: Mutex::new(None),
                 full_log_pause_ms: AtomicU64::new(0),
+                full_hold_after_logs: AtomicU64::new(0),
                 import_batch_pause_ms: AtomicU64::new(0),
                 next_working: AtomicU64::new(0),
                 full_windows: AtomicU64::new(0),
@@ -2704,6 +2707,13 @@ impl Engine {
     #[doc(hidden)]
     pub fn full_rebuild_log_pause_for_tests(&self, ms: u64) {
         self.inner.full_log_pause_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// Holds a full rebuild's decoding after its `logs`-th log since it (re)started until this is called again
+    /// (`None`: nowhere): a test looks and acts there, whatever the machine's speed.
+    #[doc(hidden)]
+    pub fn full_rebuild_hold_after_logs(&self, logs: Option<u64>) {
+        self.inner.full_hold_after_logs.store(logs.unwrap_or(0), Ordering::SeqCst);
     }
 
     /// Makes a TeslaMate or TeslaFi import wait `ms` before each batch of rows it writes (tests: an import that takes

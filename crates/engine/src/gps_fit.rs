@@ -1826,13 +1826,21 @@ impl Engine {
     /// What else the server is busy with that a person waiting may want to know of: a full rebuild and how far it
     /// is (`rebuild 34 %`).
     pub fn busy_words(&self) -> Option<String> {
+        use crate::full;
         let r = self.full_rebuild_status().ok().flatten()?;
         // one waiting (its grace, tonight) or paused takes nothing yet
         if !r.running() || r.held(now_ms()) {
             return None;
         }
         let pct = |d: u64, t: u64| (t > 0).then(|| (d.min(t) * 100 / t) as u32);
-        match pct(r.logs_done, r.logs_total).or_else(|| pct(r.days_done, r.days_total)) {
+        let p = match r.phase {
+            // (the logs of the car under way not counted yet: those of the cars before it say nothing of it)
+            full::Phase::Decoding if r.logs_total > r.car_base_logs => pct(r.logs_done, r.logs_total),
+            full::Phase::Days => pct(r.days_done, r.days_total),
+            full::Phase::Switching => Some(100),
+            full::Phase::Queued | full::Phase::Copying | full::Phase::Decoding => None,
+        };
+        match p {
             Some(p) => Some(format!("rebuild {p} %")),
             None => Some("rebuild starting".into()),
         }

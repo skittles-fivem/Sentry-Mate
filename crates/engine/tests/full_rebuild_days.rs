@@ -376,18 +376,19 @@ fn a_pause_keeps_the_days_counted_and_start_now_counts_the_rest() {
         k.engine.idle().await;
         let car = car_of(&k, KEY);
         let e = k.engine.clone();
-        e.full_rebuild_log_pause_for_tests(120);
+        // (held after the third day's second log until the pause is asked)
+        e.full_rebuild_hold_after_logs(Some(2 * PER_DAY + 2));
         e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
         let (seen, at) =
             watch(&e, |l| l.phase == Phase::Decoding && l.days_done >= 2 && l.logs_done < DAYS * PER_DAY - 1).await;
         assert!(at.is_some(), "caught it decoding: {seen:?}");
         e.full_rebuild_when(engine::full::When::Pause).unwrap();
+        e.full_rebuild_hold_after_logs(None);
         e.idle().await;
         let paused = e.full_rebuild_status().unwrap().unwrap();
         assert!(paused.running() && paused.phase == Phase::Decoding, "{paused:#?}");
         assert!(paused.days_done >= 2 && paused.days_done < DAYS, "the days counted are kept: {paused:#?}");
         assert!(paused.days_done * PER_DAY <= paused.logs_done, "{paused:#?}");
-        e.full_rebuild_log_pause_for_tests(0);
         e.full_rebuild_when(engine::full::When::Now).unwrap();
         let r = full_done(&e).await;
         assert_eq!(r.status, FullStatus::Done, "{r:#?}");
@@ -406,7 +407,8 @@ fn a_cancel_never_counts_the_day_under_way() {
         k.engine.idle().await;
         let car = car_of(&k, KEY);
         let e = k.engine.clone();
-        e.full_rebuild_log_pause_for_tests(120);
+        // (held after the second day's first log until the cancel is asked)
+        e.full_rebuild_hold_after_logs(Some(PER_DAY + 1));
         e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
         let (seen, at) = watch(&e, |l| {
             l.phase == Phase::Decoding && l.days_done >= 1 && l.logs_done % PER_DAY == 1 && l.logs_done < 3 * PER_DAY
@@ -414,7 +416,7 @@ fn a_cancel_never_counts_the_day_under_way() {
         .await;
         assert!(at.is_some(), "caught it decoding: {seen:?}");
         assert!(e.cancel_full_rebuild().unwrap());
-        e.full_rebuild_log_pause_for_tests(0);
+        e.full_rebuild_hold_after_logs(None);
         let r = full_done(&e).await;
         assert_eq!(r.status, FullStatus::Cancelled, "{r:#?}");
         assert!(r.days_done < DAYS, "{r:#?}");
@@ -444,13 +446,22 @@ fn a_late_log_takes_its_day_out_of_the_count_until_it_is_decoded() {
         k.engine.idle().await;
         let all = DAYS * PER_DAY + 1;
 
-        let again = restarted(&k, 150);
-        let (seen, _) = watch(&again, |_| false).await;
-        let waiting = seen
-            .iter()
-            .filter(|l| l.phase == Phase::Decoding && l.logs_total == all && l.days_done == 0 && l.logs_done < all - 3)
-            .count();
-        assert!(waiting >= 5, "the first day waits for its late log, and the second for the first: {seen:?}");
+        // held once the late log is decoded, the first of those left: no day is counted until the decoding passes on
+        let again = Engine::new(k.db.clone(), k.store.clone(), Options::default());
+        again.full_rebuild_hold_after_logs(Some(1));
+        again.start().unwrap();
+        let late = 2 * PER_DAY + 1;
+        let (seen, at) =
+            watch(&again, |l| l.phase == Phase::Decoding && l.logs_total == all && l.logs_done == late).await;
+        assert!(at.is_some(), "the late log decoded: {seen:?}");
+        let none = |l: &Look| l.phase != Phase::Decoding || l.logs_total != all || l.days_done == 0;
+        assert!(seen.iter().all(none), "the first day waits for its late log, and the second for the first: {seen:?}");
+        // then held after the next, the third day's first
+        again.full_rebuild_hold_after_logs(Some(2));
+        let (more, at) = watch(&again, |l| l.logs_done == late + 1).await;
+        assert!(at.is_some(), "{more:?}");
+        let seen: Vec<Look> = seen.into_iter().chain(more).collect();
+        again.full_rebuild_hold_after_logs(None);
         assert!(
             seen.iter().any(|l| l.phase == Phase::Decoding && l.days_done == 2 && l.logs_done < all - 3),
             "both counted again once the late log is decoded: {seen:?}"

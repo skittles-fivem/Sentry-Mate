@@ -1625,21 +1625,34 @@ impl Engine {
 
     /// The full rebuild under way or the last one (with the progress of the car under way), if any.
     pub fn full_rebuild_status(&self) -> Result<Option<FullRecord>> {
-        let Some(mut r) = self.full_get()? else { return Ok(None) };
+        // (the record read while its car's job was there the whole time, or while there was none: a job gone or begun
+        // meanwhile has another record, so both are read again)
+        let (mut r, job) = loop {
+            let job = lock(&self.inner.full).job.clone();
+            let Some(r) = self.full_get()? else { return Ok(None) };
+            let now = lock(&self.inner.full).job.clone();
+            if job.as_ref().map(Arc::as_ptr) == now.as_ref().map(Arc::as_ptr) {
+                break (r, job);
+            }
+        };
         if r.running()
-            && let Some(j) = lock(&self.inner.full).job.clone()
+            && let Some(j) = job
         {
-            let (done, total, bd, bt) = j.counts();
-            r.logs_done = r.base_logs + done;
-            r.logs_total = r.base_logs + total;
-            r.bytes_done = r.base_bytes + bd;
-            r.bytes_total = r.base_bytes + bt;
+            // (until the car's logs are counted the record's own counts stand: where the run was before a restart)
+            if let Some(c) = j.full_counts() {
+                r.logs_done = r.car_base_logs + c.logs_done;
+                r.logs_total = r.car_base_logs + c.logs_total;
+                r.bytes_done = r.car_base_bytes + c.bytes_done;
+                r.bytes_total = r.car_base_bytes + c.bytes_total;
+                r.base_logs = r.car_base_logs + c.logs_before;
+                r.base_bytes = r.car_base_bytes + c.bytes_before;
+                // (the car's days whose logs are all decoded, each worked out as the decoding passes its end: on top
+                // of the cars before it; the days the step will go over are at least those)
+                r.days_done = r.car_base_days + c.days;
+                r.days_total = r.days_total.max(r.days_done);
+            }
             r.last_progress_ms = r.last_progress_ms.max(j.last_step_ms.load(Ordering::SeqCst));
             r.logs_failed = r.car_base_failed + lock(&j.failed_logs).len() as u64;
-            // (the car's days whose logs are all decoded, each worked out as the decoding passes its end: on top of
-            // the cars before it; the days the step will go over are at least those)
-            r.days_done = r.car_base_days + j.days_final.load(Ordering::SeqCst);
-            r.days_total = r.days_total.max(r.days_done);
             for (log, why) in lock(&j.log_errors).iter() {
                 if !r.errors.iter().any(|e| e.log.as_deref() == Some(log.as_str())) {
                     r.error(r.car(), Some(log.clone()), format!("The log {log} {why}."));
@@ -2507,6 +2520,12 @@ impl Engine {
                 // which found this worker still there and started none. Never a run with no worker, and never a
                 // new run's shadow removed as the last one's.
                 let _one = lock(&e.inner.full_start);
+                // (the decoding that ended by a panic or an error: its counts are never laid over the run that follows)
+                {
+                    let mut f = lock(&e.inner.full);
+                    f.job = None;
+                    f.shadow = None;
+                }
                 let again = match res {
                     // (a stop of the server, or a test's crash: the run left as it stands)
                     Outcome::Err(err) if left_for_restart(&err) => false,
@@ -2541,8 +2560,6 @@ impl Engine {
                 if !again {
                     let mut f = lock(&e.inner.full);
                     f.worker = false;
-                    f.job = None;
-                    f.shadow = None;
                     f.alive = None;
                     break;
                 }
@@ -4804,6 +4821,56 @@ mod tests {
         old.mend_parts();
         assert_eq!((old.hold, old.parts[0].wait, old.parts[1].wait), (None, None, Some(paused)), "{old:#?}");
         assert_eq!(old.hold_now(30), Some(paused));
+    }
+
+    /// The status while a car is decoded: the record's own counts until the car's logs are counted (where the run was
+    /// before a restart, never all done while logs are left), then the job's on top of the cars before it, right too
+    /// where the record's note of them could not be written.
+    #[test]
+    fn the_status_is_the_records_until_the_cars_logs_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let store = ingest::Store::new(data.join("can"), v.clone());
+        let db = db::Db::open(&data, v, db::Options::default()).unwrap();
+        let e = Engine::new(db, store, crate::Options::default());
+
+        // the second car of a run, after a first one of 20 logs and 4 days: killed with 7 of its 12 logs decoded
+        let asks = vec![(1, Vec::new()), (2, Vec::new())];
+        let mut r = FullRecord::begin(1, asks, false, Reason::Owner, None, None, "v".into(), 10);
+        (r.logs_done, r.logs_total, r.bytes_done, r.bytes_total) = (20, 20, 200, 200);
+        (r.days_done, r.days_total) = (4, 4);
+        r.next_car_at(20);
+        (r.logs_done, r.logs_total, r.bytes_done, r.bytes_total, r.days_total) = (27, 32, 270, 320, 8);
+        r.phase_at(Phase::Decoding, 30);
+        e.full_put(&r).unwrap();
+        let counts = || {
+            let r = e.full_rebuild_status().unwrap().unwrap();
+            (r.logs_done, r.logs_total, r.bytes_done, r.bytes_total, r.days_done, r.days_total)
+        };
+        assert_eq!(counts(), (27, 32, 270, 320, 4, 8));
+
+        let job = Arc::new(JobState::for_full(2, &e, None));
+        lock(&e.inner.full).job = Some(job.clone());
+        assert_eq!(counts(), (27, 32, 270, 320, 4, 8), "its logs not counted yet");
+        job.add_total(6, 60);
+        assert_eq!(counts(), (27, 32, 270, 320, 4, 8), "counted half way");
+        job.counted(6, 60);
+        assert_eq!(counts(), (26, 32, 260, 320, 4, 8), "the log under way at the kill is decoded again");
+        // (as if the note of the logs decoded before had not been written)
+        e.full_put(&r).unwrap();
+        assert_eq!(counts(), (26, 32, 260, 320, 4, 8));
+        let at = e.full_rebuild_status().unwrap().unwrap();
+        assert_eq!((at.base_logs, at.base_bytes), (26, 260), "the speed is of the logs decoded from here on");
+        job.step(&e, Some(2), 10);
+        job.days_final.store(2, Ordering::SeqCst);
+        assert_eq!(counts(), (27, 32, 270, 320, 6, 8));
+        // what is noted of it, read with no job, is the same
+        e.full_edit(|_| {}).unwrap();
+        lock(&e.inner.full).job = None;
+        assert_eq!(counts(), (27, 32, 270, 320, 6, 8));
     }
 
     #[test]

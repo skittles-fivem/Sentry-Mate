@@ -318,17 +318,22 @@ export function lines(s, nowMs = Date.now(), carName = (id) => id) {
   const measuring = r && !idle && (s.phase === 'decoding' || s.phase === 'days') && !speed && !left ? 'Working out the speed' : '';
   // the days are known from the start of the decoding (the car's days, counted again exactly when their step starts),
   // and the data from the logs' sizes: both are shown as soon as a run is under way
-  const count = (x, f = (v) => n(v).toLocaleString('en-US')) => (showCounts && n(x.total) ? `${f(x.done)} of ${f(x.total)}` : '');
+  const num = (v) => n(v).toLocaleString('en-US');
+  const count = (x, f = num) => (showCounts && n(x.total) ? `${f(x.done)} of ${f(x.total)}` : '');
+  // (a car after another, its logs not counted yet: the totals are the cars' before it, so "20 of 20" would say all
+  // is done beside a bar at 0 %)
+  const uncounted = r && n(s.cars_done) > 0 && s.car_progress?.logs?.total === 0 && ['queued', 'copying', 'decoding'].includes(s.phase);
+  const logCount = (x, f = num) => (uncounted && count(x, f) ? `${f(x.done)} so far` : count(x, f));
   // (each day is counted as soon as every log of it is decoded, the decoding going in time order: the count climbs
   // while the logs are decoded, and the days step works out only those left)
   const daysText = count(days) || (r && s.phase !== 'switching' ? 'Counted as each day’s logs are decoded' : '');
-  const bytesLine = count(bytes, bytesText);
+  const bytesLine = logCount(bytes, bytesText);
   const when = st === 'idle' ? '' : idle ? '' : r ? agoText(s.last_progress_ms, nowMs) : endedText(s, nowMs);
   return [
     { key: 'state', label: 'State', text: state },
     // (a run that waits or is paused does no step: State says so, and the step is not named as if it ran)
     { key: 'phase', label: 'Step', text: r && !idle ? `${PHASES[s.phase] || s.phase || ''}${cars}${switchStepText(s) ? `: ${switchStepText(s)}` : ''}` : '' },
-    { key: 'logs', label: 'Logs decoded', text: count(logs) },
+    { key: 'logs', label: 'Logs decoded', text: logCount(logs) },
     { key: 'days', label: 'Days', text: daysText },
     { key: 'bytes', label: 'Data', text: bytesLine },
     { key: 'rate', label: 'Speed', text: [speed, left].filter(Boolean).join(' · ') || measuring },

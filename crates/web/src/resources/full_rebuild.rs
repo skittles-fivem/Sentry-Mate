@@ -352,6 +352,8 @@ pub fn percent(r: &FullRecord) -> Option<u64> {
     let of = |done: u64, total: u64| (total > 0).then(|| (100 * done.min(total)) / total);
     match (r.status, r.phase) {
         (FullStatus::Done, _) => Some(100),
+        // (a car after another, its logs not counted yet: nothing of it is done)
+        (FullStatus::Running, Phase::Decoding) if r.car_base_logs > 0 && r.logs_total <= r.car_base_logs => Some(0),
         (FullStatus::Running, Phase::Decoding) => of(r.logs_done, r.logs_total),
         (FullStatus::Running, Phase::Days) => of(r.days_done, r.days_total),
         (FullStatus::Running, Phase::Switching) => Some(100),
@@ -1002,6 +1004,22 @@ mod tests {
     /// The steps of a car under way, as the worker takes them: copied, decoding, half and all its logs decoded, its
     /// days, its days done, switching, switched (the run moves on to the next car).
     const STEPS: u8 = 8;
+
+    /// A car after another reads none done until its logs are counted, not the cars' before it all done.
+    #[test]
+    fn a_second_car_whose_logs_are_not_counted_yet_has_none_done() {
+        let asks = vec![(1, Vec::new()), (2, Vec::new())];
+        let mut r = FullRecord::begin(1, asks, false, Reason::Owner, None, None, "v".into(), 10);
+        r.phase_at(Phase::Decoding, 15);
+        assert_eq!(percent(&r), None, "the first car, before its first log");
+        (r.logs_done, r.logs_total) = (20, 20);
+        assert_eq!(percent(&r), Some(100));
+        r.next_car_at(20);
+        r.phase_at(Phase::Decoding, 30);
+        assert_eq!(percent(&r), Some(0));
+        r.logs_total = 40;
+        assert_eq!(percent(&r), Some(50));
+    }
 
     /// The car under way's step `k` at `t`, as the engine's worker makes it ([`FullRecord`]'s own steps, the job's
     /// counts as the record takes them in).
