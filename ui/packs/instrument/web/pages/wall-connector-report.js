@@ -309,5 +309,5 @@ export async function mount(ctx) {
   }
 
   paint();
-  ctx.events('rows', (ev) => { if ((ev.data?.kinds || []).includes('charges')) load(); });
+  ctx.events('rows', (ev) => { if ((ev.data?.kinds || []).includes('charges')) { ctx.movePeriod(); load(); } });
 }

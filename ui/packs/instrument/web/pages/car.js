@@ -14,7 +14,7 @@ import * as state from '../shared/state.js';
 import { tyreView, tyresTitle } from '../shared/tyres.js';
 import { h, svg, replace, redraw, cover, cssVar, quantity, steady } from '../shared/dom.js';
 import { format, parts as unitParts, getUnits, onUnitsChange, unitLabel, convert, rangeSeries, rangeFromWord } from '../shared/units.js';
-import { formatTime, formatDate, formatDateTime, zoneName, buckets } from '../shared/time.js';
+import { formatTime, formatDate, formatDateTime, zoneName, buckets, periodStepMs, dayKey } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, panelLink, metric, kv, csvButton, pill } from '../core/page.js';
@@ -192,8 +192,8 @@ const todayRead = (ctx) => {
   return ctx.api.page(`cars/${encodeURIComponent(ctx.car.id)}/timeline`, { from_ms: dayStart }, { limit: 30 });
 };
 // the period's figures, charts and strip: [statistics, series, activity, charges]
-function windowReads(ctx) {
-  const cid = ctx.car.id, p = ctx.period;
+function windowReads(ctx, p = ctx.period) {
+  const cid = ctx.car.id;
   const from = p.from_ms ?? (ctx.api.now() - 86400000), to = p.to_ms;
   const qs = { from_ms: from, to_ms: to };
   return Object.assign([
@@ -917,15 +917,17 @@ export async function mount(ctx) {
 
   /* ---------- the period: figures, charts, strip */
   const sync = `car-${cid}`;
-  async function paintWindow() {
-    const p = ctx.period;
+  // p: the period to show; quiet (the period moved on by itself): a read that failed leaves the charts on screen as they
+  // are, whole, until the next try, instead of a part that says it could not be loaded
+  async function paintWindow({ p = ctx.period, quiet = false } = {}) {
     const from = p.from_ms ?? (ctx.api.now() - 86400000), to = p.to_ms;
     const qs = { from_ms: from, to_ms: to };
-    const reads = windowReads(ctx);
+    const reads = windowReads(ctx, p);
     // a read that failed is said as that, never shown as "there is none"
     let chargesErr = null;
-    const [stats, series, act, charges] = await Promise.all([reads[0].catch(() => null), reads[1], reads[2], reads[3].catch((e) => { chargesErr = e; return { items: [] }; })]);
+    const [stats, series, act, charges] = await Promise.all([reads[0].catch((e) => { if (quiet) throw e; return null; }), reads[1], reads[2], reads[3].catch((e) => { if (quiet) throw e; chargesErr = e; return { items: [] }; })]);
     if (!ctx.alive()) return;
+    if (p !== ctx.period) ctx.movePeriod(p); // (its data is in: the top bar's days and the charts change together)
     // the range in the viewer's choice, sample by sample: ideal where the car gives it, else rated, so a period that
     // mixes the two (a Model 3/Y's CAN gives no ideal range; an API input may) has no gaps
     const rs = rangeSeries(series?.values);
@@ -959,7 +961,7 @@ export async function mount(ctx) {
     replace(slot,
       h('div', { class: 'window-head', cover: ['overview.control.refresh'] },
         h('h2', { class: 'section-title' }, 'The period'), periodBtn,
-        h('span', { class: 'faint' }, 'Updates by itself when a drive, charge or parked spell starts or ends.')),
+        h('span', { class: 'faint' }, ctx.periodNow() ? 'Moves on by itself while this page is open, and updates when a drive, charge or parked spell starts or ends.' : 'Updates by itself when a drive, charge or parked spell starts or ends.')),
       panel({ title: 'Summary', icon: 'stats' }, summary),
       panel({ title: 'Battery', icon: 'battery', cover: ['overview.chart.charge_level', 'overview.control.shared_crosshair', 'overview.chart.legend_toggle'],
         side: h('span', { class: 'row' }, srcMark(series, { short: true }), csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'battery', p.preset), series.t_ms.map((t, i) => ({ t, soc: series.values.soc_pct?.[i], range: rs.km[i], rangeFrom: rangeFromWord(rs.from[i]), volts: series.values.pack_v?.[i], voltsLo: bucketEnd(series, 'pack_v', 'min', i), voltsHi: bucketEnd(series, 'pack_v', 'max', i), amps: series.values.pack_a?.[i], ampsLo: bucketEnd(series, 'pack_a', 'min', i), ampsHi: bucketEnd(series, 'pack_a', 'max', i), state: series.state?.[i] })), [timeColumn('Time', 't', tz), column('Battery', 'soc', 'percent'), column(rs.label, 'range', 'range'), ...(wantIdeal ? [column('Range from', 'rangeFrom')] : []), column('Battery voltage (mean)', 'volts', 'voltage'), column('Battery voltage lowest', 'voltsLo', 'voltage'), column('Battery voltage highest', 'voltsHi', 'voltage'), column('Battery current into the pack (mean)', 'amps', 'current'), column('Battery current lowest', 'ampsLo', 'current'), column('Battery current highest', 'ampsHi', 'current'), column('State', 'state')]) }),
@@ -985,15 +987,19 @@ export async function mount(ctx) {
 
   // a legend whose entries show and hide their series, with the value at the cursor: textsAt(i) gives the
   // values at point i, and each value sits in a box as wide as the widest of them, so the chips keep their size
+  // (a line hidden stays hidden when the charts are drawn again: lineOff, by the entry's key)
+  const lineOff = new Set();
+  const lineOn = (key) => !lineOff.has(key);
   function legendChips(host, entries, plots, count, textsAt) {
     const all = Array.from({ length: count }, (_, i) => textsAt(i));
     const chips = entries.map((e, i) => {
-      const b = h('button', { class: 'legend-chip', type: 'button', 'aria-pressed': 'true', dataset: { series: e.key }, title: 'Show or hide this line' },
+      const b = h('button', { class: 'legend-chip', type: 'button', 'aria-pressed': String(lineOn(e.key)), dataset: { series: e.key }, title: 'Show or hide this line' },
         h('i', { class: 'legend-swatch', vars: { '--c': `var(${e.color})` } }), h('span', null, e.label),
         steady(h('b', { class: 'legend-val' }, e.idle || ''), [e.idle, '—', ...all.map((t) => t[i])]));
       b.addEventListener('click', () => {
         const on = b.getAttribute('aria-pressed') !== 'true';
         b.setAttribute('aria-pressed', String(on));
+        if (on) lineOff.delete(e.key); else lineOff.add(e.key);
         const u = plots[e.plot]?.u;
         if (u) u.setSeries(e.index, { show: on });
       });
@@ -1088,8 +1094,8 @@ export async function mount(ctx) {
       scales: { x: { time: true, min: from / 1000, max: to / 1000 }, pct: { range: [0, 100] }, dist: { auto: true, range: (u, a, b) => [0, Math.max(10, (b || 0) * 1.1)] } },
       axes: [timeAxis(tz, { show: !pack, spanMs: to - from }), unitAxis('pct', '%', { size: 52 }), unitAxis('dist', unitLabel('range'), { size: 66, side: 1 })],
       series: [{},
-        { label: 'Battery', scale: 'pct', stroke: cssVar('--c-soc'), width: rpx(2), fill: areaFill(cssVar('--c-soc'), 0.2, 0.01), points: { show: false } },
-        { label: 'Range', scale: 'dist', stroke: colors().live, width: rpx(1.5), points: { show: false } }],
+        { label: 'Battery', show: lineOn('soc'), scale: 'pct', stroke: cssVar('--c-soc'), width: rpx(2), fill: areaFill(cssVar('--c-soc'), 0.2, 0.01), points: { show: false } },
+        { label: 'Range', show: lineOn('range'), scale: 'dist', stroke: colors().live, width: rpx(1.5), points: { show: false } }],
     }), [xs, soc, range], ctx, null, 'Battery level and range over the period');
     if (!pack) return;
     // each bucket's lowest to highest, shaded behind its line (hidden with it), centred on the line's point
@@ -1117,8 +1123,8 @@ export async function mount(ctx) {
       scales: { x: { time: true, min: from / 1000, max: to / 1000 }, v: { range: () => roomy(v0, v1) }, a: { range: () => [Math.min(-5, (a0 ?? 0) * 1.12), Math.max(5, (a1 ?? 0) * 1.12)] } },
       axes: [timeAxis(tz, { spanMs: to - from }), unitAxis('v', unitLabel('voltage'), { size: 52 }), unitAxis('a', unitLabel('current'), { size: 66, side: 1 })],
       series: [{},
-        { label: 'Battery voltage', scale: 'v', stroke: cssVar('--c-power'), width: rpx(1.5), points: { show: false } },
-        { label: 'Battery current', scale: 'a', stroke: cssVar('--c-charge'), width: rpx(1.5), points: { show: false } }],
+        { label: 'Battery voltage', show: lineOn('pack_v'), scale: 'v', stroke: cssVar('--c-power'), width: rpx(1.5), points: { show: false } },
+        { label: 'Battery current', show: lineOn('pack_a'), scale: 'a', stroke: cssVar('--c-charge'), width: rpx(1.5), points: { show: false } }],
     }), [xs, volts, amps], ctx, null, 'Battery voltage and current over the period, the current positive into the pack');
   }
 
@@ -1184,17 +1190,17 @@ export async function mount(ctx) {
       scales: { x: { time: true, min: from / 1000, max: to / 1000 }, kw: { range: (u, a, b) => [0, Math.max(5, (b || 0) * 1.12)] }, kwh: { range: (u, a, b) => [0, Math.max(1, (b || 0) * 1.12)] } },
       axes: [timeAxis(tz, { show: false, spanMs: to - from }), unitAxis('kw', unitLabel('power'), { size: 58 }), unitAxis('kwh', unitLabel('energy'), { size: 70, digits: 1, side: 1 })],
       series: [{},
-        { label: 'Power', scale: 'kw', stroke: css('--c-charge'), width: rpx(2), fill: areaFill(css('--c-charge'), 0.22, 0.01), points: { show: false } },
-        { label: 'Heating', scale: 'kw', stroke: css('--danger'), width: rpx(1.5), points: { show: false } },
-        { label: 'Energy', scale: 'kwh', stroke: css('--c-soc'), width: rpx(1.5), dash: [rpx(4), rpx(3)], points: { show: false } }],
+        { label: 'Power', show: lineOn('power'), scale: 'kw', stroke: css('--c-charge'), width: rpx(2), fill: areaFill(css('--c-charge'), 0.22, 0.01), points: { show: false } },
+        { label: 'Heating', show: lineOn('heater'), scale: 'kw', stroke: css('--danger'), width: rpx(1.5), points: { show: false } },
+        { label: 'Energy', show: lineOn('energy'), scale: 'kwh', stroke: css('--c-soc'), width: rpx(1.5), dash: [rpx(4), rpx(3)], points: { show: false } }],
     }), [xs, empty(P), empty(HT), empty(E)], ctx, null, 'Charging power, heating power and energy added during the charge');
     plots.sup = mountPlot(supEl, (width, height) => ({
       ...base(width, height, true),
       scales: { x: { time: true, min: from / 1000, max: to / 1000 }, v: { auto: true }, a: { range: (u, a, b) => [0, Math.max(5, (b || 0) * 1.15)] } },
       axes: [timeAxis(tz, { spanMs: to - from }), unitAxis('v', unitLabel('voltage'), { size: 58 }), unitAxis('a', unitLabel('current'), { size: 70, side: 1 })],
       series: [{},
-        { label: 'Volts', scale: 'v', stroke: css('--c-power'), width: rpx(1.5), points: { show: false } },
-        { label: 'Amps', scale: 'a', stroke: css('--live'), width: rpx(1.5), points: { show: false } }],
+        { label: 'Volts', show: lineOn('volts'), scale: 'v', stroke: css('--c-power'), width: rpx(1.5), points: { show: false } },
+        { label: 'Amps', show: lineOn('amps'), scale: 'a', stroke: css('--live'), width: rpx(1.5), points: { show: false } }],
     }), [xs, empty(V), empty(A)], ctx, null, 'Supercharger volts and amps during the charge');
   }
 
@@ -1321,11 +1327,43 @@ export async function mount(ctx) {
       .then((v) => { if (v && ctx.alive() && wallOn) takeWall(wallOld(v.wall_connector, ctx.api.now()) ? null : v.wall_connector); })
       .catch(() => {}).finally(() => { wallBusy = false; });
   });
+  // one drawing of the period at a time (each is built off screen and swapped in whole): asked for meanwhile, it is
+  // drawn once more after, with the period as it is by then
+  let drawing = null, drawAgain = false, drawnTry = performance.now();
+  const drawWindow = (quiet = false) => {
+    if (drawing) { if (!quiet) drawAgain = true; return; }
+    drawnTry = performance.now();
+    drawing = paintWindow({ p: ctx.periodNow() || ctx.period, quiet }).catch(() => {}).finally(() => {
+      drawing = null;
+      if (drawAgain && ctx.alive()) { drawAgain = false; drawWindow(); }
+    });
+  };
+  // a period that ends now moves on while the page is open, also when nothing starts or ends (a long charge, a car
+  // parked all day): about one point of its charts at a time (periodStepMs), at once when the page is looked at again
+  // after longer. It waits while the charts are being read: the pointer on them moved in the last 30 s, text of them is
+  // selected, or the period picker is open. A try that failed is made again a minute later.
+  let readAt = -Infinity, todayOf = dayKey(ctx.api.now(), tz);
+  for (const t of ['pointermove', 'pointerdown', 'keydown']) ctx.on(windowSlot, t, () => { readAt = performance.now(); }, { passive: true });
+  const reading = () => {
+    if (performance.now() - readAt < 30_000 || document.querySelector('.period-pop:popover-open')) return true;
+    const s = globalThis.getSelection?.();
+    return !!s && !s.isCollapsed && windowSlot.contains(s.anchorNode);
+  };
+  const moveOn = () => {
+    if (document.hidden) return;
+    const today = dayKey(ctx.api.now(), tz);
+    if (today !== todayOf) { todayOf = today; paintToday(); }
+    const p = ctx.periodNow();
+    if (!p || drawing || p.to_ms - ctx.period.to_ms < periodStepMs(p) || performance.now() - drawnTry < 60_000 || reading()) return;
+    drawWindow(true);
+  };
+  ctx.every(5000, moveOn);
+  ctx.on(document, 'visibilitychange', moveOn);
   let rowsT = 0;
   ctx.events('rows', (ev) => {
     if (ev.data?.car !== cid) return;
     if (rowsT) return;   // (words that keep coming, as in a rebuild, never put it off)
-    rowsT = setTimeout(() => afterScroll(() => { rowsT = 0; if (ctx.alive()) { paintWindow().catch(() => {}); paintToday(); } }), 1500);
+    rowsT = setTimeout(() => afterScroll(() => { rowsT = 0; if (ctx.alive()) { drawWindow(); paintToday(); } }), 1500);
   });
   ctx.onCleanup(() => { clearTimeout(pend); clearTimeout(rowsT); });
   // the live stream's pill counts its age each second, and turns amber by itself when frames stop (the server's
@@ -1354,5 +1392,5 @@ export async function mount(ctx) {
       ctx.api.get(`cars/${encodeURIComponent(cid)}/now`, null, { fresh: true }).then((v) => { if (v && ctx.alive() && liveOverdue(now.live, ctx.api.now())) takeNow(() => merge(now, JSON.parse(JSON.stringify(v)))); }).catch(() => {});
     }
   });
-  ctx.onCleanup(onUnitsChange(() => { paintGauge(); paintPlace(); paintLive(); paintWindow().catch(() => {}); }));
+  ctx.onCleanup(onUnitsChange(() => { paintGauge(); paintPlace(); paintLive(); drawWindow(); }));
 }

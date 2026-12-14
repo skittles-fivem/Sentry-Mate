@@ -63,8 +63,9 @@ export async function mount(ctx) {
   const root = h('div', { class: 'lb-page' });
 
   /* ---------- head: the car, the period and the exports */
+  const pdfHref = () => ctx.api.url(path, { ...ctx.params, format: 'pdf' });
   const pdfLink = h('a', {
-    class: 'btn', href: ctx.api.url(path, { ...ctx.params, format: 'pdf' }), download: `logbook-${cid}.pdf`,
+    class: 'btn', href: pdfHref(), download: `logbook-${cid}.pdf`,
     title: 'A plain landscape table for a tax office: times in the car’s zone, the warnings about missing distance and the totals per purpose.',
   }, icon('download', 'ico--sm'), 'Download PDF');
   const head = cover(pageHead({
@@ -304,9 +305,12 @@ export async function mount(ctx) {
     paintContinuity();
     paintRules();
   }
-  exportCsv.href = ctx.api.csvUrl(path, ctx.params);
+  const exportLinks = () => { exportCsv.href = ctx.api.csvUrl(path, ctx.params); pdfLink.href = exportPdf.href = pdfHref(); };
+  exportLinks();
   async function loadLogbook(again = false) {
-    await (again ? table.refresh() : table.ready);
+    // (a page left open: a period that ends now is the one of this moment, for the list and the downloads)
+    if (again && ctx.movePeriod()) exportLinks();
+    await (again ? table.refresh(ctx.params) : table.ready);
     paintSummary();
   }
   async function loadRules() {

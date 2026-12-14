@@ -539,6 +539,24 @@ export function resolvePeriod(period, { now, tz, first_ms = null, fallback = '30
   return r;
 }
 
+/**
+ * Whether a period chosen so ({ preset } or { from, to }, null: the page's default) ends at "now", so that on a page
+ * left open it has to move on: every preset, and a custom one with no end. One between two fixed times does not.
+ */
+export function periodMoves(period) {
+  const p = normalizePeriod(period);
+  return !p || !!(p.preset && p.preset !== 'custom') || p.to == null;
+}
+
+/**
+ * How often a chart of a resolved period that ends now is drawn again on a page left open: about one of its 720
+ * points later (2 min for 24 hours), never more often than once a minute nor less often than every 15 min.
+ */
+export function periodStepMs(r) {
+  const span = isMs(r?.from_ms) && isMs(r?.to_ms) ? r.to_ms - r.from_ms : DAY;
+  return Math.min(15 * 60000, Math.max(60000, Math.round(span / 720)));
+}
+
 /** The API query for a resolved period: { from_ms, to_ms }, leaving out a missing lower limit. */
 export function periodParams(r) {
   const out = {};

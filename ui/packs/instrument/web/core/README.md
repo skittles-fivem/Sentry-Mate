@@ -96,6 +96,7 @@ answers can come first the same way.
 | `car`, `carId` | The car (`GET /cars/{car}`: list item plus `config`, `time_zone`) on car pages, else `null`. An unknown or hidden car never reaches the page: the router shows "not found". |
 | `tz` | The time zone for days: the car's, else the last car's, else the browser's. |
 | `period`, `params` | The period resolved in `tz`: `{ preset, from_ms, to_ms, label }` (the address's, else this tab's, else the page's default), and `{ from_ms, to_ms }` for the API. `null` on pages without a period. |
+| `periodNow()`, `movePeriod(p)` | A period that ends now ("Last 24 hours") is worked out when the page is built: on a page left open, call `movePeriod()` before reading its lists again (it updates `period`, `params` and the top bar), so read `ctx.params` at each load, never a copy. `periodNow()` only works it out (`null`: it ends at a fixed time). The router builds a page again by itself once it is open into another day. |
 | `api` | A scoped API client (`shared/api.js` `scope()`): `get, page, list, pager, post, put, patch, del, events, csvUrl, url, now`. Everything it started is cancelled when the page is left. |
 | `me`, `prefs`, `admin` | The account (`/me`), the preferences, and whether it is an admin. |
 | `alive()` | False once the page was left. Check it after every `await`. |

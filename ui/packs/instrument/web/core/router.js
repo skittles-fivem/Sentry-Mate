@@ -24,7 +24,8 @@ import * as state from '../shared/state.js';
 import { loadPage, reloadPage, isPageFailed, firstPageDrawn } from '../shared/build.js';
 import { scrolling, afterScroll, SCROLL_REST_MS } from './stage.js';
 import { h, replace, holdScroll, dropHold, builtWith, ready as markReady, failed as markFailed, unready, setTitle as docTitle, on } from '../shared/dom.js';
-import { resolvePeriod, periodParams, shownZone } from '../shared/time.js';
+import { resolvePeriod, periodParams, periodMoves, shownZone, dayKey } from '../shared/time.js';
+import { setPeriodShown } from './period.js';
 import { pageInfo } from './pages.js';
 import * as frame from './frame.js';
 import * as session from './session.js';
@@ -105,6 +106,20 @@ function periodOf(s, info, tz, { warming = false } = {}) {
   const period = resolvePeriod(s.period ?? { preset: info.period }, { now: api.now(), tz, fallback: info.period });
   if (warming) warmedPeriod = { key, at: Date.now(), period };
   return period;
+}
+
+// A page whose period ends now ("Last 30 days") and that stays open into another day is built again for the new days,
+// once nobody is using it: no key, pointer or scroll for DAY_REST_MS, no dialog or menu open, nothing half typed.
+const DAY_LOOK_MS = 15000;
+const DAY_REST_MS = 60000;
+let usedAt = -Infinity;
+for (const t of ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchmove']) globalThis.addEventListener?.(t, () => { usedAt = performance.now(); }, { passive: true, capture: true });
+function inUse() {
+  if (performance.now() - usedAt < DAY_REST_MS || scrolling()) return true;
+  if (document.querySelector('dialog[open], [popover]:popover-open')) return true;
+  const a = document.activeElement;
+  if (a?.matches?.('input, textarea, select, [contenteditable]') && frame.view().contains(a)) return true;
+  return [...frame.view().querySelectorAll('textarea')].some((x) => x.value !== x.defaultValue);
 }
 
 /** Start following the address. Call once, after the frame exists. */
@@ -539,6 +554,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
   }
 
   let shownOnce = false, refreshAsked = false, refreshWaits = false;
+  const moves = !!info.period && periodMoves(s.period);
   const ctx = {
     id, info, view, state: s, query: s.query, car, carId: s.car, tz, period,
     params: period ? periodParams(period) : {},
@@ -585,6 +601,17 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
       console.warn(err);
       showError(err, opts.retry === undefined ? undefined : opts.retry);
     },
+    // The page's period as it is now: "Last 24 hours" is worked out when the page is built, and a page left open has
+    // to move it on before it reads its data again. Null when it ends at a fixed time (or the page has none).
+    periodNow: () => (moves ? resolvePeriod(s.period ?? { preset: info.period }, { now: api.now(), tz, fallback: info.period }) : null),
+    // takes it as the page's period (ctx.period, ctx.params) and shows its days in the top bar
+    movePeriod(p = ctx.periodNow()) {
+      if (!p || !alive()) return false;
+      ctx.period = p;
+      ctx.params = periodParams(p);
+      setPeriodShown(p, tz);
+      return true;
+    },
     setTitle(...parts) { docTitle(...parts, car?.name); },
     setCrumbs(list) { frame.setCrumbs(list); },
     link: (page, params) => state.linkTo(page, params),
@@ -616,6 +643,16 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
   };
   rec.ctx = ctx;
   if (rec.changed) ctx.refresh();
+  // the days of a page left open overnight (the Overview moves its own period; a drive's or charge's page only
+  // carries one)
+  if (moves && !info.movesPeriod && !info.parent) {
+    const look = () => {
+      if (!shownOnce || document.hidden || !api.network().ok || dayKey(api.now(), tz) === dayKey(ctx.period.to_ms, tz) || inUse()) return;
+      ctx.refresh();
+    };
+    ctx.every(DAY_LOOK_MS, look);
+    ctx.on(document, 'visibilitychange', look);
+  }
 
   docTitle(typeof mod.title === 'function' ? mod.title(ctx) : info.title, car?.name);
   // (a live refresh keeps the trail on screen: the page sets its own again, so it never flips to the usual one)

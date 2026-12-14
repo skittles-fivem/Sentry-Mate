@@ -717,7 +717,7 @@ export async function mount(ctx) {
     const d = ev?.data || {};
     if (!(d.kinds || []).includes('updates')) return;
     if (Date.now() < echoUntil) { echoUntil = 0; return; } // the echo of a version just saved here
-    if (d.car === cid) { table.reload(null, { quiet: true }); loadFirmware(); fhTable.reload(null, { quiet: true }); }
+    if (d.car === cid) { ctx.movePeriod(); table.reload(ctx.params, { quiet: true }); loadFirmware(); fhTable.reload(null, { quiet: true }); }
     fleetTable.reload(null, { quiet: true });
   });
 

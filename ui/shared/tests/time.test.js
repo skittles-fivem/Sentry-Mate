@@ -351,3 +351,13 @@ test('a custom period that starts after now is empty, not backwards', () => {
   assert.equal(r.from_ms, from);
   assert.equal(r.to_ms, from);
 });
+
+test('a period that ends now moves on, and how often its charts are drawn again', () => {
+  for (const p of [null, '24h', { preset: '30d' }, { preset: 'all' }, { from: NOW - 1000 }, { from: NOW - 1000, to: null }]) assert.equal(T.periodMoves(p), true, JSON.stringify(p));
+  assert.equal(T.periodMoves({ from: NOW - 2000, to: NOW - 1000 }), false);
+  const step = (ms) => T.periodStepMs({ from_ms: NOW - ms, to_ms: NOW });
+  assert.equal(step(3600000), 60000);
+  assert.equal(step(86400000), 120000);
+  assert.equal(step(365 * 86400000), 900000);
+  assert.equal(T.periodStepMs({ from_ms: null, to_ms: NOW }), 120000);
+});

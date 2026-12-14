@@ -11,6 +11,7 @@
 //   purpose   the line under the page title (from the page plan)
 //   words     extra words the finder matches ('drain', 'cost')
 //   car       'required' (the route has {car}), 'optional' (works with or without), or null
+//   movesPeriod  true: the page moves a period that ends now on by itself while it is open (the Overview)
 //   period    the default period preset when the URL and the tab have none; null: the page has no period
 //   needs     'control' or 'schedules': in the menu only while the account has a control role on the selected car, or may
 //             see its schedules (core/control-access.js)
@@ -32,7 +33,7 @@ export const PAGES = Object.freeze([
     purpose: 'See every car at once, find the one that needs attention, and open it.',
     words: 'all cars home list attention state stale order pin',
     sections: ['Car list', 'Attention', 'Fleet totals', 'Empty state', 'Car order'] },
-  { id: 'car', title: 'Car overview', nav: 'Overview', group: 'cars', icon: 'gauge', car: 'required', period: '24h',
+  { id: 'car', title: 'Car overview', nav: 'Overview', group: 'cars', icon: 'gauge', car: 'required', period: '24h', movesPeriod: true,
     desc: 'What the car is doing now, and the last day.',
     purpose: 'What the car is doing now, why it is awake, and the last day at a glance.',
     words: 'now live battery range map tyres tires doors sentry awake charging status',

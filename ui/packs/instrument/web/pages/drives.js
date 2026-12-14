@@ -333,8 +333,9 @@ export async function mount(ctx) {
   }
 
   /* ---------- drives with missing data */
+  const missingParams = () => ({ ...ctx.params, flags: 'gap,in_progress' });
   const incomplete = dataTable(ctx, {
-    title: 'Drives with missing data', icon: 'warn', path, params: { ...ctx.params, flags: 'gap,in_progress' }, limit: 20, csvName: 'drives-missing-data', cls: 'missing-table',
+    title: 'Drives with missing data', icon: 'warn', path, params: missingParams(), limit: 20, csvName: 'drives-missing-data', cls: 'missing-table',
     note: 'Drives that overlap a gap in the logs, or are still under way. Late logs fill them in by themselves; an admin can also rebuild the period from the stored logs. Nothing needs repairing by hand.',
     noteCover: 'drives.incomplete.note',
     cover: ['drives.incomplete.table', 'drives.incomplete.id', 'drives.incomplete.start', 'drives.incomplete.end', 'drives.incomplete.distance', 'drives.incomplete.duration'],
@@ -461,7 +462,7 @@ export async function mount(ctx) {
   let rowsTimer = 0;
   const reloadSoon = () => {
     if (rowsTimer) return;
-    rowsTimer = setTimeout(() => { rowsTimer = 0; if (!ctx.alive()) return; table.reload(apiParams()); incomplete.reload(); loadPatterns(); }, 2000);
+    rowsTimer = setTimeout(() => { rowsTimer = 0; if (!ctx.alive()) return; ctx.movePeriod(); table.reload(apiParams()); incomplete.reload(missingParams()); loadPatterns(); }, 2000);
   };
   ctx.events('rows', (ev) => {
     if (ev.data?.car && ev.data.car !== cid) return;

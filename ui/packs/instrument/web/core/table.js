@@ -338,7 +338,7 @@ export function dataTable(ctx, opts) {
     // nothing below it moves and a page scrolled down the list is not cut back to the first page
     const n = freshQuiet ? Math.min(500, Math.max(limit, loaded.length)) : limit;
     pager = ctx.api.pager(opts.path, { ...params, ...sortParams() }, { limit: n });
-    if (!freshQuiet) setCsv();
+    if (!freshQuiet || csv === true) setCsv(); // (its link names the filters, which a period that moved on changes)
     await more(my);
   }
 
@@ -590,8 +590,8 @@ export function windowTable(ctx, opts) {
       for (const [k, v] of Object.entries(patch)) { if (v == null || v === '') delete params[k]; else params[k] = v; }
       return restart();
     },
-    /** The rows in view again (a live change), with nothing moving until they are in. */
-    refresh() { paintCsv(); return list.refresh().then((pg) => { if (pg) { total = pg.total; paintCount(); } return pg; }); },
+    /** The rows in view again (a live change), with nothing moving until they are in (p: filters to change first, as a period that moved on). */
+    refresh(p) { if (p) params = { ...params, ...p }; paintCsv(); return list.refresh().then((pg) => { if (pg) { total = pg.total; paintCount(); } return pg; }); },
     total: () => total ?? 0,
     params: () => query(),
   };
