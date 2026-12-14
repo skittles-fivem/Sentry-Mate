@@ -42,6 +42,13 @@ const off = (v) => Math.abs(v - Math.round(v)) > 0.01;
 
 function depth(e) { let d = 0; for (let x = e; x; x = x.parentElement) d++; return d; }
 
+// Where the page ends at the right. Nothing a run rounds may end after it: at a display scale or a zoom like 110% the
+// window is no whole number of device pixels wide, so a box as wide as the page that grows to the next one is wider than
+// the window, and the window gets a scrollbar at the bottom.
+const pageEnd = () => document.body.getBoundingClientRect().right;
+// a box of `b` that ends within the page now, and after it when its right edge moves by `by`
+const past = (b, by, end) => b.right <= end + 0.01 && b.right + by > end + 0.01;
+
 // On a phone (<html data-phone>) column widths, and the widths of boxes whose edges do not show, are left as the CSS
 // gives them: the snap runs again on live updates and after late parts, and a column or a box half a pixel narrower or
 // wider wraps a line of text differently (or pushes what shares its line onto the next), so a block grew or shrank by
@@ -49,9 +56,14 @@ function depth(e) { let d = 0; for (let x = e; x; x = x.parentElement) d++; retu
 // does not show; borders still land on whole device pixels (nudge() moves them, without a change of layout).
 const phone = () => document.documentElement.hasAttribute('data-phone');
 
+// Widths are left as the CSS gives them too where rounding them changed more than a fraction of a pixel (snapAll): a box
+// that grew over the width of a container query, so what is in it is laid out another way than it was measured.
+let keepWidths = false;
+const FLIP_PX = 8;
+
 // grid: whole px columns with the same total width
 function gridPlan(g) {
-  if (phone()) return null;
+  if (phone() || keepWidths) return null;
   const v = getComputedStyle(g).gridTemplateColumns;
   if (!v || v === 'none' || /[^\d.\spx-]/.test(v)) return null; // subgrid, names or anything not plain px
   const tracks = v.trim().split(/\s+/).map(parseFloat);
@@ -64,6 +76,9 @@ function gridPlan(g) {
   const order = tracks.map((w, i) => i).sort((a, b) => tracks[b] - tracks[a] || a - b);
   for (let k = 0; over > 0 && k < order.length * 2; k++) { out[order[k % order.length]] -= 1; over -= 1; }
   if (over < 0) out[order[0]] -= over;
+  // (rounded up, the columns of a grid as wide as the page would end after it: the widest keeps the fraction)
+  const exact = tracks.reduce((a, b) => a + b, 0);
+  if (total > exact && past(g.getBoundingClientRect(), total - exact, pageEnd())) out[order[0]] -= total - exact;
   return () => put(g, 'grid-template-columns', out.map((w) => `${w}px`).join(' '));
 }
 
@@ -85,9 +100,11 @@ function tablePlan(t) {
   ws.forEach((w, i) => { if (w > ws[grow]) grow = i; });
   // to the nearest px (a column with no room to spare loses half a pixel at most); in a table wider than its box,
   // up, so no column gets narrower than what is in it
-  const px = ws.map((w) => (scrolls ? Math.ceil(w - 0.01) : Math.round(w)));
-  const total = scrolls ? px.reduce((a, b) => a + b, 0) : Math.round(tw);
-  if (!scrolls) px[grow] = total - px.reduce((a, b, i) => (i === grow ? a : a + b), 0);
+  // (keepWidths: just as wide as they are, but fixed: a long list has only the rows in view, and its columns would
+  // move as other rows come into it)
+  const px = keepWidths ? ws.slice() : ws.map((w) => (scrolls ? Math.ceil(w - 0.01) : Math.round(w)));
+  const total = keepWidths ? tw : scrolls ? px.reduce((a, b) => a + b, 0) : Math.round(tw);
+  if (!scrolls && !keepWidths) px[grow] = total - px.reduce((a, b, i) => (i === grow ? a : a + b), 0);
   const sets = cells.map((c, i) => {
     const cs = getComputedStyle(c);
     // a content-box cell's width leaves out its padding and borders
@@ -237,6 +254,7 @@ function boxPass(boxes) {
   const up = (v) => Math.ceil(v * r - 0.02) / r;
   const offd = (v) => Math.abs(v * r - Math.round(v * r)) > 0.02;
   const narrow = phone();
+  const end = pageEnd();
   const sets = [];
   // read everything first (a computed style read after a write would lay the page out again each time)
   for (const e of boxes) {
@@ -251,7 +269,7 @@ function boxPass(boxes) {
     // (what follows it still lands on whole pixels: nudge() moves it there without a change of layout); and on any
     // screen an item of a flex row that wraps keeps its width: the items (and a spacer) stretched to fill a line, each
     // held at its width rounded up, no longer fit on it, and the last one went to a line of its own
-    if (w && ((narrow && !edged(cs)) || wraps(e))) w = 0;
+    if (w && (keepWidths || (narrow && !edged(cs)) || wraps(e) || past(b, w - b.width, end))) w = 0;
     if (!w && !h) continue;
     // min-width and min-height size the border box only for border-box boxes
     const side = (ks) => (cs.boxSizing === 'content-box' ? ks.reduce((x, k) => x + (parseFloat(cs[k]) || 0), 0) : 0);
@@ -275,6 +293,7 @@ const STRUCT = /^(table|thead|tbody|tfoot|tr|td|th|col|colgroup|caption|html|bod
 function nudge(list) {
   const r = devicePixelRatio || 1;
   const frac = (v) => Math.round(v * r) / r - v;
+  const end = pageEnd();
   const levels = new Map();
   for (const e of list) {
     if (STRUCT.test(e.localName) || e instanceof SVGElement) continue;
@@ -292,7 +311,9 @@ function nudge(list) {
       if (s.transform !== 'none' && !/^matrix\(1, 0, 0, 1,/.test(s.transform)) continue; // turned or scaled
       const b = e.getBoundingClientRect();
       if (!b.width || !b.height || !lineish(e, s, b)) continue;
-      const dx = frac(b.left), dy = frac(b.top);
+      const dy = frac(b.top);
+      let dx = frac(b.left);
+      if (past(b, dx, end)) dx = 0;
       // an inline box (a word with a border) cannot take a width: its right padding takes what the width misses
       const dw = inline && e.getClientRects().length === 1 ? Math.ceil((b.right + dx) * r - 0.02) / r - (b.right + dx) : 0;
       if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01 || dw > 0.01) sets.push([e, inline, dx, dy, dw > 0.01 ? (parseFloat(s.paddingRight) || 0) + dw : null]);
@@ -361,7 +382,10 @@ function run(lists) {
   }
   // every other box whose width or height ends between two device pixels grows to the next one, so what follows
   // it starts on a whole pixel (before the tables: a box that grows can change a table's width)
+  // (one that got much wider or narrower by it is laid out another way now: the run says so, and is done without widths)
+  const was = keepWidths ? null : boxes.map((e) => e.getBoundingClientRect().width);
   for (let i = 0; i < 3; i++) if (!boxPass(boxes)) break;
+  if (was && boxes.some((e, i) => Math.abs(e.getBoundingClientRect().width - was[i]) > FLIP_PX)) return false;
   const plans = tables.filter((t) => t.offsetParent !== null).map(tablePlan).filter(Boolean);
   for (const run of plans) run();
   const rows = [];
@@ -376,6 +400,7 @@ function run(lists) {
   // the sizes this run left, so a resize the run itself caused does not start another run
   for (const e of [...grids, ...tables]) left.set(e, sizeKey(e.getBoundingClientRect()));
   for (const e of boxes) sizeAt.set(e, sizeKey(e.getBoundingClientRect()));
+  return true;
 }
 
 // a row whose cells are an odd height inside centres their one-line content on a half pixel: it grows by one;
@@ -409,10 +434,18 @@ const lists = () => ({ grids: [], tables: [], boxes: [], lined: [] });
 
 export function snapAll() {
   holdScroll(document.body);
+  const page = document.documentElement, wide = () => page.scrollWidth > page.clientWidth;
   restore();
+  keepWidths = false;
+  const before = wide();
   const l = lists();
   collect(document.body, l);
-  run(l);
+  if (run(l) && (before || !wide())) return;
+  restore();
+  keepWidths = true;
+  const again = lists();
+  collect(document.body, again);
+  run(again);
 }
 
 // Only the parts of the page in roots, after their content changed: the rest of the page is laid out as before
@@ -423,7 +456,7 @@ function snapIn(roots, level = 0) {
   restore(roots);
   const l = lists();
   for (const r of roots) collect(r, l);
-  run(l);
+  if (!run(l)) { snapAll(); return; }
   settled(roots, was, level);
 }
 

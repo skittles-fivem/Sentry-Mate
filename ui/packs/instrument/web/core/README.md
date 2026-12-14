@@ -407,6 +407,10 @@ Pages are checked with `node ui/tools/check.js --pixel` (see `ui/tools/README.md
     centred up and down by a whole px when its content is a pixel or so off the centre the other cells share;
   - last, moves a box with a border or a 1 px line that still starts between two device pixels by less than
     half a pixel (`translate`, or `position: relative` for an inline box) onto whole ones.
+  Nothing it rounds ends after the page's right edge: at a display scale or a zoom like 110 % the window is no
+  whole number of device pixels wide, and the window would get a scrollbar at the bottom. Where rounding a width
+  lays something out another way (a container query's width was reached) or makes the page wider than the window,
+  the run is done again with every width left as the CSS gives it.
   It first takes back everything the last run set, so the CSS always decides the layout and the snap only
   rounds it. It runs again when the page adds or takes away elements, when text in a table changes, when a
   snapped grid or table changes size (not when the run itself changed it) and when the fonts have loaded. A

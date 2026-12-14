@@ -125,7 +125,7 @@ export async function mount(ctx) {
       loadAccounts(),
       loadSessions(),
       admin ? ctx.api.list('trips', { limit: 500 }).all({ max: 5000 }).then((t) => { S.trips = t; }).catch(() => {}) : null,
-      ctx.api.get('about', null, { maxAgeMs: 600000 }).then((a) => { S.about = a; }).catch(() => {}),
+      ctx.api.get('about').then((a) => { S.about = a; }).catch(() => {}),
       ctx.api.get('release').then((r) => { S.release = r; }).catch(() => {}),
       ctx.api.get('me/two-step').then((t) => { S.twoStep = t; }).catch(() => {}),
       admin ? ctx.api.get('two-step-policy').then((p) => { S.policy = p; }).catch(() => {}) : null,
@@ -1131,6 +1131,8 @@ export async function mount(ctx) {
     updChecking = true; paintUpdates();
     try {
       S.release = await ctx.api.post('release/check', {});
+      // (the server may be a newer build by now than when the page was opened)
+      S.about = await ctx.api.get('about').catch(() => S.about);
       if (S.release?.status === 'error') flash(S.release.error?.message ? `Could not check: ${S.release.error.message}` : 'Could not check.', { kind: 'error' });
     } catch (e) {
       if (!ctx.alive()) return;
