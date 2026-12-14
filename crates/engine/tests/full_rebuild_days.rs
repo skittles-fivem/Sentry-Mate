@@ -436,10 +436,14 @@ fn a_late_log_takes_its_day_out_of_the_count_until_it_is_decoded() {
         send_days(&k, KEY, VIN, DAYS, LON).await;
         k.engine.idle().await;
         let car = car_of(&k, KEY);
-        k.engine.full_rebuild_crash_after_logs(Some(2 * PER_DAY + 1));
-        k.engine.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
-        k.engine.idle().await;
-        let cut = k.engine.full_rebuild_status().unwrap().unwrap();
+        // (every write waited for: a kill leaves a copy that the next start goes on with, whatever the disk)
+        let each = || Options { workers: 2, full_sync: engine::FullSync::Each, ..Options::default() };
+        let e = Engine::new(k.db.clone(), k.store.clone(), each());
+        e.start().unwrap();
+        e.full_rebuild_crash_after_logs(Some(2 * PER_DAY + 1));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        e.idle().await;
+        let cut = e.full_rebuild_status().unwrap().unwrap();
         assert!(cut.running() && cut.phase == Phase::Decoding, "{cut:#?}");
         // the first day's evening, late
         send(&k, log_of(KEY, VIN, T0_MS + 20 * 3_600_000, 100, false, LON)).await;
@@ -447,7 +451,7 @@ fn a_late_log_takes_its_day_out_of_the_count_until_it_is_decoded() {
         let all = DAYS * PER_DAY + 1;
 
         // held once the late log is decoded, the first of those left: no day is counted until the decoding passes on
-        let again = Engine::new(k.db.clone(), k.store.clone(), Options::default());
+        let again = Engine::new(k.db.clone(), k.store.clone(), each());
         again.full_rebuild_hold_after_logs(Some(1));
         again.start().unwrap();
         let late = 2 * PER_DAY + 1;
