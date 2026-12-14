@@ -112,7 +112,7 @@ test('the Overview\'s last 24 hours move on while the page is open, with no relo
 
 test('the Overview waits while its charts are read, and keeps them when the new reads fail', { skip, timeout: 180000 }, async () => {
   await run(async ({ open }) => {
-    const { page, errors, asked, pass, until } = await open('/cars/c1', 'car');
+    const { page, errors, asked, pass, until } = await open('/cars/c1', 'car', { live: false });
     await showCharts(page);
     const was = await until(() => axis(page), 'the battery chart is drawn');
     const wasDays = await days(page);
@@ -139,7 +139,7 @@ test('the Overview waits while its charts are read, and keeps them when the new 
 test('a custom period with an end stays as it was chosen', { skip, timeout: 180000 }, async () => {
   await run(async ({ open }) => {
     const to = 1794700800000, from = to - 2 * 24 * HOUR;
-    const { page, errors, asked, pass } = await open(`/cars/c1?from=${from}&to=${to}`, 'car');
+    const { page, errors, asked, pass } = await open(`/cars/c1?from=${from}&to=${to}`, 'car', { live: false });
     const was = await days(page);
     await pass(30 * HOUR);
     await page.waitForTimeout(12_000);
