@@ -33,7 +33,8 @@ import { carThumb, pictureUrl } from './car-picture.js';
 import { readPicture, openFit, PictureError, cropText } from './car-picture-fit.js';
 import { paintOf, paintWords } from './car-paint.js';
 import { LIVE_FRESH_MS } from './live-now.js';
-import { mbAtHere } from '../shared/mqttbroker.js';
+import { addressPart, readNetwork } from '../core/address.js';
+import { rhUrl } from '../shared/reach.js';
 
 export const id = 'settings-cars';
 export const css = true;
@@ -89,7 +90,7 @@ function howCarsAppear(admin) {
  * The dialog that shows a new token, once: the three fields of the CAN Bridge app's "Second Sentry Six Manager"
  * section (server address, token, certificate SHA-256), each with its own Copy button.
  */
-async function showSecret(t, titleText, after) {
+async function showSecret(ctx, t, titleText, after) {
   const app = t.app || { address: null, token: t.secret, certificate_sha256: null };
   const row = (label, value, explain, secret = false) => {
     const input = h('input', { class: 'input mono sc-secret', readonly: true, value: value || '', 'aria-label': label, onfocus: (e) => e.target.select() });
@@ -102,12 +103,15 @@ async function showSecret(t, titleText, after) {
         } }, icon('check', 'ico--sm'), 'Copy'), said) : h('p', { class: 'faint' }, 'Not known to this server: an admin sees it under Settings: Server and access.'),
       h('p', { class: 'form-hint' }, explain));
   };
+  const network = await readNetwork(ctx);
+  const address = addressPart({ network, kind: 'upload', who: 'the CAN Bridge',
+    draw: (at) => (at ? row('Server address', rhUrl('https', at, '/api/can/logs'), 'Where the app sends its logs: this server\'s upload port, over HTTPS.') : h('p', { class: 'faint' }, 'Choose or enter the address first.')) });
   await openDialog({
     title: titleText, wide: true,
     body: [
       h('p', null, 'In the CAN Bridge app, open ', h('b', null, 'Second Sentry Six Manager'), ' and fill in these three fields. ', h('b', null, 'The token is shown only now:'), ' the server keeps only a check value, so nobody can read it back later. If it is lost, make a new one and revoke this one.'),
       h('div', { class: 'sc-app' },
-        row('Server address', mbAtHere(app.address, globalThis.location?.hostname), 'Where the app sends its logs: the address you opened Sentry Mate at, on this server\'s upload port, over HTTPS.'),
+        address,
         row('Token', app.token || t.secret, 'Lets the app upload. Keep it like a password.', true),
         row('Certificate SHA-256', app.certificate_sha256, 'The app trusts this server by this fingerprint, so it needs no certificate authority. It stays the same across restarts, updates and moves.')),
       h('p', { class: 'note' }, after),
@@ -239,7 +243,7 @@ function newCarTokens(ctx, rows, noCars) {
   async function make() {
     let tok;
     try { tok = await ctx.api.post('upload-tokens', {}); } catch (e) { flash(`Could not make a token: ${errText(e)}`, { kind: 'error' }); return; }
-    await showSecret(tok, 'Upload token for a new car', 'The first log sent with it makes the car here, named after its model and VIN prefix until you name it. The token then moves to that car\'s own page.');
+    await showSecret(ctx, tok, 'Upload token for a new car', 'The first log sent with it makes the car here, named after its model and VIN prefix until you name it. The token then moves to that car\'s own page.');
     await reloadList([tok, ...list]);
   }
   async function revoke(x) {
@@ -633,7 +637,7 @@ async function mountCar(ctx) {
   async function makeToken() {
     let t;
     try { t = await ctx.api.post(`cars/${enc(cid)}/upload-tokens`, {}); } catch (e) { flash(`Could not make a token: ${errText(e)}`, { kind: 'error' }); return; }
-    await showSecret(t, `Upload token for ${car().name}`, 'The first log sent with it ties the CAN Bridge key to this car.');
+    await showSecret(ctx, t, `Upload token for ${car().name}`, 'The first log sent with it ties the CAN Bridge key to this car.');
     S.tokens = (await ctx.api.get(`cars/${enc(cid)}/upload-tokens`, { limit: 100 }).catch(() => null))?.items || [t, ...S.tokens];
     // the panel is drawn again with the new token: the button that made it keeps the focus the dialog gave back
     if (ctx.alive()) keepFocus(slots.uploads, paintUploads);

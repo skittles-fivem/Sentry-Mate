@@ -1,8 +1,9 @@
-// What another device is to be given is the address Sentry Mate was opened at, not the first name in the server's
-// certificate (which can be an old address: a server moved since keeps it): the broker address of a car's Sentry USB on
-// Settings: Car control, also of one paired before, and the server address shown with a new upload token. Opened at a
-// loopback address, the server's own stands. In Chromium on the dev server with made-up data, the made-up host name
-// resolved to it. Run: node --test ui/tools/address-to-enter.test.js. Skipped when Playwright is not installed.
+// The address of this server to enter on another device (core/address.js), on the three places that give one: the
+// Sentry USB's broker on Settings: Car control (of a car paired before, too), the built-in broker's settings to paste,
+// and a new upload token. Opened straight at the server: the address it was opened at, never the certificate's first
+// name (it can be an old one). Through a proxy or on the server itself: none until one is chosen, and the choice is
+// kept for the next place. In Chromium on the dev server with made-up data, a made-up host name resolved to it.
+// Run: node --test ui/tools/address-to-enter.test.js. Skipped when Playwright is not installed.
 'use strict';
 
 const { test } = require('node:test');
@@ -34,33 +35,72 @@ function devServer(extra) {
   });
 }
 
-test('the address to enter on another device is the one Sentry Mate was opened at', { skip: !playwright && 'Playwright is not installed', timeout: 120000 }, async () => {
+const ROW = (label) => `.mb-paste-row:has(.mb-paste-label:text-is("${label}"))`;
+
+async function pairing(page, origin) {
+  await page.goto(`${origin}/settings/car-control?car=c1`);
+  await page.getByText('What the Sentry USB has from here').click();
+  await page.locator(ROW('Broker')).waitFor();
+  return page.locator(ROW('Broker'));
+}
+async function token(page, origin) {
+  await page.goto(`${origin}/settings/cars?car=c1`);
+  await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-cars', null, { timeout: 30000 });
+  await page.getByRole('button', { name: /token/i }).filter({ hasNotText: /revoke/i }).first().click();
+  await page.locator('dialog[open] .addr').waitFor();
+  return page.locator('dialog[open] input[aria-label="Server address"]');
+}
+
+test('the address to enter on another device', { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async (t) => {
   const browser = await playwright.chromium.launch({ args: ['--host-resolver-rules=MAP opened-at.example 127.0.0.1'] });
   const server = await devServer(['--carlink-login']);
-  const port = new URL(server.origin).port;
-  const broker = async (origin) => {
-    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
-    const said = page.waitForResponse((r) => /\/cars\/c1\/control\/pairing$/.test(new URL(r.url()).pathname) && r.status() === 200);
-    await page.goto(`${origin}/settings/car-control?car=c1`);
-    const own = (await (await said).json()).broker.url;
-    await page.getByText('What the Sentry USB has from here').click();
-    const row = page.locator('.mb-paste-row', { has: page.locator('.mb-paste-label', { hasText: /^Broker$/ }) });
-    await row.waitFor();
-    return { page, own, row: await row.innerText() };
+  const port = new URL(server.origin).port, origin = `http://opened-at.example:${port}`;
+  const errors = [];
+  const open = async (opts = {}) => {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, ...opts });
+    const page = await context.newPage();
+    page.on('pageerror', (e) => errors.push(e.message));
+    return page;
   };
   try {
-    const at = await broker(`http://opened-at.example:${port}`);
-    assert.ok(!at.own.includes('opened-at.example'), `the server's own is another: ${at.own}`);
-    assert.match(at.row, new RegExp(`mqtts://opened-at\\.example:${/:(\d+)$/.exec(at.own)[1]}(\\s|$)`));
-    assert.ok(!at.row.includes(new URL(at.own.replace('mqtts', 'https')).hostname), at.row);
-    const here = await broker(server.origin);
-    assert.ok(here.row.includes(here.own), `opened on the server itself: its own: ${here.row}`);
-
-    await at.page.goto(`http://opened-at.example:${port}/settings/cars?car=c1`);
-    await at.page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-cars', null, { timeout: 30000 });
-    await at.page.getByRole('button', { name: /token/i }).filter({ hasNotText: /revoke/i }).first().click();
-    const field = at.page.locator('dialog[open] input[aria-label="Server address"]');
-    await field.waitFor();
-    assert.equal(await field.inputValue(), 'https://opened-at.example:10100/api/can/logs');
+    await t.test('opened straight at the server: that address', async () => {
+      const page = await open();
+      const row = await pairing(page, origin);
+      assert.match(await row.innerText(), new RegExp(`mqtts://opened-at\\.example:${port}(\\s|$)`));
+      assert.equal(await page.locator('.addr-pick').isVisible(), false, 'nothing is asked');
+      const field = await token(page, origin);
+      assert.equal(await field.inputValue(), 'https://opened-at.example:10100/api/can/logs');
+      await page.locator('dialog[open]').getByRole('button', { name: 'Use another address' }).click();
+      await page.locator('dialog[open] input[name="address_upload"]').fill('192.0.2.3:700');
+      assert.equal(await field.inputValue(), 'https://192.0.2.3:700/api/can/logs');
+      await page.locator('dialog[open] input[name="address_upload"]').fill('localhost');
+      assert.equal(await field.count(), 0, 'never an address no other device can use');
+    });
+    await t.test('through a proxy: asked, and a choice kept for the next place', async () => {
+      const page = await open({ extraHTTPHeaders: { 'X-Forwarded-For': '192.0.2.99' } });
+      const row = await pairing(page, origin);
+      assert.doesNotMatch(await row.innerText(), /mqtts:/);
+      assert.match(await page.locator('.addr-pick').innerText(), /through a proxy/);
+      const first = page.locator('.addr-choices .btn').first();
+      const host = await first.locator('.mono').innerText();
+      await first.click();
+      assert.ok((await row.innerText()).includes(`mqtts://${host}:`), await row.innerText());
+      await page.locator('input[name="address_web"]').fill('192.0.2.3');
+      assert.match(await row.innerText(), /mqtts:\/\/192\.0\.2\.3:443/);
+    });
+    await t.test('on the server itself: asked', async () => {
+      const page = await open();
+      const row = await pairing(page, server.origin);
+      assert.doesNotMatch(await row.innerText(), /mqtts:/);
+      assert.match(await page.locator('.addr-pick').innerText(), /on the server itself/);
+    });
+    await t.test('the built-in broker\'s settings to paste', async () => {
+      const page = await open();
+      await page.goto(`${origin}/settings/integrations?add=mqtt_broker`);
+      await page.locator('#mqtt-broker-paste').waitFor();
+      const text = await page.locator('#mqtt-broker-paste').innerText();
+      assert.ok(text.includes(`ssl://opened-at.example:${port}`) && text.includes(`mqtts://opened-at.example:${port}`), text);
+    });
+    assert.deepEqual(errors, []);
   } finally { await server.stop(); await browser.close(); }
 });

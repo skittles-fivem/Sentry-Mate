@@ -12,9 +12,6 @@
 //   mbOverlap(a, b)         whether two prefixes share topics (one is the other or under it)
 //   mbCarPrefixProblem(t, { cars, bridges })   the same for a car's prefix (any prefix, not sentrymate itself, no
 //                           overlap with the other cars' or the bridges'), or null
-//   mbHereHost(hostname)    the host the page was opened at, unless a loopback one, or null
-//   mbAtHere(address, hostname)   an address the server gave with the host the page was opened at in it, where there is one
-//   mbUrl(scheme, host, port)   "mqtts://host:port" (an IPv6 address in brackets), or null
 //   mbPin(sha256)           the pin as Sentry USB shows it ("AB:CD:..." upper case), or null
 //   mbPinHex(sha256)        the pin as 64 hex digits (the CAN Bridge app takes any form), or null
 //   mbTopics(prefix)        the topics of a prefix in the CAN Bridge's layout, for a preview
@@ -81,33 +78,6 @@ export function mbCarPrefixProblem(text, others = {}) {
   const bridge = (others.bridges || []).find((q) => mbOverlap(p, q));
   if (bridge) return `A bridge login publishes under ${bridge}: choose a prefix outside it.`;
   return null;
-}
-
-/** The host a page was opened at, when another device could reach the server by it (not a loopback name). */
-export function mbHereHost(hostname) {
-  const h = String(hostname ?? '').trim().toLowerCase();
-  if (!h || h === 'localhost' || h.endsWith('.localhost') || h.startsWith('127.') || h === '[::1]' || h === '::1') return null;
-  return h;
-}
-
-/**
- * An address the server gave for another device to use (`scheme://host:port/path`), with the host this page was opened
- * at in place of the server's: the server takes its own from its certificate, whose first name may be an old address
- * (a server moved since). As given when the page was opened at a loopback address, or with none given.
- */
-export function mbAtHere(address, hostname) {
-  const here = mbHereHost(hostname);
-  const m = /^([a-z][a-z0-9+.-]*:\/\/)(?:\[[^\]]*\]|[^/:?#]*)(.*)$/i.exec(String(address ?? ''));
-  if (!here || !m) return address ?? null;
-  return `${m[1]}${here.includes(':') && !here.startsWith('[') ? `[${here}]` : here}${m[2]}`;
-}
-
-/** An address to paste: `scheme://host:port`, an IPv6 address in brackets; null without a host or port. */
-export function mbUrl(scheme, host, port) {
-  if (!host || port == null) return null;
-  const h = String(host);
-  const name = h.includes(':') && !h.startsWith('[') ? `[${h}]` : h;
-  return `${scheme}://${name}:${port}`;
 }
 
 const hexOf = (sha) => String(sha ?? '').replace(/[^0-9a-fA-F]/g, '').toLowerCase();

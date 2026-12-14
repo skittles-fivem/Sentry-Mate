@@ -1,7 +1,7 @@
 // Tests for mqttbroker.js: the words and rules of the built-in MQTT broker's page.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { MB_BASE, MB_ACCESS, MB_DEFAULT, mbPrefixProblem, mbCarPrefixProblem, mbUrl, mbPin, mbPinHex, mbTopics, mbAccessText, mbClientsText, mbErrorText, mbUsbPrefixHint, mbHereHost, mbAtHere, mbOverlap, mbNewReaders, mbManaged, MB_CAR_LEVELS } from '../mqttbroker.js';
+import { MB_BASE, MB_ACCESS, MB_DEFAULT, mbPrefixProblem, mbCarPrefixProblem, mbPin, mbPinHex, mbTopics, mbAccessText, mbClientsText, mbErrorText, mbUsbPrefixHint, mbOverlap, mbNewReaders, mbManaged, MB_CAR_LEVELS } from '../mqttbroker.js';
 
 test('prefixes follow Sentry USB\'s rule', () => {
   for (const ok of ['screenmate', 'sentrymate/red-car', 'a_b-c/d9', 'x'.repeat(64)]) assert.equal(mbPrefixProblem(ok), null, ok);
@@ -9,12 +9,6 @@ test('prefixes follow Sentry USB\'s rule', () => {
 });
 
 test('the addresses to paste, IPv6 in brackets', () => {
-  assert.equal(mbUrl('mqtts', 'sentrymate.example', 8443), 'mqtts://sentrymate.example:8443');
-  assert.equal(mbUrl('ssl', '192.0.2.7', 443), 'ssl://192.0.2.7:443');
-  assert.equal(mbUrl('mqtts', '2001:db8::7', 8443), 'mqtts://[2001:db8::7]:8443');
-  assert.equal(mbUrl('mqtts', '[2001:db8::7]', 8443), 'mqtts://[2001:db8::7]:8443');
-  assert.equal(mbUrl('mqtts', null, 8443), null);
-  assert.equal(mbUrl('mqtts', 'h', null), null);
 });
 
 test('the pin in both forms', () => {
@@ -72,12 +66,6 @@ test('the hint under Sentry USB\'s prefix warns when its login may not read it',
   assert.equal(mbUsbPrefixHint({ prefix: 'screenmate-2', prefixes: ['screenmate-2'], prefix_readable: false, username: null }), null);
 });
 
-test('the paste address is the host the page was opened at, unless it is a loopback one', () => {
-  assert.equal(mbHereHost('192.0.2.20'), '192.0.2.20');
-  assert.equal(mbHereHost('Sentry.Example'), 'sentry.example');
-  for (const loop of ['localhost', 'app.localhost', '127.0.0.1', '[::1]', '', null, undefined]) assert.equal(mbHereHost(loop), null, String(loop));
-});
-
 test('a car\'s prefix is any valid prefix that overlaps no other car\'s nor a bridge\'s', () => {
   for (const ok of ['sentrymate/red-car', 'screenmate', 'garage/red', 'home_a/cars/one-1', 'x', `${'a/'.repeat(MB_CAR_LEVELS - 1)}a`]) assert.equal(mbCarPrefixProblem(ok), null, ok);
   for (const bad of ['', 'sentrymate', '/red', 'red/', 'a//b', '$SYS/red', 'a b', 'a+b', 'x'.repeat(65), `${'a/'.repeat(MB_CAR_LEVELS)}a`]) assert.ok(mbCarPrefixProblem(bad), bad);
@@ -109,13 +97,4 @@ test('a car moved to another prefix names the read-only logins newly handed it',
   assert.deepEqual(mbNewReaders(logins, 'garage/red', 'sentrymate/red-car'), ['Garage']);
   assert.deepEqual(mbNewReaders(logins, 'home/red', 'sentrymate/red-car'), []);
   assert.deepEqual(mbNewReaders(null, 'x'), []);
-});
-
-test('an address to enter elsewhere has the host the page was opened at', () => {
-  assert.equal(mbAtHere('mqtts://192.0.2.57:10101', '192.0.2.3'), 'mqtts://192.0.2.3:10101');
-  assert.equal(mbAtHere('https://old.example:10100/api/can/logs', 'Nas.Example'), 'https://nas.example:10100/api/can/logs');
-  assert.equal(mbAtHere('mqtts://[2001:db8::1]:10101', '192.0.2.3'), 'mqtts://192.0.2.3:10101');
-  assert.equal(mbAtHere('mqtts://192.0.2.57:10101', '[2001:db8::3]'), 'mqtts://[2001:db8::3]:10101');
-  for (const loop of ['localhost', '127.0.0.1', '[::1]', '']) assert.equal(mbAtHere('mqtts://192.0.2.57:10101', loop), 'mqtts://192.0.2.57:10101');
-  assert.equal(mbAtHere(null, '192.0.2.3'), null);
 });

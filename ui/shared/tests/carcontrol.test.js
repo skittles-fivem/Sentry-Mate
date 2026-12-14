@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   ccCarPath, ccAccountPath, ccGroup, ccVerb, CC_FLAGS, ccFlagOf, CC_RISK, CC_RISK_THEIRS, CC_TRUST, CC_CODE_WARNING, CC_PI, ccPiOn, ccPiProblems, ccTurnOnPi, ccTurnOnRisk, ccPairing, ccControl, ccInUse, ccSteps, ccCarPatch, ccCarAdds, ccCarWords,
-  ccChanged, CC_BASICS, ccNoGrant, ccGrant, ccGrantBody, ccSameGrant, ccGrantAdds, ccGrantWords, ccMayUse, ccSlotProblem, ccBrokerUrl, ccErrorText,
+  ccChanged, CC_BASICS, ccNoGrant, ccGrant, ccGrantBody, ccSameGrant, ccGrantAdds, ccGrantWords, ccMayUse, ccSlotProblem, ccErrorText,
 } from '../carcontrol.js';
 
 const car = (o = {}) => ({ enabled: false, groups: [], verbs_off: [], remote_start: false, key_mgmt: false, key_temporary: false, schedules: false, car_code: false, auto_off: null, pairing: 'verified', ...o, min: { password: false, code: false, ...o.min } });
@@ -144,13 +144,6 @@ test('the steps in words', () => {
   assert.equal(ccSteps({}), 'Confirm only');
   assert.equal(ccSteps({ password: true, code: true, car_code: true }), 'Password + 2FA code + car code');
   assert.equal(ccSteps({ code: true }), '2FA code');
-});
-
-test('the broker\'s address from a typed host name', () => {
-  for (const [t, want] of [['nas.example', 'mqtts://nas.example:8443'], [' NAS ', 'mqtts://nas:8443'], ['https://nas.example/settings', 'mqtts://nas.example:8443'], ['192.0.2.7:443', 'mqtts://192.0.2.7:443'],
-    ['2001:db8::7', 'mqtts://[2001:db8::7]:8443'], ['[2001:db8::7]:443', 'mqtts://[2001:db8::7]:443']]) assert.equal(ccBrokerUrl(t, 8443), want, t);
-  for (const bad of ['', null, 'localhost', '127.0.0.1', '[::1]', 'a b', 'nas:port', 'nas:99999', '-x', 'user@nas']) assert.equal(ccBrokerUrl(bad, 8443), null, String(bad));
-  assert.equal(ccBrokerUrl('nas.example', null), null);
 });
 
 test('slots, addresses and errors', () => {

@@ -17,14 +17,15 @@
 
 import { h, replace } from '../shared/dom.js';
 import { buildUrl } from '../shared/state.js';
-import { ccCarPath, ccBrokerUrl, CC_KILL, CC_PI } from '../shared/carcontrol.js';
+import { ccCarPath, CC_KILL, CC_PI } from '../shared/carcontrol.js';
 import { failText } from '../shared/carcommands.js';
-import { mbHereHost, mbAtHere } from '../shared/mqttbroker.js';
+import { rhUrl } from '../shared/reach.js';
 import { icon } from '../core/icons.js';
 import { note, kv } from '../core/page.js';
 import { field } from '../core/form.js';
 import { openDialog } from '../core/dialog.js';
 import { pasteRow } from '../core/copy.js';
+import { addressPart } from '../core/address.js';
 import { flash } from '../core/flash.js';
 import { dateTime, tzName } from '../core/fmt.js';
 import { STAY } from './settings-server-move.js';
@@ -38,12 +39,12 @@ const alertBox = (tone, ...children) => h('div', { class: ['cc-alert', tone === 
 const btn = (label, run, { kind = '', ic = null } = {}) => h('button', { class: ['btn', 'btn--sm', kind && `btn--${kind}`], type: 'button', onclick: run }, ic ? icon(ic, 'ico--sm') : null, label);
 
 /**
- * pairingPart(ctx, { car, name, keep, webPort(), piOn(), onChange() }) -> { el, load(), refresh(), repaint() }. keep: this car's things of
- * this visit ({ password, user, host, open }), kept by the page while another car is shown and never stored. webPort():
+ * pairingPart(ctx, { car, name, keep, network(), piOn(), onChange() }) -> { el, load(), refresh(), repaint() }. keep: this car's things of
+ * this visit ({ password, user, open }), kept by the page while another car is shown and never stored. webPort():
  * the server's web port, for a typed host name. piOn(): whether the Sentry USB's own switch for commands is on (null: it
  * has not said). onChange(): the pairing is another one now. repaint(): piOn() gives something else now.
  */
-export function pairingPart(ctx, { car, name, keep, webPort, piOn, onChange }) {
+export function pairingPart(ctx, { car, name, keep, network, piOn, onChange }) {
   const el = h('div', { class: 'cc-pairing' });
   const path = ccCarPath(car);
   let p = null;
@@ -176,24 +177,9 @@ export function pairingPart(ctx, { car, name, keep, webPort, piOn, onChange }) {
   }
 
   /* ---------- drawing */
-  // the broker's address, at the host this page was opened at (what reaches the server now: the server's own is its
-  // certificate's first name, which can be an old address), or made with a host name typed here
-  function brokerRow() {
-    const here = ccBrokerUrl(mbHereHost(globalThis.location?.hostname), webPort());
-    const url = mbAtHere(p.broker.url, globalThis.location?.hostname) || here;
-    if (url) return pasteRow('Broker', url, here ? 'The address you opened Sentry Mate at. The Sentry USB must reach it too.' : null);
-    if (keep.host === undefined) keep.host = mbHereHost(globalThis.location?.hostname) || '';
-    const f = field({ label: 'Host name of this server', name: 'broker_host', value: keep.host, hint: 'This server’s certificate names no address another machine can reach. Type the name or address the Sentry USB reaches this server at (with :port, if it is another port).', attrs: { autocomplete: 'off', spellcheck: 'false', placeholder: 'sentry-mate.example' } });
-    const line = h('div');
-    const draw = () => {
-      const url = ccBrokerUrl(keep.host, webPort());
-      replace(line, pasteRow('Broker', url));
-      f.setError(keep.host && !url ? 'That is not a name or address another machine can reach.' : null);
-    };
-    f.input.addEventListener('input', () => { keep.host = f.input.value.trim(); draw(); });
-    draw();
-    return h('div', { class: 'cc-host' }, f.el, line);
-  }
+  // the broker's address, as this page was opened or as it is chosen here: one part, so a repaint keeps what is typed
+  let brokerPart = null;
+  const brokerRow = () => (brokerPart ||= addressPart({ network: network(), who: 'the Sentry USB', draw: (at) => pasteRow('Broker', rhUrl('mqtts', at), at ? null : 'Choose or enter the address first.') }));
   // what the Sentry USB is given. password: what to show in its place, or nothing
   const values = (login, password = null) => h('div', { class: 'mb-paste' }, brokerRow(),
     pasteRow('Certificate pin', p.broker.tls_pin, 'Needed unless this server has a publicly trusted certificate. It is not the SHA-256 the CAN Bridge uses.'),

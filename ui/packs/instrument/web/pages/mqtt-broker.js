@@ -18,7 +18,7 @@
 
 import { h, replace } from '../shared/dom.js';
 import { buildUrl } from '../shared/state.js';
-import { MB_BASE, MB_ACCESS, MB_DEFAULT, mbPrefixProblem, mbCarPrefixProblem, mbNewReaders, mbManaged, mbUrl, mbHereHost, mbPin, mbPinHex, mbTopics, mbAccessText, mbClientsText, mbErrorText, mbUsbPrefixHint } from '../shared/mqttbroker.js';
+import { MB_BASE, MB_ACCESS, MB_DEFAULT, mbPrefixProblem, mbCarPrefixProblem, mbNewReaders, mbManaged, mbPin, mbPinHex, mbTopics, mbAccessText, mbClientsText, mbErrorText, mbUsbPrefixHint } from '../shared/mqttbroker.js';
 import { icon } from '../core/icons.js';
 import { pill, note, metric, figures } from '../core/page.js';
 import { field } from '../core/form.js';
@@ -26,6 +26,8 @@ import { errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
 import { openDialog } from '../core/dialog.js';
 import { copyBtn, pasteRow } from '../core/copy.js';
+import { addressPart, readNetwork } from '../core/address.js';
+import { rhUrl } from '../shared/reach.js';
 import { dateTime, ago, num, tzName } from '../core/fmt.js';
 import { askPassword, STAY } from './settings-server-move.js';
 
@@ -60,7 +62,7 @@ function passwordDialog(login, password) {
 export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onGone = null } = {}) {
   const parts = { status: h('div', { class: 'cd-part mb-status' }), settings: h('div', { class: 'cd-part mb-settings' }), activity: h('div', { class: 'cd-part' }) };
   const every = ctx.admin && ctx.me?.cars === 'all';
-  let b = null;
+  let b = null, network = null;
   let gone = false;
   let refreshing = null;
   let busy = false;
@@ -72,7 +74,7 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
       return;
     }
     try {
-      b = await ctx.api.get(MB_BASE);
+      [b, network] = await Promise.all([ctx.api.get(MB_BASE), readNetwork(ctx)]);
     } catch (e) {
       if (e?.name === 'AbortError') return;
       replace(parts.status, h('p', { class: 'warn' }, icon('warn', 'ico--sm'), ' The built-in MQTT broker could not be read: ', errorWords(e).text));
@@ -244,26 +246,23 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
 
   function pastePanel() {
     const p = b.paste || {};
-    // the address this page was opened at is the server as the network sees it (a name on the certificate may be
-    // an old or another address); a loopback one is no use to another device, so then the certificate's
-    const host = mbHereHost(globalThis.location?.hostname) || (b.hosts || []).find((n) => n !== 'localhost') || (b.hosts || [])[0];
-    const bridgeUrl = mbUrl('ssl', host, b.port) || p.can_bridge?.url;
-    const usbUrl = mbUrl('mqtts', host, b.port) || p.sentry_usb?.url;
+    const none = 'Choose or enter the address first.';
     return h('div', { class: 'panel panel-pad mb-paste-panel', id: 'mqtt-broker-paste' },
       h('div', { class: 'panel-head' }, h('h3', { class: 'panel-title' }, icon('share'), 'Settings to paste')),
-      note('The address is the web UI\'s host and port: no other port is opened. The pin is the web certificate\'s SHA-256; a renewed certificate has a new one, and the apps need it again.'),
+      note('The broker is on the web UI\'s port: no other port is opened. The pin is the web certificate\'s SHA-256; a renewed certificate has a new one, and the apps need it again.'),
+      addressPart({ network, who: 'your other devices', draw: (at) => [
       h('h4', { class: 'mb-h4' }, 'CAN Bridge app'),
       h('div', { class: 'mb-paste' },
-        pasteRow('Server', bridgeUrl),
+        pasteRow('Server', rhUrl('ssl', at), at ? null : none),
         pasteRow('Certificate pin (SHA-256)', mbPinHex(b.certificate?.sha256)),
         pasteRow('Topic prefix', p.can_bridge?.prefix || MB_DEFAULT.bridge),
         pasteRow('User name', p.can_bridge?.username ?? null, p.can_bridge?.username ? null : 'Add a login with publish and read access first')),
       h('h4', { class: 'mb-h4' }, 'Sentry USB'),
       h('div', { class: 'mb-paste' },
-        pasteRow('Broker', usbUrl),
+        pasteRow('Broker', rhUrl('mqtts', at), at ? null : none),
         pasteRow('Topic prefix', p.sentry_usb?.prefix || 'sentrymate/<car>', mbUsbPrefixHint(p.sentry_usb)),
         pasteRow('Certificate pin', mbPin(b.certificate?.sha256)),
-        pasteRow('User name', p.sentry_usb?.username ?? null, p.sentry_usb?.username ? null : 'Add a read-only login first')));
+        pasteRow('User name', p.sentry_usb?.username ?? null, p.sentry_usb?.username ? null : 'Add a read-only login first'))] }));
   }
 
   function topicsPanel() {

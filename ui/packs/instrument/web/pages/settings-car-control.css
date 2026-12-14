@@ -43,7 +43,6 @@
 .cc-steps > li::before { content: counter(step); position: absolute; left: 0; top: 0; display: grid; place-items: center; width: round(1.5rem, var(--e)); height: round(1.5rem, var(--e)); border-radius: 50%; background: var(--glass-3); color: var(--text); font-size: max(0.8125rem, var(--fs-floor)); font-weight: 600; }
 .cc-steps h3 { font-size: 0.9375rem; font-weight: 600; line-height: round(1.5rem, var(--e)); }
 .cc-vin { color: var(--text-2); }
-.cc-host { display: grid; gap: round(0.5rem, var(--e)); max-width: round(34rem, var(--e)); }
 .cc-lost { grid-column: 2 / -1; color: var(--warm-ink); }
 
 /* what may be sent, beside what is asked first where both fit */

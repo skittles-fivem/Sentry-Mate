@@ -150,6 +150,10 @@ so only when `nearNow(el)` (`shared/lazy.js`) says it is near; ready never waits
 
 `pasteRow(label, value, hint)` is a row of a `.mb-paste` list: the label, the value in code and Copy; with no value it says "not known yet". `copyBtn(value, label, what)` is the button alone. Settings: Integrations (the built-in MQTT broker) and Settings: Car control (pairing a Sentry USB) use them.
 
+### `core/address.js`: this server's address for another device
+
+Never show an address of this server to type in elsewhere any other way: not the certificate's first name, not `location.hostname`. `addressPart({ network, kind: 'web' | 'upload', who, draw(at) })` draws it: the address the page was opened at when `GET /network` (`readNetwork(ctx)`) proves it reaches the server itself, else a question with the likely ones (`shared/reach.js`). `at` is `{ host, port }`, or null while none is chosen; `rhUrl(scheme, at, path)` writes it.
+
 ### `core/table.js`: tables
 
 ```js

@@ -24,6 +24,7 @@ import { pageHead, panel, note, pill, kv } from '../core/page.js';
 import { emptyState, statePanel } from '../core/states.js';
 import { dataTable } from '../core/table.js';
 import { flash } from '../core/flash.js';
+import { readNetwork } from '../core/address.js';
 import { date } from '../core/fmt.js';
 import { pairingPart } from './car-control-pairing.js';
 import { accessDialog, askControl, riskBox, riskyTag, ccWords } from './car-control-access.js';
@@ -52,17 +53,17 @@ export async function mount(ctx) {
     ctx.ready();
     return undefined;
   }
-  let set, webPort = null;
+  let set, network = null;
   const names = new Map();
   try {
     const [s, cars, net] = await Promise.all([
       ctx.api.get(CC_SETTINGS),
       ctx.api.list('cars', { sort: 'custom', limit: 500 }).all({ max: 5000 }).catch(() => []),
-      ctx.api.get('network').catch(() => null),
+      readNetwork(ctx),
     ]);
     set = s;
     for (const c of cars) names.set(c.id, c);
-    webPort = net?.inbound?.find((x) => x.purpose === 'web')?.port || null;
+    network = net;
   } catch (e) {
     if (!ctx.alive()) return undefined;
     if (e?.code !== 'session_only') { ctx.fail(e); return undefined; }
@@ -139,7 +140,7 @@ export async function mount(ctx) {
     if (!car) { replace(carBox, statePanel(emptyState({ icon: 'car', title: 'No cars yet', text: 'A car shows here once it is known to Sentry Mate.' }))); return; }
     const mine = car;
     if (!keeps.has(car)) keeps.set(car, {});
-    pairing = pairingPart(ctx, { car, name: carName(car), keep: keeps.get(car), webPort: () => webPort || Number(globalThis.location?.port) || 443, piOn: () => ccPiOn(find(mine), 'control'), onChange: () => { if (car === mine) reread(); } });
+    pairing = pairingPart(ctx, { car, name: carName(car), keep: keeps.get(car), network: () => network, piOn: () => ccPiOn(find(mine), 'control'), onChange: () => { if (car === mine) reread(); } });
     replace(carBox, h('h2', { class: 'cc-title', id: 'cc-car' }, carName(car)), parts.state,
       panel({ title: 'Pairing', icon: 'share' }, pairing.el), parts.settings, parts.who);
   }

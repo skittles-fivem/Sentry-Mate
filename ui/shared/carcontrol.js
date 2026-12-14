@@ -34,7 +34,6 @@
 //   CC_BASICS               what "Driver basics" ticks
 //   ccMayUse(car, who, group)   { mark: 'all' | 'some' | 'view' | 'none', verbs } what an account may use of a group
 //   ccSlotProblem(text)     what is wrong with a car-code slot, or null
-//   ccBrokerUrl(host, port) "mqtts://host:port" from a typed host name or address (with or without a port), or null
 //   ccErrorText(e)          the words of an error of these routes, or null for another one
 
 export const CC_SETTINGS = 'settings/car-control';
@@ -280,19 +279,6 @@ export function ccMayUse(car, who, group) {
 /* ------------------------------------------------------------------ typed text */
 
 export const ccSlotProblem = (t) => (/^cc-[0-9a-f]{8}$/.test(String(t ?? '')) ? null : 'A slot is cc- and 8 characters (0-9, a-f), as the Sentry USB shows it.');
-
-export function ccBrokerUrl(text, port) {
-  let host = String(text ?? '').trim().replace(/^[a-z]+:\/\//i, '').replace(/\/.*$/, '');
-  let p = Number(port) || null;
-  const v6 = /^\[([0-9a-f:.]+)\](?::(\d{1,5}))?$/i.exec(host);
-  if (v6) { host = v6[1]; if (v6[2]) p = Number(v6[2]); } else if ((host.match(/:/g) || []).length === 1) { const i = host.indexOf(':'); p = /^\d{1,5}$/.test(host.slice(i + 1)) ? Number(host.slice(i + 1)) : null; host = host.slice(0, i); }
-  if (!p || p > 65535) return null;
-  host = host.toLowerCase();
-  // the Pi is another machine: a name or address of this one is no use to it
-  if (host === 'localhost' || host.endsWith('.localhost') || /^127\./.test(host) || host === '::1') return null;
-  if (host.includes(':')) return /^[0-9a-f:.]+$/.test(host) ? `mqtts://[${host}]:${p}` : null;
-  return host.length <= 253 && /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/.test(host) ? `mqtts://${host}:${p}` : null;
-}
 
 const ERRORS = {
   mqtt_broker_off: 'Turn the built-in MQTT broker on first: the Sentry USB connects to it.',

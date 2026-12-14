@@ -1429,6 +1429,14 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
   .mb-paste-row { grid-template-columns: minmax(0, 1fr) auto; }
   .mb-paste-label, .mb-paste-hint { grid-column: 1 / -1; }
 }
+/* this server's address for another device (core/address.js): the question, the likely ones, the lines with it */
+.addr, .addr-pick, .addr-side { display: grid; gap: round(0.5rem, var(--e)); min-width: 0; }
+.addr-pick { max-width: round(38rem, var(--e)); }
+.addr-pick[hidden], .addr-side:empty { display: none; }
+.addr-side { justify-items: start; }
+.addr-choices { display: grid; gap: round(0.5rem, var(--e)); justify-items: start; }
+.addr-choices .btn { height: auto; min-height: round(2.25rem, var(--e)); flex-wrap: wrap; white-space: normal; text-align: start; justify-content: start; overflow-wrap: anywhere; }
+
 /* car control: what its pages and the dialog of one account's access share (pages/car-control-access.js) */
 .cc-access, .cc-car-form, .cc-grant, .cc-part { display: flex; flex-direction: column; gap: round(0.75rem, var(--e)); min-width: 0; }
 .cc-intro { margin-bottom: round(1rem, var(--e)); }

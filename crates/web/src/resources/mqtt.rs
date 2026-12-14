@@ -29,7 +29,7 @@ use super::settings::{self as server, CHANGES};
 use crate::ctx::target;
 use crate::units::{self, Units};
 use crate::{ApiError, ApiResult, AppState, Fields, JsonBody, Params, Viewer, ids};
-use axum::extract::State;
+use axum::extract::{OriginalUri, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use engine::Engine;
@@ -894,7 +894,36 @@ async fn rediscover_wanted(m: Option<&Arc<mqtt::Mqtt>>) {
 
 // ---- network
 
-async fn network(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value>> {
+/// The headers a proxy in front of the server adds.
+const PROXY_HEADERS: [&str; 8] = [
+    "forwarded",
+    "via",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-port",
+    "x-real-ip",
+    "cf-connecting-ip",
+];
+
+/// How this request arrived: the host (and port) it asked for, and whether a proxy says it passed it on. A page
+/// compares the host with its own address: the same and no proxy, and the address it was opened at reaches this
+/// server itself, so another device can be given it (`ui/shared/reach.js`).
+fn reached(uri: &http::Uri, headers: &http::HeaderMap) -> Value {
+    // (HTTP/2 has it in the request's address, HTTP/1.1 in the Host header)
+    let host = uri
+        .authority()
+        .map(|a| a.as_str().to_string())
+        .or_else(|| headers.get(http::header::HOST)?.to_str().ok().map(str::to_string));
+    json!({ "host": host, "proxied": PROXY_HEADERS.iter().any(|h| headers.contains_key(*h)) })
+}
+
+async fn network(
+    State(app): State<AppState>,
+    v: Viewer,
+    OriginalUri(uri): OriginalUri,
+    headers: http::HeaderMap,
+) -> ApiResult<Json<Value>> {
     // the Tesla, TeslaFi, local TeslaMate and Wall Connector rows say which accounts and connectors there are and
     // when they were last used (the cars' activity), and the MQTT publisher's last use when a car's values went
     // out: for an account that sees every car only
@@ -959,6 +988,7 @@ async fn network(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value
         "inbound": inbound,
         "certificate": { "names": names, "sha256": sha256, "own": own },
         "upload_address": upload_address,
+        "reached": reached(&uri, &headers),
     })))
 }
 
@@ -1620,5 +1650,28 @@ mod tests {
         // nothing published before: nothing
         let mut n = blank();
         assert_eq!(from_store_kept(&mut n, unread, None).software, None);
+    }
+}
+
+#[cfg(test)]
+mod reached_tests {
+    use super::reached;
+    use serde_json::json;
+
+    fn of(uri: &str, headers: &[(&'static str, &str)]) -> serde_json::Value {
+        let h = headers.iter().map(|(k, v)| (http::HeaderName::from_static(k), v.parse().unwrap())).collect();
+        reached(&uri.parse().unwrap(), &h)
+    }
+
+    #[test]
+    fn says_the_host_asked_for_and_whether_a_proxy_passed_it_on() {
+        let direct = json!({ "host": "192.0.2.20:8443", "proxied": false });
+        assert_eq!(of("/api/v1/network", &[("host", "192.0.2.20:8443")]), direct);
+        assert_eq!(of("https://192.0.2.20:8443/api/v1/network", &[]), direct, "HTTP/2");
+        for h in super::PROXY_HEADERS {
+            let r = of("/api/v1/network", &[("host", "nas.example"), (h, "192.0.2.9")]);
+            assert_eq!(r, json!({ "host": "nas.example", "proxied": true }), "{h}");
+        }
+        assert_eq!(of("/", &[]), json!({ "host": null, "proxied": false }));
     }
 }

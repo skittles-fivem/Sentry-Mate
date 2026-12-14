@@ -633,6 +633,9 @@ def network(req):
         "certificate": {"names": list(req.store.cert_names), "sha256": cert_sha256(req.store),
                         "own": bool(getattr(req.store, "cert_own", False))},
         "upload_address": bridge_address(req),
+        "reached": {"host": req.headers.get("Host"),
+                    "proxied": any(req.headers.get(h) for h in ("Forwarded", "Via", "X-Forwarded-For", "X-Forwarded-Host",
+                                                                 "X-Forwarded-Proto", "X-Real-IP"))},
     }
 
 

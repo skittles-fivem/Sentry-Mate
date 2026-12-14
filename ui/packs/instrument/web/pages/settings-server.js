@@ -22,6 +22,7 @@ import { compactionProgress, laterCompaction } from '../shared/compaction.js';
 import * as state from '../shared/state.js';
 import { shownZone, getAccountZone } from '../shared/time.js';
 import { format } from '../shared/units.js';
+import { rhGuess, rhLoopback } from '../shared/reach.js';
 import { icon } from '../core/icons.js';
 import { tip } from '../core/tip.js';
 import { soldParts, soldToggle } from '../core/carswitch.js';
@@ -148,11 +149,10 @@ export async function mount(ctx) {
   const here = { https: loc.protocol === 'https:', host: loc.hostname.toLowerCase(), port: Number(loc.port || (loc.protocol === 'https:' ? 443 : 80)) };
   const webIn = S.network?.inbound?.find((x) => x.purpose === 'web') || null;
   const isLocal = here.host === 'localhost' || here.host === '127.0.0.1' || here.host === '::1' || here.host === '[::1]';
-  const isLoopback = (n) => n === 'localhost' || n.endsWith('.localhost') || /^127\./.test(n) || n === '::1' || n === '[::1]';
   // a name or address reachable from the internet (not a home network's: .local, .lan, a private or test address)
   const isPublicName = (raw) => {
     const n = String(raw).toLowerCase().replace(/^\[|\]$/g, '');
-    if (isLoopback(n)) return false;
+    if (rhLoopback(n)) return false;
     const v4 = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(n);
     if (v4) {
       const [a, b, c] = v4.slice(1).map(Number);
@@ -321,8 +321,8 @@ export async function mount(ctx) {
   paintKey();
   // the certificate in use: its SHA-256, its names and the CAN Bridge's upload address, each to copy, and a
   // new one made here (no shell, no restart)
-  // where a CAN Bridge can send its logs, best first: the host name this page is reached at (what reaches the server
-  // now; never a loopback name), the certificate's public names, then the server's own address (made from the
+  // where a CAN Bridge can send its logs, best first: the host name this page is reached at when it was opened straight
+  // at the server (shared/reach.js; never a loopback name), the certificate's public names, then the server's own address (made from the
   // certificate's first name, which can be an old one: a server moved since still has it). Always the server's
   // upload port. The CAN Bridge pins the certificate's SHA-256, so none of these has to be a name in the certificate.
   const uploadPort = () => S.network?.inbound?.find((x) => x.purpose === 'upload')?.port
@@ -332,9 +332,12 @@ export async function mount(ctx) {
     const out = [];
     const add = (address, why) => { if (address && !out.some((x) => x.address === address)) out.push({ address, why }); };
     const at = (host) => `https://${host.includes(':') && !host.startsWith('[') ? `[${host}]` : host}:${port}/api/can/logs`;
-    if (port && !isLoopback(here.host)) add(at(here.host), 'this address');
+    const guess = rhGuess({ location: loc, network: S.network, kind: 'upload' });
+    if (port && guess.sure) add(at(here.host), 'this address');
     if (port) for (const n of certNames || []) if (isPublicName(n)) add(at(n), 'public name');
     add(S.network?.upload_address, 'from the certificate');
+    // (opened through a proxy or a VPN: what reaches this page need not reach the upload port)
+    if (port && !guess.sure && !rhLoopback(here.host)) add(at(here.host), guess.how === 'vpn' ? 'VPN address' : guess.how === 'proxy' ? 'proxy’s address: may not work' : 'this address: not checked');
     return out;
   };
   const certBox = h('div', { class: 'ss-cert' });

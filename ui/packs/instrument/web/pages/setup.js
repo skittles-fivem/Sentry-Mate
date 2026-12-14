@@ -18,6 +18,7 @@
 
 import { h, replace, setVars } from '../shared/dom.js';
 import { format } from '../shared/units.js';
+import { rhLoopback } from '../shared/reach.js';
 import { brandMark, icon } from '../core/icons.js';
 import { field, form } from '../core/form.js';
 import * as session from '../core/session.js';
@@ -708,7 +709,7 @@ export async function mount(ctx) {
     const r = j.result || {};
     if (r.kind === 'plain_no_secrets') return plainResult(j);
     const move = j.kind === 'move_here';
-    const here = globalThis.location.hostname;
+    const here = rhLoopback(globalThis.location.hostname) ? 'this-server' : globalThis.location.hostname;
     return [
       line('ok', move ? `Everything from ${r.from || j.from} is here` : `Everything from ${r.file_name || j.file_name} is here`,
         `${count(r.accounts)} ${r.accounts === 1 ? 'account' : 'accounts'} and ${count(r.cars)} ${r.cars === 1 ? 'car' : 'cars'}, finished ${dateTime(r.at_ms, tz)}.`),
