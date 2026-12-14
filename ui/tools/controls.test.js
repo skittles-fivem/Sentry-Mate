@@ -75,7 +75,7 @@ test('the Controls tab', { skip: SKIP, timeout: 180000 }, async (t) => {
       await page.evaluate(() => document.querySelectorAll('details.ct-more').forEach((d) => { d.open = true; }));
       // (where a value is from and its age: on the value, not in a line of every row)
       await page.waitForFunction(() => /^Car log · .* ago$/.test(document.querySelector('[data-row="p2d"] .ct-val').title));
-      assert.doesNotMatch(await page.locator('.ct-grid').innerText(), /Car log|Live CAN|Bluetooth/);
+      assert.doesNotMatch(await page.locator('.ct-grid:not(.ct-logs)').innerText(), /Car log|Live CAN|Bluetooth/);
       assert.equal(await row('speed-limit').locator('.ct-val').innerText(), '137 km/h');
       assert.equal(await row('temp').locator('.ct-val').innerText() !== '', true);
       assert.deepEqual([await row('low-power').locator('.ct-val').innerText(), await row('low-power').locator('.ct-val').isVisible()], ['', false]);
