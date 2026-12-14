@@ -41,11 +41,12 @@ async function run(body) {
   const browser = await playwright.chromium.launch();
   const server = await devServer([]);
   try {
-    const open = async (url, id) => {
+    const open = async (url, id, { live = true } = {}) => {
       const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
       const errors = [], asked = [];
       page.on('pageerror', (e) => errors.push(e.message));
       page.on('request', (r) => { const u = new URL(r.url()); if (u.pathname.startsWith('/api/v1/')) asked.push({ path: u.pathname.slice(8), q: Object.fromEntries(u.searchParams) }); });
+      if (!live) await page.route(/\/api\/v1\/events/, (route) => route.abort());
       await page.addInitScript(() => {
         window.__skew = 0;
         const d = Date.now.bind(Date), p = performance.now.bind(performance);
@@ -54,11 +55,17 @@ async function run(body) {
       });
       await page.goto(`${server.origin}${url}`);
       await page.waitForFunction((x) => document.documentElement.dataset.ready === x, id, { timeout: 30000 });
-      const pass = async (ms) => {
-        const res = await page.request.post(`${server.origin}/__dev/advance-clock`, { data: { ms } });
-        assert.ok(res.ok(), 'the server\'s clock moves');
+      const pass = async (ms, on = null) => {
+        for (let left = ms; left > 0; left -= 24 * HOUR) { // (a day at a time at most)
+          const res = await page.request.post(`${server.origin}/__dev/advance-clock`, { data: { ms: Math.min(left, 24 * HOUR) } });
+          assert.ok(res.ok(), 'the server\'s clock moves');
+        }
         asked.length = 0;
-        await page.evaluate((x) => { window.__skew += x; }, ms);
+        // on: the pointer moves there at that very moment
+        await page.evaluate(([x, sel]) => {
+          window.__skew += x;
+          if (sel) document.querySelector(sel).dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
+        }, [ms, on]);
       };
       const until = async (f, what, ms = 20_000) => {
         for (const end = Date.now() + ms; Date.now() < end;) { const r = await f(); if (r) return r; await page.waitForTimeout(200); }
@@ -111,7 +118,7 @@ test('the Overview waits while its charts are read, and keeps them when the new 
     const wasDays = await days(page);
     let fail = true;
     await page.route(/\/api\/v1\/cars\/c1\/statistics/, (route) => (fail ? route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":{"code":"internal","message":"made up"}}' }) : route.continue()));
-    await pass(24 * HOUR);
+    await pass(24 * HOUR, '.chart--batt');
     const box = await page.locator('.chart--batt').boundingBox();
     for (let i = 0; i < 8; i++) { await page.mouse.move(box.x + 100 + i * 10, box.y + 40); await page.waitForTimeout(1000); }
     assert.equal(series(asked).length, 0, 'not read while the pointer moves over the charts');
@@ -145,7 +152,7 @@ test('a custom period with an end stays as it was chosen', { skip, timeout: 1800
 test('other pages are built again for the new days once the page is open into another day and nobody uses it', { skip, timeout: 240000 }, async () => {
   await run(async ({ open }) => {
     for (const [url, id, read] of [['/cars/c1/battery', 'battery', /^cars\/c1\//], ['/cars/c1/drives', 'drives', /^cars\/c1\/drives$/], ['/cars/c1/logbook', 'logbook', /^cars\/c1\/logbook$/]]) {
-      const { page, errors, asked, pass, until } = await open(url, id);
+      const { page, errors, asked, pass, until } = await open(url, id, { live: id !== 'drives' }); // (a live change would read the drives again, up to now)
       const was = await days(page);
       // a field being typed in holds it back
       if (id === 'drives') {
