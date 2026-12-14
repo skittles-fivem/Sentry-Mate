@@ -66,6 +66,9 @@ pub struct World {
     pub more: Map<String, Value>,
     /// The command of someone else (its own page) that it works on: (id, verb). Each other one is refused as `busy`.
     pub busy: Option<(String, String)>,
+    /// What it answers is on its way for long: it stays in `held` until the test publishes it.
+    pub holds: bool,
+    pub held: Out,
     /// A cancel only asks a command under way to stop: it ends later ([`Link::finish`]), as with a real one.
     pub slow_stop: bool,
     pub car_code_switch: bool,
@@ -145,6 +148,8 @@ impl World {
             ble: "connected",
             more: Map::new(),
             busy: None,
+            holds: false,
+            held: Vec::new(),
             slow_stop: false,
             car_code_switch: false,
             told_car_code: false,
@@ -594,7 +599,9 @@ impl Wire {
                             self.send(&Packet::PubAck(p.pkid)).await;
                         }
                         if let Some(w) = &pi {
-                            waiting.extend(w.lock().unwrap().take(&p.payload));
+                            let mut w = w.lock().unwrap();
+                            let out = w.take(&p.payload);
+                            if w.holds { w.held.extend(out) } else { waiting.extend(out) }
                         }
                     }
                     Some(_) => {}

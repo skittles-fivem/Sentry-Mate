@@ -521,7 +521,15 @@ fn log_view(
         let Some(hour) = store::hour_of(id) else { return false };
         if held.as_ref().is_none_or(|h| h.0 != hour) {
             let rows = store::rows(e.db(), &slug, hour).unwrap_or_default();
-            held = Some((hour, rows.into_iter().filter(|r| role.sees(r)).map(|r| r.id).collect()));
+            // (a later try of a command has an id of its own there, and belongs to who sent the command)
+            let its = |r: &Row| match &r.try_of {
+                Some(of) => match rows.iter().find(|o| o.id == *of) {
+                    Some(o) => role.sees(o),
+                    None => store::get(e.db(), &slug, of).ok().flatten().is_some_and(|o| role.sees(&o)),
+                },
+                None => role.sees(r),
+            };
+            held = Some((hour, rows.iter().filter(|r| its(r)).map(|r| r.id.clone()).collect()));
         }
         held.as_ref().is_some_and(|h| h.1.contains(id))
     };
@@ -608,6 +616,7 @@ async fn acknowledge(
                     "relock" if l.rec.relock.is_some() => {
                         unlocked = l.rec.relock.take();
                         l.rec.relock_seen_ms = unlocked.as_ref().map(|r| r.at_ms);
+                        l.rec.relock_seen_said_ms = unlocked.as_ref().and_then(|r| r.said_ms);
                         Some("Checked {name}, which its Sentry USB could not lock again by itself.")
                     }
                     _ => None,

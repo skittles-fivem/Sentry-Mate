@@ -247,8 +247,21 @@ pub struct Relock {
     pub id: String,
     /// When the Pi wrote it, by this server's clock.
     pub at_ms: u64,
+    /// The same as the Pi's entry says it: unlike `at_ms`, it is the same each time the entry is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said_ms: Option<u64>,
     /// `master_off`, `unpaired` or `restart` for one that ended without a try for that reason.
     pub dropped: Option<String>,
+}
+
+/// How far the time of an entry may be off when it is read again: how late a status came counts as its clock's error.
+const READ_AGAIN_MS: u64 = 5000;
+
+impl Relock {
+    /// Whether the entry of `said_ms` (`at_ms` by this server's clock) is the one held as (`at`, `said`), or older.
+    pub fn held(at: u64, said: Option<u64>, at_ms: u64, said_ms: u64) -> bool {
+        said == Some(said_ms) || at_ms <= at.saturating_add(if said.is_none() { READ_AGAIN_MS } else { 0 })
+    }
 }
 
 /// A cancel the car's Pi has still to be told of (G.5), until it answered one or nothing of it can run any more.
@@ -289,6 +302,9 @@ pub struct LinkRecord {
     /// The relock entries up to then were put away, or the car was seen locked after them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relock_seen_ms: Option<u64>,
+    /// The time in the entry itself of the last of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relock_seen_said_ms: Option<u64>,
     /// When something came that the pinned key did not sign, until an admin acknowledges it.
     pub bad_signature_ms: Option<u64>,
     /// When the last verified status came, about (kept now and then: for "last heard" after a restart).

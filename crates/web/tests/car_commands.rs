@@ -608,6 +608,47 @@ async fn one_the_sentry_usb_is_too_busy_for_goes_out_again() {
     assert_eq!(k.until(&mut admin, &id, "failed").await["code"], "waited_too_long");
 }
 
+/// A lock pressed before the Pi's `busy` to an unlock came: the unlock does not go out again.
+#[tokio::test]
+async fn an_unlock_it_was_too_busy_for_stays_undone_after_a_lock() {
+    let (k, mut admin, link) = Kit::ready().await;
+    k.later(&mut admin, &link, 2 * MIN).await;
+    (k.world().busy, k.world().holds) = (Some(("01JF0000000000000000000000".into(), "wake".into())), true);
+    let unlock = k.sent(&mut admin, "unlock", json!({})).await;
+    k.came(&unlock).await;
+    k.s.advance(1000);
+    let lock = k.sent(&mut admin, "lock", json!({})).await;
+    assert_eq!(k.command(&mut admin, &lock).await["waiting"], json!(true));
+    (k.world().busy, k.world().holds) = (None, false);
+    let held = std::mem::take(&mut k.world().held);
+    link.publish_all(held);
+    let v = k.until(&mut admin, &unlock, "cancelled").await;
+    assert_eq!(v["cancel_why"], "superseded", "{v}");
+    k.s.advance(3000);
+    k.until(&mut admin, &lock, "done").await;
+    assert_eq!(got(&k), ["unlock", "lock"]);
+    assert_eq!(k.world().sends.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["lock"]);
+}
+
+/// A driver finds both tries of its command in the Pi's log, and no one else's.
+#[tokio::test]
+async fn a_driver_sees_the_later_try_in_the_log() {
+    let (k, mut admin, link) = Kit::ready().await;
+    let (mut a, _) = driver(&k, &mut admin, "driver-a").await;
+    let (mut b, _) = driver(&k, &mut admin, "driver-b").await;
+    k.later(&mut admin, &link, 2 * MIN).await;
+    k.world().busy = Some(("01JF0000000000000000000000".into(), "wake".into()));
+    let id = k.sent(&mut a, "climate-on", json!({})).await;
+    wait("it waits again", async || k.command(&mut admin, &id).await["waiting"] == true).await;
+    k.world().busy = None;
+    k.s.advance(3000);
+    k.until(&mut a, &id, "done").await;
+    k.later(&mut admin, &link, 1000).await;
+    let log = k.url("/control/pi-log");
+    wait("both are there", async || ok(a.get(&log).await)["items"].as_array().unwrap().len() == 2).await;
+    assert_eq!(ok(b.get(&log).await)["items"], json!([]));
+}
+
 /// Control turned off while a later try of a command is under way: the Pi is told the id it knows.
 #[tokio::test]
 async fn a_later_try_is_cancelled_by_the_id_it_went_out_with() {

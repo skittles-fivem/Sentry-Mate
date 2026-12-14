@@ -452,6 +452,15 @@ for (const pack of BUILTIN_PACKS) {
         }
         await page.close();
       });
+      await t.test('a car whose commands are blocked after a wrong signature does not say that they can be sent', async () => {
+        const page = await fresh();
+        await answer(page, SET, (s) => { s.enabled = true; on(s.cars.find((c) => c.car === 'c1')); });
+        await answer(page, LINK, (c) => { c.banners = [{ code: 'bad_signature', at_ms: 1 }]; });
+        await open(page, server, 'car-control', '?car=c1');
+        await page.locator('.cc-state', { hasText: 'On, but blocked' }).waitFor({ timeout: 5000 });
+        assert.match(await state(page), /check it on Controls first/);
+        await page.close();
+      });
       await t.test('a notice that leads to Controls is left out on Controls', async () => {
         const page = await fresh();
         await answer(page, '**/api/v1/notices', (n) => { for (const car of ['c1', 'c2']) n.items.push({ code: `car_link_relock_failed`, level: 'error', message: `${car} may be unlocked.`, fix_link: `/cars/${car}/controls`, detail: { car } }); });

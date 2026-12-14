@@ -1206,7 +1206,7 @@ impl St {
     pub fn look_at_relock(&mut self, app: &AppState, car: CarId) {
         let Some(l) = self.links.get_mut(&car).filter(|l| l.relocked()) else { return };
         let Some(r) = l.rec.relock.take() else { return };
-        l.rec.relock_seen_ms = Some(r.at_ms);
+        (l.rec.relock_seen_ms, l.rec.relock_seen_said_ms) = (Some(r.at_ms), r.said_ms);
         if let Err(e) = self.save_link(app, car) {
             trouble(&ids::car(car), &e);
         }
@@ -1468,6 +1468,15 @@ impl St {
         if pi_only(row) || !row.in_flight() || self.sent.get(&row.id).is_none_or(|w| w.pressed.cc.is_some()) {
             return Ok(false);
         }
+        // (what was pressed after it takes its place, as it would have while it waited)
+        let waits = self.waiting.get(&car);
+        if waits.into_iter().flatten().any(|w| undone_by(w.pressed.verb(), w.pressed.args(), row)) {
+            let Some(w) = self.sent.remove(&row.id) else { return Ok(false) };
+            self.pause.insert(car, now + BUSY_AGAIN_MS);
+            self.superseded(app, row.clone(), &w.pressed.counts)?;
+            self.go_on(app, car);
+            return Ok(true);
+        }
         let mut again = row.clone();
         again.sent_as = Some(store::new_id(now)?);
         (again.status, again.waiting, again.seq) = ("queued".into(), true, 0);
@@ -1476,7 +1485,9 @@ impl St {
         self.pause.insert(car, now + BUSY_AGAIN_MS);
         again.exec_deadline_ms = now.max(w.at_ms.saturating_add(WAIT_MS)) + w.window_ms();
         w.row = again.clone();
-        self.waiting.entry(car).or_default().push_front(w);
+        let all = self.waiting.entry(car).or_default();
+        let at = if w.first() { 0 } else { all.iter().take_while(|w| w.first()).count() };
+        all.insert(at, w);
         self.changed(app, &again)?;
         self.go_on(app, car);
         Ok(true)
@@ -1529,16 +1540,21 @@ impl St {
         let at = if first { all.iter().take_while(|w| w.first()).count() } else { all.len() };
         all.insert(at, Waiting { row: row.clone(), pressed: p, at_ms: now });
         for w in undone {
-            self.buckets.give_back(&w.pressed.counts, now);
-            let mut gone = w.row;
-            (gone.status, gone.code, gone.waiting) = ("cancelled".into(), Some("cancelled".into()), false);
-            gone.msg = Some("It was not sent: a later press took its place.".into());
-            gone.cancel_why = Some("superseded".into());
-            self.changed(app, &gone)?;
-            self.audit_row(app, "car-command-cancelled", &gone, "not sent, as a later command took its place.");
+            self.superseded(app, w.row, &w.pressed.counts)?;
         }
         self.go_on(app, car);
         Ok(Some(self.row(app, car, &row.id)?.unwrap_or(row)))
+    }
+
+    /// Ends a command that nothing was done with, as a later press took its place.
+    fn superseded(&mut self, app: &AppState, mut gone: Row, counts: &[limits::Key]) -> ApiResult<()> {
+        self.buckets.give_back(counts, app.now());
+        (gone.status, gone.code, gone.waiting) = ("cancelled".into(), Some("cancelled".into()), false);
+        gone.msg = Some("It was not sent: a later press took its place.".into());
+        gone.cancel_why = Some("superseded".into());
+        self.changed(app, &gone)?;
+        self.audit_row(app, "car-command-cancelled", &gone, "not sent, as a later command took its place.");
+        Ok(())
     }
 
     /// Sends what waits for a car, as long as nothing else of it runs: each is looked at again first, and one whose

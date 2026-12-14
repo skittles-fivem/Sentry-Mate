@@ -412,11 +412,13 @@ async fn a_lock_that_failed_after_unlocking_is_said() {
     put_away(&k, &mut admin, "relock").await;
     assert!(!k.banners(&mut admin).await.contains_key("relock_failed"));
     assert!(k.notice(&mut admin, "car_link_relock_failed").await.is_none());
-    // the same line of its log says nothing new when it is read again
+    // the same line of its log says nothing new when it is read again, also when its clock seems to be some ms off now
+    k.world().clock_off_ms = -40;
     let link = k.connect().await;
     k.later(&mut admin, &link, MIN).await;
     k.later(&mut admin, &link, MIN).await;
     assert!(!k.banners(&mut admin).await.contains_key("relock_failed"));
+    k.audited(&mut admin, "car-link-relock-failed", 1).await;
 
     // one that the Sentry USB dropped when it started again; the car is locked later
     k.later(&mut admin, &link, 10 * MIN).await;

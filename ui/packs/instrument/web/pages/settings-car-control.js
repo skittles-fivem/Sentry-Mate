@@ -174,14 +174,18 @@ export async function mount(ctx) {
   const known = (c) => (c.car === car ? { login_ok: facts().login_ok, ...c } : c);
   const server = () => ({ ...facts(), ...set });
   // what the status of the open car's Sentry USB says of its Bluetooth and its schedules, while it is online
-  let heard = null;   // { car, status }
+  let heard = null;   // { car, status, blocked }: blocked: a message came that its key did not sign
   async function readHeard(c) {
     if (!c?.pi?.online || c.pairing !== 'verified') { heard = null; return; }
-    try { heard = { car: c.car, status: (await ctx.api.get(`cars/${encodeURIComponent(c.car)}/control`, null, { maxAgeMs: 0 })).reachability }; } catch { heard = null; }
+    try {
+      const now = await ctx.api.get(`cars/${encodeURIComponent(c.car)}/control`, null, { maxAgeMs: 0 });
+      heard = { car: c.car, status: now.reachability, blocked: (now.banners || []).some((b) => b.code === 'bad_signature') };
+    } catch { heard = null; }
   }
   const nowThere = (c) => (heard?.car === c.car && c.pi?.online ? ccPiNow(heard.status) : []);
   const control = (c) => {
     const now = ccControl(set.enabled, known(c), server());
+    if (now.tone === 'live' && heard?.car === c.car && heard.blocked) return { ...now, text: 'On, but blocked', tone: 'warm', why: 'On, but no command is sent: a message came that your Sentry USB did not sign. An admin must check it on Controls first.' };
     return now.tone === 'live' && nowThere(c).some((x) => x.code === 'ble') ? { ...now, text: 'On, but no Bluetooth', tone: 'warm', why: 'On, but the Sentry USB can’t reach the car over Bluetooth now. See below.' } : now;
   };
   const setup = (c) => ccSetup(server(), known(c));

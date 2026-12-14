@@ -574,7 +574,9 @@ fn relock(app: &AppState, st: &mut St, car: CarId, v: &Map<String, Value>) -> Ap
         return Ok(());
     }
     // (a log that is read again brings old ones too: those say nothing of the car as it is)
-    let known = l.rec.relock.as_ref().is_some_and(|r| r.at_ms >= at_ms) || l.rec.relock_seen_ms >= Some(at_ms);
+    let held = |at, said| Relock::held(at, said, at_ms, said_ms);
+    let known = l.rec.relock.as_ref().is_some_and(|r| held(r.at_ms, r.said_ms))
+        || l.rec.relock_seen_ms.is_some_and(|at| held(at, l.rec.relock_seen_said_ms));
     if known || said_ms < l.paired.pinned_ms || now.saturating_sub(at_ms) >= RELOCK_MS {
         return Ok(());
     }
@@ -582,7 +584,7 @@ fn relock(app: &AppState, st: &mut St, car: CarId, v: &Map<String, Value>) -> Ap
     let id = st.sent_row(app, car, id)?.map_or_else(|| id.to_string(), |r| r.id);
     let Some(l) = st.links.get_mut(&car) else { return Ok(()) };
     let dropped = text("dropped").filter(|d| matches!(*d, "master_off" | "unpaired" | "restart")).map(str::to_string);
-    l.rec.relock = Some(Relock { id: id.clone(), at_ms, dropped });
+    l.rec.relock = Some(Relock { id: id.clone(), at_ms, said_ms: Some(said_ms), dropped });
     if let Err(e) = st.save_link(app, car) {
         trouble(&ids::car(car), &e);
     }
