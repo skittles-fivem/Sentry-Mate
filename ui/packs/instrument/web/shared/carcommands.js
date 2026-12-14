@@ -72,6 +72,8 @@ const LEVELS = [[0, 'Off'], [1, 'Low'], [2, 'Medium'], [3, 'High']];
 const DOORS = [['driver_front', 'Driver front'], ['passenger_front', 'Passenger front'], ['driver_rear', 'Driver rear'], ['passenger_rear', 'Passenger rear']];
 const KEY_ROLES = [['driver', 'Driver'], ['charging_manager', 'Charging manager'], ['vehicle_monitor', 'View only']];
 const KEY_FORMS = [['ios_device', 'iPhone'], ['android_device', 'Android phone'], ['cloud_key', 'Cloud key']];
+// (a stop goes over the internet and Bluetooth: it is no emergency stop)
+const STOP_HINT = 'Stop takes a few seconds. The button at the car is the sure way.';
 const pinField = { name: 'pin', label: 'PIN (4 digits)', type: 'pin' };
 const pubField = { name: 'pub', label: 'Public key', type: 'text', hint: 'The text the app or device gives you: 87 letters and digits, the first one a B.' };
 const roleField = { name: 'role', label: 'What the key may do', type: 'select', options: KEY_ROLES };
@@ -91,11 +93,11 @@ export const SECTIONS = Object.freeze([
   ] },
   { id: 'access', title: 'Doors, trunk and windows', icon: 'car', rows: [
     { id: 'frunk', label: 'Frunk', value: 'frunk_open', actions: [b('frunk-open', 'Open')] },
-    { id: 'trunk', label: 'Trunk', value: 'trunk_open', actions: [b('trunk-open', 'Open'), b('trunk-close', 'Close'), b('trunk-stop', 'Stop')] },
+    { id: 'trunk', label: 'Trunk', hint: STOP_HINT, value: 'trunk_open', actions: [b('trunk-open', 'Open'), b('trunk-close', 'Close'), b('trunk-stop', 'Stop')] },
     { id: 'windows', label: 'Windows', value: 'windows_open', actions: [b('windows-vent', 'Open a little'), b('windows-close', 'Close')] },
     { id: 'door', label: 'Powered doors', value: 'doors_open', kind: 'seat', arg2: 'door', seats: DOORS, levels: [['door-open', 'Open'], ['door-close', 'Close']] },
     { id: 'sunroof', label: 'Sunroof', value: 'sunroof_pct', actions: [b('sunroof', 'Vent', { action: 'vent' }), b('sunroof', 'Open', { action: 'open' }), b('sunroof', 'Close', { action: 'close' })] },
-    { id: 'tonneau', label: 'Bed cover', value: 'tonneau_open', actions: [b('tonneau', 'Open', { action: 'open' }), b('tonneau', 'Close', { action: 'close' }), b('tonneau', 'Stop', { action: 'stop' })] },
+    { id: 'tonneau', label: 'Bed cover', hint: STOP_HINT, value: 'tonneau_open', actions: [b('tonneau', 'Open', { action: 'open' }), b('tonneau', 'Close', { action: 'close' }), b('tonneau', 'Stop', { action: 'stop' })] },
     { id: 'homelink', label: 'Garage door (HomeLink)', tip: 'Presses the car’s own garage door button', actions: [b('homelink', 'Press')] },
     { id: 'remote-start', label: 'Driving without a key', tip: 'For someone who has no key or phone with them', value: 'drive_enabled', actions: [b('remote-start', 'Allow')] },
     // the far end of the section, on its own (H.2)

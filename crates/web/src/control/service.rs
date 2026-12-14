@@ -1542,8 +1542,33 @@ impl St {
         for w in undone {
             self.superseded(app, w.row, &w.pressed.counts)?;
         }
+        if let Err(e) = self.end_motion(app, car, verb, &args) {
+            // (the stop waits for it all the same)
+            trouble(&ids::car(car), &e);
+        }
         self.go_on(app, car);
         Ok(Some(self.row(app, car, &row.id)?.unwrap_or(row)))
+    }
+
+    /// A stop was pressed while the trunk or the bed cover is told to move: the Pi ends that command first, as it takes
+    /// no other while it works on one. What became of it is what the Pi says (the car may have had it), and the stop goes
+    /// out after that in any case.
+    fn end_motion(&mut self, app: &AppState, car: CarId, stop: &Verb, args: &Map<String, Value>) -> ApiResult<()> {
+        if !matches!(stop.name, "trunk-stop" | "tonneau") || !limits::first(stop.name, args) {
+            return Ok(());
+        }
+        let slug = ids::car(car);
+        let under_way = |r: &&Row| r.car == slug && r.in_flight() && !r.waiting && undone_by(stop, args, r);
+        // (a stop is no motion)
+        let moves = |r: &&Row| registry::row(&r.verb).is_some_and(|v| !limits::first(v.name, &r.args));
+        let sent: Vec<String> =
+            self.live.values().filter(under_way).filter(moves).map(|r| r.wire_id().to_string()).collect();
+        let Some(l) = self.links.get_mut(&car).filter(|_| !sent.is_empty()) else { return Ok(()) };
+        l.rec.owed.ids.extend(sent);
+        l.rec.owed.at_ms = app.now();
+        // (one that can't be written down is sent all the same)
+        let wrote = self.save_link(app, car);
+        wrote.and(self.settle_owed(app, car))
     }
 
     /// Ends a command that nothing was done with, as a later press took its place.

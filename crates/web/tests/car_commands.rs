@@ -630,6 +630,42 @@ async fn an_unlock_it_was_too_busy_for_stays_undone_after_a_lock() {
     assert_eq!(k.world().sends.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["lock"]);
 }
 
+/// Stop pressed while the trunk is told to open: the Pi is told to end that one, and the stop goes out after its final,
+/// whatever it says.
+#[tokio::test]
+async fn a_stop_ends_the_motion_under_way_first() {
+    for (verb, args, stop, how) in [
+        ("trunk-open", json!({}), ("trunk-stop", json!({})), "cancelled"),
+        ("trunk-close", json!({}), ("trunk-stop", json!({})), "failed"),
+        ("trunk-open", json!({}), ("trunk-stop", json!({})), "done"),
+    ] {
+        let (k, mut admin, link) = Kit::ready().await;
+        k.later(&mut admin, &link, 2 * MIN).await;
+        (k.world().acts, k.world().slow_stop) = (Acts::Waits, true);
+        let id = k.sent(&mut admin, verb, args).await;
+        k.until(&mut admin, &id, "accepted").await;
+        k.s.advance(1000);
+        let halt = k.sent(&mut admin, stop.0, stop.1).await;
+        assert_eq!(k.command(&mut admin, &halt).await["waiting"], json!(true));
+        wait("the Pi is told to end it", async || {
+            k.world().got.iter().any(|r| r["verb"] == "cancel" && r["args"] == json!({ "ids": [id] }))
+        })
+        .await;
+        assert_eq!(got(&k).iter().filter(|v| *v == "trunk-stop").count(), 0, "not before the final");
+        assert_eq!(k.command(&mut admin, &id).await["status"], "accepted", "what became of it is for the Pi to say");
+        k.world().acts = Acts::Runs;
+        let (code, msg) = match how {
+            "cancelled" => ("cancelled", ""),
+            "failed" => ("timeout", "the car did not answer; it may have happened"),
+            _ => ("ok", ""),
+        };
+        link.finish(&id, how, code, msg);
+        k.until(&mut admin, &id, how).await;
+        k.until(&mut admin, &halt, "done").await;
+        assert_eq!(got(&k).iter().filter(|v| *v == "trunk-stop").count(), 1);
+    }
+}
+
 /// A driver finds both tries of its command in the Pi's log, and no one else's.
 #[tokio::test]
 async fn a_driver_sees_the_later_try_in_the_log() {
