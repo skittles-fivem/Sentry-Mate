@@ -4,7 +4,6 @@
 //!
 //! Sentry Mate limits no command by itself. A limit is one the owner set on the Sentry USB, which then refuses.
 
-use serde_json::{Map, Value};
 use std::collections::{HashMap, VecDeque};
 
 const MIN: u64 = 60_000;
@@ -21,15 +20,6 @@ pub const KEY_MS: u64 = 10 * MIN;
 /// takes 10 a minute in all and counts a lock too (I.4). The others end at 8, so a lock always fits.
 pub const SENT: usize = 8;
 const SENT_MS: u64 = MIN + 2000;
-
-/// Whether a command goes before all that wait, and is held back by nothing: a lock, and what stops something.
-pub fn first(verb: &str, args: &Map<String, Value>) -> bool {
-    match verb {
-        "lock" | "trunk-stop" | "warmup-test-stop" => true,
-        "tonneau" => args.get("action").and_then(Value::as_str) == Some("stop"),
-        _ => false,
-    }
-}
 
 /// What went to each car in the last minute.
 #[derive(Default)]
@@ -123,14 +113,6 @@ mod tests {
     use super::*;
 
     const NOW: u64 = 1_790_000_000_000;
-
-    #[test]
-    fn a_lock_and_the_stops_go_first() {
-        let none = Map::new();
-        let stop = Map::from_iter([("action".to_string(), "stop".into())]);
-        assert!(["lock", "trunk-stop", "warmup-test-stop"].iter().all(|v| first(v, &none)) && first("tonneau", &stop));
-        assert!(["unlock", "tonneau", "warmup-test-start", "wake"].iter().all(|v| !first(v, &none)));
-    }
 
     #[test]
     fn what_goes_to_a_car_stays_below_the_fixed_limit_of_an_older_pi() {

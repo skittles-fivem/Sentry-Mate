@@ -57,9 +57,8 @@
 .ct-val:empty, .ct-src[hidden] { display: none; }
 @container ct-rows (min-width: 34rem) {
   /* (room for two small lines is kept in every row: a press moves nothing) */
-  .ct-text { flex-wrap: nowrap; align-items: center; min-height: round(calc(2.8 * max(0.75rem, var(--fs-floor))), 2px); }
-  .ct-label, .ct-val { flex: none; }
-  .ct-line { flex: 1 1 0; min-height: 0; }
+  .ct-text { align-items: center; align-content: center; min-height: round(calc(2.8 * max(0.75rem, var(--fs-floor))), 2px); }
+  .ct-line { flex: 1 1 round(12rem, var(--e)); min-height: 0; }   /* (under them where a long value leaves it less) */
 }
 .ct-acts { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: round(0.5rem, var(--e)); min-width: 0; }
 .ct-acts .btn { min-width: round(4rem, var(--e)); justify-content: center; }

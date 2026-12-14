@@ -571,10 +571,10 @@ export async function mount(ctx) {
         setText(p.value, x?.text ?? '');
         // (where each value is from and its age: on the value itself, not in a line of every row. The top says how fresh it all is)
         if (x) from = cc.olderText(x, v, t);
-        const origin = x?.source ?? '';
-        if (p.value.title !== origin) p.value.title = origin;
         // (only what is in sight: not what is folded away)
         else if (!p.state.closest('details:not([open])')) unsaid += 1;
+        const origin = x?.source ?? '';
+        if (p.value.title !== origin) p.value.title = origin;
         if (x && v[row.value]) p.follow?.(v[row.value]);
       }
       for (const b of p.buttons) {

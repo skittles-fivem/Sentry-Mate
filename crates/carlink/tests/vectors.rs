@@ -3812,23 +3812,23 @@ fn checks_file() -> File {
         ("exec_deadline_ms", json!(1765390060000u64)),
     ]));
     c("rotate-key with a sched- actor", rot_sys, None, n.clone(), n.clone(), refused("bad_args"));
-    // I.4: caps are counted at accept; cancel is never refused by a cap
-    c(
-        "cancel with the caps reached",
-        sys("cancel", json!({"all": true})),
-        None,
-        n.clone(),
-        json!({"caps_ok": false}),
-        accept(0),
-    );
-    c(
-        "ping with the caps reached",
-        sys("ping", json!({})),
-        None,
-        n.clone(),
-        json!({"caps_ok": false}),
-        refused("rate_limited"),
-    );
+    // I.4: a limit the owner set refuses no lock, no stop and nothing the server sends by itself
+    let none = json!({"caps_ok": false});
+    for (verb, args) in [("cancel", json!({"all": true})), ("ping", json!({})), ("log-sync", base_args("log-sync"))] {
+        c(&format!("{verb} with the limits reached"), sys(verb, args), None, n.clone(), none.clone(), accept(0));
+    }
+    for (verb, args, tier, t) in [
+        ("lock", json!({}), accept(0), 0),
+        ("trunk-stop", json!({}), accept(0), 0),
+        ("tonneau", json!({"action": "stop"}), accept(0), 0),
+        ("warmup-test-stop", json!({}), accept(0), 0),
+        ("tonneau", json!({"action": "close"}), refused("rate_limited"), 1),
+    ] {
+        let until = json!(1765390025000u64);
+        let env = p(&[("verb", json!(verb)), ("args", args.clone()), ("tier", json!(t)), ("exec_deadline_ms", until)]);
+        let what = args.get("action").and_then(Value::as_str).map(|a| format!(" {a}")).unwrap_or_default();
+        c(&format!("{verb}{what} with the limits reached"), env, None, n.clone(), none.clone(), tier);
+    }
     // B.5: a verified code is used up at once, even when a later step refuses
     c(
         "a good car code, then the caps refuse (the step stays used)",

@@ -87,7 +87,7 @@ pub(super) const WAIT_MS: u64 = 15_000;
 const AFTER_DEADLINE_MS: u64 = 20_000;
 /// After the Pi said `busy`, the next try waits this long.
 const BUSY_AGAIN_MS: u64 = 3000;
-/// So many commands of a car wait at most, and so many with the ones that go first ([`limits::first`]).
+/// So many commands of a car wait at most, and so many with the ones that go first ([`registry::first`]).
 const WAITING: usize = 5;
 const WAITING_ALL: usize = 10;
 /// A clock that goes back by less than this is left alone.
@@ -361,7 +361,7 @@ struct Waiting {
 
 impl Waiting {
     fn first(&self) -> bool {
-        limits::first(&self.row.verb, &self.row.args)
+        registry::first(&self.row.verb, &self.row.args)
     }
 
     /// How long it may run once it is sent.
@@ -853,7 +853,7 @@ fn undone_by(later: &Verb, args: &Map<String, Value>, row: &Row) -> bool {
         "lock" => registry::row(&row.verb).is_some_and(|v| registry::opening(v, &row.args)),
         "trunk-stop" => matches!(row.verb.as_str(), "trunk-open" | "trunk-close"),
         "warmup-test-stop" => row.verb == "warmup-test-start",
-        "tonneau" if limits::first(later.name, args) => row.verb == "tonneau",
+        "tonneau" if registry::first(later.name, args) => row.verb == "tonneau",
         _ => false,
     }
 }
@@ -1374,6 +1374,10 @@ impl St {
                 if r.status == "cancelled" && r.was_sent() && r.signed_final.is_none() {
                     self.ended_here(car, &r, now);
                 }
+                // (an older Pi counts them over a restart of this server too)
+                if r.was_sent() {
+                    self.went.went(&r.car, r.sent_ms);
+                }
                 let lately = now.saturating_sub(r.issued_ms) < limits::KEY_MS;
                 if let Some((idem, a)) = Answer::kept(&r).filter(|_| lately) {
                     self.answers.put(idem, a, r.issued_ms, now);
@@ -1507,7 +1511,7 @@ impl St {
     pub fn may_wait(&self, app: &AppState, ask: &Ask, verb: &Verb, args: &Map<String, Value>) -> ApiResult<()> {
         let car = ask.car;
         let waits = self.waiting.get(&car).map_or(0, VecDeque::len);
-        let most = if limits::first(verb.name, args) { WAITING_ALL } else { WAITING };
+        let most = if registry::first(verb.name, args) { WAITING_ALL } else { WAITING };
         if registry::pi_only(verb, args) || waits < most || !self.running(car, app.now()) {
             return Ok(());
         }
@@ -1540,7 +1544,7 @@ impl St {
         // (its end at the latest; the true one once it is sent)
         row.exec_deadline_ms += WAIT_MS;
         self.changed(app, &row)?;
-        let first = limits::first(verb.name, &args);
+        let first = registry::first(verb.name, &args);
         let all = self.waiting.entry(car).or_default();
         let mut undone = Vec::new();
         if first {
@@ -1564,13 +1568,13 @@ impl St {
     /// no other while it works on one. What became of it is what the Pi says (the car may have had it), and the stop goes
     /// out after that in any case.
     fn end_motion(&mut self, app: &AppState, car: CarId, stop: &Verb, args: &Map<String, Value>) -> ApiResult<()> {
-        if !matches!(stop.name, "trunk-stop" | "tonneau") || !limits::first(stop.name, args) {
+        if !matches!(stop.name, "trunk-stop" | "tonneau") || !registry::first(stop.name, args) {
             return Ok(());
         }
         let slug = ids::car(car);
         let under_way = |r: &&Row| r.car == slug && r.in_flight() && !r.waiting && undone_by(stop, args, r);
         // (a stop is no motion)
-        let moves = |r: &&Row| registry::row(&r.verb).is_some_and(|v| !limits::first(v.name, &r.args));
+        let moves = |r: &&Row| registry::row(&r.verb).is_some_and(|v| !registry::first(v.name, &r.args));
         let sent: Vec<String> =
             self.live.values().filter(under_way).filter(moves).map(|r| r.wire_id().to_string()).collect();
         let Some(l) = self.links.get_mut(&car).filter(|_| !sent.is_empty()) else { return Ok(()) };

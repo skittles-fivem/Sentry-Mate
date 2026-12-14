@@ -476,8 +476,8 @@ export function valueText(key, v, { fahrenheit = false, km = false } = {}) {
 export const optionText = (row, value, label, opts) => (row.arg === 'level' && valueText('cop_level', value, opts)) || label;
 
 /**
- * What a row says the car is doing now: { text, source, at_ms }, or null when nobody said it. source: where it comes from and
- * how old it is; at_ms: when it was so. The lock says an open door too, and where that is from when it is another word than the lock's.
+ * What a row says the car is doing now: { text, source, at_ms, also_ms }, or null when nobody said it. source: where it comes from and
+ * how old it is; at_ms: when it was so, and also_ms its second part (the doors) where it says two. The lock says an open door too, and where that is from when it is another word than the lock's.
  */
 export function rowValue(row, values, nowMs, opts = {}) {
   const x = row.value ? values[row.value] : null, text = x ? valueText(row.value, x.value, opts) : null;
@@ -487,18 +487,23 @@ export function rowValue(row, values, nowMs, opts = {}) {
   const doors = row.also === 'doors_open' ? (y.value === 0 ? 'all doors closed' : `${more.replace(/^Open: /, '')} open`) : more;
   if (text == null) return { text: capital(doors), source: from(y), at_ms: y.at_ms };
   const same = sourceText(x.source) === sourceText(y.source) && Math.abs((x.at_ms ?? 0) - (y.at_ms ?? 0)) < 60000;
-  return { text: `${text}, ${doors}`, source: same ? from(x) : `${from(x)}; doors: ${from(y)}`, at_ms: x.at_ms == null || y.at_ms == null ? null : Math.min(x.at_ms, y.at_ms) };
+  return { text: `${text}, ${doors}`, source: same ? from(x) : `${from(x)}; doors: ${from(y)}`, at_ms: x.at_ms, also_ms: y.at_ms };
 }
 
 const OLDER_MS = 15 * 60000;
+// (said anew with every status of the Sentry USB, also while the car sleeps: they say nothing of how old the rest is)
+const ALWAYS_NEW = new Set(['asleep', 'user_present', 'gear', 'gear_seen']);
+const newestMs = (values) => Math.max(...Object.entries(values).map(([k, v]) => (ALWAYS_NEW.has(k) ? null : v?.at_ms) ?? -Infinity));
 /**
  * How old a row's value is ("3 h ago"), only where it is clearly older than the newest thing the car said: the page's top says how
- * fresh the rest is. '' otherwise.
+ * fresh the rest is. Where only the lock or only the doors are, it says which. '' otherwise.
  */
 export function olderText(x, values, nowMs) {
-  if (x?.at_ms == null) return '';
-  const newest = Math.max(...Object.values(values).map((v) => v?.at_ms ?? -Infinity));
-  return newest - x.at_ms > OLDER_MS ? `${ageText(nowMs - x.at_ms)} ago` : '';
+  if (!x) return '';
+  const newest = newestMs(values), old = (ms) => ms != null && newest - ms > OLDER_MS, ago = (ms) => `${ageText(nowMs - ms)} ago`;
+  if (x.also_ms == null) return old(x.at_ms) ? ago(x.at_ms) : '';
+  if (old(x.at_ms) && old(x.also_ms)) return ago(Math.min(x.at_ms, x.also_ms));
+  return old(x.also_ms) ? `doors: ${ago(x.also_ms)}` : old(x.at_ms) ? `lock: ${ago(x.at_ms)}` : '';
 }
 
 /** The most the car may charge with: what it says now, else what its logs said last (`logged`: the answer of control/last-known; a higher current it had itself counts too), else 48. */
@@ -715,6 +720,9 @@ export function chips(c, values, nowMs, { asleepKnown = true, list = null, lost_
   const fresh = isFresh(c, nowMs), out = [];
   if (c.control === 'unpaired' || c.control === 'needs_repair') {
     out.push({ id: 'control', label: 'Control', text: c.control === 'unpaired' ? 'Not paired' : 'Pair again', tone: 'warm' });
+    // (its values are shown all the same: how old the newest is)
+    const newest = newestMs(values);
+    if (newest > 0) out.push({ id: 'car', label: 'Car', text: `Last heard ${ageText(nowMs - newest)} ago`, tone: 'plain' });
     return out;
   }
   const age = c.heard_ms != null ? ageText(nowMs - c.heard_ms) : null, lost = lost_ms != null;

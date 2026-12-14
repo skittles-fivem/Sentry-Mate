@@ -7,7 +7,7 @@
   "control": [
     "role", "verbs[].verb", "verbs[].tier", "verbs[].group",
     "steps.password", "steps.code", "steps.car_code", "steps.car_code_slot", "steps.set_by_admin",
-    "limits.car_left", "limits.car_next_ms", "limits.risky_left", "limits.risky_next_ms", "limits.opening_left", "limits.opening_next_ms", "limits.alert_left", "limits.alert_next_ms", "limits.steps_locked_until_ms", "driver_right",
+    "limits.car_left", "limits.car_next_ms", "limits.steps_locked_until_ms", "driver_right",
     "reachability.control", "reachability.online", "reachability.status_age_ms", "reachability.ble", "reachability.ble_why", "reachability.sched_off", "reachability.rssi", "reachability.session",
     "reachability.clock_synced", "reachability.clock_skew_ms", "reachability.server_clock_ok", "reachability.control_on", "reachability.takeover_ms",
     "car_state.*.value", "car_state.*.source", "car_state.*.age_ms", "car_state.asleep?", "car_state.gear?", "car_state.amps_max?",

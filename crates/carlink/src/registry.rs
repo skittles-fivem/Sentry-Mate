@@ -725,7 +725,16 @@ pub fn est_ms(verb: &Verb, args: &Map<String, Value>) -> Option<u64> {
     }
 }
 
-/// An opening verb (I.4's cap of 3 an hour): unlock, frunk/trunk/door open, tonneau open, windows-vent, sunroof
+/// What goes before all that wait, and is held back by no limit: a lock, and what stops something (G.2, I.4).
+pub fn first(verb: &str, args: &Map<String, Value>) -> bool {
+    match verb {
+        "lock" | "trunk-stop" | "warmup-test-stop" => true,
+        "tonneau" => s(args, "action") == Some("stop"),
+        _ => false,
+    }
+}
+
+/// An opening verb (the owner may limit them by the hour, I.4): unlock, frunk/trunk/door open, tonneau open, windows-vent, sunroof
 /// open/vent, homelink, remote-start.
 pub fn opening(verb: &Verb, args: &Map<String, Value>) -> bool {
     match verb.name {

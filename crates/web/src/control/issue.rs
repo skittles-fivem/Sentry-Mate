@@ -378,7 +378,7 @@ fn offline() -> ApiError {
 /// Whether one more may go now: a Sentry USB of an older version takes so many a minute, a lock among them.
 fn limited(app: &AppState, st: &St, car: CarId, w: &Wanted) -> ApiResult<()> {
     match st.room(app, car) {
-        Some((0, next)) if !limits::first(w.verb.name, &w.args) => {
+        Some((0, next)) if !registry::first(w.verb.name, &w.args) => {
             Err(rate_limited(next.saturating_sub(app.now()).div_ceil(1000).max(1)))
         }
         _ => Ok(()),
@@ -462,7 +462,7 @@ fn early(app: &AppState, st: &St, ask: &Ask, w: &Wanted) -> ApiResult<()> {
     // (a second lock or stop does no harm, and may be what is needed)
     let held =
         st.unknown.get(&(car, w.verb.name.to_string())).is_some_and(|at| now.saturating_sub(*at) < UNKNOWN_HOLD_MS);
-    if held && !limits::first(w.verb.name, &w.args) {
+    if held && !registry::first(w.verb.name, &w.args) {
         return no("pending_unknown", "The last one got no answer and may still have happened. Look at the car first.");
     }
     Ok(())

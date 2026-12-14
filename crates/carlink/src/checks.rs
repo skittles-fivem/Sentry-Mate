@@ -3,7 +3,7 @@
 //!
 //! What the function does not do (the caller's part, in this order): persist `last_seq = seq` and the `received`
 //! cache entry in one fsynced write for every outcome that [`Outcome::persists_seq`]; publish the signed result
-//! (only the final for a refusal, `accepted` first otherwise); count the Pi caps and record the `idem` only for
+//! (only the final for a refusal, `accepted` first otherwise); count the limits the owner set and record the `idem` only for
 //! `Accept` (persisted before `accepted` is published).
 
 use ed25519_dalek::VerifyingKey;
@@ -61,7 +61,8 @@ pub trait Lookups {
     fn id_cache(&self, id: &str) -> Cached;
     /// Checks and updates a car-code slot (B.5; [`carcode::check`]).
     fn car_code(&mut self, slot: &str, code: &str, now_ms: u64) -> CodeResult;
-    /// The Pi caps (I.4) would allow this envelope (nothing counted here).
+    /// The limits the owner set (I.4) would allow this envelope (nothing counted here). Not asked for what no limit
+    /// holds back ([`limited`]).
     fn caps_ok(&self, verb: &Verb, args: &Map<String, Value>) -> bool;
     /// The earlier id with the same `idem` whose record still blocks (`earlier_recv_ms + 600000 > now`, Pi receive
     /// times). Only accepted envelopes record an `idem` (D.5); refusals and I.3 `expired` record nothing.
@@ -121,6 +122,12 @@ pub fn group_allowed(allow: &[Group], g: Group) -> bool {
 
 /// System verbs that pass the master switch (I.3 step 16, I.7): none touches the car or changes trust.
 pub const SWITCH_EXEMPT: [&str; 3] = ["ping", "cancel", "log-sync"];
+
+/// Whether a limit the owner set on the Pi may refuse it, and counts it (I.4): not a lock, what stops something, or what
+/// the server sends by itself.
+pub fn limited(verb: &Verb, args: &Map<String, Value>) -> bool {
+    !SWITCH_EXEMPT.contains(&verb.name) && !registry::first(verb.name, args)
+}
 
 /// I.3 step 14a, the actor binding: `ping`, `cancel` and `log-sync` need `sys`, and `sys` is refused with every
 /// other verb; `rotate-key` needs a `u-` actor (the acting admin); a `sched-` actor is refused with a system verb,
@@ -250,7 +257,7 @@ pub fn check_req<L: Lookups>(pi: &Pi, l: &mut L, bytes: &[u8]) -> Outcome {
         (CcRule::Needed, _) => return Outcome::refuse("car_code_needed"),
         _ => {}
     }
-    if verb.name != "cancel" && !l.caps_ok(verb, args) {
+    if limited(verb, args) && !l.caps_ok(verb, args) {
         return Outcome::refuse("rate_limited");
     }
     if let Some(i) = idem

@@ -141,6 +141,12 @@ test('the labels: ages count, and only CAN is called live', () => {
   const at = (ms) => ({ value: true, source: 'can', at_ms: ms }), vals = { locked: at(T - 2000), volume: at(T - 11 * 60_000), p2d_on: at(T - 3 * 3_600_000) };
   assert.deepEqual(Object.values(vals).map((x) => cc.olderText(x, vals, T)), ['', '', '3 h ago']);
   assert.equal(cc.olderText(at(T - 3 * 3_600_000), { a: at(T - 3 * 3_600_000 - 60_000) }, T), '', 'a car asleep for hours: all as old');
+  assert.equal(cc.olderText(vals.p2d_on, { p2d_on: vals.p2d_on, asleep: at(T - 1000), gear: at(T - 1000) }, T), '', 'every status says these anew');
+  const two = (at_ms, also_ms) => cc.olderText({ at_ms, also_ms }, vals, T), H = 3_600_000;
+  assert.deepEqual([two(T, T), two(T, T - 3 * H), two(T - 3 * H, T), two(T - 2 * H, T - 3 * H)], ['', 'doors: 3 h ago', 'lock: 3 h ago', '3 h ago']);
+  const un = { ...read({}), control: 'unpaired' };
+  assert.deepEqual(cc.chips(un, { locked: at(T - 72 * H), asleep: at(T) }, T).map((x) => x.text), ['Not paired', 'Last heard 3 d ago']);
+  assert.deepEqual(cc.chips(un, {}, T).map((x) => x.id), ['control']);
   assert.equal(cc.olderText({ value: 1, at_ms: null }, vals, T), '');
   // nobody says the gear now: the last one of a log, as what it is
   const n = read({ reach: { status_age_ms: null }, state: { gear: null, asleep: null } });
