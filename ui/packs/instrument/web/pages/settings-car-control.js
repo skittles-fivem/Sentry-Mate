@@ -19,14 +19,15 @@
 //
 // Beside each switch that the Sentry USB has too stands what its last signed status says of its own ("Sentry USB: on");
 // what is on here and refused there is said as a warning, and only then. That is read again every few seconds, without
-// touching what is ticked.
+// touching what is ticked. What its status says of its Bluetooth and its schedules now stands there too.
 //
-// API: GET/PUT settings/car-control, POST car-control/off, POST cars/{car}/control/off, GET network (the web port).
+// API: GET/PUT settings/car-control, POST car-control/off, GET cars/{car}/control (its `reachability`), POST
+// cars/{car}/control/off, GET network (the web port).
 
 import { h, replace } from '../shared/dom.js';
 import { buildUrl } from '../shared/state.js';
 import {
-  CC_SETTINGS, CC_FLAGS, CC_RISK, CC_RISK_THEIRS, CC_CODE_WARNING, CC_TRUST, CC_LIMITS, CC_KILL, ccPiOn, ccPiCant, ccPiProblems, ccTurnOnPi, ccTurnOnRisk, ccCarPath, ccGroup, ccOnControls, ccVerb,
+  CC_SETTINGS, CC_FLAGS, CC_RISK, CC_RISK_THEIRS, CC_CODE_WARNING, CC_TRUST, CC_LIMITS, CC_KILL, ccPiOn, ccPiCant, ccPiProblems, ccPiNow, ccTurnOnPi, ccTurnOnRisk, ccCarPath, ccGroup, ccOnControls, ccVerb,
   ccFlagOf, ccFlagGroup, ccPairing, ccPaired, ccControl, ccSetup, ccSteps, ccCarPatch, ccChanged, ccCarAdds, ccCarWords, ccCarNeeds, ccMerge, ccGrantWords, ccMayUse,
 } from '../shared/carcontrol.js';
 import { ageText, equipmentOf } from '../shared/carcommands.js';
@@ -36,7 +37,7 @@ import { emptyState, statePanel } from '../core/states.js';
 import { dataTable } from '../core/table.js';
 import { flash } from '../core/flash.js';
 import { readNetwork } from '../core/address.js';
-import { date } from '../core/fmt.js';
+import { date, clockZone } from '../core/fmt.js';
 import { onSession } from '../core/session.js';
 import { refreshAccess } from '../core/control-access.js';
 import { pairingPart } from './car-control-pairing.js';
@@ -100,7 +101,7 @@ export async function mount(ctx) {
   const order = [...names.keys()];
   const sorted = () => [...set.cars].sort((a, b) => !!names.get(a.car)?.sold - !!names.get(b.car)?.sold || order.indexOf(a.car) - order.indexOf(b.car));
 
-  const tz = ctx.tz || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  const tz = clockZone([...names.values()], ctx.tz);
   if (draftsOf !== ctx.me?.id) { drafts.clear(); draftsOf = ctx.me?.id; }
   const keeps = new Map();  // car -> what of its pairing is open on this visit
   const find = (c) => set.cars.find((x) => x.car === c);
@@ -172,7 +173,17 @@ export async function mount(ctx) {
   const facts = () => pairing?.facts() || {};
   const known = (c) => (c.car === car ? { login_ok: facts().login_ok, ...c } : c);
   const server = () => ({ ...facts(), ...set });
-  const control = (c) => ccControl(set.enabled, known(c), server());
+  // what the status of the open car's Sentry USB says of its Bluetooth and its schedules, while it is online
+  let heard = null;   // { car, status }
+  async function readHeard(c) {
+    if (!c?.pi?.online || c.pairing !== 'verified') { heard = null; return; }
+    try { heard = { car: c.car, status: (await ctx.api.get(`cars/${encodeURIComponent(c.car)}/control`, null, { maxAgeMs: 0 })).reachability }; } catch { heard = null; }
+  }
+  const nowThere = (c) => (heard?.car === c.car && c.pi?.online ? ccPiNow(heard.status) : []);
+  const control = (c) => {
+    const now = ccControl(set.enabled, known(c), server());
+    return now.tone === 'live' && nowThere(c).some((x) => x.code === 'ble') ? { ...now, text: 'On, but no Bluetooth', tone: 'warm', why: 'On, but the Sentry USB can’t reach the car over Bluetooth now. See below.' } : now;
+  };
   const setup = (c) => ccSetup(server(), known(c));
   const parts = { setup: h('div'), state: h('div', { class: 'cc-anchor' }), settings: h('div', { class: 'cc-anchor' }), who: h('div') };
   const pairBox = h('div', { class: 'cc-anchor' });
@@ -202,7 +213,7 @@ export async function mount(ctx) {
     const where = { broker: pairBox, pair: pairBox, answer: pairBox, groups: parts.settings, pi: parts.state, on: parts.state };
     const left = steps.filter((s) => !s.done).length;
     replace(parts.setup, said, sold || c.auto_off || !next ? null : panel({ title: 'Set-up', icon: 'check', cls: 'cc-setup' },
-      h('p', { class: 'note' }, left === 1 ? 'One step left until you can send the first command.' : `${left} of ${steps.length} steps left until you can send the first command.`),
+      h('p', { class: 'note' }, left === 1 && next.waits ? 'Everything is on here.' : left === 1 ? 'One step left until you can send the first command.' : `${left} of ${steps.length} steps left until you can send the first command.`),
       h('ol', { class: 'cc-todo' }, steps.map((s) => h('li', { class: [s.done && 'is-done', s === next && 'is-next'], dataset: { step: s.id }, 'aria-current': s === next ? 'step' : null },
         h('span', { class: 'cc-todo-mark', 'aria-hidden': 'true' }, s.done ? icon('check', 'ico--sm') : null),
         h('div', null, h('b', null, s.title), s.done ? h('span', { class: 'sr-only' }, ' (done)') : null, s === next ? h('p', { class: 'note' }, s.text) : null),
@@ -258,7 +269,7 @@ export async function mount(ctx) {
         ['Car code for risky commands', `${pi.car_code_required ? 'On' : 'Off'}${slots ? `, ${slots} ${slots === 1 ? 'person has' : 'people have'} one` : ', nobody has one'}`],
         ['Last heard', `${ageText(pi.status_age_ms)} ago${pi.online ? '' : ' (offline now)'}`],
       ]),
-      ccPiProblems(c).map((p) => h('p', { class: 'note warn', dataset: { pi: p.code } }, p.text)));
+      [...nowThere(c), ...ccPiProblems(c)].map((p) => h('p', { class: 'note warn', dataset: { pi: p.code } }, p.text)));
   }
   /** What the Sentry USB says now, put beside the switches. What is ticked and not saved stays as it is. */
   async function refreshPi() {
@@ -273,6 +284,8 @@ export async function mount(ctx) {
     if (ccChanged(set, all) || link(set, c) !== link(all, now)) { set = all; paintAll(); paintCars(); paintParts(); arrange(); pairing?.repaint(); return; }
     const drawn = () => JSON.stringify([ccPiOn(c, 'control'), control(c), setup(c).map((s) => s.done), c.pi?.allow]);
     const was = drawn();
+    await readHeard(now);
+    if (!ctx.alive() || car !== mine || c !== find(mine) || document.querySelector('dialog[open]')) return;
     c.pi = now.pi;
     for (const f of piTags) f(c);
     // (only what the Sentry USB says is drawn again, so that a button keeps the focus)
@@ -423,9 +436,10 @@ export async function mount(ctx) {
 
   function show(c) {
     car = c;
+    heard = null;
     paintCar(); paintParts();
     if (set.cars.length > 1) paintList();
-    return pairing ? pairing.load() : null;
+    return pairing ? Promise.all([pairing.load(), readHeard(find(c)).then(() => { if (!heard || car !== c || !find(c) || !ctx.alive()) return; paintState(find(c)); if (carsBox.firstChild) paintList(); })]) : null;
   }
   paintAll(); paintCars();
   await show(car);

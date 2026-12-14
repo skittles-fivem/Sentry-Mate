@@ -768,7 +768,7 @@ export async function mount(ctx) {
       h('p', { class: 'why-state' }, old && n.state !== 'unknown' ? `At its last log: ${awakeText[0].toLowerCase()}${awakeText.slice(1)}` : awakeText),
       reasons.length ? h('ul', { class: 'why-list' }, reasons.map((r) => h('li', null, h('b', null, AWAKE[r][0]), h('span', null, AWAKE[r][1]))))
         : n.state === 'parked' ? h('p', { class: 'note' }, old ? 'Nothing the car reported then kept it awake.' : 'Nothing the car reports keeps it awake; it should fall asleep soon.') : null,
-      h('p', { class: 'note' }, 'Read from the car’s own messages. Sentry Mate only listens, so it never keeps the car awake.'));
+      h('p', { class: 'note' }, 'Read from the car’s own messages. Reading the car’s messages never keeps it awake.'));
 
     // status flags: each door and lid by name; a pair keeps its label and value together and wraps whole. Each value
     // is the car's newest: one the car sends no more now (asleep) is its last known

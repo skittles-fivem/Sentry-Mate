@@ -28,7 +28,7 @@ import { confirmDialog, openDialog } from '../core/dialog.js';
 import { copyBtn, pasteRow } from '../core/copy.js';
 import { addressPart, readNetwork } from '../core/address.js';
 import { rhUrl } from '../shared/reach.js';
-import { dateTime, ago, num, tzName } from '../core/fmt.js';
+import { dateTime, ago, num, tzName, clockZone } from '../core/fmt.js';
 import { askPassword, STAY } from './settings-server-move.js';
 
 const enc = encodeURIComponent;
@@ -64,7 +64,7 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
   let refreshing = null;
   let busy = false;
   const carName = (id) => cars.find((c) => c.id === id)?.name || id;
-  const tz = ctx.tz || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  const tz = clockZone(cars, ctx.tz);
   const at = (ms) => `${dateTime(ms, tz)} ${tzName(tz)}`;
   const when = (ms) => (ms ? h('span', { title: at(ms) }, ago(ms)) : faint('never'));
   /** The cars whose Sentry USB is paired through this broker, by name (car control's own logins). */

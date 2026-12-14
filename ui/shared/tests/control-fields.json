@@ -7,17 +7,17 @@
   "control": [
     "role", "verbs[].verb", "verbs[].tier", "verbs[].group",
     "steps.password", "steps.code", "steps.car_code", "steps.car_code_slot", "steps.set_by_admin",
-    "limits.car_left", "limits.car_next_ms", "limits.risky_left", "limits.risky_next_ms", "limits.opening_left", "limits.opening_next_ms", "limits.steps_locked_until_ms", "driver_right",
-    "reachability.control", "reachability.online", "reachability.status_age_ms", "reachability.ble", "reachability.rssi", "reachability.session",
+    "limits.car_left", "limits.car_next_ms", "limits.risky_left", "limits.risky_next_ms", "limits.opening_left", "limits.opening_next_ms", "limits.alert_left", "limits.alert_next_ms", "limits.steps_locked_until_ms", "driver_right",
+    "reachability.control", "reachability.online", "reachability.status_age_ms", "reachability.ble", "reachability.ble_why", "reachability.sched_off", "reachability.rssi", "reachability.session",
     "reachability.clock_synced", "reachability.clock_skew_ms", "reachability.server_clock_ok", "reachability.control_on", "reachability.takeover_ms",
     "car_state.*.value", "car_state.*.source", "car_state.*.age_ms", "car_state.asleep?", "car_state.gear?", "car_state.amps_max?",
     "pi.version", "pi.allow", "pi.clock_synced", "pi.car_code_required", "pi.relock_s", "pi.verbs",
     "pending", "banners[].code", "banners[].at_ms", "banners[].address?", "banners[].ids?"
   ],
-  "commands": ["items", "more"],
+  "commands": ["items", "more", "next"],
   "command": [
     "id", "verb", "args", "tier", "group", "status", "code", "msg", "sent_ms", "accepted_ms", "final_ms", "exec_deadline_ms", "answer_by_ms", "took_ms", "before", "after",
-    "confirm.state", "confirm.source", "confirm.at_ms", "late", "late_status", "conflict", "sched.ver", "sched.item", "sched.read_back?", "in_pi_log", "waiting", "cancel_why", "cancel_told", "actor.kind", "actor.name", "actor.hidden"
+    "confirm.state", "confirm.source", "confirm.at_ms", "late", "late_status", "conflict", "sched.ver", "sched.item", "sched.read_back?", "in_pi_log", "waiting", "attempts", "cancel_why", "cancel_told", "actor.kind", "actor.name", "actor.hidden"
   ],
   "sent": ["id", "status", "verb", "tier", "exec_deadline_ms", "waiting"],
   "pi_log": [
@@ -40,7 +40,7 @@
   "event command": [
     "car", "id", "verb", "status", "code", "msg", "at_ms", "confirm.state", "confirm.source", "late", "late_status", "conflict", "exec_deadline_ms", "answer_by_ms?", "sent_ms?", "waiting", "cancel_why?", "cancel_told?", "relock_failed?", "sched.ver", "sched.item", "sched.read_back?"
   ],
-  "event carlink": ["car", "online", "ble", "session", "clock_synced", "control_on", "car_code_required", "status_age_ms", "takeover_ms", "bad_signature_ms"],
+  "event carlink": ["car", "online", "ble", "ble_why", "sched_off", "session", "clock_synced", "control_on", "car_code_required", "status_age_ms", "takeover_ms", "bad_signature_ms"],
   "event sched": ["car", "ver", "shared", "warmup_status.state", "warmup_status.plugged_in?"],
   "error bad_args": ["code", "message", "field", "why", "fields"],
   "error not_allowed": ["code", "message", "reason"],

@@ -114,6 +114,12 @@ pub struct Row {
     /// restart.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask: Option<String>,
+    /// The id of the last try at the Pi, when the first one was answered `busy`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sent_as: Option<String>,
+    /// This is no command, only the id of a later try of one: which.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub try_of: Option<String>,
     pub seq: u64,
     pub issued_ms: u64,
     pub exec_deadline_ms: u64,
@@ -131,7 +137,8 @@ pub struct Row {
     /// What the Pi answered after the command was cancelled here (its status), when it did.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub late: Option<String>,
-    /// Why it was cancelled here: `control_off`, `permission` or `pairing`.
+    /// Why it was cancelled here: `control_off`, `permission`, `pairing`, or `superseded` (it waited, and a later press
+    /// took its place).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cancel_why: Option<String>,
     /// Whether the Pi was told of it (`None`: it did not have to be).
@@ -177,6 +184,11 @@ impl Row {
     /// Neither answered nor given up (sent, or still waiting to be).
     pub fn in_flight(&self) -> bool {
         matches!(self.status.as_str(), "queued" | "accepted")
+    }
+
+    /// The id it has at the Pi.
+    pub fn wire_id(&self) -> &str {
+        self.sent_as.as_deref().unwrap_or(&self.id)
     }
 
     /// Whether it ever went out: one that waited for another command and was given up did not.

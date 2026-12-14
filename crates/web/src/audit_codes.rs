@@ -14,6 +14,7 @@ pub const GROUPS: &[(&str, &str)] = &[
     ("accounts", "Accounts and access"),
     ("settings", "Settings"),
     ("cars", "Cars and trips"),
+    ("car-control", "Car control"),
     ("integrations", "Integrations"),
     ("imports", "Imports and moves"),
 ];
@@ -40,6 +41,7 @@ const S: &str = "sign-ins";
 const A: &str = "accounts";
 const SET: &str = "settings";
 const CARS: &str = "cars";
+const CTRL: &str = "car-control";
 const INT: &str = "integrations";
 const IMP: &str = "imports";
 
@@ -61,49 +63,49 @@ pub const CODES: &[Code] = &[
     c("can-logs-unsigned-used", CARS, Some("car"), "Used unsigned CAN logs that had failed only for being unsigned"),
     c("can-window-downloaded", CARS, Some("car"), "Downloaded what a CAN key recorded in a window"),
     c("car-changed", CARS, Some("car"), "Changed a car"),
-    c("car-command-cancelled", CARS, Some("car"), "Cancelled a command to a car"),
-    c("car-command-conflict", CARS, Some("car"), "A car's Sentry USB gave two different answers to a command"),
-    c("car-command-done", CARS, Some("car"), "A command to a car was done"),
-    c("car-command-expired", CARS, Some("car"), "A command to a car came too late to run"),
-    c("car-command-failed", CARS, Some("car"), "A command to a car failed"),
-    c("car-command-refused", CARS, Some("car"), "A command was refused by the car or its Sentry USB"),
-    c("car-command-sent", CARS, Some("car"), "Sent a command to a car"),
-    c("car-command-step-failed", CARS, Some("car"), "Gave a wrong password or code for a risky car command"),
-    c("car-command-unknown", CARS, Some("car"), "Got no answer to a command to a car"),
-    c("car-control-admin-gained", CARS, Some("account"), "An admin came to see a car whose control is on"),
-    c("car-control-changed", CARS, Some("car"), "Changed a car's control"),
-    c("car-control-grant-changed", CARS, Some("account"), "Changed what an account may do with a car"),
-    c("car-control-steps-changed", CARS, Some("account"), "Changed what an account's own risky car commands ask for"),
-    c("car-control-switched", SET, Some("settings"), "Turned car control on or off for every car"),
+    c("car-command-cancelled", CTRL, Some("car"), "Cancelled a command to a car"),
+    c("car-command-conflict", CTRL, Some("car"), "A car's Sentry USB gave two different answers to a command"),
+    c("car-command-done", CTRL, Some("car"), "A command to a car was done"),
+    c("car-command-expired", CTRL, Some("car"), "A command to a car came too late to run"),
+    c("car-command-failed", CTRL, Some("car"), "A command to a car failed"),
+    c("car-command-refused", CTRL, Some("car"), "A command was refused by the car or its Sentry USB"),
+    c("car-command-sent", CTRL, Some("car"), "Sent a command to a car"),
+    c("car-command-step-failed", CTRL, Some("car"), "Gave a wrong password or code for a risky car command"),
+    c("car-command-unknown", CTRL, Some("car"), "Got no answer to a command to a car"),
+    c("car-control-admin-gained", CTRL, Some("account"), "An admin came to see a car whose control is on"),
+    c("car-control-changed", CTRL, Some("car"), "Changed a car's control"),
+    c("car-control-grant-changed", CTRL, Some("account"), "Changed what an account may do with a car"),
+    c("car-control-steps-changed", CTRL, Some("account"), "Changed what an account's own risky car commands ask for"),
+    c("car-control-switched", CTRL, Some("settings"), "Turned car control on or off for every car"),
     c("car-full-rebuild", CARS, Some("car"), "Ran a full rebuild"),
     c("car-gps-fit-removed", CARS, Some("car"), "Removed a past GPS layout fit of a car"),
     c("car-gps-layout", CARS, Some("car"), "Set how a car's Screenmate GPS frames are read"),
-    c("car-link-acknowledged", CARS, Some("car"), "Looked at a warning of a car's Sentry USB link"),
+    c("car-link-acknowledged", CTRL, Some("car"), "Looked at a warning of a car's Sentry USB link"),
     c(
         "car-link-bad-signature",
-        CARS,
+        CTRL,
         Some("car"),
         "Refused what a car's Sentry USB sent: not signed by the paired key",
     ),
-    c("car-link-needs-repair", CARS, Some("car"), "Turned a car's control off: this server has no command key for it"),
-    c("car-link-paired", CARS, Some("car"), "Paired a car's Sentry USB"),
-    c("car-link-pairing-started", CARS, Some("car"), "Started pairing a car's Sentry USB"),
-    c("car-link-password-reset", CARS, Some("car"), "Gave a car's Sentry USB a new broker password"),
-    c("car-link-pi-key-replaced", CARS, Some("car"), "Replaced the key of a car's Sentry USB"),
-    c("car-link-pi-log-gap", CARS, Some("car"), "The log of a car's Sentry USB does not fit together"),
-    c("car-link-reconnect", CARS, Some("car"), "A car's Sentry USB connected again"),
-    c("car-link-refused", CARS, Some("car"), "Closed a car-control connection that did what it may not"),
-    c("car-link-relock-failed", CARS, Some("car"), "A car may be unlocked: its Sentry USB could not lock it again"),
-    c("car-link-removed", CARS, Some("car"), "Unpaired a car's Sentry USB"),
-    c("car-link-takeover", CARS, Some("car"), "The link of a car's Sentry USB was replaced by another connection"),
+    c("car-link-needs-repair", CTRL, Some("car"), "Turned a car's control off: this server has no command key for it"),
+    c("car-link-paired", CTRL, Some("car"), "Paired a car's Sentry USB"),
+    c("car-link-pairing-started", CTRL, Some("car"), "Started pairing a car's Sentry USB"),
+    c("car-link-password-reset", CTRL, Some("car"), "Gave a car's Sentry USB a new broker password"),
+    c("car-link-pi-key-replaced", CTRL, Some("car"), "Replaced the key of a car's Sentry USB"),
+    c("car-link-pi-log-gap", CTRL, Some("car"), "The log of a car's Sentry USB does not fit together"),
+    c("car-link-reconnect", CTRL, Some("car"), "A car's Sentry USB connected again"),
+    c("car-link-refused", CTRL, Some("car"), "Closed a car-control connection that did what it may not"),
+    c("car-link-relock-failed", CTRL, Some("car"), "A car may be unlocked: its Sentry USB could not lock it again"),
+    c("car-link-removed", CTRL, Some("car"), "Unpaired a car's Sentry USB"),
+    c("car-link-takeover", CTRL, Some("car"), "The link of a car's Sentry USB was replaced by another connection"),
     c("car-overlap", CARS, Some("car"), "Chose how a car's overlapping data is read"),
     c("car-picture-changed", CARS, Some("car"), "Changed a car's picture"),
     c("car-picture-removed", CARS, Some("car"), "Removed a car's picture"),
     c("car-rebuild", CARS, Some("car"), "Rebuilt a car's history"),
-    c("car-sched-edit-conflict", CARS, Some("car"), "Did not change a schedule that had changed meanwhile"),
-    c("car-sched-mirror-updated", CARS, Some("car"), "A car's schedules changed"),
-    c("car-sched-sharing-changed", CARS, Some("car"), "A car's Sentry USB started or stopped sharing its schedules"),
-    c("car-sched-version-conflict", CARS, Some("car"), "Ignored a schedule list that contradicts an earlier one"),
+    c("car-sched-edit-conflict", CTRL, Some("car"), "Did not change a schedule that had changed meanwhile"),
+    c("car-sched-mirror-updated", CTRL, Some("car"), "A car's schedules changed"),
+    c("car-sched-sharing-changed", CTRL, Some("car"), "A car's Sentry USB started or stopped sharing its schedules"),
+    c("car-sched-version-conflict", CTRL, Some("car"), "Ignored a schedule list that contradicts an earlier one"),
     c("car-settings-changed", CARS, Some("car"), "Changed a car's settings"),
     c("cars-changed", A, Some("account"), "Changed which cars an account sees"),
     c("certificate-made", SET, Some("server"), "Made a new certificate"),
@@ -421,6 +423,11 @@ mod tests {
         assert!(CODES.iter().all(|c| GROUPS.iter().any(|(g, _)| *g == c.group)), "known groups");
         assert_eq!(group_of("sign-in"), "sign-ins");
         assert_eq!(group_of("something-new"), OTHER);
+        // (all of car control under its own filter)
+        for c in CODES {
+            let of = ["car-command-", "car-control-", "car-link-", "car-sched-"].iter().any(|s| c.code.starts_with(s));
+            assert_eq!(c.group == "car-control", of, "{}", c.code);
+        }
     }
 
     #[test]

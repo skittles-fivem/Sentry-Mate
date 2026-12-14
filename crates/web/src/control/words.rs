@@ -54,7 +54,7 @@ const NAMES: &[(&str, &str)] = &[
     ("sched-add", "Add a schedule"),
     ("sched-edit", "Change a schedule"),
     ("sched-delete", "Delete a schedule"),
-    ("warmup-set", "Change battery warm-up"),
+    ("warmup-set", "Change automatic warm-up"),
     ("warmup-test-start", "Start heating the battery"),
     ("warmup-test-stop", "Stop heating the battery"),
     ("ping", "Check the link"),
@@ -71,7 +71,7 @@ const NAMES: &[(&str, &str)] = &[
 /// What is turned on or off.
 const ON_OFF: &[(&str, &str)] = &[
     ("defrost-max", "defrost"),
-    ("battery-precondition", "battery warming"),
+    ("battery-precondition", "battery preconditioning"),
     ("steering-heater", "steering wheel heating"),
     ("bioweapon-mode", "Bioweapon Defense Mode"),
     ("guest-mode", "guest mode"),
@@ -122,6 +122,7 @@ const WHY: &[(&str, &str)] = &[
     ("bad_args", "the Sentry USB could not read it: update Sentry Mate and the Sentry USB"),
     ("duplicate_of", "the same command had been taken a moment before"),
     ("waited_too_long", "another command took too long, so it was not sent"),
+    ("server_restarted", "Sentry Mate was restarted before it could be sent"),
     ("bad_signature", "a message with a wrong signature has to be looked at first"),
     ("pending_unknown", "the same command before it got no answer"),
     ("server_clock", "the clock of the server was not set"),
@@ -205,6 +206,12 @@ pub fn name(verb: &str, args: &Map<String, Value>) -> String {
         _ => None,
     };
     said.unwrap_or_else(plain)
+}
+
+/// Whether the Sentry USB says of a command that did not end `done` that the car may have done it all the same: words of
+/// the contract (docs/car-control.md, I.5), with every status.
+pub fn may_have_happened(msg: &str) -> bool {
+    msg.to_lowercase().contains("it may have happened")
 }
 
 /// Why a command was not done: "the car was not in Park (not_in_park)".

@@ -706,7 +706,7 @@ export async function mount(ctx) {
     replace(tsBody, own, rule);
   }
   paintTwoStep();
-  const twoPanel = panel({ title: 'Two-step sign-in', icon: 'lock', pad: true }, tsBody);
+  const twoPanel = panel({ title: 'Two-step sign-in', icon: 'lock', pad: true, id: 'two-step' }, tsBody);
 
   /* ---------------------------------------------------------------- car commands (one's own steps before a risky one) */
   // only for who can send a car commands: a driver, and an admin once car control is set up (a viewer sends none)
@@ -1199,7 +1199,7 @@ export async function mount(ctx) {
     hostingBox);
   // Your sessions and the audit log side by side in one panel (one above the other on a phone), each scrolling in
   // its own box of fixed height
-  const duo = panel({ title: admin ? 'Sessions and audit log' : 'Your sessions', icon: 'monitor', pad: true, cls: ['ss-duo', !admin && 'ss-duo--one'], cover: 'web.shell.access-model', side: youLine },
+  const duo = panel({ title: admin ? 'Sessions and audit log' : 'Your sessions', icon: 'monitor', pad: true, id: admin ? 'audit' : null, cls: ['ss-duo', !admin && 'ss-duo--one'], cover: 'web.shell.access-model', side: youLine },
     h('div', { class: 'ss-duo-grid' }, h('div', { class: 'ss-duo-side' }, sessionGone, sessionsTable.el), auditTable ? auditTable.el : null));
   replace(ctx.view,
     pageHead({ title: ctx.info.title, purpose: ctx.info.purpose }),

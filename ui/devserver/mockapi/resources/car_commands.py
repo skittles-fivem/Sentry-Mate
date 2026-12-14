@@ -71,6 +71,29 @@ SCENARIOS = {
     "viewer": "the watch-only account may look only",
     "no-permission": "the watch-only account has no grant",
     "comfort-only": "the watch-only account may use climate only",
+    "ble-off": "Bluetooth car data is turned off on the Sentry USB",
+    "ble-no-answer": "the car has not answered the Sentry USB over Bluetooth since it started",
+    "ble-repair": "the car no longer takes the Bluetooth key of the Sentry USB",
+    "ble-paused": "the Sentry USB uses its Bluetooth to keep the car awake",
+    "ble-lost": "the Sentry USB lost the Bluetooth link and connects again",
+    "no-zone": "the Sentry USB does not know its time zone, so it runs no schedules",
+    "maybe-refused": "a send got no answer, and the car refused the next one: it may have happened",
+    "maybe-expired": "a send got no answer until the command's time was over: it may have happened",
+    "maybe-cancelled": "every command is cancelled after a send without an answer: it may have happened",
+    "maybe-late": "every command is cancelled, and later the Sentry USB says that it may have happened",
+    "turned-off": "control is turned off for the car while a command runs: it and those that wait are cancelled",
+    "server-restarted": "what waits for another command is ended, as after a restart of this server",
+    "openings-used": "the Sentry USB counted openings that this server does not know, so no time is told for the next",
+    "sparse-history": "the history is read 6 hours at a time: a part of it may be short or empty, with more behind it",
+}
+# why there is no Bluetooth link (the status's `ble_why`)
+BLE_WHY = {"ble-off": "telemetry_off", "ble-no-answer": "no_answer_yet", "ble-repair": "repair_required",
+           "ble-paused": "paused", "ble-lost": "reconnecting"}
+# how a command ends that may have happened all the same: the Sentry USB's status, code and words
+MAYBE = {
+    "maybe-refused": ("refused", "car_refused", "vehicle is moving; a send got no usable reply; it may have happened"),
+    "maybe-expired": ("expired", "expired", "no usable reply from the car; it may have happened"),
+    "maybe-cancelled": ("cancelled", "cancelled", "cancelled after a send with no reply; it may have happened"),
 }
 BASE = "/api/v1/cars/{car}"
 DEADLINE_MS = 30_000
@@ -79,8 +102,10 @@ FRESH_MS = 75_000
 WAITING, WAIT_MS = 5, 15_000
 # these go before what waits, and count for no limit of the car (a lock and a stop must always get through)
 FIRST = {("lock", None), ("trunk-stop", None), ("tonneau", "stop"), ("warmup-test-stop", None)}
-# how many of each kind may go, in how long: all but a lock and a stop; risky ones; what opens the car (the Sentry USB's own)
-LIMITS = {"car": (9, 60_000), "risky": (3, 600_000), "opening": (3, 3_600_000)}
+# how many of each kind may go, in how long: all but a lock and a stop; risky ones; what opens the car (the Sentry USB's
+# own); horn and lights
+LIMITS = {"car": (9, 60_000), "risky": (3, 600_000), "opening": (3, 3_600_000), "alert": (3, 600_000)}
+ALERTS = {"honk", "flash"}
 OPENING = {"unlock", "frunk-open", "trunk-open", "door-open", "windows-vent", "homelink", "remote-start"}
 HOUR = 3_600_000
 LIVE = ("queued", "accepted")
@@ -163,6 +188,7 @@ def _scenario(app, name):
     """The server as `name` says, from the start: settings, pairing, the car and the two histories."""
     st, now = app.store, app.clock.now()
     pair(app, needs_repair=name == "needs-repair")
+    _link_trouble(st, name, now)
     for a in st.accounts.values():   # (only where the scenario asks for a 2FA code has an account an authenticator app)
         if a.pop("two_step_made_up", None):
             a["two_step"] = False
@@ -222,7 +248,12 @@ def pair(app, needs_repair=False):
     """Car c1 is paired with its Sentry USB (for 30 days now)."""
     st, now = app.store, app.clock.now()
     broker = mqtt_broker._t(SimpleNamespace(app=app, store=st, now=now)).mqtt_broker
-    login = next(l for l in broker["logins"] if l.get("kind") == "carlink")
+    if broker is None:
+        broker = st.mqtt_broker = mqtt_broker._with_carlink(SimpleNamespace(app=app, store=st, now=now))
+    # (a scenario before may have turned it off, or taken the login away)
+    broker.update(enabled=True, enabled_ms=broker["enabled_ms"] or now - 2 * 24 * HOUR)
+    login = next((l for l in broker["logins"] if l.get("kind") == "carlink"), None) or \
+        mqtt_broker.carlink_login(broker, "c1", st.car_meta("c1")["name"], now - 30 * 24 * HOUR)[0]
     if not hasattr(st, "car_pairings"):
         st.car_pairings = {}
     st.car_pairings["c1"] = {"started": None, "paired": car_control._pin(login["username"], car_control.PI_KEY,
@@ -230,6 +261,17 @@ def pair(app, needs_repair=False):
     login["disabled"] = False
     if needs_repair:
         car_control.needs_repair(st, "c1")
+
+
+def _link_trouble(st, name, now):
+    """What is wrong with the link of the Sentry USB, kept where Settings reads it too."""
+    if name == "broker-off":
+        st.mqtt_broker.update(enabled=False, enabled_ms=None)
+    if name == "no-login":
+        car_control._remove_logins(st, lambda l: l.get("car") == "c1")
+    if name == "not-verified":
+        # (its first answer never comes here)
+        st.car_pairings["c1"]["paired"].update(pinned_ms=now - 30_000, silent=True)
 
 
 def _past(x, now):
@@ -284,9 +326,7 @@ def _past(x, now):
 
 def _row(x, actor, verb, args, now, car="c1", deadline_ms=DEADLINE_MS):
     x["seq"] += 1
-    n, cid = (now << 80) | int(hashlib.sha256(f"{now}-{x['seq']}".encode()).hexdigest()[:20], 16), ""
-    for _ in range(26):
-        n, cid = n >> 5, ULID[n & 31] + cid
+    cid = _ulid(now, int(hashlib.sha256(f"{now}-{x['seq']}".encode()).hexdigest()[:20], 16))
     c = {"id": cid, "car": car, "verb": verb, "args": {k: SECRET.get(k, v) for k, v in args.items()}, "actor": actor,
          "tier": tier(verb, args), "group": group(verb, args), "status": "queued", "code": None, "msg": "",
          "sent_ms": now, "accepted_ms": None, "final_ms": None, "exec_deadline_ms": now + deadline_ms, "took_ms": None,
@@ -410,13 +450,15 @@ def _link(x, now):
     """What the Sentry USB's last status said, as of `now`."""
     sc = x["scenario"]
     age = None if sc in (None, "never-heard", "unpaired") else \
-        3 * HOUR + now - x["set_ms"] if sc in ("offline", "needs-repair") else 4_000 + (now - x["set_ms"]) % 30_000
+        3 * HOUR + now - x["set_ms"] if sc in ("offline", "needs-repair") else \
+        600_000 + now - x["set_ms"] if sc in ("broker-off", "no-login") else 4_000 + (now - x["set_ms"]) % 30_000
     if sc == "not-verified":
         age = None
-    heard, down = age is not None, sc == "ble-down"
+    heard, down = age is not None, sc == "ble-down" or sc in BLE_WHY
     online = heard and age <= FRESH_MS
     return {
         "online": online, "status_age_ms": age, "ble": None if not heard else "error" if down else "connected",
+        "ble_why": BLE_WHY.get(sc) if heard else None, "sched_off": "tz_unknown" if heard and sc == "no-zone" else None,
         "rssi": -58 if online and not down else None,
         "session": {"vcsec": not down, "infotainment": not down and sc != "asleep"} if heard else None,
         "clock_synced": sc != "clock" if heard else None,
@@ -491,7 +533,8 @@ def _pi_verbs(x):
 def _allow(x):
     if x["scenario"] == "pi-no-groups":
         return []
-    return ["security", "comfort"] if x["scenario"] == "few" else [g["group"] for g in rules.CATALOG]
+    return ["security", "comfort"] if x["scenario"] == "few" else \
+        [g["group"] for g in rules.CATALOG if x["scenario"] != "no-zone" or g["group"] != "schedules"]
 
 
 def own_switches(app, car):
@@ -502,7 +545,8 @@ def own_switches(app, car):
     asks = x["scenario"] == "steps" or x["told"]
     return {"status_age_ms": link["status_age_ms"], "online": link["online"], "control_on": link["control_on"],
             "allow": _allow(x), "car_code_required": asks, "car_code_slots": 2 if asks else 0,
-            "remote_start": "remote-start" in _pi_verbs(x), "version": "2.4.1"}
+            "remote_start": "remote-start" in _pi_verbs(x), "key_add": "key-add" in _pi_verbs(x),
+            "key_remove": "key-remove" in _pi_verbs(x), "key_temporary": "key-temporary" in _pi_verbs(x), "version": "2.4.1"}
 
 
 def _car_values(x, now):
@@ -512,7 +556,7 @@ def _car_values(x, now):
         return out
     for k, (v, source, at) in x["car"].items():
         if source == "pi":
-            at = x["set_ms"] - 600_000 if x["scenario"] == "ble-down" else max(at, now - age - 4_000) if age < HOUR else now - age
+            at = x["set_ms"] - 600_000 if x["scenario"] == "ble-down" or x["scenario"] in BLE_WHY else max(at, now - age - 4_000) if age < HOUR else now - age
         out[k] = {"value": v, "source": source, "age_ms": max(0, now - at)}
     if x["scenario"] == "driving":
         out["gear"] = {"value": "D", "source": "can", "age_ms": 2_000}
@@ -562,10 +606,12 @@ def _next_ms(x, kind, now):
 
 def _limits(x, req, now):
     out = {}
-    for kind in ("car", "risky", "opening"):
+    for kind in LIMITS:
         out |= {f"{kind}_left": max(0, LIMITS[kind][0] - len(_used(x, kind, now))), f"{kind}_next_ms": _next_ms(x, kind, now)}
     if x["scenario"] is None:
         out |= {"opening_left": None, "opening_next_ms": None}
+    if x["scenario"] == "openings-used":
+        out |= {"opening_left": 0, "opening_next_ms": None}
     return {**out, "steps_locked_until_ms": _locked(x, req.account["id"], now)}
 
 
@@ -628,7 +674,30 @@ def history(req):
     _seen(req, car)
     limit, before = _whole(req, "limit", 50, 1, 100), req.q("before")
     rows = sorted((c for c in _mine(req, car) if not before or c["id"] < before), key=lambda c: c["id"], reverse=True)
-    return {"items": [_shown(req, c) for c in rows[:limit]], "more": len(rows) > limit}
+    items, more = rows[:limit], len(rows) > limit
+    end = items[-1]["id"] if more else None
+    if _state(req.app)["scenario"] == "sparse-history":
+        # (as the real server, which looks through so many hours for one answer)
+        least = _ulid((_time_of(before) if before else req.now) - 6 * HOUR, 0)
+        near = [c for c in items if c["id"] >= least]
+        if len(near) < len(rows) and len(near) < limit:
+            items, more, end = near, True, least
+    # next: what to send as `before` for the next ones
+    return {"items": [_shown(req, c) for c in items], "more": more, "next": end}
+
+
+def _ulid(ms, rest):
+    n, out = (ms << 80) | rest, ""
+    for _ in range(26):
+        n, out = n >> 5, ULID[n & 31] + out
+    return out
+
+
+def _time_of(cid):
+    n = 0
+    for ch in cid[:10]:
+        n = n * 32 + ULID.index(ch)
+    return n
 
 
 def one(req):
@@ -749,10 +818,13 @@ def send(req):
         for q in [q for q in queue if q["c"]["verb"] in OPENING]:
             queue.remove(q)
             q["c"].update(waiting=False, status="cancelled", code="cancelled", final_ms=req.now, attempts=0,
-                          msg="It was not sent: a later press took its place.")
+                          cancel_why="superseded", msg="It was not sent: a later press took its place.")
             _tell(req.app, q["c"])
     if c["waiting"]:
         queue.insert(sum(_first(q["c"]) for q in queue) if _first(c) else len(queue), {"c": c, "args": args, "cc": cc})
+        if x["scenario"] == "server-restarted":
+            _later(req.app, 0.5, lambda: _waited(req.app, x, c, "server_restarted", "The server was restarted, so this one was "
+                                                 "not sent. Press again if you still want it."))
         _later(req.app, WAIT_MS / 1000, lambda: _waited(req.app, x, c))
     answer = {"id": c["id"], "status": "queued", "waiting": c["waiting"], "verb": verb, "tier": t,
               "exec_deadline_ms": c["exec_deadline_ms"], "replayed": False}
@@ -777,19 +849,21 @@ def _counts(verb, args, t):
     if (verb, args.get("action")) in FIRST:
         return []
     opens = verb in OPENING or verb == "tonneau" and args["action"] == "open" or verb == "sunroof" and args["action"] != "close"
-    return ["car", *(["risky"] if t == 2 else []), *(["opening"] if opens else [])]
+    return ["car", *(["risky"] if t == 2 else []), *(["opening"] if opens else []), *(["alert"] if verb in ALERTS else [])]
 
 
 def _take(x, now, verb, args, t):
     """One went for each limit it counts for; 429 when one of them is used up."""
     kinds = _counts(verb, args, t)
     waits = [(_next_ms(x, k, now), k) for k in kinds if _next_ms(x, k, now) is not None]
+    if x["scenario"] == "openings-used" and "opening" in kinds:
+        raise ApiError(429, "rate_limited", "Too many commands in a short time.", extra={"retry_after_s": 600})
     if waits:
         at, _ = max(waits)
         raise ApiError(429, "rate_limited", "Too many commands in a short time.",
                        extra={"retry_after_s": max(1, -(-(at - now) // 1000))})
     for k in kinds:
-        x["used"][k].append(now)
+        _used(x, k, now).append(now)
 
 
 def _later(app, delay, fn):
@@ -810,14 +884,23 @@ def _next(app, x):
     _play(app, x, q["c"], q["args"], q["cc"])
 
 
-def _waited(app, x, c):
+def _drop_waiting(app, x, why):
+    """What waits may not go any more (control was turned off, a permission went): it never went out. Under the write lock."""
+    now, gone, x["queue"] = app.clock.now(), [q["c"] for q in x["queue"]], []
+    for c in gone:
+        c.update(waiting=False, status="cancelled", code="cancelled", final_ms=now, attempts=0, cancel_why=why,
+                 msg="It was not sent: it may not run any more.")
+        _later(app, 0, lambda c=c: _tell(app, c))
+
+
+def _waited(app, x, c, code="waited_too_long", msg=""):
     """It could not go out in time: nothing is sent for a press that long ago."""
     with app.write_lock:
         if not c["waiting"] or app.store.car_commands is not x:
             return
         x["queue"] = [q for q in x["queue"] if q["c"] is not c]
         now = app.clock.now()
-        c.update(waiting=False, status="failed", code="waited_too_long", final_ms=now, took_ms=now - c["sent_ms"], attempts=0)
+        c.update(waiting=False, status="failed", code=code, msg=msg, final_ms=now, took_ms=now - c["sent_ms"], attempts=0)
     _tell(app, c)
 
 
@@ -850,9 +933,9 @@ def _step_checks(req, car, x, body):
     if asked["password"] and have["password"] != me.get("password", DEV_PASSWORD) or \
             asked["code"] and (not re.fullmatch(r"[0-9]{6}", str(have["code"])) or have["code"] == "000000"):
         fails.append(req.now)
-        left = max(0, 5 - len([t for t in fails if req.now - t < HOUR]))
+        left, until = max(0, 5 - len([t for t in fails if req.now - t < HOUR])), _locked(x, me["id"], req.now)
         raise ApiError(403, "step_failed", "The password or the code is wrong.",
-                       extra={"left": left, "until_ms": _locked(x, me["id"], req.now)})
+                       extra={"left": left, **({"until_ms": until} if until else {})})
     if asked["car_code"] and not re.fullmatch(r"[0-9]{6}", str(have["car_code"])):
         _bad("car_code", "six digits, as text")
     return have["car_code"] if asked["car_code"] else None
@@ -869,7 +952,7 @@ def _gates(req, car, x, verb, args):
     if not link["control_on"]:
         raise conflict("pi_control_off", "Control is off on the Sentry USB.")
     if link["ble"] != "connected":
-        raise conflict("ble_down", "The Sentry USB has no Bluetooth link to the car.")
+        raise ApiError(409, "ble_down", "The Sentry USB has no Bluetooth link to the car.", extra={"ble": link["ble"], **({"ble_why": link["ble_why"]} if link["ble_why"] else {})})
     if not link["clock_synced"]:
         raise conflict("clock_skew", "The Sentry USB's clock is not synced yet.")
     if sc == "skew":
@@ -976,11 +1059,26 @@ def _play(app, x, c, args, cc):
             c.update(late=True, late_status="done")
         step(end, final("cancelled", "cancelled", "control was turned off"))
         return step(end + 0.4, ran)
+    if sc in MAYBE:
+        return step(end, final(*MAYBE[sc]))
+    if sc == "maybe-late":
+        def unsure():
+            c.update(late=True, late_status="failed", msg="no usable reply from the car; it may have happened")
+        step(end, final("cancelled", "cancelled"))
+        return step(end + 0.4, unsure)
     if sc == "taken-away":
         def taken():
             c.update(cancel_why="permission", cancel_told=False)
+            _drop_waiting(app, x, "permission")
             return final("cancelled", "cancelled", "the permission was taken away")()
         return step(end, taken)
+    if sc == "turned-off":
+        def off():
+            rules._of(rules._settings(app.store), "c1")["enabled"] = False
+            c.update(cancel_why="control_off", cancel_told=True)
+            _drop_waiting(app, x, "control_off")
+            return final("cancelled", "cancelled")()
+        return step(end, off)
     already = sc == "already" or bool(after) and all(x["car"].get(k, (None,))[0] == v for k, v in after.items())
     step(end, final("done", "already" if already else "ok"))
     if already:
@@ -1010,7 +1108,7 @@ def tell_link(app):
     """A `carlink` event, to every account with a control role on the car."""
     st = app.store
     x, link = _live(app, "c1")
-    data = {"car": "c1", **{k: link[k] for k in ("online", "ble", "session", "clock_synced", "control_on",
+    data = {"car": "c1", **{k: link[k] for k in ("online", "ble", "ble_why", "sched_off", "session", "clock_synced", "control_on",
                                                 "status_age_ms", "takeover_ms")},
             "car_code_required": x["scenario"] == "steps" or x["told"], "bad_signature_ms": bad_signature(x)}
     grants = rules._of(rules._settings(st), "c1")["grants"]

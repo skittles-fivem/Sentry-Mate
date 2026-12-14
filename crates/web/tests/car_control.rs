@@ -228,7 +228,8 @@ async fn add_login(admin: &mut Client, name: &str) -> (String, String) {
 }
 
 async fn broker_again(admin: &mut Client) {
-    assert_eq!(admin.delete(BROKER, pw()).await.status, 200);
+    let body = json!({ "confirm_password": ADMIN_PASSWORD, "paired_pis": true });
+    assert_eq!(admin.delete(BROKER, body).await.status, 200);
     let on = json!({ "version": 0, "enabled": true, "confirm_password": ADMIN_PASSWORD });
     assert_eq!(admin.put(BROKER, on).await.status, 200);
 }
@@ -1035,6 +1036,52 @@ async fn off_needs_the_password_and_on_the_code_too() {
     assert!(!format!("{said:?}").contains(ADMIN_PASSWORD), "{said:?}");
 }
 
+/// Without the broker no command reaches a car any more: that is said before the password is asked for or a code is used.
+#[tokio::test]
+async fn a_broker_with_a_paired_sentry_usb_goes_only_once_that_was_said() {
+    let (k, mut admin) = Kit::on().await;
+    pair(&mut admin, &k.url(), 1).await;
+    let next = two_step(&k, &mut admin).await;
+    let car = async |admin: &mut Client| {
+        let v = ok(admin.get(SETTINGS).await);
+        (v["broker_on"].clone(), v["cars"][0]["login_ok"].clone(), v["cars"][1]["login_ok"].clone())
+    };
+    assert_eq!(car(&mut admin).await, (json!(true), json!(true), Value::Null));
+    let code = next();
+    let body = |more: Value| {
+        let mut b = json!({ "confirm_password": ADMIN_PASSWORD, "code": code });
+        b.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        b
+    };
+    is(&admin.delete(BROKER, body(json!({}))).await, 409, "paired_pis");
+    is(&admin.delete(BROKER, body(json!({ "paired_pis": false }))).await, 409, "paired_pis");
+    is(&admin.delete(BROKER, json!({ "confirm_password": "not the password" })).await, 409, "paired_pis");
+    assert_eq!(car(&mut admin).await.0, json!(true), "it is still on");
+    // (the same code: none of those used it)
+    ok(admin.delete(BROKER, body(json!({ "paired_pis": true }))).await);
+    assert_eq!(car(&mut admin).await, (json!(false), json!(false), Value::Null));
+    // the broker alone again does not bring the login back
+    let on = json!({ "version": 0, "enabled": true, "confirm_password": ADMIN_PASSWORD, "code": next() });
+    ok(admin.put(BROKER, on).await);
+    assert_eq!(car(&mut admin).await, (json!(true), json!(false), Value::Null));
+}
+
+/// Turned on or off for every car is about no car: an admin of some cars reads it too, under the filter of its own.
+#[tokio::test]
+async fn car_control_has_an_audit_filter_of_its_own() {
+    let (k, mut admin) = Kit::on().await;
+    k.in_use(&mut admin).await;
+    let mut some = k.s.admin_named(&mut admin, "second", &[k.car]).await;
+    for c in [&mut admin, &mut some] {
+        let v = ok(c.get("/api/v1/audit?group=car-control&limit=500").await);
+        let codes: Vec<&str> = v["items"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
+        for code in ["car-control-switched", "car-control-changed", "car-link-paired"] {
+            assert!(codes.contains(&code), "{code}: {codes:?}");
+        }
+        assert!(codes.iter().all(|c| c.starts_with("car-")), "{codes:?}");
+    }
+}
+
 #[tokio::test]
 async fn what_the_schedules_tab_opens_with() {
     let (k, mut admin) = Kit::on().await;
@@ -1115,6 +1162,8 @@ async fn a_drivers_grant() {
     let v = ok(put_now(&mut admin, &path, for_car(g.clone())).await);
     let car = &v["cars"][0];
     assert_eq!((&car["role"], &car["on"], &car["grant"]["t2"]), (&json!("driver"), &json!(true), &json!(true)));
+    assert_eq!(car["pairing"], ok(admin.get(SETTINGS).await)["cars"][0]["pairing"], "how its pairing stands");
+    assert!(car["pairing"].as_str().is_some_and(|p| p != "unpaired"), "{car}");
     assert_eq!(car["steps"], json!({ "password": false, "code": true, "car_code": false, "slot": true }));
     let kept = k.control();
     ok(put_now(&mut admin, &path, for_car(g)).await);
@@ -1122,7 +1171,7 @@ async fn a_drivers_grant() {
     // the driver sees what an admin asks of them, and adds to it
     let own = ok(watch.get(OWN).await);
     let want = json!([{ "car": c, "role": "driver", "min": { "password": false, "code": true }, "car_code": false,
-                        "sched": "none", "paired": true }]);
+                        "sched": "none", "paired": true, "risky": true }]);
     assert_eq!((&own["cars"], &own["two_step"]), (&want, &json!(false)));
     let mine = |s: Value| json!({ "steps": s, "confirm_password": web::testkit::WATCH_PASSWORD });
     is(&watch.put(OWN, mine(json!({ "code": true }))).await, 422, "invalid");

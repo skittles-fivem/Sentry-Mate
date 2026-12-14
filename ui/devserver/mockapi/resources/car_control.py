@@ -60,7 +60,7 @@ def _cars(req):
             st.record(None, "car-link-removed", f"car:{car}", "Removed the unfinished pairing of "
                       f"{st.car_meta(car)['name']} with its Sentry USB, and its login.")
         d = p["paired"]
-        if d and d["state"] == "pinned" and req.now >= d["pinned_ms"] + VERIFY_MS:
+        if d and d["state"] == "pinned" and not d.get("silent") and req.now >= d["pinned_ms"] + VERIFY_MS:
             d.update(state="verified", verified_ms=d["pinned_ms"] + VERIFY_MS)
         if not p["paired"] and not p["started"]:
             del st.car_pairings[car]
@@ -114,6 +114,21 @@ def _login(req, username):
         return None
     return {"id": l["id"], "username": username, "disabled": bool(l.get("disabled")),
             "connected": any(c["login"] == l["id"] for c in mqtt_broker._clients(req, b))}
+
+
+def broker_on(req):
+    """Whether the built-in broker, which carries every link, is on."""
+    b = mqtt_broker._t(req).mqtt_broker
+    return bool(b and b["enabled"])
+
+
+def login_ok(req, car):
+    """Whether the paired Sentry USB of a car can still sign in to the broker; None while none is paired."""
+    d = (_cars(req).get(car) or {}).get("paired")
+    if not d:
+        return None
+    l = _login(req, d["login"])
+    return l is not None and not l["disabled"]
 
 
 def view(req, car):

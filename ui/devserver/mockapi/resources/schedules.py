@@ -187,7 +187,7 @@ class State:
             self.clock_synced = False
         elif scene == "pi-off":
             self.pi["control_on"] = False
-        elif scene == "sharing-off":
+        elif scene in ("sharing-off", "no-zone"):
             self.shared, self.items, self.car_read = False, [], None
         elif scene == "waiting":
             self.ver = self.shared = self.tz = self.car_read = None
@@ -231,6 +231,7 @@ def link(app):
     if s.name == "waiting":
         age = 12_000
     return {"online": s.pi["online"], "status_age_ms": age, "ble": s.pi["ble"], "rssi": -61 if ok else None,
+            "ble_why": "reconnecting" if s.pi["ble"] == "error" else None, "sched_off": "tz_unknown" if s.name == "no-zone" else None,
             "session": {"vcsec": ok, "infotainment": ok and not s.asleep}, "clock_synced": s.clock_synced,
             "clock_skew_ms": 120, "server_clock_ok": True, "control_on": s.pi["control_on"], "takeover_ms": None}
 
@@ -312,7 +313,7 @@ def get(req):
                    and (c.get("ended") is None or now - c["ended"] < SHOWN_MS)]
         recent = []
         for r in s.recent:
-            r = dict(r)
+            r = {"details": {}, **r}   # (none of the first ones: an older release kept them)
             actor = r.pop("actor", None)
             r["you"] = actor == req.account["id"]
             if req.account["role"] == "admin":
@@ -436,6 +437,13 @@ def send(req):
              "end": s.next.pop(0) if s.next else {}}
         s.commands[c["id"]] = c
         s.keys[(req.account["id"], key)] = (copy.deepcopy(body), c["id"])
+        # (a Start that still waits is not sent once Stop is pressed after it)
+        undone = [x for x in before if x["verb"] == "warmup-test-start"] if verb == "warmup-test-stop" else []
+        for x in undone:
+            x["waiting"] = x["row"]["waiting"] = False
+    for x in undone:   # (not in this request: it holds the lock that `_final` takes)
+        _after(s, 0, lambda x=x: _final(req.app, s, x, "cancelled", "cancelled", "It was not sent: a later press took its place.",
+                                        cancel_why="superseded"))
     if waits:
         _wait(req.app, s, c, time.monotonic() + car_commands.WAIT_MS / 1000)
     else:
@@ -497,7 +505,7 @@ def _after(s, steps, fn):
 def _wait(app, s, c, until):
     """Looks whether it is this command's turn; it goes out then, or ends when that took too long."""
     with s.lock:
-        if s.commands.get(c["id"]) is not c:   # another scene
+        if s.commands.get(c["id"]) is not c or not c["waiting"]:   # another scene, or a later press took its place
             return
         first = min((x for x in s.commands.values() if x["waiting"]), key=lambda x: (x["verb"] not in STOPS, x["seq"]))
         now, late = app.clock.now(), time.monotonic() > until
@@ -524,7 +532,8 @@ def _tell(app, c):
         row["accepted_ms"] = app.clock.now()
     elif row["final_ms"] is None:
         row.update(final_ms=c["at_ms"], took_ms=max(0, c["at_ms"] - row["sent_ms"]), attempts=1, in_pi_log=c["status"] != "unknown")
-        if c["code"] == "waited_too_long":   # never sent
+        if c["code"] == "waited_too_long" or c.get("cancel_why") == "superseded":   # never sent
+            row["cancel_why"] = c.get("cancel_why")
             row.update(attempts=0, in_pi_log=None)
         elif c["status"] != "unknown":
             car_commands.log(car_commands._state(app), row)
@@ -533,7 +542,7 @@ def _tell(app, c):
             row["confirm"] = {"state": "waiting", "source": None, "at_ms": c["at_ms"]}
     ev = {"car": CAR, "id": c["id"], "verb": c["verb"], "status": c["status"], "code": c.get("code"), "msg": row["msg"],
           "at_ms": app.clock.now(), "confirm": row["confirm"], "late": False, "late_status": None, "conflict": False,
-          "waiting": c["waiting"], "exec_deadline_ms": c["exec_deadline_ms"],
+          "waiting": c["waiting"], "cancel_why": c.get("cancel_why"), "exec_deadline_ms": c["exec_deadline_ms"],
           "sched": row["sched"]}
     for a in list(app.store.accounts.values()):
         if a["role"] == "admin" or a["id"] == c["account"]:

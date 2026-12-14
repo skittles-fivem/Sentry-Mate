@@ -10,7 +10,7 @@ import os
 from .helpers import ROOT, ServerCase
 
 CODES_FILE = os.path.normpath(os.path.join(ROOT, "..", "shared", "audit-codes.json"))
-GROUPS = ("sign-ins", "accounts", "settings", "cars", "integrations", "imports")
+GROUPS = ("sign-ins", "accounts", "settings", "cars", "car-control", "integrations", "imports")
 KINDS = {"car", "live-link", "drive", "charge", "update", "trip", "place", "import", "export", "move", "account", "session",
          "key", "token", "server", "settings", "tesla", "teslafi", "teslamate", "wall-connector", "ui-pack", "import-hold",
          "stream-deck", "connection", "mqtt-broker"}
@@ -56,6 +56,13 @@ class AuditCodes(ServerCase):
                 continue
             kind = r["target"].split(":")[0] if r["target"] else None
             self.assertEqual(kind, want["item"], r)
+
+    def test_car_control_has_a_filter_of_its_own(self):
+        of = ("car-control-", "car-link-", "car-command-", "car-sched-")
+        rows = self.all_rows("group=car-control")
+        self.assertTrue(rows)
+        self.assertTrue(all(r["action"].startswith(of) for r in rows))
+        self.assertFalse([r for r in self.all_rows("group=cars") if r["action"].startswith(of)])
 
     def test_an_unknown_code_is_other(self):
         rows = [r for r in self.all_rows() if r["group"] == "other"]

@@ -197,7 +197,7 @@ test('the Schedules tab', { skip, timeout: 240000 }, async (t) => {
     await t.test('an end nobody knows is not called "not saved", and holds nothing', async () => {
       const { page, says } = await open(desk);
       const flip = (id) => page.locator(`[data-toggle="${id}"]`).evaluate((e) => e.click());
-      await dev({ next: { status: 'failed', code: 'internal', msg: 'the Pi restarted; it may have happened' } });
+      await dev({ next: { status: 'failed', code: 'internal', msg: 'Pi restarted during the command; it may have happened' } });
       await flip('ch-1765300200');
       const row = '[data-item="ch-1765300200"]';
       await says(/We can't tell if it was saved: the Sentry USB restarted meanwhile/, row);
@@ -452,6 +452,26 @@ test('the Schedules tab', { skip, timeout: 240000 }, async (t) => {
       await page.locator('.ct-panel--climate a:has-text("Schedules and battery warm-up")').click();
       await page.waitForFunction(() => document.documentElement.dataset.ready === 'schedules');
       assert.match(page.url(), /\/cars\/c1\/schedules$/);
+      await page.close();
+    });
+
+    await t.test('a Start that waits is not sent after a Stop', async () => {
+      const { page, says } = await open(desk);
+      await dev({ step_ms: 1200 });
+      await page.locator('[data-toggle="ch-1765300200"]').evaluate((e) => e.click());
+      await page.locator('.sc-heat-btns button:has-text("Start heating")').click();
+      await page.locator('.sc-heat-btns button:has-text("Stop")').first().click();
+      await says(/Not sent: you pressed Stop after it\./, '.sc-live');
+      assert.equal(await page.locator('.sc-live button:has-text("Try again")').count(), 0);
+      await page.close();
+    });
+
+    await t.test('a Sentry USB without a time zone', async () => {
+      const { page, says, errors } = await open(desk, 'no-zone');
+      await says(/time zone/);
+      await says(/It does that again by itself once its time zone is set/);
+      assert.equal(await page.locator('.sc-page').filter({ hasText: /Open Car control/ }).count(), 0, 'nothing is turned off here');
+      assert.deepEqual(errors, []);
       await page.close();
     });
 

@@ -54,7 +54,7 @@ const T = 1_790_000_000_000;
 const value = (v) => ({ value: v, source: 'pi', age_ms: 1000 });
 const control = {
   role: 'admin', verbs: [{ verb: 'lock', tier: 0, group: 'security' }], steps: { password: true, code: false, car_code: false, car_code_slot: true, set_by_admin: [] },
-  limits: { car_left: 3, car_next_ms: null, risky_left: 0, risky_next_ms: T, opening_left: null, opening_next_ms: null, steps_locked_until_ms: null }, driver_right: false,
+  limits: { car_left: 3, car_next_ms: null, risky_left: 0, risky_next_ms: T, opening_left: null, opening_next_ms: null, alert_left: 3, alert_next_ms: null, steps_locked_until_ms: null }, driver_right: false,
   reachability: { control: 'on', online: true, status_age_ms: 1000, ble: 'connected', rssi: -50, session: {}, clock_synced: true, clock_skew_ms: 0, server_clock_ok: true, control_on: true, takeover_ms: T },
   car_state: { gear: value('D'), asleep: value(false), amps_max: value(32), locked: value(true) },
   pi: { version: '1', allow: ['security'], clock_synced: true, car_code_required: false, relock_s: 60, verbs: ['lock'] },
@@ -72,7 +72,7 @@ test('a command: its row, its event and the answer to the one that sent it', () 
     confirm: { state: 'reported', source: 'pi', at_ms: T }, late: true, late_status: 'done', conflict: false, sched: null, in_pi_log: true, waiting: false, cancel_why: 'permission', cancel_told: false, actor: { kind: 'account', name: 'x' } };
   // one reader for the three: each may lack what only another has
   const all = ['command', 'event command', 'sent'];
-  const rows = ['queued', 'accepted', 'done', 'refused', 'failed', 'cancelled', 'unknown'].map((status) => ({ ...row, status }));
+  const rows = ['queued', 'accepted', 'done', 'refused', 'failed', 'expired', 'cancelled', 'unknown'].map((status) => ({ ...row, status, verb: status === 'expired' ? 'wake' : 'lock' }));
   assert.deepEqual(strange(all, [...rows, {}], (d) => { const c = cc.readCommand(d); cc.progress(c, T); cc.resultWords(c, T); cc.actorText(c); }), []);
 });
 

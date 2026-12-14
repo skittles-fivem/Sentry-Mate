@@ -1,6 +1,7 @@
 // The notices bar: server notices (certificate, vault, recovery key file, the opt-in release notice), each
 // with its cause and a link to the fix. Loaded at start and after a `notice` event; information notices
-// can be put away for this browser tab, the release notice for that newer build in this browser.
+// can be put away for this browser tab, the release notice for that newer build in this browser. What the open page says
+// itself in a box of its own (Controls) is not said here too.
 
 import * as api from '../shared/api.js';
 import { h, replace } from '../shared/dom.js';
@@ -66,11 +67,24 @@ async function repair(car, button) {
   }
 }
 
+// the page that is open: { page, car }. Controls says its own notices on top, with what to do
+let here = null;
+function saidThere(n, at) {
+  if (at?.page !== 'controls') return false;
+  try { const to = parseUrl(fixOf(n) || ''); return to.page === 'controls' && to.car === at.car; } catch { return false; }
+}
+/** The frame tells what page is open, so that a notice which leads there is left out while it is. */
+export function noticesPage({ page, car = null }) {
+  const was = here;
+  here = { page, car };
+  if (items.some((n) => saidThere(n, was) !== saidThere(n, here))) render();
+}
+
 function render() {
   if (!box) return;
   const gone = hidden();
   // the release notice (admins only) is put away per newer build, in this browser; the others per tab
-  const shown = items.filter((n) => (n.code === 'release_available' ? !releaseDismissed(n) : !(n.level === 'info' && gone.has(n.code))));
+  const shown = items.filter((n) => !saidThere(n, here) && (n.code === 'release_available' ? !releaseDismissed(n) : !(n.level === 'info' && gone.has(n.code))));
   box.hidden = !shown.length;
   replace(box, shown.map((n) => {
     const level = n.level === 'error' || n.level === 'warning' ? n.level : 'info';

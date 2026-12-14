@@ -127,8 +127,71 @@ class Commands(Case):
         a = self.post("unlock")
         self.end(self.post("lock")["id"])
         d = self.c.get(f"{B}/commands/{a['id']}")
-        self.assertEqual((d["status"], d["accepted_ms"], d["waiting"]), ("cancelled", None, False))
+        self.assertEqual((d["status"], d["accepted_ms"], d["waiting"], d["cancel_why"]), ("cancelled", None, False, "superseded"))
         self.assertIn("not sent", d["msg"])
+
+    def test_what_waits_when_control_goes_or_the_server_restarts(self):
+        for scenario, why in (("taken-away", "permission"), ("turned-off", "control_off")):
+            self.scenario(scenario)
+            a, b = self.post("climate-on"), self.post("charge-start")
+            a, b = self.end(a["id"]), self.end(b["id"])
+            self.assertEqual([x["cancel_why"] for x in (a, b)], [why, why])
+            self.assertTrue(b["msg"].startswith("It was not sent"))
+            self.assertIsNone(b["accepted_ms"])
+        self.assertEqual(self.c.get(B + "/control")["reachability"]["control"], "car_off")
+        self.scenario("server-restarted")
+        a, b = self.post("climate-on"), self.post("charge-start")
+        b = self.end(b["id"])
+        self.assertEqual((b["status"], b["code"], b["accepted_ms"]), ("failed", "server_restarted", None))
+        self.assertEqual(self.end(a["id"])["status"], "done")
+
+    def test_the_history_tells_where_to_read_on(self):
+        for scenario in ("ok", "sparse-history"):
+            self.scenario(scenario)
+            every = [c["id"] for c in self.c.get(B + "/commands?limit=100")["items"]] if scenario == "ok" else None
+            got, before, empty = [], None, 0
+            for _ in range(40):
+                d = self.c.get(B + "/commands?limit=2" + (f"&before={before}" if before else ""))
+                self.assertEqual(d["more"], d["next"] is not None)
+                self.assertNotEqual(d["next"], before)
+                got += [c["id"] for c in d["items"]]
+                empty += not d["items"]
+                before = d["next"]
+                if not before:
+                    break
+            self.assertEqual(len(got), 7)
+            self.assertEqual(got, sorted(set(got), reverse=True))
+            self.assertEqual(got, every or got)
+            self.assertEqual(empty > 0, scenario == "sparse-history")
+
+    def test_why_there_is_no_bluetooth_and_no_schedules(self):
+        for scenario, why in car_commands.BLE_WHY.items():
+            self.scenario(scenario)
+            r = self.c.get(B + "/control")["reachability"]
+            self.assertEqual((r["ble"], r["ble_why"], r["sched_off"]), ("error", why, None))
+            e = self.refused(409, "ble_down", "lock")
+            self.assertEqual((e["ble"], e.get("ble_why")), ("error", why))
+        self.scenario("no-zone")
+        d = self.c.get(B + "/control")
+        self.assertEqual((d["reachability"]["ble_why"], d["reachability"]["sched_off"]), (None, "tz_unknown"))
+        self.assertNotIn("schedules", d["pi"]["allow"])
+        self.end(self.post("lock")["id"])
+
+    def test_what_may_have_happened(self):
+        for scenario, (status, code, msg) in car_commands.MAYBE.items():
+            self.scenario(scenario)
+            d = self.end(self.post("climate-on")["id"])
+            self.assertEqual((d["status"], d["code"]), (status, code))
+            self.assertTrue(d["msg"].endswith("it may have happened"))
+        self.scenario("maybe-late")
+        cid = self.post("climate-on")["id"]
+        for _ in range(80):
+            d = self.c.get(f"{B}/commands/{cid}")
+            if d["late"]:
+                break
+            time.sleep(0.05)
+        self.assertEqual((d["status"], d["late_status"]), ("cancelled", "failed"))
+        self.assertTrue(d["msg"].endswith("it may have happened"))
 
     def test_one_that_waited_too_long_is_not_sent(self):
         self.scenario("silent")
@@ -141,7 +204,7 @@ class Commands(Case):
 
     def test_the_limits(self):
         n = self.c.get(B + "/control")["limits"]
-        self.assertEqual(set(n), {f"{k}_{w}" for k in ("car", "risky", "opening") for w in ("left", "next_ms")} | {"steps_locked_until_ms"})
+        self.assertEqual(set(n), {f"{k}_{w}" for k in ("car", "risky", "opening", "alert") for w in ("left", "next_ms")} | {"steps_locked_until_ms"})
         self.assertEqual((n["opening_left"], n["opening_next_ms"]), (3, None))
         for _ in range(3):
             self.end(self.post("frunk-open")["id"])
@@ -153,13 +216,30 @@ class Commands(Case):
         left = n["car_left"]
         self.post("lock")
         self.assertEqual(self.c.get(B + "/control")["limits"]["car_left"], left)
+        # horn and lights count together
+        self.assertEqual((n["alert_left"], n["alert_next_ms"]), (3, None))
+        for verb in ("honk", "flash", "flash"):
+            self.post(verb)
+        n = self.c.get(B + "/control")["limits"]
+        self.assertEqual(n["alert_left"], 0)
+        self.assertGreater(n["alert_next_ms"], self.server.app.clock.now() + 500_000)
+        self.refused(429, "rate_limited", "honk")
+        self.post("climate-on")
+        # what the Sentry USB counted without this server has no time
+        self.scenario("openings-used")
+        n = self.c.get(B + "/control")["limits"]
+        self.assertEqual((n["opening_left"], n["opening_next_ms"]), (0, None))
+        self.refused(429, "rate_limited", "unlock")
 
     def test_wrong_tries_lock_the_risky_ones(self):
         self.scenario("steps")
         wrong = {"password": "wrong", "code": "111111"}
-        left = [self.refused(403, "step_failed", "unlock", confirm=wrong, car_code="123456")["left"] for _ in range(5)]
-        self.assertEqual(left, [4, 3, 2, 1, 0])
+        tries = [self.refused(403, "step_failed", "unlock", confirm=wrong, car_code="123456") for _ in range(5)]
+        self.assertEqual([e["left"] for e in tries], [4, 3, 2, 1, 0])
+        # (only the try that locked the account says until when)
+        self.assertEqual([("until_ms" in e) for e in tries], [False, False, False, False, True])
         until = self.refused(403, "t2_locked", "unlock", confirm=wrong, car_code="123456")["until_ms"]
+        self.assertEqual(until, tries[-1]["until_ms"])
         self.assertEqual(self.c.get(B + "/control")["limits"]["steps_locked_until_ms"], until)
 
     def test_a_step_the_account_has_not_set_up(self):
@@ -342,6 +422,30 @@ class Commands(Case):
         self.assertEqual(pi("few")["allow"], ["security", "comfort"])
         self.assertEqual((pi("steps")["car_code_required"], pi("steps")["car_code_slots"]), (True, 2))
         self.assertFalse(pi("offline")["online"])
+        self.assertEqual([pi("ok")[k] for k in ("key_add", "key_remove", "key_temporary")], [True, True, True])
+
+    def test_the_settings_say_what_is_wrong_with_the_link(self):
+        def of(name):
+            self.scenario(name)
+            d = self.c.get("/api/v1/settings/car-control")
+            c = d["cars"][0]
+            return d["broker_on"], c["pairing"], c["login_ok"], (c["pi"] or {}).get("online")
+        self.assertEqual(of("ok"), (True, "verified", True, True))
+        self.assertEqual(of("broker-off"), (False, "verified", True, False))
+        self.assertEqual(of("no-login"), (True, "verified", False, False))
+        self.assertIsNone(self.c.get(B + "/control/pairing")["login"])
+        self.assertEqual(of("not-verified"), (True, "pinned", True, None))
+        self.assertEqual(of("ok"), (True, "verified", True, True))
+        self.assertIsNone(self.c.get("/api/v1/settings/car-control")["cars"][1]["login_ok"])
+
+    def test_the_pairing_and_the_risky_commands_of_an_account(self):
+        cars = {c["car"]: c["pairing"] for c in self.c.get("/api/v1/accounts/a2/car-control")["cars"]}
+        self.assertEqual(cars["c1"], "verified")
+        self.scenario("not-verified")
+        self.assertEqual({c["car"]: c["pairing"] for c in self.c.get("/api/v1/accounts/a2/car-control")["cars"]}["c1"], "pinned")
+        self.scenario("ok")
+        own = {c["car"]: c["risky"] for c in self.c.get("/api/v1/account/car-control")["cars"]}
+        self.assertTrue(own["c1"])
 
     def test_events(self):
         self.scenario("ok")
@@ -354,6 +458,12 @@ class Commands(Case):
 
 class Driver(Case):
     server_args = {"control": "ok", "role": "watch", "freeze_clock": False}
+
+    def test_whether_a_driver_may_open_the_car(self):
+        for scenario, risky in (("comfort-only", False), ("viewer", False), ("ok", True)):
+            self.scenario(scenario)
+            own = {c["car"]: c["risky"] for c in self.c.get("/api/v1/account/car-control")["cars"]}
+            self.assertEqual(own["c1"], risky, scenario)
 
     def test_a_driver_sees_its_own_commands_only(self):
         self.scenario("ok")
@@ -377,9 +487,9 @@ class Driver(Case):
         admin.json("POST", "/api/v1/session", {"name": "admin", "password": "sentry-mate-dev"})
         a = self.post("sentry-off", c=admin)
         for _ in range(5):
-            self.post("flash", c=admin)
+            self.post("charge-start", c=admin)
         self.assertNotIn("verb", self.refused(409, "busy", "climate-on"))
-        self.assertEqual(self.refused(409, "busy", "climate-on", c=admin)["verb"], "flash")
+        self.assertEqual(self.refused(409, "busy", "climate-on", c=admin)["verb"], "charge-start")
         self.end(a["id"], c=admin)
 
     def test_a_viewer_sees_the_car_and_no_commands(self):

@@ -622,7 +622,7 @@ const FIX = {
 const FIX_KIND = {
   mqtt: { turned_off: 'Publishing is off: nothing goes to the broker. Turn it on with Publishing below.', unreachable: 'The broker could not be reached. Check the host, the port and TLS below, then press Test.' },
   teslamate_db: { turned_off: 'The database catch-up is off: only MQTT is read. Tick it below to turn it on (optional).' },
-  mqtt_broker: { turned_off: 'The built-in broker is off: the web port serves no MQTT. Turn it on below.', no_clients: 'On, and no client is connected. Paste the settings below into the CAN Bridge app or Sentry USB.' },
+  mqtt_broker: { turned_off: 'The built-in broker is off: the web port serves no MQTT. Turn it on below.', no_clients: 'On, and no client is connected. Paste the settings below into the CAN Bridge app or Sentry USB. For car control, pair the Sentry USB under Settings › Car control instead.' },
 };
 const fixWords = (row, kind) => (row ? FIX_KIND[kind]?.[row.status_reason] || FIX[row.status_reason] || (row.status === 'paused' ? FIX.paused : null) : null);
 

@@ -375,7 +375,7 @@ fn asked_json(s: &Control, who: Who<'_>, slug: &str) -> Value {
 }
 
 /// What the Pi's last signed status says of its own switches (F.4), for beside ours; null while none came. Whether its
-/// software knows remote start is told because it has no switch of its own there.
+/// software knows remote start and each change of the car's keys is told because it has no switch of its own there.
 fn pi_json(app: &AppState, car: CarId) -> ApiResult<Value> {
     app.control.with(app, |st| {
         st.link(app, car)?;
@@ -388,6 +388,7 @@ fn pi_json(app: &AppState, car: CarId) -> ApiResult<Value> {
             "status_age_ms": app.now().saturating_sub(s.recv_ms), "online": online, "control_on": s.bool("control_on"),
             "allow": get("allow"), "car_code_required": s.bool("car_code_required"),
             "car_code_slots": s.num("car_code_slots"), "remote_start": knows("remote-start"), "version": get("version"),
+            "key_add": knows("key-add"), "key_remove": knows("key-remove"), "key_temporary": knows("key-temporary"),
         }))
     })
 }
@@ -396,6 +397,7 @@ fn view(app: &AppState, v: &Viewer) -> ApiResult<Json<Value>> {
     let e = app.service::<Engine>()?;
     let (s, pairings, now) = (load(&e)?, pairing::load(&e)?, app.now());
     let seen = cars_seen(app, v, &s);
+    let broker = broker::load(&e)?;
     // (an admin of some cars is told of the accounts of their cars alone, and of the others only that there are some)
     let all = app.accounts.list(None, usize::MAX - 1);
     let (people, hidden): (Vec<Person>, Vec<Person>) =
@@ -420,9 +422,15 @@ fn view(app: &AppState, v: &Viewer) -> ApiResult<Json<Value>> {
             })
             .collect();
         let others = hidden.iter().any(|p| perm::role(&s, p.who(*car), &slug, now).is_some());
-        let paired = pairings.cars.get(&slug).is_some_and(|p| p.paired.is_some());
+        let with = pairings.cars.get(&slug).and_then(|p| p.paired.as_ref());
+        let paired = with.is_some();
+        // (none while no Sentry USB is paired: there is no login to be there)
+        let login_ok = with.map(|p| {
+            let mut logins = broker.iter().flat_map(|b| &b.logins);
+            logins.any(|l| l.is_carlink() && !l.disabled && l.username == p.login)
+        });
         cars.push(json!({
-            "car": slug, "pairing": pairing::state(pairings.cars.get(&slug), now)?,
+            "car": slug, "pairing": pairing::state(pairings.cars.get(&slug), now)?, "login_ok": login_ok,
             "pi": if paired { pi_json(app, *car)? } else { Value::Null },
             "enabled": c.enabled, "auto_off": c.auto_off, "groups": c.groups, "verbs_off": c.verbs_off,
             "remote_start": c.remote_start, "key_mgmt": c.key_mgmt, "key_temporary": c.key_temporary,
@@ -431,6 +439,7 @@ fn view(app: &AppState, v: &Viewer) -> ApiResult<Json<Value>> {
     }
     Ok(Json(json!({
         "version": settings_version(&s, &seen)?, "enabled": s.enabled, "can_turn_on": v.sees_every_car(),
+        "broker_on": broker.is_some_and(|b| b.enabled) && app.service::<broker::BrokerService>().is_ok(),
         "groups": catalog(), "cars": cars,
     })))
 }
@@ -624,8 +633,12 @@ fn own_view(app: &AppState, v: &Viewer) -> ApiResult<Json<Value>> {
             let min = perm::minimum(&s, who, &slug);
             // (an admin has a role on every car: the menu shows nothing of control for one that was never paired)
             let paired = s.cars.contains_key(&slug) || pairings.get(&slug).is_some_and(|p| p.paired.is_some());
+            // (whether the account may send a risky command at all: without one its own steps ask for nothing here)
+            let grant = s.cars.get(&slug).and_then(|c| c.grants.get(who.id));
+            let risky = who.admin || (role == "driver" && grant.is_some_and(|g| g.t2));
             Some(json!({
                 "car": slug, "role": role, "min": min, "car_code": car_code, "sched": sched, "paired": paired,
+                "risky": risky,
             }))
         })
         .collect();
@@ -698,21 +711,23 @@ fn person(app: &AppState, v: &Viewer, text: &str) -> ApiResult<Person> {
 
 fn account_view(app: &AppState, v: &Viewer, account: &str) -> ApiResult<Json<Value>> {
     let p = person(app, v, account)?;
-    let s = load(&*app.service::<Engine>()?)?;
+    let e = app.service::<Engine>()?;
+    let (s, pairings) = (load(&e)?, pairing::load(&e)?.cars);
     let shared = shared_cars(app, v, &p, &s);
-    let cars: Vec<Value> = shared
+    let cars = shared
         .iter()
         .map(|car| {
             let (who, slug) = (p.who(*car), ids::car(*car));
             let c = s.cars.get(&slug).cloned().unwrap_or_default();
-            json!({
+            Ok(json!({
                 "car": slug, "role": perm::role(&s, who, &slug, app.now()), "on": s.enabled && c.on(),
+                "pairing": pairing::state(pairings.get(&slug), app.now())?,
                 "groups": c.groups, "grant": c.grants.get(&p.id).map(|g| grant_json(app, v, g)),
                 "admin_cc": c.admin_cc.get(&p.id), "min": c.min, "car_code": c.car_code,
                 "steps": asked_json(&s, who, &slug),
-            })
+            }))
         })
-        .collect();
+        .collect::<ApiResult<Vec<Value>>>()?;
     Ok(Json(json!({
         "account": p.id, "name": p.view.name, "admin": p.view.role == Role::Admin, "own": p.view.id == v.id(),
         "two_step": p.view.two_step, "version": account_version(&s, &p, &shared)?, "cars": cars,

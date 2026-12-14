@@ -46,6 +46,47 @@ test('every state has its banner, and turns off what it should', () => {
   assert.deepEqual(codes({ reach: { ble: 'error' }, state: { gear: { value: 'R', source: 'pi', age_ms: 3000 } } }), ['ble_down', 'not_in_park']);
 });
 
+test('why there is no Bluetooth link, and what to do about it', () => {
+  const text = (ble, ble_why) => { const c = read({ reach: { ble, ble_why } }); return cc.banners(c, c.state, T).find((b) => b.code === 'ble_down').text; };
+  for (const [why, re] of [['telemetry_off', /Turn on “Bluetooth car data”/], ['no_answer_yet', /has not answered.*pair it with the car again/], ['repair_required', /does not accept.*key card/], ['paused', /keep the car awake.*Try again/], ['reconnecting', /connecting again by itself.*Wait/]]) assert.match(text('error', why), re, why);
+  for (const why of [null, undefined, 'something_new', 'constructor']) assert.match(text('error', why), /^It connects again by itself/);
+  assert.match(text('no_key', null), /key card/);
+  // a link event says its reason and what is off; one of an older server has none: the old one is not said of the new state
+  const now = cc.withLink(read({ reach: { ble: 'error', ble_why: 'reconnecting' } }), { ble: 'error', ble_why: 'paused', sched_off: 'tz_unknown' }, T);
+  assert.deepEqual([now.ble_why, now.sched_off, cc.withLink(now, { sched_off: null, ble: 'connected', ble_why: null }, T).sched_off], ['paused', 'tz_unknown', null]);
+  const c = cc.withLink(read({ reach: { ble: 'error', ble_why: 'paused' } }), { ble: 'connecting' }, T);
+  assert.equal(c.ble_why, null);
+  assert.equal(cc.withLink(read({ reach: { ble: 'error', ble_why: 'paused' } }), { ble: 'error' }, T).ble_why, 'paused');
+  assert.match(cc.refusal({ code: 'ble_down', detail: { ble: 'adapter_off' } }), /turned off on the Sentry USB.*Nothing was sent\.$/);
+  assert.match(cc.refusal({ code: 'ble_down', detail: { ble: 'error', ble_why: 'paused' } }), /keep the car awake.*Nothing was sent\.$/);
+  assert.match(cc.refusal({ code: 'ble_down' }), /no Bluetooth link to the car right now\. Nothing was sent\.$/);
+});
+
+test('a Sentry USB without a time zone runs no schedules, and that holds no button here', () => {
+  const c = read({ reach: { sched_off: 'tz_unknown' } }), [b] = cc.banners(c, c.state, T);
+  assert.deepEqual([b.code, b.blocks, cc.chips(c, c.state, T).find((x) => x.id === 'control').text], ['sched_off', null, 'On']);
+  assert.match(b.text, /Set it on its own page/);
+  assert.deepEqual(codes({ reach: { sched_off: 'something_new' } }), []);
+});
+
+test('control that is off on the Sentry USB with its switch on: the key is said', () => {
+  const c = read({ reach: { control_on: false } });
+  assert.match(cc.banners(c, c.state, T)[0].text, /on there already, its Bluetooth key is missing/);
+  assert.match(cc.refusal({ code: 'pi_control_off' }), /Bluetooth key is missing/);
+  const of = (msg) => cc.failText({ code: 'control_off', msg });
+  assert.match(of('the BLE key is for a different car'), /is for another car\. Set up/);
+  assert.match(of('no BLE car key'), /has no Bluetooth key for this car/);
+  assert.match(of('control is off'), /^Control is off on the Sentry USB\. If that switch is on there already/);
+});
+
+test('the names of the battery\'s heating are those of Schedules', () => {
+  const row = cc.SECTIONS.flatMap((s) => s.rows).find((r) => r.id === 'precond');
+  assert.deepEqual([row.label, row.hint], ['Battery preconditioning', 'Now, by the car itself']);
+  assert.equal(cc.commandName('battery-precondition', { on: true }), 'Turn battery preconditioning on');
+  assert.equal(cc.targetText('battery-precondition', { on: false }), 'battery preconditioning off');
+  assert.equal(cc.commandName('warmup-set'), 'Change automatic warm-up');
+});
+
 test('an address is for admins, and only an admin can acknowledge', () => {
   const c = read({ banners: [{ code: 'takeover', at_ms: T - 1000, address: '192.0.2.44' }, { code: 'bad_signature' }] });
   const text = (admin) => cc.banners(c, c.state, T, { admin, formatTime: () => '14:02' });
@@ -208,6 +249,15 @@ test('the limits: which one holds a button, and until when', () => {
   const locked = read({ top: { limits: { steps_locked_until_ms: T + 5 } } });
   assert.equal(cc.limitOf(locked, { verb: 'unlock', tier: 2, args: {} }, T).kind, 'locked');
   assert.equal(cc.limitOf(read({}), { verb: 'unlock', tier: 2, args: {} }, T), null, 'a server that says no limits');
+  // the Sentry USB counted some that this server does not know: no time is told
+  const used = read({ top: { limits: { opening_left: 0, opening_next_ms: null } } });
+  const said = cc.limitText(cc.limitOf(used, { verb: 'unlock', tier: 2, args: {} }, T), T, () => '15:10');
+  assert.match(said, /at most 3 times an hour, and they are used up\. Try again later/);
+  assert.doesNotMatch(said, /never/);
+  const alert = read({ top: { limits: { car_left: 5, alert_left: 0, alert_next_ms: T + 90_000 } } });
+  const horn = cc.limitOf(alert, { verb: 'honk', tier: 1, args: {} }, T);
+  assert.deepEqual([horn.kind, cc.limitOf(alert, { verb: 'flash', tier: 1, args: {} }, T).kind, cc.limitOf(alert, { verb: 'climate-on', tier: 0, args: {} }, T)], ['alert', 'alert', null]);
+  assert.match(cc.limitText(horn, T, () => '15:10'), /horn and the lights.*at 15:10\.$/);
 });
 
 test('a command that waits its turn, and why one was cancelled', () => {
@@ -216,9 +266,16 @@ test('a command that waits its turn, and why one was cancelled', () => {
   const out = cc.readCommand({ id: 'A', status: 'queued', waiting: false, at_ms: T + 9000, exec_deadline_ms: T + 39_000 }, wait);
   assert.equal(cc.progress(out, T + 9500).state, 'queued');
   const end = (o) => cc.progress(cc.readCommand({ id: 'B', verb: 'unlock', ...o }), T);
-  assert.match(end({ status: 'failed', code: 'waited_too_long' }).text, /was not sent/);
+  assert.match(end({ status: 'failed', code: 'waited_too_long' }).text, /took too long, so this one was not sent/);
+  const restarted = 'This server was restarted, so it was not sent. Press again if you still want it.';
+  assert.equal(end({ status: 'failed', code: 'server_restarted', msg: 'x' }).text, restarted);
+  assert.equal(end({ status: 'failed', code: 'waited_too_long', msg: 'The server was restarted, so this one was not sent. Press again if you still want it.' }).text, restarted);
   assert.equal(end({ status: 'cancelled', cancel_why: 'permission', cancel_told: true }).text, 'Cancelled: the permission for it was taken away.');
-  assert.match(end({ status: 'cancelled', msg: 'It was not sent: a later press took its place.' }).text, /^Not sent/);
+  for (const cancel_why of [undefined, 'superseded']) assert.equal(end({ status: 'cancelled', cancel_why, msg: 'It was not sent: a later press took its place.' }).text, 'Not sent: what you pressed after it took its place.');
+  const gone = { status: 'cancelled', msg: 'It was not sent: it may not run any more.' };
+  assert.equal(end({ ...gone, cancel_why: 'control_off' }).text, 'Not sent: control was turned off.');
+  for (const cancel_why of ['permission', 'no_permission']) assert.equal(end({ ...gone, cancel_why }).text, 'Not sent: the permission for it was taken away.');
+  assert.equal(cc.resultWords(cc.readCommand({ id: 'B', verb: 'lock', ...gone, cancel_why: 'control_off' }), T).text, 'Not sent');
   assert.deepEqual([end({ status: 'cancelled', cancel_told: false }).tone, end({ status: 'cancelled' }).tone], ['warm', 'quiet']);
 });
 
@@ -258,6 +315,24 @@ test('a command from pressed to confirmed, in words', () => {
   assert.equal(end('refused', 'car_refused', 'no_key').text, 'The car said: no_key');
   assert.equal(end('failed', 'internal', 'Pi restarted during the command; it may have happened').state, 'may_have_happened');
   assert.equal(end('failed', 'ble_error', 'no answer; it may have happened').tone, 'warm');
+  // whatever the status and code: the words at the end say it (the Sentry USB's own wordings)
+  for (const [status, code, msg] of [['refused', 'car_refused', 'vehicle is moving; a send got no usable reply; it may have happened'], ['refused', 'not_in_park', 'no usable reply from the car; it may have happened'],
+    ['expired', 'expired', 'no usable reply from the car; it may have happened'], ['cancelled', 'cancelled', 'cancelled after a send with no reply; it may have happened'], ['failed', 'ble_down', 'could not restart the link; a send got no usable reply; it may have happened']]) {
+    const p = end(status, code, msg);
+    assert.deepEqual([p.state, p.tone], ['may_have_happened', 'warm'], `${status} ${code}`);
+    assert.match(p.text, /It may have happened\. Look at the car\.$/);
+    assert.doesNotMatch(p.text, /restarted/, 'only the Sentry USB\'s own answer after a restart');
+    assert.equal(cc.resultWords(cc.readCommand({ id: 'B', verb: 'lock', status, code, msg }), T).text, 'May have happened');
+  }
+  assert.match(end('failed', 'internal', 'Pi restarted during the command; it may have happened').text, /restarted during/);
+  assert.equal(late({ cancel_why: 'control_off', late: true, late_status: 'failed', msg: 'no usable reply from the car; it may have happened' }), 'May have happened');
+  assert.equal(end('done', 'ok', 'it may have happened').state, 'done');
+  assert.deepEqual([end('failed', 'internal', 'disk full').text, end('failed', 'internal').text], ['The Sentry USB had a problem: disk full.', 'The Sentry USB had a problem.']);
+  assert.match(end('refused', 'gear_unknown', 'could not read the car\'s state').text, /could not read the car, so it did nothing\. Try again/);
+  const wake = (attempts, verb = 'wake') => cc.progress(cc.readCommand({ id: 'W', verb, status: 'expired', code: 'expired', attempts }), T).text;
+  assert.equal(wake(1), 'The car did not wake up in time.');
+  assert.match(wake(0), /it was not sent/);
+  assert.match(wake(1, 'lock'), /it was not sent/);
   assert.equal(end('cancelled', 'cancelled').state, 'cancelled');
   assert.match(end('refused', 'other', 'something new').text, /something new/);
   assert.match(cc.failText({ code: 'duplicate_of:01J' }, { carCodeSent: true }), /Wait for a new code/);
@@ -330,6 +405,14 @@ test('refusals and steps in plain words', () => {
   const on = cc.stepsText(read({ top: { steps: { password: true, code: false, car_code: true } } }));
   assert.match(on.line, /your password and the car code/);
   assert.equal(on.risks.length, 1);
+  // nobody opens the car with an account that can't: no risk is told, and nothing to ask more for
+  const driver = (tier) => cc.stepsText(read({ top: { role: 'driver', verbs: [{ verb: 'climate-on', tier: 0, group: 'comfort' }, { verb: 'unlock', tier, group: 'access' }] } }));
+  assert.deepEqual(driver(1), { line: 'Your account can’t send commands that open the car.', risks: [], none: true });
+  assert.deepEqual([driver(2).none, driver(2).risks.length], [false, 3]);
+  // (one that the Sentry USB has off now may be on again in a minute)
+  assert.equal(cc.stepsText(read({ top: { role: 'driver', pi: { version: '1', allow: ['comfort'] } } })).none, false);
+  assert.equal(cc.stepsText(read({ top: { verbs: [] } })).none, false, 'an admin');
+  assert.match(cc.KILL_TEXT, /Controls › Locks › Keys/);
 });
 
 test('the log of the Sentry USB: every kind, and what cannot be read', () => {
@@ -340,6 +423,10 @@ test('the log of the Sentry USB: every kind, and what cannot be read', () => {
   assert.equal(r({ kind: 'new' }).what, 'Unreadable entry');
   // (the log has no words for it, so a failure that may have done it all the same is not called a failure)
   assert.deepEqual([r({ kind: 'cmd', verb: 'unlock', status: 'failed', code: 'timeout' }).result, r({ kind: 'cmd', verb: 'unlock', status: 'failed', code: 'car_refused' }).result.startsWith('Failed')], ['May have happened', true]);
+  const maybe = (status, msg) => r2({ kind: 'cmd', verb: 'unlock', status, code: 'car_refused' }, { id: 'x', verb: 'unlock', status, code: 'car_refused', msg });
+  const r2 = (e, k) => cc.piLogText(e, undefined, cc.readCommand(k)).result;
+  for (const status of ['refused', 'failed', 'expired', 'cancelled']) assert.equal(maybe(status, 'no usable reply from the car; it may have happened'), 'May have happened', status);
+  assert.notEqual(maybe('refused', 'no'), 'May have happened');
   for (const kind of ['dropped', 'kill', 'pair', 'rotate', 'car_code', 'boot', 'sched']) assert.notEqual(r({ kind }).what, 'Unreadable entry', kind);
 });
 

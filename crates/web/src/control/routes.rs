@@ -29,7 +29,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use carlink::registry::{self, Group, VERBS};
 use engine::Engine;
-use engine::query::signals::LastKey;
+use engine::query::signals::{LastKey, LastValues};
 use model::CarId;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -267,7 +267,12 @@ async fn last_known(State(app): State<AppState>, v: Viewer, CarParam(car): CarPa
         let e = app.service::<Engine>()?;
         let paired = pairing::load(&e)?.cars.get(&ids::car(car)).is_some_and(|p| p.paired.is_some());
         let key = if paired { engine::query::signals::last_key(&e, car).map_err(failed)? } else { LastKey::default() };
-        let last = if key.none() { Some(Default::default()) } else { app.control.logged(car, &key) };
+        // (a paired car without a log has other values stored: its key says which car it is, unlike the empty one)
+        let last = if key.none() {
+            Some(Arc::new(LastValues { key, ..LastValues::default() }))
+        } else {
+            app.control.logged(car, &key)
+        };
         last.map(|l| confirm::logged_view(&e, car, &l).map_err(failed)).transpose()
     });
     if let Some(known) = known.await? {
@@ -304,7 +309,8 @@ fn limits_view(app: &AppState, st: &mut St, car: CarId, role: &Role) -> ApiResul
         next = next.max(Some(free_ms));
     }
     left = left.min(room as u64);
-    let (risky, risky_next) = st.buckets.left(&[Key::CarT2(slug), Key::ActorT2(who)], now);
+    let (risky, risky_next) = st.buckets.left(&[Key::CarT2(slug.clone()), Key::ActorT2(who)], now);
+    let (alert, alert_next) = st.buckets.left(&[Key::Alert(slug.clone())], now);
     let told = st.fresh(car, now).map(|s| (s.num("access_used_hour"), s.recv_ms));
     let (mut opening, mut opening_next) = (None, None);
     if let Some((used, at)) = told {
@@ -324,6 +330,7 @@ fn limits_view(app: &AppState, st: &mut St, car: CarId, role: &Role) -> ApiResul
         "car_left": left, "car_next_ms": next.filter(|_| left == 0),
         "risky_left": risky, "risky_next_ms": risky_next.filter(|_| risky == 0),
         "opening_left": opening, "opening_next_ms": opening_next,
+        "alert_left": alert, "alert_next_ms": alert_next.filter(|_| alert == 0),
         "steps_locked_until_ms": st.failures.locked(role.account, now),
     }))
 }
@@ -442,7 +449,8 @@ fn control_view(app: &AppState, st: &mut St, car: CarId, role: &Role) -> ApiResu
         },
         "reachability": {
             "control": word, "online": online, "status_age_ms": heard.map(|t| now.saturating_sub(t)),
-            "ble": get("ble"), "rssi": get("rssi"), "session": get("session"), "clock_synced": get("clock_synced"),
+            "ble": get("ble"), "ble_why": status.and_then(|s| s.ble_why()),
+            "sched_off": status.and_then(|s| s.sched_off()), "rssi": get("rssi"), "session": get("session"), "clock_synced": get("clock_synced"),
             "clock_skew_ms": status.map(|s| s.skew_ms), "server_clock_ok": clock, "control_on": get("control_on"),
             "takeover_ms": takeover.map(|t| t.at_ms),
         },

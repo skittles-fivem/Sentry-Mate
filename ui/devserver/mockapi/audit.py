@@ -14,7 +14,7 @@ import os
 from .util import DAY, HOUR, MIN
 
 CODES_FILE = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "shared", "audit-codes.json"))
-GROUPS = ("sign-ins", "accounts", "settings", "cars", "integrations", "imports")
+GROUPS = ("sign-ins", "accounts", "settings", "cars", "car-control", "integrations", "imports")
 
 
 

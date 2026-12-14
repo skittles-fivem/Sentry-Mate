@@ -332,10 +332,10 @@ def view(req):
                 who.append({"account": a["id"], "name": a["name"], "two_step": bool(a.get("two_step")), "role": role,
                             "grant": _grant_view(req, g), "steps": _asked(s, a, car)})
         cars.append(dict({k: v for k, v in c.items() if k not in ("grants", "admin_cc")}, car=car,
-                         pairing=pairing[car], who=who,
+                         pairing=pairing[car], who=who, login_ok=car_control.login_ok(req, car),
                          pi=car_commands.own_switches(req.app, car) if pairing[car] in PAIRED else None, others=any(_role(req, s, a, car) for a in hidden)))
     return {"version": _settings_version(s, seen), "enabled": s["enabled"], "can_turn_on": req.account["cars"] == "all",
-            "groups": CATALOG, "cars": cars}
+            "broker_on": car_control.broker_on(req), "groups": CATALOG, "cars": cars}
 
 
 def put(req):
@@ -406,9 +406,15 @@ def sched_level(req, s, a, car):
     return "edit" if a["role"] == "admin" else c["grants"][a["id"]]["sched"]
 
 
+def _risky(s, a, car):
+    """Whether the account may be allowed what opens the car: an admin, or a driver given those too."""
+    g = _of(s, car)["grants"].get(a["id"])
+    return a["role"] == "admin" or bool(g) and g["role"] == "driver" and g["t2"]
+
+
 def own(req):
     s, me = _settings(req.store), req.account
-    cars = [{"car": c, "role": _role(req, s, me, c), "min": _minimum(s, me, c), "car_code": _of(s, c)["car_code"],
+    cars = [{"car": c, "role": _role(req, s, me, c), "risky": _risky(s, me, c), "min": _minimum(s, me, c), "car_code": _of(s, c)["car_code"],
              "sched": sched_level(req, s, me, c), "paired": c in s["cars"] or _pairing(req, c) in PAIRED + ("needs_repair",)}
             for c in _cars_seen(req) if _role(req, s, me, c)]
     return {"steps": s["steps"].get(me["id"]) or _steps(), "two_step": bool(me.get("two_step")), "cars": cars}
@@ -453,7 +459,7 @@ def account(req):
     cars = []
     for car in shared:
         c = _of(s, car)
-        cars.append({"car": car, "role": _role(req, s, a, car), "on": s["enabled"] and c["enabled"] and not c["auto_off"],
+        cars.append({"car": car, "pairing": _pairing(req, car), "role": _role(req, s, a, car), "on": s["enabled"] and c["enabled"] and not c["auto_off"],
                      "groups": c["groups"], "grant": _grant_view(req, c["grants"].get(a["id"])), "admin_cc": c["admin_cc"].get(a["id"]),
                      "min": c["min"], "car_code": c["car_code"], "steps": _asked(s, a, car)})
     return {"account": a["id"], "name": a["name"], "admin": a["role"] == "admin", "own": a["id"] == req.account["id"],

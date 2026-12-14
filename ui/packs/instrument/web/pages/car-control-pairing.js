@@ -231,7 +231,7 @@ export function pairingPart(ctx, { car, name, keep, network, tz, piOn, onChange,
   const values = (login, password = null) => h('div', { class: 'mb-paste' }, brokerRow(),
     pasteRow('User name', login?.username ?? null), password,
     pasteRow('Car', p.car), p.sentry_mate ? pasteRow('Sentry Mate key', p.sentry_mate.key) : null,
-    pasteRow('Certificate pin', p.broker.tls_pin, 'For car control. The Sentry USB calls it optional: fill it in, unless this server has a publicly trusted certificate. The pin on the MQTT broker’s page and the CAN Bridge’s SHA-256 are other values and don’t work here.'));
+    pasteRow('Certificate pin', p.broker.tls_pin, 'Needed unless this server has a publicly trusted certificate. The pin on the MQTT broker’s page and the CAN Bridge’s SHA-256 are other values and don’t work here.'));
 
   /** How long is left to finish the pairing that is going on, kept up in place. */
   const clock = h('p', { class: 'note' });

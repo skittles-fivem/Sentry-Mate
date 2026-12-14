@@ -29,7 +29,7 @@ FULL_REBUILD = ("none", "running", "failed", "offered", "planned", "paused", "sw
                 "switch-failed")
 # --schedules: what car c1's Schedules tab shows (resources/schedules.py)
 SCHEDULES = ("none", "ready", "empty", "older", "trouble", "offline", "no-ble", "asleep", "driving", "clock", "control-off",
-             "pi-off", "sharing-off", "waiting")
+             "pi-off", "sharing-off", "no-zone", "waiting")
 HEALTH_TEST = ("none", "done", "ongoing")
 GPS_FIT = ("none", "disagree", "running", "done", "history")
 CAN_IMPORT = ("none", "running")
@@ -39,7 +39,9 @@ CONTROL = ("ok", "asleep", "offline", "never-heard", "ble-down", "driving", "ref
            "timeout", "already", "unconfirmed", "steps", "pi-car-code", "off", "pi-off", "takeover", "takeover-off",
            "bad-signature", "clock", "skew", "server-clock", "late", "unpaired", "needs-repair", "few", "viewer", "no-permission", "comfort-only",
            "main-off", "no-groups", "not-verified", "broker-off", "no-login", "pi-no-groups", "relock-failed", "charging",
-           "open-door", "no-2fa", "no-car-code", "right-hand", "taken-away")
+           "open-door", "no-2fa", "no-car-code", "right-hand", "taken-away", "ble-off", "ble-no-answer", "ble-repair",
+           "ble-paused", "ble-lost", "no-zone", "maybe-refused", "maybe-expired", "maybe-cancelled", "maybe-late", "turned-off",
+           "server-restarted", "openings-used", "sparse-history")
 TESLAMATE_TROUBLE = ("none", "connection_refused", "auth_failed", "pin_mismatch", "quiet", "catchup_failed")
 
 

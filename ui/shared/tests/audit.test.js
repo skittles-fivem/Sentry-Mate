@@ -65,7 +65,10 @@ test('labels in plain words', () => {
 });
 
 test('groups', () => {
-  assert.deepEqual(GROUP_IDS, ['sign-ins', 'accounts', 'settings', 'cars', 'integrations', 'imports']);
+  assert.deepEqual(GROUP_IDS, ['sign-ins', 'accounts', 'settings', 'cars', 'car-control', 'integrations', 'imports']);
+  // everything about sending commands to a car is found under one filter, and nothing else is
+  for (const code of Object.keys(A.AUDIT_ACTIONS)) assert.equal(A.actionGroup(code) === 'car-control', /^car-(control|link|command|sched)-/.test(code), code);
+  assert.equal(A.groupLabel('car-control'), 'Car control');
   assert.equal(A.groupLabel('sign-ins'), 'Sign-ins');
   assert.equal(A.groupLabel('imports'), 'Imports and moves');
   assert.equal(A.groupLabel('nope'), 'Other');

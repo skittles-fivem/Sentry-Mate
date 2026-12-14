@@ -277,7 +277,11 @@ fn allowed(app: &AppState, st: &mut St, ask: &Ask, w: &Wanted) -> ApiResult<perm
     }
     let verified = st.link(app, car)?.is_some_and(|l| l.paired.state == PairState::Verified);
     let no = |why: &str| ApiError::not_allowed().with("reason", why);
-    perm::may(&s, who, &slug, verified, w.verb.name, &w.args, now).map_err(|why| no(why.reason()))?;
+    perm::may(&s, who, &slug, verified, w.verb.name, &w.args, now).map_err(|why| {
+        // (this one command is turned off for the car, not all of it)
+        let off = s.cars.get(&slug).is_some_and(|c| c.on() && c.verbs_off.contains(w.verb.name));
+        no(if off && why == perm::Refused::CarOff { "verb_off" } else { why.reason() })
+    })?;
     if matches!(ask.by, By::Schedule { .. }) {
         // (J.10: never a risky command, and only where the car's own switch for schedules is on)
         if registry::tier(w.verb, &w.args) >= 2 {
@@ -349,17 +353,23 @@ async fn check_steps(app: &AppState, ask: &Ask, w: &Wanted, asked: &perm::Asked)
         return Ok(());
     }
     let id = v.id();
-    let locked = app.blocking(move |app| Ok(app.control.with(app, |st| st.failures.failed(id, app.now())))).await?;
+    let count = move |app: &AppState| Ok(app.control.with(app, |st| st.failures.failed(id, app.now())));
+    let (left, until) = app.blocking(count).await?;
     let car = ask.car;
     let name = app.car_name_now(car).await;
-    let more = if locked {
+    let more = if until.is_some() {
         format!(" That was the {}th in an hour: risky commands are blocked for an hour.", limits::MAX_FAILURES)
     } else {
         String::new()
     };
     let said = format!("Gave a wrong password or code for {} on {name}: it was not sent.{more}", w.verb.name);
     v.audit(app, "car-command-step-failed", Some(&target("car", Some(car), "")), &said).await?;
-    Err(refused("step_failed", "The password or the code is wrong. The command was not sent."))
+    let wrong =
+        refused("step_failed", "The password or the code is wrong. The command was not sent.").with("left", left);
+    Err(match until {
+        Some(until) => wrong.with("until_ms", until),
+        None => wrong,
+    })
 }
 
 fn offline() -> ApiError {
@@ -400,11 +410,31 @@ fn early(app: &AppState, st: &St, ask: &Ask, w: &Wanted) -> ApiResult<()> {
         "connecting" if waking => None,
         "no_key" => Some("The Sentry USB has no key to this car yet. Add one at the Sentry USB, with a key card."),
         "adapter_off" => Some("The Bluetooth of the Sentry USB is turned off."),
-        "error" => Some("The Bluetooth of the Sentry USB does not work right now."),
+        "error" => Some(match s.ble_why() {
+            Some("telemetry_off") => {
+                "Bluetooth to the car is turned off on the Sentry USB. Turn on \"Bluetooth car data\" there."
+            }
+            Some("no_answer_yet") => {
+                "The car has not answered the Sentry USB over Bluetooth yet. It goes on trying by itself."
+            }
+            Some("repair_required") => {
+                "The car does not accept the Bluetooth key of the Sentry USB any more. Pair it with the car again at the \
+                 Sentry USB, with a key card."
+            }
+            Some("paused") => "The Sentry USB uses its Bluetooth to keep the car awake now. Try again when it is done.",
+            Some("reconnecting") => {
+                "The Sentry USB lost the Bluetooth link to the car and is connecting again by itself."
+            }
+            _ => "The Sentry USB has no Bluetooth link to the car right now. It goes on trying by itself.",
+        }),
         _ => Some("The Sentry USB has no Bluetooth link to the car right now."),
     };
     if let Some(said) = ble {
-        return Err(ApiError::conflict("ble_down", said).with("ble", s.str("ble")));
+        let down = ApiError::conflict("ble_down", said).with("ble", s.str("ble"));
+        return Err(match s.ble_why() {
+            Some(why) => down.with("ble_why", why),
+            None => down,
+        });
     }
     if !s.bool("clock_synced") {
         return no("clock_skew", "The Sentry USB's clock is not synced yet.");

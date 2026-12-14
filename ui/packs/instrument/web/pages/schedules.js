@@ -151,9 +151,9 @@ export async function mount(ctx) {
     if (waited && !j.waiting) slowly(j);
     if (M.isFailed(j) || j.status === 'done') j.ended_ms ??= at;
   }
-  /** A press of Start or Stop heating that is done is said for a while: no list has it. */
+  /** A press of Start or Stop heating that is done is said for a while: no list has it. One that a later press took the place of too. */
   function fade(j) {
-    if (j.fading || j.status !== 'done' || !M.isHeat(j.verb)) return;
+    if (j.fading || !(j.status === 'done' && M.isHeat(j.verb)) && !M.replaced(j)) return;
     j.fading = true;
     setTimeout(() => { if (ctx.alive()) { drop(j); paint(); } }, SAVED_MS);
   }
@@ -171,7 +171,7 @@ export async function mount(ctx) {
   function take(ev) {
     const j = jobs.get(ev.id);
     if (!j || M.isFailed(j) || (j.status === 'done' && ev.status !== 'done')) return;
-    const waited = j.waiting, until = ev.exec_deadline_ms ?? ev.deadline_ms;
+    const waited = j.waiting, until = ev.exec_deadline_ms;
     for (const k of ['status', 'code', 'msg', 'waiting', 'cancel_why']) if (ev[k] !== undefined) j[k] = ev[k];
     if (until != null) j.deadline_ms = until;
     news(j, waited, api.now());
@@ -389,7 +389,7 @@ export async function mount(ctx) {
     if (j.either) t.text = eitherText(t.text);
     else if (j.earlier_ms != null) t.text = earlierText(formatTime(j.earlier_ms, ctx.tz), t.text, M.isHeat(j.verb) && j.status === 'done');
     const find = () => [...jobs.values()].find((x) => x === j);
-    const failed = M.isFailed(j) && j.outcome !== 'saved', unsure = M.mayHave(j) && !j.outcome, conflictOf = j.code === 'changed_on_pi' && j.args;
+    const failed = M.isFailed(j) && j.outcome !== 'saved' && !M.replaced(j), unsure = M.mayHave(j) && !j.outcome, conflictOf = j.code === 'changed_on_pi' && j.args;
     const key = j.id || `${j.verb}-${j.item}`;
     return h('div', { class: ['sc-job', `sc-job--${t.tone}`], role: 'status', dataset: { job: key } },
       t.tone === 'busy' ? h('span', { class: 'sc-spin', 'aria-hidden': 'true', 'data-nosnap': '' }) : icon(t.tone === 'ok' ? 'check' : 'warn', 'ico--sm'),
@@ -656,7 +656,8 @@ export async function mount(ctx) {
       const never = d.ver == null && d.shared !== false, b = B();
       morphChildren(root, [head, never || b.all ? chips() : null, b.all ? banners(b) : null, statePanel(never || d.shared
         ? emptyState({ icon: 'clock', title: 'Waiting for the Sentry USB\'s schedule list.', text: 'It sends the list by itself once it is connected. This page then fills in without a reload.' })
-        : emptyState({ icon: 'lock', title: 'The Sentry USB doesn\'t share its schedules.', text: `On the Sentry USB, open Settings › Sentry Mate control and turn on Schedules.${d.pi?.control_on === true ? ' If it is on already,' : ' "Accept commands from Sentry Mate" must be on there too. If both are on already,'} check the time zone on the Sentry USB.` })), keepEl(whyBox, 'why')]);
+        : b.all?.code === 'tz_unknown' ? emptyState({ icon: 'clock', title: 'The Sentry USB doesn\'t share its schedules now.', text: 'It does that again by itself once its time zone is set.' })
+          : emptyState({ icon: 'lock', title: 'The Sentry USB doesn\'t share its schedules.', text: `On the Sentry USB, open Settings › Sentry Mate control and turn on Schedules.${d.pi?.control_on === true ? ' If it is on already,' : ' "Accept commands from Sentry Mate" must be on there too. If both are on already,'} check the time zone on the Sentry USB.` })), keepEl(whyBox, 'why')]);
       return;
     }
     warm ??= makeWarm();

@@ -21,7 +21,7 @@ import { periodPicker, setPeriodShown } from './period.js';
 import { openFinder } from './finder.js';
 import { openCarSwitcher, carLink, SWITCH_KEYS } from './carswitch.js';
 import { accountMenu, toggleAccountMenu, roleText } from './account.js';
-import { initNotices, loadNotices, onNotices } from './notices.js';
+import { initNotices, loadNotices, onNotices, noticesPage } from './notices.js';
 import { initFlash } from './flash.js';
 import { applyPrefs, getMe, isAdmin, onPrefs } from './prefs.js';
 import { onSession } from './session.js';
@@ -464,6 +464,7 @@ export async function update({ s, info, car, period, tz = null }) {
     if (has && head.getAttribute('aria-expanded') === 'false') head.setAttribute('aria-expanded', 'true');
   }
   showTabs(activePage);
+  noticesPage(s);
   document.documentElement.toggleAttribute('data-has-period', !!period);
   setPeriodShown(period, tz);
   shown = { car, tz: tz || (car ? car.time_zone : null), page };

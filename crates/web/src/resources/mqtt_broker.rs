@@ -657,16 +657,31 @@ async fn change(
     app.blocking(move |app| Ok(Json(view(app, after.as_ref())))).await
 }
 
-/// `DELETE /integrations/mqtt-broker` `{ confirm_password, code? }`: off, its logins and settings removed (nothing
-/// of it is left stored).
+/// `409` while a Sentry USB of a car is paired, or being paired, and the admin was not `told` that its login goes too.
+fn refuse_if_paired(app: &AppState, told: bool) -> ApiResult<()> {
+    if told || !crate::control::pairing::pins_certificate(app)? {
+        return Ok(());
+    }
+    Err(ApiError::conflict(
+        "paired_pis",
+        "A car's Sentry USB is paired over this broker. Without it no command and no schedule reaches the car, and it has \
+         to be paired again afterwards.",
+    ))
+}
+
+/// `DELETE /integrations/mqtt-broker` `{ confirm_password, code?, paired_pis? }`: off, its logins and settings removed
+/// (nothing of it is left stored).
 async fn remove(
     State(app): State<AppState>,
     Admin(v): Admin,
     headers: HeaderMap,
     body: JsonBody,
 ) -> ApiResult<Json<Value>> {
-    body.only(&["confirm_password", "code"])?;
+    body.only(&["confirm_password", "code", "paired_pis"])?;
+    let told = body.bool("paired_pis")?.unwrap_or(false);
     v.every_car(EVERY_CAR)?;
+    // (first, so that a two-step code is not used up on a change that is not made)
+    app.blocking(move |app| refuse_if_paired(app, told)).await?;
     reconfirm(&app, &v, &body, &headers).await?;
     let (before, _, ()) = changing(&app, |_, _| Ok((None, ()))).await?;
     match before {

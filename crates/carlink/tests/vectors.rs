@@ -2247,7 +2247,10 @@ fn park_file() -> File {
          pass step 1 (the Pi answers done/already with nothing sent). speed is max(|speed|, |speed_float|); only exactly 0 is still. \
          fresh: E.2's freshness rule at a send (Pi monotonic ms): ok, need_bcs or need_drive (take that read again). \
          heat_stop: E.2's stop rule for heating the Pi started: send, release (nothing sent, no longer the \
-         Pi's; climate/max without a positive P reading), or nothing (BCS asleep: nothing sent, recorded as ended).",
+         Pi's; climate/max on a good drive read that is not P), retry (climate/max without a good drive read: nothing \
+         sent, still on record, tried again in 60 s), give_up (the same with past_cap, the 2-hour cap from the real \
+         start being over: nothing sent, ended as an error), or nothing (BCS asleep: nothing sent, recorded as ended). \
+         past_cap absent means false.",
     );
     let bcs = |asleep: bool, up: Value, locked: Value| json!({"read": "ok", "value": {"asleep": asleep, "user_present": up, "locked": locked}});
     let awake = bcs(false, json!(false), json!(true));
@@ -2480,15 +2483,15 @@ fn park_file() -> File {
     fr("asleep, no drive read (step 1)", 109_500, None, "ok");
     fr("stale BCS and stale drive (BCS first)", 100_000, Some((99_000, 100_000)), "need_bcs");
     // E.2 stop rule for heating the Pi started: asleep, nothing to stop; else manual always stopped, climate/max only
-    // on a positive P
-    let mut hs = |name: &str, how: &str, b: Value, d: Value, want: &str| {
-        f.case(
-            &format!("heat_stop: {how}, {name}"),
-            "heat_stop",
-            json!({"how": how, "bcs": b, "drive": d}),
-            json!({"stop": want}),
-        );
+    // on a positive P, released on another good read, and tried again (until the cap) when nothing could be read
+    let mut heat = |name: &str, how: &str, b: Value, d: Value, past_cap: bool, want: &str| {
+        let mut input = json!({"how": how, "bcs": b, "drive": d});
+        if past_cap {
+            input["past_cap"] = json!(true);
+        }
+        f.case(&format!("heat_stop: {how}, {name}"), "heat_stop", input, json!({"stop": want}));
     };
+    let mut hs = |name: &str, how: &str, b: Value, d: Value, want: &str| heat(name, how, b, d, false, want);
     for how in ["manual", "climate", "max"] {
         let parked = if how == "manual" { "send" } else { "release" };
         hs("P", how, awake.clone(), drv(json!("P"), json!(0)), "send");
@@ -2497,9 +2500,19 @@ fn park_file() -> File {
         hs("D", how, awake.clone(), drv(json!("D"), json!(30)), parked);
         hs("SNA at standstill", how, awake.clone(), drv(json!("SNA"), json!(0)), parked);
         hs("gear absent", how, awake.clone(), drv(Value::Null, Value::Null), parked);
-        hs("drive read failed", how, awake.clone(), failed.clone(), parked);
+        let unread = if how == "manual" { "send" } else { "retry" };
+        hs("drive read failed", how, awake.clone(), failed.clone(), unread);
         hs("BCS failed, P", how, failed.clone(), drv(json!("P"), json!(0)), "send");
-        hs("no reads", how, failed.clone(), none.clone(), parked);
+        hs("no reads", how, failed.clone(), none.clone(), unread);
+    }
+    for how in ["manual", "climate", "max"] {
+        let (parked, unread) = if how == "manual" { ("send", "send") } else { ("release", "give_up") };
+        heat("past the cap, P", how, awake.clone(), drv(json!("P"), json!(0)), true, "send");
+        heat("past the cap, asleep", how, asleep.clone(), none.clone(), true, "nothing");
+        heat("past the cap, D", how, awake.clone(), drv(json!("D"), json!(30)), true, parked);
+        heat("past the cap, BCS failed, D", how, failed.clone(), drv(json!("D"), json!(30)), true, parked);
+        heat("past the cap, drive read failed", how, awake.clone(), failed.clone(), true, unread);
+        heat("past the cap, no reads", how, failed.clone(), none.clone(), true, unread);
     }
     f
 }

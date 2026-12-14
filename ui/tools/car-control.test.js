@@ -12,7 +12,13 @@
 //     the Sentry USB is given has its names and its order, and the password shown once is there after another page;
 //   - what is ticked waits while another page is looked at, and the access dialog asks before it closes with changes;
 //   - a last day that is over is said before the password; turning the broker off names the paired cars;
-//   - the page finder knows the words of Controls; Controls is a tab on a phone, and the menu shows the open page.
+//   - the page finder knows the words of Controls; Controls is a tab on a phone, and the menu shows the open page;
+//   - what the server says in states the dev server does not come to by itself (its answers are changed on the way): a broker
+//     that is off or a login that is gone shows on every car in the list; a Sentry USB not heard yet is never "On"; why its
+//     Bluetooth or its schedules don't work; an access that is over stays over, and that is said; the broker's removal is
+//     asked for again with the paired cars named; the times are in the zone of the clock at the top on a direct load;
+//   - each section of Settings: Server and access that Controls leads to is there; a notice that leads to Controls is
+//     left out on Controls itself.
 // Run: node --test ui/tools/car-control.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -101,6 +107,7 @@ for (const pack of BUILTIN_PACKS) {
         const labels = page.locator('.cc-steps .mb-paste-label'), secret = page.locator('.mb-paste-row', { has: page.locator('.mb-paste-label:text-is("Password")') }).locator('code');
         await secret.waitFor();
         assert.deepEqual((await labels.allInnerTexts()).filter((x) => x !== 'Password'), ['Broker URL', 'User name', 'Car', 'Sentry Mate key', 'Certificate pin']);
+        assert.match(await page.locator('.cc-steps').innerText(), /Needed unless this server has a publicly trusted certificate/);
         assert.match(await page.locator('.cc-steps').innerText(), /press Save/);
         assert.match(await page.locator('.cc-pairing').innerText(), /minutes left/);
         const shown = await secret.innerText();
@@ -309,6 +316,162 @@ for (const pack of BUILTIN_PACKS) {
     } finally {
       await watch.stop();
       await browser.close();
+    }
+  });
+}
+
+/** Every answer of GET `at` is changed by `f(body)` on its way to the page. */
+const answer = (page, at, f) => page.route(at, async (route) => {
+  if (route.request().method() !== 'GET') return route.fallback();
+  const headers = { ...route.request().headers() };
+  delete headers['if-none-match'];   // (a 304 has no body to change)
+  const r = await route.fetch({ headers }), body = await r.json();
+  f(body);
+  return route.fulfill({ response: r, json: body });
+});
+
+for (const pack of BUILTIN_PACKS) {
+  test(`${pack}: car control's pages, with what a server can say`, { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async (t) => {
+    const browser = await playwright.chromium.launch();
+    const server = await devServer(pack, ['--carlink-login']);
+    const SET = '**/api/v1/settings/car-control', LINK = '**/api/v1/cars/c1/control';
+    const errors = [];
+    const PI = { status_age_ms: 4000, online: true, control_on: true, allow: ['access', 'comfort'], car_code_required: false, car_code_slots: 0, remote_start: true, version: '1.0.0' };
+    const on = (c, more) => Object.assign(c, { enabled: true, auto_off: null, groups: ['access'], pairing: 'verified', pi: PI }, more);
+    const fresh = async (opts = {}) => { const p = await browser.newPage({ viewport: { width: 1280, height: 900 }, ...opts }); p.on('pageerror', (e) => errors.push(e.message)); return p; };
+    const state = (p) => p.locator('.cc-state', { has: p.locator('.pill') }).filter({ hasNotText: /cars that are on below|any car/ }).innerText();
+    try {
+      await t.test('a broker that is off, or a login that is gone, shows on each car in the list', async () => {
+        const page = await fresh();
+        let more = { broker_on: false };
+        await answer(page, SET, (s) => { s.enabled = true; for (const c of s.cars.slice(0, 2)) on(c, { login_ok: !(more.gone === c.car) }); s.broker_on = more.broker_on; });
+        await open(page, server, 'car-control', '?car=c1');
+        const other = page.locator('.cc-carlink:not([aria-current])').first();
+        assert.match(await other.innerText(), /Control: can.t connect/);
+        const id = new URL(await other.evaluate((a) => a.href)).searchParams.get('car');
+        more = { broker_on: true, gone: id };
+        await open(page, server, 'car-control', '?car=c1');
+        assert.match(await other.innerText(), /Control: can.t connect/);
+        more = { broker_on: true };
+        await open(page, server, 'car-control', '?car=c1');
+        assert.match(await other.innerText(), /Control: on/);
+        await page.close();
+      });
+      await t.test('a Sentry USB not heard since the server started', async () => {
+        const page = await fresh();
+        await answer(page, SET, (s) => { s.enabled = true; s.broker_on = true; on(s.cars.find((c) => c.car === 'c1'), { pi: null, login_ok: true }); });
+        await open(page, server, 'car-control', '?car=c1');
+        assert.match(await state(page), /On, not heard yet[\s\S]*has not been heard since this server started/);
+        const next = page.locator('.cc-setup [aria-current="step"]');
+        assert.equal(await next.getAttribute('data-step'), 'pi');
+        assert.match(await next.innerText(), /Waiting to hear from the Sentry USB/);
+        await page.close();
+      });
+      await t.test('why its Bluetooth or its schedules don’t work now', async () => {
+        const page = await fresh();
+        let said = { ble: 'error', ble_why: 'repair_required', sched_off: 'tz_unknown' };
+        await answer(page, SET, (s) => { s.enabled = true; s.broker_on = true; on(s.cars.find((c) => c.car === 'c1'), { login_ok: true }); });
+        await answer(page, LINK, (d) => { Object.assign(d.reachability, said); });
+        await open(page, server, 'car-control', '?car=c1');
+        await page.locator('[data-pi="ble"]').waitFor();
+        assert.match(await state(page), /On, but no Bluetooth/);
+        assert.match(await page.locator('[data-pi="ble"]').innerText(), /Pair it with the car again/);
+        assert.match(await page.locator('[data-pi="sched_off"]').innerText(), /time zone/);
+        // and it goes by itself once the status says so
+        said = { ble: 'connected', ble_why: null, sched_off: null };
+        await page.locator('[data-pi="ble"]').waitFor({ state: 'detached', timeout: 15000 });
+        assert.match(await state(page), /^\s*On\s+Commands can be sent/);
+        await page.close();
+      });
+      await t.test('a change of an access that is over says that it counts for nothing', async () => {
+        const page = await fresh();
+        await answer(page, '**/api/v1/accounts/*/car-control', (a) => {
+          for (const c of a.cars) { c.role = null; c.pairing = 'verified'; c.grant = { role: 'driver', groups: ['comfort'], allow: [], deny: [], sched: 'none', t2: false, cc_slot: null, min: { password: false, code: false }, expires_ms: 1_000_000_000_000 }; }
+        });
+        await page.route('**/api/v1/accounts/*/car-control', async (route) => (route.request().method() === 'PUT' ? route.fulfill({ json: {} }) : route.fallback()));
+        await answer(page, SET, (s) => { s.enabled = true; });
+        await open(page, server, 'server');
+        const dialog = page.locator('dialog[open]'), media = dialog.locator('[name="group-media"]').first();
+        for (const b of await page.getByRole('button', { name: /^Car control/ }).all()) {
+          await b.click();
+          await dialog.waitFor();
+          if (await media.count()) break;
+          await dialog.getByRole('button', { name: 'Close' }).first().click();
+          await dialog.waitFor({ state: 'detached' });
+        }
+        await media.click();
+        await dialog.getByRole('button', { name: 'Save', exact: true }).click();
+        await dialog.locator('[name="password"]').waitFor();
+        assert.match(await dialog.last().innerText(), /May send: Media[\s\S]*Their access ended on .*none of this counts until you give a later day or none/);
+        await dialog.locator('[name="password"]').fill(PASSWORD);
+        await dialog.last().getByRole('button', { name: 'Save', exact: true }).click();
+        await page.locator('.flash-note', { hasText: /Saved what .* ended on .*none of this counts/ }).waitFor();
+        await page.close();
+      });
+      await t.test('a broker with paired cars is removed only after the server was told so', async () => {
+        const page = await fresh();
+        const sent = [];
+        await page.route('**/api/v1/integrations/mqtt-broker', async (route) => {
+          if (route.request().method() !== 'DELETE') return route.fallback();
+          const body = route.request().postDataJSON();
+          sent.push(body);
+          return body.paired_pis === true ? route.fulfill({ json: {} }) : route.fulfill({ status: 409, json: { error: { code: 'paired_pis', message: 'A car is paired.' } } });
+        });
+        await page.goto(`${server.origin}/settings/integrations?conn=mqtt_broker`);
+        await page.locator('.mb-actions').getByRole('button', { name: 'Remove' }).click();
+        const dialog = page.locator('dialog[open]');
+        assert.match(await dialog.innerText(), /Car control ends for /);
+        await dialog.locator('[name="password"]').fill(PASSWORD);
+        await dialog.getByRole('button', { name: 'Remove', exact: true }).click();
+        await page.locator('.flash-note', { hasText: /broker is removed/ }).waitFor();
+        assert.deepEqual(sent.map((b) => [b.paired_pis ?? null, b.confirm_password]), [[null, PASSWORD], [true, PASSWORD]]);
+        await page.close();
+      });
+      await t.test('the times are in the zone of the clock at the top, opened directly', async () => {
+        const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, timezoneId: 'Asia/Tokyo' });
+        const page = await context.newPage();
+        page.on('pageerror', (e) => errors.push(e.message));
+        await open(page, server, 'car-control', '?car=c1');
+        const zone = (await page.locator('#clock, .clock').first().innerText()).trim().split(' ').at(-1);
+        const verified = await page.locator('.cc-pairing .kv').innerText();
+        assert.doesNotMatch(zone, /GMT\+9|JST/);
+        assert.ok(new RegExp(`Verified[\\s\\S]* ${zone.replace(/[+]/g, '\\+')}\\b`).test(verified), `${zone} in ${verified}`);
+        await context.close();
+      });
+      await t.test('the sections that Controls leads to are on Settings: Server and access', async () => {
+        const source = require('fs').readFileSync(path.join(UI_DIR, 'packs', pack, 'web', 'pages', 'controls.js'), 'utf8');
+        const hashes = [...new Set([...source.matchAll(/(?:settings-server'|\/settings\/server|\bSERVER\b)[^\n#]*#([a-z-]+)/g)].map((m) => m[1]))];
+        assert.ok(hashes.includes('audit') && hashes.includes('two-step'), hashes.join());
+        const page = await fresh();
+        await answer(page, SET, (s) => { s.enabled = true; });
+        for (const hash of hashes) {
+          await page.goto('about:blank');
+          await page.goto(`${server.origin}/settings/server#${hash}`);
+          await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-server');
+          await page.waitForFunction((id) => { const r = document.getElementById(id)?.getBoundingClientRect(); return r && r.height > 0 && r.top >= 0 && r.top < innerHeight; }, hash, { timeout: 5000 });
+        }
+        await page.close();
+      });
+      await t.test('a notice that leads to Controls is left out on Controls', async () => {
+        const page = await fresh();
+        await answer(page, '**/api/v1/notices', (n) => { for (const car of ['c1', 'c2']) n.items.push({ code: `car_link_relock_failed`, level: 'error', message: `${car} may be unlocked.`, fix_link: `/cars/${car}/controls`, detail: { car } }); });
+        const ready = (id) => page.waitForFunction((x) => document.documentElement.dataset.ready === x, id);
+        const mine = page.locator('#notices .notice', { hasText: 'c1 may be unlocked' }), other = page.locator('#notices .notice', { hasText: 'c2 may be unlocked' });
+        await open(page, server, 'car-control', '?car=c1');
+        await mine.waitFor();
+        await mine.locator('a').click();
+        await ready('controls');
+        assert.equal(await mine.count(), 0);
+        assert.equal(await other.count(), 1, 'the one of another car stays');
+        await page.goBack();
+        await ready('settings-car-control');
+        assert.equal(await mine.count(), 1);
+        await page.close();
+      });
+      assert.deepEqual(errors, []);
+    } finally {
+      await browser.close();
+      await server.stop();
     }
   });
 }

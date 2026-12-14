@@ -481,7 +481,8 @@ pub fn run(op: &str, x: &Value) -> Value {
             json!({"gate": g.word()})
         }
         "heat_stop" => {
-            let h = park::heat_stop(s(x, "how"), &read_of::<Bcs>(&x["bcs"]), &read_of::<Drive>(&x["drive"]));
+            let past_cap = x["past_cap"] == true;
+            let h = park::heat_stop(s(x, "how"), &read_of::<Bcs>(&x["bcs"]), &read_of::<Drive>(&x["drive"]), past_cap);
             json!({"stop": h.word()})
         }
         "fresh" => {

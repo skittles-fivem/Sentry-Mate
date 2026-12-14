@@ -292,7 +292,7 @@ export async function mount(ctx) {
       h('li', { cover: 'faq.no-sleep.state-image' }, h('b', null, 'Reading the strip. '), 'Hatched blue is asleep, solid blue is parked and awake, striped blue is awake with only the vehicle bus, grey is unknown. A long solid stretch while parked means something kept the car awake; the parked row says what.'),
       h('li', { cover: 'faq.no-sleep.accessory' }, h('b', null, 'Accessory power. '), 'With accessory power kept on, the car stays awake even with nothing plugged in. Turn it off on the car if you do not need it.'),
       h('li', { cover: 'faq.no-sleep.mcu1' }, h('b', null, 'Older Model S and X. '), 'Cars with the older media computer sleep less deeply and wake more often; expect more awake time than on newer cars.'),
-      h('li', { cover: 'faq.no-sleep.other-loggers' }, h('b', null, 'Other apps. '), 'Sentry Mate only listens to the car, so it never keeps it awake. An app that asks Tesla’s servers for the car’s data can wake it; check the parked rows for awake spells when such an app runs.')));
+      h('li', { cover: 'faq.no-sleep.other-loggers' }, h('b', null, 'Other apps. '), 'Reading the car’s messages never keeps it awake. An app that asks Tesla’s servers for the car’s data can wake it; check the parked rows for awake spells when such an app runs.')));
 
   const ovNote = h('p', { class: 'note tl-legend-note warn', hidden: true });
   const paintOverlaps = async () => {

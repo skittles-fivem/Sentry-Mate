@@ -433,6 +433,87 @@ async fn a_lock_that_failed_after_unlocking_is_said() {
     assert!(k.notice(&mut admin, "car_link_relock_failed").await.is_none());
 }
 
+/// What an unlock that ended as `failed` may have done all the same is locked again too (I.6): its relock is told alike.
+#[tokio::test]
+async fn a_failed_lock_after_an_unlock_that_may_have_happened_is_said() {
+    let (k, mut admin, link) = Kit::ready().await;
+    k.world().acts = Acts::Waits;
+    let id = k.sent(&mut admin, "unlock", json!({})).await;
+    k.until(&mut admin, &id, "accepted").await;
+    link.finish(&id, "failed", "timeout", "the car did not answer; it may have happened");
+    k.until(&mut admin, &id, "failed").await;
+    let said = k.audited(&mut admin, "car-command-failed", 1).await;
+    assert!(said[0].contains("may have happened") && !said[0].contains("did not work"), "{said:?}");
+    k.later(&mut admin, &link, MIN).await;
+    let mut s = stream(&admin).await;
+    let fails = json!({ "id": id, "why": "no_door", "status": "failed", "code": "timeout", "attempts": 3 });
+    let line = k.world().note("relock", fails);
+    link.publish_all(vec![line]);
+    wait("it is said", async || k.banners(&mut admin).await.contains_key("relock_failed")).await;
+    read_until(&mut s, "\"relock_failed\":true", 5000).await;
+    assert!(!k.banners(&mut admin).await.contains_key("not_in_history"));
+}
+
+/// A version that knew nothing of relocks kept the entry and said nothing: after the update it is said, unless the car
+/// was locked since.
+#[tokio::test]
+async fn a_failed_lock_of_before_the_update_is_said_after_it() {
+    for locked_since in [false, true] {
+        let (mut k, mut admin, link) = Kit::ready().await;
+        let id = k.sent(&mut admin, "unlock", json!({})).await;
+        k.until(&mut admin, &id, "done").await;
+        k.later(&mut admin, &link, MIN).await;
+        for code in ["timeout", "ble_error"] {
+            k.s.advance(1000);
+            let fails = json!({ "id": id, "why": "no_door", "status": "failed", "code": code, "attempts": 3 });
+            let line = k.world().note("relock", fails);
+            link.publish_all(vec![line]);
+        }
+        let at = k.now();
+        k.audited(&mut admin, "car-link-relock-failed", 2).await;
+        if locked_since {
+            k.s.advance(1000);
+            let id = k.sent(&mut admin, "lock", json!({})).await;
+            k.until(&mut admin, &id, "done").await;
+            // (its next status says nothing of the locks: only the history knows)
+            k.world().state.insert("locked".into(), Value::Null);
+        }
+        k.later(&mut admin, &link, MIN).await;
+        wait("the log is held", async || {
+            let v = ok(admin.get(&k.url("/control/pi-log")).await);
+            v["items"].as_array().unwrap().iter().filter(|e| e["kind"] == "relock").count() == 2
+        })
+        .await;
+        // the record as the older version left it
+        drop(link);
+        let kv = || k.engine.db().kv();
+        let mut v: Value = serde_json::from_slice(&kv().get("car-links", &k.slug()).unwrap().unwrap()).unwrap();
+        for field in ["relock", "relock_seen_ms"] {
+            v.as_object_mut().unwrap().remove(field);
+        }
+        kv().put("car-links", &k.slug(), v.to_string().as_bytes()).unwrap();
+        k.restart().await;
+        let mut admin = k.s.sign_in_admin().await;
+        let link = k.connect().await;
+        link.status();
+        k.heard(&mut admin).await;
+        if locked_since {
+            k.later(&mut admin, &link, MIN).await;
+            assert!(!k.banners(&mut admin).await.contains_key("relock_failed"));
+            continue;
+        }
+        wait("it is said", async || k.banners(&mut admin).await.contains_key("relock_failed")).await;
+        assert_eq!(k.banners(&mut admin).await["relock_failed"]["at_ms"], json!(at), "the last one");
+        assert!(k.notice(&mut admin, "car_link_relock_failed").await.is_some());
+        // once: put away, it stays so
+        put_away(&k, &mut admin, "relock").await;
+        k.later(&mut admin, &link, 11 * MIN).await;
+        assert!(!k.banners(&mut admin).await.contains_key("relock_failed"));
+        // and a lock clears it in any case
+        k.audited(&mut admin, "car-link-relock-failed", 3).await;
+    }
+}
+
 #[tokio::test]
 async fn each_banner_is_put_away_alone() {
     let (k, mut admin, mut link) = Kit::ready().await;
@@ -449,6 +530,8 @@ async fn each_banner_is_put_away_alone() {
                            "status": "done", "code": "ok" });
     let line = k.world().note("cmd", stranger);
     link.publish_all(vec![line]);
+    // (the entries before it may have been asked for over the connection that went: they are asked for again after 30 s)
+    k.later(&mut admin, &link, 31_000).await;
     wait("a command nobody sent", async || k.banners(&mut admin).await.contains_key("not_in_history")).await;
     let forged = {
         let w = k.world();
@@ -505,7 +588,8 @@ async fn what_keeps_the_controls_from_working_has_its_banner() {
     on(&mut admin, true).await;
     assert_eq!(all(&mut admin).await, ["pi_offline"], "it has to connect again");
     // (its login goes with everything else of the broker)
-    ok(admin.delete(BROKER, json!({ "confirm_password": web::testkit::ADMIN_PASSWORD })).await);
+    let gone = json!({ "confirm_password": web::testkit::ADMIN_PASSWORD, "paired_pis": true });
+    ok(admin.delete(BROKER, gone).await);
     assert_eq!(all(&mut admin).await, ["broker_off"]);
     let body = json!({ "version": 0, "enabled": true, "confirm_password": web::testkit::ADMIN_PASSWORD });
     ok(admin.put(BROKER, body).await);

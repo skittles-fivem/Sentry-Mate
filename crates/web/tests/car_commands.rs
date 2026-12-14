@@ -309,7 +309,9 @@ async fn the_steps_of_a_risky_command() {
     assert_eq!(needs(&k.send(&mut a, unlock()).await), json!(["password"]));
     assert_eq!(failed(&mut admin).await, 0, "a dialog that only opened counts for nothing");
     let wrong = "not the password at all";
-    is(&k.send(&mut a, with(json!({ "password": wrong }))).await, 403, "step_failed");
+    let r = k.send(&mut a, with(json!({ "password": wrong }))).await;
+    is(&r, 403, "step_failed");
+    assert_eq!((&r.json()["error"]["left"], r.json()["error"].get("until_ms")), (&json!(4), None));
     assert_eq!(failed(&mut admin).await, 1);
     assert_eq!(count(&k).await, before);
     let r = k.send(&mut a, with(json!({ "password": PASSWORD }))).await;
@@ -346,8 +348,11 @@ async fn the_steps_of_a_risky_command() {
 
     // five wrong ones in an hour: nothing risky for an hour, the rest goes on
     k.later(&mut admin, &link, HOUR).await;
-    for _ in 0..5 {
-        is(&k.send(&mut a, with(json!({ "password": wrong, "code": "000000" }))).await, 403, "step_failed");
+    for left in (0..5).rev() {
+        let r = k.send(&mut a, with(json!({ "password": wrong, "code": "000000" }))).await;
+        is(&r, 403, "step_failed");
+        let until = if left == 0 { json!(k.now() + HOUR) } else { Value::Null };
+        assert_eq!((&r.json()["error"]["left"], &r.json()["error"]["until_ms"]), (&json!(left), &until));
         k.later(&mut admin, &link, 10 * MIN).await;
     }
     let r = k.send(&mut a, with(json!({ "password": PASSWORD, "code": "000000" }))).await;
@@ -469,7 +474,225 @@ async fn too_many_at_once() {
     is(&r, 429, "rate_limited");
 }
 
+#[tokio::test]
+async fn honks_and_risky_commands_stay_below_what_the_sentry_usb_takes() {
+    let (k, mut admin, link) = Kit::ready().await;
+    k.later(&mut admin, &link, 2 * MIN).await;
+    let limits = async |admin: &mut Client| ok(admin.get(&k.url("/control")).await)["limits"].clone();
+    assert_eq!(limits(&mut admin).await["alert_left"], json!(2));
+    let start = k.now();
+    for _ in 0..2 {
+        for verb in ["honk", "flash"] {
+            let id = k.sent(&mut admin, verb, json!({})).await;
+            k.until(&mut admin, &id, "done").await;
+        }
+        k.later(&mut admin, &link, 2 * MIN).await;
+    }
+    // (two in a minute are free again: the four in ten minutes are not)
+    let next = start + 10 * MIN + 20_000;
+    let v = limits(&mut admin).await;
+    assert_eq!((&v["alert_left"], &v["alert_next_ms"]), (&json!(0), &json!(next)), "{v}");
+    let r = k.send(&mut admin, json!({ "verb": "honk" })).await;
+    is(&r, 429, "rate_limited");
+    assert_eq!(r.json()["error"]["retry_after_s"], json!((next - k.now()) / 1000));
+    k.later(&mut admin, &link, next - k.now()).await;
+    assert_eq!(limits(&mut admin).await["alert_left"], json!(2));
+
+    // six risky ones in an hour, of all accounts together
+    let (mut a, _) = driver(&k, &mut admin, "driver-a").await;
+    let start = k.now();
+    for _ in 0..3 {
+        for c in [&mut admin, &mut a] {
+            let id = k.sent(c, "unlock", json!({})).await;
+            k.until(c, &id, "done").await;
+        }
+        k.later(&mut admin, &link, 8 * MIN).await;
+    }
+    let next = start + HOUR + 20_000;
+    for c in [&mut admin, &mut a] {
+        let v = limits(c).await;
+        assert_eq!((&v["risky_left"], &v["risky_next_ms"]), (&json!(0), &json!(next)), "{v}");
+        is(&k.send(c, json!({ "verb": "unlock" })).await, 429, "rate_limited");
+    }
+}
+
 // ---- one after the other
+
+/// A command cancelled here runs on at the Sentry USB until it stops it: the next one waits for its final.
+#[tokio::test]
+async fn the_next_one_waits_for_the_final_of_a_cancelled_one() {
+    let (k, mut admin, link) = Kit::ready().await;
+    let (mut a, id) = driver(&k, &mut admin, "driver-a").await;
+    k.later(&mut admin, &link, 2 * MIN).await;
+    (k.world().acts, k.world().slow_stop) = (Acts::Waits, true);
+    let of_a = k.sent(&mut a, "climate-on", json!({})).await;
+    k.until(&mut admin, &of_a, "accepted").await;
+    let next = k.sent(&mut admin, "sentry-on", json!({})).await;
+    k.grant(&mut admin, &id, json!({ "role": "none" })).await;
+    assert_eq!(k.command(&mut admin, &of_a).await["status"], "cancelled");
+    // (the cancel itself waits for nothing)
+    wait("the Pi was told", async || cancels(&k) == [json!({ "ids": [of_a] })]).await;
+    k.later(&mut admin, &link, 1000).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    assert_eq!(k.command(&mut admin, &next).await["waiting"], json!(true));
+    assert_eq!(got(&k), ["climate-on"]);
+    link.finish(&of_a, "cancelled", "cancelled", "stopped; it may have happened");
+    k.came(&next).await;
+    let said = k.audited(&mut admin, "car-command-cancelled", 2).await;
+    assert!(said.iter().any(|s| s.contains("may have happened")), "{said:?}");
+    link.finish(&next, "done", "ok", "");
+    k.until(&mut admin, &next, "done").await;
+
+    // with no final at all: 20 s after its deadline, not before
+    let id = k.sent(&mut admin, "climate-off", json!({})).await;
+    k.until(&mut admin, &id, "accepted").await;
+    let by = k.command(&mut admin, &id).await["exec_deadline_ms"].as_u64().unwrap();
+    k.later(&mut admin, &link, by + 19_000 - k.now()).await;
+    let next = k.sent(&mut admin, "sentry-off", json!({})).await;
+    assert_eq!(k.command(&mut admin, &next).await["waiting"], json!(true));
+    k.later(&mut admin, &link, 1000).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    assert_eq!(k.command(&mut admin, &next).await["waiting"], json!(true));
+    k.later(&mut admin, &link, 1).await;
+    k.came(&next).await;
+}
+
+/// The Sentry USB works on something of its own page: what it answers `busy` was not looked at, and goes out again.
+#[tokio::test]
+async fn one_the_sentry_usb_is_too_busy_for_goes_out_again() {
+    let (k, mut admin, link) = Kit::ready().await;
+    k.later(&mut admin, &link, 2 * MIN).await;
+    let own = || Some(("01JF0000000000000000000000".to_string(), "wake".to_string()));
+    k.world().busy = own();
+    let id = k.sent(&mut admin, "climate-on", json!({})).await;
+    wait("it waits again", async || k.command(&mut admin, &id).await["waiting"] == true).await;
+    let v = k.command(&mut admin, &id).await;
+    assert_eq!((&v["status"], &v["code"]), (&json!("queued"), &Value::Null), "{v}");
+    k.s.advance(1);
+    let second = k.sent(&mut admin, "sentry-on", json!({})).await;
+    assert_eq!(k.command(&mut admin, &second).await["waiting"], json!(true));
+    k.world().busy = None;
+    k.s.advance(3000);
+    for id in [&id, &second] {
+        k.until(&mut admin, id, "done").await;
+    }
+    // (first come, first served still; a new id each time, as the Pi never takes one twice)
+    assert_eq!(got(&k), ["climate-on", "climate-on", "sentry-on"]);
+    assert_eq!(k.world().sends.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["climate-on", "sentry-on"]);
+    assert_eq!(ids(&k.history(&mut admin).await)[..2], [second.clone(), id.clone()], "one command, not two");
+    assert!(k.audit(&mut admin, "car-command-refused").await.is_empty());
+    k.later(&mut admin, &link, 2 * MIN).await;
+    wait("the log is here", async || {
+        let v = ok(admin.get(&k.url("/control/pi-log")).await);
+        v["items"].as_array().unwrap().iter().filter(|e| e["verb"] == "climate-on").count() == 2
+    })
+    .await;
+    assert!(!k.banners(&mut admin).await.contains_key("not_in_history"), "each id is known");
+
+    // its status says that it is busy: nothing is tried, and nothing is sent 15 s after the press
+    k.world().busy = own();
+    k.later(&mut admin, &link, 1).await;
+    let had = got(&k).len();
+    let id = k.sent(&mut admin, "climate-off", json!({})).await;
+    assert_eq!(k.command(&mut admin, &id).await["waiting"], json!(true));
+    k.s.advance(15_000);
+    assert_eq!(k.until(&mut admin, &id, "failed").await["code"], "waited_too_long");
+    assert_eq!(got(&k).len(), had);
+    // the same for one it answered busy all along
+    k.world().busy = None;
+    k.later(&mut admin, &link, 2 * MIN).await;
+    k.world().busy = own();
+    let id = k.sent(&mut admin, "climate-off", json!({})).await;
+    wait("it waits again", async || k.command(&mut admin, &id).await["waiting"] == true).await;
+    k.s.advance(15_000);
+    assert_eq!(k.until(&mut admin, &id, "failed").await["code"], "waited_too_long");
+}
+
+/// Control turned off while a later try of a command is under way: the Pi is told the id it knows.
+#[tokio::test]
+async fn a_later_try_is_cancelled_by_the_id_it_went_out_with() {
+    let (k, mut admin, link) = Kit::ready().await;
+    let (mut a, who) = driver(&k, &mut admin, "driver-a").await;
+    k.later(&mut admin, &link, 2 * MIN).await;
+    k.world().busy = Some(("01JF0000000000000000000000".into(), "wake".into()));
+    let id = k.sent(&mut a, "climate-on", json!({})).await;
+    wait("it waits again", async || k.command(&mut admin, &id).await["waiting"] == true).await;
+    (k.world().busy, k.world().acts) = (None, Acts::Waits);
+    k.s.advance(3000);
+    k.until(&mut admin, &id, "accepted").await;
+    let last = k.world().got.iter().rfind(|r| r["verb"] == "climate-on").unwrap()["id"].clone();
+    assert_ne!(last, json!(id));
+    k.grant(&mut admin, &who, json!({ "role": "none" })).await;
+    wait("the Pi was told", async || cancels(&k) == [json!({ "ids": [last] })]).await;
+    nothing_owed(&k).await;
+    let v = k.command(&mut admin, &id).await;
+    assert_eq!((&v["status"], &v["cancel_told"]), (&json!("cancelled"), &json!(true)));
+}
+
+/// The contract's words in a final that is not `done` are told with every status.
+#[tokio::test]
+async fn what_may_have_happened_is_said_so() {
+    let (k, mut admin, link) = Kit::ready().await;
+    k.world().acts = Acts::Waits;
+    for (status, code) in [("refused", "not_in_park"), ("failed", "ble_error"), ("expired", "expired")] {
+        for maybe in [true, false] {
+            k.later(&mut admin, &link, 2 * MIN).await;
+            let id = k.sent(&mut admin, "climate-on", json!({})).await;
+            k.until(&mut admin, &id, "accepted").await;
+            let msg = if maybe { "BUSY; a send had no answer, It may have happened" } else { "BUSY" };
+            link.finish(&id, status, code, msg);
+            k.until(&mut admin, &id, status).await;
+            let said = k.audited(&mut admin, &format!("car-command-{status}"), if maybe { 1 } else { 2 }).await;
+            let said = said.last().unwrap();
+            let not = said.contains("not done") || said.contains("did not work");
+            assert_eq!((said.contains(": it may have happened"), not), (maybe, !maybe), "{said}");
+        }
+    }
+}
+
+/// Why there is no Bluetooth link, and that the schedules do not run (D.7): only the words known here, and only where
+/// they mean something.
+#[tokio::test]
+async fn why_the_bluetooth_link_is_down() {
+    let (k, mut admin, link) = Kit::ready().await;
+    let told = async |admin: &mut Client| {
+        let v = ok(admin.get(&k.url("/control")).await)["reachability"].clone();
+        (v["ble"].clone(), v["ble_why"].clone(), v["sched_off"].clone())
+    };
+    let say = |ble: &'static str, more: Value| {
+        let mut w = k.world();
+        (w.ble, w.more) = (ble, more.as_object().unwrap().clone());
+    };
+    assert_eq!(told(&mut admin).await, (json!("connected"), Value::Null, Value::Null));
+    say("error", json!({ "ble_why": "repair_required", "sched_off": "tz_unknown" }));
+    k.later(&mut admin, &link, 1).await;
+    assert_eq!(told(&mut admin).await, (json!("error"), json!("repair_required"), json!("tz_unknown")));
+    let r = k.send(&mut admin, json!({ "verb": "climate-on" })).await;
+    is(&r, 409, "ble_down");
+    assert_eq!(r.json()["error"]["ble_why"], "repair_required");
+    assert!(r.json()["error"]["message"].as_str().unwrap().contains("key card"), "{}", r.text());
+    // a word of a later version, one of no text, and one beside a link that is there
+    for (ble, why, off) in [("error", json!("gremlins"), json!("later")), ("error", json!(7), json!({}))] {
+        say(ble, json!({ "ble_why": why, "sched_off": off }));
+        k.later(&mut admin, &link, 1).await;
+        assert_eq!(told(&mut admin).await, (json!(ble), Value::Null, Value::Null));
+    }
+    let r = k.send(&mut admin, json!({ "verb": "climate-on" })).await;
+    assert_eq!((r.status, r.json()["error"].get("ble_why")), (409, None));
+    say("connected", json!({ "ble_why": "paused" }));
+    k.later(&mut admin, &link, 1).await;
+    assert_eq!(told(&mut admin).await, (json!("connected"), Value::Null, Value::Null));
+}
+
+/// One command turned off for a car is told apart from the whole car being off.
+#[tokio::test]
+async fn a_command_turned_off_says_so() {
+    let (k, mut admin, _link) = Kit::ready().await;
+    k.settings(&mut admin, json!({ "cars": { k.slug(): { "verbs_off": ["honk"] } } })).await;
+    let r = k.send(&mut admin, json!({ "verb": "honk" })).await;
+    is(&r, 403, "not_allowed");
+    assert_eq!(r.json()["error"]["reason"], "verb_off");
+}
 
 /// The verbs of people that the Pi got, in their order.
 fn got(k: &Kit) -> Vec<String> {
@@ -501,6 +724,8 @@ async fn commands_wait_for_each_other_in_order() {
     let lock = k.sent(&mut admin, "lock", json!({})).await;
     let v = k.command(&mut admin, &more[2]).await;
     assert_eq!((&v["status"], &v["waiting"]), (&json!("cancelled"), &json!(false)));
+    assert_eq!((&v["cancel_why"], &v["cancel_told"]), (&json!("superseded"), &Value::Null));
+    assert!(v["msg"].as_str().unwrap().starts_with("It was not sent: "), "{v}");
     for id in [&first, &lock, &more[0], &more[1]] {
         k.until(&mut admin, id, "accepted").await;
         assert_eq!(k.command(&mut admin, id).await["waiting"], json!(false));
@@ -553,7 +778,7 @@ async fn a_press_that_waited_too_long_is_not_sent() {
     k.restart().await;
     let mut admin = k.s.sign_in_admin().await;
     let v = k.until(&mut admin, &waits, "failed").await;
-    assert_eq!(v["code"], "waited_too_long");
+    assert_eq!(v["code"], "server_restarted");
     let link = k.connect().await;
     link.status();
     k.heard(&mut admin).await;
@@ -1192,6 +1417,15 @@ async fn the_settings_show_what_the_sentry_usbs_own_switches_say() {
     assert_eq!((&v["control_on"], &v["allow"], &v["online"]), (&json!(false), &json!(["comfort"]), &json!(true)));
     assert_eq!((&v["car_code_required"], &v["car_code_slots"]), (&json!(false), &json!(0)));
     assert_eq!((&v["remote_start"], &v["version"]), (&json!(true), &json!("1.0.0")));
+    for k in ["key_add", "key_remove", "key_temporary"] {
+        assert_eq!(v[k], json!(true), "{k}");
+    }
+    let verbs = json!(["lock", "key-remove"]);
+    k.world().more.insert("verbs".into(), verbs);
+    k.later(&mut admin, &link, 1).await;
+    let v = pi(&mut admin).await;
+    let knows = ["remote_start", "key_add", "key_remove", "key_temporary"].map(|k| v[k] == json!(true));
+    assert_eq!(knows, [false, false, true, false], "{v}");
     {
         let mut w = k.world();
         (w.control_on, w.told_car_code) = (true, true);
@@ -1537,6 +1771,20 @@ async fn what_the_cars_logs_last_said() {
     // the other car has no logs: nothing to wait for either
     let blue = format!("/api/v1/cars/c{}/control/last-known", k.blue);
     assert_eq!(ok(tokio::time::timeout(soon, admin.get(&blue)).await.unwrap()), nothing);
+    // a paired car with no log either, but with other values stored (from an import)
+    let theirs = Arc::new(Mutex::new(World::new(&format!("c{}", k.blue), k.s.clock_ms.clone())));
+    theirs.lock().unwrap().seed = [8; 32];
+    Kit::pair_car(&mut admin, k.blue, &theirs).await;
+    assert_eq!(ok(admin.get(&blue).await), nothing);
+    let at_ms = k.now() - HOUR;
+    let extra = model::SampleExtra { charge_limit_pct: Some(80.0), ..Default::default() };
+    let sample = model::Sample { t_ms: at_ms, soc: Some(60.0), extra, ..Default::default() };
+    let now = model::Now { car: k.blue, at_ms, sample, ..Default::default() };
+    k.engine.db().set_now(now).unwrap();
+    let times = json!({ "extra.charge_limit_pct": at_ms }).to_string();
+    k.engine.db().kv().put("engine", &format!("car/{}/now_at", k.blue), times.as_bytes()).unwrap();
+    let v = ok(tokio::time::timeout(soon, admin.get(&blue)).await.unwrap());
+    assert_eq!(v["state"]["limit_pct"]["value"], json!(80), "{v}");
     // a newer log: what is kept is old, and it waits for its turn
     let five = logged(&k, &judge, 5, &[&[("UI_hvacReqUserPowerState", 2.0)]]).await;
     let half = std::time::Duration::from_millis(500);

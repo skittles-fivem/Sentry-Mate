@@ -6,8 +6,9 @@ import { h, quantity } from '../shared/dom.js';
 import { format, parts, formatMoneyList, unitLabel } from '../shared/units.js';
 import { formatNumber } from '../shared/i18n.js';
 import {
-  formatTime, formatDate, formatDateTime, formatWhen, formatRelative, formatDuration, zoneName,
+  formatTime, formatDate, formatDateTime, formatWhen, formatRelative, formatDuration, zoneName, shownZone,
 } from '../shared/time.js';
+import { preferredCar } from '../shared/state.js';
 import { icon } from './icons.js';
 
 export const SEP = ' · ';
@@ -40,6 +41,12 @@ export const dur = (ms) => (ms == null ? DASH : formatDuration(ms));
 export const ago = (ms) => (ms == null ? DASH : formatRelative(ms, api.now()));
 /** The zone's short name now: 'PST'. */
 export const tzName = (tz) => zoneName(api.now(), tz);
+/** The zone of the clock at the top on a page without a car: the account's own, else the one of the car it shows
+ * (`cars`: the car list), else `fallback` (ctx.tz, which is this browser's until a page of a car was open). */
+export const clockZone = (cars, fallback) => {
+  const id = preferredCar(cars);
+  return shownZone((cars || []).find((c) => c.id === id)?.time_zone || fallback) || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+};
 
 /**
  * '5 min ago' as an element that stays right: the frame refreshes every [data-ago] element every 15 s.

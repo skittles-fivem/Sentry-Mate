@@ -121,6 +121,11 @@ class Parser:
             if tok == "...":
                 self.take()
                 continue
+            if tok.startswith("<") and self.peek(1) == ":":   # `<id>: { ... }`: any name
+                self.take()
+                self.take()
+                self.value()
+                continue
             if is_ident(tok):
                 name = self.take()
                 sub = None
@@ -248,6 +253,8 @@ def _response(notes, types, has_get):
             continue  # prose about a field the shape has: "(`end_ms` null and `resolved` false while it lasts)"
         if not explicit and not span.startswith(("{", "[")) and not bare_keys:
             continue
+        if prev.endswith(":") and is_ident(span) and shape is not None:
+            continue  # the values of a field: "(`source`: `smo`, `tesla_api` or ...)"
         if is_item:
             tree = {"keys": {"items": {"list": tree}}}
         if is_cols:

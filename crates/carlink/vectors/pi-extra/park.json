@@ -3302,7 +3302,7 @@
     }
    },
    "out": {
-    "stop": "release"
+    "stop": "retry"
    }
   },
   {
@@ -3385,7 +3385,7 @@
     }
    },
    "out": {
-    "stop": "release"
+    "stop": "retry"
    }
   },
   {
@@ -3501,7 +3501,7 @@
     }
    },
    "out": {
-    "stop": "release"
+    "stop": "retry"
    }
   },
   {
@@ -3584,7 +3584,7 @@
     }
    },
    "out": {
-    "stop": "release"
+    "stop": "retry"
    }
   },
   {

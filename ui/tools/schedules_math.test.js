@@ -170,6 +170,34 @@ test('what can be changed in each state', () => {
   assert.deepEqual([asleep(9000), asleep(9e6)], [true, null]);
 });
 
+test('why nothing can be changed: no time zone, no Bluetooth link and why', () => {
+  const verbs = [{ verb: 'sched-add' }], d = { level: 'edit', verbs, pi: { online: true, ble: 'connected', control_on: true } };
+  const of = (over = {}, reachability = {}) => m.blocks({ ...d, ...over }, m.readControl({ reachability }));
+  // (it then takes no schedule command, so none is left to send)
+  const zone = of({ verbs: [] }, { sched_off: 'tz_unknown' });
+  assert.equal(zone.all.code, 'tz_unknown');
+  assert.match(`${zone.all.title} ${zone.all.text}`, /time zone/);
+  assert.notEqual(of({ verbs: [], pi: { ...d.pi, online: false } }, { sched_off: 'tz_unknown' }).all.code, 'tz_unknown', 'an old word of one that is offline');
+  assert.equal(of({ verbs: [] }).all.code, 'off');
+  const ble = (ble_why) => of({ pi: { ...d.pi, ble: 'error' } }, { ble: 'error', ble_why }).car.text;
+  assert.match(ble('telemetry_off'), /Bluetooth car data.*wait until it is back/);
+  assert.match(ble('paused'), /keep the car awake/);
+  assert.notEqual(ble(null), ble('paused'));
+  assert.match(of({ pi: { ...d.pi, control_on: false } }).all.text, /Bluetooth key is missing/);
+});
+
+test('what waited and was not sent: a later press, a server that restarted', () => {
+  const t = (o) => { const x = m.jobText({ verb: 'warmup-test-start', status: 'cancelled', code: 'cancelled', ...o }); return [x.tone, x.text]; };
+  const gone = { cancel_why: 'superseded', msg: 'It was not sent: a later press took its place.' };
+  assert.deepEqual(t(gone), ['ok', 'Not sent: you pressed Stop after it.']);
+  assert.deepEqual(t({ ...gone, verb: 'warmup-test-stop' }), ['ok', 'Not sent: what you pressed after it took its place.']);
+  assert.deepEqual([m.replaced({ status: 'cancelled', ...gone }), m.replaced({ status: 'cancelled', cancel_why: 'control_off', msg: 'It was not sent: control is off.' })], [true, false]);
+  for (const cancel_why of ['permission', 'no_permission']) assert.match(t({ cancel_why, msg: 'It was not sent: no.' })[1], /your account may not do this any more/);
+  assert.match(t({ status: 'failed', code: 'server_restarted' })[1], /This server was restarted, so it was not sent/);
+  assert.match(t({ status: 'failed', code: 'waited_too_long', msg: 'The server was restarted, so this one was not sent.' })[1], /This server was restarted/);
+  for (const status of ['refused', 'expired', 'cancelled', 'failed']) assert.match(t({ status, code: 'car_refused', msg: 'no usable reply from the car; it may have happened' })[1], /^We can't tell/, status);
+});
+
 test('a command ends when the list shows it, or says that it does not', () => {
   const item = { id: 'ch-5', type: 'charge', name: 'Home', days: 127, start: 0, one_time: false, enabled: true, lat: 5, lon: 6 };
   const args = { name: 'Home', days: 127, start: 0, one_time: false, enabled: true, lat: 15, lon: 6 };
@@ -203,11 +231,11 @@ test('a command ends when the list shows it, or says that it does not', () => {
 
 test('a change that may have happened is not called a failure, and is told from a newer list', () => {
   const args = { days: 127, start: 60, one_time: false, enabled: true, lat: 5, lon: 6 };
-  const job = { verb: 'sched-add', type: 'charge', item: null, args, base: 7, status: 'failed', code: 'internal', msg: 'the Pi restarted; it may have happened', sent_ms: 50, ended_ms: 100 };
+  const job = { verb: 'sched-add', type: 'charge', item: null, args, base: 7, status: 'failed', code: 'internal', msg: 'Pi restarted during the command; it may have happened', sent_ms: 50, ended_ms: 100 };
   const text = (o) => m.jobText({ ...job, ...o });
   assert.deepEqual([text({}).tone, /Not saved/.test(text({}).text)], ['warn', false]);
   assert.match(text({}).text, /^We can't tell if it was saved: the Sentry USB restarted/);
-  assert.match(text({ verb: 'warmup-test-start', code: 'timeout' }).text, /^We can't tell if it was done: the car did not reply/);
+  assert.match(text({ verb: 'warmup-test-start', code: 'timeout', msg: 'no usable reply from the car; it may have happened' }).text, /^We can't tell if it was done: the car did not reply/);
   const list = (as_of_ms, items) => ({ ver: 8, recv_ms: 1000, items, car_read: { as_of_ms } });
   const there = { id: 'ch-9', type: 'charge', ver: 8, ...args };
   assert.equal(m.outcome(job, list(90, [there]), 200), null, 'the car was not read again yet');

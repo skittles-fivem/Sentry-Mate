@@ -303,6 +303,72 @@ test('the Controls tab', { skip: SKIP, timeout: 180000 }, async (t) => {
       assert.equal(await dialog.count(), 1);
       assert.equal(sent.length, 0);
       assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Cancel', 'a risky one does not start on its yes');
+      // the no stands before the yes, for the eye and for the Tab key
+      await page.keyboard.press('Tab');
+      assert.equal(await page.evaluate(() => document.activeElement.type), 'submit');
+      const [no, ok] = await dialog.locator('.form-actions > .btn').evaluateAll((l) => l.map((b) => b.getBoundingClientRect().left));
+      assert.ok(no < ok, `${no} ${ok}`);
+    });
+
+    await t.test('"Show older" reads on over what the server left out', async () => {
+      await open('sparse-history');
+      await ready();
+      const before = [];
+      const listen = (r) => { const u = new URL(r.url()); if (u.pathname.endsWith('/cars/c1/commands') && u.searchParams.has('before')) before.push(u.searchParams.get('before')); };
+      page.on('request', listen);
+      const rows = page.locator('.ct-logs .ct-col:first-child .ct-entry'), n = await rows.count();
+      await page.locator('.ct-logs .ct-col:first-child').getByRole('button', { name: 'Show older' }).click();
+      await page.waitForFunction((x) => document.querySelectorAll('.ct-logs .ct-col:first-child .ct-entry').length > x, n, { timeout: 10000 });
+      page.off('request', listen);
+      assert.ok(before.length > 1, 'one press, several reads');
+      assert.equal(new Set(before).size, before.length, String(before));
+    });
+
+    await t.test('why there is no Bluetooth link, what waited, and an end nobody knows', async () => {
+      const banner = (code) => page.locator(`.ct-banner[data-code="${code}"]`);
+      for (const [scenario, text] of [['ble-off', /Bluetooth car data/], ['ble-no-answer', /has not answered/], ['ble-repair', /key card/], ['ble-paused', /keep the car awake/], ['ble-lost', /connecting again by itself/]]) {
+        await open(scenario);
+        await banner('ble_down').filter({ hasText: text }).waitFor();
+        assert.equal(await button('lock', 'Lock').getAttribute('aria-disabled'), 'true', scenario);
+      }
+      await open('no-zone');
+      await banner('sched_off').filter({ hasText: /time zone/ }).waitFor();
+      assert.equal(await button('lock', 'Lock').getAttribute('aria-disabled'), null);
+      await open('maybe-refused');
+      await button('climate', 'On').click();
+      await page.locator('[data-row="climate"] .ct-state', { hasText: /It may have happened\. Look at the car/ }).waitFor({ timeout: 20000 });
+      await open('server-restarted');
+      await button('climate', 'On').click();
+      await button('charge', 'Start').click();
+      await page.locator('[data-row="charge"] .ct-state', { hasText: /This server was restarted, so it was not sent/ }).waitFor({ timeout: 20000 });
+      assert.equal(await page.locator('[data-row="precond"]').innerText().then((x) => /Battery preconditioning/.test(x)), true);
+      await page.locator('.ct-page', { hasText: 'Entries that do not match Recent commands are marked.' }).waitFor();
+    });
+
+    await t.test('every link to a part of a page has that part', async () => {
+      const js = require('node:fs').readFileSync(path.join(UI_DIR, 'packs', 'instrument', 'web', 'pages', 'controls.js'), 'utf8') + require('node:fs').readFileSync(path.join(UI_DIR, 'shared', 'carcommands.js'), 'utf8');
+      const links = [...new Set([...js.matchAll(/['`](\/settings[a-z/-]*)#([a-z-]+)/g)].map((m) => `${m[1]} ${m[2]}`))];
+      assert.ok(links.includes('/settings/server car-commands'), String(links));
+      await open('ok');
+      for (const l of links) {
+        const [at, id] = l.split(' ');
+        await page.goto(`${server.origin}${at}#${id}`);
+        await page.locator(`#${id}`).waitFor({ timeout: 20000 }).catch(() => assert.fail(`no part ${l}`));
+      }
+    });
+
+    await t.test('an account that opens nothing is told of no risks', async () => {
+      const watch = await devServer('--role', 'watch');
+      try {
+        const p = await (await browser.newContext()).newPage();
+        for (const [scenario, none] of [['ok', false], ['comfort-only', true]]) {
+          await p.request.post(`${watch.origin}/__dev/control`, { data: { scenario } });
+          await p.goto(`${watch.origin}/cars/c1/controls`);
+          await p.waitForFunction(() => document.documentElement.dataset.ready === 'controls');
+          assert.equal(/Your account can’t send commands that open the car\./.test(await p.locator('.ct-page').innerText()), none, scenario);
+          if (none) assert.equal(await p.locator('.ct-page a[href$="#car-commands"]').count(), 0);
+        }
+      } finally { await watch.stop(); }
     });
 
     await t.test('a PIN is hidden until it is asked for', async () => {
@@ -469,6 +535,15 @@ test('the Controls tab', { skip: SKIP, timeout: 180000 }, async (t) => {
         const [w, iw] = await page.evaluate(() => [document.documentElement.scrollWidth, window.innerWidth]);
         assert.ok(w <= iw, `${s}: ${w} > ${iw}`);
       }
+      // a thumb needs the height of a button
+      await open('ok');
+      const [range, tap] = await page.evaluate(() => {
+        const x = document.createElement('div');
+        x.style.height = 'var(--tap)';
+        document.body.append(x);
+        return [document.querySelector('[data-row="temp"] input[type="range"]').getBoundingClientRect().height, x.getBoundingClientRect().height];
+      });
+      assert.ok(range >= tap && tap > 30, `${range} ${tap}`);
     });
     assert.deepEqual(faults, []);
   } finally {

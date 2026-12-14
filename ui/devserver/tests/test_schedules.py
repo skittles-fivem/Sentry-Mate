@@ -125,6 +125,7 @@ class Schedules(ServerCase):
         for scene, check in {
             "waiting": lambda d: d["shared"] is None and d["ver"] is None and d["items"] == [],
             "sharing-off": lambda d: d["shared"] is False and d["items"] == [],
+            "no-zone": lambda d: d["shared"] is False and self.c.get("/api/v1/cars/c1/control")["reachability"]["sched_off"] == "tz_unknown",
             "offline": lambda d: not d["pi"]["online"] and d["warmup"]["status_age_ms"] > 7_200_000,
             "no-ble": lambda d: d["pi"]["ble"] == "error" and d["car_read"]["state"] == "no_ble",
             "trouble": lambda d: d["pi_invalid"] == 2 and d["car_read"]["truncated"] and d["car_read"]["unaddressable"] == 1,
@@ -220,6 +221,16 @@ class Schedules(ServerCase):
         d = self.until(lambda d: self.row(ids[-1])["status"] == "done", "the last one")
         self.assertEqual({p["status"] for p in d["pending"]}, {"done"})
         self.assertFalse(any(p["waiting"] for p in d["pending"]))
+
+    def test_a_start_that_waits_is_not_sent_after_a_stop(self):
+        self.dev(step_ms=150)
+        self.send("sched-delete", base_version=412, item="ch-1765300000")
+        start = self.send("warmup-test-start")["id"]
+        stop = self.send("warmup-test-stop")["id"]
+        self.until(lambda d: self.row(stop)["status"] == "done", "the stop")
+        r = self.row(start)
+        self.assertEqual((r["status"], r["cancel_why"], r["waiting"]), ("cancelled", "superseded", False))
+        self.assertIn("not sent", r["msg"])
 
     def test_why_a_command_is_missing(self):
         self.assertEqual(self.c.get(S)["why_not"], {})

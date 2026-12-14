@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import {
   ccCarPath, ccAccountPath, ccGroup, ccVerb, CC_FLAGS, ccFlagOf, CC_RISK, CC_RISK_THEIRS, CC_TRUST, CC_CODE_WARNING, CC_PI, ccPiOn, ccPiProblems, ccTurnOnPi, ccTurnOnRisk, ccPairing, ccControl, ccInUse, ccSteps, ccCarPatch, ccCarAdds, ccCarWords,
   ccChanged, CC_BASICS, ccNoGrant, ccGrant, ccGrantBody, ccSameGrant, ccGrantAdds, ccGrantWords, ccMayUse, ccSlotProblem, ccErrorText,
-  ccMerge, ccSetup, ccCarNeeds, ccPiCant, ccGrantChanges, ccGrantIdle, ccOnControls,
+  ccMerge, ccSetup, ccCarNeeds, ccPiCant, ccGrantChanges, ccGrantIdle, ccGrantOver, ccOnControls, ccPiNow,
 } from '../carcontrol.js';
 import { commandName, SECTIONS } from '../carcommands.js';
 
@@ -55,6 +55,11 @@ test('whether commands can go to a car, and why not', () => {
   const on = car({ enabled: true });
   assert.match(ccControl(true, on).why, /no group of commands is on/);
   on.groups = ['comfort'];
+  // not heard since the server started: never as if it were ready
+  const quiet = ccControl(true, { ...on, pi: null });
+  assert.deepEqual([quiet.text, quiet.tone], ['On, not heard yet', 'warm']);
+  assert.match(quiet.why, /has not been heard since this server started/);
+  on.pi = pi();
   assert.deepEqual(ccControl(true, on), { on: true, text: 'On', tone: 'live', why: null });
   // nothing can come through: said, and only where the server says so
   assert.match(ccControl(true, on, { broker_on: false }).why, /broker is off/);
@@ -108,6 +113,20 @@ test('the Sentry USB\'s own switches: a warning only for what is on here and ref
   assert.equal(ccTurnOnRisk(car({ car_code: true, pi: pi() })), CC_CODE_WARNING);
 });
 
+test('why its Bluetooth or its schedules don\'t work now, each with what to do', () => {
+  const says = (s) => ccPiNow(s).map((x) => x.text);
+  for (const s of [null, undefined, {}, { ble: null }, { ble: 'connected', ble_why: null, sched_off: null }, { ble: 'connecting' }, { ble: 'connected', ble_why: 'paused' }, { sched_off: 'something_new' }]) assert.deepEqual(says(s), [], JSON.stringify(s));
+  const why = ['telemetry_off', 'no_answer_yet', 'repair_required', 'paused', 'reconnecting', null, 'something_new', 'toString'].map((ble_why) => says({ ble: 'error', ble_why }));
+  for (const t of why) assert.equal(t.length, 1);
+  assert.equal(new Set(why.slice(0, 6).map(([t]) => t)).size, 6, 'each has words of its own');
+  assert.deepEqual([why[6], why[7]], [why[5], why[5]]);
+  assert.match(why[0][0], /Bluetooth car data/);
+  assert.match(why[2][0], /Pair it with the car again/);
+  assert.match(says({ ble: 'no_key' })[0], /key card/);
+  assert.match(says({ ble: 'adapter_off' })[0], /turned off/);
+  assert.deepEqual(ccPiNow({ ble: 'error', sched_off: 'tz_unknown' }).map((x) => x.code), ['ble', 'sched_off']);
+});
+
 test('a server nobody set up has nothing of it on the other pages', () => {
   const c = { ...car(), pairing: 'unpaired', who: [{ role: 'admin', grant: null }] };
   assert.equal(ccInUse(null), false);
@@ -157,8 +176,12 @@ test('the set-up: one step after the other, with an end', () => {
   assert.equal(next(all, car({ groups: ['access'], pi: pi() })), 'on');
   assert.equal(next(all, car({ groups: ['access'], pi: pi(), enabled: true })), 'on', 'every car is off still');
   assert.equal(next({ ...all, enabled: true }, car({ groups: ['access'], pi: pi(), enabled: true })), null);
-  // not heard since the server started, or a server that does not say how the broker is: not called unfinished
-  assert.equal(next({ enabled: true }, car({ groups: ['access'], enabled: true })), null);
+  // all on here and not heard yet: its own switches are never taken for on, and it is said that this waits
+  const waits = ccSetup({ enabled: true }, car({ groups: ['access'], enabled: true, pi: null }));
+  assert.deepEqual(waits.filter((s) => !s.done).map((s) => [s.id, s.waits]), [['pi', true]]);
+  assert.match(waits.find((s) => s.id === 'pi').title, /Waiting to hear/);
+  // a server that does not say how the broker is
+  assert.equal(next({ enabled: true }, car({ groups: ['access'], enabled: true, pi: pi() })), null);
 });
 
 test('a grant: what is sent, the same one, and whether it gives more', () => {
@@ -188,6 +211,12 @@ test('a change of a grant in words: what is taken away too', () => {
   assert.match(ccGrantChanges(a, null)[0], /No access any more/);
   assert.deepEqual(ccGrantChanges(null, driver())[0], 'Driver');
   assert.deepEqual(ccGrantChanges(a, a), []);
+  // an end that is over and stays: what is changed counts for nothing, and that is said
+  const more = { ...a, groups: ['comfort', 'alerts', 'media'] }, over = /ended on 1970-01-01: none of this counts/;
+  assert.match(ccGrantChanges(a, more, { now: 86_400_000 }).at(-1), over);
+  assert.deepEqual(ccGrantChanges(a, more, { now: 86_399_999 }), ['May send: Media']);
+  assert.doesNotMatch(ccGrantChanges(a, { ...more, expires_ms: null }, { now: 9e9 }).join(), over);
+  assert.deepEqual([ccGrantOver(a, 9e9), ccGrantOver(b, 9e9), ccGrantOver(null, 9e9), ccGrantOver({ role: 'none', expires_ms: 1 }, 9e9)], [true, false, false, false]);
   // a risky command allowed by name does nothing without "Risky commands too"
   assert.deepEqual(ccGrantIdle(b, { unlock: 2, lock: 1 }), ['unlock']);
   assert.deepEqual(ccGrantIdle({ ...b, t2: true }, { unlock: 2 }), []);

@@ -22,6 +22,8 @@ pub const KEY_MS: u64 = 10 * MIN;
 /// (I.4). People's other commands end at 8, so a lock always fits.
 pub const SENT: usize = 8;
 const SENT_MS: u64 = MIN + 2000;
+/// A command counts here from its press, and at the Sentry USB from when it came there.
+const LATER_MS: u64 = 20_000;
 
 /// Whether a command goes before all that wait, and is not counted with the others: a lock, and what stops something.
 pub fn first(verb: &str, args: &Map<String, Value>) -> bool {
@@ -52,6 +54,16 @@ pub enum Key {
 }
 
 impl Key {
+    /// What the Sentry USB itself takes of these in any so long (I.4), with a little more time: one may wait here before
+    /// it goes out, and counts there from then. The evenly filled buckets alone would let more through.
+    fn window(&self) -> Option<(usize, u64)> {
+        match self {
+            Key::Alert(_) => Some((4, 10 * MIN + LATER_MS)),
+            Key::CarT2(_) => Some((6, HOUR + LATER_MS)),
+            _ => None,
+        }
+    }
+
     /// So many in so long.
     fn limit(&self) -> (u32, u64) {
         match self {
@@ -94,9 +106,10 @@ pub fn keys(car: &str, actor: &str, scheduled: bool, verb: &Verb, args: &Map<Str
     out
 }
 
-/// Token buckets: each starts full, and fills up again evenly. Beside them, what went to each car in the last minute.
+/// Token buckets: each starts full, and fills up again evenly. Beside them, what went to each car in the last minute,
+/// and when those of a key with a [`Key::window`] went.
 #[derive(Default)]
-pub struct Buckets(HashMap<Key, (f64, u64)>, HashMap<String, VecDeque<u64>>);
+pub struct Buckets(HashMap<Key, (f64, u64)>, HashMap<String, VecDeque<u64>>, HashMap<Key, VecDeque<u64>>);
 
 impl Buckets {
     /// Something went to a car.
@@ -119,14 +132,31 @@ impl Buckets {
 
     /// How many more may go that count against all of `keys`, and when the next may (`None`: now).
     pub fn left(&self, keys: &[Key], now: u64) -> (u64, Option<u64>) {
-        let left = keys.iter().map(|k| (self.tokens(k, now) + 1e-6) as u64).min().unwrap_or(u64::MAX);
+        let of = |k: &Key| {
+            let tokens = (self.tokens(k, now) + 1e-6) as u64;
+            k.window().map_or(tokens, |(most, _)| tokens.min(most.saturating_sub(self.lately(k, now).len()) as u64))
+        };
+        let left = keys.iter().map(of).min().unwrap_or(u64::MAX);
         (left, self.check(keys, now).err().map(|s| now + s * 1000))
     }
 
     /// The server's clock was set back by `by`: what was counted stays as long ago as it was.
     pub fn set_back(&mut self, by: u64) {
         self.0.values_mut().for_each(|(_, at)| *at = at.saturating_sub(by));
-        self.1.values_mut().flatten().for_each(|at| *at = at.saturating_sub(by));
+        self.1.values_mut().chain(self.2.values_mut()).flatten().for_each(|at| *at = at.saturating_sub(by));
+    }
+
+    /// When those that still count in the window of a key went, the oldest first.
+    fn lately(&self, key: &Key, now: u64) -> Vec<u64> {
+        let Some((_, long)) = key.window() else { return Vec::new() };
+        self.2.get(key).into_iter().flatten().copied().filter(|t| now.saturating_sub(*t) < long).collect()
+    }
+
+    /// One of before the last start of the server went at `at`: it still counts in the windows.
+    pub fn went_before(&mut self, keys: &[Key], at: u64) {
+        for k in keys.iter().filter(|k| k.window().is_some()) {
+            self.2.entry(k.clone()).or_default().push_back(at);
+        }
     }
 
     /// The tokens of a key now.
@@ -145,7 +175,14 @@ impl Buckets {
             let (most, window) = k.limit();
             let missing = 1.0 - self.tokens(k, now);
             // (a hair under a whole token is one: they fill by fractions)
-            (missing > 1e-6).then(|| (missing * window as f64 / f64::from(most) / 1000.0).ceil().max(1.0) as u64)
+            let evenly =
+                (missing > 1e-6).then(|| (missing * window as f64 / f64::from(most) / 1000.0).ceil().max(1.0) as u64);
+            let all = self.lately(k, now);
+            let full = k.window().and_then(|(most, long)| {
+                let first = all.get(all.len().checked_sub(most)?)?;
+                Some((first + long).saturating_sub(now).div_ceil(1000).max(1))
+            });
+            evenly.max(full)
         };
         keys.iter().filter_map(wait).max().map_or(Ok(()), Err)
     }
@@ -155,6 +192,9 @@ impl Buckets {
         for k in keys {
             let left = (self.tokens(k, now) + 1.0).min(f64::from(k.limit().0));
             self.0.insert(k.clone(), (left, now));
+            if let Some(all) = self.2.get_mut(k) {
+                all.pop_back();
+            }
         }
     }
 
@@ -163,6 +203,11 @@ impl Buckets {
         for k in keys {
             let left = (self.tokens(k, now) - 1.0).max(0.0);
             self.0.insert(k.clone(), (left, now));
+            if let Some((_, long)) = k.window() {
+                let all = self.2.entry(k.clone()).or_default();
+                all.retain(|t| now.saturating_sub(*t) < long);
+                all.push_back(now);
+            }
         }
         if self.0.len() > 1000 {
             let full: Vec<Key> =
@@ -184,8 +229,8 @@ impl StepFailures {
         self.0.get(&account).and_then(|(_, until)| *until).filter(|u| *u > now)
     }
 
-    /// One more; whether that blocks the account now.
-    pub fn failed(&mut self, account: u64, now: u64) -> bool {
+    /// One more: how many are left before the account is blocked, and until when it is when there is none.
+    pub fn failed(&mut self, account: u64, now: u64) -> (usize, Option<u64>) {
         self.0.retain(|_, (at, until)| {
             at.last().is_some_and(|t| now.saturating_sub(*t) < FAIL_WINDOW_MS) || until.is_some_and(|u| u > now)
         });
@@ -193,11 +238,11 @@ impl StepFailures {
         at.retain(|t| now.saturating_sub(*t) < FAIL_WINDOW_MS);
         at.push(now);
         if at.len() < MAX_FAILURES {
-            return false;
+            return (MAX_FAILURES - at.len(), None);
         }
         at.clear();
         *until = Some(now + LOCK_MS);
-        true
+        (0, *until)
     }
 
     /// The accounts blocked now, and until when.
@@ -311,6 +356,32 @@ mod tests {
     }
 
     #[test]
+    fn no_more_go_in_any_window_than_the_pi_takes() {
+        // (pressed as soon as the bucket lets one through, for two hours)
+        for (key, most, long) in [(Key::Alert("c1".into()), 4, 10 * MIN), (Key::CarT2("c1".into()), 6, HOUR)] {
+            let (mut b, k, mut went) = (Buckets::default(), [key], Vec::new());
+            for now in (NOW..NOW + 2 * HOUR).step_by(1000) {
+                let (left, next) = b.left(&k, now);
+                assert_eq!(left == 0, next.is_some(), "what is said is what is done");
+                if b.check(&k, now).is_ok() {
+                    b.take(&k, now);
+                    went.push(now);
+                }
+            }
+            let in_any = went.iter().map(|t| went.iter().filter(|u| (*t..*t + long).contains(*u)).count()).max();
+            assert_eq!(in_any, Some(most), "{k:?}");
+        }
+        // what went before a restart still counts, and one that did not go after all does not
+        let (mut b, k) = (Buckets::default(), [Key::CarT2("c1".into())]);
+        (0..5).for_each(|i| b.went_before(&k, NOW - HOUR / 2 + i));
+        assert_eq!(b.left(&k, NOW), (1, None));
+        b.take(&k, NOW);
+        assert_eq!(b.left(&k, NOW), (0, Some(NOW + HOUR / 2 + LATER_MS)));
+        b.give_back(&k, NOW);
+        assert_eq!(b.left(&k, NOW), (1, None));
+    }
+
+    #[test]
     fn one_that_did_not_go_is_not_counted() {
         let mut b = Buckets::default();
         let k = [Key::CarT2("c1".into()), Key::ActorT2("u-1".into())];
@@ -339,15 +410,15 @@ mod tests {
     #[test]
     fn five_wrong_steps_in_an_hour_block_for_an_hour() {
         let mut f = StepFailures::default();
-        assert!((0..4).all(|i| !f.failed(7, NOW + i)));
-        assert!(!f.failed(8, NOW) && f.locked(7, NOW).is_none());
+        assert_eq!((0..4).map(|i| f.failed(7, NOW + i)).collect::<Vec<_>>(), [4, 3, 2, 1].map(|n| (n, None)));
+        assert!(f.failed(8, NOW).1.is_none() && f.locked(7, NOW).is_none());
         // (the first four are too long ago)
-        assert!(!f.failed(7, NOW + HOUR + 10));
-        assert!((1..4).all(|i| !f.failed(7, NOW + HOUR + 10 + i)));
-        assert!(f.failed(7, NOW + HOUR + 20));
+        assert!(f.failed(7, NOW + HOUR + 10).1.is_none());
+        assert!((1..4).all(|i| f.failed(7, NOW + HOUR + 10 + i).1.is_none()));
+        assert_eq!(f.failed(7, NOW + HOUR + 20), (0, Some(NOW + 2 * HOUR + 20)));
         assert_eq!(f.all_locked(NOW + HOUR + 20), [(7, NOW + 2 * HOUR + 20)]);
         assert!(f.locked(7, NOW + 2 * HOUR + 19).is_some() && f.locked(7, NOW + 2 * HOUR + 20).is_none());
-        assert!(!f.failed(7, NOW + 2 * HOUR + 21), "counted from nothing again");
+        assert!(f.failed(7, NOW + 2 * HOUR + 21) == (4, None), "counted from nothing again");
     }
 
     #[test]

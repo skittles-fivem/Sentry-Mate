@@ -20,8 +20,10 @@
 //! - A number is on disk before it is used, the row before the message goes out, and a message goes out once: nothing
 //!   in here sends a command again. One with no final in time ([`grace_ms`]) is `unknown`, also when the server was
 //!   restarted meanwhile, and stays so unless the Pi's own final still comes.
-//! - The Pi does one command at a time: the next waits here ([`Waiting`]), is looked at again before it goes, and is
-//!   never sent later than [`WAIT_MS`] after its press, nor after a restart. A lock or a stop goes before the others.
+//! - The Pi does one command at a time: the next waits here ([`Waiting`]) until the final of the one before it came
+//!   ([`St::running`]), is looked at again before it goes, and is never sent later than [`WAIT_MS`] after its press, nor
+//!   after a restart. A lock or a stop goes before the others. One the Pi answers `busy` was not looked at any further
+//!   there: it waits again, as the first, and goes out under a new id ([`St::busy`]).
 //! - One lock ([`St`]) orders everything: whether a command may go is looked at again under it, right before it is
 //!   signed, and a switch turned off takes the same lock once it is saved, so a command is either refused or cancelled.
 //! - What the broker says of the Pi's connection ([`Service::note`], called while the broker holds its lock) is only
@@ -80,6 +82,11 @@ const UNKNOWN_AFTER_PI_MS: u64 = 10_000;
 const UNKNOWN_BUSY_MS: u64 = 60_000;
 /// A press that could not go out within this is not sent any more.
 pub(super) const WAIT_MS: u64 = 15_000;
+/// A command with no final still keeps the next one back this long after its deadline: the Pi may read the car's state or
+/// its schedules after a send made in time, and would answer the next one `busy`.
+const AFTER_DEADLINE_MS: u64 = 20_000;
+/// After the Pi said `busy`, the next try waits this long.
+const BUSY_AGAIN_MS: u64 = 3000;
 /// So many commands of a car wait at most, and so many with the ones that go first ([`limits::first`]).
 const WAITING: usize = 5;
 const WAITING_ALL: usize = 10;
@@ -343,7 +350,8 @@ impl Replaced {
     }
 }
 
-/// A command that waits for the one before it. Only here: it may hold a PIN or a car code.
+/// A command that waits for the one before it, or that was sent and has no answer yet. Only here: it may hold a PIN or a
+/// car code.
 struct Waiting {
     row: Row,
     pressed: Pressed,
@@ -354,6 +362,11 @@ struct Waiting {
 impl Waiting {
     fn first(&self) -> bool {
         limits::first(&self.row.verb, &self.row.args)
+    }
+
+    /// How long it may run once it is sent.
+    fn window_ms(&self) -> u64 {
+        u64::from(self.pressed.verb().window_s) * 1000
     }
 }
 
@@ -379,6 +392,17 @@ impl Status {
 
     pub fn num(&self, k: &str) -> u64 {
         self.v.get(k).and_then(Value::as_u64).unwrap_or(0)
+    }
+
+    /// Why the Pi has no Bluetooth link (D.7 `ble_why`): only beside `ble` `error`, and only a word known here.
+    pub fn ble_why(&self) -> Option<&str> {
+        const WHY: [&str; 5] = ["telemetry_off", "no_answer_yet", "repair_required", "paused", "reconnecting"];
+        Some(self.str("ble_why")).filter(|w| self.str("ble") == "error" && WHY.contains(w))
+    }
+
+    /// Why the Pi's schedules do not run (D.7 `sched_off`), if it is a word known here.
+    pub fn sched_off(&self) -> Option<&str> {
+        Some(self.str("sched_off")).filter(|w| *w == "tz_unknown")
     }
 }
 
@@ -435,6 +459,8 @@ pub(super) struct Link {
     /// What finals and statuses said of the car: state key, value, when ([`Link::say`]).
     pub said: BTreeMap<String, (Value, u64)>,
     pub rec: LinkRecord,
+    /// The held log was looked through for a relock that failed ([`ingest`]).
+    pub looked_relock: bool,
     /// When something was last said of it, by its audit code.
     told: HashMap<&'static str, u64>,
     sent: Option<(Value, Instant)>,
@@ -538,6 +564,13 @@ pub(super) struct St {
     pub live: BTreeMap<String, Row>,
     /// The commands of a car that wait for the one before them, the next one first (each is in `live` too).
     waiting: HashMap<CarId, VecDeque<Waiting>>,
+    /// The commands sent by this run that have no final yet, as they were pressed: for one the Pi answers `busy`.
+    sent: HashMap<String, Waiting>,
+    /// Those that were cancelled here while their Pi may still work on them: the id they went out under, and their
+    /// deadline, by the clock as it is now.
+    ended: HashMap<CarId, Vec<(String, u64)>>,
+    /// Until when nothing more goes to a Pi that just said `busy`.
+    pause: HashMap<CarId, u64>,
     /// The deadlines of the commands sent by this run, by the clock as it is now ([`St::look_at_the_clock`]).
     due: HashMap<String, u64>,
     /// The rows that could not be written down: tried again.
@@ -861,6 +894,9 @@ impl St {
         let back = |t: &mut u64| *t = t.saturating_sub(by);
         self.unknown.values_mut().for_each(back);
         self.due.values_mut().for_each(back);
+        self.ended.values_mut().flatten().for_each(|(_, due)| back(due));
+        self.pause.values_mut().for_each(back);
+        self.sent.values_mut().for_each(|w| back(&mut w.at_ms));
         self.waiting.values_mut().flatten().for_each(|w| back(&mut w.at_ms));
         self.links.values_mut().for_each(|l| l.set_back(by));
         (self.tidied_ms, self.looked_ms) = (self.tidied_ms.saturating_sub(by), self.looked_ms.saturating_sub(by));
@@ -919,6 +955,7 @@ impl St {
                 early: Vec::new(),
                 said: BTreeMap::new(),
                 rec,
+                looked_relock: false,
                 told: HashMap::new(),
                 sent: None,
             };
@@ -969,6 +1006,15 @@ impl St {
         }
         let e = app.service::<Engine>()?;
         if e.db().kv().unused() { Ok(None) } else { store::get(e.db(), &slug, id) }
+    }
+
+    /// The command that went out to the Pi as `id` (its own id, or the one of a later try: [`Row::sent_as`]).
+    pub fn sent_row(&mut self, app: &AppState, car: CarId, id: &str) -> ApiResult<Option<Row>> {
+        let row = self.row(app, car, id)?;
+        match row.as_ref().and_then(|r| r.try_of.clone()) {
+            Some(of) => self.row(app, car, &of),
+            None => Ok(row),
+        }
     }
 
     /// The kept commands of a car that `which` wants, made since `since_ms` and before the command `before`
@@ -1026,6 +1072,7 @@ impl St {
         };
         if !row.in_flight() {
             self.due.remove(&row.id);
+            self.sent.remove(&row.id);
         }
         if row.in_flight() || row.looking || saved.is_err() {
             self.live.insert(row.id.clone(), row.clone());
@@ -1198,6 +1245,7 @@ impl St {
         let get = |k: &str| s.and_then(|s| s.v.get(k)).cloned().unwrap_or(Value::Null);
         json!({
             "car": ids::car(car), "online": self.online(app, car), "ble": get("ble"), "session": get("session"),
+            "ble_why": s.and_then(Status::ble_why), "sched_off": s.and_then(Status::sched_off),
             "clock_synced": get("clock_synced"), "control_on": get("control_on"),
             "car_code_required": get("car_code_required"),
             "status_age_ms": s.map(|s| now.saturating_sub(s.recv_ms)),
@@ -1310,8 +1358,8 @@ impl St {
             }
             if row.waiting {
                 // (what it needs to be sent was never kept, and nothing is sent so long after its press)
-                let said = "The server was restarted, so this one was not sent. Press again if you still want it.";
-                self.not_sent(app, &mut row, "waited_too_long", said);
+                let said = "Sentry Mate was restarted, so this one was not sent. Press again if you still want it.";
+                self.not_sent(app, &mut row, "server_restarted", said);
                 continue;
             }
             self.live.insert(row.id.clone(), row);
@@ -1323,6 +1371,13 @@ impl St {
             // (the oldest first: a test that was stopped is none any more)
             for r in kept.into_iter().rev() {
                 self.test(&r, now);
+                if r.status == "cancelled" && r.was_sent() && r.signed_final.is_none() {
+                    self.ended_here(car, &r, now);
+                }
+                if let Some(v) = registry::row(&r.verb).filter(|_| r.was_sent() && r.origin != Origin::System) {
+                    let counts = limits::keys(&r.car, &r.actor, false, v, &r.args, r.tier);
+                    self.buckets.went_before(&counts, r.sent_ms);
+                }
                 let lately = now.saturating_sub(r.issued_ms) < limits::KEY_MS;
                 if let Some((idem, a)) = Answer::kept(&r).filter(|_| lately) {
                     self.answers.put(idem, a, r.issued_ms, now);
@@ -1361,7 +1416,7 @@ impl St {
     /// Whether the Pi says, in a status that came lately, that it still works on this command.
     fn busy_with(&self, row: &Row, now: u64) -> bool {
         let s = ids::parse_car(&row.car).and_then(|car| self.fresh(car, now));
-        s.and_then(|s| s.v.get("busy")?.get("id")?.as_str()).is_some_and(|id| id == row.id)
+        s.and_then(|s| s.v.get("busy")?.get("id")?.as_str()).is_some_and(|id| id == row.wire_id())
     }
 
     // ---- one after the other
@@ -1373,13 +1428,58 @@ impl St {
         (left.saturating_sub(waits), next)
     }
 
-    /// Whether the Pi works on a command of the car now, so that it would refuse another.
+    /// Whether the Pi may still work on a command of the car, so that it would refuse another: one has no final yet, also
+    /// one that was cancelled here, or the Pi says that it is busy (with whatever it is).
     fn running(&self, car: CarId, now: u64) -> bool {
         let slug = ids::car(car);
-        self.live.values().filter(|r| r.car == slug && r.in_flight() && !r.waiting).any(|r| {
-            let of_car = r.origin != Origin::System && !pi_only(r);
-            of_car && (now <= self.due_of(r) || self.busy_with(r, now))
-        })
+        let may = |due: u64| now <= due.saturating_add(AFTER_DEADLINE_MS);
+        let sent = |r: &Row| r.car == slug && r.in_flight() && !r.waiting && r.origin != Origin::System && !pi_only(r);
+        self.live.values().any(|r| sent(r) && may(self.due_of(r)))
+            || self.ended.get(&car).into_iter().flatten().any(|(_, due)| may(*due))
+            || self.pause.get(&car).is_some_and(|until| now < *until)
+            || self.fresh(car, now).is_some_and(|s| s.v.get("busy").is_some_and(Value::is_object))
+    }
+
+    /// A command that was sent is cancelled here: its Pi works on until it heard of it.
+    fn ended_here(&mut self, car: CarId, row: &Row, now: u64) {
+        let due = self.due_of(row);
+        if !pi_only(row) && now <= due.saturating_add(AFTER_DEADLINE_MS) {
+            self.ended.entry(car).or_default().push((row.wire_id().to_string(), due));
+        }
+    }
+
+    /// The final of what went out as `id` came: the Pi is done with it, whatever its last status says.
+    pub fn over(&mut self, car: CarId, id: &str) {
+        if let Some(all) = self.ended.get_mut(&car) {
+            all.retain(|(i, _)| i != id);
+        }
+        if let Some(s) = self.links.get_mut(&car).and_then(|l| l.status.as_mut())
+            && s.v.get("busy").and_then(|b| b.get("id")?.as_str()) == Some(id)
+        {
+            s.v.remove("busy");
+        }
+    }
+
+    /// The Pi was busy with something else and did nothing with a command: it waits again, before the others, for what
+    /// is left of its time. Its id is used up at the Pi, so it goes out under a new one. `false`: that can't be (it is
+    /// of an earlier run of the server, or its car code was used up by the Pi's check, which comes first).
+    pub fn busy(&mut self, app: &AppState, car: CarId, row: &Row) -> ApiResult<bool> {
+        let now = app.now();
+        if pi_only(row) || !row.in_flight() || self.sent.get(&row.id).is_none_or(|w| w.pressed.cc.is_some()) {
+            return Ok(false);
+        }
+        let mut again = row.clone();
+        again.sent_as = Some(store::new_id(now)?);
+        (again.status, again.waiting, again.seq) = ("queued".into(), true, 0);
+        let Some(mut w) = self.sent.remove(&row.id) else { return Ok(false) };
+        self.due.remove(&row.id);
+        self.pause.insert(car, now + BUSY_AGAIN_MS);
+        again.exec_deadline_ms = now.max(w.at_ms.saturating_add(WAIT_MS)) + w.window_ms();
+        w.row = again.clone();
+        self.waiting.entry(car).or_default().push_front(w);
+        self.changed(app, &again)?;
+        self.go_on(app, car);
+        Ok(true)
     }
 
     /// Whether one more command may wait, if it has to.
@@ -1406,7 +1506,11 @@ impl St {
         let wait = !registry::pi_only(verb, &args) && (self.running(car, now) || self.waiting.contains_key(&car));
         if !wait {
             confirm::baseline(app, car, &mut row);
-            return self.send(app, car, verb, &args, row, p.cc);
+            let sent = self.send(app, car, verb, &args, row, p.cc.clone())?;
+            if let Some(row) = &sent {
+                self.sent.insert(row.id.clone(), Waiting { row: row.clone(), pressed: p, at_ms: now });
+            }
+            return Ok(sent);
         }
         self.may_wait(app, &p.ask, verb, &args)?;
         row.id = store::new_id(now)?;
@@ -1429,6 +1533,7 @@ impl St {
             let mut gone = w.row;
             (gone.status, gone.code, gone.waiting) = ("cancelled".into(), Some("cancelled".into()), false);
             gone.msg = Some("It was not sent: a later press took its place.".into());
+            gone.cancel_why = Some("superseded".into());
             self.changed(app, &gone)?;
             self.audit_row(app, "car-command-cancelled", &gone, "not sent, as a later command took its place.");
         }
@@ -1458,7 +1563,10 @@ impl St {
                 Some(("waited_too_long".to_string(), said.to_string()))
             } else {
                 match self.go(app, car, &mut w) {
-                    Ok(true) => None,
+                    Ok(true) => {
+                        self.sent.insert(w.row.id.clone(), w);
+                        continue;
+                    }
                     Ok(false) => {
                         self.waiting.entry(car).or_default().push_front(w);
                         return;
@@ -1599,7 +1707,7 @@ impl St {
                     l.cancelling = None;
                 }
                 l.rec.owed.all |= off;
-                l.rec.owed.ids.extend(rows.into_iter().flatten().map(|r| r.id.clone()));
+                l.rec.owed.ids.extend(rows.into_iter().flatten().map(|r| r.wire_id().to_string()));
                 l.rec.owed.at_ms = now;
             }
             owed.push(*car);
@@ -1615,7 +1723,7 @@ impl St {
             let sent = self.links.get(&car).and_then(|l| l.cancelling.as_ref()).filter(|c| c.conn == self.conn(car));
             let told = match self.leaving.get(&car) {
                 Some(told) => *told,
-                None => sent.is_some_and(|c| c.all || rows.iter().all(|r| c.ids.contains(&r.id))),
+                None => sent.is_some_and(|c| c.all || rows.iter().all(|r| c.ids.contains(r.wire_id()))),
             };
             let more = match (told, self.links.contains_key(&car)) {
                 (true, _) => "",
@@ -1630,6 +1738,7 @@ impl St {
                 }
                 (row.status, row.code) = ("cancelled".into(), Some("cancelled".into()));
                 row.cancel_told = Some(told);
+                self.ended_here(car, &row, now);
                 // (one that can't be written down is looked at again)
                 if let Err(e) = self.changed(app, &row) {
                     trouble(&row.car, &e);
@@ -1688,7 +1797,7 @@ impl St {
         }
         self.save_link(app, car)?;
         for id in told {
-            if let Some(mut row) = self.row(app, car, &id)?.filter(|r| r.cancel_told == Some(false)) {
+            if let Some(mut row) = self.sent_row(app, car, &id)?.filter(|r| r.cancel_told == Some(false)) {
                 row.cancel_told = Some(true);
                 self.changed(app, &row)?;
             }
@@ -1753,7 +1862,7 @@ impl St {
                 v: 1,
                 car: slug.clone(),
                 vin_h,
-                id: row.id.clone(),
+                id: row.wire_id().to_string(),
                 seq,
                 verb: row.verb.clone(),
                 args: args.clone(),
@@ -1766,9 +1875,28 @@ impl St {
             };
             let sealed = Bytes::from(key.seal(Kind::Req, &req.to_bytes()));
             store::put(e.db(), hours, &row)?;
+            // (a later try has an id of its own at the Pi, in its answer and in its log: kept, so that it is found by it)
+            let of = row.sent_as.as_ref().map(|id| Row {
+                id: id.clone(),
+                car: slug.clone(),
+                origin: Origin::System,
+                verb: row.verb.clone(),
+                status: "again".into(),
+                try_of: Some(row.id.clone()),
+                issued_ms: now,
+                sent_ms: now,
+                seq,
+                at_ms: now,
+                ..Row::default()
+            });
+            if let Some(one) = &of {
+                store::put(e.db(), hours, one)?;
+            }
             let to = b.publish_internal_qos(&Kind::Req.topic(&slug), sealed, 1, false, Some(&login));
             if to.subscribers == 0 {
-                store::remove(e.db(), hours, &slug, &row.id)?;
+                for id in std::iter::once(&row.id).chain(&row.sent_as) {
+                    store::remove(e.db(), hours, &slug, id)?;
+                }
             }
             Ok(to.subscribers > 0)
         })??;

@@ -13,7 +13,7 @@
 import * as api from '../shared/api.js';
 import { h, replace } from '../shared/dom.js';
 import { buildUrl } from '../shared/state.js';
-import { CC_SETTINGS, CC_RISK, CC_RISK_THEIRS, CC_BASICS, ccAccountPath, ccGroup, ccVerb, ccGrant, ccGrantBody, ccSameGrant, ccGrantAdds, ccGrantWords, ccGrantChanges, ccGrantIdle, ccSlotProblem, ccErrorText } from '../shared/carcontrol.js';
+import { CC_SETTINGS, CC_RISK, CC_RISK_THEIRS, CC_BASICS, ccAccountPath, ccGroup, ccVerb, ccGrant, ccGrantBody, ccSameGrant, ccGrantAdds, ccGrantWords, ccGrantChanges, ccGrantIdle, ccGrantOver, ccSlotProblem, ccErrorText } from '../shared/carcontrol.js';
 import { addDays, dayKey, dayStart } from '../shared/time.js';
 import { equipmentOf, noAnswer } from '../shared/carcommands.js';
 import { icon } from '../core/icons.js';
@@ -22,7 +22,7 @@ import { field } from '../core/form.js';
 import { errorWords } from '../core/states.js';
 import { confirmDialog, openDialog } from '../core/dialog.js';
 import { flash } from '../core/flash.js';
-import { date } from '../core/fmt.js';
+import { date, clockZone } from '../core/fmt.js';
 import { askPassword, STAY } from './settings-server-move.js';
 
 export const ccWords = (e) => ccErrorText(e) || (e?.message && e.status && e.status < 500 ? e.message : errorWords(e).text);
@@ -139,7 +139,7 @@ function grantForm({ row, name, groups, twoStep, has, tz }) {
       h('div', { class: 'cc-part' }, h('h4', null, 'Until when'), end.el));
     say();
   }
-  const ended = () => g.role !== 'none' && g.expires_ms != null && g.expires_ms <= api.now();
+  const ended = () => ccGrantOver(g, api.now());
   function say() {
     said.textContent = ended() ? `Ended on ${date(g.expires_ms - 1, tz)}. It was: ${ccGrantWords(g, tiers)}` : ccGrantWords(g, tiers);
     err.hidden = true;
@@ -153,7 +153,9 @@ function grantForm({ row, name, groups, twoStep, has, tz }) {
     el: h('div', { class: 'cc-car-form' },
       unpaired ? note('No Sentry USB is paired with this car yet, so nothing can be sent. What you give here waits for it.') : row.on === false ? note('Control is off for this car now. What you give here works once it is on.') : null,
       h('label', { class: 'cc-role' }, h('span', { class: 'form-label' }, 'Role'), role), more, err), said, car: row.car,
-    changed: () => !ccSameGrant(first, g), adds: () => ccGrantAdds(first, g), body: () => ccGrantBody(g), words: () => ccGrantChanges(first, g, { day: (ms) => date(ms - 1, tz), tiers }),
+    changed: () => !ccSameGrant(first, g), adds: () => ccGrantAdds(first, g), body: () => ccGrantBody(g), words: () => ccGrantChanges(first, g, { day: (ms) => date(ms - 1, tz), tiers, now: api.now() }),
+    // (changed, and it counts for nothing all the same: said again once it is saved)
+    over: () => (ended() ? `Their access to ${name} ended on ${date(g.expires_ms - 1, tz)}, so none of this counts until you give a later day or none.` : null),
     fault(t) { replace(err, icon('warn'), t); err.hidden = false; },
     check() {
       if (slot && g.cc_slot && ccSlotProblem(g.cc_slot)) { slot.setError(ccSlotProblem(g.cc_slot)); slot.input.focus(); return false; }
@@ -226,7 +228,7 @@ export async function accessDialog(ctx, { account, carName, car = null }) {
       note('To choose what they may do, make the account watch-only first (Edit, in the list of accounts).')) });
     return false;
   }
-  const tz = ctx.tz || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  const tz = clockZone(cars, ctx.tz);
   const forms = a.cars.map((row) => (a.admin ? slotForm({ row, name: carName(row.car) }) : grantForm({ row, name: carName(row.car), groups, tz, twoStep: a.two_step, has: equipmentOf(cars.find((c) => c.id === row.car)).has })));
   const one = forms.length === 1;
   const open = car && forms.some((f) => f.car === car) ? car : forms[0].car;
@@ -259,7 +261,8 @@ export async function accessDialog(ctx, { account, carName, car = null }) {
       return false;
     }
     saved = true;
-    flash(a.own ? 'Saved your car-code slots.' : `Saved what ${a.name} may do.`);
+    const over = changed.map((f) => f.over?.()).filter(Boolean);
+    flash([a.own ? 'Saved your car-code slots.' : `Saved what ${a.name} may do.`, ...over].join(' '), over.length ? { kind: 'info' } : undefined);
     return true;
   }
   const dirty = () => !saved && forms.some((f) => f.changed());

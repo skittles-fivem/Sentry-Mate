@@ -3,7 +3,7 @@
 // of a command, whether the list shows what was sent, what can be changed right now and why not, and the sentences for
 // all of it. Nothing here touches the page or sends anything. Tests: ui/tools/schedules_math.test.js.
 
-import { ageText, NO_SESSION } from '../shared/carcommands.js';
+import { ageText, bleText, keyText, mayHaveHappened, NO_SESSION, piRestarted, SERVER_RESTARTED, tookItsPlace, TZ_UNKNOWN } from '../shared/carcommands.js';
 
 /* ------------------------------------------------------------------ temperatures (B.1a) */
 
@@ -319,6 +319,8 @@ export function readControl(c) {
     // (values of the car may be days old: one that old says nothing of now)
     asleep: a && a.age_ms <= FRESH_MS ? a.value : null,
     clock_synced: r.clock_synced ?? null, clock_skew_ms: r.clock_skew_ms ?? null,
+    // (why there is no Bluetooth link, and why the Sentry USB runs no schedules, where it says so)
+    ble: r.ble ?? null, ble_why: r.ble_why ?? null, sched_off: r.sched_off ?? null,
     banners: (c?.banners || []).map((b) => b?.code).filter(Boolean),
   };
 }
@@ -366,7 +368,11 @@ export function blocks(d, c = {}) {
   // (the banner `takeover` is a warning alone; the same word of `control` is control that turned itself off)
   const hit = c.control && c.control !== 'on' ? (c.control in CONTROL_OFF ? c.control : 'car_off') : told('bad_signature') ? 'bad_signature' : null;
   let all = null, car = null;
-  if (hit || (d.level === 'edit' && !verbs.some((v) => v.startsWith('sched-') || v === 'warmup-set'))) {
+  // (it then takes no schedule command, and one without any would be told as turned off here)
+  const zone = c.sched_off === 'tz_unknown' && pi.online !== false && !hit;
+  if (zone) {
+    all = { code: 'tz_unknown', ...TZ_UNKNOWN };
+  } else if (hit || (d.level === 'edit' && !verbs.some((v) => v.startsWith('sched-') || v === 'warmup-set'))) {
     all = { code: hit || 'off', title: 'Schedules can\'t be changed right now', text: hit ? CONTROL_OFF[hit] : told('not_verified') ? NOT_VERIFIED : c.control === 'on' ? noneText(d) : 'Car control is off for this car, or the car must be paired again. An admin can check Car control in Settings.' };
   } else if (told('broker_off')) {
     all = { code: 'broker_off', title: 'The built-in broker is off', text: 'Sentry Mate reaches the Sentry USB through it. An admin can turn it on in Settings › Integrations.' };
@@ -377,14 +383,14 @@ export function blocks(d, c = {}) {
   } else if (pi.online === false) {
     all = { code: 'offline', title: 'The Sentry USB is offline', text: 'It needs power from the car and an internet connection (a phone hotspot or LTE). This is the list as it was last sent. Changes can be made again when the Sentry USB is back.' };
   } else if (pi.control_on === false) {
-    all = { code: 'pi_off', title: 'Control is off on the Sentry USB', text: 'Turn on "Accept commands from Sentry Mate" on the Sentry USB to change schedules here.' };
+    all = { code: 'pi_off', title: 'Control is off on the Sentry USB', text: 'Turn on "Accept commands from Sentry Mate" on the Sentry USB to change schedules here. If that switch is on there already, its Bluetooth key is missing or is for another car: the same page says which.' };
   } else if (c.clock_synced === false || told('clock')) {
     all = { code: 'clock', title: c.clock_synced === false ? 'The Sentry USB\'s clock is not set' : 'The Sentry USB\'s clock is wrong', text: 'It takes no changes until it has the right time. It sets its clock by itself once it has internet.' };
   } else if (told('server_clock')) {
     all = { code: 'server_clock', title: 'This server\'s clock is not set', text: 'Changes can be made again once the server\'s own clock is synced.' };
   }
   if (pi.ble != null && pi.ble !== true && pi.ble !== 'connected') {
-    car = { code: 'ble', title: 'No Bluetooth link to the car', text: 'The Sentry USB has no Bluetooth link to the car right now. Schedules kept in the car, and the heating buttons, wait until it is back. Battery heat and warm-up settings can still be changed.' };
+    car = { code: 'ble', title: 'No Bluetooth link to the car', text: `${bleText(pi.ble, c.ble === pi.ble ? c.ble_why : null) || 'The Sentry USB has no Bluetooth link to the car right now.'} Schedules kept in the car, and the heating buttons, wait until it is back. Battery heat and warm-up settings can still be changed.` };
   } else if (told('not_in_park')) {
     car = { code: 'gear', title: 'The car is not in Park', text: 'Car schedules can be changed only in Park. Battery heat and warm-up settings can still be changed: they are saved on the Sentry USB, which applies them while you drive.' };
   }
@@ -443,22 +449,19 @@ const DENIED = {
   verb_off: LACK.verb_off[1], not_supported: LACK.not_supported[1],
   group_not_granted: 'Your account may not change this.', admin_only: 'Only an admin may do this.', expired_grant: 'Your access to this car has ended.',
 };
-// the Sentry USB says control is off while its own switch is on, for one of these (its words -> ours)
-const KEY_WHY = [
-  [/different car/i, 'The Bluetooth key on the Sentry USB is for another car. Set up the key for this car there, then pair it again in Settings › Car control.'],
-  [/no BLE car key/i, 'The Sentry USB has no Bluetooth key for this car. Set one up on the Sentry USB.'],
-];
-const WHY_CANCELLED = { control_off: 'It was cancelled, because control was turned off.', permission: 'It was cancelled, because your account may not do this any more.', pairing: 'It was cancelled, because the pairing with the Sentry USB ended.' };
+const NO_PERMISSION = 'It was cancelled, because your account may not do this any more.';
+const WHY_CANCELLED = { control_off: 'It was cancelled, because control was turned off.', permission: NO_PERMISSION, no_permission: NO_PERMISSION, pairing: 'It was cancelled, because the pairing with the Sentry USB ended.' };
 const sentence = (s) => `${s}${/[.!?]$/.test(s) ? '' : '.'}`;
 /** Why a command did not go through, as a sentence. msg is the car's or the Pi's own words (shown as text only). */
 export function reasonText(code, { msg = null, reason = null, cancel_why = null } = {}) {
   if (code === 'not_allowed') return DENIED[reason] || 'Your account may not change this.';
   if (code === 'changed_on_pi') return 'This changed on the Sentry USB or in the car since you opened it. Your change was not applied.';
-  if (/may have happened/i.test(msg || '')) return code === 'internal' ? 'The Sentry USB restarted meanwhile, so it may have happened. Check the list.' : 'The car did not reply, so it may have happened. Check the list.';
+  if (mayHaveHappened({ msg })) return piRestarted(msg) ? 'The Sentry USB restarted meanwhile, so it may have happened. Check the list.' : 'The car did not reply, so it may have happened. Check the list.';
   if (code === 'precondition') return msg ? sentence(msg) : 'The Sentry USB can\'t do this right now.';
   if (code === 'gear_unknown' && msg) return 'The Sentry USB could not read the car, so it did nothing. Try again.';
   if (code === 'internal' && msg) return `The Sentry USB had a problem: ${sentence(msg)}`;
-  if (code === 'control_off' && msg) return KEY_WHY.find(([re]) => re.test(msg))?.[1] || REASON.control_off;
+  if (code === 'control_off' && msg) return keyText(msg) || REASON.control_off;
+  if (code === 'server_restarted' || (code === 'waited_too_long' && /server was restarted/i.test(msg || ''))) return SERVER_RESTARTED;
   if (code === 'cancelled') return WHY_CANCELLED[cancel_why] || REASON.cancelled;
   if (code === 'car_refused') return msg ? `The car said: ${msg}` : REASON.car_refused;
   if (/^duplicate_of/.test(code || '')) return 'This was sent already.';
@@ -470,7 +473,9 @@ export const isHeat = (verb) => verb === 'warmup-test-start' || verb === 'warmup
 export const isSched = (verb) => isHeat(verb) || verb === 'warmup-set' || /^sched-/.test(verb || '');
 export const isFailed = (job) => FINAL.has(job.status);
 /** It ended badly and may have been carried out all the same: the Sentry USB restarted, or the car did not reply. */
-export const mayHave = (job) => isFailed(job) && /may have happened/i.test(job.msg || '');
+export const mayHave = (job) => isFailed(job) && mayHaveHappened(job);
+/** It waited on the server, and a press after it took its place: meant so by who pressed, and nothing to do about it. */
+export const replaced = (job) => !mayHave(job) && tookItsPlace(job);
 const UNDER_WAY = new Set(['sending', 'queued', 'accepted']);
 /**
  * Whether a command keeps its row from being changed: while it is under way, and shortly after it is done, until the list
@@ -525,9 +530,10 @@ export function jobText(job, { asleep = false } = {}) {
   if (isFailed(job) && job.code === 'network') return { tone: 'warn', text: isHeat(job.verb) ? 'No answer from the server. It may have happened: look at what the warm-up does.' : REASON.network };
   if (mayHave(job) && job.outcome !== 'saved') {
     if (job.outcome === 'not_there') return { tone: 'bad', text: 'Not saved: the newest list does not show it.' };
-    const why = job.code === 'internal' ? 'the Sentry USB restarted meanwhile' : 'the car did not reply';
+    const why = piRestarted(job.msg) ? 'the Sentry USB restarted meanwhile' : 'the car did not reply';
     return { tone: 'warn', text: isHeat(job.verb) ? `We can't tell if it was done: ${why}. Look at what the warm-up does.` : `We can't tell if it was saved: ${why}. Look at the list once it is newer.` };
   }
+  if (replaced(job)) return { tone: 'ok', text: job.verb === 'warmup-test-start' ? 'Not sent: you pressed Stop after it.' : 'Not sent: what you pressed after it took its place.' };
   if (isFailed(job) && job.outcome !== 'saved') {
     const why = reasonText(job.code, job);
     return { tone: 'bad', text: `${isHeat(job.verb) ? 'Not done' : 'Not saved'}. ${why}` };

@@ -321,9 +321,16 @@ def put(req):
 
 
 def delete(req):
+    from . import car_control
     body = req.json(required=False)
-    _only(body, ("confirm_password", "code"))
+    _only(body, ("confirm_password", "code", "paired_pis"))
+    if (body or {}).get("paired_pis") is not None and not isinstance(body["paired_pis"], bool):
+        raise bad_input({"paired_pis": "Must be true or false."})
     _every(req)
+    # (before the password, so a two-step code is not used up)
+    if not (body or {}).get("paired_pis") and _t(req).mqtt_broker and car_control.pins_certificate(req):
+        raise conflict("paired_pis", "A car is paired with its Sentry USB through this broker. Without it no command reaches the "
+                                     "car, and each car must be paired again.")
     reconfirm(req, body)
     st = _t(req)
     with st.lock:

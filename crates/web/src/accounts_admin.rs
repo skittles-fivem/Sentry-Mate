@@ -509,17 +509,19 @@ async fn put_policy(
     Ok(Json(json!({ "everyone": policy.everyone, "outside": policy.outside })))
 }
 
-/// Whether an admin who sees only `v`'s cars may read an entry of `group` about `car`: one about a car they see,
+/// Whether an admin who sees only `v`'s cars may read an entry `code` about `car`: one about a car they see,
 /// and of the entries about no car only the sign-ins', the accounts' and the server settings' (an integration's,
 /// an import's or a car's entry with no car may be about cars they do not see: a Tesla account added, a rate
 /// limit, a lot of imported rows). An admin who sees every car reads every entry.
-fn entry_seen(v: &crate::Viewer, group: &str, car: Option<&str>) -> bool {
+fn entry_seen(v: &crate::Viewer, code: &str, car: Option<&str>) -> bool {
     if v.sees_every_car() {
         return true;
     }
     match car {
         Some(c) => crate::ids::parse_car(c).is_some_and(|c| v.sees(c)),
-        None => matches!(group, "sign-ins" | "accounts" | "settings"),
+        // (car control turned on or off for every car is a setting of the server, though it is listed with the cars' own)
+        None if code == "car-control-switched" => true,
+        None => matches!(crate::audit_codes::group_of(code), "sign-ins" | "accounts" | "settings"),
     }
 }
 
@@ -577,7 +579,7 @@ async fn audit(State(app): State<AppState>, Admin(v): Admin, q: Params) -> ApiRe
                     row.summary = crate::audit_codes::said_of(&row.action);
                 }
                 let group = crate::audit_codes::group_of(&row.action);
-                if !entry_seen(&v, group, row.car.as_deref()) {
+                if !entry_seen(&v, &row.action, row.car.as_deref()) {
                     continue;
                 }
                 // an account they are not told of answers as missing: an entry about it, or one of its sign-ins, is

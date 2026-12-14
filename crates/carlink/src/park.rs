@@ -114,6 +114,11 @@ pub enum HeatStop {
     Send,
     /// Send nothing; the Pi records the heating as no longer its own.
     Release,
+    /// Nothing is known of the gear: send nothing, keep the heating on record, and try the stop again in 60 s.
+    Retry,
+    /// The same once the heating is past its 2-hour cap: send nothing and end it as an error ("could not confirm the
+    /// heating stopped, check the car").
+    GiveUp,
     /// BCS says asleep: send nothing (and never wake); a sleeping car is not heating, so the Pi records the heating
     /// as ended.
     Nothing,
@@ -124,6 +129,8 @@ impl HeatStop {
         match self {
             HeatStop::Send => "send",
             HeatStop::Release => "release",
+            HeatStop::Retry => "retry",
+            HeatStop::GiveUp => "give_up",
             HeatStop::Nothing => "nothing",
         }
     }
@@ -133,15 +140,21 @@ impl HeatStop {
 /// before the send; the stop itself is not gated and never wakes the car). BCS asleep: there is nothing to stop,
 /// whatever the method. Otherwise `manual` (battery preconditioning only) is always stopped, a failed BCS read
 /// included, and `climate` and `max` (cabin climate, defrost) are stopped only when GVD.Drive positively shows `P`.
-/// Anything else (R/N/D, `SNA`, `Invalid`, an absent gear, a failed or missing read) counts as out of P and
-/// releases them with nothing sent, because switching off climate or defrost in a moving car could surprise the
-/// driver and reduce visibility.
-pub fn heat_stop(how: &str, bcs: &Read<Bcs>, drive: &Read<Drive>) -> HeatStop {
+/// A good GVD.Drive read of anything else (R/N/D, `SNA`, `Invalid`, an absent gear) counts as out of P and releases
+/// them with nothing sent, because switching off climate or defrost in a moving car could surprise the driver and
+/// reduce visibility. A read that failed or was not taken says nothing of the car: the stop is tried again, until the
+/// heating is `past_cap` (its 2 hours from the real start are over).
+pub fn heat_stop(how: &str, bcs: &Read<Bcs>, drive: &Read<Drive>, past_cap: bool) -> HeatStop {
     if matches!(bcs, Read::Ok { value } if value.asleep) {
         return HeatStop::Nothing;
     }
-    let in_p = matches!(drive, Read::Ok { value } if value.shift_state.as_deref() == Some("P"));
-    if how == "manual" || in_p { HeatStop::Send } else { HeatStop::Release }
+    match drive {
+        _ if how == "manual" => HeatStop::Send,
+        Read::Ok { value } if value.shift_state.as_deref() == Some("P") => HeatStop::Send,
+        Read::Ok { .. } => HeatStop::Release,
+        _ if past_cap => HeatStop::GiveUp,
+        _ => HeatStop::Retry,
+    }
 }
 
 /// Whether the reads may be used for a send (E.2 "Freshness at send"). Every time here is on the Pi's **monotonic**

@@ -120,7 +120,9 @@
 .ct-pinrow .input { flex: 1 1 auto; min-width: 0; }
 .ct-pin:not(.is-shown) { -webkit-text-security: disc; }
 .ct-ask .form-row[hidden] { display: none; }
-.ct-ask .form-actions { justify-content: flex-end; flex-direction: row-reverse; justify-content: flex-start; }
+.ct-ask .form-actions { justify-content: flex-end; }
+:root[data-phone] .ct-ask .form-actions > .btn { flex: 1 1 auto; justify-content: center; }
+:root[data-phone] .ct-range { height: var(--tap); }
 
 /* one column */
 @container page (max-width: 60rem) {

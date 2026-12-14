@@ -35,6 +35,7 @@ export const css = true;
 const enc = encodeURIComponent;
 const READ_MS = 30000;     // the state is read again this often (the Sentry USB sends a status every 30 seconds)
 const LINK_MS = 5000;      // and after a `carlink` event, at most this often
+const MORE_READS = 20;     // "Show older" reads on over empty pages this often, then at the next press
 const ASK_MS = 5000;       // a command under way is asked for this often, beside its events
 const LOGGED_MS = 5 * 60000; // what the car's logs said last is read again at most this often, and only after a newer log
 const LOGGED_AGAIN_MS = 30000; // and after a read that failed (the server was busy)
@@ -99,7 +100,8 @@ export async function mount(ctx) {
   const sender = cc.commandSender({ post: (...a) => ctx.api.post(...a), newKey, now, tries: 3, waitMs: 1000, alive: ctx.alive });
   const missing = new Map();   // slot -> a press that got no answer: { verb, args, at_ms, before: the ids known then, action, row, code }
   const asked = new Map();     // command id -> when it was last read
-  let older = !!history?.more, histRead = !!history, logRead = !!log;   // (read at least once)
+  // (the server says where to read on: a read may come back short or empty, with more behind it)
+  let nextCmds = history?.next || null, histRead = !!history, logRead = !!log;   // (read at least once)
   let histShown = FIRST, logShown = FIRST;
   // the Sentry USB's log: its entries by segment and number (a new segment at each pairing), and where to read on
   const entries = new Map(), entryKey = (e) => `${e.segment}/${e.n}`;
@@ -430,7 +432,6 @@ export async function mount(ctx) {
     const close = () => f.el.closest('dialog')?.close();
     const f = form({
       fields: [...own.map((x) => x.el), ...Object.values(step)], submit: q.ok, cls: 'ct-ask',
-      secondary: h('button', { class: 'btn', type: 'button', onclick: close }, q.no),
       onSubmit: async (v) => {
         const args = { ...action.args };
         for (const { f: x } of own) {
@@ -480,6 +481,8 @@ export async function mount(ctx) {
       },
     });
     const ok = f.el.querySelector('button[type="submit"]');
+    // the no stands first, for the Tab key too, as in every question (Enter in a field still sends)
+    ok.before(h('button', { class: 'btn', type: 'button', onclick: close }, q.no));
     if (q.danger) { ok.classList.remove('btn--primary'); ok.classList.add('btn--danger', 'ct-danger'); }
     if (message) f.setMessage(message);
     dialogOpen = true;
@@ -631,11 +634,12 @@ export async function mount(ctx) {
   /* ---------------------------------------------------------------- the two histories */
   const histBox = h('ol', { class: 'ct-log' });
   const histMore = h('button', { class: 'btn btn--sm', type: 'button', hidden: true, onclick: () => more(histMore, async () => {
-    const ids = [...cmds.keys()].filter((x) => !x.startsWith('local-')).sort();
-    if (older && ids.length < histShown + PAGE) {
-      const d = await ctx.api.get(`${base}/commands`, { limit: PAGE, before: ids[0] });
+    const count = () => [...cmds.keys()].filter((x) => !x.startsWith('local-')).length;
+    for (let n = 0; nextCmds && count() < histShown + PAGE && n < MORE_READS; n++) {
+      const d = await ctx.api.get(`${base}/commands`, { limit: PAGE, before: nextCmds });
+      if (!ctx.alive()) return;
       d.items.forEach(keep);
-      older = !!d.more;
+      nextCmds = d.next || null;
     }
     histShown += PAGE;
     paintHistory();
@@ -673,7 +677,7 @@ export async function mount(ctx) {
         C.role === 'admin' && c.in_pi_log === false ? tag('Not in the Sentry USB’s log', 'warm') : null,
         c.conflict ? tag('A second, different answer came', 'warm') : null]);
     }) : !histRead ? notRead('What was sent') : h('li', { class: 'ct-none' }, C.role === 'admin' ? 'No command was sent to this car yet.' : 'You have not sent this car a command yet.'));
-    histMore.hidden = !older && rows.length <= histShown;
+    histMore.hidden = !nextCmds && rows.length <= histShown;
     // a car that was never set up has no history to show, and nothing to protect yet
     if (logs) logs.hidden = !rows.length && !entries.size && C.control === 'unpaired';
     if (safePanel) safePanel.hidden = C.control === 'unpaired';
@@ -708,14 +712,14 @@ export async function mount(ctx) {
     const s = cc.stepsText(C);
     redraw(safeBox, h('p', null, s.line),
       s.risks.length ? h('ul', { class: 'ct-risks' }, s.risks.map((x) => h('li', null, x))) : null,
-      h('p', null, admin ? ['Change it for yourself in ', h('a', { class: 'link', href: stepsHref }, 'Car commands'), ', or for everyone in ', h('a', { class: 'link', href: settingsHref }, 'Car control'), '.']
+      s.none ? null : h('p', null, admin ? ['Change it for yourself in ', h('a', { class: 'link', href: stepsHref }, 'Car commands'), ', or for everyone in ', h('a', { class: 'link', href: settingsHref }, 'Car control'), '.']
         : ['You can ask for more of yourself in ', h('a', { class: 'link', href: stepsHref }, 'Car commands'), '.']),
       h('p', null, cc.KILL_TEXT));
   }
 
   /* ---------------------------------------------------------------- the page */
   const viewer = C.role === 'viewer';
-  const logPanel = viewer ? null : panel({ title: 'On the Sentry USB', icon: 'chip', cls: 'ct-panel' }, note(admin ? 'What the Sentry USB in the car wrote down itself. Entries that do not match the list beside it are marked.' : 'What the Sentry USB in the car wrote down about your commands.'), logBox, h('div', { class: 'ct-foot' }, logMore));
+  const logPanel = viewer ? null : panel({ title: 'On the Sentry USB', icon: 'chip', cls: 'ct-panel' }, note(admin ? 'What the Sentry USB in the car wrote down itself. Entries that do not match Recent commands are marked.' : 'What the Sentry USB in the car wrote down about your commands.'), logBox, h('div', { class: 'ct-foot' }, logMore));
   const safePanel = viewer ? null : panel({ title: 'How this is protected', icon: 'lock', cls: 'ct-panel' }, safeBox);
   let logs = null;
   const root = h('div', { class: 'ct-page' },
@@ -761,7 +765,8 @@ export async function mount(ctx) {
     const [a, b] = await Promise.all([ctx.api.get(`${base}/commands`, { limit: PAGE }, { fresh: true }).catch(() => null),
       viewer ? null : ctx.api.get(`${base}/control/pi-log`, { limit: PAGE }, { fresh: true }).catch(() => null)]);
     if (!ctx.alive() || gone) return;
-    if (a && !histRead) older = !!a.more;
+    // (the first, or more came than one read holds)
+    if (a && (!histRead || (a.items.length && !a.items.some((x) => cmds.has(x.id))))) nextCmds = a.next || null;
     histRead ||= !!a; logRead ||= !!b;
     for (const x of a?.items || []) place(keep(x));
     claim();

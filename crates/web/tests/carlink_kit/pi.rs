@@ -62,6 +62,12 @@ pub struct World {
     pub control_on: bool,
     pub allow: Vec<Group>,
     pub ble: &'static str,
+    /// More of its status, at the top level.
+    pub more: Map<String, Value>,
+    /// The command of someone else (its own page) that it works on: (id, verb). Each other one is refused as `busy`.
+    pub busy: Option<(String, String)>,
+    /// A cancel only asks a command under way to stop: it ends later ([`Link::finish`]), as with a real one.
+    pub slow_stop: bool,
     pub car_code_switch: bool,
     /// Whether the statuses say that the switch is on (a status is always of a moment ago).
     pub told_car_code: bool,
@@ -105,7 +111,7 @@ impl Lookups for World {
     }
 
     fn executor_busy(&self) -> bool {
-        self.answers.values().any(|a| a.accepted.is_some() && a.end.is_none() && !a.pi_only)
+        self.busy.is_some() || self.answers.values().any(|a| a.accepted.is_some() && a.end.is_none() && !a.pi_only)
     }
 
     fn store_queue_full(&self) -> bool {
@@ -137,6 +143,9 @@ impl World {
             control_on: true,
             allow: GROUPS.iter().map(|g| Group::from_allow_name(g).unwrap()).collect(),
             ble: "connected",
+            more: Map::new(),
+            busy: None,
+            slow_stop: false,
             car_code_switch: false,
             told_car_code: false,
             slots: HashMap::new(),
@@ -216,6 +225,10 @@ impl World {
         if let Some(p) = &self.prev_conn {
             v["prev_conn"] = json!(p);
         }
+        if let Some((id, verb)) = &self.busy {
+            v["busy"] = json!({ "id": id, "verb": verb });
+        }
+        v.as_object_mut().unwrap().extend(self.more.clone());
         v
     }
 
@@ -408,7 +421,7 @@ impl World {
                     let id = r["id"].as_str().unwrap();
                     r["verb"] != "cancel" && named(id) && self.answers.get(id).is_some_and(|a| a.end.is_none())
                 };
-                let ends: Vec<Value> = self.got.iter().filter(open).cloned().collect();
+                let ends: Vec<Value> = self.got.iter().filter(open).filter(|_| !self.slow_stop).cloned().collect();
                 for r in ends {
                     out.extend(self.end(&r, "cancelled", "cancelled", "", Default::default(), None));
                 }

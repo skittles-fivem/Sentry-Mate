@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import os
 
-from .helpers import ServerCase
+from .helpers import Running, ServerCase
 
 
 def topics(preview):
@@ -804,6 +804,17 @@ class BuiltInBroker(ServerCase):
                   "mqtt-broker-login-removed", "mqtt-broker-disabled"):
             self.assertIn(a, actions)
         self.assertNotIn(pw, str(self.c.get("/api/v1/audit?limit=200")))
+
+    def test_4_a_broker_that_a_sentry_usb_needs(self):
+        s = Running(carlink_login=True)
+        self.addCleanup(s.close)
+        c = s.client()
+        c.error("DELETE", self.B, 409, "paired_pis", body={"confirm_password": "nope"})   # (before the password)
+        c.error("DELETE", self.B, 400, "bad_input", body=dict(self.PW, paired_pis="yes"))
+        self.assertTrue(c.get(self.B)["set_up"])
+        self.assertEqual(c.json("DELETE", self.B, dict(self.PW, paired_pis=True)), {"deleted": True})
+        d = c.get("/api/v1/settings/car-control")
+        self.assertEqual((d["broker_on"], d["cars"][0]["login_ok"]), (False, False))
 
     def test_3_only_an_admin_of_every_car(self):
         some = self.limited_admin(name="broker-fleet", cars=("c1",))

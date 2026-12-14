@@ -211,6 +211,7 @@ fn status(app: &AppState, st: &mut St, car: CarId, m: &InternalMsg, v: Map<Strin
         }
     }
     st.look_at_relock(app, car);
+    look_for_relock(app, st, car)?;
     // (before anything else goes out: what is owed may be everything)
     st.settle_owed(app, car)?;
     // what had no answer may be looked up in the car's state now (H.2)
@@ -282,11 +283,19 @@ fn result(app: &AppState, st: &mut St, car: CarId, m: &InternalMsg, v: &Map<Stri
     let text = |k: &str| v.get(k).and_then(Value::as_str);
     let num = |k: &str| v.get(k).and_then(Value::as_u64);
     let id = text("id").unwrap_or_default();
-    let Some(mut row) = st.row(app, car, id)?.filter(|r| num("seq") == Some(r.seq)) else {
+    let row = st.sent_row(app, car, id)?.filter(|r| r.wire_id() == id && num("seq") == Some(r.seq));
+    let Some(mut row) = row else {
         st.drop_one("unknown_id");
         return Ok(());
     };
     let (status, code) = (text("status").unwrap_or_default(), text("code").unwrap_or_default());
+    if status != "accepted" {
+        st.over(car, id);
+        // (it did something else and has not looked at this one: it goes out again)
+        if (status, code) == ("refused", "busy") && st.busy(app, car, &row)? {
+            return Ok(());
+        }
+    }
     let signed = enc::b64url(&m.payload);
     if status == "accepted" {
         if row.accepted_ms.is_some() {
@@ -355,15 +364,20 @@ fn result(app: &AppState, st: &mut St, car: CarId, m: &InternalMsg, v: &Map<Stri
     let words = row.msg.as_deref().map(|m| format!(" The Sentry USB said: \"{m}\".")).unwrap_or_default();
     let after = if late { ", after it was cancelled" } else { "" };
     let why = words::why(&code);
+    let maybe = status != "done" && row.msg.as_deref().is_some_and(words::may_have_happened);
     let (audit, said) = match status {
         "done" => ("car-command-done", format!("done{after}.{words}")),
-        "refused" => ("car-command-refused", format!("not done{after}: {why}.{words}")),
-        "expired" => ("car-command-expired", format!("not done{after}: {why}.")),
-        "cancelled" => ("car-command-cancelled", "cancelled.".to_string()),
+        "refused" if !maybe => ("car-command-refused", format!("not done{after}: {why}.{words}")),
+        "refused" => ("car-command-refused", format!("it may have happened{after}: {why}.{words}")),
+        "expired" if !maybe => ("car-command-expired", format!("not done{after}: {why}.{words}")),
+        "expired" => ("car-command-expired", format!("it may have happened{after}: {why}.{words}")),
+        "cancelled" if !maybe => ("car-command-cancelled", "cancelled.".to_string()),
+        "cancelled" => ("car-command-cancelled", format!("cancelled, but it may have happened.{words}")),
+        _ if maybe => ("car-command-failed", format!("it may have happened{after}: {why}.{words}")),
         _ => ("car-command-failed", format!("it did not work{after}: {why}.{words}")),
     };
-    // (its cancelling was written down when it was cancelled here)
-    if !(status == "cancelled" && was == "cancelled") {
+    // (its cancelling was written down when it was cancelled here, but not that it may have happened before)
+    if maybe || !(status == "cancelled" && was == "cancelled") {
         st.audit_row(app, audit, &row, &said);
     }
     if row.verb == "cancel" && status == "done" {
@@ -551,6 +565,7 @@ fn relock(app: &AppState, st: &mut St, car: CarId, v: &Map<String, Value>) -> Ap
     let skew = l.status.as_ref().map_or(0, |s| s.skew_ms);
     let said_ms = v.get("at_ms").and_then(Value::as_u64).unwrap_or(0);
     let at_ms = (said_ms as i64 - skew).max(0) as u64;
+    // (any unlock or remote start: also one that did not end `done` and may have happened all the same, I.6)
     let Some(id) = text("id").filter(|i| enc::is_ulid(i)) else { return Ok(()) };
     if text("status") == Some("done") {
         // (it locked the car: what went wrong before it is over)
@@ -563,8 +578,11 @@ fn relock(app: &AppState, st: &mut St, car: CarId, v: &Map<String, Value>) -> Ap
     if known || said_ms < l.paired.pinned_ms || now.saturating_sub(at_ms) >= RELOCK_MS {
         return Ok(());
     }
+    // (a later try has an id of its own at the Pi: the history knows the command by its first one)
+    let id = st.sent_row(app, car, id)?.map_or_else(|| id.to_string(), |r| r.id);
+    let Some(l) = st.links.get_mut(&car) else { return Ok(()) };
     let dropped = text("dropped").filter(|d| matches!(*d, "master_off" | "unpaired" | "restart")).map(str::to_string);
-    l.rec.relock = Some(Relock { id: id.to_string(), at_ms, dropped });
+    l.rec.relock = Some(Relock { id: id.clone(), at_ms, dropped });
     if let Err(e) = st.save_link(app, car) {
         trouble(&ids::car(car), &e);
     }
@@ -576,8 +594,32 @@ fn relock(app: &AppState, st: &mut St, car: CarId, v: &Map<String, Value>) -> Ap
     let name = app.car_name(car);
     let said = format!("The Sentry USB could not lock {name} again by itself. The car may be unlocked.");
     st.audit("car-link-relock-failed", car, None, said);
-    st.tell_of(app, car, id);
+    st.tell_of(app, car, &id);
     Ok(())
+}
+
+/// The last relock in the log that is held, looked at once in a run of the server: a version that did not know of them
+/// may have stored one that failed and said nothing. Called with each status, once it is known what that one says.
+fn look_for_relock(app: &AppState, st: &mut St, car: CarId) -> ApiResult<()> {
+    let Some(l) = st.links.get_mut(&car).filter(|l| !l.looked_relock) else { return Ok(()) };
+    l.looked_relock = true;
+    let (seg, last) = (l.rec.log.seg, l.rec.log.last_n);
+    let skew = l.status.as_ref().map_or(0, |s| s.skew_ms);
+    if last == 0 {
+        return Ok(());
+    }
+    let e = app.service::<Engine>()?;
+    let of = |e: &PiEntry| log::parse_entry(e.line.as_bytes()).ok();
+    let is = |e: &PiEntry| of(e).is_some_and(|v| v.get("kind").and_then(Value::as_str) == Some("relock"));
+    let (found, _) = store::pi_entries(e.db(), &ids::car(car), (seg, last + 1), 1, LOOK_BACK, is)?;
+    let Some(v) = found.first().filter(|(s, _)| *s == seg).and_then(|(_, e)| of(e)) else { return Ok(()) };
+    if v.get("status").and_then(Value::as_str) == Some("done") {
+        return Ok(());
+    }
+    // (somebody locked the car after it)
+    let at = v.get("at_ms").and_then(Value::as_u64).unwrap_or(0).saturating_add_signed(skew.saturating_neg());
+    let locks = |r: &Row| r.status == "done" && matches!(r.verb.as_str(), "lock" | "auto-secure");
+    if st.list(app, car, (at, None), 1, locks)?.is_empty() { relock(app, st, car, &v) } else { Ok(()) }
 }
 
 /// Compares the last entries of the Pi's log with the history again: a command taken out of it since is found too.
