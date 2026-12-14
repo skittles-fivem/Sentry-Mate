@@ -2,8 +2,11 @@
 //
 // From the top: the line of status labels and the banners (why buttons are off now), one panel for each group of
 // commands the account may use (the ones the Sentry USB does not know, or an admin did not allow, are left out; the
-// rarely used ones are under More), what was sent (GET /cars/{car}/commands), the Sentry USB's own log of it
-// (GET .../control/pi-log), and how all of it is protected. Every value says where it comes from and how old it is.
+// rarely used ones are under More; what the car surely lacks is not there either), what was sent (GET
+// /cars/{car}/commands), the Sentry USB's own log of it (GET .../control/pi-log), and how all of it is protected. Every
+// value says where it comes from and how old it is: the Sentry USB's, the Overview's (GET .../now), or the last one in
+// the car's logs (GET .../control/last-known, read once the page shows). A value that none of them said is left out, and
+// one line under the panels says so.
 //
 // The rules and the words are shared/carcommands.js; this module draws them and sends. A command goes out with one
 // click (tier 0), after a question (tier 1), or after a question with the steps that are on for the account (tier 2).
@@ -16,7 +19,7 @@ import { follow, setText } from '../shared/live.js';
 import { getUnits } from '../shared/units.js';
 import * as state from '../shared/state.js';
 import * as cc from '../shared/carcommands.js';
-import { refreshAccess, schedLevel } from '../core/control-access.js';
+import { inMenu, refreshAccess } from '../core/control-access.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, panelLink, tag, note } from '../core/page.js';
 import { emptyState, errorState, statePanel } from '../core/states.js';
@@ -33,6 +36,8 @@ const enc = encodeURIComponent;
 const READ_MS = 30000;     // the state is read again this often (the Sentry USB sends a status every 30 seconds)
 const LINK_MS = 5000;      // and after a `carlink` event, at most this often
 const ASK_MS = 5000;       // a command under way is asked for this often, beside its events
+const LOGGED_MS = 5 * 60000; // what the car's logs said last is read again at most this often, and only after a newer log
+const LOGGED_AGAIN_MS = 30000; // and after a read that failed (the server was busy)
 const PAGE = 20;           // rows of a history at a time
 const DONE_MS = 10 * 60000; // what worked is said under its button for this long; what did not stays, with its time
 const fahrenheit = () => getUnits().temperature === 'f';
@@ -85,7 +90,8 @@ export async function mount(ctx) {
   const keepLog = (d) => { for (const e of d?.items || []) entries.set(entryKey(e), e); if (d?.gaps) gaps = d.gaps; };
   keepLog(log);
 
-  const values = () => cc.freshest(C.state, cc.nowValues(live));
+  let logged = null;           // GET control/last-known: read after the page shows, it may take a moment
+  const values = () => cc.freshest(cc.freshest(C.state, cc.nowValues(live)), cc.loggedValues(logged));
   function keep(d) {
     const c = cc.readCommand(d, cmds.get(d.id) || null);
     c.group ??= cc.actionOf(C.verbs, c.verb, c.args)?.group ?? null;
@@ -154,16 +160,19 @@ export async function mount(ctx) {
   // what one row draws: { row, value, source, state, buttons: [{ el, action() }], follow(value): the control takes the car's value }
   let parts = [];
   let drawn = '';
+  let bare = false;            // no section: the car's state alone stands there
 
-  /** Draw the sections again: at the start, and when what the account may use changed. */
+  /** Draw the sections again: at the start, and when what the account may use, or what the car is known to have, changed. */
   function buildSections() {
-    const key = JSON.stringify([C.verbs, C.role, C.off_groups, schedLevel(car.id)]);
+    const sections = cc.sectionsFor(C.verbs, cc.equipmentOf(car, logged?.fitted));
+    bare = !sections.length;
+    const key = JSON.stringify([C.verbs, C.role, C.off_groups, inMenu(SCHEDULES, car.id), bare ? nowRows().map(([k]) => k) : sections.map((s) => s.rows.map((r) => [r.id, r.seats]))]);
     if (key === drawn) return;
     drawn = key;
+    const kept = whatIsThere();
     parts = [];
     const wake = cc.actionOf(C.verbs, 'wake');
     replace(wakeSlot, wake ? rowOf(wakeRow) : null);
-    const sections = cc.sectionsFor(C.verbs);
     const cols = [[], []];
     // the two columns as planned; with few groups, shared out one by one
     const lopsided = sections.length > 1 && [0, 1].some((n) => !sections.some((s) => s.col === n));
@@ -174,6 +183,23 @@ export async function mount(ctx) {
     grid.classList.toggle('is-one', cols.some((c) => !c.length));
     offNote.hidden = !C.off_groups.length;
     offNote.textContent = `Turned off on the Sentry USB, so not shown: ${C.off_groups.map((g) => GROUP_NAMES[g] || g).join(', ')}. Turn them on at the Sentry USB itself.`;
+    kept();
+  }
+
+  /** What a person did to the sections: what is open, chosen or typed, and where the focus is. Gives back what puts it there again. */
+  function whatIsThere() {
+    const open = [...grid.querySelectorAll('details.ct-more[open]')].map((d) => d.closest('.ct-panel').id);
+    const typed = new Map(parts.map((p) => [p.row.id, p.typed?.()]).filter(([, v]) => v != null));
+    const at = [wakeSlot, grid].some((x) => x.contains(document.activeElement)) ? document.activeElement : null;
+    const row = at?.closest('[data-row]')?.dataset.row, panelId = at?.closest('.ct-panel')?.id, name = at?.textContent;
+    return () => {
+      for (const x of open) { const d = document.getElementById(x)?.querySelector('details.ct-more'); if (d) d.open = true; }
+      for (const p of parts) if (typed.has(p.row.id)) p.put?.(typed.get(p.row.id));
+      if (!at || at.isConnected) return;
+      const el = row ? [wakeSlot, grid].flatMap((x) => [...x.querySelectorAll(`[data-row="${row}"] ${at.localName}`)]).find((x) => at.localName !== 'button' || x.textContent === name)
+        : at.localName === 'summary' ? document.getElementById(panelId)?.querySelector('summary') : null;
+      el?.focus({ preventScroll: true });
+    };
   }
 
   function sectionEl(s) {
@@ -190,22 +216,24 @@ export async function mount(ctx) {
       s.id === 'climate' ? h('div', { class: 'ct-foot' }, schedulesLink()) : null);
   }
 
-  /** The way to the car's schedules, for an account that may see them. */
-  const schedulesLink = () => (schedLevel(car.id) === 'none' ? null : panelLink(state.linkTo('schedules', { car: car.id }), 'Schedules and battery warm-up'));
+  /** The way to the car's schedules, where the menu has it too. */
+  const SCHEDULES = { needs: 'schedules' };
+  const schedulesLink = () => (!inMenu(SCHEDULES, car.id) ? null : panelLink(state.linkTo('schedules', { car: car.id }), 'Schedules and battery warm-up'));
 
   /** For a person who may only look, or while nothing can be sent: the car's state alone. */
   const NOW_ROWS = [['locked', 'Locks'], ['doors_open', 'Doors'], ['sentry_on', 'Sentry Mode'], ['hvac_on', 'Climate'], ['windows_open', 'Windows'], ['frunk_open', 'Frunk'], ['trunk_open', 'Trunk'], ['charge_port_open', 'Charge port'], ['charging', 'Charging'], ['limit_pct', 'Charge limit']];
+  const nowRows = () => { const v = values(); return NOW_ROWS.filter(([k]) => v[k] && cc.valueText(k, v[k].value, words()) != null); };
   function carNow() {
-    const v = values();
-    const rows = NOW_ROWS.filter(([k]) => v[k] && cc.valueText(k, v[k].value, words()) != null);
+    const rows = nowRows();
     return h('div', { class: 'ct-col ct-col--wide' }, panel({ title: 'The car now', icon: 'car', cls: 'ct-panel' },
       rows.length ? h('div', { class: 'ct-rows ct-rows--now' }, rows.map(([k, label]) => rowOf({ id: `now-${k}`, label, value: k, actions: [] })))
-        : h('p', { class: 'note' }, 'Nothing is known about the car yet. Its state shows here once the Sentry USB in it has sent it.')));
+        : h('p', { class: 'note' }, 'Nothing is known about the car yet. Its state shows here once its logs or the Sentry USB in it have said it.')));
   }
 
   /** A row. why: where its section says why its buttons are off. */
   function rowOf(row, why = null) {
-    const p = { row, buttons: [], follow: null, why };
+    // (typed(): what a person chose and did not send yet, or null; put(v): that again, in a row drawn anew)
+    const p = { row, buttons: [], follow: null, typed: null, put: null, why };
     p.value = row.value ? h('span', { class: 'ct-val' }) : null;
     p.source = row.value ? h('span', { class: 'ct-src' }) : null;
     p.state = h('p', { class: 'ct-state', role: 'status', hidden: true });
@@ -239,6 +267,8 @@ export async function mount(ctx) {
     show();
     input.addEventListener('input', () => { touched = true; show(); });
     // the slider stands at the car's own value until a person moves it
+    p.typed = () => (touched ? read() : null);
+    p.put = (v) => { touched = true; input.value = v; show(); };
     p.follow = (v) => { if (!touched && v != null && Number(v) !== read() && document.activeElement !== input) { input.value = v; show(); } };
     p.sent = () => { touched = false; };
     return h('div', { class: 'ct-acts ct-acts--range' }, input, out, button(p, 'Set', () => ({ verb: row.verb, args: cc.argsOf(row, read()) })));
@@ -249,6 +279,8 @@ export async function mount(ctx) {
     const sel = h('select', { class: 'select', 'aria-label': row.label }, row.options.map(([v, l]) => h('option', { value: v }, l)));
     let touched = false;
     sel.addEventListener('change', () => { touched = true; });
+    p.typed = () => (touched ? sel.value : null);
+    p.put = (v) => { if (row.options.some(([x]) => x === v)) { touched = true; sel.value = v; } };
     p.follow = (v) => { if (!touched && v != null && sel.value !== v && document.activeElement !== sel && row.options.some(([x]) => x === v)) sel.value = v; };
     p.sent = () => { touched = false; };
     return h('div', { class: 'ct-acts' }, sel, button(p, 'Set', () => ({ verb: row.verb, args: cc.argsOf(row, sel.value) })));
@@ -258,6 +290,8 @@ export async function mount(ctx) {
     const { row } = p;
     const sel = h('select', { class: 'select', 'aria-label': `${row.label}: which one` }, row.seats.map(([v, l]) => h('option', { value: v }, l)));
     const verbOf = (v) => (row.arg2 ? v : row.verb);
+    p.typed = () => sel.value;
+    p.put = (v) => { if (row.seats.some(([x]) => x === v)) sel.value = v; };
     return h('div', { class: 'ct-acts' }, sel, h('div', { class: 'ct-levels', role: 'group', 'aria-label': row.label },
       row.levels.map(([v, l]) => button(p, l, () => ({ verb: verbOf(v), args: cc.argsOf(row, v, sel.value) })))));
   }
@@ -372,7 +406,7 @@ export async function mount(ctx) {
     cmds.set(c.id, c);
     shownIn.set(row.id, c.id);
     sentHere.set(c.id, { action, row, code });
-    parts.find((p) => p.row === row)?.sent?.();
+    parts.find((p) => p.row.id === row.id)?.sent?.();
     paint();
     paintHistory();
   }
@@ -391,22 +425,25 @@ export async function mount(ctx) {
   const GROUP_NAMES = { security: 'lock and Sentry', access: 'opening the car', charging: 'charging', comfort: 'climate and seats', alerts: 'horn and lights', media: 'music', software: 'software updates', admin: 'car settings', schedules: 'schedules' };
   const grid = h('div', { class: 'ct-grid' });
   const offNote = h('p', { class: 'note ct-off', hidden: true });
+  const unsaidNote = h('p', { class: 'note ct-unsaid', hidden: true }, 'Some rows show no state: neither the car’s logs nor the Sentry USB has said it yet.');
   const schedLine = h('div', { class: 'ct-sched' });
 
   function paint() {
     if (!ctx.alive()) return;
+    if (bare) buildSections();   // (it lists only what is known, and more may be by now)
     const t = now(), v = values();
     const list = cc.banners(C, v, t, { admin, formatTime: (ms) => time(ms, tz) });
     paintChips(v, t);
     paintBanners(list);
     const all = [...cmds.values()], whys = new Map();
+    let unsaid = 0;
     for (const p of parts) {
       if (p.why && !whys.has(p.why)) whys.set(p.why, '');
       const { row } = p;
       if (row.value) {
         const x = v[row.value], text = x ? cc.valueText(row.value, x.value, words()) : null;
-        setText(p.value, text ?? 'Not known');
-        p.value.classList.toggle('is-unknown', text == null);
+        setText(p.value, text ?? '');
+        if (text == null) unsaid += 1;
         setText(p.source, text == null ? '' : `${cc.sourceText(x.source)} · ${x.at_ms == null ? 'age unknown' : `${cc.ageText(t - x.at_ms)} ago`}`);
         if (text != null) p.follow?.(x.value);
       }
@@ -440,6 +477,7 @@ export async function mount(ctx) {
       setText(p.state.lastChild, ended != null ? time(ended, tz) : '');
     }
     for (const [el, text] of whys) setText(el, text);
+    if (unsaidNote.hidden !== !unsaid) unsaidNote.hidden = !unsaid;
   }
 
   /* ---------------------------------------------------------------- the two histories */
@@ -532,7 +570,7 @@ export async function mount(ctx) {
   const root = h('div', { class: 'ct-page' },
     pageHead({ eyebrow: car.name, title: 'Controls', cls: 'ct-head', purpose: viewer ? 'What the car is doing now. Your account may look, but not send commands.' : 'Send a command to the car through the Sentry USB in it. Each button shows what became of it.' }),
     h('div', { class: 'ct-top' }, chipBox, wakeSlot),
-    bannerSaid, bannerBox, grid, schedLine, offNote,
+    bannerSaid, bannerBox, grid, schedLine, offNote, unsaidNote,
     viewer ? null : logs = h('div', { class: 'ct-grid ct-logs' },
       h('div', { class: 'ct-col' }, panel({ title: 'Recent commands', icon: 'clock', cls: 'ct-panel' }, histBox, h('div', { class: 'ct-foot' }, histMore))),
       h('div', { class: 'ct-col' }, logPanel)),
@@ -625,12 +663,26 @@ export async function mount(ctx) {
     askCode([...cmds.values()].find((c) => sentHere.has(c.id) && !sentHere.get(c.id).asked && /^car_code_(needed|wrong)$/.test(c.code || '') && shownIn.get(sentHere.get(c.id).row.id) === c.id));
     const t = Date.now();
     if (t - readAt > READ_MS) { readAt = t; reread(); }
+    if (t - loggedAt > LOGGED_MS && live?.received_ms !== loggedOf && document.visibilityState === 'visible') readLogged();
     for (const c of cmds.values()) {
       if (c.id.startsWith('local-') || !cc.inFlight(c, now()) || t - (asked.get(c.id) ?? (asked.set(c.id, t), t)) < ASK_MS) continue;
       askFor(c.id);
     }
   });
   ctx.ready();
+
+  // last, and nothing waits for it: no answer, or a server that can't read the logs now, leaves the rows as they are
+  let loggedAt = 0, loggedOf = 0;   // (when it was read, and the newest log the Overview knew then)
+  function readLogged() {
+    const of = live?.received_ms;
+    loggedAt = Date.now();
+    ctx.api.get(`${base}/control/last-known`, null, { fresh: true }).then((d) => {
+      if (!ctx.alive() || gone) return;
+      logged = d; loggedOf = of;
+      buildSections(); paint();
+    }, () => { loggedAt += LOGGED_AGAIN_MS - LOGGED_MS; });
+  }
+  readLogged();
 }
 
 /** The values an event carries put over the ones before (a `now` event leaves out what did not change). */

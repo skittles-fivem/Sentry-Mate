@@ -412,7 +412,7 @@ export function movePanel(ctx, { tz, zone }) {
           h('p', { class: 'mv-next-head' }, 'What is left to do'),
           h('ol', { class: 'mv-howto' },
             h('li', null, 'Sign in on the new server with your account from here: accounts came along.'),
-            h('li', null, 'In the CAN Bridge app, under Second Sentry Six Manager, change only the server address to ', h('span', { class: 'mono' }, `https://${m.moved?.to || 'the-new-server'}:10100/api/can/logs`), '. Keep the token and the certificate SHA-256: they came along.'),
+            h('li', null, 'In the CAN Bridge app, under Second Sentry Six Manager, change only the server address to the new server’s: on the new server, Settings: Server and access shows it under Upload to. Keep the token and the certificate SHA-256: they came along.'),
             h('li', null, m.state === 'done' ? 'Turn this server off (on TrueNAS: Apps, this Sentry Mate app, Stop). Keep its folders until the new server has run a few days.' : 'Wait for Done before you turn this server off.'))));
         parts.push(skippedNote(m.skipped));
         parts.push(h('div', { class: 'mv-undo' },

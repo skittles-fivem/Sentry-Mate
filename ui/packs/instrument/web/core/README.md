@@ -152,7 +152,7 @@ so only when `nearNow(el)` (`shared/lazy.js`) says it is near; ready never waits
 
 ### `core/address.js`: this server's address for another device
 
-Never show an address of this server to type in elsewhere any other way: not the certificate's first name, not `location.hostname`. `addressPart({ network, kind: 'web' | 'upload', who, draw(at) })` draws it: the address the page was opened at when `GET /network` (`readNetwork(ctx)`) proves it reaches the server itself, else a question with the likely ones (`shared/reach.js`). `at` is `{ host, port }`, or null while none is chosen; `rhUrl(scheme, at, path)` writes it.
+Never show an address of this server to type in elsewhere any other way: not the certificate's first name, not `location.hostname`. `addressPart({ network, kind: 'web' | 'upload', who, draw(at) })` draws it: the address the page was opened at when `GET /network` (`readNetwork(ctx)`) proves it reaches the server itself, else a question with the likely ones (`shared/reach.js`). `at` is `{ host, port }`, or null while none is chosen; `rhUrl(scheme, at, path)` writes it. `here: true` also takes this computer itself (the Stream Deck), and `inside` is the kind's port for when the network answer can't be read.
 
 ### `core/table.js`: tables
 

@@ -33,8 +33,8 @@ Two ways to feed Sentry USB, which can be used together:
    - **Sentry USB** (Sentry Mate MQTT): `mqtts://sentrymate.example:8443`, the prefix, the pin (as `AA:BB:...`), the
      user name.
 
-   The host is the one the page was opened at (else the name in the server's certificate) and the port is the web
-   port, the one in the web UI's address.
+   The host and port are the ones the page was opened at, when it was opened straight at the server. Opened through a
+   proxy, over a VPN or on the server itself, the page asks which address your devices use and offers the likely ones.
 
 ## Sentry USB's settings
 
@@ -42,7 +42,7 @@ In Sentry USB's MQTT settings (Sentry Mate MQTT), exactly:
 
 | Setting | Value |
 |---|---|
-| MQTT URL | `mqtts://<server>:<web port>`: the host the page was opened at (the server as the network sees it) and the web port, for example `mqtts://sentrymate.example:8443`. Copy it from the page's **Broker** row. Not `mqtt://` or `tcp://`: plain MQTT is never served. |
+| MQTT URL | `mqtts://<server>:<web port>`: the server's address on your network and the web port as it is outside (a proxy for web pages passes no MQTT), for example `mqtts://sentrymate.example:8443`. Copy it from the page's **Broker** row. Not `mqtt://` or `tcp://`: plain MQTT is never served. |
 | Username | the **Read only** login's user name (the page's **User name** row, for example `sentry-usb`). |
 | Password | that login's password, shown once when the login was added (or after **New password**). |
 | Topic prefix | the page's **Topic prefix** row: `sentrymate/<car>` for path 2 (for example `sentrymate/red-car`), the bridge's prefix for path 1. It is always one the read-only login may read; the page warns when there is none. |

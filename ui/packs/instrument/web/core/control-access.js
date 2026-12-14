@@ -1,7 +1,7 @@
 // What the signed-in account may open of car control, for the menu (docs/car-control.md, H.1 and S.6): a page marked
 // `needs` (core/pages.js) is in the sidebar and the page finder only where the account may use it on the selected car.
 // GET /account/car-control says it for every car at once: the cars the account has a role on, and for each what it may
-// do with the schedules. An admin has a role on every car it sees.
+// do with the schedules. An admin has a role ('admin') on every car it sees.
 //
 //   inMenu(page, car)             whether a page (an entry of PAGES) is in the menu while `car` (an id, or null: none
 //                                 yet) is the selected one
@@ -19,10 +19,11 @@ const NEEDS = {
   // every car in the answer is one the account has a role on; an admin has one on every car, and one that nobody ever
   // set up for control has nothing to show (it starts in Settings › Car control)
   control: (c) => c.paired !== false,
-  schedules: (c) => c.paired !== false && (c.sched === 'view' || c.sched === 'edit'),
+  // (an admin finds it while the car's Schedules group is off too: the page says where to turn that on)
+  schedules: (c) => c.paired !== false && (c.role === 'admin' || c.sched === 'view' || c.sched === 'edit'),
 };
 
-let cars = kept();   // car id -> { sched, paired }
+let cars = kept();   // car id -> { role, sched, paired }
 
 function kept() {
   try { const v = JSON.parse(localStorage.getItem(KEY)); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; } catch { return {}; }
@@ -40,7 +41,7 @@ export async function refreshAccess({ fresh = false } = {}) {
   let next;
   try {
     const d = await api.get('account/car-control', null, fresh ? { fresh: true } : { maxAgeMs: FRESH_MS });
-    next = Object.fromEntries((d?.cars || []).map((c) => [String(c.car), { sched: c.sched || 'none', paired: c.paired !== false }]));
+    next = Object.fromEntries((d?.cars || []).map((c) => [String(c.car), { role: c.role || null, sched: c.sched || 'none', paired: c.paired !== false }]));
   } catch (e) {
     if (!(e?.status >= 400 && e.status < 500)) return false; // no answer: what was heard last stays
     next = {};

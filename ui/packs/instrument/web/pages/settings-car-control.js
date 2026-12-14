@@ -9,6 +9,9 @@
 // What is ticked is a draft until Save changes, kept per car while another car is looked at; each step says what it
 // leaves open (the risk lines of shared/carcontrol.js). Last, how it is all protected.
 //
+// The commands that no car of this model and year has the parts for are left out of the lists; what was set for one of them
+// stays as it is.
+//
 // Beside each switch that the Sentry USB has too stands what its last signed status says of its own ("Sentry USB: on");
 // what is on here and refused there is said as a warning, and only then. That is read again every few seconds, without
 // touching what is ticked.
@@ -18,7 +21,7 @@
 import { h, replace } from '../shared/dom.js';
 import { buildUrl } from '../shared/state.js';
 import { CC_SETTINGS, CC_FLAGS, CC_RISK, CC_RISK_THEIRS, CC_CODE_WARNING, CC_TRUST, CC_LIMITS, CC_KILL, ccPiOn, ccPiProblems, ccTurnOnPi, ccTurnOnRisk, ccCarPath, ccGroup, ccVerb, ccFlagOf, ccPairing, ccControl, ccSteps, ccCarPatch, ccChanged, ccCarAdds, ccCarWords, ccGrantWords, ccMayUse } from '../shared/carcontrol.js';
-import { ageText } from '../shared/carcommands.js';
+import { ageText, equipmentOf } from '../shared/carcommands.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, note, pill, kv } from '../core/page.js';
 import { emptyState, statePanel } from '../core/states.js';
@@ -73,6 +76,8 @@ export async function mount(ctx) {
   }
   if (!ctx.alive()) return undefined;
   const carName = (c) => names.get(c)?.name || c;
+  /** The groups with the commands a car can have. */
+  const groupsOf = (c) => { const car = equipmentOf(names.get(c)); return set.groups.map((g) => ({ ...g, verbs: g.verbs.filter((v) => car.has(v.verb)) })); };
   // the person's own order of cars, the sold ones last
   const order = [...names.keys()];
   const sorted = () => [...set.cars].sort((a, b) => !!names.get(a.car)?.sold - !!names.get(b.car)?.sold || order.indexOf(a.car) - order.indexOf(b.car));
@@ -288,7 +293,7 @@ export async function mount(ctx) {
     replace(parts.settings, h('div', { class: 'cc-pair' },
       panel({ title: 'What may be sent', icon: 'check' },
         h('p', { class: 'note' }, 'Off for everyone until you tick it. Admins can use all that is on; drivers only what you give them.'),
-        h('div', { class: 'cc-groups' }, set.groups.map(groupRow)),
+        h('div', { class: 'cc-groups' }, groupsOf(c.car).map(groupRow)),
         h('h3', { class: 'cc-sub' }, 'Extra switches'), h('div', { class: 'cc-groups' }, Object.keys(CC_FLAGS).map(flag))),
       panel({ title: 'Before a risky command', icon: 'lock' },
         h('p', { class: 'note' }, 'Risky commands open the car or turn a protection off. They always ask to confirm. These ask everyone on this car for more, admins too. Each person can ask more of themselves, never less.'),
@@ -303,7 +308,7 @@ export async function mount(ctx) {
   const MARK = { all: 'All', some: 'Some', view: 'Sees', none: '–' };
   function paintWho(c) {
     if (parts.settings.firstChild == null) { replace(parts.who); return; }
-    const on = set.groups.filter((g) => c.groups.includes(g.group));
+    const on = groupsOf(c.car).filter((g) => c.groups.includes(g.group));
     const change = async (w) => { if (await accessDialog(ctx, { account: { id: w.account, name: w.name }, carName, car: c.car }) && ctx.alive()) await reread(); };
     const use = (w, g) => ccMayUse(c, w, g);
     const risky = (w) => w.role === 'admin' || (w.role === 'driver' && !!w.grant?.t2);

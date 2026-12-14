@@ -109,6 +109,121 @@ async fn a_final_that_comes_late_says_how_the_car_was_then() {
     assert!((4 * MIN - 2000..=4 * MIN + 2000).contains(&age), "{age}");
 }
 
+/// The last values a Pi's status may have (D.7, `vehicle.state`), every one, `age_ms` old.
+fn every_value(age_ms: u64) -> Value {
+    let mut all = serde_json::Map::new();
+    let mut put = |k: &str, v: Value| drop(all.insert(k.into(), json!({ "v": v, "age_ms": age_ms })));
+    for k in [
+        "hvac_on",
+        "defrost_on",
+        "wheel_heat",
+        "bioweapon",
+        "windows_open",
+        "sentry_on",
+        "valet_on",
+        "limit_on",
+        "guest_on",
+        "keep_acc",
+        "low_power",
+        "p2d_on",
+        "drive_enabled",
+        "cable_latched",
+        "charging",
+        "precond_on",
+        "locked",
+        "frunk_open",
+        "trunk_open",
+        "charge_port_open",
+        "tonneau_open",
+    ] {
+        put(k, json!(false));
+    }
+    for k in ["set_dc", "limit_pct", "amps", "limit_mph", "volume", "sunroof_pct", "doors_open"] {
+        put(k, json!(100));
+    }
+    for (k, v) in [("keeper", "camp"), ("cop", "fan_only"), ("cop_level", "medium"), ("update_state", "downloading")] {
+        put(k, json!(v));
+    }
+    Value::Object(all)
+}
+
+#[tokio::test]
+async fn a_status_says_the_cars_last_values() {
+    let (k, mut admin, link) = Kit::ready().await;
+    // (numbers of this connection after those of the statuses so far)
+    let mut n = 100;
+    let mut says = |vehicle: Value| {
+        n += 1;
+        let mut v = k.world().status(&link.conn, n);
+        for (key, x) in vehicle.as_object().unwrap() {
+            v["vehicle"][key] = x.clone();
+        }
+        link.say(Kind::Status, &v);
+    };
+    k.s.advance(1000);
+    says(json!({ "bcs": null, "state": {
+        "hvac_on": { "v": true, "age_ms": 20_000 },
+        "set_dc": { "v": 215, "age_ms": 20_000 },
+        "update_state": { "v": "available", "age_ms": 0 },
+        // (newer than what the last status said of it, and older)
+        "frunk_open": { "v": true, "age_ms": 0 },
+        "trunk_open": { "v": true, "age_ms": 600_000 },
+        // of the wrong type, unknown, or with no age
+        "sentry_on": { "v": 1, "age_ms": 0 },
+        "valet_on": { "v": null, "age_ms": 0 },
+        "limit_pct": { "v": -80, "age_ms": 0 },
+        "keeper": { "v": "party", "age_ms": 0 },
+        "charging": { "v": true },
+        "precond_on": { "v": true, "age_ms": -1 },
+        "amps": 16,
+        "a_later_key": { "v": true, "age_ms": 0 },
+        "asleep": { "v": true, "age_ms": 0 },
+    } }));
+    k.heard(&mut admin).await;
+    let v = ok(admin.get(&k.url("/control")).await)["car_state"].clone();
+    let said = |key: &str| (v[key]["value"].clone(), v[key]["source"].clone(), v[key]["age_ms"].clone());
+    assert_eq!(said("hvac_on"), (json!(true), json!("pi"), json!(20_000)), "{v}");
+    assert_eq!(said("set_dc"), (json!(215), json!("pi"), json!(20_000)), "{v}");
+    assert_eq!(said("update_state"), (json!("available"), json!("pi"), json!(0)), "{v}");
+    assert_eq!(said("frunk_open").0, json!(true), "{v}");
+    assert_eq!(said("trunk_open").0, json!(false), "the newer one counts: {v}");
+    assert_eq!(said("asleep").0, json!(false), "{v}");
+    // (what the status before said of the locks stays, though this one says nothing of them)
+    assert_eq!(said("locked"), (json!(true), json!("pi"), json!(1500)), "{v}");
+    for key in ["sentry_on", "valet_on", "limit_pct", "keeper", "charging", "precond_on", "amps", "a_later_key"] {
+        assert_eq!(v[key], Value::Null, "{key}: {v}");
+    }
+
+    // a command that ended later counts, and the status that still has the value of before does not
+    let id = k.sent(&mut admin, "climate-off", json!({})).await;
+    k.until(&mut admin, &id, "done").await;
+    k.s.advance(1000);
+    says(json!({ "state": { "hvac_on": { "v": true, "age_ms": 21_000 } } }));
+    k.heard(&mut admin).await;
+    let v = ok(admin.get(&k.url("/control")).await)["car_state"].clone();
+    assert_eq!((&v["hvac_on"]["value"], &v["set_dc"]["age_ms"]), (&json!(false), &json!(21_000)), "{v}");
+
+    // a block that is no object, and one with everything, which fits in a status
+    k.s.advance(1000);
+    says(json!({ "state": [1] }));
+    k.heard(&mut admin).await;
+    k.s.advance(1000);
+    let all = every_value(599_999);
+    let sealed = {
+        let w = k.world();
+        let mut v = w.status(&link.conn, 1000);
+        v["vehicle"]["state"] = all.clone();
+        w.seal(Kind::Status, &v).len()
+    };
+    assert!(sealed <= Kind::Status.cap(), "{sealed} bytes");
+    says(json!({ "state": every_value(0) }));
+    k.heard(&mut admin).await;
+    let v = ok(admin.get(&k.url("/control")).await)["car_state"].clone();
+    for (key, x) in all.as_object().unwrap() {
+        assert_eq!(v[key]["value"], x["v"], "{key}: {v}");
+    }
+}
+
 #[tokio::test]
 async fn a_command_from_the_button_to_the_car_and_back() {
     let (k, mut admin, _link) = Kit::ready().await;

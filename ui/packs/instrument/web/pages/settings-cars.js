@@ -103,9 +103,10 @@ async function showSecret(ctx, t, titleText, after) {
         } }, icon('check', 'ico--sm'), 'Copy'), said) : h('p', { class: 'faint' }, 'Not known to this server: an admin sees it under Settings: Server and access.'),
       h('p', { class: 'form-hint' }, explain));
   };
-  const network = await readNetwork(ctx);
-  const address = addressPart({ network, kind: 'upload', who: 'the CAN Bridge',
-    draw: (at) => (at ? row('Server address', rhUrl('https', at, '/api/can/logs'), 'Where the app sends its logs: this server\'s upload port, over HTTPS.') : h('p', { class: 'faint' }, 'Choose or enter the address first.')) });
+  // (the token is shown at once: the address follows when the server has said how this page reached it)
+  const address = h('div', null, h('p', { class: 'faint' }, 'Looking up the server address…'));
+  readNetwork(ctx).then((network) => replace(address, addressPart({ network, kind: 'upload', inside: Number(/:(\d+)\//.exec(app.address || '')?.[1]) || null, who: 'the CAN Bridge',
+    draw: (at) => (at ? row('Server address', rhUrl('https', at, '/api/can/logs'), 'Where the app sends its logs: this server\'s upload port, over HTTPS.') : h('p', { class: 'faint' }, 'Choose or enter the address first.')) })));
   await openDialog({
     title: titleText, wide: true,
     body: [

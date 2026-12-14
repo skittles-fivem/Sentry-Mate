@@ -178,12 +178,14 @@ test('the same code is said the same on both pages', async () => {
 });
 
 test('the menu lists control for the cars that were set up for it', async () => {
-  const cars = { c1: { sched: 'edit', paired: true }, c2: { sched: 'none', paired: false }, c3: { sched: 'view', paired: false } };
+  const cars = { c1: { sched: 'edit', paired: true }, c2: { sched: 'none', paired: false }, c3: { sched: 'view', paired: false },
+    c4: { role: 'admin', sched: 'none', paired: true }, c5: { role: 'driver', sched: 'none', paired: true }, c6: { role: 'admin', sched: 'none', paired: false } };
   const kept = { getItem: () => JSON.stringify(cars), setItem() {}, removeItem() {} }, before = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   Object.defineProperty(globalThis, 'localStorage', { value: kept, configurable: true, writable: true });
   try {
     const { inMenu } = await import(path.join(REPO, 'ui', 'packs', 'instrument', 'web', 'core', 'control-access.js'));
-    const sees = (needs) => ['c1', 'c2', 'c3'].map((c) => inMenu({ needs }, c));
-    assert.deepEqual([sees('control'), sees('schedules')], [[true, false, false], [true, false, false]]);
+    const sees = (needs) => Object.keys(cars).filter((c) => inMenu({ needs }, c));
+    // (an admin finds the schedules of a paired car while their group is off too)
+    assert.deepEqual([sees('control'), sees('schedules')], [['c1', 'c4', 'c5'], ['c1', 'c4']]);
   } finally { if (before) Object.defineProperty(globalThis, 'localStorage', before); else delete globalThis.localStorage; }
 });

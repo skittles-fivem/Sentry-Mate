@@ -93,6 +93,11 @@ ON_CAN = {"lock", "remote-start", "frunk-open", "trunk-open", "trunk-close", "tr
           "battery-precondition", "seat-heater", "climate-keeper", "sentry-on", "sentry-off", "honk", "flash", "homelink",
           "keep-accessory", "speed-limit-set", "speed-limit-activate", "speed-limit-deactivate", "valet-mode",
           "pin-to-drive", "pin-to-drive-reset"}
+# what the newest stored logs of car c1 said last (minutes ago, value), and what its configuration says it has
+LOGGED = {"frunk_open": (26, False), "trunk_open": (26, False), "charge_port_open": (41, False), "cable_latched": (41, False),
+          "charging": (41, False), "limit_pct": (190, 80), "amps": (190, 32), "hvac_on": (26, False), "set_dc": (26, 205),
+          "defrost_on": (26, False), "precond_on": (26, False), "keeper": (26, "off"), "sentry_on": (26, True),
+          "valet_on": (190, False), "p2d_on": (190, False), "keep_acc": (190, False), "limit_mph": (190, 85)}
 SECRET = {"pin": "••••", "pub": "(a key)"}
 
 
@@ -471,6 +476,17 @@ def control(req):
     }
 
 
+def last_known(req):
+    """What the car's newest stored logs said last, whatever its Sentry USB says now. Only car c1's are made up, and as on
+    the real server a car that is not paired has none."""
+    car = req.params["car"]
+    _seen(req, car)
+    own = car == "c1" and bool(getattr(req.store, "car_pairings", {}).get(car, {}).get("paired"))
+    return {"state": {k: {"value": v, "source": "smo", "at_ms": req.now - ago * 60_000}
+                      for k, (ago, v) in (LOGGED if own else {}).items()},
+            "fitted": {"homelink": True if own else None, "rear_seat_heat": True if own else None}}
+
+
 def _mine(req, car):
     """The commands of the car the account may see: an admin every one, a driver its own, a viewer none."""
     if rules._role(req, rules._settings(req.store), req.account, car) == "viewer":
@@ -836,6 +852,7 @@ def start(app):
 
 def register(router):
     router.add(BASE + "/control", GET=control)
+    router.add(BASE + "/control/last-known", GET=last_known)
     router.add(BASE + "/control/pi-log", GET=pi_log)
     router.add(BASE + "/control/acknowledge", POST=acknowledge, admin=("POST",))
     router.add(BASE + "/commands", GET=history, POST=send)

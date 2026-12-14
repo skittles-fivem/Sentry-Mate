@@ -13,6 +13,7 @@
 use super::store::{Before, Confirm, Row};
 use crate::AppState;
 use engine::Engine;
+use engine::query::signals::LastValues;
 use model::CarId;
 use serde_json::{Map, Value, json};
 
@@ -61,6 +62,12 @@ pub const SIGNALS: &[&str] = &[
     "UIvaletMode284",
     "UI_PINToDriveEnabled",
 ];
+
+/// The signals of the car's build that say what it is fitted with ([`last_known`]).
+const FITTED: [&str; 2] = ["GTW_homelinkType", "GTW_rearSeatHeaters"];
+/// A `UI_speedLimit` outside this is no limit the car can be set to, but "none" (kph; about 50 to 120 mph).
+const LIMIT_KPH: std::ops::RangeInclusive<f64> = 80.0..=195.0;
+const KPH_PER_MPH: f64 = 1.609_344;
 
 /// What a signal must be.
 #[derive(Debug, Clone, PartialEq)]
@@ -200,7 +207,7 @@ pub fn shown(verb: &str, args: &Map<String, Value>, right_hand: Option<bool>, wa
         // (not the driver's own button, a crash, an alarm or Autopilot)
         "flash" => one("VCFRONT_hazardLightRequest", Want::Of(&[2, 3, 4, 8])),
         "keep-accessory" => one("UI_accessoryPowerRequest", bit(on(args)?)),
-        "speed-limit-set" => one("UI_speedLimit", Want::Near(num(args, "mph")? * 1.609_344, 1.0)),
+        "speed-limit-set" => one("UI_speedLimit", Want::Near(num(args, "mph")? * KPH_PER_MPH, 1.0)),
         "valet-mode" => one("UIvaletMode284", bit(on(args)?)),
         "pin-to-drive" => one("UI_PINToDriveEnabled", bit(on(args)?)),
         _ => None,
@@ -455,16 +462,25 @@ pub fn can_state(app: &AppState, car: CarId) -> Vec<(&'static str, Value, u64)> 
         let age = e.live_can_watched(car, "CP_acChargeCurrentLimit").map_or(0, |w| w.age_ms);
         out.push(("amps_max", json!(a), age));
     }
+    let of = |signal: &str| e.live_can_watched(car, signal).map(|w| (w.value, w.age_ms));
+    out.extend(state_of(right_hand(&e, car) == Some(true), of));
+    out
+}
+
+/// What the car's signals say of its state: `of` gives a signal's last value, and its age or time, which each state key
+/// (D.6) made of it keeps. `right_hand`: the driver sits on the right. A value that says nothing is left out.
+fn state_of<T>(right_hand: bool, of: impl Fn(&str) -> Option<(f64, T)>) -> Vec<(&'static str, Value, T)> {
+    let mut out: Vec<(&'static str, Value, T)> = Vec::new();
     let on = |v: i64, yes: &[i64], no: &[i64]| match (yes.contains(&v), no.contains(&v)) {
         (true, _) => Some(json!(true)),
         (_, true) => Some(json!(false)),
         _ => None,
     };
-    let mut read = |key: &'static str, signal: &str, of: &dyn Fn(f64, i64) -> Option<Value>| {
-        if let Some(w) = e.live_can_watched(car, signal)
-            && let Some(v) = of(w.value, w.value as i64)
+    let mut read = |key: &'static str, signal: &str, is: &dyn Fn(f64, i64) -> Option<Value>| {
+        if let Some((value, at)) = of(signal)
+            && let Some(v) = is(value, value as i64)
         {
-            out.push((key, v, w.age_ms));
+            out.push((key, v, at));
         }
     };
     read("frunk_open", "VCFRONT_frunkLatchStatus", &|_, v| on(v, &[1, 5], &[2]));
@@ -476,8 +492,7 @@ pub fn can_state(app: &AppState, car: CarId) -> Vec<(&'static str, Value, u64)> 
     read("amps", "UI_acChargeCurrentLimit", &|f, _| Some(json!(f.round() as i64)));
     read("hvac_on", "UI_hvacReqUserPowerState", &|_, v| on(v, &[1, 2], &[0, 3, 4]));
     // (the driver's)
-    let side =
-        if right_hand(&e, car) == Some(true) { "UI_hvacReqTempSetpointRight" } else { "UI_hvacReqTempSetpointLeft" };
+    let side = if right_hand { "UI_hvacReqTempSetpointRight" } else { "UI_hvacReqTempSetpointLeft" };
     read("set_dc", side, &|f, _| Some(json!((f * 10.0).round() as i64)));
     read("defrost_on", "UI_hvacReqManualDefogState", &|_, v| on(v, &[2], &[0, 1]));
     read("precond_on", "UI_batteryPreconditioningRequest", &|_, v| on(v, &[1], &[0]));
@@ -487,7 +502,60 @@ pub fn can_state(app: &AppState, car: CarId) -> Vec<(&'static str, Value, u64)> 
     });
     read("sentry_on", "UIsentryMode284", &|_, v| on(v, &[1], &[0]));
     read("valet_on", "UIvaletMode284", &|_, v| on(v, &[1], &[0]));
+    read("p2d_on", "UI_PINToDriveEnabled", &|_, v| on(v, &[1], &[0]));
+    read("keep_acc", "UI_accessoryPowerRequest", &|_, v| on(v, &[1], &[0]));
+    read("limit_mph", "UI_speedLimit", &|f, _| LIMIT_KPH.contains(&f).then(|| json!((f / KPH_PER_MPH).round() as i64)));
     out
+}
+
+/// What the car's newest stored logs last said ([`logged_view`]), by signal.
+pub fn logged(e: &Engine, car: CarId) -> engine::query::QResult<LastValues> {
+    let names: Vec<&'static str> = SIGNALS.iter().chain(&FITTED).copied().collect();
+    engine::query::signals::last_values(e, car, &names)
+}
+
+/// The answer of `GET /cars/{car}/control/last-known` made of the car's logs: its state, and what it is fitted with.
+pub fn logged_view(e: &Engine, car: CarId, last: &LastValues) -> Value {
+    if last.newest.is_none() {
+        return last_known(false, last);
+    }
+    last_known(right_hand(e, car) == Some(true), last)
+}
+
+fn last_known(right_hand: bool, last: &LastValues) -> Value {
+    // (127 A is the signal's word for "not known")
+    let known = |signal: &str, v: f64| signal != "UI_acChargeCurrentLimit" || v < 127.0;
+    let of = |signal: &str| last.values.get(signal).copied().filter(|(v, _)| known(signal, *v));
+    let state: Map<String, Value> = state_of(right_hand, of)
+        .into_iter()
+        .map(|(k, v, at_ms)| (k.to_string(), json!({ "value": v, "source": "smo", "at_ms": at_ms })))
+        .collect();
+    let has = |signal: &str| {
+        of(signal).and_then(|(v, _)| match v as i64 {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        })
+    };
+    json!({ "state": state, "fitted": { "homelink": has(FITTED[0]), "rear_seat_heat": has(FITTED[1]) } })
+}
+
+/// Whether `v` is a value the Pi may say of the state key `k` in its status (D.7, `vehicle.state`).
+pub fn status_value_ok(k: &str, v: &Value) -> bool {
+    let word = |of: &[&str]| v.as_str().is_some_and(|s| of.contains(&s));
+    match k {
+        "hvac_on" | "defrost_on" | "wheel_heat" | "bioweapon" | "windows_open" | "sentry_on" | "valet_on"
+        | "limit_on" | "guest_on" | "keep_acc" | "low_power" | "p2d_on" | "drive_enabled" | "cable_latched"
+        | "charging" | "precond_on" | "locked" | "frunk_open" | "trunk_open" | "charge_port_open" | "tonneau_open" => {
+            v.is_boolean()
+        }
+        "set_dc" | "limit_pct" | "amps" | "limit_mph" | "volume" | "sunroof_pct" | "doors_open" => v.is_u64(),
+        "keeper" => word(&["off", "keep", "dog", "camp"]),
+        "cop" => word(&["off", "on", "fan_only"]),
+        "cop_level" => word(&["low", "medium", "high"]),
+        "update_state" => word(&["none", "available", "scheduled", "wifi_wait", "downloading", "installing"]),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -544,6 +612,94 @@ mod tests {
         let dbc = dbc::Profile::Tesla3Y.dbc();
         for s in SIGNALS {
             assert!(dbc.messages.values().any(|m| m.signals.iter().any(|x| x.name == *s)), "{s}");
+        }
+    }
+
+    fn state(right_hand: bool, frames: &[(&str, f64)]) -> Map<String, Value> {
+        let of = |s: &str| frames.iter().find(|f| f.0 == s).map(|f| (f.1, 5u64));
+        state_of(right_hand, of).into_iter().map(|(k, v, _)| (k.to_string(), v)).collect()
+    }
+
+    #[test]
+    fn the_state_the_signals_show() {
+        assert!(state(false, &[]).is_empty());
+        for (signal, v, key, is) in [
+            ("VCFRONT_frunkLatchStatus", 2.0, "frunk_open", json!(false)),
+            ("VCRIGHT_trunkLatchStatus", 5.0, "trunk_open", json!(true)),
+            ("CP_latchState", 2.0, "cable_latched", json!(true)),
+            ("BMS_uiChargeStatus", 3.0, "charging", json!(true)),
+            ("UI_chargeTerminationPct", 80.0, "limit_pct", json!(80)),
+            ("UI_hvacReqUserPowerState", 4.0, "hvac_on", json!(false)),
+            ("UI_hvacReqKeepClimateOn", 3.0, "keeper", json!("camp")),
+            ("UI_PINToDriveEnabled", 1.0, "p2d_on", json!(true)),
+            ("UI_accessoryPowerRequest", 0.0, "keep_acc", json!(false)),
+            ("UI_speedLimit", 80.0, "limit_mph", json!(50)),
+            ("UI_speedLimit", 121.0, "limit_mph", json!(75)),
+            ("UI_speedLimit", 195.0, "limit_mph", json!(121)),
+        ] {
+            assert_eq!(Value::Object(state(false, &[(signal, v)])), json!({ key: is }), "{signal} {v}");
+        }
+        // a value that says nothing is left out: a latch on its way, no limit (the lowest value, and SNA)
+        for (signal, v) in [
+            ("VCFRONT_frunkLatchStatus", 0.0),
+            ("UI_hvacReqKeepClimateOn", 7.0),
+            ("UI_speedLimit", 50.0),
+            ("UI_speedLimit", 79.0),
+            ("UI_speedLimit", 196.0),
+            ("UI_speedLimit", 305.0),
+        ] {
+            assert!(state(false, &[(signal, v)]).is_empty(), "{signal} {v}");
+        }
+        // the driver's side
+        let temps = [("UI_hvacReqTempSetpointLeft", 20.5), ("UI_hvacReqTempSetpointRight", 23.0)];
+        assert_eq!((&state(false, &temps)["set_dc"], &state(true, &temps)["set_dc"]), (&json!(205), &json!(230)));
+    }
+
+    #[test]
+    fn what_the_logs_last_said() {
+        let none = last_known(false, &LastValues::default());
+        assert_eq!(none, json!({ "state": {}, "fitted": { "homelink": null, "rear_seat_heat": null } }));
+        let values = [("UIsentryMode284", (1.0, 7)), ("GTW_homelinkType", (0.0, 3)), ("GTW_rearSeatHeaters", (1.0, 3))];
+        let v = last_known(false, &LastValues { newest: Some("x".into()), values: values.into_iter().collect() });
+        assert_eq!(v["state"], json!({ "sentry_on": { "value": true, "source": "smo", "at_ms": 7 } }));
+        assert_eq!(v["fitted"], json!({ "homelink": false, "rear_seat_heat": true }));
+        for (amps, is) in [(16.0, json!(16)), (127.0, Value::Null)] {
+            let values = [("UI_acChargeCurrentLimit", (amps, 7))].into_iter().collect();
+            let v = last_known(false, &LastValues { newest: Some("x".into()), values });
+            assert_eq!(v["state"]["amps"]["value"], is, "{v}");
+        }
+        let dbc = dbc::Profile::Tesla3Y.dbc();
+        for s in FITTED {
+            assert!(dbc.messages.values().any(|m| m.signals.iter().any(|x| x.name == s)), "{s}");
+        }
+    }
+
+    #[test]
+    fn the_values_a_status_may_have() {
+        for (k, v) in [
+            ("hvac_on", json!(true)),
+            ("set_dc", json!(215)),
+            ("sunroof_pct", json!(0)),
+            ("keeper", json!("dog")),
+            ("cop", json!("fan_only")),
+            ("cop_level", json!("medium")),
+            ("update_state", json!("wifi_wait")),
+        ] {
+            assert!(status_value_ok(k, &v), "{k} {v}");
+        }
+        for (k, v) in [
+            ("hvac_on", json!(1)),
+            ("hvac_on", json!(null)),
+            ("set_dc", json!(-5)),
+            ("set_dc", json!("215")),
+            ("limit_pct", json!(true)),
+            ("keeper", json!("party")),
+            ("cop", json!(true)),
+            ("gear", json!("P")),
+            ("asleep", json!(false)),
+            ("a_later_key", json!(true)),
+        ] {
+            assert!(!status_value_ok(k, &v), "{k} {v}");
         }
     }
 

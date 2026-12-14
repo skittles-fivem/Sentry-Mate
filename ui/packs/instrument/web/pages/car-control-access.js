@@ -12,7 +12,7 @@
 import { h, replace } from '../shared/dom.js';
 import { buildUrl } from '../shared/state.js';
 import { CC_SETTINGS, CC_RISK, CC_RISK_THEIRS, CC_BASICS, ccAccountPath, ccGroup, ccVerb, ccGrant, ccGrantBody, ccSameGrant, ccGrantAdds, ccGrantWords, ccSlotProblem, ccErrorText } from '../shared/carcontrol.js';
-import { noAnswer } from '../shared/carcommands.js';
+import { equipmentOf, noAnswer } from '../shared/carcommands.js';
 import { icon } from '../core/icons.js';
 import { pill, note } from '../core/page.js';
 import { field } from '../core/form.js';
@@ -67,10 +67,11 @@ const slotField = (name, value, hint) => field({ label: name === 'admin_cc' ? 'Y
   attrs: { placeholder: 'cc-1a2b3c4d', autocomplete: 'off', spellcheck: 'false', maxlength: '11' } });
 
 /** One car's part of a watch-only account's dialog. */
-function grantForm({ row, name, groups, twoStep }) {
+function grantForm({ row, name, groups, twoStep, has }) {
   const first = ccGrant(row.grant);
   const g = ccGrant(row.grant);
-  const given = groups.filter((x) => !x.admin_only && x.group !== 'schedules');
+  // (a command the car has no parts for is not listed; what was set for it stays)
+  const given = groups.filter((x) => !x.admin_only && x.group !== 'schedules').map((x) => ({ ...x, verbs: x.verbs.filter((v) => has(v.verb)) }));
   const said = h('span', { class: 'faint cc-said' });
   const more = h('div', { class: 'cc-grant' });
   const err = h('p', { class: 'form-error', role: 'alert', hidden: true });
@@ -159,9 +160,10 @@ function slotForm({ row, name }) {
  * car whose part is open first (else the first one).
  */
 export async function accessDialog(ctx, { account, carName, car = null }) {
-  let a, groups;
+  let a, groups, cars;
   try {
-    [a, groups] = await Promise.all([ctx.api.get(ccAccountPath(account.id), null, { maxAgeMs: 0 }), ctx.api.get(CC_SETTINGS, null, { maxAgeMs: 0 }).then((s) => s.groups)]);
+    [a, groups, cars] = await Promise.all([ctx.api.get(ccAccountPath(account.id), null, { maxAgeMs: 0 }), ctx.api.get(CC_SETTINGS, null, { maxAgeMs: 0 }).then((s) => s.groups),
+      ctx.api.list('cars', { sort: 'custom', limit: 500 }).all({ max: 5000 }).catch(() => [])]);
   } catch (e) { flash(`Could not read what ${account.name} may do: ${ccWords(e)}`, { kind: 'error' }); return false; }
   if (!ctx.alive()) return false;
   const title = `Car control: ${a.name}`;
@@ -176,7 +178,7 @@ export async function accessDialog(ctx, { account, carName, car = null }) {
       note('To choose what they may do, make the account watch-only first (Edit, in the list of accounts).')) });
     return false;
   }
-  const forms = a.cars.map((row) => (a.admin ? slotForm({ row, name: carName(row.car) }) : grantForm({ row, name: carName(row.car), groups, twoStep: a.two_step })));
+  const forms = a.cars.map((row) => (a.admin ? slotForm({ row, name: carName(row.car) }) : grantForm({ row, name: carName(row.car), groups, twoStep: a.two_step, has: equipmentOf(cars.find((c) => c.id === row.car)).has })));
   const one = forms.length === 1;
   const open = car && forms.some((f) => f.car === car) ? car : forms[0].car;
   const message = h('p', { class: 'form-message', role: 'alert', hidden: true });

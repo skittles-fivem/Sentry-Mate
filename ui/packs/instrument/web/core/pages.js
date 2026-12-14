@@ -14,7 +14,7 @@
 //   movesPeriod  true: the page moves a period that ends now on by itself while it is open (the Overview)
 //   period    the default period preset when the URL and the tab have none; null: the page has no period
 //   needs     'control' or 'schedules': in the menu only while the account has a control role on the selected car, or may
-//             see its schedules (core/control-access.js)
+//             see its schedules; an admin finds both for every car set up for control (core/control-access.js)
 //   admin     true: for admins only, so it is not in anyone else's menu (its module says so to who opens its address)
 //   parent    the list a detail page belongs to (breadcrumb)
 //   sections  what the page will hold (shown on pages not built yet)
@@ -43,6 +43,11 @@ export const PAGES = Object.freeze([
     purpose: 'Send a command to the car through the Sentry USB in it, and see what became of it.',
     words: 'control command lock unlock sentry climate heat seat charge port trunk frunk windows horn honk flash wake remote',
     sections: ['Link to the car', 'Commands', 'Recent commands', 'On the Sentry USB', 'How this is protected'] },
+  { id: 'schedules', title: 'Schedules', group: 'cars', icon: 'calendar', car: 'required', period: null, needs: 'schedules',
+    desc: 'Charging, preconditioning and battery heat by the clock.',
+    purpose: 'When the car charges, warms up and heats its battery by itself. Changes go through the Sentry USB in the car.',
+    words: 'schedule charge charging precondition departure battery heat warm warm-up winter timer plan alarm',
+    sections: ['Battery warm-up', 'Charging', 'Preconditioning', 'Battery heat', 'Scheduled charging and departure', 'Recent changes'] },
   { id: 'timeline', title: 'Timeline', group: 'cars', icon: 'timeline', car: 'required', period: '7d',
     desc: 'Drives, charges, parked time and gaps in one list.',
     purpose: 'Everything the car did, as one list and one strip: drives, charges, parked spells, gaps and updates.',
@@ -54,11 +59,6 @@ export const PAGES = Object.freeze([
     purpose: 'Put any signals of the car on one timeline: numbers as lines, named states as coloured bands. Drag to move, scroll or pinch to zoom.',
     words: 'signals can chart plot graph decoded bms state raw values zoom pan scroll compare',
     sections: ['Signal picker', 'Timeline', 'Buttons and presets', 'Cursor readout'] },
-  { id: 'schedules', title: 'Schedules', group: 'cars', icon: 'calendar', car: 'required', period: null, needs: 'schedules',
-    desc: 'Charging, preconditioning and battery heat by the clock.',
-    purpose: 'When the car charges, warms up and heats its battery by itself. Changes go through the Sentry USB in the car.',
-    words: 'schedule charge charging precondition departure battery heat warm warm-up winter timer plan alarm',
-    sections: ['Battery warm-up', 'Charging', 'Preconditioning', 'Battery heat', 'Scheduled charging and departure', 'Recent changes'] },
   { id: 'drives', title: 'Drives', group: 'driving', icon: 'route', car: 'required', period: '30d',
     desc: 'Find and compare drives; driving patterns.',
     purpose: 'Find and compare drives, and see driving patterns.',

@@ -4,8 +4,8 @@
 //
 //   1. "Pair Sentry USB" asks for the car's VIN (the first time; only its hash is kept) and the password, and gives what
 //      the Sentry USB needs, each value with Copy: the broker's address, the pin, the user name and the password (shown
-//      this once), the car and Sentry Mate's key. The certificate may name no address the Sentry USB can reach: then
-//      the page asks for a host name and makes the address with it.
+//      this once), the car and Sentry Mate's key. The address is the one this page was opened at when that is proven to
+//      reach the server itself, else it is asked for (core/address.js).
 //   2. The Sentry USB shows the fingerprint of Sentry Mate's key: it must be the one here.
 //   3. "Enter its key" takes the Sentry USB's key, shows its fingerprint to compare, and pins it (with the user name of
 //      the pairing on this page and the fingerprint that was compared).
@@ -40,8 +40,8 @@ const btn = (label, run, { kind = '', ic = null } = {}) => h('button', { class: 
 
 /**
  * pairingPart(ctx, { car, name, keep, network(), piOn(), onChange() }) -> { el, load(), refresh(), repaint() }. keep: this car's things of
- * this visit ({ password, user, open }), kept by the page while another car is shown and never stored. webPort():
- * the server's web port, for a typed host name. piOn(): whether the Sentry USB's own switch for commands is on (null: it
+ * this visit ({ password, user, open }), kept by the page while another car is shown and never stored. network():
+ * what GET /network says, or null. piOn(): whether the Sentry USB's own switch for commands is on (null: it
  * has not said). onChange(): the pairing is another one now. repaint(): piOn() gives something else now.
  */
 export function pairingPart(ctx, { car, name, keep, network, piOn, onChange }) {
@@ -204,6 +204,14 @@ export function pairingPart(ctx, { car, name, keep, network, piOn, onChange }) {
   }
 
   function paint() {
+    const typing = brokerPart?.contains(document.activeElement) ? document.activeElement : null;
+    const caret = typing?.selectionStart ?? null;
+    draw();
+    if (!typing?.isConnected) return;
+    typing.focus({ preventScroll: true });
+    if (caret != null) typing.setSelectionRange(caret, caret);
+  }
+  function draw() {
     const paired = !!p.pi, repair = p.state === 'needs_repair', noLogin = paired && !repair && !p.login;
     const alerts = [];
     if (!p.broker.enabled && (paired || p.started)) alerts.push(alertBox('warn', h('p', null, 'The built-in MQTT broker is off: the Sentry USB can’t connect until it is on.'), brokerLink()));

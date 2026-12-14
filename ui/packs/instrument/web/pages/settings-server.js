@@ -22,7 +22,8 @@ import { compactionProgress, laterCompaction } from '../shared/compaction.js';
 import * as state from '../shared/state.js';
 import { shownZone, getAccountZone } from '../shared/time.js';
 import { format } from '../shared/units.js';
-import { rhGuess, rhLoopback } from '../shared/reach.js';
+import { rhUrl } from '../shared/reach.js';
+import { addressPart } from '../core/address.js';
 import { icon } from '../core/icons.js';
 import { tip } from '../core/tip.js';
 import { soldParts, soldToggle } from '../core/carswitch.js';
@@ -149,19 +150,6 @@ export async function mount(ctx) {
   const here = { https: loc.protocol === 'https:', host: loc.hostname.toLowerCase(), port: Number(loc.port || (loc.protocol === 'https:' ? 443 : 80)) };
   const webIn = S.network?.inbound?.find((x) => x.purpose === 'web') || null;
   const isLocal = here.host === 'localhost' || here.host === '127.0.0.1' || here.host === '::1' || here.host === '[::1]';
-  // a name or address reachable from the internet (not a home network's: .local, .lan, a private or test address)
-  const isPublicName = (raw) => {
-    const n = String(raw).toLowerCase().replace(/^\[|\]$/g, '');
-    if (rhLoopback(n)) return false;
-    const v4 = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(n);
-    if (v4) {
-      const [a, b, c] = v4.slice(1).map(Number);
-      return !(a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
-        || (a === 100 && b >= 64 && b <= 127) || (a === 192 && b === 0 && c === 2) || (a === 198 && b === 51 && c === 100) || (a === 203 && b === 0 && c === 113));
-    }
-    if (n.includes(':')) return !/^(fc|fd|fe8|fe9|fea|feb|::)/.test(n);
-    return n.includes('.') && !/\.(local|lan|home|internal|localdomain|home\.arpa|intranet|corp|test|invalid)$/.test(n);
-  };
 
   const hostingBox = h('div');
   // the names in the certificate the server runs with now (admins, from /network); saved host names
@@ -321,25 +309,13 @@ export async function mount(ctx) {
   paintKey();
   // the certificate in use: its SHA-256, its names and the CAN Bridge's upload address, each to copy, and a
   // new one made here (no shell, no restart)
-  // where a CAN Bridge can send its logs, best first: the host name this page is reached at when it was opened straight
-  // at the server (shared/reach.js; never a loopback name), the certificate's public names, then the server's own address (made from the
-  // certificate's first name, which can be an old one: a server moved since still has it). Always the server's
-  // upload port. The CAN Bridge pins the certificate's SHA-256, so none of these has to be a name in the certificate.
-  const uploadPort = () => S.network?.inbound?.find((x) => x.purpose === 'upload')?.port
-    || Number(/:(\d+)\//.exec(S.network?.upload_address || '')?.[1]) || null;
-  const uploadAddresses = () => {
-    const port = uploadPort();
-    const out = [];
-    const add = (address, why) => { if (address && !out.some((x) => x.address === address)) out.push({ address, why }); };
-    const at = (host) => `https://${host.includes(':') && !host.startsWith('[') ? `[${host}]` : host}:${port}/api/can/logs`;
-    const guess = rhGuess({ location: loc, network: S.network, kind: 'upload' });
-    if (port && guess.sure) add(at(here.host), 'this address');
-    if (port) for (const n of certNames || []) if (isPublicName(n)) add(at(n), 'public name');
-    add(S.network?.upload_address, 'from the certificate');
-    // (opened through a proxy or a VPN: what reaches this page need not reach the upload port)
-    if (port && !guess.sure && !rhLoopback(here.host)) add(at(here.host), guess.how === 'vpn' ? 'VPN address' : guess.how === 'proxy' ? 'proxy’s address: may not work' : 'this address: not checked');
-    return out;
-  };
+  // where a CAN Bridge sends its logs (core/address.js). The CAN Bridge pins the certificate's SHA-256, so it need not be
+  // a name in the certificate.
+  const uploadTo = () => addressPart({ network: S.network, kind: 'upload', who: 'the CAN Bridge', draw: (at) => {
+    if (!at) return h('span', { class: 'faint' }, 'Choose or enter the address first.');
+    const address = rhUrl('https', at, '/api/can/logs'), v = addressEl(address);
+    return h('span', { class: 'ss-upaddr' }, v, copyValue(address, v));
+  } });
   const certBox = h('div', { class: 'ss-cert' });
   const certSide = h('span', { class: 'ss-cert-side' });
   function paintCert() {
@@ -355,12 +331,9 @@ export async function mount(ctx) {
         h('dd', null, h('ul', { class: 'ss-cert-names' }, c.names.map((n) => h('li', null, h('code', { class: 'mono ss-value' }, n)))),
           admin ? h('button', { class: 'btn btn--ghost btn--sm ss-names-btn', type: 'button', onclick: () => changeNames() }, icon('settings', 'ico--sm'), 'Change names') : null)));
     }
-    const ups = uploadAddresses();
-    if (ups.length) {
-      const port = uploadPort();
-      const fwd = webIn && here.port !== webIn.port ? ` (as this page's port ${here.port} is forwarded to ${webIn.port})` : '';
-      rows.push(h('div', { class: 'ss-fact' }, h('dt', null, 'Upload to', tip(`The address the CAN Bridge app uploads its logs to: enter it in its upload settings. The first is the host name this page is reached at, then the certificate's public names, then the address made from the certificate's first name. Each uses the server's upload port, ${port}; if your router or compose file forwards another port to it${fwd}, use that port instead.`, 'the CAN Bridge upload address')),
-        h('dd', null, ups.map((u) => { const v = addressEl(u.address); return h('span', { class: 'ss-upaddr' }, v, ups.length > 1 ? tag(u.why) : null, copyValue(u.address, v)); }))));
+    if (S.network) {
+      rows.push(h('div', { class: 'ss-fact' }, h('dt', null, 'Upload to', tip('The address the CAN Bridge app uploads its logs to: enter it in its upload settings.', 'the CAN Bridge upload address')),
+        h('dd', null, uploadTo())));
     }
     replace(certBox,
       rows.length ? h('dl', { class: 'ss-facts' }, rows) : h('p', { class: 'note' }, 'The server did not say which certificate it runs with.'),

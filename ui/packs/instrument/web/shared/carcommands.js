@@ -14,6 +14,7 @@
 //   checkArgs()   what is typed for a command, put right and checked as the server will (a PIN, a name, a key)
 //   actionOf()    whether an account may use a button, and its tier
 //   confirmText() what the question before a command says
+//   equipmentOf() what a car surely lacks, by its model, its year and its own configuration: those commands are not shown
 //   sectionsFor(), rowOf(), argsOf()   the page's rows for what an account may use, and where a command belongs
 // The words are for someone who is not technical: the Pi is "the Sentry USB" in them.
 
@@ -305,14 +306,39 @@ export function nowValues(now) {
   // the gear only from live CAN: an older one of a log would hide the Sentry USB's own
   if (now.gear?.sources?.[0]?.kind === 'smo_live') put('gear', now.gear);
   put('sentry_on', f.sentry, bool);
-  put('hvac_on', f.climate, bool);
-  put('precond_on', f.battery_preconditioning, bool);
+  put('hvac_on', f.climate, (v) => ({ on: true, precondition: true, off: false }[v] ?? null));
+  put('keeper', f.keep_climate, (v) => ({ off: 'off', on: 'keep', dog: 'dog', camp: 'camp' }[v] ?? null));
+  put('keep_acc', f.accessory_power, bool);
+  // (the Tesla API's is the cabin's, so only a message of the car itself)
+  if (['smo', 'smo_live'].includes(f.battery_preconditioning?.sources?.[0]?.kind)) put('precond_on', f.battery_preconditioning, bool);
   put('trunk_open', f.trunk, bool);
   put('frunk_open', f.frunk, bool);
   put('charge_port_open', f.charge_port_open, bool);
+  // (an open one is left to the Sentry USB: which side is the driver's is not said here)
+  const doors = ['fl', 'fr', 'rl', 'rr'].map((k) => f.doors?.[k]);
+  if (doors.every((d) => d?.value === false && num(d.at_ms) != null)) put('doors_open', doors.reduce((x, d) => (d.at_ms < x.at_ms ? d : x)), () => 0);
   put('limit_pct', c.limit_pct, (v) => Math.round(v));
-  put('charging', c.status, (v) => (typeof v === 'string' ? v === 'charging' || v === 'starting' : null));
+  put('charging', c.status, (v) => (typeof v === 'string' ? v === 'charging' : null));
   put('set_dc', now.setpoint_left_c, (v) => Math.round(v * 10));
+  // what no CAN message carries, from the Tesla account or TeslaFi
+  const o = now.off_can || {};
+  put('locked', o.locked, bool);
+  put('windows_open', o.windows_open, bool);
+  put('sunroof_pct', o.sunroof_pct, (v) => Math.round(v));
+  put('update_state', o.update_available, (v) => (v === true ? 'waiting' : v === false ? 'none' : null));
+  if (o.update_installing?.value === true) put('update_state', o.update_installing, () => 'installing');
+  // the last gear any log said, for the line at the top alone: never for what may be sent
+  put('gear_seen', now.gear);
+  return out;
+}
+
+/**
+ * GET /cars/{car}/control/last-known, as values: what the car's newest logs said last. Never the gear, or that the car
+ * sleeps: both say what may be sent now.
+ */
+export function loggedValues(d) {
+  const out = {};
+  for (const [k, v] of Object.entries(isObj(d?.state) ? d.state : {})) if (!['gear', 'asleep', 'amps_max'].includes(k) && isObj(v) && v.value != null && num(v.at_ms) != null) out[k] = { value: v.value, source: v.source || 'smo', at_ms: v.at_ms };
   return out;
 }
 
@@ -359,7 +385,7 @@ const VALUE_WORDS = {
   limit_pct: (v) => `${v}%`, amps: (v) => `${v} A`, limit_mph: (v) => `${v} mph`, volume: (v) => (v / 10).toFixed(1), sunroof_pct: (v) => (v === 0 ? 'Closed' : `${v}% open`),
   keeper: (v) => ({ off: 'Off', keep: 'Keep', dog: 'Dog Mode', camp: 'Camp Mode' }[v] || null), cop: (v) => ({ off: 'Off', on: 'On', fan_only: 'Fan only' }[v] || null), cop_level: (v) => ({ low: 'Low', medium: 'Medium', high: 'High' }[v] || null),
   seat_level: (v) => nameOf(LEVELS, v), seat_cool: (v) => nameOf(LEVELS, v),
-  update_state: (v) => ({ none: 'None waiting', available: 'Ready to install', scheduled: 'Scheduled', wifi_wait: 'Waiting for Wi-Fi', downloading: 'Downloading', installing: 'Installing' }[v] || null),
+  update_state: (v) => ({ none: 'None waiting', waiting: 'One is waiting', available: 'Ready to install', scheduled: 'Scheduled', wifi_wait: 'Waiting for Wi-Fi', downloading: 'Downloading', installing: 'Installing' }[v] || null),
   doors_open: (v) => {
     if (v === 0) return 'All closed';
     const open = DOORS.filter((_, i) => v & [1, 2, 4, 8][i]).map(([, n]) => n.toLowerCase());
@@ -450,6 +476,7 @@ export const isFresh = (c, nowMs) => c.online && c.heard_ms != null && nowMs - c
 /* ------------------------------------------------------------------ the banners and the chips */
 
 const GEARS = { D: 'in Drive', R: 'in Reverse', N: 'in Neutral' };
+const GEAR_SEEN = { P: 'Was parked', D: 'Was in Drive', R: 'Was in Reverse', N: 'Was in Neutral' };
 
 /**
  * What stands at the top, the most important first: [{ code, tone: 'danger' | 'warm', title, text, blocks: 'all' |
@@ -508,7 +535,7 @@ export function chips(c, values, nowMs, { asleepKnown = true } = {}) {
   }
   const age = c.heard_ms != null ? ageText(nowMs - c.heard_ms) : null;
   out.push({ id: 'pi', label: 'Sentry USB', text: fresh ? `Online · ${age}` : age ? `Offline · last heard ${age} ago` : 'Offline · never heard from', tone: fresh ? 'live' : 'warm' });
-  if (fresh) out.push({ id: 'ble', label: 'Bluetooth', text: c.ble === 'connected' && c.rssi != null ? `Connected (${String(c.rssi).replace('-', '−')} dBm)` : BLE[c.ble] || 'Not known', tone: c.ble === 'connected' ? 'live' : 'warm' });
+  if (fresh) out.push({ id: 'ble', label: 'Bluetooth', text: c.ble === 'connected' && c.rssi != null ? `Connected (${String(c.rssi).replace('-', '−')} dBm)` : BLE[c.ble] || 'Not told yet', tone: c.ble === 'connected' ? 'live' : 'warm' });
   // the gear, else awake or asleep: the freshest of the two
   const g = gearNow(values, nowMs), a = asleepKnown ? values.asleep : null;
   const from = (p) => `${sourceText(p.source)}, ${ageText(nowMs - p.at_ms)} ago`;
@@ -516,7 +543,8 @@ export function chips(c, values, nowMs, { asleepKnown = true } = {}) {
   else if (a && a.at_ms != null && a.value === true && !(g && g.at_ms > a.at_ms)) out.push({ id: 'car', label: 'Car', text: `Asleep · ${from(a)}`, tone: 'plain' });
   else if (g) out.push({ id: 'car', label: 'Car', text: `Parked · ${from(g)}`, tone: 'live' });
   else if (a && a.at_ms != null) out.push({ id: 'car', label: 'Car', text: `Awake · ${from(a)}`, tone: nowMs - a.at_ms <= FRESH_MS ? 'live' : 'plain' });
-  else out.push({ id: 'car', label: 'Car', text: 'Not known', tone: 'plain' });
+  else if (GEAR_SEEN[values.gear_seen?.value]) out.push({ id: 'car', label: 'Car', text: `${GEAR_SEEN[values.gear_seen.value]} · ${from(values.gear_seen)}`, tone: 'plain' });
+  else out.push({ id: 'car', label: 'Car', text: 'Nothing heard yet', tone: 'plain' });
   const told = c.banners.some((x) => x.code === 'clock');
   if (fresh && c.clock_synced === false) out.push({ id: 'clock', label: 'Clock', text: 'Sentry USB’s clock not set', tone: 'warm' });
   else if (fresh && told && c.clock_skew_ms != null && Math.abs(c.clock_skew_ms) > SKEW_MS) out.push({ id: 'clock', label: 'Clock', text: `Sentry USB’s clock off by ${ageText(Math.abs(c.clock_skew_ms))}`, tone: 'warm' });
@@ -933,10 +961,37 @@ export function argsOf(row, value, seat = null) {
   return { [row.arg]: value };
 }
 
-/** The sections with only what the account may use: rows without a usable action go, and sections without a row. */
-export function sectionsFor(verbs) {
-  const has = (verb) => (verbs || []).some((v) => v.verb === verb);
-  return SECTIONS.map((s) => ({ ...s, rows: s.rows.map((r) => {
+/**
+ * What the car surely does not have: { has(verb), seat(id) }. car: an item of GET /cars (model, year); seen: what its own
+ * configuration says (GET /cars/{car}/control/last-known, `fitted`). Only what no car of the model and year was built
+ * with counts: whatever is not certain stays.
+ */
+export function equipmentOf(car, seen = null) {
+  const name = String(car?.model || ''), y = num(car?.year);
+  const m = /^Model ([3SXY])\b/i.exec(name)?.[1].toUpperCase() || (/^Cybertruck\b/i.test(name) ? 'C' : null);
+  const upTo = (model, year) => m === model && y != null && y <= year;
+  const none = new Set();
+  if (m === '3' || m === 'Y') for (const v of ['door-open', 'door-close', 'auto-secure']) none.add(v);   // no powered doors
+  // (the Model S lost its sunroof before the 2021 one; no other car had one that opens)
+  if ((m && m !== 'S') || (m === 'S' && y >= 2021)) none.add('sunroof');
+  if (m && m !== 'C') none.add('tonneau');
+  // (seat cooling came with the Model 3 that some countries got late in 2023, and with the Model Y of 2025)
+  if (upTo('3', 2022) || upTo('Y', 2024)) none.add('seat-cooler');
+  if (upTo('3', 2022)) none.add('bioweapon-mode');
+  if (seen?.homelink === false) none.add('homelink');
+  const third = !(m === '3' || m === 'Y' || m === 'C'), rear = seen?.rear_seat_heat !== false;
+  return { has: (verb) => !none.has(verb), seat: (id) => (id.startsWith('3') ? third : id.startsWith('r') ? rear : true) };
+}
+
+/**
+ * The sections with only what the account may use and the car has (car: equipmentOf()): rows without a usable action go, and
+ * sections without a row.
+ */
+export function sectionsFor(may, car = null) {
+  const verbs = (may || []).filter((v) => !car || car.has(v.verb));
+  const has = (verb) => verbs.some((v) => v.verb === verb);
+  return SECTIONS.map((s) => ({ ...s, rows: s.rows.map((row) => {
+    const r = car && row.kind === 'seat' && !row.arg2 ? { ...row, seats: row.seats.filter(([id]) => car.seat(id)) } : row;
     if (r.actions) { const actions = r.actions.filter((a) => actionOf(verbs, a.verb, a.args)); return actions.length ? { ...r, actions } : null; }
     if (r.arg2) { const levels = r.levels.filter(([v]) => has(v)); return levels.length ? { ...r, levels } : null; }
     if (r.kind === 'choice') { const options = r.options.filter(([v]) => actionOf(verbs, r.verb, argsOf(r, v))); return options.length ? { ...r, options } : null; }

@@ -47,7 +47,7 @@ async fn who_may_send_and_how() {
     is(&admin.request("POST", &url, Some(body.as_bytes()), &with).await, 401, "session_only");
     let token = format!("{url}?token=x");
     is(&admin.request("POST", &token, Some(body.as_bytes()), &json_key(KEY)).await, 401, "session_only");
-    for path in ["/commands", "/control", "/control/pi-log"] {
+    for path in ["/commands", "/control", "/control/pi-log", "/control/last-known"] {
         is(&admin.request("GET", &k.url(path), None, &[("authorization", "Bearer x")]).await, 401, "session_only");
         is(&nobody.get(&k.url(path)).await, 401, "not_signed_in");
     }
@@ -74,7 +74,9 @@ async fn who_may_send_and_how() {
     let mut other = k.s.admin_of(&mut admin, &[k.blue]).await;
     is(&k.send(&mut other, json!({ "verb": "climate-on" })).await, 404, "no_such_car");
     for c in [&mut watch, &mut other] {
-        for path in ["/commands", "/control", "/control/pi-log", "/commands/01JF0000000000000000000000"] {
+        for path in
+            ["/commands", "/control", "/control/pi-log", "/control/last-known", "/commands/01JF0000000000000000000000"]
+        {
             is(&c.get(&k.url(path)).await, 404, "no_such_car");
         }
     }
@@ -1315,6 +1317,104 @@ async fn a_record_that_cant_be_read_stops_no_car() {
         v["items"].as_array().unwrap().iter().any(|e| e["id"] == json!(id) && e["segment"] == 2)
     })
     .await;
+}
+
+/// The CAN key of the made-up logs.
+const CAN_KEY: &str = "cafe5eed0042";
+/// 2026-01-01T00:00:00Z.
+const LOGS_FROM: u64 = 1_767_225_600_000;
+
+/// Uploads a made-up log of one minute that starts `hour` o'clock and has these frames, one a second, and waits until
+/// the history has it. When its first frame was.
+async fn logged(k: &Kit, judge: &ingest::Judge, hour: u64, frames: &[&[(&str, f64)]]) -> u64 {
+    use sha2::Digest;
+    let start = LOGS_FROM + hour * HOUR;
+    let dbc = dbc::Profile::Tesla3Y.dbc();
+    let mut log = String::from("# canbridge v1 app=test\n");
+    for i in 0..60u64 {
+        let parked: &[(&str, f64)] = &[("DI_gear", 1.0)];
+        for (values, at) in [(parked, 0), (frames.get(i as usize).copied().unwrap_or(parked), 5)] {
+            let msg = dbc.messages.values().find(|m| m.signals.iter().any(|s| s.name == values[0].0)).unwrap();
+            assert_eq!(msg.bus, "VehicleBus");
+            let (bytes, _) = dbc::encode_message(msg, values).unwrap();
+            let hex: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+            log += &format!("({}.{:06}) can0 {:03X}#{hex}\n", start / 1000 + i, at * 1000, msg.id);
+        }
+    }
+    let xz = synth::xz::pack(log.as_bytes(), 1).unwrap();
+    let side = json!({
+        "format": "canbridge-candump-xz/1", "start_wall_ms": start, "end_wall_ms": start + MIN,
+        "closed_because": "rotate",
+    });
+    let name = format!("{CAN_KEY}_20260101T{hour:02}0000Z_{hour}.log.xz");
+    for (name, bytes) in [(name.clone(), xz), (format!("{name}.json"), side.to_string().into_bytes())] {
+        let sha = hex::encode(sha2::Sha256::digest(&bytes));
+        let size = bytes.len() as u64;
+        assert!(k.engine.store().receive(&name, bytes.into(), 0, size, &sha).await.unwrap().complete);
+        judge.arrived(&name).await.unwrap();
+    }
+    k.engine.idle().await;
+    assert_eq!(k.engine.stats().failures, 0, "{:?}", k.engine.stats().last_error);
+    start + 5
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_cars_logs_last_said() {
+    let (mut k, mut admin) = Kit::unpaired().await;
+    k.engine.assign_key(CAN_KEY, k.car).unwrap();
+    k.engine.start().unwrap();
+    let judge = ingest::Judge::new(k.engine.store().clone()).on_judged(k.engine.listener());
+    let url = k.url("/control/last-known");
+    let nothing = json!({ "state": {}, "fitted": { "homelink": null, "rear_seat_heat": null } });
+
+    // four logs: the oldest is not looked at
+    logged(&k, &judge, 1, &[&[("UI_accessoryPowerRequest", 1.0)]]).await;
+    let two = logged(
+        &k,
+        &judge,
+        2,
+        &[
+            &[("UI_speedLimit", 121.0)],
+            &[("GTW_homelinkType", 0.0), ("GTW_rearSeatHeaters", 1.0)],
+            &[("UI_hvacReqUserPowerState", 1.0)],
+        ],
+    )
+    .await;
+    logged(&k, &judge, 3, &[&[("BMS_uiChargeStatus", 3.0)]]).await;
+    let four =
+        logged(&k, &judge, 4, &[&[("UI_hvacReqUserPowerState", 1.0)], &[("UI_hvacReqUserPowerState", 0.0)]]).await;
+    assert_eq!(ok(admin.get(&url).await), nothing, "not paired: its logs are not read");
+
+    k.pair(&mut admin).await;
+    let v = ok(admin.get(&url).await);
+    let of = |v: &Value, key: &str| v["state"][key].clone();
+    assert_eq!(of(&v, "hvac_on"), json!({ "value": false, "source": "smo", "at_ms": four + 1000 }), "{v}");
+    assert_eq!(of(&v, "charging")["value"], json!(true), "{v}");
+    assert_eq!(of(&v, "limit_mph"), json!({ "value": 75, "source": "smo", "at_ms": two }), "{v}");
+    assert_eq!(v["fitted"], json!({ "homelink": false, "rear_seat_heat": true }), "{v}");
+    for key in ["keep_acc", "gear", "amps_max"] {
+        assert_eq!(of(&v, key), Value::Null, "{key}: {v}");
+    }
+
+    // every turn to decode logs is taken: the same answer comes from what is kept
+    let mut turns = Vec::new();
+    for i in 0..web::heavy::RUNNING as u64 {
+        turns.push(k.s.app.heavy.turn(u64::MAX - i).await.unwrap());
+    }
+    let soon = std::time::Duration::from_secs(5);
+    assert_eq!(ok(tokio::time::timeout(soon, admin.get(&url)).await.unwrap()), v);
+    // the other car has no logs: nothing to wait for either
+    let blue = format!("/api/v1/cars/c{}/control/last-known", k.blue);
+    assert_eq!(ok(tokio::time::timeout(soon, admin.get(&blue)).await.unwrap()), nothing);
+    // a newer log: what is kept is old, and it waits for its turn
+    let five = logged(&k, &judge, 5, &[&[("UI_hvacReqUserPowerState", 2.0)]]).await;
+    let half = std::time::Duration::from_millis(500);
+    assert!(tokio::time::timeout(half, admin.get(&url)).await.is_err(), "it did not look at the new log");
+    drop(turns);
+    let mut admin = k.s.sign_in_admin().await;
+    let v = ok(admin.get(&url).await);
+    assert_eq!(of(&v, "hvac_on"), json!({ "value": true, "source": "smo", "at_ms": five }), "{v}");
+    assert_eq!(of(&v, "limit_mph"), Value::Null, "the log that had it is the fourth now: {v}");
 }
 
 #[tokio::test]

@@ -1287,6 +1287,7 @@ async fn a_new_certificate() {
     let before = ok(&mut admin, "/api/v1/network").await;
     let old = before["certificate"]["sha256"].as_str().unwrap().to_string();
     assert_eq!(old.len(), 95, "{before}");
+    assert_eq!(before["reached"]["proxied"], json!(false), "{before}");
     assert_eq!(before["upload_address"], json!("https://sentry-mate.test:10100/api/can/logs"));
     let s = ok(&mut admin, "/api/v1/settings").await;
     let r = admin.patch("/api/v1/settings", json!({ "version": s["version"], "host_names": ["nas.example"] })).await;

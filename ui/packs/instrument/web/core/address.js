@@ -1,58 +1,89 @@
-// The address of this server to enter on another device (the Sentry USB, the CAN Bridge): the one this page was opened
-// at when that is proven to reach the server itself, else a question with the likely ones to choose from
-// (shared/reach.js). It can always be changed by hand, and what was chosen is kept for every such place until the page
-// is loaded again.
+// The address of this server to enter on another device (the Sentry USB, the CAN Bridge, a Stream Deck's computer): the
+// one this page was opened at when that is proven to reach the server itself, else a question with the likely ones to
+// choose from (shared/reach.js). It can always be changed by hand, and what was chosen is kept for every such place
+// until the page is loaded again.
 
 import { h, replace } from '../shared/dom.js';
-import { rhAddress, rhGuess, rhHint } from '../shared/reach.js';
+import { rhAddress, rhGuess, rhHint, rhLoopback } from '../shared/reach.js';
 import { field } from './form.js';
 
-let chosen = null;   // { host, ports: { web, upload } }: what was typed or picked here
+let chosen = null;          // the host typed or picked here
+const ports = new Map();    // host -> { web, upload }: the ports typed or picked with it
 
 const WHY = {
-  proxy: 'You opened Sentry Mate through a proxy, and other devices may need another address.',
-  vpn: 'You opened Sentry Mate over a VPN, and other devices may need another address.',
-  local: 'You opened Sentry Mate on the server itself, at an address no other device can use.',
-  unknown: 'Sentry Mate can’t tell whether other devices reach it at the address you opened it at.',
+  proxy: () => 'You opened Sentry Mate through a proxy, and other devices may need another address.',
+  vpn: () => 'You opened Sentry Mate over a VPN, and other devices may need another address.',
+  local: () => 'You opened Sentry Mate on the server itself, at an address no other device can use.',
+  unknown: () => 'Sentry Mate can’t tell whether other devices reach it at the address you opened it at.',
+  mapped: (g) => `This page’s port is mapped to another one inside the server, so the upload port (${g.inside} inside) probably is too. Enter the outside one: it is in your compose file or your app’s port settings.`,
 };
-const show = (a, port) => `${a.host.includes(':') ? `[${a.host}]` : a.host}${a.port === port ? '' : `:${a.port}`}`;
+const name = (host) => (host.includes(':') ? `[${host}]` : host);
+const show = (a, port) => `${name(a.host)}${a.port === port ? '' : `:${a.port}`}`;
 
-/**
- * What GET /network says, for addressPart: null when it can't be read (then the address is asked for).
- */
+/** What GET /network says, for addressPart: null when it can't be read (then the address is asked for). */
 export const readNetwork = (ctx) => ctx.api.get('network', null, { maxAgeMs: 0 }).catch(() => null);
 
 /**
- * The address's part of a page or dialog. network: readNetwork()'s answer; kind: 'web' (the broker) or 'upload'; who:
- * the device, in words; draw(at): the lines with the address, at { host, port } or null while none is chosen.
+ * The address's part of a page or dialog. network: readNetwork()'s answer; kind: 'web' (the broker, the pages) or
+ * 'upload'; inside: the kind's port when the network answer is missing; who: the device, in words; here: also offer this
+ * computer itself (a program on it); draw(at): the lines with the address, at { host, port } or null while none is chosen.
  */
-export function addressPart({ network, kind = 'web', who, draw }) {
-  const guess = rhGuess({ location: globalThis.location, network, kind });
-  const kept = chosen && { host: chosen.host, port: chosen.ports[kind] || guess.port };
-  let at = kept || guess.at, open = !guess.sure || !!kept;
+export function addressPart({ network, kind = 'web', inside = null, who, here = false, draw }) {
+  const guess = rhGuess({ location: globalThis.location, network, kind, inside });
+  const opts = { loopback: here };
+  const pagePort = Number(globalThis.location.port) || (globalThis.location.protocol === 'http:' ? 80 : 443);
+  if (here && guess.how === 'local') {
+    const own = rhAddress(globalThis.location.host, 443, opts);
+    if (own) guess.choices.unshift({ ...own, why: 'this computer itself' });
+  }
+  const kept = chosen && { host: chosen, port: ports.get(chosen)?.[kind] || guess.port };
+  let at = kept ? (kept.port ? kept : null) : guess.at;
+  let open = !guess.sure || !!kept;
+  const first = kept || guess.at;
   const lines = h('div'), side = h('div', { class: 'addr-side' });
-  const f = field({ label: `Address ${who} reaches this server at`, name: `address_${kind}`, value: at ? show(at, guess.port) : '',
-    hint: `The server’s IP address or name on your network. Port ${guess.port} unless you add another one.`,
+  const f = field({ label: `Address ${who} reaches this server at`, name: `address_${kind}`,
+    value: first ? (first.port ? show(first, guess.port) : name(first.host)) : '',
+    hint: guess.port ? `The server’s IP address or name on your network. Port ${guess.port} unless you add another one.`
+      : `The server’s IP address or name on your network, with the port as it is outside, such as 192.0.2.20:${kind === 'upload' ? 10200 : globalThis.location.port || 443}.`,
     attrs: { autocomplete: 'off', spellcheck: 'false', maxlength: '270' } });
+  /** The typed text as an address. A pasted address of these pages names the web port, not the upload one. */
+  const read = (text) => {
+    const url = /^([a-z]+):\/\/([^/?#]*)(.*)$/i.exec(text.trim());
+    if (!url) return rhAddress(text, guess.port, opts);
+    const dflt = url[1].toLowerCase() === 'https' ? 443 : guess.port;
+    if (kind === 'web' || url[3].startsWith('/api/can')) return rhAddress(url[2], dflt, opts);
+    const a = rhAddress(url[2], 443, opts);
+    return a && guess.port ? { ...a, port: guess.port } : null;
+  };
   const take = (text) => {
-    at = rhAddress(text, guess.port);
-    chosen = at ? { host: at.host, ports: { ...(chosen?.host === at.host ? chosen.ports : {}), [kind]: at.port === guess.port ? null : at.port } } : null;
-    f.setError(text.trim() && !at ? 'That is not a name or address another device can reach.' : null);
+    at = read(text);
+    if (at) {
+      // (this computer itself is of use to a program on it alone: never kept for another device)
+      if (!rhLoopback(at.host)) {
+        chosen = at.host;
+        ports.set(at.host, { ...ports.get(at.host), [kind]: at.port });
+      }
+    } else if (!text.trim()) chosen = null;
     paint();
   };
   f.input.addEventListener('input', () => take(f.input.value));
-  const pick = (c) => { f.input.value = show(c, guess.port); take(f.input.value); };
+  // (what is wrong is said once the typing is done; nothing is drawn again then, as the next press may be on a Copy)
+  f.input.addEventListener('change', () => {
+    const text = f.input.value.trim();
+    f.setError(!text || at ? null : !guess.port && rhAddress(text, 1, opts) ? 'Add the port, as it is outside.' : 'That is not a name or address another device can reach.');
+  });
+  const pick = (c) => { f.setError(null); f.input.value = show(c, guess.port); take(f.input.value); };
   const more = h('div', { class: 'addr-pick' },
-    guess.sure ? null : h('p', { class: 'note' }, WHY[guess.how]),
+    guess.sure ? null : h('p', { class: 'note' }, WHY[guess.how](guess)),
     guess.choices.length ? h('div', { class: 'addr-choices', role: 'group', 'aria-label': 'Likely addresses' }, guess.choices.map((c) => h('button', {
       class: 'btn btn--sm', type: 'button', onclick: () => pick(c) }, h('span', { class: 'mono' }, show(c, guess.port)), h('span', { class: 'faint' }, c.why)))) : null,
     f.el);
   function paint() {
     replace(lines, draw(at));
-    const hint = at && rhHint(at.host);
     replace(side,
-      hint ? h('p', { class: 'note' }, hint) : null,
-      guess.mapped && at ? h('p', { class: 'note' }, `This page’s port is mapped to another one inside the server. If port ${guess.port} is mapped too, enter the outside port here.`) : null,
+      at && rhHint(at.host) ? h('p', { class: 'note' }, rhHint(at.host)) : null,
+      // (the page proves only the port it was opened at itself)
+      at && at.port === guess.inside && (kind === 'upload' || at.port !== pagePort) ? h('p', { class: 'note' }, `Port ${at.port} is the ${kind} port inside the server. If your compose file, app or router maps another one to it, use that one.`) : null,
       open ? null : h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => { open = true; paint(); f.input.focus(); } }, 'Use another address'));
     more.hidden = !open;
   }

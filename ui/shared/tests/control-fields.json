@@ -34,7 +34,7 @@
     "verbs[].verb", "recent[].ver", "recent[].origin", "recent[].at_ms", "recent[].first", "recent[].added", "recent[].changed", "recent[].removed", "recent[].names", "recent[].you", "recent[].by?", "recent[].by?.name", "recent[].by?.hidden",
     "pi.online", "pi.ble", "pi.control_on"
   ],
-  "own": ["cars[].car", "cars[].sched", "cars[].paired"],
+  "own": ["cars[].car", "cars[].role", "cars[].sched", "cars[].paired"],
   "notices": ["items[].code", "items[].level", "items[].message", "items[].since_ms", "items[].fix_link"],
   "event command": [
     "car", "id", "verb", "status", "code", "msg", "at_ms", "confirm.state", "confirm.source", "late", "late_status", "conflict", "sched.ver", "sched.item", "sched.read_back?"

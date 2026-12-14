@@ -18,6 +18,8 @@ import { errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
 import { openDialog, confirmDialog } from '../core/dialog.js';
 import { dateTime, ago } from '../core/fmt.js';
+import { addressPart, readNetwork } from '../core/address.js';
+import { rhUrl } from '../shared/reach.js';
 import { askPassword, STAY } from './settings-server-move.js';
 
 const LOCAL = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
@@ -62,7 +64,6 @@ export function streamDeckSection(ctx, { cars = [] } = {}) {
         ['Cars', d.cars.length ? deckCarNames(d.cars) : d.changeable === false ? h('span', { class: 'faint' }, 'none of yours') : h('span', { class: 'warn' }, 'none left: make a new link')],
         d.made_ms != null ? ['Made', h('span', { title: dateTime(d.made_ms, LOCAL) }, ago(d.made_ms))] : null,
         ['Certificate', pinShort ? h('span', null, code(pinShort), ' ', h('span', { class: 'faint' }, 'pinned in the link')) : h('span', { class: 'faint' }, 'not pinned: the computer must trust it')],
-        ['Address', code(`${location.origin}${d.path}`)],
       ])
       : h('ol', { class: 'ta-step-list' }, DECK_STEPS.map(([t, x]) => h('li', null, h('b', null, t), '. ', x)));
     // (a link that reads a car this admin does not see is changed only by an admin who sees every car)
@@ -140,19 +141,28 @@ export function streamDeckSection(ctx, { cars = [] } = {}) {
 
   /** The new link, shown once, with Copy and the steps. */
   async function showLink(made) {
-    const link = deckLink(location.origin, made);
+    let link = '';
     const input = h('input', { class: 'input mono sd-secret', readonly: true, value: link, 'aria-label': 'The Stream Deck link', onfocus: (e) => e.target.select() });
     const said = h('span', { class: 'faint sd-copied', 'aria-live': 'polite' });
+    const box = h('div', { class: 'row sd-secret-row' }, input,
+      h('button', { class: 'btn btn--sm', type: 'button', onclick: async () => {
+        try { await navigator.clipboard.writeText(link); said.textContent = 'Copied.'; } catch { input.select(); said.textContent = 'Select and copy it by hand (Ctrl+C).'; }
+      } }, icon('check', 'ico--sm'), 'Copy'), said);
+    // (shown at once, and the link when the server has said how this page reached it)
+    const address = h('div', null, h('p', { class: 'faint' }, 'Looking up the server address…'));
+    readNetwork(ctx).then((network) => replace(address, addressPart({ network, who: 'the computer with the Stream Deck', here: true, draw: (at) => {
+      link = at ? deckLink(rhUrl('https', at), made) : '';
+      input.value = link; said.textContent = '';
+      return at ? box : h('p', { class: 'faint' }, 'Choose or enter the address first: the link is made with it.');
+    } })));
     await openDialog({
       title: 'The Stream Deck link', wide: true,
       body: [
         h('p', null, h('b', null, 'The link is shown only now:'), ' the server keeps only a check value of its token, so nobody can read it back. If it is lost, make a new link.'),
         h('div', { class: 'sd-linkbox' },
           h('p', { class: 'sd-linklabel' }, 'Link for ', deckCarNames(made.cars), ' ', tag('shown once', 'warm')),
-          h('div', { class: 'row sd-secret-row' }, input,
-            h('button', { class: 'btn btn--sm', type: 'button', onclick: async () => {
-              try { await navigator.clipboard.writeText(link); said.textContent = 'Copied.'; } catch { input.select(); said.textContent = 'Select and copy it by hand (Ctrl+C).'; }
-            } }, icon('check', 'ico--sm'), 'Copy'), said)),
+          address,
+          made.pin ? h('p', { class: 'form-hint' }, 'The link trusts only Sentry Mate’s own certificate, so it does not work at the address of a proxy that has another one.') : null),
         h('ol', { class: 'ta-step-list' }, DECK_STEPS.map(([t, x]) => h('li', null, h('b', null, t), '. ', x))),
         h('div', { class: 'row' }, download()),
       ],

@@ -18,7 +18,8 @@
 
 import { h, replace, setVars } from '../shared/dom.js';
 import { format } from '../shared/units.js';
-import { rhLoopback } from '../shared/reach.js';
+import { rhUrl } from '../shared/reach.js';
+import { addressPart } from '../core/address.js';
 import { brandMark, icon } from '../core/icons.js';
 import { field, form } from '../core/form.js';
 import * as session from '../core/session.js';
@@ -499,6 +500,7 @@ export async function mount(ctx) {
     J.acts = h('div', { class: 'su-jobacts' });
     J.actsKey = null;
     J.result = h('div', { class: 'su-result' });
+    J.resultKey = null;
     J.log = j.kind === 'move_here' ? moveLog({ tz, file: 'sentry-mate-move-here-log' }) : null;
     J.tail = 0;
     paint(true, crumbs(2, j.kind === 'move_here' ? 'Move here' : 'Restore'), J.head, J.steps, J.prog, J.state, J.result, J.log?.el, J.acts);
@@ -564,7 +566,9 @@ export async function mount(ctx) {
       default: st = line('info', j.state);
     }
     replace(J.state, st);
-    replace(J.result, j.state === 'done' ? result(j) : null);
+    // (drawn again only when it says something else, so an address half typed in it stays)
+    const rk = j.state === 'done' ? JSON.stringify([j.kind, j.from, j.file_name, j.result, j.skipped]) : null;
+    if (rk !== J.resultKey) { J.resultKey = rk; replace(J.result, rk ? result(j) : null); }
     J.log?.update(j.log);
 
     // the buttons: rebuilt only when what they offer changes, so a half-typed key stays
@@ -709,7 +713,6 @@ export async function mount(ctx) {
     const r = j.result || {};
     if (r.kind === 'plain_no_secrets') return plainResult(j);
     const move = j.kind === 'move_here';
-    const here = rhLoopback(globalThis.location.hostname) ? 'this-server' : globalThis.location.hostname;
     return [
       line('ok', move ? `Everything from ${r.from || j.from} is here` : `Everything from ${r.file_name || j.file_name} is here`,
         `${count(r.accounts)} ${r.accounts === 1 ? 'account' : 'accounts'} and ${count(r.cars)} ${r.cars === 1 ? 'car' : 'cars'}, finished ${dateTime(r.at_ms, tz)}.`),
@@ -721,9 +724,11 @@ export async function mount(ctx) {
           h('li', null, h('b', null, 'Sign in'), ' with your account from the old server: its accounts and passwords came along. Nobody is signed in yet.'),
           r.same_machine
             ? h('li', null, h('b', null, 'Same machine:'), ' the old server ran here too. Stop it, then give this app port 10100 back (on TrueNAS: edit the app, port 10100:10100). The CAN Bridge then needs no change.')
-            : h('li', null, h('b', null, 'The CAN Bridge:'), ' in the app, under Second Sentry Six Manager, change only the server address to ',
-              h('span', { class: 'mono' }, `https://${here}:10100/api/can/logs`), '. Keep the token and the certificate SHA-256: they came along',
-              r.cert_sha256 ? [' (', h('span', { class: 'mono su-sha' }, r.cert_sha256), ')'] : null, '.'),
+            : h('li', null, h('b', null, 'The CAN Bridge:'), ' in the app, under Second Sentry Six Manager, change only the server address to this server’s. Keep the token and the certificate SHA-256: they came along',
+              r.cert_sha256 ? [' (', h('span', { class: 'mono su-sha' }, r.cert_sha256), ')'] : null, '.',
+              // (nobody is signed in, so nothing proves the address yet)
+              addressPart({ network: null, kind: 'upload', who: 'the CAN Bridge', draw: (at) => h('p', null, 'Server address: ',
+                at ? h('span', { class: 'mono' }, rhUrl('https', at, '/api/can/logs')) : 'choose or enter it above.') })),
           move ? h('li', null, 'The old server says it moved. Turn it off when you are happy here; keep its folders a few days.')
             : h('li', null, 'Delete the export file once this server runs: it holds everything, and the recovery key opens it.'))),
     ];

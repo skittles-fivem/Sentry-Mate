@@ -6,6 +6,7 @@
 //     there to be turned off, with what it stops;
 //   - the line under a step follows its box, and a step an admin asks for on every car is ticked and locked;
 //   - the question that turns a car's control on names the switches on the Sentry USB, which pairing leaves off;
+//   - a command the car has no parts for is not listed, and what was set for it stays;
 //   - cancelling a pairing that would replace another leaves that one as it is.
 // Run: node --test ui/tools/car-control.test.js. Skipped when Playwright is not installed.
 'use strict';
@@ -106,6 +107,22 @@ for (const pack of BUILTIN_PACKS) {
         }, PASSWORD);
         await page.locator('.cc-one').getByRole('button', { name: 'Turn on for this car' }).waitFor({ timeout: 15000 });
         assert.equal(await page.locator('.cc-unsaved').count(), 1);
+      });
+      await t.test('commands the car has no parts for are not listed, and stay as they were set', async () => {
+        await change(page, 'settings/car-control', { enabled: true, cars: { c1: { groups: ['access', 'security'], verbs_off: ['homelink', 'sunroof'] } } });
+        await open(page, server, 'car-control', '?car=c1');
+        const group = page.locator('.cc-group[data-group="access"]'), verbs = await group.locator('.cc-verbs li').allTextContents();
+        assert.deepEqual(verbs.filter((x) => /door$|Sunroof|Tonneau/.test(x)), []);
+        assert.equal(await group.locator('summary').innerText(), `${verbs.length - 1} of ${verbs.length} commands`);
+        await group.locator('summary').click();
+        await group.getByRole('checkbox', { name: 'Vent the windows' }).click();
+        await page.getByRole('button', { name: 'Save changes' }).click();
+        await page.locator('dialog[open] [name="password"]').fill(PASSWORD);
+        await page.locator('dialog[open]').getByRole('button', { name: 'Save', exact: true }).click();
+        await page.locator('.cc-unsaved').waitFor({ state: 'detached' });
+        const set = await page.evaluate(async () => (await (await fetch('/api/v1/settings/car-control')).json()).cars.find((c) => c.car === 'c1').verbs_off);
+        assert.deepEqual([...set].sort(), ['homelink', 'sunroof', 'windows-vent']);
+        await change(page, 'settings/car-control', { cars: { c1: { verbs_off: [] } } });
       });
       await t.test("one's own steps", async () => {
         await change(page, 'settings/car-control', { enabled: true, cars: { c1: { enabled: true, groups: ['access'] } } });

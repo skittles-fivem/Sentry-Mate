@@ -66,6 +66,11 @@ test('the labels: ages count, and only CAN is called live', () => {
   const s = read({ state: { asleep: { value: true, source: 'pi', age_ms: 9000 } } });
   assert.match(chip('car', s).text, /^Asleep/);
   assert.equal(cc.sourceText('smo'), 'Car log');
+  // nobody says the gear now: the last one of a log, as what it is
+  const n = read({ reach: { status_age_ms: null }, state: { gear: null, asleep: null } });
+  const car = (values) => cc.chips(n, values, T).find((x) => x.id === 'car').text;
+  assert.equal(car({ gear_seen: { value: 'P', source: 'smo', at_ms: T - 7_200_000 } }), 'Was parked · Car log, 2 h ago');
+  assert.equal(car({}), 'Nothing heard yet');
 });
 
 test('what an account may use: rows without a verb go, args decide the tier', () => {
@@ -212,6 +217,56 @@ test('values of the Overview are used when they are fresher', () => {
   assert.equal(now.gear, undefined, 'a gear of a log is no gear now');
   const v = cc.freshest({ sentry_on: { value: false, source: 'pi', at_ms: T - 5 }, limit_pct: { value: 80, source: 'pi', at_ms: T - 5 } }, now);
   assert.deepEqual([v.sentry_on.value, cc.sourceText(v.sentry_on.source), v.limit_pct.source], [true, 'Live CAN', 'pi']);
+});
+
+test('what the Overview says of each row, in the words of this page', () => {
+  const p = (value, kind = 'smo', at_ms = T) => ({ value, at_ms, sources: [{ kind }] }), shut = { fl: p(false), fr: p(false, 'smo', T - 9), rl: p(false), rr: p(false) };
+  const of = (o) => Object.fromEntries(Object.entries(cc.nowValues(o)).map(([k, v]) => [k, v.value]));
+  assert.deepEqual(['on', 'precondition', 'off', 'new'].map((w) => of({ flags: { climate: p(w) } }).hvac_on), [true, true, false, undefined]);
+  assert.deepEqual(['off', 'on', 'dog', 'camp', 'new'].map((w) => of({ flags: { keep_climate: p(w) } }).keeper), ['off', 'keep', 'dog', 'camp', undefined]);
+  assert.deepEqual(of({ flags: { accessory_power: p(false), trunk: p(true), frunk: p(false), charge_port_open: p(true), doors: shut }, charge: { limit_pct: p(80.2), status: p('complete') }, setpoint_left_c: p(20.5) }),
+    { keep_acc: false, trunk_open: true, frunk_open: false, charge_port_open: true, doors_open: 0, limit_pct: 80, charging: false, set_dc: 205 });
+  assert.equal(cc.nowValues({ flags: { doors: shut } }).doors_open.at_ms, T - 9);
+  assert.equal(of({ flags: { doors: { ...shut, rl: p(true) } } }).doors_open, undefined, 'not which door is the driver\'s');
+  assert.deepEqual(['smo', 'tesla_api'].map((k) => of({ flags: { battery_preconditioning: p(true, k) } }).precond_on), [true, undefined], 'the Tesla API\'s is the cabin\'s');
+  const off = (o) => of({ off_can: o });
+  assert.deepEqual(off({ locked: p(true, 'tesla_api'), windows_open: p(false, 'tesla_api'), sunroof_pct: p(15, 'teslafi_api'), update_available: null }), { locked: true, windows_open: false, sunroof_pct: 15 });
+  const update = (available, installing) => cc.valueText('update_state', off({ update_available: p(available), update_installing: p(installing) }).update_state);
+  assert.deepEqual([update(false, false), update(true, false), update(true, true)], ['None waiting', 'One is waiting', 'Installing']);
+});
+
+test('what the logs said last is shown where nothing newer is, and says nothing of what may be sent', () => {
+  const x = (value, ago = 60_000) => ({ value, source: 'smo', at_ms: T - ago });
+  const logged = cc.loggedValues({ state: { keeper: x('dog'), gear: x('D', 0), asleep: x(true, 0), amps_max: x(8, 0), valet_on: x(null), p2d_on: { value: true }, limit_mph: x(85) }, fitted: {} });
+  assert.deepEqual(Object.keys(logged), ['keeper', 'limit_mph']);
+  for (const d of [null, undefined, {}, { state: null }, { state: { a: 1 } }]) assert.deepEqual(cc.loggedValues(d), {});
+  const now = cc.nowValues({ gear: { value: 'D', at_ms: T, sources: [{ kind: 'smo' }] } }), c = read({ state: { gear: null } });
+  assert.equal(now.gear_seen.value, 'D');
+  assert.equal(cc.gearNow(now, T), null);
+  assert.deepEqual(cc.banners(c, { ...now, ...logged }, T), [], 'a gear of a log stops no command');
+});
+
+test('what a car surely lacks is left out, and nothing that is not sure', () => {
+  const lacks = (model, year, seen) => { const e = cc.equipmentOf({ model, year }, seen); return ['door-open', 'auto-secure', 'sunroof', 'tonneau', 'seat-cooler', 'bioweapon-mode', 'homelink'].filter((v) => !e.has(v)); };
+  const seats = (model, seen) => cc.SEATS.map(([id]) => id).filter((id) => cc.equipmentOf({ model }, seen).seat(id)).join(' ');
+  const always = ['door-open', 'auto-secure', 'sunroof', 'tonneau'];
+  assert.deepEqual(lacks('Model 3', 2022), [...always, 'seat-cooler', 'bioweapon-mode']);
+  for (const [m, y] of [['Model 3', 2023], ['Model 3', 2024], ['Model 3', null], ['Model Y', 2025], ['Model Y', 2026], ['Model Y', undefined]]) assert.deepEqual(lacks(m, y), always, `${m} ${y}`);
+  assert.deepEqual(lacks('Model Y', 2024), [...always, 'seat-cooler']);
+  assert.deepEqual([lacks('Model S', 2017), lacks('Model S', 2021), lacks('Model S', null)], [['tonneau'], ['sunroof', 'tonneau'], ['tonneau']]);
+  assert.deepEqual([lacks('Model X', 2020), lacks('Cybertruck', 2024)], [['sunroof', 'tonneau'], ['sunroof']]);
+  for (const m of [null, '', 'Roadster', 'My car']) assert.deepEqual(lacks(m, 2015), [], String(m));
+  assert.deepEqual(cc.equipmentOf(undefined).has('sunroof'), true);
+  assert.deepEqual(lacks('Model X', 2020, { homelink: false }), ['sunroof', 'tonneau', 'homelink']);
+  assert.deepEqual(lacks('Model X', 2020, { homelink: null, rear_seat_heat: null }), ['sunroof', 'tonneau']);
+  assert.deepEqual([seats('Model Y'), seats('Model 3', { rear_seat_heat: false }), seats('Model X')], ['fl fr rl rc rr', 'fl fr', 'fl fr rl rc rr 3l 3r']);
+  // the rows of the page: without a car as before
+  const all = [...new Map(cc.SECTIONS.flatMap((s) => s.rows).flatMap((r) => [r.verb, ...(r.actions || []).map((a) => a.verb), ...(r.arg2 ? r.levels.map(([v]) => v) : [])]).filter(Boolean).map((v) => [v, { verb: v, tier: 2, group: null }])).values()];
+  const ids = (car) => cc.sectionsFor(all, car).flatMap((s) => s.rows.map((r) => r.id));
+  const gone = ids(null).filter((x) => !ids(cc.equipmentOf({ model: 'Model Y', year: 2023 })).includes(x));
+  assert.deepEqual(gone, ['auto-secure', 'sunroof-close', 'seat-cool', 'door', 'sunroof', 'tonneau']);
+  const heat = (car) => cc.sectionsFor(all, car).flatMap((s) => s.rows).find((r) => r.id === 'seat-heat').seats.length;
+  assert.deepEqual([heat(null), heat(cc.equipmentOf({ model: 'Model Y' })), cc.SEATS.length], [7, 5, 7]);
 });
 
 test('an event says how a command ended that ran after it was cancelled', () => {

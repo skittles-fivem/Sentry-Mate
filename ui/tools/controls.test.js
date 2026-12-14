@@ -3,6 +3,9 @@
 //   - a T0 command is sent at once and confirmed under its button; a T1 and a T2 one ask first, naming the car and
 //     with only the steps that are on, and nothing is sent before the answer;
 //   - the words of the car are text, never markup;
+//   - a row shows the last value anybody said, or none, and one line says that some show none; what the car lacks is not there;
+//   - what was chosen and unfolded stays when the car's logs say late what it has;
+//   - Schedules stands right under Controls in the menu, for an admin with its group off too, and says where to turn it on;
 //   - offline and not in Park have their banner and turn the buttons off;
 //   - no state makes the page wider than a phone.
 // Run: node --test ui/tools/controls.test.js. Skipped when Playwright is not installed.
@@ -18,9 +21,9 @@ let playwright = null;
 try { playwright = require('playwright'); } catch { /* not installed: skip */ }
 const SKIP = !playwright && 'Playwright is not installed';
 
-function devServer() {
+function devServer(...args) {
   return new Promise((resolve, reject) => {
-    const child = spawn('python3', [path.join(UI_DIR, 'devserver', 'serve.py'), '--pack', path.join(UI_DIR, 'packs', 'instrument'), '--port', '0', '--control', 'ok'], { cwd: path.dirname(UI_DIR), stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn('python3', [path.join(UI_DIR, 'devserver', 'serve.py'), '--pack', path.join(UI_DIR, 'packs', 'instrument'), '--port', '0', '--control', 'ok', ...args], { cwd: path.dirname(UI_DIR), stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '', err = '';
     const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`no dev server in 60 s: ${err}`)); }, 60000);
     child.stderr.on('data', (d) => { err = (err + d).slice(-5000); });
@@ -59,7 +62,79 @@ test('the Controls tab', { skip: SKIP, timeout: 180000 }, async (t) => {
       assert.ok(panels[0] >= 0 && panels[1] >= 0 && panels[0] !== panels[1], String(panels));
     });
 
+    await t.test('the last values of the logs, and no row that says it is not known', async () => {
+      await open('never-heard');
+      const row = (id) => page.locator(`[data-row="${id}"]`);
+      await page.evaluate(() => document.querySelectorAll('details.ct-more').forEach((d) => { d.open = true; }));
+      await row('p2d').locator('.ct-src', { hasText: /^Car log · / }).waitFor();
+      assert.equal(await row('speed-limit').locator('.ct-val').innerText(), '85 mph');
+      assert.equal(await row('temp').locator('.ct-val').innerText() !== '', true);
+      assert.deepEqual([await row('low-power').locator('.ct-val').innerText(), await row('low-power').locator('.ct-val').isVisible()], ['', false]);
+      assert.doesNotMatch(await page.locator('.ct-page').innerText(), /not known/i);
+      await page.locator('.ct-unsaid', { hasText: /Some rows show no state/ }).waitFor();
+      // (a Model Y: no powered doors, sunroof or bed cover, and no third row to heat)
+      for (const id of ['door', 'auto-secure', 'sunroof', 'sunroof-close', 'tonneau']) assert.equal(await row(id).count(), 0, id);
+      assert.deepEqual([await row('seat-cool').count(), await row('seat-heat').locator('option').count(), await row('homelink').count()], [1, 5, 1]);
+    });
+
+    await t.test('what comes late of the logs takes nothing away that was chosen', async () => {
+      let release, n = 0;
+      const held = new Promise((r) => { release = r; });
+      await page.route('**/control/last-known', async (route) => { n += 1; await held; const r = await route.fetch(); await route.fulfill({ json: { ...(await r.json()), fitted: { homelink: false, rear_seat_heat: false } } }); });
+      await open('ok');
+      await page.waitForFunction(() => document.documentElement.dataset.ready === 'controls');   // (the page does not wait for it)
+      await page.locator('#ct-climate summary').click();
+      await page.locator('#ct-access summary').click();
+      await page.locator('[data-row="keeper"] select').selectOption('camp');
+      await page.locator('[data-row="temp"] input').fill('255');
+      await page.locator('[data-row="seat-heat"] select').selectOption('fr');
+      await page.locator('[data-row="temp"] input').focus();
+      release();
+      await page.locator('[data-row="homelink"]').waitFor({ state: 'detached' });
+      assert.deepEqual(await page.evaluate(() => ({
+        open: [...document.querySelectorAll('details.ct-more[open]')].map((d) => d.closest('.ct-panel').id), focus: document.activeElement.closest('[data-row]')?.dataset.row,
+        values: ['keeper select', 'temp input', 'seat-heat select'].map((x) => { const [r, el] = x.split(' '); return document.querySelector(`[data-row="${r}"] ${el}`).value; }),
+        seats: document.querySelectorAll('[data-row="seat-heat"] option').length,
+      })), { open: ['ct-climate', 'ct-access'], focus: 'temp', values: ['camp', '255', 'fr'], seats: 2 });
+      assert.equal(n, 1);
+      await page.unroute('**/control/last-known');
+      // a server that can't read the logs now: the page stands all the same
+      await page.route('**/control/last-known', (route) => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'starting', message: 'Not now.' } }) }));
+      await open('ok');
+      await page.waitForFunction(() => document.documentElement.dataset.ready === 'controls');
+      await page.waitForTimeout(500);
+      assert.deepEqual([await page.locator('.flash-note').count(), await page.locator('[data-row="homelink"]').count()], [0, 1]);
+      await page.unroute('**/control/last-known');
+    });
+
+    await t.test('Schedules is under Controls for an admin, and says where to turn it on', async () => {
+      const menu = (p) => p.evaluate(() => [...document.querySelectorAll('a.nav-link')].filter((a) => !a.hidden).map((a) => new URL(a.href).pathname));
+      await open('ok');
+      await page.waitForFunction(() => document.querySelector('a.nav-link[href$="/cars/c1/schedules"]:not([hidden])'));
+      const list = await menu(page);
+      assert.equal(list[list.indexOf('/cars/c1/controls') + 1], '/cars/c1/schedules', String(list));
+      assert.equal(await page.locator('#ct-climate a:has-text("Schedules and battery warm-up")').count(), 1);
+      await page.goto(`${server.origin}/cars/c1/schedules`);
+      await page.getByRole('link', { name: 'Open Car control' }).click();
+      await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-car-control');
+      assert.match(page.url(), /\/settings\/car-control\?car=c1$/);
+      // a car that nobody set up for control has neither
+      await page.goto(`${server.origin}/cars/c2`);
+      await page.waitForFunction(() => document.documentElement.dataset.ready === 'car');
+      assert.deepEqual((await menu(page)).filter((x) => /controls|schedules/.test(x)), []);
+      // nor has an account that may not see the schedules, where an admin has both
+      const watch = await devServer('--role', 'watch');
+      try {
+        const p = await (await browser.newContext()).newPage();
+        await p.goto(`${watch.origin}/cars/c1/controls`);
+        await p.waitForFunction(() => document.documentElement.dataset.ready === 'controls');
+        assert.deepEqual((await menu(p)).filter((x) => /controls|schedules/.test(x)), ['/cars/c1/controls']);
+        assert.equal(await p.locator('a:has-text("Schedules and battery warm-up")').count(), 0);
+      } finally { await watch.stop(); }
+    });
+
     await t.test('T0 goes at once; T2 asks first', async () => {
+      await open('ok');
       await button('climate', 'On').click();
       assert.equal(await dialog.count(), 0);
       await said('climate', 'confirmed');

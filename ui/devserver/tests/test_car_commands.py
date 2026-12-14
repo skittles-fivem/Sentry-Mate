@@ -49,6 +49,8 @@ class Off(ServerCase):
         self.assertEqual((d["car_state"], d["pending"], d["banners"]), ({}, [], [{"code": "unpaired", "at_ms": None}]))
         self.assertEqual(self.c.get(B + "/commands")["items"], [])
         self.assertEqual(self.c.get(B + "/control/pi-log"), {"items": [], "more": False, "next": None, "gaps": []})
+        self.assertEqual(self.c.get("/api/v1/cars/c2/control/last-known"),
+                         {"state": {}, "fitted": {"homelink": None, "rear_seat_heat": None}})
         e, _ = self.c.error("POST", B + "/commands", 403, "not_allowed", body={"verb": "lock", "args": {}},
                             headers={"Idempotency-Key": "0123456789abcdef"})
         self.assertEqual(e["reason"], "control_off")
@@ -270,11 +272,16 @@ class Driver(Case):
         self.assertTrue(d["car_state"]["locked"]["value"])
         self.assertEqual(self.c.get(B + "/commands")["items"], [])
         self.assertEqual(self.c.get(B + "/control/pi-log")["items"], [])
+        logged = self.c.get(B + "/control/last-known")
+        self.assertEqual(logged["fitted"], {"homelink": True, "rear_seat_heat": True})
+        self.assertFalse({"gear", "amps_max", "asleep"} & set(logged["state"]))
+        self.assertTrue(all(x["source"] == "smo" and x["at_ms"] < self.server.app.clock.now()
+                            for x in logged["state"].values()))
 
     def test_without_a_grant_the_car_is_not_there(self):
         self.scenario("no-permission")
         self.assertEqual(self.c.get("/api/v1/account/car-control")["cars"], [])
-        for path in ("/control", "/commands", "/control/pi-log"):
+        for path in ("/control", "/commands", "/control/pi-log", "/control/last-known"):
             self.c.error("GET", B + path, 404, "no_such_car")
         # (it may see the car, so a command is refused, not hidden: docs/ui-api.md, "Who sees what")
         self.assertEqual(self.refused(403, "not_allowed", "lock")["reason"], "group_not_granted")

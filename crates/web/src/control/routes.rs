@@ -5,6 +5,7 @@
 //! | `POST /cars/{car}/commands` | sends one ([`super::service::issue`]): `202` |
 //! | `GET /cars/{car}/commands`, `GET /cars/{car}/commands/{id}` | what was sent: an admin sees every command, a driver its own |
 //! | `GET /cars/{car}/control` | what the account may send, what is known of the car and of its Sentry USB |
+//! | `GET /cars/{car}/control/last-known` | what the car's newest stored logs last said of its state |
 //! | `GET /cars/{car}/control/pi-log` | the Sentry USB's own log beside the history |
 //! | `POST /cars/{car}/control/acknowledge` (admin) | a bad signature, or commands not in the history, were looked at |
 //!
@@ -18,6 +19,7 @@ use super::service::{self, Ask, By, Link, Route, St};
 use super::settings::{self, Person};
 use super::store::{self, Origin, Row};
 use crate::ctx::{Admin, CarParam, JsonBody, Viewer, read_body, target};
+use crate::resources::now::failed;
 use crate::{ApiError, ApiResult, AppState, Params, ids};
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -28,6 +30,7 @@ use engine::Engine;
 use model::CarId;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How many entries of the Pi's log one answer looks at.
@@ -38,6 +41,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/cars/{car}/commands", get(history).post(send))
         .route("/api/v1/cars/{car}/commands/{id}", get(one))
         .route("/api/v1/cars/{car}/control", get(control))
+        .route("/api/v1/cars/{car}/control/last-known", get(last_known))
         .route("/api/v1/cars/{car}/control/pi-log", get(pi_log))
         .route("/api/v1/cars/{car}/control/acknowledge", post(acknowledge))
 }
@@ -218,17 +222,11 @@ fn car_state(app: &AppState, l: Option<&Link>, car: CarId) -> Value {
     if let Some(s) = l.and_then(|l| l.status.as_ref())
         && let Some(car) = s.v.get("vehicle").and_then(Value::as_object)
     {
-        let age = |m: &Map<String, Value>, k: &str| m.get(k).and_then(Value::as_u64).unwrap_or(0);
         for k in ["asleep", "user_present"] {
             put(k, car.get(k).unwrap_or(&Value::Null), s.recv_ms);
         }
-        put("gear", car.get("gear").unwrap_or(&Value::Null), s.recv_ms.saturating_sub(age(car, "gear_age_ms")));
-        if let Some(b) = car.get("bcs").and_then(Value::as_object) {
-            let at = s.recv_ms.saturating_sub(age(b, "age_ms"));
-            for k in ["locked", "doors_open", "frunk_open", "trunk_open", "charge_port_open"] {
-                put(k, b.get(k).unwrap_or(&Value::Null), at);
-            }
-        }
+        let gear_age = car.get("gear_age_ms").and_then(Value::as_u64).unwrap_or(0);
+        put("gear", car.get("gear").unwrap_or(&Value::Null), s.recv_ms.saturating_sub(gear_age));
     }
     let mut out = Map::new();
     for (k, (v, at)) in pi {
@@ -249,6 +247,46 @@ async fn control(State(app): State<AppState>, v: Viewer, CarParam(car): CarParam
         app.control.with(app, |st| control_view(app, st, car, &role)).map(Json)
     })
     .await
+}
+
+/// What the car's newest stored logs last said of its state, for what neither its frames nor its Sentry USB say now.
+/// The logs are decoded in a turn ([`crate::heavy`]) once, and again when there is a newer one; not for a car that is
+/// not paired.
+async fn last_known(State(app): State<AppState>, v: Viewer, CarParam(car): CarParam) -> ApiResult<Json<Value>> {
+    let who = v.clone();
+    let known = app.blocking(move |app| {
+        Role::of(app, &who, car)?;
+        let e = app.service::<Engine>()?;
+        let paired = pairing::load(&e)?.cars.get(&ids::car(car)).is_some_and(|p| p.paired.is_some());
+        let newest = if paired { engine::query::signals::newest_log(&e, car).map_err(failed)? } else { None };
+        let last = match newest {
+            None => Some(Default::default()),
+            Some(n) => app.control.logged(car, &n),
+        };
+        Ok(last.map(|l| confirm::logged_view(&e, car, &l)))
+    });
+    if let Some(known) = known.await? {
+        return Ok(Json(known));
+    }
+    let turn = app.heavy.turn(v.id()).await?;
+    let (writer, of) = (app.history_writer()?, app.clone());
+    let decoded = crate::heavy::blocking(writer, turn, move || {
+        // (what it may see is asked again: the turn may have been long in coming, and another request may have
+        // worked it out meanwhile)
+        Role::of(&of, &v, car)?;
+        let e = of.service::<Engine>()?;
+        let newest = engine::query::signals::newest_log(&e, car).map_err(failed)?;
+        let last = match newest.and_then(|n| of.control.logged(car, &n)) {
+            Some(l) => l,
+            None => {
+                let l = Arc::new(confirm::logged(&e, car).map_err(failed)?);
+                of.control.keep_logged(car, l.clone());
+                l
+            }
+        };
+        Ok(confirm::logged_view(&e, car, &last))
+    });
+    Ok(Json(decoded.await?))
 }
 
 fn control_view(app: &AppState, st: &mut St, car: CarId, role: &Role) -> ApiResult<Value> {

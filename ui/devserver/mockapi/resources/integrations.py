@@ -635,7 +635,8 @@ def network(req):
         "upload_address": bridge_address(req),
         "reached": {"host": req.headers.get("Host"),
                     "proxied": any(req.headers.get(h) for h in ("Forwarded", "Via", "X-Forwarded-For", "X-Forwarded-Host",
-                                                                 "X-Forwarded-Proto", "X-Real-IP"))},
+                                                                 "X-Forwarded-Proto", "X-Real-IP")),
+                    "http2": True},  # (this one speaks HTTP/1.1: as a browser reaches the real one)
     }
 
 

@@ -4,7 +4,7 @@
 
 use super::confirm;
 use super::pairing::PairState;
-use super::service::{LogSync, SAID_EVERY_MS, St, Status, Todo, again_after, online_log};
+use super::service::{Link, LogSync, SAID_EVERY_MS, St, Status, Todo, again_after, online_log};
 use super::store::{self, Gap, KEEP_MS, Origin, PiEntry, Row};
 use crate::broker::InternalMsg;
 use crate::broker::acl::CMD_ROOT;
@@ -172,6 +172,7 @@ fn status(app: &AppState, st: &mut St, car: CarId, m: &InternalMsg, v: Map<Strin
     }
     let Some(l) = st.links.get_mut(&car) else { return Ok(()) };
     l.gone = false;
+    car_said(l, &v, m.recv_ms);
     l.status = Some(Status { v: v.clone(), recv_ms: m.recv_ms, link: m.conn, conn, skew_ms });
     let (paired, ping, ping_after_ms) = (l.paired.clone(), l.ping.clone(), l.ping_after_ms);
     if let Some(r) = taken {
@@ -205,6 +206,26 @@ fn status(app: &AppState, st: &mut St, car: CarId, m: &InternalMsg, v: Map<Strin
     st.tell_links(app);
     st.todo.push_back(Todo::Status(car, v, m.recv_ms));
     Ok(())
+}
+
+/// Keeps what a status says of the car's locks and openings (`vehicle.bcs`) and of the rest of it (`vehicle.state`,
+/// D.7), each from when the Pi read it, so it stays known once the Pi says it no more. What is of no known key or of
+/// another type in `state` is left out.
+fn car_said(l: &mut Link, v: &Map<String, Value>, recv_ms: u64) {
+    let of = |k: &str| v.get("vehicle").and_then(|c| c.get(k)).and_then(Value::as_object);
+    if let Some(b) = of("bcs") {
+        let at = recv_ms.saturating_sub(b.get("age_ms").and_then(Value::as_u64).unwrap_or(0));
+        for k in ["locked", "doors_open", "frunk_open", "trunk_open", "charge_port_open"] {
+            l.say(k, b.get(k).unwrap_or(&Value::Null), at);
+        }
+    }
+    for (k, one) in of("state").into_iter().flatten() {
+        if let (Some(v), Some(age)) = (one.get("v"), one.get("age_ms").and_then(Value::as_u64))
+            && confirm::status_value_ok(k, v)
+        {
+            l.say(k, v, recv_ms.saturating_sub(age));
+        }
+    }
 }
 
 /// Text of the Pi or the car for people: no control or format characters, one space for any, at most 200 characters.
@@ -281,10 +302,8 @@ fn result(app: &AppState, st: &mut St, car: CarId, m: &InternalMsg, v: &Map<Stri
         let skew_ms = l.status.as_ref().map(|s| s.skew_ms);
         let made = num("at_ms").zip(skew_ms).map(|(t, skew)| (t as i64 - skew).max(0) as u64);
         let at = made.unwrap_or(m.recv_ms).max(row.sent_ms).min(m.recv_ms);
-        for (k, v) in row.after.iter().flatten().filter(|(_, v)| !v.is_null()) {
-            if l.said.get(k).is_none_or(|(_, was)| *was <= at) {
-                l.said.insert(k.clone(), (v.clone(), at));
-            }
+        for (k, v) in row.after.iter().flatten() {
+            l.say(k, v, at);
         }
         if l.ping.as_deref() == Some(id) {
             l.ping = None;

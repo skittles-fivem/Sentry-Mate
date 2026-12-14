@@ -251,18 +251,19 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
       h('div', { class: 'panel-head' }, h('h3', { class: 'panel-title' }, icon('share'), 'Settings to paste')),
       note('The broker is on the web UI\'s port: no other port is opened. The pin is the web certificate\'s SHA-256; a renewed certificate has a new one, and the apps need it again.'),
       addressPart({ network, who: 'your other devices', draw: (at) => [
-      h('h4', { class: 'mb-h4' }, 'CAN Bridge app'),
-      h('div', { class: 'mb-paste' },
-        pasteRow('Server', rhUrl('ssl', at), at ? null : none),
-        pasteRow('Certificate pin (SHA-256)', mbPinHex(b.certificate?.sha256)),
-        pasteRow('Topic prefix', p.can_bridge?.prefix || MB_DEFAULT.bridge),
-        pasteRow('User name', p.can_bridge?.username ?? null, p.can_bridge?.username ? null : 'Add a login with publish and read access first')),
-      h('h4', { class: 'mb-h4' }, 'Sentry USB'),
-      h('div', { class: 'mb-paste' },
-        pasteRow('Broker', rhUrl('mqtts', at), at ? null : none),
-        pasteRow('Topic prefix', p.sentry_usb?.prefix || 'sentrymate/<car>', mbUsbPrefixHint(p.sentry_usb)),
-        pasteRow('Certificate pin', mbPin(b.certificate?.sha256)),
-        pasteRow('User name', p.sentry_usb?.username ?? null, p.sentry_usb?.username ? null : 'Add a read-only login first'))] }));
+        h('h4', { class: 'mb-h4' }, 'CAN Bridge app'),
+        h('div', { class: 'mb-paste' },
+          pasteRow('Server', rhUrl('ssl', at), at ? null : none),
+          pasteRow('Certificate pin (SHA-256)', mbPinHex(b.certificate?.sha256)),
+          pasteRow('Topic prefix', p.can_bridge?.prefix || MB_DEFAULT.bridge),
+          pasteRow('User name', p.can_bridge?.username ?? null, p.can_bridge?.username ? null : 'Add a login with publish and read access first')),
+        h('h4', { class: 'mb-h4' }, 'Sentry USB'),
+        h('div', { class: 'mb-paste' },
+          pasteRow('Broker', rhUrl('mqtts', at), at ? null : none),
+          pasteRow('Topic prefix', p.sentry_usb?.prefix || 'sentrymate/<car>', mbUsbPrefixHint(p.sentry_usb)),
+          pasteRow('Certificate pin', mbPin(b.certificate?.sha256)),
+          pasteRow('User name', p.sentry_usb?.username ?? null, p.sentry_usb?.username ? null : 'Add a read-only login first')),
+      ] }));
   }
 
   function topicsPanel() {

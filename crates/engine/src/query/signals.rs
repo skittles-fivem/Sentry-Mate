@@ -123,21 +123,67 @@ fn sentinel(sig: &dbc::Signal, v: f64) -> bool {
     sig.values.as_ref().is_some_and(|m| m.contains_key(&raw_of(sig, v)))
 }
 
-/// The newest decoded log of a car.
-fn newest_log(e: &Engine, car: CarId) -> QResult<Option<String>> {
+/// The `most` newest decoded logs of a car, the newest first.
+fn newest_logs(e: &Engine, car: CarId, most: usize) -> QResult<Vec<String>> {
     let meta = records::meta(e.db(), car)?;
+    let mut out = Vec::new();
     for &d in meta.days.iter().rev() {
+        if out.len() >= most {
+            break;
+        }
         let rec = records::day_shared(e.db(), car, d)?;
-        let best = rec
+        let mut day: Vec<(u64, &String)> = rec
             .logs
             .iter()
             .filter(|(_, en)| en.usable && matches!(en.outcome, Outcome::Decoded { .. }))
-            .max_by_key(|(n, en)| (en.span().1, (*n).clone()));
-        if let Some((n, _)) = best {
-            return Ok(Some(n.clone()));
-        }
+            .map(|(n, en)| (en.span().1, n))
+            .collect();
+        day.sort_unstable_by(|a, b| b.cmp(a));
+        out.extend(day.into_iter().take(most - out.len()).map(|(_, n)| n.clone()));
     }
-    Ok(None)
+    Ok(out)
+}
+
+/// The newest decoded log of a car, by name: what [`last_values`] gives stays the same while this does.
+pub fn newest_log(e: &Engine, car: CarId) -> QResult<Option<String>> {
+    Ok(newest_logs(e, car, 1)?.pop())
+}
+
+/// The logs [`last_values`] decodes at most.
+pub const LAST_LOGS: usize = 3;
+
+/// What the car's newest logs last said of some signals.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LastValues {
+    /// The newest log looked at (`None`: the car has no decoded log).
+    pub newest: Option<String>,
+    /// By signal name: the value, and when the car sent it. A signal in none of the logs is left out.
+    pub values: HashMap<&'static str, (f64, u64)>,
+}
+
+/// The last value of each of the signals `names` (the DBC's names) in the car's newest decoded logs: the newest log
+/// first, and an older one only for what is still missing, at most [`LAST_LOGS`] of them.
+pub fn last_values(e: &Engine, car: CarId, names: &[&'static str]) -> QResult<LastValues> {
+    let profile = profile_of(&car_of(e, car)?);
+    let logs = newest_logs(e, car, LAST_LOGS)?;
+    let mut missing: HashMap<&str, &'static str> = names.iter().map(|n| (*n, *n)).collect();
+    let mut out = LastValues { newest: logs.first().cloned(), ..LastValues::default() };
+    for log in &logs {
+        if missing.is_empty() {
+            break;
+        }
+        let mut found: HashMap<&'static str, (f64, u64)> = HashMap::new();
+        decode_log(e, profile, log, decoding::MAX_DECODED_BYTES, |t, sig, v| {
+            if let Some(name) = missing.get(sig.name.as_str())
+                && found.get(name).is_none_or(|(_, was)| *was <= t)
+            {
+                found.insert(name, (v, t));
+            }
+        })?;
+        missing.retain(|n, _| !found.contains_key(n));
+        out.values.extend(found);
+    }
+    Ok(out)
 }
 
 /// `/cars/{car}/signals/latest`: every signal decoded from the newest log, by series name. `search` keeps the rows

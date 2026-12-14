@@ -54,6 +54,7 @@ use carlink::envelope::Kind;
 use carlink::msg::{Cc, Req};
 use carlink::registry::{self, Group, Verb};
 use engine::Engine;
+use engine::query::signals::LastValues;
 use model::CarId;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -380,7 +381,7 @@ pub(super) struct Link {
     pub sync: Option<LogSync>,
     /// Messages of the Pi's log that came before the entries they follow, by their first one.
     pub early: Vec<(u64, InternalMsg, Map<String, Value>)>,
-    /// What finals said of the car: state key, value, when.
+    /// What finals and statuses said of the car: state key, value, when ([`Link::say`]).
     pub said: BTreeMap<String, (Value, u64)>,
     pub rec: LinkRecord,
     /// When something was last said of it, by its audit code.
@@ -389,6 +390,13 @@ pub(super) struct Link {
 }
 
 impl Link {
+    /// Something the Pi said of the car as it was at `at`: the newest counts. `null` says nothing.
+    pub fn say(&mut self, k: &str, v: &Value, at: u64) {
+        if !v.is_null() && self.said.get(k).is_none_or(|(_, was)| *was <= at) {
+            self.said.insert(k.to_string(), (v.clone(), at));
+        }
+    }
+
     /// The last takeover while it is still shown.
     pub fn takeover(&self, now: u64) -> Option<&Takeover> {
         self.rec.takeovers.last().filter(|t| now.saturating_sub(t.at_ms) < TAKEOVER_SHOWN_MS)
@@ -486,6 +494,8 @@ pub struct Service {
     keys: Mutex<HashMap<String, OneKey>>,
     working: tokio::sync::Mutex<()>,
     onward: OnceLock<Arc<dyn Onward>>,
+    /// What the newest logs of each car that was asked about last said ([`Service::logged`]).
+    logged: Mutex<HashMap<CarId, Arc<LastValues>>>,
 }
 
 impl Default for Service {
@@ -502,6 +512,7 @@ impl Default for Service {
             keys: Mutex::default(),
             working: tokio::sync::Mutex::new(()),
             onward: OnceLock::new(),
+            logged: Mutex::default(),
         }
     }
 }
@@ -518,6 +529,16 @@ impl Service {
             self.notes.lock().unwrap_or_else(|p| p.into_inner()).push_back((now, n.clone()));
             self.wake.notify_one();
         }
+    }
+
+    /// What a car's logs last said, if it was worked out when `newest` was the newest of them.
+    pub(super) fn logged(&self, car: CarId, newest: &str) -> Option<Arc<LastValues>> {
+        let all = self.logged.lock().unwrap_or_else(|p| p.into_inner());
+        all.get(&car).filter(|l| l.newest.as_deref() == Some(newest)).cloned()
+    }
+
+    pub(super) fn keep_logged(&self, car: CarId, last: Arc<LastValues>) {
+        self.logged.lock().unwrap_or_else(|p| p.into_inner()).insert(car, last);
     }
 
     /// Under the lock, what the broker said read first. From blocking work only: whoever has the lock reads the

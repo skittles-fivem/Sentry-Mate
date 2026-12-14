@@ -29,7 +29,7 @@ use super::settings::{self as server, CHANGES};
 use crate::ctx::target;
 use crate::units::{self, Units};
 use crate::{ApiError, ApiResult, AppState, Fields, JsonBody, Params, Viewer, ids};
-use axum::extract::{OriginalUri, State};
+use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use engine::Engine;
@@ -906,22 +906,25 @@ const PROXY_HEADERS: [&str; 8] = [
     "cf-connecting-ip",
 ];
 
-/// How this request arrived: the host (and port) it asked for, and whether a proxy says it passed it on. A page
-/// compares the host with its own address: the same and no proxy, and the address it was opened at reaches this
-/// server itself, so another device can be given it (`ui/shared/reach.js`).
-fn reached(uri: &http::Uri, headers: &http::HeaderMap) -> Value {
+/// How this request arrived: the host (and port) it asked for, whether a proxy says it passed it on, and whether it
+/// came over HTTP/2 (as a browser's does straight to this server; a silent proxy's does not). A page compares the host
+/// with its own address: the same and no proxy, and the address it was opened at reaches this server itself, so another
+/// device can be given it (`ui/shared/reach.js`).
+fn reached(uri: &http::Uri, version: http::Version, headers: &http::HeaderMap) -> Value {
     // (HTTP/2 has it in the request's address, HTTP/1.1 in the Host header)
     let host = uri
         .authority()
         .map(|a| a.as_str().to_string())
         .or_else(|| headers.get(http::header::HOST)?.to_str().ok().map(str::to_string));
-    json!({ "host": host, "proxied": PROXY_HEADERS.iter().any(|h| headers.contains_key(*h)) })
+    json!({ "host": host, "proxied": PROXY_HEADERS.iter().any(|h| headers.contains_key(*h)),
+        "http2": version == http::Version::HTTP_2 })
 }
 
 async fn network(
     State(app): State<AppState>,
     v: Viewer,
-    OriginalUri(uri): OriginalUri,
+    uri: http::Uri,
+    version: http::Version,
     headers: http::HeaderMap,
 ) -> ApiResult<Json<Value>> {
     // the Tesla, TeslaFi, local TeslaMate and Wall Connector rows say which accounts and connectors there are and
@@ -988,7 +991,7 @@ async fn network(
         "inbound": inbound,
         "certificate": { "names": names, "sha256": sha256, "own": own },
         "upload_address": upload_address,
-        "reached": reached(&uri, &headers),
+        "reached": reached(&uri, version, &headers),
     })))
 }
 
@@ -1658,20 +1661,23 @@ mod reached_tests {
     use super::reached;
     use serde_json::json;
 
-    fn of(uri: &str, headers: &[(&'static str, &str)]) -> serde_json::Value {
+    const V1: http::Version = http::Version::HTTP_11;
+    const V2: http::Version = http::Version::HTTP_2;
+
+    fn of(uri: &str, version: http::Version, headers: &[(&'static str, &str)]) -> serde_json::Value {
         let h = headers.iter().map(|(k, v)| (http::HeaderName::from_static(k), v.parse().unwrap())).collect();
-        reached(&uri.parse().unwrap(), &h)
+        reached(&uri.parse().unwrap(), version, &h)
     }
 
     #[test]
     fn says_the_host_asked_for_and_whether_a_proxy_passed_it_on() {
-        let direct = json!({ "host": "192.0.2.20:8443", "proxied": false });
-        assert_eq!(of("/api/v1/network", &[("host", "192.0.2.20:8443")]), direct);
-        assert_eq!(of("https://192.0.2.20:8443/api/v1/network", &[]), direct, "HTTP/2");
+        let direct = json!({ "host": "192.0.2.20:8443", "proxied": false, "http2": true });
+        assert_eq!(of("/api/v1/network", V2, &[("host", "192.0.2.20:8443")]), direct);
+        assert_eq!(of("https://192.0.2.20:8443/api/v1/network", V2, &[]), direct, "HTTP/2");
         for h in super::PROXY_HEADERS {
-            let r = of("/api/v1/network", &[("host", "nas.example"), (h, "192.0.2.9")]);
-            assert_eq!(r, json!({ "host": "nas.example", "proxied": true }), "{h}");
+            let r = of("/api/v1/network", V1, &[("host", "nas.example"), (h, "192.0.2.9")]);
+            assert_eq!(r, json!({ "host": "nas.example", "proxied": true, "http2": false }), "{h}");
         }
-        assert_eq!(of("/", &[]), json!({ "host": null, "proxied": false }));
+        assert_eq!(of("/", V1, &[]), json!({ "host": null, "proxied": false, "http2": false }));
     }
 }

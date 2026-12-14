@@ -48,8 +48,8 @@ export async function mount(ctx) {
   if (schedLevel(car) === 'none') {
     replace(ctx.view, pageHead({ eyebrow: name, title: 'Schedules' }), statePanel(emptyState({
       icon: 'calendar', title: 'Schedules are not available for this car',
-      text: ctx.admin ? 'They come from the car\'s Sentry USB. Pair it, turn on car control for this car and allow its Schedules group, in Settings.' : 'They come from the car\'s Sentry USB. An admin can pair it and let your account see its schedules.',
-      action: h('a', { class: 'btn', href: state.linkTo('car', { car }) }, 'Car overview'),
+      text: ctx.admin ? 'They come from the car\'s Sentry USB. In Car control, pair it and turn on control for this car. Then tick "Schedules and battery warm-up" under What may be sent, and save.' : 'They come from the car\'s Sentry USB. An admin can pair it and let your account see its schedules.',
+      action: ctx.admin ? h('a', { class: 'btn btn--primary', href: `/settings/car-control?car=${encodeURIComponent(car)}` }, 'Open Car control') : h('a', { class: 'btn', href: state.linkTo('car', { car }) }, 'Car overview'),
     })));
     ctx.ready();
     return;
