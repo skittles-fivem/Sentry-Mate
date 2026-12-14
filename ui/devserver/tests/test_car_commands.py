@@ -203,33 +203,23 @@ class Commands(Case):
         self.assertEqual((d["status"], d["code"], d["accepted_ms"]), ("failed", "waited_too_long", None))
 
     def test_the_limits(self):
-        n = self.c.get(B + "/control")["limits"]
-        self.assertEqual(set(n), {f"{k}_{w}" for k in ("car", "risky", "opening", "alert") for w in ("left", "next_ms")} | {"steps_locked_until_ms"})
-        self.assertEqual((n["opening_left"], n["opening_next_ms"]), (3, None))
-        for _ in range(3):
+        none = {"car_left": None, "car_next_ms": None, "steps_locked_until_ms": None}
+        self.assertEqual(self.c.get(B + "/control")["limits"], none)
+        for _ in range(9):
             self.end(self.post("frunk-open")["id"])
+        self.assertEqual(self.c.get(B + "/control")["limits"], none)
+        # an older Sentry USB takes so many a minute
+        self.scenario("older-usb")
+        left = self.c.get(B + "/control")["limits"]["car_left"]
+        self.assertEqual(left, 8)
+        for _ in range(left):
+            self.end(self.post("flash")["id"])
         n = self.c.get(B + "/control")["limits"]
-        self.assertEqual(n["opening_left"], 0)
-        self.assertGreater(n["opening_next_ms"], self.server.app.clock.now() + 3_000_000)
-        self.assertGreater(self.refused(429, "rate_limited", "unlock")["retry_after_s"], 3000)
+        self.assertEqual(n["car_left"], 0)
+        self.assertGreater(n["car_next_ms"], self.server.app.clock.now())
+        self.assertLessEqual(self.refused(429, "rate_limited", "unlock")["retry_after_s"], 62)
         # a lock always goes, and counts for nothing
-        left = n["car_left"]
         self.post("lock")
-        self.assertEqual(self.c.get(B + "/control")["limits"]["car_left"], left)
-        # horn and lights count together
-        self.assertEqual((n["alert_left"], n["alert_next_ms"]), (3, None))
-        for verb in ("honk", "flash", "flash"):
-            self.post(verb)
-        n = self.c.get(B + "/control")["limits"]
-        self.assertEqual(n["alert_left"], 0)
-        self.assertGreater(n["alert_next_ms"], self.server.app.clock.now() + 500_000)
-        self.refused(429, "rate_limited", "honk")
-        self.post("climate-on")
-        # what the Sentry USB counted without this server has no time
-        self.scenario("openings-used")
-        n = self.c.get(B + "/control")["limits"]
-        self.assertEqual((n["opening_left"], n["opening_next_ms"]), (0, None))
-        self.refused(429, "rate_limited", "unlock")
 
     def test_wrong_tries_lock_the_risky_ones(self):
         self.scenario("steps")

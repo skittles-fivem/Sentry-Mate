@@ -24,7 +24,8 @@ const HEARD: usize = 64;
 const CONNS: usize = 8;
 /// A relock that failed longer ago than this is no news any more (an old log that is read again).
 const RELOCK_MS: u64 = 86_400_000;
-/// The Pi's log is asked for only while so many commands may still go to the car in this minute: people go first.
+/// The log of a Pi with fixed limits is asked for only while so many commands may still go to the car in this minute:
+/// people go first.
 const LOG_ROOM: usize = limits::SENT - 2;
 /// How often "last heard" is written down.
 const HEARD_EVERY_MS: u64 = 10 * 60_000;
@@ -648,7 +649,7 @@ pub fn look_for_strangers(app: &AppState, st: &mut St, car: CarId) -> ApiResult<
 pub fn ask_log(app: &AppState, st: &mut St, car: CarId) -> ApiResult<()> {
     let now = app.now();
     let Some(newest) = st.fresh(car, now).map(|s| s.num("log_n")) else { return Ok(()) };
-    let room = st.buckets.room(&ids::car(car), now).0 >= LOG_ROOM;
+    let room = st.minute(app, car).is_none_or(|(left, _)| left >= LOG_ROOM);
     let Some(l) = st.links.get_mut(&car).filter(|l| l.paired.state == PairState::Verified) else { return Ok(()) };
     if l.sync.as_ref().is_some_and(|s| now.saturating_sub(s.at_ms) < SYNC_WAIT_MS) {
         return Ok(());

@@ -42,7 +42,7 @@ pub use super::issue::{Ask, By, Gates, Route, issue, seen};
 use super::confirm;
 use super::ingest;
 use super::issue::{Answer, Pressed};
-use super::limits::{self, Buckets, Keys, StepFailures};
+use super::limits::{self, Keys, StepFailures, Went};
 use super::pairing::{self, PairState, Paired};
 use super::perm;
 use super::settings::{self, Person};
@@ -580,7 +580,7 @@ pub(super) struct St {
     /// When a verb of a car became unknown.
     pub unknown: HashMap<(CarId, String), u64>,
     pub answers: Keys<Answer>,
-    pub buckets: Buckets,
+    went: Went,
     pub failures: StepFailures,
     hours: Hours,
     /// The heating tests started lately: done as commands, and they run on (S.3).
@@ -890,7 +890,7 @@ impl St {
             return;
         }
         self.clock = now;
-        self.buckets.set_back(by);
+        self.went.set_back(by);
         let back = |t: &mut u64| *t = t.saturating_sub(by);
         self.unknown.values_mut().for_each(back);
         self.due.values_mut().for_each(back);
@@ -1374,10 +1374,6 @@ impl St {
                 if r.status == "cancelled" && r.was_sent() && r.signed_final.is_none() {
                     self.ended_here(car, &r, now);
                 }
-                if let Some(v) = registry::row(&r.verb).filter(|_| r.was_sent() && r.origin != Origin::System) {
-                    let counts = limits::keys(&r.car, &r.actor, false, v, &r.args, r.tier);
-                    self.buckets.went_before(&counts, r.sent_ms);
-                }
                 let lately = now.saturating_sub(r.issued_ms) < limits::KEY_MS;
                 if let Some((idem, a)) = Answer::kept(&r).filter(|_| lately) {
                     self.answers.put(idem, a, r.issued_ms, now);
@@ -1421,11 +1417,23 @@ impl St {
 
     // ---- one after the other
 
-    /// How many more commands may go to a car in this minute, less those that wait already, and when the next may.
-    pub fn room(&self, app: &AppState, car: CarId) -> (usize, u64) {
-        let (left, next) = self.buckets.room(&ids::car(car), app.now());
+    /// Whether the car's Sentry USB has no limit but those its owner set there: its status says which (D.7, `limits`).
+    /// One of an older version says nothing of them and has fixed ones, which count a lock too. One that said nothing yet
+    /// is taken for an older one.
+    fn own_limits(&self, car: CarId) -> bool {
+        let status = self.links.get(&car).and_then(|l| l.status.as_ref());
+        status.is_some_and(|s| s.v.get("limits").is_some_and(Value::is_object))
+    }
+
+    /// How many more commands may go to a car in this minute, and when the next may. `None`: nothing is held back.
+    pub fn minute(&self, app: &AppState, car: CarId) -> Option<(usize, u64)> {
+        (!self.own_limits(car)).then(|| self.went.room(&ids::car(car), app.now()))
+    }
+
+    /// [`St::minute`] for one more press: less those that wait already.
+    pub fn room(&self, app: &AppState, car: CarId) -> Option<(usize, u64)> {
         let waits = self.waiting.get(&car).into_iter().flatten().filter(|w| !w.first()).count();
-        (left.saturating_sub(waits), next)
+        self.minute(app, car).map(|(left, next)| (left.saturating_sub(waits), next))
     }
 
     /// Whether the Pi may still work on a command of the car, so that it would refuse another: one has no final yet, also
@@ -1471,9 +1479,11 @@ impl St {
         // (what was pressed after it takes its place, as it would have while it waited)
         let waits = self.waiting.get(&car);
         if waits.into_iter().flatten().any(|w| undone_by(w.pressed.verb(), w.pressed.args(), row)) {
-            let Some(w) = self.sent.remove(&row.id) else { return Ok(false) };
+            if self.sent.remove(&row.id).is_none() {
+                return Ok(false);
+            }
             self.pause.insert(car, now + BUSY_AGAIN_MS);
-            self.superseded(app, row.clone(), &w.pressed.counts)?;
+            self.superseded(app, row.clone())?;
             self.go_on(app, car);
             return Ok(true);
         }
@@ -1540,7 +1550,7 @@ impl St {
         let at = if first { all.iter().take_while(|w| w.first()).count() } else { all.len() };
         all.insert(at, Waiting { row: row.clone(), pressed: p, at_ms: now });
         for w in undone {
-            self.superseded(app, w.row, &w.pressed.counts)?;
+            self.superseded(app, w.row)?;
         }
         if let Err(e) = self.end_motion(app, car, verb, &args) {
             // (the stop waits for it all the same)
@@ -1572,8 +1582,7 @@ impl St {
     }
 
     /// Ends a command that nothing was done with, as a later press took its place.
-    fn superseded(&mut self, app: &AppState, mut gone: Row, counts: &[limits::Key]) -> ApiResult<()> {
-        self.buckets.give_back(counts, app.now());
+    fn superseded(&mut self, app: &AppState, mut gone: Row) -> ApiResult<()> {
         (gone.status, gone.code, gone.waiting) = ("cancelled".into(), Some("cancelled".into()), false);
         gone.msg = Some("It was not sent: a later press took its place.".into());
         gone.cancel_why = Some("superseded".into());
@@ -1616,7 +1625,6 @@ impl St {
                 }
             };
             if let Some((code, said)) = gone {
-                self.buckets.give_back(&w.pressed.counts, now);
                 self.not_sent(app, &mut w.row, &code, &said);
             }
         }
@@ -1624,7 +1632,7 @@ impl St {
 
     /// Sends one that waited. `false`: not yet (the Pi is not there for a moment, or its minute is full).
     fn go(&mut self, app: &AppState, car: CarId, w: &mut Waiting) -> ApiResult<bool> {
-        if self.buckets.room(&ids::car(car), app.now()).0 == 0 && !w.first() {
+        if self.minute(app, car).is_some_and(|(left, _)| left == 0) && !w.first() {
             return Ok(false);
         }
         let cc = match w.pressed.ready(app, self) {
@@ -1944,7 +1952,7 @@ impl St {
         if !sent {
             return Ok(None);
         }
-        self.buckets.went(&slug, now);
+        self.went.went(&slug, now);
         self.due.insert(row.id.clone(), row.exec_deadline_ms);
         self.live.insert(row.id.clone(), row.clone());
         if !own

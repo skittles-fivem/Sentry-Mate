@@ -83,7 +83,7 @@ SCENARIOS = {
     "maybe-late": "every command is cancelled, and later the Sentry USB says that it may have happened",
     "turned-off": "control is turned off for the car while a command runs: it and those that wait are cancelled",
     "server-restarted": "what waits for another command is ended, as after a restart of this server",
-    "openings-used": "the Sentry USB counted openings that this server does not know, so no time is told for the next",
+    "older-usb": "the Sentry USB is of an older version, which takes only so many commands a minute",
     "sparse-history": "the history is read 6 hours at a time: a part of it may be short or empty, with more behind it",
 }
 # why there is no Bluetooth link (the status's `ble_why`)
@@ -102,10 +102,8 @@ FRESH_MS = 75_000
 WAITING, WAIT_MS = 5, 15_000
 # these go before what waits, and count for no limit of the car (a lock and a stop must always get through)
 FIRST = {("lock", None), ("trunk-stop", None), ("tonneau", "stop"), ("warmup-test-stop", None)}
-# how many of each kind may go, in how long: all but a lock and a stop; risky ones; what opens the car (the Sentry USB's
-# own); horn and lights
-LIMITS = {"car": (9, 60_000), "risky": (3, 600_000), "opening": (3, 3_600_000), "alert": (3, 600_000)}
-ALERTS = {"honk", "flash"}
+# how many an older Sentry USB takes in how long, less room for a lock (any other has no limit that nobody set)
+LIMIT, LIMIT_MS = 8, 62_000
 OPENING = {"unlock", "frunk-open", "trunk-open", "door-open", "windows-vent", "homelink", "remote-start"}
 HOUR = 3_600_000
 LIVE = ("queued", "accepted")
@@ -180,7 +178,7 @@ def _state(app):
 
 def _empty(name, now):
     return {"scenario": name, "log": [], "pi": [], "keys": {}, "seq": 1043, "fails": {}, "acked": False, "told": False,
-            "set_ms": now, "car": {}, "seg": 2, "gaps": [], "strangers": {}, "queue": [], "used": {}, "relock_ms": None,
+            "set_ms": now, "car": {}, "seg": 2, "gaps": [], "strangers": {}, "queue": [], "used": [], "relock_ms": None,
             "takeover_seen": False}
 
 
@@ -592,27 +590,13 @@ def control(req):
     }
 
 
-def _used(x, kind, now):
-    """When the commands that still count for a limit went."""
-    x["used"][kind] = [t for t in x["used"].get(kind, []) if now - t < LIMITS[kind][1]]
-    return x["used"][kind]
-
-
-def _next_ms(x, kind, now):
-    """When the next one may go: None while some are left."""
-    at, (most, window) = _used(x, kind, now), LIMITS[kind]
-    return None if len(at) < most else at[-most] + window
-
-
 def _limits(x, req, now):
-    out = {}
-    for kind in LIMITS:
-        out |= {f"{kind}_left": max(0, LIMITS[kind][0] - len(_used(x, kind, now))), f"{kind}_next_ms": _next_ms(x, kind, now)}
-    if x["scenario"] is None:
-        out |= {"opening_left": None, "opening_next_ms": None}
-    if x["scenario"] == "openings-used":
-        out |= {"opening_left": 0, "opening_next_ms": None}
-    return {**out, "steps_locked_until_ms": _locked(x, req.account["id"], now)}
+    left, at = None, None
+    if x["scenario"] == "older-usb":
+        x["used"] = [t for t in x["used"] if now - t < LIMIT_MS]
+        left = max(0, LIMIT - len(x["used"]))
+        at = None if left else x["used"][-LIMIT] + LIMIT_MS
+    return {"car_left": left, "car_next_ms": at, "steps_locked_until_ms": _locked(x, req.account["id"], now)}
 
 
 def _locked(x, account, now):
@@ -809,7 +793,7 @@ def send(req):
         raise ApiError(403, "not_allowed", "This account may not send this command to this car.", extra={"reason": why})
     _gates(req, car, x, verb, args)
     cc = _step_checks(req, car, x, body) if t == 2 else None
-    _take(x, req.now, verb, args, t)
+    _take(x, req, verb, args)
     waits, queue = bool(x["queue"]) or _running(x, req.now) is not None, x["queue"]
     c = _row(x, {"kind": "account", "id": req.account["id"]}, verb, args, req.now, car)
     c["waiting"] = waits
@@ -844,26 +828,15 @@ def _running(x, now):
                  and now <= c["exec_deadline_ms"]), None)
 
 
-def _counts(verb, args, t):
-    """The limits a command counts for."""
+def _take(x, req, verb, args):
+    """One went; 429 when the limit of an older Sentry USB is used up."""
     if (verb, args.get("action")) in FIRST:
-        return []
-    opens = verb in OPENING or verb == "tonneau" and args["action"] == "open" or verb == "sunroof" and args["action"] != "close"
-    return ["car", *(["risky"] if t == 2 else []), *(["opening"] if opens else []), *(["alert"] if verb in ALERTS else [])]
-
-
-def _take(x, now, verb, args, t):
-    """One went for each limit it counts for; 429 when one of them is used up."""
-    kinds = _counts(verb, args, t)
-    waits = [(_next_ms(x, k, now), k) for k in kinds if _next_ms(x, k, now) is not None]
-    if x["scenario"] == "openings-used" and "opening" in kinds:
-        raise ApiError(429, "rate_limited", "Too many commands in a short time.", extra={"retry_after_s": 600})
-    if waits:
-        at, _ = max(waits)
+        return
+    at = _limits(x, req, req.now)["car_next_ms"]
+    if at is not None:
         raise ApiError(429, "rate_limited", "Too many commands in a short time.",
-                       extra={"retry_after_s": max(1, -(-(at - now) // 1000))})
-    for k in kinds:
-        _used(x, k, now).append(now)
+                       extra={"retry_after_s": max(1, -(-(at - req.now) // 1000))})
+    x["used"].append(req.now)
 
 
 def _later(app, delay, fn):

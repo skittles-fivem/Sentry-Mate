@@ -41,7 +41,7 @@ CONTROL = ("ok", "asleep", "offline", "never-heard", "ble-down", "driving", "ref
            "main-off", "no-groups", "not-verified", "broker-off", "no-login", "pi-no-groups", "relock-failed", "charging",
            "open-door", "no-2fa", "no-car-code", "right-hand", "taken-away", "ble-off", "ble-no-answer", "ble-repair",
            "ble-paused", "ble-lost", "no-zone", "maybe-refused", "maybe-expired", "maybe-cancelled", "maybe-late", "turned-off",
-           "server-restarted", "openings-used", "sparse-history")
+           "server-restarted", "older-usb", "sparse-history")
 TESLAMATE_TROUBLE = ("none", "connection_refused", "auth_failed", "pin_mismatch", "quiet", "catchup_failed")
 
 

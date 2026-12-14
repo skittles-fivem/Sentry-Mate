@@ -137,6 +137,11 @@ test('the labels: ages count, and only CAN is called live', () => {
   const s = read({ state: { asleep: { value: true, source: 'pi', age_ms: 9000 } } });
   assert.match(chip('car', s).text, /^Asleep/);
   assert.equal(cc.sourceText('smo'), 'Car log');
+  // a row's age only where it is clearly older than the newest value: the top says the rest
+  const at = (ms) => ({ value: true, source: 'can', at_ms: ms }), vals = { locked: at(T - 2000), volume: at(T - 11 * 60_000), p2d_on: at(T - 3 * 3_600_000) };
+  assert.deepEqual(Object.values(vals).map((x) => cc.olderText(x, vals, T)), ['', '', '3 h ago']);
+  assert.equal(cc.olderText(at(T - 3 * 3_600_000), { a: at(T - 3 * 3_600_000 - 60_000) }, T), '', 'a car asleep for hours: all as old');
+  assert.equal(cc.olderText({ value: 1, at_ms: null }, vals, T), '');
   // nobody says the gear now: the last one of a log, as what it is
   const n = read({ reach: { status_age_ms: null }, state: { gear: null, asleep: null } });
   const car = (values) => cc.chips(n, values, T).find((x) => x.id === 'car').text;
@@ -241,23 +246,19 @@ test('the most the car may charge with: what it says now, else what its logs sai
 });
 
 test('the limits: which one holds a button, and until when', () => {
-  const c = read({ top: { limits: { car_left: 0, car_next_ms: T + 20_000, risky_left: 2, risky_next_ms: null, opening_left: 0, opening_next_ms: T + 600_000, steps_locked_until_ms: null } } });
+  // an older Sentry USB takes so many a minute
+  const c = read({ top: { limits: { car_left: 0, car_next_ms: T + 20_000, steps_locked_until_ms: null } } });
   const of = (verb, tier = 0, args = {}) => cc.limitOf(c, { verb, tier, args }, T)?.kind ?? null;
-  assert.deepEqual([of('climate-on'), of('unlock', 2), of('lock'), of('trunk-stop'), of('tonneau', 0, { action: 'stop' })], ['car', 'opening', null, null, null], 'a lock and a stop always go');
+  assert.deepEqual([of('climate-on'), of('unlock', 2), of('lock'), of('trunk-stop'), of('tonneau', 0, { action: 'stop' })], ['car', 'car', null, null, null], 'a lock and a stop always go');
   assert.equal(cc.limitOf(c, { verb: 'climate-on', tier: 0, args: {} }, T + 20_000), null, 'its time came');
-  assert.match(cc.limitText(cc.limitOf(c, { verb: 'unlock', tier: 2, args: {} }, T), T, () => '15:10'), /only a few times an hour.*15:10/);
   const locked = read({ top: { limits: { steps_locked_until_ms: T + 5 } } });
   assert.equal(cc.limitOf(locked, { verb: 'unlock', tier: 2, args: {} }, T).kind, 'locked');
+  // any other has none, and what an older server said of the openings holds nothing
+  for (const limits of [{ car_left: null, car_next_ms: null }, { car_left: 5, car_next_ms: null, opening_left: 0, opening_next_ms: T + 600_000, risky_left: 0, risky_next_ms: null }]) {
+    for (const [verb, tier] of [['unlock', 2], ['honk', 1], ['climate-on', 0]]) assert.equal(cc.limitOf(read({ top: { limits } }), { verb, tier, args: {} }, T), null, verb);
+  }
   assert.equal(cc.limitOf(read({}), { verb: 'unlock', tier: 2, args: {} }, T), null, 'a server that says no limits');
-  // the Sentry USB counted some that this server does not know: no time is told
-  const used = read({ top: { limits: { opening_left: 0, opening_next_ms: null } } });
-  const said = cc.limitText(cc.limitOf(used, { verb: 'unlock', tier: 2, args: {} }, T), T, () => '15:10');
-  assert.match(said, /at most 3 times an hour, and they are used up\. Try again later/);
-  assert.doesNotMatch(said, /never/);
-  const alert = read({ top: { limits: { car_left: 5, alert_left: 0, alert_next_ms: T + 90_000 } } });
-  const horn = cc.limitOf(alert, { verb: 'honk', tier: 1, args: {} }, T);
-  assert.deepEqual([horn.kind, cc.limitOf(alert, { verb: 'flash', tier: 1, args: {} }, T).kind, cc.limitOf(alert, { verb: 'climate-on', tier: 0, args: {} }, T)], ['alert', 'alert', null]);
-  assert.match(cc.limitText(horn, T, () => '15:10'), /horn and the lights.*at 15:10\.$/);
+  assert.match(cc.failText({ status: 'refused', code: 'rate_limited', verb: 'unlock', args: {} }), /in its own settings.*older version/);
 });
 
 test('a command that waits its turn, and why one was cancelled', () => {

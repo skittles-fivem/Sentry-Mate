@@ -189,7 +189,6 @@ pub(super) struct Pressed {
     asked: perm::Asked,
     taken: bool,
     pub cc: Option<Cc>,
-    pub counts: Vec<limits::Key>,
 }
 
 impl Pressed {
@@ -376,15 +375,14 @@ fn offline() -> ApiError {
     ApiError::conflict("pi_offline", "The Sentry USB in the car is offline.")
 }
 
-/// Whether the limits let one more go.
-fn limited(app: &AppState, st: &St, car: CarId, w: &Wanted, counts: &[limits::Key]) -> ApiResult<()> {
-    let now = app.now();
-    st.buckets.check(counts, now).map_err(rate_limited)?;
-    let (left, next) = st.room(app, car);
-    if left == 0 && !limits::first(w.verb.name, &w.args) {
-        return Err(rate_limited(next.saturating_sub(now).div_ceil(1000).max(1)));
+/// Whether one more may go now: a Sentry USB of an older version takes so many a minute, a lock among them.
+fn limited(app: &AppState, st: &St, car: CarId, w: &Wanted) -> ApiResult<()> {
+    match st.room(app, car) {
+        Some((0, next)) if !limits::first(w.verb.name, &w.args) => {
+            Err(rate_limited(next.saturating_sub(app.now()).div_ceil(1000).max(1)))
+        }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// Step 7.
@@ -484,17 +482,11 @@ pub async fn issue(app: &AppState, ask: Ask) -> ApiResult<Value> {
     }
     let w = wanted(app, &ask)?;
     let tier = registry::tier(w.verb, &w.args);
-    let who = match &ask.by {
-        By::Person(_) => format!("a{account}"),
-        By::Schedule { id, .. } => format!("sched-{id}"),
-    };
-    let scheduled = matches!(ask.by, By::Schedule { .. });
-    let counts = limits::keys(&ids::car(ask.car), &who, scheduled, w.verb, &w.args, tier);
-    let (ask, w, counts, asked) = app
+    let (ask, w, asked) = app
         .blocking(move |app| {
             let asked = app.control.with(app, |st| {
                 let asked = allowed(app, st, &ask, &w)?;
-                limited(app, st, ask.car, &w, &counts)?;
+                limited(app, st, ask.car, &w)?;
                 if tier >= 2 {
                     steps_given(app, st, &ask, &w, &asked)?;
                 }
@@ -503,7 +495,7 @@ pub async fn issue(app: &AppState, ask: Ask) -> ApiResult<Value> {
                 st.may_wait(app, &ask, w.verb, &w.args)?;
                 Ok::<_, ApiError>(asked)
             })?;
-            Ok((ask, w, counts, asked))
+            Ok((ask, w, asked))
         })
         .await?;
     if tier >= 2 {
@@ -521,10 +513,10 @@ pub async fn issue(app: &AppState, ask: Ask) -> ApiResult<Value> {
         .blocking(move |app| {
             app.control.with(app, |st| {
                 let (exact, plain) = hashes(app, ask.route, &ask.body);
-                let mut pressed = Pressed { ask, w, asked, taken: false, cc: None, counts };
+                let mut pressed = Pressed { ask, w, asked, taken: false, cc: None };
                 // (as it is now: something may have changed while the password was checked)
                 let cc = pressed.ready(app, st)?;
-                limited(app, st, car, &pressed.w, &pressed.counts)?;
+                limited(app, st, car, &pressed.w)?;
                 pressed.take(cc);
                 let mut row = Row {
                     verb: pressed.w.verb.name.into(),
@@ -541,10 +533,8 @@ pub async fn issue(app: &AppState, ask: Ask) -> ApiResult<Value> {
                         row.actor = format!("sched-{id}");
                     }
                 }
-                let counts = pressed.counts.clone();
                 let row = st.press(app, car, row, pressed)?.ok_or_else(offline)?;
                 let now = app.now();
-                st.buckets.take(&counts, now);
                 st.answers.put(idem, Answer { exact: Some(exact), plain, body: answer(&row) }, now, now);
                 Ok(row)
             })

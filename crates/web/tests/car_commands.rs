@@ -408,51 +408,31 @@ async fn a_pin_is_nowhere() {
     assert!(texts.iter().all(|t| !t.contains("7391")), "{texts:?}");
 }
 
+/// No command has a limit but one the owner set on the Sentry USB.
 #[tokio::test]
-async fn too_many_at_once() {
+async fn no_command_is_held_back_for_the_ones_before_it() {
+    let (k, mut admin, _link) = Kit::ready().await;
+    for verb in ["unlock", "frunk-open", "windows-vent", "honk", "flash", "wake", "sentry-off"] {
+        for _ in 0..7 {
+            let id = k.sent(&mut admin, verb, json!({})).await;
+            k.until(&mut admin, &id, "done").await;
+        }
+    }
+    let v = ok(admin.get(&k.url("/control")).await)["limits"].clone();
+    assert_eq!(v, json!({ "car_left": null, "car_next_ms": null, "steps_locked_until_ms": null }));
+}
+
+/// A Sentry USB of an older version says nothing of its limits: it takes ten a minute, a lock among them.
+#[tokio::test]
+async fn a_lock_always_fits_beside_what_an_older_sentry_usb_takes() {
     let (k, mut admin, link) = Kit::ready().await;
-    let limited = |r: &web::testkit::Res, wait: u64| {
-        is(r, 429, "rate_limited");
-        assert_eq!(r.json()["error"]["retry_after_s"], json!(wait), "{}", r.text());
-        assert_eq!(r.header("retry-after").map(str::to_string), Some(wait.to_string()));
-    };
-    let run = async |admin: &mut Client, verb: &str| {
-        let id = k.sent(admin, verb, json!({})).await;
-        k.until(admin, &id, "done").await;
-    };
+    k.world().more = json!({ "limits": null }).as_object().unwrap().clone();
+    k.later(&mut admin, &link, 2 * MIN).await;
     let limits = async |admin: &mut Client| ok(admin.get(&k.url("/control")).await)["limits"].clone();
-    k.later(&mut admin, &link, 2 * MIN).await;
-    let v = limits(&mut admin).await;
-    assert_eq!(
-        (&v["risky_left"], &v["risky_next_ms"], &v["opening_left"]),
-        (&json!(3), &Value::Null, &json!(3)),
-        "{v}"
-    );
-    assert!(v["car_left"].as_u64().unwrap() >= 6 && v["car_next_ms"].is_null(), "{v}");
-    run(&mut admin, "wake").await;
-    limited(&k.send(&mut admin, json!({ "verb": "wake" })).await, 60);
-    run(&mut admin, "honk").await;
-    run(&mut admin, "flash").await;
-    limited(&k.send(&mut admin, json!({ "verb": "honk" })).await, 30);
-    k.later(&mut admin, &link, 2 * MIN).await;
-    for _ in 0..3 {
-        run(&mut admin, "unlock").await;
-    }
-    // three risky ones in ten minutes; the page is told when the next may go
-    limited(&k.send(&mut admin, json!({ "verb": "unlock" })).await, 200);
-    let (v, now) = (limits(&mut admin).await, k.now());
-    assert_eq!((&v["risky_left"], &v["risky_next_ms"]), (&json!(0), &json!(now + 200_000)), "{v}");
-    // the three openings an hour of the Sentry USB itself
-    assert_eq!((&v["opening_left"], &v["opening_next_ms"]), (&json!(0), &json!(now + HOUR)), "{v}");
-    // a lock goes always
-    for _ in 0..4 {
-        run(&mut admin, "lock").await;
-    }
-    // what goes to the car in a minute ends below what its Sentry USB takes
-    k.later(&mut admin, &link, 2 * MIN).await;
+    assert!(limits(&mut admin).await["car_left"].as_u64().unwrap() >= 6);
     let mut sent = 0;
     let r = loop {
-        let r = k.send(&mut admin, json!({ "verb": "volume", "args": { "abs_x10": 30 } })).await;
+        let r = k.send(&mut admin, json!({ "verb": "unlock" })).await;
         if r.status != 202 {
             break r;
         }
@@ -461,59 +441,19 @@ async fn too_many_at_once() {
     };
     is(&r, 429, "rate_limited");
     assert!((6..=8).contains(&sent), "{sent}");
+    let wait = r.json()["error"]["retry_after_s"].as_u64().unwrap();
+    assert!((1..=62).contains(&wait) && r.header("retry-after") == Some(wait.to_string().as_str()), "{}", r.text());
     let v = limits(&mut admin).await;
     assert_eq!(v["car_left"], json!(0), "{v}");
     assert!(v["car_next_ms"].as_u64().unwrap() > k.now(), "{v}");
-    run(&mut admin, "lock").await;
-    // five of an account in an hour
-    k.later(&mut admin, &link, 8 * MIN).await;
-    run(&mut admin, "unlock").await;
-    run(&mut admin, "unlock").await;
-    k.later(&mut admin, &link, MIN).await;
-    let r = k.send(&mut admin, json!({ "verb": "unlock" })).await;
-    is(&r, 429, "rate_limited");
-}
-
-#[tokio::test]
-async fn honks_and_risky_commands_stay_below_what_the_sentry_usb_takes() {
-    let (k, mut admin, link) = Kit::ready().await;
-    k.later(&mut admin, &link, 2 * MIN).await;
-    let limits = async |admin: &mut Client| ok(admin.get(&k.url("/control")).await)["limits"].clone();
-    assert_eq!(limits(&mut admin).await["alert_left"], json!(2));
-    let start = k.now();
-    for _ in 0..2 {
-        for verb in ["honk", "flash"] {
-            let id = k.sent(&mut admin, verb, json!({})).await;
-            k.until(&mut admin, &id, "done").await;
-        }
-        k.later(&mut admin, &link, 2 * MIN).await;
-    }
-    // (two in a minute are free again: the four in ten minutes are not)
-    let next = start + 10 * MIN + 20_000;
-    let v = limits(&mut admin).await;
-    assert_eq!((&v["alert_left"], &v["alert_next_ms"]), (&json!(0), &json!(next)), "{v}");
-    let r = k.send(&mut admin, json!({ "verb": "honk" })).await;
-    is(&r, 429, "rate_limited");
-    assert_eq!(r.json()["error"]["retry_after_s"], json!((next - k.now()) / 1000));
-    k.later(&mut admin, &link, next - k.now()).await;
-    assert_eq!(limits(&mut admin).await["alert_left"], json!(2));
-
-    // six risky ones in an hour, of all accounts together
-    let (mut a, _) = driver(&k, &mut admin, "driver-a").await;
-    let start = k.now();
-    for _ in 0..3 {
-        for c in [&mut admin, &mut a] {
-            let id = k.sent(c, "unlock", json!({})).await;
-            k.until(c, &id, "done").await;
-        }
-        k.later(&mut admin, &link, 8 * MIN).await;
-    }
-    let next = start + HOUR + 20_000;
-    for c in [&mut admin, &mut a] {
-        let v = limits(c).await;
-        assert_eq!((&v["risky_left"], &v["risky_next_ms"]), (&json!(0), &json!(next)), "{v}");
-        is(&k.send(c, json!({ "verb": "unlock" })).await, 429, "rate_limited");
-    }
+    let id = k.sent(&mut admin, "lock", json!({})).await;
+    k.until(&mut admin, &id, "done").await;
+    // it was updated: nothing is held back any more
+    k.world().more.clear();
+    k.later(&mut admin, &link, 1).await;
+    assert_eq!(limits(&mut admin).await["car_left"], Value::Null);
+    let id = k.sent(&mut admin, "unlock", json!({})).await;
+    k.until(&mut admin, &id, "done").await;
 }
 
 // ---- one after the other
@@ -1302,40 +1242,18 @@ async fn what_is_only_the_pis_own_needs_no_car() {
 }
 
 #[tokio::test]
-async fn twenty_edits_and_four_tests_an_hour() {
-    let (k, mut admin, link) = scheds().await;
-    // one that was refused is not counted
+async fn edits_and_warm_up_tests_have_no_limit() {
+    let (k, mut admin, _link) = scheds().await;
+    for verb in ["warmup-test-start"; 6] {
+        let id = k.edited(&mut admin, verb, json!({})).await;
+        k.until(&mut admin, &id, "done").await;
+    }
+    let id = k.edited(&mut admin, "warmup-test-stop", json!({})).await;
+    k.until(&mut admin, &id, "done").await;
     for _ in 0..25 {
         let gone = json!({ "base_version": 1, "item": "ch-1790000009" });
         is(&k.edit(&mut admin, "sched-delete", gone).await, 409, "changed_on_pi");
     }
-    let add = || args(1, heat("New", 60), json!({ "type": "battery_heat" }));
-    // (eight commands a minute go to a car; by then more than one of the twenty has come back)
-    k.later(&mut admin, &link, 2 * MIN).await;
-    let mut sent = 0;
-    let r = loop {
-        let r = k.edit(&mut admin, "sched-add", add()).await;
-        if r.status != 202 {
-            break r;
-        }
-        sent += 1;
-        let id = r.json()["id"].as_str().unwrap().to_string();
-        wait("it ended", async || k.command(&mut admin, &id).await["final_ms"].is_u64()).await;
-        k.later(&mut admin, &link, 10_000).await;
-    };
-    is(&r, 429, "rate_limited");
-    assert_eq!(sent, 21);
-    assert!((1..=180).contains(&r.json()["error"]["retry_after_s"].as_u64().unwrap()), "{}", r.text());
-    for verb in ["warmup-test-start", "warmup-test-start", "warmup-test-start", "warmup-test-start"] {
-        let id = k.edited(&mut admin, verb, json!({})).await;
-        k.until(&mut admin, &id, "done").await;
-        k.later(&mut admin, &link, 10_000).await;
-    }
-    let r = k.edit(&mut admin, "warmup-test-start", json!({})).await;
-    is(&r, 429, "rate_limited");
-    assert!((181..=900).contains(&r.json()["error"]["retry_after_s"].as_u64().unwrap()), "{}", r.text());
-    let id = k.edited(&mut admin, "warmup-test-stop", json!({})).await;
-    k.until(&mut admin, &id, "done").await;
 }
 
 #[tokio::test]

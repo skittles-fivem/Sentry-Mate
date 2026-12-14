@@ -42,7 +42,10 @@
 .ct-rows--now { display: grid; grid-template-columns: repeat(auto-fit, minmax(round(16rem, var(--e)), 1fr)); column-gap: round(2rem, var(--e)); align-items: start; }
 .ct-panel > .ct-rows--now > .ct-row { border-top: 0; padding-block: round(0.5rem, var(--e)); }
 
-/* a row: what it is and how it stands, its buttons, and under both what became of the last press */
+/* a row: what it is and how it stands, then what became of the last press (beside it where there is room, else under it), its buttons */
+.ct-rows { container: ct-rows / inline-size; }
+.ct-rows--now { container-type: normal; }
+.ct-rows--now .ct-line { min-height: 0; }
 .ct-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: round(0.375rem, var(--e)) round(1rem, var(--e)); padding: round(0.75rem, var(--e)) 0; border-top: 1px solid var(--line); }
 .ct-panel > .ct-rows:first-of-type > .ct-row:first-child { border-top: 0; padding-top: round(0.125rem, var(--e)); }
 .ct-rows > .ct-row:last-child { padding-bottom: round(0.125rem, var(--e)); }
@@ -52,6 +55,12 @@
 .ct-line { flex: 1 0 100%; min-width: 0; min-height: round(calc(1.4 * max(0.75rem, var(--fs-floor))), 2px); }   /* (kept free: a press moves nothing) */
 .ct-src { display: block; font-size: max(0.75rem, var(--fs-floor)); color: var(--text-3); font-variant-numeric: tabular-nums; }
 .ct-val:empty, .ct-src[hidden] { display: none; }
+@container ct-rows (min-width: 34rem) {
+  /* (room for two small lines is kept in every row: a press moves nothing) */
+  .ct-text { flex-wrap: nowrap; align-items: center; min-height: round(calc(2.8 * max(0.75rem, var(--fs-floor))), 2px); }
+  .ct-label, .ct-val { flex: none; }
+  .ct-line { flex: 1 1 0; min-height: 0; }
+}
 .ct-acts { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: round(0.5rem, var(--e)); min-width: 0; }
 .ct-acts .btn { min-width: round(4rem, var(--e)); justify-content: center; }
 .ct-acts .select { width: auto; max-width: round(13rem, var(--e)); }

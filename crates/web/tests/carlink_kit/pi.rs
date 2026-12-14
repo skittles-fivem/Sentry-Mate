@@ -222,7 +222,7 @@ impl World {
             "last_seq": self.last_seq, "access_used_hour": 0, "car_code_slots": self.slots.len(),
             "car_code_required": self.told_car_code, "relock_s": 60,
             "verbs": registry::VERBS.iter().filter(|v| !v.internal).map(|v| v.name).collect::<Vec<_>>(),
-            "version": "1.0.0", "log_n": self.log.len(),
+            "version": "1.0.0", "log_n": self.log.len(), "limits": {},
         });
         if self.shares() {
             (v["warmup"], v["sched_ver"]) = (self.warmup_status(), json!(self.scheds.ver));

@@ -271,7 +271,7 @@ export async function mount(ctx) {
     // (typed(): what a person chose and did not send yet, or null; put(v): that again, in a row drawn anew)
     const p = { row, buttons: [], follow: null, typed: null, put: null, most: null, why, slot: () => row.id };
     p.value = row.value ? h('span', { class: 'ct-val' }) : null;
-    // the small line: where the value comes from, or why a button is off; while a command is under way, how far it is
+    // the small line: what the row is for, how old a value older than the others is, or why a button is off; while a command is under way, how far it is
     p.source = h('span', { class: 'ct-src' });
     p.state = h('p', { class: 'ct-state', role: 'status', hidden: true });
     parts.push(p);
@@ -569,7 +569,10 @@ export async function mount(ctx) {
       if (row.value) {
         const x = cc.rowValue(row, v, t, words());
         setText(p.value, x?.text ?? '');
-        if (x) from = x.source;
+        // (where each value is from and its age: on the value itself, not in a line of every row. The top says how fresh it all is)
+        if (x) from = cc.olderText(x, v, t);
+        const origin = x?.source ?? '';
+        if (p.value.title !== origin) p.value.title = origin;
         // (only what is in sight: not what is folded away)
         else if (!p.state.closest('details:not([open])')) unsaid += 1;
         if (x && v[row.value]) p.follow?.(v[row.value]);
@@ -614,9 +617,6 @@ export async function mount(ctx) {
       // (a line that stays is of then, not of now)
       setText(p.state.lastChild, ended != null ? time(ended, tz) : '');
     }
-    // (how many more the Sentry USB lets through, once some of them went)
-    const openings = C.limits.opening?.left, access = parts.find((p) => p.why?.id === 'ct-access-why')?.why;
-    if (access && !whys.get(access) && openings > 0 && openings < 3) whys.set(access, `${openings} more ${openings === 1 ? 'opening' : 'openings'} this hour`);
     for (const [el, text] of whys) setText(el, text);
     for (const x of folds) { const f = cc.foldText(x.rows, v); setText(x.text, f.text); setText(x.on, f.on); }
     // (not before the logs were asked: they mostly say it)

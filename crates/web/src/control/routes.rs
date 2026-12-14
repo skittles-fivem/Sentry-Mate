@@ -13,7 +13,6 @@
 
 use super::confirm;
 use super::ingest;
-use super::limits::Key;
 use super::pairing::{self, PairState};
 use super::perm;
 use super::service::{self, Ask, By, Link, Route, St};
@@ -39,10 +38,6 @@ use std::time::Duration;
 /// How many entries of the Pi's log one answer looks at, and how many hours of the history that have commands.
 const LOOK: u64 = 5000;
 const LOOK_HOURS: usize = 200;
-/// The Pi's own limit of the commands that open something, in an hour (I.4; its owner may set less, which it does not
-/// say).
-const OPENINGS: u64 = 3;
-const HOUR_MS: u64 = 3_600_000;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -299,40 +294,15 @@ async fn last_known(State(app): State<AppState>, v: Viewer, CarParam(car): CarPa
     Ok(Json(decoded.await?))
 }
 
-/// How many more commands the account may send to the car now, all in all, risky ones and (as far as the Pi's last
-/// status tells) ones that open something, each with when the next may go while none may.
-fn limits_view(app: &AppState, st: &mut St, car: CarId, role: &Role) -> ApiResult<Value> {
-    let (slug, who, now) = (ids::car(car), format!("a{}", role.account), app.now());
-    let (mut left, mut next) = st.buckets.left(&[Key::Car(slug.clone()), Key::Actor(who.clone())], now);
-    let (room, free_ms) = st.room(app, car);
-    if room == 0 {
-        next = next.max(Some(free_ms));
-    }
-    left = left.min(room as u64);
-    let (risky, risky_next) = st.buckets.left(&[Key::CarT2(slug.clone()), Key::ActorT2(who)], now);
-    let (alert, alert_next) = st.buckets.left(&[Key::Alert(slug.clone())], now);
-    let told = st.fresh(car, now).map(|s| (s.num("access_used_hour"), s.recv_ms));
-    let (mut opening, mut opening_next) = (None, None);
-    if let Some((used, at)) = told {
-        let opens = |r: &Row| registry::row(&r.verb).is_some_and(|v| registry::opening(v, &r.args));
-        // (one the Pi took counts there from when it took it, whatever became of it)
-        let since = now.saturating_sub(HOUR_MS);
-        let ours = st.list(app, car, (since, None), 50, |r| r.accepted_ms.is_some_and(|t| t > since) && opens(r))?;
-        let times: Vec<u64> = ours.iter().filter_map(|r| r.accepted_ms).collect();
-        let used = (used + times.iter().filter(|t| **t > at).count() as u64).max(times.len() as u64);
-        opening = Some(OPENINGS.saturating_sub(used));
-        if used >= OPENINGS {
-            // (the newest first; one that Sentry Mate did not send has a time it does not know)
-            opening_next = times.get(OPENINGS as usize - 1).map(|t| t + HOUR_MS);
-        }
-    }
-    Ok(json!({
-        "car_left": left, "car_next_ms": next.filter(|_| left == 0),
-        "risky_left": risky, "risky_next_ms": risky_next.filter(|_| risky == 0),
-        "opening_left": opening, "opening_next_ms": opening_next,
-        "alert_left": alert, "alert_next_ms": alert_next.filter(|_| alert == 0),
-        "steps_locked_until_ms": st.failures.locked(role.account, now),
-    }))
+/// How many more commands may go to the car now, and when the next may while none may: null where nothing is held back.
+/// Only a Sentry USB of an older version has a limit that nobody set.
+fn limits_view(app: &AppState, st: &St, car: CarId, role: &Role) -> Value {
+    let room = st.room(app, car);
+    json!({
+        "car_left": room.map(|(left, _)| left),
+        "car_next_ms": room.filter(|(left, _)| *left == 0).map(|(_, next)| next),
+        "steps_locked_until_ms": st.failures.locked(role.account, app.now()),
+    })
 }
 
 fn control_view(app: &AppState, st: &mut St, car: CarId, role: &Role) -> ApiResult<Value> {
@@ -341,7 +311,7 @@ fn control_view(app: &AppState, st: &mut St, car: CarId, role: &Role) -> ApiResu
     let s = settings::load(&e)?;
     let state = pairing::load(&e)?.cars.remove(&slug).and_then(|p| p.paired).map(|p| p.state);
     st.link(app, car)?;
-    let limits = limits_view(app, st, car, role)?;
+    let limits = limits_view(app, st, car, role);
     let online = st.online(app, car);
     let broker = broker::load(&e)?.is_some_and(|b| b.enabled) && app.service::<BrokerService>().is_ok();
     // (who unlocked the car is told that it may still be unlocked, as every admin is)

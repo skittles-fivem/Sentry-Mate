@@ -219,16 +219,11 @@ const NO_WAKE = new Set(['lock', 'unlock', 'auto-secure', 'remote-start', 'frunk
 const NOT_ASLEEP = new Set(['media-toggle', 'media-next', 'media-prev', 'media-fav-next', 'media-fav-prev', 'volume']);
 /** What a command does to a sleeping car: 'wakes' it first, is 'refused', or 'works' as it is. */
 export const onSleeping = (verb) => (NOT_ASLEEP.has(verb) ? 'refused' : NO_WAKE.has(verb) ? 'works' : 'wakes');
-const OPENING = new Set(['unlock', 'frunk-open', 'trunk-open', 'door-open', 'windows-vent', 'homelink', 'remote-start']);
-/** Whether a command opens the car: the Sentry USB takes only a few of them an hour (I.4). */
-export const opens = (verb, args = {}) => OPENING.has(verb) || (verb === 'tonneau' && args?.action === 'open') || (verb === 'sunroof' && ['vent', 'open'].includes(args?.action));
 const isStop = (verb, args) => verb === 'trunk-stop' || (verb === 'tonneau' && args?.action === 'stop');
 /** Lock and the stops go before everything that waits, and no limit of the car holds them. */
 const goesFirst = (verb, args) => verb === 'lock' || isStop(verb, args);
 /** What is pressed several times in a row: each press is a command of its own. */
 const INROW = /^(volume$|media-|seat-|auto-seat-)/;
-/** Horn and lights: the Sentry USB takes only a few of them in 10 minutes (I.4). */
-const ALERTS = new Set(['honk', 'flash']);
 
 /** The group of a verb with these args (only the sunroof's depends on them). */
 export const groupOf = (verb, args, given) => (verb === 'sunroof' ? (args?.action === 'close' ? 'comfort' : 'access') : given);
@@ -295,8 +290,8 @@ export function readControl(d, nowMs) {
     pi_none: told && !allow.size,
     // one of what it may use opens the car or turns Sentry off (also where the Sentry USB's own switch is off now); null: no list came
     has_risky: Array.isArray(d?.verbs) ? d.verbs.some((v) => (v?.tier ?? 0) >= 2) : null,
-    // how many may go now, and when the next one may: all together, risky ones, what opens the car, horn and lights (null: not told)
-    limits: { car: left(most.car_left, most.car_next_ms), risky: left(most.risky_left, most.risky_next_ms), opening: left(most.opening_left, most.opening_next_ms), alert: left(most.alert_left, most.alert_next_ms) },
+    // how many may go now, and when the next one may: only where the Sentry USB is of an older version, which takes so many a minute (else null)
+    limits: { car: left(most.car_left, most.car_next_ms) },
     locked_until_ms: num(most.steps_locked_until_ms),
     driver_right: typeof d?.driver_right === 'boolean' ? d.driver_right : null,
     steps: { password: !!steps.password, code: !!steps.code, car_code: !!steps.car_code, slot: steps.car_code_slot !== false, by_admin: Array.isArray(steps.set_by_admin) ? steps.set_by_admin : [] },
@@ -481,18 +476,29 @@ export function valueText(key, v, { fahrenheit = false, km = false } = {}) {
 export const optionText = (row, value, label, opts) => (row.arg === 'level' && valueText('cop_level', value, opts)) || label;
 
 /**
- * What a row says the car is doing now: { text, source }, or null when nobody said it. source: where it comes from and how old
- * it is. The lock says an open door too, and where that is from when it is another word than the lock's.
+ * What a row says the car is doing now: { text, source, at_ms }, or null when nobody said it. source: where it comes from and
+ * how old it is; at_ms: when it was so. The lock says an open door too, and where that is from when it is another word than the lock's.
  */
 export function rowValue(row, values, nowMs, opts = {}) {
   const x = row.value ? values[row.value] : null, text = x ? valueText(row.value, x.value, opts) : null;
   const from = (v) => `${sourceText(v.source)} · ${v.at_ms == null ? 'age unknown' : `${ageText(nowMs - v.at_ms)} ago`}`;
   const y = row.also ? values[row.also] : null, more = y ? valueText(row.also, y.value, opts) : null;
-  if (more == null) return text == null ? null : { text, source: from(x) };
+  if (more == null) return text == null ? null : { text, source: from(x), at_ms: x.at_ms };
   const doors = row.also === 'doors_open' ? (y.value === 0 ? 'all doors closed' : `${more.replace(/^Open: /, '')} open`) : more;
-  if (text == null) return { text: capital(doors), source: from(y) };
+  if (text == null) return { text: capital(doors), source: from(y), at_ms: y.at_ms };
   const same = sourceText(x.source) === sourceText(y.source) && Math.abs((x.at_ms ?? 0) - (y.at_ms ?? 0)) < 60000;
-  return { text: `${text}, ${doors}`, source: same ? from(x) : `${from(x)}; doors: ${from(y)}` };
+  return { text: `${text}, ${doors}`, source: same ? from(x) : `${from(x)}; doors: ${from(y)}`, at_ms: x.at_ms == null || y.at_ms == null ? null : Math.min(x.at_ms, y.at_ms) };
+}
+
+const OLDER_MS = 15 * 60000;
+/**
+ * How old a row's value is ("3 h ago"), only where it is clearly older than the newest thing the car said: the page's top says how
+ * fresh the rest is. '' otherwise.
+ */
+export function olderText(x, values, nowMs) {
+  if (x?.at_ms == null) return '';
+  const newest = Math.max(...Object.values(values).map((v) => v?.at_ms ?? -Infinity));
+  return newest - x.at_ms > OLDER_MS ? `${ageText(nowMs - x.at_ms)} ago` : '';
 }
 
 /** The most the car may charge with: what it says now, else what its logs said last (`logged`: the answer of control/last-known; a higher current it had itself counts too), else 48. */
@@ -765,8 +771,7 @@ const FAIL = {
   car_code_needed: 'The Sentry USB now asks for the car code.',
   car_code_wrong: 'The car code was wrong.',
   car_code_locked: 'Too many wrong car codes. Try again in 15 minutes.',
-  rate_limited: (m, c) => (opens(c?.verb, c?.args) ? 'The Sentry USB takes at most 3 commands an hour that open the car, and they are used up. Try again later.'
-    : ['honk', 'flash'].includes(c?.verb) ? 'The Sentry USB takes at most 4 of these in 10 minutes. Try again later.' : 'Too many commands for the Sentry USB: it takes at most 10 a minute. Try again in a minute.'),
+  rate_limited: 'The Sentry USB has a limit for this, and it is used up. The limits are in its own settings. An older version has fixed ones: update it to be rid of them.',
   // (an older server has one code for the two)
   waited_too_long: (m) => (/server was restarted/i.test(m || '') ? SERVER_RESTARTED : 'The commands before it took too long, so this one was not sent. Press again if you still want it.'),
   server_restarted: () => SERVER_RESTARTED,
@@ -1014,17 +1019,13 @@ export function limitOf(c, action, nowMs) {
   if (action.tier >= 2 && c.locked_until_ms != null && c.locked_until_ms > nowMs) return { kind: 'locked', until_ms: c.locked_until_ms };
   const used = (kind) => { const x = c.limits[kind]; return x && x.left <= 0 && !(x.next_ms != null && x.next_ms <= nowMs) ? { kind, until_ms: x.next_ms } : null; };
   if (goesFirst(action.verb, action.args)) return null;
-  return (opens(action.verb, action.args) && used('opening')) || (action.tier >= 2 && used('risky')) || (ALERTS.has(action.verb) && used('alert')) || used('car');
+  return used('car');
 }
 /** That limit in words. formatTime: a time of day. */
 export function limitText(x, nowMs, formatTime) {
   const at = x.until_ms == null ? null : formatTime(x.until_ms), left = x.until_ms == null ? null : ageText(x.until_ms - nowMs);
   switch (x.kind) {
     case 'locked': return `Locked until ${at} after too many wrong tries.`;
-    // (no time is told where the Sentry USB counted one that this server does not know)
-    case 'opening': return at ? `The Sentry USB opens the car only a few times an hour. The next time at ${at}.` : 'The Sentry USB opens the car at most 3 times an hour, and they are used up. Try again later.';
-    case 'risky': return `Too many commands like this. The next one${at ? ` at ${at}` : ' in a few minutes'}.`;
-    case 'alert': return `The horn and the lights can be used only a few times in 10 minutes. The next time ${at ? `at ${at}` : 'in a few minutes'}.`;
     default: return `Too many commands. The next one ${left ? `in ${left}` : 'in a moment'}.`;
   }
 }

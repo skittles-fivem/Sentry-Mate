@@ -1297,9 +1297,15 @@ async fn the_refusals_have_every_field_the_pages_read() {
     read.refused(&k.send(&mut admin, json!({ "verb": "climate-on" })).await, 409, "clock_skew");
     k.world().clock_off_ms = 0;
     k.later(&mut admin, &link, 1).await;
-    let id = k.sent(&mut admin, "wake", json!({})).await;
-    k.until(&mut admin, &id, "done").await;
+    // (one of an older version takes so many a minute)
+    k.world().more = json!({ "limits": null }).as_object().unwrap().clone();
+    k.later(&mut admin, &link, 2 * MIN).await;
+    for _ in 0..8 {
+        let id = k.sent(&mut admin, "volume", json!({ "abs_x10": 30 })).await;
+        k.until(&mut admin, &id, "done").await;
+    }
     read.refused(&k.send(&mut admin, json!({ "verb": "wake" })).await, 429, "rate_limited");
+    k.world().more.clear();
     k.later(&mut admin, &link, 2 * MIN).await;
     k.world().acts = Acts::Waits;
     let id = k.sent(&mut admin, "climate-off", json!({})).await;
