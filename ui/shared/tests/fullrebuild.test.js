@@ -39,6 +39,10 @@ test('a car after another never reads all done before its logs are counted', () 
   for (const phase of ['queued', 'copying', 'decoding']) {
     assert.equal(by({ ...next, phase }).logs, '1,200 so far', phase);
     assert.equal(by({ ...next, phase }).bytes, '250 MB so far', phase);
+    assert.equal(by({ ...next, phase, days: { done: 4, total: 4 } }).days, '4 so far', phase);
+    // (its days are counted before its logs)
+    const days = { days: { done: 4, total: 9 }, car_progress: { ...next.car_progress, days: { done: 0, total: 5 } } };
+    assert.equal(by({ ...next, phase, ...days }).days, '4 of 9', phase);
   }
   assert.equal(F.percent(next), 0);
   // counted, and a car with no logs in the steps after
