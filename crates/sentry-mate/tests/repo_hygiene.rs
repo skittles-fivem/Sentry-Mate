@@ -400,7 +400,7 @@ fn private_addresses_are_found_whole() {
 /// listed address that is gone has to leave the list too.
 #[test]
 fn example_addresses_are_from_the_documentation_range() {
-    let allowed: [(&str, &[&str]); 5] = [
+    let allowed: [(&str, &[&str]); 6] = [
         // the rule that sorts addresses into home and outside, tested at the edges of each private range
         (
             "crates/accounts/tests/net.rs",
@@ -421,6 +421,8 @@ fn example_addresses_are_from_the_documentation_range() {
         ("crates/moving/src/old.rs", &["10.1.2.3", "172.16.0.1", "192.168.1.30", "192.168.1.2"]),
         // the Wall Connector's local-network rule
         ("crates/wallconnector/src/http.rs", &["10.1.2.3", "172.16.0.1", "192.168.1.20", "192.168.1.2"]),
+        // the pages' own home-network rule: when "on your home network or over a VPN" is said of an address
+        ("ui/shared/tests/reach.test.js", &["192.168.0.9", "10.0.0.9", "172.16.0.9", "172.31.0.9"]),
         // Docker's bridge gateway, which that rule takes for the home network
         ("docs/security.md", &["172.18.0.1"]),
     ];

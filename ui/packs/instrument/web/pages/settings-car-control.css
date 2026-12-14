@@ -27,7 +27,7 @@
 .cc-todo b { font-weight: 500; }
 .cc-todo > .is-next b { color: var(--text); font-weight: 600; }
 .cc-todo > li > .btn { flex: none; }
-.cc-todo-mark { display: grid; place-items: center; flex: none; width: round(1.25rem, var(--e)); height: round(1.25rem, var(--e)); margin-top: round(0.125rem, var(--e)); border: 1px solid var(--line-3); border-radius: 50%; }
+.cc-todo-mark { display: grid; place-items: center; flex: none; width: round(1.25rem, var(--e)); height: round(1.25rem, var(--e)); border: 1px solid var(--line-3); border-radius: 50%; }
 .cc-todo > .is-next .cc-todo-mark { border: round(0.1875rem, var(--e)) solid var(--live); }
 .cc-todo > .is-done .cc-todo-mark { border-color: var(--live-line); background: var(--live-soft); color: var(--live-ink); }
 .cc .mb-paste { min-width: 0; width: 100%; }
