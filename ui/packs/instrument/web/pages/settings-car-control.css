@@ -19,6 +19,19 @@
 .cc-pi dd { white-space: normal; }
 .cc-pi .note.warn { color: var(--warm-ink); }
 
+/* the set-up: one list, the next step with what to do */
+.cc-anchor { scroll-margin-top: calc(var(--topbar-h, 4rem) + 1rem); }
+.cc-todo { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
+.cc-todo > li { display: flex; align-items: flex-start; gap: round(0.75rem, var(--e)); padding: round(0.4375rem, var(--e)) 0; color: var(--text-2); }
+.cc-todo > li > div { flex: 1 1 0; min-width: 0; }
+.cc-todo b { font-weight: 500; }
+.cc-todo > .is-next b { color: var(--text); font-weight: 600; }
+.cc-todo > li > .btn { flex: none; }
+.cc-todo-mark { display: grid; place-items: center; flex: none; width: round(1.25rem, var(--e)); height: round(1.25rem, var(--e)); margin-top: round(0.125rem, var(--e)); border: 1px solid var(--line-3); border-radius: 50%; }
+.cc-todo > .is-next .cc-todo-mark { border: round(0.1875rem, var(--e)) solid var(--live); }
+.cc-todo > .is-done .cc-todo-mark { border-color: var(--live-line); background: var(--live-soft); color: var(--live-ink); }
+.cc .mb-paste { min-width: 0; width: 100%; }
+
 /* the cars */
 .cc-cars { margin: 0; padding: 0; list-style: none; }
 .cc-cars.is-long { max-height: round(22rem, var(--e)); overflow: hidden auto; }
@@ -32,11 +45,6 @@
 /* pairing */
 .cc-pairing { display: flex; flex-direction: column; gap: round(1rem, var(--e)); }
 .cc-pairing > .kv { max-width: round(30rem, var(--e)); }
-.cc-alert { display: flex; gap: round(0.625rem, var(--e)); align-items: flex-start; padding: round(0.75rem, var(--e)) round(0.875rem, var(--e)); border: 1px solid var(--warm-line); border-radius: var(--radius-sm); background: var(--warm-soft); color: var(--text); }
-.cc-alert > .ico { flex: none; width: round(1.125rem, var(--e)); height: round(1.25rem, var(--e)); color: var(--warm-ink); }
-.cc-alert > div { display: flex; flex-direction: column; align-items: flex-start; gap: round(0.625rem, var(--e)); min-width: 0; }
-.cc-alert--bad { border-color: color-mix(in srgb, var(--danger) 45%, transparent); background: var(--danger-soft); }
-.cc-alert--bad > .ico { color: var(--danger-ink); }
 .cc-prints { display: flex; flex-wrap: wrap; gap: round(0.875rem, var(--e)) round(2rem, var(--e)); }
 .cc-steps { display: flex; flex-direction: column; gap: round(1.5rem, var(--e)); margin: 0; padding: 0; list-style: none; counter-reset: step; }
 .cc-steps > li { position: relative; display: flex; flex-direction: column; gap: round(0.5rem, var(--e)); min-width: 0; padding-left: round(2.25rem, var(--e)); counter-increment: step; }
@@ -54,10 +62,8 @@
 .cc-unsaved { flex: 1 1 round(16rem, var(--e)); min-width: 0; color: var(--text-2); overflow-wrap: anywhere; }
 
 /* who can do what */
+.cc-uses { min-width: round(12rem, var(--e)); white-space: normal; }
 .cc-name { gap: round(0.375rem, var(--e)); }
-.cc-mark--all, .cc-mark--view { color: var(--live-ink); }
-.cc-mark--some { color: var(--warm-ink); }
-.cc-mark--none { color: var(--text-3); }
 .cc-block { display: block; font-size: max(0.78125rem, var(--fs-floor)); }
 .cc-whonote { margin-top: round(0.625rem, var(--e)); }
 .cc-trust { color: var(--text-2); }
@@ -65,5 +71,9 @@
 
 :root[data-phone] .cc-switch .btn, :root[data-phone] .cc-foot .btn { flex: 1 1 auto; justify-content: center; }
 :root[data-phone] .cc-carlink-state { flex: 1 0 100%; margin-left: 0; }
+/* a line that opens a list is as high as a finger */
+:root[data-phone] .cc .cc-more > summary { min-height: var(--tap); line-height: var(--tap); }
+:root[data-phone] .cc-todo > li { flex-wrap: wrap; }
+:root[data-phone] .cc-todo > li > .btn { flex: 1 1 100%; justify-content: center; }
 /* above the phone's bar at the bottom */
 :root[data-phone] .cc-foot { bottom: calc(var(--dock-h, 4rem) + round(0.5rem, var(--e))); }

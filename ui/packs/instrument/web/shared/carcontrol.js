@@ -12,77 +12,91 @@
 //   CC_RISK_THEIRS          the same, asked by an admin of another person or of everyone on a car
 //   CC_TRUST                the whole trust statement, as paragraphs
 //   CC_LIMITS               what Sentry Mate's roles do not separate
-//   CC_KILL                 how to cut the Sentry USB off at the car
+//   CC_KEYS, CC_KILL        where the keys are on the car's own screen; how to cut the Sentry USB off there
 //   CC_PI                   where things are on the Sentry USB's own page, by its labels ({ pairing, link, control })
 //   ccPiOn(car, what)       whether a switch of the Sentry USB itself is on, as it last said: true, false or null (not told).
 //                           what: 'control' | 'car_code' | 'remote_start' | the id of a group
 //   ccPiProblems(car)       [{ code, text }]: what is on here and the Sentry USB refuses all the same, as it last said
 //   ccTurnOnPi(car)         the line about its own switches in the question that turns a car's control on, or null
 //   ccTurnOnRisk(car)       the line about the car code in the same question
-//   ccGroup(id)             { name, text } of a group of commands
-//   ccVerb(id)              a command in words ("Open the trunk")
+//   ccGroup(id)             { name, text, there } of a group of commands; there: its name on the Sentry USB's own page
+//   ccOnControls(group)     the panels of Controls that hold a group's buttons ("Climate, Seats and wheel"), or null when
+//                           they are called as the group is
+//   ccVerb(id)              a command in words ("Open the trunk"), the same words as on Controls
 //   ccPairing(state)        { text, tone } of a pairing state
-//   ccControl(all, car)     { on, text, tone, why } whether commands can go to a car, and why not
+//   ccControl(all, car, { broker_on })   { on, text, tone, why } whether commands can go to a car, and why not
+//   ccSetup(settings, car)  the steps from nothing to the first command, in order: [{ id, title, text, done }]
 //   ccInUse(settings)       whether car control was set up at all (an account page shows nothing of it before)
 //   ccSteps(steps)          "Confirm only" | "Password + 2FA code + car code"
 //   ccCarPatch(a, b)        the fields of a car's settings that differ, as PUT takes them
 //   ccCarAdds(a, b)         whether a car's change allows more or protects less (a two-step code is asked then)
 //   ccCarWords(a, b)        the change in words, one line each
+//   ccCarNeeds(car)         [{ flag, group }]: the switches that are on and do nothing while their group is off
+//   ccMerge(a, b, now)      what was changed from a to b, put on the car as it is now
 //   ccGrant(g)              a grant as the form and PUT have it (no by or at_ms; none: { role: 'none' })
 //   ccGrantAdds(a, b)       the same question for an account's grant
-//   ccGrantWords(g)         "Driver: Comfort, Charging; risky commands too"
+//   ccGrantWords(g, tiers)  "Driver: Comfort, Charging; risky commands too". tiers: { verb: tier }, to mark what is off
+//   ccGrantChanges(a, b, { day })   a change of a grant in words, one line each, what is taken away or protected less too
+//   ccGrantIdle(g, tiers)   the risky commands a driver is allowed by name and can't send, "Risky commands too" being off
 //   CC_BASICS               what "Driver basics" ticks
 //   ccMayUse(car, who, group)   { mark: 'all' | 'some' | 'view' | 'none', verbs } what an account may use of a group
 //   ccSlotProblem(text)     what is wrong with a car-code slot, or null
 //   ccErrorText(e)          the words of an error of these routes, or null for another one
+
+import { commandName, SECTIONS } from './carcommands.js';
 
 export const CC_SETTINGS = 'settings/car-control';
 export const CC_OWN = 'account/car-control';
 export const ccCarPath = (car, rest = 'pairing') => `cars/${encodeURIComponent(car)}/control/${rest}`;
 export const ccAccountPath = (id) => `accounts/${encodeURIComponent(id)}/car-control`;
 
+// [the name here, what is in it, its name on the Sentry USB's own page where that is another one]
 const GROUPS = {
   security: ['Security', 'Lock, Sentry Mode, guest mode'],
   access: ['Access', 'Unlock, trunk, doors, vent the windows: everything that opens the car'],
   charging: ['Charging', 'Start and stop charging, limit, amps, charge port'],
   comfort: ['Comfort', 'Climate, seats, steering wheel, close the windows'],
-  schedules: ['Schedules and battery warm-up', 'The car’s charge and climate schedules, and the Sentry USB’s battery warm-up'],
+  schedules: ['Schedules and battery warm-up', 'The car’s charge and climate schedules, and the Sentry USB’s battery warm-up', 'Schedules'],
   alerts: ['Alerts', 'Horn and lights'],
   media: ['Media', 'Play, skip, volume'],
-  software: ['Software updates', 'Start or cancel an update (admins only)'],
-  admin: ['Car settings', 'Speed limit, valet mode, low power, the car’s name (admins only)'],
+  software: ['Software updates', 'Start or cancel an update (admins only)', 'Software'],
+  admin: ['Car settings', 'Speed limit, valet mode, low power, the car’s name (admins only)', 'Admin'],
 };
 
-const VERBS = {
-  wake: 'Wake the car', lock: 'Lock', 'auto-secure': 'Close and lock', 'sentry-on': 'Turn Sentry Mode on', 'sentry-off': 'Turn Sentry Mode off',
-  'guest-mode': 'Guest mode', 'pin-to-drive': 'PIN to Drive', 'pin-to-drive-reset': 'Reset PIN to Drive',
-  unlock: 'Unlock', 'remote-start': 'Remote start', 'frunk-open': 'Open the frunk', 'trunk-open': 'Open the trunk', 'trunk-close': 'Close the trunk', 'trunk-stop': 'Stop the trunk',
-  'door-open': 'Open a door', 'door-close': 'Close a door', tonneau: 'Tonneau cover', 'windows-vent': 'Vent the windows', sunroof: 'Sunroof', homelink: 'HomeLink (garage door)',
-  'charge-port-open': 'Open the charge port', 'charge-port-close': 'Close the charge port', 'charge-cable-unlatch': 'Release the charge cable', 'charge-start': 'Start charging', 'charge-stop': 'Stop charging',
-  'set-charge-limit': 'Set the charge limit', 'set-charging-amps': 'Set the charging amps',
-  'climate-on': 'Climate on', 'climate-off': 'Climate off', 'climate-set-temp': 'Set the temperature', 'defrost-max': 'Max defrost', 'battery-precondition': 'Precondition the battery',
-  'seat-heater': 'Seat heaters', 'seat-cooler': 'Seat cooling', 'auto-seat-climate': 'Automatic seat climate', 'steering-heater': 'Steering wheel heater', 'climate-keeper': 'Dog or camp mode',
-  'bioweapon-mode': 'Bioweapon defense mode', 'cabin-overheat': 'Cabin overheat protection', 'cop-temp': 'Cabin overheat temperature', 'windows-close': 'Close the windows',
-  'warmup-test-start': 'Start heating the battery', 'warmup-test-stop': 'Stop heating the battery',
-  'sched-add': 'Add a schedule', 'sched-edit': 'Change a schedule', 'sched-delete': 'Delete a schedule', 'warmup-set': 'Battery warm-up settings',
-  honk: 'Honk', flash: 'Flash the lights',
-  'media-toggle': 'Play or pause', 'media-next': 'Next track', 'media-prev': 'Previous track', 'media-fav-next': 'Next favorite', 'media-fav-prev': 'Previous favorite', volume: 'Volume',
-  'sw-update-schedule': 'Start a software update', 'sw-update-cancel': 'Cancel a software update',
-  'keep-accessory': 'Keep accessory power on', 'low-power-mode': 'Low power mode', 'speed-limit-set': 'Set the speed limit', 'speed-limit-activate': 'Turn the speed limit on', 'speed-limit-deactivate': 'Turn the speed limit off',
-  'speed-limit-clear-pin': 'Clear the speed limit PIN', 'valet-mode': 'Valet mode', 'valet-reset-pin': 'Reset the valet PIN', 'set-vehicle-name': 'Rename the car',
-  'key-add': 'Add a car key', 'key-remove': 'Remove a car key', 'key-temporary': 'Give a temporary key',
-};
+// the commands whose button on Controls alone would not say what they are in a list
+const VERBS = { 'set-vehicle-name': 'Rename the car', tonneau: 'Bed cover (tonneau)', sunroof: 'Sunroof', homelink: 'Garage door (HomeLink)', unlock: 'Unlock the car', lock: 'Lock the car' };
+/** The row of Controls with a command of its own, by verb: "Defrost at full power" for what is only turned on and off. */
+const ROWS = new Map(SECTIONS.flatMap((s) => s.rows.flatMap((r) => [r.verb, ...(r.actions || []).map((a) => a.verb)].filter(Boolean).map((v) => [v, r.label]))));
 
 const plain = (id) => { const s = String(id ?? '').replace(/[-_]/g, ' '); return s.charAt(0).toUpperCase() + s.slice(1); };
-export const ccGroup = (id) => ({ name: GROUPS[id]?.[0] || plain(id), text: GROUPS[id]?.[1] || '' });
-export const ccVerb = (id) => (Object.hasOwn(VERBS, id) ? VERBS[id] : plain(id));
+export const ccGroup = (id) => ({ name: GROUPS[id]?.[0] || plain(id), text: GROUPS[id]?.[1] || '', there: GROUPS[id]?.[2] || GROUPS[id]?.[0] || plain(id) });
+export function ccVerb(id) {
+  if (Object.hasOwn(VERBS, id)) return VERBS[id];
+  if (id in {}) return plain(id);
+  const said = plain(commandName(id));
+  return said.startsWith('Change ') ? ROWS.get(id) || said : said;
+}
+export function ccOnControls(group) {
+  const mine = new Set(group.verbs.map((v) => v.verb));
+  const held = SECTIONS.map((s) => [s.title, new Set(s.rows.flatMap((r) => [r.verb, ...(r.actions || []).map((a) => a.verb)]).filter((v) => mine.has(v))).size]).filter(([, n]) => n);
+  // (a button of the group that stands alone among others, the closing of the sunroof under Climate, names no panel)
+  const main = held.some(([, n]) => n > 1) ? held.filter(([, n]) => n > 1) : held;
+  const names = main.map(([t]) => t).join(', ');
+  return names && names !== ccGroup(group.group).name ? names : null;
+}
+/** A group as both sides call it: 'Car settings (there: Admin)'. */
+const bothNames = (id) => { const g = ccGroup(id); return g.there === g.name ? g.name : `${g.name} (there: ${g.there})`; };
 
 export const CC_FLAGS = Object.freeze({
-  remote_start: ['Remote start', 'Admins can start the car so that it can be driven without a key. Needs Access on.', ['remote-start']],
+  remote_start: ['Driving without a key (remote start)', 'Admins can start the car so that it can be driven without a key. Needs Access on.', ['remote-start']],
   key_mgmt: ['Add and remove car keys', 'Admins can add a key to the car, or remove one. Needs Car settings on.', ['key-add', 'key-remove']],
   key_temporary: ['Temporary keys', 'Admins can give a key that ends by itself. Needs Car settings on.', ['key-temporary']],
-  schedules: ['Commands at set times', 'Sentry Mate may send commands by itself at times you set. Never a risky one.', []],
 });
+/** The group each of them needs. */
+const FLAG_GROUP = { remote_start: 'access', key_mgmt: 'admin', key_temporary: 'admin' };
+/** A switch the server keeps for what is not there yet (nothing sends a command at a set time): never shown. What is
+ * stored for it stays, and a change of it still has words. */
+const FLAG_HIDDEN = { schedules: 'Commands at set times' };
 const FLAG_OF = Object.fromEntries(Object.entries(CC_FLAGS).flatMap(([k, f]) => f[2].map((v) => [v, k])));
 /** The switch a command needs beside its group ('remote_start'), or null. */
 export const ccFlagOf = (verb) => FLAG_OF[verb] || null;
@@ -99,11 +113,13 @@ export const CC_RISK_THEIRS = Object.freeze({
 });
 /** The Sentry USB's own page, as it names things (its Pairing card has no "Broker": that is behind a button). */
 export const CC_PI = Object.freeze({
-  pairing: 'Settings > Sentry Mate control > Pairing', link: 'Settings > Sentry Mate control > Pairing > Change broker password',
-  control: 'Pairing leaves its own switches off. On the Sentry USB, under Settings > Sentry Mate control > Control, turn on “Accept commands from Sentry Mate”, then the groups you want. Until then it refuses every command.',
+  pairing: 'Settings › Sentry Mate control › Pairing', link: 'Settings › Sentry Mate control › Pairing › Change broker password',
+  control: 'Pairing leaves its own switches off. On the Sentry USB, under Settings › Sentry Mate control › Control, turn on “Accept commands from Sentry Mate”, then the groups you want. Until then it refuses every command.',
 });
 /** Said where the car code is on: what Sentry Mate's own switch does not do. */
-export const CC_CODE_WARNING = 'Only the switch on the Sentry USB protects against a hacked server. Turn it on there too: Sentry Mate control > Car codes > Require a car code for risky commands.';
+export const CC_CODE_WARNING = 'Only the switch on the Sentry USB protects against a hacked server. Turn it on there too: Sentry Mate control › Car codes › Require a car code for risky commands.';
+/** Where the car keeps its keys, on its own screen. */
+export const CC_KEYS = 'Controls › Locks › Keys';
 
 export const CC_TRUST = Object.freeze([
   ['', 'By default, car commands need no password and no 2FA code. Anyone signed in with a permission can send a command with one click, or with one confirm for the ones that need care. That includes unlocking and opening the car.'],
@@ -111,14 +127,14 @@ export const CC_TRUST = Object.freeze([
   ['Ask for my 2FA code', 'Each person’s own choice, off at first. Off: anyone with your session (and your password, if it is asked for) can open the car. On: they also need your authenticator.'],
   ['Car code', 'For each car, the switch on the Sentry USB, off at first. Off: this server, or anyone who takes it over, can send every command that is on for the car, unlock included, as if it held a car key; the steps above are checked by this server alone and do not stop that. On: risky commands, which include everything that opens the car, also need a code that only the Sentry USB checks, so a hacked server cannot open the car. It can still send the other commands that are on.'],
   ['', 'An admin may ask for more from the people and cars they manage; you can add more, never less.'],
-  ['', 'The Sentry USB’s key in the car is a full key: if the Sentry USB is stolen or hacked, remove its key in the car (Controls > Locks > Keys on the car’s screen). The list of commands it allows is a rule, not a lock.'],
+  ['', `The Sentry USB’s key in the car is a full key: if the Sentry USB is stolen or hacked, remove its key in the car (${CC_KEYS} on the car’s screen). The list of commands it allows is a rule, not a lock.`],
 ]);
 export const CC_LIMITS = Object.freeze([
   'Every admin who sees a car can use everything that is on for it. The groups, steps and grants here separate admins from drivers, not admins from each other.',
   'Any admin can change which cars an account sees, their own too. When an admin comes to see a car whose control is on, the audit log says so and the car’s other admins get a notice for 7 days.',
   'With the car code on at the Sentry USB, an admin can open that car only with a slot made on that Sentry USB.',
 ]);
-export const CC_KILL = 'To cut the Sentry USB off completely: on the car’s screen, Controls > Locks, remove the “Sentry USB” key.';
+export const CC_KILL = `To cut the Sentry USB off completely: on the car’s screen, ${CC_KEYS}, remove the “Sentry USB” key.`;
 
 /** `car.pi`: what the Sentry USB's last signed status says of its own switches; null while it has not been heard. */
 export function ccPiOn(car, what) {
@@ -130,16 +146,31 @@ export function ccPiOn(car, what) {
   if (what === 'remote_start') return !!pi.remote_start && (pi.allow || []).includes('access');
   return (pi.allow || []).includes(what);
 }
-const PI_OFF = 'The Sentry USB’s own switch is off, so it refuses every command. Turn on “Accept commands from Sentry Mate” there: Settings > Sentry Mate control > Control.';
+// (it says "off" too while its Bluetooth key is missing or is for another car, with its switch on)
+const PI_KEY = 'If that switch is on there already, its Bluetooth key is missing or is for another car: the same page says which.';
+const PI_OFF = `The Sentry USB takes no commands now. Turn on “Accept commands from Sentry Mate” there: Settings › Sentry Mate control › Control. ${PI_KEY}`;
+// what the software of a Sentry USB may not be able to do: [the switch here, what its status says of it, the words]
+const PI_CANT = [
+  ['remote_start', 'remote_start', 'Remote start is on here, but the software on the Sentry USB can’t do it. Update the Sentry USB.'],
+  ['key_temporary', 'key_temporary', 'Temporary keys are on here, but the software on the Sentry USB can’t give them yet. They come with a later update of the Sentry USB.'],
+  ['key_mgmt', 'key_add', 'Adding car keys is on here, but the software on the Sentry USB can’t add one yet. That comes with a later update of the Sentry USB.'],
+];
+/** What the software of the Sentry USB can't do of a switch here, in words beside the switch, or null (or not heard). */
+export function ccPiCant(car, flag) {
+  const row = PI_CANT.find(([k]) => k === flag);
+  if (!row || car?.pi?.[row[1]] !== false) return null;
+  if (flag === 'key_mgmt') return car.pi.key_remove === false ? 'The software on the Sentry USB can’t do this yet.' : 'The software on the Sentry USB can remove a key, but can’t add one yet.';
+  return 'The software on the Sentry USB can’t do this yet.';
+}
 export function ccPiProblems(car) {
   const pi = car?.pi, out = [];
   if (!pi) return out;
   if (!ccPiOn(car, 'control')) out.push({ code: 'control', text: PI_OFF });
   const off = (car.groups || []).filter((g) => !ccPiOn(car, g));
-  if (off.length) out.push({ code: 'groups', text: `On here, but off on the Sentry USB: ${off.map((g) => ccGroup(g).name).join(', ')}. It refuses ${off.length > 1 ? 'these' : 'this'} until you turn ${off.length > 1 ? 'them' : 'it'} on there too: Settings > Sentry Mate control > Control.` });
-  if (car.remote_start && ccPiOn(car, 'access') && !ccPiOn(car, 'remote_start')) out.push({ code: 'remote_start', text: 'Remote start is on here, but the software on the Sentry USB can’t do it. Update the Sentry USB.' });
+  if (off.length) out.push({ code: 'groups', text: `On here, but off on the Sentry USB: ${off.map(bothNames).join(', ')}. It refuses ${off.length > 1 ? 'these' : 'this'} until you turn ${off.length > 1 ? 'them' : 'it'} on there too: Settings › Sentry Mate control › Control.` });
+  for (const [flag, said, text] of PI_CANT) if (car[flag] && (car.groups || []).includes(FLAG_GROUP[flag]) && pi[said] === false) out.push({ code: flag, text });
   if (car.car_code && !ccPiOn(car, 'car_code')) out.push({ code: 'car_code', text: CC_CODE_WARNING });
-  if (ccPiOn(car, 'car_code') && !pi.car_code_slots) out.push({ code: 'no_slots', text: 'The Sentry USB asks for a car code, but nobody has one there yet, so it refuses every risky command. Add people there: Sentry Mate control > Car codes.' });
+  if (ccPiOn(car, 'car_code') && !pi.car_code_slots) out.push({ code: 'no_slots', text: 'The Sentry USB asks for a car code, but nobody has one there yet, so it refuses every risky command. Add people there: Sentry Mate control › Car codes.' });
   return out;
 }
 export const ccTurnOnPi = (car) => (car?.pi ? ccPiProblems(car).filter((p) => ['control', 'groups'].includes(p.code)).map((p) => p.text).join(' ') || null : CC_PI.control);
@@ -160,15 +191,44 @@ const AUTO_OFF = {
   needs_repair: 'It turned itself off: this server has no command key for the car (restored or moved). Pair the car again, then turn it on.',
   takeover: 'It turned itself off: another connection took the Sentry USB’s place. If that was not the Sentry USB starting again, pair the car again before you turn it on.',
 };
-export function ccControl(all, car) {
+const PAIRED = ['pinned', 'verified', 'pi_key_mismatch', 'needs_repair'];
+export const ccPaired = (car) => PAIRED.includes(car?.pairing);
+/** Why nothing comes through between a paired Sentry USB and this server, or null. `broker_on` and the car's `login_ok`
+ * are false only where the server says so. */
+const noLink = (car, broker_on) => (broker_on === false ? 'On, but the built-in MQTT broker is off, so the Sentry USB can’t connect. Turn it on under Pairing, below.'
+  : car.login_ok === false ? 'On, but the Sentry USB’s login is gone, so it can’t connect. Pair it again, below.' : null);
+export function ccControl(all, car, { broker_on = null } = {}) {
   if (car.auto_off) return { on: false, text: 'Turned itself off', tone: 'bad', why: AUTO_OFF[car.auto_off] || 'It turned itself off. Look at the audit log before you turn it on again.' };
   if (!car.enabled) return { on: false, text: 'Off', tone: 'plain', why: null };
-  if (!all) return { on: false, text: 'Waiting', tone: 'warm', why: 'On for this car, but car control is off for every car (the switch above).' };
+  if (!all) return { on: false, text: 'Waiting', tone: 'warm', why: 'On for this car, but car control is off for every car (the switch under Every car).' };
+  if (ccPaired(car) && car.pairing !== 'needs_repair' && noLink(car, broker_on)) return { on: false, text: 'Can’t connect', tone: 'warm', why: noLink(car, broker_on) };
   if (car.pairing === 'pinned') return { on: false, text: 'Waiting', tone: 'warm', why: 'On, but the Sentry USB has not answered yet. It is checked by itself as soon as it connects, and commands work from then on.' };
   if (car.pairing === 'pi_key_mismatch') return { on: false, text: 'Waiting', tone: 'bad', why: 'On, but the Sentry USB signs with another key than the one you entered, so it gets no commands. See Pairing, below.' };
   if (car.pairing !== 'verified') return { on: false, text: 'Waiting', tone: 'warm', why: 'On, but its Sentry USB must be paired first.' };
-  if (ccPiOn(car, 'control') === false) return { on: false, text: 'Waiting', tone: 'warm', why: 'On here, but not on the Sentry USB itself.' };
+  if (ccPiOn(car, 'control') === false) return { on: false, text: 'Waiting', tone: 'warm', why: 'On here, but not on the Sentry USB itself. See below.' };
+  if (!(car.groups || []).length) return { on: false, text: 'Nothing to send yet', tone: 'warm', why: 'On, but no group of commands is on. Tick one under What may be sent, below, and save.' };
+  if (car.pi && !(car.pi.allow || []).some((g) => car.groups.includes(g))) return { on: false, text: 'Nothing to send yet', tone: 'warm', why: 'On here, but none of the groups that are on here is on at the Sentry USB. See below.' };
+  if (car.pi && !car.pi.online) return { on: true, text: 'On, but offline', tone: 'warm', why: 'The Sentry USB is offline now. Commands work once it connects: it needs power from the car and internet.' };
   return { on: true, text: 'On', tone: 'live', why: null };
+}
+
+/**
+ * The way from nothing to the first command, in the order it is done. `s`: GET settings/car-control. `done` is what
+ * the server and the Sentry USB say now, so a step undone later is open again.
+ */
+export function ccSetup(s, car) {
+  const paired = ccPaired(car) && car.pairing !== 'needs_repair', pi = car.pi;
+  const shared = (car.groups || []).filter((g) => (pi?.allow || []).includes(g)), on = !!s.enabled && !!car.enabled && !car.auto_off;
+  // (not heard since this server started: a car that is all on is not called unfinished for that)
+  const there = pi ? ccPiOn(car, 'control') && shared.length > 0 : on && car.pairing === 'verified' && (car.groups || []).length > 0;
+  return [
+    { id: 'broker', done: s.broker_on === true || (s.broker_on == null && paired), title: 'Turn on the built-in MQTT broker', text: 'The Sentry USB connects to this server through it.' },
+    { id: 'pair', done: paired && car.login_ok !== false, title: 'Pair the Sentry USB', text: 'Make the pairing under Pairing, type its values in at the Sentry USB, then enter its key here.' },
+    { id: 'answer', done: car.pairing === 'verified', title: 'Let the Sentry USB connect', text: car.pairing === 'pi_key_mismatch' ? 'It connects, but signs with another key than the one you entered. See Pairing.' : 'It is checked by itself as soon as it connects. Nothing to press.' },
+    { id: 'groups', done: !!(car.groups || []).length, title: 'Tick what may be sent, here', text: 'Under What may be sent: tick the groups you want, then save.' },
+    { id: 'pi', done: there, title: 'Turn the same on at the Sentry USB', text: 'On its own page, Settings › Sentry Mate control › Control: “Accept commands from Sentry Mate”, then the same groups.' },
+    { id: 'on', done: on, title: 'Turn control on', text: car.enabled && !car.auto_off ? 'It is on for this car. Car control for every car is still off.' : 'For this car, with the button under Control of this car.' },
+  ];
 }
 
 export const ccInUse = (s) => !!s && (!!s.enabled || (s.cars || []).some((c) => (c.pairing && c.pairing !== 'unpaired') || c.enabled || c.groups?.length || c.who?.some((w) => w.grant)));
@@ -204,6 +264,17 @@ export const ccChanged = (a, b) => a.version !== b.version || a.enabled !== b.en
 export const ccCarAdds = (a, b) => ['enabled', ...FLAG_KEYS].some((k) => b[k] && !a[k]) || (!!a.car_code && !b.car_code)
   || gone(b.groups, a.groups).length > 0 || gone(a.verbs_off, b.verbs_off).length > 0 || lower(a.min, b.min);
 
+/** What was changed from `a` to `b`, put on the car as it is `now`: a draft never brings back what someone else took off. */
+export function ccMerge(a, b, now) {
+  const out = { ...now, min: { ...now.min } };
+  for (const k of ['enabled', ...FLAG_KEYS, 'car_code']) if (!!a[k] !== !!b[k]) out[k] = !!b[k];
+  for (const k of ['groups', 'verbs_off']) out[k] = [...new Set([...gone(now[k], gone(a[k], b[k])), ...gone(b[k], a[k])])];
+  for (const k of ['password', 'code']) if (!!a.min?.[k] !== !!b.min?.[k]) out.min[k] = !!b.min?.[k];
+  return out;
+}
+export const ccCarNeeds = (car) => Object.entries(FLAG_GROUP).filter(([k, g]) => car[k] && !(car.groups || []).includes(g)).map(([flag, group]) => ({ flag, group }));
+export const ccFlagGroup = (flag) => FLAG_GROUP[flag] || null;
+
 export function ccCarWords(a, b) {
   const out = [];
   const list = (what, ids, name) => { if (ids.length) out.push(`${what}: ${ids.map(name).join(', ')}`); };
@@ -211,7 +282,7 @@ export function ccCarWords(a, b) {
   list('Off', gone(a.groups, b.groups), (g) => ccGroup(g).name);
   list('Allowed again', gone(a.verbs_off, b.verbs_off), ccVerb);
   list('Not allowed', gone(b.verbs_off, a.verbs_off), ccVerb);
-  for (const k of FLAG_KEYS) if (!!a[k] !== !!b[k]) out.push(`${b[k] ? 'On' : 'Off'}: ${CC_FLAGS[k][0]}`);
+  for (const k of FLAG_KEYS) if (!!a[k] !== !!b[k]) out.push(`${b[k] ? 'On' : 'Off'}: ${CC_FLAGS[k]?.[0] || FLAG_HIDDEN[k]}`);
   const step = (on, what) => out.push(`Risky commands ${on ? 'ask everyone for' : 'no longer ask everyone for'} ${what}`);
   if (!!a.min?.password !== !!b.min?.password) step(b.min?.password, 'their password');
   if (!!a.min?.code !== !!b.min?.code) step(b.min?.code, 'their 2FA code');
@@ -249,12 +320,42 @@ export function ccGrantAdds(a, b) {
     || (y.expires_ms ?? far) > (x.expires_ms ?? far);
 }
 
-export function ccGrantWords(g) {
+export const ccGrantIdle = (g, tiers = {}) => (g?.role === 'driver' && !g.t2 ? (g.allow || []).filter((v) => tiers[v] >= 2) : []);
+
+export function ccGrantWords(g, tiers = {}) {
   if (!g || g.role === 'none') return 'No access';
+  const idle = ccGrantIdle(g, tiers);
   const sched = g.sched === 'edit' ? 'changes the schedules' : g.sched === 'view' ? 'sees the schedules' : null;
   if (g.role === 'viewer') return ['Viewer', sched].filter(Boolean).join(', ');
-  const what = [...(g.groups || []).map((x) => ccGroup(x).name), ...(g.allow || []).map(ccVerb)];
+  const what = [...(g.groups || []).map((x) => ccGroup(x).name), ...(g.allow || []).map((v) => `${ccVerb(v)}${idle.includes(v) ? ' (off: risky)' : ''}`)];
   return [`Driver: ${what.join(', ') || 'nothing yet'}`, (g.deny || []).length ? `not ${g.deny.map(ccVerb).join(', ')}` : null, sched, g.t2 ? 'risky commands too' : null].filter(Boolean).join('; ');
+}
+
+const ROLE = { none: 'No access', viewer: 'Viewer', driver: 'Driver' };
+const SCHED = { none: 'Doesn’t see the schedules', view: 'Sees the schedules', edit: 'Changes the schedules' };
+/** `day(ms)`: the last day of an end, in words. `tiers`: { verb: tier }. */
+export function ccGrantChanges(a, b, { day = (ms) => new Date(ms - 1).toISOString().slice(0, 10), tiers = {} } = {}) {
+  const x = ccGrant(a), y = ccGrant(b);
+  if (y.role === 'none') return x.role === 'none' ? [] : ['No access any more: everything given before is taken away'];
+  const out = [];
+  if (x.role !== y.role) out.push(`${ROLE[y.role]}${x.role === 'none' ? '' : `, before ${ROLE[x.role].toLowerCase()}`}`);
+  const list = (what, ids, name) => { if (ids.length) out.push(`${what}: ${ids.map(name).join(', ')}`); };
+  const group = (g) => ccGroup(g).name;
+  list('May send', gone(y.groups, x.groups), group);
+  list('May no longer send', gone(x.groups, y.groups), group);
+  list('Allowed by name', gone(y.allow, x.allow), ccVerb);
+  list('No longer allowed by name', gone(x.allow, y.allow), ccVerb);
+  list('Not allowed', gone(y.deny, x.deny), ccVerb);
+  list('No longer ruled out', gone(x.deny, y.deny), ccVerb);
+  if (x.t2 !== y.t2) out.push(y.t2 ? 'Risky commands too, such as opening the car' : 'No risky commands any more');
+  if (x.sched !== y.sched) out.push(SCHED[y.sched]);
+  if (x.min.password !== y.min.password) out.push(`Risky commands ${y.min.password ? 'ask' : 'no longer ask'} for their password`);
+  if (x.min.code !== y.min.code) out.push(`Risky commands ${y.min.code ? 'ask' : 'no longer ask'} for their 2FA code`);
+  if (x.cc_slot !== y.cc_slot) out.push(y.cc_slot ? `Car-code slot: ${y.cc_slot}${x.cc_slot ? `, before ${x.cc_slot}` : ''}` : 'No car-code slot any more');
+  if (x.expires_ms !== y.expires_ms) out.push(y.expires_ms == null ? 'No end date any more' : `Last day: ${day(y.expires_ms)}${x.expires_ms == null ? '' : `, before ${day(x.expires_ms)}`}`);
+  const idle = ccGrantIdle(y, tiers);
+  if (idle.length) out.push(`Stays off until “Risky commands too” is ticked: ${idle.map(ccVerb).join(', ')}`);
+  return out;
 }
 
 /* ------------------------------------------------------------------ who may do what */
@@ -288,6 +389,7 @@ const ERRORS = {
   not_paired: 'Pair the car with its Sentry USB first.',
   needs_repair: 'This server has no command key for the car (restored or moved). Pair it again first.',
   login_removed: 'The Sentry USB’s login went when the built-in MQTT broker was removed. Pair the car again.',
+  paired_pis: 'A car is paired with its Sentry USB through this broker. Nothing was changed.',
   changed_meanwhile: 'Someone else changed the same settings meanwhile. Check them and try again.',
   stale_version: 'Someone else changed these settings meanwhile. Check them and try again.',
   session_only: 'Car control works only with your own sign-in, and this request came with another one (an Authorization header). A reverse proxy that asks for a password of its own adds that: let it leave Sentry Mate out, or open Sentry Mate without it.',

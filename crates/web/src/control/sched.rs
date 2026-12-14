@@ -41,7 +41,7 @@ use model::CarId;
 use pending::{Outcome, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -196,6 +196,9 @@ struct Version {
     removed: Vec<String>,
     /// Item id -> its name, of those named above that have one.
     names: BTreeMap<String, String>,
+    /// Item id -> what is told of it ([`details`]); none in a version kept before there were any.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    details: BTreeMap<String, Value>,
     /// The account whose edit made it.
     #[serde(skip_serializing_if = "Option::is_none")]
     by: Option<String>,
@@ -220,15 +223,52 @@ impl Version {
             id_of(i).to_string()
         };
         for i in &list.items {
+            let Some(item) = i.as_object() else { continue };
             match before.item(id_of(i)) {
-                None => v.added.push(name(i)),
-                Some(was) if i.as_object() != Some(was) => v.changed.push(name(i)),
+                None => {
+                    v.details.insert(id_of(i).to_string(), details(None, item));
+                    v.added.push(name(i));
+                }
+                Some(was) if item != was => {
+                    v.details.insert(id_of(i).to_string(), details(Some(was), item));
+                    v.changed.push(name(i));
+                }
                 Some(_) => {}
             }
         }
-        v.removed = before.items.iter().filter(|i| list.item(id_of(i)).is_none()).map(name).collect();
+        for i in before.items.iter().filter(|i| list.item(id_of(i)).is_none()) {
+            if let Some(item) = i.as_object() {
+                v.details.insert(id_of(i).to_string(), details(None, item));
+            }
+            v.removed.push(name(i));
+        }
         v
     }
+}
+
+/// What a version tells of one of its items: its times (`at`), and of a changed one the fields that changed, before
+/// (`was`) and after (`now`). A position is never in it, only that the place is another one (`moved`).
+fn details(was: Option<&Map<String, Value>>, item: &Map<String, Value>) -> Value {
+    const COMMON: [&str; 7] = ["id", "type", "ver", "origin", "at_ms", "lat", "lon"];
+    let at = ["start", "end", "precondition_time", "minutes"]
+        .into_iter()
+        .filter_map(|k| Some((k.to_string(), item.get(k).filter(|v| !v.is_null())?.clone())))
+        .collect::<Map<_, _>>();
+    let mut out = json!({ "at": at });
+    let Some(was) = was else { return out };
+    let get = |m: &Map<String, Value>, k: &str| m.get(k).cloned().unwrap_or(Value::Null);
+    let keys: BTreeSet<&String> = was.keys().chain(item.keys()).collect();
+    let keys = keys.into_iter().filter(|k| !COMMON.contains(&k.as_str()) && get(was, k) != get(item, k));
+    let (mut before, mut after) = (Map::new(), Map::new());
+    for k in keys {
+        before.insert(k.clone(), get(was, k));
+        after.insert(k.clone(), get(item, k));
+    }
+    (out["was"], out["now"]) = (Value::Object(before), Value::Object(after));
+    if ["lat", "lon"].iter().any(|k| get(was, k) != get(item, k)) {
+        out["moved"] = json!(true);
+    }
+    out
 }
 
 impl Record {
@@ -265,10 +305,9 @@ impl Record {
         done
     }
 
-    /// Those of `done` that the list shows.
-    fn saved_of(&self, done: &[(String, String)]) -> Vec<String> {
-        let shown = |id: &&String| self.settled.get(*id).is_some_and(|s| s.0 == Outcome::Saved);
-        done.iter().map(|(id, _)| id).filter(shown).cloned().collect()
+    /// How those of `done` ended.
+    fn ends_of(&self, done: &[(String, String)]) -> Vec<(String, Outcome)> {
+        done.iter().filter_map(|(id, _)| Some((id.clone(), self.settled.get(id)?.0))).collect()
     }
 
     fn made_by(&mut self, ver: u64, account: &str) {
@@ -380,12 +419,12 @@ pub async fn received(app: &AppState, m: InternalMsg) -> ApiResult<Took> {
     app.blocking(move |app| {
         let Some(car) = car_of_topic(&m.topic) else { return Ok(Took::Dropped("wrong_type")) };
         let e = app.service::<Engine>()?;
-        let (rows, mut saved) = (commands::rows(app, car), Vec::new());
+        let (rows, mut ends) = (commands::rows(app, car), Vec::new());
         let took = {
             let _one = lock(&app.control_sched.records);
-            take(app, &e, car, &m, &rows, &mut saved)?
+            take(app, &e, car, &m, &rows, &mut ends)?
         };
-        commands::saved(app, car, &saved);
+        commands::seen(app, car, &ends);
         Ok(took)
     })
     .await
@@ -405,14 +444,14 @@ fn login_id(e: &Engine, p: &Paired) -> ApiResult<Option<String>> {
     Ok(logins.into_iter().find(|l| l.is_carlink() && !l.disabled && l.username == p.login).map(|l| l.id))
 }
 
-/// The caller holds [`Scheds::records`]. `saved`: the commands whose edit the list shows now are added to it.
+/// The caller holds [`Scheds::records`]. `ends`: how the commands ended that the list decides are added to it.
 fn take(
     app: &AppState,
     e: &Engine,
     car: CarId,
     m: &InternalMsg,
     rows: &[Row],
-    saved: &mut Vec<String>,
+    ends: &mut Vec<(String, Outcome)>,
 ) -> ApiResult<Took> {
     let slug = ids::car(car);
     let Some(p) = usable(pairing::paired(app, car)?) else { return Ok(Took::Dropped("not_paired")) };
@@ -468,7 +507,7 @@ fn take(
     r.settled.retain(|_, (_, at)| now < at.saturating_add(ROWS_MS + pending::READ_BACK_MS));
     let done = r.settle(rows, Some(&list), now);
     write_record(e, &slug, &r)?;
-    saved.extend(r.saved_of(&done));
+    ends.extend(r.ends_of(&done));
     if let Some(h) = lock(&app.control_sched.heard).get_mut(&car) {
         h.behind = 0;
     }
@@ -487,7 +526,7 @@ fn take(
 
 fn version_said(car: &str, v: &Version, list: &List) -> String {
     let origin = match v.origin.as_str() {
-        "pi" => "set on the Pi",
+        "pi" => "set on the Sentry USB",
         "sm" => "set here",
         "app" => "changed in the Tesla app",
         _ => "changed in the car or the Tesla app",
@@ -522,17 +561,17 @@ pub async fn command_changed(app: &AppState, car: CarId, row: Row) -> ApiResult<
         let e = app.service::<Engine>()?;
         let one = lock(&app.control_sched.records);
         let Seen { paired, mut record, list } = look(app, car)?;
-        let mut saved = Vec::new();
+        let mut ends = Vec::new();
         if usable(paired).is_some() && list.is_some() {
             let was = record.clone();
             let done = record.settle(std::slice::from_ref(&row), list.as_ref(), app.now());
             if record != was {
                 write_record(&e, &ids::car(car), &record)?;
             }
-            saved = record.saved_of(&done);
+            ends = record.ends_of(&done);
         }
         drop(one);
-        commands::saved(app, car, &saved);
+        commands::seen(app, car, &ends);
         if (row.status.as_str(), row.code.as_deref()) == ("refused", Some("changed_on_pi")) {
             let who = ids::parse_account(&row.account).and_then(|id| app.accounts.account(id)).map(|a| a.name);
             let said = conflict_said(&app.car_name(car), pending::item_of(&row), &row.verb);
@@ -546,7 +585,7 @@ pub async fn command_changed(app: &AppState, car: CarId, row: Row) -> ApiResult<
 
 fn conflict_said(car: &str, item: Option<&str>, verb: &str) -> String {
     let item = item.unwrap_or("a schedule");
-    format!("Did not change {item} of {car} ({verb}): it changed on the Pi or in the car since it was loaded.")
+    format!("Did not change {item} of {car} ({verb}): it changed on the Sentry USB or in the car since it was loaded.")
 }
 
 /// A car's verified status came (D.7 `warmup`, `sched_ver`, and how the Pi is). The command service calls it for each,
@@ -849,9 +888,20 @@ mod tests {
         assert_eq!((&v.removed[..], v.names["ch-1"].as_str()), (&["ch-1".to_string()][..], "Home"));
         assert_eq!(
             version_said("Red Car", &v, &b),
-            "The schedules of Red Car are now version 6 (set on the Pi): added Home (ch-3); changed Home (ch-2); \
+            "The schedules of Red Car are now version 6 (set on the Sentry USB): added Home (ch-3); changed Home (ch-2); \
              removed Home (ch-1)."
         );
+        assert_eq!(v.details["ch-1"], json!({ "at": { "start": 120, "end": 360 } }), "no place");
+        assert_eq!(v.details["ch-2"]["was"], json!({}), "only its version");
+        let mut off = charge(2, 7);
+        (off["enabled"], off["name"], off["lat"]) = (json!(false), Value::Null, json!(38_000_000));
+        let c = list(7, vec![off, charge(3, 6), warmup(3)]);
+        let want = json!({ "at": { "start": 120, "end": 360 }, "was": { "enabled": true, "name": "Home" },
+                           "now": { "enabled": false, "name": null }, "moved": true });
+        assert_eq!(Version::of(&c, Some(&b)).details["ch-2"], want);
+        // a version kept before there were any
+        let old: Version = serde_json::from_value(json!({ "ver": 3, "changed": ["wu"] })).unwrap();
+        assert!(old.details.is_empty());
         let first = Version::of(&b, None);
         assert!(first.first && first.added.is_empty());
     }

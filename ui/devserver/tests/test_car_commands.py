@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import itertools
 import json
+import os
 import threading
 import time
 import unittest
+import unittest.mock
 
 from mockapi import config
 from mockapi.resources import car_commands
@@ -16,6 +18,7 @@ from .test_live import read_events
 
 B = "/api/v1/cars/c1"
 KEYS = itertools.count(1)
+REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../..")
 
 
 class Case(ServerCase):
@@ -50,7 +53,7 @@ class Off(ServerCase):
         self.assertEqual(self.c.get(B + "/commands")["items"], [])
         self.assertEqual(self.c.get(B + "/control/pi-log"), {"items": [], "more": False, "next": None, "gaps": []})
         self.assertEqual(self.c.get("/api/v1/cars/c2/control/last-known"),
-                         {"state": {}, "fitted": {"homelink": None, "rear_seat_heat": None}})
+                         {"state": {}, "amps_max": None, "fitted": {"homelink": None, "rear_seat_heat": None}})
         e, _ = self.c.error("POST", B + "/commands", 403, "not_allowed", body={"verb": "lock", "args": {}},
                             headers={"Idempotency-Key": "0123456789abcdef"})
         self.assertEqual(e["reason"], "control_off")
@@ -73,11 +76,11 @@ class Commands(Case):
         self.assertEqual(self.c.get(f"{B}/commands/{a['id']}")["actor"], {"kind": "account", "name": "admin", "hidden": False})
         some = self.limited_admin()
         self.assertEqual(some.get(f"{B}/commands/{a['id']}")["actor"], {"kind": "account", "name": None, "hidden": True})
+
     def test_a_command_from_sent_to_confirmed(self):
         a = self.post("sentry-off", expect=202)
         self.assertEqual((a["status"], a["tier"], a["replayed"]), ("queued", 2, False))
         self.assertEqual(self.c.get(B + "/control")["pending"], [a["id"]])
-        self.assertEqual(self.refused(409, "busy", "lock")["code"], "busy")
         d = self.end(a["id"])
         self.assertEqual((d["status"], d["code"], d["confirm"]["state"], d["after"]), ("done", "ok", "confirmed", {"sentry_on": False}))
         v = self.c.get(B + "/control")["car_state"]["sentry_on"]
@@ -90,6 +93,111 @@ class Commands(Case):
         a = self.post("flash")
         self.assertEqual(self.c.get(f"{B}/commands/{a['id']}?wait=5")["status"], "accepted")
         self.assertEqual(self.c.get(f"{B}/commands/{a['id']}?wait=5")["status"], "done")
+
+    def test_the_args_are_the_registrys(self):
+        """What each command needs, and which wake a sleeping car (crates/carlink/vectors/registry.json)."""
+        with open(os.path.join(REPO, "crates/carlink/vectors/registry.json"), encoding="utf-8") as f:
+            cases = [x for x in json.load(f)["cases"] if x["op"] == "verb" and x["out"] and "args" in x["out"]]
+        mine = {v["verb"] for v in self.c.get(B + "/control")["verbs"]}
+        self.assertGreater(len(mine & {x["in"]["verb"] for x in cases}), 40)
+        for x in cases:
+            verb, out = x["in"]["verb"], x["out"]
+            if verb not in mine:   # (the schedules' and the link's own)
+                continue
+            self.assertEqual(car_commands.ARGS.get(verb, {}), {a["name"]: a["required"] for a in out["args"]}, verb)
+            self.assertEqual(verb in car_commands.NO_WAKE, out["wake"].startswith("none") and "refused" not in out["wake"], verb)
+        for verb, args, field, why in (("cabin-overheat", {"on": True}, "fan_only", "missing"), ("lock", {"pin": "1234"}, "pin", "unknown_field"),
+                                       ("seat-heater", {"seat": "zz", "level": 1}, "seat", "not_in_list"), ("cabin-overheat", {"on": 1, "fan_only": False}, "on", "not_a_bool")):
+            e = self.refused(400, "bad_args", verb, args)
+            self.assertEqual((e["field"], e["why"]), (field, why))
+
+    def test_one_at_a_time_and_the_rest_waits(self):
+        """Further commands wait their turn in order, a lock and a stop go first, and only a few may wait."""
+        a = self.post("climate-on")
+        rest = [self.post(v) for v in ("charge-start", "charge-stop", "flash", "climate-off")]
+        self.assertEqual([x["waiting"] for x in (a, *rest)], [False, True, True, True, True])
+        lock = self.post("lock")
+        self.assertIn("verb", self.refused(409, "busy", "charge-start"))
+        done = [self.end(x["id"]) for x in (lock, *rest)]
+        self.assertTrue(all(d["status"] == "done" and not d["waiting"] for d in done))
+        self.assertEqual([d["id"] for d in sorted(done, key=lambda d: d["final_ms"])], [lock["id"], *(x["id"] for x in rest)])
+
+    def test_a_lock_takes_the_place_of_what_waits_to_open(self):
+        self.post("climate-on")
+        a = self.post("unlock")
+        self.end(self.post("lock")["id"])
+        d = self.c.get(f"{B}/commands/{a['id']}")
+        self.assertEqual((d["status"], d["accepted_ms"], d["waiting"]), ("cancelled", None, False))
+        self.assertIn("not sent", d["msg"])
+
+    def test_one_that_waited_too_long_is_not_sent(self):
+        self.scenario("silent")
+        with unittest.mock.patch.object(car_commands, "WAIT_MS", 300):
+            self.post("climate-on")
+            b = self.post("lock")
+            self.assertTrue(b["waiting"])
+            d = self.end(b["id"])
+        self.assertEqual((d["status"], d["code"], d["accepted_ms"]), ("failed", "waited_too_long", None))
+
+    def test_the_limits(self):
+        n = self.c.get(B + "/control")["limits"]
+        self.assertEqual(set(n), {f"{k}_{w}" for k in ("car", "risky", "opening") for w in ("left", "next_ms")} | {"steps_locked_until_ms"})
+        self.assertEqual((n["opening_left"], n["opening_next_ms"]), (3, None))
+        for _ in range(3):
+            self.end(self.post("frunk-open")["id"])
+        n = self.c.get(B + "/control")["limits"]
+        self.assertEqual(n["opening_left"], 0)
+        self.assertGreater(n["opening_next_ms"], self.server.app.clock.now() + 3_000_000)
+        self.assertGreater(self.refused(429, "rate_limited", "unlock")["retry_after_s"], 3000)
+        # a lock always goes, and counts for nothing
+        left = n["car_left"]
+        self.post("lock")
+        self.assertEqual(self.c.get(B + "/control")["limits"]["car_left"], left)
+
+    def test_wrong_tries_lock_the_risky_ones(self):
+        self.scenario("steps")
+        wrong = {"password": "wrong", "code": "111111"}
+        left = [self.refused(403, "step_failed", "unlock", confirm=wrong, car_code="123456")["left"] for _ in range(5)]
+        self.assertEqual(left, [4, 3, 2, 1, 0])
+        until = self.refused(403, "t2_locked", "unlock", confirm=wrong, car_code="123456")["until_ms"]
+        self.assertEqual(self.c.get(B + "/control")["limits"]["steps_locked_until_ms"], until)
+
+    def test_a_step_the_account_has_not_set_up(self):
+        self.scenario("no-2fa")
+        self.refused(403, "two_step_needed", "unlock", confirm={"code": "111111"})
+        self.scenario("no-car-code")
+        d = self.c.get(B + "/control")["steps"]
+        self.assertEqual((d["car_code"], d["car_code_slot"]), (True, False))
+
+    def test_each_warning_is_put_away_on_its_own(self):
+        def codes():
+            return [b["code"] for b in self.c.get(B + "/control")["banners"]]
+        for scenario, what, code in (("takeover", "takeover", "takeover"), ("relock-failed", "relock", "relock_failed"),
+                                     ("bad-signature", "bad_signature", "bad_signature")):
+            self.scenario(scenario)
+            self.assertEqual(set(codes()), {code, "not_in_history"})
+            self.c.json("POST", B + "/control/acknowledge", {"what": what})
+            self.assertEqual(codes(), ["not_in_history"])
+            self.c.json("POST", B + "/control/acknowledge", {"what": "pi_log"})
+            self.assertEqual(codes(), [])
+        self.c.error("POST", B + "/control/acknowledge", 400, "bad_input", body={"what": "all"})
+        # the car was locked since: it is not open any more
+        self.scenario("relock-failed")
+        self.end(self.post("lock")["id"])
+        self.assertNotIn("relock_failed", codes())
+
+    def test_a_car_that_sleeps_plays_no_music(self):
+        self.scenario("asleep")
+        d = self.end(self.post("media-next")["id"])
+        self.assertEqual((d["status"], d["code"]), ("refused", "precondition"))
+        self.scenario("charging")
+        self.assertEqual(self.c.get(B + "/control")["car_state"]["amps_max"]["value"], 16)
+        self.assertIn("Release", self.end(self.post("charge-port-open")["id"])["msg"])
+
+    def test_the_permission_goes_while_a_command_runs(self):
+        self.scenario("taken-away")
+        d = self.end(self.post("climate-on")["id"])
+        self.assertEqual((d["status"], d["cancel_why"], d["cancel_told"]), ("cancelled", "permission", False))
 
     def test_the_same_key_sends_once(self):
         a = self.post("charge-start", key="the-same-key-0001")
@@ -117,7 +225,9 @@ class Commands(Case):
         self.scenario("off")
         self.assertEqual(self.refused(403, "not_allowed", "lock")["reason"], "car_off")
         self.scenario("ble-down")
-        self.post("wake")
+        self.refused(409, "ble_down", "wake")
+        self.scenario("pi-no-groups")
+        self.assertEqual(self.c.get(B + "/control")["pi"]["allow"], [])
 
     def test_the_banners(self):
         """Why buttons are off, in the server's order and with its codes (routes.rs control_view)."""
@@ -127,7 +237,9 @@ class Commands(Case):
                 ("skew", "on", ["clock"]), ("server-clock", "on", ["server_clock"]), ("pi-off", "on", ["pi_control_off"]),
                 ("off", "car_off", ["control_off"]), ("takeover", "on", ["takeover"]),
                 ("takeover-off", "takeover", ["control_off", "takeover"]), ("bad-signature", "on", ["bad_signature"]),
-                ("needs-repair", "needs_repair", ["needs_repair"]), ("unpaired", "unpaired", ["unpaired"])):
+                ("needs-repair", "needs_repair", ["needs_repair"]), ("no-groups", "on", ["no_groups"]), ("main-off", "off", ["control_off"]),
+                ("not-verified", "on", ["not_verified"]), ("broker-off", "on", ["broker_off"]), ("no-login", "on", ["no_login"]),
+                ("relock-failed", "on", ["relock_failed"]), ("unpaired", "unpaired", ["unpaired"])):
             self.scenario(scenario)
             # (the made-up log has a command of nobody here, but where no log came)
             codes = codes if scenario in ("unpaired", "never-heard") else [*codes, "not_in_history"]
@@ -189,7 +301,7 @@ class Commands(Case):
     def test_the_steps_of_a_risky_command(self):
         self.scenario("steps")
         d = self.c.get(B + "/control")["steps"]
-        self.assertEqual(d, {"password": True, "code": True, "car_code": True, "set_by_admin": ["password", "car_code"]})
+        self.assertEqual(d, {"password": True, "code": True, "car_code": True, "car_code_slot": True, "set_by_admin": ["password", "car_code"]})
         self.assertEqual(self.refused(403, "step_needed", "unlock")["needs"], ["password", "code", "car_code"])
         self.refused(403, "step_failed", "unlock", confirm={"password": "wrong", "code": "111111"}, car_code="123456")
         right = {"password": "sentry-mate-dev", "code": "111111"}
@@ -214,6 +326,9 @@ class Commands(Case):
         self.refused(409, "bad_signature", "lock")
         pi = self.c.get("/api/v1/settings/car-control")["cars"][0]["pi"]
         self.assertEqual((pi["control_on"], pi["car_code_required"], pi["remote_start"]), (True, False, True))
+        # without a word what it is about (an older page): the first of the two, then the other
+        self.c.json("POST", B + "/control/acknowledge", {})
+        self.assertEqual([b["code"] for b in self.c.get(B + "/control")["banners"]], ["not_in_history"])
         self.c.json("POST", B + "/control/acknowledge", {})
         self.assertEqual(self.c.get(B + "/control")["banners"], [])
         self.post("lock")
@@ -261,8 +376,10 @@ class Driver(Case):
         admin = self.server.client()
         admin.json("POST", "/api/v1/session", {"name": "admin", "password": "sentry-mate-dev"})
         a = self.post("sentry-off", c=admin)
-        self.assertNotIn("verb", self.refused(409, "busy", "lock"))
-        self.assertEqual(self.refused(409, "busy", "lock", c=admin)["verb"], "sentry-off")
+        for _ in range(5):
+            self.post("flash", c=admin)
+        self.assertNotIn("verb", self.refused(409, "busy", "climate-on"))
+        self.assertEqual(self.refused(409, "busy", "climate-on", c=admin)["verb"], "flash")
         self.end(a["id"], c=admin)
 
     def test_a_viewer_sees_the_car_and_no_commands(self):

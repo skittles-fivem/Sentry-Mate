@@ -201,13 +201,33 @@ class Schedules(ServerCase):
         ids = []
         for i in ("ch-1765300000", "ch-1765300200", "pc-1765300500"):
             ids.append(self.send("sched-delete", base_version=412, item=i)["id"])
-            # (a change of the car's own schedules holds the next one until it ended)
-            self.refused(409, "busy", "sched-delete", base_version=412, item="pc-1765300900")
             self.until(lambda d: self.row(ids[-1])["status"] not in ("queued", "accepted"), "its end")
         self.until(lambda d: [p["status"] for p in d["pending"]] == ["refused", "unknown", "done"], "the three ends")
         self.assertEqual(self.row(ids[0])["code"], "busy")
         self.assertEqual((self.row(ids[2])["read_back"], self.row(ids[2])["outcome"]), (False, None))
         self.assertEqual(self.c.get(S)["ver"], 412)
+
+    def test_one_waits_for_the_other(self):
+        self.dev(step_ms=150)
+        ids = [self.send("sched-delete", base_version=412, item="ch-1765300000")]
+        first = self.send("warmup-test-start")
+        self.assertEqual((first["status"], first["waiting"]), ("queued", True))
+        ids += [first["id"], *(self.send("warmup-test-start")["id"] for _ in range(4))]
+        self.refused(409, "busy", "sched-delete", base_version=412, item="pc-1765300900")
+        # what changes only the Sentry USB's own list waits for nothing
+        own = self.send("sched-delete", base_version=412, item="bh-1765380700")
+        self.assertFalse(own["waiting"])
+        d = self.until(lambda d: self.row(ids[-1])["status"] == "done", "the last one")
+        self.assertEqual({p["status"] for p in d["pending"]}, {"done"})
+        self.assertFalse(any(p["waiting"] for p in d["pending"]))
+
+    def test_why_a_command_is_missing(self):
+        self.assertEqual(self.c.get(S)["why_not"], {})
+        self.dev(verbs_off=["sched-add"], unknown=["sched-delete"])
+        d = self.c.get(S)
+        self.dev(verbs_off=[])
+        self.assertEqual(d["why_not"], {"sched-add": "verb_off", "sched-delete": "not_supported"})
+        self.assertEqual([v["verb"] for v in d["verbs"]], ["sched-edit", "warmup-set", "warmup-test-start", "warmup-test-stop"])
 
     def test_heating(self):
         self.send("warmup-test-start")

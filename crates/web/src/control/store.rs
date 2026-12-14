@@ -73,7 +73,7 @@ pub enum Origin {
 /// What is known of the effect (H.3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Confirm {
-    /// `waiting`, `already`, `confirmed`, `reported` (by the Pi), `unconfirmed`, `in_pi_list`.
+    /// `waiting`, `already`, `confirmed`, `reported` (by the Pi), `unconfirmed`, `in_pi_list`, `changed_again`.
     pub state: String,
     /// `can`, `pi`; none while waiting or unconfirmed.
     pub source: Option<String>,
@@ -123,11 +123,20 @@ pub struct Row {
     pub final_ms: Option<u64>,
     /// `queued`, `accepted`, `done`, `refused`, `failed`, `expired`, `cancelled`, `unknown`.
     pub status: String,
+    /// `queued`, and not sent yet: another command of the car runs first.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
     pub code: Option<String>,
     pub msg: Option<String>,
     /// What the Pi answered after the command was cancelled here (its status), when it did.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub late: Option<String>,
+    /// Why it was cancelled here: `control_off`, `permission` or `pairing`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancel_why: Option<String>,
+    /// Whether the Pi was told of it (`None`: it did not have to be).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancel_told: Option<bool>,
     pub took_ms: Option<u64>,
     pub woke: Option<bool>,
     pub attempts: Option<u64>,
@@ -165,9 +174,14 @@ pub struct Row {
 }
 
 impl Row {
-    /// Sent, and neither answered nor given up.
+    /// Neither answered nor given up (sent, or still waiting to be).
     pub fn in_flight(&self) -> bool {
         matches!(self.status.as_str(), "queued" | "accepted")
+    }
+
+    /// Whether it ever went out: one that waited for another command and was given up did not.
+    pub fn was_sent(&self) -> bool {
+        self.seq > 0
     }
 }
 
@@ -206,6 +220,23 @@ pub struct LogMeta {
 pub struct Takeover {
     pub at_ms: u64,
     pub ip: Option<String>,
+    /// The Pi itself came after it and showed that it is the Pi: shown, but not counted toward turning control off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passed: bool,
+    /// The broker's connection (of this run of the server).
+    #[serde(skip)]
+    pub conn: Option<u64>,
+}
+
+/// An automatic relock of the Pi that failed or was dropped (D.8 `relock`): the car may be unlocked.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Relock {
+    /// The command it was about (the unlock).
+    pub id: String,
+    /// When the Pi wrote it, by this server's clock.
+    pub at_ms: u64,
+    /// `master_off`, `unpaired` or `restart` for one that ended without a try for that reason.
+    pub dropped: Option<String>,
 }
 
 /// A cancel the car's Pi has still to be told of (G.5), until it answered one or nothing of it can run any more.
@@ -234,7 +265,18 @@ pub struct LinkRecord {
     pub pairing: String,
     /// The `conn` of the last status that was verified (C.2).
     pub conn: Option<String>,
+    /// The ones before it, the newest last: the Pi may name any of them as its last one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conns: Vec<String>,
     pub takeovers: Vec<Takeover>,
+    /// An admin put the takeovers up to then away: they are not shown, and still count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub takeover_seen_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relock: Option<Relock>,
+    /// The relock entries up to then were put away, or the car was seen locked after them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relock_seen_ms: Option<u64>,
     /// When something came that the pinned key did not sign, until an admin acknowledges it.
     pub bad_signature_ms: Option<u64>,
     /// When the last verified status came, about (kept now and then: for "last heard" after a restart).
@@ -302,8 +344,20 @@ fn hour_key(car: &str, hour: u64) -> String {
     format!("{car}/{hour:08}")
 }
 
-fn rows(db: &Db, car: &str, hour: u64) -> ApiResult<Vec<Row>> {
+/// The commands of one hour, the oldest first.
+pub fn rows(db: &Db, car: &str, hour: u64) -> ApiResult<Vec<Row>> {
     Ok(read(db, COMMANDS, &hour_key(car, hour))?.unwrap_or_default())
+}
+
+/// What stands before every command of an hour, as a `before` of [`list_some`].
+fn before_hour(hour: u64) -> String {
+    let mut n = u128::from(hour * HOUR_MS) << 80;
+    let mut out = [b'0'; 26];
+    for c in out.iter_mut().rev() {
+        *c = CROCKFORD[(n & 31) as usize];
+        n >>= 5;
+    }
+    out.iter().map(|b| *b as char).collect()
 }
 
 /// The hour of a command id, as [`logged_in`] takes it.
@@ -382,6 +436,33 @@ pub fn list_since(
     Ok(out)
 }
 
+/// [`list`] that reads at most `most` hours with commands: they, and the `before` to go on with (`None`: that was all).
+pub fn list_some(
+    db: &Db,
+    hours: &mut Hours,
+    car: &str,
+    before: Option<&str>,
+    (limit, most): (usize, usize),
+    which: impl Fn(&Row) -> bool,
+) -> ApiResult<(Vec<Row>, Option<String>)> {
+    let newest = before.and_then(time_of).map_or(u64::MAX, |t| t / HOUR_MS);
+    let mut out = Vec::new();
+    for (i, hour) in hours.of(db, car, newest)?.into_iter().enumerate() {
+        if i >= most {
+            return Ok((out, Some(before_hour(hour + 1))));
+        }
+        let all = rows(db, car, hour)?;
+        // (one more than wanted: whether there is more is known then)
+        out.extend(all.into_iter().rev().filter(|r| before.is_none_or(|b| r.id.as_str() < b) && which(r)));
+        if out.len() > limit {
+            out.truncate(limit);
+            let next = out.last().map(|r| r.id.clone());
+            return Ok((out, next));
+        }
+    }
+    Ok((out, None))
+}
+
 /// The commands of the last hours that still wait for something (read as the server starts).
 pub fn unsettled(db: &Db, hours: &mut Hours) -> ApiResult<Vec<Row>> {
     let cars: BTreeSet<String> = hours.all(db)?.iter().map(|(c, _)| c.clone()).collect();
@@ -439,7 +520,8 @@ pub type Found = Vec<(u32, PiEntry)>;
 pub type Mark = (u32, u64);
 
 /// The entries that `which` wants before `from`, the newest first, at most `limit`, looking at `look` at most: they,
-/// and where to go on (`None`: that was all).
+/// and where to go on (`None`: that was all). Only records that are there are read, however far apart their numbers
+/// are.
 pub fn pi_entries(
     db: &Db,
     car: &str,
@@ -448,30 +530,32 @@ pub fn pi_entries(
     look: u64,
     mut which: impl FnMut(&PiEntry) -> bool,
 ) -> ApiResult<(Found, Option<Mark>)> {
-    let (mut seg, mut before) = from;
     let (mut out, mut looked) = (Vec::new(), 0u64);
-    loop {
-        while before > 1 {
-            let at = (before - 1) / BLOCK;
-            for e in block(db, car, seg, at)?.into_iter().rev().filter(|e| e.n < before) {
-                looked += 1;
-                let n = e.n;
-                if which(&e) {
-                    out.push((seg, e));
-                }
-                if out.len() >= limit || looked >= look {
-                    return Ok((out, Some((seg, n))));
-                }
-            }
-            before = (at * BLOCK).max(1);
-        }
-        // (the segments before are read from their newest block)
-        seg = match seg.checked_sub(1) {
-            Some(s) if s > 0 => s,
-            _ => return Ok((out, None)),
-        };
-        before = last_of(db, car, seg)?.map_or(1, |n| n + 1);
+    if from.1 <= 1 && from.0 <= 1 {
+        return Ok((out, None));
     }
+    let start = format!("{car}/");
+    let keys = db.kv().keys_readable(PI_LOG).map_err(failed("reading the Pi's log"))?;
+    let of = |k: &String| {
+        let (seg, at) = k.strip_prefix(&start)?.split_once('/')?;
+        Some((seg.parse::<u32>().ok()?, at.parse::<u64>().ok()?))
+    };
+    let first = (from.0, from.1.saturating_sub(1) / BLOCK);
+    let mut blocks: Vec<(u32, u64)> = keys.iter().filter_map(of).filter(|b| *b <= first).collect();
+    blocks.sort_unstable();
+    for (seg, at) in blocks.into_iter().rev() {
+        for e in block(db, car, seg, at)?.into_iter().rev().filter(|e| (seg, e.n) < from) {
+            // (there is this one more)
+            if out.len() >= limit || looked >= look {
+                return Ok((out, Some((seg, e.n + 1))));
+            }
+            looked += 1;
+            if which(&e) {
+                out.push((seg, e));
+            }
+        }
+    }
+    Ok((out, None))
 }
 
 /// The newest segment of a car's log that is held (0: none).
@@ -479,15 +563,6 @@ pub fn newest_segment(db: &Db, car: &str) -> ApiResult<u32> {
     let start = format!("{car}/");
     let keys = db.kv().keys_readable(PI_LOG).map_err(failed("reading the Pi's log"))?;
     Ok(keys.iter().filter_map(|k| k.strip_prefix(&start)?.split('/').next()?.parse().ok()).max().unwrap_or(0))
-}
-
-/// The last entry held of a segment.
-fn last_of(db: &Db, car: &str, seg: u32) -> ApiResult<Option<u64>> {
-    let start = format!("{car}/{seg:06}/");
-    let keys = db.kv().keys_readable(PI_LOG).map_err(failed("reading the Pi's log"))?;
-    let newest = keys.iter().filter_map(|k| k.strip_prefix(&start)?.parse::<u64>().ok()).max();
-    let Some(at) = newest else { return Ok(None) };
-    Ok(block(db, car, seg, at)?.last().map(|e| e.n))
 }
 
 // ---- how long
@@ -674,6 +749,49 @@ mod tests {
         assert_eq!(newest_segment(&db, "c2").unwrap(), 0);
     }
 
+    /// A log with a hole of millions of numbers, and one asked for from the highest number there is.
+    #[test]
+    fn a_hole_in_the_pis_log_is_stepped_over() {
+        let (_d, db) = db();
+        let e = |n: u64| PiEntry { n, recv_ms: NOW, line: "{}".into() };
+        const FAR: u64 = 9_000_000_000_000_000;
+        put_pi_entries(&db, "c1", 1, &[e(1), e(2)]).unwrap();
+        put_pi_entries(&db, "c1", 1, &[e(FAR)]).unwrap();
+        put_pi_entries(&db, "c1", 2, &[e(5)]).unwrap();
+        let reads = db.kv().reads();
+        let (got, next) = pi_entries(&db, "c1", (2, i64::MAX as u64), 10, 1000, |_| true).unwrap();
+        assert_eq!(got.iter().map(|(s, e)| (*s, e.n)).collect::<Vec<_>>(), [(2, 5), (1, FAR), (1, 2), (1, 1)]);
+        assert_eq!(next, None);
+        assert!(db.kv().reads() - reads <= 8, "{}", db.kv().reads() - reads);
+    }
+
+    #[test]
+    fn a_long_history_is_read_a_part_at_a_time() {
+        let (_d, db) = db();
+        let mut h = Hours::default();
+        for i in 0..10 {
+            put(&db, &mut h, &row("c1", NOW + i * HOUR_MS, if i == 0 { "failed" } else { "done" })).unwrap();
+        }
+        // (what is wanted is in the oldest hour only)
+        let wanted = |r: &Row| r.status == "failed";
+        let (mut before, mut asked, mut found) = (None, 0, Vec::new());
+        loop {
+            let (got, next) = list_some(&db, &mut h, "c1", before.as_deref(), (5, 4), wanted).unwrap();
+            asked += 1;
+            found.extend(got);
+            before = next;
+            if before.is_none() {
+                break;
+            }
+            assert!(carlink::enc::is_ulid(before.as_ref().unwrap()));
+        }
+        assert_eq!((found.len(), asked), (1, 3));
+        let (got, next) = list_some(&db, &mut h, "c1", None, (4, 100), |_| true).unwrap();
+        assert_eq!((got.len(), next.as_ref()), (4, got.last().map(|r| &r.id)));
+        let (got, next) = list_some(&db, &mut h, "c1", next.as_deref(), (6, 100), |_| true).unwrap();
+        assert_eq!((got.len(), next), (6, None), "the last ones");
+    }
+
     #[test]
     fn the_pis_log_is_read_back_over_its_segments() {
         let (_d, db) = db();
@@ -687,6 +805,11 @@ mod tests {
         assert_eq!((ns(&got), next), (vec![(2, 3), (2, 2), (2, 1), (1, 79), (1, 78)], Some((1, 78))));
         let (got, next) = pi_entries(&db, "c1", (1, 78), 100, 1000, |e| e.n < 62).unwrap();
         assert_eq!((ns(&got), next), (vec![(1, 61), (1, 60)], None));
+        let (got, next) = pi_entries(&db, "c1", (2, 4), 100, 4, |_| true).unwrap();
+        assert_eq!((got.len(), next), (4, Some((1, 79))), "no more than so many are looked at");
+        // exactly all of them: nothing more is promised
+        let (got, next) = pi_entries(&db, "c1", (1, 80), 20, 1000, |_| true).unwrap();
+        assert_eq!((got.len(), next), (20, None));
         tidy(&db, &mut Hours::default(), NOW + KEEP_MS + 70, |_| true).unwrap();
         assert_eq!(ns(&pi_entries(&db, "c1", (1, 80), 100, 1000, |_| true).unwrap().0).len(), 16, "a block at a time");
     }

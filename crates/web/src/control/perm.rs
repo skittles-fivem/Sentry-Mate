@@ -276,7 +276,7 @@ impl Grant {
     }
 }
 
-pub const SLOT_FORM: &str = "A car-code slot is cc- and 8 characters (0-9, a-f), as the Pi shows it.";
+pub const SLOT_FORM: &str = "A car-code slot is cc- and 8 characters (0-9, a-f), as the Sentry USB shows it.";
 
 fn known_verbs(field: &'static str, names: &BTreeSet<String>) -> Result<(), (&'static str, String)> {
     match names.iter().find(|n| command(n).is_none()) {

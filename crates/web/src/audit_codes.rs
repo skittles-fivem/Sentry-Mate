@@ -93,6 +93,7 @@ pub const CODES: &[Code] = &[
     c("car-link-pi-log-gap", CARS, Some("car"), "The log of a car's Sentry USB does not fit together"),
     c("car-link-reconnect", CARS, Some("car"), "A car's Sentry USB connected again"),
     c("car-link-refused", CARS, Some("car"), "Closed a car-control connection that did what it may not"),
+    c("car-link-relock-failed", CARS, Some("car"), "A car may be unlocked: its Sentry USB could not lock it again"),
     c("car-link-removed", CARS, Some("car"), "Unpaired a car's Sentry USB"),
     c("car-link-takeover", CARS, Some("car"), "The link of a car's Sentry USB was replaced by another connection"),
     c("car-overlap", CARS, Some("car"), "Chose how a car's overlapping data is read"),

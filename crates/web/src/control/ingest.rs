@@ -3,9 +3,11 @@
 //! is kept. All of it runs under the command service's lock ([`super::service::St`]).
 
 use super::confirm;
+use super::limits;
 use super::pairing::PairState;
-use super::service::{Link, LogSync, SAID_EVERY_MS, St, Status, Todo, again_after, online_log};
-use super::store::{self, Gap, KEEP_MS, Origin, PiEntry, Row};
+use super::service::{Link, LogSync, SAID_EVERY_MS, St, Status, Todo, again_after, online_log, trouble};
+use super::store::{self, Gap, KEEP_MS, Origin, PiEntry, Relock, Row};
+use super::words;
 use crate::broker::InternalMsg;
 use crate::broker::acl::CMD_ROOT;
 use crate::{ApiResult, AppState, ids};
@@ -18,6 +20,12 @@ use std::collections::BTreeSet;
 
 /// The connections whose last status number is remembered.
 const HEARD: usize = 64;
+/// The connections verified last that are remembered over a restart, as the Pi may name one of them as its last.
+const CONNS: usize = 8;
+/// A relock that failed longer ago than this is no news any more (an old log that is read again).
+const RELOCK_MS: u64 = 86_400_000;
+/// The Pi's log is asked for only while so many commands may still go to the car in this minute: people go first.
+const LOG_ROOM: usize = limits::SENT - 2;
 /// How often "last heard" is written down.
 const HEARD_EVERY_MS: u64 = 10 * 60_000;
 /// The entries of one `log-sync` (D.8), and how long the next waits when no more of them come.
@@ -114,16 +122,15 @@ fn not_signed(app: &AppState, st: &mut St, car: CarId, m: &InternalMsg) -> ApiRe
         st.audit("car-link-bad-signature", car, None, said);
     }
     let Some(l) = st.links.get_mut(&car) else { return Ok(()) };
-    let taken = l.replaced.take_if(|r| r.conn == m.conn);
+    let taken = l.replaced.take_if(|r| r.conn == m.conn).map(|r| (std::mem::take(&mut l.unproven), r));
     let first = l.rec.bad_signature_ms.is_none_or(|t| now.saturating_sub(t) >= SAID_EVERY_MS);
     if first {
         l.rec.bad_signature_ms = Some(now);
-        st.save_link(app, car)?;
     }
-    if let Some(r) = taken {
-        st.taken_over(app, car, &r);
+    if let Some((before, r)) = taken {
+        before.iter().chain([&r]).for_each(|r| st.taken_over(app, car, r, false));
     }
-    Ok(())
+    if first { st.save_link(app, car) } else { Ok(()) }
 }
 
 fn status(app: &AppState, st: &mut St, car: CarId, m: &InternalMsg, v: Map<String, Value>) -> ApiResult<()> {
@@ -131,6 +138,9 @@ fn status(app: &AppState, st: &mut St, car: CarId, m: &InternalMsg, v: Map<Strin
     let text = |k: &str| v.get(k).and_then(Value::as_str);
     let num = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
     let (conn, n) = (text("conn").unwrap_or_default().to_string(), num("n"));
+    // (a connection never heard of, that names one that was verified: no status sent again can say both)
+    let new = !l.knew(&conn);
+    let proven = new && (l.rec.conn.is_none() || text("prev_conn").is_some_and(|p| l.knew(p)));
     match l.heard.iter_mut().find(|h| h.0 == conn) {
         Some(h) if n <= h.1 => {
             st.drop_one("old_n");
@@ -145,17 +155,25 @@ fn status(app: &AppState, st: &mut St, car: CarId, m: &InternalMsg, v: Map<Strin
         }
     }
     // a connection that took the place of another shows that it is the same Pi, or does not (C.2)
-    let mut taken = None;
+    let mut taken = Vec::new();
+    let mut again = false;
     if let Some(r) = l.replaced.take_if(|r| r.conn == m.conn) {
-        let in_time = m.recv_ms.saturating_sub(r.since_ms) <= super::service::REPLACED_MS;
-        if in_time && text("prev_conn") == l.rec.conn.as_deref() {
-            if l.due("car-link-reconnect", app.now()) {
-                let said = format!("The Sentry USB of {} connected again over another connection.", app.car_name(car));
-                st.audit("car-link-reconnect", car, None, said);
-            }
-        } else {
-            taken = Some(r);
+        let before = std::mem::take(&mut l.unproven);
+        let passed = !r.over(m.recv_ms) && proven;
+        again = passed;
+        taken.extend(before.into_iter().map(|r| (r, passed)));
+        if !passed {
+            taken.push((r, false));
         }
+    } else if proven {
+        // (its first status came late, over a slow link: it was the Pi all the same. That one connection alone)
+        let all = l.rec.takeovers.len();
+        l.rec.takeovers.retain(|t| t.conn != Some(m.conn));
+        again = l.rec.takeovers.len() < all;
+    }
+    if again && l.due("car-link-reconnect", app.now()) {
+        let said = format!("The Sentry USB of {} connected again over another connection.", app.car_name(car));
+        st.audit("car-link-reconnect", car, None, said);
     }
     let Some(l) = st.links.get_mut(&car) else { return Ok(()) };
     l.skew_before = l.status.as_ref().map(|s| s.skew_ms);
@@ -166,18 +184,33 @@ fn status(app: &AppState, st: &mut St, car: CarId, m: &InternalMsg, v: Map<Strin
         // (a new connection: what refused the `ping` may be put right)
         (l.ping_after_ms, l.pings) = (0, 0);
     }
+    let was = (l.rec.conn.clone(), l.rec.conns.clone(), l.rec.heard_ms);
+    if first && let Some(old) = l.rec.conn.take() {
+        l.rec.conns.retain(|c| *c != old && *c != conn);
+        l.rec.conns.push(old);
+        let over = l.rec.conns.len().saturating_sub(CONNS);
+        l.rec.conns.drain(..over);
+    }
     if heard || first {
         (l.rec.conn, l.rec.heard_ms) = (Some(conn.clone()), Some(m.recv_ms));
-        st.save_link(app, car)?;
     }
-    let Some(l) = st.links.get_mut(&car) else { return Ok(()) };
     l.gone = false;
     car_said(l, &v, m.recv_ms);
     l.status = Some(Status { v: v.clone(), recv_ms: m.recv_ms, link: m.conn, conn, skew_ms });
     let (paired, ping, ping_after_ms) = (l.paired.clone(), l.ping.clone(), l.ping_after_ms);
-    if let Some(r) = taken {
-        st.taken_over(app, car, &r);
+    for (r, passed) in taken {
+        st.taken_over(app, car, &r, passed);
     }
+    // (a disk that is full hides neither the status nor a takeover: it is written down with the next one)
+    if (heard || first || again)
+        && let Err(e) = st.save_link(app, car)
+    {
+        trouble(&ids::car(car), &e);
+        if let Some(l) = st.links.get_mut(&car) {
+            (l.rec.conn, l.rec.conns, l.rec.heard_ms) = was;
+        }
+    }
+    st.look_at_relock(app, car);
     // (before anything else goes out: what is owed may be everything)
     st.settle_owed(app, car)?;
     // what had no answer may be looked up in the car's state now (H.2)
@@ -203,6 +236,7 @@ fn status(app: &AppState, st: &mut St, car: CarId, m: &InternalMsg, v: Map<Strin
     }
     ask_log(app, st, car)?;
     st.confirm(app)?;
+    st.go_on(app, car);
     st.tell_links(app);
     st.todo.push_back(Todo::Status(car, v, m.recv_ms));
     Ok(())
@@ -305,6 +339,9 @@ fn result(app: &AppState, st: &mut St, car: CarId, m: &InternalMsg, v: &Map<Stri
         for (k, v) in row.after.iter().flatten() {
             l.say(k, v, at);
         }
+        if status == "done" && matches!(row.verb.as_str(), "lock" | "auto-secure") {
+            l.say("locked", &json!(true), at);
+        }
         if l.ping.as_deref() == Some(id) {
             l.ping = None;
             l.ping_code = (status != "done").then(|| code.clone());
@@ -314,14 +351,16 @@ fn result(app: &AppState, st: &mut St, car: CarId, m: &InternalMsg, v: &Map<Stri
         }
     }
     st.changed(app, &row)?;
-    let words = row.msg.as_deref().map(|m| format!(" (\"{m}\")")).unwrap_or_default();
+    st.look_at_relock(app, car);
+    let words = row.msg.as_deref().map(|m| format!(" The Sentry USB said: \"{m}\".")).unwrap_or_default();
     let after = if late { ", after it was cancelled" } else { "" };
+    let why = words::why(&code);
     let (audit, said) = match status {
-        "done" => ("car-command-done", format!("done{after}{words}.")),
-        "refused" => ("car-command-refused", format!("refused, {code}{after}{words}.")),
-        "expired" => ("car-command-expired", format!("its time was over before it could run{after}.")),
+        "done" => ("car-command-done", format!("done{after}.{words}")),
+        "refused" => ("car-command-refused", format!("not done{after}: {why}.{words}")),
+        "expired" => ("car-command-expired", format!("not done{after}: {why}.")),
         "cancelled" => ("car-command-cancelled", "cancelled.".to_string()),
-        _ => ("car-command-failed", format!("failed, {code}{after}{words}.")),
+        _ => ("car-command-failed", format!("it did not work{after}: {why}.{words}")),
     };
     // (its cancelling was written down when it was cancelled here)
     if !(status == "cancelled" && was == "cancelled") {
@@ -330,7 +369,10 @@ fn result(app: &AppState, st: &mut St, car: CarId, m: &InternalMsg, v: &Map<Stri
     if row.verb == "cancel" && status == "done" {
         st.cancelled(app, car, id)?;
     }
-    st.confirm(app)
+    st.confirm(app)?;
+    // (the Pi is free for the next one)
+    st.go_on(app, car);
+    Ok(())
 }
 
 // ---- the Pi's log (D.8)
@@ -468,6 +510,9 @@ fn compare(
     hour: &mut Option<(u64, BTreeSet<String>)>,
 ) -> ApiResult<()> {
     let Ok(v) = log::parse_entry(entry.line.as_bytes()) else { return Ok(()) };
+    if hour.is_none() && v.get("kind").and_then(Value::as_str) == Some("relock") {
+        return relock(app, st, car, &v);
+    }
     let (Some("cmd"), Some(id)) = (v.get("kind").and_then(Value::as_str), v.get("id").and_then(Value::as_str)) else {
         return Ok(());
     };
@@ -498,6 +543,43 @@ fn compare(
     Ok(())
 }
 
+/// What became of an automatic relock (I.6): after one that failed, or that the Pi dropped, the car may be unlocked.
+fn relock(app: &AppState, st: &mut St, car: CarId, v: &Map<String, Value>) -> ApiResult<()> {
+    let text = |k: &str| v.get(k).and_then(Value::as_str);
+    let now = app.now();
+    let Some(l) = st.links.get_mut(&car) else { return Ok(()) };
+    let skew = l.status.as_ref().map_or(0, |s| s.skew_ms);
+    let said_ms = v.get("at_ms").and_then(Value::as_u64).unwrap_or(0);
+    let at_ms = (said_ms as i64 - skew).max(0) as u64;
+    let Some(id) = text("id").filter(|i| enc::is_ulid(i)) else { return Ok(()) };
+    if text("status") == Some("done") {
+        // (it locked the car: what went wrong before it is over)
+        l.say("locked", &json!(true), at_ms);
+        st.look_at_relock(app, car);
+        return Ok(());
+    }
+    // (a log that is read again brings old ones too: those say nothing of the car as it is)
+    let known = l.rec.relock.as_ref().is_some_and(|r| r.at_ms >= at_ms) || l.rec.relock_seen_ms >= Some(at_ms);
+    if known || said_ms < l.paired.pinned_ms || now.saturating_sub(at_ms) >= RELOCK_MS {
+        return Ok(());
+    }
+    let dropped = text("dropped").filter(|d| matches!(*d, "master_off" | "unpaired" | "restart")).map(str::to_string);
+    l.rec.relock = Some(Relock { id: id.to_string(), at_ms, dropped });
+    if let Err(e) = st.save_link(app, car) {
+        trouble(&ids::car(car), &e);
+    }
+    if st.relock_of(car).is_none() {
+        // (it was seen locked since)
+        st.look_at_relock(app, car);
+        return Ok(());
+    }
+    let name = app.car_name(car);
+    let said = format!("The Sentry USB could not lock {name} again by itself. The car may be unlocked.");
+    st.audit("car-link-relock-failed", car, None, said);
+    st.tell_of(app, car, id);
+    Ok(())
+}
+
 /// Compares the last entries of the Pi's log with the history again: a command taken out of it since is found too.
 pub fn look_for_strangers(app: &AppState, st: &mut St, car: CarId) -> ApiResult<()> {
     let e = app.service::<Engine>()?;
@@ -505,7 +587,7 @@ pub fn look_for_strangers(app: &AppState, st: &mut St, car: CarId) -> ApiResult<
     let (seg, last) = (l.rec.log.seg, l.rec.log.last_n);
     let look = LOOK_BACK as usize;
     let (found, _) = store::pi_entries(e.db(), &ids::car(car), (seg, last + 1), look, LOOK_BACK, |_| true)?;
-    let mut hour: Option<(u64, BTreeSet<String>)> = None;
+    let mut hour: Option<(u64, BTreeSet<String>)> = Some((u64::MAX, BTreeSet::new()));
     for (_, entry) in found.iter().filter(|(s, _)| *s == seg) {
         // (the commands of an hour are one record: read once, not for each of them)
         let of = carlink::log::parse_entry(entry.line.as_bytes()).ok();
@@ -522,13 +604,14 @@ pub fn look_for_strangers(app: &AppState, st: &mut St, car: CarId) -> ApiResult<
 pub fn ask_log(app: &AppState, st: &mut St, car: CarId) -> ApiResult<()> {
     let now = app.now();
     let Some(newest) = st.fresh(car, now).map(|s| s.num("log_n")) else { return Ok(()) };
+    let room = st.buckets.room(&ids::car(car), now).0 >= LOG_ROOM;
     let Some(l) = st.links.get_mut(&car).filter(|l| l.paired.state == PairState::Verified) else { return Ok(()) };
     if l.sync.as_ref().is_some_and(|s| now.saturating_sub(s.at_ms) < SYNC_WAIT_MS) {
         return Ok(());
     }
     l.sync = None;
     let from = l.rec.log.last_n + 1;
-    if newest < from {
+    if newest < from || !room {
         return Ok(());
     }
     let args = Map::from_iter([("from_n".to_string(), json!(from))]);
@@ -546,6 +629,9 @@ pub fn ask_log(app: &AppState, st: &mut St, car: CarId) -> ApiResult<()> {
 pub fn in_log(st: &St, car: CarId, row: &Row, now: u64) -> Option<bool> {
     if row.logged {
         return Some(true);
+    }
+    if !row.was_sent() {
+        return None;
     }
     let reaches = online_log(st, car).is_some_and(|heard_ms| heard_ms > row.exec_deadline_ms.max(row.sent_ms + 60_000));
     (row.origin != Origin::System && now.saturating_sub(row.sent_ms) >= 60_000 && reaches).then_some(false)

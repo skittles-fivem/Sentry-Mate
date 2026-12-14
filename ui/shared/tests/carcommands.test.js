@@ -1,7 +1,12 @@
 // The Controls tab's rules and words (shared/carcommands.js; docs/car-control.md, H).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import * as cc from '../carcommands.js';
+
+// the registry's own words for every command (crates/carlink), which the pages must agree with
+const REGISTRY = JSON.parse(readFileSync(new URL('../../../crates/carlink/vectors/registry.json', import.meta.url), 'utf8')).cases;
+const PAGE_ROWS = cc.SECTIONS.flatMap((s) => s.rows.map((r) => [s, r]));
 
 const T = 1_790_000_000_000;
 const VERBS = [['wake', 0, 'basic'], ['lock', 0, 'security'], ['sentry-off', 2, 'security'], ['unlock', 2, 'access'], ['climate-on', 0, 'comfort'], ['climate-keeper', 1, 'comfort'], ['sunroof', 2, 'access'], ['tonneau', 2, 'access'],
@@ -10,7 +15,7 @@ const answer = (over = {}) => ({
   role: 'admin', verbs: VERBS, steps: { password: false, code: false, car_code: false, set_by_admin: [] },
   reachability: { control: 'on', online: true, status_age_ms: 12_000, ble: 'connected', rssi: -58, clock_synced: true, clock_skew_ms: 100, control_on: true, ...over.reach },
   car_state: { gear: { value: 'P', source: 'pi', age_ms: 42_000 }, asleep: { value: false, source: 'pi', age_ms: 60_000 }, locked: { value: true, source: 'pi', age_ms: 9000 }, ...over.state },
-  pi: { version: '1', allow: [], relock_s: 45 }, pending: [], banners: over.banners || [], ...over.top,
+  pi: { version: '1', allow: ['security', 'access', 'comfort', 'charging', 'alerts', 'media', 'software', 'admin'], relock_s: 45 }, pending: [], banners: over.banners || [], ...over.top,
 });
 const read = (over) => cc.readControl(answer(over), T);
 const codes = (over, opt) => { const c = read(over); return cc.banners(c, c.state, T, opt).map((b) => b.code); };
@@ -21,16 +26,21 @@ test('every state has its banner, and turns off what it should', () => {
     [{ reach: { control: 'unpaired', status_age_ms: null } }, 'unpaired', 'all'], [{ reach: { control: 'needs_repair' } }, 'needs_repair', 'all'],
     [{ reach: { control: 'car_off' } }, 'control_off', 'all'], [{ reach: { control: 'off' } }, 'control_off', 'all'], [{ reach: { control: 'takeover' } }, 'control_off', 'all'],
     [{ reach: { control_on: false } }, 'pi_control_off', 'all'], [{ reach: { status_age_ms: 75_001 } }, 'pi_offline', 'all'], [{ reach: { status_age_ms: null } }, 'pi_offline', 'all'],
-    [{ reach: { ble: 'error' } }, 'ble_down', 'not-wake'], [{ state: { gear: { value: 'D', source: 'can', age_ms: 2000 } } }, 'not_in_park', 'not-wake'],
+    [{ reach: { ble: 'error' } }, 'ble_down', 'all'], [{ reach: { ble: 'connecting' } }, 'ble_down', 'not-wake'], [{ top: { pi: { version: '1', allow: [] } } }, 'pi_no_groups', 'all'],
+    [{ banners: [{ code: 'not_verified' }], reach: { status_age_ms: null } }, 'not_verified', 'all'], [{ banners: [{ code: 'broker_off' }], reach: { status_age_ms: null } }, 'broker_off', 'all'], [{ banners: [{ code: 'no_login' }], reach: { status_age_ms: null } }, 'no_login', 'all'],
+    [{ banners: [{ code: 'no_groups' }], top: { verbs: [] } }, 'no_groups', 'all'], [{ banners: [{ code: 'relock_failed', at_ms: T - 5 }] }, 'relock_failed', null], [{ banners: [{ code: 'not_in_history', ids: ['a'] }] }, 'not_in_history', null], [{ state: { gear: { value: 'D', source: 'can', age_ms: 2000 } } }, 'not_in_park', 'not-wake'],
     [{ reach: { clock_synced: false } }, 'clock', 'all'], [{ reach: { clock_skew_ms: -12_000 }, banners: [{ code: 'clock', at_ms: T }] }, 'clock', 'all'], [{ banners: [{ code: 'not_in_park', at_ms: T }], state: { gear: { value: 'P', source: 'pi', age_ms: 9e6 } } }, 'not_in_park', 'not-wake'], [{ reach: { server_clock_ok: false } }, 'server_clock', 'all'],
-    [{ reach: { takeover_ms: T - 3_600_000 } }, 'takeover', null], [{ banners: [{ code: 'bad_signature' }] }, 'bad_signature', 'all'],
+    [{ reach: { takeover_ms: T - 3_600_000 }, banners: [{ code: 'takeover', at_ms: T - 3_600_000 }] }, 'takeover', null], [{ banners: [{ code: 'bad_signature' }] }, 'bad_signature', 'all'],
   ]) {
     const c = read(over), list = cc.banners(c, c.state, T);
     assert.deepEqual(list.map((b) => [b.code, b.blocks]), [[code, blocks]], code);
     assert.equal(!!cc.blockedBy(list, 'lock'), blocks != null);
     assert.equal(!!cc.blockedBy(list, 'wake'), blocks === 'all');
   }
-  assert.deepEqual(codes({ reach: { takeover_ms: T - 86_400_001 } }), [], 'a day later it is over');
+  assert.deepEqual(codes({ banners: [{ code: 'takeover', at_ms: T - 86_400_001 }] }), [], 'a day later it is over');
+  assert.deepEqual(codes({ reach: { takeover_ms: T - 1000 } }), [], 'put away by an admin: the server says it no more');
+  const link = (takeover_ms) => { const c = cc.withLink(read({ reach: { takeover_ms: T - 1000 } }), { car: 'c1', status_age_ms: 0, takeover_ms }, T); return cc.banners(c, c.state, T).map((b) => b.code); };
+  assert.deepEqual([link(T - 1000), link(T - 10)], [[], ['takeover']], 'and only a newer one is news');
   assert.deepEqual(codes({ reach: { clock_skew_ms: 12_000 } }), [], 'one late status says nothing: the server calls it off after two');
   assert.deepEqual(codes({ banners: [{ code: 'not_in_park', at_ms: T }], state: { gear: { value: 'P', source: 'can', age_ms: 1000 } } }), [], 'a live gear is newer');
   assert.deepEqual(codes({ reach: { ble: 'error' }, state: { gear: { value: 'R', source: 'pi', age_ms: 3000 } } }), ['ble_down', 'not_in_park']);
@@ -41,7 +51,27 @@ test('an address is for admins, and only an admin can acknowledge', () => {
   const text = (admin) => cc.banners(c, c.state, T, { admin, formatTime: () => '14:02' });
   assert.match(text(true).find((b) => b.code === 'takeover').title, /at 14:02 \(from 192\.0\.2\.44\)$/);
   assert.doesNotMatch(text(false).find((b) => b.code === 'takeover').title, /192/);
-  assert.deepEqual([true, false].map((a) => text(a).find((b) => b.code === 'bad_signature').ack), [true, false]);
+  assert.deepEqual([true, false].map((a) => text(a).find((b) => b.code === 'bad_signature').ack?.what), ['bad_signature', undefined]);
+  // each warning is put away on its own, and its way out comes before that
+  const all = read({ banners: ['takeover', 'bad_signature', 'relock_failed', 'not_in_history'].map((code) => ({ code, at_ms: T - 1000 })) });
+  const of = (admin) => cc.banners(all, all.state, T, { admin });
+  assert.deepEqual(of(true).map((b) => [b.code, b.ack.what]), [['bad_signature', 'bad_signature'], ['relock_failed', 'relock'], ['not_in_history', 'pi_log'], ['takeover', 'takeover']]);
+  assert.deepEqual(of(true)[0].links.map((l) => l.to), ['audit', 'car-control']);
+  assert.equal(of(true)[1].lock, true);
+  assert.ok(of(false).every((b) => !b.ack && !b.links.length));
+});
+
+test('a server that can\'t be reached is said as that, not as a Sentry USB that is offline', () => {
+  const c = read({}), later = T + 600_000, list = cc.banners(c, c.state, later, { lost_ms: T, formatTime: () => '9:31' });
+  assert.deepEqual(list.map((b) => [b.code, b.blocks]), [['server_lost', 'all']]);
+  assert.match(list[0].text, /what was known at 9:31/);
+  assert.equal(cc.chips(c, c.state, later, { list, lost_ms: T }).find((x) => x.id === 'pi').text, 'Not known now');
+});
+
+test('the label of Control does not say On while nothing can be sent', () => {
+  const label = (over) => { const c = read(over); return cc.chips(c, c.state, T).find((x) => x.id === 'control').text; };
+  assert.deepEqual([label({}), label({ reach: { control: 'off' } }), label({ reach: { control: 'car_off' } }), label({ reach: { status_age_ms: null } }), label({ banners: [{ code: 'bad_signature' }] })],
+    ['On', 'Off for every car', 'Off for this car', 'On, waiting for the Sentry USB', 'On, but blocked']);
 });
 
 test('a wrong signature is told at once, and gone once an admin looked at it', () => {
@@ -75,7 +105,7 @@ test('the labels: ages count, and only CAN is called live', () => {
 
 test('what an account may use: rows without a verb go, args decide the tier', () => {
   const verbs = read({}).verbs, rows = (id) => cc.sectionsFor(verbs).find((s) => s.id === id)?.rows.map((r) => r.id);
-  assert.deepEqual(cc.sectionsFor(verbs).map((s) => s.id), ['security', 'climate', 'charging', 'access']);
+  assert.deepEqual(cc.sectionsFor(verbs).map((s) => s.id), ['security', 'access', 'climate', 'charging']);
   assert.deepEqual(rows('security'), ['lock', 'sentry']);
   assert.deepEqual(cc.sectionsFor([]), []);
   const tier = (verb, args) => cc.actionOf(verbs, verb, args)?.tier;
@@ -86,13 +116,15 @@ test('what an account may use: rows without a verb go, args decide the tier', ()
   // a driver with comfort alone gets the sunroof's close only
   const comfort = [{ verb: 'sunroof', tier: 0, group: 'comfort' }];
   assert.equal(cc.actionOf(comfort, 'sunroof', { action: 'open' }), null);
-  assert.deepEqual(cc.sectionsFor(comfort).map((s) => s.id), ['climate']);
+  assert.deepEqual(cc.sectionsFor(comfort).map((s) => [s.id, s.rows.map((r) => r.actions.map((a) => a.label))]), [['access', [['Close']]]]);
   // what the Sentry USB leaves off or does not know is not offered
   const few = read({ top: { pi: { allow: ['security'], verbs: ['wake', 'lock', 'climate-on'] } } });
   assert.deepEqual(few.verbs.map((v) => v.verb), ['wake', 'lock']);
   assert.deepEqual(few.off_groups, ['comfort']);
   // no status yet (a restart): nothing is told, so nothing is hidden
   assert.equal(read({ top: { pi: { allow: [], verbs: [] } } }).verbs.length, VERBS.length);
+  // (Wake goes with any other group there, but not with the schedules alone)
+  assert.deepEqual(read({ top: { pi: { version: '1', allow: ['schedules'] } } }).verbs, []);
 });
 
 test('unlock stands apart from lock', () => {
@@ -102,18 +134,118 @@ test('unlock stands apart from lock', () => {
   assert.equal(at('unlock')[0].rows.at(-1).id, 'unlock');
 });
 
+test('each thing of the car stands once, and Unlock never among the everyday rows', () => {
+  const ids = PAGE_ROWS.map(([, r]) => r.id), values = PAGE_ROWS.map(([, r]) => r.value).filter(Boolean);
+  assert.equal(new Set(ids).size, ids.length);
+  assert.deepEqual(values.filter((v, i) => values.indexOf(v) !== i), [], 'a value in two rows');
+  // few folds: only what is rarely used, all in one section, whose line names what is in it
+  assert.deepEqual([...new Set(PAGE_ROWS.filter(([, r]) => r.more).map(([s]) => s.id))], ['admin']);
+  const more = PAGE_ROWS.filter(([, r]) => r.more).map(([, r]) => r);
+  assert.equal(cc.foldText(more).text, 'Valet mode, speed limit, low power mode, accessory power, name and car keys');
+  assert.equal(cc.foldText(more).on, '');
+  assert.equal(cc.foldText(more, { valet_on: { value: true }, low_power: { value: false } }).on, 'On now: Valet mode');
+});
+
+test('every button sends what the registry takes', () => {
+  const spec = new Map(REGISTRY.filter((x) => x.op === 'verb' && x.out?.args).map((x) => [x.in.verb, x.out.args]));
+  assert.ok(spec.size > 40);
+  const typed = (f) => f.name === 'pin' ? '1234' : f.options ? f.options[0][0] : 'x';
+  const sent = PAGE_ROWS.flatMap(([, r]) => [
+    ...(r.actions || []).map((a) => [a.verb, { ...a.args, ...Object.fromEntries((a.fields || []).map((f) => [f.name, typed(f)])) }]),
+    ...(r.kind === 'range' ? [[r.verb, cc.argsOf(r, 80)]] : []),
+    ...(r.kind === 'choice' ? r.options.map(([v]) => [r.verb, cc.argsOf(r, v)]) : []),
+    ...(r.kind === 'seat' ? r.levels.map(([v]) => [r.arg2 ? v : r.verb, cc.argsOf(r, v, r.seats[0][0])]) : []),
+  ]);
+  for (const [verb, args] of sent) {
+    const known = spec.get(verb);
+    assert.ok(known, `${verb} is in the registry`);
+    for (const a of known) if (a.required && !(verb === 'valet-mode' && a.name === 'pin')) assert.ok(a.name in args, `${verb} needs ${a.name}`);
+    for (const k of Object.keys(args)) assert.ok(known.some((a) => a.name === k), `${verb} knows no ${k}`);
+  }
+});
+
+test('what a command does to a sleeping car is what the registry says', () => {
+  const list = REGISTRY.filter((x) => x.op === 'verb' && x.out?.wake);
+  assert.ok(list.length > 40);
+  for (const { in: { verb }, out: { wake } } of list) {
+    if (verb === 'wake' || wake === 'not_applicable') continue;
+    const want = /refused/.test(wake) ? 'refused' : /^none/.test(wake) ? 'works' : 'wakes';
+    if (cc.rowOf(verb) || PAGE_ROWS.some(([, r]) => r.actions?.some((a) => a.verb === verb))) assert.equal(cc.onSleeping(verb), want, verb);
+  }
+  const at = (verb) => cc.progress(cc.readCommand({ id: 'a', verb, status: 'accepted' }), T, { asleep: true }).text;
+  assert.match(at('climate-on'), /Waking the car first/);
+  assert.doesNotMatch(at('lock'), /Waking/);
+  const asleep = { asleep: { value: true, source: 'pi', at_ms: T } };
+  assert.match(cc.whyOff('volume', asleep, T), /Wake it first/);
+  assert.equal(cc.whyOff('volume', asleep, T + 600_000), null, 'that was long ago');
+});
+
+test('a slider has the units of the person, and goes there and back', () => {
+  const f = cc.rangeOf('temp', { fahrenheit: true }), seen = new Set();
+  for (let v = f.min; v <= f.max; v += f.step) { assert.equal(f.from(f.arg(v)), v, `${v} °F`); seen.add(f.show(v)); }
+  assert.equal(seen.size, f.max - f.min + 1, 'each step is another number');
+  assert.ok(f.arg(f.min) >= 150 && f.arg(f.max) <= 280);
+  assert.equal(cc.rangeOf('temp').show(205), '20.5 °C');
+  assert.deepEqual([cc.rangeOf('mph', { km: true }).show(85), cc.rangeOf('mph').show(85)], ['137 km/h', '85 mph']);
+  assert.equal(cc.commandName('speed-limit-set', { mph: 85 }, { km: true }), 'Set the speed limit to 137 km/h');
+  assert.equal(cc.valueText('limit_mph', 85, { km: true }), '137 km/h');
+  assert.equal(cc.optionText({ arg: 'level' }, 'low', 'Low', { fahrenheit: true }), 'Low (86 °F)');
+});
+
+test('the most the car may charge with: what it says now, else what its logs said', () => {
+  const c = (amps) => read({ state: amps == null ? {} : { amps_max: { value: amps, source: 'can', age_ms: 1000 } } });
+  assert.deepEqual(cc.ampsMost(c(16), { amps_max: { value: 32 } }), { most: 16, now: true });
+  assert.deepEqual(cc.ampsMost(c(null), { amps_max: { value: 32 } }, 16), { most: 32, now: false });
+  assert.deepEqual(cc.ampsMost(c(null), {}, 16), { most: 48, now: false });
+});
+
+test('the limits: which one holds a button, and until when', () => {
+  const c = read({ top: { limits: { car_left: 0, car_next_ms: T + 20_000, risky_left: 2, risky_next_ms: null, opening_left: 0, opening_next_ms: T + 600_000, steps_locked_until_ms: null } } });
+  const of = (verb, tier = 0, args = {}) => cc.limitOf(c, { verb, tier, args }, T)?.kind ?? null;
+  assert.deepEqual([of('climate-on'), of('unlock', 2), of('lock'), of('trunk-stop'), of('tonneau', 0, { action: 'stop' })], ['car', 'opening', null, null, null], 'a lock and a stop always go');
+  assert.equal(cc.limitOf(c, { verb: 'climate-on', tier: 0, args: {} }, T + 20_000), null, 'its time came');
+  assert.match(cc.limitText(cc.limitOf(c, { verb: 'unlock', tier: 2, args: {} }, T), T, () => '15:10'), /only a few times an hour.*15:10/);
+  const locked = read({ top: { limits: { steps_locked_until_ms: T + 5 } } });
+  assert.equal(cc.limitOf(locked, { verb: 'unlock', tier: 2, args: {} }, T).kind, 'locked');
+  assert.equal(cc.limitOf(read({}), { verb: 'unlock', tier: 2, args: {} }, T), null, 'a server that says no limits');
+});
+
+test('a command that waits its turn, and why one was cancelled', () => {
+  const wait = cc.readCommand({ id: 'A', verb: 'climate-on', args: {}, status: 'queued', waiting: true, sent_ms: T, exec_deadline_ms: T + 30_000 });
+  assert.equal(cc.progress(wait, T + 9000).state, 'waiting', 'it is not the Sentry USB that is slow');
+  const out = cc.readCommand({ id: 'A', status: 'queued', waiting: false, at_ms: T + 9000, exec_deadline_ms: T + 39_000 }, wait);
+  assert.equal(cc.progress(out, T + 9500).state, 'queued');
+  const end = (o) => cc.progress(cc.readCommand({ id: 'B', verb: 'unlock', ...o }), T);
+  assert.match(end({ status: 'failed', code: 'waited_too_long' }).text, /was not sent/);
+  assert.equal(end({ status: 'cancelled', cancel_why: 'permission', cancel_told: true }).text, 'Cancelled: the permission for it was taken away.');
+  assert.match(end({ status: 'cancelled', msg: 'It was not sent: a later press took its place.' }).text, /^Not sent/);
+  assert.deepEqual([end({ status: 'cancelled', cancel_told: false }).tone, end({ status: 'cancelled' }).tone], ['warm', 'quiet']);
+});
+
+test('a `now` event brings one door, and the others stay as they were', () => {
+  const p = (value, at_ms) => ({ value, at_ms, sources: [{ kind: 'smo' }] });
+  const was = { flags: { doors: { fl: p(false, T), fr: p(false, T), rl: p(false, T), rr: p(false, T) }, trunk: p(false, T) } };
+  const now = cc.mergeNow(was, { flags: { doors: { rl: p(true, T + 5000) } } });
+  assert.deepEqual(Object.keys(now.flags.doors), ['fl', 'fr', 'rl', 'rr']);
+  assert.equal(cc.valueText('doors_open', cc.nowValues(now).doors_open.value), 'Open: rear left');
+  // an open door is newer than the "all closed" the Sentry USB said before it
+  const v = cc.freshest({ doors_open: { value: 0, source: 'pi', at_ms: T + 1000 } }, cc.nowValues(now));
+  assert.equal(cc.rowValue({ value: 'locked', also: 'doors_open' }, { ...v, locked: { value: true, source: 'pi', at_ms: T } }, T + 6000).text, 'Locked, rear left open');
+});
+
 test('a command from pressed to confirmed, in words', () => {
   const c = cc.readCommand({ id: 'A', verb: 'lock', args: {}, status: 'queued', sent_ms: T, exec_deadline_ms: T + 30_000 });
   const state = (x, t = T + 1000, o) => cc.progress(x, t, o).state;
   assert.equal(state(c), 'queued');
   assert.equal(state(c, T + 3001), 'no_answer');
-  assert.equal(state(c, T + 40_001), 'unknown');
+  assert.equal(state(c, T + 40_001), 'no_answer', 'the server gives it up later than that');
+  assert.equal(state(c, T + 30_001 + cc.UNKNOWN_MS), 'unknown');
   const a = cc.readCommand({ id: 'A', status: 'accepted', code: 'ok', at_ms: T + 300, confirm: null }, c);
   assert.equal(a.verb, 'lock');
-  assert.match(cc.progress(a, T + 400, { asleep: true }).text, /Waking the car/);
+  assert.equal(cc.progress(a, T + 400).state, 'accepted');
   const d = cc.readCommand({ id: 'A', status: 'done', code: 'ok', at_ms: T + 1000, confirm: null }, a);
   assert.equal(state(d), 'done');
-  assert.equal(cc.progress(cc.readCommand({ id: 'A', confirm: { state: 'confirmed', source: 'can' } }, d), T).text, 'Confirmed by the car: locked (Live CAN).');
+  assert.equal(cc.progress(cc.readCommand({ id: 'A', confirm: { state: 'confirmed', source: 'can' } }, d), T).text, 'Confirmed by the car: locked.');
   assert.equal(state(cc.readCommand({ id: 'A', confirm: { state: 'unconfirmed' } }, d)), 'unconfirmed');
   // an event that comes late never takes a final back
   assert.equal(cc.readCommand({ id: 'A', status: 'accepted' }, d).status, 'done');
@@ -132,17 +264,20 @@ test('a command from pressed to confirmed, in words', () => {
   assert.doesNotMatch(cc.failText({ code: 'not_in_park' }, { carCodeSent: true }), /new code/);
 });
 
-test('what waits while a command is under way', () => {
+test('what waits while a command is under way: the buttons of its own row alone', () => {
   const sent = { ...cc.readCommand({ id: 'A', verb: 'climate-on', tier: 0, status: 'queued', sent_ms: T, exec_deadline_ms: T + 30_000 }), group: 'comfort' };
-  const held = (c, verb, group, t, heard) => !!cc.heldBy([c], { verb, group }, t, heard);
-  assert.equal(held(sent, 'climate-off', 'comfort', T), true);
-  assert.equal(held(sent, 'lock', 'security', T), false);
-  assert.equal(held({ ...sent, tier: 2 }, 'lock', 'security', T), true);
-  const late = T + 41_000;
-  assert.equal(held(sent, 'climate-off', 'comfort', late), false, 'only the same verb is held once it is unknown');
-  assert.equal(held(sent, 'climate-on', 'comfort', late), true);
-  assert.equal(held(sent, 'climate-on', 'comfort', late, late), false, 'a fresh status ends it');
-  assert.equal(held(sent, 'climate-on', 'comfort', late + 120_000), false);
+  const held = (c, verb, t, heard, args = {}) => !!cc.heldBy([c], { verb, args }, t, heard);
+  assert.equal(held(sent, 'climate-off', T), true);
+  assert.equal(held(sent, 'defrost-max', T, null, { on: true }), false, 'another row: it waits its turn on the server');
+  assert.equal(held({ ...sent, tier: 2, verb: 'unlock' }, 'lock', T), false);
+  const go = (verb, args = {}) => ({ ...sent, verb, args });
+  assert.deepEqual([held(go('volume', { delta: 1 }), 'volume', T, null, { delta: 1 }), held(go('media-next'), 'media-next', T), held(go('seat-heater', { seat: 'fl', level: 1 }), 'seat-heater', T, null, { seat: 'fl', level: 2 })], [false, false, false], 'pressed in a row');
+  assert.equal(held(go('trunk-open'), 'trunk-stop', T), false, 'a stop is never held');
+  const late = T + 30_000 + cc.UNKNOWN_MS + 1;
+  assert.equal(held(sent, 'climate-off', late), false, 'only the same verb is held once it is unknown');
+  assert.equal(held(sent, 'climate-on', late), true);
+  assert.equal(held(sent, 'climate-on', late, late), false, 'a fresh status ends it');
+  assert.equal(held(sent, 'climate-on', late + 120_000), false);
 });
 
 test('the question names the car and what happens', () => {
@@ -154,6 +289,10 @@ test('the question names the car and what happens', () => {
   assert.equal(q('sentry-off').title, 'Turn Sentry Mode off for Comet?');
   assert.match(q('climate-keeper', { mode: 'dog' }).text, /temperature alerts depend on the car/);
   assert.match(q('frunk-open').text, /can’t be closed from here/);
+  // the two ways of one switch are two sentences
+  for (const verb of ['valet-mode', 'pin-to-drive', 'low-power-mode', 'keep-accessory', 'guest-mode']) assert.notEqual(q(verb, { on: true }).text, q(verb, { on: false }).text, verb);
+  assert.deepEqual([q('sw-update-cancel').no, q('unlock').no], ['Keep the update', 'Cancel']);
+  assert.match(q('sw-update-cancel').text, /stays available/);
 });
 
 test('what is typed for a command is put right and checked', () => {
@@ -182,6 +321,9 @@ test('refusals and steps in plain words', () => {
   assert.match(cc.refusal({ code: 'clock_skew', detail: { skew_ms: -12_000 } }), /off by 12 s/);
   assert.equal(cc.refusal({ code: 'bad_args', detail: { field: 'amps', why: 'at most 32 in this car now' } }), 'At most 32 in this car now. Nothing was sent.');
   assert.match(cc.refusal({ code: 'not_allowed', detail: { reason: 't2_not_granted' } }), /open the car/);
+  assert.match(cc.refusal({ code: 'step_failed', detail: { left: 1 } }, T), /One more wrong try/);
+  assert.match(cc.refusal({ code: 'step_failed', detail: { left: 0, until_ms: T + 3_600_000 } }, T), /last try.*60 min/);
+  assert.match(cc.refusal({ code: 'bad_args', detail: { field: 'fan_only', why: 'missing' } }), /Reload the page/);
   assert.match(cc.refusal({ code: 'rate_limited', detail: { retry_after_s: 120 } }), /in 2 min/);
   assert.match(cc.refusal({ code: 'pi_offline' }), /offline. Nothing was sent/);
   assert.match(cc.stepsText(read({})).line, /confirmation only/);
@@ -196,13 +338,15 @@ test('the log of the Sentry USB: every kind, and what cannot be read', () => {
   assert.equal(r({ kind: 'cmd', verb: 'lock', status: 'done' }).what, 'Lock');
   assert.equal(r({ kind: 'cmd', status: 'what' }).result, 'Unreadable entry');
   assert.equal(r({ kind: 'new' }).what, 'Unreadable entry');
+  // (the log has no words for it, so a failure that may have done it all the same is not called a failure)
+  assert.deepEqual([r({ kind: 'cmd', verb: 'unlock', status: 'failed', code: 'timeout' }).result, r({ kind: 'cmd', verb: 'unlock', status: 'failed', code: 'car_refused' }).result.startsWith('Failed')], ['May have happened', true]);
   for (const kind of ['dropped', 'kill', 'pair', 'rotate', 'car_code', 'boot', 'sched']) assert.notEqual(r({ kind }).what, 'Unreadable entry', kind);
 });
 
 test('every row sends args the registry takes, and a command finds its row again', () => {
   const row = (id) => cc.SECTIONS.flatMap((s) => s.rows).find((r) => r.id === id);
   assert.deepEqual(cc.argsOf(row('temp'), 210), { driver_dc: 210, passenger_dc: 210 });
-  assert.deepEqual(cc.argsOf(row('cop'), 'fan_only'), { on: true, fan_only: true });
+  assert.deepEqual(['off', 'on', 'fan_only'].map((v) => cc.argsOf(row('cop'), v)), [{ on: false, fan_only: false }, { on: true, fan_only: false }, { on: true, fan_only: true }]);
   assert.deepEqual(cc.argsOf(row('seat-heat'), 2, 'fl'), { seat: 'fl', level: 2 });
   assert.deepEqual(cc.argsOf(row('door'), 'door-open', 'driver_rear'), { door: 'driver_rear' });
   assert.equal(cc.rowOf('steering-heater', { on: true }), 'wheel');
@@ -222,12 +366,15 @@ test('values of the Overview are used when they are fresher', () => {
 test('what the Overview says of each row, in the words of this page', () => {
   const p = (value, kind = 'smo', at_ms = T) => ({ value, at_ms, sources: [{ kind }] }), shut = { fl: p(false), fr: p(false, 'smo', T - 9), rl: p(false), rr: p(false) };
   const of = (o) => Object.fromEntries(Object.entries(cc.nowValues(o)).map(([k, v]) => [k, v.value]));
-  assert.deepEqual(['on', 'precondition', 'off', 'new'].map((w) => of({ flags: { climate: p(w) } }).hvac_on), [true, true, false, undefined]);
+  assert.deepEqual(['on', 'precondition', 'off', 'new'].map((w) => of({ flags: { climate: p(w, 'tesla_api') } }).hvac_on), [true, true, false, undefined]);
+  assert.equal(of({ flags: { climate: p('on') } }).hvac_on, undefined, 'the car\'s own messages say the same of cabin overheat protection');
   assert.deepEqual(['off', 'on', 'dog', 'camp', 'new'].map((w) => of({ flags: { keep_climate: p(w) } }).keeper), ['off', 'keep', 'dog', 'camp', undefined]);
   assert.deepEqual(of({ flags: { accessory_power: p(false), trunk: p(true), frunk: p(false), charge_port_open: p(true), doors: shut }, charge: { limit_pct: p(80.2), status: p('complete') }, setpoint_left_c: p(20.5) }),
     { keep_acc: false, trunk_open: true, frunk_open: false, charge_port_open: true, doors_open: 0, limit_pct: 80, charging: false, set_dc: 205 });
   assert.equal(cc.nowValues({ flags: { doors: shut } }).doors_open.at_ms, T - 9);
-  assert.equal(of({ flags: { doors: { ...shut, rl: p(true) } } }).doors_open, undefined, 'not which door is the driver\'s');
+  assert.equal(of({ flags: { doors: { ...shut, rl: p(true) } } }).doors_open.join(), 'Rear left');
+  const sides = (right, o = { setpoint_left_c: p(20), setpoint_right_c: p(22) }) => cc.nowValues(o, { driverRight: right }).set_dc?.value;
+  assert.deepEqual([sides(false), sides(true), sides(null), sides(null, { setpoint_left_c: p(20), setpoint_right_c: p(20) })], [200, 220, undefined, 200], 'the driver\'s side, and no guess which one that is');
   assert.deepEqual(['smo', 'tesla_api'].map((k) => of({ flags: { battery_preconditioning: p(true, k) } }).precond_on), [true, undefined], 'the Tesla API\'s is the cabin\'s');
   const off = (o) => of({ off_can: o });
   assert.deepEqual(off({ locked: p(true, 'tesla_api'), windows_open: p(false, 'tesla_api'), sunroof_pct: p(15, 'teslafi_api'), update_available: null }), { locked: true, windows_open: false, sunroof_pct: 15 });
@@ -264,7 +411,7 @@ test('what a car surely lacks is left out, and nothing that is not sure', () => 
   const all = [...new Map(cc.SECTIONS.flatMap((s) => s.rows).flatMap((r) => [r.verb, ...(r.actions || []).map((a) => a.verb), ...(r.arg2 ? r.levels.map(([v]) => v) : [])]).filter(Boolean).map((v) => [v, { verb: v, tier: 2, group: null }])).values()];
   const ids = (car) => cc.sectionsFor(all, car).flatMap((s) => s.rows.map((r) => r.id));
   const gone = ids(null).filter((x) => !ids(cc.equipmentOf({ model: 'Model Y', year: 2023 })).includes(x));
-  assert.deepEqual(gone, ['auto-secure', 'sunroof-close', 'seat-cool', 'door', 'sunroof', 'tonneau']);
+  assert.deepEqual(gone, ['auto-secure', 'door', 'sunroof', 'tonneau', 'seat-cool']);
   const heat = (car) => cc.sectionsFor(all, car).flatMap((s) => s.rows).find((r) => r.id === 'seat-heat').seats.length;
   assert.deepEqual([heat(null), heat(cc.equipmentOf({ model: 'Model Y' })), cc.SEATS.length], [7, 5, 7]);
 });
@@ -285,8 +432,8 @@ test('a question asked again starts with what was given', () => {
   const start = (verb, args) => Object.fromEntries(fieldsOf(verb).map((f) => [f.name, cc.fieldStart(f, args)]));
   assert.deepEqual(start('key-add', { pub: 'ab', role: 'vehicle_monitor', form: 'cloud' }), { pub: 'ab', role: 'vehicle_monitor', form: 'cloud' });
   assert.equal(start('sw-update-schedule', { offset_s: 43200 }).offset_s, '43200');
-  // (nothing given yet: the first choice)
-  assert.deepEqual([start('sw-update-schedule', {}).offset_s, start('key-add', undefined).pub], ['0', null]);
+  // (nothing given yet: no time is chosen for the person)
+  assert.deepEqual([start('sw-update-schedule', {}).offset_s, start('key-add', undefined).pub], ['', null]);
 });
 
 test('a press without an answer goes out again with its key, a new press with a new one', () => {
@@ -466,7 +613,7 @@ test('a 5xx that is not the server\'s own is no answer', async () => {
 
 test('lock and unlock are about one thing, and the garage door about itself', () => {
   const row = (id) => cc.SECTIONS.flatMap((s) => s.rows).find((r) => r.id === id);
-  assert.deepEqual(['lock', 'unlock', 'auto-secure', 'windows', 'windows-close', 'homelink'].map((id) => cc.aboutOf(row(id))), ['locked', 'locked', ['locked', 'doors_open'], 'windows_open', 'windows_open', 'homelink']);
+  assert.deepEqual(['lock', 'unlock', 'auto-secure', 'windows', 'homelink'].map((id) => cc.aboutOf(row(id))), ['locked', 'locked', ['locked', 'doors_open'], 'windows_open', 'homelink']);
   assert.equal(cc.earlierText('7:17 AM', 'Done.', true), 'Nothing new was sent: your press of 7:17 AM had arrived. Done. Press again to send a new one.');
 });
 

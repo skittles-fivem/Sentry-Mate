@@ -594,7 +594,7 @@ pub(super) fn not_paired() -> ApiError {
 fn not_started() -> ApiError {
     ApiError::conflict(
         "pairing_not_started",
-        "No pairing is waiting for the Pi's key (one not finished within 30 minutes is removed): start it again.",
+        "No pairing is waiting for the Sentry USB's key (one not finished within 30 minutes is removed): start it again.",
     )
 }
 
@@ -611,7 +611,7 @@ fn may_pin(p: Option<&Pairing>, b: Option<&broker::Stored>, replace: bool, login
     if its != login {
         return Err(ApiError::conflict(
             "pairing_changed",
-            "This car's pairing was started again since: the Pi has the other one's login. Look at it again.",
+            "This car's pairing was started again since: the Sentry USB has the other one's login. Look at it again.",
         ));
     }
     of_login(b, its).map(|_| ()).ok_or_else(login_removed)
@@ -637,7 +637,7 @@ async fn pin(
     if body.bool("fingerprint_matches")? != Some(true) {
         return Err(ApiError::invalid(
             "fingerprint_matches",
-            "Compare the fingerprint with the one the Pi shows, and say that they match.",
+            "Compare the fingerprint with the one the Sentry USB shows, and say that they match.",
         ));
     }
     let replace = body.bool("replace")?.unwrap_or(false);
@@ -698,7 +698,9 @@ async fn pin(
     } else {
         (
             "car-link-paired",
-            format!("Paired {name} with its Sentry USB: Sentry Mate's fingerprint {sm_print}, the Pi's {pi_print}."),
+            format!(
+                "Paired {name} with its Sentry USB: Sentry Mate's fingerprint {sm_print}, the Sentry USB's {pi_print}."
+            ),
         )
     };
     v.audit(&app, code, Some(&target("car", Some(car), "")), &said).await?;
@@ -721,7 +723,7 @@ fn login_to_reset(p: Option<&Pairing>) -> ApiResult<String> {
 fn login_removed() -> ApiError {
     ApiError::conflict(
         "login_removed",
-        "The Pi's login went with the built-in MQTT broker when that was removed. Pair the car again.",
+        "The Sentry USB's login went with the built-in MQTT broker when that was removed. Pair the car again.",
     )
 }
 

@@ -118,6 +118,12 @@ test('items name the thing and link to it', () => {
   assert.equal(A.auditItem({ target: 'trip:t1' }, CTX).text, 'Trip Alps');
   // a car match: target the integration's item, car the matched car
   assert.equal(A.auditItem({ target: 'teslamate:local', car: 'c1' }, CTX).text, 'Local TeslaMate');
+  // car control: where the entry can be acted on, and never a page the reader does not have
+  const may = { ...CTX, hasPage: (p, c) => p === 'controls' && c === 'c1' };
+  const to = (action, ctx) => A.auditItem({ target: 'car:c1', car: 'c1', action }, ctx).route;
+  assert.deepEqual(to('car-command-sent', may), ['controls', { car: 'c1' }]);
+  for (const [action, ctx] of [['car-command-sent', CTX], ['car-sched-edit-conflict', may], ['car-control-changed', may], ['car-link-takeover', may]]) assert.deepEqual(to(action, ctx), ['settings-car-control', { query: { car: 'c1' } }], action);
+  assert.deepEqual(to('car-changed', may), ['settings-cars', { car: 'c1' }]);
   // a car no longer here
   const gone = A.auditItem({ target: 'car:zz' }, CTX);
   assert.equal(gone.faint, true);

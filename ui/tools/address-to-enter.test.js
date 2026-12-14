@@ -41,8 +41,8 @@ const ROW = (label) => `.mb-paste-row:has(.mb-paste-label:text-is("${label}"))`;
 async function pairing(page, origin) {
   await page.goto(`${origin}/settings/car-control?car=c1`);
   await page.getByText('What the Sentry USB has from here').click();
-  await page.locator(ROW('Broker')).waitFor();
-  return page.locator(ROW('Broker'));
+  await page.locator(ROW('Broker URL')).waitFor();
+  return page.locator(ROW('Broker URL'));
 }
 async function token(page, origin) {
   await page.goto(`${origin}/settings/cars?car=c1`);
@@ -113,13 +113,17 @@ test('the address to enter on another device', { skip: !playwright && 'Playwrigh
       const field = await token(page, at);
       assert.equal(await field.inputValue(), 'https://192.0.2.3:10100/api/can/logs');
       const dialog = page.locator('dialog[open]');
-      assert.match(await dialog.innerText(), /Port 10100 is the upload port inside the server/, 'never a port given without a word');
-      await dialog.getByRole('button', { name: 'Use another address' }).click();
+      assert.match(await dialog.innerText(), /Port 10100 is the upload port inside the server, and this page can’t check it/, 'never a port given without a word');
       const input = dialog.locator('input[name="address_upload"]');
+      assert.ok(await input.isVisible(), 'only assumed: there to be changed');
       await input.fill('192.0.2.8:700');
       assert.equal(await field.inputValue(), 'https://192.0.2.8:700/api/can/logs');
       await input.fill('https://opened-at.example:600/settings');
       assert.equal(await field.inputValue(), 'https://opened-at.example:10100/api/can/logs', 'the pages\' port is not the upload one');
+      for (const [typed, want] of [['https://192.0.2.8:10200', 'https://192.0.2.8:10200'], [`https://192.0.2.8:${port}`, 'https://192.0.2.8:10100'], ['https://192.0.2.8', 'https://192.0.2.8:10100']]) {
+        await input.fill(typed);
+        assert.equal(await field.inputValue(), `${want}/api/can/logs`, `${typed}: a port typed on purpose stays, the pages' own does not`);
+      }
       await input.fill('https://up.example/api/can/logs');
       assert.equal(await field.inputValue(), 'https://up.example:443/api/can/logs', 'a whole upload address, as it is');
       for (const bad of ['localhost', '192.0.2', '192.0.2.300']) {

@@ -144,7 +144,7 @@ fn newest_logs(e: &Engine, car: CarId, most: usize) -> QResult<Vec<String>> {
     Ok(out)
 }
 
-/// The newest decoded log of a car, by name: what [`last_values`] gives stays the same while this does.
+/// The newest decoded log of a car, by name.
 pub fn newest_log(e: &Engine, car: CarId) -> QResult<Option<String>> {
     Ok(newest_logs(e, car, 1)?.pop())
 }
@@ -152,38 +152,165 @@ pub fn newest_log(e: &Engine, car: CarId) -> QResult<Option<String>> {
 /// The logs [`last_values`] decodes at most.
 pub const LAST_LOGS: usize = 3;
 
+/// The logs of the last AC charge [`last_values`] decodes at most.
+const CHARGE_LOGS: usize = 2;
+/// The newest charges looked at for the last AC one.
+const CHARGES: usize = 50;
+/// The current the car was asked to charge with, and the most it takes as its charge port says.
+const AMPS_ASKED: &str = "UI_acChargeCurrentLimit";
+const AMPS_LIMIT: &str = "CP_acChargeCurrentLimit";
+/// An AC current outside this is no reading (127 A is the signal's word for "not known").
+pub const AC_AMPS: std::ops::RangeInclusive<f64> = 1.0..=80.0;
+
+/// What [`last_values`] is worked out from: its answer stays the same while this does.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LastKey {
+    /// The logs looked at, the newest first (empty: the car has no decoded log).
+    pub logs: Vec<String>,
+    /// The car's DBC.
+    pub profile: &'static str,
+    /// The car's last AC charge and when it ended.
+    pub charge: Option<(model::ChargeId, u64)>,
+}
+
+impl LastKey {
+    /// Nothing is stored of the car that could say anything.
+    pub fn none(&self) -> bool {
+        self.logs.is_empty() && self.charge.is_none()
+    }
+}
+
 /// What the car's newest logs last said of some signals.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LastValues {
-    /// The newest log looked at (`None`: the car has no decoded log).
-    pub newest: Option<String>,
+    pub key: LastKey,
     /// By signal name: the value, and when the car sent it. A signal in none of the logs is left out.
     pub values: HashMap<&'static str, (f64, u64)>,
+    pub charge: LastCharge,
 }
 
-/// The last value of each of the signals `names` (the DBC's names) in the car's newest decoded logs: the newest log
-/// first, and an older one only for what is still missing, at most [`LAST_LOGS`] of them.
+/// The currents of the car's last AC charge (A), each with its time.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LastCharge {
+    /// The car was asked to charge with it.
+    pub asked: Option<(f64, u64)>,
+    /// It charged with it, most of the time.
+    pub ran: Option<(f64, u64)>,
+    /// The most it would take.
+    pub limit: Option<(f64, u64)>,
+}
+
+/// The last AC charge of a car, and its [`LastKey`] for [`last_values`]. Quick: nothing is decoded.
+pub fn last_key(e: &Engine, car: CarId) -> QResult<LastKey> {
+    let profile = profile_of(&car_of(e, car)?).name();
+    let charge = last_ac_charge(e, car)?.map(|c| (c.id, c.end_ms));
+    Ok(LastKey { logs: newest_logs(e, car, LAST_LOGS)?, profile, charge })
+}
+
+fn last_ac_charge(e: &Engine, car: CarId) -> QResult<Option<model::Charge>> {
+    let places = e.places();
+    let page = e.db().list::<model::Charge>(car, &db::Query::default().limit(CHARGES))?;
+    let ac = |c: &model::Charge| super::charges::kind_of(c, &places).kind == Some(model::ChargeKind::Ac);
+    Ok(page.items.into_iter().find(ac))
+}
+
+/// The last value of each of the signals `names` (the DBC's names, those of the car's own DBC alone) in the car's
+/// newest decoded logs: the newest log first, and an older one only for what is still missing, at most [`LAST_LOGS`]
+/// of them. And the currents of its last AC charge, from its logs and what is kept of it. All the logs together are
+/// read up to [`decoding::MAX_DECODED_BYTES`].
 pub fn last_values(e: &Engine, car: CarId, names: &[&'static str]) -> QResult<LastValues> {
     let profile = profile_of(&car_of(e, car)?);
-    let logs = newest_logs(e, car, LAST_LOGS)?;
-    let mut missing: HashMap<&str, &'static str> = names.iter().map(|n| (*n, *n)).collect();
-    let mut out = LastValues { newest: logs.first().cloned(), ..LastValues::default() };
-    for log in &logs {
-        if missing.is_empty() {
+    let key = last_key(e, car)?;
+    let known: std::collections::HashSet<&str> =
+        profile.dbc().messages.values().flat_map(|m| &m.signals).map(|s| s.name.as_str()).collect();
+    let mut missing: HashMap<&str, &'static str> =
+        names.iter().filter(|n| known.contains(*n)).map(|n| (*n, *n)).collect();
+    let mut left = decoding::MAX_DECODED_BYTES;
+    let mut out = LastValues { key, ..LastValues::default() };
+    for log in &out.key.logs {
+        if missing.is_empty() || left == 0 {
             break;
         }
         let mut found: HashMap<&'static str, (f64, u64)> = HashMap::new();
-        decode_log(e, profile, log, decoding::MAX_DECODED_BYTES, |t, sig, v| {
+        let read = decode_log(e, profile, log, left, |t, sig, v| {
             if let Some(name) = missing.get(sig.name.as_str())
                 && found.get(name).is_none_or(|(_, was)| *was <= t)
+                && (*name != AMPS_ASKED || AC_AMPS.contains(&v))
             {
                 found.insert(name, (v, t));
             }
         })?;
+        left = left.saturating_sub(read);
         missing.retain(|n, _| !found.contains_key(n));
         out.values.extend(found);
     }
+    if let Some(c) = last_ac_charge(e, car)? {
+        out.charge = charge_amps(e, &c, profile, &mut left)?;
+    }
     Ok(out)
+}
+
+fn charge_amps(e: &Engine, c: &model::Charge, profile: dbc::Profile, left: &mut u64) -> QResult<LastCharge> {
+    let mut out = LastCharge::default();
+    let span = c.start_ms..=c.end_ms.max(c.start_ms);
+    for (log, _) in decoded_logs(e, c.car, *span.start(), *span.end() + 1)?.iter().rev().take(CHARGE_LOGS) {
+        if *left == 0 || (out.asked.is_some() && out.limit.is_some()) {
+            break;
+        }
+        let (mut asked, mut limit) = (None::<(f64, u64)>, None::<(f64, u64)>);
+        let read = decode_log(e, profile, log, *left, |t, sig, v| {
+            if !AC_AMPS.contains(&v) || !span.contains(&t) {
+                return;
+            }
+            match sig.name.as_str() {
+                AMPS_ASKED if asked.is_none_or(|(_, was)| was <= t) => asked = Some((v, t)),
+                // (it is less while the charge begins and ends)
+                AMPS_LIMIT if limit.is_none_or(|(most, _)| most <= v) => limit = Some((v, t)),
+                _ => {}
+            }
+        })?;
+        *left = left.saturating_sub(read);
+        (out.asked, out.limit) = (out.asked.or(asked), out.limit.or(limit));
+    }
+    // (a voltage of the pack is that of a row without the charger's own figures)
+    let mut ran: Vec<f64> = e
+        .db()
+        .read_points::<model::ChargePoint>(c.car, c.source, *span.start(), *span.end() + 1)?
+        .iter()
+        .filter(|p| p.voltage_v.is_none_or(|v| v <= 300.0))
+        .filter_map(|p| p.current_a.filter(|a| AC_AMPS.contains(a)))
+        .collect();
+    ran.sort_by(f64::total_cmp);
+    out.ran = ran.get(ran.len() / 2).map(|a| (*a, *span.end()));
+    Ok(out)
+}
+
+/// The car's newest stored values, each with when it was recorded and the input it is from: what its logs of any age,
+/// and its other inputs, said last ([`model::Now`]'s sample).
+#[derive(Debug, Clone, Default)]
+pub struct Recorded {
+    pub sample: model::Sample,
+    times: BTreeMap<String, u64>,
+    from: BTreeMap<String, model::Input>,
+}
+
+impl Recorded {
+    /// Gives the sample's field `f` its time and input.
+    pub fn set(&mut self, f: &str, at_ms: u64, from: model::Input) {
+        self.times.insert(f.to_string(), at_ms);
+        self.from.insert(f.to_string(), from);
+    }
+
+    /// When the sample's field `f` (`extra.trunk_open`) was recorded, and by what (`None`: not known).
+    pub fn when(&self, f: &str) -> Option<(u64, model::Input)> {
+        Some((*self.times.get(f)?, self.from.get(f).copied().unwrap_or(model::Input::Smo)))
+    }
+}
+
+pub fn recorded(e: &Engine, car: CarId) -> QResult<Recorded> {
+    let db = e.db();
+    let Some(now) = db.entry(car)?.and_then(|x| x.summary.now) else { return Ok(Recorded::default()) };
+    Ok(Recorded { sample: now.sample, times: records::now_at(db, car)?, from: records::now_from(db, car)? })
 }
 
 /// `/cars/{car}/signals/latest`: every signal decoded from the newest log, by series name. `search` keeps the rows

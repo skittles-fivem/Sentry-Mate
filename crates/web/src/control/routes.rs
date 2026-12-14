@@ -7,18 +7,20 @@
 //! | `GET /cars/{car}/control` | what the account may send, what is known of the car and of its Sentry USB |
 //! | `GET /cars/{car}/control/last-known` | what the car's newest stored logs last said of its state |
 //! | `GET /cars/{car}/control/pi-log` | the Sentry USB's own log beside the history |
-//! | `POST /cars/{car}/control/acknowledge` (admin) | a bad signature, or commands not in the history, were looked at |
+//! | `POST /cars/{car}/control/acknowledge` (admin) | one of the link's warnings was looked at: it goes, and no other |
 //!
 //! An account with no control role on the car gets the `404` of a car it does not see.
 
 use super::confirm;
 use super::ingest;
+use super::limits::Key;
 use super::pairing::{self, PairState};
 use super::perm;
 use super::service::{self, Ask, By, Link, Route, St};
 use super::settings::{self, Person};
 use super::store::{self, Origin, Row};
 use crate::ctx::{Admin, CarParam, JsonBody, Viewer, read_body, target};
+use crate::resources::mqtt_broker::{self as broker, BrokerService};
 use crate::resources::now::failed;
 use crate::{ApiError, ApiResult, AppState, Params, ids};
 use axum::extract::{Path, Request, State};
@@ -27,14 +29,20 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use carlink::registry::{self, Group, VERBS};
 use engine::Engine;
+use engine::query::signals::LastKey;
 use model::CarId;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How many entries of the Pi's log one answer looks at.
+/// How many entries of the Pi's log one answer looks at, and how many hours of the history that have commands.
 const LOOK: u64 = 5000;
+const LOOK_HOURS: usize = 200;
+/// The Pi's own limit of the commands that open something, in an hour (I.4; its owner may set less, which it does not
+/// say).
+const OPENINGS: u64 = 3;
+const HOUR_MS: u64 = 3_600_000;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -116,7 +124,9 @@ fn shown(app: &AppState, st: &St, car: CarId, role: &Role, r: &Row) -> Value {
         "id": r.id, "car": r.car, "verb": r.verb, "args": r.args, "tier": r.tier, "group": r.group,
         "status": r.status, "code": r.code, "msg": r.msg.as_deref().unwrap_or_default(),
         "sent_ms": r.sent_ms, "accepted_ms": r.accepted_ms, "final_ms": r.final_ms,
-        "exec_deadline_ms": r.exec_deadline_ms, "took_ms": r.took_ms, "woke": r.woke, "attempts": r.attempts,
+        "exec_deadline_ms": r.exec_deadline_ms, "answer_by_ms": service::answer_by(r), "waiting": r.waiting,
+        "cancel_why": r.cancel_why, "cancel_told": r.cancel_told,
+        "took_ms": r.took_ms, "woke": r.woke, "attempts": r.attempts,
         "before": r.before.clone().unwrap_or_default(), "after": r.after.clone().unwrap_or_default(),
         "confirm": r.confirm, "late": r.late.is_some(), "late_status": r.late, "conflict": r.signed_conflict.is_some(),
         "sched": r.sched, "in_pi_log": in_log, "actor": actor,
@@ -137,11 +147,9 @@ async fn history(
     app.blocking(move |app| {
         let role = Role::of(app, &v, car)?;
         app.control.with(app, |st| {
-            let mut rows = st.list(app, car, (0, before.as_deref()), limit + 1, |r| role.sees(r))?;
-            let more = rows.len() > limit;
-            rows.truncate(limit);
+            let (rows, next) = st.page(app, car, before.as_deref(), (limit, LOOK_HOURS), |r| role.sees(r))?;
             let items: Vec<Value> = rows.iter().map(|r| shown(app, st, car, &role, r)).collect();
-            Ok(Json(json!({ "items": items, "more": more })))
+            Ok(Json(json!({ "items": items, "more": next.is_some(), "next": next })))
         })
     })
     .await
@@ -249,21 +257,18 @@ async fn control(State(app): State<AppState>, v: Viewer, CarParam(car): CarParam
     .await
 }
 
-/// What the car's newest stored logs last said of its state, for what neither its frames nor its Sentry USB say now.
-/// The logs are decoded in a turn ([`crate::heavy`]) once, and again when there is a newer one; not for a car that is
-/// not paired.
+/// What is stored of the car last said of its state, for what neither its frames nor its Sentry USB say now: its newest
+/// logs, its other newest values, and its last AC charge. The logs are decoded in a turn ([`crate::heavy`]) once, and
+/// again when there is a newer one; not for a car that is not paired.
 async fn last_known(State(app): State<AppState>, v: Viewer, CarParam(car): CarParam) -> ApiResult<Json<Value>> {
     let who = v.clone();
     let known = app.blocking(move |app| {
         Role::of(app, &who, car)?;
         let e = app.service::<Engine>()?;
         let paired = pairing::load(&e)?.cars.get(&ids::car(car)).is_some_and(|p| p.paired.is_some());
-        let newest = if paired { engine::query::signals::newest_log(&e, car).map_err(failed)? } else { None };
-        let last = match newest {
-            None => Some(Default::default()),
-            Some(n) => app.control.logged(car, &n),
-        };
-        Ok(last.map(|l| confirm::logged_view(&e, car, &l)))
+        let key = if paired { engine::query::signals::last_key(&e, car).map_err(failed)? } else { LastKey::default() };
+        let last = if key.none() { Some(Default::default()) } else { app.control.logged(car, &key) };
+        last.map(|l| confirm::logged_view(&e, car, &l).map_err(failed)).transpose()
     });
     if let Some(known) = known.await? {
         return Ok(Json(known));
@@ -275,8 +280,8 @@ async fn last_known(State(app): State<AppState>, v: Viewer, CarParam(car): CarPa
         // worked it out meanwhile)
         Role::of(&of, &v, car)?;
         let e = of.service::<Engine>()?;
-        let newest = engine::query::signals::newest_log(&e, car).map_err(failed)?;
-        let last = match newest.and_then(|n| of.control.logged(car, &n)) {
+        let key = engine::query::signals::last_key(&e, car).map_err(failed)?;
+        let last = match of.control.logged(car, &key) {
             Some(l) => l,
             None => {
                 let l = Arc::new(confirm::logged(&e, car).map_err(failed)?);
@@ -284,9 +289,43 @@ async fn last_known(State(app): State<AppState>, v: Viewer, CarParam(car): CarPa
                 l
             }
         };
-        Ok(confirm::logged_view(&e, car, &last))
+        confirm::logged_view(&e, car, &last).map_err(failed)
     });
     Ok(Json(decoded.await?))
+}
+
+/// How many more commands the account may send to the car now, all in all, risky ones and (as far as the Pi's last
+/// status tells) ones that open something, each with when the next may go while none may.
+fn limits_view(app: &AppState, st: &mut St, car: CarId, role: &Role) -> ApiResult<Value> {
+    let (slug, who, now) = (ids::car(car), format!("a{}", role.account), app.now());
+    let (mut left, mut next) = st.buckets.left(&[Key::Car(slug.clone()), Key::Actor(who.clone())], now);
+    let (room, free_ms) = st.room(app, car);
+    if room == 0 {
+        next = next.max(Some(free_ms));
+    }
+    left = left.min(room as u64);
+    let (risky, risky_next) = st.buckets.left(&[Key::CarT2(slug), Key::ActorT2(who)], now);
+    let told = st.fresh(car, now).map(|s| (s.num("access_used_hour"), s.recv_ms));
+    let (mut opening, mut opening_next) = (None, None);
+    if let Some((used, at)) = told {
+        let opens = |r: &Row| registry::row(&r.verb).is_some_and(|v| registry::opening(v, &r.args));
+        // (one the Pi took counts there from when it took it, whatever became of it)
+        let since = now.saturating_sub(HOUR_MS);
+        let ours = st.list(app, car, (since, None), 50, |r| r.accepted_ms.is_some_and(|t| t > since) && opens(r))?;
+        let times: Vec<u64> = ours.iter().filter_map(|r| r.accepted_ms).collect();
+        let used = (used + times.iter().filter(|t| **t > at).count() as u64).max(times.len() as u64);
+        opening = Some(OPENINGS.saturating_sub(used));
+        if used >= OPENINGS {
+            // (the newest first; one that Sentry Mate did not send has a time it does not know)
+            opening_next = times.get(OPENINGS as usize - 1).map(|t| t + HOUR_MS);
+        }
+    }
+    Ok(json!({
+        "car_left": left, "car_next_ms": next.filter(|_| left == 0),
+        "risky_left": risky, "risky_next_ms": risky_next.filter(|_| risky == 0),
+        "opening_left": opening, "opening_next_ms": opening_next,
+        "steps_locked_until_ms": st.failures.locked(role.account, now),
+    }))
 }
 
 fn control_view(app: &AppState, st: &mut St, car: CarId, role: &Role) -> ApiResult<Value> {
@@ -295,7 +334,14 @@ fn control_view(app: &AppState, st: &mut St, car: CarId, role: &Role) -> ApiResu
     let s = settings::load(&e)?;
     let state = pairing::load(&e)?.cars.remove(&slug).and_then(|p| p.paired).map(|p| p.state);
     st.link(app, car)?;
+    let limits = limits_view(app, st, car, role)?;
     let online = st.online(app, car);
+    let broker = broker::load(&e)?.is_some_and(|b| b.enabled) && app.service::<BrokerService>().is_ok();
+    // (who unlocked the car is told that it may still be unlocked, as every admin is)
+    let relock = match st.relock_of(car).cloned() {
+        Some(r) if role.admin() || st.row(app, car, &r.id)?.is_some_and(|row| role.sees(&row)) => Some(r),
+        _ => None,
+    };
     let l = st.links.get(&car);
     let status = l.and_then(|l| l.status.as_ref());
     let get = |k: &str| status.and_then(|s| s.v.get(k)).cloned().unwrap_or(Value::Null);
@@ -328,8 +374,16 @@ fn control_view(app: &AppState, st: &mut St, car: CarId, role: &Role) -> ApiResu
     } else {
         if word != "on" {
             banner("control_off", None);
+        } else if c.is_some_and(|c| c.groups.is_empty()) {
+            banner("no_groups", None);
         }
-        if !online {
+        if !broker {
+            banner("broker_off", None);
+        } else if l.is_some_and(|l| l.login.is_none()) {
+            banner("no_login", None);
+        } else if state.is_some_and(|s| s != PairState::Verified) {
+            banner("not_verified", None);
+        } else if !online {
             banner("pi_offline", heard);
         } else {
             if get("control_on") == json!(false) {
@@ -356,6 +410,9 @@ fn control_view(app: &AppState, st: &mut St, car: CarId, role: &Role) -> ApiResu
         }
         banners.push(b);
     }
+    if let Some(r) = relock {
+        banners.push(json!({ "code": "relock_failed", "at_ms": r.at_ms }));
+    }
     if let Some(at) = l.and_then(|l| l.rec.bad_signature_ms) {
         banners.push(json!({ "code": "bad_signature", "at_ms": at }));
     }
@@ -369,13 +426,18 @@ fn control_view(app: &AppState, st: &mut St, car: CarId, role: &Role) -> ApiResu
     let asked = perm::risky_steps(&s, p.who(car), &slug, pi_asks);
     let least = perm::minimum(&s, p.who(car), &slug);
     let set = [("password", least.password), ("code", least.code), ("car_code", asked.car_code)];
+    // (only somebody who may send a risky command is asked for anything)
+    let verbs = if role.word == "viewer" { Vec::new() } else { verbs(app, st, car, role)? };
     let pending = st.live.values().filter(|r| r.car == slug && r.in_flight() && role.sees(r)).map(|r| &r.id);
     Ok(json!({
         "car": slug,
         "role": role.word,
-        "verbs": if role.word == "viewer" { Vec::new() } else { verbs(app, st, car, role)? },
+        "verbs": verbs,
+        "limits": limits,
+        "driver_right": confirm::right_hand(&e, car),
         "steps": {
-            "password": asked.password, "code": asked.code, "car_code": asked.car_code,
+            "password": asked.password, "code": asked.code, "car_code": asked.car_code && role.word != "viewer",
+            "car_code_slot": asked.slot.is_some(),
             "set_by_admin": set.iter().filter(|(_, on)| *on).map(|(k, _)| *k).collect::<Vec<_>>(),
         },
         "reachability": {
@@ -443,13 +505,20 @@ fn log_view(
     let seg = segment.unwrap_or(rec.log.seg).min(rec.log.seg);
     let top = if seg == rec.log.seg { rec.log.last_n + 1 } else { i64::MAX as u64 };
     let from = (seg, before.unwrap_or(top).min(top));
-    let own = |st: &mut St, v: &Map<String, Value>| {
+    // (the entries of an hour are beside each other: its commands are read once)
+    let mut held: Option<(u64, BTreeSet<String>)> = None;
+    let mut own = |v: &Map<String, Value>| {
         let of = v.get("kind").and_then(Value::as_str).is_some_and(|k| matches!(k, "cmd" | "sched"));
-        let id = v.get("id").and_then(Value::as_str).filter(|_| of);
-        id.is_some_and(|id| matches!(st.row(app, car, id), Ok(Some(r)) if role.sees(&r)))
+        let Some(id) = v.get("id").and_then(Value::as_str).filter(|_| of) else { return false };
+        let Some(hour) = store::hour_of(id) else { return false };
+        if held.as_ref().is_none_or(|h| h.0 != hour) {
+            let rows = store::rows(e.db(), &slug, hour).unwrap_or_default();
+            held = Some((hour, rows.into_iter().filter(|r| role.sees(r)).map(|r| r.id).collect()));
+        }
+        held.as_ref().is_some_and(|h| h.1.contains(id))
     };
     let (found, next) = store::pi_entries(e.db(), &slug, from, limit, LOOK, |entry| {
-        role.admin() || carlink::log::parse_entry(entry.line.as_bytes()).is_ok_and(|v| own(st, &v))
+        role.admin() || carlink::log::parse_entry(entry.line.as_bytes()).is_ok_and(|v| own(&v))
     })?;
     let items: Vec<Value> = found
         .iter()
@@ -478,16 +547,64 @@ fn log_view(
     Ok(json!({ "items": items, "more": next.is_some(), "next": next, "gaps": gaps }))
 }
 
-async fn acknowledge(State(app): State<AppState>, Admin(v): Admin, CarParam(car): CarParam) -> ApiResult<Json<Value>> {
+/// What an admin has looked at: `bad_signature`, `pi_log`, `takeover` or `relock`. Without a word (a page of an older
+/// version), the first of the two it knew.
+fn looked_at(body: &[u8]) -> ApiResult<Option<String>> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    let body = JsonBody::parse(body, None)?;
+    body.only(&["what"])?;
+    let said = || ApiError::bad_input("what", "One of: bad_signature, pi_log, takeover, relock.");
+    match body.0.get("what") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if ["bad_signature", "pi_log", "takeover", "relock"].contains(&s.as_str()) => {
+            Ok(Some(s.clone()))
+        }
+        Some(_) => Err(said()),
+    }
+}
+
+async fn acknowledge(
+    State(app): State<AppState>,
+    Admin(v): Admin,
+    CarParam(car): CarParam,
+    req: Request,
+) -> ApiResult<Json<Value>> {
+    let what = looked_at(&read_body(req, crate::MAX_BODY).await?)?;
     let did = app
         .blocking(move |app| {
             app.control.with(app, |st| {
+                let now = app.now();
                 let Some(l) = st.link(app, car)? else { return Err(pairing::not_paired()) };
-                // (a command that is not in the history stays marked in the log; its notice goes)
                 let before = l.rec.clone();
-                let had = l.rec.bad_signature_ms.take().is_some() | !l.rec.strangers.is_empty();
-                l.rec.seen_strangers.extend(std::mem::take(&mut l.rec.strangers).into_keys());
-                if had {
+                let what = match what.as_deref() {
+                    Some(w) => w,
+                    None if l.rec.bad_signature_ms.is_some() => "bad_signature",
+                    None => "pi_log",
+                };
+                let mut unlocked = None;
+                let did = match what {
+                    "bad_signature" if l.rec.bad_signature_ms.take().is_some() => Some(
+                        "Checked the message that {name}'s Sentry USB did not sign: commands may go to the car again.",
+                    ),
+                    "pi_log" if !l.rec.strangers.is_empty() => {
+                        // (a command that is not in the history stays marked in the log; its notice goes)
+                        l.rec.seen_strangers.extend(std::mem::take(&mut l.rec.strangers).into_keys());
+                        Some("Checked the commands in the log of {name}'s Sentry USB that Sentry Mate did not send.")
+                    }
+                    "takeover" if l.takeover(now).is_some() => {
+                        l.rec.takeover_seen_ms = l.rec.takeovers.last().map(|t| t.at_ms);
+                        Some("Checked the new connection that took the place of {name}'s Sentry USB.")
+                    }
+                    "relock" if l.rec.relock.is_some() => {
+                        unlocked = l.rec.relock.take();
+                        l.rec.relock_seen_ms = unlocked.as_ref().map(|r| r.at_ms);
+                        Some("Checked {name}, which its Sentry USB could not lock again by itself.")
+                    }
+                    _ => None,
+                };
+                if did.is_some() {
                     if let Err(e) = st.save_link(app, car) {
                         // (not written down: it is not acknowledged here either, and can be again)
                         if let Some(l) = st.links.get_mut(&car) {
@@ -496,15 +613,18 @@ async fn acknowledge(State(app): State<AppState>, Admin(v): Admin, CarParam(car)
                         return Err(e);
                     }
                     st.tell_links(app);
+                    if let Some(r) = unlocked {
+                        st.tell_of(app, car, &r.id);
+                    }
                 }
-                Ok(had)
+                Ok(did)
             })
         })
         .await?;
     v.mark_audited();
-    if did {
+    if let Some(said) = did {
         let name = app.blocking(move |app| Ok(app.car_name(car))).await?;
-        let said = format!("Looked at what the link of {name}'s Sentry USB was marked for.");
+        let said = said.replace("{name}", &name);
         v.audit(&app, "car-link-acknowledged", Some(&target("car", Some(car), "")), &said).await?;
     }
     Ok(Json(json!({ "car": ids::car(car), "acknowledged": true })))

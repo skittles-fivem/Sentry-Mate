@@ -13,9 +13,10 @@
 use super::store::{Before, Confirm, Row};
 use crate::AppState;
 use engine::Engine;
-use engine::query::signals::LastValues;
+use engine::query::signals::{AC_AMPS, LastKey, LastValues, Recorded};
 use model::CarId;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 
 /// The watch for a frame after `done`.
 pub const WINDOW_MS: u64 = 20_000;
@@ -65,6 +66,27 @@ pub const SIGNALS: &[&str] = &[
 
 /// The signals of the car's build that say what it is fitted with ([`last_known`]).
 const FITTED: [&str; 2] = ["GTW_homelinkType", "GTW_rearSeatHeaters"];
+/// The signals [`state_of`] reads.
+const STATE: [&str; 18] = [
+    "VCFRONT_frunkLatchStatus",
+    "VCRIGHT_trunkLatchStatus",
+    "CP_chargeDoorOpen",
+    "CP_latchState",
+    "BMS_uiChargeStatus",
+    "UI_chargeTerminationPct",
+    "UI_acChargeCurrentLimit",
+    "UI_hvacReqUserPowerState",
+    "UI_hvacReqTempSetpointLeft",
+    "UI_hvacReqTempSetpointRight",
+    "UI_hvacReqManualDefogState",
+    "UI_batteryPreconditioningRequest",
+    "UI_hvacReqKeepClimateOn",
+    "UIsentryMode284",
+    "UIvaletMode284",
+    "UI_PINToDriveEnabled",
+    "UI_accessoryPowerRequest",
+    "UI_speedLimit",
+];
 /// A `UI_speedLimit` outside this is no limit the car can be set to, but "none" (kph; about 50 to 120 mph).
 const LIMIT_KPH: std::ops::RangeInclusive<f64> = 80.0..=195.0;
 const KPH_PER_MPH: f64 = 1.609_344;
@@ -287,7 +309,7 @@ pub fn at_target(verb: &str, args: &Map<String, Value>, state: Option<&Map<Strin
     !want.is_empty() && want.iter().all(|(k, v)| !v.is_null() && state.get(k) == Some(v))
 }
 
-/// Whether a command is an edit of the Pi's list (S.3), which its list shows ([`super::service::in_pi_list`]).
+/// Whether a command is an edit of the Pi's list (S.3), which its list shows ([`super::service::edit_seen`]).
 fn is_edit(verb: &str) -> bool {
     matches!(verb, "sched-add" | "sched-edit" | "sched-delete" | "warmup-set")
 }
@@ -296,8 +318,14 @@ fn signals(row: &Row, warm_up: Option<&str>) -> Option<Shown> {
     shown(&row.verb, &row.args, row.right_hand, row.warm_up.as_deref().or(warm_up))
 }
 
+/// Whether a verb's signal shows its effect only while it happens (a horn, the hazard lights): at rest it tells
+/// nothing, neither that it happened nor that it did not.
+fn momentary(verb: &str) -> bool {
+    matches!(verb, "honk" | "flash")
+}
+
 /// Whether the car has its wheel on the right, when it is known.
-fn right_hand(e: &Engine, car: CarId) -> Option<bool> {
+pub fn right_hand(e: &Engine, car: CarId) -> Option<bool> {
     let detail = engine::query::fleet::car(e, car).ok()?;
     serde_json::to_value(detail).ok()?.pointer("/config/right_hand_drive/value")?.as_bool()
 }
@@ -359,7 +387,7 @@ pub fn start(row: &mut Row) {
 /// Whether the car's frames are looked at for a command: from when it is sent, as a horn may be silent again before the
 /// Pi says it is done.
 pub fn looked_at(row: &Row) -> bool {
-    row.looking || (row.in_flight() && signals(row, None).is_some())
+    row.looking || (row.in_flight() && !row.waiting && signals(row, None).is_some())
 }
 
 /// Something to say of a command that is looked at.
@@ -393,9 +421,16 @@ pub fn look(app: &AppState, car: CarId, row: &mut Row, status: Option<(&Map<Stri
             _ => None,
         };
     }
+    let moment = if momentary(&row.verb) { signals(row, None) } else { None };
     // (when a frame came here by this server's clock; only one that came after the command was sent tells something)
     let frame = |name: &str, since: u64| {
-        let w = e.live_can_watched(car, name)?;
+        let w = match &moment {
+            Some(Shown::First(l)) => l.iter().find_map(|(s, w)| match w {
+                Want::Of(values) if *s == name => e.live_can_moment(car, s, values),
+                _ => None,
+            })?,
+            _ => e.live_can_watched(car, name)?,
+        };
         let came = now.saturating_sub(w.age_ms);
         let own = came as i64 - w.lag_ms;
         (came >= since && own + LATE_FRAME_MS >= row.sent_ms as i64).then_some((w.value, came))
@@ -426,7 +461,7 @@ pub fn look(app: &AppState, car: CarId, row: &mut Row, status: Option<(&Map<Stri
     // what the Pi read stands, unless a frame after it shows otherwise; without any frames of the car there is nothing
     // to compare with
     let contradicts = says(done_ms).is_some();
-    if contradicts || (waiting && e.live_can_now(car).is_some()) {
+    if moment.is_none() && (contradicts || (waiting && e.live_can_now(car).is_some())) {
         return say("unconfirmed", None, now, false);
     }
     Some(Look { confirm: row.confirm.clone().filter(|_| !waiting), looking: false })
@@ -488,8 +523,9 @@ fn state_of<T>(right_hand: bool, of: impl Fn(&str) -> Option<(f64, T)>) -> Vec<(
     read("charge_port_open", "CP_chargeDoorOpen", &|_, v| on(v, &[1], &[0]));
     read("cable_latched", "CP_latchState", &|_, v| on(v, &[2], &[1]));
     read("charging", "BMS_uiChargeStatus", &|_, v| on(v, &[3], &[0, 1, 4, 5]));
-    read("limit_pct", "UI_chargeTerminationPct", &|f, _| Some(json!(f.round() as i64)));
-    read("amps", "UI_acChargeCurrentLimit", &|f, _| Some(json!(f.round() as i64)));
+    read("limit_pct", "UI_chargeTerminationPct", &|f, _| (f >= 1.0).then(|| json!(f.round() as i64)));
+    // (127 A is the signal's word for "not known")
+    read("amps", "UI_acChargeCurrentLimit", &|f, _| AC_AMPS.contains(&f).then(|| json!(f.round() as i64)));
     read("hvac_on", "UI_hvacReqUserPowerState", &|_, v| on(v, &[1, 2], &[0, 3, 4]));
     // (the driver's)
     let side = if right_hand { "UI_hvacReqTempSetpointRight" } else { "UI_hvacReqTempSetpointLeft" };
@@ -508,27 +544,100 @@ fn state_of<T>(right_hand: bool, of: impl Fn(&str) -> Option<(f64, T)>) -> Vec<(
     out
 }
 
-/// What the car's newest stored logs last said ([`logged_view`]), by signal.
+/// What the car's newest stored logs last said ([`logged_view`]), by signal, and the currents of its last AC charge.
 pub fn logged(e: &Engine, car: CarId) -> engine::query::QResult<LastValues> {
-    let names: Vec<&'static str> = SIGNALS.iter().chain(&FITTED).copied().collect();
+    let names: Vec<&'static str> = STATE.iter().chain(&FITTED).copied().collect();
     engine::query::signals::last_values(e, car, &names)
 }
 
-/// The answer of `GET /cars/{car}/control/last-known` made of the car's logs: its state, and what it is fitted with.
-pub fn logged_view(e: &Engine, car: CarId, last: &LastValues) -> Value {
-    if last.newest.is_none() {
-        return last_known(false, last);
+/// The answer of `GET /cars/{car}/control/last-known` made of the car's logs and of what else is stored of it: its
+/// state, what it is fitted with, and the most it takes when it charges.
+pub fn logged_view(e: &Engine, car: CarId, last: &LastValues) -> engine::query::QResult<Value> {
+    if last.key == LastKey::default() {
+        return Ok(last_known(None, last, &Recorded::default()));
     }
-    last_known(right_hand(e, car) == Some(true), last)
+    Ok(last_known(right_hand(e, car), last, &engine::query::signals::recorded(e, car)?))
 }
 
-fn last_known(right_hand: bool, last: &LastValues) -> Value {
-    // (127 A is the signal's word for "not known")
-    let known = |signal: &str, v: f64| signal != "UI_acChargeCurrentLimit" || v < 127.0;
-    let of = |signal: &str| last.values.get(signal).copied().filter(|(v, _)| known(signal, *v));
-    let state: Map<String, Value> = state_of(right_hand, of)
+/// What the car's newest stored values say of its state, each with when it was recorded and where it is from: for the
+/// keys that its newest logs lack, however old. A value whose time is not known is left out.
+fn recorded_state(right_hand: Option<bool>, r: &Recorded) -> Vec<(&'static str, Value, u64, model::Input)> {
+    let x = &r.sample.extra;
+    let tenths = |c: Option<f64>| c.map(|c| json!((c * 10.0).round() as i64));
+    let whole = |v: Option<f64>| v.map(|v| json!(v.round() as i64));
+    let yes = |b: Option<bool>| b.map(|b| json!(b));
+    let side = if right_hand == Some(true) {
+        (x.setpoint_right_c, "extra.setpoint_right_c")
+    } else {
+        (x.setpoint_left_c, "extra.setpoint_left_c")
+    };
+    let keeper = x.keep_climate.as_deref().and_then(|k| match k {
+        "off" | "dog" | "camp" => Some(json!(k)),
+        "on" => Some(json!("keep")),
+        _ => None,
+    });
+    let mut out: Vec<(&'static str, Value, u64, model::Input)> = [
+        ("frunk_open", yes(x.frunk_open), "extra.frunk_open"),
+        ("trunk_open", yes(x.trunk_open), "extra.trunk_open"),
+        ("charge_port_open", yes(x.charge_port_open), "extra.charge_port_open"),
+        ("charging", yes(r.sample.charging), "charging"),
+        ("limit_pct", whole(x.charge_limit_pct), "extra.charge_limit_pct"),
+        ("amps", whole(x.charge_current_request_a.filter(|a| AC_AMPS.contains(a))), "extra.charge_current_request_a"),
+        // (on may be the overheat protection alone)
+        ("hvac_on", yes(x.climate_on.filter(|on| !on)), "extra.climate_on"),
+        ("set_dc", tenths(side.0), side.1),
+        ("precond_on", yes(x.preconditioning_battery), "extra.preconditioning_battery"),
+        ("keeper", keeper, "extra.keep_climate"),
+        ("sentry_on", yes(x.sentry_mode), "extra.sentry_mode"),
+        ("keep_acc", yes(x.accessory_power), "extra.accessory_power"),
+    ]
+    .into_iter()
+    .filter_map(|(key, v, field)| {
+        let (at, from) = r.when(field)?;
+        Some((key, v?, at, from))
+    })
+    .collect();
+    // (the bits are the driver's and the passenger's: which side is whose must be known)
+    let doors = [
+        (x.door_fl, "extra.door_fl"),
+        (x.door_fr, "extra.door_fr"),
+        (x.door_rl, "extra.door_rl"),
+        (x.door_rr, "extra.door_rr"),
+    ];
+    let all: Option<Vec<(bool, (u64, model::Input))>> = doors.iter().map(|(d, f)| Some(((*d)?, r.when(f)?))).collect();
+    if let Some(all) = all {
+        let bits = if right_hand == Some(true) { [2, 1, 8, 4] } else { [1, 2, 4, 8] };
+        let open: u64 = all.iter().zip(bits).filter(|(d, _)| d.0).map(|(_, b)| b).sum();
+        if let Some((at, from)) = all.iter().map(|d| d.1).min().filter(|_| open == 0 || right_hand.is_some()) {
+            out.push(("doors_open", json!(open), at, from));
+        }
+    }
+    out
+}
+
+fn last_known(right_hand: Option<bool>, last: &LastValues, kept: &Recorded) -> Value {
+    let of = |signal: &str| last.values.get(signal).copied();
+    let mut state: BTreeMap<&'static str, (Value, u64, model::Input)> = BTreeMap::new();
+    let logs = state_of(right_hand == Some(true), of).into_iter().map(|(k, v, at)| (k, v, at, model::Input::Smo));
+    for (k, v, at, from) in logs.chain(recorded_state(right_hand, kept)) {
+        if state.get(k).is_none_or(|(_, was, _)| *was < at) {
+            state.insert(k, (v, at, from));
+        }
+    }
+    let c = &last.charge;
+    if !state.contains_key("amps")
+        && let Some((a, at)) = c.asked.or(c.ran)
+    {
+        state.insert("amps", (json!(a.round() as i64), at, model::Input::Smo));
+    }
+    // (the most it takes is no less than what it was asked for or charged with)
+    let asked = state.get("amps").and_then(|(v, at, _)| Some((v.as_f64()?, *at)));
+    let most = [asked, c.limit, c.asked, c.ran].into_iter().flatten().max_by(|a, b| a.0.total_cmp(&b.0));
+    let most = most.filter(|_| c.limit.or(c.ran).is_some());
+    let most = most.map(|(a, at)| json!({ "value": a.round() as i64, "source": "smo", "at_ms": at }));
+    let state: Map<String, Value> = state
         .into_iter()
-        .map(|(k, v, at_ms)| (k.to_string(), json!({ "value": v, "source": "smo", "at_ms": at_ms })))
+        .map(|(k, (v, at_ms, from))| (k.to_string(), json!({ "value": v, "source": from, "at_ms": at_ms })))
         .collect();
     let has = |signal: &str| {
         of(signal).and_then(|(v, _)| match v as i64 {
@@ -537,19 +646,28 @@ fn last_known(right_hand: bool, last: &LastValues) -> Value {
             _ => None,
         })
     };
-    json!({ "state": state, "fitted": { "homelink": has(FITTED[0]), "rear_seat_heat": has(FITTED[1]) } })
+    json!({
+        "state": state, "amps_max": most,
+        "fitted": { "homelink": has(FITTED[0]), "rear_seat_heat": has(FITTED[1]) },
+    })
 }
 
 /// Whether `v` is a value the Pi may say of the state key `k` in its status (D.7, `vehicle.state`).
 pub fn status_value_ok(k: &str, v: &Value) -> bool {
     let word = |of: &[&str]| v.as_str().is_some_and(|s| of.contains(&s));
+    let most = |top: u64| v.as_u64().is_some_and(|n| n <= top);
     match k {
         "hvac_on" | "defrost_on" | "wheel_heat" | "bioweapon" | "windows_open" | "sentry_on" | "valet_on"
         | "limit_on" | "guest_on" | "keep_acc" | "low_power" | "p2d_on" | "drive_enabled" | "cable_latched"
         | "charging" | "precond_on" | "locked" | "frunk_open" | "trunk_open" | "charge_port_open" | "tonneau_open" => {
             v.is_boolean()
         }
-        "set_dc" | "limit_pct" | "amps" | "limit_mph" | "volume" | "sunroof_pct" | "doors_open" => v.is_u64(),
+        // (four doors, a bit each)
+        "doors_open" => most(15),
+        "limit_pct" | "sunroof_pct" => most(100),
+        "set_dc" => most(400),
+        "amps" | "volume" => most(120),
+        "limit_mph" => most(200),
         "keeper" => word(&["off", "keep", "dog", "camp"]),
         "cop" => word(&["off", "on", "fan_only"]),
         "cop_level" => word(&["low", "medium", "high"]),
@@ -563,6 +681,7 @@ pub fn status_value_ok(k: &str, v: &Value) -> bool {
 mod tests {
     use super::*;
     use carlink::registry::{Kind, VERBS};
+    use engine::query::signals::LastCharge;
 
     fn args(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()
@@ -656,18 +775,69 @@ mod tests {
     }
 
     #[test]
+    fn what_is_recorded_fills_what_the_logs_lack() {
+        let mut s = model::Sample::default();
+        s.extra.trunk_open = Some(true);
+        s.extra.climate_on = Some(true);
+        s.extra.keep_climate = Some("on".into());
+        s.extra.setpoint_left_c = Some(20.5);
+        s.extra.setpoint_right_c = Some(22.0);
+        (s.extra.door_fl, s.extra.door_fr) = (Some(true), Some(false));
+        (s.extra.door_rl, s.extra.door_rr) = (Some(false), Some(false));
+        s.extra.sentry_mode = Some(true);
+        let times = ["trunk_open", "climate_on", "keep_climate", "setpoint_left_c", "setpoint_right_c"];
+        let doors = ["door_fl", "door_fr", "door_rl", "door_rr"];
+        let mut r = Recorded::default();
+        r.sample = s;
+        for (i, f) in times.iter().chain(&doors).enumerate() {
+            r.set(&format!("extra.{f}"), 100 + i as u64, model::Input::Smo);
+        }
+        r.set("extra.trunk_open", 900, model::Input::TeslaApi);
+        let last = LastValues {
+            values: [("VCRIGHT_trunkLatchStatus", (2.0, 500)), ("UI_hvacReqTempSetpointLeft", (21.0, 800))].into(),
+            ..LastValues::default()
+        };
+        let v = last_known(Some(false), &last, &r);
+        let of = |k: &str| v["state"][k].clone();
+        assert_eq!(of("trunk_open"), json!({ "value": true, "source": "tesla_api", "at_ms": 900 }), "the newer one");
+        assert_eq!(of("set_dc"), json!({ "value": 210, "source": "smo", "at_ms": 800 }));
+        assert_eq!(of("keeper")["value"], json!("keep"));
+        assert_eq!(of("doors_open"), json!({ "value": 1, "source": "smo", "at_ms": 105 }), "as old as the oldest");
+        assert_eq!(of("hvac_on"), Value::Null, "on may be the overheat protection alone");
+        assert_eq!(of("sentry_on"), Value::Null, "a value with no time is not shown as one of now");
+        let right = last_known(Some(true), &last, &r);
+        assert_eq!(
+            (&right["state"]["doors_open"]["value"], &right["state"]["set_dc"]["value"]),
+            (&json!(2), &json!(220))
+        );
+        assert_eq!(last_known(None, &last, &r)["state"]["doors_open"], Value::Null, "whose door is not known");
+    }
+
+    #[test]
     fn what_the_logs_last_said() {
-        let none = last_known(false, &LastValues::default());
-        assert_eq!(none, json!({ "state": {}, "fitted": { "homelink": null, "rear_seat_heat": null } }));
+        let nothing = Recorded::default();
+        let none = last_known(None, &LastValues::default(), &nothing);
+        let fitted = json!({ "homelink": null, "rear_seat_heat": null });
+        assert_eq!(none, json!({ "state": {}, "amps_max": null, "fitted": fitted }));
         let values = [("UIsentryMode284", (1.0, 7)), ("GTW_homelinkType", (0.0, 3)), ("GTW_rearSeatHeaters", (1.0, 3))];
-        let v = last_known(false, &LastValues { newest: Some("x".into()), values: values.into_iter().collect() });
+        let of = |values: &[(&'static str, (f64, u64))], charge: LastCharge| {
+            let last = LastValues { values: values.iter().copied().collect(), charge, ..LastValues::default() };
+            last_known(Some(false), &last, &nothing)
+        };
+        let v = of(&values, LastCharge::default());
         assert_eq!(v["state"], json!({ "sentry_on": { "value": true, "source": "smo", "at_ms": 7 } }));
         assert_eq!(v["fitted"], json!({ "homelink": false, "rear_seat_heat": true }));
-        for (amps, is) in [(16.0, json!(16)), (127.0, Value::Null)] {
-            let values = [("UI_acChargeCurrentLimit", (amps, 7))].into_iter().collect();
-            let v = last_known(false, &LastValues { newest: Some("x".into()), values });
-            assert_eq!(v["state"]["amps"]["value"], is, "{v}");
-        }
+        // the current: what the car was asked for; else that of its last AC charge, with its own time
+        let asked = |a: f64| [("UI_acChargeCurrentLimit", (a, 7))];
+        let mut charge = LastCharge { asked: None, ran: Some((47.9, 3)), limit: Some((48.0, 2)) };
+        let amps = |v: &Value| (v["state"]["amps"]["value"].clone(), v["state"]["amps"]["at_ms"].clone());
+        assert_eq!(amps(&of(&asked(16.0), charge)), (json!(16), json!(7)));
+        assert_eq!(amps(&of(&asked(127.0), LastCharge::default())), (Value::Null, Value::Null), "not known");
+        let v = of(&asked(127.0), charge);
+        assert_eq!(amps(&v), (json!(48), json!(3)), "{v}");
+        assert_eq!(v["amps_max"], json!({ "value": 48, "source": "smo", "at_ms": 2 }));
+        charge.asked = Some((32.0, 4));
+        assert_eq!(amps(&of(&[], charge)), (json!(32), json!(4)));
         let dbc = dbc::Profile::Tesla3Y.dbc();
         for s in FITTED {
             assert!(dbc.messages.values().any(|m| m.signals.iter().any(|x| x.name == s)), "{s}");
@@ -680,6 +850,8 @@ mod tests {
             ("hvac_on", json!(true)),
             ("set_dc", json!(215)),
             ("sunroof_pct", json!(0)),
+            ("doors_open", json!(15)),
+            ("limit_pct", json!(100)),
             ("keeper", json!("dog")),
             ("cop", json!("fan_only")),
             ("cop_level", json!("medium")),

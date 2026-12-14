@@ -5,7 +5,7 @@ use super::confirm;
 use super::limits;
 use super::pairing::PairState;
 use super::perm;
-use super::service::{Link, St, UNKNOWN_HOLD_MS, is_schedule_verb, kept, named};
+use super::service::{Link, St, UNKNOWN_HOLD_MS, answer_by, is_schedule_verb, kept, named};
 use super::settings::{self, Person};
 use super::store::{Origin, Row};
 use crate::ctx::{Viewer, audit_details, target};
@@ -38,7 +38,7 @@ pub enum By {
 }
 
 impl By {
-    fn account(&self) -> AccountId {
+    pub(super) fn account(&self) -> AccountId {
         match self {
             By::Person(v) => v.id(),
             By::Schedule { account, .. } => *account,
@@ -176,9 +176,59 @@ fn hashes(app: &AppState, route: Route, body: &Map<String, Value>) -> ([u8; 32],
 
 fn answer(row: &Row) -> Value {
     json!({
-        "id": row.id, "status": "queued", "verb": row.verb, "tier": row.tier,
-        "exec_deadline_ms": row.exec_deadline_ms, "replayed": false,
+        "id": row.id, "status": "queued", "verb": row.verb, "tier": row.tier, "waiting": row.waiting,
+        "exec_deadline_ms": row.exec_deadline_ms, "answer_by_ms": answer_by(row), "replayed": false,
     })
+}
+
+/// A press that was taken, with all that is needed to send it once the command before it ended. Never kept anywhere:
+/// its args may hold a PIN, and `cc` is a code.
+pub(super) struct Pressed {
+    pub(super) ask: Ask,
+    w: Wanted,
+    asked: perm::Asked,
+    taken: bool,
+    pub cc: Option<Cc>,
+    pub counts: Vec<limits::Key>,
+}
+
+impl Pressed {
+    pub fn verb(&self) -> &'static Verb {
+        self.w.verb
+    }
+
+    pub fn args(&self) -> &Map<String, Value> {
+        &self.w.args
+    }
+
+    /// Whether it may go out now, looked at right before it is signed. The car code to send along.
+    pub fn ready(&self, app: &AppState, st: &mut St) -> ApiResult<Option<Cc>> {
+        let (ask, w, asked) = (&self.ask, &self.w, &self.asked);
+        if let By::Person(v) = &ask.by {
+            settings::signed_in_still(app, v)?;
+        }
+        let now_asked = allowed(app, st, ask, w)?;
+        let more = |now: bool, then: bool| now && !then;
+        let code_too = self.taken && more(now_asked.car_code, self.cc.is_some());
+        if more(now_asked.password, asked.password) || more(now_asked.code, asked.code) || code_too {
+            let said = "What this command asks for changed just now. Try again.";
+            return Err(ApiError::conflict("changed_meanwhile", said));
+        }
+        let cc = match registry::tier(w.verb, &w.args) {
+            _ if self.taken => self.cc.clone(),
+            2.. => steps_given(app, st, ask, w, &now_asked)?,
+            _ => None,
+        };
+        early(app, st, ask, w)?;
+        Ok(cc)
+    }
+
+    /// It is taken: what was typed for it was checked, and is not needed any more.
+    fn take(&mut self, cc: Option<Cc>) {
+        (self.cc, self.taken) = (cc, true);
+        (self.w.password, self.w.code, self.w.car_code) = (None, None, None);
+        self.ask.body = Map::new();
+    }
 }
 
 fn idem_of(account: AccountId, car: CarId, key: Option<&str>) -> ApiResult<String> {
@@ -316,6 +366,17 @@ fn offline() -> ApiError {
     ApiError::conflict("pi_offline", "The Sentry USB in the car is offline.")
 }
 
+/// Whether the limits let one more go.
+fn limited(app: &AppState, st: &St, car: CarId, w: &Wanted, counts: &[limits::Key]) -> ApiResult<()> {
+    let now = app.now();
+    st.buckets.check(counts, now).map_err(rate_limited)?;
+    let (left, next) = st.room(app, car);
+    if left == 0 && !limits::first(w.verb.name, &w.args) {
+        return Err(rate_limited(next.saturating_sub(now).div_ceil(1000).max(1)));
+    }
+    Ok(())
+}
+
 /// Step 7.
 fn early(app: &AppState, st: &St, ask: &Ask, w: &Wanted) -> ApiResult<()> {
     let (car, now) = (ask.car, app.now());
@@ -331,8 +392,19 @@ fn early(app: &AppState, st: &St, ask: &Ask, w: &Wanted) -> ApiResult<()> {
         return no("pi_control_off", "Control is off on the Sentry USB itself.");
     }
     let pi_only = registry::pi_only(w.verb, &w.args);
-    if s.str("ble") != "connected" && w.verb.name != "wake" && !pi_only {
-        return no("ble_down", "The Sentry USB has no Bluetooth link to the car right now.");
+    let waking = w.verb.name == "wake";
+    let ble = match s.str("ble") {
+        _ if pi_only => None,
+        "connected" => None,
+        // (it tries the car as it wakes it)
+        "connecting" if waking => None,
+        "no_key" => Some("The Sentry USB has no key to this car yet. Add one at the Sentry USB, with a key card."),
+        "adapter_off" => Some("The Bluetooth of the Sentry USB is turned off."),
+        "error" => Some("The Bluetooth of the Sentry USB does not work right now."),
+        _ => Some("The Sentry USB has no Bluetooth link to the car right now."),
+    };
+    if let Some(said) = ble {
+        return Err(ApiError::conflict("ble_down", said).with("ble", s.str("ble")));
     }
     if !s.bool("clock_synced") {
         return no("clock_skew", "The Sentry USB's clock is not synced yet.");
@@ -356,23 +428,13 @@ fn early(app: &AppState, st: &St, ask: &Ask, w: &Wanted) -> ApiResult<()> {
         }
     }
     let slug = ids::car(car);
-    let mut under_way = st.live.values().filter(|r| r.car == slug && r.in_flight());
-    if under_way.clone().any(|r| r.verb == "rotate-key") {
+    if st.live.values().any(|r| r.car == slug && r.in_flight() && r.verb == "rotate-key") {
         return no("busy", "The key of this car's Sentry USB is being changed.");
     }
-    let group = registry::group(w.verb, &w.args).name();
-    let holds = |r: &&Row| {
-        let edit = registry::row(&r.verb).is_some_and(|v| registry::pi_only(v, &r.args));
-        r.origin != Origin::System && !edit && (r.group == group || r.tier >= 2)
-    };
-    if !pi_only && let Some(r) = under_way.find(holds) {
-        let busy = ApiError::conflict("busy", "Another command is still running.");
-        // (F.1: a driver is not told what another account does)
-        let own = r.account == Some(ask.by.account());
-        let admin = || Person::of(app, ask.by.account()).is_some_and(|p| p.who(car).admin);
-        return Err(if own || admin() { busy.with("verb", r.verb.clone()) } else { busy });
-    }
-    if st.unknown.get(&(car, w.verb.name.to_string())).is_some_and(|at| now.saturating_sub(*at) < UNKNOWN_HOLD_MS) {
+    // (a second lock or stop does no harm, and may be what is needed)
+    let held =
+        st.unknown.get(&(car, w.verb.name.to_string())).is_some_and(|at| now.saturating_sub(*at) < UNKNOWN_HOLD_MS);
+    if held && !limits::first(w.verb.name, &w.args) {
         return no("pending_unknown", "The last one got no answer and may still have happened. Look at the car first.");
     }
     Ok(())
@@ -396,15 +458,19 @@ pub async fn issue(app: &AppState, ask: Ask) -> ApiResult<Value> {
         By::Person(_) => format!("a{account}"),
         By::Schedule { id, .. } => format!("sched-{id}"),
     };
-    let counts = limits::keys(&ids::car(ask.car), &who, matches!(ask.by, By::Schedule { .. }), w.verb, tier);
+    let scheduled = matches!(ask.by, By::Schedule { .. });
+    let counts = limits::keys(&ids::car(ask.car), &who, scheduled, w.verb, &w.args, tier);
     let (ask, w, counts, asked) = app
         .blocking(move |app| {
             let asked = app.control.with(app, |st| {
                 let asked = allowed(app, st, &ask, &w)?;
-                st.buckets.check(&counts, app.now()).map_err(rate_limited)?;
+                limited(app, st, ask.car, &w, &counts)?;
                 if tier >= 2 {
                     steps_given(app, st, &ask, &w, &asked)?;
                 }
+                // (a two-step code works once: it is not used up for a command that can't go)
+                early(app, st, &ask, &w)?;
+                st.may_wait(app, &ask, w.verb, &w.args)?;
                 Ok::<_, ApiError>(asked)
             })?;
             Ok((ask, w, counts, asked))
@@ -414,55 +480,55 @@ pub async fn issue(app: &AppState, ask: Ask) -> ApiResult<Value> {
         check_steps(app, &ask, &w, &asked).await?;
     }
 
-    let (ask, row) = app
+    let (car, by) = (
+        ask.car,
+        match &ask.by {
+            By::Person(v) => Ok(v.clone()),
+            By::Schedule { name, .. } => Err(name.clone()),
+        },
+    );
+    let row = app
         .blocking(move |app| {
-            let row = app.control.with(app, |st| {
-                // (as it is now: something may have changed while the password was checked)
-                if let By::Person(v) = &ask.by {
-                    settings::signed_in_still(app, v)?;
-                }
-                let now_asked = allowed(app, st, &ask, &w)?;
-                st.buckets.check(&counts, app.now()).map_err(rate_limited)?;
-                if (now_asked.password && !asked.password) || (now_asked.code && !asked.code) {
-                    let said = "What this command asks for changed just now. Try again.";
-                    return Err(ApiError::conflict("changed_meanwhile", said));
-                }
-                let cc = if tier >= 2 { steps_given(app, st, &ask, &w, &now_asked)? } else { None };
-                early(app, st, &ask, &w)?;
+            app.control.with(app, |st| {
                 let (exact, plain) = hashes(app, ask.route, &ask.body);
+                let mut pressed = Pressed { ask, w, asked, taken: false, cc: None, counts };
+                // (as it is now: something may have changed while the password was checked)
+                let cc = pressed.ready(app, st)?;
+                limited(app, st, car, &pressed.w, &pressed.counts)?;
+                pressed.take(cc);
                 let mut row = Row {
-                    verb: w.verb.name.into(),
-                    args: kept(w.verb, &w.args),
+                    verb: pressed.w.verb.name.into(),
+                    args: kept(pressed.w.verb, &pressed.w.args),
                     account: Some(account),
                     idem: Some(idem.clone()),
                     ask: Some(plain.clone()),
                     ..Row::default()
                 };
-                match &ask.by {
+                match &pressed.ask.by {
                     By::Person(_) => row.actor = app.control_keys.actor(account)?,
                     By::Schedule { id, name, .. } => {
                         (row.origin, row.schedule) = (Origin::Schedule, Some(name.clone()));
                         row.actor = format!("sched-{id}");
                     }
                 }
-                confirm::baseline(app, ask.car, &mut row);
-                let row = st.send(app, ask.car, w.verb, &w.args, row, cc)?.ok_or_else(offline)?;
+                let counts = pressed.counts.clone();
+                let row = st.press(app, car, row, pressed)?.ok_or_else(offline)?;
                 let now = app.now();
                 st.buckets.take(&counts, now);
                 st.answers.put(idem, Answer { exact: Some(exact), plain, body: answer(&row) }, now, now);
                 Ok(row)
-            })?;
-            Ok((ask, row))
+            })
         })
         .await?;
 
-    let (car, said) = (ask.car, named(&row));
+    let said = named(&row);
     let name = app.car_name_now(car).await;
     let (at, code) = (target("car", Some(car), ""), "car-command-sent");
-    let wrote = match &ask.by {
-        By::Person(v) => v.audit(app, code, Some(&at), &format!("Sent {said} to {name}.")).await,
-        By::Schedule { name: of, .. } => {
-            let details = audit_details(Some(&at), &format!("The schedule \"{of}\" sent {said} to {name}."));
+    let waits = if row.waiting { " It waits for the command before it." } else { "" };
+    let wrote = match &by {
+        Ok(v) => v.audit(app, code, Some(&at), &format!("Sent {said} to {name}.{waits}")).await,
+        Err(of) => {
+            let details = audit_details(Some(&at), &format!("The schedule \"{of}\" sent {said} to {name}.{waits}"));
             app.blocking_writes(move |app| Ok(app.accounts.audit().record(None, None, code, &details)?)).await
         }
     };

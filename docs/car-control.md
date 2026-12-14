@@ -337,9 +337,9 @@ Documented on the Controls tab footer and the pairing page: "To cut off the Pi c
 - **Sessions:** carlink logins have `sessions_per_login = 1`.
   - Their sessions are keyed by the **login**, not by the MQTT client id. The Pi's client id (`smpi-<car>`) is the same in the old and the new pairing of a car, and another login using that id never cuts the Pi off.
   - A second CONNECT with the same login takes over, as today, but makes Note `taken_over`. The control service turns that into audit `car-link-takeover` and an admin notice ("The Pi's link for *car* was replaced by a new connection from <ip>").
-  - It also sets `takeover_seen_ms` for the Controls banner (shown for 24 h).
+  - The Controls banner shows it for 24 h, or until an admin puts it away (`acknowledge` with `what:"takeover"`); one that was put away still counts for the next rule.
   - 3 takeovers in 10 min also turn the car's control off (`auto_off:"takeover"`). Turning it back on needs reconfirm.
-  - **The Pi reconnecting is not a takeover.** In a moving car the uplink changes (hotspot to LTE, tunnels), and the Pi often reconnects before the broker has noticed the old TCP connection is dead. So a replaced connection is first held as `replaced_pending` for 10 s. If the new connection's first **verified** status (D.7) arrives within 10 s with `prev_conn` equal to the `conn` of the **latest status SM verified for the car** (not the replaced TCP connection's `conn`, which may never have sent a status), it is a reconnect: audit `car-link-reconnect` (at most 1 per 10 min per car), no notice, no banner, and it does not count toward `auto_off`. Otherwise (no verified status in 10 s, a bad signature, or a different `prev_conn`) it is a takeover as above. `prev_conn` is signed, so a stolen broker login cannot fake it.
+  - **The Pi reconnecting is not a takeover.** In a moving car the uplink changes (hotspot to LTE, tunnels), and the Pi often reconnects before the broker has noticed the old TCP connection is dead. So a replaced connection is first held as `replaced_pending` for 10 s. If the new connection's first **verified** status (D.7) arrives within 10 s with `prev_conn` equal to the `conn` of a connection **whose status SM verified for this pairing** (the latest, or one of the 8 before it, kept over a restart: the Pi names the last connection whose status was acknowledged, and an acknowledgement can be lost), it is a reconnect. Several connections replaced within those 10 s are all held; a later one that proves itself settles the ones whose own `conn` it or SM knows, so the Pi changing networks twice is no takeover. For a reconnect: audit `car-link-reconnect` (at most 1 per 10 min per car), no notice, no banner, and it does not count toward `auto_off`. Otherwise (no verified status in 10 s, a bad signature, or a different `prev_conn`) it is a takeover as above. `prev_conn` is signed, so a stolen broker login cannot fake it.
   - While `replaced_pending`, SM answers `409 pi_offline` and publishes nothing.
   - The control service hears of the takeover before it hears the new connection is there.
 - **Clean session** is already forced. Messages are never queued for a disconnected client.
@@ -948,11 +948,12 @@ All routes are under `/api/v1`. All are TLS only, go through the policy guard, a
 
 | Method & route | Access | Body / answer |
 |---|---|---|
-| `POST /cars/{car}/commands` | new `CONTROL_WRITES` (Signed; the handler applies F.3) | Body: `{verb, args, confirm?:{password?, code?}, car_code?}` (the step fields, T2 only, F.3). Headers: `Content-Type: application/json` (else 415 `json_only`), `X-Sentry-Mate: 1`, `Idempotency-Key`. Answer: **202** `{id, status:"queued", verb, tier, exec_deadline_ms, replayed}` |
-| `GET /cars/{car}/commands?limit=1..100&before=<id>` | Signed + control role ≥ viewer | History. Admins see every command. Drivers and viewers see only their own (F.1); a viewer's list is empty. |
+| `POST /cars/{car}/commands` | new `CONTROL_WRITES` (Signed; the handler applies F.3) | Body: `{verb, args, confirm?:{password?, code?}, car_code?}` (the step fields, T2 only, F.3). Headers: `Content-Type: application/json` (else 415 `json_only`), `X-Sentry-Mate: 1`, `Idempotency-Key`. Answer: **202** `{id, status:"queued", verb, tier, waiting, exec_deadline_ms, answer_by_ms, replayed}` |
+| `GET /cars/{car}/commands?limit=1..100&before=<id>` | Signed + control role ≥ viewer | History. Admins see every command. Drivers and viewers see only their own (F.1); a viewer's list is empty. `{items, more, next}`: one request reads at most a fixed number of the hourly records, so a page may be short; `next` is the `before` to go on with. |
 | `GET /cars/{car}/commands/{id}?wait=0..10` | same; a driver or viewer gets `404` for another person's command | One command. `wait` holds the call for at most 10 s until the status changes. |
-| `GET /cars/{car}/control` | same | `{role, verbs:[{verb,tier,group}], steps:{password, code, car_code, set_by_admin:[…]}, reachability{…ages}, car_state{…source, age}, pi:{version, allow, clock_synced, car_code_required}, pending:[ids], banners:[…]}`. `verbs` is `[]` for a viewer. `pending` lists only the account's own commands (all for admins). Connection addresses (takeover IPs) appear only for admins. |
-| `GET /cars/{car}/control/last-known` | same | `{state:{<key>:{value, source:"smo", at_ms}}, fitted:{homelink, rear_seat_heat}}`: what the car's newest stored logs last said, for what `car_state` lacks. Kept in memory until there is a newer log; empty for a car that is not paired. |
+| `GET /cars/{car}/control` | same | `{role, verbs:[{verb,tier,group}], limits:{car_left, car_next_ms, risky_left, risky_next_ms, opening_left, opening_next_ms, steps_locked_until_ms}, driver_right, steps:{password, code, car_code, car_code_slot, set_by_admin:[…]}, reachability{…ages}, car_state{…source, age}, pi:{version, allow, clock_synced, car_code_required}, pending:[ids], banners:[…]}`. `verbs` is `[]` for a viewer. `pending` lists only the account's own commands (all for admins). Connection addresses (takeover IPs) appear only for admins. |
+| `GET /cars/{car}/control/last-known` | same | `{state:{<key>:{value, source, at_ms}}, amps_max, fitted:{homelink, rear_seat_heat}}`: what is recorded of the car, for what `car_state` lacks: the newest of what its newest stored logs said and of its last stored values from every input; `amps` and `amps_max` also from its last AC charge. What the logs said is kept in memory until there is a newer log or AC charge, or another DBC; empty for a car that is not paired. |
+| `POST /cars/{car}/control/acknowledge` | Admin | `{what:"bad_signature"\|"pi_log"\|"takeover"\|"relock"}`: that one warning was looked at (H.2). With no `what`: the bad signature if there is one, else the log's. |
 | `GET /cars/{car}/control/pi-log?limit=&before_n=` | same | Admins: every Pi log entry plus mismatch flags. Drivers: only the `cmd`/`sched` entries whose `id` is one of their own commands. Viewers: empty. |
 | `GET/PUT /account/car-control` | Signed, own account only. PUT: the password to turn a step on; the full reconfirm to turn one off (G.4). | The account's own steps (F.2 `steps`), plus the admin minimums that apply per car (read-only). |
 | `GET /cars/{car}/schedules` | Signed + `may_view_sched` (F.3), else `404 no_such_car` | The mirror (S.4): `{level:"view"\|"edit", shared, ver, tz, recv_ms, pi_ms, car_read:{state, ok_ms, as_of_ms}, items:[…], pi_invalid, warmup:{settings, status, status_age_ms}, pending:[{id, verb, item, status, ver}], verbs:[{verb,tier}], recent:[…], pi:{online, ble, control_on}}`. `verbs` lists the S verbs `may()` allows: at `view` level only `warmup-test-start`/`-stop`, and only when `comfort` allows them (S.6); otherwise empty. `as_of_ms` is SM-clock time (S.4). `pi_invalid` is the mirror's count (S.2), absent when there is none; a message that changes only it replaces the stored one and refreshes the open tab like any accepted `sched`. `recent` = the last 20 versions from `car_sched_versions`. |
@@ -973,7 +974,7 @@ Policy changes:
 - **Token auth:** the command, control and schedules routes refuse any request carrying an `Authorization` header or a `token=` query parameter, with `401 session_only`. The same goes for every car-control route: settings, grants, steps, pairing and the kill switches. This is checked in the guard before the session is read. The routes are kept out of `token_route`.
 - **Framing:** `headers()` already sends `X-Frame-Options: DENY` and a CSP that allows nothing on API answers. The UI document's CSP must include `frame-ancestors 'none'`; a test asserts it (K).
 - **Events:** the SSE stream gains:
-  - `command` `{car, id, verb, status, code, msg, at_ms, confirm:{state, source, at_ms}}`, sent to admins who see the car and to the account that sent the command; never to other drivers or viewers (F.1).
+  - `command` `{car, id, verb, status, code, msg, at_ms, waiting, sent_ms, exec_deadline_ms, answer_by_ms, cancel_why, cancel_told, relock_failed, confirm:{state, source, at_ms}}`, sent to admins who see the car and to the account that sent the command; never to other drivers or viewers (F.1).
   - `carlink` `{car, online, ble, session, clock_synced, control_on, car_code_required, status_age_ms, takeover_ms, bad_signature_ms}`, on change and at most every 5 s, to admins and every account with a control role on the car. No addresses.
   - `sched` `{car, ver, shared, car_read:{state, as_of_ms}, warmup_status, pending_changed:[ids]}`, on each new verified `sched`, on a warm-up status change (at most every 5 s) and when a pending S command changes state; only to accounts that pass `may_view_sched`. The browser re-reads `GET …/schedules` on a new `ver`.
   - Accounts with no control role on a car receive none of these events for it.
@@ -985,7 +986,7 @@ Policy changes:
 2. Idempotency-Key format. If the key was seen: return the stored 202 (or 409 `idempotency_mismatch`).
 3. Verb in the registry and not a system verb, not an internal row, and on the right route (S verbs only on `…/schedules/commands`, everything else only on `…/commands`) (400 `unknown_verb`), args valid (400 `bad_args` with the field name). For S verbs that carry `base_version`, it must be ≤ the mirror's `ver` (400 `bad_args`, field `base_version`); when SM has no mirror this comparison is skipped and step 7 answers. `confirm` and `car_code` are accepted only for tier 2 and refused (400 `bad_args`) otherwise; the body can never name a slot.
 4. On `…/schedules/commands` only: `may_view_sched` (else `404 no_such_car`, F.3). Then, on both routes, `may()` (403 `not_allowed`, with a reason: `control_off` | `car_off` | `unpaired` | `group_not_granted` | `admin_only` | `t2_not_granted` | `expired_grant`).
-5. Rate limits (429 `rate_limited`, `retry_after_s`).
+5. Rate limits (429 `rate_limited`, `retry_after_s`), and the early gates of step 7 once, so that a command that can't go never uses up a 2FA code. Step 7 looks at them again before it sends.
 6. **Steps, T2 only** (T0 and T1 skip this step; they never need more than being signed in with the permission). Compute `steps()` (F.3) with the latest verified status's `car_code_required`. Then, in this order:
    - the T2 lock (G.4): `403 t2_locked`;
    - `code` on and the account has no 2FA: `403 two_step_needed`; `car_code` on and no slot: `403 no_car_code_slot`;
@@ -996,21 +997,26 @@ Policy changes:
    - `bad_signature`: something came over the car's link that the pinned key did not sign, and no admin has acknowledged it yet (H.2). It is checked first, because it waits for a person and the others end by themselves. It refuses every new command and schedule edit, from any account or schedule. It never stops what is not a new command: a `cancel`, the Pi's automatic relock, turning control off, unpairing, and the acknowledgement itself.
    - `pi_offline`: no verified status for 75 s, or no subscribed carlink client.
    - `pi_control_off`: the Pi status says `control_on:false`.
-   - `ble_down`: status `ble` is not `connected`; `wake` and the Pi-only cases (E.1) are allowed through.
+   - `ble_down`: status `ble` is not `connected`; the Pi-only cases (E.1) are allowed through, and `wake` while it is `connecting` (the Pi refuses it with any other word too). Each word has its own sentence.
    - `clock_skew`, `server_clock`.
    - `not_in_park`: E.2 SM rule (not for Pi-only cases).
    - S verbs only: `sched_sharing_off` when SM holds no mirror for the car (never received, or cleared per S.4 and not rebuilt yet) or the mirror says `shared:false` (S.2); `changed_on_pi` when the mirror already shows the target item changed or gone after `base_version` (S.3 rule), body `{current_ver}`. (A `base_version` above the mirror's `ver` is already 400 `bad_args` at step 3.) The Pi still makes the authoritative check (S.3).
-   - `busy`: a command of the same group is in flight for this car, or any T2 command is. Also every command for the car while a `rotate-key` is in flight for it (B.3: until its final, a verified status with the new `sm_kid`, or the deadline + 10 s). Pi-only edits are never `busy` on SM and never count as in flight for this check; the Pi queues them (E.2).
+   - `busy`: 5 commands of the car wait already (10 with those that go to the front). Also every command for the car while a `rotate-key` is in flight for it (B.3: until its final, a verified status with the new `sm_kid`, or the deadline + 10 s). Pi-only edits are never `busy` on SM and never count as in flight for this check; the Pi queues them (E.2).
    - `pending_unknown`: the same verb is in the `unknown` state within the last 2 min (H.2).
-8. Sign, `seq`, store, publish (D.3). Answer 202.
+8. Sign, `seq`, store, publish (D.3). Answer 202. **While another command of the car is in flight** it is stored as `queued` with `waiting:true` instead, with no `seq` and no signature yet, and the answer is the same 202.
+   - The next one goes out when the one before has its final or its `exec_deadline_ms` passed. They keep their order; `lock`, `trunk-stop`, `tonneau` stop and `warmup-test-stop` go to the front, and SM's own `cancel` goes at once.
+   - Its turn repeats steps 4 and 7: a right that was taken away, or a Pi that went offline, ends it (`cancelled`, or `failed` with that code), and nothing was sent.
+   - One whose turn did not come within 15 s of its press ends `failed`/`waited_too_long` (SM's own code, never on the wire), as does one that waits when SM starts again. Nothing is ever sent by itself later than that.
+   - A `lock` cancels what waits and would open the car.
 
 ### G.3 Rate limits
 
-They are token buckets in memory, keyed as shown. They are checked at G.2 step 5, and a token is taken only by a POST answered 202 (a refusal at steps 6 to 7 takes none).
+They are token buckets in memory, keyed as shown. They are checked at G.2 step 5, and a token is taken only by a POST answered 202 (a refusal at steps 6 to 7 takes none). `GET …/control` gives what is left in `limits`.
 
 | Key | Limit |
 |---|---|
-| per car, all verbs | 6 / min |
+| per car, all verbs but the next row's | 8 / min, counted with SM's own commands, so the Pi's 10 / min (I.4) are never reached |
+| per car, `lock`, `trunk-stop`, `tonneau` stop, `warmup-test-stop` | 20 / min; in no other row |
 | per car, `wake` | 1 / min |
 | per car, `honk` + `flash` | 2 / min |
 | per car, T2 | 3 / 10 min |
@@ -1041,7 +1047,7 @@ The Pi has its own caps (I.4).
 
 - **Off** (global, per car, a grant removed or reduced, or an account losing sight of the car per F.3):
   - An admin's off asks for the password only (G.4) and takes effect at once. Automatic offs (losing sight of the car, an expired grant, `auto_off`) need nothing.
-  - Every in-flight command of the scope is marked `cancelled` on SM. A late `done` from the Pi is still stored and shown ("Ran after cancel").
+  - Every in-flight command of the scope, the ones that wait too, is marked `cancelled` on SM, with `cancel_why` (`control_off`, `permission`, `pairing`) and `cancel_told` (whether the Pi has been told; null when it never had it). A late `done` from the Pi is still stored and shown ("Ran after cancel").
   - SM publishes a signed `cancel {all:true}` (or `{ids}`) when the Pi is online. Turning the global switch off cancels every car. A cancel never ends or prevents the Pi's relock watches (I.6): the kill switch never leaves a remotely unlocked car unlocked. As built: SM keeps the cancel until the Pi answered `done` to one, also over a restart: it goes out again when the Pi connects and after 30 s, then less often up to every 5 min, for 45 min at most. A command sent after it is never ended by it. Unpairing sends it before the login goes.
   - Audit `car-control-changed` for a car, `car-control-switched` for every car.
 - **On:** needs reconfirm (G.4).
@@ -1058,6 +1064,8 @@ The Pi has its own caps (I.4).
 - Size check, then outer parse, then `t` matches the topic it arrived on (`res` on `…/res`, `status` on `…/status`, `log` on `…/log`, `sched` on `…/sched`, `will` on `…/will`; else dropped), then `kid == pinned pi_kid`, then signature, then inner parse, then `car` matches the topic's slug and the pairing, and `vin_h` matches where the payload has it (status, sched), and `pi_kid` (status, sched) equals the pinned `pi_kid`, and `sm_kid` (status) is a kid SM holds, then schema.
 - Then sanitise `msg`, apply the state-key whitelist, then store and emit.
 - `sched`: after the checks above, the S.2 schema (every item validated with the S.3 field rules; an invalid item drops the **whole** message, never part of it), item `name` sanitised like `msg` (≤ 40 chars), then the S.4 `n`/`ver` rules.
+- A `relock` log entry that `failed` or was `dropped` in the last 24 h gives audit `car-link-relock-failed`, the notice `car_link_relock_failed` and the banner `relock_failed`, until a newer reading says the car is locked or an admin puts it away. One that was read before says nothing again.
+- A record that can't be written (a full disk) is written down later: the status still counts, and a final is kept in memory until it is stored.
 - A failed signature from the right login gives audit `car-link-bad-signature` (at most 1 per 10 min per car) and a red Controls banner. The message is never processed, and new commands are refused until an admin acknowledges it (G.2 step 7 `bad_signature`, H.2).
 
 ---
@@ -1119,7 +1127,7 @@ The Pi has its own caps (I.4).
 | Reported by Pi | green-grey "Reported by Pi (Bluetooth): locked" | the `after` state matches and there is no CAN confirmation |
 | Unconfirmed | amber "Car accepted; no Live CAN frame shows it yet" | `done` and no CAN confirmation within 20 s (verbs with a CAN signal only) |
 | Failed | red message plus a reason (the list below) | final `refused/failed/expired` |
-| Unknown | amber "No answer by the deadline. It may still have happened. Check the car's state." Repeating the same verb is blocked until a late result or a fresh status arrives, or for 2 min. | deadline + 10 s, no final |
+| Unknown | amber "No answer by the deadline. It may still have happened. Check the car's state." Repeating the same verb is blocked until a late result or a fresh status arrives, or for 2 min. | deadline + 45 s, no final (a Pi that opens its link at the last moment may take 30 s for it and then reads the car); + 60 s while its status says it is busy with the command; + 10 s for the Pi-only cases. `answer_by_ms` gives the time. |
 | Cancelled | grey "Cancelled (control turned off)" | G.5 |
 | May have happened | amber "The Pi restarted during the command; it may have happened. Check the car's state." | final `failed`/`internal` with the D.3 restart-answer `msg` |
 
@@ -1932,3 +1940,18 @@ Prose only: the answers to the Pi team's questions Q115 to Q121 (`docs/car-contr
    - Going back to a Pi build from before Q116 with an unsynced hold saved is not covered: such a build may read it as another window or as none (Q121).
 6. **A bad signature refuses new commands on the server too (G.2 step 7, G.6, H.2):** 409 `bad_signature` until an admin acknowledges it; before, only the buttons were off. The `carlink` event says `bad_signature_ms`. *Pi: not concerned: cancels, its relock and everything it sends work as before.*
 7. **The Pi's own switches (F.4)** are on Settings > Car control beside Sentry Mate's, from its signed status. *Pi: no change: the status already says them.*
+
+## Changes in v1.3.3 (2026-12-14)
+
+Prose only: how the server behaves now. The contract string, the vectors and everything the Pi sends or checks are as in v1.3. *Pi: no change for any of these.*
+
+1. **One command at a time (G.2 step 8):** SM keeps further commands waiting instead of answering `busy`, and sends the next when the one before ended. At most 5 wait, none is sent later than 15 s after its press, and a lock or a stop goes first.
+2. **Limits (G.3):** 8 a minute per car with SM's own commands counted, a lock and the stops outside of them, and `limits` in `GET …/control`.
+3. **Unknown (H.2):** 45 s after the deadline instead of 10 s, since the Pi may still answer then.
+4. **Relock that failed (G.6):** audit, notice and banner until the car is seen locked or an admin puts it away.
+5. **`acknowledge` (G.1)** takes `what`, and puts away one warning alone; the takeover banner can be put away.
+6. **Takeovers (C.2):** `prev_conn` may name any of the last connections SM verified, and each of several quick replacements is settled for itself.
+7. **`wake` without Bluetooth (G.2 step 7)** is refused like the rest unless the link is `connecting`: the Pi always refused it.
+8. **Steps (G.2 step 5):** the early gates are looked at before a 2FA code is used up.
+9. **The Pi's log:** a hole in it, or one wrong number, is stepped over instead of read through, and only whole pages offer more.
+10. **What was last known (G.1):** also from the car's last stored values and its last AC charge, not only its newest logs.

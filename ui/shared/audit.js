@@ -8,7 +8,8 @@
 //   actionGroup(code)       the group id; 'other' when unknown
 //   groupLabel(id)          the group's label; 'Other' when unknown
 //   auditItem(row, ctx)     -> { text, route: [name, params] | null, hash: string | null, faint } | null (no target)
-//       ctx = { carName(id), accountName(id), trip(id) -> { name, car, from_ms, to_ms }, packName(id) } (all optional)
+//       ctx = { carName(id), accountName(id), trip(id) -> { name, car, from_ms, to_ms }, packName(id), hasPage(page, car) }
+//       (all optional). hasPage: whether the reader has 'controls' or 'schedules' of that car; without it neither is linked
 
 export const AUDIT_GROUPS = [
   { id: 'sign-ins', label: 'Sign-ins' },
@@ -92,6 +93,7 @@ const BY_GROUP = {
     'car-link-pi-log-gap': 'A Sentry USB’s log has a gap',
     'car-link-reconnect': 'A Sentry USB connected again',
     'car-link-refused': 'Closed a car-control connection',
+    'car-link-relock-failed': 'A car may be unlocked: its Sentry USB could not lock it again',
     'car-link-removed': 'Unpaired a car’s Sentry USB',
     'car-link-takeover': 'A Sentry USB’s link was replaced',
     'car-sched-edit-conflict': 'Schedule not changed: it had changed meanwhile',
@@ -256,6 +258,15 @@ const SETTINGS_ITEMS = {
   'teslafi-invoices': ['TeslaFi invoice costs', 'settings-integrations', '#teslafi'],
 };
 
+/** Where an entry about car control leads: what was sent to Controls, a schedule to Schedules (where the reader has that
+ * page), the rest to the car on Settings: Car control. null: an entry about something else. */
+function controlRoute(action, car, hasPage) {
+  const kind = /^car-(command|sched|control|link)-/.exec(String(action || ''))?.[1];
+  if (!kind) return null;
+  const page = { command: 'controls', sched: 'schedules' }[kind];
+  return page && hasPage(page, car) ? [page, { car }] : ['settings-car-control', { query: { car } }];
+}
+
 export function auditItem(row, ctx = {}) {
   const t = String(row?.target ?? '');
   if (!t) return null;
@@ -274,7 +285,7 @@ export function auditItem(row, ctx = {}) {
     case 'car': {
       const id = parts[0] || row?.car;
       const n = carName(id);
-      return n ? item(n, ['settings-cars', { car: id }]) : item('A car no longer here', null, null, true);
+      return n ? item(n, controlRoute(row?.action, id, (p, c) => { try { return ctx.hasPage?.(p, c) === true; } catch { return false; } }) || ['settings-cars', { car: id }]) : item('A car no longer here', null, null, true);
     }
     case 'drive':
     case 'charge':

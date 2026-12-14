@@ -52,6 +52,22 @@ export function shiftMin(min, offsetMin) {
   return { min: ((t % 1440) + 1440) % 1440, day: Math.floor(t / 1440) };
 }
 
+const dayWord = (d) => (!d ? '' : d === 1 ? ' the next day' : d === -1 ? ' the day before' : ` ${Math.abs(d)} days ${d > 0 ? 'later' : 'earlier'}`);
+/** A time of the Sentry USB for a reader in another zone: '1:00 AM Eastern Time, the next day'. */
+export function ownTime(min, offsetMin, clock, zone) {
+  const t = shiftMin(min, offsetMin);
+  return `${clock(t.min)} ${zone}${t.day ? `,${dayWord(t.day)}` : ''}`;
+}
+/** The same for a window: '2:00 AM to 5:00 AM the next day' (the day is told against the one the window starts on). */
+export function ownHours(start, end, offsetMin, clock) {
+  const a = shiftMin(start, offsetMin), b = shiftMin(end + (nextDay(start, end) ? 1440 : 0), offsetMin);
+  return `${clock(a.min)}${a.day === b.day ? '' : dayWord(a.day)} to ${clock(b.min)}${dayWord(b.day)}`;
+}
+/** Whether a window ends on the day after the one it starts on. */
+export const nextDay = (start, end) => start != null && end != null && end < start;
+/** '11:00 PM to 2:00 AM the next day'. */
+export const hoursText = (start, end, clock) => `${clock(start)} to ${clock(end)}${nextDay(start, end) ? ' the next day' : ''}`;
+
 /* ------------------------------------------------------------------ the kinds of schedule */
 
 export const KINDS = Object.freeze({
@@ -68,17 +84,20 @@ export const isCar = (type) => !!KINDS[type]?.car;
 const FIXED = { legacy_charge: 'Scheduled charging', legacy_departure: 'Scheduled departure', warmup: 'Battery warm-up' };
 export const titleOf = (it) => FIXED[it.type] || it.name || 'Unnamed';
 
-/** When a schedule runs, in words. clock(minutes) writes a time as the reader reads times. */
-export function whenText(it, clock) {
+/**
+ * When a schedule runs, in words. clock(minutes) writes a time as the reader reads times; own(minutes) adds what a time
+ * of the Sentry USB is for a reader in another zone (' (8:00 AM Eastern Time)'), or nothing.
+ */
+export function whenText(it, clock, own = () => '') {
   switch (it.type) {
     case 'charge':
       if (it.start == null) return `Charging ends at ${clock(it.end)}`;
-      return it.end == null ? `Charging starts at ${clock(it.start)}` : `Charges from ${clock(it.start)} to ${clock(it.end)}`;
+      return it.end == null ? `Charging starts at ${clock(it.start)}` : `Charges from ${hoursText(it.start, it.end, clock)}`;
     case 'precond': return `Ready at ${clock(it.precondition_time)}`;
     case 'legacy_charge': return `Charging starts at ${clock(it.minutes)}`;
     case 'legacy_departure': return `Ready to leave at ${clock(it.minutes)}`;
     case 'battery_heat':
-      return `Starts ${clock(it.start)} · ${it.max_minutes == null ? 'until the car finishes (at most 2 h)' : `heats up to ${it.max_minutes} min`}`;
+      return `Starts ${clock(it.start)}${own(it.start)} · ${it.max_minutes == null ? 'until the car finishes (at most 2 h)' : `heats up to ${it.max_minutes} min`}`;
     default: return '';
   }
 }
@@ -87,7 +106,7 @@ export const MODES = Object.freeze([['off', 'Off'], ['all', 'Every day'], ['week
 const MODE = Object.fromEntries(MODES);
 
 /** The smaller facts of a schedule: the days, then what else it says. */
-export function factsOf(it, clock, unit) {
+export function factsOf(it, clock, unit, own = () => '') {
   if (it.type === 'legacy_charge') return [];
   if (it.type === 'legacy_departure') {
     return [`Warm or cool the car first: ${MODE[it.precond].toLowerCase()}`,
@@ -98,7 +117,7 @@ export function factsOf(it, clock, unit) {
     : daysText(it.days)];
   if (it.type === 'battery_heat') {
     const at = (k) => WEEK.indexOf(DAYS.indexOf(k));
-    for (const [d, m] of Object.entries(it.times || {}).sort((a, b) => at(a[0]) - at(b[0]))) out.push(`${LONG[DAYS.indexOf(d)]} at ${clock(m)}`);
+    for (const [d, m] of Object.entries(it.times || {}).sort((a, b) => at(a[0]) - at(b[0]))) out.push(`${LONG[DAYS.indexOf(d)]} at ${clock(m)}${own(m)}`);
     if (it.start_below_dc != null) out.push(`Only below ${tempText(it.start_below_dc, unit)}`);
     if (it.target_dc != null) out.push(`Heats to ${tempText(it.target_dc, unit)}`);
   }
@@ -124,6 +143,31 @@ export function placeAt(places, lat, lon) {
     if (d <= Math.max(p.radius_m || 0, 150) && d < at) { best = p; at = d; }
   }
   return best;
+}
+
+/**
+ * The saved places for the list of a schedule's place: home and work first, then the nearest to the car (here: where it
+ * is, or null), else by name. [{ place, label }]: two with the same name are told apart by their town, else by how far
+ * away they are (far(metres) writes a distance), else by their position.
+ */
+export function placeList(places, here = null, far = (m) => `${Math.round(m)} m`) {
+  const rank = (p) => (p.kind === 'home' ? 0 : p.kind === 'work' ? 1 : 2), away = (p) => (here ? metres(here.lat, here.lon, p.lat, p.lon) : 0);
+  const town = (p) => p.address?.locality || p.address?.short || null;
+  const list = [...(places || [])].sort((a, b) => rank(a) - rank(b) || away(a) - away(b) || String(a.name).localeCompare(String(b.name)));
+  return list.map((p) => {
+    const same = list.filter((x) => x.name === p.name);
+    if (same.length < 2) return { place: p, label: p.name };
+    const told = town(p) && same.every((x) => x === p || town(x) !== town(p)) ? town(p) : here ? `${far(away(p))} away` : `${p.lat.toFixed(4)}, ${p.lon.toFixed(4)}`;
+    return { place: p, label: `${p.name} (${told})` };
+  });
+}
+
+/** A typed latitude (max 90) or longitude (max 180) in micro-degrees: '37.5', '37.5°', '37.5° S'; null when it is none. */
+export function degrees(text, max) {
+  const m = /^(-?\d+(?:\.\d+)?)\s*°?\s*([NSEW]?)$/i.exec(String(text ?? '').trim().replace(',', '.').replace('−', '-'));
+  if (!m || (m[2] && !(max === 90 ? /[NS]/i : /[EW]/i).test(m[2]))) return null;
+  const n = Number(m[1]) * (/[SW]/i.test(m[2]) ? -1 : 1);
+  return Math.abs(n) <= max ? Math.round(n * 1e6) + 0 : null;
 }
 
 /* ------------------------------------------------------------------ a form's values -> a command's arguments (S.3) */
@@ -216,27 +260,45 @@ const YES = (v) => (v ? 'Yes' : 'No');
 export const HOW = Object.freeze([['manual', 'Manual battery preconditioning'], ['climate', 'Climate'], ['max', 'Max preconditioning (Defrost)']]);
 const HOW_TEXT = Object.fromEntries(HOW);
 
-/** [[label, now, yours]] for every field that differs between a schedule as it is now and a person's change. */
-export function differences(type, now, mine, { clock, unit, place }) {
+/** The fields that differ between two states of a schedule (a position is one thing, named 'lat'). */
+export const changedFields = (type, a, b) => FIELDS[type].filter((k) => k !== 'lon'
+  && !sameFields(type, { ...b, ...(k === 'lat' ? { lat: a.lat, lon: a.lon } : { [k]: a[k] }) }, b));
+
+/**
+ * A person's change once more, on the schedule as it is now: only what they changed (from: the schedule as it was when
+ * they opened it, mine: what they made of it); everything else stays as it is now. Without `from` nobody knows which
+ * fields those were, so it is all of theirs.
+ */
+export function merge(type, from, mine, now) {
+  if (!from) return draftOf(type, mine);
+  const out = draftOf(type, now);
+  // (what they opened in the form a command has, or a name written another way would pass for a change)
+  for (const k of changedFields(type, argsOf(type, draftOf(type, from)).args, mine)) { out[k] = mine[k] ?? null; if (k === 'lat') out.lon = mine.lon ?? null; }
+  return out;
+}
+
+/** field -> [its label, its value in words]. */
+function wordsOf(type, { clock, unit }) {
   const time = (v) => (v == null ? 'Not set' : clock(v));
   const temp = (v) => (v == null ? 'Not set' : tempText(v, unit));
   const times = (v) => (v && Object.keys(v).length ? Object.entries(v).map(([d, m]) => `${SHORT[DAYS.indexOf(d)]} ${clock(m)}`).join(', ') : 'None');
   const wu = type === 'warmup';
-  const rows = {
-    name: ['Name', (v) => v || 'Unnamed'], enabled: ['Turned on', YES], on: ['Warm the battery', YES],
+  return {
+    name: ['Name', (v) => v || 'Unnamed'], enabled: ['Turned on', YES], on: ['Automatic warm-up', (v) => (v ? 'On' : 'Off')],
     days: ['Days', (v) => (v ? daysText(v) : 'None')], one_time: ['Run once', YES],
-    start: [wu ? 'Window starts' : 'Start', time], end: [wu ? 'Window ends' : 'End', time],
+    start: [wu ? 'From' : 'Start', time], end: [wu ? 'Until' : 'End', time],
     precondition_time: ['Ready at', time], minutes: [type === 'legacy_charge' ? 'Start' : 'Leave at', time],
     precond: ['Warm or cool first', (v) => MODE[v]], off_peak: ['Cheaper hours', (v) => MODE[v]], off_peak_end: ['Cheaper hours end', time],
     max_minutes: ['Heat for at most', (v) => (v == null ? 'Until the car finishes' : `${v} min`)], times: ['Other times', times],
     target_dc: [wu ? 'Target' : 'Heat to', temp], start_below_dc: ['Only start below', temp], low_dc: ['Low', temp], high_dc: ['High', temp],
     mode: ['How it works', (v) => (v === 'once' ? 'Warm once' : 'Keep in range')], how: ['How to heat', (v) => HOW_TEXT[v]],
   };
-  const out = [];
-  for (const k of FIELDS[type]) {
-    if (k === 'lon') continue;
-    const only = k === 'lat' ? { lat: now.lat, lon: now.lon } : { [k]: now[k] };
-    if (sameFields(type, { ...mine, ...only }, mine)) continue;
+}
+
+/** [[label, now, yours]] for every field that differs between a schedule as it is now and a person's change. */
+export function differences(type, now, mine, { clock, unit, place }) {
+  const rows = wordsOf(type, { clock, unit }), out = [];
+  for (const k of changedFields(type, now, mine)) {
     if (k === 'lat') out.push(['Where', place(now.lat, now.lon), place(mine.lat, mine.lon)]);
     else out.push([rows[k][0], rows[k][1](now[k] ?? null), rows[k][1](mine[k] ?? null)]);
   }
@@ -262,12 +324,37 @@ export function readControl(c) {
 }
 const FRESH_MS = 75_000;
 
+const NOT_VERIFIED = 'It is paired, but it has not answered yet. Check that it has power and internet. Changes can be made as soon as it answers.';
 const CONTROL_OFF = {
   unpaired: 'This car isn\'t paired with its Sentry USB.', needs_repair: 'The Sentry USB in this car must be paired again.',
   off: 'Car control is off on this server.', car_off: 'Car control is off for this car.',
   takeover: 'Car control turned itself off: another device used the Sentry USB\'s link.',
   bad_signature: 'A message came that the Sentry USB did not sign. An admin must check it on the Controls page first. Changes already on their way are finished as usual.',
 };
+
+/** The commands that change something, and what each one is called in a sentence. */
+const EDITS = Object.freeze({ 'sched-add': 'adding schedules', 'sched-edit': 'changing schedules', 'sched-delete': 'deleting schedules', 'warmup-set': 'the battery warm-up settings' });
+const LACK = {
+  verb_off: ['Turned off for this car in Settings › Car control', 'An admin turned this off for this car (Settings › Car control).'],
+  not_supported: ['This Sentry USB can\'t do this yet (update it)', 'This Sentry USB can\'t do this yet. Update it.'],
+  other: ['Turned off for this car in Settings › Car control, or the Sentry USB needs an update', 'An admin turned this off for this car (Settings › Car control), or the Sentry USB needs an update.'],
+};
+const lackOf = (reason) => (Object.hasOwn(LACK, reason ?? '') ? reason : 'other');
+/** Why an account that may change the schedules can't send this one command, as a sentence, or null. (d.why_not: the server's reasons) */
+export const lackText = (d, verb) => (d.level !== 'edit' || (d.verbs || []).some((v) => v.verb === verb) ? null : LACK[lackOf(d.why_not?.[verb])][1]);
+/** What can't be changed here although other things can: ['Turned off for this car ...: adding schedules.'] */
+export function lacking(d) {
+  const by = new Map();
+  for (const [verb, what] of Object.entries(EDITS)) if (lackText(d, verb)) { const k = lackOf(d.why_not?.[verb]); by.set(k, [...(by.get(k) || []), what]); }
+  return [...by].map(([k, list]) => `${LACK[k][0]}: ${list.join(', ')}.`);
+}
+/** Nothing at all can be changed, though control is on: the server's reason for it. */
+function noneText(d) {
+  const why = new Set(Object.keys(EDITS).map((v) => lackOf(d.why_not?.[v])));
+  if (why.size === 1 && why.has('not_supported')) return 'This Sentry USB can\'t change schedules yet. Update it.';
+  if (why.size === 1 && why.has('verb_off')) return 'An admin turned off changing schedules for this car. It can be turned on again in Settings › Car control.';
+  return 'Changing schedules is turned off for this car in Settings › Car control, or the Sentry USB needs an update.';
+}
 
 /**
  * What stands in the way. d: the schedules answer; c: readControl(). Gives { all, car }: why nothing can be changed, and
@@ -280,7 +367,13 @@ export function blocks(d, c = {}) {
   const hit = c.control && c.control !== 'on' ? (c.control in CONTROL_OFF ? c.control : 'car_off') : told('bad_signature') ? 'bad_signature' : null;
   let all = null, car = null;
   if (hit || (d.level === 'edit' && !verbs.some((v) => v.startsWith('sched-') || v === 'warmup-set'))) {
-    all = { code: hit || 'off', title: 'Schedules can\'t be changed right now', text: hit ? CONTROL_OFF[hit] : 'Car control is off for this car, or the car must be paired again. An admin can check Car control in Settings.' };
+    all = { code: hit || 'off', title: 'Schedules can\'t be changed right now', text: hit ? CONTROL_OFF[hit] : told('not_verified') ? NOT_VERIFIED : c.control === 'on' ? noneText(d) : 'Car control is off for this car, or the car must be paired again. An admin can check Car control in Settings.' };
+  } else if (told('broker_off')) {
+    all = { code: 'broker_off', title: 'The built-in broker is off', text: 'Sentry Mate reaches the Sentry USB through it. An admin can turn it on in Settings › Integrations.' };
+  } else if (told('no_login')) {
+    all = { code: 'no_login', title: 'The Sentry USB can\'t sign in', text: 'Its login here is gone. An admin must pair it again in Settings › Car control.' };
+  } else if (told('not_verified')) {
+    all = { code: 'not_verified', title: 'Waiting for the Sentry USB\'s first answer', text: NOT_VERIFIED };
   } else if (pi.online === false) {
     all = { code: 'offline', title: 'The Sentry USB is offline', text: 'It needs power from the car and an internet connection (a phone hotspot or LTE). This is the list as it was last sent. Changes can be made again when the Sentry USB is back.' };
   } else if (pi.control_on === false) {
@@ -316,8 +409,12 @@ export function heatState(s) {
   if (s.state === 'error') return { group: 'error', title: 'Problem', text: s.msg || 'The Sentry USB reports a problem with the warm-up.' };
   if (s.state === 'off') return { group: 'off', title: 'Off', text: 'The battery is not warmed by itself.' };
   if (s.state === 'not_configured') return { group: 'off', title: 'Not set up', text: 'The Sentry USB needs its Sentry Mate connection first. Set it up on the Sentry USB.' };
+  if (s.held) return { group: 'waiting', title: 'Stopped', text: 'Stopped by hand. It starts by itself again in the next set hours.' };
   return { group: 'waiting', title: 'Waiting', text: WAITING[s.state] || 'Waiting.' };
 }
+
+/** Whether the car is surely not plugged in: a status that is fresh (heard: its age) and says so. Unknown is not "no". */
+export const unplugged = (s, heard_ms) => s?.plugged_in === false && heard_ms <= FRESH_MS && (s.age_ms ?? 0) <= 5 * 60_000;
 
 /** What the place of the car is called in the list of places. here: { name, age_ms } (age_ms: how long ago it was there). */
 export const hereText = (here) => `${here.age_ms != null && here.age_ms > 10 * 60_000 ? `Where the car was ${ageText(here.age_ms)} ago` : 'Where the car is now'}${here.name ? ` (${here.name})` : ''}`;
@@ -327,12 +424,12 @@ export const hereText = (here) => `${here.age_ms != null && here.age_ms > 10 * 6
 const REASON = {
   // the Pi's answers (D.6)
   control_off: 'Control is off on the Sentry USB.', group_off: 'Schedules are not allowed on the Sentry USB.', rate_limited: 'Too many changes in a short time. Wait a little, then try again.',
-  busy: 'The Sentry USB is busy with another command. Try again in a moment.', not_in_park: 'The car is not in Park.',
+  busy: 'Other commands are waiting already. Try again in a moment.', not_in_park: 'The car is not in Park.',
   gear_unknown: 'The Sentry USB could not read whether the car is in Park.', car_refused: 'The car did not accept it.',
   clock_unsynced: 'The Sentry USB\'s clock is not set yet.', clock_skew: 'The clocks of the server and the Sentry USB differ too much.',
   ble_down: 'The Sentry USB has no Bluetooth link to the car.', no_session: NO_SESSION, wake_failed: 'The car did not wake up.',
   timeout: 'The car did not answer in time.', ble_error: 'The Bluetooth link to the car failed.', expired: 'The Sentry USB got it too late, so nothing was changed.',
-  cancelled: 'It was cancelled, because control was turned off.', internal: 'The Sentry USB had a problem.', bad_args: 'The Sentry USB did not accept these values.',
+  cancelled: 'It was cancelled.', waited_too_long: 'It waited too long behind another command, so it was not sent. Try again.', internal: 'The Sentry USB had a problem.', bad_args: 'The Sentry USB did not accept these values.',
   blocked_verb: 'The Sentry USB does not allow this.', unknown_verb: 'This Sentry USB can\'t do this yet. Update it.',
   // the server's own (G.2)
   bad_signature: 'A message came that the Sentry USB did not sign, and an admin must check it on the Controls page first. Your change is kept here: send it again after that.',
@@ -343,14 +440,26 @@ const REASON = {
 };
 const DENIED = {
   control_off: 'Car control is off on this server.', car_off: 'Car control is off for this car.', unpaired: 'This car isn\'t paired with its Sentry USB.',
+  verb_off: LACK.verb_off[1], not_supported: LACK.not_supported[1],
   group_not_granted: 'Your account may not change this.', admin_only: 'Only an admin may do this.', expired_grant: 'Your access to this car has ended.',
 };
+// the Sentry USB says control is off while its own switch is on, for one of these (its words -> ours)
+const KEY_WHY = [
+  [/different car/i, 'The Bluetooth key on the Sentry USB is for another car. Set up the key for this car there, then pair it again in Settings › Car control.'],
+  [/no BLE car key/i, 'The Sentry USB has no Bluetooth key for this car. Set one up on the Sentry USB.'],
+];
+const WHY_CANCELLED = { control_off: 'It was cancelled, because control was turned off.', permission: 'It was cancelled, because your account may not do this any more.', pairing: 'It was cancelled, because the pairing with the Sentry USB ended.' };
+const sentence = (s) => `${s}${/[.!?]$/.test(s) ? '' : '.'}`;
 /** Why a command did not go through, as a sentence. msg is the car's or the Pi's own words (shown as text only). */
-export function reasonText(code, { msg = null, reason = null } = {}) {
+export function reasonText(code, { msg = null, reason = null, cancel_why = null } = {}) {
   if (code === 'not_allowed') return DENIED[reason] || 'Your account may not change this.';
   if (code === 'changed_on_pi') return 'This changed on the Sentry USB or in the car since you opened it. Your change was not applied.';
   if (/may have happened/i.test(msg || '')) return code === 'internal' ? 'The Sentry USB restarted meanwhile, so it may have happened. Check the list.' : 'The car did not reply, so it may have happened. Check the list.';
-  if (code === 'precondition') return msg ? `${msg}${/[.!?]$/.test(msg) ? '' : '.'}` : 'The Sentry USB can\'t do this right now.';
+  if (code === 'precondition') return msg ? sentence(msg) : 'The Sentry USB can\'t do this right now.';
+  if (code === 'gear_unknown' && msg) return 'The Sentry USB could not read the car, so it did nothing. Try again.';
+  if (code === 'internal' && msg) return `The Sentry USB had a problem: ${sentence(msg)}`;
+  if (code === 'control_off' && msg) return KEY_WHY.find(([re]) => re.test(msg))?.[1] || REASON.control_off;
+  if (code === 'cancelled') return WHY_CANCELLED[cancel_why] || REASON.cancelled;
   if (code === 'car_refused') return msg ? `The car said: ${msg}` : REASON.car_refused;
   if (/^duplicate_of/.test(code || '')) return 'This was sent already.';
   return REASON[code] || msg || 'It did not work. Try again.';
@@ -360,23 +469,41 @@ const FINAL = new Set(['refused', 'failed', 'expired', 'cancelled']);
 export const isHeat = (verb) => verb === 'warmup-test-start' || verb === 'warmup-test-stop';
 export const isSched = (verb) => isHeat(verb) || verb === 'warmup-set' || /^sched-/.test(verb || '');
 export const isFailed = (job) => FINAL.has(job.status);
+/** It ended badly and may have been carried out all the same: the Sentry USB restarted, or the car did not reply. */
+export const mayHave = (job) => isFailed(job) && /may have happened/i.test(job.msg || '');
+const UNDER_WAY = new Set(['sending', 'queued', 'accepted']);
+/**
+ * Whether a command keeps its row from being changed: while it is under way, and shortly after it is done, until the list
+ * shows it. One the car has not been read for again, or that got no answer, holds nothing: the Sentry USB itself refuses
+ * a change made on an old list.
+ */
+export const holds = (job, now) => !isHeat(job.verb) && !job.outcome
+  && (UNDER_WAY.has(job.status) || (job.status === 'done' && job.read_back !== false && now - (job.ended_ms ?? job.sent_ms) < 30_000));
 
 /** Whether the list shows what a command asked for. */
 export function shows(job, items) {
   const it = items.find((x) => x.id === job.item);
   if (job.verb === 'sched-delete') return !it;
+  // (an add that ended without its id: one like it that is newer than the list it was made on)
+  if (job.verb === 'sched-add' && !job.item && job.args) return items.some((x) => x.type === job.type && (job.base == null || x.ver > job.base) && sameFields(x.type, x, job.args));
   if (!it) return false;
   return job.verb === 'sched-add' || !job.args || sameFields(it.type, it, job.args);
 }
 
 /**
  * A command's outcome once the list (d) has caught up with it (S.4): 'saved', 'changed_again', 'not_seen',
- * 'cleared' (no answer came, and the list now tells what is true), or null while it is open. now: the server's clock.
- * job: { verb, item, args, status, code, ver, read_back, at_ms, sent_ms, deadline_ms }.
+ * 'cleared' (no answer came, and the list now tells what is true), 'not_there' (it may have happened, and a newer list
+ * does not show it), or null while it is open. now: the server's clock.
+ * job: { verb, item, type, args, base, status, code, msg, ver, read_back, at_ms, sent_ms, ended_ms, deadline_ms }.
  */
 export function outcome(job, d, now) {
-  if (isHeat(job.verb) || isFailed(job)) return null;
   const items = d.items || [];
+  if (mayHave(job) && !isHeat(job.verb) && job.args) {
+    // (a schedule of the car: the list tells only once the car was read again)
+    const told = isCar(job.type || typeOfId(job.item)) ? d.car_read?.as_of_ms : d.recv_ms;
+    return told > (job.ended_ms ?? Infinity) ? shows(job, items) ? 'saved' : 'not_there' : null;
+  }
+  if (isHeat(job.verb) || isFailed(job)) return null;
   if (job.status === 'unknown') return d.recv_ms > (job.deadline_ms ?? job.sent_ms) ? 'cleared' : null;
   if (job.status !== 'done') return null;
   if (job.read_back === false) {
@@ -390,13 +517,18 @@ export function outcome(job, d, now) {
 /** What to say about a command: { tone: 'busy' | 'ok' | 'warn' | 'bad', text }. */
 export function jobText(job, { asleep = false } = {}) {
   const car = isCar(job.type || typeOfId(job.item));
-  const waiting = { tone: job.slow ? 'warn' : 'busy', text: job.slow ? 'The Sentry USB hasn\'t answered yet.' : isHeat(job.verb) ? 'Sent to the Sentry USB…' : 'Saving…' };
+  const waiting = job.waiting ? { tone: 'busy', text: 'Waiting for the command before it…' } : { tone: job.slow ? 'warn' : 'busy', text: job.slow ? 'The Sentry USB hasn\'t answered yet.' : isHeat(job.verb) ? 'Sent to the Sentry USB…' : 'Saving…' };
   if (job.status === 'sending') return { tone: 'busy', text: 'Sending…' };
-  if (job.status === 'unknown') return { tone: 'warn', text: 'No answer in time. It may have happened: the next list from the Sentry USB shows it.' };
+  if (job.status === 'unknown') return { tone: 'warn', text: isHeat(job.verb) ? 'No answer in time. It may have happened: look at what the warm-up does.' : 'No answer in time. It may have been saved: the next list from the Sentry USB shows it. The same change can be sent again after two minutes.' };
   // (the answer was lost, not the change: it is not called a failure)
   if (isFailed(job) && job.code === 'network' && job.superseded) return { tone: 'warn', text: 'No answer from the server, and it was not sent again because you pressed another command after it. It may or may not have arrived: look at what the warm-up does.' };
   if (isFailed(job) && job.code === 'network') return { tone: 'warn', text: isHeat(job.verb) ? 'No answer from the server. It may have happened: look at what the warm-up does.' : REASON.network };
-  if (isFailed(job)) {
+  if (mayHave(job) && job.outcome !== 'saved') {
+    if (job.outcome === 'not_there') return { tone: 'bad', text: 'Not saved: the newest list does not show it.' };
+    const why = job.code === 'internal' ? 'the Sentry USB restarted meanwhile' : 'the car did not reply';
+    return { tone: 'warn', text: isHeat(job.verb) ? `We can't tell if it was done: ${why}. Look at what the warm-up does.` : `We can't tell if it was saved: ${why}. Look at the list once it is newer.` };
+  }
+  if (isFailed(job) && job.outcome !== 'saved') {
     const why = reasonText(job.code, job);
     return { tone: 'bad', text: `${isHeat(job.verb) ? 'Not done' : 'Not saved'}. ${why}` };
   }
@@ -414,7 +546,8 @@ export function jobText(job, { asleep = false } = {}) {
   if (job.outcome === 'not_seen') return { tone: 'warn', text: 'Not seen in the car\'s list yet. Check the car or the Tesla app.' };
   if (job.status === 'queued') return waiting;
   if (job.status === 'accepted') return { tone: 'busy', text: car ? asleep ? 'Saving… The Sentry USB is waking the car first.' : 'Saving in the car…' : 'Saving…' };
-  return { tone: 'busy', text: job.read_back === false ? 'Sent. The Sentry USB has not read it back from the car yet.' : `Saved ${car ? 'in the car' : 'on the Sentry USB'}, waiting for the updated list.` };
+  if (job.read_back === false) return { tone: 'warn', text: 'Sent to the car. The list shows it once the Sentry USB has read the car again.' };
+  return { tone: 'busy', text: `Saved ${car ? 'in the car' : 'on the Sentry USB'}, waiting for the updated list.` };
 }
 
 /** What a command is called while it is under way: 'Delete "Home"'. */
@@ -429,18 +562,43 @@ export function jobTitle(job) {
 
 /* ------------------------------------------------------------------ recent changes */
 
-/** One version of the list as sentences: ['Changed "Home" (charge schedule)']. names: id -> name, for what is still there. */
-export function changeLines(v, names = new Map()) {
+/**
+ * What changed in one schedule, in a few words: 'turned off, Start 1:00 AM (was 12:30 AM)'. x: { was, now (the fields that
+ * changed, with their values; null: not set), moved (another place) } of the server; '' when it says nothing.
+ */
+function changeWords(type, x, how) {
+  const rows = wordsOf(type, how), out = [], now = x?.now || {}, was = x?.was || {};
+  for (const k of FIELDS[type] || []) {
+    if (!(k in now) || !rows[k]) continue;
+    if (k === 'enabled' || k === 'on') out.unshift(now[k] ? 'turned on' : 'turned off');
+    else if (k === 'one_time') out.push(now[k] ? 'runs once now' : 'runs every week now');
+    else if (k === 'name') out.push(was[k] ? `was named "${was[k]}"` : 'got a name');
+    else out.push(`${rows[k][0]} ${rows[k][1](now[k])}${k in was ? ` (was ${rows[k][1](was[k])})` : ''}`.replace(/Not set|None/g, (w) => w.toLowerCase()));
+  }
+  if (x?.moved) out.push('another place');
+  return out.length > 4 ? `${out.slice(0, 3).join(', ')} and ${out.length - 3} more` : out.join(', ');
+}
+
+/**
+ * One version of the list as sentences: ['Changed "Home" (charge schedule): turned off']. names: id -> name, for what is
+ * still there. how: { clock, unit }. v.details (id -> { was, now, moved, at }, newer servers only) tells what changed,
+ * and by `at` (its times) which one it is when it has no name.
+ */
+export function changeLines(v, names = new Map(), how = { clock: minToField, unit: 'c' }) {
+  const told = (id) => v.details?.[id];
   const one = (id) => {
     const type = typeOfId(id), k = KINDS[type], n = names.get(id);
     if (!k) return 'a schedule';
-    return !FIXED[type] && n ? `"${n}" (${k.one})` : k.a;
+    if (!FIXED[type] && n) return `"${n}" (${k.one})`;
+    const at = told(id)?.at, when = at && !FIXED[type] ? whenText({ type, ...at }, how.clock).split(' · ')[0] : '';
+    return when ? `${k.a} (${when.charAt(0).toLowerCase()}${when.slice(1)})` : k.a;
   };
   if (v.first) return ['The first list from the Sentry USB'];
   const out = [];
   for (const [key, word] of [['added', 'Added'], ['changed', 'Changed'], ['removed', 'Deleted']]) {
-    const ids = v[key] || [];
-    if (ids.length) out.push(`${word} ${ids.slice(0, 3).map(one).join(', ')}${ids.length > 3 ? ` and ${ids.length - 3} more` : ''}`);
+    const ids = v[key] || [], type = ids.length === 1 && key === 'changed' ? typeOfId(ids[0]) : null;
+    const what = type ? changeWords(type, told(ids[0]), how) : '';
+    if (ids.length) out.push(`${word} ${ids.slice(0, 3).map(one).join(', ')}${ids.length > 3 ? ` and ${ids.length - 3} more` : ''}${what ? `: ${what}` : ''}`);
   }
   return out.length ? out : ['The list\'s own settings changed'];
 }

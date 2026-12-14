@@ -2,7 +2,7 @@
 //! the Pi ([`Onward`]). [`crate::Builder::build`] puts it in place, so no server runs with one and not the other.
 
 use super::commands::{self, Answer, Ask, Commands};
-use super::pending::{self, ResSched};
+use super::pending::{self, Outcome, ResSched};
 use super::{Took, command_changed, received, status_changed};
 use crate::broker::InternalMsg;
 use crate::control::service::{self, By, Done, Onward, Route, is_schedule_verb};
@@ -43,8 +43,14 @@ impl Commands for Joined {
         Ok(service::rows(app, car, since_ms, is_schedule_verb)?.iter().map(row).collect())
     }
 
-    fn in_pi_list(&self, app: &AppState, car: CarId, id: &str) {
-        logged("an edit in the Pi's list", service::in_pi_list(app, car, id));
+    fn edit_seen(&self, app: &AppState, car: CarId, id: &str, outcome: Outcome) {
+        let state = match outcome {
+            Outcome::Saved => Some("in_pi_list"),
+            Outcome::ChangedAgain => Some("changed_again"),
+            Outcome::NotSeen => Some("unconfirmed"),
+            Outcome::Cleared => None,
+        };
+        logged("what became of an edit", service::edit_seen(app, car, id, state));
     }
 }
 
@@ -101,6 +107,8 @@ fn row(r: &store::Row) -> pending::Row {
         // (`unknown`, and `cancelled` before the Pi said so, have no final: when that was decided here)
         ended_ms: r.final_ms.or((!r.in_flight()).then_some(r.at_ms)),
         exec_deadline_ms: r.exec_deadline_ms,
+        waiting: r.waiting,
+        cancel_why: r.cancel_why.clone(),
     }
 }
 

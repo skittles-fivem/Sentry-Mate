@@ -7,6 +7,10 @@
 //   - what was chosen and unfolded stays when the car's logs say late what it has;
 //   - Schedules stands right under Controls in the menu, for an admin with its group off too, and says where to turn it on;
 //   - offline and not in Park have their banner and turn the buttons off;
+//   - a slider that nobody said a value for shows no number and sends none; what was chosen stays until the car took it;
+//   - only the row of a running command waits for it; what else is pressed waits its turn on the server;
+//   - each warning has its way out and its own "I have checked it"; a server that is gone is not a Sentry USB that is offline;
+//   - an account that can't answer a step is told so before it types anything;
 //   - no state makes the page wider than a phone.
 // Run: node --test ui/tools/controls.test.js. Skipped when Playwright is not installed.
 'use strict';
@@ -52,9 +56,12 @@ test('the Controls tab', { skip: SKIP, timeout: 180000 }, async (t) => {
       await page.goto(`${server.origin}/cars/c1/controls`);
       await page.waitForSelector('.ct-chip');
     };
-    const button = (row, text) => page.locator(`[data-row="${row}"]`).getByRole('button', { name: text, exact: true });
+    const button = (row, text) => page.locator(`[data-row="${row}"] button`).filter({ hasText: new RegExp(`^${text}$`) });
     const said = (row, state) => page.waitForSelector(`[data-row="${row}"] [data-state="${state}"]`, { timeout: 20000 });
     const dialog = page.locator('dialog[open]');
+    // (a question takes no yes in its first moment: that is the second half of a double press)
+    const yes = async () => { await dialog.waitFor(); await page.waitForTimeout(450); await dialog.locator('button[type="submit"]').click(); };
+    const ready = () => page.waitForFunction(() => document.documentElement.dataset.ready === 'controls');
 
     await t.test('unlock stands apart', async () => {
       await open('ok');
@@ -67,13 +74,13 @@ test('the Controls tab', { skip: SKIP, timeout: 180000 }, async (t) => {
       const row = (id) => page.locator(`[data-row="${id}"]`);
       await page.evaluate(() => document.querySelectorAll('details.ct-more').forEach((d) => { d.open = true; }));
       await row('p2d').locator('.ct-src', { hasText: /^Car log · / }).waitFor();
-      assert.equal(await row('speed-limit').locator('.ct-val').innerText(), '85 mph');
+      assert.equal(await row('speed-limit').locator('.ct-val').innerText(), '137 km/h');
       assert.equal(await row('temp').locator('.ct-val').innerText() !== '', true);
       assert.deepEqual([await row('low-power').locator('.ct-val').innerText(), await row('low-power').locator('.ct-val').isVisible()], ['', false]);
       assert.doesNotMatch(await page.locator('.ct-page').innerText(), /not known/i);
-      await page.locator('.ct-unsaid', { hasText: /Some rows show no state/ }).waitFor();
+      await page.locator('.ct-unsaid', { hasText: /Some rows show no value/ }).waitFor();
       // (a Model Y: no powered doors, sunroof or bed cover, and no third row to heat)
-      for (const id of ['door', 'auto-secure', 'sunroof', 'sunroof-close', 'tonneau']) assert.equal(await row(id).count(), 0, id);
+      for (const id of ['door', 'auto-secure', 'sunroof', 'tonneau']) assert.equal(await row(id).count(), 0, id);
       assert.deepEqual([await row('seat-cool').count(), await row('seat-heat').locator('option').count(), await row('homelink').count()], [1, 5, 1]);
     });
 
@@ -83,8 +90,7 @@ test('the Controls tab', { skip: SKIP, timeout: 180000 }, async (t) => {
       await page.route('**/control/last-known', async (route) => { n += 1; await held; const r = await route.fetch(); await route.fulfill({ json: { ...(await r.json()), fitted: { homelink: false, rear_seat_heat: false } } }); });
       await open('ok');
       await page.waitForFunction(() => document.documentElement.dataset.ready === 'controls');   // (the page does not wait for it)
-      await page.locator('#ct-climate summary').click();
-      await page.locator('#ct-access summary').click();
+      await page.locator('#ct-admin summary').click();
       await page.locator('[data-row="keeper"] select').selectOption('camp');
       await page.locator('[data-row="temp"] input').fill('255');
       await page.locator('[data-row="seat-heat"] select').selectOption('fr');
@@ -95,7 +101,7 @@ test('the Controls tab', { skip: SKIP, timeout: 180000 }, async (t) => {
         open: [...document.querySelectorAll('details.ct-more[open]')].map((d) => d.closest('.ct-panel').id), focus: document.activeElement.closest('[data-row]')?.dataset.row,
         values: ['keeper select', 'temp input', 'seat-heat select'].map((x) => { const [r, el] = x.split(' '); return document.querySelector(`[data-row="${r}"] ${el}`).value; }),
         seats: document.querySelectorAll('[data-row="seat-heat"] option').length,
-      })), { open: ['ct-climate', 'ct-access'], focus: 'temp', values: ['camp', '255', 'fr'], seats: 2 });
+      })), { open: ['ct-admin'], focus: 'temp', values: ['camp', '255', 'fr'], seats: 2 });
       assert.equal(n, 1);
       await page.unroute('**/control/last-known');
       // a server that can't read the logs now: the page stands all the same
@@ -144,7 +150,7 @@ test('the Controls tab', { skip: SKIP, timeout: 180000 }, async (t) => {
       assert.match(await dialog.innerText(), /Unlock Comet\?/);
       assert.equal(await dialog.locator('input:visible').count(), 0, 'a confirm only');
       assert.equal(sent.length, 1);
-      await dialog.getByRole('button', { name: 'Unlock', exact: true }).click();
+      await yes();
       await said('unlock', 'reported');
       assert.deepEqual(sent.map((b) => b.verb), ['climate-on', 'unlock']);
     });
@@ -176,7 +182,7 @@ test('the Controls tab', { skip: SKIP, timeout: 180000 }, async (t) => {
         await button(row, name).click();
         await dialog.waitFor();
         await dialog.locator(`[name="${field}"]`).fill(wrong);
-        await dialog.locator('button[type="submit"]').click();
+        await yes();
         if (text) await dialog.locator('.form-error', { hasText: text }).waitFor();
         assert.equal(await dialog.count(), 1, row);
         await page.keyboard.press('Escape');
@@ -184,7 +190,7 @@ test('the Controls tab', { skip: SKIP, timeout: 180000 }, async (t) => {
       assert.equal(sent.length, 0);
       await button('rename', 'Rename').click();
       await dialog.locator('[name="name"]').fill(' Comet Two ');
-      await dialog.locator('button[type="submit"]').click();
+      await yes();
       await said('rename', 'done');
       assert.deepEqual(sent.map((b) => b.args), [{ name: 'Comet Two' }]);
     });
@@ -200,6 +206,7 @@ test('the Controls tab', { skip: SKIP, timeout: 180000 }, async (t) => {
       }
       assert.equal(sent.length, 0);
       await open('offline');
+      await page.waitForSelector('.ct-banner[data-code="pi_offline"]');
       const said = await page.locator('.ct-page > [role="status"]').textContent();
       assert.match(said, /offline/);
       assert.doesNotMatch(said, /ago/, 'what is read out loud does not count up');
@@ -213,7 +220,7 @@ test('the Controls tab', { skip: SKIP, timeout: 180000 }, async (t) => {
       await button('keys', 'Add').click();
       await dialog.locator('[name="pub"]').fill(`B${'A'.repeat(86)}`);
       await dialog.locator('[name="role"]').selectOption('vehicle_monitor');
-      await dialog.locator('button[type="submit"]').click();
+      await yes();
       await dialog.locator('.form-message', { hasText: 'now asks for the car code' }).waitFor({ timeout: 20000 });
       assert.equal(await dialog.locator('[name="role"]').inputValue(), 'vehicle_monitor');
       await page.keyboard.press('Escape');
@@ -246,6 +253,134 @@ test('the Controls tab', { skip: SKIP, timeout: 180000 }, async (t) => {
       await page.unroute('**/cars/c1/commands');
     });
 
+    await t.test('a slider without a value shows no number and sends none', async () => {
+      const row = page.locator('[data-row="temp"]');
+      // (nobody says the temperature: not the Sentry USB, the Overview or a log)
+      await page.route('**/cars/c1/now', async (route) => { const a = await route.fetch(); const d = await a.json(); for (const k of ['setpoint_left_c', 'setpoint_right_c']) d[k] = null; await route.fulfill({ json: d }); });
+      await page.route('**/cars/c1/control', async (route) => { if (route.request().method() !== 'GET') { await route.continue(); return; } const a = await route.fetch(); const d = await a.json(); delete d.car_state.set_dc; await route.fulfill({ json: d }); });
+      await page.route('**/control/last-known', async (route) => { const a = await route.fetch(); const d = await a.json(); delete d.state.set_dc; await route.fulfill({ json: d }); });
+      await page.addInitScript(() => { window.EventSource = undefined; });
+      await open('ok');
+      await ready();
+      assert.equal(await row.locator('.ct-out').innerText(), '–');
+      assert.deepEqual([await button('temp', 'Set').getAttribute('aria-disabled'), await button('temp', 'Set').getAttribute('title')], ['true', 'Choose a value first.']);
+      await row.locator('input').fill('215');
+      assert.equal(await row.locator('.ct-out').innerText(), '21.5 °C');
+      await button('temp', 'Set').click();
+      await page.waitForFunction(() => document.querySelector('[data-row="temp"] .ct-state')?.dataset.state);
+      assert.deepEqual(sent.map((b) => b.args), [{ driver_dc: 215, passenger_dc: 215 }]);
+      for (const x of ['**/cars/c1/now', '**/cars/c1/control', '**/control/last-known']) await page.unroute(x);
+    });
+
+    await t.test('what was chosen stays after the car refused it', async () => {
+      await open('refused');
+      await page.locator('[data-row="limit"] input').fill('65');
+      await button('limit', 'Set').click();
+      await said('limit', 'failed');
+      await page.waitForTimeout(1500);
+      assert.equal(await page.locator('[data-row="limit"] input').inputValue(), '65');
+    });
+
+    await t.test('only the row of a running command waits for it', async () => {
+      await open('ok');
+      await button('charge', 'Start').click();
+      assert.equal(await button('charge', 'Stop').getAttribute('aria-disabled'), 'true');
+      assert.equal(await button('lock', 'Lock').getAttribute('aria-disabled'), null);
+      await button('climate', 'On').click();
+      await page.locator('[data-row="climate"] [data-state="waiting"]', { hasText: 'Waiting for the command before it' }).waitFor();
+      await said('climate', 'confirmed');
+      await open('ok');
+      for (let i = 0; i < 3; i++) await button('volume', 'Louder').click();
+      for (let i = 0; i < 100 && sent.length < 3; i++) await page.waitForTimeout(50);
+      assert.deepEqual(sent.map((b) => b.args), [{ delta: 1 }, { delta: 1 }, { delta: 1 }]);
+    });
+
+    await t.test('a double press is no yes', async () => {
+      await open('ok');
+      await button('unlock', 'Unlock').click();
+      await dialog.waitFor();
+      await dialog.locator('button[type="submit"]').evaluate((b) => b.click());
+      assert.equal(await dialog.count(), 1);
+      assert.equal(sent.length, 0);
+      assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Cancel', 'a risky one does not start on its yes');
+    });
+
+    await t.test('a PIN is hidden until it is asked for', async () => {
+      await open('ok');
+      await button('p2d', 'On').click();
+      const pin = dialog.locator('[name="pin"]'), dots = () => pin.evaluate((e) => getComputedStyle(e).webkitTextSecurity);
+      assert.equal(await dots(), 'disc');
+      await dialog.getByRole('button', { name: 'Show' }).click();
+      assert.equal(await dots(), 'none');
+    });
+
+    await t.test('each warning has its way out and is put away on its own', async () => {
+      const what = [];
+      const listen = (q) => { if (q.method() === 'POST' && q.url().endsWith('/acknowledge')) what.push(q.postDataJSON().what); };
+      page.on('request', listen);
+      for (const [scenario, code, ack, links] of [['bad-signature', 'bad_signature', 'bad_signature', ['Open the audit log', 'Pair it again']], ['takeover', 'takeover', 'takeover', ['Car control settings']], ['relock-failed', 'relock_failed', 'relock', []], ['ok', 'not_in_history', 'pi_log', ['Car control settings']]]) {
+        await open(scenario);
+        const b = page.locator(`.ct-banner[data-code="${code}"]`);
+        await b.waitFor();
+        assert.deepEqual(await b.locator('a').allInnerTexts(), links, code);
+        await b.locator('button').last().click();
+        await b.waitFor({ state: 'detached' });
+        if (scenario !== 'ok') assert.equal(await page.locator('.ct-banner[data-code="not_in_history"]').count(), 1, 'the other one stays');
+        assert.equal(what.at(-1), ack);
+      }
+      page.off('request', listen);
+      await open('relock-failed');
+      await page.locator('.ct-banner[data-code="relock_failed"]').getByRole('button', { name: 'Lock the car' }).click();
+      await page.locator('.ct-banner[data-code="relock_failed"]').waitFor({ state: 'detached', timeout: 20000 });
+      assert.deepEqual(sent.map((b) => b.verb), ['lock']);
+    });
+
+    await t.test('a server that is gone is not a Sentry USB that is offline', async () => {
+      await open('ok');
+      await ready();
+      await page.route('**/api/v1/**', (route) => route.abort());
+      await button('climate', 'On').click();
+      await page.locator('.ct-banner[data-code="server_lost"]').waitFor({ timeout: 20000 });
+      assert.equal(await page.locator('.ct-banner[data-code="pi_offline"]').count(), 0);
+      assert.equal(await button('lock', 'Lock').getAttribute('aria-disabled'), 'true');
+      await page.unroute('**/api/v1/**');
+      await page.locator('.ct-banner[data-code="server_lost"]').waitFor({ state: 'detached', timeout: 20000 });
+      await page.locator('[data-row="climate"] .ct-state', { hasText: /most likely not sent/ }).waitFor({ timeout: 20000 });
+    });
+
+    await t.test('an account that can\'t answer a step is told before it types', async () => {
+      for (const [scenario, text] of [['no-2fa', /no authenticator app yet/], ['no-car-code', /asks for a car code/]]) {
+        await open(scenario);
+        await button('unlock', 'Unlock').click();
+        await dialog.locator('.ct-ask-text', { hasText: text }).waitFor();
+        assert.equal(await dialog.locator('input').count(), 0, scenario);
+        assert.equal(await dialog.locator('a.btn').count(), 1, scenario);
+        await page.keyboard.press('Escape');
+      }
+    });
+
+    await t.test('a permission that ends while the page is open', async () => {
+      await open('ok');
+      await ready();
+      await page.route('**/cars/c1/control', (route) => route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'no_such_car', message: 'No such car.' } }) }));
+      await page.evaluate(() => { window.dispatchEvent(new Event('offline')); });
+      await button('climate', 'On').click();   // (its end reads the state again)
+      await page.getByText('You can’t control this car').waitFor({ timeout: 20000 });
+      assert.equal(await page.locator('[data-row]').count(), 0);
+      await page.unroute('**/cars/c1/control');
+    });
+
+    await t.test('a history that could not be read can be read again, and is no reason for no buttons', async () => {
+      await page.route(/\/cars\/c1\/(commands|control\/pi-log)\?/, (route) => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'starting', message: 'Not now.' } }) }));
+      await open('ok');
+      assert.equal(await page.locator('.ct-none', { hasText: 'could not be read' }).count(), 2);
+      assert.equal(await button('lock', 'Lock').count(), 1);
+      await page.unroute(/\/cars\/c1\/(commands|control\/pi-log)\?/);
+      await page.getByRole('button', { name: 'Try again' }).first().click();
+      await page.locator('.ct-logs .ct-entry').first().waitFor();
+      assert.equal(await page.locator('.ct-none').count(), 0);
+    });
+
     await t.test('a question goes with its page', async () => {
       await open('ok');
       await page.evaluate(() => { const a = document.createElement('a'); a.href = '/cars/c1/battery'; a.id = 'away'; a.textContent = 'x'; document.querySelector('main').append(a); a.click(); });
@@ -271,7 +406,7 @@ test('the Controls tab', { skip: SKIP, timeout: 180000 }, async (t) => {
         await route.abort().catch(() => {});   // (the page has given it up)
       });
       await button('unlock', 'Unlock').click();
-      await dialog.getByRole('button', { name: 'Unlock', exact: true }).click();
+      await yes();
       await came;
       await page.goForward();
       await page.waitForFunction(() => document.documentElement.dataset.ready === 'battery');
@@ -329,7 +464,7 @@ test('the Controls tab', { skip: SKIP, timeout: 180000 }, async (t) => {
 
     await t.test('no state is wider than a phone', async () => {
       await page.setViewportSize({ width: 375, height: 800 });
-      for (const s of ['ok', 'takeover', 'bad-signature', 'unpaired', 'off', 'never-heard']) {
+      for (const s of ['ok', 'takeover', 'bad-signature', 'unpaired', 'off', 'never-heard', 'relock-failed', 'pi-no-groups', 'no-groups', 'charging', 'open-door']) {
         await open(s);
         const [w, iw] = await page.evaluate(() => [document.documentElement.scrollWidth, window.innerWidth]);
         assert.ok(w <= iw, `${s}: ${w} > ${iw}`);

@@ -37,7 +37,9 @@ ALLOCATOR = ("glibc", "other")
 # --control: what the paired Sentry USB of car c1 does (resources/car_commands.py SCENARIOS)
 CONTROL = ("ok", "asleep", "offline", "never-heard", "ble-down", "driving", "refused", "unknown", "silent", "restarted",
            "timeout", "already", "unconfirmed", "steps", "pi-car-code", "off", "pi-off", "takeover", "takeover-off",
-           "bad-signature", "clock", "skew", "server-clock", "late", "unpaired", "needs-repair", "few", "viewer", "no-permission", "comfort-only")
+           "bad-signature", "clock", "skew", "server-clock", "late", "unpaired", "needs-repair", "few", "viewer", "no-permission", "comfort-only",
+           "main-off", "no-groups", "not-verified", "broker-off", "no-login", "pi-no-groups", "relock-failed", "charging",
+           "open-door", "no-2fa", "no-car-code", "right-hand", "taken-away")
 TESLAMATE_TROUBLE = ("none", "connection_refused", "auth_failed", "pin_mismatch", "quiet", "catchup_failed")
 
 

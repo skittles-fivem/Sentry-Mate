@@ -13,19 +13,21 @@
 //   rhAddress(text, port)     { host, port } of a typed name or address (with or without a port), or null ({ loopback:
 //                             true }: this machine itself too)
 //   rhUrl(scheme, at, path)   "scheme://host:port/path" of an { host, port } (an IPv6 address in brackets), or null
-//   rhGuess(where)            { sure, how, at, inside, port, choices }: see below
-//   rhHint(host)              what to know about a name some devices can't look up, or null
+//   rhGuess(where)            { sure, assumed, how, at, inside, web, port, choices }: see below
+//   rhHint(host, { car })     what to know about a name or address given to another device, or null (car: the device is
+//                             in a car, which drives away)
 
-const LOOP = /^(127\.|0\.0\.0\.0$|::1?$|::ffff:127\.)/;
+const LOOP = /^(127\.|0\.0\.0\.0$|::1?$|::ffff:(127\.|7f[0-9a-f]{2}:))/;
 const bare = (h) => String(h ?? '').trim().toLowerCase().replace(/^\[(.*)\]$/, '$1').replace(/\.$/, '');
 
 export function rhLoopback(host) {
   const h = bare(host);
-  return !h || h === 'localhost' || h.endsWith('.localhost') || LOOP.test(h);
+  // (docker.internal: the names Docker gives the machine its containers run on, for the containers alone)
+  return !h || h === 'localhost' || h === 'localhost.localdomain' || /\.(localhost|docker\.internal)$/.test(h) || LOOP.test(h);
 }
 
-/** Tailscale's names and addresses: they reach this server only from devices on that network. */
-const overVpn = (h) => /\.ts\.net$/.test(h) || /^fd7a:115c:a1e0:/.test(h) || (/^100\.(\d+)\.\d+\.\d+$/.test(h) && (Number(h.split('.')[1]) & 0xc0) === 64);
+/** The names and addresses of Tailscale and NetBird: they reach this server only from devices on that network. */
+const overVpn = (h) => /\.(ts\.net|netbird\.(cloud|selfhosted))$/.test(h) || /^fd7a:115c:a1e0:/.test(h) || (/^100\.(\d+)\.\d+\.\d+$/.test(h) && (Number(h.split('.')[1]) & 0xc0) === 64);
 
 export function rhAddress(text, port, { loopback = false } = {}) {
   let host = String(text ?? '').trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').replace(/[/?#].*$/, '');
@@ -61,8 +63,11 @@ const whole = (host, dflt) => { const a = rhAddress(host, dflt); return a && `${
  *   how      'direct' (opened straight at the server), 'proxy', 'vpn', 'local' (on the server itself), 'mapped' (the
  *            upload port, with the web port known to be another one outside: this one probably is too) or 'unknown'
  *   sure     only for 'direct': `at` is the address, and for 'web' its port too
+ *   assumed  sure of the address alone: the port of `at` is the one inside the server, and nothing here proves that it
+ *            is the same outside ('upload'). The page shows it and asks
  *   at       { host, port } when sure, else null
  *   inside   the kind's port inside the server
+ *   web      the web port inside the server, or null when it is not known
  *   port     the port to go with a name typed without one, or null: it must be typed too
  *   choices  the other likely ones: [{ host, port, why }]
  */
@@ -100,15 +105,21 @@ export function rhGuess({ location: loc, network, kind = 'web', inside: told = n
   }
   for (const n of network?.certificate?.names || []) for (const p of sure && !up ? [page.port] : ports) add(bare(n), p, 'named in this server’s certificate: may be an old address');
   // (a port known to be another one outside is never filled in: the inside one can be another server there)
-  return { sure, how, at, inside, port: sure ? at.port : remapped && how !== 'proxy' ? null : inside, choices };
+  return { sure, assumed: sure && up, how, at, inside, web, port: sure ? at.port : remapped && how !== 'proxy' ? null : inside, choices };
 }
 
 const PRIVATE = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)/;
 
-/** What a person should know about a name or address they give another device, or null. */
-export function rhHint(host) {
+/** What a person should know about a name or address they give another device, or null. car: the device is in a car, so
+ * an address that works at home alone means no commands anywhere else. */
+export function rhHint(host, { car = false } = {}) {
   const h = bare(host);
   if (!h) return null;
-  if (h.endsWith('.local') || !/[.:]/.test(h)) return 'Works on your home network only, and some devices can’t find a name like this one. If yours doesn’t connect, use this server’s IP address.';
-  return PRIVATE.test(h) ? 'Works for devices on the same network. If you are connected over a VPN now, use this server’s address on your home network instead.' : null;
+  if (overVpn(h)) return 'Works only for devices on the same VPN.';
+  const home = h.endsWith('.local') || !/[.:]/.test(h), near = home || PRIVATE.test(h);
+  const said = home ? 'Works on your home network only, and some devices can’t find a name like this one. If yours doesn’t connect, use this server’s IP address.'
+    : near ? 'Works for devices on the same network. If you are connected over a VPN now, use this server’s address on your home network instead.'
+      : !h.includes(':') && /[a-z]/.test(h) ? 'This is a name, so the other device must be able to find it. If it doesn’t connect, use this server’s IP address.' : null;
+  if (!car || !near) return said;
+  return `With this address commands work only while the car is on your home network. To send them when the car is away, put the Sentry USB on a VPN that reaches this server, or use an address that reaches it from the internet. ${home ? 'Some devices can’t find a name like this one: if it doesn’t connect, use this server’s IP address.' : ''}`.trim();
 }

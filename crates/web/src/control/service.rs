@@ -10,7 +10,7 @@
 //! - **[`Onward`] is fed what came of the Pi**, each once it is verified here: a `sched` message, each status, and each
 //!   change of a command of the schedules' route. One is registered with [`Service::set_onward`] before the broker
 //!   starts; it is called in order, holding no lock of this module. [`rows`] reads the commands kept, and
-//!   [`in_pi_list`] says that the Pi's list shows an edit (H.3).
+//!   [`edit_seen`] says what the Pi's list shows of an edit (H.3).
 //! - [`system`] sends a command of Sentry Mate's own or an admin's (`rotate-key`), and [`finished`] waits for its end.
 //! - [`rights_changed`] is called after every change of the settings, of the pairings and of an account's role or cars:
 //!   what may not run any more is cancelled.
@@ -18,8 +18,10 @@
 //! **How it is kept safe:**
 //!
 //! - A number is on disk before it is used, the row before the message goes out, and a message goes out once: nothing
-//!   in here sends a command again. One with no final ten seconds after its deadline is `unknown`, also when the server
-//!   was restarted meanwhile, and stays so unless the Pi's own final still comes.
+//!   in here sends a command again. One with no final in time ([`grace_ms`]) is `unknown`, also when the server was
+//!   restarted meanwhile, and stays so unless the Pi's own final still comes.
+//! - The Pi does one command at a time: the next waits here ([`Waiting`]), is looked at again before it goes, and is
+//!   never sent later than [`WAIT_MS`] after its press, nor after a restart. A lock or a stop goes before the others.
 //! - One lock ([`St`]) orders everything: whether a command may go is looked at again under it, right before it is
 //!   signed, and a switch turned off takes the same lock once it is saved, so a command is either refused or cancelled.
 //! - What the broker says of the Pi's connection ([`Service::note`], called while the broker holds its lock) is only
@@ -37,12 +39,13 @@ pub use super::issue::{Ask, By, Gates, Route, issue, seen};
 
 use super::confirm;
 use super::ingest;
-use super::issue::Answer;
+use super::issue::{Answer, Pressed};
 use super::limits::{self, Buckets, Keys, StepFailures};
 use super::pairing::{self, PairState, Paired};
 use super::perm;
 use super::settings::{self, Person};
 use super::store::{self, Confirm, Hours, LinkRecord, LogMeta, Origin, Row, Takeover};
+use super::words;
 use crate::broker::{Broker, Inbox, InternalMsg, Note};
 use crate::ctx::{Viewer, audit_details, target};
 use crate::events::Event;
@@ -54,7 +57,7 @@ use carlink::envelope::Kind;
 use carlink::msg::{Cc, Req};
 use carlink::registry::{self, Group, Verb};
 use engine::Engine;
-use engine::query::signals::LastValues;
+use engine::query::signals::{LastKey, LastValues};
 use model::CarId;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -68,12 +71,26 @@ use tokio::sync::{Notify, watch};
 
 /// A status is fresh this long after it came (D.7).
 pub const FRESH_MS: u64 = 75_000;
-/// A command with no final this long after its deadline is unknown (H.2).
-const UNKNOWN_AFTER_MS: u64 = 10_000;
+/// A command with no final this long after its deadline is unknown (D.3, H.2): the Pi may still open its link to the
+/// car (30 s) and read the car's state after a send made in time.
+const UNKNOWN_AFTER_MS: u64 = 45_000;
+/// What needs no car is answered at once.
+const UNKNOWN_AFTER_PI_MS: u64 = 10_000;
+/// At most this long while the Pi still says that it is busy with the command.
+const UNKNOWN_BUSY_MS: u64 = 60_000;
+/// A press that could not go out within this is not sent any more.
+pub(super) const WAIT_MS: u64 = 15_000;
+/// So many commands of a car wait at most, and so many with the ones that go first ([`limits::first`]).
+const WAITING: usize = 5;
+const WAITING_ALL: usize = 10;
+/// A clock that goes back by less than this is left alone.
+const BACK_MS: u64 = 2000;
 /// The same verb waits this long after an unknown one, unless a late final or a status comes (H.2).
 pub(super) const UNKNOWN_HOLD_MS: u64 = 2 * 60_000;
-/// A replaced connection has this long to show that it is the same Pi (C.2).
+/// A connection that took the place of another has this long to show that it is the same Pi (C.2), and so long in all
+/// when more of them follow each other.
 pub(super) const REPLACED_MS: u64 = 10_000;
+pub(super) const REPLACED_ALL_MS: u64 = 30_000;
 /// The clocks of the last two statuses off by more than this: `clock_skew` (D.4).
 const SKEW_MS: i64 = 3000;
 /// How long a takeover is shown, and how many within how long turn the control of the car off.
@@ -129,12 +146,15 @@ pub fn rows(app: &AppState, car: CarId, since_ms: u64, which: impl Fn(&str) -> b
     app.control.with(app, |st| st.list(app, car, (since_ms, None), 1000, of))
 }
 
-/// The Pi's list shows the edit `id` (H.3, "In the Pi's list").
-pub fn in_pi_list(app: &AppState, car: CarId, id: &str) -> ApiResult<()> {
+/// What the Pi's list shows of the edit `id` (H.3): `in_pi_list`, `changed_again` (saved, and changed once more since),
+/// `unconfirmed`, or `None` when it can't be known any more.
+pub fn edit_seen(app: &AppState, car: CarId, id: &str, state: Option<&str>) -> ApiResult<()> {
     app.control.with(app, |st| {
         let Some(mut row) = st.row(app, car, id)? else { return Ok(()) };
-        if row.status == "done" && row.confirm.as_ref().is_none_or(|c| c.state != "in_pi_list") {
-            row.confirm = Some(Confirm { state: "in_pi_list".into(), source: Some("pi".into()), at_ms: app.now() });
+        let was = row.confirm.as_ref().map(|c| c.state.as_str());
+        if row.status == "done" && was != state {
+            let source = state.filter(|s| *s != "unconfirmed").map(|_| "pi".to_string());
+            row.confirm = state.map(|s| Confirm { state: s.into(), source, at_ms: app.now() });
             row.looking = false;
             st.changed(app, &row)?;
         }
@@ -282,6 +302,12 @@ pub(crate) fn notices(app: &AppState, v: &Viewer) -> Vec<Notice> {
                 let ids: Vec<&String> = l.rec.strangers.keys().collect();
                 out.push(one("car_command_not_in_history", "error", said, *at, json!({ "car": slug, "ids": ids })));
             }
+            if let Some(r) = st.relock_of(car) {
+                let said = format!(
+                    "The Sentry USB could not lock {name} again by itself. The car may be unlocked: lock it, or look at it."
+                );
+                out.push(one("car_link_relock_failed", "error", said, r.at_ms, json!({ "car": slug })));
+            }
         }
         for (account, until) in st.failures.all_locked(now) {
             let Some(p) = Person::of(app, account).filter(|p| account == v.id() || p.known_to(v)) else { continue };
@@ -302,10 +328,33 @@ pub(crate) fn notices(app: &AppState, v: &Viewer) -> Vec<Notice> {
 /// A connection that took the place of another (C.2).
 #[derive(Debug, Clone)]
 pub(super) struct Replaced {
+    /// When the first one of a row of them came, and this one.
+    pub first_ms: u64,
     pub since_ms: u64,
     pub ip: Option<IpAddr>,
     /// The connection that has to show it is the same Pi.
     pub conn: u64,
+}
+
+impl Replaced {
+    /// Its time to show that it is the Pi is over at `now`.
+    pub fn over(&self, now: u64) -> bool {
+        now.saturating_sub(self.since_ms) > REPLACED_MS || now.saturating_sub(self.first_ms) > REPLACED_ALL_MS
+    }
+}
+
+/// A command that waits for the one before it. Only here: it may hold a PIN or a car code.
+struct Waiting {
+    row: Row,
+    pressed: Pressed,
+    /// When it was pressed.
+    at_ms: u64,
+}
+
+impl Waiting {
+    fn first(&self) -> bool {
+        limits::first(&self.row.verb, &self.row.args)
+    }
 }
 
 /// The last verified status of a car.
@@ -372,6 +421,8 @@ pub(super) struct Link {
     /// The Pi's own last word came (its will).
     pub gone: bool,
     pub replaced: Option<Replaced>,
+    /// Those that were replaced themselves, from another address, before they showed who they are.
+    pub unproven: Vec<Replaced>,
     /// The `ping` a new pairing waits for, when the next may go out, how many went, and why the last was refused.
     pub ping: Option<String>,
     pub ping_after_ms: u64,
@@ -399,7 +450,36 @@ impl Link {
 
     /// The last takeover while it is still shown.
     pub fn takeover(&self, now: u64) -> Option<&Takeover> {
-        self.rec.takeovers.last().filter(|t| now.saturating_sub(t.at_ms) < TAKEOVER_SHOWN_MS)
+        let put_away = |t: &&Takeover| self.rec.takeover_seen_ms.is_some_and(|s| t.at_ms <= s);
+        self.rec.takeovers.last().filter(|t| now.saturating_sub(t.at_ms) < TAKEOVER_SHOWN_MS && !put_away(t))
+    }
+
+    /// Whether a connection of the Pi by this name was verified before.
+    pub fn knew(&self, conn: &str) -> bool {
+        self.rec.conn.as_deref() == Some(conn)
+            || self.rec.conns.iter().any(|c| c == conn)
+            || self.heard.iter().any(|(c, _)| c == conn)
+    }
+
+    /// Whether the car was seen locked after its automatic relock failed: there is nothing to warn of any more.
+    fn relocked(&self) -> bool {
+        let locked = self.said.get("locked").filter(|(v, _)| v == &json!(true)).map(|(_, at)| *at);
+        self.rec.relock.as_ref().zip(locked).is_some_and(|(r, at)| at > r.at_ms)
+    }
+
+    /// The server's clock was set back by `by` ([`St::look_at_the_clock`]).
+    fn set_back(&mut self, by: u64) {
+        let back = |t: &mut u64| *t = t.saturating_sub(by);
+        for r in self.replaced.iter_mut().chain(&mut self.unproven) {
+            back(&mut r.first_ms);
+            back(&mut r.since_ms);
+        }
+        back(&mut self.ping_after_ms);
+        self.sync.iter_mut().for_each(|s| back(&mut s.at_ms));
+        self.cancelling.iter_mut().for_each(|c| back(&mut c.at_ms));
+        self.status.iter_mut().for_each(|s| back(&mut s.recv_ms));
+        self.said.values_mut().for_each(|(_, at)| back(at));
+        self.told.values_mut().for_each(back);
     }
 
     /// Whether `code` was not said lately; noted as said then.
@@ -456,6 +536,14 @@ pub(super) struct St {
     conns: HashMap<String, u64>,
     /// The commands under way or still looked at, by id.
     pub live: BTreeMap<String, Row>,
+    /// The commands of a car that wait for the one before them, the next one first (each is in `live` too).
+    waiting: HashMap<CarId, VecDeque<Waiting>>,
+    /// The deadlines of the commands sent by this run, by the clock as it is now ([`St::look_at_the_clock`]).
+    due: HashMap<String, u64>,
+    /// The rows that could not be written down: tried again.
+    unsaved: BTreeSet<String>,
+    /// The newest time seen.
+    clock: u64,
     /// When a verb of a car became unknown.
     pub unknown: HashMap<(CarId, String), u64>,
     pub answers: Keys<Answer>,
@@ -531,10 +619,10 @@ impl Service {
         }
     }
 
-    /// What a car's logs last said, if it was worked out when `newest` was the newest of them.
-    pub(super) fn logged(&self, car: CarId, newest: &str) -> Option<Arc<LastValues>> {
+    /// What a car's logs last said, if it was worked out from the same ones, read the same way.
+    pub(super) fn logged(&self, car: CarId, key: &LastKey) -> Option<Arc<LastValues>> {
         let all = self.logged.lock().unwrap_or_else(|p| p.into_inner());
-        all.get(&car).filter(|l| l.newest.as_deref() == Some(newest)).cloned()
+        all.get(&car).filter(|l| l.key == *key).cloned()
     }
 
     pub(super) fn keep_logged(&self, car: CarId, last: Arc<LastValues>) {
@@ -545,10 +633,12 @@ impl Service {
     /// database.
     pub(super) fn with<R>(&self, app: &AppState, f: impl FnOnce(&mut St) -> R) -> R {
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.look_at_the_clock(app.now());
         let notes = std::mem::take(&mut *self.notes.lock().unwrap_or_else(|p| p.into_inner()));
         for (at, n) in notes {
             st.noted(app, at, &n);
         }
+        st.read_back(app);
         let r = f(&mut st);
         let due = !st.todo.is_empty();
         self.todo.lock().unwrap_or_else(|p| p.into_inner()).append(&mut st.todo);
@@ -702,14 +792,49 @@ pub(super) fn again_after(tries: u32) -> u64 {
     (AGAIN_MS << tries.min(8)).min(AGAIN_MOST_MS)
 }
 
-/// A verb with its args, for a sentence (as kept: no PIN).
+/// A command for a sentence, in plain words (its args as kept: no PIN).
 pub(super) fn named(row: &Row) -> String {
-    if row.args.is_empty() {
-        return row.verb.clone();
+    format!("\"{}\"", words::name(&row.verb, &row.args))
+}
+
+/// Whether it changes only what is on the Pi (it needs no car, and the Pi does it beside the others).
+fn pi_only(row: &Row) -> bool {
+    registry::row(&row.verb).is_some_and(|v| registry::pi_only(v, &row.args))
+}
+
+/// How long after its deadline a command may still get its final: after that nobody knows what became of it.
+fn grace_ms(row: &Row) -> u64 {
+    if row.origin == Origin::System || pi_only(row) { UNKNOWN_AFTER_PI_MS } else { UNKNOWN_AFTER_MS }
+}
+
+/// When a command without a final is given up at the latest, for the pages.
+pub(super) fn answer_by(row: &Row) -> u64 {
+    let own = row.origin == Origin::System || pi_only(row);
+    row.exec_deadline_ms + if own { UNKNOWN_AFTER_PI_MS } else { UNKNOWN_BUSY_MS }
+}
+
+/// Whether the command `later`, pressed after it, makes one that still waits pointless or wrong: after a lock nothing
+/// is opened, and what is stopped does not start again.
+fn undone_by(later: &Verb, args: &Map<String, Value>, row: &Row) -> bool {
+    match later.name {
+        "lock" => registry::row(&row.verb).is_some_and(|v| registry::opening(v, &row.args)),
+        "trunk-stop" => matches!(row.verb.as_str(), "trunk-open" | "trunk-close"),
+        "warmup-test-stop" => row.verb == "warmup-test-start",
+        "tonneau" if limits::first(later.name, args) => row.verb == "tonneau",
+        _ => false,
     }
-    let word = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
-    let args: Vec<String> = row.args.iter().map(|(k, v)| format!("{k} {}", word(v))).collect();
-    format!("{} ({})", row.verb, args.join(", "))
+}
+
+/// What a row says of the command it is of, sent at `now`.
+fn fill(row: &mut Row, car: CarId, verb: &Verb, args: &Map<String, Value>, now: u64) {
+    row.car = ids::car(car);
+    row.verb = verb.name.to_string();
+    row.args = kept(verb, args);
+    row.tier = registry::tier(verb, args);
+    row.group = registry::group(verb, args).name().to_string();
+    (row.status, row.waiting) = ("queued".into(), false);
+    (row.issued_ms, row.sent_ms, row.at_ms) = (now, now, now);
+    row.exec_deadline_ms = now + u64::from(verb.window_s) * 1000;
 }
 
 /// The args as they are kept: a PIN never is.
@@ -722,6 +847,26 @@ pub(super) fn kept(verb: &Verb, args: &Map<String, Value>) -> Map<String, Value>
 }
 
 impl St {
+    /// The server's clock may be set back while it runs: what only counts time in memory counts on from where it was,
+    /// instead of standing still until the clock is there again. What is kept (a lock after wrong passwords, a cancel
+    /// that is owed) keeps its time: nothing of it ends early.
+    fn look_at_the_clock(&mut self, now: u64) {
+        let by = self.clock.saturating_sub(now);
+        if by <= BACK_MS {
+            self.clock = self.clock.max(now);
+            return;
+        }
+        self.clock = now;
+        self.buckets.set_back(by);
+        let back = |t: &mut u64| *t = t.saturating_sub(by);
+        self.unknown.values_mut().for_each(back);
+        self.due.values_mut().for_each(back);
+        self.waiting.values_mut().flatten().for_each(|w| back(&mut w.at_ms));
+        self.links.values_mut().for_each(|l| l.set_back(by));
+        (self.tidied_ms, self.looked_ms) = (self.tidied_ms.saturating_sub(by), self.looked_ms.saturating_sub(by));
+        tracing::warn!("car control: this server's clock was set back by {} s", by / 1000);
+    }
+
     /// Counts a message that is not used.
     pub fn drop_one(&mut self, why: &'static str) {
         *self.dropped.entry(why).or_default() += 1;
@@ -764,6 +909,7 @@ impl St {
                 heard: VecDeque::new(),
                 gone: false,
                 replaced: None,
+                unproven: Vec::new(),
                 ping: None,
                 ping_after_ms: 0,
                 pings: 0,
@@ -842,6 +988,22 @@ impl St {
         store::list_since(e.db(), &mut self.hours, &ids::car(car), (since_ms, before), limit, which)
     }
 
+    /// The history a page at a time ([`store::list_some`]).
+    pub fn page(
+        &mut self,
+        app: &AppState,
+        car: CarId,
+        before: Option<&str>,
+        limit: (usize, usize),
+        which: impl Fn(&Row) -> bool,
+    ) -> ApiResult<(Vec<Row>, Option<String>)> {
+        let e = app.service::<Engine>()?;
+        if e.db().kv().unused() {
+            return Ok((Vec::new(), None));
+        }
+        store::list_some(e.db(), &mut self.hours, &ids::car(car), before, limit, which)
+    }
+
     /// Keeps a row as it is now, and tells who may know.
     pub fn changed(&mut self, app: &AppState, row: &Row) -> ApiResult<()> {
         let mut row = row.clone();
@@ -851,16 +1013,39 @@ impl St {
         Ok(())
     }
 
-    /// Keeps a row as it is now.
+    /// Keeps a row as it is now. One that can't be written down stays in memory, and is written down later: what
+    /// became of a command is told all the same.
     pub fn keep(&mut self, app: &AppState, row: &Row) -> ApiResult<()> {
-        store::put(app.service::<Engine>()?.db(), &mut self.hours, row)?;
-        if row.in_flight() || row.looking {
+        let saved = store::put(app.service::<Engine>()?.db(), &mut self.hours, row);
+        match &saved {
+            Ok(()) => self.unsaved.remove(&row.id),
+            Err(e) => {
+                trouble(&row.car, e);
+                self.unsaved.insert(row.id.clone())
+            }
+        };
+        if !row.in_flight() {
+            self.due.remove(&row.id);
+        }
+        if row.in_flight() || row.looking || saved.is_err() {
             self.live.insert(row.id.clone(), row.clone());
         } else {
             self.live.remove(&row.id);
         }
         self.test(row, app.now());
         Ok(())
+    }
+
+    /// Writes down what could not be before.
+    fn save_again(&mut self, app: &AppState) {
+        for id in std::mem::take(&mut self.unsaved) {
+            if let Some(row) = self.live.get(&id).cloned()
+                && let Err(e) = self.keep(app, &row)
+            {
+                trouble(&row.car, &e);
+                self.unsaved.insert(id);
+            }
+        }
     }
 
     /// Remembers a heating test while it may run.
@@ -884,7 +1069,10 @@ impl St {
             "car": row.car, "id": row.id, "verb": row.verb, "status": row.status, "code": row.code,
             "msg": row.msg.as_deref().unwrap_or_default(), "at_ms": row.at_ms, "confirm": row.confirm,
             "late": row.late.is_some(), "late_status": row.late, "conflict": row.signed_conflict.is_some(),
-            "sched": row.sched,
+            "sched": row.sched, "waiting": row.waiting, "sent_ms": row.sent_ms,
+            "cancel_why": row.cancel_why, "cancel_told": row.cancel_told,
+            "exec_deadline_ms": row.exec_deadline_ms, "answer_by_ms": answer_by(row),
+            "relock_failed": self.relock_of(car).is_some_and(|r| r.id == row.id),
         });
         let account = row.account.filter(|_| row.origin == Origin::Person);
         app.events.publish(Event::Command { car, account, data: Arc::new(data) });
@@ -929,36 +1117,59 @@ impl St {
         }
         let ours = matches!(self.link(app, car), Ok(Some(l)) if l.login.as_ref() == Some(&of.login_id));
         let Some(l) = self.links.get_mut(&car).filter(|_| ours) else { return };
-        match &mut l.replaced {
-            // (a Pi whose uplink changes may connect twice before its first status; a connection from elsewhere is
-            // another one's)
-            Some(r) if r.ip == n.ip => r.conn = of.conn,
-            r => {
-                let before = r.replace(Replaced { since_ms: at, ip: n.ip, conn: of.conn });
-                if let Some(b) = before {
-                    self.taken_over(app, car, &b);
-                }
-            }
+        // (a Pi whose uplink changes may connect more than once before its first status: each new connection has its
+        // own time for it. One from elsewhere may be another one's: it waits for what the newest says)
+        let first_ms = l.replaced.as_ref().map_or(at, |r| r.first_ms);
+        let before = l.replaced.replace(Replaced { first_ms, since_ms: at, ip: n.ip, conn: of.conn });
+        if let Some(b) = before.filter(|b| b.ip != n.ip) {
+            l.unproven.push(b);
         }
     }
 
-    /// A connection took the place of the Pi's, and nothing showed that it is the Pi (C.2).
-    pub fn taken_over(&mut self, app: &AppState, car: CarId, r: &Replaced) {
+    /// A connection took the place of the Pi's, and nothing showed that it is the Pi (C.2). `passed`: the Pi itself
+    /// came after it and showed that: it is told, and does not count toward turning control off.
+    pub fn taken_over(&mut self, app: &AppState, car: CarId, r: &Replaced, passed: bool) {
         let now = app.now();
         let Some(l) = self.links.get_mut(&car) else { return };
         let all = &mut l.rec.takeovers;
-        all.push(Takeover { at_ms: r.since_ms, ip: r.ip.map(|ip| ip.to_string()) });
+        all.push(Takeover { at_ms: r.since_ms, ip: r.ip.map(|ip| ip.to_string()), passed, conn: Some(r.conn) });
         let over = all.len().saturating_sub(10);
         all.drain(..over);
-        let lately = all.iter().filter(|t| now.saturating_sub(t.at_ms) < TAKEOVER_WINDOW_MS).count();
+        let lately = all.iter().filter(|t| !t.passed && now.saturating_sub(t.at_ms) < TAKEOVER_WINDOW_MS).count();
         if let Err(e) = self.save_link(app, car) {
             tracing::error!("car control: a takeover could not be kept: {e:?}");
         }
         let from = r.ip.map(|ip| format!(" from {ip}")).unwrap_or_default();
-        let said = format!("The Pi's link for {} was replaced by a new connection{from}.", app.car_name(car));
+        let back = if passed { " The Sentry USB is connected again since." } else { "" };
+        let name = app.car_name(car);
+        let said = format!("The link of {name}'s Sentry USB was replaced by a new connection{from}.{back}");
         self.audit("car-link-takeover", car, r.ip, said);
-        if lately >= TAKEOVERS {
+        if !passed && lately >= TAKEOVERS {
             self.todo.push_back(Todo::AutoOff(car, "takeover"));
+        }
+    }
+
+    /// The automatic relock of a car that failed, while nothing showed the car locked since.
+    pub fn relock_of(&self, car: CarId) -> Option<&store::Relock> {
+        let l = self.links.get(&car)?;
+        l.rec.relock.as_ref().filter(|_| !l.relocked())
+    }
+
+    /// Once the car was seen locked after a relock that failed, the warning goes, also after a restart.
+    pub fn look_at_relock(&mut self, app: &AppState, car: CarId) {
+        let Some(l) = self.links.get_mut(&car).filter(|l| l.relocked()) else { return };
+        let Some(r) = l.rec.relock.take() else { return };
+        l.rec.relock_seen_ms = Some(r.at_ms);
+        if let Err(e) = self.save_link(app, car) {
+            trouble(&ids::car(car), &e);
+        }
+        self.tell_of(app, car, &r.id);
+    }
+
+    /// Who sent a command, and the admins, get it again: something about it changed that is no part of it.
+    pub fn tell_of(&mut self, app: &AppState, car: CarId, id: &str) {
+        if let Ok(Some(row)) = self.row(app, car, id) {
+            self.tell(app, &row);
         }
     }
 
@@ -1013,9 +1224,6 @@ impl St {
                 trouble("removing what is too old", &e);
             }
         }
-        if app.control.reload.swap(false, Ordering::SeqCst) {
-            self.loaded = false;
-        }
         // (before it ends: without a paired car nothing is watched any more)
         e.watch_live_can(paired.iter().copied(), confirm::SIGNALS);
         if paired.is_empty() && self.links.is_empty() && self.live.is_empty() && self.loaded {
@@ -1028,24 +1236,24 @@ impl St {
             }
         }
         if !self.loaded {
-            let read = if used { self.load(app, &e) } else { Ok(()) };
-            self.loaded = read.is_ok();
-            if let Err(e) = read {
-                trouble("reading the commands of before the start", &e);
-            }
+            self.load_now(app);
         }
         for car in &paired {
-            let late = self
-                .links
-                .get_mut(car)
-                .and_then(|l| l.replaced.take_if(|r| now.saturating_sub(r.since_ms) > REPLACED_MS));
-            if let Some(r) = late {
-                self.taken_over(app, *car, &r);
+            let late = self.links.get_mut(car).and_then(|l| {
+                let last = l.replaced.take_if(|r| r.over(now))?;
+                Some((std::mem::take(&mut l.unproven), last))
+            });
+            if let Some((before, last)) = late {
+                before.iter().chain([&last]).for_each(|r| self.taken_over(app, *car, r, false));
             }
         }
+        self.save_again(app);
         self.rights(app)?;
         self.deadlines(app);
         self.confirm(app)?;
+        for car in self.waiting.keys().copied().collect::<Vec<_>>() {
+            self.go_on(app, car);
+        }
         self.unknown.retain(|_, at| now.saturating_sub(*at) < UNKNOWN_HOLD_MS);
         let strangers = used && now.saturating_sub(self.looked_ms) >= STRANGERS_EVERY_MS;
         if strangers {
@@ -1073,14 +1281,43 @@ impl St {
         }
     }
 
+    /// [`St::load`] once after each start, before anything is answered or taken from a Pi: a press that comes again
+    /// right after a restart is the same press. Tried again at the next [`St::tick`] when it fails.
+    fn read_back(&mut self, app: &AppState) {
+        if !app.control.reload.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        self.loaded = false;
+        self.load_now(app);
+    }
+
+    fn load_now(&mut self, app: &AppState) {
+        let Ok(e) = app.service::<Engine>() else { return };
+        let read = if e.db().kv().unused() { Ok(()) } else { self.load(app, &e) };
+        self.loaded = read.is_ok();
+        if let Err(e) = read {
+            trouble("reading the commands of before the start", &e);
+        }
+    }
+
     /// What an earlier run of the server left under way: looked at like any other, never sent again. Its
     /// `Idempotency-Key`s still count.
     fn load(&mut self, app: &AppState, e: &Engine) -> ApiResult<()> {
         let now = app.now();
-        for row in store::unsettled(e.db(), &mut self.hours)? {
-            self.live.entry(row.id.clone()).or_insert(row);
+        for mut row in store::unsettled(e.db(), &mut self.hours)? {
+            if self.live.contains_key(&row.id) {
+                continue;
+            }
+            if row.waiting {
+                // (what it needs to be sent was never kept, and nothing is sent so long after its press)
+                let said = "The server was restarted, so this one was not sent. Press again if you still want it.";
+                self.not_sent(app, &mut row, "waited_too_long", said);
+                continue;
+            }
+            self.live.insert(row.id.clone(), row);
         }
-        for car in self.links.keys().copied().collect::<Vec<_>>() {
+        let cars = pairing::load(e)?.cars;
+        for car in cars.iter().filter(|(_, p)| p.paired.is_some()).filter_map(|(slug, _)| ids::parse_car(slug)) {
             let since = (now.saturating_sub(limits::KEY_MS.max(2 * TEST_MS)), None);
             let kept = store::list_since(e.db(), &mut self.hours, &ids::car(car), since, 500, |_| true)?;
             // (the oldest first: a test that was stopped is none any more)
@@ -1098,7 +1335,10 @@ impl St {
     /// The commands whose time is over.
     fn deadlines(&mut self, app: &AppState) {
         let now = app.now();
-        let over = |r: &&Row| r.in_flight() && now > r.exec_deadline_ms.saturating_add(UNKNOWN_AFTER_MS);
+        let over = |r: &&Row| {
+            let after = if self.busy_with(r, now) { grace_ms(r).max(UNKNOWN_BUSY_MS) } else { grace_ms(r) };
+            r.in_flight() && !r.waiting && now > self.due_of(r).saturating_add(after)
+        };
         for mut row in self.live.values().filter(over).cloned().collect::<Vec<_>>() {
             (row.status, row.code) = ("unknown".into(), None);
             if let Some(car) = ids::parse_car(&row.car).filter(|_| row.origin != Origin::System) {
@@ -1109,8 +1349,157 @@ impl St {
                 trouble(&row.car, &e);
                 continue;
             }
-            self.audit_row(app, "car-command-unknown", &row, "no answer by its deadline; it may still have happened.");
+            self.audit_row(app, "car-command-unknown", &row, "no answer in time. It may still have happened.");
         }
+    }
+
+    /// When a command's time to run is over, by the clock as it is now.
+    fn due_of(&self, row: &Row) -> u64 {
+        self.due.get(&row.id).copied().unwrap_or(row.exec_deadline_ms)
+    }
+
+    /// Whether the Pi says, in a status that came lately, that it still works on this command.
+    fn busy_with(&self, row: &Row, now: u64) -> bool {
+        let s = ids::parse_car(&row.car).and_then(|car| self.fresh(car, now));
+        s.and_then(|s| s.v.get("busy")?.get("id")?.as_str()).is_some_and(|id| id == row.id)
+    }
+
+    // ---- one after the other
+
+    /// How many more commands may go to a car in this minute, less those that wait already, and when the next may.
+    pub fn room(&self, app: &AppState, car: CarId) -> (usize, u64) {
+        let (left, next) = self.buckets.room(&ids::car(car), app.now());
+        let waits = self.waiting.get(&car).into_iter().flatten().filter(|w| !w.first()).count();
+        (left.saturating_sub(waits), next)
+    }
+
+    /// Whether the Pi works on a command of the car now, so that it would refuse another.
+    fn running(&self, car: CarId, now: u64) -> bool {
+        let slug = ids::car(car);
+        self.live.values().filter(|r| r.car == slug && r.in_flight() && !r.waiting).any(|r| {
+            let of_car = r.origin != Origin::System && !pi_only(r);
+            of_car && (now <= self.due_of(r) || self.busy_with(r, now))
+        })
+    }
+
+    /// Whether one more command may wait, if it has to.
+    pub fn may_wait(&self, app: &AppState, ask: &Ask, verb: &Verb, args: &Map<String, Value>) -> ApiResult<()> {
+        let car = ask.car;
+        let waits = self.waiting.get(&car).map_or(0, VecDeque::len);
+        let most = if limits::first(verb.name, args) { WAITING_ALL } else { WAITING };
+        if registry::pi_only(verb, args) || waits < most || !self.running(car, app.now()) {
+            return Ok(());
+        }
+        let said = "Several commands are waiting for this car already. Wait for one of them, then try again.";
+        let busy = ApiError::conflict("busy", said);
+        // (F.1: a driver is not told what another account does)
+        let (who, slug) = (ask.by.account(), ids::car(car));
+        let mut under_way = self.live.values().filter(|r| r.car == slug && r.in_flight() && !r.waiting);
+        let Some(r) = under_way.find(|r| r.origin != Origin::System && !pi_only(r)) else { return Err(busy) };
+        let told = r.account == Some(who) || Person::of(app, who).is_some_and(|p| p.who(car).admin);
+        Err(if told { busy.with("verb", r.verb.clone()) } else { busy })
+    }
+
+    /// Takes a command somebody pressed: sends it, or lets it wait for the one before it. `None`: the Pi is not there.
+    pub fn press(&mut self, app: &AppState, car: CarId, mut row: Row, p: Pressed) -> ApiResult<Option<Row>> {
+        let (verb, args, now) = (p.verb(), p.args().clone(), app.now());
+        let wait = !registry::pi_only(verb, &args) && (self.running(car, now) || self.waiting.contains_key(&car));
+        if !wait {
+            confirm::baseline(app, car, &mut row);
+            return self.send(app, car, verb, &args, row, p.cc);
+        }
+        self.may_wait(app, &p.ask, verb, &args)?;
+        row.id = store::new_id(now)?;
+        fill(&mut row, car, verb, &args, now);
+        row.waiting = true;
+        // (its end at the latest; the true one once it is sent)
+        row.exec_deadline_ms += WAIT_MS;
+        self.changed(app, &row)?;
+        let first = limits::first(verb.name, &args);
+        let all = self.waiting.entry(car).or_default();
+        let mut undone = Vec::new();
+        if first {
+            let (gone, stay): (Vec<_>, Vec<_>) = all.drain(..).partition(|w| undone_by(verb, &args, &w.row));
+            (*all, undone) = (stay.into(), gone);
+        }
+        let at = if first { all.iter().take_while(|w| w.first()).count() } else { all.len() };
+        all.insert(at, Waiting { row: row.clone(), pressed: p, at_ms: now });
+        for w in undone {
+            self.buckets.give_back(&w.pressed.counts, now);
+            let mut gone = w.row;
+            (gone.status, gone.code, gone.waiting) = ("cancelled".into(), Some("cancelled".into()), false);
+            gone.msg = Some("It was not sent: a later press took its place.".into());
+            self.changed(app, &gone)?;
+            self.audit_row(app, "car-command-cancelled", &gone, "not sent, as a later command took its place.");
+        }
+        self.go_on(app, car);
+        Ok(Some(self.row(app, car, &row.id)?.unwrap_or(row)))
+    }
+
+    /// Sends what waits for a car, as long as nothing else of it runs: each is looked at again first, and one whose
+    /// press is too long ago is not sent.
+    pub fn go_on(&mut self, app: &AppState, car: CarId) {
+        loop {
+            let now = app.now();
+            let running = self.running(car, now);
+            let Some(all) = self.waiting.get_mut(&car) else { return };
+            let late = all.iter().position(|w| now.saturating_sub(w.at_ms) >= WAIT_MS);
+            let next = match late {
+                Some(i) => all.remove(i),
+                None if running => None,
+                None => all.pop_front(),
+            };
+            if all.is_empty() {
+                self.waiting.remove(&car);
+            }
+            let Some(mut w) = next else { return };
+            let gone = if late.is_some() {
+                let said = "Another command took too long, so this one was not sent. Press again if you still want it.";
+                Some(("waited_too_long".to_string(), said.to_string()))
+            } else {
+                match self.go(app, car, &mut w) {
+                    Ok(true) => None,
+                    Ok(false) => {
+                        self.waiting.entry(car).or_default().push_front(w);
+                        return;
+                    }
+                    Err(e) => Some((e.code.to_string(), e.message.to_string())),
+                }
+            };
+            if let Some((code, said)) = gone {
+                self.buckets.give_back(&w.pressed.counts, now);
+                self.not_sent(app, &mut w.row, &code, &said);
+            }
+        }
+    }
+
+    /// Sends one that waited. `false`: not yet (the Pi is not there for a moment, or its minute is full).
+    fn go(&mut self, app: &AppState, car: CarId, w: &mut Waiting) -> ApiResult<bool> {
+        if self.buckets.room(&ids::car(car), app.now()).0 == 0 && !w.first() {
+            return Ok(false);
+        }
+        let cc = match w.pressed.ready(app, self) {
+            Err(e) if e.code == "pi_offline" => return Ok(false),
+            cc => cc?,
+        };
+        confirm::baseline(app, car, &mut w.row);
+        let args = w.pressed.args().clone();
+        if self.send(app, car, w.pressed.verb(), &args, w.row.clone(), cc)?.is_some() {
+            return Ok(true);
+        }
+        // (it was taken out of the store again)
+        self.keep(app, &w.row)?;
+        Ok(false)
+    }
+
+    /// The end of a command that waited and was not sent.
+    fn not_sent(&mut self, app: &AppState, row: &mut Row, code: &str, said: &str) {
+        (row.status, row.code, row.waiting) = ("failed".into(), Some(code.into()), false);
+        (row.msg, row.final_ms) = (Some(said.into()), Some(app.now()));
+        if let Err(e) = self.changed(app, row) {
+            trouble(&row.car, &e);
+        }
+        self.audit_row(app, "car-command-failed", row, &format!("not sent: {}.", words::why(code)));
     }
 
     /// Looks for the effect of the commands that are done.
@@ -1149,6 +1538,7 @@ impl St {
         self.tests.retain(|_, r| now.saturating_sub(r.final_ms.unwrap_or(0)) < TEST_MS);
         let mut gone: BTreeMap<CarId, Vec<Row>> = BTreeMap::new();
         let under_way = self.live.values().filter(|r| r.in_flight() && r.origin != Origin::System);
+        let mut unsent = Vec::new();
         for row in under_way.chain(self.tests.values()) {
             let Some(car) = ids::parse_car(&row.car) else { continue };
             let paired = pairings.cars.get(&row.car).and_then(|p| p.paired.as_ref());
@@ -1162,8 +1552,36 @@ impl St {
                     && (!sched || perm::may_view_sched(&s, p.who(car), &row.car, now))
             };
             if !flag || !who.is_some_and(may) {
-                gone.entry(car).or_default().push(row.clone());
+                let mut row = row.clone();
+                let why = if !verified {
+                    "pairing"
+                } else if !s.enabled || !s.cars.get(&row.car).is_some_and(perm::Car::on) {
+                    "control_off"
+                } else {
+                    "permission"
+                };
+                row.cancel_why = Some(why.into());
+                if row.waiting {
+                    unsent.push((car, row));
+                } else {
+                    gone.entry(car).or_default().push(row);
+                }
             }
+        }
+        // (the Pi knows nothing of one that only waits)
+        for (car, mut row) in unsent {
+            if let Some(all) = self.waiting.get_mut(&car) {
+                all.retain(|w| w.row.id != row.id);
+                if all.is_empty() {
+                    self.waiting.remove(&car);
+                }
+            }
+            (row.status, row.code, row.waiting) = ("cancelled".into(), Some("cancelled".into()), false);
+            row.msg = Some("It was not sent: it may not run any more.".into());
+            if let Err(e) = self.changed(app, &row) {
+                trouble(&row.car, &e);
+            }
+            self.audit_row(app, "car-command-cancelled", &row, "not sent, as it may not run any more.");
         }
         // what the Pis are owed, written down first (a car turned off: everything at its Pi ends, whatever is known of
         // it here)
@@ -1211,6 +1629,7 @@ impl St {
                     continue;
                 }
                 (row.status, row.code) = ("cancelled".into(), Some("cancelled".into()));
+                row.cancel_told = Some(told);
                 // (one that can't be written down is looked at again)
                 if let Err(e) = self.changed(app, &row) {
                     trouble(&row.car, &e);
@@ -1232,7 +1651,9 @@ impl St {
             (l.rec.owed, l.cancelling) = Default::default();
             return self.save_link(app, car);
         }
-        if !there {
+        // (one that connects just now, which the broker has not told of here: its first status comes next. Sent twice, a
+        // cancel of everything could end what was sent in between)
+        if !there || conn.is_none() {
             return Ok(());
         }
         let all = l.rec.owed.all;
@@ -1259,12 +1680,19 @@ impl St {
         let Some(l) = self.links.get_mut(&car) else { return Ok(()) };
         let Some(c) = l.cancelling.take_if(|c| c.id == id) else { return Ok(()) };
         let owed = &mut l.rec.owed;
+        let mut told = BTreeSet::new();
         if !c.all {
-            owed.ids.retain(|i| !c.ids.contains(i));
+            (told, owed.ids) = std::mem::take(&mut owed.ids).into_iter().partition(|i| c.ids.contains(i));
         } else if owed.at_ms <= c.at_ms {
-            *owed = Default::default();
+            told = std::mem::take(owed).ids;
         }
         self.save_link(app, car)?;
+        for id in told {
+            if let Some(mut row) = self.row(app, car, &id)?.filter(|r| r.cancel_told == Some(false)) {
+                row.cancel_told = Some(true);
+                self.changed(app, &row)?;
+            }
+        }
         self.settle_owed(app, car)
     }
 
@@ -1311,15 +1739,10 @@ impl St {
         let (Some(login), Some(b)) = (l.login.clone(), broker_of(app)) else { return Ok(None) };
         let (vin_h, sm_kid) = (l.paired.vin_h.clone(), l.paired.sm_kid.clone());
         let now = app.now();
-        row.id = store::new_id(now)?;
-        row.car = slug.clone();
-        row.verb = verb.name.to_string();
-        row.args = kept(verb, args);
-        row.tier = registry::tier(verb, args);
-        row.group = registry::group(verb, args).name().to_string();
-        row.status = "queued".into();
-        (row.issued_ms, row.sent_ms, row.at_ms) = (now, now, now);
-        row.exec_deadline_ms = now + u64::from(verb.window_s) * 1000;
+        if row.id.is_empty() {
+            row.id = store::new_id(now)?;
+        }
+        fill(&mut row, car, verb, args, now);
         let hours = &mut self.hours;
         let sent = app.control_keys.with_next_seq(&slug, |key, seq| -> ApiResult<bool> {
             if key.kid() != sm_kid {
@@ -1352,6 +1775,8 @@ impl St {
         if !sent {
             return Ok(None);
         }
+        self.buckets.went(&slug, now);
+        self.due.insert(row.id.clone(), row.exec_deadline_ms);
         self.live.insert(row.id.clone(), row.clone());
         if !own
             && let Some(l) = self.links.get_mut(&car)

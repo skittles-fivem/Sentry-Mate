@@ -81,11 +81,70 @@ test('a schedule in words', () => {
   assert.equal(m.whenText({ ...heat, max_minutes: undefined }, clock), 'Starts 05:00 · until the car finishes (at most 2 h)');
   assert.deepEqual(m.factsOf(heat, clock, 'f'), ['Every day', 'Saturday at 07:00', 'Sunday at 08:00', 'Only below 32 °F', 'Heats to 50 °F']);
   assert.equal(m.whenText({ type: 'charge', end: 360 }, clock), 'Charging ends at 06:00');
+  assert.equal(m.whenText({ type: 'charge', start: 1380, end: 120 }, clock), 'Charges from 23:00 to 02:00 the next day');
+  assert.equal(m.whenText({ type: 'charge', start: 120, end: 360 }, clock), 'Charges from 02:00 to 06:00');
   assert.deepEqual([m.shiftMin(60, -120), m.shiftMin(1400, 60)], [{ min: 1380, day: -1 }, { min: 20, day: 1 }]);
   assert.deepEqual(m.changeLines({ added: ['ch-5'], removed: ['bh-2'], changed: ['wu'] }, new Map([['ch-5', 'Home']])),
     ['Added "Home" (charge schedule)', 'Changed the battery warm-up', 'Deleted a battery heat schedule']);
+  const line = (v) => m.changeLines(v, new Map(), { clock, unit: 'c' })[0];
+  assert.equal(line({ changed: ['wu'], details: { wu: { was: { on: true, low_dc: 44 }, now: { on: false, low_dc: 50 } } } }), 'Changed the battery warm-up: turned off, Low 5.0 °C (was 4.4 °C)');
+  assert.equal(line({ removed: ['ch-7'], details: { 'ch-7': { at: { start: 1380, end: 120 } } } }), 'Deleted a charge schedule (charges from 23:00 to 02:00 the next day)');
+  assert.equal(line({ changed: ['ch-7'], details: { 'ch-7': { was: { start: 60 }, now: { start: null }, moved: true, at: { end: 120 } } } }), 'Changed a charge schedule (charging ends at 02:00): Start not set (was 01:00), another place');
   assert.equal(m.placeAt([{ name: 'Home', lat: 1, lon: 2, radius_m: 60 }], 1000100, 2000000)?.name, 'Home');
   assert.equal(m.placeAt([{ name: 'Home', lat: 1, lon: 2, radius_m: 60 }], 1100000, 2000000), null);
+});
+
+test('a time of the Sentry USB in the reader\'s own zone', () => {
+  const own = (min) => ` (${m.ownTime(min, 180, clock, 'Eastern Time')})`;
+  const heat = { type: 'battery_heat', days: 127, start: 300, max_minutes: 30, one_time: false, times: { sat: 1320 } };
+  assert.equal(m.whenText(heat, clock, own), 'Starts 05:00 (08:00 Eastern Time) · heats up to 30 min');
+  assert.equal(m.factsOf(heat, clock, 'c', own)[1], 'Saturday at 22:00 (01:00 Eastern Time, the next day)');
+  const hours = (a, b, off) => m.ownHours(a, b, off, clock);
+  assert.equal(hours(300, 480, 180), '08:00 to 11:00');
+  assert.equal(hours(1380, 120, 180), '02:00 to 05:00 the next day');
+  assert.equal(hours(1260, 120, 120), '23:00 to 04:00 the next day');
+  assert.equal(hours(60, 300, -120), '23:00 the day before to 03:00');
+});
+
+test('a change that met another one is only what the person changed', () => {
+  const was = { id: 'wu', on: true, mode: 'range', low_dc: 44, high_dc: 211, target_dc: 156, how: 'manual', start: 300, end: 480, days: 127 };
+  const now = { ...was, on: false, high_dc: 250 }, mine = { ...m.draftOf('warmup', was), low_dc: 50 };
+  const next = m.merge('warmup', m.draftOf('warmup', was), mine, now);
+  assert.deepEqual([next.on, next.low_dc, next.high_dc], [false, 50, 250]);
+  assert.deepEqual(m.differences('warmup', now, next, { clock, unit: 'c', place: String }), [['Low', '4.4 °C', '5.0 °C']]);
+  // the place is one thing, and a name in another form of the same letters is no change
+  const item = { name: 'Cafe\u0301', days: 127, start: 60, one_time: false, enabled: true, lat: 5, lon: 6 };
+  const args = m.argsOf('charge', { ...m.draftOf('charge', item), lat: 900, lon: 6 }).args;
+  const moved = m.merge('charge', m.draftOf('charge', item), args, { ...item, name: 'Home', start: 90, lon: 700 });
+  assert.deepEqual([moved.name, moved.start, moved.lat, moved.lon], ['Home', 90, 900, 6]);
+  // nobody knows what was touched: all of it
+  assert.equal(m.merge('charge', null, args, { ...item, start: 90 }).start, 60);
+});
+
+test('a command that is turned off says why, and only that one', () => {
+  const all = ['sched-add', 'sched-edit', 'sched-delete', 'warmup-set'], verbs = (...l) => l.map((verb) => ({ verb }));
+  const d = { level: 'edit', verbs: verbs('sched-edit', 'warmup-set'), why_not: { 'sched-add': 'verb_off', 'sched-delete': 'not_supported' } };
+  assert.deepEqual([m.lackText(d, 'sched-edit'), m.lackText({ ...d, level: 'view' }, 'sched-add')], [null, null]);
+  assert.match(m.lackText(d, 'sched-add'), /turned this off for this car/);
+  assert.match(m.lackText(d, 'sched-delete'), /Update it/);
+  assert.deepEqual(m.lacking(d).map((x) => x.split(': ')[1]), ['adding schedules.', 'deleting schedules.']);
+  assert.match(m.lackText({ ...d, why_not: undefined }, 'sched-add'), /or the Sentry USB needs an update/);
+  const none = (why, c = { reachability: { control: 'on' } }) => m.blocks({ ...d, verbs: [], why_not: Object.fromEntries(all.map((v) => [v, why])) }, m.readControl(c)).all.text;
+  assert.match(none('verb_off'), /An admin turned off changing schedules/);
+  assert.match(none('not_supported'), /^This Sentry USB can't change schedules yet\. Update it\.$/);
+  assert.doesNotMatch(none(undefined), /paired again/);
+  assert.match(none(undefined, { reachability: { control: 'on' }, banners: [{ code: 'not_verified' }] }), /has not answered yet/);
+  assert.match(m.reasonText('not_allowed', { reason: 'verb_off' }), /turned this off for this car/);
+});
+
+test('a typed point and the list of places', () => {
+  assert.deepEqual(['37.5', '37,5°', '37.5° N', '37.5 s', '−12'].map((t) => m.degrees(t, 90)), [37500000, 37500000, 37500000, -37500000, -12000000]);
+  assert.deepEqual([m.degrees('95', 90), m.degrees('', 90), m.degrees('5 E', 90), m.degrees('122.4 W', 180), m.degrees('north', 90)], [null, null, null, -122400000, null]);
+  const places = [{ id: 1, name: 'Mall', lat: 3, lon: 0, address: { locality: 'Oakton' } }, { id: 2, name: 'Mall', lat: 1, lon: 0, address: { locality: 'Elmton' } }, { id: 3, name: 'Office', kind: 'work', lat: 9, lon: 0 },
+    { id: 4, name: 'Home', kind: 'home', lat: 8, lon: 0 }, { id: 5, name: 'Cabin', lat: 2, lon: 0 }];
+  assert.deepEqual(m.placeList(places, { lat: 0, lon: 0 }).map((x) => x.label), ['Home', 'Office', 'Mall (Elmton)', 'Cabin', 'Mall (Oakton)']);
+  assert.deepEqual(m.placeList(places).map((x) => x.label).slice(0, 3), ['Home', 'Office', 'Cabin']);
+  assert.deepEqual(m.placeList(places.slice(0, 2).map((p) => ({ ...p, address: null })), { lat: 0, lon: 0 }, (x) => `${Math.round(x / 1000)} km`).map((x) => x.label), ['Mall (111 km away)', 'Mall (334 km away)']);
 });
 
 test('what can be changed in each state', () => {
@@ -130,8 +189,40 @@ test('a command ends when the list shows it, or says that it does not', () => {
   assert.equal(m.jobText({ ...job, status: 'refused', code: 'not_in_park' }).text, 'Not saved. The car is not in Park.');
   assert.match(m.jobText({ ...job, status: 'refused', code: 'precondition', msg: 'Set up the Sentry Mate connection on the Pi first' }).text, /Set up the Sentry Mate connection on the Pi first\.$/);
   assert.equal(m.jobText({ ...job, outcome: 'saved', seen: 7 }).text, 'Saved. It is in the car.');
+  // the Sentry USB's own words, where they tell more
+  assert.match(m.jobText({ ...job, status: 'refused', code: 'gear_unknown', msg: 'could not read the car\'s state' }).text, /could not read the car, so it did nothing/);
+  assert.match(m.jobText({ ...job, status: 'refused', code: 'gear_unknown' }).text, /whether the car is in Park/);
+  assert.equal(m.reasonText('internal', { msg: 'the schedule store is not running' }), 'The Sentry USB had a problem: the schedule store is not running.');
+  assert.match(m.reasonText('control_off', { msg: 'The Pi has no BLE car key; set one up for this car' }), /no Bluetooth key for this car/);
+  assert.equal(m.jobText({ ...job, status: 'cancelled', code: 'cancelled' }).text, 'Not saved. It was cancelled.');
+  assert.match(m.jobText({ ...job, status: 'failed', code: 'waited_too_long' }).text, /was not sent/);
+  assert.match(m.jobText({ ...job, status: 'queued', waiting: true, slow: true }).text, /^Waiting for the command before it/);
   // an answer nobody planned for still makes a sentence
   assert.ok(m.reasonText('some_new_code').length > 10);
+});
+
+test('a change that may have happened is not called a failure, and is told from a newer list', () => {
+  const args = { days: 127, start: 60, one_time: false, enabled: true, lat: 5, lon: 6 };
+  const job = { verb: 'sched-add', type: 'charge', item: null, args, base: 7, status: 'failed', code: 'internal', msg: 'the Pi restarted; it may have happened', sent_ms: 50, ended_ms: 100 };
+  const text = (o) => m.jobText({ ...job, ...o });
+  assert.deepEqual([text({}).tone, /Not saved/.test(text({}).text)], ['warn', false]);
+  assert.match(text({}).text, /^We can't tell if it was saved: the Sentry USB restarted/);
+  assert.match(text({ verb: 'warmup-test-start', code: 'timeout' }).text, /^We can't tell if it was done: the car did not reply/);
+  const list = (as_of_ms, items) => ({ ver: 8, recv_ms: 1000, items, car_read: { as_of_ms } });
+  const there = { id: 'ch-9', type: 'charge', ver: 8, ...args };
+  assert.equal(m.outcome(job, list(90, [there]), 200), null, 'the car was not read again yet');
+  assert.equal(m.outcome(job, list(150, [there]), 200), 'saved');
+  assert.equal(m.outcome(job, list(150, [{ ...there, ver: 6 }]), 200), 'not_there', 'one like it that was there before');
+  assert.equal(text({ outcome: 'not_there' }).text, 'Not saved: the newest list does not show it.');
+  assert.equal(text({ outcome: 'saved' }).text, 'Saved. It is in the car.');
+});
+
+test('which command keeps its row from being changed', () => {
+  const job = { verb: 'sched-edit', status: 'done', sent_ms: 0, ended_ms: 1000 };
+  const holds = (o, now = 2000) => m.holds({ ...job, ...o }, now);
+  assert.deepEqual([holds({ status: 'queued' }), holds({ status: 'accepted' }), holds({}), holds({}, 40_000)], [true, true, true, false]);
+  assert.deepEqual([holds({ read_back: false }), holds({ status: 'unknown' }), holds({ status: 'refused' }), holds({ outcome: 'saved' }), holds({ verb: 'warmup-test-start', status: 'queued' })], [false, false, false, false, false]);
+  assert.deepEqual([m.jobText({ ...job, item: 'ch-1', read_back: false }).tone], ['warn']);
 });
 
 test('what differs between a change and the schedule as it is now', () => {
@@ -148,6 +239,8 @@ test('the warm-up\'s state in words', () => {
   assert.match(m.heatState({ state: 'heating', test: true, how: 'manual' }).text, /by hand/);
   assert.deepEqual(g({ state: 'unplugged' }), ['waiting', 'Waiting']);
   assert.deepEqual(g({ state: 'not_configured' }), ['off', 'Not set up']);
+  assert.deepEqual([m.heatState({ state: 'waiting', held: true }).title, m.heatState({ state: 'waiting', held: true }).text], ['Stopped', 'Stopped by hand. It starts by itself again in the next set hours.']);
+  assert.deepEqual([m.unplugged({ plugged_in: false, age_ms: 4000 }, 5000), m.unplugged({ plugged_in: null }, 5000), m.unplugged({ plugged_in: false }, 9e5), m.unplugged({ plugged_in: false, age_ms: 9e6 }, 5000)], [true, false, false, false]);
   assert.deepEqual([m.heatState({ state: 'error', msg: 'The car said no' }).text, g(null)[1]], ['The car said no', 'No live status']);
 });
 

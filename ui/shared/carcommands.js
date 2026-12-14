@@ -14,6 +14,10 @@
 //   checkArgs()   what is typed for a command, put right and checked as the server will (a PIN, a name, a key)
 //   actionOf()    whether an account may use a button, and its tier
 //   confirmText() what the question before a command says
+//   rangeOf()     a slider: its ends, its steps, and the person's units (°F, km/h) to the car's and back
+//   rowValue()    what a row says the car is doing now, and where that comes from
+//   whyOff()      why one button is off although commands go through; limitOf() which limit is used up, and until when
+//   purposeText() the line under the page's title
 //   equipmentOf() what a car surely lacks, by its model, its year and its own configuration: those commands are not shown
 //   sectionsFor(), rowOf(), argsOf()   the page's rows for what an account may use, and where a command belongs
 // The words are for someone who is not technical: the Pi is "the Sentry USB" in them.
@@ -22,8 +26,12 @@
 export const FRESH_MS = 75000;
 /** No answer from the Sentry USB after this long: say so (H.2). */
 export const NO_ANSWER_MS = 3000;
-/** No final this long after a command's deadline: unknown (H.2). */
-export const UNKNOWN_MS = 10000;
+/** A final may come this long after a command's deadline: the Sentry USB reads the car's state once more before it. */
+export const GRACE_MS = 10000;
+/** No final this long after the deadline, and the server has not given it up either: unknown (it waits about a minute). */
+export const UNKNOWN_MS = 75000;
+/** A command that waits for the one before it and is still there after this: the server said nothing more of it. */
+const WAITED_MS = 45000;
 /** An unknown command's verb can be sent again after this (H.2). */
 export const UNKNOWN_HOLD_MS = 120000;
 /** A live CAN gear is taken as the car's gear now for this long. */
@@ -33,6 +41,9 @@ const SKEW_MS = 3000;
 
 const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+const capital = (t) => t.replace(/^./, (c) => c.toUpperCase());
+/** ['a', 'b', 'c'] -> 'a, b and c'. */
+const listed = (x) => (x.length > 1 ? `${x.slice(0, -1).join(', ')} and ${x.at(-1)}` : x[0] || '');
 
 /* ------------------------------------------------------------------ words for times */
 
@@ -49,10 +60,11 @@ export function ageText(ms) {
 
 /* ------------------------------------------------------------------ the buttons */
 
-// a row of a section: { id, label, hint, value (a state key: what it shows now), kind, actions, more }
-//   kind      'buttons' (default) | 'range' (a slider and Set) | 'choice' (a list and Set) | 'seat' | 'form'
+// a row of a section: { id, label, hint, tip (said where no value is known), value (a state key: what it shows now), also (one more, shown after it), about (what of the
+//                        car it changes, where no value says it), kind, actions, more, short }
+//   kind      'buttons' (default) | 'range' (a slider and Set; its actions are buttons beside it) | 'choice' (a list and Set) | 'seat'
 //   actions   [{ verb, args, label, danger }]; for the other kinds `verb` and what makes the args
-//   more      rarely used: folded under "More"
+//   more      rarely used: folded, and named in the fold's line by `short`
 const b = (verb, label, args = {}, opt = {}) => ({ verb, label, args, ...opt });
 const onOff = (verb) => [b(verb, 'On', { on: true }), b(verb, 'Off', { on: false })];
 export const SEATS = Object.freeze([['fl', 'Front left'], ['fr', 'Front right'], ['rl', 'Rear left'], ['rc', 'Rear middle'], ['rr', 'Rear right'], ['3l', 'Third row left'], ['3r', 'Third row right']]);
@@ -65,72 +77,68 @@ const pubField = { name: 'pub', label: 'Public key', type: 'text', hint: 'The te
 const roleField = { name: 'role', label: 'What the key may do', type: 'select', options: KEY_ROLES };
 const formField = { name: 'form', label: 'What the key is', type: 'select', options: KEY_FORMS };
 
-/** Every section of the tab, in page order. `col`: which of the two columns of a wide page it stands in. */
+/**
+ * Every section of the tab, in page order. Each thing of the car stands in one row. Unlock is in another section than Lock, and
+ * last there (docs/car-control.md, H.2).
+ */
 export const SECTIONS = Object.freeze([
-  { id: 'security', title: 'Lock and Sentry', icon: 'lock', col: 0, rows: [
-    { id: 'lock', label: 'Doors', value: 'locked', actions: [b('lock', 'Lock')] },
-    { id: 'sentry', label: 'Sentry Mode', value: 'sentry_on', actions: [b('sentry-on', 'Turn on'), b('sentry-off', 'Turn off')] },
-    { id: 'auto-secure', label: 'Close everything and lock', hint: 'Closes the powered doors, then locks.', actions: [b('auto-secure', 'Close and lock')], more: true },
-    { id: 'guest', label: 'Guest mode', value: 'guest_on', actions: onOff('guest-mode'), more: true },
+  { id: 'security', title: 'Lock and Sentry', icon: 'lock', rows: [
+    { id: 'lock', label: 'Lock the car', value: 'locked', also: 'doors_open', actions: [b('lock', 'Lock')] },
+    { id: 'sentry', label: 'Sentry Mode', value: 'sentry_on', actions: [b('sentry-on', 'On'), b('sentry-off', 'Off')] },
+    { id: 'auto-secure', label: 'Close everything and lock', tip: 'Closes the powered doors, then locks', actions: [b('auto-secure', 'Close and lock')] },
+    { id: 'guest', label: 'Guest mode', tip: 'Hides your personal data on the car’s screen', value: 'guest_on', actions: onOff('guest-mode') },
+    { id: 'p2d', label: 'PIN to drive', tip: 'A PIN before anybody can drive', value: 'p2d_on', actions: [b('pin-to-drive', 'On', { on: true }, { fields: [pinField] }), b('pin-to-drive', 'Off', { on: false }, { fields: [pinField] }), b('pin-to-drive-reset', 'Remove the PIN')] },
   ] },
-  { id: 'climate', title: 'Climate', icon: 'thermo', col: 0, rows: [
+  { id: 'access', title: 'Doors, trunk and windows', icon: 'car', rows: [
+    { id: 'frunk', label: 'Frunk', value: 'frunk_open', actions: [b('frunk-open', 'Open')] },
+    { id: 'trunk', label: 'Trunk', value: 'trunk_open', actions: [b('trunk-open', 'Open'), b('trunk-close', 'Close'), b('trunk-stop', 'Stop')] },
+    { id: 'windows', label: 'Windows', value: 'windows_open', actions: [b('windows-vent', 'Open a little'), b('windows-close', 'Close')] },
+    { id: 'door', label: 'Powered doors', value: 'doors_open', kind: 'seat', arg2: 'door', seats: DOORS, levels: [['door-open', 'Open'], ['door-close', 'Close']] },
+    { id: 'sunroof', label: 'Sunroof', value: 'sunroof_pct', actions: [b('sunroof', 'Vent', { action: 'vent' }), b('sunroof', 'Open', { action: 'open' }), b('sunroof', 'Close', { action: 'close' })] },
+    { id: 'tonneau', label: 'Bed cover', value: 'tonneau_open', actions: [b('tonneau', 'Open', { action: 'open' }), b('tonneau', 'Close', { action: 'close' }), b('tonneau', 'Stop', { action: 'stop' })] },
+    { id: 'homelink', label: 'Garage door (HomeLink)', tip: 'Presses the car’s own garage door button', actions: [b('homelink', 'Press')] },
+    { id: 'remote-start', label: 'Driving without a key', tip: 'For someone who has no key or phone with them', value: 'drive_enabled', actions: [b('remote-start', 'Allow')] },
+    // the far end of the section, on its own (H.2)
+    { id: 'unlock', label: 'Unlock the car', tip: 'Locks again by itself if no door opens', about: 'locked', apart: true, actions: [b('unlock', 'Unlock', {}, { danger: true })] },
+  ] },
+  { id: 'climate', title: 'Climate', icon: 'thermo', rows: [
     { id: 'climate', label: 'Climate', value: 'hvac_on', actions: [b('climate-on', 'On'), b('climate-off', 'Off')] },
-    { id: 'temp', label: 'Temperature', value: 'set_dc', kind: 'range', verb: 'climate-set-temp', arg: 'driver_dc', unit: 'temp', hint: 'Both front seats.' },
+    { id: 'temp', label: 'Temperature', value: 'set_dc', kind: 'range', verb: 'climate-set-temp', arg: 'driver_dc', unit: 'temp', hint: 'Both front seats' },
     { id: 'defrost', label: 'Defrost at full power', value: 'defrost_on', actions: onOff('defrost-max') },
     { id: 'precond', label: 'Warm the battery', value: 'precond_on', actions: onOff('battery-precondition') },
-    { id: 'windows-close', label: 'Windows', value: 'windows_open', actions: [b('windows-close', 'Close')] },
-    { id: 'keeper', label: 'Keep climate on after leaving', value: 'keeper', kind: 'choice', verb: 'climate-keeper', arg: 'mode', options: [['off', 'Off'], ['keep', 'Keep'], ['dog', 'Dog Mode'], ['camp', 'Camp Mode']], more: true },
-    { id: 'cop', label: 'Cabin overheat protection', value: 'cop', kind: 'choice', verb: 'cabin-overheat', arg: 'cop', options: [['off', 'Off'], ['on', 'On'], ['fan_only', 'Fan only']], more: true },
-    { id: 'cop-temp', label: 'Overheat protection starts at', value: 'cop_level', kind: 'choice', verb: 'cop-temp', arg: 'level', options: [['low', 'Low'], ['medium', 'Medium'], ['high', 'High']], more: true },
-    { id: 'bioweapon', label: 'Bioweapon Defense Mode', value: 'bioweapon', actions: onOff('bioweapon-mode'), more: true },
-    { id: 'sunroof-close', label: 'Sunroof', value: 'sunroof_pct', actions: [b('sunroof', 'Close', { action: 'close' })], more: true },
+    { id: 'keeper', label: 'Keep climate on after leaving', tip: 'Also for a dog or a night in the car', value: 'keeper', kind: 'choice', verb: 'climate-keeper', arg: 'mode', options: [['off', 'Off'], ['keep', 'Keep'], ['dog', 'Dog Mode'], ['camp', 'Camp Mode']] },
+    { id: 'cop', label: 'Cabin overheat protection', tip: 'Keeps a parked car from getting too hot', value: 'cop', kind: 'choice', verb: 'cabin-overheat', arg: 'cop', options: [['off', 'Off'], ['on', 'On'], ['fan_only', 'Fan only']] },
+    { id: 'cop-temp', label: 'Overheat protection starts at', tip: 'How warm the parked car may get', value: 'cop_level', kind: 'choice', verb: 'cop-temp', arg: 'level', options: [['low', 'Low'], ['medium', 'Medium'], ['high', 'High']] },
+    { id: 'bioweapon', label: 'Bioweapon Defense Mode', tip: 'Cleans the air with the fan at full power', value: 'bioweapon', actions: onOff('bioweapon-mode') },
   ] },
-  { id: 'seats', title: 'Seats and wheel', icon: 'steer', col: 0, rows: [
-    { id: 'seat-heat', label: 'Seat heating', kind: 'seat', verb: 'seat-heater', seats: SEATS, levels: LEVELS },
-    { id: 'wheel', label: 'Steering wheel heating', value: 'wheel_heat', actions: onOff('steering-heater') },
-    { id: 'seat-cool', label: 'Seat cooling', kind: 'seat', verb: 'seat-cooler', seats: SEATS.slice(0, 2), levels: LEVELS, more: true },
-    { id: 'seat-auto', label: 'Automatic seat climate', kind: 'seat', verb: 'auto-seat-climate', seats: SEATS.slice(0, 2), levels: [[true, 'On'], [false, 'Off']], more: true },
-  ] },
-  { id: 'charging', title: 'Charging', icon: 'bolt', col: 1, rows: [
+  { id: 'charging', title: 'Charging', icon: 'bolt', rows: [
     { id: 'charge', label: 'Charging', value: 'charging', actions: [b('charge-start', 'Start'), b('charge-stop', 'Stop')] },
     { id: 'limit', label: 'Charge limit', value: 'limit_pct', kind: 'range', verb: 'set-charge-limit', arg: 'pct', unit: 'pct' },
     { id: 'amps', label: 'Charging current', value: 'amps', kind: 'range', verb: 'set-charging-amps', arg: 'amps', unit: 'amps' },
     { id: 'port', label: 'Charge port', value: 'charge_port_open', actions: [b('charge-port-open', 'Open'), b('charge-port-close', 'Close')] },
-    { id: 'cable', label: 'Charge cable', value: 'cable_latched', actions: [b('charge-cable-unlatch', 'Release')], more: true },
+    { id: 'cable', label: 'Charge cable', value: 'cable_latched', actions: [b('charge-cable-unlatch', 'Release')] },
   ] },
-  { id: 'alerts', title: 'Find the car', icon: 'pin', col: 1, rows: [
-    { id: 'alert', label: 'Horn and lights', actions: [b('flash', 'Flash lights'), b('honk', 'Honk')] },
+  { id: 'seats', title: 'Seats and wheel', icon: 'steer', rows: [
+    { id: 'seat-heat', label: 'Seat heating', tip: 'Choose a seat, then how warm', kind: 'seat', verb: 'seat-heater', seats: SEATS, levels: LEVELS },
+    { id: 'wheel', label: 'Steering wheel heating', tip: 'Warms the steering wheel', value: 'wheel_heat', actions: onOff('steering-heater') },
+    { id: 'seat-cool', label: 'Seat cooling', tip: 'Choose a seat, then how cool', kind: 'seat', verb: 'seat-cooler', seats: SEATS.slice(0, 2), levels: LEVELS },
+    { id: 'seat-auto', label: 'Automatic seat climate', tip: 'The car chooses heating and cooling itself', kind: 'seat', verb: 'auto-seat-climate', seats: SEATS.slice(0, 2), levels: [[true, 'On'], [false, 'Off']] },
   ] },
-  { id: 'media', title: 'Music', icon: 'signals', col: 1, rows: [
-    { id: 'play', label: 'Playback', actions: [b('media-prev', 'Previous'), b('media-toggle', 'Play or pause'), b('media-next', 'Next')] },
-    { id: 'volume', label: 'Volume', value: 'volume', actions: [b('volume', 'Quieter', { delta: -1 }), b('volume', 'Louder', { delta: 1 })] },
-    { id: 'fav', label: 'Favorites', actions: [b('media-fav-prev', 'Previous'), b('media-fav-next', 'Next')], more: true },
-    { id: 'volume-set', label: 'Set the volume', kind: 'range', value: 'volume', verb: 'volume', arg: 'abs_x10', unit: 'volume', more: true },
+  { id: 'media', title: 'Horn, lights and music', icon: 'signals', rows: [
+    { id: 'alert', label: 'Find the car', tip: 'Where the car stands, it blinks or beeps', actions: [b('flash', 'Flash lights'), b('honk', 'Honk')] },
+    { id: 'play', label: 'Playback', tip: 'The music in the car', actions: [b('media-prev', 'Previous'), b('media-toggle', 'Play or pause'), b('media-next', 'Next')] },
+    { id: 'volume', label: 'Volume', tip: 'The music in the car', value: 'volume', kind: 'range', verb: 'volume', arg: 'abs_x10', unit: 'volume', actions: [b('volume', 'Quieter', { delta: -1 }), b('volume', 'Louder', { delta: 1 })] },
+    { id: 'fav', label: 'Favorites', tip: 'The favorites of the car’s player', actions: [b('media-fav-prev', 'Previous'), b('media-fav-next', 'Next')] },
   ] },
-  { id: 'access', title: 'Open the car', icon: 'car', col: 1, rows: [
-    { id: 'frunk', label: 'Frunk', value: 'frunk_open', actions: [b('frunk-open', 'Open')] },
-    { id: 'trunk', label: 'Trunk', value: 'trunk_open', actions: [b('trunk-open', 'Open'), b('trunk-close', 'Close'), b('trunk-stop', 'Stop')] },
-    { id: 'windows', label: 'Windows', value: 'windows_open', actions: [b('windows-vent', 'Open a little')] },
-    { id: 'door', label: 'Powered doors', value: 'doors_open', kind: 'seat', arg2: 'door', seats: DOORS, levels: [['door-open', 'Open'], ['door-close', 'Close']], more: true },
-    { id: 'sunroof', label: 'Sunroof', value: 'sunroof_pct', actions: [b('sunroof', 'Vent', { action: 'vent' }), b('sunroof', 'Open', { action: 'open' })], more: true },
-    { id: 'tonneau', label: 'Bed cover', value: 'tonneau_open', actions: [b('tonneau', 'Open', { action: 'open' }), b('tonneau', 'Close', { action: 'close' }), b('tonneau', 'Stop', { action: 'stop' })], more: true },
-    { id: 'homelink', label: 'Garage door (HomeLink)', actions: [b('homelink', 'Press')], more: true },
-    { id: 'remote-start', label: 'Driving without a key', value: 'drive_enabled', actions: [b('remote-start', 'Allow')], more: true },
-    // the far side of the section, on its own (H.2)
-    { id: 'unlock', label: 'Doors', value: 'locked', apart: true, actions: [b('unlock', 'Unlock', {}, { danger: true })] },
-  ] },
-  { id: 'software', title: 'Software update', icon: 'chip', col: 1, rows: [
-    { id: 'update', label: 'Software update', value: 'update_state', actions: [b('sw-update-cancel', 'Cancel'), b('sw-update-schedule', 'Install', {}, { fields: [{ name: 'offset_s', label: 'Start', type: 'select', options: [['0', 'Now'], ['3600', 'In 1 hour'], ['7200', 'In 2 hours'], ['21600', 'In 6 hours'], ['43200', 'In 12 hours'], ['86400', 'In 24 hours']], number: true }] })], more: true },
-  ] },
-  { id: 'admin', title: 'Car settings', icon: 'settings', col: 0, rows: [
-    { id: 'accessory', label: 'Keep accessory power on', value: 'keep_acc', actions: onOff('keep-accessory'), more: true },
-    { id: 'low-power', label: 'Low power mode', value: 'low_power', actions: onOff('low-power-mode'), more: true },
-    { id: 'speed-limit', label: 'Speed limit', value: 'limit_mph', kind: 'range', verb: 'speed-limit-set', arg: 'mph', unit: 'mph', more: true },
-    { id: 'speed-limit-on', label: 'Speed limit mode', value: 'limit_on', actions: [b('speed-limit-activate', 'On', {}, { fields: [pinField] }), b('speed-limit-deactivate', 'Off', {}, { fields: [pinField] }), b('speed-limit-clear-pin', 'Clear its PIN', {}, { fields: [pinField] })], more: true },
-    { id: 'valet', label: 'Valet mode', value: 'valet_on', actions: [b('valet-mode', 'On', { on: true }, { fields: [pinField] }), b('valet-mode', 'Off', { on: false }, { fields: [{ ...pinField, label: 'PIN (4 digits), if it has one', optional: true }] }), b('valet-reset-pin', 'Reset its PIN')], more: true },
-    { id: 'p2d', label: 'PIN to drive', value: 'p2d_on', actions: [b('pin-to-drive', 'On', { on: true }, { fields: [pinField] }), b('pin-to-drive', 'Off', { on: false }, { fields: [pinField] }), b('pin-to-drive-reset', 'Reset the PIN')], more: true },
-    { id: 'rename', label: 'Name in the car', actions: [b('set-vehicle-name', 'Rename', {}, { fields: [{ name: 'name', label: 'New name', type: 'text', max: 20, hint: 'Up to 20 characters. It shows on the car’s screen and in the Tesla app.' }] })], more: true },
-    { id: 'keys', label: 'Car keys', actions: [b('key-add', 'Add', {}, { fields: [pubField, roleField, formField] }), b('key-temporary', 'Add for a time', {}, { fields: [pubField, roleField, formField, { name: 'seconds', label: 'For how long', type: 'select', number: true, options: [['3600', '1 hour'], ['14400', '4 hours'], ['86400', '1 day'], ['259200', '3 days'], ['604800', '1 week']] }] }), b('key-remove', 'Remove', {}, { fields: [pubField] })], more: true },
+  { id: 'admin', title: 'Software and car settings', icon: 'settings', rows: [
+    { id: 'update', label: 'Software update', value: 'update_state', actions: [b('sw-update-schedule', 'Install', {}, { fields: [{ name: 'offset_s', label: 'Start', type: 'select', choose: 'Choose a time', options: [['0', 'Now'], ['3600', 'In 1 hour'], ['7200', 'In 2 hours'], ['21600', 'In 6 hours'], ['43200', 'In 12 hours'], ['86400', 'In 24 hours']], number: true }] }), b('sw-update-cancel', 'Cancel the update')] },
+    { id: 'valet', label: 'Valet mode', tip: 'Slower, with the frunk and glovebox locked', short: 'valet mode', value: 'valet_on', actions: [b('valet-mode', 'On', { on: true }, { fields: [pinField] }), b('valet-mode', 'Off', { on: false }, { fields: [{ ...pinField, label: 'PIN (4 digits), if it has one', optional: true }] }), b('valet-reset-pin', 'Remove its PIN')], more: true },
+    { id: 'speed-limit-on', label: 'Speed limit mode', tip: 'The car drives no faster than the limit below', value: 'limit_on', actions: [b('speed-limit-activate', 'On', {}, { fields: [pinField] }), b('speed-limit-deactivate', 'Off', {}, { fields: [pinField] }), b('speed-limit-clear-pin', 'Remove its PIN', {}, { fields: [pinField] })], more: true },
+    { id: 'speed-limit', label: 'Speed limit', tip: 'For speed limit mode', short: 'speed limit', value: 'limit_mph', kind: 'range', verb: 'speed-limit-set', arg: 'mph', unit: 'mph', more: true },
+    { id: 'low-power', label: 'Low power mode', tip: 'Saves battery while parked', short: 'low power mode', value: 'low_power', actions: onOff('low-power-mode'), more: true },
+    { id: 'accessory', label: 'Keep accessory power on', tip: 'Power in the sockets while parked', short: 'accessory power', value: 'keep_acc', actions: onOff('keep-accessory'), more: true },
+    { id: 'rename', label: 'Name in the car', tip: 'As it shows on its screen and in the Tesla app', short: 'name', actions: [b('set-vehicle-name', 'Rename', {}, { fields: [{ name: 'name', label: 'New name', type: 'text', max: 20, hint: 'Up to 20 characters. It shows on the car’s screen and in the Tesla app.' }] })], more: true },
+    { id: 'keys', label: 'Car keys', tip: 'Add or remove a key of the car', short: 'car keys', actions: [b('key-add', 'Add', {}, { fields: [pubField, roleField, formField] }), b('key-temporary', 'Add for a time', {}, { fields: [pubField, roleField, formField, { name: 'seconds', label: 'For how long', type: 'select', number: true, options: [['3600', '1 hour'], ['14400', '4 hours'], ['86400', '1 day'], ['259200', '3 days'], ['604800', '1 week']] }] }), b('key-remove', 'Remove', {}, { fields: [pubField] })], more: true },
   ] },
 ]);
 
@@ -144,8 +152,8 @@ const NAMES = {
   'climate-on': 'Turn climate on', 'climate-off': 'Turn climate off', 'climate-set-temp': 'Set the temperature',
   'sentry-on': 'Turn Sentry Mode on', 'sentry-off': 'Turn Sentry Mode off', honk: 'Honk the horn', flash: 'Flash the lights',
   'media-toggle': 'Play or pause', 'media-next': 'Next track', 'media-prev': 'Previous track', 'media-fav-next': 'Next favorite', 'media-fav-prev': 'Previous favorite', volume: 'Change the volume',
-  'speed-limit-set': 'Set the speed limit', 'speed-limit-activate': 'Turn speed limit mode on', 'speed-limit-deactivate': 'Turn speed limit mode off', 'speed-limit-clear-pin': 'Clear the speed limit PIN',
-  'valet-reset-pin': 'Reset the valet PIN', 'pin-to-drive-reset': 'Reset PIN to drive', 'sw-update-schedule': 'Install the software update', 'sw-update-cancel': 'Cancel the software update',
+  'speed-limit-set': 'Set the speed limit', 'speed-limit-activate': 'Turn speed limit mode on', 'speed-limit-deactivate': 'Turn speed limit mode off', 'speed-limit-clear-pin': 'Remove the speed limit PIN',
+  'valet-reset-pin': 'Remove the valet PIN', 'pin-to-drive-reset': 'Remove the PIN to drive', 'sw-update-schedule': 'Install the software update', 'sw-update-cancel': 'Cancel the software update',
   'set-vehicle-name': 'Rename', 'key-add': 'Add a car key', 'key-remove': 'Remove a car key', 'key-temporary': 'Add a car key for a time',
   'sched-add': 'Add a schedule', 'sched-edit': 'Change a schedule', 'sched-delete': 'Delete a schedule', 'warmup-set': 'Change battery warm-up', 'warmup-test-start': 'Start heating the battery', 'warmup-test-stop': 'Stop heating the battery',
   ping: 'Check the link', cancel: 'Cancel commands', 'log-sync': 'Read the Sentry USB’s log', 'rotate-key': 'Change the command key',
@@ -161,9 +169,14 @@ const BARE = {
 };
 const nameOf = (list, k) => (list.find(([v]) => String(v) === String(k)) || [null, String(k ?? '')])[1];
 const deg = (dc, fahrenheit) => (fahrenheit ? `${Math.round((dc / 10) * 1.8 + 32)} °F` : `${(dc / 10).toFixed(1)} °C`);
+// (the car takes whole miles an hour: the number is what one of them is)
+const speed = (mph, km) => (km ? `${Math.round(mph * 1.609344)} km/h` : `${mph} mph`);
+/** Where cabin overheat protection starts, in °C: the car's three steps. */
+const COP_C = { low: 30, medium: 35, high: 40 };
+const copText = (v, fahrenheit) => (COP_C[v] ? `${capital(v)} (${fahrenheit ? `${COP_C[v] * 1.8 + 32} °F` : `${COP_C[v]} °C`})` : null);
 
 /** What a command does, in a few words: commandName('set-charge-limit', { pct: 80 }) -> 'Set the charge limit to 80%'. */
-export function commandName(verb, args = {}, { fahrenheit = false } = {}) {
+export function commandName(verb, args = {}, { fahrenheit = false, km = false } = {}) {
   const a = isObj(args) ? args : {};
   if (ON_OFF[verb]) return typeof a.on === 'boolean' ? `Turn ${ON_OFF[verb]} ${a.on ? 'on' : 'off'}` : `Change ${ON_OFF[verb]}`;
   // (the Sentry USB's own log has no args)
@@ -173,13 +186,13 @@ export function commandName(verb, args = {}, { fahrenheit = false } = {}) {
     case 'set-charge-limit': return num(a.pct) != null ? `Set the charge limit to ${a.pct}%` : NAMES[verb];
     case 'set-charging-amps': return num(a.amps) != null ? `Set the charging current to ${a.amps} A` : NAMES[verb];
     case 'climate-set-temp': return num(a.driver_dc) != null ? `Set the temperature to ${deg(a.driver_dc, fahrenheit)}` : NAMES[verb];
-    case 'speed-limit-set': return num(a.mph) != null ? `Set the speed limit to ${a.mph} mph` : NAMES[verb];
+    case 'speed-limit-set': return num(a.mph) != null ? `Set the speed limit to ${speed(a.mph, km)}` : NAMES[verb];
     case 'seat-heater': return `${seat()} seat heating: ${nameOf(LEVELS, a.level).toLowerCase()}`.replace(/^./, (c) => c.toUpperCase());
     case 'seat-cooler': return `${seat()} seat cooling: ${nameOf(LEVELS, a.level).toLowerCase()}`.replace(/^./, (c) => c.toUpperCase());
     case 'auto-seat-climate': return `${seat()} seat: automatic climate ${a.on === false ? 'off' : 'on'}`.replace(/^./, (c) => c.toUpperCase());
     case 'climate-keeper': return { off: 'Turn off keeping climate on', keep: 'Keep climate on', dog: 'Turn Dog Mode on', camp: 'Turn Camp Mode on' }[a.mode] || 'Keep climate on after leaving';
     case 'cabin-overheat': return a.on === false ? 'Turn cabin overheat protection off' : a.fan_only ? 'Turn cabin overheat protection on (fan only)' : 'Turn cabin overheat protection on';
-    case 'cop-temp': return `Cabin overheat protection: ${a.level || 'temperature'}`;
+    case 'cop-temp': return a.level ? `Start cabin overheat protection at ${(copText(a.level, fahrenheit) || a.level).replace(/^./, (c) => c.toLowerCase())}` : BARE[verb];
     case 'door-open': case 'door-close': return a.door ? `${verb === 'door-open' ? 'Open' : 'Close'} the ${nameOf(DOORS, a.door).toLowerCase()} door` : NAMES[verb];
     case 'tonneau': return { open: 'Open the bed cover', close: 'Close the bed cover', stop: 'Stop the bed cover' }[a.action] || 'Move the bed cover';
     case 'sunroof': return { vent: 'Vent the sunroof', open: 'Open the sunroof', close: 'Close the sunroof' }[a.action] || 'Move the sunroof';
@@ -197,6 +210,21 @@ export function tierOf(verb, args, top) {
   if (verb === 'climate-keeper') return args?.mode === 'dog' ? 1 : 0;
   return top ?? 0;
 }
+// the commands that work on a sleeping car as it is, and those the car refuses then; every other one wakes it first (the registry's
+// wake rule; tests/carcommands.test.js holds the two together)
+const NO_WAKE = new Set(['lock', 'unlock', 'auto-secure', 'remote-start', 'frunk-open', 'trunk-open', 'trunk-close', 'trunk-stop', 'door-open', 'door-close', 'tonneau', 'sentry-off', 'key-add', 'key-remove', 'key-temporary']);
+const NOT_ASLEEP = new Set(['media-toggle', 'media-next', 'media-prev', 'media-fav-next', 'media-fav-prev', 'volume']);
+/** What a command does to a sleeping car: 'wakes' it first, is 'refused', or 'works' as it is. */
+export const onSleeping = (verb) => (NOT_ASLEEP.has(verb) ? 'refused' : NO_WAKE.has(verb) ? 'works' : 'wakes');
+const OPENING = new Set(['unlock', 'frunk-open', 'trunk-open', 'door-open', 'windows-vent', 'homelink', 'remote-start']);
+/** Whether a command opens the car: the Sentry USB takes only a few of them an hour (I.4). */
+export const opens = (verb, args = {}) => OPENING.has(verb) || (verb === 'tonneau' && args?.action === 'open') || (verb === 'sunroof' && ['vent', 'open'].includes(args?.action));
+const isStop = (verb, args) => verb === 'trunk-stop' || (verb === 'tonneau' && args?.action === 'stop');
+/** Lock and the stops go before everything that waits, and no limit of the car holds them. */
+const goesFirst = (verb, args) => verb === 'lock' || isStop(verb, args);
+/** What is pressed several times in a row: each press is a command of its own. */
+const INROW = /^(volume$|media-|seat-|auto-seat-)/;
+
 /** The group of a verb with these args (only the sunroof's depends on them). */
 export const groupOf = (verb, args, given) => (verb === 'sunroof' ? (args?.action === 'close' ? 'comfort' : 'access') : given);
 
@@ -244,17 +272,27 @@ export function readControl(d, nowMs) {
   const heard = num(r.status_age_ms) != null ? nowMs - r.status_age_ms : null;
   // (empty while no status came: not told, so nothing is hidden)
   const piVerbs = Array.isArray(pi.verbs) && pi.verbs.length ? new Set(pi.verbs) : null;
-  // the groups its own switches leave on; 'basic' (wake) goes with any other (E.4). Empty: not told, so nothing is hidden
-  const allow = new Set(Array.isArray(pi.allow) ? pi.allow : []);
-  const listed = (Array.isArray(d?.verbs) ? d.verbs : []).filter((v) => isObj(v) && typeof v.verb === 'string' && (!piVerbs || piVerbs.has(v.verb)));
-  const offThere = (v) => allow.size > 0 && v.group != null && v.group !== 'basic' && !allow.has(v.group);
+  // the groups its own switches leave on; 'basic' (wake) goes with any other but the schedules (E.4). Without a status nothing
+  // is told, so nothing is hidden; with none of them on (as right after pairing) a banner says so, and nothing is hidden either
+  const told = Array.isArray(pi.allow) && (pi.version != null || !!piVerbs || pi.allow.length > 0);
+  const allow = new Set(told ? pi.allow : []);
+  const rows = (Array.isArray(d?.verbs) ? d.verbs : []).filter((v) => isObj(v) && typeof v.verb === 'string' && (!piVerbs || piVerbs.has(v.verb)));
+  const offThere = (v) => allow.size > 0 && v.group != null && (v.group === 'basic' ? ![...allow].some((g) => g !== 'schedules') : !allow.has(v.group));
+  const most = isObj(d?.limits) ? d.limits : {};
+  const left = (n, next) => (num(n) == null ? null : { left: n, next_ms: num(next) });
   return {
     role: d?.role || 'viewer',
     // what the account may use, less what this Sentry USB's version does not know (J.8)
-    verbs: listed.filter((v) => !offThere(v)),
+    verbs: rows.filter((v) => !offThere(v)),
     // groups the account may use that are switched off on the Sentry USB itself
-    off_groups: [...new Set(listed.filter(offThere).map((v) => v.group))],
-    steps: { password: !!steps.password, code: !!steps.code, car_code: !!steps.car_code, by_admin: Array.isArray(steps.set_by_admin) ? steps.set_by_admin : [] },
+    off_groups: [...new Set(rows.filter(offThere).map((v) => v.group))].filter((g) => g !== 'basic'),
+    // heard, and none of its groups is on
+    pi_none: told && !allow.size,
+    // how many may go now, and when the next one may: all together, risky ones, what opens the car (null: not told)
+    limits: { car: left(most.car_left, most.car_next_ms), risky: left(most.risky_left, most.risky_next_ms), opening: left(most.opening_left, most.opening_next_ms) },
+    locked_until_ms: num(most.steps_locked_until_ms),
+    driver_right: typeof d?.driver_right === 'boolean' ? d.driver_right : null,
+    steps: { password: !!steps.password, code: !!steps.code, car_code: !!steps.car_code, slot: steps.car_code_slot !== false, by_admin: Array.isArray(steps.set_by_admin) ? steps.set_by_admin : [] },
     heard_ms: heard,
     online: r.online !== false && heard != null,
     ble: r.ble ?? null,
@@ -282,9 +320,13 @@ export function withLink(c, ev, nowMs) {
   for (const k of ['ble', 'session', 'clock_synced']) if (k in ev) out[k] = ev[k];
   if ('control_on' in ev) out.pi_on = ev.control_on !== false;
   if ('car_code_required' in ev) out.pi = { ...c.pi, car_code: !!ev.car_code_required };
-  if (num(ev.takeover_ms) != null) out.takeover_ms = ev.takeover_ms;
+  // (one that this page knows may be put away already: only a newer one is news)
+  if (num(ev.takeover_ms) != null && !(ev.takeover_ms <= c.takeover_ms)) {
+    out.takeover_ms = ev.takeover_ms;
+    out.banners = [...c.banners.filter((x) => x.code !== 'takeover'), { code: 'takeover', at_ms: ev.takeover_ms }];
+  }
   if ('bad_signature_ms' in ev) {
-    const at = num(ev.bad_signature_ms), rest = c.banners.filter((x) => x.code !== 'bad_signature');
+    const at = num(ev.bad_signature_ms), rest = out.banners.filter((x) => x.code !== 'bad_signature');
     out.banners = at == null ? rest : [...rest, { code: 'bad_signature', at_ms: at }];
   }
   return out;
@@ -294,7 +336,7 @@ export function withLink(c, ev, nowMs) {
  * The values of the Overview's Now a control can show beside its button, as { key: { value, source, at_ms } } with the
  * keys of `car_state`: live CAN frames, the car's logs or the Tesla API, whichever the Now has.
  */
-export function nowValues(now) {
+export function nowValues(now, { driverRight = null } = {}) {
   const out = {};
   if (!isObj(now)) return out;
   const put = (k, p, f = (v) => v) => {
@@ -306,7 +348,9 @@ export function nowValues(now) {
   // the gear only from live CAN: an older one of a log would hide the Sentry USB's own
   if (now.gear?.sources?.[0]?.kind === 'smo_live') put('gear', now.gear);
   put('sentry_on', f.sentry, bool);
-  put('hvac_on', f.climate, (v) => ({ on: true, precondition: true, off: false }[v] ?? null));
+  // (the car's own messages also say "on" while only cabin overheat protection runs: the control answer and the logs tell the two
+  // apart, so from here only another input's word)
+  if (!['smo', 'smo_live'].includes(f.climate?.sources?.[0]?.kind)) put('hvac_on', f.climate, (v) => ({ on: true, precondition: true, off: false }[v] ?? null));
   put('keeper', f.keep_climate, (v) => ({ off: 'off', on: 'keep', dog: 'dog', camp: 'camp' }[v] ?? null));
   put('keep_acc', f.accessory_power, bool);
   // (the Tesla API's is the cabin's, so only a message of the car itself)
@@ -314,12 +358,16 @@ export function nowValues(now) {
   put('trunk_open', f.trunk, bool);
   put('frunk_open', f.frunk, bool);
   put('charge_port_open', f.charge_port_open, bool);
-  // (an open one is left to the Sentry USB: which side is the driver's is not said here)
-  const doors = ['fl', 'fr', 'rl', 'rr'].map((k) => f.doors?.[k]);
-  if (doors.every((d) => d?.value === false && num(d.at_ms) != null)) put('doors_open', doors.reduce((x, d) => (d.at_ms < x.at_ms ? d : x)), () => 0);
+  // an open one is said as soon as one is, with the newest time; "all closed" only once each of the four says so, with the oldest
+  const doors = [['fl', 'Front left'], ['fr', 'Front right'], ['rl', 'Rear left'], ['rr', 'Rear right']].map(([k, name]) => ({ name, ...f.doors?.[k] }));
+  const open = doors.filter((d) => d.value === true && num(d.at_ms) != null), by = (list, newest) => list.reduce((x, d) => ((newest ? d.at_ms > x.at_ms : d.at_ms < x.at_ms) ? d : x));
+  if (open.length) put('doors_open', by(open, true), () => open.map((d) => d.name));
+  else if (doors.every((d) => d.value === false && num(d.at_ms) != null)) put('doors_open', by(doors, false), () => 0);
   put('limit_pct', c.limit_pct, (v) => Math.round(v));
   put('charging', c.status, (v) => (typeof v === 'string' ? v === 'charging' : null));
-  put('set_dc', now.setpoint_left_c, (v) => Math.round(v * 10));
+  // the driver's side; where nobody says which that is, only a temperature that both sides have
+  const left = now.setpoint_left_c, right = now.setpoint_right_c;
+  if (driverRight != null || left?.value === right?.value || right?.value == null) put('set_dc', driverRight === true ? right : left, (v) => Math.round(v * 10));
   // what no CAN message carries, from the Tesla account or TeslaFi
   const o = now.off_can || {};
   put('locked', o.locked, bool);
@@ -342,6 +390,17 @@ export function loggedValues(d) {
   return out;
 }
 
+/**
+ * A `now` event put over the Overview's Now: it carries what changed, however deep (one door of the four). A value itself
+ * ({ value, at_ms, ... }) is taken whole.
+ */
+export function mergeNow(a, b) {
+  if (!isObj(a) || !isObj(b) || 'at_ms' in b || 'value' in b) return b;
+  const out = { ...a };
+  for (const [k, v] of Object.entries(b)) out[k] = mergeNow(a[k], v);
+  return out;
+}
+
 /** The freshest of two sets of values, key by key. */
 export function freshest(a, z) {
   const out = { ...a };
@@ -351,11 +410,12 @@ export function freshest(a, z) {
 
 /** A row of the history, a `command` event or the 202, in one form; `known` is what the page had of it. */
 export function readCommand(d, known = null) {
-  const base = known || { id: d.id, verb: null, args: {}, tier: null, status: 'queued', code: null, msg: '', sent_ms: null, deadline_ms: null, accepted_ms: null, final_ms: null, took_ms: null, before: null, after: null, confirm: null, actor: null, actor_kind: null, in_pi_log: null, late: false, late_status: null, conflict: false, group: null };
+  const base = known || { id: d.id, verb: null, args: {}, tier: null, status: 'queued', code: null, msg: '', sent_ms: null, deadline_ms: null, accepted_ms: null, final_ms: null, took_ms: null, before: null, after: null, confirm: null, waiting: false, cancel_why: null, cancel_told: null, actor: null, actor_kind: null, in_pi_log: null, late: false, late_status: null, conflict: false, group: null };
   const c = { ...base };
-  for (const k of ['id', 'verb', 'status', 'code', 'msg', 'before', 'after', 'took_ms', 'in_pi_log', 'late', 'late_status', 'conflict', 'group', 'tier']) if (d[k] !== undefined) c[k] = d[k];
+  for (const k of ['id', 'verb', 'status', 'code', 'msg', 'before', 'after', 'took_ms', 'in_pi_log', 'late', 'late_status', 'conflict', 'group', 'tier', 'waiting', 'cancel_why', 'cancel_told']) if (d[k] !== undefined) c[k] = d[k];
   if (isObj(d.args)) c.args = d.args;
   if (num(d.exec_deadline_ms) != null) c.deadline_ms = d.exec_deadline_ms;
+  if (num(d.answer_by_ms) != null) c.answer_by_ms = d.answer_by_ms;
   if (num(d.sent_ms) != null) c.sent_ms = d.sent_ms;
   if (num(d.accepted_ms) != null) c.accepted_ms = d.accepted_ms;
   if (num(d.final_ms) != null) c.final_ms = d.final_ms;
@@ -368,6 +428,9 @@ export function readCommand(d, known = null) {
   // a final never goes back to a step before it (an event that came late, or a list read before it)
   if (known && !LIVE.has(known.status) && LIVE.has(c.status)) { c.status = known.status; c.code = known.code; c.msg = known.msg; }
   else if (known && known.status === 'accepted' && c.status === 'queued') c.status = 'accepted';
+  if (c.status !== 'queued') c.waiting = false;
+  // (its time with the Sentry USB begins once the one before it is over)
+  else if (known?.waiting && !c.waiting) c.out_ms = num(d.at_ms) ?? c.out_ms;
   return c;
 }
 
@@ -382,22 +445,66 @@ const VALUE_WORDS = {
   auto_seat: yes('Automatic', 'Not automatic'), drive_enabled: yes('Allowed now', 'Not allowed'),
   frunk_open: yes('Open', 'Closed'), trunk_open: yes('Open', 'Closed'), windows_open: yes('Open', 'Closed'), tonneau_open: yes('Open', 'Closed'), charge_port_open: yes('Open', 'Closed'),
   cable_latched: yes('Locked in', 'Not locked in'), charging: yes('Charging', 'Not charging'), asleep: yes('Asleep', 'Awake'),
-  limit_pct: (v) => `${v}%`, amps: (v) => `${v} A`, limit_mph: (v) => `${v} mph`, volume: (v) => (v / 10).toFixed(1), sunroof_pct: (v) => (v === 0 ? 'Closed' : `${v}% open`),
-  keeper: (v) => ({ off: 'Off', keep: 'Keep', dog: 'Dog Mode', camp: 'Camp Mode' }[v] || null), cop: (v) => ({ off: 'Off', on: 'On', fan_only: 'Fan only' }[v] || null), cop_level: (v) => ({ low: 'Low', medium: 'Medium', high: 'High' }[v] || null),
+  limit_pct: (v) => `${v}%`, amps: (v) => `${v} A`, limit_mph: (v, o) => speed(v, o.km), volume: (v) => (v / 10).toFixed(1), sunroof_pct: (v) => (v === 0 ? 'Closed' : `${v}% open`),
+  keeper: (v) => ({ off: 'Off', keep: 'Keep', dog: 'Dog Mode', camp: 'Camp Mode' }[v] || null), cop: (v) => ({ off: 'Off', on: 'On', fan_only: 'Fan only' }[v] || null), cop_level: (v, o) => copText(v, o.fahrenheit),
   seat_level: (v) => nameOf(LEVELS, v), seat_cool: (v) => nameOf(LEVELS, v),
   update_state: (v) => ({ none: 'None waiting', waiting: 'One is waiting', available: 'Ready to install', scheduled: 'Scheduled', wifi_wait: 'Waiting for Wi-Fi', downloading: 'Downloading', installing: 'Installing' }[v] || null),
   doors_open: (v) => {
     if (v === 0) return 'All closed';
+    if (Array.isArray(v)) return `Open: ${listed(v.map((n) => n.toLowerCase()))}`;   // (the sides, where nobody says which is the driver's)
     const open = DOORS.filter((_, i) => v & [1, 2, 4, 8][i]).map(([, n]) => n.toLowerCase());
-    return `Open: ${open.join(', ')}`;
+    return open.length ? `Open: ${listed(open)}` : null;
   },
 };
 /** A value of a state key in words ('Locked', '80%'), or null when it says nothing. */
-export function valueText(key, v, { fahrenheit = false } = {}) {
+export function valueText(key, v, { fahrenheit = false, km = false } = {}) {
   if (v == null) return null;
   if (key === 'set_dc') return deg(v, fahrenheit);
   const f = VALUE_WORDS[key];
-  return f ? f(v) : null;
+  return f ? f(v, { fahrenheit, km }) : null;
+}
+
+/** The choices of a list as they are shown: an overheat level with its temperature. */
+export const optionText = (row, value, label, opts) => (row.arg === 'level' && valueText('cop_level', value, opts)) || label;
+
+/**
+ * What a row says the car is doing now: { text, source }, or null when nobody said it. source: where it comes from and how old
+ * it is. The lock says an open door too, and where that is from when it is another word than the lock's.
+ */
+export function rowValue(row, values, nowMs, opts = {}) {
+  const x = row.value ? values[row.value] : null, text = x ? valueText(row.value, x.value, opts) : null;
+  const from = (v) => `${sourceText(v.source)} · ${v.at_ms == null ? 'age unknown' : `${ageText(nowMs - v.at_ms)} ago`}`;
+  const y = row.also ? values[row.also] : null, more = y ? valueText(row.also, y.value, opts) : null;
+  if (more == null) return text == null ? null : { text, source: from(x) };
+  const doors = row.also === 'doors_open' ? (y.value === 0 ? 'all doors closed' : `${more.replace(/^Open: /, '')} open`) : more;
+  if (text == null) return { text: capital(doors), source: from(y) };
+  const same = sourceText(x.source) === sourceText(y.source) && Math.abs((x.at_ms ?? 0) - (y.at_ms ?? 0)) < 60000;
+  return { text: `${text}, ${doors}`, source: same ? from(x) : `${from(x)}; doors: ${from(y)}` };
+}
+
+/** The most the car may charge with: what it says now, else what its logs said last (`logged`: the answer of control/last-known; a higher current it had itself counts too), else 48. */
+export function ampsMost(c, logged, amps = null) {
+  if (c.amps_max) return { most: c.amps_max, now: true };
+  const was = num(logged?.amps_max?.value);
+  return { most: was >= 1 ? Math.min(48, Math.max(was, num(amps) ?? 0)) : 48, now: false };
+}
+
+/**
+ * A slider: { min, max, step, arg(v), from(x), show(v) }. v is where it stands, in the person's unit; arg() gives what is
+ * sent for it, from() where a value of the car stands.
+ */
+export function rangeOf(unit, { fahrenheit = false, km = false, most = 48 } = {}) {
+  const plain = { arg: (v) => v, from: (x) => Math.round(x) };
+  switch (unit) {
+    // (in °F whole degrees: steps of half a °C would show one number twice)
+    case 'temp': return fahrenheit ? { min: 59, max: 82, step: 1, arg: (v) => Math.min(280, Math.max(150, Math.round(((v - 32) / 1.8) * 10))), from: (x) => Math.round((x / 10) * 1.8 + 32), show: (v) => `${v} °F` }
+      : { ...plain, min: 150, max: 280, step: 5, show: (v) => deg(v, false) };
+    case 'pct': return { ...plain, min: 50, max: 100, step: 1, show: (v) => `${v}%` };
+    case 'amps': return { ...plain, min: 1, max: most, step: 1, show: (v) => `${v} A` };
+    case 'mph': return { ...plain, min: 50, max: 120, step: 1, show: (v) => speed(v, km) };
+    case 'volume': return { ...plain, min: 0, max: 110, step: 5, show: (v) => (v / 10).toFixed(1) };
+    default: return null;
+  }
 }
 
 // the state key a command changes and the value it wants there (D.6 "The target"); [] when it has none
@@ -448,13 +555,15 @@ function target(verb, args) {
     default: return [];
   }
 }
-/** What the car should be once the command worked: 'locked', 'the limit 80%'. null when a command has no such state. */
+/** What the car should be once the command worked: 'locked', 'limit 80%', 'rear left seat heating high'. null when a command has no such state. */
 export function targetText(verb, args, opts) {
   const [k, v] = target(verb, args);
   if (!k) return null;
+  const seat = k.startsWith('seat_') || k === 'auto_seat' ? nameOf(SEATS, args?.seat).toLowerCase() : null;
+  if (k === 'auto_seat') return `${seat} seat climate ${v ? 'automatic' : 'not automatic'}`;
   const t = valueText(k, v, opts);
   if (t == null) return null;
-  const named = { sentry_on: 'Sentry Mode ', hvac_on: 'climate ', defrost_on: 'defrost ', precond_on: 'battery warming ', wheel_heat: 'wheel heating ', limit_pct: 'limit ', frunk_open: 'frunk ', trunk_open: 'trunk ', windows_open: 'windows ', charge_port_open: 'charge port ', tonneau_open: 'bed cover ', seat_level: 'heating ', seat_cool: 'cooling ', keeper: 'climate after leaving ', cop: 'overheat protection ' }[k] || '';
+  const named = { sentry_on: 'Sentry Mode ', hvac_on: 'climate ', defrost_on: 'defrost ', precond_on: 'battery warming ', wheel_heat: 'wheel heating ', limit_pct: 'limit ', frunk_open: 'frunk ', trunk_open: 'trunk ', windows_open: 'windows ', charge_port_open: 'charge port ', tonneau_open: 'bed cover ', seat_level: `${seat} seat heating `, seat_cool: `${seat} seat cooling `, cop_level: 'overheat protection from ', set_dc: 'temperature ', volume: 'volume ', amps: 'current ', limit_mph: 'speed limit ', keeper: 'climate after leaving ', cop: 'overheat protection ' }[k] || '';
   const word = k === 'precond_on' ? (v ? 'on' : 'off') : /^(Dog|Camp) Mode$|°/.test(t) ? t : t.charAt(0).toLowerCase() + t.slice(1);
   return `${named}${word}`;
 }
@@ -479,44 +588,73 @@ const GEARS = { D: 'in Drive', R: 'in Reverse', N: 'in Neutral' };
 const GEAR_SEEN = { P: 'Was parked', D: 'Was in Drive', R: 'Was in Reverse', N: 'Was in Neutral' };
 
 /**
- * What stands at the top, the most important first: [{ code, tone: 'danger' | 'warm', title, text, blocks: 'all' |
- * 'not-wake' | null, link: 'car-control' | null, ack, age }]. Every one that applies shows; buttons follow the strictest.
- * `age` counts up, so it stands on its own: nothing that is read out loud holds it.
+ * What stands at the top, the most important first: [{ code, tone: 'danger' | 'warm', title, text, todo, blocks: 'all' |
+ * 'not-wake' | null, links: [{ to: 'car-control' | 'audit' | 'broker', label, primary }], ack: { what, label } | null, lock, age }].
+ * Every one that applies shows; buttons follow the strictest. todo: what an admin does now, a sentence of its own. ack: what
+ * the admin's button puts away. lock: a Lock button stands in it. `age` counts up, so it stands on its own: nothing that is
+ * read out loud holds it. lost_ms: this server can't be reached since then, so nothing here is news.
  */
-export function banners(c, values, nowMs, { admin = false, formatTime = null } = {}) {
+export function banners(c, values, nowMs, { admin = false, formatTime = null, lost_ms = null } = {}) {
   const out = [];
   const given = new Map(c.banners.map((x) => [x.code, x]));
-  const add = (x) => { if (!out.some((y) => y.code === x.code)) out.push({ tone: 'warm', blocks: null, link: null, ack: false, ...x }); };
+  const add = (x) => { if (!out.some((y) => y.code === x.code)) out.push({ tone: 'warm', blocks: null, links: [], ack: null, ...x }); };
+  const settings = (label = 'Car control settings') => (admin ? [{ to: 'car-control', label }] : []);
+  const at = (ms) => (ms != null && formatTime ? ` at ${formatTime(ms)}` : '');
   const heard = c.heard_ms != null ? `Last heard ${ageText(nowMs - c.heard_ms)} ago.` : 'Not heard from yet.';
+  // (heard nothing: the page knows no more of the Sentry USB than of the car)
+  if (lost_ms != null) add({ code: 'server_lost', title: 'Sentry Mate can’t be reached', text: `This page shows what was known${at(lost_ms) || ' before'}. It goes on by itself when the connection is back.`, blocks: 'all' });
   if (c.control === 'unpaired' || given.has('unpaired')) {
-    add({ code: 'unpaired', title: 'No Sentry USB is paired with this car', text: admin ? 'Pair the Sentry USB in this car: Settings › Car control.' : 'An admin can pair the Sentry USB in this car: Settings › Car control.', blocks: 'all', link: 'car-control' });
+    add({ code: 'unpaired', title: 'No Sentry USB is paired with this car', text: admin ? 'Commands go through a Sentry USB in the car. Pair it with Sentry Mate first.' : 'Commands go through a Sentry USB in the car. An admin can pair it: Settings › Car control.', blocks: 'all', links: admin ? [{ to: 'car-control', label: 'Pair the Sentry USB', primary: true }] : [] });
     return out;
   }
   if (c.control === 'needs_repair' || given.has('needs_repair')) {
-    add({ code: 'needs_repair', title: 'The Sentry USB must be paired again', text: `This server was restored or moved, and its old pairing no longer works. ${admin ? 'Pair it again: Settings › Car control.' : 'An admin can pair it again: Settings › Car control.'}`, blocks: 'all', link: 'car-control' });
+    add({ code: 'needs_repair', title: 'The Sentry USB must be paired again', text: `This server was restored or moved, and its old pairing no longer works. ${admin ? 'Pair it again in Car control.' : 'An admin can pair it again: Settings › Car control.'}`, blocks: 'all', links: admin ? [{ to: 'car-control', label: 'Pair it again', primary: true }] : [] });
     return out;
   }
-  if (c.control === 'takeover') add({ code: 'control_off', tone: 'danger', title: 'Control was turned off for safety', text: `Other connections took over the Sentry USB’s link several times. ${admin ? 'Check the Sentry USB, pair it again if in doubt, then turn control back on.' : 'An admin can check it and turn control back on.'}`, blocks: 'all', link: 'car-control' });
-  else if (c.control && c.control !== 'on') add({ code: 'control_off', title: 'Control is off on this server', text: admin ? 'Turn it on for this car in Settings › Car control.' : 'An admin turned it off, or has not turned it on yet.', blocks: 'all', link: 'car-control' });
-  const fresh = isFresh(c, nowMs);
-  if (given.has('bad_signature')) add({ code: 'bad_signature', tone: 'danger', title: 'A message did not come from your Sentry USB', text: `Something sent this server a message with a wrong signature. It was thrown away. New commands are refused until an admin has checked it. ${admin ? 'If you set the Sentry USB up again, or it made itself a new key, pair it again: that ends this too. Otherwise look at the audit log, then press “I have checked it”.' : ''}`.trim(), blocks: 'all', ack: admin });
-  if (!fresh) {
+  if (given.has('bad_signature')) {
+    add({ code: 'bad_signature', tone: 'danger', title: 'A message did not come from your Sentry USB', text: 'It was thrown away. No command is sent until an admin has checked it.',
+      todo: admin ? 'Did you set the Sentry USB up again? Then pair it again. If not, look in the audit log for what happened, then press “I have checked it”.' : null, blocks: 'all',
+      links: admin ? [{ to: 'audit', label: 'Open the audit log' }, { to: 'car-control', label: 'Pair it again' }] : [], ack: admin ? { what: 'bad_signature', label: 'I have checked it' } : null });
+  }
+  const relock = given.get('relock_failed');
+  if (relock) add({ code: 'relock_failed', tone: 'danger', title: 'The car was not locked again by itself', text: `The Sentry USB could not do it${at(num(relock.at_ms))}. The car may be unlocked: lock it, or look at it.`, lock: true, ack: admin ? { what: 'relock', label: 'I have checked it' } : null });
+  if (c.control === 'takeover') add({ code: 'control_off', tone: 'danger', title: 'Control was turned off for safety', text: `Other connections took over the Sentry USB’s link several times. ${admin ? 'Check the Sentry USB, pair it again if in doubt, then turn control back on.' : 'An admin can check it and turn control back on.'}`, blocks: 'all', links: settings() });
+  else if (c.control === 'off') add({ code: 'control_off', title: 'Control is off for every car', text: admin ? 'Turn on the main switch in Car control first.' : 'Only an admin can turn it on.', blocks: 'all', links: settings() });
+  else if (c.control && c.control !== 'on' && !['not_verified', 'broker_off', 'no_login', 'no_groups'].some((k) => given.has(k))) add({ code: 'control_off', title: 'Control is off for this car', text: admin ? 'Turn it on for this car in Car control.' : 'Only an admin can turn it on.', blocks: 'all', links: settings() });
+  const fresh = isFresh(c, nowMs), fix = 'An admin must fix the link to the Sentry USB.';
+  if (given.has('broker_off')) add({ code: 'broker_off', title: 'The link to the Sentry USB is turned off', text: admin ? 'The built-in MQTT broker carries it, and it is off or was removed. Turn it on again.' : fix, blocks: 'all', links: admin ? [{ to: 'broker', label: 'Open the MQTT broker' }] : [] });
+  else if (given.has('no_login')) add({ code: 'no_login', title: 'The Sentry USB can no longer sign in to this server', text: admin ? 'Its login was removed. Pair it again to make a new one.' : fix, blocks: 'all', links: settings('Pair it again') });
+  else if (given.has('not_verified')) add({ code: 'not_verified', title: 'Waiting for the first answer of the Sentry USB', text: `It is paired, and its first signed answer has not come yet. With power and internet that takes about a minute.${admin ? ' If nothing comes, check the pairing.' : ''}`, blocks: 'all', links: settings('Open the pairing') });
+  else if (lost_ms != null) { /* (nothing heard here says nothing of the car) */ }
+  else if (!fresh) {
     add({ code: 'pi_offline', title: 'The Sentry USB in the car is offline', text: 'It needs power from the car and internet (a phone hotspot or its own connection).', age: heard, blocks: 'all' });
   } else {
     if (!c.pi_on) add({ code: 'pi_control_off', title: 'Control is off on the Sentry USB', text: 'Turn it on at the Sentry USB itself: its page › Settings › Sentry Mate control.', blocks: 'all' });
+    else if (c.pi_none) add({ code: 'pi_no_groups', title: 'No kind of command is turned on at the Sentry USB', text: 'Turn on the ones you want at the Sentry USB itself: its page › Settings › Sentry Mate control › Control.', blocks: 'all' });
     const skew = c.clock_skew_ms;
     if (c.clock_synced === false) add({ code: 'clock', title: 'The Sentry USB’s clock is not set yet', text: 'Commands are refused until it is. It sets itself within a few minutes of having internet.', blocks: 'all' });
     // (one late status alone says nothing: the server calls it off after two)
     else if (given.has('clock') && skew != null && Math.abs(skew) > SKEW_MS) add({ code: 'clock', title: `The Sentry USB’s clock is off by ${ageText(Math.abs(skew))}`, text: 'Commands are refused until it is right. It sets itself when it has internet.', blocks: 'all' });
-    if (c.ble != null && c.ble !== 'connected') add({ code: 'ble_down', title: 'The Sentry USB has no Bluetooth link to the car right now', text: c.ble === 'no_key' ? 'It has no key to this car yet. Add one at the Sentry USB, with a key card.' : c.ble === 'adapter_off' ? 'Its Bluetooth is turned off.' : 'Only Wake can be tried. It connects again by itself when it can reach the car.', blocks: c.ble === 'no_key' ? 'all' : 'not-wake' });
+    // (while it connects, Wake can be tried; without a link the Sentry USB refuses it too)
+    if (c.ble != null && c.ble !== 'connected') add({ code: 'ble_down', title: 'The Sentry USB has no Bluetooth link to the car right now', text: c.ble === 'no_key' ? 'It has no key to this car yet. Add one at the Sentry USB, with a key card.' : c.ble === 'adapter_off' ? 'Its Bluetooth is turned off.' : 'It connects again by itself when it can reach the car.', blocks: c.ble === 'connecting' ? 'not-wake' : 'all' });
     const g = gearNow(values, nowMs);
     if (g ? g.value !== 'P' : given.has('not_in_park')) add({ code: 'not_in_park', title: g ? `The car is ${GEARS[g.value]}` : 'The car is not in Park', text: 'Controls work only in Park.', blocks: 'not-wake' });
   }
-  if (!c.server_clock_ok || given.has('server_clock')) add({ code: 'server_clock', title: 'This server’s clock is not set', text: 'Commands are refused until the server’s own clock is synced.', blocks: 'all' });
-  const took = num(given.get('takeover')?.at_ms) ?? c.takeover_ms;
+  if (!c.server_clock_ok || given.has('server_clock')) add({ code: 'server_clock', title: 'This server’s clock is not set', text: 'Commands are refused until the server’s own clock is right.', blocks: 'all' });
+  const mine = c.verbs.some((v) => v.verb !== 'wake');
+  if (given.has('no_groups') || (admin && c.control === 'on' && !mine && !c.off_groups.length && !out.some((x) => x.blocks === 'all'))) add({ code: 'no_groups', title: 'No commands are turned on for this car yet', text: admin ? 'Choose what may be sent to it.' : 'An admin can turn them on: Settings › Car control.', blocks: 'all', links: admin ? [{ to: 'car-control', label: 'Choose what may be sent', primary: true }] : [] });
+  else if (c.role === 'driver' && !mine && c.control === 'on' && !c.off_groups.length && !out.some((x) => x.blocks === 'all')) add({ code: 'nothing_allowed', title: 'You may not send a command to this car now', text: 'An admin can change that: Settings › Car control.' });
+  const strange = given.get('not_in_history');
+  if (strange) {
+    const n = strange.ids?.length ?? 1;
+    add({ code: 'not_in_history', tone: 'danger', title: n === 1 ? 'The Sentry USB ran a command that Sentry Mate did not send' : `The Sentry USB ran ${n} commands that Sentry Mate did not send`, text: `${n === 1 ? 'It is' : 'They are'} marked in the log at the bottom of this page.`,
+      todo: admin ? 'Was this server restored from a backup since? Then it may have sent that itself. If not, unpair the Sentry USB and pair it again.' : null, links: settings(), ack: admin ? { what: 'pi_log', label: 'I have checked it' } : null });
+  }
+  // (put away by an admin, the server no longer says it)
+  const took = given.has('takeover') ? num(given.get('takeover').at_ms) ?? c.takeover_ms : null;
   if (took != null && nowMs - took < 86400000 && c.control !== 'takeover') {
     const from = admin && given.get('takeover')?.address ? ` (from ${given.get('takeover').address})` : '';
-    add({ code: 'takeover', title: `The Sentry USB’s link was replaced by another connection${formatTime ? ` at ${formatTime(took)}` : ''}${from}`, text: 'If that was not the Sentry USB restarting, unpair it and pair it again.', link: 'car-control' });
+    add({ code: 'takeover', title: `The Sentry USB’s link was replaced by another connection${at(took)}${from}`, text: `That also happens when the Sentry USB starts again. ${admin ? 'If it did not, unpair it and pair it again.' : 'If it did not, tell an admin.'}`, links: settings(), ack: admin ? { what: 'takeover', label: 'It was my Sentry USB' } : null });
   }
   return out;
 }
@@ -527,15 +665,17 @@ export const blockedBy = (list, verb) => list.find((x) => x.blocks === 'all' || 
 const BLE = { connected: 'Connected', connecting: 'Connecting', no_key: 'No key', adapter_off: 'Turned off', error: 'Not connected' };
 
 /** The line of status labels: [{ id, label, text, tone: 'live' | 'warm' | 'plain', title }]. */
-export function chips(c, values, nowMs, { asleepKnown = true } = {}) {
+export function chips(c, values, nowMs, { asleepKnown = true, list = null, lost_ms = null } = {}) {
   const fresh = isFresh(c, nowMs), out = [];
   if (c.control === 'unpaired' || c.control === 'needs_repair') {
     out.push({ id: 'control', label: 'Control', text: c.control === 'unpaired' ? 'Not paired' : 'Pair again', tone: 'warm' });
     return out;
   }
-  const age = c.heard_ms != null ? ageText(nowMs - c.heard_ms) : null;
-  out.push({ id: 'pi', label: 'Sentry USB', text: fresh ? `Online · ${age}` : age ? `Offline · last heard ${age} ago` : 'Offline · never heard from', tone: fresh ? 'live' : 'warm' });
-  if (fresh) out.push({ id: 'ble', label: 'Bluetooth', text: c.ble === 'connected' && c.rssi != null ? `Connected (${String(c.rssi).replace('-', '−')} dBm)` : BLE[c.ble] || 'Not told yet', tone: c.ble === 'connected' ? 'live' : 'warm' });
+  const age = c.heard_ms != null ? ageText(nowMs - c.heard_ms) : null, lost = lost_ms != null;
+  if (lost) out.push({ id: 'pi', label: 'Sentry USB', text: 'Not known now', tone: 'plain' });
+  else if (c.banners.some((x) => x.code === 'not_verified')) out.push({ id: 'pi', label: 'Sentry USB', text: 'Paired · no answer yet', tone: 'warm' });
+  else out.push({ id: 'pi', label: 'Sentry USB', text: fresh ? `Online · ${age}` : age ? `Offline · last heard ${age} ago` : 'Offline · never heard from', tone: fresh ? 'live' : 'warm' });
+  if (fresh && !lost) out.push({ id: 'ble', label: 'Bluetooth', text: c.ble === 'connected' && c.rssi != null ? `Connected (${String(c.rssi).replace('-', '−')} dBm)` : BLE[c.ble] || 'Not told yet', tone: c.ble === 'connected' ? 'live' : 'warm' });
   // the gear, else awake or asleep: the freshest of the two
   const g = gearNow(values, nowMs), a = asleepKnown ? values.asleep : null;
   const from = (p) => `${sourceText(p.source)}, ${ageText(nowMs - p.at_ms)} ago`;
@@ -546,10 +686,13 @@ export function chips(c, values, nowMs, { asleepKnown = true } = {}) {
   else if (GEAR_SEEN[values.gear_seen?.value]) out.push({ id: 'car', label: 'Car', text: `${GEAR_SEEN[values.gear_seen.value]} · ${from(values.gear_seen)}`, tone: 'plain' });
   else out.push({ id: 'car', label: 'Car', text: 'Nothing heard yet', tone: 'plain' });
   const told = c.banners.some((x) => x.code === 'clock');
-  if (fresh && c.clock_synced === false) out.push({ id: 'clock', label: 'Clock', text: 'Sentry USB’s clock not set', tone: 'warm' });
+  if (lost) { /* (its clock is not known either) */ } else if (fresh && c.clock_synced === false) out.push({ id: 'clock', label: 'Clock', text: 'Sentry USB’s clock not set', tone: 'warm' });
   else if (fresh && told && c.clock_skew_ms != null && Math.abs(c.clock_skew_ms) > SKEW_MS) out.push({ id: 'clock', label: 'Clock', text: `Sentry USB’s clock off by ${ageText(Math.abs(c.clock_skew_ms))}`, tone: 'warm' });
-  const off = c.control === 'takeover' ? 'Off: link replaced' : c.control && c.control !== 'on' ? 'Off on this server' : fresh && !c.pi_on ? 'Off on the Sentry USB' : null;
-  out.push({ id: 'control', label: 'Control', text: off || 'On', tone: off ? 'warm' : 'live' });
+  const off = c.control === 'takeover' ? 'Off: link replaced' : c.control === 'off' ? 'Off for every car' : c.control && c.control !== 'on' ? 'Off for this car' : fresh && !c.pi_on ? 'Off on the Sentry USB' : null;
+  // on, and still nothing can be sent: the label says so too
+  const stop = (list || banners(c, values, nowMs, { lost_ms })).find((x) => x.blocks);
+  const held = !stop ? null : { server_lost: 'Not known now', pi_offline: 'On, waiting for the Sentry USB', not_verified: 'On, waiting for the Sentry USB', ble_down: 'On, waiting for Bluetooth', not_in_park: 'On, but only in Park', no_groups: 'On, no commands yet', pi_no_groups: 'On, no commands yet' }[stop.code] || 'On, but blocked';
+  out.push({ id: 'control', label: 'Control', text: off || held || 'On', tone: off || held ? 'warm' : 'live' });
   return out;
 }
 
@@ -566,7 +709,7 @@ const FAIL = {
   car_refused: (m) => (m ? `The car said: ${m}` : 'The car refused it.'),
   not_in_park: 'The car is not in Park.',
   gear_unknown: 'The Sentry USB could not tell whether the car is in Park, so it did nothing.',
-  precondition: (m) => (m ? `Not possible now: ${m}` : 'Not possible now.'),
+  precondition: (m) => (/use release cable/i.test(m || '') ? 'A charge cable is plugged in. Press Release beside Charge cable first.' : /asleep/i.test(m || '') ? 'The car is asleep. Press “Wake the car” first.' : m ? `Not possible now: ${m}` : 'Not possible now.'),
   control_off: 'Control is off on the Sentry USB.',
   group_off: 'This kind of command is turned off on the Sentry USB.',
   ble_down: 'The Sentry USB has no Bluetooth link to the car.',
@@ -579,7 +722,9 @@ const FAIL = {
   car_code_needed: 'The Sentry USB now asks for the car code.',
   car_code_wrong: 'The car code was wrong.',
   car_code_locked: 'Too many wrong car codes. Try again in 15 minutes.',
-  rate_limited: 'Too many commands: the Sentry USB’s own limit is reached. Try again later.',
+  rate_limited: (m, c) => (opens(c?.verb, c?.args) ? 'The Sentry USB takes at most 3 commands an hour that open the car, and they are used up. Try again later.'
+    : ['honk', 'flash'].includes(c?.verb) ? 'The Sentry USB takes at most 4 of these in 10 minutes. Try again later.' : 'Too many commands for the Sentry USB: it takes at most 10 a minute. Try again in a minute.'),
+  waited_too_long: 'The commands before it took too long, so this one was not sent. Press again if you still want it.',
   busy: 'The Sentry USB is busy with another command. Try again in a moment.',
   clock_unsynced: 'The Sentry USB’s clock is not set yet.',
   clock_skew: 'The clocks of this server and the Sentry USB are too far apart.',
@@ -597,55 +742,76 @@ export function failText(c, { carCodeSent = false } = {}) {
   const code = String(c.code || '');
   let t;
   if (code.startsWith('duplicate_of')) t = 'The same command was already taken a moment ago.';
-  else if (code in FAIL) t = typeof FAIL[code] === 'function' ? FAIL[code](c.msg) : FAIL[code];
+  else if (code in FAIL) t = typeof FAIL[code] === 'function' ? FAIL[code](c.msg, c) : FAIL[code];
   else t = c.msg ? `It did not work: ${c.msg}` : 'It did not work.';
   if (carCodeSent && CODE_USED.test(code)) t += ' Wait for a new code in the app before you try again.';
   return t;
 }
 
 // (`waiting` says nothing yet: the command is done, and the car's own messages are looked at for it)
-const CONFIRM = { confirmed: 'confirmed', already: 'already', reported: 'reported', unconfirmed: 'unconfirmed', in_pi_list: 'in_pi_list' };
+const CONFIRM = { confirmed: 'confirmed', already: 'already', reported: 'reported', unconfirmed: 'unconfirmed', in_pi_list: 'in_pi_list', changed_again: 'changed_again' };
+/** One that still waited on this server when a later press made it pointless (a Lock after an Unlock). */
+const neverSent = (c) => c.status === 'cancelled' && /^It was not sent/.test(c.msg || '');
+/** Why a command was cancelled, where the server says it. */
+const CANCELLED = { control_off: 'control was turned off', permission: 'the permission for it was taken away', pairing: 'the pairing was ended' };
 
 /**
  * Where a command is: { state, tone: 'wait' | 'ok' | 'quiet' | 'warm' | 'danger', text, busy }. `state` is a word of
- * H.2's table: sending, queued, no_answer, accepted, done, already, confirmed, reported, unconfirmed, in_pi_list, failed, unknown,
- * cancelled, may_have_happened. `asleep`: the car was asleep when the command went out (it wakes first).
+ * H.2's table: sending, waiting, queued, no_answer, accepted, done, already, confirmed, reported, unconfirmed, in_pi_list, failed,
+ * unknown, cancelled, may_have_happened. `asleep`: the car was asleep when the command went out (it may wake first).
  */
-export function progress(c, nowMs, { asleep = false, fahrenheit = false, carCodeSent = false } = {}) {
-  const want = targetText(c.verb, c.args, { fahrenheit });
+export function progress(c, nowMs, { asleep = false, fahrenheit = false, km = false, carCodeSent = false } = {}) {
+  const want = targetText(c.verb, c.args, { fahrenheit, km });
   const is = (state, tone, text, busy = false) => ({ state, tone, text, busy });
-  const over = c.deadline_ms != null && nowMs > c.deadline_ms + UNKNOWN_MS;
-  if (c.status === 'sending') return is('sending', 'wait', 'Sending…', true);
-  if (c.status === 'unknown' || (LIVE.has(c.status) && over)) return is('unknown', 'warm', 'No answer in time. It may still have happened. Look at the car’s state before you try again.');
+  // (what was chosen is named while it is under way; of a plain button its own label says it)
+  const what = want && Object.values(c.args || {}).some((v) => typeof v !== 'boolean') ? `: ${want}` : '';
+  if (c.status === 'sending') return is('sending', 'wait', `Sending${what}…`, true);
+  if (c.status === 'unknown' || (LIVE.has(c.status) && !inFlight(c, nowMs))) return is('unknown', 'warm', 'No answer in time. It may still have happened. Look at the car before you try again.');
+  if (c.status === 'queued' && c.waiting) return is('waiting', 'wait', `Waiting for the command before it${what}…`, true);
+  if (LIVE.has(c.status) && c.deadline_ms != null && nowMs > c.deadline_ms + GRACE_MS) return is('no_answer', 'warm', 'Still waiting for the Sentry USB…', true);
   if (c.status === 'queued') {
-    if (c.sent_ms != null && nowMs - c.sent_ms > NO_ANSWER_MS) return is('no_answer', 'warm', 'No answer from the Sentry USB yet. Its link may have dropped. Waiting…', true);
-    return is('queued', 'wait', 'Sent to the Sentry USB…', true);
+    const from = c.out_ms ?? c.sent_ms;
+    if (from != null && nowMs - from > NO_ANSWER_MS) return is('no_answer', 'warm', 'No answer from the Sentry USB yet. Waiting…', true);
+    return is('queued', 'wait', `Sent to the Sentry USB${what}…`, true);
   }
-  if (c.status === 'accepted') return is('accepted', 'wait', asleep && c.verb !== 'wake' ? 'Waking the car first…' : 'The Sentry USB is sending it to the car…', true);
-  if (c.status === 'cancelled') return is('cancelled', 'quiet', ranAfter(c) ? 'Cancelled, but the car had already done it (ran after cancel).' : 'Cancelled: control was turned off.');
+  if (c.status === 'accepted') return is('accepted', 'wait', asleep && c.verb !== 'wake' && onSleeping(c.verb) === 'wakes' ? 'Waking the car first…' : `The Sentry USB is telling the car${what}…`, true);
+  if (c.status === 'cancelled') {
+    if (ranAfter(c)) return is('cancelled', 'warm', 'Cancelled, but the car had already done it.');
+    if (neverSent(c)) return is('cancelled', 'quiet', 'Not sent: what you pressed after it took its place.');
+    const why = CANCELLED[c.cancel_why];
+    if (c.cancel_told === false) return is('cancelled', 'warm', `Cancelled${why ? `: ${why}` : ''}. The Sentry USB could not be told yet, so it may still happen. Look at the car.`);
+    return is('cancelled', 'quiet', why ? `Cancelled: ${why}.` : 'Cancelled.');
+  }
   if (c.status === 'done') {
     const how = CONFIRM[c.confirm?.state] || null;
-    if (how === 'confirmed') return is('confirmed', 'ok', `Confirmed by the car${want ? `: ${want}` : ''} (Live CAN).`);
+    if (how === 'confirmed') return is('confirmed', 'ok', `Confirmed by the car${want ? `: ${want}` : ''}.`);
     if (how === 'already' || (c.code === 'already' && how !== 'reported')) return is('already', 'quiet', want ? `No change needed: ${want} already.` : 'No change needed: it was like that already.');
     if (how === 'in_pi_list') return is('in_pi_list', 'ok', 'Done. It is in the Sentry USB’s list.');
-    if (how === 'reported') return is('reported', 'ok', `Done${want ? `: ${want}` : ''}. Reported by the Sentry USB (Bluetooth).`);
-    if (how === 'unconfirmed') return is('unconfirmed', 'warm', 'The car took it, but no live message from the car shows it yet.');
+    if (how === 'changed_again') return is('changed_again', 'quiet', 'Saved, and changed again since.');
+    if (how === 'reported') return is('reported', 'ok', `Done${want ? `: ${want}` : ''}. Reported by the Sentry USB.`);
+    if (how === 'unconfirmed') return is('unconfirmed', 'warm', 'The car took it, but has not shown it yet.');
     return is('done', 'ok', 'Done. The car took it.');
   }
   if (['refused', 'failed', 'expired'].includes(c.status)) {
-    if (mayHaveHappened(c)) return is('may_have_happened', 'warm', /restart/i.test(c.msg) ? 'The Sentry USB restarted during the command. It may have happened. Look at the car’s state.' : 'No reply from the car. It may have happened. Look at the car’s state.');
+    if (mayHaveHappened(c)) return is('may_have_happened', 'warm', /restart/i.test(c.msg) ? 'The Sentry USB restarted during the command. It may have happened. Look at the car.' : 'No reply from the car. It may have happened. Look at the car.');
     return is('failed', 'danger', failText(c, { carCodeSent }));
   }
   return is('done', 'quiet', String(c.status || ''));
 }
 
-/** Whether a command still holds its group's buttons. */
-export const inFlight = (c, nowMs) => c.status === 'sending' || (LIVE.has(c.status) && !(c.deadline_ms != null && nowMs > c.deadline_ms + UNKNOWN_MS));
+/** Whether a command is still under way (the server says when it gives one up; this is for when it says nothing). */
+export function inFlight(c, nowMs) {
+  if (c.status === 'sending') return true;
+  if (!LIVE.has(c.status)) return false;
+  if (c.waiting && c.sent_ms != null) return nowMs <= c.sent_ms + WAITED_MS;
+  // (a little later than the server gives it up at the latest, where it says when)
+  return !(c.deadline_ms != null && nowMs > Math.max(c.deadline_ms + UNKNOWN_MS, (c.answer_by_ms ?? 0) + 5000));
+}
 
-/** What a field of the question before a command starts with: what was given before (it is asked again), else the first choice. */
+/** What a field of the question before a command starts with: what was given before (it is asked again), else the first choice, or none where the choice is the person's to make. */
 export const fieldStart = (f, args = null) => {
   const had = args?.[f.name];
-  return f.type === 'select' ? String(had ?? f.options[0][0]) : had ?? null;
+  return f.type === 'select' ? String(had ?? (f.choose ? '' : f.options[0][0])) : had ?? null;
 };
 
 const things = (about) => (about == null ? [] : [about].flat());
@@ -751,7 +917,7 @@ export function commandSender({ post, newKey, now = Date.now, tries = 2, waitMs 
 }
 
 /** What a row of the Controls tab changes of the car: Lock and Unlock are two rows about one thing. */
-export const aboutOf = (row) => (row.id === 'auto-secure' ? ['locked', 'doors_open'] : row.value || row.id);
+export const aboutOf = (row) => (row.id === 'auto-secure' ? ['locked', 'doors_open'] : row.about || row.value || row.id);
 
 /** What is said of a press that was not sent, because the same one before it had arrived. at: its time; ended: it is over. */
 export const earlierText = (at, text, ended) => `Nothing new was sent: your press of ${at} had arrived. ${text}${ended ? ' Press again to send a new one.' : ''}`;
@@ -771,24 +937,60 @@ export function arrived(press, list, known) {
 
 /**
  * Why a button is off because of a command under way, or null. `cmds`: the commands the page knows; `heardMs`: when
- * the newest status came (a fresh status ends the hold of an unknown command).
+ * the newest status came (a fresh status ends the hold of an unknown command). A command holds the buttons of its own row alone:
+ * what is pressed elsewhere waits its turn on the server. Music, volume and seats may be pressed in a row, and a stop always.
  */
 export function heldBy(cmds, action, nowMs, heardMs = null) {
+  const row = rowOf(action.verb, action.args);
   for (const c of cmds) {
     if (inFlight(c, nowMs)) {
-      if (c.group === action.group || c.tier === 2) return c;
+      if (row != null && rowOf(c.verb, c.args) === row && !INROW.test(action.verb) && !(isStop(action.verb, action.args) && !isStop(c.verb, c.args))) return c;
     } else if (c.verb === action.verb) {
-      const since = c.final_ms ?? (c.deadline_ms != null ? c.deadline_ms + UNKNOWN_MS : null);
+      const since = c.final_ms ?? (c.deadline_ms != null ? c.deadline_ms + GRACE_MS : null);
       if (progress(c, nowMs).state === 'unknown' && since != null && nowMs - since < UNKNOWN_HOLD_MS && !(heardMs != null && heardMs > since)) return c;
     }
   }
   return null;
 }
 
+/**
+ * The limit that holds a command now: { kind: 'locked' | 'opening' | 'risky' | 'car', until_ms }, or null. until_ms is the server's
+ * time of the next one (null: none may go at all).
+ */
+export function limitOf(c, action, nowMs) {
+  if (action.tier >= 2 && c.locked_until_ms != null && c.locked_until_ms > nowMs) return { kind: 'locked', until_ms: c.locked_until_ms };
+  const used = (kind) => { const x = c.limits[kind]; return x && x.left <= 0 && !(x.next_ms != null && x.next_ms <= nowMs) ? { kind, until_ms: x.next_ms } : null; };
+  if (goesFirst(action.verb, action.args)) return null;
+  return (opens(action.verb, action.args) && used('opening')) || (action.tier >= 2 && used('risky')) || used('car');
+}
+/** That limit in words. formatTime: a time of day. */
+export function limitText(x, nowMs, formatTime) {
+  const at = x.until_ms == null ? null : formatTime(x.until_ms), left = x.until_ms == null ? null : ageText(x.until_ms - nowMs);
+  switch (x.kind) {
+    case 'locked': return `Locked until ${at} after too many wrong tries.`;
+    case 'opening': return at ? `The Sentry USB opens the car only a few times an hour. The next time at ${at}.` : 'The Sentry USB is set to never open the car.';
+    case 'risky': return `Too many commands like this. The next one${at ? ` at ${at}` : ' in a few minutes'}.`;
+    default: return `Too many commands. The next one ${left ? `in ${left}` : 'in a moment'}.`;
+  }
+}
+
+const UPDATE_MS = 15 * 60000;   // (an update's state is taken as the one now for this long)
+/** Why a button is off although commands go through, from what is freshly known of the car; null when nothing is. */
+export function whyOff(verb, values, nowMs) {
+  const now = (k, ms = FRESH_MS) => { const x = values[k]; return x && x.at_ms != null && nowMs - x.at_ms <= ms ? x.value : null; };
+  if (onSleeping(verb) === 'refused' && now('asleep') === true) return 'The car is asleep. Wake it first.';
+  if (verb === 'charge-port-open' && (now('charging') === true || now('cable_latched') === true)) return 'A cable is plugged in. Use Release below.';
+  const update = now('update_state', UPDATE_MS);
+  if (verb === 'sw-update-schedule') return update === 'none' ? 'There is no update to install.' : update === 'installing' ? 'It is installing now.' : null;
+  // (the Tesla API only says that one waits, not whether it was given a time)
+  if (verb === 'sw-update-cancel') return update === 'none' ? 'There is no update to cancel.' : update === 'available' ? 'No start time is set.' : update === 'installing' ? 'It is installing now.' : null;
+  return null;
+}
+
 /* ------------------------------------------------------------------ what the server said no to */
 
 const NOT_ALLOWED = {
-  control_off: 'Control is off on this server.', car_off: 'Control, or this command, is off for this car.', unpaired: 'No Sentry USB is paired with this car.',
+  control_off: 'Control is off for every car.', car_off: 'Control, or this command, is off for this car.', unpaired: 'No Sentry USB is paired with this car.',
   group_not_granted: 'Your account may not use this command. An admin can allow it.', admin_only: 'Only an admin may do this.',
   t2_not_granted: 'Your account may not use commands that open the car. An admin can allow it.', expired_grant: 'Your permission for this car has ended. An admin can renew it.',
 };
@@ -799,9 +1001,9 @@ const REFUSED = {
   ble_down: 'The Sentry USB has no Bluetooth link to the car right now. Nothing was sent.',
   server_clock: 'This server’s clock is not set. Nothing was sent.',
   not_in_park: 'The car is not in Park. Nothing was sent.',
-  busy: 'Another command is still running. Try again when it is done.',
+  busy: 'Too many commands are waiting already. Try again when they are done.',
   pending_unknown: 'The last try got no answer and may still have happened. Look at the car’s state, then try again in 2 minutes.',
-  two_step_needed: 'Your settings ask for a 2FA code, but this account has no authenticator app set up. Set it up in Settings › Server and access.',
+  two_step_needed: 'This asks for a 2FA code, and your account has no authenticator app yet. Set it up in Settings › Server and access.',
   no_car_code_slot: 'This car asks for a car code, and your account has none. An admin can add one: Settings › Car control.',
   step_failed: 'The password or the code was wrong. Nothing was sent.',
   no_such_car: 'Your account can no longer control this car.',
@@ -867,17 +1069,36 @@ export function refusal(err, nowMs = null) {
     const s = num(d.retry_after_s) ?? (num(err.retryAfterMs) != null ? Math.ceil(err.retryAfterMs / 1000) : null);
     return `Too many commands in a short time. Try again${s ? ` in ${ageText(s * 1000)}` : ' in a moment'}.`;
   }
+  if (err?.code === 'step_failed') {
+    if (num(d.until_ms) != null && nowMs != null) return `The password or the code was wrong. That was the last try: commands that open the car are locked for your account for ${ageText(Math.max(60000, d.until_ms - nowMs))}. Nothing was sent.`;
+    if (num(d.left) != null && d.left <= 2) return `The password or the code was wrong. Nothing was sent. ${d.left === 1 ? 'One more wrong try locks' : `${d.left} more wrong tries lock`} these commands for an hour.`;
+  }
   if (err?.code === 'clock_skew') return `${num(d.skew_ms) != null ? `The Sentry USB’s clock is off by ${ageText(Math.abs(d.skew_ms))}.` : 'The Sentry USB’s clock is not set yet.'} Nothing was sent.`;
   if (err?.code === 't2_locked') {
     const left = num(d.until_ms) != null && nowMs != null ? Math.max(60000, d.until_ms - nowMs) : null;
     return `Too many wrong tries. Commands that open the car are locked for your account${left ? ` for another ${ageText(left)}` : ' for 1 hour'}.`;
   }
-  if (err?.code === 'busy' && d.verb) return `Another command is still running: “${commandName(d.verb)}”. Try again when it is done.`;
+  if (err?.code === 'busy' && d.verb) return `Another command is still going on: “${commandName(d.verb)}”. Try again when it is done.`;
   if (err?.code === 'not_in_park' && GEARS[d.gear]) return `The car is ${GEARS[d.gear]}. Nothing was sent.`;
+  // (a field that no form shows: the page is older or newer than the server)
+  if (err?.code === 'bad_args' && ['missing', 'unknown_field'].includes(d.why)) return 'This page and the server do not match. Reload the page. Nothing was sent.';
   if (err?.code === 'bad_args') { const e = argErrors(err); if (e) return `${Object.values(e).join(' ')} Nothing was sent.`; }
   if (err?.status >= 500 && noAnswer(err)) return REFUSED.no_answer;
   return REFUSED[err?.code] || err?.message || 'It did not work. Try again.';
 }
+
+/** When the server lets the next one through, for an answer that says so: { until_ms }, or null. */
+export function refusedUntil(err, nowMs) {
+  const d = err?.detail || {};
+  if (err?.code === 'rate_limited') { const s = num(d.retry_after_s) ?? (num(err.retryAfterMs) != null ? Math.ceil(err.retryAfterMs / 1000) : null); return s == null ? null : { until_ms: nowMs + s * 1000 }; }
+  return (err?.code === 't2_locked' || err?.code === 'step_failed') && num(d.until_ms) != null ? { until_ms: d.until_ms } : null;
+}
+
+/** What is said when "I have checked it" did not get through: no command was sent here. */
+export const ackFailed = (err) => (noAnswer(err) ? 'This server could not be reached. Press the button again if the warning is still there.' : err?.message || 'It did not work. Press the button again.');
+
+/** What is said of a press without an answer, once the server's list was read after it and does not have it. */
+export const NOT_IN_LIST = 'No answer came, and it is not in this server’s list, so it was most likely not sent. You can press again.';
 
 /* ------------------------------------------------------------------ the question before a command */
 
@@ -901,20 +1122,42 @@ const EFFECT = {
   'key-temporary': () => 'Someone must then tap a key card in the car. The new key can open the car until its time is over.',
   'key-remove': () => 'That key no longer opens the car.',
   'sw-update-schedule': () => 'The car can’t be driven while it installs.',
-  'low-power-mode': () => 'Some features of the car stay off while it is on.',
+  'sw-update-cancel': () => 'It is not installed at the set time. The update stays available.',
+  'low-power-mode': (c, a) => (a.on ? 'Some features of the car stay off while it is on, to save battery.' : 'All features of the car work again.'),
+  'keep-accessory': (c, a) => (a.on ? 'The sockets in the car keep their power while it is parked. This uses battery.' : 'The sockets in the car lose their power while it is parked.'),
+  'guest-mode': (c, a) => (a.on ? 'Your personal data is hidden on the car’s screen while it is on.' : 'Your personal data shows on the car’s screen again.'),
+  'valet-mode': (c, a) => (a.on ? 'The car drives slower, and the frunk and the glovebox stay locked. The first time, this PIN becomes the valet PIN. After that, type the same one.' : 'The car drives as usual again. Type the valet PIN if it has one.'),
+  'valet-reset-pin': () => 'The valet PIN is removed. You choose a new one the next time you turn valet mode on.',
+  'pin-to-drive': (c, a) => (a.on ? 'Nobody can drive the car without this PIN. If the car already has a PIN to drive, type that one. Write it down first.' : 'The car can then be driven without a PIN. Type the PIN that is set now.'),
+  'pin-to-drive-reset': () => 'The PIN is removed. The car can then be driven without one.',
+  'speed-limit-set': () => 'The car keeps to it only while speed limit mode is on.',
+  'speed-limit-activate': () => 'The car then goes no faster than the speed limit set here. The first time, this PIN becomes its PIN. After that, type the same one.',
+  'speed-limit-deactivate': () => 'The car has no speed limit any more. Type the PIN that turned it on.',
+  'speed-limit-clear-pin': () => 'Speed limit mode goes off and its PIN is removed. Type the PIN that is set now.',
+  'set-vehicle-name': () => null,
 };
-/** The question's words: { title, text, ok, danger }. */
+// what moves by itself at the press: the question does not start on its yes
+const MOVES = new Set(['trunk-close', 'door-close', 'auto-secure', 'charge-port-close', 'tonneau']);
+/** The question's words: { title, text, ok, no, danger, moves }. no: its other button. moves: something of the car closes by itself. */
 export function confirmText(action, carName, c, opts = {}) {
   const name = commandName(action.verb, action.args, opts);
   const bare = ['lock', 'unlock', 'set-vehicle-name'].includes(action.verb); // "Unlock Comet?", "Open the trunk of Comet?"
   const title = action.verb === 'wake' ? `Wake ${carName}?` : bare ? `${name} ${carName}?` : / (on|off)( \(fan only\))?$/.test(name) ? `${name} for ${carName}?` : `${name} on ${carName}?`;
-  let text = EFFECT[action.verb]?.(c) || null;
+  let text = EFFECT[action.verb]?.(c, action.args || {}) || null;
   if (action.verb === 'tonneau' || action.verb === 'sunroof') text = action.args.action === 'close' ? 'Make sure nothing is in the way.' : 'It stays open until you close it.';
   if (action.verb === 'climate-keeper' && action.args.mode === 'dog') text = 'Climate stays on for an animal in the car. Cabin temperature alerts depend on the car: check on it yourself.';
-  return { title, text, ok: name, danger: action.tier >= 2 };
+  return { title, text, ok: name, no: action.verb === 'sw-update-cancel' ? 'Keep the update' : 'Cancel', danger: action.tier >= 2, moves: MOVES.has(action.verb) };
 }
 
-/* ------------------------------------------------------------------ the footer */
+/* ------------------------------------------------------------------ the page's own line, and the footer */
+
+/** What the page is for, as it stands now. */
+export function purposeText(c) {
+  if (c.role === 'viewer') return 'What the car is doing now. Your account may look, but not send commands.';
+  if (c.control === 'unpaired') return 'Lock, warm up and open the car from here once a Sentry USB in it is paired.';
+  if (!c.verbs.length) return 'What the car is doing now.';
+  return 'Press a button and the Sentry USB in the car does it. Each row then says what became of it.';
+}
 
 /** B.7, in words. */
 export const KILL_TEXT = 'To cut off the Sentry USB completely: on the car’s screen, Controls › Locks, remove the “Sentry USB” key.';
@@ -922,7 +1165,7 @@ export const KILL_TEXT = 'To cut off the Sentry USB completely: on the car’s s
 /** What risky commands ask for now, and what each step that is off leaves open: { line, risks: [text] } (B.6). */
 export function stepsText(c) {
   const on = [c.steps.password && 'your password', c.steps.code && 'your 2FA code', c.steps.car_code && 'the car code'].filter(Boolean);
-  const list = on.length > 1 ? `${on.slice(0, -1).join(', ')} and ${on.at(-1)}` : on[0];
+  const list = listed(on);
   const risks = [];
   if (!c.steps.password) risks.push('Password not asked: anyone at a browser or phone where you are signed in, or with a stolen sign-in, can open the car.');
   if (!c.steps.code) risks.push('2FA code not asked: anyone with your sign-in (and your password, if it is asked for) can open the car.');
@@ -932,11 +1175,15 @@ export function stepsText(c) {
 
 /* ------------------------------------------------------------------ the Sentry USB's own log */
 
-/** An entry of the Sentry USB's log in words: { what, result, tone }. */
-export function piLogText(e, opts) {
+// (the log has no words for it: with these codes the car may have done it all the same)
+const MAYBE = new Set(['internal', 'timeout', 'ble_error']);
+/** An entry of the Sentry USB's log in words: { what, result, tone }. known: that command in the history, which knows more of it. */
+export function piLogText(e, opts, known = null) {
   const s = { done: ['Done', 'ok'], refused: ['Refused', 'warm'], failed: ['Failed', 'warm'], expired: ['Too late', 'warm'], cancelled: ['Cancelled', 'quiet'] }[e.status];
   switch (e.kind) {
-    case 'cmd': return { what: commandName(e.verb, e.args, opts), result: s ? s[0] + (e.status !== 'done' && FAIL[e.code] && typeof FAIL[e.code] === 'string' ? `: ${FAIL[e.code]}` : '') : 'Unreadable entry', tone: s ? s[1] : 'warm' };
+    case 'cmd':
+      if (e.status === 'failed' && (known ? progress(known, 0).state === 'may_have_happened' : MAYBE.has(e.code))) return { what: commandName(e.verb, e.args, opts), result: 'May have happened', tone: 'warm' };
+      return { what: commandName(e.verb, e.args, opts), result: s ? s[0] + (e.status !== 'done' && FAIL[e.code] ? `: ${failText(e)}` : '') : 'Unreadable entry', tone: s ? s[1] : 'warm' };
     case 'relock':
       if (e.dropped) return { what: 'Lock the car again by itself', result: 'Dropped. The car may be unlocked.', tone: 'danger' };
       return { what: 'Lock the car again by itself', result: e.status === 'done' ? 'Locked' : 'Failed. The car may be unlocked.', tone: e.status === 'done' ? 'ok' : 'danger' };
@@ -957,7 +1204,7 @@ export function piLogText(e, opts) {
 export function argsOf(row, value, seat = null) {
   if (row.kind === 'seat') return row.arg2 ? { door: seat } : row.verb === 'auto-seat-climate' ? { seat, on: value } : { seat, level: value };
   if (row.arg === 'driver_dc') return { driver_dc: value, passenger_dc: value };
-  if (row.arg === 'cop') return value === 'fan_only' ? { on: true, fan_only: true } : { on: value === 'on' };
+  if (row.arg === 'cop') return { on: value !== 'off', fan_only: value === 'fan_only' };   // (the car's command needs both)
   return { [row.arg]: value };
 }
 
@@ -992,15 +1239,28 @@ export function sectionsFor(may, car = null) {
   const has = (verb) => verbs.some((v) => v.verb === verb);
   return SECTIONS.map((s) => ({ ...s, rows: s.rows.map((row) => {
     const r = car && row.kind === 'seat' && !row.arg2 ? { ...row, seats: row.seats.filter(([id]) => car.seat(id)) } : row;
-    if (r.actions) { const actions = r.actions.filter((a) => actionOf(verbs, a.verb, a.args)); return actions.length ? { ...r, actions } : null; }
+    if (r.actions && !r.kind) { const actions = r.actions.filter((a) => actionOf(verbs, a.verb, a.args)); return actions.length ? { ...r, actions } : null; }
     if (r.arg2) { const levels = r.levels.filter(([v]) => has(v)); return levels.length ? { ...r, levels } : null; }
     if (r.kind === 'choice') { const options = r.options.filter(([v]) => actionOf(verbs, r.verb, argsOf(r, v))); return options.length ? { ...r, options } : null; }
     return has(r.verb) ? r : null;
   }).filter(Boolean) })).filter((s) => s.rows.length);
 }
 
-/** The row of the page a command belongs to (its id), or null: where its progress is shown. */
+/**
+ * The line of a fold: what is in it, and what of it is on now. rows: its rows; values: the car's.
+ */
+export function foldText(rows, values = {}) {
+  const names = rows.map((r) => r.short).filter(Boolean);
+  const on = rows.filter((r) => ['valet_on', 'limit_on', 'low_power', 'keep_acc'].includes(r.value) && values[r.value]?.value === true).map((r) => (r.value === 'keep_acc' ? 'Accessory power' : r.label));
+  return { text: capital(listed(names.length ? names : rows.map((r) => r.label.toLowerCase()))), on: on.length ? `On now: ${listed(on.map((x, i) => (i ? x.toLowerCase() : x)))}` : '' };
+}
+
+/** Where a command's progress shows: its row, and of a row for several seats or doors the one it was for. */
+export const slotOf = (verb, args = {}) => { const r = rowOf(verb, args), one = args?.seat ?? args?.door; return r && one != null ? `${r}/${one}` : r; };
+
+/** The row of the page a command belongs to (its id), or null. Wake has its own, beside the labels at the top. */
 export function rowOf(verb, args = {}) {
+  if (verb === 'wake') return 'wake';
   for (const s of SECTIONS) for (const r of s.rows) {
     if (r.actions?.some((a) => a.verb === verb && Object.entries(a.args).every(([k, v]) => args?.[k] === v))) return r.id;
     if (r.arg2 ? r.levels.some(([v]) => v === verb) : r.verb === verb) return r.id;
@@ -1011,8 +1271,8 @@ export function rowOf(verb, args = {}) {
 /** How a command of the history ended, in a few words: { text, tone, how }; `how`: what confirmed it, or null. */
 export function resultWords(c, nowMs) {
   const p = progress(c, nowMs);
-  const how = { confirmed: 'Confirmed by Live CAN', reported: 'Reported by the Sentry USB', unconfirmed: 'Not seen on Live CAN', in_pi_list: 'In the Sentry USB’s list' }[p.state] || null;
-  const text = { confirmed: 'Done', reported: 'Done', unconfirmed: 'Done', in_pi_list: 'Done', done: 'Done', already: 'No change needed', cancelled: ranAfter(c) ? 'Ran after it was cancelled' : 'Cancelled', unknown: 'No answer. It may have happened.', may_have_happened: 'May have happened', queued: 'Sent', no_answer: 'Sent, no answer yet', accepted: 'On its way to the car', sending: 'Sending' }[p.state];
+  const how = { confirmed: 'Confirmed by the car', reported: 'Reported by the Sentry USB', unconfirmed: 'The car has not shown it', in_pi_list: 'In the Sentry USB’s list', changed_again: 'Changed again since' }[p.state] || null;
+  const text = { confirmed: 'Done', reported: 'Done', unconfirmed: 'Done', in_pi_list: 'Done', changed_again: 'Saved', done: 'Done', already: 'No change needed', cancelled: ranAfter(c) ? 'Ran after it was cancelled' : neverSent(c) ? 'Not sent' : c.cancel_told === false ? 'Cancelled. It may still happen.' : 'Cancelled', unknown: 'No answer. It may have happened.', may_have_happened: 'May have happened', waiting: 'Waiting its turn', queued: 'Sent', no_answer: 'Sent, no answer yet', accepted: 'On its way to the car', sending: 'Sending' }[p.state];
   return { text: text || (p.state === 'failed' ? failText(c) : p.text), tone: p.tone, how };
 }
 /** 'Daniel', 'Schedule: Warm the cabin', or null when the server does not say who. */

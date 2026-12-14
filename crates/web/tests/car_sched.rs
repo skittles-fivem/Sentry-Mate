@@ -20,7 +20,7 @@ use web::broker::codec::{self, Connect, Packet, Publish};
 use web::broker::{Inbox, InternalMsg};
 use web::control::pairing;
 use web::control::sched::commands::{Answer, Ask, Commands, Link};
-use web::control::sched::pending::{ResSched, Row};
+use web::control::sched::pending::{Outcome, ResSched, Row};
 use web::control::sched::{self, Took};
 use web::ctx::Viewer;
 use web::resources::mqtt_broker::BrokerService;
@@ -43,7 +43,7 @@ struct Fake {
     /// The keys seen, each with its body and answer.
     sent: Mutex<Vec<Sent>>,
     /// What it was told the Pi's list shows.
-    listed: Mutex<Vec<String>>,
+    listed: Mutex<Vec<(String, Outcome)>>,
     /// What its own checks say before the schedules' do.
     refuses: Mutex<Option<ApiError>>,
 }
@@ -107,8 +107,8 @@ impl Commands for Fake {
         Ok(self.rows.lock().unwrap().clone())
     }
 
-    fn in_pi_list(&self, _: &AppState, _: CarId, id: &str) {
-        self.listed.lock().unwrap().push(id.into());
+    fn edit_seen(&self, _: &AppState, _: CarId, id: &str, o: Outcome) {
+        self.listed.lock().unwrap().push((id.into(), o));
     }
 }
 
@@ -827,7 +827,8 @@ async fn edits_under_way_are_beside_the_list_and_their_end_sends_nothing() {
     assert_eq!(k.says(&mut pi, &next).await, Took::Shown);
     let v = ok(watch.get(&k.url()).await);
     assert_eq!(v["pending"][0]["outcome"], json!("saved"));
-    assert_eq!(json!(*k.fake.listed.lock().unwrap()), json!([v["pending"][0]["id"]]));
+    let first = v["pending"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(*k.fake.listed.lock().unwrap(), [(first, Outcome::Saved)]);
     assert_eq!((&v["recent"][0]["you"], v["recent"][0].get("by")), (&json!(true), None));
     let v = ok(admin.get(&k.url()).await);
     assert_eq!((&v["recent"][0]["by"]["name"], &v["recent"][0]["you"]), (&json!(WATCH), &json!(false)));
@@ -871,7 +872,10 @@ async fn edits_under_way_are_beside_the_list_and_their_end_sends_nothing() {
         k.s.advance(5 * 60_000);
         assert_eq!(ok(admin.get(&k.url()).await)["pending"], json!([]), "{want}");
     }
-    assert_eq!(k.fake.listed.lock().unwrap().len(), 1, "none of these is in the Pi's list");
+    // how each ended goes to the command service, so the history does not wait for it
+    let told: Vec<Outcome> = k.fake.listed.lock().unwrap().iter().map(|l| l.1).collect();
+    // (the one that was not seen is noted with the list after it)
+    assert_eq!(told, [Outcome::Saved, Outcome::ChangedAgain, Outcome::Cleared, Outcome::NotSeen]);
     // five were sent because someone pressed something; however they ended nothing more was, and nothing to the Pi
     assert_eq!(k.fake.issued(), 5);
     assert!(pi.heard_nothing(500).await);

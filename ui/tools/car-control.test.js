@@ -7,7 +7,12 @@
 //   - the line under a step follows its box, and a step an admin asks for on every car is ticked and locked;
 //   - the question that turns a car's control on names the switches on the Sentry USB, which pairing leaves off;
 //   - a command the car has no parts for is not listed, and what was set for it stays;
-//   - cancelling a pairing that would replace another leaves that one as it is.
+//   - cancelling a pairing that would replace another leaves that one as it is;
+//   - the set-up is one list of steps: the broker is turned on and the Sentry USB paired without leaving the page, what
+//     the Sentry USB is given has its names and its order, and the password shown once is there after another page;
+//   - what is ticked waits while another page is looked at, and the access dialog asks before it closes with changes;
+//   - a last day that is over is said before the password; turning the broker off names the paired cars;
+//   - the page finder knows the words of Controls; Controls is a tab on a phone, and the menu shows the open page.
 // Run: node --test ui/tools/car-control.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -81,6 +86,87 @@ for (const pack of BUILTIN_PACKS) {
         assert.match(says, /The car code is off for this car/);
         await page.locator('dialog[open]').getByRole('button', { name: 'Cancel' }).click();
       });
+      await t.test('the set-up from the broker to the pairing, on one page', async () => {
+        const list = page.locator('.cc-setup'), next = () => list.locator('[aria-current="step"]').getAttribute('data-step');
+        await open(page, fresh, 'car-control', '?car=c1');
+        assert.equal(await next(), 'broker');
+        assert.match(await page.locator('.cc-first').innerText(), /web login[\s\S]*Bluetooth[\s\S]*VIN/);
+        const confirm = async (name) => { await page.locator('dialog[open] [name="password"]').fill(PASSWORD); await page.locator('dialog[open]').getByRole('button', { name, exact: true }).click(); };
+        await page.getByRole('button', { name: 'Turn the broker on' }).click();
+        await confirm('Turn on');
+        await page.getByRole('button', { name: 'Pair Sentry USB' }).click();
+        assert.equal(await next(), 'pair');
+        await page.locator('dialog[open] [name="vin"]').fill('7SAYGDEE0SF000001');
+        await confirm('Start pairing');
+        const labels = page.locator('.cc-steps .mb-paste-label'), secret = page.locator('.mb-paste-row', { has: page.locator('.mb-paste-label:text-is("Password")') }).locator('code');
+        await secret.waitFor();
+        assert.deepEqual((await labels.allInnerTexts()).filter((x) => x !== 'Password'), ['Broker URL', 'User name', 'Car', 'Sentry Mate key', 'Certificate pin']);
+        assert.match(await page.locator('.cc-steps').innerText(), /press Save/);
+        assert.match(await page.locator('.cc-pairing').innerText(), /minutes left/);
+        const shown = await secret.innerText();
+        await page.locator('a.nav-link[href$="/settings/server"]').first().evaluate((a) => a.click());
+        await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-server');
+        await page.goBack();
+        await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-car-control');
+        assert.equal(await secret.innerText(), shown, 'shown once, and not lost by looking at another page');
+        // (the browser asks before it is lost for good)
+        const asked = page.waitForEvent('dialog');
+        page.reload().catch(() => {});
+        const q = await asked;
+        assert.equal(q.type(), 'beforeunload');
+        await q.accept();
+        await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-car-control');
+      });
+      await t.test('what is ticked waits while another page is looked at', async () => {
+        await open(page, server, 'car-control', '?car=c1');
+        await page.locator('[name="group-media"]').click();
+        await page.locator('.cc-unsaved').waitFor();
+        await page.locator('a.nav-link[href$="/settings/server"]').first().evaluate((a) => a.click());
+        await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-server');
+        await page.locator('.flash-note', { hasText: /Not saved yet/ }).waitFor();
+        await page.goBack();
+        await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-car-control');
+        assert.ok(await page.locator('[name="group-media"]').isChecked());
+        await page.getByRole('button', { name: 'Undo changes' }).click();
+        assert.equal(await page.locator('.cc-unsaved').count(), 0);
+      });
+      await t.test('turning the broker off names the cars that are paired through it', async () => {
+        await page.goto(`${server.origin}/settings/integrations?conn=mqtt_broker`);
+        await page.locator('.mb-actions').getByRole('button', { name: 'Turn off' }).click();
+        const dialog = page.locator('dialog[open]');
+        assert.match(await dialog.innerText(), /Car control stops working for /);
+        await dialog.getByRole('button', { name: 'Cancel' }).click();
+        await page.locator('.mb-actions').getByRole('button', { name: 'Remove' }).click();
+        assert.match(await dialog.innerText(), /Car control ends for .*paired again from the start/);
+        await dialog.getByRole('button', { name: 'Cancel' }).click();
+      });
+      await t.test('the finder, the menu and the phone’s tabs lead to it', async () => {
+        await page.goto(`${server.origin}/cars/c1/controls`);
+        await page.waitForFunction(() => document.documentElement.dataset.ready === 'controls');
+        await page.keyboard.press('/');
+        const find = page.getByRole('combobox', { name: 'Find a page' }), found = page.locator('#menu-list [role="option"]');
+        for (const [words, want] of [['charge limit', /Controls/], ['defrost', /Controls/], ['tonneau', /Controls/], ['broker', /Integrations/], ['2fa', /Server and access/], ['two-step', /Server and access/]]) {
+          await find.fill(words);
+          assert.match((await found.allInnerTexts()).join('\n'), want, words);
+        }
+        await page.keyboard.press('Escape');
+        // a low window: the open page's entry is in sight, and the page itself was not scrolled for it
+        await page.setViewportSize({ width: 1280, height: 520 });
+        await open(page, server, 'car-control', '?car=c1');
+        const [inSight, top] = await page.evaluate(() => { const n = document.querySelector('.nav').getBoundingClientRect(), r = document.querySelector('.nav [aria-current="page"]').getBoundingClientRect(); return [r.top >= n.top && r.bottom <= n.bottom, scrollY]; });
+        assert.deepEqual([inSight, top], [true, 0]);
+        await page.setViewportSize({ width: 1280, height: 900 });
+        const phone = await browser.newPage({ viewport: { width: 360, height: 780 }, hasTouch: true, isMobile: true });
+        await phone.goto(`${server.origin}/cars/c1`);
+        await phone.waitForFunction(() => document.documentElement.dataset.ready === 'car');
+        const tab = phone.locator('.tab[data-page="controls"]');
+        await tab.waitFor();
+        for (const el of await phone.locator('.tab:visible .tab-label').all()) assert.ok(await el.evaluate((e) => e.scrollWidth <= e.clientWidth), `${await el.innerText()} is not cut off`);
+        await tab.click();
+        await phone.waitForFunction(() => document.documentElement.dataset.ready === 'controls');
+        assert.equal(await tab.getAttribute('aria-current'), 'page');
+        await phone.close();
+      });
       await t.test('a pairing cancelled leaves the one before', async () => {
         await page.evaluate(async (confirm_password) => {
           const r = await fetch('/api/v1/cars/c1/control/pairing', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Sentry-Mate': '1' }, body: JSON.stringify({ confirm_password }) });
@@ -112,10 +198,10 @@ for (const pack of BUILTIN_PACKS) {
         await change(page, 'settings/car-control', { enabled: true, cars: { c1: { groups: ['access', 'security'], verbs_off: ['homelink', 'sunroof'] } } });
         await open(page, server, 'car-control', '?car=c1');
         const group = page.locator('.cc-group[data-group="access"]'), verbs = await group.locator('.cc-verbs li').allTextContents();
-        assert.deepEqual(verbs.filter((x) => /door$|Sunroof|Tonneau/.test(x)), []);
+        assert.deepEqual(verbs.filter((x) => /a door|Sunroof|Bed cover/.test(x)), []);
         assert.equal(await group.locator('summary').innerText(), `${verbs.length - 1} of ${verbs.length} commands`);
         await group.locator('summary').click();
-        await group.getByRole('checkbox', { name: 'Vent the windows' }).click();
+        await group.getByRole('checkbox', { name: 'Open the windows a little' }).click();
         await page.getByRole('button', { name: 'Save changes' }).click();
         await page.locator('dialog[open] [name="password"]').fill(PASSWORD);
         await page.locator('dialog[open]').getByRole('button', { name: 'Save', exact: true }).click();
@@ -171,7 +257,29 @@ for (const pack of BUILTIN_PACKS) {
           await dialog.getByRole('button', { name: 'Close' }).first().click();
           await dialog.waitFor({ state: 'detached' });
         }
-        await role.selectOption(await role.inputValue() === 'viewer' ? 'none' : 'viewer');
+        // a risky command allowed by name, without "Risky commands too": said, with the way out
+        const was = await role.inputValue();
+        await role.selectOption('driver');
+        const form = dialog.locator('.cc-car-form').first();
+        if (await form.locator('[name="t2"]').isChecked()) await form.locator('[name="t2"]').click();
+        await form.getByText('Single commands').click();
+        await form.getByRole('combobox', { name: 'Unlock the car' }).selectOption('allow');
+        assert.match(await form.locator('.cc-idle').innerText(), /still off: Unlock the car/);
+        await form.getByRole('button', { name: 'Allow risky commands' }).click();
+        assert.ok(await form.locator('[name="t2"]').isChecked());
+        assert.equal(await form.locator('.cc-idle').innerText(), '');
+        // a day that is over: said at the field, before any password
+        await form.locator('[name="expires"]').fill('2001-02-03');
+        await dialog.getByRole('button', { name: 'Save', exact: true }).click();
+        assert.match(await form.innerText(), /That day is over/);
+        assert.equal(await dialog.count(), 1);
+        // closing it asks first, and keeps what was set
+        await page.keyboard.press('Escape');
+        await dialog.last().getByRole('button', { name: 'Cancel' }).click();
+        assert.equal(await dialog.count(), 1);
+        assert.ok(await form.locator('[name="t2"]').isChecked());
+        await form.locator('[name="expires"]').fill('');
+        await role.selectOption(was === 'viewer' ? 'none' : 'viewer');
         await dialog.getByRole('button', { name: 'Save', exact: true }).click();
         await dialog.locator('[name="password"]').fill(PASSWORD);
         await dialog.last().getByRole('button', { name: 'Save', exact: true }).click();

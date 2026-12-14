@@ -32,6 +32,10 @@ pub struct Row {
     /// When it ended here: the final came, or it became `unknown` or `cancelled` (this server's clock).
     pub ended_ms: Option<u64>,
     pub exec_deadline_ms: u64,
+    /// Not sent yet: another command of the car runs first.
+    pub waiting: bool,
+    /// Why it was cancelled here.
+    pub cancel_why: Option<String>,
 }
 
 /// A result's `sched` (D.6), as `carlink::msg::res_sched` keeps it.

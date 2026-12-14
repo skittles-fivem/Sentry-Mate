@@ -16,6 +16,7 @@ import { h, svg, replace, redraw, cover, cssVar, quantity, steady } from '../sha
 import { format, parts as unitParts, getUnits, onUnitsChange, unitLabel, convert, rangeSeries, rangeFromWord } from '../shared/units.js';
 import { formatTime, formatDate, formatDateTime, zoneName, buckets, periodStepMs, dayKey } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
+import { inMenu } from '../core/control-access.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, panelLink, metric, kv, csvButton, pill } from '../core/page.js';
 import { statePill, stateLabel, ago, agoEl, when, dur, val, TYRES } from '../core/fmt.js';
@@ -797,6 +798,9 @@ export async function mount(ctx) {
     const lid = /model y/i.test(car.model || '') ? 'Liftgate' : 'Trunk';
     const anyDoor = ['fl', 'fr', 'rl', 'rr'].some((k) => val(doors[k])) || val(f.trunk) || val(f.frunk);
     // (the panel holds every row's item: a row left out for this car still has its place here)
+    // (a car with a paired Sentry USB, for an account that may use it: Controls has the locks and windows as well)
+    const inControls = inMenu({ needs: 'control' }, cid);
+    const controlsLink = () => h('a', { class: 'link', href: state.buildUrl('controls', { car: cid }) }, 'Controls');
     const flags = panel({ title: 'Doors and modes', icon: 'lock', cover: ['summary.flag.doors_open', 'summary.flag.plugged_in', 'summary.flag.reduced_range', 'summary.flag.sentry_mode',
       'summary.flag.sentry_recording', 'summary.flag.preconditioning', 'summary.flag.dog_mode', 'summary.flag.driver_present', 'summary.flag.service_mode', 'summary.state.in_service'] },
       h('dl', { class: 'flag-grid' },
@@ -823,7 +827,7 @@ export async function mount(ctx) {
           [h('span', { title: 'Whether a trailer\'s wiring is plugged in, as the car\'s lights see it. Read on the CAN bus.' }, 'Trailer'),
             flagOf(f.trailer, (v) => (v === 'fault' ? h('span', { class: 'warn' }, TRAILER[v]) : TRAILER[v] || null))],
         ].map(flagPair)),
-      h('p', { class: 'note' }, anyDoor ? h('b', null, 'Something is open. ') : null, `Doors, ${lid.toLowerCase()} and frunk are read on the CAN bus; a value the car does not send now (asleep) shows its age, and one it has never sent is left out. Locks and windows are not on it: they come from the Tesla API or TeslaFi, below, when the car has one.`));
+      h('p', { class: 'note' }, anyDoor ? h('b', null, 'Something is open. ') : null, `Doors, ${lid.toLowerCase()} and frunk are read on the CAN bus; a value the car does not send now (asleep) shows its age, and one it has never sent is left out. Locks and windows are not on it: ${inControls ? 'the Sentry USB in the car reads them for Controls, and the Tesla API or TeslaFi for the panel below.' : 'they come from the Tesla API or TeslaFi, below, when the car has one.'}`));
 
     // what no CAN message carries: from the Tesla API or TeslaFi, each value with its input and age
     const o = n.off_can || {};
@@ -855,8 +859,9 @@ export async function mount(ctx) {
         const el = h('div', { class: 'off-pair' }, h('dt', null, r.label), h('dd', null, r.value, r.src));
         if (r.cv) cover(el, r.cv);
         return el;
-      })) : h('p', { class: 'note', cover: ['summary.flag.lock', 'summary.flag.windows_open'] }, 'No input gives these for this car now. No CAN message carries the locks, windows, sunroof, software version, waiting update, charge schedule or route; the Tesla API or TeslaFi can (', h('a', { class: 'link', href: state.buildUrl('settings-integrations', { car: cid }) }, 'Settings: Integrations'), ').'),
-      anyOff ? h('p', { class: 'note' }, 'Read by the car’s other inputs, never guessed (a lock request is not a lock state). A value marked stale is older than its limit (an hour for locks and windows, 10 min for a route) and may have changed.') : null);
+      })) : h('p', { class: 'note', cover: ['summary.flag.lock', 'summary.flag.windows_open'] }, 'No input gives these for this car now. No CAN message carries the locks, windows, sunroof, software version, waiting update, charge schedule or route; the Tesla API or TeslaFi can (', h('a', { class: 'link', href: state.buildUrl('settings-integrations', { car: cid }) }, 'Settings: Integrations'), ').',
+        inControls ? [' What the Sentry USB in the car says of its locks and windows is in ', controlsLink(), '.'] : null),
+      anyOff ? h('p', { class: 'note' }, 'Read by the car’s other inputs, never guessed (a lock request is not a lock state). A value marked stale is older than its limit (an hour for locks and windows, 10 min for a route) and may have changed.', inControls ? [' The Sentry USB in the car reads the locks and windows too: ', controlsLink(), ' has the newer of the two.'] : null) : null);
 
     // charging now
     const chg = n.charge || {};

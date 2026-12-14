@@ -5,20 +5,24 @@
 // A watch-only account gets a grant per car: its role (none, viewer, driver), the groups and single commands, the
 // schedules, risky commands, the steps an admin asks of it, its car-code slot and an end date. An admin account can use
 // everything that is on and gets no grant; on one's own account only one's car-code slots are set here. Nothing is sent
-// until Save, and only the cars that were changed are. The words and rules are in shared/carcontrol.js.
+// until Save, and only the cars that were changed are; closing it with something changed asks first. The words and rules
+// are in shared/carcontrol.js.
 //
 // API: GET/PUT accounts/{id}/car-control, GET settings/car-control (the commands there are).
 
+import * as api from '../shared/api.js';
 import { h, replace } from '../shared/dom.js';
 import { buildUrl } from '../shared/state.js';
-import { CC_SETTINGS, CC_RISK, CC_RISK_THEIRS, CC_BASICS, ccAccountPath, ccGroup, ccVerb, ccGrant, ccGrantBody, ccSameGrant, ccGrantAdds, ccGrantWords, ccSlotProblem, ccErrorText } from '../shared/carcontrol.js';
+import { CC_SETTINGS, CC_RISK, CC_RISK_THEIRS, CC_BASICS, ccAccountPath, ccGroup, ccVerb, ccGrant, ccGrantBody, ccSameGrant, ccGrantAdds, ccGrantWords, ccGrantChanges, ccGrantIdle, ccSlotProblem, ccErrorText } from '../shared/carcontrol.js';
+import { addDays, dayKey, dayStart } from '../shared/time.js';
 import { equipmentOf, noAnswer } from '../shared/carcommands.js';
 import { icon } from '../core/icons.js';
 import { pill, note } from '../core/page.js';
 import { field } from '../core/form.js';
 import { errorWords } from '../core/states.js';
-import { openDialog } from '../core/dialog.js';
+import { confirmDialog, openDialog } from '../core/dialog.js';
 import { flash } from '../core/flash.js';
+import { date } from '../core/fmt.js';
 import { askPassword, STAY } from './settings-server-move.js';
 
 export const ccWords = (e) => ccErrorText(e) || (e?.message && e.status && e.status < 500 ? e.message : errorWords(e).text);
@@ -58,16 +62,17 @@ export function riskBox({ label, risk, checked, disabled = false, name = null, e
 
 export const riskyTag = () => h('span', { class: 'tag tag--warm', title: 'A risky command: it opens the car, or turns a protection off' }, 'Risky');
 
-// a day typed here ends at midnight after it, in this browser's zone
-const two = (n) => String(n).padStart(2, '0');
-const dayText = (ms) => { const d = new Date(ms - 1); return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`; };
-const dayEnd = (t) => { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(t); return m ? new Date(+m[1], +m[2] - 1, +m[3] + 1).getTime() : null; };
+// a day typed here ends at midnight after it, in the zone the pages show times in
+const dayText = (ms, tz) => dayKey(ms - 1, tz);
+const dayEnd = (t, tz) => (/^\d{4}-\d{2}-\d{2}$/.test(t) ? dayStart(addDays(t, 1), tz) : null);
 
 const slotField = (name, value, hint) => field({ label: name === 'admin_cc' ? 'Your car-code slot' : 'Car-code slot', name, value: value || '', hint,
   attrs: { placeholder: 'cc-1a2b3c4d', autocomplete: 'off', spellcheck: 'false', maxlength: '11' } });
 
 /** One car's part of a watch-only account's dialog. */
-function grantForm({ row, name, groups, twoStep, has }) {
+function grantForm({ row, name, groups, twoStep, has, tz }) {
+  const tiers = Object.fromEntries(groups.flatMap((x) => x.verbs.map((v) => [v.verb, v.tier])));
+  const unpaired = ['unpaired', 'awaiting_pi_key'].includes(row.pairing);
   const first = ccGrant(row.grant);
   const g = ccGrant(row.grant);
   // (a command the car has no parts for is not listed; what was set for it stays)
@@ -75,6 +80,7 @@ function grantForm({ row, name, groups, twoStep, has }) {
   const said = h('span', { class: 'faint cc-said' });
   const more = h('div', { class: 'cc-grant' });
   const err = h('p', { class: 'form-error', role: 'alert', hidden: true });
+  const idle = h('div', { class: 'cc-idle', role: 'status' });
   const toggle = (list, x, on) => { const i = list.indexOf(x); if (on && i < 0) list.push(x); if (!on && i >= 0) list.splice(i, 1); };
   let singles = false, slot = null, end = null;
   const pick = (label, options, value, set, cls = null) => {
@@ -98,18 +104,21 @@ function grantForm({ row, name, groups, twoStep, has }) {
         h('p', { class: 'note' }, ccGroup(x.group).text, onCar(x.group) ? null : h('b', null, ' (off for this car now)'))))),
       h('div', { class: 'cc-group' },
         h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 't2', checked: g.t2, onchange: (e) => { g.t2 = e.target.checked; say(); } }), h('span', null, 'Risky commands too')),
-        h('p', { class: 'note' }, 'What opens the car, or turns Sentry Mode off. Without this, the risky ones of the groups above stay off for them.')),
+        h('p', { class: 'note' }, 'What opens the car, or turns Sentry Mode off. Without this, every risky command stays off for them, also one that is allowed by name.')),
+      idle,
       h('details', { class: 'cc-more', open: singles, ontoggle: (e) => { singles = e.currentTarget.open; } }, h('summary', null, 'Single commands'),
         given.map((x) => [h('h5', null, ccGroup(x.group).name), h('ul', { class: 'cc-verbs' }, x.verbs.filter((v) => !v.admin_only).map(verbRow))])));
   }
   function before() {
-    slot = slotField('cc_slot', g.cc_slot, `Made on the Sentry USB: Car codes > Add person. ${row.car_code ? 'This car asks for the car code: without a slot they can’t send risky commands.' : 'Only needed while the car asks for the car code.'}`);
+    slot = slotField('cc_slot', g.cc_slot, `Made on the Sentry USB: Car codes › Add person. ${row.car_code ? 'This car asks for the car code: without a slot they can’t send risky commands.' : 'Only needed while the car asks for the car code.'}`);
     slot.input.addEventListener('input', () => { g.cc_slot = slot.input.value.trim().toLowerCase() || null; say(); });
     return h('div', { class: 'cc-part' }, h('h4', null, 'Before a risky command'),
       [['password', 'Ask for their password'], ['code', 'Ask for their 2FA code']].map(([k, label]) => riskBox({
         label, risk: CC_RISK_THEIRS[k], checked: g.min[k], name: `min-${k}`, onchange: (on) => { g.min[k] = on; say(); },
         extra: k === 'code' && !twoStep ? h('p', { class: 'note warn' }, 'They have no two-step sign-in: with this on they can’t send risky commands until they set it up.') : null,
-      }).el), slot.el);
+      }).el),
+      // (there are no car codes before there is a Sentry USB to make them on)
+      unpaired && !g.cc_slot ? h('details', { class: 'cc-more' }, h('summary', null, 'Car-code slot'), slot.el) : slot.el);
   }
 
   function draw() {
@@ -117,9 +126,9 @@ function grantForm({ row, name, groups, twoStep, has }) {
     if (!driver && g.sched === 'edit') g.sched = 'view';
     slot = null; end = null;
     if (g.role === 'none') { replace(more); say(); return; }
-    end = field({ label: 'Last day', name: 'expires', type: 'date', value: g.expires_ms == null ? '' : dayText(g.expires_ms), hint: 'Their access ends after this day. Empty: no end.' });
+    end = field({ label: 'Last day', name: 'expires', type: 'date', value: g.expires_ms == null ? '' : dayText(g.expires_ms, tz), attrs: { min: dayKey(api.now(), tz) }, hint: 'Their access ends after this day. Empty: no end.' });
     // (an end that is no whole day here, set elsewhere, stays as it is until the day is changed)
-    end.input.addEventListener('input', () => { g.expires_ms = end.input.value ? dayEnd(end.input.value) : null; say(); });
+    end.input.addEventListener('input', () => { g.expires_ms = end.input.value ? dayEnd(end.input.value, tz) : null; say(); });
     replace(more,
       row.grant?.expires_ms != null && row.role == null ? h('p', { class: 'warn cc-line' }, icon('warn', 'ico--sm'), 'This access has ended. Give it a later day, or none, to bring it back.') : null,
       driver ? maySend() : null,
@@ -130,15 +139,26 @@ function grantForm({ row, name, groups, twoStep, has }) {
       h('div', { class: 'cc-part' }, h('h4', null, 'Until when'), end.el));
     say();
   }
-  function say() { said.textContent = ccGrantWords(g); err.hidden = true; }
+  const ended = () => g.role !== 'none' && g.expires_ms != null && g.expires_ms <= api.now();
+  function say() {
+    said.textContent = ended() ? `Ended on ${date(g.expires_ms - 1, tz)}. It was: ${ccGrantWords(g, tiers)}` : ccGrantWords(g, tiers);
+    err.hidden = true;
+    const off = ccGrantIdle(g, tiers);
+    replace(idle, off.length ? h('div', { class: 'cc-alert' }, icon('warn'), h('div', null,
+      h('p', null, `Allowed by name, but risky, so still off: ${off.map(ccVerb).join(', ')}.`),
+      h('div', { class: 'cc-acts' }, h('button', { class: 'btn btn--sm', type: 'button', onclick: () => { g.t2 = true; draw(); more.querySelector('[name="t2"]')?.focus(); } }, 'Allow risky commands')))) : null);
+  }
   draw();
   return {
-    el: h('div', { class: 'cc-car-form' }, h('label', { class: 'cc-role' }, h('span', { class: 'form-label' }, 'Role'), role), more, err), said, car: row.car,
-    changed: () => !ccSameGrant(first, g), adds: () => ccGrantAdds(first, g), body: () => ccGrantBody(g), words: () => ccGrantWords(g),
+    el: h('div', { class: 'cc-car-form' },
+      unpaired ? note('No Sentry USB is paired with this car yet, so nothing can be sent. What you give here waits for it.') : row.on === false ? note('Control is off for this car now. What you give here works once it is on.') : null,
+      h('label', { class: 'cc-role' }, h('span', { class: 'form-label' }, 'Role'), role), more, err), said, car: row.car,
+    changed: () => !ccSameGrant(first, g), adds: () => ccGrantAdds(first, g), body: () => ccGrantBody(g), words: () => ccGrantChanges(first, g, { day: (ms) => date(ms - 1, tz), tiers }),
     fault(t) { replace(err, icon('warn'), t); err.hidden = false; },
     check() {
       if (slot && g.cc_slot && ccSlotProblem(g.cc_slot)) { slot.setError(ccSlotProblem(g.cc_slot)); slot.input.focus(); return false; }
-      if (end?.input.validity?.badInput) { end.setError('That is not a whole date.'); end.input.focus(); return false; }
+      const bad = !end ? null : end.input.validity?.badInput ? 'That is not a whole date.' : ended() && g.expires_ms !== first.expires_ms ? 'That day is over. Pick today or a later day, or leave it empty.' : null;
+      if (bad) { end.setError(bad); end.input.scrollIntoView({ block: 'center' }); end.input.focus(); return false; }
       return true;
     },
   };
@@ -146,13 +166,40 @@ function grantForm({ row, name, groups, twoStep, has }) {
 
 /** One's own car-code slot on a car. */
 function slotForm({ row, name }) {
-  const f = slotField('admin_cc', row.admin_cc, `Made on the Sentry USB of ${name}: Car codes > Add person. ${row.car_code ? 'This car asks for the car code: without a slot you can’t send risky commands.' : 'Only needed while the car asks for the car code.'}`);
+  const f = slotField('admin_cc', row.admin_cc, `Made on the Sentry USB of ${name}: Car codes › Add person. ${row.car_code ? 'This car asks for the car code: without a slot you can’t send risky commands.' : 'Only needed while the car asks for the car code.'}`);
   const now = () => f.input.value.trim().toLowerCase() || null;
   return {
     el: h('div', { class: 'cc-car-form' }, f.el), said: h('span', { class: 'faint cc-said' }, row.admin_cc ? 'Has a slot' : row.car_code ? 'No slot yet' : 'No slot'), car: row.car,
-    changed: () => now() !== (row.admin_cc || null), adds: () => now() != null, body: now, words: () => (now() ? `car-code slot ${now()}` : 'no car-code slot'), fault: (t) => f.setError(t),
+    changed: () => now() !== (row.admin_cc || null), adds: () => now() != null, body: now, words: () => [now() ? `Your car-code slot: ${now()}` : 'No car-code slot any more'], fault: (t) => f.setError(t),
     check() { const bad = now() && ccSlotProblem(now()); if (bad) { f.setError(bad); f.input.focus(); } return !bad; },
   };
+}
+
+/** Holds the dialog around `inside` open while dirty() and the person did not say that the changes may go: Escape, the
+ * close button, Cancel, a link in it, and the browser when the page is closed. -> off() */
+function guard(inside, dirty, cancelBtn) {
+  const dlg = inside.closest('dialog');
+  let sure = false, asking = false;
+  const ask = async (then) => {
+    if (asking) return;
+    asking = true;
+    const yes = await confirmDialog('What you changed here is not saved.', { title: 'Leave without saving?', ok: 'Leave without saving', danger: true });
+    asking = false;
+    if (yes) { sure = true; then(); }
+  };
+  const held = () => !sure && !dlg.hasAttribute('data-busy') && dirty();
+  const close = () => dlg.close();
+  dlg.addEventListener('keydown', (e) => { if (e.key === 'Escape' && held()) { e.preventDefault(); e.stopPropagation(); ask(close); } }, true);
+  dlg.addEventListener('cancel', (e) => { if (e.target === dlg && held()) { e.preventDefault(); e.stopImmediatePropagation(); ask(close); } }, true);
+  dlg.addEventListener('click', (e) => {
+    const b = e.target.closest?.('button, a[href]');
+    if (!b || !(b.matches('.dialog-head button, a[href]') || cancelBtn(b)) || !held()) return;
+    e.preventDefault(); e.stopPropagation();
+    ask(() => b.click());
+  }, true);
+  const leave = (e) => { if (dlg.isConnected && dirty()) { e.preventDefault(); e.returnValue = ''; } };
+  window.addEventListener('beforeunload', leave);
+  return () => window.removeEventListener('beforeunload', leave);
 }
 
 /**
@@ -174,17 +221,19 @@ export async function accessDialog(ctx, { account, carName, car = null }) {
   if (a.admin && !a.own) {
     await openDialog({ title, body: h('div', { class: 'cc-access' },
       h('p', null, 'Admin: every command that is on for the cars they see. There is nothing to give them here.'),
+      a.cars.some((r) => r.car_code) ? h('p', null, `A car here asks for the car code. Only ${a.name} can set their own car-code slot: they open Settings: Server and access and press Car control beside their name.`) : null,
       h('ul', { class: 'cc-plain' }, a.cars.map((r) => h('li', null, h('b', null, carName(r.car)), ' ', pill(r.on ? 'Control on' : 'Control off', { tone: r.on ? 'live' : 'plain' })))),
       note('To choose what they may do, make the account watch-only first (Edit, in the list of accounts).')) });
     return false;
   }
-  const forms = a.cars.map((row) => (a.admin ? slotForm({ row, name: carName(row.car) }) : grantForm({ row, name: carName(row.car), groups, twoStep: a.two_step, has: equipmentOf(cars.find((c) => c.id === row.car)).has })));
+  const tz = ctx.tz || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  const forms = a.cars.map((row) => (a.admin ? slotForm({ row, name: carName(row.car) }) : grantForm({ row, name: carName(row.car), groups, tz, twoStep: a.two_step, has: equipmentOf(cars.find((c) => c.id === row.car)).has })));
   const one = forms.length === 1;
   const open = car && forms.some((f) => f.car === car) ? car : forms[0].car;
   const message = h('p', { class: 'form-message', role: 'alert', hidden: true });
   const say = (t) => { message.hidden = !t; message.textContent = t || ''; if (t) message.scrollIntoView({ block: 'nearest' }); };
   const unfold = (f) => { const d = f.el.closest('details.cc-car'); if (d) d.open = true; };
-  let saved = false;
+  let saved = false, told = false;
   async function save() {
     say(null);
     const changed = forms.filter((f) => f.changed());
@@ -192,7 +241,7 @@ export async function accessDialog(ctx, { account, carName, car = null }) {
     for (const f of changed) { unfold(f); if (!f.check()) return false; }
     const r = await askControl(ctx, {
       title: a.own ? 'Save your car-code slots?' : `Change what ${a.name} may do?`, submit: 'Save', less: !changed.some((f) => f.adds()),
-      intro: h('ul', { class: 'cc-plain' }, changed.map((f) => h('li', null, h('b', null, carName(f.car)), `: ${f.words()}`))),
+      intro: h('div', { class: 'cc-access' }, changed.map((f) => h('div', null, h('p', null, h('b', null, carName(f.car))), h('ul', { class: 'cc-plain' }, f.words().map((t) => h('li', null, t)))))),
       run: (cred) => ctx.api.put(ccAccountPath(a.account), { version: a.version, [a.admin ? 'admin_cc' : 'cars']: Object.fromEntries(changed.map((f) => [f.car, f.body()])), ...cred }),
     });
     if (!r) return false;
@@ -200,6 +249,7 @@ export async function accessDialog(ctx, { account, carName, car = null }) {
       const e = r.failed;
       if (!ctx.alive()) {
         // (the page was left while it was saved, and this dialog goes with it)
+        told = true;
         flash(`Car control of ${a.name}: ${noAnswer(e) || e?.name === 'AbortError' ? 'you left the page before the answer came. The change may have been saved: open it again to look.' : ccWords(e)}`, { kind: 'error' });
         return false;
       }
@@ -212,7 +262,8 @@ export async function accessDialog(ctx, { account, carName, car = null }) {
     flash(a.own ? 'Saved your car-code slots.' : `Saved what ${a.name} may do.`);
     return true;
   }
-  await openDialog({
+  const dirty = () => !saved && forms.some((f) => f.changed());
+  const shown = openDialog({
     title, wide: true, cls: 'cc-dialog',
     body: h('div', { class: 'cc-access' },
       a.own ? h('p', null, 'Admin: you can use every command that is on for your cars. Only your car-code slots are set here, and only by you.')
@@ -222,5 +273,9 @@ export async function accessDialog(ctx, { account, carName, car = null }) {
       message),
     actions: [{ label: 'Cancel', value: false }, { label: 'Save', kind: 'primary', value: true, onClick: save }],
   });
+  const off = guard(message, dirty, (b) => b === b.closest('.dialog-actions')?.firstElementChild);
+  await shown;
+  off();
+  if (dirty() && !ctx.alive() && !told) flash(`Car control of ${a.name}: the page was left, so your changes were not saved.`, { kind: 'info' });
   return saved;
 }

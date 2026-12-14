@@ -13,6 +13,21 @@ Two ways to feed Sentry USB, which can be used together:
    the same shapes, and Sentry USB reads those. The CAN Bridge app then needs no MQTT settings at all, only its live
    stream to Sentry Mate.
 
+## Car control is set up somewhere else
+
+Sending commands to a car through the Sentry USB in it uses the same broker, but nothing else on this page. It has its
+own user name, its own pin and its own place on the Sentry USB:
+
+| | Battery temperatures (this page) | Car control |
+|---|---|---|
+| In Sentry Mate | Settings: Integrations, the broker's page | Settings: Car control, the car, **Pairing** |
+| On the Sentry USB | Sentry Mate MQTT | Settings › Sentry Mate control › Pairing |
+| User name and password | a **Read only** login you add | made by the pairing; you add no login |
+| Pin | the certificate's SHA-256, as `AA:BB:...` | the pin shown at the pairing, another value |
+
+Turning the broker off stops both. Removing it also removes the logins of the paired Sentry USBs: each car has to be
+paired again. How car control works: [car-control.md](car-control.md).
+
 ## Turn the broker on
 
 1. Settings: Integrations > **Add** > **Turn on the built-in MQTT broker**. Confirm with your password. (Only an admin

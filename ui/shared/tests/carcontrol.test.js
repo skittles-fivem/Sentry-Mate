@@ -5,7 +5,9 @@ import { readFileSync } from 'node:fs';
 import {
   ccCarPath, ccAccountPath, ccGroup, ccVerb, CC_FLAGS, ccFlagOf, CC_RISK, CC_RISK_THEIRS, CC_TRUST, CC_CODE_WARNING, CC_PI, ccPiOn, ccPiProblems, ccTurnOnPi, ccTurnOnRisk, ccPairing, ccControl, ccInUse, ccSteps, ccCarPatch, ccCarAdds, ccCarWords,
   ccChanged, CC_BASICS, ccNoGrant, ccGrant, ccGrantBody, ccSameGrant, ccGrantAdds, ccGrantWords, ccMayUse, ccSlotProblem, ccErrorText,
+  ccMerge, ccSetup, ccCarNeeds, ccPiCant, ccGrantChanges, ccGrantIdle, ccOnControls,
 } from '../carcontrol.js';
+import { commandName, SECTIONS } from '../carcommands.js';
 
 const car = (o = {}) => ({ enabled: false, groups: [], verbs_off: [], remote_start: false, key_mgmt: false, key_temporary: false, schedules: false, car_code: false, auto_off: null, pairing: 'verified', ...o, min: { password: false, code: false, ...o.min } });
 const pi = (o = {}) => ({ status_age_ms: 4000, online: true, control_on: true, allow: ['access', 'comfort'], car_code_required: false, car_code_slots: 0, remote_start: true, version: '1.0.0', ...o });
@@ -24,8 +26,17 @@ test('every command and group of the server has words of its own', { skip: !regi
     const own = ccVerb(verb);
     assert.ok(own !== verb && !/-[a-z]+-/.test(own), verb);
     // (a command this pack does not know falls back to its id: a new one must be given words)
-    if (plain.includes(' ')) assert.match(readFileSync(new URL('../carcontrol.js', import.meta.url), 'utf8'), new RegExp(`['"]${verb}['"]: '`), verb);
+    if (plain.includes(' ')) assert.notEqual(commandName(verb).toLowerCase(), plain, verb);
   }
+  // the words are those of Controls, and a group says under which of its panels it is
+  assert.equal(ccVerb('windows-vent'), commandName('windows-vent'));
+  const groups = {};
+  for (const { in: { verb }, out } of rows) (groups[out.group] ||= []).push({ verb });
+  const panels = (g) => ccOnControls({ group: g, verbs: groups[g] });
+  const titles = SECTIONS.map((s) => s.title).join(', ');
+  for (const g of Object.keys(groups)) for (const name of panels(g) ? [panels(g)] : []) assert.ok(name !== ccGroup(g).name && titles.includes(name.split(', ')[0]), `${g}: ${name}`);
+  assert.match(panels('comfort'), /Climate/);
+  assert.equal(panels('charging'), null, 'called the same there');
   assert.equal(ccVerb('new-thing'), 'New thing');
   assert.equal(ccVerb('constructor'), 'Constructor');
   for (const f of Object.values(CC_FLAGS)) for (const v of f[2]) assert.ok(rows.some((r) => r.in.verb === v), v);
@@ -42,7 +53,18 @@ test('each step says what it leaves open and what it stops', () => {
 
 test('whether commands can go to a car, and why not', () => {
   const on = car({ enabled: true });
+  assert.match(ccControl(true, on).why, /no group of commands is on/);
+  on.groups = ['comfort'];
   assert.deepEqual(ccControl(true, on), { on: true, text: 'On', tone: 'live', why: null });
+  // nothing can come through: said, and only where the server says so
+  assert.match(ccControl(true, on, { broker_on: false }).why, /broker is off/);
+  assert.match(ccControl(true, { ...on, login_ok: false }, { broker_on: true }).why, /Pair it again/);
+  assert.equal(ccControl(true, { ...on, login_ok: true }, { broker_on: true }).on, true);
+  // offline: on, but not as if it were ready
+  const away = ccControl(true, { ...on, pi: pi({ online: false }) });
+  assert.deepEqual([away.on, away.tone], [true, 'warm']);
+  assert.match(away.why, /offline now/);
+  assert.match(ccControl(true, { ...on, pi: pi({ allow: ['media'] }) }).why, /none of the groups/);
   assert.equal(ccControl(true, car()).text, 'Off');
   assert.match(ccControl(false, on).why, /every car/);
   assert.match(ccControl(true, { ...on, pairing: 'pi_key_mismatch' }).why, /another key/);
@@ -66,6 +88,14 @@ test('the Sentry USB\'s own switches: a warning only for what is on here and ref
   assert.deepEqual(codes({ groups: ['access'] }, pi({ control_on: false })), ['control']);
   assert.deepEqual(codes({ groups: ['access', 'media'] }, pi()), ['groups']);
   assert.match(ccPiProblems(car({ groups: ['access', 'media'], pi: pi() }))[0].text, /off on the Sentry USB: Media\. It refuses this /);
+  // a group is called as the Sentry USB calls it there too
+  assert.match(ccPiProblems(car({ groups: ['admin'], pi: pi() }))[0].text, /Car settings \(there: Admin\)/);
+  // "off" there can be its key, not its switch
+  assert.match(ccPiProblems(car({ enabled: true, groups: ['access'], pi: pi({ control_on: false }) }))[0].text, /Bluetooth key is missing or is for another car/);
+  // what its software can't do: nothing is claimed until it says so
+  assert.equal(ccPiCant(car({ pi: pi() }), 'key_mgmt'), null);
+  assert.match(ccPiCant(car({ pi: pi({ key_add: false, key_remove: true }) }), 'key_mgmt'), /can remove a key, but can’t add one/);
+  assert.deepEqual(codes({ groups: ['admin'], key_temporary: true, key_mgmt: true }, pi({ allow: ['admin'], key_add: false, key_temporary: false })), ['key_temporary', 'key_mgmt']);
   // remote start goes with Access there, and only where its software can do it
   assert.equal(ccPiOn({ pi: pi() }, 'remote_start'), true);
   assert.equal(ccPiOn({ pi: pi({ allow: ['comfort'] }) }, 'remote_start'), false);
@@ -97,7 +127,38 @@ test('a car\'s change: only what differs, and whether it allows more', () => {
   assert.equal(ccCarAdds(car({ car_code: true }), car()), true);
   assert.equal(ccCarAdds(car({ verbs_off: ['unlock'] }), car()), true);
   assert.deepEqual(ccCarWords(a, car({ ...a, groups: ['comfort'], verbs_off: ['climate-on'], remote_start: true, min: { password: false } })),
-    ['Off: Access', 'Not allowed: Climate on', 'On: Remote start', 'Risky commands no longer ask everyone for their password']);
+    ['Off: Access', 'Not allowed: Turn climate on', 'On: Driving without a key (remote start)', 'Risky commands no longer ask everyone for their password']);
+  // nothing is offered for what is not there; a change of what is stored for it has words all the same
+  assert.ok(!('schedules' in CC_FLAGS));
+  assert.deepEqual(ccCarWords(car({ schedules: true }), car()), ['Off: Commands at set times']);
+  assert.deepEqual(ccCarNeeds(car({ remote_start: true, key_mgmt: true, groups: ['admin'] })), [{ flag: 'remote_start', group: 'access' }]);
+});
+
+test('what was ticked goes on top of what someone else changed', () => {
+  const from = car({ groups: ['comfort', 'access'], min: { password: true } }), to = car({ ...from, groups: ['comfort', 'access', 'media'], car_code: true });
+  // meanwhile another admin took Access off, left a command out and asked for a code
+  const now = car({ groups: ['comfort'], verbs_off: ['honk'], min: { password: true, code: true } });
+  const d = ccMerge(from, to, now);
+  assert.deepEqual([d.groups, d.verbs_off, d.car_code, d.min], [['comfort', 'media'], ['honk'], true, { password: true, code: true }]);
+  assert.deepEqual(ccCarPatch(now, d), { groups: ['comfort', 'media'], car_code: true });
+  assert.deepEqual(ccCarPatch(now, ccMerge(from, from, now)), {}, 'nothing ticked, nothing to save');
+});
+
+test('the set-up: one step after the other, with an end', () => {
+  const next = (s, c) => ccSetup(s, c).find((x) => !x.done)?.id ?? null;
+  const all = { broker_on: true, enabled: false };
+  assert.equal(next({ ...all, broker_on: false }, car({ pairing: 'unpaired' })), 'broker');
+  assert.equal(next(all, car({ pairing: 'unpaired' })), 'pair');
+  assert.equal(next(all, car({ pairing: 'awaiting_pi_key' })), 'pair');
+  assert.equal(next(all, car({ pairing: 'pinned' })), 'answer');
+  assert.equal(next(all, car()), 'groups');
+  assert.equal(next(all, car({ groups: ['access'] })), 'pi');
+  assert.equal(next(all, car({ groups: ['media'], pi: pi() })), 'pi', 'another group is on there');
+  assert.equal(next(all, car({ groups: ['access'], pi: pi() })), 'on');
+  assert.equal(next(all, car({ groups: ['access'], pi: pi(), enabled: true })), 'on', 'every car is off still');
+  assert.equal(next({ ...all, enabled: true }, car({ groups: ['access'], pi: pi(), enabled: true })), null);
+  // not heard since the server started, or a server that does not say how the broker is: not called unfinished
+  assert.equal(next({ enabled: true }, car({ groups: ['access'], enabled: true })), null);
 });
 
 test('a grant: what is sent, the same one, and whether it gives more', () => {
@@ -116,7 +177,21 @@ test('a grant: what is sent, the same one, and whether it gives more', () => {
     assert.equal(ccGrantAdds(api, { ...g, ...more }), adds, JSON.stringify(more));
   }
   assert.equal(ccGrantWords(null), 'No access');
-  assert.equal(ccGrantWords(driver({ ...CC_BASICS, t2: true, sched: 'edit' })), 'Driver: Alerts, Charging, Comfort, Lock, Turn Sentry Mode on; changes the schedules; risky commands too');
+  assert.equal(ccGrantWords(driver({ ...CC_BASICS, t2: true, sched: 'edit' })), 'Driver: Alerts, Charging, Comfort, Lock the car, Turn Sentry Mode on; changes the schedules; risky commands too');
+});
+
+test('a change of a grant in words: what is taken away too', () => {
+  const a = driver({ groups: ['comfort', 'alerts'], allow: ['lock'], t2: true, min: { password: true, code: false }, cc_slot: 'cc-1a2b3c4d', expires_ms: 86_400_000 });
+  const b = driver({ groups: ['comfort'], allow: ['lock', 'unlock'], t2: false, sched: 'view' });
+  assert.deepEqual(ccGrantChanges(a, b, { tiers: { unlock: 2 } }), ['May no longer send: Alerts', 'Allowed by name: Unlock the car', 'No risky commands any more', 'Sees the schedules',
+    'Risky commands no longer ask for their password', 'No car-code slot any more', 'No end date any more', 'Stays off until “Risky commands too” is ticked: Unlock the car']);
+  assert.match(ccGrantChanges(a, null)[0], /No access any more/);
+  assert.deepEqual(ccGrantChanges(null, driver())[0], 'Driver');
+  assert.deepEqual(ccGrantChanges(a, a), []);
+  // a risky command allowed by name does nothing without "Risky commands too"
+  assert.deepEqual(ccGrantIdle(b, { unlock: 2, lock: 1 }), ['unlock']);
+  assert.deepEqual(ccGrantIdle({ ...b, t2: true }, { unlock: 2 }), []);
+  assert.match(ccGrantWords(b, { unlock: 2 }), /Unlock the car \(off: risky\)/);
 });
 
 test('who may use what of a group', () => {

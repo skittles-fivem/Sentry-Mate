@@ -24,7 +24,7 @@ import { pill, note, metric, figures } from '../core/page.js';
 import { field } from '../core/form.js';
 import { errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
-import { openDialog } from '../core/dialog.js';
+import { confirmDialog, openDialog } from '../core/dialog.js';
 import { copyBtn, pasteRow } from '../core/copy.js';
 import { addressPart, readNetwork } from '../core/address.js';
 import { rhUrl } from '../shared/reach.js';
@@ -34,12 +34,9 @@ import { askPassword, STAY } from './settings-server-move.js';
 const enc = encodeURIComponent;
 /** The status figures are read again this often while the page is open. */
 const REFRESH_MS = 10_000;
-const LOCAL = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-const at = (ms) => `${dateTime(ms, LOCAL)} ${tzName(LOCAL)}`;
 const withPw = (cred, body = {}) => ({ ...body, confirm_password: cred.password, ...(cred.two_step ? { code: cred.two_step } : {}) });
 const code = (t) => h('code', { class: 'si-code' }, t);
 const faint = (t) => h('span', { class: 'faint' }, t);
-const when = (ms) => (ms ? h('span', { title: at(ms) }, ago(ms)) : faint('never'));
 
 /** The password of a login, shown this once. */
 function passwordDialog(login, password) {
@@ -67,6 +64,15 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
   let refreshing = null;
   let busy = false;
   const carName = (id) => cars.find((c) => c.id === id)?.name || id;
+  const tz = ctx.tz || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  const at = (ms) => `${dateTime(ms, tz)} ${tzName(tz)}`;
+  const when = (ms) => (ms ? h('span', { title: at(ms) }, ago(ms)) : faint('never'));
+  /** The cars whose Sentry USB is paired through this broker, by name (car control's own logins). */
+  const pairedCars = () => [...new Set((b?.logins || []).filter(mbManaged).map((l) => carName(l.car)))];
+  const pairedWarning = (text) => {
+    const names = pairedCars();
+    return names.length ? h('p', { class: 'warn mb-paired' }, icon('warn', 'ico--sm'), ' ', text(names.join(', '), names.length > 1)) : null;
+  };
 
   async function load() {
     if (!every) {
@@ -81,6 +87,8 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
       return;
     }
     if (!ctx.alive()) return;
+    // (an old link to turn it on, and it is there already: its own page has everything)
+    if (add && b.set_up && onAdded) { onAdded(); return; }
     gone = !add && !b.set_up;
     paint();
     // the figures and the clients follow while the page is open (the status line above follows the overview)
@@ -105,7 +113,7 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
 
   function ask({ title, intro, submit, danger, run }) {
     return askPassword(ctx, {
-      title, submit, danger, intro: intro ? h('p', { class: 'note' }, intro) : null,
+      title, submit, danger, intro: typeof intro === 'string' ? h('p', { class: 'note' }, intro) : intro,
       run: async (cred) => {
         try { return await run(cred); } catch (e) {
           if (e.code === 'password_needed') e.code = 'wrong_password';
@@ -129,7 +137,8 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
     const r = await change({
       title: on ? 'Turn the built-in MQTT broker on?' : 'Turn the built-in MQTT broker off?',
       intro: on ? 'MQTT over TLS is then served on the web port, with the web UI\'s certificate, to the logins you add. Plain MQTT never is.'
-        : 'Its clients are disconnected now, and the web port serves no MQTT until it is on again. The logins stay.',
+        : h('div', null, h('p', { class: 'note' }, 'Its clients are disconnected now, and the web port serves no MQTT until it is on again. The logins stay.'),
+          pairedWarning((names, many) => `Car control stops working for ${names}: ${many ? 'their Sentry USBs are' : 'its Sentry USB is'} paired through this broker. No command reaches the ${many ? 'cars' : 'car'} until the broker is on again; ${many ? 'the pairings stay' : 'the pairing stays'}.`)),
       submit: on ? 'Turn on' : 'Turn off', danger: !on,
       run: (cred) => ctx.api.put(MB_BASE, withPw(cred, { version: b?.version ?? 0, enabled: on })),
     });
@@ -139,10 +148,19 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
   }
 
   async function removeAll() {
+    const names = pairedCars();
     const r = await change({
       title: 'Remove the built-in MQTT broker?', danger: true, submit: 'Remove',
-      intro: 'It is turned off, its clients are disconnected, and every login and setting of it is deleted. To use it again, turn it on and add the logins again (with new passwords).',
-      run: (cred) => ctx.api.send('DELETE', MB_BASE, withPw(cred)),
+      intro: h('div', null, h('p', { class: 'note' }, 'It is turned off, its clients are disconnected, and every login and setting of it is deleted. To use it again, turn it on and add the logins again (with new passwords).'),
+        pairedWarning((list, many) => `Car control ends for ${list}: the ${many ? 'logins' : 'login'} of ${many ? 'their Sentry USBs go' : 'its Sentry USB goes'} too, and ${many ? 'each has' : 'it has'} to be paired again from the start. To only stop it for a while, press Cancel and use Turn off.`)),
+      run: async (cred) => {
+        try { return await ctx.api.send('DELETE', MB_BASE, withPw(cred)); } catch (e) {
+          // (the server asks again while a car is paired: the person read it above, or is asked now)
+          if (e.code !== 'paired_pis') throw e;
+          if (!names.length && !await confirmDialog(e.message || 'A car is paired with its Sentry USB through this broker. It has to be paired again afterwards.', { title: 'A car is paired through this broker', ok: 'Remove anyway', danger: true })) return STAY;
+          return ctx.api.send('DELETE', MB_BASE, withPw(cred, { paired_pis: true }));
+        }
+      },
     });
     if (await again(r, 'The built-in MQTT broker is removed.')) { gone = true; onGone?.(); }
   }
@@ -217,10 +235,10 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
         metric('Failed sign-ins', s.auth_failures ?? 0, 'count', { size: 'sm' }),
         metric('Dropped', s.dropped ?? 0, 'count', { size: 'sm', explain: 'over a client\'s rate or queue' }),
       ], 'si-figs'),
-      (s.clients || []).length ? h('table', { class: 'table mb-clients' },
+      (s.clients || []).length ? h('div', { class: 'mb-scroll', tabindex: '0', role: 'region', 'aria-label': 'Connected clients' }, h('table', { class: 'table mb-clients' },
         h('thead', null, h('tr', null, h('th', null, 'Client'), h('th', null, 'Login'), h('th', null, 'From'), h('th', null, 'Since'), h('th', { class: 'num' }, 'Subscriptions'))),
         h('tbody', null, s.clients.map((c) => h('tr', null,
-          h('td', null, code(c.client_id)), h('td', null, c.username), h('td', null, c.ip), h('td', null, when(c.since_ms)), h('td', { class: 'num' }, num(c.subscriptions)))))) : null);
+          h('td', null, code(c.client_id)), h('td', null, c.username), h('td', null, c.ip), h('td', null, when(c.since_ms)), h('td', { class: 'num' }, num(c.subscriptions))))))) : null);
   }
 
   function actionsRow() {
@@ -241,7 +259,8 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
         mbManaged(l) ? h('div', { class: 'faint mb-login-managed' }, icon('lock', 'ico--sm'), ' Made by ', h('a', { class: 'link', href: buildUrl('settings-car-control', { query: { car: l.car } }) }, 'Car control')) : h('div', { class: 'mb-login-actions' },
           h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => resetLogin(l) }, icon('reset', 'ico--sm'), 'New password'),
           h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => removeLogin(l) }, icon('x', 'ico--sm'), 'Remove')))))
-        : note('No login yet. Add one for Sentry USB (read only, under sentrymate; or under one car\'s prefix, to keep it to that car).'));
+        : note('No login yet. Add one for Sentry USB (read only, under sentrymate; or under one car\'s prefix, to keep it to that car).'),
+      note('For car control you add no login here: pairing a Sentry USB makes its own. ', h('a', { class: 'link', href: buildUrl('settings-car-control') }, 'Settings: Car control')));
   }
 
   function pastePanel() {
@@ -257,7 +276,8 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
           pasteRow('Certificate pin (SHA-256)', mbPinHex(b.certificate?.sha256)),
           pasteRow('Topic prefix', p.can_bridge?.prefix || MB_DEFAULT.bridge),
           pasteRow('User name', p.can_bridge?.username ?? null, p.can_bridge?.username ? null : 'Add a login with publish and read access first')),
-        h('h4', { class: 'mb-h4' }, 'Sentry USB'),
+        h('h4', { class: 'mb-h4' }, 'Sentry USB: battery temperatures from this broker'),
+        note('Not for car control: that has its own user name and its own certificate pin, shown where you pair the Sentry USB. ', h('a', { class: 'link', href: buildUrl('settings-car-control') }, 'Settings: Car control')),
         h('div', { class: 'mb-paste' },
           pasteRow('Broker', rhUrl('mqtts', at), at ? null : none),
           pasteRow('Topic prefix', p.sentry_usb?.prefix || 'sentrymate/<car>', mbUsbPrefixHint(p.sentry_usb)),

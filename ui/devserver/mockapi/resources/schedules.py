@@ -2,7 +2,7 @@
 up, with the commands that change them and their events. Off unless the dev server starts with --schedules; everything is
 in memory.
 
-A command goes through what a real one does, on timers of `step_ms`: queued, accepted, a final, then the Pi's new list
+A command goes through what a real one does (with another of the car's under way it waits its turn), on timers of `step_ms`: queued, accepted, a final, then the Pi's new list
 (`command` and `sched` events). POST /__dev/schedules stands for the rest of the world (see dev() and README.md): another
 state of the car or the Pi, a change made on the Pi's own page, and how the next command ends.
 
@@ -17,6 +17,7 @@ import copy
 import json
 import re
 import threading
+import time
 
 from ..conventions import Response, json_bytes
 from ..errors import ApiError, bad_input, no_such_car
@@ -53,6 +54,7 @@ FIELDS = {
                "how": (1, ("manual", "climate", "max")), "start": (1, MIN_OF_DAY), "end": (1, MIN_OF_DAY),
                "days": (1, ("int", 1, 127))},
 }
+STOPS = ("warmup-test-stop",)   # these go before the others that wait
 # 409 code -> the words
 NOW_NOT = {
     "bad_signature": car_commands.BAD_SIGNATURE,
@@ -60,7 +62,7 @@ NOW_NOT = {
     "ble_down": "The Sentry USB has no Bluetooth link to the car.", "clock_skew": "The Sentry USB's clock is not set.",
     "not_in_park": "The car is not in Park.", "sched_sharing_off": "The Sentry USB does not share its schedules.",
     "changed_on_pi": "This changed on the Sentry USB or in the car since you opened it.",
-    "busy": "Another command is still running.", "server_clock": "This server's own clock is not synced.", "idempotency_mismatch": "This key was used for another command.",
+    "busy": "Too many commands wait already.", "server_clock": "This server's own clock is not synced.", "idempotency_mismatch": "This key was used for another command.",
 }
 
 
@@ -115,6 +117,19 @@ WARMUP = {"state": "waiting", "held": False, "test": False, "how": "manual", "in
           "pack_min_dc": 61, "pack_max_dc": 83, "plugged_in": True, "age_ms": 4000, "msg": None}
 
 
+def _details(old, new):
+    """What a version says of one of its items: its times (`at`), and for a changed one the fields with their values before
+    and after. Positions are never in it, only that the place is another one (`moved`)."""
+    it = new or old or {}
+    out = {"at": {k: it[k] for k in ("start", "end", "precondition_time", "minutes") if it.get(k) is not None}}
+    if old and new:
+        keys = [k for k in {**old, **new} if k not in (*COMMON, "lat", "lon") and old.get(k) != new.get(k)]
+        out.update(was={k: old.get(k) for k in keys}, now={k: new.get(k) for k in keys})
+        if any(old.get(k) != new.get(k) for k in ("lat", "lon")):
+            out["moved"] = True
+    return out
+
+
 class State:
     def __init__(self, st, scene):
         self.lock = threading.RLock()
@@ -122,6 +137,7 @@ class State:
         self.commands = {}   # id -> row, newest last
         self.keys = {}       # (account, key) -> (body, id)
         self.next = []       # how the next commands end
+        self.unknown = []    # the verbs this Sentry USB does not know yet
         self.seq = 0
         self.scene(st, scene)
 
@@ -183,14 +199,15 @@ class State:
     def _names(self, ids):
         return {i: x["name"] for i in ids if (x := self.item(i)) and x.get("name")}
 
-    def change(self, now, origin, added=(), changed=(), removed=(), actor=None, gone=()):
-        """The list's next version with these items in it (as they are now)."""
+    def change(self, now, origin, added=(), changed=(), removed=(), actor=None, gone=(), old=None):
+        """The list's next version with these items in it (as they are now). old: what a changed or removed one was."""
         self.ver, self.at, gone = self.ver + 1, now, dict(gone)
+        details = {i: _details(old if i not in added else None, self.item(i)) for i in (*added, *changed, *removed)}
         for i in (*added, *changed):
             self.item(i).update(ver=self.ver, origin=origin, at_ms=now)
         self.items.sort(key=lambda x: (ORDER.index(x["type"]), len(x["id"]), x["id"]))
         self.recent.insert(0, {"ver": self.ver, "origin": origin, "at_ms": now, "added": list(added),
-                               "changed": list(changed), "removed": list(removed), "first": False, "names": {**gone, **self._names((*added, *changed))}, **({"actor": actor} if actor else {})})
+                               "changed": list(changed), "removed": list(removed), "first": False, "details": details, "names": {**gone, **self._names((*added, *changed))}, **({"actor": actor} if actor else {})})
         del self.recent[20:]
 
 
@@ -236,7 +253,20 @@ def _level(req):
 
 
 def _verbs(req):
-    return [{"verb": v, "tier": 0} for v in EDITS + HEAT if car_commands._why_not(req, CAR, v, {}) is None]
+    s = _state(req.store)
+    return [{"verb": v, "tier": 0} for v in EDITS + HEAT if v not in s.unknown and car_commands._why_not(req, CAR, v, {}) is None]
+
+
+def _verbs_why(req):
+    """Why an account that may edit can't send one of the edits: verb -> the word of its 403, or `not_supported`."""
+    s, off, out = _state(req.store), ccs._of(ccs._settings(req.store), CAR)["verbs_off"], {}
+    for v in EDITS:
+        why = car_commands._why_not(req, CAR, v, {})
+        if v in s.unknown:
+            out[v] = "not_supported"
+        elif why:
+            out[v] = "verb_off" if v in off else why
+    return out
 
 
 def _warmup(app, s):
@@ -271,7 +301,7 @@ def _pending(req, s, c):
     return {"id": c["id"], "verb": c["verb"], "item": c["item"], "status": c["status"], "ver": c["ver"],
             "read_back": None if c["ver"] is None else c.get("read_back", True), "outcome": out, "code": c.get("code"),
             "msg": c.get("msg") or None, "args": copy.deepcopy(c["args"]), "at_ms": c.get("at_ms"),
-            "deadline_ms": c["exec_deadline_ms"], "you": c["account"] == req.account["id"]}
+            "deadline_ms": c["exec_deadline_ms"], "waiting": c["waiting"], "cancel_why": c.get("cancel_why"), "you": c["account"] == req.account["id"]}
 
 
 def get(req):
@@ -296,7 +326,7 @@ def get(req):
                 "recv_ms": None if s.ver is None else min(s.at, heard), "pi_ms": s.at,
                 "car_read": _car_read(s), "items": copy.deepcopy(s.items), "updating": False,
                 **({"pi_invalid": s.pi_invalid} if s.pi_invalid else {}),
-                "warmup": _warmup(req.app, s), "pending": pending, "verbs": _verbs(req), "recent": recent,
+                "warmup": _warmup(req.app, s), "pending": pending, "verbs": _verbs(req), "why_not": _verbs_why(req), "recent": recent,
                 "pi": {k: at[k] for k in ("online", "ble", "control_on")}}
 
 
@@ -392,28 +422,30 @@ def send(req):
             it = s.item(item)
             if it is None or it["ver"] > args["base_version"]:
                 raise _now_not("changed_on_pi", current_ver=s.ver)
-        x, group = car_commands._state(req.app), car_commands.group(verb, args)
-        for r in x["log"]:
-            if on_car and not r.get("pi_only") and r["status"] in car_commands.LIVE and req.now <= r["exec_deadline_ms"] + 10_000 \
-                    and (r["group"] == group or r["tier"] == 2):
-                own = req.account["role"] == "admin" or r["actor"].get("id") == req.account["id"]
-                raise _now_not("busy", **({"verb": r["verb"]} if own else {}))
+        # (what changes only the Sentry USB's own list waits for nothing)
+        x, before = car_commands._state(req.app), [c for c in s.commands.values() if c["waiting"]]
+        waits = on_car and bool(before or car_commands._running(x, req.now))
+        if waits and len(before) + len(x["queue"]) >= car_commands.WAITING:
+            raise _now_not("busy")
         s.seq += 1
         row = car_commands._row(x, {"kind": "account", "id": req.account["id"]}, verb, args, req.now, CAR, 75_000)
-        row["pi_only"] = not on_car
+        row.update(pi_only=not on_car, waiting=waits)
         c = {"id": row["id"], "row": row, "verb": verb, "item": item, "kind": kind, "fields": fields,
              "args": copy.deepcopy(args), "tier": row["tier"],
-             "status": "queued", "exec_deadline_ms": row["exec_deadline_ms"], "account": req.account["id"], "ver": None,
+             "status": "queued", "waiting": waits, "seq": s.seq, "exec_deadline_ms": row["exec_deadline_ms"], "account": req.account["id"], "ver": None,
              "end": s.next.pop(0) if s.next else {}}
         s.commands[c["id"]] = c
         s.keys[(req.account["id"], key)] = (copy.deepcopy(body), c["id"])
-    _after(s, 1, lambda: _accept(req.app, s, c))
+    if waits:
+        _wait(req.app, s, c, time.monotonic() + car_commands.WAIT_MS / 1000)
+    else:
+        _after(s, 1, lambda: _accept(req.app, s, c))
     st.rev += 1
     return _queued(c, False)
 
 
 def _queued(c, replayed):
-    return Response(202, json_bytes({"id": c["id"], "status": "queued", "verb": c["verb"], "tier": c["tier"],
+    return Response(202, json_bytes({"id": c["id"], "status": "queued", "waiting": c["waiting"], "verb": c["verb"], "tier": c["tier"],
                                      "exec_deadline_ms": c["exec_deadline_ms"], "replayed": replayed}))
 
 
@@ -462,21 +494,46 @@ def _after(s, steps, fn):
     t.start()
 
 
+def _wait(app, s, c, until):
+    """Looks whether it is this command's turn; it goes out then, or ends when that took too long."""
+    with s.lock:
+        if s.commands.get(c["id"]) is not c:   # another scene
+            return
+        first = min((x for x in s.commands.values() if x["waiting"]), key=lambda x: (x["verb"] not in STOPS, x["seq"]))
+        now, late = app.clock.now(), time.monotonic() > until
+        turn = first is c and car_commands._running(car_commands._state(app), now) is None
+        if turn or late:
+            c["waiting"] = c["row"]["waiting"] = False
+            c["exec_deadline_ms"] = c["row"]["exec_deadline_ms"] = now + 75_000
+    if turn:
+        _tell(app, c)
+        _after(s, 1, lambda: _accept(app, s, c))
+    elif late:
+        _final(app, s, c, "failed", "waited_too_long")
+    else:
+        _after(s, 0.25, lambda: _wait(app, s, c, until))
+
+
 def _tell(app, c):
     """The `command` event; the command's row in the history says the same."""
     row = c["row"]
     row.update(status=c["status"], code=c.get("code"), msg=c.get("msg") or "")
-    if c["status"] == "accepted":
+    if c["status"] == "queued":
+        pass   # (its turn came)
+    elif c["status"] == "accepted":
         row["accepted_ms"] = app.clock.now()
     elif row["final_ms"] is None:
         row.update(final_ms=c["at_ms"], took_ms=max(0, c["at_ms"] - row["sent_ms"]), attempts=1, in_pi_log=c["status"] != "unknown")
-        if c["status"] != "unknown":
+        if c["code"] == "waited_too_long":   # never sent
+            row.update(attempts=0, in_pi_log=None)
+        elif c["status"] != "unknown":
             car_commands.log(car_commands._state(app), row)
         if c["status"] == "done" and c["verb"] in EDITS:
             row["sched"] = {"ver": c["ver"], "item": c["item"], **({"read_back": False} if c.get("read_back") is False else {})}
             row["confirm"] = {"state": "waiting", "source": None, "at_ms": c["at_ms"]}
     ev = {"car": CAR, "id": c["id"], "verb": c["verb"], "status": c["status"], "code": c.get("code"), "msg": row["msg"],
           "at_ms": app.clock.now(), "confirm": row["confirm"], "late": False, "late_status": None, "conflict": False,
+          "waiting": c["waiting"], "exec_deadline_ms": c["exec_deadline_ms"],
           "sched": row["sched"]}
     for a in list(app.store.accounts.values()):
         if a["role"] == "admin" or a["id"] == c["account"]:
@@ -513,6 +570,7 @@ def _final(app, s, c, status, code, msg=None, **more):
         if status != "done" or c["verb"] in HEAT:
             c["ended"] = c["at_ms"]
     _tell(app, c)
+    car_commands._next(app, car_commands._state(app))   # (one of the Controls tab may wait behind it)
 
 
 def _run(app, s, c):
@@ -538,7 +596,7 @@ def _run(app, s, c):
                     s.items.extend(items or [{"id": c["item"], "type": kind, **c["fields"]}])
                     if kind in ("legacy_charge", "legacy_departure") and c["fields"]["enabled"]:
                         s.item("ld" if c["item"] == "lc" else "lc")["enabled"] = False   # the car keeps one of them on
-                s.change(app.clock.now(), "sm", actor=c["account"], gone=gone, **what)
+                s.change(app.clock.now(), "sm", actor=c["account"], gone=gone, old=old, **what)
                 if kind not in ("battery_heat", "warmup") and s.car_read:
                     s.car_read.update(state="ok", ok_ms=app.clock.now())
                 if kind == "warmup":
@@ -575,7 +633,8 @@ def dev(app, raw):
     """What happens outside Sentry Mate. Any of: `scene` (a --schedules state, set again from its start), `next` ({ status,
     code, msg, read_back, list_after }: how the next command ends; a list for several), `step_ms` (the pace of a command),
     `edit` ({ id, fields }), `add` (an item) and `remove` (an id): a change on the Pi's page, `warmup` (parts of its live
-    status), `car_read`, `gear`, `asleep`, `pi`."""
+    status), `car_read`, `gear`, `asleep`, `pi`, `verbs_off` (single commands an admin turned off), `unknown` (verbs this
+    Sentry USB does not know yet)."""
     try:
         b = json.loads(raw or b"{}")
     except ValueError:
@@ -587,7 +646,7 @@ def dev(app, raw):
     with s.lock:
         if "scene" in b:
             s.scene(app.store, b["scene"])
-            s.commands, s.next = {}, []
+            s.commands, s.next, s.unknown = {}, [], []
             start(app)
             x = car_commands._state(app)
             x["log"] = [r for r in x["log"] if r["status"] not in car_commands.LIVE]
@@ -596,20 +655,24 @@ def dev(app, raw):
         s.step_ms = b.get("step_ms", s.step_ms)
         if "edit" in b:
             it = s.item(b["edit"]["id"])
+            was = dict(it)
             for k, v in b["edit"]["fields"].items():
                 it.pop(k, None) if v is None else it.update({k: v})
-            s.change(now, b.get("origin", "pi"), changed=[it["id"]])
+            s.change(now, b.get("origin", "pi"), changed=[it["id"]], old=was)
         if "add" in b:
             s.items.append(dict(b["add"]))
             s.change(now, b.get("origin", "pi"), added=[b["add"]["id"]])
         if "remove" in b:
             gone = s._names([b["remove"]])
-            s.items.remove(s.item(b["remove"]))
-            s.change(now, b.get("origin", "pi"), removed=[b["remove"]], gone=gone)
+            was = s.item(b["remove"])
+            s.items.remove(was)
+            s.change(now, b.get("origin", "pi"), removed=[b["remove"]], gone=gone, old=was)
         for k in ("warmup", "car_read", "pi"):
             if k in b:
                 getattr(s, k).update(b[k])
-        for k in ("gear", "asleep"):
+        if "verbs_off" in b:
+            ccs._of(ccs._settings(app.store), CAR)["verbs_off"] = list(b["verbs_off"])
+        for k in ("gear", "asleep", "unknown"):
             if k in b:
                 setattr(s, k, b[k])
     publish(app)

@@ -272,7 +272,8 @@ async fn with_nothing_set_a_command_asks_for_nothing_more() {
         assert_eq!(req["tier"], json!(tier));
     }
     let v = ok(admin.get(&k.url("/control")).await);
-    let none = json!({ "password": false, "code": false, "car_code": false, "set_by_admin": [] });
+    let none = json!({ "password": false, "code": false, "car_code": false, "car_code_slot": false,
+                       "set_by_admin": [] });
     assert_eq!(v["steps"], none);
 }
 
@@ -414,26 +415,151 @@ async fn too_many_at_once() {
         let id = k.sent(admin, verb, json!({})).await;
         k.until(admin, &id, "done").await;
     };
+    let limits = async |admin: &mut Client| ok(admin.get(&k.url("/control")).await)["limits"].clone();
+    k.later(&mut admin, &link, 2 * MIN).await;
+    let v = limits(&mut admin).await;
+    assert_eq!(
+        (&v["risky_left"], &v["risky_next_ms"], &v["opening_left"]),
+        (&json!(3), &Value::Null, &json!(3)),
+        "{v}"
+    );
+    assert!(v["car_left"].as_u64().unwrap() >= 6 && v["car_next_ms"].is_null(), "{v}");
     run(&mut admin, "wake").await;
     limited(&k.send(&mut admin, json!({ "verb": "wake" })).await, 60);
     run(&mut admin, "honk").await;
     run(&mut admin, "flash").await;
     limited(&k.send(&mut admin, json!({ "verb": "honk" })).await, 30);
+    k.later(&mut admin, &link, 2 * MIN).await;
     for _ in 0..3 {
         run(&mut admin, "unlock").await;
     }
-    // six of the car in a minute; and three risky ones in ten minutes
-    limited(&k.send(&mut admin, json!({ "verb": "lock" })).await, 10);
-    k.later(&mut admin, &link, MIN).await;
-    limited(&k.send(&mut admin, json!({ "verb": "unlock" })).await, 140);
+    // three risky ones in ten minutes; the page is told when the next may go
+    limited(&k.send(&mut admin, json!({ "verb": "unlock" })).await, 200);
+    let (v, now) = (limits(&mut admin).await, k.now());
+    assert_eq!((&v["risky_left"], &v["risky_next_ms"]), (&json!(0), &json!(now + 200_000)), "{v}");
+    // the three openings an hour of the Sentry USB itself
+    assert_eq!((&v["opening_left"], &v["opening_next_ms"]), (&json!(0), &json!(now + HOUR)), "{v}");
+    // a lock goes always
+    for _ in 0..4 {
+        run(&mut admin, "lock").await;
+    }
+    // what goes to the car in a minute ends below what its Sentry USB takes
+    k.later(&mut admin, &link, 2 * MIN).await;
+    let mut sent = 0;
+    let r = loop {
+        let r = k.send(&mut admin, json!({ "verb": "volume", "args": { "abs_x10": 30 } })).await;
+        if r.status != 202 {
+            break r;
+        }
+        sent += 1;
+        k.until(&mut admin, r.json()["id"].as_str().unwrap(), "done").await;
+    };
+    is(&r, 429, "rate_limited");
+    assert!((6..=8).contains(&sent), "{sent}");
+    let v = limits(&mut admin).await;
+    assert_eq!(v["car_left"], json!(0), "{v}");
+    assert!(v["car_next_ms"].as_u64().unwrap() > k.now(), "{v}");
     run(&mut admin, "lock").await;
     // five of an account in an hour
-    k.later(&mut admin, &link, 9 * MIN).await;
+    k.later(&mut admin, &link, 8 * MIN).await;
     run(&mut admin, "unlock").await;
     run(&mut admin, "unlock").await;
     k.later(&mut admin, &link, MIN).await;
     let r = k.send(&mut admin, json!({ "verb": "unlock" })).await;
     is(&r, 429, "rate_limited");
+}
+
+// ---- one after the other
+
+/// The verbs of people that the Pi got, in their order.
+fn got(k: &Kit) -> Vec<String> {
+    let w = k.world();
+    let all = w.got.iter().filter(|r| r["actor"] != "sys");
+    all.map(|r| r["verb"].as_str().unwrap().to_string()).collect()
+}
+
+#[tokio::test]
+async fn commands_wait_for_each_other_in_order() {
+    let (k, mut admin, link) = Kit::ready().await;
+    k.later(&mut admin, &link, 2 * MIN).await;
+    k.world().acts = Acts::Waits;
+    let first = k.sent(&mut admin, "climate-on", json!({})).await;
+    k.until(&mut admin, &first, "accepted").await;
+    let mut more = Vec::new();
+    for (verb, a) in
+        [("sentry-on", json!({})), ("climate-set-temp", json!({ "driver_dc": 210 })), ("frunk-open", json!({}))]
+    {
+        let r = k.send(&mut admin, json!({ "verb": verb, "args": a })).await;
+        assert_eq!((r.status, &r.json()["waiting"]), (202, &json!(true)), "{}", r.text());
+        more.push(r.json()["id"].as_str().unwrap().to_string());
+    }
+    let v = k.command(&mut admin, &more[0]).await;
+    assert_eq!((&v["status"], &v["waiting"]), (&json!("queued"), &json!(true)));
+    let pending = ok(admin.get(&k.url("/control")).await)["pending"].as_array().unwrap().len();
+    assert_eq!((pending, got(&k)), (4, vec!["climate-on".to_string()]));
+    // a lock goes before them, and what would open the car after it goes no more
+    let lock = k.sent(&mut admin, "lock", json!({})).await;
+    let v = k.command(&mut admin, &more[2]).await;
+    assert_eq!((&v["status"], &v["waiting"]), (&json!("cancelled"), &json!(false)));
+    for id in [&first, &lock, &more[0], &more[1]] {
+        k.until(&mut admin, id, "accepted").await;
+        assert_eq!(k.command(&mut admin, id).await["waiting"], json!(false));
+        link.finish(id, "done", "ok", "");
+        k.until(&mut admin, id, "done").await;
+    }
+    assert_eq!(got(&k), ["climate-on", "lock", "sentry-on", "climate-set-temp"]);
+    let dropped = k.world().drops.clone();
+    assert!(dropped.is_empty(), "{dropped:?}");
+}
+
+#[tokio::test]
+async fn a_press_that_waited_too_long_is_not_sent() {
+    let (mut k, mut admin, link) = Kit::ready().await;
+    let (mut a, _) = driver(&k, &mut admin, "driver-a").await;
+    k.later(&mut admin, &link, 2 * MIN).await;
+    k.world().acts = Acts::Waits;
+    let first = k.sent(&mut admin, "climate-on", json!({})).await;
+    k.until(&mut admin, &first, "accepted").await;
+    let volume = || json!({ "verb": "volume", "args": { "abs_x10": 30 } });
+    let mut more = Vec::new();
+    for _ in 0..5 {
+        let r = k.send(&mut admin, volume()).await;
+        assert_eq!(r.status, 202, "{}", r.text());
+        more.push(r.json()["id"].as_str().unwrap().to_string());
+    }
+    // five wait at most, whoever asks; a driver is told nothing of the others' commands
+    let r = k.send(&mut a, json!({ "verb": "climate-off" })).await;
+    is(&r, 409, "busy");
+    assert!(!r.text().contains("volume") && !r.text().contains("climate-on"), "{}", r.text());
+    k.s.advance(14_999);
+    assert_eq!(k.command(&mut admin, &more[0]).await["status"], "queued");
+    k.s.advance(1);
+    for id in &more {
+        let v = k.until(&mut admin, id, "failed").await;
+        assert_eq!((&v["code"], &v["waiting"]), (&json!("waited_too_long"), &json!(false)));
+    }
+    assert!(k.audited(&mut admin, "car-command-failed", 5).await[0].contains("not sent"));
+    // its turn never came after all, and nothing is sent later
+    link.finish(&first, "done", "ok", "");
+    k.until(&mut admin, &first, "done").await;
+    assert_eq!(got(&k), ["climate-on"]);
+
+    // a server that starts again sends nothing that waited
+    k.later(&mut admin, &link, 2 * MIN).await;
+    let first = k.sent(&mut admin, "climate-on", json!({})).await;
+    k.until(&mut admin, &first, "accepted").await;
+    let waits = k.sent(&mut admin, "sentry-on", json!({})).await;
+    drop(link);
+    k.restart().await;
+    let mut admin = k.s.sign_in_admin().await;
+    let v = k.until(&mut admin, &waits, "failed").await;
+    assert_eq!(v["code"], "waited_too_long");
+    let link = k.connect().await;
+    link.status();
+    k.heard(&mut admin).await;
+    link.finish(&first, "done", "ok", "");
+    k.until(&mut admin, &first, "done").await;
+    assert_eq!(got(&k), ["climate-on", "climate-on"]);
 }
 
 #[tokio::test]
@@ -486,16 +612,18 @@ async fn what_stops_a_command_before_it_is_sent() {
     let id = k.sent(&mut admin, "climate-on", json!({})).await;
     k.until(&mut admin, &id, "done").await;
 
-    // one at a time of a group; a risky one is one at a time with everything
+    // no answer: the same one waits until something of the car is known again
+    k.later(&mut admin, &link, 2 * MIN).await;
     k.world().acts = Acts::Waits;
     let id = k.sent(&mut admin, "climate-off", json!({})).await;
     k.until(&mut admin, &id, "accepted").await;
-    let r = k.send(&mut admin, climate()).await;
-    is(&r, 409, "busy");
-    assert_eq!(r.json()["error"]["verb"], "climate-off");
-    // no answer: the same one waits until something of the car is known again
-    let by = k.command(&mut admin, &id).await["exec_deadline_ms"].as_u64().unwrap();
-    k.s.advance(by + 10_001 - k.now());
+    let v = k.command(&mut admin, &id).await;
+    let (by, end) = (v["exec_deadline_ms"].as_u64().unwrap(), v["answer_by_ms"].as_u64().unwrap());
+    // (its Sentry USB may still be at it, and say so, for a while after the deadline)
+    assert!(end >= by + 40_000, "{v}");
+    k.later(&mut admin, &link, by + 30_000 - k.now()).await;
+    assert_eq!(k.command(&mut admin, &id).await["status"], "accepted");
+    k.later(&mut admin, &link, end + 1 - k.now()).await;
     k.until(&mut admin, &id, "unknown").await;
     is(&k.send(&mut admin, json!({ "verb": "climate-off" })).await, 409, "pending_unknown");
     k.world().acts = Acts::Runs;
@@ -517,30 +645,38 @@ async fn what_stops_a_command_before_it_is_sent() {
 async fn turning_it_off_cancels_what_is_under_way() {
     let (k, mut admin, link) = Kit::ready().await;
     let (mut a, id) = driver(&k, &mut admin, "driver-a").await;
-    // (it answers nothing: one that is busy would refuse the second)
     k.world().acts = Acts::Silent;
     // an account's right: its commands alone
     let of_a = k.sent(&mut a, "climate-on", json!({})).await;
+    k.came(&of_a).await;
     let of_admin = k.sent(&mut admin, "honk", json!({})).await;
-    k.came(&of_admin).await;
+    let waits = k.sent(&mut a, "sentry-on", json!({})).await;
     k.grant(&mut admin, &id, json!({ "role": "none" })).await;
     let row = async |admin: &mut Client, id: &str| k.command(admin, id).await;
     let v = row(&mut admin, &of_a).await;
     assert_eq!((&v["status"], &v["code"]), (&json!("cancelled"), &json!("cancelled")));
+    assert_eq!((&v["cancel_why"], &v["cancel_told"]), (&json!("permission"), &json!(true)));
+    // (the Pi never had the one that only waited: it is not told of it)
+    let v = row(&mut admin, &waits).await;
+    assert_eq!((&v["status"], &v["cancel_told"]), (&json!("cancelled"), &Value::Null));
     assert_ne!(row(&mut admin, &of_admin).await["status"], "cancelled");
     let cancels = || -> Vec<Value> {
         k.world().got.iter().filter(|r| r["verb"] == "cancel").map(|r| r["args"].clone()).collect()
     };
     wait("the Pi was told", async || cancels() == [json!({ "ids": [of_a] })]).await;
+    // the one after it has its turn
+    k.came(&of_admin).await;
     is(&k.send(&mut a, json!({ "verb": "climate-on" })).await, 403, "not_allowed");
 
     // the car's switch, with the password alone
     let off = k.url("/control/off");
     is(&admin.post(&off, json!({})).await, 403, "password_needed");
     ok(admin.post(&off, json!({ "confirm_password": ADMIN_PASSWORD })).await);
-    assert_eq!(row(&mut admin, &of_admin).await["status"], "cancelled", "at once, not when the Pi answers");
+    let v = row(&mut admin, &of_admin).await;
+    assert_eq!(v["status"], "cancelled", "at once, not when the Pi answers");
+    assert_eq!(v["cancel_why"], "control_off");
     wait("the Pi was told", async || cancels().last() == Some(&json!({ "all": true }))).await;
-    k.audited(&mut admin, "car-command-cancelled", 2).await;
+    k.audited(&mut admin, "car-command-cancelled", 3).await;
     k.later(&mut admin, &link, 1).await;
     let sent = count(&k).await;
     let r = k.send(&mut admin, json!({ "verb": "lock" })).await;
@@ -556,8 +692,8 @@ async fn a_car_taken_away_or_unpaired_cancels_what_is_under_way() {
     let (mut a, id) = driver(&k, &mut admin, "driver-a").await;
     k.world().acts = Acts::Silent;
     let of_a = k.sent(&mut a, "climate-on", json!({})).await;
+    k.came(&of_a).await;
     let of_admin = k.sent(&mut admin, "honk", json!({})).await;
-    k.came(&of_admin).await;
 
     let account = format!("/api/v1/accounts/{id}");
     let version = ok(admin.get(&account).await)["version"].clone();
@@ -565,6 +701,7 @@ async fn a_car_taken_away_or_unpaired_cancels_what_is_under_way() {
     ok(admin.patch(&account, cars).await);
     assert_eq!(k.command(&mut admin, &of_a).await["status"], "cancelled");
     assert_ne!(k.command(&mut admin, &of_admin).await["status"], "cancelled");
+    k.came(&of_admin).await;
     is(&k.send(&mut a, json!({ "verb": "climate-on" })).await, 404, "no_such_car");
 
     let before = cancels(&k).len();
@@ -700,11 +837,11 @@ async fn a_server_that_restarts_never_sends_again() {
     k.world().acts = Acts::Waits;
     let id = k.sent(&mut admin, "climate-on", json!({})).await;
     k.until(&mut admin, &id, "accepted").await;
-    let by = k.command(&mut admin, &id).await["exec_deadline_ms"].as_u64().unwrap();
+    let by = k.command(&mut admin, &id).await["answer_by_ms"].as_u64().unwrap();
     drop(link);
     k.restart().await;
     assert_eq!(k.command(&mut admin, &id).await["status"], "accepted");
-    k.s.advance(by + 10_001 - k.now());
+    k.s.advance(by + 1 - k.now());
     k.until(&mut admin, &id, "unknown").await;
     let link = k.connect().await;
     link.status();
@@ -782,7 +919,7 @@ async fn each_route_has_its_own_verbs() {
     k.until(&mut admin, &id, "done").await;
     let v = k.history(&mut admin).await.remove(0);
     assert_eq!((&v["id"], &v["group"], &v["args"]["item"]), (&json!(id), &json!("schedules"), &json!(HOME)));
-    assert!(k.audited(&mut admin, "car-command-sent", 1).await[0].contains("sched-edit"));
+    assert!(k.audited(&mut admin, "car-command-sent", 1).await[0].contains("\"Change a schedule\""));
 }
 
 #[tokio::test]
@@ -818,24 +955,27 @@ async fn what_is_only_the_pis_own_needs_no_car() {
     tokio::time::sleep(std::time::Duration::from_millis(5200)).await;
     k.later(&mut admin, &link, MIN).await;
 
-    // a command under way holds back its group, a risky one everything, but never what is only the Pi's own
+    // a command under way holds back every other, but never what is only the Pi's own
     let ver = k.world().scheds.ver;
     k.world().acts = Acts::Waits;
     let first = k.sent(&mut admin, "climate-on", json!({})).await;
     k.until(&mut admin, &first, "accepted").await;
     let r = k.edit(&mut admin, "warmup-test-start", heat_now()).await;
-    is(&r, 409, "busy");
-    assert_eq!(r.json()["error"]["verb"], "climate-on");
+    assert_eq!((r.status, &r.json()["waiting"]), (202, &json!(true)), "{}", r.text());
+    let test = r.json()["id"].as_str().unwrap().to_string();
+    let v = k.schedules(&mut admin).await;
+    let of = |id: &str| v["pending"].as_array().unwrap().iter().find(|p| p["id"] == *id).cloned().unwrap();
+    assert_eq!(of(&test)["waiting"], json!(true), "{v}");
     let settings = k.edited(&mut admin, "warmup-set", args(ver, warmup(false, 44), json!({}))).await;
     k.until(&mut admin, &settings, "accepted").await;
     link.finish(&first, "done", "ok", "");
     k.until(&mut admin, &first, "done").await;
-    // (that one is under way still: it holds back nothing, its own group included)
+    k.until(&mut admin, &test, "accepted").await;
+    link.finish(&test, "done", "ok", "");
+    k.until(&mut admin, &test, "done").await;
+    // (that one is under way still: it holds back nothing)
     let mine = k.edited(&mut admin, "sched-edit", edit_home(ver)).await;
     k.until(&mut admin, &mine, "accepted").await;
-    let r = k.edit(&mut admin, "sched-delete", json!({ "base_version": ver, "item": HOME })).await;
-    is(&r, 409, "busy");
-    assert_eq!(r.json()["error"]["verb"], "sched-edit");
     for id in [&settings, &mine] {
         link.finish(id, "done", "ok", "");
         k.outcome(&mut admin, id, "saved").await;
@@ -844,7 +984,8 @@ async fn what_is_only_the_pis_own_needs_no_car() {
     let ver = k.world().scheds.ver;
     let risky = k.sent(&mut admin, "unlock", json!({})).await;
     k.until(&mut admin, &risky, "accepted").await;
-    is(&k.edit(&mut admin, "sched-edit", edit_home(ver)).await, 409, "busy");
+    let r = k.edit(&mut admin, "sched-edit", edit_home(ver)).await;
+    assert_eq!((r.status, &r.json()["waiting"]), (202, &json!(true)), "{}", r.text());
     let id = k.edited(&mut admin, "sched-edit", edit_heat(ver, 270)).await;
     k.until(&mut admin, &id, "accepted").await;
 
@@ -867,7 +1008,8 @@ async fn twenty_edits_and_four_tests_an_hour() {
         is(&k.edit(&mut admin, "sched-delete", gone).await, 409, "changed_on_pi");
     }
     let add = || args(1, heat("New", 60), json!({ "type": "battery_heat" }));
-    // (six commands a minute go to a car; by then more than one of the twenty has come back)
+    // (eight commands a minute go to a car; by then more than one of the twenty has come back)
+    k.later(&mut admin, &link, 2 * MIN).await;
     let mut sent = 0;
     let r = loop {
         let r = k.edit(&mut admin, "sched-add", add()).await;
@@ -1075,6 +1217,16 @@ fn cancels(k: &Kit) -> Vec<Value> {
     k.world().got.iter().filter(|r| r["verb"] == "cancel").map(|r| r["args"].clone()).collect()
 }
 
+/// The Pi's answer to the last cancel is here: nothing is owed any more.
+async fn nothing_owed(k: &Kit) {
+    wait("its answer is here", async || {
+        let rec = k.engine.db().kv().get("car-links", &k.slug()).unwrap().unwrap();
+        let owed = serde_json::from_slice::<Value>(&rec).unwrap()["owed"].clone();
+        owed["all"] != json!(true) && owed["ids"].as_array().is_none_or(Vec::is_empty)
+    })
+    .await;
+}
+
 async fn offline(k: &Kit, admin: &mut Client) {
     let url = k.url("/control");
     wait("the Pi is gone", async || ok(admin.get(&url).await)["reachability"]["online"] == false).await;
@@ -1104,18 +1256,14 @@ async fn a_pi_that_was_away_is_told_to_stop_once_it_is_back() {
         assert_eq!(cancels(&k)[before..], [json!({ "all": true })]);
         // answered: it is not told again, and what is sent after it is not ended by it (the clock goes on only once
         // the answer is here, or it would be due again)
-        wait("its answer is here", async || {
-            let rec = k.engine.db().kv().get("car-links", &k.slug()).unwrap().unwrap();
-            serde_json::from_slice::<Value>(&rec).unwrap()["owed"]["all"] != json!(true)
-        })
-        .await;
+        nothing_owed(&k).await;
         k.later(&mut admin, &link, MIN).await;
         k.settings(&mut admin, json!({ "enabled": true })).await;
         k.world().acts = Acts::Runs;
         let id = k.sent(&mut admin, "climate-on", json!({})).await;
         k.until(&mut admin, &id, "done").await;
         k.later(&mut admin, &link, 10 * MIN).await;
-        assert_eq!(cancels(&k).len(), before + 1);
+        assert_eq!(cancels(&k).len(), before + 1, "{restart} {:?}", k.world().got);
     }
 }
 
@@ -1138,6 +1286,7 @@ async fn a_cancel_the_pi_refused_goes_out_again() {
     k.world().clock_synced = true;
     k.later(&mut admin, &link, 61_000).await;
     wait("and again", async || cancels(&k) == [want.clone(), want.clone(), want.clone()]).await;
+    nothing_owed(&k).await;
     for _ in 0..10 {
         k.later(&mut admin, &link, 5 * MIN).await;
     }
@@ -1198,30 +1347,10 @@ async fn an_admin_of_some_cars_is_not_told_of_accounts_of_others() {
         for r in all["items"].as_array().unwrap().iter().filter(|r| r["action"] == "car-command-done") {
             let said = r["summary"].as_str().unwrap();
             assert!(!said.contains(ADMIN) && !said.contains("driver-a"), "{said}");
-            let who = if said.contains("climate-on") { json!("driver-a") } else { name.clone() };
+            let who = if said.contains("Turn climate on") { json!("driver-a") } else { name.clone() };
             assert_eq!(r["account"], who, "{r}");
         }
     }
-}
-
-#[tokio::test]
-async fn a_driver_is_not_told_what_another_is_doing() {
-    let (k, mut admin, link) = Kit::ready().await;
-    let (mut a, _) = driver(&k, &mut admin, "driver-a").await;
-    k.world().acts = Acts::Waits;
-    let id = k.sent(&mut admin, "climate-on", json!({})).await;
-    k.until(&mut admin, &id, "accepted").await;
-    let r = k.send(&mut a, json!({ "verb": "climate-off" })).await;
-    is(&r, 409, "busy");
-    assert!(r.json()["error"].get("verb").is_none(), "{}", r.text());
-    // its own, and any for an admin
-    let r = k.send(&mut admin, json!({ "verb": "climate-off" })).await;
-    assert_eq!(r.json()["error"]["verb"], "climate-on");
-    k.world().acts = Acts::Silent;
-    link.finish(&id, "done", "ok", "");
-    k.until(&mut admin, &id, "done").await;
-    k.sent(&mut a, "lock", json!({})).await;
-    assert_eq!(k.send(&mut a, json!({ "verb": "sentry-on" })).await.json()["error"]["verb"], "lock");
 }
 
 #[tokio::test]
@@ -1365,7 +1494,7 @@ async fn what_the_cars_logs_last_said() {
     k.engine.start().unwrap();
     let judge = ingest::Judge::new(k.engine.store().clone()).on_judged(k.engine.listener());
     let url = k.url("/control/last-known");
-    let nothing = json!({ "state": {}, "fitted": { "homelink": null, "rear_seat_heat": null } });
+    let nothing = json!({ "state": {}, "amps_max": null, "fitted": { "homelink": null, "rear_seat_heat": null } });
 
     // four logs: the oldest is not looked at
     logged(&k, &judge, 1, &[&[("UI_accessoryPowerRequest", 1.0)]]).await;
@@ -1392,9 +1521,11 @@ async fn what_the_cars_logs_last_said() {
     assert_eq!(of(&v, "charging")["value"], json!(true), "{v}");
     assert_eq!(of(&v, "limit_mph"), json!({ "value": 75, "source": "smo", "at_ms": two }), "{v}");
     assert_eq!(v["fitted"], json!({ "homelink": false, "rear_seat_heat": true }), "{v}");
-    for key in ["keep_acc", "gear", "amps_max"] {
+    for key in ["gear", "amps"] {
         assert_eq!(of(&v, key), Value::Null, "{key}: {v}");
     }
+    // what only a log before them said is still recorded
+    assert_eq!(of(&v, "keep_acc")["value"], json!(true), "{v}");
 
     // every turn to decode logs is taken: the same answer comes from what is kept
     let mut turns = Vec::new();
@@ -1415,6 +1546,68 @@ async fn what_the_cars_logs_last_said() {
     let v = ok(admin.get(&url).await);
     assert_eq!(of(&v, "hvac_on"), json!({ "value": true, "source": "smo", "at_ms": five }), "{v}");
     assert_eq!(of(&v, "limit_mph"), Value::Null, "the log that had it is the fourth now: {v}");
+}
+
+/// A car that charges with 48 A all along, and was driven since: the newest logs say nothing of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_current_is_that_of_the_last_ac_charge() {
+    use model::{Charge, ChargeKind, ChargePoint, Source};
+    let (mut k, mut admin) = Kit::unpaired().await;
+    k.engine.assign_key(CAN_KEY, k.car).unwrap();
+    k.engine.start().unwrap();
+    let judge = ingest::Judge::new(k.engine.store().clone()).on_judged(k.engine.listener());
+    let asked = [("UI_acChargeCurrentLimit", 48.0), ("UI_chargeTerminationPct", 80.0)];
+    let most = [("CP_acChargeCurrentLimit", 48.0)];
+    let one = logged(&k, &judge, 1, &[&asked, &most, &asked]).await;
+    for hour in 2..6 {
+        logged(&k, &judge, hour, &[&[("UI_acChargeCurrentLimit", 127.0)]]).await;
+    }
+    k.pair(&mut admin).await;
+    let url = k.url("/control/last-known");
+    let v = ok(admin.get(&url).await);
+    assert_eq!(v["amps_max"], Value::Null, "no charge is stored yet: {v}");
+
+    let charge = |id, start_ms: u64, kind| {
+        let mut c: Charge = serde_json::from_value(json!({ "id": id, "car": k.car, "start_ms": start_ms,
+                "end_ms": start_ms + 50_000, "source": "teslamate", "rules_version": 0 }))
+        .unwrap();
+        c.kind = Some(kind);
+        c
+    };
+    let ac = charge(1, one - 5, ChargeKind::Ac);
+    // (a fast charge since then says nothing of it)
+    k.engine.db().upsert(k.car, &[ac, charge(2, one + 2 * HOUR, ChargeKind::Dc)]).unwrap();
+    let v = ok(admin.get(&url).await);
+    let amps = &v["state"]["amps"];
+    assert_eq!((&amps["value"], &amps["source"]), (&json!(48), &json!("smo")), "{v}");
+    assert!((one..one + MIN).contains(&amps["at_ms"].as_u64().unwrap()), "as old as it is: {v}");
+    assert_eq!(v["amps_max"]["value"], json!(48), "{v}");
+
+    // a car with no logs of its charge: the current that is kept of it
+    let late = LOGS_FROM + 10 * HOUR;
+    let points: Vec<ChargePoint> = [2.0, 31.0, 32.0, 32.0, 32.0, 10.0]
+        .iter()
+        .enumerate()
+        .map(|(i, a)| ChargePoint {
+            t_ms: late + i as u64 * 1000,
+            voltage_v: Some(240.0),
+            current_a: Some(*a),
+            ..ChargePoint::default()
+        })
+        .collect();
+    let (k2, mut admin2) = Kit::paired().await;
+    for k in [&k2, &k] {
+        let mut weaker = charge(3, late, ChargeKind::Ac);
+        weaker.car = k.car;
+        k.engine.db().write_points(k.car, Source::Teslamate, late, late + MIN, &points).unwrap();
+        k.engine.db().upsert(k.car, &[weaker]).unwrap();
+    }
+    let v = ok(admin2.get(&k2.url("/control/last-known")).await);
+    let ran = json!({ "value": 32, "source": "smo", "at_ms": late + 50_000 });
+    assert_eq!((&v["state"]["amps"], &v["amps_max"]), (&ran, &ran), "{v}");
+    // a weaker charger since: what the car was asked for stays, and is no more than the most it takes
+    let v = ok(admin.get(&url).await);
+    assert_eq!((&v["state"]["amps"]["value"], &v["amps_max"]["value"]), (&json!(48), &json!(48)), "{v}");
 }
 
 #[tokio::test]

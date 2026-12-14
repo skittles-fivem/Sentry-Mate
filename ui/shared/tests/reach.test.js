@@ -21,6 +21,8 @@ test('opened straight at the server: that address, and the certificate\'s only o
     for (const c of g.choices) assert.match(c.why, /certificate: may be an old address/);
     const up = guess(url, net(at(url).host), 'upload');
     assert.ok(up.sure);
+    assert.deepEqual([up.assumed, g.assumed], [true, false], 'the upload port outside is not proven: the page asks');
+    assert.equal(up.web, 10101);
     assert.deepEqual([up.at.host, up.at.port, up.port, up.inside], [g.at.host, 10100, 10100, 10100]);
     assert.deepEqual(texts(up), ['192.0.2.57:10100', 'nas.example:10100']);
   }
@@ -89,7 +91,7 @@ test('on the server itself, over a VPN, or with no answer from the server: asked
   assert.deepEqual([l.how, l.at, l.port], ['local', null, null]);
   assert.deepEqual(texts(l).slice(0, 2), ['192.0.2.57:600', '192.0.2.57:10101']);
   assert.equal(guess('https://localhost:600/', net('localhost:600'), 'upload').port, null);
-  for (const url of ['https://100.101.102.103:10101/', 'https://nas.tail1234.ts.net:10101/', 'https://[fd7a:115c:a1e0::1]:10101/']) {
+  for (const url of ['https://100.101.102.103:10101/', 'https://nas.tail1234.ts.net:10101/', 'https://[fd7a:115c:a1e0::1]:10101/', 'https://nas.netbird.cloud:10101/', 'https://nas.netbird.selfhosted:10101/']) {
     const g = guess(url, net(at(url).host));
     assert.deepEqual([g.how, g.at], ['vpn', null], url);
     assert.equal(g.choices.length, 3);
@@ -118,10 +120,18 @@ test('a typed address', () => {
   assert.equal(rhUrl('https', { host: 'nas.example', port: 10100 }, '/api/can/logs'), 'https://nas.example:10100/api/can/logs');
   assert.equal(rhUrl('https', null), null);
   assert.ok(rhLoopback('') && !rhLoopback('nas.example'));
+  for (const x of ['host.docker.internal', 'gateway.docker.internal', 'localhost.localdomain', '[::ffff:7f00:1]', '::ffff:7fab:0102', '::ffff:127.0.0.1']) assert.ok(rhLoopback(x), x);
+  for (const x of ['::ffff:c000:203', 'docker.internal.example', '2001:db8::7f00:1']) assert.ok(!rhLoopback(x), x);
 });
 
 test('what to know about an address', () => {
   for (const x of ['nas.local', 'nas']) assert.match(rhHint(x), /some devices can’t find a name/);
   for (const x of ['192.168.0.9', '10.0.0.9', '172.16.0.9', '172.31.0.9', 'fd00::9', 'fe80::9']) assert.match(rhHint(x), /connected over a VPN now/, x);
-  for (const x of ['nas.example', '192.0.2.3', '172.32.0.9', '2001:db8::7', '']) assert.equal(rhHint(x), null, x);
+  assert.match(rhHint('nas.example'), /the other device must be able to find it/);
+  for (const x of ['nas.tail1234.ts.net', 'nas.netbird.cloud', 'nas.netbird.selfhosted', '100.101.102.103']) assert.match(rhHint(x), /same VPN/, x);
+  for (const x of ['192.0.2.3', '172.32.0.9', '2001:db8::7', '']) assert.equal(rhHint(x), null, x);
+  // for a device in a car: where an address of the home network stops working, and what to do about it
+  for (const x of ['nas.local', 'nas', '192.168.0.9']) assert.match(rhHint(x, { car: true }), /only while the car is on your home network.*VPN/, x);
+  assert.equal(rhHint('192.0.2.3', { car: true }), null);
+  assert.doesNotMatch(rhHint('nas.example', { car: true }), /home network/);
 });

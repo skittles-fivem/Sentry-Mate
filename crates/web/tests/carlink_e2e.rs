@@ -139,7 +139,7 @@ fn every_value(age_ms: u64) -> Value {
         put(k, json!(false));
     }
     for k in ["set_dc", "limit_pct", "amps", "limit_mph", "volume", "sunroof_pct", "doors_open"] {
-        put(k, json!(100));
+        put(k, json!(if k == "doors_open" { 15 } else { 100 }));
     }
     for (k, v) in [("keeper", "camp"), ("cop", "fan_only"), ("cop_level", "medium"), ("update_state", "downloading")] {
         put(k, json!(v));
@@ -263,7 +263,7 @@ async fn a_command_from_the_button_to_the_car_and_back() {
     assert_eq!(k.world().sends.len(), 1);
     k.audited(&mut admin, "car-command-sent", 1).await;
     let said = k.audited(&mut admin, "car-command-done", 1).await;
-    assert!(said[0].contains("climate-on") && said[0].contains("Red Car"), "{said:?}");
+    assert_eq!(said[0], "\"Turn climate on\" to Red Car: done.");
     wait("it is in the Pi's log", async || k.history(&mut admin).await[0]["in_pi_log"] == true).await;
     let first = k.history(&mut admin).await.remove(0);
     assert_eq!((&first["id"], &first["actor"]["kind"]), (&json!(id), &json!("account")));
@@ -284,7 +284,7 @@ async fn a_car_that_takes_too_long() {
     k.world().acts = Acts::Waits;
     let id = k.sent(&mut admin, "climate-on", json!({})).await;
     let v = k.until(&mut admin, &id, "accepted").await;
-    k.s.advance(v["exec_deadline_ms"].as_u64().unwrap() - k.now() + 10_001);
+    k.s.advance(v["answer_by_ms"].as_u64().unwrap() - k.now() + 1);
     k.until(&mut admin, &id, "unknown").await;
     k.audited(&mut admin, "car-command-unknown", 1).await;
     link.finish(&id, "expired", "expired", "");
@@ -367,6 +367,149 @@ async fn a_stolen_login_is_noticed_and_the_third_time_turns_the_control_off() {
     let r = k.send(&mut admin, json!({ "verb": "climate-on" })).await;
     is(&r, 403, "not_allowed");
     assert_eq!(r.json()["error"]["reason"], "car_off");
+}
+
+/// Puts away what the banner `what` is of.
+async fn put_away(k: &Kit, admin: &mut web::testkit::Client, what: &str) {
+    ok(admin.post(&k.url("/control/acknowledge"), json!({ "what": what })).await);
+}
+
+#[tokio::test]
+async fn a_lock_that_failed_after_unlocking_is_said() {
+    let (mut k, mut admin, link) = Kit::ready().await;
+    let (mut a, who) = member(&k, &mut admin, "driver-a").await;
+    let (mut b, other) = member(&k, &mut admin, "driver-b").await;
+    let grant = json!({ "role": "driver", "groups": ["access", "comfort"], "t2": true });
+    k.grant(&mut admin, &who, grant.clone()).await;
+    k.grant(&mut admin, &other, grant).await;
+    let id = k.sent(&mut a, "unlock", json!({})).await;
+    k.until(&mut a, &id, "done").await;
+    let mut s = stream(&a).await;
+    k.later(&mut admin, &link, MIN).await;
+    let fails = json!({ "id": id, "why": "no_door", "status": "failed", "code": "timeout", "attempts": 3 });
+    let line = k.world().note("relock", fails);
+    let at = k.now();
+    link.publish_all(vec![line]);
+    let said = k.audited(&mut admin, "car-link-relock-failed", 1).await;
+    assert_eq!(said[0], "The Sentry USB could not lock Red Car again by itself. The car may be unlocked.");
+    // every admin and who unlocked it are told, by an event too; another driver is not
+    for c in [&mut admin, &mut a] {
+        assert_eq!(k.banners(c).await["relock_failed"], json!({ "code": "relock_failed", "at_ms": at }));
+    }
+    read_until(&mut s, "\"relock_failed\":true", 5000).await;
+    assert!(!k.banners(&mut b).await.contains_key("relock_failed"));
+    let n = k.notice(&mut admin, "car_link_relock_failed").await.unwrap();
+    assert_eq!((&n["level"], &n["fix_link"]), (&json!("error"), &json!(format!("/cars/{}/controls", k.slug()))));
+    // it is there after a restart, and nothing else puts it away
+    drop(link);
+    k.restart().await;
+    let mut admin = k.s.sign_in_admin().await;
+    for what in ["takeover", "pi_log", "bad_signature"] {
+        put_away(&k, &mut admin, what).await;
+    }
+    ok(admin.post(&k.url("/control/acknowledge"), json!({})).await);
+    assert!(k.banners(&mut admin).await.contains_key("relock_failed"));
+    put_away(&k, &mut admin, "relock").await;
+    assert!(!k.banners(&mut admin).await.contains_key("relock_failed"));
+    assert!(k.notice(&mut admin, "car_link_relock_failed").await.is_none());
+    // the same line of its log says nothing new when it is read again
+    let link = k.connect().await;
+    k.later(&mut admin, &link, MIN).await;
+    k.later(&mut admin, &link, MIN).await;
+    assert!(!k.banners(&mut admin).await.contains_key("relock_failed"));
+
+    // one that the Sentry USB dropped when it started again; the car is locked later
+    k.later(&mut admin, &link, 10 * MIN).await;
+    let id = k.sent(&mut admin, "unlock", json!({})).await;
+    k.until(&mut admin, &id, "done").await;
+    k.s.advance(1000);
+    let line = k.world().note("relock", json!({ "id": id, "dropped": "restart" }));
+    link.publish_all(vec![line]);
+    wait("it is said", async || k.banners(&mut admin).await.contains_key("relock_failed")).await;
+    k.s.advance(1000);
+    let id = k.sent(&mut admin, "lock", json!({})).await;
+    k.until(&mut admin, &id, "done").await;
+    wait("it is over", async || !k.banners(&mut admin).await.contains_key("relock_failed")).await;
+    assert!(k.notice(&mut admin, "car_link_relock_failed").await.is_none());
+}
+
+#[tokio::test]
+async fn each_banner_is_put_away_alone() {
+    let (k, mut admin, mut link) = Kit::ready().await;
+    k.later(&mut admin, &link, 1000).await;
+    let thief = Link::open(&k, &k.login, None, Some("127.0.0.2")).await;
+    link.closed().await;
+    k.s.advance(10_001);
+    k.audited(&mut admin, "car-link-takeover", 1).await;
+    drop(thief);
+    link = k.connect().await;
+    link.status();
+    k.heard(&mut admin).await;
+    let stranger = json!({ "id": "01JF0000000000000000000000", "seq": 9000, "verb": "flash", "actor": "u-1",
+                           "status": "done", "code": "ok" });
+    let line = k.world().note("cmd", stranger);
+    link.publish_all(vec![line]);
+    wait("a command nobody sent", async || k.banners(&mut admin).await.contains_key("not_in_history")).await;
+    let forged = {
+        let w = k.world();
+        let text = w.status(&link.conn, 10_000).to_string();
+        envelope::seal(Kind::Status, &envelope::signing_key(&[99; 32]), text.as_bytes())
+    };
+    link.publish(Kind::Status, forged.into());
+    wait("a forged one", async || k.banners(&mut admin).await.contains_key("bad_signature")).await;
+
+    let left = async |admin: &mut web::testkit::Client| {
+        let b = k.banners(admin).await;
+        ["bad_signature", "not_in_history", "takeover"].map(|c| b.contains_key(c))
+    };
+    assert_eq!(left(&mut admin).await, [true, true, true]);
+    is(&admin.post(&k.url("/control/acknowledge"), json!({ "what": "all" })).await, 400, "bad_input");
+    put_away(&k, &mut admin, "relock").await;
+    assert_eq!(left(&mut admin).await, [true, true, true]);
+    put_away(&k, &mut admin, "takeover").await;
+    assert_eq!(left(&mut admin).await, [true, true, false]);
+    assert!(k.notice(&mut admin, "car_link_takeover").await.is_none());
+    // a page of before says not what: the signature first, then the log
+    ok(admin.post(&k.url("/control/acknowledge"), json!({})).await);
+    assert_eq!(left(&mut admin).await, [false, true, false]);
+    put_away(&k, &mut admin, "pi_log").await;
+    assert_eq!(left(&mut admin).await, [false, false, false]);
+    // only what was there is in the audit log
+    assert_eq!(k.audited(&mut admin, "car-link-acknowledged", 3).await.len(), 3);
+}
+
+#[tokio::test]
+async fn what_keeps_the_controls_from_working_has_its_banner() {
+    const BROKER: &str = "/api/v1/integrations/mqtt-broker";
+    let (k, mut admin) = Kit::paired().await;
+    let car = json!({ "enabled": true, "groups": ["comfort"] });
+    k.settings(&mut admin, json!({ "enabled": true, "cars": { k.slug(): car } })).await;
+    let all = async |admin: &mut web::testkit::Client| k.banners(admin).await.into_keys().collect::<Vec<_>>();
+    assert_eq!(all(&mut admin).await, ["not_verified"], "its first signed answer has not come");
+    let link = k.connect().await;
+    link.status();
+    k.verified(&mut admin).await;
+    k.later(&mut admin, &link, 1000).await;
+    assert_eq!(all(&mut admin).await, Vec::<String>::new());
+    k.settings(&mut admin, json!({ "cars": { k.slug(): { "groups": [] } } })).await;
+    assert_eq!(all(&mut admin).await, ["no_groups"]);
+    k.settings(&mut admin, json!({ "cars": { k.slug(): { "groups": ["comfort"] } } })).await;
+
+    let on = async |admin: &mut web::testkit::Client, on: bool| {
+        let version = ok(admin.get(BROKER).await)["version"].clone();
+        let body = json!({ "version": version, "enabled": on, "confirm_password": web::testkit::ADMIN_PASSWORD });
+        ok(admin.put(BROKER, body).await);
+    };
+    on(&mut admin, false).await;
+    assert_eq!(all(&mut admin).await, ["broker_off"]);
+    on(&mut admin, true).await;
+    assert_eq!(all(&mut admin).await, ["pi_offline"], "it has to connect again");
+    // (its login goes with everything else of the broker)
+    ok(admin.delete(BROKER, json!({ "confirm_password": web::testkit::ADMIN_PASSWORD })).await);
+    assert_eq!(all(&mut admin).await, ["broker_off"]);
+    let body = json!({ "version": 0, "enabled": true, "confirm_password": web::testkit::ADMIN_PASSWORD });
+    ok(admin.put(BROKER, body).await);
+    wait("its login is gone", async || all(&mut admin).await == ["no_login"]).await;
 }
 
 #[tokio::test]
@@ -952,6 +1095,7 @@ async fn the_answers_and_events_have_every_field_the_pages_read() {
     let edit = args(ver, charge("Later", 90), json!({ "item": HOME, "type": "charge" }));
     let id = k.edited(&mut a, "sched-edit", edit).await;
     k.until(&mut a, &id, "done").await;
+    k.later(&mut admin, &link, 2 * MIN).await;
     let id = k.edited(&mut admin, "warmup-test-start", json!({})).await;
     k.until(&mut admin, &id, "done").await;
     k.later(&mut admin, &link, 1000).await;
@@ -1070,12 +1214,22 @@ async fn the_refusals_have_every_field_the_pages_read() {
     let id = k.sent(&mut admin, "wake", json!({})).await;
     k.until(&mut admin, &id, "done").await;
     read.refused(&k.send(&mut admin, json!({ "verb": "wake" })).await, 429, "rate_limited");
+    k.later(&mut admin, &link, 2 * MIN).await;
     k.world().acts = Acts::Waits;
     let id = k.sent(&mut admin, "climate-off", json!({})).await;
     k.until(&mut admin, &id, "accepted").await;
+    let mut waits = Vec::new();
+    for _ in 0..5 {
+        waits.push(k.sent(&mut admin, "volume", json!({ "abs_x10": 30 })).await);
+    }
     read.refused(&k.send(&mut admin, json!({ "verb": "climate-on" })).await, 409, "busy");
+    k.s.advance(15_000);
+    for w in &waits {
+        k.until(&mut admin, w, "failed").await;
+    }
     link.finish(&id, "failed", "timeout", "");
     k.until(&mut admin, &id, "failed").await;
+    k.later(&mut admin, &link, 2 * MIN).await;
 
     let steps = json!({ "cars": { k.slug(): { "min": { "password": true } } } });
     k.settings(&mut admin, steps).await;

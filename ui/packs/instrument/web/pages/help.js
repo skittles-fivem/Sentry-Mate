@@ -11,6 +11,8 @@ import { pageHead, panel, kv, pill, csvButton, appLink } from '../core/page.js';
 import { getNotices, onNotices } from '../core/notices.js';
 import { buildLabel, buildTitle, releaseStatus, changeLines, checkedAgo } from '../shared/release.js';
 import { flash } from '../core/flash.js';
+import { pageInfo } from '../core/pages.js';
+import { inMenu } from '../core/control-access.js';
 
 export const id = 'help';
 export const css = true;
@@ -23,13 +25,17 @@ const BUNDLED = [
   { name: 'JetBrains Mono', what: 'Font for figures and codes', licence: 'Apache-2.0', href: '/fonts/LICENSE-JetBrainsMono.txt' },
 ];
 
-// Short answers in our own words. [question, answer, page, link text, words that also find it]
+// Short answers in our own words. [question, answer, page, link text, words that also find it]. A page the account
+// does not have (an admin's, or Controls without a Sentry USB) is not linked.
 const QA = [
   ['Why is a car missing?', 'A car appears when its CAN Bridge uploads its first log. If it does not, check the upload token in the CAN Bridge app, and look for a CAN Bridge key waiting to be assigned to a car. A watch account only sees the cars an admin gave it.', 'settings-cars', 'Settings: Cars', 'vehicle list token key'],
   ['Why is the data a minute or more late?', 'The CAN Bridge sends finished logs, about a minute after the car records them. With no network in the car, logs wait on the device and arrive later; the pages fill in by themselves when they do.', 'health', 'Data health', 'delay slow upload offline'],
   ['What is the difference between asleep and unknown?', 'Asleep means the car went quiet and the CAN Bridge saw it do so. Unknown means no log covers that time: the CAN Bridge was off, recording was paused, or a log failed its check. Unknown is never counted as asleep, and charts never carry a value across it.', 'timeline', 'Timeline', 'gap hatched grey sleep'],
   ['How does pairing a CAN Bridge work?', 'Make an upload token for the car in Settings: Cars and enter it in the CAN Bridge app. The CAN Bridge signs every log with its own key; the first key is tied to the car, and other keys wait until an admin assigns them.', 'settings-cars', 'Settings: Cars', 'pair token key sign'],
-  ['Does Sentry Mate wake the car?', 'No. It only listens to the messages the car sends anyway, so it never wakes the car, keeps it awake or sends it a command.', 'car', 'Car overview', 'sleep vampire drain command'],
+  ['Does Sentry Mate wake the car?', 'Not by itself. Reading never wakes the car or keeps it awake: Sentry Mate listens to the messages the car sends anyway. A command you send from Controls, or a change in Schedules, can wake it. If battery warm-up is on at the Sentry USB, it keeps the car busy while it heats.', 'car', 'Car overview', 'sleep vampire drain command awake'],
+  ['How do I control the car from here?', 'It needs a Sentry USB in the car. An admin opens Settings: Car control and follows the steps there: turn on the built-in MQTT broker, pair the Sentry USB, tick what may be sent, turn the same on at the Sentry USB, then turn control on. After that Controls is in the menu. Everything is off until an admin turns it on.', 'settings-car-control', 'Settings: Car control', 'unlock lock climate command remote pair pairing sentry usb set up broker'],
+  ['Why does a command not reach the car?', 'The Sentry USB must have power and a connection, and be near the car’s Bluetooth. Controls says on top what is in the way and what to do. With a server address that works only at home, commands work only while the car is at home. A command that could not be sent in time is dropped: it never runs later by itself.', 'controls', 'Controls', 'offline failed waiting late refused sentry usb'],
+  ['What is Schedules for?', 'It shows when the car charges, warms up its cabin and heats its battery by the clock, and changes these through the Sentry USB. The car or the Sentry USB runs them, so they work while this server is off. An admin chooses who sees or changes them.', 'schedules', 'Schedules', 'charge precondition departure warm-up timer plan'],
   ['Where do I change units, or which range is shown?', 'Each person picks distance, temperature and pressure units and the range once; every page then uses them. The range is the rated range, the one a Model 3 or Y screen shows (and a Model S or X screen too, unless it is set to Typical: Sentry Mate cannot read that setting, so choose the ideal range then). The server keeps metric values, so changing units never changes your data.', 'settings-display', 'Settings: Display and units', 'miles km fahrenheit psi bar range rated ideal'],
   ['Where do maps and addresses come from?', 'From this server by default: an offline map file and bundled place names, so nothing is looked up on another site. An admin can choose an online map (satellite pictures, for example), which maps people may switch to, and an online address service, for everyone.', 'settings-maps', 'Settings: Maps and addresses', 'map tiles satellite offline geocoding address lookup'],
   ['How do I pick the dates a page shows?', 'Use the one period picker in the top bar. It works in the car’s own time zone and the period carries over when you change page or car.', 'statistics', 'Statistics', 'period range date month year time zone'],
@@ -225,8 +231,9 @@ export async function mount(ctx) {
     h('p', { class: 'note' }, 'Car signals are decoded with the signal lists named under Licences. ', ...lookupSentence(settings)));
 
   // ---- Questions and answers, with a filter
+  const allowed = (id) => { const p = pageInfo(id); return !(p?.admin && !ctx.admin) && inMenu(p, ctx.state.car ?? (cars?.length ? state.preferredCar(cars) : null) ?? null); };
   const items = QA.map(([q, a, page, label, words]) => {
-    const el = h('div', { class: 'qa-item' }, h('dt', null, q), h('dd', null, a, ' ', carLink(page, label, cars)));
+    const el = h('div', { class: 'qa-item' }, h('dt', null, q), h('dd', null, a, ' ', allowed(page) ? carLink(page, label, cars) : null));
     return { el, hay: `${q} ${a} ${label} ${words}`.toLowerCase() };
   });
   const none = h('p', { class: 'note', hidden: true }, 'No answer matches those words. Try fewer words, or open the page finder with / to go straight to a page.');

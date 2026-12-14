@@ -53,7 +53,8 @@ function strange(shapes, answers, read) {
 const T = 1_790_000_000_000;
 const value = (v) => ({ value: v, source: 'pi', age_ms: 1000 });
 const control = {
-  role: 'admin', verbs: [{ verb: 'lock', tier: 0, group: 'security' }], steps: { password: true, code: false, car_code: false, set_by_admin: [] },
+  role: 'admin', verbs: [{ verb: 'lock', tier: 0, group: 'security' }], steps: { password: true, code: false, car_code: false, car_code_slot: true, set_by_admin: [] },
+  limits: { car_left: 3, car_next_ms: null, risky_left: 0, risky_next_ms: T, opening_left: null, opening_next_ms: null, steps_locked_until_ms: null }, driver_right: false,
   reachability: { control: 'on', online: true, status_age_ms: 1000, ble: 'connected', rssi: -50, session: {}, clock_synced: true, clock_skew_ms: 0, server_clock_ok: true, control_on: true, takeover_ms: T },
   car_state: { gear: value('D'), asleep: value(false), amps_max: value(32), locked: value(true) },
   pi: { version: '1', allow: ['security'], clock_synced: true, car_code_required: false, relock_s: 60, verbs: ['lock'] },
@@ -68,7 +69,7 @@ test('GET control: both readers', () => {
 
 test('a command: its row, its event and the answer to the one that sent it', () => {
   const row = { id: 'a', verb: 'lock', args: {}, tier: 0, group: 'security', status: 'done', code: 'ok', msg: '', sent_ms: T, accepted_ms: T, final_ms: T, exec_deadline_ms: T, took_ms: 9, before: { locked: false }, after: { locked: true },
-    confirm: { state: 'reported', source: 'pi', at_ms: T }, late: true, late_status: 'done', conflict: false, sched: null, in_pi_log: true, actor: { kind: 'account', name: 'x' } };
+    confirm: { state: 'reported', source: 'pi', at_ms: T }, late: true, late_status: 'done', conflict: false, sched: null, in_pi_log: true, waiting: false, cancel_why: 'permission', cancel_told: false, actor: { kind: 'account', name: 'x' } };
   // one reader for the three: each may lack what only another has
   const all = ['command', 'event command', 'sent'];
   const rows = ['queued', 'accepted', 'done', 'refused', 'failed', 'cancelled', 'unknown'].map((status) => ({ ...row, status }));
@@ -162,8 +163,7 @@ test('the Schedules page', () => {
 test('the Controls page, the menu and the notices', () => {
   const s = page('pages/controls.js');
   inList('control', askedOf(s, 'raw'));
-  inList('control', askedOf(part(s, 'const s = strangers();', '\n  }\n'), 's', 'banners[].'));
-  const log = part(s, 'function paintLog()', 'const s = strangers();');
+  const log = part(s, 'function paintLog()', 'logMore.hidden = ');
   inList('pi_log', [...askedOf(log, 'e', 'items[].'), ...askedOf(log, 'g', 'gaps[].')]);
   inList('pi_log', [...askedOf(s, 'log'), ...askedOf(part(s, 'const logMore', 'async function more'), 'd')]);
   inList('commands', [...askedOf(s, 'history'), ...askedOf(part(s, 'const histMore', 'const logBox'), 'd')]);

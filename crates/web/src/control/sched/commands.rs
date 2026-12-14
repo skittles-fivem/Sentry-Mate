@@ -3,7 +3,8 @@
 //! verb, its values, who may, whether the list here already says otherwise); the limits, numbering, signing, sending
 //! and keeping the command are the command service's, reached through [`Commands`] alone.
 
-use super::{List, conflict_said, look, pending::Row};
+use super::pending::{Outcome, Row};
+use super::{List, conflict_said, look};
 use crate::control::issue::bad_args;
 use crate::control::pairing::{PairState, Paired};
 use crate::control::perm::{self, Who};
@@ -67,9 +68,8 @@ pub trait Commands: Send + Sync + 'static {
     /// The car's commands of [`VERBS`] made since `since_ms`, the newest first (from blocking work).
     fn rows(&self, app: &AppState, car: CarId, since_ms: u64) -> ApiResult<Vec<Row>>;
 
-    /// The Pi's list shows the edit `id` (H.3, "In the Pi's list"): told once, from blocking work, under no lock of
-    /// the schedules.
-    fn in_pi_list(&self, app: &AppState, car: CarId, id: &str);
+    /// What the Pi's list tells of the edit `id` (H.3): told once, from blocking work, under no lock of the schedules.
+    fn edit_seen(&self, app: &AppState, car: CarId, id: &str, outcome: Outcome);
 }
 
 /// The command service, as this part finds it ([`crate::Builder::service`]).
@@ -84,9 +84,9 @@ pub(super) fn rows(app: &AppState, car: CarId) -> Vec<Row> {
     })
 }
 
-pub(super) fn saved(app: &AppState, car: CarId, ids: &[String]) {
+pub(super) fn seen(app: &AppState, car: CarId, edits: &[(String, Outcome)]) {
     if let Ok(link) = app.service::<Link>() {
-        ids.iter().for_each(|id| link.0.in_pi_list(app, car, id));
+        edits.iter().for_each(|(id, o)| link.0.edit_seen(app, car, id, *o));
     }
 }
 
@@ -159,7 +159,7 @@ fn unchanged(list: Option<&List>, verb: &str, args: &Map<String, Value>) -> ApiR
     if ver(item).is_some_and(|v| v <= base) && other.is_none_or(|v| v <= base) {
         return Ok(());
     }
-    Err(ApiError::conflict("changed_on_pi", "This changed on the Pi or in the car since it was loaded.")
+    Err(ApiError::conflict("changed_on_pi", "This changed on the Sentry USB or in the car since it was loaded.")
         .with("current_ver", list.ver))
 }
 

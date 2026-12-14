@@ -599,4 +599,10 @@
 .mb-car-error { flex-basis: 100%; }
 .mb-car-error:empty { display: none; }
 .mb-tree { margin-top: var(--s-3, 12px); }
-.mb-clients { margin-top: var(--s-3, 12px); }
+/* (the table is wider than a phone: it scrolls by itself, not the page) */
+.mb-scroll { margin-top: var(--s-3, 12px); overflow-x: auto; }
+.mb-clients { min-width: max-content; }
+.mb-clients :is(th, td) { padding: var(--s-1, 4px) var(--s-4, 16px) var(--s-1, 4px) 0; text-align: left; }
+.mb-clients .num { text-align: right; }
+.mb-clients code { overflow-wrap: normal; }
+.mb-paired { margin-top: var(--s-3, 12px); }

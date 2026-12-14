@@ -428,6 +428,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 /* a window too short for the sidebar: the nav scrolls on its own between the car and the account button, which
    stay in view. The nav reaches out to the sidebar's sides so the current page's mark is not cut off. */
 .sidebar { overflow: hidden; }
+.nav.has-more { -webkit-mask-image: linear-gradient(#000 calc(100% - 2rem), transparent); mask-image: linear-gradient(#000 calc(100% - 2rem), transparent); }
 .nav { min-height: 0; overflow-y: auto; scrollbar-width: thin; margin-inline: calc(-1 * var(--side-pad-x)); padding-inline: var(--side-pad-x); }
 .account {
   display: flex; align-items: center; gap: round(0.625rem, var(--e)); width: 100%; padding: round(0.375rem, var(--e)) round(0.625rem, var(--e)); text-align: left;
@@ -1441,7 +1442,7 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
 .cc-access, .cc-car-form, .cc-grant, .cc-part { display: flex; flex-direction: column; gap: round(0.75rem, var(--e)); min-width: 0; }
 .cc-intro { margin-bottom: round(1rem, var(--e)); }
 .cc-grant { gap: round(1.25rem, var(--e)); }
-.cc-grant:empty { display: none; }
+.cc-grant:empty, .cc-idle:empty { display: none; }
 .cc-part { gap: round(0.625rem, var(--e)); padding-top: round(1rem, var(--e)); border-top: 1px solid var(--line); }
 .cc-part > .select, .cc-role > .select { width: 100%; max-width: round(28rem, var(--e)); }
 .cc-part > .form-row { max-width: round(28rem, var(--e)); }
@@ -1465,6 +1466,8 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
 .cc-more[open] > summary { margin-bottom: round(0.5rem, var(--e)); }
 .cc-more > .note { margin-bottom: round(0.75rem, var(--e)); }
 .cc-more h5 { margin: round(0.75rem, var(--e)) 0 round(0.25rem, var(--e)); color: var(--text-2); font-size: max(0.8125rem, var(--fs-floor)); font-weight: 600; }
+:root[data-phone] .cc-access :is(.cc-more, .cc-car) > summary { min-height: var(--tap); align-content: center; }
+:root[data-phone] .cc-access .cc-more > summary { line-height: var(--tap); }
 .cc-verbs { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
 .cc-verb { display: flex; align-items: center; justify-content: space-between; gap: round(0.625rem, var(--e)); padding: round(0.25rem, var(--e)) 0; color: var(--text); }
 .cc-verb + .cc-verb { border-top: 1px solid var(--line); }
@@ -1481,6 +1484,12 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
 .cc-print > span { white-space: nowrap; }
 .cc-compare { display: flex; flex-direction: column; gap: round(0.25rem, var(--e)); min-height: round(3.5rem, var(--e)); }
 .cc-key { overflow-wrap: anywhere; }
+/* a warning or a help box with what to do (the pairing, a risky command that stays off) */
+.cc-alert { display: flex; gap: round(0.625rem, var(--e)); align-items: flex-start; padding: round(0.75rem, var(--e)) round(0.875rem, var(--e)); border: 1px solid var(--warm-line); border-radius: var(--radius-sm); background: var(--warm-soft); color: var(--text); }
+.cc-alert > .ico { flex: none; width: round(1.125rem, var(--e)); height: round(1.25rem, var(--e)); color: var(--warm-ink); }
+.cc-alert > div { display: flex; flex-direction: column; align-items: flex-start; gap: round(0.625rem, var(--e)); min-width: 0; }
+.cc-alert--bad { border-color: color-mix(in srgb, var(--danger) 45%, transparent); background: var(--danger-soft); }
+.cc-alert--bad > .ico { color: var(--danger-ink); }
 :root[data-phone] .cc-verb-pick { width: round(8.5rem, var(--e)); }
 .input--area { height: auto; min-height: round(5rem, var(--e)); padding: round(0.5rem, var(--e)) round(0.75rem, var(--e)); resize: vertical; }
 .auth-note .ico { vertical-align: round(-0.125rem, var(--e)); }
@@ -1714,6 +1723,8 @@ th[aria-sort="ascending"] .tbl-sort .ico { transform: rotate(180deg); }
   border: 0; background: none; padding: 0; color: var(--text-3); font: inherit; font-size: max(0.75rem, var(--fs-floor)); font-weight: 500;
   --LH: round(calc(1.2 * 1em), 2px);
 }
+/* (six tabs on a narrow phone: a short name leaves its room to a long one) */
+@media (max-width: 400px) { .tab { flex: 1 1 auto; } }
 .tab .ico { width: round(1.375rem, var(--e)); height: round(1.375rem, var(--e)); }
 .tab-label { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tab[aria-current="page"], .tab.is-current { color: var(--live-ink); }

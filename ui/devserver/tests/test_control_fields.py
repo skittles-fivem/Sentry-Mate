@@ -109,6 +109,8 @@ class Fields(ServerCase):
             self.refused(status, code, "unlock")
         self.scenario("late")
         late = self.post("climate-on")
+        for verb in ("charge-start", "charge-stop", "charge-start", "charge-stop", "charge-start"):
+            self.post(verb)
         self.refused(409, "busy", "climate-off")
         self.until(late, lambda d: d["late"])
         self.pages()

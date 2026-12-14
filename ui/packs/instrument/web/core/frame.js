@@ -83,17 +83,19 @@ function buildSidebar() {
     h('span', { class: 'account-text' }, h('span', { class: 'account-name' }, 'Account'), h('span', { class: 'account-role' })),
     icon('chev-ud', 'account-chev'));
 
+  const nav = h('nav', { class: 'nav', 'aria-label': 'Pages', onscroll: menuMore }, groups);
+  if (typeof ResizeObserver === 'function') { const sized = new ResizeObserver(menuMore); sized.observe(nav); for (const g of groups) sized.observe(g); }
   const side = $('#sidebar');
   replace(side,
     h('a', { class: 'brand', href: '/', 'aria-label': 'Sentry Mate: all cars', cover: ['shell.nav.home', 'web.shell.logo-home', 'web.shell.home-routing'] },
       brandMark(), h('span', { class: 'brand-text' }, h('span', { class: 'brand-name' }, 'Sentry Mate'), h('span', { class: 'brand-sub' }, 'Car logger'))),
     h('button', { class: 'finder-btn', type: 'button', onclick: () => openFinder(), title: 'Find a page (/)' }, icon('search'), h('span', null, 'Find a page'), h('span', { class: 'kbd' }, '/')),
     h('div', { class: 'nav-section' }, h('span', { class: 'nav-label' }, 'Car'), carBtn),
-    h('nav', { class: 'nav', 'aria-label': 'Pages' }, groups),
+    nav,
     h('div', { class: 'sidebar-foot' }, acct));
   // the account menu lives outside the sidebar, which a phone hides
   document.body.append(accountMenu());
-  Object.assign(els, { navLinks, carBtn, acct });
+  Object.assign(els, { nav, navLinks, carBtn, acct });
 }
 
 function showCarInSidebar(car) {
@@ -145,10 +147,12 @@ function buildTopbar() {
 
 /* ------------------------------------------------------------------ the phone dock */
 
-// the pages in the tab bar; the last tab opens the menu with every page
+// the pages in the tab bar; the last tab opens the menu with every page. A page the account may not use on the car
+// (Controls, where there is no Sentry USB or no role) has no tab: the others take its room
 const TABS = [
   { page: 'fleet', label: 'All cars', icon: 'fleet' },
   { page: 'car', label: 'Overview', icon: 'gauge' },
+  { page: 'controls', label: 'Controls', icon: 'steer' },
   { page: 'drives', label: 'Drives', icon: 'route' },
   { page: 'charges', label: 'Charges', icon: 'bolt' },
 ];
@@ -158,7 +162,7 @@ function buildDock() {
   if (!dock) return;
   const tabs = new Map();
   const list = TABS.map((t) => {
-    const a = h('a', { class: 'tab', href: '/', dataset: { page: t.page } }, icon(t.icon), h('span', { class: 'tab-label' }, t.label));
+    const a = h('a', { class: 'tab', href: '/', dataset: { page: t.page }, hidden: !!pageInfo(t.page)?.needs }, icon(t.icon), h('span', { class: 'tab-label' }, t.label));
     tabs.set(t.page, a);
     return a;
   });
@@ -190,6 +194,23 @@ function showTabs(activePage) {
     if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   }
   els.more.classList.toggle('is-current', !any && !!activePage);
+}
+
+/* ------------------------------------------------------------------ where the menu is scrolled to */
+
+/** Whether more of the menu follows below (it fades out there then). */
+function menuMore() {
+  const nav = els.nav;
+  if (nav) nav.classList.toggle('has-more', nav.scrollHeight - nav.clientHeight - nav.scrollTop > 4);
+}
+/** The open page's entry is in sight: the menu alone is scrolled, never the page, and not while it is being used. */
+function menuToPage() {
+  const nav = els.nav, a = nav?.querySelector('[aria-current="page"]');
+  if (a && !a.hidden && nav.clientHeight && !nav.matches(':hover') && !nav.contains(document.activeElement)) {
+    const n = nav.getBoundingClientRect(), r = a.getBoundingClientRect(), room = r.height * 1.5;
+    if (r.height && (r.top < n.top || r.bottom + room > n.bottom)) nav.scrollTop += r.top - n.top - (n.height - r.height) / 2;
+  }
+  menuMore();
 }
 
 let freshTitle = null;   // the dot's own explanation, the state's words put before it
@@ -418,10 +439,13 @@ export function initFrame() {
 
 /** The menu entries that depend on the account: the admins' own, and what it may do with the selected car. */
 function showAllowed() {
-  for (const [id, a] of els.navLinks || []) {
-    const p = pageInfo(id);
-    if (p?.needs || p?.admin) a.hidden = (p.admin && !isAdmin()) || !inMenu(p, shown.car?.id ?? null);
+  for (const links of [els.navLinks, els.tabs]) {
+    for (const [id, a] of links || []) {
+      const p = pageInfo(id);
+      if (p?.needs || p?.admin) a.hidden = (p.admin && !isAdmin()) || !inMenu(p, shown.car?.id ?? null);
+    }
   }
+  menuToPage();
 }
 
 /** The router tells the frame what page is shown: { s (state), info, car, period, tz }. */

@@ -46,7 +46,9 @@ import { movePanel, showRecoveryKey, newRecoveryKey, markKeySaved, askPassword }
 import { fullRebuild } from './full-rebuild.js';
 import { follow, jobOf } from '../shared/live.js';
 import { morphChildren } from '../core/morph.js';
-import { CC_SETTINGS, CC_OWN, CC_RISK, CC_PI, ccInUse } from '../shared/carcontrol.js';
+import { CC_SETTINGS, CC_OWN, CC_RISK, CC_PI, ccAccountPath, ccInUse } from '../shared/carcontrol.js';
+import { pageInfo } from '../core/pages.js';
+import { inMenu } from '../core/control-access.js';
 import { accessDialog, askControl, riskBox, ccWords } from './car-control-access.js';
 
 export const id = 'settings-server';
@@ -55,8 +57,8 @@ export const css = true;
 const enc = encodeURIComponent;
 const ROLE = { admin: 'Admin', watch: 'Watch-only' };
 const ROLE_TEXT = {
-  admin: 'Sees every car and every setting, and can change everything: accounts, cars, places, integrations, imports.',
-  watch: 'Sees only the cars on its list and can change only its own preferences and sessions.',
+  admin: 'Sees every car and every setting, and can change everything: accounts, cars, places, integrations, imports. Can send every command that is on for its cars, unlock included.',
+  watch: 'Sees only the cars on its list and can change only its own preferences and sessions. Can send car commands only where an admin allows it (Car control).',
 };
 const errText = (e) => (e?.fields ? Object.values(e.fields).join(' ') : errorWords(e).text);
 const bytes = (v) => format(v, 'bytes');
@@ -500,8 +502,29 @@ export async function mount(ctx) {
     code.el.hidden = !(me.two_step || me.two_step_required);
     const cars = carPicker(a ? a.cars : []);
     const carsField = { name: 'cars', path: 'cars', input: { checkValidity: () => true, getAttribute: () => null, focus() {} }, setError: cars.setError, value: cars.value, el: cars.el };
+    // what the change does to what the account may send: said before it is saved
+    const effect = h('div', { class: 'ss-effect', role: 'status', hidden: true });
+    const effectField = { name: 'effect', input: carsField.input, setError() {}, value: () => undefined, el: effect };
+    let grants = null;
+    const sayEffect = () => {
+      if (!grants) return;
+      const now = cars.value(), sees = (c) => now === 'all' || now.includes(c);
+      const names = (list) => list.map((c) => carName.get(c.car) || c.car).join(', ');
+      const given = grants.filter((c) => c.grant || c.admin_cc), lost = given.filter((c) => !sees(c.car)), kept = given.filter((c) => sees(c.car) && c.grant);
+      const toAdmin = a.role !== 'admin' && role.input.value === 'admin', toWatch = a.role === 'admin' && role.input.value === 'watch';
+      const on = grants.filter((c) => c.on && sees(c.car));
+      replace(effect,
+        lost.length ? h('p', { class: 'note warn' }, `Car control of ${names(lost)} is taken away for good: what you gave ${a.name} there is removed, and does not come back with the car.`) : null,
+        toAdmin ? h('p', { class: 'note warn' }, `As an admin, ${a.name} can send every command that is on for their cars, unlock included${on.length ? `: now ${names(on)}` : ''}.`) : null,
+        toWatch ? h('p', { class: 'note' }, kept.length ? `Watch-only again, ${a.name} may do what was given before on ${names(kept)}. Look at it with Car control, in the list.` : `Watch-only, ${a.name} can send no command until you allow it with Car control, in the list.`) : null);
+      effect.hidden = !effect.firstChild;
+    };
+    if (a && S.controlUsed) {
+      ctx.api.get(ccAccountPath(a.id), null, { maxAgeMs: 0 }).then((r) => { grants = r.cars || []; sayEffect(); }, () => {});
+      for (const t of ['change', 'click']) { role.el.addEventListener(t, () => setTimeout(sayEffect)); cars.el.addEventListener(t, () => setTimeout(sayEffect)); }
+    }
     const f = form({
-      fields: [name, password, role, carsField, own, code], submit: isNew ? 'Add account' : 'Save changes',
+      fields: [name, password, role, carsField, effectField, own, code], submit: isNew ? 'Add account' : 'Save changes',
       secondary: h('button', { class: 'btn btn--ghost', type: 'button', onclick: (e) => e.target.closest('dialog')?.close() }, 'Cancel'),
       async onSubmit(v) {
         const body = { name: v.name.trim(), role: v.role, cars: v.cars };
@@ -688,7 +711,13 @@ export async function mount(ctx) {
   /* ---------------------------------------------------------------- car commands (one's own steps before a risky one) */
   // only for who can send a car commands: a driver, and an admin once car control is set up (a viewer sends none)
   const carCmdBox = h('div', { class: 'ss-carcmd-body' });
-  const controls = () => (S.carCommands?.cars || []).filter((c) => c.role === 'driver' || (c.role === 'admin' && S.controlUsed));
+  // the cars where this account may send a risky command (risky: false where it may not). With none, the steps are shown
+  // only while one is set, so that it can be taken off
+  const controls = () => {
+    const all = (S.carCommands?.cars || []).filter((c) => c.role === 'driver' || (c.role === 'admin' && S.controlUsed));
+    const risky = all.filter((c) => c.risky !== false), own = S.carCommands?.steps || {};
+    return risky.length || !(own.password || own.code) ? risky : all;
+  };
   function paintCarCommands() {
     const mine = controls();
     if (!mine.length) return;
@@ -810,6 +839,7 @@ export async function mount(ctx) {
     carName: (cid) => carName.get(cid),
     accountName,
     trip: (tid) => S.trips.find((x) => x.id === tid),
+    hasPage: (page, car) => inMenu(pageInfo(page), car),
   };
   function itemEl(e) {
     const it = auditItem(e, itemCtx);

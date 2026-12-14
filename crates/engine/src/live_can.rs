@@ -53,6 +53,9 @@ pub struct LiveCanNamed {
     pub signals: Vec<NamedNow>,
 }
 
+/// The watched signals that show something only while it happens ([`Engine::live_can_moment`]).
+pub const MOMENTARY: [&str; 2] = ["VCFRONT_hornOn", "VCFRONT_hazardLightRequest"];
+
 /// A car's live values are let go this long after its last frame (ms).
 pub const IDLE_MS: u64 = 10 * 60_000;
 /// Cars idle for [`IDLE_MS`] are let go at most this often (ms), not at each batch of frames.
@@ -129,6 +132,8 @@ struct CarLive {
     named: HashMap<&'static str, NamedNow>,
     /// The watched signals ([`Engine::watch_live_can`]): value, frame time and arrival (ms).
     watched: HashMap<&'static str, (f64, u64, u64)>,
+    /// Of those in [`MOMENTARY`], the same of each value they had.
+    moments: HashMap<(&'static str, i64), (u64, u64)>,
     began_ms: u64,
     profile: dbc::Profile,
 }
@@ -148,6 +153,7 @@ impl CarLive {
         CarLive {
             named: HashMap::new(),
             watched: HashMap::new(),
+            moments: HashMap::new(),
             began_ms: now,
             profile,
             builder: timeline::SampleBuilder::new(profile, timeline::SampleParams::default()),
@@ -255,6 +261,7 @@ impl Engine {
             }
             if watch.is_empty() && !c.watched.is_empty() {
                 c.watched.clear();
+                c.moments.clear();
             }
             for f in frames {
                 if !CAR_BUSES.contains(&f.bus) || !c.ids.contains(&f.id) || f.time_us > limit_us {
@@ -269,6 +276,9 @@ impl Engine {
                         let name = sig.name.as_str();
                         if watch.contains(&name) && c.watched.get(name).is_none_or(|w| w.1 <= ts_ms) {
                             c.watched.insert(name, (value, ts_ms, now));
+                        }
+                        if watch.contains(&name) && MOMENTARY.contains(&name) {
+                            c.moments.insert((name, value as i64), (ts_ms, now));
                         }
                     }
                 }
@@ -432,6 +442,18 @@ impl Engine {
         (now.saturating_sub(c.arrived_ms) <= IDLE_MS).then_some(WatchedNow { value, ts_ms, age_ms, lag_ms })
     }
 
+    /// The newest of the `values` that a watched signal of [`MOMENTARY`] had, though it may be at rest again: the
+    /// horn sounds for less than the time between two looks.
+    pub fn live_can_moment(&self, car: CarId, name: &'static str, values: &[i64]) -> Option<WatchedNow> {
+        let car_live = lock(&self.inner.live_can.state).cars.get(&car)?.clone();
+        let c = lock(&car_live);
+        let now = crate::now_ms();
+        let of = |v: &i64| c.moments.get(&(name, *v)).map(|(ts_ms, arrived)| (*arrived, *ts_ms, *v));
+        let (arrived, ts_ms, v) = values.iter().filter_map(of).max()?;
+        let (age_ms, lag_ms) = (now.saturating_sub(arrived), arrived as i64 - ts_ms as i64);
+        (age_ms <= IDLE_MS).then_some(WatchedNow { value: v as f64, ts_ms, age_ms, lag_ms })
+    }
+
     /// A car's live stream was turned off:
     /// its live view is let go now, not once its newest frame is old, and the view's listeners are told the car, so
     /// the Stream Deck shows the Now again at once. Its frames are not read until a stream opens it again
@@ -518,6 +540,31 @@ pub(crate) mod tests {
         e.watch_live_can([], names);
         assert!(e.live_can_frames(car, &[inlet(t + 2000, 0, 25.0)]));
         assert_eq!(e.live_can_watched(car, name), None);
+    }
+
+    #[test]
+    fn a_horn_that_is_silent_again_was_heard() {
+        let (_dir, e, car) = kit();
+        assert!(e.live_can_open(car).is_some());
+        let horn = MOMENTARY[0];
+        let dbc = dbc::Profile::Tesla3Y.dbc();
+        let (id, start) = dbc
+            .messages
+            .iter()
+            .find_map(|(id, m)| m.signals.iter().find(|s| s.name == horn).map(|s| (*id, s.start as usize)))
+            .unwrap();
+        let sounds = |t: u64, on: bool| {
+            let mut data = [0u8; 8];
+            data[start / 8] = u8::from(on) << (start % 8);
+            frame(t, 0, id, &data)
+        };
+        let t = crate::now_ms() * 1000;
+        e.watch_live_can([car], &MOMENTARY);
+        assert!(e.live_can_frames(car, &[sounds(t, false)]));
+        assert_eq!(e.live_can_moment(car, horn, &[1]), None);
+        assert!(e.live_can_frames(car, &[sounds(t + 100_000, true), sounds(t + 200_000, false)]));
+        assert_eq!(e.live_can_watched(car, horn).unwrap().value, 0.0, "silent again");
+        assert_eq!(e.live_can_moment(car, horn, &[1]).unwrap().ts_ms, t / 1000 + 100);
     }
 
     #[test]

@@ -59,6 +59,7 @@ fn view(app: &AppState, v: &Viewer, car: CarId) -> ApiResult<Value> {
         },
         "pending": pending_rows(&seen, rows, who, now),
         "verbs": verbs(&s, who, &slug, &seen, heard.as_ref(), now),
+        "why_not": if edits { why_not(&s, who, &slug, &seen, heard.as_ref(), now) } else { json!({}) },
         "recent": seen.record.versions.iter().rev().take(RECENT).map(|r| recent(app, r, v, who)).collect::<Vec<_>>(),
         "pi": {
             "online": online(app, &e, (&slug, &seen), heard.as_ref(), now)?,
@@ -103,6 +104,7 @@ fn pending_rows(seen: &Seen, rows: Vec<pending::Row>, who: Who<'_>, now: u64) ->
             "id": r.id, "verb": r.verb, "item": item, "status": r.status, "ver": r.sched.as_ref().map(|s| s.ver),
             "read_back": r.sched.as_ref().map(|s| s.read_back), "outcome": settled.map(|s| s.0), "code": r.code,
             "msg": r.msg, "args": r.args, "at_ms": r.at_ms, "deadline_ms": r.exec_deadline_ms,
+            "waiting": r.waiting, "cancel_why": r.cancel_why,
             "you": r.account == who.id,
         }))
     };
@@ -119,11 +121,28 @@ fn verbs(s: &Control, who: Who<'_>, slug: &str, seen: &Seen, heard: Option<&Hear
     VERBS.iter().filter_map(may).map(|v| json!({ "verb": v.name, "tier": registry::tier(v, &on) })).collect()
 }
 
+/// Why an account that may edit can't send one of the commands: the Sentry USB does not know it (`not_supported`), it
+/// is turned off for the car (`verb_off`), or the reason of its `403`.
+fn why_not(s: &Control, who: Who<'_>, slug: &str, seen: &Seen, heard: Option<&Heard>, now: u64) -> Value {
+    let on: Map<String, Value> = ["enabled", "on"].map(|k| (k.to_string(), json!(true))).into_iter().collect();
+    let verified = seen.paired.as_ref().is_some_and(|p| p.state == PairState::Verified);
+    let of = |v: &&str| {
+        if heard.is_some_and(|h| !h.verbs.iter().any(|k| k == *v)) {
+            return Some((v.to_string(), json!("not_supported")));
+        }
+        let why = perm::may(s, who, slug, verified, v, &on, now).err()?;
+        let off = s.cars.get(slug).is_some_and(|c| c.verbs_off.contains(*v));
+        Some((v.to_string(), json!(if off { "verb_off" } else { why.reason() })))
+    };
+    Value::Object(VERBS.iter().filter_map(of).collect())
+}
+
 /// A version as the page lists it: who made it only to an admin who may know of the account, and to the one it was.
 fn recent(app: &AppState, v: &Version, viewer: &Viewer, who: Who<'_>) -> Value {
     let mut out = json!({
         "ver": v.ver, "origin": v.origin, "at_ms": v.at_ms, "first": v.first, "added": v.added,
-        "changed": v.changed, "removed": v.removed, "names": v.names, "you": v.by.as_deref() == Some(who.id),
+        "changed": v.changed, "removed": v.removed, "names": v.names, "details": v.details,
+        "you": v.by.as_deref() == Some(who.id),
     });
     if who.admin {
         let by = |id: &String| match ids::parse_account(id).and_then(|id| Person::of(app, id)) {

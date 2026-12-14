@@ -1,8 +1,12 @@
 //! The command service's counters (docs/car-control.md, G.3, G.4, D.5): how many commands may go, the block after wrong
 //! passwords and codes, and the requests seen. Memory only: none of it is kept over a restart.
+//!
+//! What only makes the car safer ([`first`]: lock and the stops) is never held back for what else was sent. All that
+//! goes to a car together stays below what its Sentry USB takes in a minute, with room left for one of those.
 
 use carlink::registry::{Group, Verb};
-use std::collections::HashMap;
+use serde_json::{Map, Value};
+use std::collections::{HashMap, VecDeque};
 
 const MIN: u64 = 60_000;
 const HOUR: u64 = 60 * MIN;
@@ -14,10 +18,26 @@ pub const LOCK_MS: u64 = HOUR;
 /// A request's `Idempotency-Key` is known this long.
 pub const KEY_MS: u64 = 10 * MIN;
 
+/// What goes to one car in [`SENT_MS`], Sentry Mate's own commands with it: its Sentry USB takes 10 a minute in all
+/// (I.4). People's other commands end at 8, so a lock always fits.
+pub const SENT: usize = 8;
+const SENT_MS: u64 = MIN + 2000;
+
+/// Whether a command goes before all that wait, and is not counted with the others: a lock, and what stops something.
+pub fn first(verb: &str, args: &Map<String, Value>) -> bool {
+    match verb {
+        "lock" | "trunk-stop" | "warmup-test-stop" => true,
+        "tonneau" => args.get("action").and_then(Value::as_str) == Some("stop"),
+        _ => false,
+    }
+}
+
 /// Whose commands count together.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Key {
     Car(String),
+    /// What goes first ([`first`]): only so that nobody fills the history with it.
+    First(String),
     Wake(String),
     /// `honk` and `flash`.
     Alert(String),
@@ -35,7 +55,8 @@ impl Key {
     /// So many in so long.
     fn limit(&self) -> (u32, u64) {
         match self {
-            Key::Car(_) => (6, MIN),
+            Key::Car(_) => (SENT as u32, MIN),
+            Key::First(_) => (20, MIN),
             Key::Wake(_) => (1, MIN),
             Key::Alert(_) => (2, MIN),
             Key::CarT2(_) => (3, 10 * MIN),
@@ -49,8 +70,11 @@ impl Key {
 }
 
 /// What a command counts against. `actor`: as its envelope names who asked.
-pub fn keys(car: &str, actor: &str, scheduled: bool, verb: &Verb, tier: u8) -> Vec<Key> {
+pub fn keys(car: &str, actor: &str, scheduled: bool, verb: &Verb, args: &Map<String, Value>, tier: u8) -> Vec<Key> {
     let car = || car.to_string();
+    if first(verb.name, args) {
+        return vec![Key::First(car())];
+    }
     let mut out = vec![Key::Car(car()), Key::Actor(actor.to_string())];
     match verb.name {
         "wake" => out.push(Key::Wake(car())),
@@ -70,11 +94,41 @@ pub fn keys(car: &str, actor: &str, scheduled: bool, verb: &Verb, tier: u8) -> V
     out
 }
 
-/// Token buckets: each starts full, and fills up again evenly.
+/// Token buckets: each starts full, and fills up again evenly. Beside them, what went to each car in the last minute.
 #[derive(Default)]
-pub struct Buckets(HashMap<Key, (f64, u64)>);
+pub struct Buckets(HashMap<Key, (f64, u64)>, HashMap<String, VecDeque<u64>>);
 
 impl Buckets {
+    /// Something went to a car.
+    pub fn went(&mut self, car: &str, now: u64) {
+        let all = self.1.entry(car.to_string()).or_default();
+        all.retain(|t| now.saturating_sub(*t) < SENT_MS);
+        all.push_back(now);
+    }
+
+    /// How many more may go to a car before the last of its Sentry USB's own minute are left to [`first`], and when
+    /// the next may (now, while some may).
+    pub fn room(&self, car: &str, now: u64) -> (usize, u64) {
+        let lately: Vec<u64> =
+            self.1.get(car).into_iter().flatten().copied().filter(|t| now.saturating_sub(*t) < SENT_MS).collect();
+        match lately.len().checked_sub(SENT) {
+            Some(over) => (0, lately[over] + SENT_MS),
+            None => (SENT - lately.len(), now),
+        }
+    }
+
+    /// How many more may go that count against all of `keys`, and when the next may (`None`: now).
+    pub fn left(&self, keys: &[Key], now: u64) -> (u64, Option<u64>) {
+        let left = keys.iter().map(|k| (self.tokens(k, now) + 1e-6) as u64).min().unwrap_or(u64::MAX);
+        (left, self.check(keys, now).err().map(|s| now + s * 1000))
+    }
+
+    /// The server's clock was set back by `by`: what was counted stays as long ago as it was.
+    pub fn set_back(&mut self, by: u64) {
+        self.0.values_mut().for_each(|(_, at)| *at = at.saturating_sub(by));
+        self.1.values_mut().flatten().for_each(|at| *at = at.saturating_sub(by));
+    }
+
     /// The tokens of a key now.
     fn tokens(&self, key: &Key, now: u64) -> f64 {
         let (most, window) = key.limit();
@@ -94,6 +148,14 @@ impl Buckets {
             (missing > 1e-6).then(|| (missing * window as f64 / f64::from(most) / 1000.0).ceil().max(1.0) as u64)
         };
         keys.iter().filter_map(wait).max().map_or(Ok(()), Err)
+    }
+
+    /// One that was taken did not go after all.
+    pub fn give_back(&mut self, keys: &[Key], now: u64) {
+        for k in keys {
+            let left = (self.tokens(k, now) + 1.0).min(f64::from(k.limit().0));
+            self.0.insert(k.clone(), (left, now));
+        }
     }
 
     /// One went.
@@ -182,7 +244,7 @@ mod tests {
         let mut b = Buckets::default();
         for n in 0..100 {
             // (its own actor and car beside the key looked at)
-            let k = keys("c1", "u-1", scheduled, row(verb).unwrap(), tier);
+            let k = keys("c1", "u-1", scheduled, row(verb).unwrap(), &Map::new(), tier);
             if let Err(wait) = b.check(&k, NOW) {
                 return (n, wait);
             }
@@ -193,7 +255,8 @@ mod tests {
 
     #[test]
     fn each_limit_is_the_contracts() {
-        assert_eq!(at_once("climate-on", 0, false), (6, 10));
+        assert_eq!(at_once("climate-on", 0, false), (8, 8));
+        assert_eq!(at_once("lock", 0, false).0, 20, "a lock is not counted with the others");
         assert_eq!(at_once("wake", 0, false), (1, 60));
         assert_eq!(at_once("honk", 1, false), (2, 30));
         assert_eq!(at_once("unlock", 2, false), (3, 200));
@@ -208,9 +271,57 @@ mod tests {
         assert_eq!(only(Key::ActorT2(c())), 5);
         assert_eq!(only(Key::Scheduled(c())), 12);
         assert_eq!(only(Key::SchedEdit(c())), 20);
-        assert!(keys("c1", "sched-1", true, row("lock").unwrap(), 0).contains(&Key::Scheduled(c())));
-        assert!(keys("c1", "u-1", false, row("warmup-set").unwrap(), 0).contains(&Key::SchedEdit(c())));
-        assert!(!keys("c1", "u-1", false, row("warmup-test-stop").unwrap(), 0).contains(&Key::SchedEdit(c())));
+        let none = Map::new();
+        let keys = |who, scheduled, verb| keys("c1", who, scheduled, row(verb).unwrap(), &none, 0);
+        assert!(keys("sched-1", true, "climate-on").contains(&Key::Scheduled(c())));
+        assert!(keys("u-1", false, "warmup-set").contains(&Key::SchedEdit(c())));
+        assert_eq!(keys("u-1", false, "warmup-test-stop"), [Key::First(c())]);
+        let stop = Map::from_iter([("action".to_string(), "stop".into())]);
+        assert!(first("tonneau", &stop) && !first("tonneau", &none) && first("trunk-stop", &none));
+        assert!(!first("unlock", &none));
+    }
+
+    #[test]
+    fn what_goes_to_a_car_stays_below_what_its_pi_takes() {
+        let mut b = Buckets::default();
+        for i in 0..SENT as u64 {
+            assert_eq!(b.room("c1", NOW + i * 1000), (SENT - i as usize, NOW + i * 1000));
+            b.went("c1", NOW + i * 1000);
+        }
+        // (the bucket refills evenly: alone it would let twelve through in this minute)
+        assert_eq!(b.room("c1", NOW + 59_000), (0, NOW + SENT_MS));
+        assert_eq!(b.room("c1", NOW + SENT_MS), (1, NOW + SENT_MS));
+        assert_eq!(b.room("c2", NOW).0, SENT);
+        // a lock that went too only moves it on
+        b.went("c1", NOW + 8000);
+        assert_eq!(b.room("c1", NOW + 8000), (0, NOW + 1000 + SENT_MS));
+    }
+
+    #[test]
+    fn a_clock_set_back_holds_nothing_back_for_longer() {
+        let mut b = Buckets::default();
+        let k = [Key::Wake("c1".into())];
+        b.take(&k, NOW);
+        (0..SENT).for_each(|_| b.went("c1", NOW));
+        let back = NOW - 3 * HOUR;
+        b.set_back(3 * HOUR);
+        assert_eq!(b.left(&k, back), (0, Some(back + MIN)));
+        assert_eq!(b.left(&k, back + MIN), (1, None));
+        assert_eq!(b.room("c1", back + SENT_MS).0, SENT);
+    }
+
+    #[test]
+    fn one_that_did_not_go_is_not_counted() {
+        let mut b = Buckets::default();
+        let k = [Key::CarT2("c1".into()), Key::ActorT2("u-1".into())];
+        (0..3).for_each(|_| b.take(&k, NOW));
+        assert_eq!(b.left(&k, NOW), (0, Some(NOW + 200_000)));
+        b.give_back(&k, NOW);
+        assert_eq!(b.left(&k, NOW), (1, None));
+        b.give_back(&k, NOW);
+        b.give_back(&k, NOW);
+        b.give_back(&k, NOW);
+        assert_eq!(b.left(&k, NOW), (3, None), "never more than there are");
     }
 
     #[test]
