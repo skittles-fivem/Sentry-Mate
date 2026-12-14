@@ -3504,12 +3504,13 @@ impl Engine {
             r.seed =
                 Seed { api_last: seed_last.clone(), api_dirty: Some(seed_dirty.clone()), on_disk: !unsynced, unsynced };
             (r.switch_step, r.switch_records_done) = (None, false);
-            // (a car started again from its copy: its logs are counted from the cars before it)
+            // (a car started again from its copy: its logs and its days are counted from the cars before it)
             r.logs_done = r.car_base_logs;
             r.logs_total = r.car_base_logs;
             r.bytes_done = r.car_base_bytes;
             r.bytes_total = r.car_base_bytes;
             r.logs_failed = r.car_base_failed;
+            r.days_done = r.car_base_days;
         })?;
         Ok(Some(shadow))
     }

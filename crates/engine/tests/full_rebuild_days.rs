@@ -330,6 +330,42 @@ fn a_restart_counts_the_days_decoded_before_it_at_once() {
     });
 }
 
+/// A server killed while it decodes, its copy's last writes not on the disk: the car is made again from a new copy,
+/// and its days count from none again with its logs, before its decoding starts too.
+#[test]
+fn a_car_copied_again_after_a_kill_counts_its_days_from_none() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = kit();
+        send_days(&k, KEY, VIN, DAYS, LON).await;
+        k.engine.idle().await;
+        let car = car_of(&k, KEY);
+        let late = || Options { workers: 2, full_sync: engine::FullSync::Late, ..Options::default() };
+        let e = Engine::new(k.db.clone(), k.store.clone(), late());
+        e.start().unwrap();
+        // killed with the third day's first log decoded, slowly enough that the record noted days counted (every 2 s)
+        e.full_rebuild_log_pause_for_tests(900);
+        e.full_rebuild_crash_after_logs(Some(2 * PER_DAY + 1));
+        e.full_rebuild(Some(car), engine::full::Reason::Owner, None).unwrap();
+        e.idle().await;
+        let cut = e.full_rebuild_status().unwrap().unwrap();
+        assert!(cut.running() && cut.phase == Phase::Decoding && cut.days_done >= 1, "{cut:#?}");
+
+        // (looked at once its new copy is there and before its first log)
+        let again = Engine::new(k.db.clone(), k.store.clone(), late());
+        again.full_rebuild_hold_at(Some(Phase::Decoding));
+        again.start().unwrap();
+        let (seen, at) = watch(&again, |l| l.phase == Phase::Decoding && l.logs_done == 0).await;
+        let at = at.unwrap_or_else(|| panic!("it was copied again: {seen:?}"));
+        assert_eq!((at.days_done, at.logs_done), (0, 0), "{at:?}");
+        again.full_rebuild_hold_at(None);
+        let r = full_done(&again).await;
+        assert_eq!(r.status, FullStatus::Done, "{r:#?}");
+        assert_eq!((r.days_done, r.days_total), (DAYS, DAYS), "{r:#?}");
+        assert_eq!((r.logs_done, r.logs_total), (DAYS * PER_DAY, DAYS * PER_DAY), "{r:#?}");
+    });
+}
+
 /// "Pause" while it decodes keeps the days counted so far; "Start now" carries on and counts every day.
 #[test]
 fn a_pause_keeps_the_days_counted_and_start_now_counts_the_rest() {
