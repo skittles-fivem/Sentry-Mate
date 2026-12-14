@@ -1387,7 +1387,7 @@ D.7 `warmup`, present while the Pi shares schedules:
 
 | Field | Meaning |
 |---|---|
-| `state` | one of `off` (warm-up off and no test running), `not_configured` (on, but the Pi's Sentry Mate broker connection is not usable), `no_data` (no pack temperature yet), `unplugged`, `not_in_park` (a heating start failed the Park gate, `not_in_park` or `gear_unknown`, E.2), `outside_window`, `waiting` (on, in the window, not heating now; also while "Stop heating" holds the automation back **and** no warm-up heating is on record, S.3), `heating`, `cooldown`, `done` (`once` mode reached its target), `error`. It describes the warm-up only, never a battery-heat run (S.3). |
+| `state` | one of `off` (warm-up off and no test running), `not_configured` (on, but the Pi's Sentry Mate broker connection is not usable), `no_data` (no pack temperature yet), `unplugged`, `not_in_park` (a heating start failed the Park gate, `not_in_park` or `gear_unknown`, E.2), `outside_window`, `waiting` (on, in the window, not heating now; also while "Stop heating" holds the automation back **and** no warm-up heating is on record, S.3), `heating`, `cooldown`, `done` (`once` mode reached its target), `error`. `error` after a given-up stop (E.2) goes before `off`, `not_configured` and `not_in_park` for 15 min after the Pi gave up, so that "check the car" is seen with the warm-up off too. It describes the warm-up only, never a battery-heat run (S.3). |
 | `msg` | optional, allowed only when `state` is `error`: at most 200 scalar values, sanitised like D.6 `msg`, shown as text only. Built from fixed texts plus the car's own refusal words; never the broker URL, host, user or any credential. |
 | `test` | `true` while a test run is going (started on the Pi page's "Test now" or by `warmup-test-start`, S.3; also heating that a test start took over under a hold) |
 | `how` | the method in use while heating (`manual`, `climate`, `max`): **required** while `state` is `heating`, and **refused** (the whole status is dropped) in any other state, as is any other value |
@@ -1402,7 +1402,7 @@ D.7 `warmup`, present while the Pi shares schedules:
 - Temperatures are °C on the wire (deci-°C integers); the UI converts to the user's unit (B.1a).
 - A change of `state`, `test`, `in_window`, `plugged_in` or `held` counts as a status change (D.7 rate, at most 1 per 2 s); temperatures alone ride the 30 s status.
 - SM shows it with source and age ("Pi, Bluetooth, 40 s"), from the latest verified status by SM's receive time; when the status is not fresh, the card is greyed with "last heard N ago".
-- **UI groups:** Off = `off`, `not_configured`; Waiting (with the reason as a sub-line) = `no_data`, `unplugged`, `not_in_park`, `outside_window`, `waiting`, `cooldown`, `done`; Heating = `heating`; Error = `error` (with `msg`).
+- **UI groups:** Error goes by `state` alone, whatever the warm-up's switch says. Off = `off`, `not_configured`; Waiting (with the reason as a sub-line) = `no_data`, `unplugged`, `not_in_park`, `outside_window`, `waiting`, `cooldown`, `done`; Heating = `heating`; Error = `error` (with `msg`).
 - No battery-heat run state is reported (S.3).
 
 ### S.6 Schedules tab (`schedules.js`)
@@ -1965,7 +1965,7 @@ Prose only: how the server behaves now. The contract string, the vectors and eve
 
 The messages and the contract string are as in v1.3 (two new optional status fields, which an older SM ignores). One op of the shared vectors changed. *Each point says what the Pi has to do.*
 
-1. **Heating stop after a failed read (E.2, `park.json` `heat_stop`):** a failed or missing GVD.Drive read no longer releases `climate`/`max`: the answer is `retry` (again in 60 s), and `give_up` once the 2-hour cap is over. The op has a new input `past_cap`. Four cases in `pi-extra/park.json` changed with it. *Pi: copy the vectors again, take the two new answers, and end a given-up heating as an error.*
+1. **Heating stop after a failed read (E.2, `park.json` `heat_stop`):** a failed or missing GVD.Drive read no longer releases `climate`/`max`: the answer is `retry` (again in 60 s), and `give_up` once the 2-hour cap is over. The op has a new input `past_cap`. Four cases in `pi-extra/park.json` changed with it. *Pi: copy the vectors again, take the two new answers, and end a given-up heating as an error.* The Pi gives up only after three failed tries in a row, 60 s apart and each on a new connection, so a little later than the cap: one lost read must not leave the heating on. For 15 min after it, the warm-up status is `error` with the text, also while the warm-up is off (S.5, Q125).
 2. **Battery heat (S.3):** a stop that does not go through is tried until 2 h + 30 min after the start, for every schedule, and ends as an error. *Pi: change the bound, which was the schedule's own limit + 30 min.*
 3. **"It may have happened" (I.5, H.2):** the words stay for the whole command once a written try had no usable answer, on `cancelled`, `refused` and `expired` too. SM looks at the words alone, on every final that is not `done`. *Pi: put them in `msg` in all these cases, and nowhere else.*
 4. **Lock again after an unlock that may have happened (I.6, D.8):** not only after `done`; the same for `remote-start`. *Pi: start the watch there too.* SM tells of its `relock` entry alike.
