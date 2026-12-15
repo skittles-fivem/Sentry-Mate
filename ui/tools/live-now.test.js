@@ -221,7 +221,8 @@ test('the values come as they change, up to four a second; the panels drawn betw
   assert.deepEqual(set(['at_ms', 'received_ms']), []);
   assert.deepEqual(set(['live']), ['inputs']);
   assert.deepEqual(set(['location']), ['live', 'marker', 'place']);
-  assert.deepEqual(set(['battery_c']), ['cold', 'live']);
+  // (the gauge too: its cold snowflake)
+  assert.deepEqual(set(['battery_c']), ['cold', 'gauge', 'live']);
   assert.deepEqual(set(['state']), ['banner', 'gauge', 'head', 'live', 'marker', 'place']);
   assert.deepEqual(set([]), []);
   // a page whose Now still says live long after its newest frame (the stopped Now lost) reads /now again

@@ -397,18 +397,25 @@ export async function mount(ctx) {
     if (val(n.flags?.tow_mode) === true) pills.push(h('span', { class: ['pill pill--tow', n.stale && 'is-stale'], title: 'Tow mode is on' }, 'TOW'));
     if (val(n.flags?.reduced_range)) pills.push(h('span', { class: 'pill pill--lg pill--warm', title: 'Part of the charge is locked by the cold battery, so the real range is lower.' }, icon('thermo'), 'Reduced range: cold'));
     const [g, label] = gauge(soc, limit, tone);
+    // the cold battery's snowflake before the range, as the car shows it (the same one as beside the battery's
+    // temperature on the Temperatures card)
+    const cold = coldNow();
+    const snowV = cold.cold && val(n.battery_c) != null ? snowVariant(cid, cold.startMs) : null;
+    const snow = snowV ? h('span', { class: `gauge-snow temp-snow--${snowV}`, role: 'img',
+      title: cold.estimated ? 'Battery cold (estimated from its temperature): some energy and regen are limited until it warms' : 'Battery cold: some energy and regen are limited until it warms',
+      'aria-label': cold.estimated ? 'Battery cold (estimated)' : 'Battery cold' }, icon(`snow-${snowV}`, 'ico--sm')) : null;
     redraw(gaugeSlot,
       h('div', { class: 'panel-head' }, h('h2', { class: 'panel-title' }, icon('battery'), 'Battery'),
         h('span', { class: 'faint' }, n.state === 'driving' ? `Driving since ${formatTime(n.since_ms, tz)}` : `${stateLabel(n.state)} since ${when(n.since_ms, tz)}`)),
       h('div', { class: 'gauge-main' },
         h('div', {
           class: ['gauge-wrap', `gauge--${tone}`], role: 'img', cover: ['overview.stat.battery_level', 'nr.dash.battery-level', 'nr.dash.battery-level.bands', 'summary.stat.soc'],
-          'aria-label': `Battery ${format(soc, 'percent', { digits: 1 })}, ${format(val(rangePair), 'range')} ${ideal ? 'ideal range' : 'range as the car shows'}${limit != null ? `, charge limit ${pct(limit)}` : ''}. Bands: under 20 %, 20 to 80 %, over 80 %.`,
+          'aria-label': `Battery ${format(soc, 'percent', { digits: 1 })}, ${format(val(rangePair), 'range')} ${ideal ? 'ideal range' : 'range as the car shows'}${limit != null ? `, charge limit ${pct(limit)}` : ''}${snow ? ', battery cold' : ''}. Bands: under 20 %, 20 to 80 %, over 80 %.`,
         }, g, label,
         h('div', { class: 'gauge-center' },
           h('div', { class: 'gauge-soc' }, soc != null ? format(soc, 'percent', { unit: false, digits: 1 }) : '—', h('sup', null, '%')),
           socOld ? h('div', { class: 'gauge-caption', title: `Recorded ${ago(socAt)}${n.soc_pct.sources?.[0]?.label ? `; ${n.soc_pct.sources[0].label}` : ''}` }, `as of ${ago(socAt)}`) : null,
-          h('div', { class: 'gauge-range', cover: ['summary.stat.range_preferred', 'overview.stat.range', 'nr.dash.ideal-range'] }, aged(rangePair, format(val(rangePair), 'range'), n.at_ms)),
+          h('div', { class: 'gauge-range', cover: ['summary.stat.range_preferred', 'overview.stat.range', 'nr.dash.ideal-range'] }, snow, aged(rangePair, format(val(rangePair), 'range'), n.at_ms)),
           h('div', { class: 'gauge-caption' }, `${ideal ? 'ideal range' : 'range as the car shows'}${n.stale ? ', last known' : ''}`))),
         h('div', { class: 'gauge-status' }, pills)),
       h('div', { class: 'gauge-stats' },
@@ -575,7 +582,7 @@ export async function mount(ctx) {
     if (!(typeof c === 'number' && c <= COLD.off_c) && rr !== true) {
       const had = coldHist != null;
       coldHist = null; coldFor = null;
-      if (had) paintLive();
+      if (had) { paintGauge(); paintLive(); }
       return;
     }
     const bucket = Math.floor(Date.now() / COLD_BUCKET_MS);
@@ -591,6 +598,7 @@ export async function mount(ctx) {
       // no history: the reading now stands for this bucket, so the spell keeps the start it is given here
       coldHist = { tMs: [bucket * COLD_BUCKET_MS], mins: [typeof c === 'number' ? c : null] };
     } finally { coldLearning = false; coldFor = bucket; }
+    paintGauge();
     paintLive();
   }
 
@@ -674,7 +682,7 @@ export async function mount(ctx) {
           ['Battery', n.battery_c, batteryBands, null]].map(([l, pair, band, cv]) => {
           const battery = l === 'Battery';
           const high = battery && batteryHigh(val(pair), br);
-          // the snowflake while the battery is cold (only beside its temperature: never on the gauge)
+          // the snowflake while the battery is cold (beside its temperature, and on the gauge before the range)
           const snow = battery && cold.cold && val(pair) != null ? h('span', { class: `temp-snow temp-snow--${snowVariant(cid, cold.startMs)}`, role: 'img',
             title: cold.estimated ? 'Battery cold (estimated from its temperature): some energy and regen are limited until it warms' : 'Battery cold: some energy and regen are limited until it warms',
             'aria-label': cold.estimated ? 'Battery cold (estimated)' : 'Battery cold' }, icon(`snow-${snowVariant(cid, cold.startMs)}`, 'ico--sm')) : null;

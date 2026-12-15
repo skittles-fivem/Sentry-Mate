@@ -7,7 +7,7 @@
 //     on every refresh; spells starting in buckets of the other parity get the other variant; about 1 % get C;
 //   - in Chromium on the dev API server: the card with a warmed pack, a heated cold one, a too-hot one and the three
 //     snowflakes; a failing history read is not tried again in the same 15 minutes; a colder live reading shows the
-//     snowflake at once, from the history already read.
+//     snowflake at once, from the history already read; the gauge shows the same snowflake before the range.
 // SHOTS=<folder> also saves screenshots of the card there.
 // Run: node --test ui/tools/battery_temp.test.js. The page part is skipped when Playwright is not installed.
 'use strict';
@@ -193,6 +193,7 @@ test('the Temperatures card: a warmed pack, a too-hot one and the three snowflak
       const at = (lo, hi) => [`${(lo / 65 * 100).toFixed(1)}%`, `${((hi - lo) / 65 * 100).toFixed(1)}%`];
       assert.deepEqual(bands, [['temp-band temp-band--cold', ...at(0, 10)], ['temp-band', ...at(15, 35)], ['temp-band temp-band--super', ...at(40, 60)]]);
       assert.equal(await battery(o.card).locator('.temp-snow').count(), 0, 'warm: no snowflake');
+      assert.equal(await o.page.locator('.gauge-snow').count(), 0, 'warm: none on the gauge');
       assert.equal(o.reads.series, 0, 'warm: no history read');
       if (SHOTS) await o.card.screenshot({ path: path.join(SHOTS, `temps-preconditioning-${size}.png`), animations: 'disabled' });
       assert.deepEqual(o.errors, []);
@@ -226,6 +227,11 @@ test('the Temperatures card: a warmed pack, a too-hot one and the three snowflak
         await snow.waitFor({ timeout: 15000 });
         assert.equal(await snow.getAttribute('class'), `temp-snow temp-snow--${want}`, `the spell from ${start}`);
         assert.match(await snow.getAttribute('title'), /^Battery cold \(estimated from its temperature\)/);
+        // the gauge shows the same one, before the range
+        const gsnow = o.page.locator('.gauge-range .gauge-snow');
+        await gsnow.waitFor({ timeout: 15000 });
+        assert.equal(await gsnow.getAttribute('class'), `gauge-snow temp-snow--${want}`);
+        assert.match(await o.page.locator('.gauge-wrap').getAttribute('aria-label'), /, battery cold\. Bands:/);
         if (SHOTS) await o.card.screenshot({ path: path.join(SHOTS, `temps-cold-${want}-${size}.png`), animations: 'disabled' });
         // the same spell, read again: the same variant
         await o.page.reload();
@@ -254,6 +260,7 @@ test('the Temperatures card: a warmed pack, a too-hot one and the three snowflak
     assert.equal(before, 1);
     open();
     await battery(o.card).locator('.temp-snow').waitFor({ timeout: 5000 });
+    await o.page.locator('.gauge-snow').waitFor({ timeout: 5000 });
     assert.equal(o.reads.series, before, 'no new read in the same bucket');
     await o.context.close();
   } finally {
