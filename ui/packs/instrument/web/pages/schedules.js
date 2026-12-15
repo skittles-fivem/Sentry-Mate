@@ -490,7 +490,7 @@ export async function mount(ctx) {
     const low = tempField({ name: 'low_dc', label: 'Low', value: v.low_dc, unit }), high = tempField({ name: 'high_dc', label: 'High', value: v.high_dc, unit });
     const target = tempField({ name: 'target_dc', label: 'Target', value: v.target_dc, unit, hint: 'Heats once in the hours below, until the coldest part is this warm.' });
     const lowHigh = h('div', { class: 'sc-two' }), fromUntil = h('div', { class: 'sc-two' });
-    const range = h('div', { class: 'form-row' }, lowHigh, h('p', { class: 'form-hint' }, 'Heats when the coldest part falls below Low, and stops at High.'));
+    const range = h('div', { class: 'form-row' }, lowHigh, h('p', { class: 'form-hint' }, 'Heats when the coldest part is at or below Low, and stops when it reaches High.'));
     const mode = choiceField({ name: 'mode', label: 'What to do', value: v.mode, options: [['range', 'Keep in range'], ['once', 'Warm once']], onChange: () => { showMode(); touch(); } });
     const how = field({ name: 'how', label: 'How to heat', type: 'select', value: v.how, options: M.HOW });
     const start = timeField({ name: 'start', label: 'From', value: v.start }), end = timeField({ name: 'end', label: 'Until', value: v.end });
@@ -625,7 +625,7 @@ export async function mount(ctx) {
         h('div', null, h('p', { class: 'sc-state-title' }, h('b', null, st.title), s?.test ? tag('Test', 'warm') : null, offline ? tag('Last known') : null),
           h('p', null, st.text), s?.held && st.group === 'heating' && !s.test ? h('p', null, 'After this it starts by itself again in the next set hours.') : null)),
       s ? h('dl', { class: 'sc-factlist' },
-        fact('Battery, coldest', M.tempText(s.pack_min_dc ?? null, unit)), fact('Battery, warmest', M.tempText(s.pack_max_dc ?? null, unit)),
+        fact('Battery, coldest', M.readingText(s.pack_min_dc ?? null, unit)), fact('Battery, warmest', M.readingText(s.pack_max_dc ?? null, unit)),
         fact('In the set hours', s.in_window == null ? 'Unknown' : s.in_window ? 'Yes' : 'No'), fact('Plugged in', s.plugged_in == null ? 'Unknown' : s.plugged_in ? 'Yes' : 'No')) : null,
       s ? h('p', { class: 'note sc-ages' }, age, age ? ' · ' : null, h('span', { class: 'nowrap' }, 'Sent by the Sentry USB ', agoEl(heard(), ctx.tz))) : null,
       buttons,

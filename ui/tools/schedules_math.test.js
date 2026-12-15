@@ -23,6 +23,9 @@ test('temperatures convert as the contract says', () => {
   for (let f = -20; f <= 100; f++) assert.equal(m.fFromDc(m.dcFromF(f)), f, `${f} °F`);
   for (let dc = -289; dc <= 378; dc++) assert.equal(m.fieldToDc(m.dcToField(dc, 'c'), 'c'), dc, `${dc} dc`);
   assert.deepEqual([m.dcToField(44, 'f'), m.dcToField(44, 'c'), m.tempText(156, 'f')], ['40', '4.4', '60 °F']);
+  // a reading from the car: one decimal in both units (the Stream Deck's 49.1 °F is 9.5 °C)
+  assert.deepEqual([m.readingText(90, 'f'), m.readingText(95, 'f'), m.readingText(90, 'c'), m.readingText(-3, 'c'), m.readingText(-178, 'f'), m.readingText(null, 'f')],
+    ['48.2 °F', '49.1 °F', '9.0 °C', '-0.3 °C', '-0.0 °F'.replace('-0.0', '0.0'), 'Unknown']);
   assert.deepEqual([m.fieldToDc('4,4', 'c'), m.fieldToDc('-2.25', 'c'), m.fieldToDc('', 'c')], [44, -23, null]);
   assert.ok(Number.isNaN(m.fieldToDc('warm', 'f')));
 });

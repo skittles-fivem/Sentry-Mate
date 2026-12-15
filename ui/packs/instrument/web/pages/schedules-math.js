@@ -21,6 +21,8 @@ export function fieldToDc(text, unit) {
   return unit === 'f' ? dcFromF(away(Number(s))) : away(Number(s) * 10);
 }
 export const tempText = (dc, unit) => (dc == null ? 'Unknown' : `${dcToField(dc, unit)} ${unit === 'f' ? '°F' : '°C'}`);
+/** A reading from the car (not a setting): one decimal in both units, as the Stream Deck shows it (9.0 °C is 48.2 °F). */
+export const readingText = (dc, unit) => (dc == null ? 'Unknown' : `${(unit === 'f' ? (dc * 9) / 50 + 32 : dc / 10).toFixed(1).replace(/^-0\.0$/, '0.0')} ${unit === 'f' ? '°F' : '°C'}`);
 
 /* ------------------------------------------------------------------ days and times */
 
