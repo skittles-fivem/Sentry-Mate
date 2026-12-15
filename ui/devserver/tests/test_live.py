@@ -647,6 +647,7 @@ class VehicleScenes(unittest.TestCase):
         self.assertEqual((v("rear_motor_c"), v("rear_magnet_c"), v("rear_inverter_c")), (22.0, 21.0, 20.0))
         self.assertEqual((v("front_motor_c"), v("front_magnet_c"), v("front_inverter_c")), (20.0, 19.0, 18.0))
         self.assertEqual([w["value"] for w in n["tyres_c"]], [12.0, 12.0, 13.0, 13.0])
+        self.assertEqual([w["value"] for w in n["tyres_battery_v"]], [2.98, 2.96, 3.01, 2.93])
         self.assertEqual((v("setpoint_left_c"), v("setpoint_right_c")), (21.0, 21.0))
         self.assertEqual([n[f"charge_pin{i}_c"] for i in (1, 2, 3)], [None] * 3, "the port's door is closed")
 

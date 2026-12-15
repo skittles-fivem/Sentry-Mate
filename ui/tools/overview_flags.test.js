@@ -71,7 +71,8 @@ function cards() {
   const tyres = {};
   for (const t of yp ? yp.querySelectorAll('.tire') : []) {
     tyres[norm(t.querySelector('.tire-pos').textContent)] = {
-      kpa: norm(t.querySelector('.tire-val').textContent), c: t.querySelector('.tire-temp') ? norm(t.querySelector('.tire-temp').textContent) : null,
+      kpa: norm(t.querySelector('.tire-val').textContent), c: t.querySelector('.tire-temp:not(.tire-batt)') ? norm(t.querySelector('.tire-temp:not(.tire-batt)').textContent) : null,
+      v: t.querySelector('.tire-batt') ? norm(t.querySelector('.tire-batt').textContent) : null,
       note: t.querySelector('.tire-note') ? norm(t.querySelector('.tire-note').textContent) : null,
     };
   }
@@ -81,6 +82,7 @@ function cards() {
   for (const dt of cs ? cs.querySelectorAll('dt') : []) vehicle[dt.textContent.trim()] = norm(dt.nextElementSibling?.textContent ?? '');
   return {
     flags, temps, parts, tyres, vehicle, dashes, setpoints: norm(tp?.querySelector('.setpoints')?.textContent ?? ''), found: !!doors, tempsCard: !!tp, tyresCard: !!yp, vehicleView: !!document.querySelector('.veh, .veh-car'),
+    battNote: yp?.querySelector('.tire-batt-note') ? norm(yp.querySelector('.tire-batt-note').textContent) : null,
     lowWheels: yp ? yp.querySelectorAll('.car-top .wheel.is-low').length : 0, wide: document.documentElement.scrollWidth > window.innerWidth,
   };
 }
@@ -129,6 +131,9 @@ test('awake: the Temperatures and Tyres cards are back in place of the Vehicle v
     // the tyres on their wheels, each with its temperature
     assert.deepEqual(Object.keys(y.tyres), WHEELS, JSON.stringify(y.tyres));
     for (const k of WHEELS) assert.match(y.tyres[k].c || '', /^\d+ °C$/, `${k}: ${JSON.stringify(y.tyres[k])}`);
+    // and its sensor's own battery, just read: the line says what it is and no age
+    assert.deepEqual(WHEELS.map((k) => y.tyres[k].v), ['2.98 V', '2.96 V', '3.01 V', '2.93 V'].map((v) => `Sensor battery ${v}`), JSON.stringify(y.tyres));
+    assert.equal(y.battNote, 'Each tyre sensor’s own battery, about 3 V when good.');
     // Car status keeps the speed, the power and the 12 V battery; the drive units are on the Temperatures card
     assert.match(y.vehicle.Speed || '', / · set 105 km\/h · limit 100 km\/h$/, JSON.stringify(y.vehicle));
     assert.ok(!('Drive units' in y.vehicle), JSON.stringify(y.vehicle));
@@ -140,6 +145,9 @@ test('awake: the Temperatures and Tyres cards are back in place of the Vehicle v
     assert.deepEqual(Object.keys(three.tyres), SENSORS, 'named by the car\'s slots while which wheel each sensor is is not known');
     assert.equal(three.lowWheels, 0, 'no wheel of the drawing marked');
     for (const k of SENSORS) assert.match(three.tyres[k].c || '', /^\d+ °C$/, `${k}: ${JSON.stringify(three.tyres[k])}`);
+    // (the batteries are by wheel: none beside a pressure whose wheel is not known)
+    assert.deepEqual(SENSORS.map((k) => three.tyres[k].v), [null, null, null, null]);
+    assert.equal(three.battNote, null);
     // it charges: the pins of the charge port, in pin order
     assert.match(three.parts['Charge port pins'] || '', /^[−-]?\d+ \/ [−-]?\d+ \/ [−-]?\d+ °C$/, JSON.stringify(three.parts));
     assert.equal(three.wide, false, 'nothing wider than the window');
@@ -189,6 +197,9 @@ test('parked with Sentry on, only the vehicle bus awake: the vehicle-bus values 
     // the tyres' temperatures and the set point (the coolant at the battery's inlet is not on the Overview)
     assert.equal(r.tyres['Front left'].c, '12 °C');
     assert.equal(r.tyres['Rear right'].c, '13 °C');
+    // the sensors' batteries stay at the last drive's readings, and one line says when that was
+    assert.deepEqual(WHEELS.map((k) => r.tyres[k].v), ['2.98 V', '2.96 V', '3.01 V', '2.93 V'].map((v) => `Sensor battery ${v}`));
+    assert.match(r.battNote || '', / Read (4 h \d+ min|5 h( \d+ min)?) ago: the sensors send it while driving\.$/, r.battNote);
     assert.ok(!('Battery inlet' in r.temps), JSON.stringify(r.temps));
     assert.match(r.setpoints, /^Climate set to 21\.0 °C (left|right)/, r.setpoints);
     assert.deepEqual(r.dashes, []);

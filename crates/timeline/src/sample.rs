@@ -499,8 +499,9 @@ impl SampleBuilder {
 
         let (lat, lon, gps_accuracy_m) = self.position(end_us);
 
-        let (tpms_bar, tires_mapped, tire_temp_c) = self.tyres(end_us);
-        let extra = self.extra(end_us, &tpms_bar, tires_mapped, tire_temp_c, (charging, battery_power_kw));
+        let tyres = self.tyres(end_us);
+        let tpms_bar = tyres.bar;
+        let extra = self.extra(end_us, &tyres, (charging, battery_power_kw));
 
         let mut out = Sample {
             extra,
@@ -539,14 +540,7 @@ impl SampleBuilder {
     }
 
     /// The less frequent values. Codes are kept in the slots; the few words are made here.
-    fn extra(
-        &self,
-        end_us: u64,
-        tpms_bar: &[Option<f64>; 4],
-        tires_mapped: Option<bool>,
-        tire_temp_c: [Option<f64>; 4],
-        (charging, pack_kw): (Option<bool>, Option<f64>),
-    ) -> SampleExtra {
+    fn extra(&self, end_us: u64, tyres: &Tyres, (charging, pack_kw): (Option<bool>, Option<f64>)) -> SampleExtra {
         let num = |f: Field| self.best(f, end_us).map(|(v, _)| v);
         let flag = |f: Field| num(f).map(|v| v >= 0.5);
         let config = |f: Field| self.best_cand(f, end_us).map(|(v, _, i)| self.table.cands[i].label(v));
@@ -642,7 +636,8 @@ impl SampleBuilder {
             charge_pin3_c: reading("charge_pin3_c"),
             setpoint_left_c: reading("setpoint_left_c"),
             setpoint_right_c: reading("setpoint_right_c"),
-            tire_temp_c,
+            tire_temp_c: tyres.temp_c,
+            tire_battery_v: tyres.battery_v,
             lv_dcdc_a: reading("lv_dcdc_a"),
             lv_dcdc_v: reading("lv_dcdc_v"),
             lv_battery_a: reading("lv_battery_a"),
@@ -674,10 +669,10 @@ impl SampleBuilder {
             charger_line_kw: num(Field::AcPower),
             time_to_full_min: num(Field::TimeToFull),
             tire_low: flag(Field::TpmsWarning)
-                .or_else(|| tire_low(tpms_bar, [rec_front, rec_rear], tires_mapped == Some(true))),
+                .or_else(|| tire_low(&tyres.bar, [rec_front, rec_rear], tyres.mapped == Some(true))),
             tire_recommended_front_bar: rec_front,
             tire_recommended_rear_bar: rec_rear,
-            tires_mapped,
+            tires_mapped: tyres.mapped,
             energy_at_destination_kwh: num(Field::EnergyAtDest),
             navigating: flag(Field::Navigating),
             update_installing: flag(Field::Ota),
@@ -701,34 +696,29 @@ impl SampleBuilder {
         }
     }
 
-    /// The four tyre pressures (bar), whether they are in wheel order (front left, front right, rear left, rear
-    /// right), and the four tyre temperatures (°C) in the same order. 0x219's four slots when it sends any pressure:
-    /// put in wheel order when its four locations (pages 0-3) name each wheel once, else kept in the car's slot order
-    /// and not mapped (an incomplete, unknown or doubled location says nothing sure about any slot); the temperatures
-    /// come with them, slot by slot, and only from 0x219 (0x31F has none). Else 0x31F's pressures, which name the
-    /// wheels. Each group is read whole: a slot of one is never filled from the other, whose order may differ.
-    fn tyres(&self, end_us: u64) -> ([Option<f64>; 4], Option<bool>, [Option<f64>; 4]) {
+    /// The tyres: 0x219's four pressures when it sends any (page 5: always in wheel order), else 0x31F's, which name
+    /// the wheels. Each group is read whole: a wheel of one is never filled from the other. 0x219's pages 0-3 are the
+    /// four tyre sensors': their temperatures and batteries are put on the wheels by the sensors' locations
+    /// ([`wheel_of_sensors`]), and are none while those do not say. 0x31F has neither.
+    fn tyres(&self, end_us: u64) -> Tyres {
         let hold = self.params.hold_ms;
-        let slots = SLOT_PRESSURES.map(|n| self.series(n, end_us, hold));
-        if slots.iter().any(Option::is_some) {
-            // the slots' wheels change only when the tyres are moved: held as the car's configuration is
-            let locs = SLOT_LOCATIONS.map(|n| self.series(n, end_us, self.params.config_hold_ms));
-            let temps = SLOT_TEMPERATURES.map(|n| self.series(n, end_us, hold));
-            return match wheel_of_slots(locs) {
-                Some(wheel) => {
-                    let (mut out, mut out_temp) = ([None; 4], [None; 4]);
-                    for (slot, w) in wheel.into_iter().enumerate() {
-                        out[w] = slots[slot];
-                        out_temp[w] = temps[slot];
-                    }
-                    (out, Some(true), out_temp)
+        let wheels = WHEEL_PRESSURES.map(|n| self.series(n, end_us, hold));
+        if wheels.iter().any(Option::is_some) {
+            let mut out = Tyres { bar: wheels, mapped: Some(true), ..Tyres::default() };
+            // a sensor's wheel changes only when the tyres are moved: held as the car's configuration is
+            let locs = SENSOR_LOCATIONS.map(|n| self.series(n, end_us, self.params.config_hold_ms));
+            if let Some(wheel) = wheel_of_sensors(locs) {
+                let temps = SENSOR_TEMPERATURES.map(|n| self.series(n, end_us, hold));
+                let volts = SENSOR_VOLTAGES.map(|n| self.series(n, end_us, hold));
+                for (sensor, w) in wheel.into_iter().enumerate() {
+                    out.temp_c[w] = temps[sensor];
+                    out.battery_v[w] = volts[sensor];
                 }
-                None => (slots, Some(false), temps),
-            };
+            }
+            return out;
         }
         let named = NAMED_PRESSURES.map(|n| self.series(n, end_us, hold));
-        let any = named.iter().any(Option::is_some);
-        (named, any.then_some(true), [None; 4])
+        Tyres { bar: named, mapped: named.iter().any(Option::is_some).then_some(true), ..Tyres::default() }
     }
 
     /// A slot's value by series name, if it was sent within `hold_ms` before `end_us`.
@@ -799,24 +789,45 @@ impl SampleBuilder {
     }
 }
 
-/// 0x219's pressure slots and the wheel of each (override.dbc; the locations are the base layout's).
-const SLOT_PRESSURES: [&str; 4] =
+/// What a sample says of the tyres, by wheel: front left, front right, rear left, rear right.
+#[derive(Debug, Default, Clone, Copy)]
+struct Tyres {
+    bar: [Option<f64>; 4],
+    /// The pressures are the wheels' (every CAN layout read says so); `None` with no pressure.
+    mapped: Option<bool>,
+    temp_c: [Option<f64>; 4],
+    /// The tyre sensors' own batteries, V.
+    battery_v: [Option<f64>; 4],
+}
+
+/// 0x219's pressures (page 5), by wheel: front left, front right, rear left, rear right.
+const WHEEL_PRESSURES: [&str; 4] =
     ["VCSEC_TPMSPressure0", "VCSEC_TPMSPressure1", "VCSEC_TPMSPressure2", "VCSEC_TPMSPressure3"];
-const SLOT_LOCATIONS: [&str; 4] =
+/// 0x219's four tyre sensors (pages 0-3): the wheel each is on, its temperature and its battery.
+const SENSOR_LOCATIONS: [&str; 4] =
     ["VCSEC_TPMSLocation0", "VCSEC_TPMSLocation1", "VCSEC_TPMSLocation2", "VCSEC_TPMSLocation3"];
-/// 0x219's temperature slots, the pressures' slots one for one. Their byte is the base layout's, kept through
-/// override.dbc's paged 0x219; its place on the current firmware is not yet confirmed.
-const SLOT_TEMPERATURES: [&str; 4] =
+const SENSOR_TEMPERATURES: [&str; 4] =
     ["VCSEC_TPMSTemperature0", "VCSEC_TPMSTemperature1", "VCSEC_TPMSTemperature2", "VCSEC_TPMSTemperature3"];
+const SENSOR_VOLTAGES: [&str; 4] =
+    ["VCSEC_TPMSBatVoltage0", "VCSEC_TPMSBatVoltage1", "VCSEC_TPMSBatVoltage2", "VCSEC_TPMSBatVoltage3"];
 /// 0x31F's pressures (chassis bus; the legacy set's too), by wheel: front left, front right, rear left, rear right.
 const NAMED_PRESSURES: [&str; 4] = ["TPMSFLpressure31F", "TPMSFRpressure31F", "TPMSRLpressure31F", "TPMSRRpressure31F"];
 
-/// The wheel (0 front left, 1 front right, 2 rear left, 3 rear right) of each of 0x219's four slots, when the four
-/// locations are all known and name each wheel once; else `None`.
-pub(crate) fn wheel_of_slots(locs: [Option<f64>; 4]) -> Option<[usize; 4]> {
+/// [`SENSOR_LOCATIONS`]' word for a sensor whose wheel the car does not know (after the tyres were changed or moved,
+/// until it has learned them).
+const LOCATION_UNKNOWN: f64 = 4.0;
+
+/// The wheel (0 front left, 1 front right, 2 rear left, 3 rear right) of each of 0x219's four tyre sensors: what
+/// their locations say when they name each wheel once; the sensors' own order when the car says it knows none of the
+/// four (it shows sensor 0's pressure as the front left's then, and so on); else `None`: a location not sent yet,
+/// doubled, or unknown beside known ones says nothing sure of any.
+fn wheel_of_sensors(locs: [Option<f64>; 4]) -> Option<[usize; 4]> {
+    if locs == [Some(LOCATION_UNKNOWN); 4] {
+        return Some([0, 1, 2, 3]);
+    }
     let mut wheel = [0usize; 4];
     let mut seen = [false; 4];
-    for (slot, loc) in locs.into_iter().enumerate() {
+    for (sensor, loc) in locs.into_iter().enumerate() {
         let l = loc?;
         if !(0.0..=3.0).contains(&l) || l.fract() != 0.0 {
             return None;
@@ -826,7 +837,7 @@ pub(crate) fn wheel_of_slots(locs: [Option<f64>; 4]) -> Option<[usize; 4]> {
             return None;
         }
         seen[w] = true;
-        wheel[slot] = w;
+        wheel[sensor] = w;
     }
     Some(wheel)
 }
@@ -993,6 +1004,10 @@ const LIVE_FIELDS: &[Field] = &[
     Field::TireTemp1,
     Field::TireTemp2,
     Field::TireTemp3,
+    Field::TireVolt0,
+    Field::TireVolt1,
+    Field::TireVolt2,
+    Field::TireVolt3,
     Field::TireLoc0,
     Field::TireLoc1,
     Field::TireLoc2,

@@ -786,8 +786,8 @@ pub struct Sample {
     pub total_discharge_kwh: Option<f64>,
     pub lv_voltage_v: Option<f64>,
     /// Tire pressures, bar: front left, front right, rear left, rear right where the input names the wheels (the
-    /// APIs, the chassis bus's 0x31F, or 0x219 with its four slots' wheels known); else 0x219's four slots in the
-    /// car's own order, which wheel each is not known ([`SampleExtra::tires_mapped`] says which, where it is known).
+    /// APIs, the chassis bus's 0x31F and 0x219). A Now kept from an older server may hold 0x219's in an order it did
+    /// not know ([`SampleExtra::tires_mapped`] false).
     pub tpms_bar: [Option<f64>; 4],
     /// Body, build, comfort and charge-detail values (doors, modes, car configuration, charge limit ...). Kept out of
     /// the stored points: only the car's Now and MQTT use them. Absent in JSON when none is known.
@@ -890,10 +890,14 @@ pub struct SampleExtra {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub setpoint_right_c: Option<f64>,
     /// The four tyres' temperatures, °C (`VCSEC_TPMSTemperature0` to `3`, 0x219): in the order of
-    /// [`Sample::tpms_bar`] as the sample builder reads them (the car's slots, in wheel order where the four
-    /// locations say which wheel each is). One value like the pressures: all four from one sample.
-    #[serde(skip_serializing_if = "tire_temps_empty")]
+    /// [`Sample::tpms_bar`], the wheels'. One value like the pressures: all four from one sample.
+    #[serde(skip_serializing_if = "four_empty")]
     pub tire_temp_c: [Option<f64>; 4],
+    /// The four tyre sensors' own batteries, V (`VCSEC_TPMSBatVoltage0` to `3`, 0x219): always by wheel, front left,
+    /// front right, rear left, rear right. Sent only while the sensors are awake (mostly while driving): the car's Now
+    /// keeps each wheel's last reading, with its own time.
+    #[serde(skip_serializing_if = "four_empty")]
+    pub tire_battery_v: [Option<f64>; 4],
     /// The DC-DC converter's 12 V output current, A (`PCS_dcdcLvOutputCurrent`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lv_dcdc_a: Option<f64>,
@@ -978,7 +982,7 @@ pub struct SampleExtra {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tire_recommended_rear_bar: Option<f64>,
     /// Whether [`Sample::tpms_bar`] is in wheel order (front left, front right, rear left, rear right): `true` when
-    /// the input names the wheels, `false` when the pressures are 0x219's slots and which wheel each is not known;
+    /// the input names the wheels (every input does now), `false` only in a Now kept from an older server;
     /// `None` with no pressures (or from an input that does not say).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tires_mapped: Option<bool>,
@@ -1264,8 +1268,16 @@ impl SampleExtra {
     }
 }
 
-/// Whether none of four tyre temperatures is known (`serde`'s `skip_serializing_if`).
-fn tire_temps_empty(t: &[Option<f64>; 4]) -> bool {
+/// The name a wheel's [`SampleExtra::tire_battery_v`] has its own time under in the car's Now (`i`: 0 front left, 1
+/// front right, 2 rear left, 3 rear right).
+pub fn tire_battery_field(i: usize) -> &'static str {
+    const FIELDS: [&str; 4] =
+        ["extra.tire_battery_v0", "extra.tire_battery_v1", "extra.tire_battery_v2", "extra.tire_battery_v3"];
+    FIELDS[i.min(3)]
+}
+
+/// Whether none of four tyres' values is known (`serde`'s `skip_serializing_if`).
+fn four_empty(t: &[Option<f64>; 4]) -> bool {
     t.iter().all(Option::is_none)
 }
 

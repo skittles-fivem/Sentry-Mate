@@ -291,7 +291,7 @@ Other things to check:
 - **Every entity is unavailable.** Sentry Mate is not connected (see its status), or Home Assistant is on another
   broker.
 - **An entity is missing.** A value only gets an entity when it is published. Tyre pressures are unknown until the car
-  says which sensor is on which wheel. The while-charging and while-navigating values come and go with those. The page's
+  has sent them once. The while-charging and while-navigating values come and go with those. The page's
   "An entity for every value" line names any value published without an entity.
 - **Ids differ from this guide.** Entities made before this version kept their name-based ids (see
   [What you get](#what-you-get)).
@@ -400,11 +400,11 @@ the position), and `location` is the tracker's JSON.
 
 | Entity id (car `c1`) | Name | Kind | Unit | Notes |
 |---|---|---|---|---|
-| `sensor.sentry_mate_c1_tire_pressure_fl` | Tire pressure front left | number (pressure) | bar or psi | Unknown while the car says its sensors are not matched to the wheels yet. |
+| `sensor.sentry_mate_c1_tire_pressure_fl` | Tire pressure front left | number (pressure) | bar or psi | Unknown until the car has sent its tyre pressures. |
 | `sensor.sentry_mate_c1_tire_pressure_fr` | Tire pressure front right | number (pressure) | bar or psi | As front left. |
 | `sensor.sentry_mate_c1_tire_pressure_rl` | Tire pressure rear left | number (pressure) | bar or psi | As front left. |
 | `sensor.sentry_mate_c1_tire_pressure_rr` | Tire pressure rear right | number (pressure) | bar or psi | As front left. |
-| `binary_sensor.sentry_mate_c1_tire_low` | Tire pressure low | on/off (problem) |  | The car's own low pressure warning, published whatever the wheel matching. |
+| `binary_sensor.sentry_mate_c1_tire_low` | Tire pressure low | on/off (problem) |  | The car's own low pressure warning. |
 | `sensor.sentry_mate_c1_tire_pressure_front_recommended` | Recommended front tire pressure | number (pressure) | bar or psi | The car's recommended cold pressure, front axle (0x219 page 4); unknown while the car sends none (raw 0, which is never 0 bar). Diagnostic. |
 | `sensor.sentry_mate_c1_tire_pressure_rear_recommended` | Recommended rear tire pressure | number (pressure) | bar or psi | The car's recommended cold pressure, rear axle (0x219 page 4); unknown while the car sends none (raw 0, which is never 0 bar). Diagnostic. |
 

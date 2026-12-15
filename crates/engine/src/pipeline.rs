@@ -1193,9 +1193,12 @@ impl Engine {
         let db = &self.inner.db;
         let kept = self.now_kept(car)?;
         let mut from = records::now_from(db, car)?;
-        if input == Input::Smo && from.is_empty() && kept.as_ref().is_some_and(|n| n.at_ms > last.t_ms) {
+        if input == Input::Smo
+            && from.is_empty()
+            && let Some(kept) = kept.as_ref().filter(|n| n.at_ms > last.t_ms)
+        {
             // SMO alone, and an older log than what is kept
-            return Ok(Some(NowMerged::NOTHING));
+            return self.note_older_tire_batteries(car, kept, samples, live).map(Some);
         }
         // each value from the newest second that has it, starting from what was kept
         let mut merged = kept.as_ref().map(|n| n.sample.clone()).unwrap_or_default();
@@ -1410,6 +1413,71 @@ impl Engine {
         // the drive or charge going on, for the Now until the history has it
         self.inner.live.note_activity(car, input, samples, at_ms, now_gear, now_charging, now_doing);
         Ok(Some(NowMerged { changed: now_moved || times_moved, newest }))
+    }
+
+    /// What an SMO log older than the car's Now still gives it: the tyre sensors' batteries, which are sent mostly
+    /// while driving, so the newest logs often have none (a car parked since its last drive, after a full rebuild
+    /// that reads them for the first time). Nothing else of the Now changes, its time neither. Under the Now lock.
+    fn note_older_tire_batteries(&self, car: CarId, kept: &Now, samples: &[Sample], live: bool) -> Result<NowMerged> {
+        let db = &self.inner.db;
+        let (mut now, mut at, mut from) = (kept.clone(), records::now_at(db, car)?, Default::default());
+        let order = self.source_order(car);
+        let mut filled = false;
+        for s in samples {
+            filled |= overlay_tire_batteries(&mut now.sample, s, &mut at, &mut from, Input::Smo, &order);
+        }
+        if !filled {
+            return Ok(NowMerged::NOTHING);
+        }
+        if live {
+            records::put_now_times_through(db, car, &at, &from)?;
+            self.now_held_follows(&now);
+        } else {
+            records::put_now_at(db, car, &at)?;
+            let mine = self.holds_for(car);
+            if let Some(h) = lock(&self.inner.now_held).as_mut().filter(|_| mine) {
+                h.insert(car, now);
+                return Ok(NowMerged::NOTHING);
+            }
+        }
+        db.set_now(now)?;
+        Ok(NowMerged { changed: true, newest: false })
+    }
+
+    /// The car's Now as a full rebuild's history (`sdb`) works it out from its logs, put in the history in use unless
+    /// a newer one came meanwhile (an input's): the one kept was worked out with the old decoding (a position of
+    /// another layout). With the times the new history noted for its values, and which input sent each: the ones of
+    /// the Now it replaces are of other values, and a value with no time would look as new as the Now. A newer kept
+    /// Now stays with its own times; only the tyre sensors' batteries the rebuild read later than it has them are put
+    /// in it (the car may send none until its next drive). Under the Now lock, where the fast path writes a Now with
+    /// its times.
+    pub(crate) fn adopt_rebuilt_now(&self, car: CarId, sdb: &db::Db) -> Result<()> {
+        let db = &self.inner.db;
+        let Some(now) = sdb.entry(car)?.and_then(|e| e.summary.now) else { return Ok(()) };
+        let l = self.now_lock(car);
+        let _now = lock(&l);
+        let rebuilt_at = records::now_at(sdb, car)?;
+        let Some(mut kept) = db.entry(car)?.and_then(|e| e.summary.now).filter(|k| k.at_ms > now.at_ms) else {
+            records::put_now_at(db, car, &rebuilt_at)?;
+            records::put_now_from(db, car, &records::now_from(sdb, car)?)?;
+            db.set_now(now)?;
+            return Ok(());
+        };
+        let mut at = records::now_at(db, car)?;
+        let mut filled = false;
+        for (i, v) in now.sample.extra.tire_battery_v.iter().enumerate().filter(|(_, v)| v.is_some()) {
+            let field = model::tire_battery_field(i);
+            if let Some(&t) = rebuilt_at.get(field).filter(|t| at.get(field).is_none_or(|k| k < t)) {
+                kept.sample.extra.tire_battery_v[i] = *v;
+                at.insert(field.into(), t);
+                filled = true;
+            }
+        }
+        if filled {
+            records::put_now_at(db, car, &at)?;
+            db.set_now(kept)?;
+        }
+        Ok(())
     }
 
     /// Holds the cars' Now worked out from logs in memory (`on`) until [`Engine::now_write_held`] writes them;
@@ -3867,6 +3935,33 @@ fn overruled(
     };
 }
 
+/// The tyre sensors' batteries of `s` laid over the Now's (`to`): SMO's alone, by wheel, each at its own time. The
+/// sensors send only while they are awake, so the last reading stays (the pages say how old it is) until that wheel's
+/// next one. Whether any was taken.
+fn overlay_tire_batteries(
+    to: &mut Sample,
+    s: &Sample,
+    at: &mut std::collections::BTreeMap<String, u64>,
+    from: &mut std::collections::BTreeMap<String, Input>,
+    input: Input,
+    order: &model::SourceOrder,
+) -> bool {
+    if input != Input::Smo {
+        return false;
+    }
+    let mut taken = false;
+    for (i, v) in s.extra.tire_battery_v.iter().enumerate().filter(|(_, v)| v.is_some()) {
+        let field = model::tire_battery_field(i);
+        if newer(field, s.t_ms, input, at, from, order) {
+            to.extra.tire_battery_v[i] = *v;
+            at.insert(field.into(), s.t_ms);
+            from.remove(field);
+            taken = true;
+        }
+    }
+    taken
+}
+
 /// Whether `input`'s value of `field` recorded at `t` replaces the kept one (the inputs winning in `order`, the
 /// car's): [`crate::rank::takes`].
 fn newer(
@@ -3981,8 +4076,8 @@ fn overlay(
             note("soc", at, from);
         }
     }
-    // the four tyre pressures are one value, with their order (`extra.tires_mapped`): SMO's may be 0x219's slots in
-    // the car's own order, the APIs' name the wheels, so all four come from one input (keys of older Nows, one per
+    // the four tyre pressures are one value, with their order (`extra.tires_mapped`: a Now kept from an older server may
+    // not know it, every input does), so all four come from one input (keys of older Nows, one per
     // slot, go)
     for i in 0..4 {
         let old = format!("tpms_bar{i}");
@@ -4005,6 +4100,7 @@ fn overlay(
             from.remove(field);
         }
     }
+    overlay_tire_batteries(to, s, at, from, input, order);
     // the less frequent values, kept as `extra.<name>`
     macro_rules! take_extra {
         ($($f:ident),*) => { $(

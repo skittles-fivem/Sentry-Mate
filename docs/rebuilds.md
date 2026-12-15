@@ -361,6 +361,25 @@ north too, so a car setting off northbound at the start of a log keeps its headi
 `the_drive_units_power_from_the_raw_bytes_of_0x266_and_0x2e5`, `the_drive_units_power_standing_in_d_and_with_only_a_gps_speed`,
 `the_drive_units_power_while_moving_goes_with_the_packs`, `a_heading_of_raw_0_and_1_alone_is_no_heading`.
 
+<a id="rules-12"></a>
+### rules-12: a Model 3 or Y's tyre pressures on the wheels the car gives them for
+
+0x219's page 5 has the four tyre pressures in one order always: front left, front right, rear left, rear right (checked
+over a month of one Model Y's logs against an input that names the wheels). They were taken for the pressures of four
+sensors, put on the wheels those sensors are on, and the sensors' wheels were read where an older layout has them, at
+bits 32-34 of pages 0-3. A current car has the sensor's own battery voltage there, so the four rarely named each wheel
+once, and where they did (a log in about a thousand) that log's pressures, and ten minutes after it, went to other
+wheels. The pressures now stay as page 5 has them, and Sentry Mate always knows which wheel each is.
+
+Pages 0-3 are one tyre sensor each, read where the car sends them: the temperature in byte 3 (byte 2, read before, is
+the pressure again), the sensor's battery in byte 4 (0.01 V from 1.5 V) and the sensor's wheel in bits 40-42. The wheel
+puts the temperature and the battery on their tyre; while the car knows none of the four (after a tyre change) it shows
+the sensors in their own order, and so does Sentry Mate. Only the pressures are in the stored samples; the car's Now
+gets the temperatures and the batteries, the last readings of the stored logs after the rebuild. Proof:
+`the_tyres_from_the_raw_bytes_of_0x219`, `the_sensors_readings_go_to_the_wheels_they_say_or_to_none`,
+`the_tyre_sensors_decode_from_0x219_pages_0_to_3`, `an_older_log_still_gives_the_tyre_sensor_batteries`,
+`the_switch_keeps_a_newer_now_and_puts_the_rebuilt_tyre_batteries_in_it`.
+
 <a id="trust-2"></a>
 ### trust-2: a chain break fails only the log that breaks it
 

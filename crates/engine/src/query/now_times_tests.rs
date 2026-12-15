@@ -475,6 +475,111 @@ fn tyre_temps_drop_five_minutes_behind_newer_can() {
     assert!(v.tyres_c.iter().all(Option::is_none), "beside an API's pressures: {:?}", v.tyres_c);
 }
 
+/// The tyre sensors' batteries are sent only while the sensors are awake: each wheel keeps its last reading, at its own
+/// time, through newer CAN data, pressures with no battery beside them and an API input's pressures.
+#[test]
+fn tyre_sensor_batteries_stay_at_their_last_reading_with_its_time() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 10 * 60_000;
+    let shown = |k: &Kit| {
+        now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept)
+            .unwrap()
+            .tyres_battery_v
+            .map(|x| x.map(|x| (x.value, x.at_ms)))
+    };
+    let with = |t: u64, v: [Option<f64>; 4]| {
+        let mut s = tyre_frame(t, [None; 4]);
+        s.extra.tire_battery_v = v;
+        s
+    };
+    k.e.note_now_live(k.car, &[tyre_frame(t, [None; 4])], Input::Smo).unwrap();
+    assert_eq!(shown(&k), [None; 4], "never sent");
+    k.e.note_now_live(k.car, &[with(t + 1_000, [Some(2.98), Some(3.01), Some(2.94), Some(2.9)])], Input::Smo).unwrap();
+    k.e.note_now_live(k.car, &[with(t + 2_000, [Some(2.97), None, None, None])], Input::Smo).unwrap();
+    let want = [Some((2.97, t + 2_000)), Some((3.01, t + 1_000)), Some((2.94, t + 1_000)), Some((2.9, t + 1_000))];
+    assert_eq!(shown(&k), want, "each wheel's own");
+    // the sensors fall asleep: pressures and the pack go on for more than five minutes
+    let later: Vec<Sample> = (3..=420).map(|s| with(t + s * 1_000, [None; 4])).collect();
+    k.e.note_now_live(k.car, &later, Input::Smo).unwrap();
+    assert_eq!(shown(&k), want, "the last readings, at their times");
+    let mut api = pack_frame(t + 430_000);
+    api.tpms_bar = [Some(2.8); 4];
+    api.extra.tires_mapped = Some(true);
+    k.e.note_now_live(k.car, &[api], Input::TeslaApi).unwrap();
+    assert_eq!(shown(&k), want, "beside an API's pressures too: both are by wheel");
+    // an older log moves none back
+    k.e.note_now_live(k.car, &[with(t + 500, [Some(2.5); 4])], Input::Smo).unwrap();
+    assert_eq!(shown(&k), want);
+}
+
+/// The four tyre sensors' batteries the page shows, each with its time.
+fn batteries(k: &Kit) -> [Option<(f64, u64)>; 4] {
+    let v = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
+    v.tyres_battery_v.map(|x| x.map(|x| (x.value, x.at_ms)))
+}
+
+/// A drive's second at `t_ms` with all four sensors' batteries.
+fn battery_frame(t_ms: u64, v: [f64; 4]) -> Sample {
+    let mut s = tyre_frame(t_ms, [None; 4]);
+    s.extra.tire_battery_v = v.map(Some);
+    s
+}
+
+/// A car with SMO alone, parked since its last drive: the drive's log read after the parked one (a full rebuild that
+/// starts from the Now as it was) still gives the Now the batteries, and nothing else of it changes.
+#[test]
+fn an_older_log_still_gives_the_tyre_sensor_batteries() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 10 * 3_600_000;
+    let parked = t + 5 * 3_600_000;
+    k.e.note_now_from_log(k.car, &[tyre_frame(parked, [None; 4])]).unwrap();
+    let before = k.e.now_kept(k.car).unwrap().unwrap();
+    let mut old = battery_frame(t, [2.98, 3.01, 2.94, 2.9]);
+    old.battery_temp_c = Some(35.0);
+    old.odometer_km = Some(1_000.0);
+    k.e.note_now_from_log(k.car, &[old]).unwrap();
+    assert_eq!(batteries(&k), [2.98, 3.01, 2.94, 2.9].map(|v| Some((v, t))));
+    let mut after = k.e.now_kept(k.car).unwrap().unwrap();
+    assert_eq!(after.at_ms, parked);
+    after.sample.extra.tire_battery_v = [None; 4];
+    assert_eq!(after, before, "nothing else moved");
+    // an older drive's do not take their place, a later one's do, whatever order the logs come in
+    k.e.note_now_from_log(k.car, &[battery_frame(t - 60_000, [2.5; 4])]).unwrap();
+    assert_eq!(batteries(&k)[0], Some((2.98, t)));
+    k.e.note_now_live(k.car, &[battery_frame(t + 60_000, [2.96; 4])], Input::Smo).unwrap();
+    assert_eq!(batteries(&k), [Some((2.96, t + 60_000)); 4]);
+}
+
+/// A full rebuild's Now at the switch: the Now in use is newer (an API sent meanwhile), so it stays, and takes only the
+/// tyre sensors' batteries the rebuild read; one no newer is replaced by the rebuild's.
+#[test]
+fn the_switch_keeps_a_newer_now_and_puts_the_rebuilt_tyre_batteries_in_it() {
+    let t = crate::now_ms() / 1_000 * 1_000 - 10 * 3_600_000;
+    let rebuilt = kit();
+    rebuilt.e.note_now_from_log(rebuilt.car, &[battery_frame(t, [2.98, 3.01, 2.94, 2.9])]).unwrap();
+    let k = kit();
+    assert_eq!(k.car, rebuilt.car);
+    k.e.note_now_from_log(k.car, &[tyre_frame(t, [None; 4])]).unwrap();
+    let mut api = pack_frame(t + 3_600_000);
+    api.soc = Some(61.0);
+    k.e.note_now_live(k.car, &[api], Input::TeslaApi).unwrap();
+    // (the sensors woke on one wheel after the rebuild read its last log: newer, it stays)
+    let mut woke = tyre_frame(t + 60_000, [None; 4]);
+    woke.extra.tire_battery_v[3] = Some(2.97);
+    k.e.note_now_live(k.car, &[woke], Input::Smo).unwrap();
+    k.e.adopt_rebuilt_now(k.car, &rebuilt.e.inner.db).unwrap();
+    let now = k.e.now_kept(k.car).unwrap().unwrap();
+    assert_eq!((now.at_ms, now.sample.soc), (t + 3_600_000, Some(61.0)), "the newer Now stays");
+    let want = [Some((2.98, t)), Some((3.01, t)), Some((2.94, t)), Some((2.97, t + 60_000))];
+    assert_eq!(batteries(&k), want);
+    // a Now no newer than the rebuild's is replaced whole
+    let old = kit();
+    old.e.note_now_from_log(old.car, &[pack_frame(t - 60_000)]).unwrap();
+    old.e.adopt_rebuilt_now(old.car, &rebuilt.e.inner.db).unwrap();
+    assert_eq!(old.e.now_kept(old.car).unwrap(), rebuilt.e.now_kept(rebuilt.car).unwrap());
+    assert_eq!(batteries(&old), batteries(&rebuilt));
+}
+
 #[test]
 fn tyre_temps_leave_with_the_pressures_they_came_with() {
     let k = kit();
@@ -530,6 +635,7 @@ fn setpoints_are_no_longer_hard_coded_none() {
     let json = serde_json::to_value(&v).unwrap();
     assert_eq!(json["setpoint_left_c"]["value"], serde_json::json!(15.0));
     assert_eq!(json["tyres_c"], serde_json::json!([null, null, null, null]), "no tyre temperature sent");
+    assert_eq!(json["tyres_battery_v"], serde_json::json!([null, null, null, null]), "no tyre sensor battery sent");
 }
 
 /// The Live inputs list an API input only while it is set up for the car now ([`Engine::set_inputs_set_up`]): one

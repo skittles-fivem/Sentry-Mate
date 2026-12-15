@@ -153,6 +153,13 @@ pub const BUMPS: &[Bump] = &[
         proof_file: "crates/timeline/tests/extra.rs",
     },
     Bump {
+        part: Part::Rules,
+        version: 12,
+        what: "a Model 3 or Y's tyre pressures always stay on the wheel the car gives them for (now and then they were swapped between wheels), and its tyre sensors' temperature and battery are read where the car sends them",
+        proof: "the_tyres_from_the_raw_bytes_of_0x219",
+        proof_file: "crates/timeline/tests/extra.rs",
+    },
+    Bump {
         part: Part::Trust,
         version: 2,
         what: "a break in a log chain fails only the log that breaks it",

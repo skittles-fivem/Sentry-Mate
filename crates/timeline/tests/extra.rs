@@ -164,9 +164,9 @@ fn bar(p: [Option<f64>; 4]) -> [Option<f64>; 4] {
     p.map(|x| x.map(|x| (x * 1000.0).round() / 1000.0))
 }
 
-/// 0x219 (override.dbc): page 4 the recommended pressures, page 5 the four slots' pressures, pages 0-3 each slot's
+/// 0x219 (override.dbc): page 4 the recommended pressures, page 5 the four wheels' pressures, pages 0-3 each sensor's
 /// wheel (`VCSEC_TPMSLocationN`: 0 FL, 1 FR, 2 RL, 3 RR, 4 LOCATION_UNKNOWN), once a second for `secs` seconds.
-/// `locs`: the location of each slot (`None`: that page is not sent).
+/// `locs`: the location of each sensor (`None`: that page is not sent).
 fn tpms(b: &mut Bench, secs: u32, rec: (f64, f64), slots: [f64; 4], locs: [Option<f64>; 4]) {
     for s in 0..secs {
         let t = f64::from(s) + 0.5;
@@ -182,22 +182,71 @@ fn tpms(b: &mut Bench, secs: u32, rec: (f64, f64), slots: [f64; 4], locs: [Optio
     }
 }
 
+/// 0x219's page 5 is the wheels' pressures, front left to rear right, whatever wheels the four sensors say they are on.
 #[test]
-fn the_recommended_pressures_are_read_and_a_full_location_mapping_puts_the_slots_in_wheel_order() {
+fn the_recommended_pressures_are_read_and_the_pressures_are_the_wheels_whatever_the_sensors_locations() {
+    for locs in [
+        [Some(3.0), Some(0.0), Some(2.0), Some(1.0)],
+        [Some(0.0), Some(1.0), Some(3.0), Some(2.0)],
+        [Some(4.0); 4],
+        [Some(3.0), Some(0.0), Some(4.0), Some(1.0)],
+        [None; 4],
+    ] {
+        let mut b = Bench::new();
+        tpms(&mut b, 6, (2.5, 3.2), [2.5, 2.525, 3.2, 2.7], locs);
+        let s = b.finish();
+        let x = &s[&3];
+        assert_eq!((x.extra.tire_recommended_front_bar, x.extra.tire_recommended_rear_bar), (Some(2.5), Some(3.2)));
+        assert_eq!(x.extra.tires_mapped, Some(true), "{locs:?}");
+        assert_eq!(bar(x.tpms_bar), [Some(2.5), Some(2.525), Some(3.2), Some(2.7)], "{locs:?}");
+        // the rear right at 2.7 bar is more than 10 % under the rear's 3.2 (it would not be under the front's 2.5)
+        assert_eq!(x.extra.tire_low, Some(true), "{locs:?}");
+    }
+}
+
+/// 0x219 as a current Model Y sends it (made-up figures): one page a sensor with its wheel, temperature and battery,
+/// the recommended pressures and the four wheels' pressures. The pressures are the wheels', although the low bits of
+/// the sensors' battery bytes (where an older layout has the wheels) name each wheel once here.
+#[test]
+fn the_tyres_from_the_raw_bytes_of_0x219() {
     let mut b = Bench::new();
-    // slot 0 is the rear right, 1 the front left, 2 the rear left, 3 the front right
-    tpms(&mut b, 6, (2.5, 3.2), [2.7, 2.5, 3.2, 2.525], [Some(3.0), Some(0.0), Some(2.0), Some(1.0)]);
+    let drive = |b: &mut Bench, from: u32, secs: u32, wheels: [u8; 4]| {
+        for s in from..from + secs {
+            let t = f64::from(s) + 0.5;
+            // sensor 0-3: 10, 11, 12 and 13 °C; 2.99, 2.98, 2.97 and 2.96 V (raw 0x95, 0x94, 0x93, 0x92)
+            for (i, w) in (0u8..4).zip(wheels) {
+                let page = [0x80 | i, 0x00, 0x4D, 0x32 + i, 0x95 - i, 0xC0 | w, 0x04, 0x00];
+                raw(b, t + 0.05 * f64::from(i), 0, 0x219, page);
+            }
+            raw(b, t + 0.3, 0, 0x219, [0x04, 0x00, 0x00, 0x74, 0x74, 0x00, 0x00, 0x00]);
+            raw(b, t + 0.4, 0, 0x219, [0x05, 0x00, 0x74, 0x75, 0x70, 0x72, 0x00, 0x00]);
+        }
+    };
+    // sensor 0 on the rear left, 1 on the front left, 2 on the front right, 3 on the rear right
+    drive(&mut b, 0, 6, [2, 0, 1, 3]);
+    // asleep: the sensors' pages with all bits set (their wheels still said), page 5 goes on
+    for s in 6..16 {
+        let t = f64::from(s) + 0.5;
+        for (i, w) in (0u8..4).zip([2u8, 0, 1, 3]) {
+            raw(&mut b, t + 0.05 * f64::from(i), 0, 0x219, [i, 0x80, 0xFF, 0xFF, 0xFF, 0xF8 | w, 0x0F, 0x00]);
+        }
+        raw(&mut b, t + 0.4, 0, 0x219, [0x05, 0x00, 0x74, 0x75, 0x70, 0x72, 0x00, 0x00]);
+    }
+    // the tyres changed: the car knows no sensor's wheel (4) and shows the sensors in their own order
+    drive(&mut b, 16, 6, [4; 4]);
     let s = b.finish();
+    let want = [2.9, 2.925, 2.8, 2.85].map(Some);
     let x = &s[&3];
-    assert_eq!((x.extra.tire_recommended_front_bar, x.extra.tire_recommended_rear_bar), (Some(2.5), Some(3.2)));
-    assert_eq!(x.extra.tires_mapped, Some(true));
-    assert_eq!(
-        bar(x.tpms_bar),
-        [Some(2.5), Some(2.525), Some(3.2), Some(2.7)],
-        "front left, front right, rear left, rear right"
-    );
-    // the rear right at 2.7 bar is more than 10 % under the rear's 3.2 (it would not be under the front's 2.5)
-    assert_eq!(x.extra.tire_low, Some(true));
+    assert_eq!((bar(x.tpms_bar), x.extra.tires_mapped), (want, Some(true)));
+    assert_eq!(x.extra.tire_temp_c, [Some(11.0), Some(12.0), Some(10.0), Some(13.0)], "by the sensors' wheels");
+    assert_eq!(bar(x.extra.tire_battery_v), [Some(2.98), Some(2.97), Some(2.99), Some(2.96)]);
+    let x = &s[&14];
+    assert_eq!(bar(x.tpms_bar), want);
+    assert_eq!((x.extra.tire_temp_c, x.extra.tire_battery_v), ([None; 4], [None; 4]), "the sensors are asleep");
+    let x = &s[&19];
+    assert_eq!(bar(x.tpms_bar), want);
+    assert_eq!(x.extra.tire_temp_c, [Some(10.0), Some(11.0), Some(12.0), Some(13.0)], "in the sensors' own order");
+    assert_eq!(bar(x.extra.tire_battery_v), [Some(2.99), Some(2.98), Some(2.97), Some(2.96)]);
 }
 
 /// A car with no recommended pressure to give sends 0x219's page 4 with both at raw 0: no reading (it was shown and
@@ -205,7 +254,7 @@ fn the_recommended_pressures_are_read_and_a_full_location_mapping_puts_the_slots
 #[test]
 fn recommended_pressures_of_raw_0_are_no_reading() {
     let mut b = Bench::new();
-    tpms(&mut b, 6, (0.0, 0.0), [2.7, 2.5, 3.2, 2.525], [Some(3.0), Some(0.0), Some(2.0), Some(1.0)]);
+    tpms(&mut b, 6, (0.0, 0.0), [2.5, 2.525, 3.2, 2.7], [Some(3.0), Some(0.0), Some(2.0), Some(1.0)]);
     let s = b.finish();
     let x = &s[&3];
     assert_eq!((x.extra.tire_recommended_front_bar, x.extra.tire_recommended_rear_bar), (None, None));
@@ -221,31 +270,6 @@ fn recommended_pressures_of_raw_0_are_no_reading() {
     let s = b.finish();
     assert_eq!(s[&2].extra.tire_recommended_front_bar, Some(3.2));
     assert_eq!((s[&6].extra.tire_recommended_front_bar, s[&6].extra.tire_recommended_rear_bar), (None, None));
-}
-
-#[test]
-fn an_incomplete_unknown_or_doubled_mapping_leaves_the_slots_unmapped() {
-    for (why, locs) in [
-        ("slot 3's page not sent", [Some(3.0), Some(0.0), Some(2.0), None]),
-        ("LOCATION_UNKNOWN", [Some(3.0), Some(0.0), Some(4.0), Some(1.0)]),
-        ("two slots say the front left", [Some(0.0), Some(0.0), Some(2.0), Some(1.0)]),
-    ] {
-        let mut b = Bench::new();
-        tpms(&mut b, 6, (2.5, 3.2), [2.7, 2.5, 3.2, 2.525], locs);
-        let s = b.finish();
-        let x = &s[&3];
-        assert_eq!(x.extra.tires_mapped, Some(false), "{why}");
-        assert_eq!(bar(x.tpms_bar), [Some(2.7), Some(2.5), Some(3.2), Some(2.525)], "{why}: the car's slot order");
-        // which wheel each is is not known: every tyre against the lower (2.5 bar), none more than 10 % under it;
-        // the 2.7 bar tyre that is low for the rear is missed rather than a front one called low
-        assert_eq!(x.extra.tire_low, Some(false), "{why}");
-        assert_eq!(x.extra.tire_recommended_rear_bar, Some(3.2), "{why}");
-    }
-    // unmapped, a tyre more than 10 % under even the lower recommended pressure is low
-    let mut b = Bench::new();
-    tpms(&mut b, 6, (2.9, 3.1), [2.9, 2.5, 3.1, 3.1], [None; 4]);
-    let s = b.finish();
-    assert_eq!((s[&3].extra.tires_mapped, s[&3].extra.tire_low), (Some(false), Some(true)));
 }
 
 #[test]
@@ -837,48 +861,54 @@ fn magnet_and_inverter_temps_with_their_times_and_sna() {
     assert_eq!(sent_at(&s[&2], "rear_magnet_c"), None, "never sent");
 }
 
-/// 0x219's four slots' pressures, and each slot's wheel (page 0-3's location) with its temperature, once a second.
-fn tpms_with_temps(b: &mut Bench, secs: u32, slots: [f64; 4], locs: [f64; 4], temps: [f64; 4]) {
+/// 0x219's four wheels' pressures, and each sensor's wheel (page 0-3's location) with its temperature and battery,
+/// once a second.
+fn tpms_with_sensors(b: &mut Bench, secs: u32, locs: [Option<f64>; 4], temps: [f64; 4], volts: [f64; 4]) {
     let p = ["VCSEC_TPMSPressure0", "VCSEC_TPMSPressure1", "VCSEC_TPMSPressure2", "VCSEC_TPMSPressure3"];
     let l = ["VCSEC_TPMSLocation0", "VCSEC_TPMSLocation1", "VCSEC_TPMSLocation2", "VCSEC_TPMSLocation3"];
     let c = ["VCSEC_TPMSTemperature0", "VCSEC_TPMSTemperature1", "VCSEC_TPMSTemperature2", "VCSEC_TPMSTemperature3"];
+    let v = ["VCSEC_TPMSBatVoltage0", "VCSEC_TPMSBatVoltage1", "VCSEC_TPMSBatVoltage2", "VCSEC_TPMSBatVoltage3"];
     for s in 0..secs {
         let t = f64::from(s) + 0.5;
-        b.send(t + 0.1, 0, 0x219, &[(p[0], slots[0]), (p[1], slots[1]), (p[2], slots[2]), (p[3], slots[3])]);
+        b.send(t + 0.1, 0, 0x219, &[(p[0], 2.5), (p[1], 2.525), (p[2], 3.2), (p[3], 2.7)]);
         for i in 0..4 {
-            b.send(t + 0.2 + 0.05 * i as f64, 0, 0x219, &[(l[i], locs[i]), (c[i], temps[i])]);
+            if let Some(loc) = locs[i] {
+                b.send(t + 0.2 + 0.05 * i as f64, 0, 0x219, &[(l[i], loc), (c[i], temps[i]), (v[i], volts[i])]);
+            }
         }
     }
 }
 
 #[test]
-fn tyre_temps_follow_the_pressure_slots_mapped_and_unmapped() {
-    // slot 0 is the rear right, 1 the front left, 2 the rear left, 3 the front right
-    let temps = [44.0, 38.0, 46.0, 41.0];
-    let mut b = Bench::new();
-    tpms_with_temps(&mut b, 6, [2.7, 2.5, 3.2, 2.525], [3.0, 0.0, 2.0, 1.0], temps);
-    let s = b.finish();
-    let x = &s[&3];
-    assert_eq!(x.extra.tires_mapped, Some(true));
-    assert_eq!(bar(x.tpms_bar), [Some(2.5), Some(2.525), Some(3.2), Some(2.7)], "the pressures in wheel order");
+fn the_sensors_readings_go_to_the_wheels_they_say_or_to_none() {
+    // sensor 0 is on the rear right, 1 the front left, 2 the rear left, 3 the front right
+    let (temps, volts) = ([44.0, 38.0, 46.0, 41.0], [2.91, 2.92, 2.93, 2.94]);
+    let read = |locs: [Option<f64>; 4]| {
+        let mut b = Bench::new();
+        tpms_with_sensors(&mut b, 6, locs, temps, volts);
+        let x = b.finish()[&3].clone();
+        assert_eq!(x.extra.tires_mapped, Some(true), "{locs:?}");
+        assert_eq!(bar(x.tpms_bar), [Some(2.5), Some(2.525), Some(3.2), Some(2.7)], "{locs:?}: the wheels' pressures");
+        (x.extra.tire_temp_c, bar(x.extra.tire_battery_v))
+    };
     assert_eq!(
-        x.extra.tire_temp_c,
-        [Some(38.0), Some(41.0), Some(46.0), Some(44.0)],
-        "the temperatures in the same order: front left, front right, rear left, rear right"
+        read([Some(3.0), Some(0.0), Some(2.0), Some(1.0)]),
+        ([38.0, 41.0, 46.0, 44.0].map(Some), [2.92, 2.94, 2.93, 2.91].map(Some)),
+        "front left, front right, rear left, rear right"
     );
-    // a slot that says LOCATION_UNKNOWN leaves the slots unmapped: the temperatures stay in the car's slot order
+    assert_eq!(read([Some(4.0); 4]), (temps.map(Some), volts.map(Some)), "none known: the sensors' own order");
+    for (why, locs) in [
+        ("sensor 3's page not sent", [Some(3.0), Some(0.0), Some(2.0), None]),
+        ("one unknown beside three known", [Some(3.0), Some(0.0), Some(4.0), Some(1.0)]),
+        ("two sensors say the front left", [Some(0.0), Some(0.0), Some(2.0), Some(1.0)]),
+    ] {
+        assert_eq!(read(locs), ([None; 4], [None; 4]), "{why}: on no wheel");
+    }
+    // 0x219 sending pressures only (no sensor's readings): none, never a made-up one
     let mut b = Bench::new();
-    tpms_with_temps(&mut b, 6, [2.7, 2.5, 3.2, 2.525], [3.0, 0.0, 4.0, 1.0], temps);
+    tpms(&mut b, 6, (2.5, 3.2), [2.5, 2.525, 3.2, 2.7], [Some(3.0), Some(0.0), Some(2.0), Some(1.0)]);
     let s = b.finish();
-    let x = &s[&3];
-    assert_eq!(x.extra.tires_mapped, Some(false));
-    assert_eq!(bar(x.tpms_bar), [Some(2.7), Some(2.5), Some(3.2), Some(2.525)], "the car's slot order");
-    assert_eq!(x.extra.tire_temp_c, [Some(44.0), Some(38.0), Some(46.0), Some(41.0)], "the same slot order");
-    // 0x219 sending pressures only (no temperature page): no temperature, never a made-up one
-    let mut b = Bench::new();
-    tpms(&mut b, 6, (2.5, 3.2), [2.7, 2.5, 3.2, 2.525], [Some(3.0), Some(0.0), Some(2.0), Some(1.0)]);
-    let s = b.finish();
-    assert_eq!(s[&3].extra.tire_temp_c, [None; 4]);
+    assert_eq!((s[&3].extra.tire_temp_c, s[&3].extra.tire_battery_v), ([None; 4], [None; 4]));
 }
 
 #[test]

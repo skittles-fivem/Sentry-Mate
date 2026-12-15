@@ -130,6 +130,10 @@ pub(crate) enum Field {
     TireTemp1,
     TireTemp2,
     TireTemp3,
+    TireVolt0,
+    TireVolt1,
+    TireVolt2,
+    TireVolt3,
     TowMode,
     Trailer,
     DistanceMiles,
@@ -384,15 +388,18 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     // reading
     (F::SetpointLeft, "UI_hvacReqTempSetpointLeft", Number(Q::Temperature, 15.0, 28.0)),
     (F::SetpointRight, "UI_hvacReqTempSetpointRight", Number(Q::Temperature, 15.0, 28.0)),
-    // the four tyres' temperatures, 0x219's slots (the slot's wheel is `VCSEC_TPMSLocation`, as the pressures'); read
-    // whole with the pressures (`SampleBuilder::tyres`). Raw 0 (-40 °C) and 255 are no reading, and so is anything
-    // above 120 °C (no tyre is that hot; a byte that is not a temperature falls out of the band more often). LAYOUT
-    // NOT YET CONFIRMED on current firmware: the byte is the base layout's (pages 0-3, 16|8, offset -40 °C), added
-    // to override.dbc's paged 0x219 next to the locations
+    // the four tyre sensors' temperatures, 0x219's pages 0-3 (the sensor's wheel is `VCSEC_TPMSLocation`); read with
+    // the pressures (`SampleBuilder::tyres`). Raw 0 (-40 °C) and 255 are no reading, and so is anything above 120 °C
+    // (no tyre is that hot)
     (F::TireTemp0, "VCSEC_TPMSTemperature0", Number(Q::Temperature, -39.0, 120.0)),
     (F::TireTemp1, "VCSEC_TPMSTemperature1", Number(Q::Temperature, -39.0, 120.0)),
     (F::TireTemp2, "VCSEC_TPMSTemperature2", Number(Q::Temperature, -39.0, 120.0)),
     (F::TireTemp3, "VCSEC_TPMSTemperature3", Number(Q::Temperature, -39.0, 120.0)),
+    // the sensors' own batteries (3 V lithium cells), on the same pages: raw 0 (1.5 V) and 255 are no reading
+    (F::TireVolt0, "VCSEC_TPMSBatVoltage0", Number(Q::Voltage, 1.6, 3.9)),
+    (F::TireVolt1, "VCSEC_TPMSBatVoltage1", Number(Q::Voltage, 1.6, 3.9)),
+    (F::TireVolt2, "VCSEC_TPMSBatVoltage2", Number(Q::Voltage, 1.6, 3.9)),
+    (F::TireVolt3, "VCSEC_TPMSBatVoltage3", Number(Q::Voltage, 1.6, 3.9)),
     (F::DistanceMiles, "UI_distanceUnits", Flag),
     (F::KeepClimate, "UI_hvacReqKeepClimateOn", Named(Names::KeepClimate)),
     // the left body controller (0x102) has the left doors, the right one (0x103) the right doors and the trunk
@@ -433,12 +440,12 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     (F::TpmsWarning, "UI_a014_TPMSSoftWarning", Flag),
     (F::TireRecFront, "VCSEC_TPMSRecommendedPressure0", Number(Q::Pressure, MIN_RECOMMENDED_BAR, 6.36)),
     (F::TireRecRear, "VCSEC_TPMSRecommendedPressure1", Number(Q::Pressure, MIN_RECOMMENDED_BAR, 6.36)),
-    // which wheel each 0x219 pressure slot is (pages 0-3; the base layout's, kept in override.dbc): 0 FL, 1 FR,
-    // 2 RL, 3 RR; LOCATION_UNKNOWN (4) is not available
-    (F::TireLoc0, "VCSEC_TPMSLocation0", Number(Q::Plain, 0.0, 3.0)),
-    (F::TireLoc1, "VCSEC_TPMSLocation1", Number(Q::Plain, 0.0, 3.0)),
-    (F::TireLoc2, "VCSEC_TPMSLocation2", Number(Q::Plain, 0.0, 3.0)),
-    (F::TireLoc3, "VCSEC_TPMSLocation3", Number(Q::Plain, 0.0, 3.0)),
+    // which wheel each 0x219 tyre sensor is on (pages 0-3): 0 FL, 1 FR, 2 RL, 3 RR; 4 is the car not knowing yet
+    // (`wheel_of_sensors` reads it)
+    (F::TireLoc0, "VCSEC_TPMSLocation0", Number(Q::Plain, 0.0, 4.0)),
+    (F::TireLoc1, "VCSEC_TPMSLocation1", Number(Q::Plain, 0.0, 4.0)),
+    (F::TireLoc2, "VCSEC_TPMSLocation2", Number(Q::Plain, 0.0, 4.0)),
+    (F::TireLoc3, "VCSEC_TPMSLocation3", Number(Q::Plain, 0.0, 4.0)),
     // 0x082, kWh (signed); SNA and TRIP_TOO_LONG are not available
     (F::EnergyAtDest, "UI_energyAtDestination", Number(Q::Energy, -327.67, 327.67)),
     // 0x238 on the chassis bus (the legacy set has it too, 0x3C8)
@@ -640,6 +647,10 @@ pub(crate) struct Wanted {
 
 fn not_available(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
+    // (a tyre sensor whose wheel the car has not learned is a word of its own: `wheel_of_sensors` reads it)
+    if n == "LOCATION_UNKNOWN" {
+        return false;
+    }
     n == "SNA" || n.ends_with("_SNA") || n.contains("NOT_AVAILABLE") || n.contains("NOTAVAILABLE") || {
         // TRIP_TOO_LONG: the energy at the destination isn't worked out
         n.contains("INVALID") || n.contains("UNKNOWN") || n == "TRIP_TOO_LONG"
@@ -927,9 +938,10 @@ mod tests {
             let rec = t.cand(name);
             assert_eq!((rec.read(0.0), rec.read(6.375), rec.read(2.9)), (None, None, Some(2.9)), "{name}");
         }
-        // the slot's wheel: LOCATION_RR is 3, LOCATION_UNKNOWN not available
+        // the sensor's wheel: LOCATION_RR is 3, LOCATION_UNKNOWN (4) is kept
         assert_eq!(t.cand("VCSEC_TPMSLocation2").read(3.0), Some(3.0));
-        assert_eq!(t.cand("VCSEC_TPMSLocation2").read(4.0), None);
+        assert_eq!(t.cand("VCSEC_TPMSLocation2").read(4.0), Some(4.0), "the car does not know yet");
+        assert_eq!(t.cand("VCSEC_TPMSLocation2").read(5.0), None);
         // the less frequent values: value names by their rules
         let latch = t.cand("VCLEFT_frontLatchStatus");
         assert_eq!(
@@ -1063,6 +1075,18 @@ mod tests {
             assert_eq!(c.read(120.0), Some(120.0), "raw 160, the hottest a tyre reads");
             assert_eq!(c.read(121.0), None, "raw 161 and up is no tyre temperature");
             assert_eq!(c.read(214.0), None, "raw 254");
+        }
+    }
+
+    #[test]
+    fn tyre_sensor_batteries_read_as_a_3_v_cell_and_the_rest_are_no_reading() {
+        let t = table(dbc::Profile::Tesla3Y);
+        for i in 0..4 {
+            let c = t.cand(&format!("VCSEC_TPMSBatVoltage{i}"));
+            assert_eq!(c.read(1.5), None, "raw 0");
+            assert_eq!(c.read(2.98), Some(2.98));
+            assert_eq!(c.read(2.4), Some(2.4), "a worn cell is a reading");
+            assert_eq!(c.read(4.05), None, "raw 255, SNA");
         }
     }
 

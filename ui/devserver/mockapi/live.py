@@ -461,6 +461,9 @@ def _now_object(app, car_id, t):
         "tyres_kpa": [W(vals.get(k), ts - 20_000) for k in ty_keys] if has_ty else None,
         # the tyres' temperatures (0x219, CAN only), in the order of `tyres_kpa`: the wheels' while the slots are mapped
         "tyres_c": tyre_temps_now(has_ty and seg.source == "can", car.id not in PLACARD_CARS, driving, vals.get("outside_c"), ts - 20_000),
+        # the tyre sensors' own batteries (0x219, CAN only), always by wheel: each wheel's last reading, from the last drive
+        "tyres_battery_v": ([W(v, ts - 20_000 if driving else ts - 5 * 3_600_000) for v in (2.98, 2.96, 3.01, 2.93)]
+                            if has_ty and seg.source == "can" else [None] * 4),
         **tyres_now(car, meta, legacy, has_ty, [vals.get(k) for k in ty_keys], ts - 20_000, h.first_ms),
         "flags": flags,
         "charge": charge,
@@ -737,6 +740,8 @@ def now_scene(obj, scene):
                setpoint_left_c=W(21.0, ts), setpoint_right_c=W(21.0, ts))
     if obj.get("tyres_kpa"):
         obj["tyres_c"] = [W(t, ts - 20_000) for t in (12.0, 12.0, 13.0, 13.0)]
+        # the sensors' batteries were last read on the drive before
+        obj["tyres_battery_v"] = [W(v, ts - 5 * 3_600_000) for v in (2.98, 2.96, 3.01, 2.93)]
     if scene == "asleep":
         obj.update(state="asleep", since_ms=gone, awake_reasons=[],
                    buses=[{"bus": "vehicle", "awake": False, "at_ms": gone}, {"bus": "chassis", "awake": False, "at_ms": gone}])
@@ -776,6 +781,7 @@ def now_scene(obj, scene):
         # no inverter temperature, tyre temperature, charge port pin or set point in its logs either
         obj.update(rear_inverter_c=None, front_inverter_c=None, setpoint_left_c=None, setpoint_right_c=None)
         obj["tyres_c"] = [None] * 4 if obj.get("tyres_kpa") else None
+        obj["tyres_battery_v"] = [None] * 4
     if scene == "flags-only":
         # the flags and the reasons disagree (the flags are not built from the reasons here): Sentry on, keep_warm on,
         # no reason listed

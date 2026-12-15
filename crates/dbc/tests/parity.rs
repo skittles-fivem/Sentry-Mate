@@ -33,24 +33,37 @@ fn expected(json: &str) -> BTreeMap<String, [f64; 6]> {
     v.into_iter().map(|(k, a)| (k, [a[0], a[1], a[2], a[3], a[4], a[5]])).collect()
 }
 
-/// Signals this decoder's override has and Sentry Six Manager's does not: 0x219's tyre temperatures on pages 0-3
-/// (Sentry's override.dbc gives 0x219 its pressures only, so its expected files never have them). Only allowed as
-/// extra: one of them missing is still a difference. Their values are checked by
-/// `tyre_temperatures_decode_from_0x219_pages_0_to_3` below.
-const OURS_ONLY: [&str; 4] =
-    ["VCSEC_TPMSTemperature0", "VCSEC_TPMSTemperature1", "VCSEC_TPMSTemperature2", "VCSEC_TPMSTemperature3"];
+/// Signals this decoder's override has and Sentry Six Manager's does not: 0x219's tyre temperatures and sensor
+/// batteries on pages 0-3 (Sentry's override.dbc gives 0x219 its pressures only, so its expected files never have
+/// them). Only allowed as extra: one of them missing is still a difference. Their values are checked by
+/// `the_tyre_sensors_decode_from_0x219_pages_0_to_3` below.
+const OURS_ONLY: [&str; 8] = [
+    "VCSEC_TPMSTemperature0",
+    "VCSEC_TPMSTemperature1",
+    "VCSEC_TPMSTemperature2",
+    "VCSEC_TPMSTemperature3",
+    "VCSEC_TPMSBatVoltage0",
+    "VCSEC_TPMSBatVoltage1",
+    "VCSEC_TPMSBatVoltage2",
+    "VCSEC_TPMSBatVoltage3",
+];
 
 /// Signals this decoder reads otherwise than Sentry Six Manager on purpose: the drive units' power (0x266, 0x2E5) from
 /// bit 41, where a current Model Y sends it (docs/rebuilds.md#rules-11), and those messages' power limit and excess
 /// heat fields, which the power and its sign take up there, left out. Checked by
-/// `the_drive_units_power_decodes_from_bit_41` below.
-const OURS_DIFFER: [&str; 6] = [
+/// `the_drive_units_power_decodes_from_bit_41` below. And the wheel of each of 0x219's tyre sensors, from bit 40 (where
+/// Sentry reads it, bit 32, is the sensor's battery: docs/rebuilds.md#rules-12).
+const OURS_DIFFER: [&str; 10] = [
     "RearPower266",
     "FrontPower2E5",
     "RearPowerLimit266",
     "FrontPowerLimit2E5",
     "RearExcessHeatCmd",
     "FrontExcessHeatCmd",
+    "VCSEC_TPMSLocation0",
+    "VCSEC_TPMSLocation1",
+    "VCSEC_TPMSLocation2",
+    "VCSEC_TPMSLocation3",
 ];
 
 fn compare(got: &BTreeMap<String, [f64; 6]>, want: &BTreeMap<String, [f64; 6]>) {
@@ -127,18 +140,29 @@ fn a_real_log_decodes_as_sentry_manager_does_when_given() {
     eprintln!("real log: {} series, {} values, all equal", want.len(), want.values().map(|v| v[0]).sum::<f64>());
 }
 
-/// 0x219's tyre temperatures: page `i` (byte 0) carries slot `i`'s temperature in byte 2, raw value minus 40.
+/// 0x219's tyre sensors (made-up figures): page `i` (bits 0-2 of byte 0) carries sensor `i`'s temperature in byte 3 (raw
+/// value minus 40), its battery in byte 4 (0.01 V from 1.5 V) and its wheel in bits 40-42, among other bits set.
 #[test]
-fn tyre_temperatures_decode_from_0x219_pages_0_to_3() {
+fn the_tyre_sensors_decode_from_0x219_pages_0_to_3() {
     let d = Profile::Tesla3Y.dbc();
     let msg = &d.messages[&0x219];
-    for (page, raw) in [(0u8, 84u8), (1, 78), (2, 86), (3, 81)] {
-        let bytes = [page, 0, raw, 0, 0, 0, 0, 0];
-        let got = dbc::decode_frame(msg, &bytes);
-        let temp = got.iter().find(|(s, _)| s.name == format!("VCSEC_TPMSTemperature{page}")).map(|(_, v)| *v);
-        assert_eq!(temp, Some(f64::from(raw) - 40.0), "page {page}");
-        let temps = got.iter().filter(|(s, _)| s.name.starts_with("VCSEC_TPMSTemperature")).count();
-        assert_eq!(temps, 1, "page {page} carries only its own temperature");
+    for (page, temp, volt, wheel) in [(0u8, 50u8, 151u8, 2u8), (1, 48, 143, 0), (2, 56, 139, 1), (3, 51, 113, 4)] {
+        let bytes = [0xE0 | page, 0x80, 0x4D, temp, volt, 0xD8 | wheel, 0x04, 0];
+        let mut got: Vec<(String, f64)> = dbc::decode_frame(msg, &bytes)
+            .into_iter()
+            .map(|(s, v)| (s.name.clone(), (v * 100.0).round() / 100.0))
+            .collect();
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            got,
+            [
+                (format!("VCSEC_TPMSBatVoltage{page}"), (f64::from(volt) + 150.0) / 100.0),
+                ("VCSEC_TPMSDataIndex".to_string(), f64::from(page)),
+                (format!("VCSEC_TPMSLocation{page}"), f64::from(wheel)),
+                (format!("VCSEC_TPMSTemperature{page}"), f64::from(temp) - 40.0),
+            ],
+            "page {page} carries its own sensor alone"
+        );
     }
 }
 

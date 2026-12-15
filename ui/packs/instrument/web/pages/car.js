@@ -716,14 +716,22 @@ export async function mount(ctx) {
     // a tenth of a psi: the sensors send steps of about a third of one (bar has its two decimals already)
     const pressure = getUnits().pressure === 'psi' ? { digits: 1 } : {};
     const byWheel = tv.mapped || tyres.every((p) => p == null);
+    // the tyre sensors send their own battery only while they are awake (mostly while driving): when the newest was read
+    const battAt = byWheel ? Math.max(0, ...(n.tyres_battery_v || []).map((p) => (val(p) == null ? 0 : at(p) || 0))) : 0;
+    const battOld = battAt > 0 && newest != null && newest - battAt > 10 * 60000;
     const tyre = ([, label], i, right) => {
       const v = tyres[i];
       const isLow = tv.low[i] === true;
       const tc = val(n.tyres_c?.[i]);
+      const bv = byWheel ? val(n.tyres_battery_v?.[i]) : null;
       return h('div', { class: ['tire', right && 'tire--r', isLow && 'is-low'] },
         h('span', { class: 'tire-pos' }, byWheel ? label : `Sensor ${i + 1}`),
         h('span', { class: 'tire-val' }, aged(n.tyres_kpa?.[i], quantity(v, 'pressure', { ...pressure, why: v == null ? 'No reading' : null }), newest)),
         typeof tc === 'number' ? h('span', { class: 'tire-temp' }, aged(n.tyres_c[i], format(tc, 'temperature', { digits: 0 }), newest)) : null,
+        // the tyre sensor's own battery. The line under the card says how old the newest of the four is; one read well
+        // before it (a sensor that went quiet) says its own age
+        typeof bv === 'number' ? h('span', { class: 'tire-temp tire-batt', title: `The battery inside the ${label.toLowerCase()} tyre's pressure sensor, read ${formatDateTime(at(n.tyres_battery_v[i]), tz)}. A good one reads about 3 V, a little less in the cold.` }, icon('battery', 'ico--sm'), h('span', { class: 'sr-only' }, 'Sensor battery '), format(bv, 'voltage', { digits: 2 }),
+          battAt - at(n.tyres_battery_v[i]) > 10 * 60000 ? h('span', { class: 'aged-note' }, ` · ${ago(at(n.tyres_battery_v[i]))}`) : null) : null,
         isLow ? h('span', { class: 'tire-note' }, `${format(tv.against[i] - v, 'pressure', pressure)} under`) : null);
     };
     const wheel = (i) => (byWheel && tv.low[i] === true ? 'wheel is-low' : 'wheel');
@@ -736,7 +744,8 @@ export async function mount(ctx) {
           svg('rect', { class: 'body', x: 9, y: 3, width: 46, height: 112, rx: 19 }),
           svg('path', { class: 'glass', d: 'M15.5 36 Q32 28 48.5 36 L45.5 52 Q32 48 18.5 52 Z' }),
           svg('path', { class: 'glass', d: 'M18.5 86 Q32 90 45.5 86 L47.5 98 Q32 103 16.5 98 Z' })),
-        tyre(TYRES[1], 1, true), tyre(TYRES[2], 2, false), tyre(TYRES[3], 3, true)));
+        tyre(TYRES[1], 1, true), tyre(TYRES[2], 2, false), tyre(TYRES[3], 3, true)),
+      battAt > 0 ? h('p', { class: 'note tire-batt-note' }, icon('battery', 'ico--sm'), h('span', null, 'Each tyre sensor’s own battery, about 3 V when good.', battOld ? [' Read ', agoEl(battAt, tz), ': the sensors send it while driving.'] : null)) : null);
 
     const vehicle = panel({ title: 'Car status', icon: 'car', cover: 'nr.dash.panel.car-status' },
       kv([

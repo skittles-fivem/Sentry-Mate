@@ -322,15 +322,18 @@ pub struct NowView {
     pub pack_v: Option<V<f64>>,
     pub pack_a: Option<V<f64>>,
     pub location: Option<Location>,
-    /// Front left, front right, rear left, rear right when `tyres_slots_mapped`; else 0x219's slots in the car's
-    /// own order.
+    /// Front left, front right, rear left, rear right when `tyres_slots_mapped` (every input now); else the order an
+    /// older server kept them in.
     pub tyres_kpa: [Option<V<f64>>; 4],
     pub tyres_slots_mapped: bool,
     /// The four tyres' temperatures, °C, in the order of `tyres_kpa` (so `tyres_slots_mapped` says which wheel each
     /// is). CAN only (0x219), so only while the pressures shown are SMO's own; each is null when the car sent no
-    /// reading, or its reading is more than 5 minutes older than the car's newest CAN data. The tyre temperature's
-    /// place in 0x219 on the current firmware is not yet confirmed: a car that does not send it has all four null.
+    /// reading, or its reading is more than 5 minutes older than the car's newest CAN data.
     pub tyres_c: [Option<V<f64>>; 4],
+    /// The four tyre sensors' own batteries, V: always front left, front right, rear left, rear right. CAN only
+    /// (0x219), sent while the sensors are awake (mostly while driving), so each is its wheel's last reading with its
+    /// own time, however old; null when the car never sent one.
+    pub tyres_battery_v: [Option<V<f64>>; 4],
     /// The recommended (cold) pressure, front axle, and the rear's: typed, else the car's (CAN), else the door
     /// placard's for the car's wheel size (`tyre_recommended_source`).
     pub tyre_recommended_kpa: Option<Recommended>,
@@ -1898,6 +1901,7 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
         // (their order is the pressures' only while those are SMO's: an API input's name the wheels)
         tyres_c: [0, 1, 2, 3]
             .map(|i| can(s.extra.tire_temp_c[i], 0, "extra.tire_temp_c").filter(|_| !from.contains_key("tpms_bar"))),
+        tyres_battery_v: [0, 1, 2, 3].map(|i| vf(s.extra.tire_battery_v[i], 2, t(model::tire_battery_field(i)))),
         tyre_recommended_kpa: tyres
             .as_ref()
             .map(|x| recommended(x.recommended.front_kpa, "extra.tire_recommended_front_bar")),
@@ -2175,6 +2179,10 @@ fn live_tyres_over(n: &mut NowView, live: &Sample, seen: u128, smo: model::Origi
     }
     if all || (took && live.extra.tires_mapped == Some(true)) {
         n.tyres_slots_mapped = true;
+    }
+    // (by wheel whatever the pressures' order; one the stream gives no more is the last reading, never gone)
+    for (held, v) in n.tyres_battery_v.iter_mut().zip(live.extra.tire_battery_v) {
+        put_live(held, r(v, 2), t, smo, false);
     }
     if let (true, Some(front), Some(rear)) =
         (took, n.tyre_recommended_kpa.as_ref(), n.tyre_recommended_rear_kpa.as_ref())
@@ -2541,6 +2549,9 @@ pub(crate) fn hold_live_times(n: &mut NowView, before: &NowView) {
     for (v, b) in n.tyres_kpa.iter_mut().zip(&before.tyres_kpa).chain(n.tyres_c.iter_mut().zip(&before.tyres_c)) {
         hold(v, b);
     }
+    for (v, b) in n.tyres_battery_v.iter_mut().zip(&before.tyres_battery_v) {
+        hold(v, b);
+    }
     hold(&mut n.tyre_low, &before.tyre_low);
     hold(&mut n.est_range_km, &before.est_range_km);
     hold(&mut n.charge.added_kwh, &before.charge.added_kwh);
@@ -2875,6 +2886,7 @@ mod live_values_tests {
         x.plugged_in = Some(true);
         x.tires_mapped = Some(true);
         x.tire_temp_c = [Some(21.0), Some(22.0), Some(23.0), Some(24.0)];
+        x.tire_battery_v = [Some(2.98), Some(3.01), None, Some(2.94)];
         x.setpoint_left_c = Some(21.5);
         s
     }
@@ -2904,6 +2916,7 @@ mod live_values_tests {
         assert_eq!(n.setpoint_left_c.map(|o| o.value), Some(21.5));
         assert_eq!(n.tyres_kpa.map(|v| v.map(|v| v.value)), [Some(290.0), Some(287.5), Some(280.0), Some(282.5)]);
         assert_eq!(n.tyres_c.map(|v| v.map(|v| v.value)), [Some(21.0), Some(22.0), Some(23.0), Some(24.0)]);
+        assert_eq!(n.tyres_battery_v.map(|v| v.map(|v| v.value)), [Some(2.98), Some(3.01), None, Some(2.94)]);
         assert!(n.tyres_slots_mapped);
         assert_eq!(n.state, "parked");
         for r in ["sentry", "keep_climate_dog", "door_open"] {
