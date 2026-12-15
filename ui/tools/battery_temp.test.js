@@ -3,7 +3,7 @@
 //     Supercharging 40 to 60 °C shaded; 40 to 60 °C is the normal band while the pack is preconditioned for
 //     Supercharging or DC charging; a hotter reading stretches the bar and is never clipped; only above 40 °C (60 °C
 //     while warmed) is it marked high;
-//   - the cold-battery snowflake: on below 10 °C, off above 15 °C (no flicker between); a spell keeps its variant
+//   - the cold-battery snowflake: on below 10 °C, off above 11 °C (52 °F, as the owner saw the car do it) (no flicker between); a spell keeps its variant
 //     on every refresh; spells starting in buckets of the other parity get the other variant; about 1 % get C;
 //   - in Chromium on the dev API server: the card with a warmed pack, a heated cold one, a too-hot one and the three
 //     snowflakes; a failing history read is not tried again in the same 15 minutes; a colder live reading shows the
@@ -51,20 +51,20 @@ test('the battery bar widens while the pack is warmed, and stretches to fit', as
   assert.equal(batteryRange({ batteryC: 40 }).max, 65);
 });
 
-test('a cold spell: on below 10 °C, off above 15 °C, one variant per spell', async () => {
+test('a cold spell: on below 10 °C, off above 11 °C, one variant per spell', async () => {
   const { coldSpell, snowVariant, hash32, COLD } = await import(MODULE);
-  assert.deepEqual(COLD, { on_c: 10, off_c: 15 });
+  assert.deepEqual(COLD, { on_c: 10, off_c: 11 });
   const t0 = 1_780_000_000_000 - (1_780_000_000_000 % Q);
   const t = (i) => t0 + i * Q;
-  // 20 °C, then 9 °C (on), 12 °C (still on: no flicker), 16 °C (off), 13 °C (still off), 8 °C (on again)
-  const temps = [20, 9, 12, 16, 13, 8, 11];
+  // 20 °C, then 9 °C (on), 10.5 °C (still on: no flicker), 12 °C (off), 10.5 °C (still off), 8 °C (on again), 11 °C (still on)
+  const temps = [20, 9, 10.5, 12, 10.5, 8, 11];
   const tMs = temps.map((_, i) => t(i));
   const at = (n) => coldSpell({ tMs: tMs.slice(0, n), mins: temps.slice(0, n) });
   assert.deepEqual(at(1), { cold: false, startMs: null, estimated: true });
   assert.equal(at(2).startMs, t(1));
-  assert.equal(at(3).startMs, t(1), '12 °C keeps the spell');
+  assert.equal(at(3).startMs, t(1), '10.5 °C keeps the spell');
   assert.equal(at(4).cold, false);
-  assert.equal(at(5).cold, false, '13 °C does not start one');
+  assert.equal(at(5).cold, false, '10.5 °C does not start one');
   assert.equal(at(6).startMs, t(5));
   assert.equal(at(7).startMs, t(5), 'the second spell keeps its start as readings come');
   // the reading now counts as the newest bucket's

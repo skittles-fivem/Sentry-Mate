@@ -38,7 +38,8 @@ export const batteryHigh = (batteryC, range) => typeof batteryC === 'number' && 
 // reads says so yet, so it is estimated from the pack's temperature, with a gap between on and off so it does not
 // flicker: on below COLD.on_c, off again above COLD.off_c. A car that says its range is reduced by the cold
 // (`reduced_range`) turns it on as well.
-export const COLD = { on_c: 10, off_c: 15 };
+// (off above 11 °C: the owner saw the car take its snowflake away at 52 °F; when the car shows it is not known yet)
+export const COLD = { on_c: 10, off_c: 11 };
 // a cold spell is read from the battery's lowest temperature in 15-minute buckets (the server aligns them to UTC,
 // so every device finds the same start) over the last 10 days
 export const COLD_BUCKET_MS = 900_000;
