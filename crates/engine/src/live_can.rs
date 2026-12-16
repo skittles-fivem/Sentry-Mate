@@ -99,6 +99,8 @@ pub struct LiveCanNow {
     /// When (frame time, ms) what the stream says the car does (driving, charging or neither:
     /// [`crate::query::now::live_doing`]) last changed: the Overview's "since" while the stored Now has not caught up.
     pub doing_since_ms: Option<u64>,
+    /// The 12 V battery's cells as the stream has them ([`timeline::lv_cells::LV_NAMES`]).
+    pub lv: model::Thermal,
 }
 
 /// A car's live thermal readings as they stand ([`Engine::live_can_thermal`]).
@@ -128,6 +130,8 @@ struct CarLive {
     builder: timeline::SampleBuilder,
     decoder: dbc::Decoder,
     ids: HashSet<u32>,
+    /// Those of them with pages.
+    paged: HashSet<u32>,
     now: Option<Sample>,
     seen: u128,
     gear_held: Option<model::Gear>,
@@ -143,6 +147,8 @@ struct CarLive {
     frames: u64,
     /// Every signal of the frames read, by name, while named signals are kept ([`Engine::set_live_can_named`]).
     named: HashMap<&'static str, NamedNow>,
+    /// The newest frame of each message and page, by bus ([`CarLive::newer`]): its time (µs) and its first 8 bytes.
+    sent: HashMap<(u8, u32, u64), (u64, u64)>,
     /// The watched signals ([`Engine::watch_live_can`]): value, frame time and arrival (ms).
     watched: HashMap<&'static str, (f64, u64, u64)>,
     /// Of those in [`MOMENTARY`], the same of each value they had.
@@ -163,15 +169,18 @@ fn label_of(sig: &'static dbc::Signal, value: f64) -> Option<&'static str> {
 
 impl CarLive {
     fn new(profile: dbc::Profile, now: u64) -> CarLive {
+        let ids = timeline::live_message_ids(profile);
         CarLive {
             named: HashMap::new(),
+            sent: HashMap::new(),
             watched: HashMap::new(),
             moments: HashMap::new(),
             began_ms: now,
             profile,
             builder: timeline::SampleBuilder::new(profile, timeline::SampleParams::default()),
             decoder: dbc::Decoder::new(profile, &serde_json::Value::Null),
-            ids: timeline::live_message_ids(profile).into_iter().map(|(id, _)| id).collect(),
+            paged: ids.iter().filter(|(_, paged)| *paged).map(|(id, _)| *id).collect(),
+            ids: ids.into_iter().map(|(id, _)| id).collect(),
             now: None,
             seen: 0,
             gear_held: None,
@@ -183,6 +192,27 @@ impl CarLive {
             arrived_ms: now,
             frames: 0,
         }
+    }
+
+    /// Whether a frame is newer than the newest one read of its message and page on its bus, and notes it when it is.
+    /// A bridge may begin a stream with the newest frame of each again, up to 10 s old with its own time, or send one
+    /// late over another connection: such a frame changes nothing.
+    fn newer(&mut self, f: &logfmt::Frame) -> bool {
+        let data = f.payload();
+        let page = match self.profile.dbc().messages.get(&f.id) {
+            // (the page as the set reads it: the rest of the byte can differ)
+            Some(m) if m.mux.is_some() => m.mux_value(data).unwrap_or(0.0) as u64,
+            _ if self.paged.contains(&f.id) => data.first().map_or(0, |b| u64::from(*b)),
+            _ => 0,
+        };
+        let bytes = f.data.first_chunk::<8>().map_or(0, |b| u64::from_le_bytes(*b));
+        let sent = self.sent.entry((f.bus, f.id, page)).or_default();
+        // (two of one time that say different things are two frames: a clock can be no finer than that)
+        let newer = f.time_us > sent.0 || (f.time_us == sent.0 && bytes != sent.1);
+        if newer {
+            *sent = (f.time_us, bytes);
+        }
+        newer
     }
 }
 
@@ -281,8 +311,11 @@ impl Engine {
                 if !CAR_BUSES.contains(&f.bus) || !c.ids.contains(&f.id) || f.time_us > limit_us {
                     continue;
                 }
-                // (frames of two buses can come a little out of order: an older one still sets its signal, but
-                // the view's time stays the newest frame's)
+                // (one read already, or older than its message's newest, is as if it had not come; frames of other
+                // messages and buses can come a little out of order: the view's time stays the newest frame's)
+                if !c.newer(f) {
+                    continue;
+                }
                 c.builder.feed(&mut c.decoder, f);
                 if !watch.is_empty() {
                     let ts_ms = f.time_us / 1000;
@@ -401,6 +434,7 @@ impl Engine {
             charging_held: c.charging_held,
             time_to_full_since_ms: c.time_to_full.map(|(_, since)| since),
             doing_since_ms: c.doing.map(|(_, since)| since),
+            lv: c.builder.lv_live(c.newest_us, c.resumed_us),
         })
     }
 

@@ -73,6 +73,8 @@ pub mod server;
 pub mod sw;
 #[cfg(feature = "testkit")]
 pub mod testkit;
+#[doc(hidden)]
+pub mod thermal_feed;
 pub mod units;
 pub mod writes;
 
@@ -175,6 +177,8 @@ pub struct Inner {
     pub deck: resources::stream_deck::Deck,
     /// The cars' live stream switches ([`resources::live_link`]): their sealed file in `dir`.
     pub live_streams: resources::live_link::LiveStreams,
+    /// The Thermal page's readings pushed to the pages that show them ([`thermal_feed`]).
+    pub thermal: thermal_feed::ThermalFeed,
     /// What car control signs with ([`control::keys`]): in the data folder (`dir`'s parent), nothing before a pairing.
     pub control_keys: control::keys::KeyStore,
     /// The car commands under way and what is known of the cars' links ([`control::service`]).
@@ -229,6 +233,7 @@ pub struct Builder {
     release: Option<(Arc<dyn release::Fetch>, release::Build)>,
     this_build: release::Build,
     web_writes: WebWrites,
+    thermal_watch: std::time::Duration,
     services: HashMap<std::any::TypeId, Arc<dyn Any + Send + Sync>>,
 }
 
@@ -307,6 +312,13 @@ impl Builder {
         self
     }
 
+    /// How long a read of `/thermal?watch=1` has its session sent the car's changes (default
+    /// [`thermal_feed::WATCH_FOR`]).
+    pub fn thermal_watch(mut self, d: std::time::Duration) -> Builder {
+        self.thermal_watch = d;
+        self
+    }
+
     /// Hands the frame an engine part (one per type) that handlers read back with [`AppState::service`].
     pub fn service<T: Send + Sync + 'static>(mut self, s: Arc<T>) -> Builder {
         self.services.insert(std::any::TypeId::of::<T>(), s);
@@ -358,6 +370,7 @@ impl Builder {
             overview,
             deck,
             live_streams,
+            thermal: thermal_feed::ThermalFeed::new(self.thermal_watch),
             control_keys,
             control,
             control_sched: control::sched::Scheds::default(),
@@ -387,6 +400,7 @@ impl AppState {
             release: None,
             this_build: release::Build::local(),
             web_writes: WebWrites::default(),
+            thermal_watch: thermal_feed::WATCH_FOR,
             services: HashMap::new(),
         }
     }

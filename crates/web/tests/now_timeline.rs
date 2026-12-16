@@ -673,12 +673,15 @@ async fn thermal_carries_the_newest_readings_of_the_uploaded_logs() {
     let v = ok(&mut admin, &format!("/api/v1/cars/{}/thermal", k.car)).await;
     let last = |log: u64| t0 + log * 60_000 + 59_010;
     assert_eq!(v["live"], json!({ "state": "stopped", "age_ms": null }), "{v}");
-    assert_eq!(v["values"]["suction_kpa"], json!({ "value": 412.5, "at_ms": last(0) + 2 }), "{v}");
-    assert_eq!(v["values"]["compressor_on"], json!({ "value": false, "at_ms": last(1) + 1 }), "{v}");
+    assert_eq!(v["values"]["suction_kpa"], json!({ "value": 412.5, "at_ms": last(0) + 2, "live": false }), "{v}");
+    assert_eq!(v["values"]["compressor_on"], json!({ "value": false, "at_ms": last(1) + 1, "live": false }), "{v}");
     assert_eq!(v["values"]["compressor_rpm"]["value"], json!(0.0), "{v}");
     assert!(v["at_ms"].as_u64().unwrap() >= last(1) / 1000 * 1000, "{v}");
-    assert_eq!(v["values"].as_object().unwrap().len(), 33, "every reading is named: {v}");
+    assert_eq!(v["values"].as_object().unwrap().len(), 42, "every reading is named: {v}");
     assert!(v["values"]["octovalve_deg"].is_null() && v["values"]["fan_rpm"].is_null(), "{v}");
+    assert!(v.as_object().unwrap().get("seq").is_some_and(Value::is_null), "nobody watches: {v}");
+    let w = ok(&mut admin, &format!("/api/v1/cars/{}/thermal?watch=1", k.car)).await;
+    assert_eq!((&w["values"], w["seq"].is_u64()), (&v["values"], true), "{w}");
 }
 
 /// A frame of the made-up car's bus (candump text) at `t_ms`, its signals `values` (all in one message) put in by the

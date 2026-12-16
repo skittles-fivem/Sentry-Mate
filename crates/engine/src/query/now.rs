@@ -172,6 +172,51 @@ fn bricks_view(b: Option<&model::PackBricks>, smo_last: Option<u64>) -> Option<B
     })
 }
 
+/// The cells of a 16 V lithium low-voltage battery ([`NowView::lv_cells`]). All or nothing: the object is there only for
+/// a car and a moment at which its messages agree that it has one ([`timeline::lv_cells`]).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LvCellsView {
+    /// When the cells were sent.
+    pub at_ms: u64,
+    /// The car's live stream gave them and they still hold; else an uploaded log's, or the stream's last word.
+    pub live: bool,
+    /// Cell 1 first, V, all from one frame.
+    pub v: [f64; 4],
+    /// Highest minus lowest, V: the median of the last cell frames, as it jumps with the load.
+    pub imbalance_v: f64,
+    pub temp_c: Option<f64>,
+    /// The voltage the car aims at.
+    pub target_v: Option<f64>,
+}
+
+/// The only set whose cars send them.
+const LV_CELLS_SET: dbc::Profile = dbc::Profile::Tesla3Y;
+
+/// Whether cells sent at `at_ms` are no longer the car's current ones: the rule of the CAN-only readings.
+fn lv_old(at_ms: u64, newest_can_ms: Option<u64>) -> bool {
+    newest_can_ms.is_some_and(|l| at_ms.saturating_add(model::CAN_READING_STALE_MS) < l)
+}
+
+/// The newest word on the car's low-voltage cells among its thermal readings, and its time: none in it, the car has no
+/// such battery, or its messages did not agree.
+fn lv_word(t: &model::Thermal, live: bool) -> Option<(Option<LvCellsView>, u64)> {
+    let [a, b, c, d, imbalance, temp, target] = timeline::lv_cells::LV_NAMES;
+    let at_ms = t.word(a)?.1;
+    // (they are written together: one of another time is no part of this word)
+    let of = |name: &str| t.get(name).filter(|(_, at)| *at == at_ms).map(|(v, _)| v);
+    let view = || {
+        Some(LvCellsView {
+            at_ms,
+            live,
+            v: [of(a)?, of(b)?, of(c)?, of(d)?],
+            imbalance_v: of(imbalance)?,
+            temp_c: of(temp),
+            target_v: of(target),
+        })
+    };
+    Some((view(), at_ms))
+}
+
 /// SMO's newest value in a stored Now (the car's newest CAN data), from the times its values were recorded (`times`)
 /// and the API inputs that sent some of them (`from`).
 pub(crate) fn newest_can_ms(
@@ -269,6 +314,8 @@ pub struct NowView {
     pub setpoint_left_c: Option<V<f64>>,
     pub setpoint_right_c: Option<V<f64>>,
     pub lv_v: Option<V<f64>>,
+    /// The cells of a 16 V lithium 12 V battery; null for a car without one and while its messages do not agree.
+    pub lv_cells: Option<LvCellsView>,
     /// The high-voltage pack's voltage (V) and current (A), from the BMS on the CAN bus. The current is positive
     /// into the pack (charging, regenerating) and negative out of it (driving, the car running), the other way
     /// round from the samples' `battery_current_a`.
@@ -357,6 +404,8 @@ pub struct LiveBasis {
     wh_km: Option<f64>,
     /// The odometer where the drive under way started: the drive's distance from the live odometer.
     drive_odometer_km: Option<f64>,
+    /// When the car last said anything of its low-voltage cells ([`NowView::lv_cells`]), also that it has none.
+    lv_at_ms: Option<u64>,
 }
 
 /// [`NowView::flags`] as values, before they are written as JSON ([`flags_json`]): the live stream's go over them.
@@ -1542,6 +1591,12 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
     let tm = |f: &str| t(f).0;
     // SMO's newest value in the Now: the car's newest CAN data
     let smo_last = newest_can_ms(n.as_ref(), &times, &from);
+    // (a car set to the legacy set keeps none its logs gave under another)
+    let lv = s.extra.thermal.as_deref().filter(|_| dbc::Profile::from_name(c.profile().dbc_name()) == LV_CELLS_SET);
+    let (lv_cells, lv_at_ms) = match lv.and_then(|t| lv_word(t, false)) {
+        Some((w, at)) => (w.filter(|_| !lv_old(at, smo_last)), Some(at)),
+        None => (None, None),
+    };
     // a CAN-only reading ([`model::CAN_READINGS`]) is the car's current one while it is no more than
     // [`model::CAN_READING_STALE_MS`] older than the car's newest CAN data, as Sentry Six Manager shows them: past
     // that the car stopped sending it (the pipeline clears it as newer CAN data comes; this covers a Now kept from
@@ -1833,6 +1888,7 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
         setpoint_left_c: can(s.extra.setpoint_left_c, 1, "extra.setpoint_left_c"),
         setpoint_right_c: can(s.extra.setpoint_right_c, 1, "extra.setpoint_right_c"),
         lv_v: vf(s.lv_voltage_v, 2, t("lv_voltage_v")),
+        lv_cells,
         pack_v: vf(s.battery_voltage_v, 1, t("battery_voltage_v")),
         // (`+ 0.0`: no -0 A)
         pack_a: vf(s.battery_current_a.map(|a| -a + 0.0), 1, t("battery_current_a")),
@@ -1903,6 +1959,7 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
             api: m.cloned(),
             wh_km,
             drive_odometer_km,
+            lv_at_ms,
         },
     })
 }
@@ -2410,6 +2467,18 @@ pub(crate) fn hidden_over(e: &Engine, car: CarId, n: &mut NowView) {
     });
 }
 
+/// The live stream's low-voltage cells over the Now's: the newer word wins, also one that says there are none. With the
+/// stream stopped its last word stays while no log has a newer one, as on the Thermal page, and is no longer `live`.
+fn lv_cells_over(n: &mut NowView, view: &crate::live_can::LiveCanNow, fresh: bool) {
+    if let Some((w, at)) = lv_word(&view.lv, fresh).filter(|(_, at)| n.live_basis.lv_at_ms.is_none_or(|l| *at >= l)) {
+        n.lv_cells = w;
+        n.live_basis.lv_at_ms = Some(at);
+    }
+    if n.lv_cells.as_ref().is_some_and(|c| lv_old(c.at_ms, Some(view.sample.t_ms))) {
+        n.lv_cells = None;
+    }
+}
+
 /// [`shown_view`]'s overlay of a car's live view on its Now (`fresh_ms`, `every_ms`: the engine's options).
 pub(crate) fn shown_over(
     n: &mut NowView,
@@ -2423,6 +2492,7 @@ pub(crate) fn shown_over(
     if fresh {
         with_live_as(n, view, history, now, LiveMode::Overview);
     }
+    lv_cells_over(n, view, fresh);
     n.live = Some(LiveState {
         state: if fresh { "live" } else { "stopped" },
         last_frame_ms: view.sample.t_ms,
@@ -2476,6 +2546,12 @@ pub(crate) fn hold_live_times(n: &mut NowView, before: &NowView) {
     hold(&mut n.charge.added_kwh, &before.charge.added_kwh);
     hold(&mut n.charge.to_full_kwh, &before.charge.to_full_kwh);
     hold(&mut n.charge.to_full_min, &before.charge.to_full_min);
+    if let (Some(v), Some(b)) = (n.lv_cells.as_mut(), before.lv_cells.as_ref())
+        && (LvCellsView { at_ms: v.at_ms, ..b.clone() }) == *v
+        && b.at_ms <= v.at_ms
+    {
+        v.at_ms = b.at_ms;
+    }
     // (the flags are written from their values again, with the times held)
     n.flags = flags_json(&n.live_basis.flags);
 }
@@ -2773,6 +2849,7 @@ mod live_values_tests {
             charging_held: None,
             time_to_full_since_ms: None,
             doing_since_ms: None,
+            lv: Default::default(),
         }
     }
 

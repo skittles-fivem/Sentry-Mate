@@ -1185,8 +1185,13 @@ impl Thermal {
 
     /// A reading and when it was sent; `None`: never sent, or the car has none.
     pub fn get(&self, name: &str) -> Option<(f64, u64)> {
-        let (v, t) = *self.0.get(name)?;
+        let (v, t) = self.word(name)?;
         Some((v?, t))
+    }
+
+    /// The newest word of a reading (none in it: the car has none) and when it was sent.
+    pub fn word(&self, name: &str) -> Option<(Option<f64>, u64)> {
+        self.0.get(name).copied()
     }
 
     /// Takes in what `newer` knows: each reading from the later of the two (`newer` on a tie).

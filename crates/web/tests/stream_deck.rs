@@ -1088,6 +1088,7 @@ fn live_view(age_ms: u64) -> Option<engine::live_can::LiveCanNow> {
         charging_held: None,
         time_to_full_since_ms: None,
         doing_since_ms: None,
+        lv: Default::default(),
     })
 }
 

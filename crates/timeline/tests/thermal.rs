@@ -50,7 +50,8 @@ fn every_reading_is_read_from_its_place_and_page() {
         (1.2, 0x2BF, &bytes(0x01, &[(40, 2, 2), (49, 9, 256)])),
         (1.3, 0x2BF, &bytes(0x06, &[(8, 8, 41), (16, 8, 2), (24, 8, 20), (32, 8, 0), (40, 8, 200), (48, 8, 199)])),
         (2.0, 0x241, &bytes(0, &[(0, 9, 87), (22, 9, 301)])[..7]),
-        (2.1, 0x321, &bytes(0, &[(0, 10, 400), (10, 11, 1100), (40, 8, 95)])),
+        (2.1, 0x321, &bytes(0, &[(0, 10, 400), (10, 11, 1100), (21, 1, 1), (22, 2, 2), (32, 2, 1), (40, 8, 95)])),
+        (2.15, 0x321, &bytes(0, &[(0, 10, 400), (10, 11, 1100), (21, 1, 1), (22, 2, 2), (32, 2, 1), (40, 8, 95)])),
         // (signed, 40 °C at 0: -205 is 19.5 °C, 31 is 43.1 °C)
         (2.2, 0x2A4, &bytes(0, &[(0, 11, 2048 - 205), (33, 11, 31)])),
         (2.3, 0x353, &bytes(0, &[(56, 8, 256 - 19)])),
@@ -64,6 +65,8 @@ fn every_reading_is_read_from_its_place_and_page() {
         (3.3, 0x2A1, &bytes(0, &[(0, 16, 123)])),
         (3.4, 0x2C1, &bytes(2, &[(16, 8, 125)])),
         (3.5, 0x2C1, &bytes(1, &[(46, 4, 10)])),
+        (3.6, 0x395, &bytes(0x09, &[(16, 8, 50), (24, 8, 70)])),
+        (3.7, 0x396, &bytes(0x01, &[(16, 8, 20), (24, 8, 52)])),
     ]);
     let want = [
         ("powertrain_pump_rpm", 3000.0),
@@ -99,6 +102,16 @@ fn every_reading_is_read_from_its_place_and_page() {
         ("compressor_rpm", 1350.0),
         ("octovalve_deg", 125.0),
         ("heat_pump_mode", 10.0),
+        ("rear_oil_c", 30.0),
+        ("rear_oil_sure", 1.0),
+        ("rear_oil_flow_lpm", 3.0),
+        ("front_oil_c", 12.0),
+        ("front_oil_sure", 0.0),
+        ("front_oil_flow_lpm", 1.2),
+        // (the raw words: 1 a filled coolant bottle, 2 normal, 1 low)
+        ("coolant_ok", 1.0),
+        ("brake_fluid_ok", 2.0),
+        ("washer_fluid_ok", 1.0),
     ];
     for (name, v) in want {
         let got = value(&t, name).unwrap_or_else(|| panic!("{name} is not there"));
@@ -223,13 +236,75 @@ fn the_legacy_set_has_none() {
 #[test]
 fn the_bridge_is_asked_for_every_message_of_them_within_its_limit() {
     let ids = timeline::live_message_ids(dbc::Profile::Tesla3Y);
-    assert_eq!(ids.len(), 61);
+    assert_eq!(ids.len(), 65);
     assert!(ids.len() <= timeline::MAX_LIVE_MESSAGES && ids.windows(2).all(|w| w[0].0 < w[1].0));
-    for id in [0x2BF, 0x2C1, 0x2E1, 0x315, 0x332, 0x376, 0x381] {
+    for id in [0x261, 0x2BF, 0x2C1, 0x2E1, 0x315, 0x332, 0x376, 0x381, 0x677, 0x73A] {
         assert!(ids.contains(&(id, true)), "{id:x} has pages: {ids:x?}");
     }
-    for id in [0x241, 0x2A1, 0x2A4, 0x321, 0x353, 0x3FC] {
+    for id in [0x241, 0x2A1, 0x2A4, 0x321, 0x353, 0x395, 0x396, 0x3FC] {
         assert!(ids.contains(&(id, false)), "{id:x} has none: {ids:x?}");
     }
-    assert_eq!(ids.iter().filter(|(_, p)| *p).count(), 15, "{ids:x?}");
+    assert_eq!(ids.iter().filter(|(_, p)| *p).count(), 17, "{ids:x?}");
+}
+
+fn hex(s: &str) -> [u8; 8] {
+    let v: Vec<u8> = (0..8).map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap()).collect();
+    v.try_into().unwrap()
+}
+
+/// An oil pump's frames from a wake to the pump's stop: those without a reading are left out whole, so the last good
+/// one keeps its three values and its time.
+#[test]
+fn an_oil_pumps_frames_without_a_reading_are_left_out_whole() {
+    for (id, side) in [(0x395, "rear"), (0x396, "front")] {
+        let of = |t: &Thermal| ["oil_c", "oil_sure", "oil_flow_lpm"].map(|n| t.get(&format!("{side}_{n}")));
+        let empty =
+            ["f707ffffffff007d", "070fffffffff007d", "000f0040ff00007c", "f01e0029ff00137d", "060f112f1a28187d"];
+        for frame in empty {
+            assert!(read(&[(1.0, id, &hex(frame))]).is_empty(), "{frame}");
+        }
+        let good = hex("090f09510000057d");
+        let mut frames = vec![(1.0, id, good)];
+        frames.extend(empty.iter().enumerate().map(|(i, f)| (2.0 + i as f64, id, hex(f))));
+        let frames: Vec<(f64, u32, &[u8])> = frames.iter().map(|(t, i, f)| (*t, *i, &f[..])).collect();
+        let t = read(&frames);
+        let at = T0 + 1_000;
+        let [c, sure, flow] = of(&t);
+        assert_eq!((c, sure), (Some((41.0, at)), Some((1.0, at))));
+        assert!((flow.unwrap().0 - 0.54).abs() < 1e-9 && flow.unwrap().1 == at, "{flow:?}");
+        // not sure yet, and a flow of 0: a reading, as the pump has not started
+        let t = read(&[(1.0, id, &good), (2.0, id, &hex("010f00360000057d"))]);
+        assert_eq!(of(&t), [Some((14.0, at + 1_000)), Some((0.0, at + 1_000)), Some((0.0, at + 1_000))]);
+        // the same number on the chassis bus is a counter
+        assert_eq!(read_on(1, &[(1.0, id, &good)]), None);
+    }
+}
+
+#[test]
+fn a_fluids_flag_changes_only_when_two_frames_in_a_row_say_so() {
+    let f = |coolant: u64, brake: u64, washer: u64| {
+        bytes(0, &[(0, 10, 400), (21, 1, coolant), (22, 2, brake), (32, 2, washer)])
+    };
+    let (ok, low) = (f(1, 2, 2), f(0, 1, 1));
+    let names = ["coolant_ok", "brake_fluid_ok", "washer_fluid_ok"];
+    let of = |frames: &[(f64, [u8; 8])]| {
+        let frames: Vec<(f64, u32, &[u8])> = frames.iter().map(|(t, b)| (*t, 0x321, &b[..])).collect();
+        let t = read(&frames);
+        names.map(|n| t.word(n).map(|(v, at)| (v, at - T0)))
+    };
+    assert_eq!(of(&[(1.0, ok)]), [None; 3], "one frame says nothing");
+    let is = |c: f64, b: f64, w: f64, at: u64| [c, b, w].map(|v| Some((Some(v), at)));
+    assert_eq!(of(&[(1.0, ok), (2.0, ok)]), is(1.0, 2.0, 2.0, 2_000));
+    // one that flickers changes nothing, and the time stays that of the newest frame that agrees
+    assert_eq!(of(&[(1.0, ok), (2.0, ok), (3.0, low)]), is(1.0, 2.0, 2.0, 2_000));
+    assert_eq!(of(&[(1.0, ok), (2.0, ok), (3.0, low), (4.0, ok), (5.0, low)]), is(1.0, 2.0, 2.0, 4_000));
+    assert_eq!(of(&[(1.0, ok), (2.0, ok), (3.0, low), (4.0, low)]), is(0.0, 1.0, 1.0, 4_000));
+    // a frame sent again with its own time, or an older one, is no second one
+    assert_eq!(of(&[(1.0, ok), (2.0, ok), (3.0, low), (3.0, low)]), is(1.0, 2.0, 2.0, 2_000));
+    assert_eq!(of(&[(1.0, ok), (2.0, ok), (3.0, low), (2.5, low)]), is(1.0, 2.0, 2.0, 2_000));
+    // codes that say neither: none, by the same rule; so is a frame of nothing but zeros, whose coolant bit is 0 too
+    let none = f(1, 0, 3);
+    let got = of(&[(1.0, ok), (2.0, ok), (3.0, none), (4.0, none)]);
+    assert_eq!(got, [Some((Some(1.0), 4_000)), Some((None, 4_000)), Some((None, 4_000))]);
+    assert_eq!(of(&[(1.0, ok), (2.0, ok), (3.0, [0; 8]), (4.0, [0; 8])]), [Some((None, 4_000)); 3]);
 }

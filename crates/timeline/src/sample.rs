@@ -413,6 +413,15 @@ impl SampleBuilder {
         self.thermal.as_ref().map(|t| t.live(now_us, resumed_us)).unwrap_or_default()
     }
 
+    /// The 12 V battery's cells of [`SampleBuilder::thermal_live`] alone ([`crate::lv_cells::LV_NAMES`]).
+    pub fn lv_live(&self, now_us: u64, resumed_us: u64) -> model::Thermal {
+        let mut out = model::Thermal::default();
+        if let Some(t) = &self.thermal {
+            t.lv_live(now_us, resumed_us, &mut out);
+        }
+        out
+    }
+
     /// Forgets the thermal readings sent up to `t_us`.
     pub fn forget_thermal(&mut self, t_us: u64) {
         if let Some(t) = &mut self.thermal {
@@ -1017,7 +1026,7 @@ const LIVE_FIELDS: &[Field] = &[
 ];
 /// The bridge is asked for at most this many messages ([`live_message_ids`]): it sends each one at least once a
 /// second (and as its bytes change, at most every 100 ms), so the stream's load grows with their number.
-pub const MAX_LIVE_MESSAGES: usize = 64;
+pub const MAX_LIVE_MESSAGES: usize = 72;
 /// Series the battery % is worked out from besides its fields ([`SampleBuilder::soc`]).
 const LIVE_SERIES: &[&str] = &["BMS_nominalEnergyRemaining", "BMS_nominalFullPackEnergy", "BMS_energyBuffer"];
 

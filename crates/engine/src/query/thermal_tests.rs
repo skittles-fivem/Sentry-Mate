@@ -82,9 +82,13 @@ fn a_logs_readings_are_kept_and_an_older_log_or_reading_never_takes_their_place(
     );
     let v = json(&thermal_view(&e, car).unwrap());
     assert_eq!(v["at_ms"], json!(t));
-    assert_eq!(v["values"]["suction_kpa"], json!({ "value": 412.5, "at_ms": t - 700 }));
-    assert_eq!(v["values"]["liquid_c"], json!({ "value": 48.4, "at_ms": t - 400 }), "to the tenth, as the Now's");
-    assert_eq!(v["values"]["compressor_on"], json!({ "value": true, "at_ms": t - 100 }));
+    assert_eq!(v["values"]["suction_kpa"], json!({ "value": 412.5, "at_ms": t - 700, "live": false }));
+    assert_eq!(
+        v["values"]["liquid_c"],
+        json!({ "value": 48.4, "at_ms": t - 400, "live": false }),
+        "to the tenth, as the Now's"
+    );
+    assert_eq!(v["values"]["compressor_on"], json!({ "value": true, "at_ms": t - 100, "live": false }));
     assert_eq!(v["values"]["compressor_rpm"]["value"], json!(3080.0));
     assert_eq!(v["values"]["heat_pump_mode"]["value"], json!("cabin_heat_from_coolant"));
     assert_eq!(v["values"]["lcc_solenoid"]["value"], json!(false), "closed");
@@ -108,7 +112,7 @@ fn a_reading_five_minutes_behind_the_cars_newest_data_is_null() {
     store(&e, car, t, &[("rear_inverter_c", Some(21.0), t), ("dcdc_c", Some(18.0), t)]);
     store(&e, car, t + 300_000, &[("dcdc_c", Some(19.0), t + 300_000)]);
     let v = json(&thermal_view(&e, car).unwrap());
-    assert_eq!(v["values"]["rear_inverter_c"], json!({ "value": 21.0, "at_ms": t }), "just within");
+    assert_eq!(v["values"]["rear_inverter_c"], json!({ "value": 21.0, "at_ms": t, "live": false }), "just within");
     // (newer data of the car with no thermal reading in it counts too)
     e.note_now_live(car, &[Sample { t_ms: t + 300_001, speed_kmh: Some(0.0), ..Sample::default() }], Input::Smo)
         .unwrap();
@@ -155,21 +159,21 @@ fn the_live_stream_is_over_the_stored_readings_while_it_is_live_and_shown() {
 fn a_live_reading_not_repeated_is_gone_though_a_log_still_has_it() {
     let (_dir, e, car) = kit();
     let _rt = runtime(&e);
-    let t = now_ms() - 8_000;
+    let t = now_ms() - 13_000;
     e.set_live_now_cars([car]);
     assert!(e.live_can_open(car).is_some());
     assert!(e.live_can_frames(car, &[octovalve(t, 125), compressor(t, 100)]));
     store(&e, car, t + 900, &[("octovalve_deg", Some(125.0), t + 900)]);
-    for s in 1..=5 {
+    for s in 1..=10 {
         assert!(e.live_can_frames(car, &[compressor(t + s * 1_000, 100)]));
     }
     let at = |e: &Engine| thermal_view(e, car).unwrap().values["octovalve_deg"].as_ref().map(|v| v.at_ms);
     assert_eq!(at(&e), Some(t + 900), "still within its hold");
-    assert!(e.live_can_frames(car, &[compressor(t + 5_500, 100)]));
+    assert!(e.live_can_frames(car, &[compressor(t + 10_500, 100)]));
     assert_eq!(at(&e), None, "the car no longer sends it");
     assert!(thermal_view(&e, car).unwrap().values["compressor_on"].is_some());
-    assert!(e.live_can_frames(car, &[octovalve(t + 6_000, 95)]));
-    assert_eq!(at(&e), Some(t + 6_000), "and sends it again");
+    assert!(e.live_can_frames(car, &[octovalve(t + 11_000, 95)]));
+    assert_eq!(at(&e), Some(t + 11_000), "and sends it again");
 }
 
 /// The chassis bus's reading through the live stream, held longer: the car sends it more seldom.
@@ -183,11 +187,11 @@ fn the_autopilot_computers_live_temperature_is_held_over_its_longer_gaps() {
     f.bus = 1;
     assert!(e.live_can_frames(car, &[f]));
     let has = |e: &Engine| thermal_view(e, car).unwrap().values["autopilot_c"].as_ref().map(|v| v.value.clone());
-    for s in 1..=12 {
+    for s in 1..=15 {
         assert!(e.live_can_frames(car, &[compressor(t + s * 1_000, 100)]));
         assert_eq!(has(&e), Some(ThermalWord::Number(41.0)), "{s} s");
     }
-    assert!(e.live_can_frames(car, &[compressor(t + 12_500, 100)]));
+    assert!(e.live_can_frames(car, &[compressor(t + 15_500, 100)]));
     assert_eq!(has(&e), None);
 }
 
@@ -199,31 +203,271 @@ fn a_short_pause_of_the_stream_keeps_the_readings_until_they_come_again_and_a_lo
     assert!(e.live_can_open(car).is_some());
     assert!(e.live_can_frames(car, &[octovalve(t, 125), compressor(t, 100)]));
     let has = |e: &Engine| thermal_view(e, car).unwrap().values["octovalve_deg"].is_some();
-    // eight seconds without a frame: the first message after it does not say the others stopped
-    assert!(e.live_can_frames(car, &[compressor(t + 8_000, 100)]));
+    // twelve seconds without a frame: the first message after it does not say the others stopped
+    assert!(e.live_can_frames(car, &[compressor(t + 12_000, 100)]));
     assert!(has(&e));
-    assert!(e.live_can_frames(car, &[compressor(t + 10_900, 100)]));
+    assert!(e.live_can_frames(car, &[compressor(t + 14_900, 100)]));
     assert!(has(&e));
-    assert!(e.live_can_frames(car, &[compressor(t + 13_100, 100)]));
+    for ms in [17_800, 20_700, 22_100] {
+        assert!(e.live_can_frames(car, &[compressor(t + ms, 100)]));
+    }
     assert!(!has(&e), "not sent again within its hold after the pause");
-    assert!(e.live_can_frames(car, &[octovalve(t + 13_200, 125)]));
+    assert!(e.live_can_frames(car, &[octovalve(t + 22_200, 125)]));
     assert!(has(&e));
     // past the Overview's fresh window nothing is held
-    assert!(e.live_can_frames(car, &[compressor(t + 40_000, 100)]));
+    assert!(e.live_can_frames(car, &[compressor(t + 45_000, 100)]));
     assert!(!has(&e));
 }
 
+/// The stream stopped: its last word stays with its own time, no longer live, until a log has a newer one. An older
+/// log never takes its place.
 #[test]
-fn a_stream_with_no_frame_in_the_fresh_window_is_stopped_and_its_values_are_not_shown() {
+fn a_stopped_streams_last_word_stays_until_a_log_has_a_newer_one() {
     let (_dir, e, car) =
         crate::live_can::tests::kit_with(crate::Options { live_now_fresh_ms: 50, ..crate::Options::default() });
+    let _rt = runtime(&e);
+    let t = now_ms();
+    store(&e, car, t - 60_000, &[("compressor_on", Some(0.0), t - 60_000), ("dcdc_c", Some(18.0), t - 60_000)]);
     e.set_live_now_cars([car]);
     assert!(e.live_can_open(car).is_some());
-    assert!(e.live_can_frames(car, &[compressor(now_ms(), 100)]));
+    assert!(e.live_can_frames(car, &[compressor(t, 100)]));
     std::thread::sleep(std::time::Duration::from_millis(120));
-    let v = thermal_view(&e, car).unwrap();
-    assert_eq!(v.live.state, "stopped");
-    assert!(v.live.age_ms.unwrap() > 50 && v.values["compressor_on"].is_none());
+    let v = json(&thermal_view(&e, car).unwrap());
+    assert_eq!((&v["live"]["state"], &v["at_ms"]), (&json!("stopped"), &json!(t)));
+    assert!(v["live"]["age_ms"].as_u64().unwrap() > 50);
+    assert_eq!(v["values"]["compressor_on"], json!({ "value": true, "at_ms": t, "live": false }));
+    assert_eq!(v["values"]["dcdc_c"], json!({ "value": 18.0, "at_ms": t - 60_000, "live": false }));
+    store(&e, car, t + 1_000, &[("compressor_on", Some(0.0), t + 900)]);
+    let v = json(&thermal_view(&e, car).unwrap());
+    assert_eq!(v["values"]["compressor_on"], json!({ "value": false, "at_ms": t + 900, "live": false }));
+    // with the switch off nothing of the stream is here, stopped or not
+    e.set_live_now_cars([]);
+    let v = json(&thermal_view(&e, car).unwrap());
+    assert_eq!((&v["live"], &v["at_ms"]), (&json!({ "state": "stopped", "age_ms": null }), &json!(t + 1_000)));
+}
+
+fn bytes(page: u64, fields: &[(u32, u64)]) -> [u8; 8] {
+    fields.iter().fold(page, |v, (start, raw)| v | raw << start).to_le_bytes()
+}
+
+/// What an awake car sends in the half second from `t_ms`, as its bridge streams it: the slow messages on their own
+/// beat. `n`: the number of the half second.
+fn half_second(t_ms: u64, n: u64) -> Vec<logfmt::Frame> {
+    let f = |ms: u64, id: u32, b: [u8; 8]| frame(t_ms + ms, id, b);
+    let mut v = vec![
+        f(0, 0x2BF, bytes(2, &[(48, 100), (56, 27)])),
+        f(10, 0x2BF, bytes(6, &[(8, 41), (24, 20), (32, 0), (40, 200), (48, 199)])),
+        octovalve(t_ms + 20, 95),
+        compressor(t_ms + 30, 280),
+        f(40, 0x395, bytes(9, &[(16, 50), (24, 70)])),
+        f(50, 0x396, bytes(1, &[(16, 20), (24, 52)])),
+        f(60, 0x261, bytes(1, &[(32, 2_884)])),
+        f(70, 0x261, bytes(2, &[(3, 1_580)])),
+        f(80, 0x677, bytes(1, &[(8, 15_770), (24, 3_951), (40, 3)])),
+        f(90, 0x677, bytes(4, &[(24, 3_944), (40, 3_938), (56, 2)])),
+        f(100, 0x677, bytes(0, &[(41, 119)])),
+    ];
+    if n.is_multiple_of(2) {
+        v.push(f(200, 0x321, bytes(0, &[(0, 400), (10, 500), (21, 1), (22, 2), (32, 1), (40, 95)])));
+        let mut a = f(210, 0x3FC, bytes(128 + 41, &[]));
+        a.bus = 1;
+        v.push(a);
+    }
+    if n.is_multiple_of(6) {
+        v.push(f(300, 0x73A, bytes(0, &[(8, 3_942), (24, 3_938), (37, 3_951), (50, 3_945)])));
+    }
+    v
+}
+
+/// The values a page shows, without their times; and that each is the live stream's.
+fn shown(e: &Engine, car: CarId) -> Vec<(&'static str, ThermalWord)> {
+    let v = thermal_view(e, car).unwrap();
+    assert_eq!(v.live.state, "live");
+    v.values
+        .into_iter()
+        .filter_map(|(n, v)| v.map(|v| (n, v)))
+        .map(|(n, v)| {
+            assert!(v.live, "{n}");
+            (n, v.value)
+        })
+        .collect()
+}
+
+/// The bridge ends its stream every four minutes and opens the next: up to three seconds without a frame, and one more
+/// of each message missed after it. No reading goes or changes, the cells stay, and no flag moves.
+#[test]
+fn the_bridges_change_over_with_a_missed_frame_blinks_nothing() {
+    for lost_ms in [2_000, 2_900, 3_400] {
+        let (_dir, e, car) = kit();
+        let began = now_ms() - 60_000;
+        e.set_live_now_cars([car]);
+        assert!(e.live_can_open(car).is_some());
+        for n in 0..26 {
+            assert!(e.live_can_frames(car, &half_second(began + n * 500, n)));
+        }
+        let before = shown(&e, car);
+        assert_eq!(before.len(), 24, "{before:?}");
+        let lv = |e: &Engine| e.live_can_now(car).unwrap().lv.get("lv_cell1_v").map(|(v, _)| v);
+        assert_eq!(lv(&e), Some(3.942));
+        let again = began + 25 * 500 + 300 + lost_ms;
+        // the first frames of the new stream are of the quick messages alone
+        for n in 0..6 {
+            let quick: Vec<_> = half_second(again + n * 250, 1).into_iter().filter(|f| f.id == 0x2A1).collect();
+            assert!(e.live_can_frames(car, &quick));
+            assert_eq!((shown(&e, car), lv(&e)), (before.clone(), Some(3.942)), "{lost_ms} ms lost, batch {n}");
+        }
+        for n in 0..40 {
+            assert!(e.live_can_frames(car, &half_second(again + 1_500 + n * 500, n)));
+            assert_eq!((shown(&e, car), lv(&e)), (before.clone(), Some(3.942)), "{lost_ms} ms lost, half second {n}");
+        }
+    }
+}
+
+/// A bridge that begins its next stream with the newest frame of each message and page again, with their own times, up
+/// to 10 s old: nothing goes back, nothing counts twice.
+#[test]
+fn frames_a_new_stream_sends_again_change_nothing() {
+    let (_dir, e, car) = kit();
+    let t = now_ms() - 40_000;
+    e.set_live_now_cars([car]);
+    assert!(e.live_can_open(car).is_some());
+    let fluids = |t: u64, washer: u64| {
+        frame(t, 0x321, bytes(0, &[(0, 400), (10, 500), (21, 1), (22, 2), (32, washer), (40, 95)]))
+    };
+    let zero = |t: u64| frame(t, 0x315, bytes(1, &[(16, 40)]));
+    let mut sent = vec![
+        fluids(t, 2),
+        fluids(t + 1_000, 2),
+        octovalve(t + 1_500, 95),
+        // a washer flag that just began to say Low, and an inverter's first frame after a wake
+        fluids(t + 2_000, 1),
+        zero(t + 2_100),
+        compressor(t + 2_200, 280),
+    ];
+    assert!(e.live_can_frames(car, &sent));
+    let (before, now_before) = (thermal_view(&e, car).unwrap(), e.live_can_now(car).unwrap());
+    assert_eq!(before.values["washer_fluid_ok"].as_ref().unwrap().value, ThermalWord::Flag(true));
+    assert!(before.values["rear_inverter_c"].is_none());
+    // sent again three times over, the older ones after the newer
+    sent.reverse();
+    for _ in 0..3 {
+        assert!(e.live_can_frames(car, &sent));
+        assert_eq!(thermal_view(&e, car).unwrap().values, before.values);
+    }
+    let now_after = e.live_can_now(car).unwrap();
+    assert_eq!((now_after.sample, now_after.frames), (now_before.sample, now_before.frames));
+    // a new view (the server restarted) takes them, each with its own time, and the hold counts from that
+    e.live_can_close(car);
+    assert!(e.live_can_open(car).is_some());
+    assert!(e.live_can_frames(car, &[octovalve(t + 10_000, 125), compressor(t + 19_000, 280)]));
+    let octo = |e: &Engine| thermal_view(e, car).unwrap().values["octovalve_deg"].as_ref().map(|v| v.at_ms);
+    assert_eq!(octo(&e), Some(t + 10_000));
+    assert!(e.live_can_frames(car, &[compressor(t + 20_100, 280)]));
+    assert_eq!(octo(&e), None);
+}
+
+/// The fluids' frames come up to nine seconds apart: they outlast that, the rest does not wait so long.
+#[test]
+fn the_fluids_and_the_oil_are_held_as_long_as_their_frames_may_stay_away() {
+    let (_dir, e, car) = kit();
+    let t = now_ms() - 60_000;
+    e.set_live_now_cars([car]);
+    assert!(e.live_can_open(car).is_some());
+    let mut first = half_second(t, 0);
+    first.extend(half_second(t + 1_000, 2));
+    assert!(e.live_can_frames(car, &first));
+    let has = |e: &Engine, n: &str| thermal_view(e, car).unwrap().values[n].is_some();
+    for s in 2..=20 {
+        assert!(e.live_can_frames(car, &[compressor(t + s * 1_000, 100)]));
+        assert_eq!(has(&e, "rear_oil_c") && has(&e, "front_oil_flow_lpm"), s <= 11, "{s} s");
+        assert_eq!(has(&e, "coolant_ok") && has(&e, "outside_c"), s <= 16, "{s} s");
+    }
+}
+
+/// The 12 V battery's cells in the Now: from a log, from the stream over it, and none when the rules fail or the
+/// car's newer data leaves them behind. The 12 V figure itself is as it was.
+#[test]
+fn the_now_has_the_low_voltage_cells_all_or_nothing() {
+    use crate::query::now::shown_view;
+    let (_dir, e, car) = kit();
+    let _rt = runtime(&e);
+    let t = now_ms() - 90_000;
+    let cells = |e: &Engine| serde_json::to_value(shown_view(e, car).unwrap()).unwrap()["lv_cells"].clone();
+    assert!(cells(&e).is_null(), "a car that never sent them");
+    let log = |at: u64, v: Option<f64>| -> Vec<(&str, Option<f64>, u64)> {
+        timeline::lv_cells::LV_NAMES
+            .iter()
+            .map(|n| (*n, v.map(|v| if n.ends_with("_c") { 7.5 } else { v }), at))
+            .collect()
+    };
+    store(&e, car, t, &log(t - 2_000, Some(3.9)));
+    let want = json!({ "at_ms": t - 2_000, "live": false, "v": [3.9, 3.9, 3.9, 3.9], "imbalance_v": 3.9, "temp_c": 7.5, "target_v": 3.9 });
+    assert_eq!(cells(&e), want);
+    // they are no readings of the Thermal page's
+    assert!(thermal_view(&e, car).unwrap().values.keys().all(|n| !n.starts_with("lv_")));
+    // the stream: nothing of it until three cell frames agreed, then its own, whole
+    e.set_live_now_cars([car]);
+    assert!(e.live_can_open(car).is_some());
+    for n in 0..12 {
+        assert!(e.live_can_frames(car, &half_second(t + 10_000 + n * 500, n)));
+        assert_eq!(cells(&e), want, "{n}");
+    }
+    assert!(e.live_can_frames(car, &half_second(t + 16_000, 12)));
+    assert_eq!(
+        cells(&e),
+        json!({ "at_ms": t + 16_300, "live": true, "v": [3.942, 3.938, 3.951, 3.945], "imbalance_v": 0.013, "temp_c": 9.5, "target_v": 15.8 })
+    );
+    assert_eq!(shown_view(&e, car).unwrap().lv_v.unwrap().value, 15.7);
+    // not sent again: held for half a minute
+    for s in 1..=32 {
+        assert!(e.live_can_frames(car, &[compressor(t + 16_000 + s * 1_000, 100)]));
+        assert_eq!(cells(&e).is_null(), s > 30, "{s} s");
+    }
+    // back with the next three; a newer log that says they do not agree is none
+    for n in 0..13 {
+        assert!(e.live_can_frames(car, &half_second(t + 50_000 + n * 500, n)));
+    }
+    assert_eq!(cells(&e)["live"], json!(true));
+    store(&e, car, t + 60_000, &log(t + 60_000, None));
+    assert!(cells(&e).is_null());
+    // the stream off, and the car's newer data five minutes on: a log's are no longer the car's
+    e.live_can_close(car);
+    store(&e, car, t + 70_000, &log(t + 70_000, Some(3.8)));
+    assert!(cells(&e).is_object());
+    store(&e, car, t + 70_000 + 300_001, &[("dcdc_c", Some(19.0), t + 70_000 + 300_001)]);
+    assert!(cells(&e).is_null());
+}
+
+/// The stream stopped: the cells' last word stays, no longer live.
+#[test]
+fn a_stopped_streams_low_voltage_cells_stay_and_are_not_live() {
+    let (_dir, e, car) =
+        crate::live_can::tests::kit_with(crate::Options { live_now_fresh_ms: 400, ..crate::Options::default() });
+    e.set_live_now_cars([car]);
+    assert!(e.live_can_open(car).is_some());
+    let t = now_ms() - 10_000;
+    let frames: Vec<_> = (0..13).flat_map(|n| half_second(t + n * 500, n)).collect();
+    assert!(e.live_can_frames(car, &frames));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let n = crate::query::now::shown_view(&e, car).unwrap();
+    assert_eq!(n.live.unwrap().state, "stopped");
+    let c = n.lv_cells.unwrap();
+    assert_eq!((c.live, c.at_ms, c.v[0]), (false, t + 6_300, 3.942));
+}
+
+/// A car without the cell message (a lead-acid battery, or one not known): its 12 V figure and nothing more.
+#[test]
+fn a_car_without_the_cell_message_has_its_plain_12_v() {
+    let (_dir, e, car) = kit();
+    e.set_live_now_cars([car]);
+    assert!(e.live_can_open(car).is_some());
+    let t = now_ms() - 30_000;
+    for n in 0..40 {
+        let frames: Vec<_> = half_second(t + n * 500, n).into_iter().filter(|f| f.id != 0x73A).collect();
+        assert!(e.live_can_frames(car, &frames));
+    }
+    let n = crate::query::now::shown_view(&e, car).unwrap();
+    assert!(n.lv_v.is_some() && n.lv_cells.is_none());
 }
 
 #[test]

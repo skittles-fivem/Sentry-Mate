@@ -330,16 +330,27 @@ async fn now(State(app): State<AppState>, CarParam(car): CarParam, p: Params) ->
     crate::csv::answer(&p, "now", value)
 }
 
-/// The thermal system's newest readings ([`q::thermal`]); as [`now`], it only reads and never waits for a writer.
-async fn thermal(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
-    let e = app.service::<Engine>()?;
-    let value = app
-        .blocking_reads(move |_| {
-            let view = q::thermal::thermal_view(&e, car).map_err(failed)?;
-            serde_json::to_value(view).map_err(ApiError::server)
-        })
-        .await?;
+/// The thermal system's newest readings ([`q::thermal`]); as [`now`], it only reads and never waits for a writer. With
+/// `watch=1` the page shows them: its session's event streams get the changes for a while ([`crate::thermal_feed`]), and
+/// `seq` is the number of the state they go on from.
+async fn thermal(State(app): State<AppState>, v: Viewer, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
+    let (seq, view) = if p.one_of("watch", &["1"])?.is_some() {
+        let (seq, view) = crate::thermal_feed::watch(&app, v.session_id(), car).await?;
+        (Some(seq), view)
+    } else {
+        let e = app.service::<Engine>()?;
+        (None, app.blocking_reads(move |_| q::thermal::thermal_view(&e, car).map_err(failed)).await?)
+    };
+    let value = serde_json::to_value(WithSeq { view, seq }).map_err(ApiError::server)?;
     crate::csv::answer(&p, "thermal", value)
+}
+
+/// `/thermal` with the number of its state (null for a read that does not watch).
+#[derive(Serialize)]
+struct WithSeq {
+    #[serde(flatten)]
+    view: q::thermal::ThermalView,
+    seq: Option<u64>,
 }
 
 /// `/now` with the Wall Connector's live part.

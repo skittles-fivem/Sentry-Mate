@@ -17,6 +17,8 @@
 //!   each car once: a car's live Now that comes after the car's opening one went, before the `nows` event, follows
 //!   that event (the newest of them alone; a start's lanes and looks send a car's again within seconds). A car given
 //!   back to the account (or a car list changed) gets its newest Now the same way.
+//! - `thermal`: the changes of a car's thermal readings, only to the streams of a session whose page shows them now
+//!   ([`crate::thermal_feed`]).
 //! - When an admin changes an account's car list ([`Event::AccountCars`]), that account's streams get `fleet`
 //!   `added` / `removed` per car (or one `list_changed` with `car: null` when more than 100 changed, or when the
 //!   list was or becomes "every car"), then a `prefs` event.
@@ -119,6 +121,9 @@ pub enum Event {
     /// who may see them. `news`: not only the commands of `changed` (id and account), which each account is told of
     /// its own alone.
     Sched { car: CarId, news: bool, data: Arc<Value>, changed: Arc<Vec<(String, String)>> },
+    /// What changed of a car's thermal readings ([`crate::thermal_feed`]): to the streams of a session whose page shows
+    /// them.
+    Thermal { car: CarId, data: Arc<Value> },
     /// The two-step rules changed: every stream checks its session again (one that is now limited to setting up
     /// two-step sign-in, or not let in from where it is, ends).
     PolicyChanged,
@@ -653,6 +658,11 @@ impl St {
                 let shown = crate::control::sched::event_for(&self.app, who, *car, (*news, data), changed).await;
                 shown.map(|d| frame("sched", self.next_id(), &d)).into_iter().collect()
             }
+            Event::Thermal { car, data }
+                if self.access.allows(*car) && self.app.thermal.watching(self.v.session_id(), *car) =>
+            {
+                vec![frame("thermal", self.next_id(), &crate::thermal_feed::sent(data, self.app.now()))]
+            }
             Event::Prefs { account } if *account == me => self.prefs_frame().await.into_iter().collect(),
             Event::DefaultsChanged => self.prefs_frame().await.into_iter().collect(),
             Event::AccountCars { account } if *account == me => {
@@ -735,6 +745,7 @@ fn changes(before: &CarAccess, after: &CarAccess) -> Vec<(Option<CarId>, FleetCh
 }
 
 async fn run(app: AppState, v: Viewer, mut rx: broadcast::Receiver<Arc<Event>>, tx: mpsc::Sender<Bytes>) {
+    let _open = crate::thermal_feed::stream_opened(&app, v.session_id());
     let app_opening = app.events.opening.clone();
     let access = v.cars().clone();
     let admin = v.is_admin();

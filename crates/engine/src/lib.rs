@@ -3777,6 +3777,7 @@ mod now_again_tests {
             charging_held: Some(charging),
             time_to_full_since_ms: None,
             doing_since_ms: None,
+            lv: Default::default(),
         };
         query::now::with_live(&mut v, &live(t0 + 20_000, Some(model::Gear::P), 1.6, true), Some(&h), now);
         assert_eq!((v.state, v.driving), ("charging", false));
@@ -3832,6 +3833,7 @@ mod now_again_tests {
             gear_held: Some(model::Gear::P),
             charging_held: Some(charging),
             time_to_full_since_ms: None,
+            lv: Default::default(),
             doing_since_ms: Some(t_ms),
         };
         let shown = |view: &live_can::LiveCanNow, h: Option<&query::now::ChargeHistory>| {

@@ -169,11 +169,11 @@ one gets `401 bad_token` and has to use the car's upload token.)
   value the car's Overview and the Stream Deck show that is read on the CAN bus (speed, gear, battery, range, pack,
   temperatures, drive units, 12 V, charging and the cable, the charge port pins, the odometer, the tyres, each door,
   the trunk and frunk, Sentry, climate, Tow mode, the trailer and the rest of the Doors and modes card) and those
-  of the Thermal page's readings (`timeline::thermal`: pumps, flows, valves, refrigerant), never one
-  that carries a position or an elevation (a message with one is left out whatever else it carries; 0x3D9's
-  heading, sent beside the speed and the speed limit, is never shown from the stream). A Model 3/Y set asks for 61
-  messages (15 with pages: 0x142, 0x219, 0x243, 0x261, 0x2BF, 0x2C1, 0x2E1, 0x315, 0x332, 0x352, 0x376, 0x381, 0x757,
-  0x75D, 0x7D5), the legacy S/X set for 12; never more than 64 (`timeline::MAX_LIVE_MESSAGES`): the bridge sends each,
+  of the Thermal page's readings (`timeline::thermal`: pumps, flows, valves, refrigerant, motor oil, fluids) and of a
+  lithium 12 V battery's cells (`timeline::lv_cells`), never one that carries a position or an elevation (a message with one is left out whatever else it carries; 0x3D9's
+  heading, sent beside the speed and the speed limit, is never shown from the stream). A Model 3/Y set asks for 65
+  messages (17 with pages: 0x142, 0x219, 0x243, 0x261, 0x2BF, 0x2C1, 0x2E1, 0x315, 0x332, 0x352, 0x376, 0x381, 0x677,
+  0x73A, 0x757, 0x75D, 0x7D5), the legacy S/X set for 12; never more than 72 (`timeline::MAX_LIVE_MESSAGES`): the bridge sends each,
   and each page, at least once a second, so the stream's load grows with their number (0x381 alone has 27 pages). The
   bridge takes a changed list the next time it opens its stream, within five minutes. The bricks' voltages (0x401,
   with its many pages) are not asked for: the Overview does not show them. Then
@@ -181,14 +181,17 @@ one gets `401 bad_token` and has to use the car's upload token.)
   132#A01F…`, each written as the frame is seen, of those messages on the car's buses (not the Screenmate's own).
   An empty line every few seconds while the car is quiet keeps it open; the server ends it after 30 s with nothing
   (`idleSeconds`) and after 5 minutes (`maxSeconds`, `{ "ended": "again" }`: open the next at once). A new stream
-  of the car's upload tokens ends the older (`"replaced"`).
+  of the car's upload tokens ends the older (`"replaced"`). It may begin with the newest frame of each message and
+  page again, each with its own time: a frame sent already, or older than the newest of its message and page, changes
+  nothing.
 - Answers: `404 live_off` (an upload token while its car's live stream is off; a stream running when it is turned
   off ends at its next frames, `"live_off"`; one whose upload token is revoked ends within a second of the next data,
   `"bad_token"`), `401 bad_token` (not an upload token in use),
   `409 no_car` (its car is gone or sold, or an upload token has no car yet), `404 not_found` (a server whose data
   moved away). Wrong tokens count with the uploads'.
 - Nothing of it is stored on the server: the values are held in memory for the Stream Deck, and a value no frame
-  repeated for 5 s is gone, as from a log's second. The car's history comes from its logs as before.
+  repeated for 5 s is gone, as from a log's second (the Thermal page's readings after 10 or 15 s, the 12 V battery's
+  cells after 30 s). The car's history comes from its logs as before.
 - Never stored; shown on the Overview: with the car's **Show on the Overview** switch on (on with the stream, and
   turned on once by the update for a stream an older version turned on; an admin's to turn off; off with the stream
   and when the car is sold), the car's Overview (`/now` and the `now` events) shows the stream's values over its

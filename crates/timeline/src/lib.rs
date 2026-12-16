@@ -36,6 +36,7 @@ pub mod firmware;
 pub mod fuse;
 pub mod gapfill;
 pub mod health_test;
+pub mod lv_cells;
 mod read;
 pub mod sample;
 mod signals;
