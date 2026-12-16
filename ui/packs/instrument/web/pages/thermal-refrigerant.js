@@ -109,8 +109,8 @@ function drawTall({ run, tap, fluid, exchanger, card, text, words, value }) {
   tap(side, meet, 90, 'recirc', 'hot', 38, meet + 14, 'start', 'Recirculation');
   const g = card(134, 380, 108, 92, { car: CAR.comp, lit: running });
   text(g, 146, 404, 'Compressor', 'th-strong'); words(g, 146, 426, compressor, 'th-state'); value(g, 146, 455, (r) => rpm(r.num('compressor_rpm')));
-  fluid('Hot gas', 'hot', 'discharge_kpa', 'discharge_c', CAR.discharge, [40, up - 14], [102, up - 14], [178, up - 14]);
-  fluid('Cold gas', 'cold', 'suction_kpa', 'suction_c', CAR.suction, [40, down + 26], [110, down + 26], [186, down + 26]);
+  fluid('Hot gas', 'hot', 'discharge_kpa', 'discharge_c', CAR.discharge, [40, up - 14], [102, up - 14], [184, up - 14]);
+  fluid('Cold gas', 'cold', 'suction_kpa', 'suction_c', CAR.suction, [40, down + 26], [110, down + 26], [190, down + 26]);
   fluid('Liquid', 'liquid', 'liquid_kpa', 'liquid_c', CAR.liquid, [322, meet - 18, 'end'], [322, meet + 5, 'end'], [322, meet + 27, 'end']);
   exchanger(50, 572, 188, 56, 'Cabin evaporator', 'cold', 'Cools the cabin air', ['evap']);
   exchanger(50, 660, 188, 56, 'Chiller', 'cold', 'Cools the coolant', ['chill']);

@@ -123,23 +123,23 @@ function partsWide(kit) {
   const put = (x, y, width, name, opts) => { const g = card(x, y - 31, width, 62, opts); text(g, x + 12, y - 9, name, 'th-strong'); return g; };
   const pair = (g, x, y, name, of, gap) => { text(g, x, y, name); value(g, x + gap, y + 1, of); };
   // P
-  let g = put(418, LOW, 146, 'Motor loop pump', { car: CAR.pump });
-  wheel(g, 444, LOW + 11, 14, 'powertrain_pump_rpm', toneOf('P')); value(g, 464, LOW + 18, turns('powertrain_pump_rpm'));
-  g = put(222, LOW, 172, 'Motor loop inlet', { car: CAR.inlet });
-  value(g, 234, LOW + 18, deg('powertrain_inlet_c')); value(g, 382, LOW + 18, litres('powertrain_flow_lpm'), 'th-num', 'end');
-  g = card(2, 166, 196, 200, { car: CAR.electronics }); text(g, 14, 191, 'Power electronics', 'th-strong');
+  let g = put(424, LOW, 140, 'Motor loop pump', { car: CAR.pump });
+  wheel(g, 449, LOW + 11, 14, 'powertrain_pump_rpm', toneOf('P')); value(g, 468, LOW + 18, turns('powertrain_pump_rpm'));
+  g = put(224, LOW, 186, 'Motor loop inlet', { car: CAR.inlet });
+  value(g, 236, LOW + 18, deg('powertrain_inlet_c')); value(g, 399, LOW + 18, litres('powertrain_flow_lpm'), 'th-num', 'end');
+  g = card(2, 166, 208, 200, { car: CAR.electronics }); text(g, 14, 191, 'Power electronics', 'th-strong');
   ELECTRONICS.forEach(([name, key], i) => {
     // (from the bottom up: the coolant comes in below and leaves above)
     const y = 343 - i * 39;
-    text(g, 36, y, name); value(g, 188, y + 1, deg(key), 'th-num', 'end');
+    text(g, 36, y, name); value(g, 200, y + 1, deg(key), 'th-num', 'end');
   });
   rail(kit, g, 22, [221, 260, 299, 338]);
-  g = put(218, UP, 121, 'Coolant bottle', { car: CAR.bottle }); bottle(kit, g, 230, UP + 17);
+  g = put(224, UP, 121, 'Coolant bottle', { car: CAR.bottle }); bottle(kit, g, 236, UP + 17);
   g = put(361, UP, 204, 'Liquid-cooled condenser', { car: CAR.lcc, tone: 'hot', lit: warms }); text(g, 373, UP + 17, 'Valve'); words(g, 553, UP + 17, condenser, 'th-state', 'end');
   // R
-  g = card(X - 240, 8, 480, 62, { car: CAR.radiator, lit: cooling });
-  text(g, 464, 30, 'Radiator', 'th-strong'); words(g, 920, 30, radiator, 'th-state', 'end');
-  pair(g, 464, 56, 'Outside air', deg('outside_c'), 74); wheel(g, 634, 50, 14, 'fan_rpm'); pair(g, 656, 56, 'Fan', turns('fan_rpm'), 30); text(g, 780, 56, 'Efficiency'); value(g, 920, 57, efficiency, 'th-num', 'end');
+  g = card(X - 246, 8, 492, 62, { car: CAR.radiator, lit: cooling });
+  text(g, 458, 30, 'Radiator', 'th-strong'); words(g, 926, 30, radiator, 'th-state', 'end');
+  pair(g, 458, 56, 'Outside air', deg('outside_c'), 74); wheel(g, 628, 50, 14, 'fan_rpm'); pair(g, 650, 56, 'Fan', turns('fan_rpm'), 30); text(g, 776, 56, 'Efficiency'); value(g, 926, 57, efficiency, 'th-num', 'end');
   // the valve: its name on a strip that the pipes go under
   g = card(X - HALF, Y - HALF - NAME, 2 * HALF, NAME, { car: CAR.octo }); text(g, X, Y - HALF - 29, 'Octovalve', 'th-name', MID); words(g, X, Y - HALF - 11, octovalve, 'th-strong', MID);
   // C
@@ -147,10 +147,10 @@ function partsWide(kit) {
   wheel(g, 842, UP + 11, 14, 'battery_pump_rpm', toneOf('C')); value(g, 863, UP + 18, turns('battery_pump_rpm'));
   g = put(987, UP, 170, 'Chiller', { car: CAR.chiller, tone: 'cold', lit: chills }); text(g, 999, UP + 17, 'Valve'); words(g, 1145, UP + 17, chiller, 'th-state', 'end');
   // B
-  g = put(EAST - 87, 426, 174, 'Battery loop inlet', { car: CAR.batteryInlet });
-  value(g, EAST - 75, 444, deg('battery_inlet_c')); value(g, EAST + 75, 444, litres('battery_flow_lpm'), 'th-num', 'end');
-  g = put(710, 513, 326, 'Computers', { car: CAR.computers }); text(g, 722, 530, 'Autopilot'); autopilot(kit, g, 788, 531); pair(g, 872, 530, 'Infotainment', deg('infotainment_c'), 86);
-  g = put(360, 513, 312, 'Battery', { car: CAR.battery }); pair(g, 372, 530, 'Battery temp', deg('battery_min_c'), 82); text(g, 530, 530, 'Inlet temp'); value(g, 660, 531, deg('battery_inlet_c'), 'th-num', 'end');
+  g = put(EAST - 94, 426, 188, 'Battery loop inlet', { car: CAR.batteryInlet });
+  value(g, EAST - 82, 444, deg('battery_inlet_c')); value(g, EAST + 82, 444, litres('battery_flow_lpm'), 'th-num', 'end');
+  g = put(710, 513, 334, 'Computers', { car: CAR.computers }); text(g, 722, 530, 'Autopilot'); autopilot(kit, g, 788, 531); pair(g, 872, 530, 'Infotainment', deg('infotainment_c'), 86);
+  g = put(336, 513, 336, 'Battery', { car: CAR.battery }); pair(g, 348, 530, 'Battery temp', deg('battery_min_c'), 88); text(g, 522, 530, 'Inlet temp'); value(g, 660, 531, deg('battery_inlet_c'), 'th-num', 'end');
 }
 
 function partsTall(kit) {
@@ -185,5 +185,5 @@ function partsTall(kit) {
   g = card(76, 608, 110, 118, { car: CAR.computers }); text(g, 86, 630, 'Computers', 'th-strong');
   text(g, 86, 652, 'Autopilot'); autopilot(kit, g, 86, 673); text(g, 86, 696, 'Infotainment'); value(g, 86, 717, deg('infotainment_c'));
   g = card(6, 752, 338, 62, { car: CAR.battery }); text(g, 18, 774, 'Battery', 'th-strong');
-  text(g, 18, 800, 'Battery temp'); value(g, 164, 801, deg('battery_min_c'), 'th-num', 'end'); text(g, 186, 800, 'Inlet temp'); value(g, 332, 801, deg('battery_inlet_c'), 'th-num', 'end');
+  text(g, 18, 800, 'Battery temp'); value(g, 176, 801, deg('battery_min_c'), 'th-num', 'end'); text(g, 190, 800, 'Inlet temp'); value(g, 334, 801, deg('battery_inlet_c'), 'th-num', 'end');
 }
