@@ -1,22 +1,25 @@
-// Thermal: the car's coolant loops and refrigerant circuit, live, drawn as the car's own Service Mode screens are.
-// Two drawings (thermal-coolant.js, thermal-refrigerant.js) and the same figures as plain lists, which are what a
-// screen reader reads and what a phone shows first. ?screen=coolant|refrigerant|both is the open one; the pressure
-// unit (psi or bar) is the person's own for this page (preference `thermal_pressure`), temperatures follow their units.
+// Thermal: the car's coolant loops and refrigerant circuit, live. Two drawings (thermal-coolant.js,
+// thermal-refrigerant.js), each in a panel with the same readings as a plain list under it: with the car's own names and
+// the age of an old one, what a screen reader reads, folded on a computer (from the eye alone) and open on a phone. A drawing has a wide
+// layout and an upright one; the width of its panel picks it.
+// ?screen=coolant|refrigerant|both is the open one; the pressure unit (psi or bar) is the person's own for this page
+// (preference `thermal_pressure`), temperatures follow their units.
 // API: GET cars/{car}/thermal: the newest readings, each with its time or null, and whether the car's live view is
 // live. Read about once a second while it is and the page is in view, every 15 s otherwise.
 
 import { h, replace } from '../shared/dom.js';
-import { setText } from '../shared/live.js';
+import { setAttr, setText } from '../shared/live.js';
 import { DASH, NBSP, onUnitsChange } from '../shared/units.js';
 import { agoEl } from '../core/fmt.js';
 import { flash } from '../core/flash.js';
-import { kv, note, pageHead, panel, pill } from '../core/page.js';
+import { icon } from '../core/icons.js';
+import { kv, pageHead, panel, pill } from '../core/page.js';
 import { onPrefs, savePrefs } from '../core/prefs.js';
 import { afterScroll, scrolling } from '../core/stage.js';
-import { drawCoolant } from './thermal-coolant.js';
-import { drawRefrigerant } from './thermal-refrigerant.js';
-import { createDrawing, screenSvg } from './thermal-draw.js';
-import { READ_IDLE_MS, READ_LIVE_MS, compressorWords, flowRate, joined, octovalveWords, pressure, pressureUnit, readingsOf, rpm, screenOf, shutOffWords, temperature, valveWords } from './thermal-math.js';
+import { coolantScale, coolantSize, drawCoolant } from './thermal-coolant.js';
+import { createDrawing, drawingSvg } from './thermal-draw.js';
+import { drawRefrigerant, refrigerantScale, refrigerantSize } from './thermal-refrigerant.js';
+import { READ_IDLE_MS, READ_LIVE_MS, bottleWords, flowRate, joined, octovalveWords, pressure, pressureUnit, readingsOf, rpm, screenOf, temperature, valveWords } from './thermal-math.js';
 
 export const id = 'thermal';
 export const css = true;
@@ -26,47 +29,54 @@ const SCREEN_NAMES = [['coolant', 'Coolant'], ['refrigerant', 'Refrigerant'], ['
 const UNIT_NAMES = [['psi', 'psi'], ['bar', 'bar']];
 // a reading this much older than the newest one says its own age in the list
 const OLDER_MS = 60_000;
+// a panel narrower than this has the upright drawing: in the wide one the words would be under 10 px
+const WIDE_REM = 54, WIDE_PX = 904;
 
-// the lists: [label, reading, its words from its value (a number) and all readings]
-const temp = (v) => joined(temperature(v)), turns = (v) => joined(rpm(v), NBSP), litres = (v) => joined(flowRate(v, 1), NBSP);
+// the lists: [label, reading, its words from its value and all the readings, the car's own name where it is another]
+const temp = (v) => joined(temperature(v), NBSP), turns = (v) => joined(rpm(v), NBSP), litres = (v) => joined(flowRate(v, 1), NBSP);
 const COOLANT = [
-  ['Outside air', 'outside_c', temp], ['Radiator fan', 'fan_rpm', turns], ['Octovalve', 'octovalve_deg', octovalveWords],
-  ['Powertrain pump', 'powertrain_pump_rpm', turns], ['Powertrain loop inlet', 'powertrain_inlet_c', temp], ['Powertrain loop flow', 'powertrain_flow_lpm', litres],
-  ['Battery pump', 'battery_pump_rpm', turns], ['Battery loop inlet', 'battery_inlet_c', temp], ['Battery loop flow', 'battery_flow_lpm', litres],
-  ['DC-DC converter', 'dcdc_c', temp], ['Charger', 'charger_c', temp], ['Rear drive inverter', 'rear_inverter_c', temp], ['Front drive inverter', 'front_inverter_c', temp],
-  ['Autopilot computer', 'autopilot_c', temp], ['Infotainment computer', 'infotainment_c', temp], ['Battery, warmest', 'battery_max_c', temp], ['Battery, coolest', 'battery_min_c', temp],
+  ['Octovalve', 'octovalve_deg', octovalveWords], ['Coolant bottle', 'coolant_ok', (v, r) => bottleWords(r.is('coolant_ok'))], ['Outside air', 'outside_c', temp, 'Ambient Air'], ['Radiator fan', 'fan_rpm', turns],
+  ['Motor loop pump', 'powertrain_pump_rpm', turns, 'PT Pump'], ['Motor loop inlet', 'powertrain_inlet_c', temp, 'PT Loop Inlet'], ['Motor loop flow', 'powertrain_flow_lpm', litres, 'PT Loop Flow'],
+  ['Battery loop pump', 'battery_pump_rpm', turns, 'Battery Pump'], ['Battery loop inlet', 'battery_inlet_c', temp], ['Battery loop flow', 'battery_flow_lpm', litres],
+  ['DC-DC converter', 'dcdc_c', temp, 'PCS DCDC'], ['Charger', 'charger_c', temp, 'PCS Charger'], ['Rear inverter', 'rear_inverter_c', temp, 'Rear Drive Inverter'], ['Front inverter', 'front_inverter_c', temp, 'Front Drive Inverter'],
+  ['Autopilot computer', 'autopilot_c', temp, 'Autopilot'], ['Infotainment computer', 'infotainment_c', temp, 'Infotainment'], ['Battery, warmest', 'battery_max_c', temp, 'HV Battery Max'], ['Battery, coolest', 'battery_min_c', temp, 'HV Battery Min'],
 ];
 const refrigerantRows = (unit) => {
   const press = (v) => joined(pressure(v, unit(), unit() === 'bar' ? 1 : 0), NBSP);
   return [
-    ['Suction pressure', 'suction_kpa', press], ['Suction temperature', 'suction_c', temp],
-    ['Discharge pressure', 'discharge_kpa', press], ['Discharge temperature', 'discharge_c', temp],
+    ['Heat pump mode', 'heat_pump_mode', (v, r) => r.mode ?? DASH], ['Compressor', 'compressor_rpm', (v, r) => (r.comp === false ? 'Off' : v ? turns(v) : r.comp ? 'Running' : DASH)],
+    ['Cold gas pressure', 'suction_kpa', press, 'Suction'], ['Cold gas temperature', 'suction_c', temp, 'Suction'],
+    ['Hot gas pressure', 'discharge_kpa', press, 'Discharge'], ['Hot gas temperature', 'discharge_c', temp, 'Discharge'],
     ['Liquid pressure', 'liquid_kpa', press], ['Liquid temperature', 'liquid_c', temp],
-    ['Compressor', 'compressor_on', (_, r) => compressorWords(r)], ['Heat pump mode', 'heat_pump_mode', (_, r) => r.mode ?? DASH],
-    ['Chiller valve', 'chiller_pct', valveWords], ['Recirculation valve', 'recirc_pct', valveWords], ['Liquid cooled condenser valve', 'lcc_pct', valveWords], ['Liquid cooled condenser shut-off valve', 'lcc_solenoid', (_, r) => shutOffWords(r.flag('lcc_solenoid'))],
-    ['Left cabin condenser valve', 'cabin_left_pct', valveWords], ['Right cabin condenser valve', 'cabin_right_pct', valveWords], ['Evaporator valve', 'evaporator_pct', valveWords],
+    ['Left cabin condenser valve', 'cabin_left_pct', valveWords, 'CCL'], ['Right cabin condenser valve', 'cabin_right_pct', valveWords, 'CCR'], ['Liquid-cooled condenser valve', 'lcc_pct', valveWords, 'LCC'], ['Condenser shut-off valve', 'lcc_solenoid', (v, r) => (r.open.sol == null ? DASH : r.open.sol ? 'Open' : 'Closed'), 'LCC Solenoid'],
+    ['Recirculation valve', 'recirc_pct', valveWords, 'Recirc'], ['Chiller valve', 'chiller_pct', valveWords], ['Evaporator valve', 'evaporator_pct', valveWords],
   ];
 };
 
-/** One list: rows built once, then only the words that changed are written. */
-function readingsList(title, icon, rows) {
-  const none = h('p', { class: 'note th-none', hidden: true }, 'This car has not sent any of these readings yet.');
-  const lines = rows.map(([label, key, words]) => ({ key, words, label, out: h('span', { class: 'th-v', dataset: { reading: key } }), age: h('span', { class: 'th-age faint' }) }));
-  const el = panel({ title, icon, cls: 'th-list' }, none, kv(lines.map((l) => [l.label, [l.out, l.age]])));
+/** One list: rows built once, then only the words that changed are written. Show and Hide are for the eye alone. */
+function readingsList(title, rows) {
+  const lines = rows.map(([label, key, words, car]) => ({ key, words, label: [label, car ? h('span', { class: 'th-car' }, car) : null], out: h('span', { class: 'th-v', dataset: { reading: key } }), age: h('span', { class: 'th-age faint' }) }));
+  const body = kv(lines.map((l) => [l.label, [l.out, l.age]])), button = h('button', { class: 'btn btn--ghost btn--sm', type: 'button', onclick: () => fold(!body.classList.contains('sr-only')) });
+  const el = h('div', { class: 'th-list' }, h('div', { class: 'panel-head' }, h('h3', { class: 'panel-title' }, icon('signals'), 'All readings'), button), body);
+  function fold(shut) {
+    body.classList.toggle('sr-only', shut);
+    el.classList.toggle('is-folded', shut);
+    setText(button, shut ? 'Show' : 'Hide');
+    button.setAttribute('aria-label', `${shut ? 'Show' : 'Hide'} all readings: ${title.toLowerCase()}`);
+  }
+  fold(!document.documentElement.hasAttribute('data-phone'));
   return {
     el,
     update(r, tz) {
-      let any = false;
       for (const l of lines) {
         const text = l.words(r.num(l.key), r), at = r.at(l.key), missing = text === DASH;
-        if (!missing) any = true;
         // (a dash alone says nothing when it is read out)
         if (l.missing !== missing) { l.missing = missing; l.text = null; replace(l.out, missing ? [h('span', { 'aria-hidden': 'true' }, DASH), h('span', { class: 'sr-only' }, 'No reading')] : ''); }
         if (!missing && l.text !== text) { l.text = text; setText(l.out, text); }
+        setAttr(l.out, 'data-low', l.key === 'coolant_ok' && r.is(l.key) === false ? '' : null);
         const old = at != null && r.newest - at > OLDER_MS ? at : null;
         if (l.old !== old) { l.old = old; replace(l.age, old == null ? '' : agoEl(old, tz)); }
       }
-      none.hidden = any;
     },
   };
 }
@@ -89,18 +99,34 @@ export async function mount(ctx) {
   let screen = screenOf(ctx.query), unit = pressureUnit(ctx.prefs), asleep = car.now?.state === 'asleep';
   const reading = () => readingsOf(body, performance.now() - came);
 
-  /* ---------- the drawings */
-  const screens = [['coolant', 'Coolant loops', drawCoolant], ['refrigerant', 'Refrigerant circuit', drawRefrigerant]].map(([key, title, fill]) => {
-    const svg = screenSvg(), drawing = createDrawing(svg);
-    fill(drawing, { pressureUnit: () => unit });
-    const el = h('div', { class: 'th-scroll', dataset: { screen: key, nosnap: '' } },
-      h('div', { class: 'th-screen', role: 'img', 'aria-label': `${title}, drawn as on the car's screen. The figures are in the list of readings.` }, svg));
-    return { key, title, el, drawing, near: true };
+  /* ---------- the drawings, each with its list */
+  const mode = h('b');
+  const screens = [
+    ['coolant', 'Coolant loops', 'thermo', drawCoolant, coolantSize, coolantScale, COOLANT, null],
+    ['refrigerant', 'Refrigerant circuit', 'snow-a', drawRefrigerant, refrigerantSize, refrigerantScale, refrigerantRows(() => unit), h('span', { class: 'th-mode' }, 'Heat pump: ', mode)],
+  ].map(([key, title, icon, fill, size, scale, rows, side]) => {
+    const box = h('div', { class: 'th-drawing', role: 'img', 'aria-label': `${title}, drawn. The readings are in the list under it.` }), list = readingsList(title, rows);
+    const s = { key, box, list, drawing: null, tall: null, near: true, el: panel({ title, icon, side, cls: 'th-panel' }, box, list.el) };
+    s.el.dataset.screen = key;
+    /** The layout that fits the panel's width; true when it is a new one. */
+    s.fit = () => {
+      const width = box.clientWidth;
+      if (!width && s.drawing) return false;
+      const tall = width < Math.max(WIDE_PX, WIDE_REM * parseFloat(getComputedStyle(document.documentElement).fontSize));
+      if (tall === s.tall) return false;
+      s.tall = tall;
+      box.dataset.layout = tall ? 'tall' : 'wide';
+      const svg = drawingSvg(size(tall), box.dataset.layout);
+      s.drawing = createDrawing(svg, scale(tall));
+      fill(s.drawing, { tall, pressureUnit: () => unit });
+      replace(box, svg);
+      return true;
+    };
+    return s;
   });
-  const lists = { coolant: readingsList('Coolant readings', 'thermo', COOLANT), refrigerant: readingsList('Refrigerant readings', 'gauge', refrigerantRows(() => unit)) };
 
   /* ---------- the head */
-  const status = h('span', { class: 'th-status' });
+  const status = h('span', { class: 'th-status' }), doing = h('span', { class: 'th-doing' });
   const unitPick = choice('Pressure unit', UNIT_NAMES, (u) => {
     if (u === unit) return;
     setUnit(u);
@@ -110,8 +136,10 @@ export async function mount(ctx) {
   let said = null;
   function paintStatus(r) {
     const state = r.live ? 'live' : asleep ? 'asleep' : body.live?.state === 'hidden' ? 'hidden' : 'still';
-    if (said === `${state}|${state === 'live' ? '' : r.newest}`) return;
-    said = `${state}|${state === 'live' ? '' : r.newest}`;
+    setText(doing, !r.says ? '' : r.live ? r.says : `Last known: ${r.says[0].toLowerCase()}${r.says.slice(1)}`);
+    const now = `${state}|${state === 'live' ? '' : r.newest}`;
+    if (said === now) return;
+    said = now;
     status.dataset.state = state;
     const words = { live: 'Live', asleep: 'Asleep', hidden: 'Live stream not shown here', still: 'Not live' }[state];
     replace(status, pill(words, { tone: state === 'live' ? 'live' : 'plain' }),
@@ -123,7 +151,8 @@ export async function mount(ctx) {
   function draw() {
     const r = reading();
     wasLive = r.live;
-    for (const s of screens) if (screen === 'both' || s.key === screen) { s.drawing.update(r); lists[s.key].update(r, tz); }
+    for (const s of screens) if (!s.el.hidden) { s.fit(); s.drawing.update(r); s.list.update(r, tz); }
+    setText(mode, r.mode ?? DASH);
     paintStatus(r);
     wake();
   }
@@ -131,7 +160,7 @@ export async function mount(ctx) {
     screen = next;
     page.dataset.screen = next;
     screenPick.set(next);
-    for (const s of screens) { const off = next !== 'both' && s.key !== next; s.el.hidden = off; lists[s.key].el.hidden = off; }
+    for (const s of screens) s.el.hidden = next !== 'both' && s.key !== next;
     draw();
   }
   function setUnit(u) { unit = u; unitPick.set(u); draw(); }
@@ -139,7 +168,7 @@ export async function mount(ctx) {
   /* ---------- movement: only while something moves, the drawing is on screen and the person does not ask for less */
   const calm = matchMedia('(prefers-reduced-motion: reduce)');
   let raf = 0, last = 0;
-  const turning = () => (calm.matches || document.hidden ? [] : screens.filter((s) => s.near && !s.el.hidden && s.drawing.moving));
+  const turning = () => (calm.matches || document.hidden ? [] : screens.filter((s) => s.near && !s.el.hidden && s.drawing?.moving));
   function frame(t) {
     raf = 0;
     if (!ctx.alive()) return;
@@ -154,32 +183,22 @@ export async function mount(ctx) {
   ctx.on(calm, 'change', wake);
 
   const page = h('div', { class: 'th-page' },
-    pageHead({ eyebrow: car.name, title: 'Thermal', sub: [status], purpose: ctx.info.purpose, actions: [screenPick.el, unitPick.el] }),
-    h('div', { class: 'th-body' },
-      h('div', { class: 'th-screens' }, screens.map((s) => s.el)),
-      h('div', { class: 'th-lists' }, lists.coolant.el, lists.refrigerant.el)),
-    note('A dash, a white light or a grey valve means the car has not sent that reading. Pressures are absolute. The buttons and icons inside the drawing are the car’s own and do nothing here.'));
+    pageHead({ eyebrow: car.name, title: 'Thermal', titleExtra: h('span', { class: 'th-sub' }, status, doing), actions: [screenPick.el, unitPick.el] }),
+    h('div', { class: 'th-screens' }, screens.map((s) => s.el)));
   unitPick.set(unit);
   replace(ctx.view, page);
   show(screen);
   ctx.ready();
 
   if (globalThis.IntersectionObserver) {
-    const seen = new IntersectionObserver((list) => { for (const e of list) screens.find((s) => s.el === e.target).near = e.isIntersecting; wake(); });
-    for (const s of screens) seen.observe(s.el);
+    const seen = new IntersectionObserver((list) => { for (const e of list) screens.find((s) => s.box === e.target).near = e.isIntersecting; wake(); });
+    for (const s of screens) seen.observe(s.box);
     ctx.onCleanup(() => seen.disconnect());
   }
-  // a drawing wider than its box (a phone) scrolls sideways, from the keyboard too
+  // a panel that became narrow or wide: the other layout
   if (globalThis.ResizeObserver) {
-    const size = new ResizeObserver((list) => {
-      for (const { target: el } of list) {
-        const wide = el.scrollWidth > el.clientWidth + 1, s = screens.find((x) => x.el === el);
-        if (wide === el.hasAttribute('tabindex')) continue;
-        if (wide) el.scrollLeft = el.scrollWidth * 0.07; // (past the strip of icons)
-        for (const [k, v] of [['tabindex', '0'], ['role', 'group'], ['aria-label', `${s.title}: scrolls sideways`]]) if (wide) el.setAttribute(k, v); else el.removeAttribute(k);
-      }
-    });
-    for (const s of screens) size.observe(s.el);
+    const size = new ResizeObserver(() => { if (ctx.alive() && screens.some((s) => !s.el.hidden && s.fit())) draw(); });
+    for (const s of screens) size.observe(s.box);
     ctx.onCleanup(() => size.disconnect());
   }
 

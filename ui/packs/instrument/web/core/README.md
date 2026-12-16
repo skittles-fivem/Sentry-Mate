@@ -292,9 +292,7 @@ Interface size, Follow screen size and theme controls; `core/prefs.js` the accou
 ## Design tokens and classes
 
 Colours are CSS custom properties on `:root` (dark) and `:root[data-theme="light"]`; never write a colour into a
-page's CSS or JS, read the token (`cssVar('--live')` in JS). One exception: the drawings of Thermal
-(`pages/thermal-draw.js`, `thermal-coolant.js`, `thermal-refrigerant.js`) are a copy of the car's screen in its own
-colours, the same in both themes; the lists beside them give the same figures in the tokens.
+page's CSS or JS, read the token (`cssVar('--live')` in JS).
 
 | Tokens | For |
 |---|---|

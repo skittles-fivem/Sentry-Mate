@@ -19,7 +19,7 @@ test('no reading is a dash with no unit, never a 0', async () => {
   const m = await load('pages/thermal-math.js');
   for (const p of [m.temperature(null), m.pressure(null, 'psi'), m.pressure(null, 'bar'), m.rpm(null), m.flowRate(null)]) assert.equal(m.joined(p), '—');
   assert.deepEqual([m.octovalveWords(null), m.valveWords(null), m.modeWords(null), m.modeWords('')], ['—', '—', null, null]);
-  assert.deepEqual([m.joined(m.rpm(0), ' '), m.joined(m.temperature(0)), m.joined(m.flowRate(0), ' ')], ['0 RPM', '0°C', '0 LPM']);
+  assert.deepEqual([m.joined(m.rpm(0), ' '), m.joined(m.temperature(0)), m.joined(m.flowRate(0), ' ')], ['0 RPM', '0°C', '0 L/min']);
   for (const b of [null, {}, body({}), { at_ms: null, live: { state: 'stopped', age_ms: null }, values: {} }]) {
     const r = m.readingsOf(b);
     assert.deepEqual([r.num('suction_kpa'), r.loop, r.comp, r.newest, r.live && b?.at_ms == null], [null, null, null, null, false]);
@@ -44,26 +44,60 @@ test('a valve is open, closed or not known; only known octovalve positions join 
   assert.deepEqual([null, 0, 0.5, 1, 100].map(m.valveOpen), [null, false, false, true, true]);
   const r = m.readingsOf(body({ chiller_pct: 46, recirc_pct: 0 }));
   assert.deepEqual([r.open.chill, r.open.recirc, r.open.lcc, r.open.sol], [true, false, null, null]);
+  assert.deepEqual(['chill', 'recirc', 'lcc', 'sol'].map(r.standing), ['46 % open', 'Closed', 'Unknown', 'Unknown']);
+  assert.deepEqual([true, false].map((v) => { const s = m.readingsOf(body({ lcc_solenoid: v })); return [s.open.sol, s.standing('sol')]; }), [[true, 'Open'], [false, 'Closed']]);
   assert.deepEqual([95, 125, 96.5, 5, 65, 40, null].map(m.loopOf), ['bypass', 'parallel', 'bypass', 'series', 'ambient', null, null]);
   assert.deepEqual([m.octovalveWords(95), m.octovalveWords(40)], ['Series Radiator Bypass', 'Unknown position (40°)']);
-  assert.deepEqual(['cabin_heat', 'cabin_battery_heat', 'cabin_heat_from_coolant'].map(m.modeWords), ['Cabin heat', 'Cabin and battery heat', 'Cabin heat from coolant']);
-  assert.deepEqual([true, false, null].map((x) => m.readingsOf(body({ lcc_solenoid: x })).open.sol), [true, false, null]);
-  assert.deepEqual([true, false, null].map(m.shutOffWords), ['Open', 'Closed', '—']);
-  const words = (v) => m.compressorWords(m.readingsOf(body(v))).replace(/\s/, ' ');
-  assert.deepEqual([{ compressor_on: true, compressor_rpm: 3080 }, { compressor_on: true }, { compressor_on: false, compressor_rpm: 0 }, {}].map(words), ['3080 RPM', 'Running', 'Off', '—']);
+  assert.deepEqual(['off', 'battery_heat', 'cabin_heat', 'cabin_battery_heat', 'cabin_heat_from_coolant', 'some_mode'].map(m.modeWords), ['Off', 'Battery heat', 'Cabin heat', 'Cabin and battery heat', 'Cabin heat from the coolant', 'Some mode']);
+});
+
+test('the coolant bottle is OK or Low, and a loop stands only when its pumps are known to', async () => {
+  const m = await load('pages/thermal-math.js');
+  assert.deepEqual([true, false, null].map(m.bottleWords), ['OK', 'Low', '—']);
+  const r = m.readingsOf(body({ coolant_ok: false, powertrain_pump_rpm: 0, battery_pump_rpm: 2000 }));
+  assert.deepEqual([r.is('coolant_ok'), r.still], [false, { coolant: false, powertrain: true, battery: false }]);
+  assert.deepEqual(m.readingsOf(body({ powertrain_pump_rpm: 0 })).still, { coolant: false, powertrain: true, battery: false }, 'a pump that says nothing may be running');
+});
+
+test('one line says what the car is doing, only when the compressor and the valves do', async () => {
+  const { readingsOf } = await load('pages/thermal-math.js'), says = (v) => readingsOf(body(v)).says;
+  const heat = { compressor_rpm: 2500, heat_pump_mode: 'cabin_heat', chiller_pct: 46, cabin_left_pct: 100 };
+  assert.equal(says(heat), 'Warming the cabin with heat from the coolant');
+  assert.equal(says({ ...heat, heat_pump_mode: null }), 'Warming the cabin with heat from the coolant');
+  assert.equal(says({ ...heat, chiller_pct: null }), 'Warming the cabin');
+  const battery = { compressor_rpm: 2500, heat_pump_mode: 'battery_heat', lcc_pct: 100 };
+  assert.equal(says(battery), 'Warming the battery');
+  assert.equal(says({ ...battery, lcc_pct: 0, lcc_solenoid: true }), 'Warming the battery');
+  assert.equal(says({ ...heat, heat_pump_mode: 'cabin_battery_heat', lcc_pct: 60 }), 'Warming the cabin and the battery');
+  assert.equal(says({ ...heat, heat_pump_mode: 'cabin_heat_from_coolant' }), 'Warming the cabin with heat from the coolant');
+  // the mode, the compressor and the valves do not agree
+  for (const v of [{ ...heat, heat_pump_mode: 'battery_heat' }, { ...battery, heat_pump_mode: 'cabin_heat' }, { ...battery, lcc_pct: 0 }, { ...heat, heat_pump_mode: 'cabin_battery_heat' }, { ...heat, heat_pump_mode: 'cabin_heat_from_coolant', chiller_pct: 0 }, { ...heat, heat_pump_mode: 'off' }, { ...heat, compressor_rpm: 0 }]) assert.equal(says(v), null, JSON.stringify(v));
+  assert.equal(says({ compressor_rpm: 2500, evaporator_pct: 40, chiller_pct: 0 }), 'Cooling the cabin');
+  assert.deepEqual([says({ compressor_rpm: 0 }), says({ compressor_rpm: 0, heat_pump_mode: 'off', lcc_pct: 100 })], ['The heat pump is off', 'The heat pump is off']);
+  for (const v of [{}, { ...heat, compressor_rpm: null }, { compressor_rpm: 2500 }, { compressor_rpm: 2500, recirc_pct: 80 }]) assert.equal(says(v), null);
+  const on = (b) => readingsOf(body({ ...heat, compressor_on: b }));
+  assert.deepEqual([on(true).comp, on(false).comp, on(false).speed.refrigerant, on(true).speed.refrigerant], [true, false, 0, 145], 'whether it runs is a reading of its own');
+});
+
+test('every way the octovalve stands runs each length of pipe at most once', async () => {
+  const m = await load('pages/thermal-math.js');
+  assert.deepEqual(Object.keys(m.LOOPS).map((l) => m.loopParts(l).map(([p]) => p)), [['PCB'], ['PRCB'], ['PR', 'BC'], ['PB', 'CR']]);
+  assert.deepEqual(m.loopParts(null), []);
 });
 
 test('the fluids move only on current readings of a live view', async () => {
   const { readingsOf } = await load('pages/thermal-math.js');
-  const v = { powertrain_pump_rpm: 3000, battery_pump_rpm: 2000, compressor_on: true, compressor_rpm: 2500, fan_rpm: 0 };
+  const v = { powertrain_pump_rpm: 3000, battery_pump_rpm: 2000, compressor_rpm: 2500, fan_rpm: 0 };
   const speeds = (b, ms) => { const { coolant, powertrain, battery, refrigerant } = readingsOf(b, ms).speed; return [coolant, powertrain, battery, refrigerant].map(Math.round); };
   assert.deepEqual(speeds(body(v)), [288, 288, 192, 145]);
-  assert.deepEqual(speeds(body({ ...v, compressor_rpm: null })), [288, 288, 192, 145], 'the refrigerant has one speed, whatever the compressor\'s');
-  assert.deepEqual(speeds(body({ ...v, compressor_on: false, powertrain_pump_rpm: 0 })), [192, 0, 192, 0], 'in series either pump moves the coolant');
+  assert.deepEqual(speeds(body({ ...v, compressor_rpm: 9000 })), [288, 288, 192, 145], 'the refrigerant has one speed');
+  assert.deepEqual(speeds(body({ ...v, compressor_rpm: 0, powertrain_pump_rpm: 0 })), [192, 0, 192, 0], 'in series either pump moves the coolant');
   assert.deepEqual(speeds(body(v, { state: 'stopped', age_ms: 20000 })), [0, 0, 0, 0]);
   assert.deepEqual(speeds(body(v, { state: 'hidden', age_ms: 100 })), [0, 0, 0, 0]);
   assert.deepEqual(speeds(body(v), 16000), [0, 0, 0, 0], 'answers stopped coming');
-  assert.deepEqual(speeds(body({ ...v, compressor_on: [true, NOW - 60000] })), [288, 288, 192, 0], 'one old reading');
+  assert.deepEqual(speeds(body({ ...v, compressor_rpm: [2500, NOW - 60000] })), [288, 288, 192, 0], 'one old reading');
+  const on = { ...v, compressor_on: true };
+  assert.deepEqual([speeds(body({ ...on, compressor_rpm: null })), speeds(body({ ...on, compressor_on: [true, NOW - 60000] }))], [[288, 288, 192, 145], [288, 288, 192, 0]], 'whether the compressor runs is its own reading, whatever its speed, and an old one moves nothing');
   const still = readingsOf(body(v, { state: 'stopped', age_ms: null }));
   assert.deepEqual([still.num('compressor_rpm'), still.comp, still.spin('powertrain_pump_rpm')], [2500, true, 0], 'the last readings still show');
 });

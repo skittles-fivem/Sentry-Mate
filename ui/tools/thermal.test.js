@@ -2,7 +2,8 @@
 // Temperatures card; the switch between the screens is in the address and Back undoes it; psi at first, bar remembered
 // with the account; temperatures in the person's unit; a new reading shows within about a second while live; nothing moves when the
 // person asks for less motion, when the car is not live or when its stream stops; a car that never sent any has dashes
-// and neutral parts; ids are used once; a phone has the lists first and no sideways scroll of the page.
+// and neutral parts; no id is used twice; a computer has the whole drawing in its window; a phone has an upright one with
+// words of 14 px, the list open under it, and nothing scrolls sideways.
 // Run: node --test ui/tools/thermal.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -39,15 +40,15 @@ async function withPage(args, contextOpts, f) {
   try {
     const context = await browser.newContext(contextOpts), page = await context.newPage(), errors = [];
     page.on('pageerror', (e) => errors.push(e.message));
-    page.on('console', (m) => { if (m.type() === 'error' && !/net::ERR_/.test(m.text())) errors.push(m.text()); }); // (a map tile with no network here is none)
+    page.on('console', (m) => { if (m.type() === 'error' && !/net::ERR_/.test(m.text())) errors.push(m.text()); }); // (map tiles: no network here)
     await f({ page, context, origin: server.origin });
     assert.deepEqual(errors, []);
   } finally { await browser.close(); await server.stop(); }
 }
 const open = async (page, url, id = 'thermal') => { await page.goto(url); await page.waitForFunction((x) => document.documentElement.dataset.ready === x, id, { timeout: 30000 }); };
 const read = (page, key) => page.locator(`[data-reading="${key}"]`).textContent();
-const drawn = (page, screen) => page.evaluate((s) => [...document.querySelectorAll(`.th-scroll[data-screen="${s}"] text`)].filter((e) => !e.closest('[display="none"]')).map((e) => e.textContent), screen);
-const offsets = (page) => page.evaluate(() => [...document.querySelectorAll('.th-scroll:not([hidden]) [stroke-dashoffset]')].filter((e) => !e.closest('[display="none"]')).map((e) => e.getAttribute('stroke-dashoffset')).join());
+const drawn = (page, screen) => page.evaluate((s) => [...document.querySelectorAll(`.th-panel[data-screen="${s}"] svg.th-svg text`)].filter((e) => !e.closest('[display="none"]')).map((e) => e.textContent), screen);
+const offsets = (page) => page.evaluate(() => [...document.querySelectorAll('.th-panel:not([hidden]) [stroke-dashoffset]')].filter((e) => !e.closest('[display="none"]')).map((e) => e.getAttribute('stroke-dashoffset')).join());
 const prefs = async (context, origin, data) => assert.equal((await context.request.patch(`${origin}/api/v1/me/preferences`, { headers: { 'X-Sentry-Mate': '1' }, data })).status(), 200);
 /** The page's reading answered from here: change(values, body) edits the dev server's answer. */
 const answers = (page, change) => page.route('**/api/v1/cars/*/thermal', async (r) => { const res = await r.fetch(), b = await res.json(); change(b.values, b); await r.fulfill({ response: res, json: b }); });
@@ -59,7 +60,7 @@ test('it opens from the menu and from the Temperatures card, and the screen is i
   await page.locator('.temps-card .panel-link').click();
   await page.waitForFunction(() => document.documentElement.dataset.ready === 'thermal');
   assert.equal(new URL(page.url()).pathname, '/cars/c1/thermal');
-  const shown = () => page.locator('.th-scroll:visible').evaluateAll((l) => l.map((e) => e.dataset.screen));
+  const shown = () => page.locator('.th-panel:visible').evaluateAll((l) => l.map((e) => e.dataset.screen));
   assert.deepEqual(await shown(), ['coolant']);
   await page.getByRole('button', { name: 'Both', exact: true }).click();
   assert.deepEqual(await shown(), ['coolant', 'refrigerant']);
@@ -69,17 +70,16 @@ test('it opens from the menu and from the Temperatures card, and the screen is i
   await open(page, page.url());
   assert.deepEqual(await shown(), ['refrigerant']);
   // nothing in the drawing can be pressed or focused, and no id is used twice
-  assert.equal(await page.locator('.th-screen :is(a, button, [tabindex])').count(), 0);
+  assert.equal(await page.locator('.th-drawing :is(a, button, [tabindex])').count(), 0);
   const ids = await page.evaluate(() => [...document.querySelectorAll('.th-page [id]')].map((e) => e.id));
-  assert.ok(ids.length > 10);
   assert.equal(new Set(ids).size, ids.length);
 }));
 
 test('psi at first, bar remembered with the account; temperatures in the person\'s unit', OPTS, () => withPage([], LAPTOP, async ({ page, context, origin }) => {
   await open(page, `${origin}/cars/c1/thermal?screen=refrigerant`);
   assert.equal(await read(page, 'discharge_kpa'), '218 psi');
-  assert.equal(await read(page, 'discharge_c'), '66°C');
-  assert.ok((await drawn(page, 'refrigerant')).includes('218psi'));
+  assert.equal(await read(page, 'discharge_c'), '66\u00a0°C');
+  assert.ok((await drawn(page, 'refrigerant')).includes('218\u2009psi'));
   const saved = page.waitForResponse((r) => r.request().method() === 'PATCH' && /me\/preferences/.test(r.url()));
   await page.getByRole('button', { name: 'bar', exact: true }).click();
   assert.equal((await saved).status(), 200);
@@ -87,9 +87,9 @@ test('psi at first, bar remembered with the account; temperatures in the person\
   await prefs(context, origin, { units: { temperature: 'f' } });
   await open(page, `${origin}/cars/c1/thermal?screen=refrigerant`);
   assert.equal(await read(page, 'discharge_kpa'), '15.0 bar');
-  assert.equal(await read(page, 'discharge_c'), '151°F');
+  assert.equal(await read(page, 'discharge_c'), '151\u00a0°F');
   const t = await drawn(page, 'refrigerant');
-  assert.ok(t.includes('15bar') && t.includes('151°F') && !t.some((x) => /psi|°C/.test(x)), t.join('|'));
+  assert.ok(t.includes('15\u2009bar') && t.includes('151\u2009°F') && !t.some((x) => /psi|°C/.test(x)), t.join('|'));
 }));
 
 test('live: a new reading shows within about a second, the fluids move, and stop when the stream does', OPTS, () => withPage(['--live-now', 'live'], LAPTOP, async ({ page, origin }) => {
@@ -105,7 +105,7 @@ test('live: a new reading shows within about a second, the fluids move, and stop
   const t = Date.now();
   await page.waitForFunction(() => document.querySelector('[data-reading="powertrain_pump_rpm"]').textContent.startsWith('5010'), null, { timeout: 5000 });
   assert.ok(Date.now() - t < 2500, `shown after ${Date.now() - t} ms`);
-  assert.ok((await drawn(page, 'coolant')).includes('5010'));
+  assert.ok((await drawn(page, 'coolant')).includes('5010\u2009RPM'));
   state = 'stopped';
   await page.waitForFunction(() => document.querySelector('.th-status').dataset.state === 'still', null, { timeout: 5000 });
   const b = await offsets(page);
@@ -124,7 +124,7 @@ test('the person asks for less motion: the drawing stays still while live', OPTS
 
 test('a sleeping car says so and shows how old its last readings are, with nothing moving', OPTS, () => withPage(['--now-scene', 'asleep'], LAPTOP, async ({ page, origin }) => {
   const old = await (await page.request.get(`${origin}/api/v1/cars/c1/now`)).json();
-  await answers(page, (v, b) => { b.at_ms = old.at_ms - 7_200_000; for (const k in v) v[k] = null; v.compressor_on = { value: true, at_ms: b.at_ms }; v.cabin_left_pct = { value: 100, at_ms: b.at_ms }; });
+  await answers(page, (v, b) => { b.at_ms = old.at_ms - 7_200_000; for (const k in v) v[k] = null; v.compressor_rpm = { value: 2500, at_ms: b.at_ms }; v.cabin_left_pct = { value: 100, at_ms: b.at_ms }; });
   await open(page, `${origin}/cars/c1/thermal?screen=refrigerant`);
   assert.match(await page.locator('.th-status').textContent(), /^AsleepLast readings 2\sh/);
   const a = await offsets(page);
@@ -132,29 +132,134 @@ test('a sleeping car says so and shows how old its last readings are, with nothi
   assert.equal(await offsets(page), a);
 }));
 
-test('a car that never sent any: dashes, white lights, grey valves, no joins and no made-up number', OPTS, () => withPage([], LAPTOP, async ({ page, origin }) => {
+test('a car that never sent any: dashes, neutral valves, grey pipes, no joins and no made-up number', OPTS, () => withPage([], LAPTOP, async ({ page, origin }) => {
   await answers(page, (v, b) => { for (const k in v) v[k] = null; b.at_ms = null; });
   await open(page, `${origin}/cars/c3/thermal?screen=both`);
   const values = await page.locator('[data-reading]').allTextContents();
   assert.ok(values.length >= 30 && values.every((t) => t === '—No reading'), values.join('|'));
   for (const s of ['coolant', 'refrigerant']) {
     const t = await drawn(page, s);
-    assert.ok(t.filter((x) => x === '—').length >= 8, t.join('|'));
-    assert.ok(!t.some((x) => /\d|null|undefined|NaN|RUNNING|OFF|Bypass|Parallel/.test(x)), t.join('|'));
+    assert.ok(t.filter((x) => x.startsWith('—')).length >= 7, t.join('|'));
+    assert.ok(!t.some((x) => /\d|null|undefined|NaN|Running|Off|Not in use|Bypass|Parallel/.test(x)), t.join('|'));
   }
-  assert.equal(await page.locator('.th-screen circle:is([fill="#00f400"], [fill="#3bf000"])').count(), 0);
+  assert.deepEqual(await page.locator('.th-valve').evaluateAll((l) => [...new Set(l.map((e) => e.dataset.state))]), ['unknown']);
+  assert.equal(await page.locator('.th-live .th-pipe:visible, .th-arrow:visible').count(), 0);
+  assert.equal(await page.locator('.th-doing').textContent(), '', 'nothing is said of what it does');
   assert.equal(await offsets(page), '', 'no fluid is drawn');
-  assert.equal(await page.locator('.th-none:visible').count(), 2);
 }));
 
-test('a phone: the lists first, the drawing in a box that scrolls by itself, the page never sideways', OPTS, () => withPage([], PHONE, async ({ page, context, origin }) => {
+test('a laptop: the whole drawing in the window, and no word under 10 px', OPTS, () => withPage([], LAPTOP, async ({ page, origin }) => {
+  await page.route('**/api/v1/notices*', (r) => r.fulfill({ json: { items: [] } }));
+  for (const [s, [width, height]] of [['coolant', [1440, 900]], ['refrigerant', [1440, 900]], ['coolant', [1280, 720]], ['refrigerant', [1100, 700]]]) {
+    await page.setViewportSize({ width, height });
+    await open(page, `${origin}/cars/c1/thermal?screen=${s}`);
+    const r = await page.evaluate(() => {
+      const svg = document.querySelector('.th-panel:not([hidden]) .th-svg'), b = svg.getBoundingClientRect();
+      // (no words out of their card, nor on each other)
+      const out = [];
+      for (const g of svg.querySelectorAll('.th-card')) {
+        const c = g.querySelector('rect').getBBox(), t = [...g.querySelectorAll('text')].map((e) => [e.textContent, e.getBBox()]).filter(([, x]) => x.width);
+        for (const [i, [words, x]] of t.entries()) if (x.x < c.x + 4 || x.x + x.width > c.x + c.width - 4 || t.some(([, y], j) => j > i && x.x < y.x + y.width && y.x < x.x + x.width && x.y + 6 < y.y + y.height && y.y + 6 < x.y + x.height)) out.push(words);
+      }
+      return { out, layout: svg.dataset.layout, bottom: b.bottom, least: Math.min(...[...svg.querySelectorAll('text, tspan')].map((t) => parseFloat(getComputedStyle(t).fontSize))) * (b.height / svg.viewBox.baseVal.height), over: document.documentElement.scrollWidth - innerWidth };
+    });
+    assert.ok(r.least >= 10 && r.over <= 0 && !r.out.length, `${s} ${width}: ${JSON.stringify(r)}`);
+    if (width >= 1280) assert.ok(r.layout === 'wide' && r.bottom <= height, `${s} ${width}: ${JSON.stringify(r)}`);
+  }
+}));
+
+test('what the valves do: cabin heat and how the octovalve stands, with the car\'s names on the parts', OPTS, () => withPage(['--live-now', 'live'], LAPTOP, async ({ page, origin }) => {
+  let octovalve = 95;
+  await answers(page, (v) => { v.octovalve_deg.value = octovalve; });
+  await open(page, `${origin}/cars/c1/thermal?screen=both`);
+  assert.equal(await page.locator('.th-doing').textContent(), 'Warming the cabin with heat from the coolant');
+  const states = await page.locator('.th-valve').evaluateAll((l) => Object.fromEntries(l.map((e) => [e.querySelector('title').textContent, e.dataset.state])));
+  assert.deepEqual(states, { 'CCL Valve': 'open', 'CCR Valve': 'open', 'LCC Valve': 'closed', 'LCC Solenoid': 'closed', 'Evaporator Valve': 'closed', 'Chiller Valve': 'open', 'Recirc Valve': 'closed' });
+  const rings = () => page.locator('.th-panel[data-screen="coolant"] .th-live .th-pipe:visible').count();
+  assert.equal(await rings(), 1);
+  octovalve = 125;
+  await page.waitForFunction(() => [...document.querySelectorAll('.th-panel[data-screen="coolant"] text')].some((t) => t.textContent === 'Parallel'), null, { timeout: 5000 });
+  assert.equal(await rings(), 2, 'two loops');
+  assert.equal(await page.evaluate(() => new Set([...document.querySelectorAll('.th-panel[data-screen="coolant"] .th-flow')].filter((e) => !e.closest('[display="none"]')).map((e) => e.getAttribute('stroke-dasharray').split(' ').length)).size), 2, 'each loop has dashes of its own');
+  octovalve = 40;
+  await page.waitForFunction(() => [...document.querySelectorAll('.th-panel[data-screen="coolant"] text')].some((t) => t.textContent === 'Unknown position'), null, { timeout: 5000 });
+  assert.equal(await rings(), 0, 'no joins that are not known');
+}));
+
+test('the order the coolant and the refrigerant take: an arrow on every stretch, in the octovalve too, on a computer and a phone', OPTS, async () => {
+  for (const view of [LAPTOP, PHONE]) await withPage(['--live-now', 'live'], view, async ({ page, origin }) => {
+    const set = { octovalve_deg: 95, powertrain_pump_rpm: 3300 };
+    await answers(page, (v) => { for (const k in set) v[k] = set[k] === null ? null : { value: set[k], at_ms: v.outside_c.at_ms }; });
+    await open(page, `${origin}/cars/c1/thermal?screen=both`);
+    /** The boxes on screen: the cards by the car's name, the valve's body, the arrows that show and the electronics' rows. */
+    const look = () => page.evaluate(() => {
+      const box = (e) => { const b = e.getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2, l: b.left, r: b.right, t: b.top, b: b.bottom }; };
+      const svg = document.querySelector('.th-panel[data-screen="coolant"] .th-svg'), seen = (e) => !e.closest('[display="none"]');
+      const cards = Object.fromEntries([...svg.querySelectorAll('.th-card')].map((g) => [g.querySelector('title').textContent, box(g.querySelector('rect'))]));
+      const rows = Object.fromEntries([...svg.querySelectorAll('.th-card text')].map((t) => [t.textContent, box(t)]));
+      // (the pipes' own arrows: those between the rows of a card are in the card)
+      return { cards, rows, valve: box(svg.querySelector('.th-octo > rect')), arrows: [...svg.querySelectorAll('.th-heads .th-arrow')].filter(seen).map(box), inCard: [...svg.querySelectorAll('.th-order .th-arrow')].filter(seen).length,
+        grey: [...svg.querySelectorAll('.th-idle .th-pipe')].filter((e) => seen(e) && !e.dataset.tone).map(box) };
+    });
+    const inside = (a, v) => a.x > v.l && a.x < v.r && a.y > v.t && a.y < v.b;
+    const s = await look(), order = ['PT Pump', 'PT Loop Inlet', 'PCS and Drive Inverters', 'Coolant Bottle', 'LCC'];
+    // between each part and the next one on its straight pipe there is an arrow
+    const between = (p, q) => s.arrows.some((a) => a.x > Math.min(p.x, q.x) - 60 && a.x < Math.max(p.x, q.x) + 60 && ((a.l >= Math.min(p.r, q.r) - 3 && a.r <= Math.max(p.l, q.l) + 3) || (a.t >= Math.min(p.b, q.b) - 3 && a.b <= Math.max(p.t, q.t) + 3)));
+    for (const [p, q] of [...order.slice(1).map((q, i) => [order[i], q]), ['Battery Pump', 'Chiller'], ['Battery Loop Inlet', 'Autopilot and Infotainment'], ['Autopilot and Infotainment', 'HV Battery']]) assert.ok(between(s.cards[p], s.cards[q]), `no arrow from ${p} to ${q}`);
+    assert.equal(s.arrows.filter((a) => inside(a, s.valve)).length, 3, 'each passage has its arrow');
+    assert.ok(s.grey.some((g) => inside(g, s.valve)), 'the bypassed radiator has a grey passage');
+    // the coolant comes in beside the DC-DC converter and leaves beside the front inverter
+    const far = (row, card) => Math.hypot(view === LAPTOP ? 0 : row.x - card.x, row.y - card.y), near = (card, names) => names.sort((a, b) => far(s.rows[a], card) - far(s.rows[b], card))[0], names = ['DC-DC', 'Charger', 'Rear inverter', 'Front inverter'];
+    assert.deepEqual([near(s.cards['PT Loop Inlet'], [...names]), near(s.cards['Coolant Bottle'], [...names])], ['DC-DC', 'Front inverter']);
+    assert.equal(s.inCard, 3);
+    const until = (f, a) => page.waitForFunction(f, a, { timeout: 5000 });
+    set.octovalve_deg = 125; set.powertrain_pump_rpm = 0; set.coolant_ok = false; set.lcc_pct = 0; set.lcc_solenoid = null;
+    await until(() => document.querySelector('[data-reading="coolant_ok"]').textContent === 'Low');
+    const p = await look();
+    assert.equal(p.arrows.filter((a) => inside(a, p.valve)).length, 2, 'a loop that stands has grey passages with no arrow');
+    assert.equal(p.inCard, 0);
+    assert.ok((await drawn(page, 'coolant')).includes('Low'));
+    // one of its two valves says nothing: both drawings say so of the condenser
+    const lcc = (s2, name) => page.evaluate(([a, b]) => [...document.querySelectorAll(`.th-panel[data-screen="${a}"] .th-card`)].find((g) => g.querySelector('title').textContent === b).lastElementChild.textContent, [s2, name]);
+    assert.deepEqual([await lcc('coolant', 'LCC'), await lcc('refrigerant', 'Liquid Cooled Condenser (LCC)')], ['Unknown', 'Unknown']);
+    set.lcc_solenoid = false;
+    await until(() => [...document.querySelectorAll('.th-panel[data-screen="refrigerant"] .th-card text')].filter((t) => t.textContent === 'Not in use').length === 2);
+    // every stretch of the refrigerant has arrows that touch no card
+    set.evaporator_pct = 40; set.recirc_pct = 30; set.lcc_pct = 50; set.lcc_solenoid = true;
+    await until(() => ![...document.querySelectorAll('.th-panel[data-screen="refrigerant"] .th-valve')].some((v) => v.dataset.state !== 'open'));
+    const hit = await page.evaluate(() => {
+      const svg = document.querySelector('.th-panel[data-screen="refrigerant"] .th-svg'), b = (e) => e.getBoundingClientRect();
+      const cards = [...svg.querySelectorAll('.th-card rect, .th-valve circle')].map(b), arrows = [...svg.querySelectorAll('.th-heads .th-arrow')].filter((e) => !e.closest('[display="none"]')).map(b);
+      return { n: new Set(arrows.map((a) => `${Math.round(a.x)} ${Math.round(a.y)}`)).size, hidden: arrows.filter((a) => cards.some((c) => a.left < c.right - 3 && a.right > c.left + 3 && a.top < c.bottom - 3 && a.bottom > c.top + 3)).length };
+    });
+    assert.ok(hit.n >= 17 && hit.hidden === 0, JSON.stringify(hit));
+  });
+});
+
+test('the list is folded on a computer, for the eye alone', OPTS, () => withPage([], LAPTOP, async ({ page, origin }) => {
+  await open(page, `${origin}/cars/c1/thermal`);
+  const folded = () => page.locator('.th-panel:visible .th-list .kv').evaluate((e) => e.classList.contains('sr-only') && e.getBoundingClientRect().height <= 1);
+  assert.equal(await folded(), true);
+  await page.getByRole('button', { name: 'Show all readings: coolant loops' }).click();
+  assert.equal(await folded(), false);
+  await page.getByRole('button', { name: 'Hide all readings: coolant loops' }).click();
+  assert.equal(await folded(), true);
+}));
+
+test('a phone: an upright drawing with readable words, the list open under it, nothing sideways; turned, it fits again', OPTS, () => withPage([], PHONE, async ({ page, context, origin }) => {
   await prefs(context, origin, { units: { temperature: 'f' } });
   for (const s of ['coolant', 'refrigerant', 'both']) {
     await open(page, `${origin}/cars/c1/thermal?screen=${s}`);
     const r = await page.evaluate(() => {
-      const box = document.querySelector('.th-scroll:not([hidden])'), list = document.querySelector('.th-list:not([hidden])');
-      return { over: document.documentElement.scrollWidth - document.documentElement.clientWidth, inner: box.scrollWidth - box.clientWidth, first: list.getBoundingClientRect().top < box.getBoundingClientRect().top, tab: box.tabIndex };
+      const svg = document.querySelector('.th-panel:not([hidden]) .th-svg'), list = document.querySelector('.th-panel:not([hidden]) .th-list .kv'), b = svg.getBoundingClientRect(), v = svg.viewBox.baseVal;
+      // (no words that stick out of the drawing)
+      const out = [...svg.querySelectorAll('text')].filter((t) => { const x = t.getBBox(); return x.width && (x.x < 0 || x.x + x.width > v.width); }).map((t) => t.textContent);
+      // (nor out of their card)
+      for (const t of svg.querySelectorAll('.th-card > text')) { const x = t.getBBox(), c = t.parentNode.querySelector('rect').getBBox(); if (x.width && (x.x < c.x + 4 || x.x + x.width > c.x + c.width - 4)) out.push(t.textContent); }
+      return { layout: svg.dataset.layout, over: document.documentElement.scrollWidth - document.documentElement.clientWidth, scale: b.width / v.width, out, open: !list.classList.contains('sr-only'), under: list.getBoundingClientRect().top >= b.bottom };
     });
-    assert.ok(r.over <= 0 && r.inner > 100 && r.first && r.tab === 0, `${s}: ${JSON.stringify(r)}`);
+    assert.ok(r.layout === 'tall' && r.over <= 0 && r.scale >= 0.98 && !r.out.length && r.open && r.under, `${s}: ${JSON.stringify(r)}`);
   }
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.waitForFunction(() => [...document.querySelectorAll('.th-svg')].every((e) => e.dataset.layout === 'wide'), null, { timeout: 5000 });
 }));

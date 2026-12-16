@@ -3,7 +3,7 @@
 // send stays unknown (null) all the way: a dash, a neutral valve, no flow; never a made-up number.
 // Pure: ui/tools/thermal-math.test.js.
 
-import { DASH, NBSP, parts } from '../shared/units.js';
+import { DASH, parts } from '../shared/units.js';
 import { formatNumber } from '../shared/i18n.js';
 
 /** The page follows the car's stream this closely while it is live (ms), and looks this seldom otherwise. */
@@ -12,33 +12,36 @@ export const READ_IDLE_MS = 15_000;
 /** A live view this old (ms) is not live any more, and a reading this far behind the newest data is not current. */
 export const FRESH_MS = 15_000;
 
-/** The names the car's screen gives to how the octovalve joins the pipes. */
+/** The car's names for how the octovalve joins the pipes. */
 export const LOOPS = Object.freeze({ bypass: 'Series Radiator Bypass', series: 'Series', parallel: 'Parallel', ambient: 'Ambient Source' });
 /** The octovalve's position (degrees) -> how it joins the pipes. Only positions that are known for certain: any other
  * one is drawn with no joins. A new one is one line here. */
 const OCTOVALVE = Object.freeze([[5, 'series'], [65, 'ambient'], [95, 'bypass'], [125, 'parallel']]);
 const OCTOVALVE_NEAR = 2;
+/** The four lengths of coolant pipe the octovalve joins (P powertrain, R radiator, C chiller, B battery): for each way
+ * it stands its rings, each in the order the coolant runs, with the name of the speed it runs at. */
+const PARTS = Object.freeze({ bypass: [['PCB', 'coolant']], series: [['PRCB', 'coolant']], parallel: [['PR', 'powertrain'], ['BC', 'battery']], ambient: [['PB', 'powertrain'], ['CR', 'battery']] });
+export const loopParts = (loop) => PARTS[loop] ?? [];
 
-/** The valves of the refrigerant circuit -> their reading: percent open, or of `sol`, the condenser's shut-off valve,
- * open or not. */
+/** The valves of the refrigerant circuit -> their reading: percent open, or for `sol`, the liquid-cooled condenser's
+ * shut-off valve, whether it is. */
 export const VALVES = Object.freeze({ recirc: 'recirc_pct', lcc: 'lcc_pct', sol: 'lcc_solenoid', ccr: 'cabin_right_pct', ccl: 'cabin_left_pct', chill: 'chiller_pct', evap: 'evaporator_pct' });
 /** Under this many percent a valve counts as closed. */
 export const OPEN_PCT = 1;
 
 /** Coolant: units of the drawing a second for each RPM of its pump. Refrigerant: one speed whenever the compressor
- * runs, whatever its RPM, as on the car's screen. Fans and pump wheels: degrees a second for each RPM. */
+ * runs, whatever its RPM, as the car draws it. Fans and pump wheels: degrees a second for each RPM. */
 const COOLANT_PER_RPM = 0.096, REFRIGERANT_SPEED = 145, WHEEL_PER_RPM = 300 / 3300;
 
 const numberOf = (pair) => (pair && typeof pair.value === 'number' && Number.isFinite(pair.value) ? pair.value : null);
-const flagOf = (pair) => (typeof pair?.value === 'boolean' ? pair.value : null);
 
 export function loopOf(deg) {
   if (deg == null) return null;
   return OCTOVALVE.find(([at]) => Math.abs(at - deg) <= OCTOVALVE_NEAR)?.[1] ?? null;
 }
 
-/** true open, false closed, null not known; from its percentage, or from a shut-off valve's own true or false. */
-export const valveOpen = (v) => (v == null ? null : typeof v === 'boolean' ? v : v >= OPEN_PCT);
+/** true open, false closed, null not known. */
+export const valveOpen = (pct) => (pct == null ? null : pct >= OPEN_PCT);
 
 /** Whether the car's live view is live: `elapsedMs` is how long ago the answer came in. */
 export function isLive(body, elapsedMs = 0) {
@@ -48,59 +51,98 @@ export function isLive(body, elapsedMs = 0) {
 
 /**
  * What the page draws, from the answer of /cars/{car}/thermal (null before there is one):
- *   num(name)  the reading or null           at(name)  its time or null       now(name)  it, only while it is current
- *   flag(name) a reading that is true or false, or null
- *   loop, open { valve: true | false | null }, comp (the compressor runs: true | false | null), mode (words or null)
+ *   num(name)  the reading or null (is(name): one that is true or false)   at(name)  its time or null       now(name)  it, only while it is current
+ *   standing(valve)  a valve in words   loop, open { valve: true | false | null }, comp (the compressor runs: true | false | null), mode (words or null)
+ *   still { coolant, powertrain, battery }  the pumps of that loop are known to stand: nothing moves in it
  *   newest     the time of the newest reading (null: none at all)   live   speed { coolant, powertrain, battery, refrigerant }
+ *   says       what the car is doing, in one line (null: not known)
  *   spin(name) how fast a wheel with this reading turns (degrees a second; 0 unless it is current)
  */
 export function readingsOf(body, elapsedMs = 0) {
   const values = body?.values || {};
-  const num = (k) => numberOf(values[k]), flag = (k) => flagOf(values[k]);
+  const num = (k) => numberOf(values[k]);
+  const is = (k) => (typeof values[k]?.value === 'boolean' ? values[k].value : null);
   const at = (k) => (values[k]?.value == null ? null : values[k].at_ms ?? null);
   const live = isLive(body, elapsedMs);
   const times = Object.keys(values).map(at).filter((x) => x != null);
   const newest = times.length ? Math.max(...times) : null;
   const current = (k) => live && at(k) != null && at(k) >= (body.at_ms ?? newest) - FRESH_MS;
   const now = (k) => (current(k) ? num(k) : null);
-  const comp = flag('compressor_on');
+  // whether the compressor runs: its own reading, else its speed
+  const on = is('compressor_on'), turns = num('compressor_rpm');
+  const comp = on != null ? on : turns == null ? null : turns > 0;
   const open = {};
-  for (const [v, k] of Object.entries(VALVES)) open[v] = valveOpen(num(k) ?? flag(k));
+  for (const [v, k] of Object.entries(VALVES)) open[v] = is(k) ?? valveOpen(num(k));
   const pump = now('powertrain_pump_rpm'), battery = now('battery_pump_rpm');
+  const mode = values.heat_pump_mode?.value;
+  const stands = (...k) => k.every((x) => num(x) === 0);
   return {
-    num, flag, at, now, live, newest, open, comp,
+    num, is, at, now, live, newest, open,
+    standing: (v) => (open[v] == null ? 'Unknown' : open[v] && num(VALVES[v]) != null ? valveWords(num(VALVES[v])) : open[v] ? 'Open' : 'Closed'),
     loop: loopOf(num('octovalve_deg')),
-    mode: modeWords(values.heat_pump_mode?.value),
+    comp,
+    mode: modeWords(mode),
+    says: saying(comp, mode, open),
     speed: {
       // (the loop the powertrain's pump drives, in series both: the battery's pump alone moves it too; and the loop
       // that only the battery's pump drives)
       coolant: (pump || battery || 0) * COOLANT_PER_RPM,
       powertrain: (pump || 0) * COOLANT_PER_RPM,
       battery: (battery || 0) * COOLANT_PER_RPM,
-      refrigerant: comp && current('compressor_on') ? REFRIGERANT_SPEED : 0,
+      refrigerant: comp && current(on != null ? 'compressor_on' : 'compressor_rpm') ? REFRIGERANT_SPEED : 0,
     },
+    still: { coolant: stands('powertrain_pump_rpm', 'battery_pump_rpm'), powertrain: stands('powertrain_pump_rpm'), battery: stands('battery_pump_rpm') },
     spin: (k) => (now(k) || 0) * WHEEL_PER_RPM,
   };
 }
 
-/** The heat pump's mode in words ('cabin_heat' -> 'Cabin heat'), or null. */
-export function modeWords(mode) {
-  if (typeof mode !== 'string' || !mode.trim()) return null;
-  const s = mode.trim().replace('cabin_battery', 'cabin_and_battery').replace(/_/g, ' ');
-  return s[0].toUpperCase() + s.slice(1);
+/** The heat pump's modes the server names -> in words, and what each one warms. */
+const MODES = Object.freeze({
+  off: ['Off', ''], battery_heat: ['Battery heat', 'battery'], cabin_heat: ['Cabin heat', 'cabin'],
+  cabin_battery_heat: ['Cabin and battery heat', 'cabin battery'], cabin_heat_from_coolant: ['Cabin heat from the coolant', 'cabin'],
+});
+
+/**
+ * What the car is doing, in one line; null when that is not known, and when the mode, the compressor and the valves do
+ * not agree (one of them is then on its way). Where heat goes: the mode and the valves. Where it is taken: the valves alone.
+ */
+export function saying(comp, mode, open) {
+  if (comp == null) return null;
+  const warms = MODES[mode]?.[1] ?? null; // (null: a mode without a name here, or none)
+  if (!comp) return warms ? null : 'The heat pump is off';
+  const cabin = open.ccl === true || open.ccr === true, coolant = open.lcc === true || open.sol === true, chill = open.chill === true, evap = open.evap === true;
+  const source = chill && !evap ? ' with heat from the coolant' : '';
+  if (warms) {
+    if (warms.includes('cabin') !== cabin || warms.includes('battery') !== coolant) return null;
+    if (mode === 'cabin_heat_from_coolant' && !chill) return null;
+    if (warms === 'battery') return evap ? null : 'Warming the battery';
+    if (evap) return coolant ? null : 'Warming and drying the cabin air';
+    return `Warming the cabin${coolant ? ' and the battery' : ''}${coolant ? '' : source}`;
+  }
+  if (warms === '' && cabin && !evap) return null; // (off, yet the cabin's condensers are in use)
+  if (evap) return cabin ? 'Drying the cabin air' : chill ? 'Cooling the cabin and the coolant' : 'Cooling the cabin';
+  if (cabin) return coolant ? null : `Warming the cabin${source}`;
+  return chill && !coolant ? 'Cooling the coolant' : null; // (with its condenser open too the coolant is cooled and warmed)
 }
 
-/* ---- words and units: { number, unit }, the dash and no unit when there is no reading */
-const NONE = Object.freeze({ number: DASH, unit: '' });
+/** The heat pump's mode in words, or null. */
+export function modeWords(mode) {
+  if (typeof mode !== 'string' || !mode.trim()) return null;
+  const s = mode.trim().replace(/_/g, ' ');
+  return MODES[mode.trim()]?.[0] ?? s[0].toUpperCase() + s.slice(1);
+}
+
+/* ---- words and units: { number, unit }; with no reading { number: the dash, unit: '', of: the unit it would have } */
+const none = (unit) => ({ number: DASH, unit: '', of: unit });
 const whole = (v) => formatNumber(v, { maximumFractionDigits: 0, useGrouping: false, signDisplay: 'negative' });
-const of = (v, kind, opts) => { if (v == null) return NONE; const p = parts(v, kind, opts); return { number: p.number, unit: p.unit }; };
+const of = (v, kind, opts) => { const p = parts(v ?? 0, kind, opts); if (v == null) return none(p.unit); return { number: p.number, unit: p.unit }; };
 
 /** A temperature in the person's unit, whole as on the car's screen. */
 export const temperature = (c) => of(c, 'temperature', { digits: 0 });
 /** A pressure in the page's own unit (psi or bar). */
 export const pressure = (kpa, unit, digits = 0) => of(kpa, 'pressure', { units: { pressure: unit }, digits });
-export const rpm = (v) => (v == null ? NONE : { number: whole(v), unit: 'RPM' });
-export const flowRate = (v, digits = 0) => (v == null ? NONE : { number: formatNumber(v, { minimumFractionDigits: digits, maximumFractionDigits: digits }), unit: 'LPM' });
+export const rpm = (v) => (v == null ? none('RPM') : { number: whole(v), unit: 'RPM' });
+export const flowRate = (v, digits = 0) => (v == null ? none('L/min') : { number: formatNumber(v, { minimumFractionDigits: digits, maximumFractionDigits: digits }), unit: 'L/min' });
 /** The two pieces as one text, a temperature's unit close up as on the car's screen. */
 export const joined = (p, sep = '') => (p.unit ? p.number + sep + p.unit : p.number);
 /** The octovalve in words: its name, its position when that has no name yet, or the dash. */
@@ -109,18 +151,12 @@ export function octovalveWords(deg) {
   const loop = loopOf(deg);
   return loop ? LOOPS[loop] : `Unknown position (${whole(deg)}°)`;
 }
+/** The coolant bottle in words: the car says it has enough, or not. */
+export const bottleWords = (ok) => (ok == null ? DASH : ok ? 'OK' : 'Low');
 /** A valve in words. */
 export function valveWords(pct) {
   if (pct == null) return DASH;
   return valveOpen(pct) ? `${whole(pct)} % open` : 'Closed';
-}
-/** A shut-off valve in words. */
-export const shutOffWords = (open) => (open == null ? DASH : open ? 'Open' : 'Closed');
-/** The compressor in words: its speed while it runs. */
-export function compressorWords(r) {
-  if (r.comp == null) return DASH;
-  const speed = r.num('compressor_rpm');
-  return !r.comp ? 'Off' : speed == null ? 'Running' : joined(rpm(speed), NBSP);
 }
 /** The page's pressure unit from the person's preference: psi unless they chose bar. */
 export const pressureUnit = (prefs) => (prefs?.thermal_pressure === 'bar' ? 'bar' : 'psi');

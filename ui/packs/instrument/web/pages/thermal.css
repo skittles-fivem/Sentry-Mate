@@ -1,33 +1,100 @@
-/* Thermal (pages/thermal.js). The drawings keep the car's own dark look in both themes (thermal-draw.js). */
-.th-page, .th-body, .th-lists { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
-.th-page .page-head { margin-bottom: 0; }
-.th-status { display: inline-flex; flex-wrap: wrap; align-items: center; gap: round(0.375rem, var(--e)) round(0.625rem, var(--e)); }
+/* Thermal (pages/thermal.js). The drawings take every colour from here: shapes and places are in thermal-*.js. */
+.th-page .page-head { margin-bottom: round(0.875rem, var(--e)); }
+.th-page .page-title { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.25rem, var(--e)) round(0.875rem, var(--e)); }
+.th-panel > .panel-head { margin-bottom: round(0.375rem, var(--e)); }
+.th-mode { color: var(--text-2); font-size: max(0.8125rem, var(--fs-floor)); text-align: right; }
+.th-mode b { color: var(--text); font-weight: 500; }
+.th-sub { font-family: var(--font); font-size: max(0.8125rem, var(--fs-floor)); font-weight: 400; letter-spacing: 0; line-height: 1.4; }
+.th-sub, .th-status { display: inline-flex; flex-wrap: wrap; align-items: center; gap: round(0.375rem, var(--e)) round(0.75rem, var(--e)); }
+.th-doing { color: var(--text); font-size: 0.9375rem; font-weight: 500; }
+.th-doing:empty { display: none; }
 
-.th-screens { display: flex; flex-direction: column; align-items: center; gap: var(--gap); min-width: 0; }
-.th-scroll { max-width: 100%; overflow-x: auto; overflow-y: hidden; border-radius: round(0.75rem, var(--e)); color-scheme: dark; }
-/* as large as fits the window's height, but its smallest words (19.5 of 1680 units) never under 10 px */
-.th-screen {
-  width: max(round(54.5rem, var(--e)), min(round(105rem, var(--e)), 100cqi, (100svh - round(13rem, var(--e))) * 1.1586)); min-width: 872px; max-width: none;
-  aspect-ratio: 1680 / 1450; overflow: hidden; border-radius: inherit;
+.th-screens { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
+/* as wide as the panel, but never taller than what a window has left under the page's head */
+.th-drawing { display: flex; justify-content: center; }
+.th-svg { display: block; width: 100%; height: auto; user-select: none; }
+/* (and its words stay near the size of the page's own) */
+.th-drawing[data-layout="wide"] .th-svg { max-width: round(76rem, var(--e)); max-height: max(436px, calc(100svh - round(17rem, var(--e)))); }
+.th-drawing[data-layout="tall"] .th-svg { max-width: round(26rem, var(--e)); }
+
+/* the fluids, cold to hot: each has its name in the drawing too */
+.th-svg {
+  --tone: var(--text-3); --tone-ink: var(--text-2); --ground: var(--panel-solid); --none: color-mix(in srgb, var(--text-3) 40%, var(--ground));
+  --card: color-mix(in srgb, var(--panel-solid) 94%, var(--text)); --quiet: 28%;
+  font-family: var(--font); fill: var(--text);
 }
-.th-screens { container: th-screens / inline-size; }
-.th-screen > svg { display: block; width: 100%; height: 100%; user-select: none; }
-/* (the car's screen uses plain figures and letter shapes, not the page's) */
-.th-screen text { font-family: var(--font); font-feature-settings: normal; font-variant-numeric: normal; }
+:root[data-theme="light"] .th-svg { --card: var(--panel-solid); --quiet: 30%; --none: color-mix(in srgb, var(--text-3) 50%, var(--ground)); }
+.th-svg [data-tone="hot"] { --tone: var(--danger); --tone-ink: var(--danger-ink); }
+.th-svg [data-tone="liquid"] { --tone: var(--warm); --tone-ink: var(--warm-ink); }
+.th-svg [data-tone="cold"] { --tone: var(--snow); --tone-ink: var(--power-ink); }
+.th-svg [data-tone="coolant"] { --tone: var(--live); --tone-ink: var(--live-ink); }
+.th-svg [data-tone="coolant2"] { --tone: var(--c-soc); --tone-ink: var(--soc-ink); }
 
-.th-list .kv { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, round(19rem, var(--e))), 1fr)); gap: round(0.5rem, var(--e)) round(2.5rem, var(--e)); }
+.th-pipe, .th-flow { fill: none; stroke-linejoin: round; }
+.th-pipe { stroke-width: 12; stroke: color-mix(in srgb, var(--tone) 38%, var(--ground)); }
+.th-idle .th-pipe { stroke-width: 8; stroke: var(--none); }
+.th-idle .th-pipe[data-tone] { stroke: color-mix(in srgb, var(--tone) var(--quiet), var(--ground)); }
+.th-flow { stroke-width: 6; stroke: var(--tone); stroke-linecap: round; }
+.th-arrow { fill: var(--tone); stroke: var(--ground); stroke-width: 2.5; stroke-linejoin: round; paint-order: stroke; }
+
+.th-octo rect { fill: var(--card); stroke: var(--line-3); stroke-width: 1.5; }
+/* a passage through the octovalve: a bore in its body, with the pipe's own fluid and arrow in it */
+.th-bore path { fill: none; stroke: var(--line-3); stroke-width: 25; }
+.th-bore path + path { stroke: var(--ground); stroke-width: 22; }
+/* the order the coolant takes through the power electronics */
+.th-rail { fill: none; stroke: color-mix(in srgb, var(--tone) 38%, var(--ground)); stroke-width: 4; }
+.th-stop { fill: var(--card); stroke: var(--tone); stroke-width: 2; }
+.th-card rect { fill: var(--card); stroke: var(--line-2); }
+.th-card[data-lit] rect { stroke: color-mix(in srgb, var(--tone) 62%, var(--ground)); stroke-width: 1.5; }
+
+.th-valve circle { fill: var(--card); stroke: var(--tone); stroke-width: 2.5; }
+.th-valve .th-open { fill: var(--tone); }
+.th-valve .th-shut { stroke: var(--text-2); stroke-width: 3; stroke-linecap: round; }
+.th-valve[data-state="closed"] circle { stroke: var(--text-3); }
+.th-valve[data-state="unknown"] circle { stroke: var(--text-3); stroke-width: 1.5; stroke-dasharray: 3 3; }
+.th-ask { font-size: 16px; font-weight: 600; fill: var(--text-2); }
+
+.th-wheel circle { fill: var(--card); stroke: var(--tone); stroke-width: 2.5; }
+.th-wheel path { fill: var(--tone-ink); }
+.th-svg .th-wheel[data-none] { --tone: var(--text-3); --tone-ink: var(--text-3); }
+
+/* words and figures, in units of the drawing */
+.th-name, .th-small { font-size: 13px; fill: var(--text-2); }
+.th-strong, .th-fluid { font-size: 14.5px; font-weight: 600; }
+.th-state { font-size: 13.5px; font-weight: 500; }
+.th-state[data-low], .th-v[data-low] { fill: var(--warm-ink); color: var(--warm-ink); }
+.th-fluid { fill: var(--tone-ink); }
+.th-cap { font-size: 13px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; fill: var(--text-2); }
+.th-num { font-size: 19px; font-weight: 600; font-family: var(--font-display); font-variant-numeric: tabular-nums; }
+.th-num .th-unit { font-size: 13px; font-weight: 500; font-family: var(--font); fill: var(--text-2); }
+.th-num[data-none], .th-small[data-none] { fill: var(--text-3); }
+.th-svg[data-layout="tall"] :is(.th-name, .th-small, .th-state, .th-strong, .th-fluid, .th-num .th-unit) { font-size: 14px; }
+.th-svg[data-layout="tall"] .th-num { font-size: 17.5px; }
+.th-svg[data-layout="tall"] .th-pipe { stroke-width: 10; }
+.th-svg[data-layout="tall"] .th-idle .th-pipe { stroke-width: 7; }
+.th-svg[data-layout="tall"] .th-flow { stroke-width: 5; }
+.th-svg[data-layout="tall"] .th-bore path { stroke-width: 21; }
+.th-svg[data-layout="tall"] .th-bore path + path { stroke-width: 18; }
+
+/* the list: folded on a computer, open on a phone */
+.th-list { margin-top: round(0.75rem, var(--e)); border-top: 1px solid var(--line); padding-top: round(0.625rem, var(--e)); }
+.th-list > .panel-head { margin-bottom: round(0.5rem, var(--e)); }
+.th-list.is-folded > .panel-head { margin-bottom: 0; }
+.th-list .kv:not(.sr-only) { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, round(21rem, var(--e))), 1fr)); gap: round(0.5rem, var(--e)) round(2.5rem, var(--e)); }
 .th-list .kv-row { border-bottom: 1px solid var(--line); padding-bottom: round(0.4375rem, var(--e)); }
-.th-none { margin-bottom: round(0.75rem, var(--e)); }
+.th-list dt { flex-wrap: wrap; gap: 0 round(0.5rem, var(--e)); }
+.th-car { color: var(--text-3); font-size: max(0.75rem, var(--fs-floor)); }
 .th-v:empty, .th-age:empty { display: none; }
 .th-age { margin-left: round(0.5rem, var(--e)); font-weight: 400; }
 
-/* both side by side once each one is large enough to read */
-@container page (min-width: 132rem) {
-  .th-page[data-screen="both"] .th-screens { flex-direction: row; align-items: flex-start; justify-content: center; }
-  .th-page[data-screen="both"] .th-screen { width: max(round(54.5rem, var(--e)), min(50cqi - var(--gap) / 2, (100svh - round(13rem, var(--e))) * 1.1586)); }
+/* both side by side once each one is wide enough for its wide drawing */
+@container page (min-width: 130rem) {
+  .th-page[data-screen="both"] .th-screens { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+}
+/* and two upright ones on a window between a phone's and a laptop's */
+@container page (min-width: 50rem) and (max-width: 65rem) {
+  .th-page[data-screen="both"] .th-screens { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
 }
 
-/* a phone: the readings first, the drawing under them in a box that scrolls sideways */
-:root[data-phone] .th-lists { order: -1; }
-:root[data-phone] .th-scroll { width: 100%; }
-:root[data-phone] .th-screens { align-items: stretch; }
+:root[data-phone] .th-panel { padding: round(0.875rem, var(--e)) round(0.25rem, var(--e)); }
+:root[data-phone] .th-panel > :is(.panel-head, .th-list) { margin-inline: round(0.625rem, var(--e)); }

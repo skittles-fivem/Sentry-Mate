@@ -40,7 +40,7 @@ export const PAGES = Object.freeze([
     sections: ['Header', 'Map', 'State', 'Why the car is awake', 'Status flags', 'Tyres', 'Battery and range', 'Charging now', 'Live tiles', 'Software', 'Data age and units', 'Window controls', 'Window summary', 'Battery chart', 'Charging chart', 'Activity strip'] },
   { id: 'thermal', title: 'Thermal', group: 'cars', icon: 'thermo', car: 'required', period: null,
     desc: 'Coolant and refrigerant loops, live.',
-    purpose: 'Where the car moves its heat right now: pumps, valves, temperatures and pressures, drawn as on its own Service Mode screens.',
+    purpose: 'Where the car moves its heat right now: pumps, valves, temperatures and pressures.',
     words: 'thermal coolant refrigerant heat pump compressor pump radiator fan chiller octovalve supermanifold service mode pressure psi bar suction discharge liquid temperature flow',
     sections: ['Coolant loops', 'Refrigerant circuit', 'Coolant readings', 'Refrigerant readings'] },
   { id: 'controls', title: 'Controls', group: 'cars', icon: 'steer', car: 'required', period: null, needs: 'control',

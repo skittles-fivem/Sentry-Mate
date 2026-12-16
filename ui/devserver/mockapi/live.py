@@ -565,7 +565,7 @@ THERMAL_KEYS = ("powertrain_pump_rpm", "battery_pump_rpm", "powertrain_flow_lpm"
                 "battery_max_c", "battery_min_c", "rear_inverter_c", "front_inverter_c", "suction_kpa", "discharge_kpa",
                 "liquid_kpa", "suction_c", "discharge_c", "liquid_c", "compressor_on", "compressor_rpm", "chiller_pct", "recirc_pct",
                 "lcc_pct", "cabin_left_pct", "cabin_right_pct", "evaporator_pct", "octovalve_deg", "heat_pump_mode",
-                "fan_rpm", "autopilot_c", "lcc_solenoid")
+                "fan_rpm", "autopilot_c", "lcc_solenoid", "coolant_ok")
 
 
 def thermal_object(app, car_id, t):
@@ -603,8 +603,8 @@ def thermal_object(app, car_id, t):
             "suction_kpa": 337.5, "discharge_kpa": 1500.0, "liquid_kpa": 1437.5,
             "suction_c": 6.5, "discharge_c": 66.0, "liquid_c": 50.0, "compressor_on": True, "compressor_rpm": 3080 + 10 * step,
             "chiller_pct": 46.0, "recirc_pct": 0.0, "lcc_pct": 100.0 if charging else 0.0, "lcc_solenoid": charging,
-            "cabin_left_pct": 0.0 if charging else 100.0, "cabin_right_pct": 0.0, "evaporator_pct": 0.0,
-            "octovalve_deg": 65 if charging else 95, "heat_pump_mode": "battery_heat" if charging else "cabin_heat",
+            "cabin_left_pct": 0.0 if charging else 100.0, "cabin_right_pct": 0.0 if charging else 100.0, "evaporator_pct": 0.0,
+            "octovalve_deg": 65 if charging else 95, "heat_pump_mode": "battery_heat" if charging else "cabin_heat", "coolant_ok": True,
         }.items():
             put(k, v, at)
     newest = n.get("at_ms")

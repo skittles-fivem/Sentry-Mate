@@ -28,7 +28,12 @@ class Thermal(ServerCase):
         self.assertGreater(v["discharge_kpa"]["value"], v["suction_kpa"]["value"])
         self.assertTrue(all(v.values()), v)
         self.assertIs(v["compressor_on"]["value"], True)
+        # cabin heat: both cabin condensers and the chiller, nothing else
+        self.assertEqual([k for k in THERMAL_KEYS if k.endswith("_pct") and v[k]["value"] > 0], ["chiller_pct", "cabin_left_pct", "cabin_right_pct"])
+        self.assertGreater(v["fan_rpm"]["value"], 0)
         self.assertIs(v["lcc_solenoid"]["value"], False)
+        self.assertIs(v["coolant_ok"]["value"], True)
+        self.assertGreater(v["autopilot_c"]["value"], v["infotainment_c"]["value"])
         n = self.c.get("/api/v1/cars/c1/now")
         self.assertEqual(v["powertrain_inlet_c"]["value"], n["powertrain_inlet_c"]["value"])
         self.assertEqual(b["live"], {"state": "stopped", "age_ms": None})
