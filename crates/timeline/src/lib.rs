@@ -40,6 +40,7 @@ mod read;
 pub mod sample;
 mod signals;
 mod states;
+pub mod thermal;
 mod timeline;
 mod units;
 pub mod vin;

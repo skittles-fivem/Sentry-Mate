@@ -46,6 +46,9 @@ pub mod signals;
 pub mod software;
 pub mod storage;
 pub mod system;
+pub mod thermal;
+#[cfg(test)]
+mod thermal_tests;
 pub mod timeline;
 pub(crate) mod towns;
 pub mod travel;

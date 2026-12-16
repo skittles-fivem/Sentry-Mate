@@ -172,6 +172,21 @@ fn bricks_view(b: Option<&model::PackBricks>, smo_last: Option<u64>) -> Option<B
     })
 }
 
+/// SMO's newest value in a stored Now (the car's newest CAN data), from the times its values were recorded (`times`)
+/// and the API inputs that sent some of them (`from`).
+pub(crate) fn newest_can_ms(
+    n: Option<&model::Now>,
+    times: &std::collections::BTreeMap<String, u64>,
+    from: &std::collections::BTreeMap<String, model::Input>,
+) -> Option<u64> {
+    times
+        .iter()
+        .filter(|(f, _)| !from.contains_key(f.as_str()))
+        .map(|(_, t)| *t)
+        .max()
+        .or_else(|| n.filter(|_| times.is_empty()).map(|n| n.at_ms))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Software {
     pub version: Option<String>,
@@ -1526,12 +1541,7 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
     let t = |f: &str| At(value_time(&times, f, at), origin(f));
     let tm = |f: &str| t(f).0;
     // SMO's newest value in the Now: the car's newest CAN data
-    let smo_last = times
-        .iter()
-        .filter(|(f, _)| !from.contains_key(f.as_str()))
-        .map(|(_, t)| *t)
-        .max()
-        .or_else(|| n.as_ref().filter(|_| times.is_empty()).map(|n| n.at_ms));
+    let smo_last = newest_can_ms(n.as_ref(), &times, &from);
     // a CAN-only reading ([`model::CAN_READINGS`]) is the car's current one while it is no more than
     // [`model::CAN_READING_STALE_MS`] older than the car's newest CAN data, as Sentry Six Manager shows them: past
     // that the car stopped sending it (the pipeline clears it as newer CAN data comes; this covers a Now kept from

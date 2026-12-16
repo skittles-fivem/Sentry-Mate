@@ -7,6 +7,7 @@
 //! regenerating), as Sentry Six Manager shows it.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub mod charge_kind;
 pub mod feed;
@@ -1032,6 +1033,10 @@ pub struct SampleExtra {
     /// car's Now keeps it; it is not part of the stored points.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bricks: Option<Box<PackBricks>>,
+    /// The newest thermal readings, each with when it was sent: on a CAN log's last sample and in the car's Now, as
+    /// the bricks are; not part of the stored points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal: Option<Box<Thermal>>,
 }
 
 /// The pack's bricks as the car last sent them (0x401 `ID401BrickVoltages`, 0x332 page 0): the latest value of each
@@ -1152,6 +1157,57 @@ impl PackBricks {
             .chain(self.temp_min.map(|b| b.at_ms))
             .chain(self.temp_max.map(|b| b.at_ms))
             .max()
+    }
+}
+
+/// The newest thermal readings the car sent (pumps, flows, valves, refrigerant), by their API name: the value, or
+/// `None` where the car said it has none or the reading went stale (its time kept, so an older log can not bring an
+/// older value back), and when it was sent (ms). Newest only, in the car's Now and the live view, never in the stored
+/// points. The table of readings is the decoder's (`timeline::thermal`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Thermal(BTreeMap<String, (Option<f64>, u64)>);
+
+impl Thermal {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Notes a reading as sent at `t_ms`, unless a newer one is there.
+    pub fn set(&mut self, name: &str, value: Option<f64>, t_ms: u64) {
+        match self.0.get_mut(name) {
+            Some(kept) if kept.1 > t_ms => {}
+            Some(kept) => *kept = (value, t_ms),
+            None => {
+                self.0.insert(name.to_string(), (value, t_ms));
+            }
+        }
+    }
+
+    /// A reading and when it was sent; `None`: never sent, or the car has none.
+    pub fn get(&self, name: &str) -> Option<(f64, u64)> {
+        let (v, t) = *self.0.get(name)?;
+        Some((v?, t))
+    }
+
+    /// Takes in what `newer` knows: each reading from the later of the two (`newer` on a tie).
+    pub fn merge(&mut self, newer: &Thermal) {
+        for (name, (v, t)) in &newer.0 {
+            self.set(name, *v, *t);
+        }
+    }
+
+    /// Clears the readings more than [`CAN_READING_STALE_MS`] older than `t_ms` (the car's newest CAN data).
+    pub fn age_out(&mut self, t_ms: u64) {
+        for r in self.0.values_mut() {
+            if r.1.saturating_add(CAN_READING_STALE_MS) < t_ms {
+                r.0 = None;
+            }
+        }
+    }
+
+    /// When the car last sent any of them (ms).
+    pub fn newest_ms(&self) -> Option<u64> {
+        self.0.values().map(|(_, t)| *t).max()
     }
 }
 

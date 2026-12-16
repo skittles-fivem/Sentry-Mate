@@ -4092,6 +4092,16 @@ fn overlay(
         if let Some(k) = to.extra.bricks.as_deref_mut() {
             k.age_out(s.t_ms);
         }
+        // the thermal readings ([`model::Thermal`]) by the same rules
+        if let Some(new) = s.extra.thermal.as_deref() {
+            to.extra.thermal.get_or_insert_default().merge(new);
+            if let Some(t) = to.extra.thermal.as_deref().and_then(model::Thermal::newest_ms) {
+                note_at("extra.thermal", t, at, from);
+            }
+        }
+        if let Some(k) = to.extra.thermal.as_deref_mut() {
+            k.age_out(s.t_ms);
+        }
     }
     take_extra_text!(
         paint,

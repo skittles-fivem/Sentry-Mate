@@ -168,12 +168,14 @@ one gets `401 bad_token` and has to use the car's upload token.)
 - `GET /api/can/live` names the messages to send (`ids`, hex; `paged` those with a multiplexer): those of every
   value the car's Overview and the Stream Deck show that is read on the CAN bus (speed, gear, battery, range, pack,
   temperatures, drive units, 12 V, charging and the cable, the charge port pins, the odometer, the tyres, each door,
-  the trunk and frunk, Sentry, climate, Tow mode, the trailer and the rest of the Doors and modes card), never one
+  the trunk and frunk, Sentry, climate, Tow mode, the trailer and the rest of the Doors and modes card) and those
+  of the Thermal page's readings (`timeline::thermal`: pumps, flows, valves, refrigerant), never one
   that carries a position or an elevation (a message with one is left out whatever else it carries; 0x3D9's
-  heading, sent beside the speed and the speed limit, is never shown from the stream). A Model 3/Y set asks for 52
-  messages (10 with pages: 0x142, 0x219, 0x243, 0x261, 0x2E1, 0x332, 0x352, 0x757, 0x75D, 0x7D5), the legacy S/X set
-  for 12; never more than 64 (`timeline::MAX_LIVE_MESSAGES`): the bridge sends each at least once a second, so the
-  stream's load grows with their number (about 50 frames a second for a parked car). The bricks' voltages (0x401,
+  heading, sent beside the speed and the speed limit, is never shown from the stream). A Model 3/Y set asks for 61
+  messages (15 with pages: 0x142, 0x219, 0x243, 0x261, 0x2BF, 0x2C1, 0x2E1, 0x315, 0x332, 0x352, 0x376, 0x381, 0x757,
+  0x75D, 0x7D5), the legacy S/X set for 12; never more than 64 (`timeline::MAX_LIVE_MESSAGES`): the bridge sends each,
+  and each page, at least once a second, so the stream's load grows with their number (0x381 alone has 27 pages). The
+  bridge takes a changed list the next time it opens its stream, within five minutes. The bricks' voltages (0x401,
   with its many pages) are not asked for: the Overview does not show them. Then
   `POST /api/can/live` is one long request (chunked) whose body is candump lines, `(1700000000.123456) can0
   132#A01F…`, each written as the frame is seen, of those messages on the car's buses (not the Screenmate's own).

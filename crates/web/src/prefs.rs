@@ -27,6 +27,8 @@ pub const THEMES: &[&str] = &["light", "dark", "device"];
 /// How maps look in the dark theme: `dimmed` (darker, streets and labels kept readable) or `original` (the tile
 /// server's own colours). The light theme always shows the original colours.
 pub const MAP_COLORS: &[&str] = &["dimmed", "original"];
+/// What the Thermal page shows pressures in, apart from the person's own unit of pressure (the tyres').
+pub const THERMAL_PRESSURE: &[&str] = &["psi", "bar"];
 
 /// The preferences files. Every change runs under one lock ([`Prefs::update`]), so two changes at the same moment
 /// (two tabs, a slider) neither mix their bytes in the file nor lose each other's fields.
@@ -199,6 +201,7 @@ pub fn view(app: &AppState, id: AccountId, access: &CarAccess) -> ApiResult<Valu
         "follow_screen": pick("follow_screen", json!(true)),
         "map_colors": pick("map_colors", json!("dimmed")),
         "map_style": pick("map_style", json!("default")),
+        "thermal_pressure": pick("thermal_pressure", json!("psi")),
         "ui_pack": pack.unwrap_or_else(|| crate::packs::pick_id(app, None)),
         "car_order": visible(app, access, Some(&order)),
         "pinned_cars": visible(app, access, own.get("pinned_cars")),
@@ -238,6 +241,7 @@ const KEYS: &[&str] = &[
     "follow_screen",
     "map_colors",
     "map_style",
+    "thermal_pressure",
     "ui_pack",
     "car_order",
     "pinned_cars",
@@ -257,6 +261,7 @@ fn key_words(key: &str) -> &'static str {
         "follow_screen" => "follow the screen",
         "map_colors" => "map colors",
         "map_style" => "map style",
+        "thermal_pressure" => "Thermal page pressure",
         "ui_pack" => "design",
         "car_order" => "car order",
         "pinned_cars" => "pinned cars",
@@ -332,7 +337,7 @@ async fn patch_prefs(
     {
         rule.add("range", &format!("Must be one of: {}.", units::RANGE.join(", ")));
     }
-    for (k, allowed) in [("theme", THEMES), ("map_colors", MAP_COLORS)] {
+    for (k, allowed) in [("theme", THEMES), ("map_colors", MAP_COLORS), ("thermal_pressure", THERMAL_PRESSURE)] {
         if let Some(val) = body.get(k)
             && !val.as_str().is_some_and(|s| allowed.contains(&s))
         {

@@ -260,7 +260,7 @@ async fn live_values_series_and_signals_of_a_decoded_day() {
         assert_eq!(code(&mut admin, &format!("/api/v1/cars/c999/{p}")).await, unknown, "{p}");
     }
     // the reads are reads: no change goes through them, with the CSRF header or without it
-    for p in ["now", "series", "signals", "awake-reasons"] {
+    for p in ["now", "thermal", "series", "signals", "awake-reasons"] {
         let r = admin.request("POST", &format!("/api/v1/cars/{car}/{p}"), Some(b"{}"), &[]).await;
         assert_eq!((r.status, r.code()), (405, Some("method_not_allowed".into())), "{p}: {}", r.text());
         let r = admin.post(&format!("/api/v1/cars/{car}/{p}"), json!({})).await;
@@ -268,6 +268,7 @@ async fn live_values_series_and_signals_of_a_decoded_day() {
     }
     let mut anon = k.s.client();
     assert_eq!(code(&mut anon, &format!("/api/v1/cars/{car}/now")).await.0, 401);
+    assert_eq!(code(&mut anon, &format!("/api/v1/cars/{car}/thermal")).await.0, 401);
 }
 
 async fn s_len(c: &mut Client, path: &str) -> usize {
@@ -634,6 +635,50 @@ async fn now_carries_the_bricks_of_the_stored_now() {
     assert!(v[4].is_null(), "no reading is null, never 0.0: {}", v[4]);
     assert_eq!(b["coolest_c"], json!({ "value": 24.0, "at_ms": t, "sensor": 3 }));
     assert!(b["warmest_c"].is_null(), "{b}");
+}
+
+/// The thermal readings of uploaded logs come out of `/thermal` with their own times, the later log's over the
+/// earlier's, and what no log sent is null.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn thermal_carries_the_newest_readings_of_the_uploaded_logs() {
+    let key = "c0ffeethermal";
+    let wall = u64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+    let t0 = wall.unwrap() / 1000 * 1000 - 2 * 60_000 - 5_000;
+    let mut logs = Vec::new();
+    for i in 0..2u64 {
+        let start = t0 + i * 60_000;
+        let mut log = String::from("# canbridge v1 app=test\n");
+        for k in 0..60u64 {
+            let t = start + 10 + k * 1000;
+            log += &can_frame(t, &[("DI_gear", 1.0)]);
+            let raw =
+                |ms: u64, text: &str| format!("({}.{:06}) can0 {text}\n", (t + ms) / 1000, (t + ms) % 1000 * 1000);
+            // the compressor at 100, then off in the second log; the suction pressure (raw 33) in the first only
+            log += &raw(1, if i == 0 { "2A1#6400983A01000000" } else { "2A1#0000983A00000000" });
+            if i == 0 {
+                log += &raw(2, "2E1#0200000021000000");
+            }
+        }
+        let name = format!("{key}_{}_{}.log.xz", synth::utc_stamp(start), i + 1);
+        let side = json!({
+            "format": "canbridge-candump-xz/1",
+            "start_wall_ms": start,
+            "end_wall_ms": start + 60_000,
+            "closed_because": "rotate",
+        });
+        logs.push((name, synth::xz::pack(log.as_bytes(), 1).unwrap(), serde_json::to_vec(&side).unwrap()));
+    }
+    let k = seeded_with(logs, t0, t0 + 2 * 60_000).await;
+    let mut admin = k.s.admin().await;
+    let v = ok(&mut admin, &format!("/api/v1/cars/{}/thermal", k.car)).await;
+    let last = |log: u64| t0 + log * 60_000 + 59_010;
+    assert_eq!(v["live"], json!({ "state": "stopped", "age_ms": null }), "{v}");
+    assert_eq!(v["values"]["suction_kpa"], json!({ "value": 412.5, "at_ms": last(0) + 2 }), "{v}");
+    assert_eq!(v["values"]["compressor_on"], json!({ "value": false, "at_ms": last(1) + 1 }), "{v}");
+    assert_eq!(v["values"]["compressor_rpm"]["value"], json!(0.0), "{v}");
+    assert!(v["at_ms"].as_u64().unwrap() >= last(1) / 1000 * 1000, "{v}");
+    assert_eq!(v["values"].as_object().unwrap().len(), 33, "every reading is named: {v}");
+    assert!(v["values"]["octovalve_deg"].is_null() && v["values"]["fan_rpm"].is_null(), "{v}");
 }
 
 /// A frame of the made-up car's bus (candump text) at `t_ms`, its signals `values` (all in one message) put in by the

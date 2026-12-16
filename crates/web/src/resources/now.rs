@@ -1,4 +1,4 @@
-//! Live values and time series: `/cars/{car}/now`, `/cars/{car}/awake-reasons`, `/cars/{car}/series`,
+//! Live values and time series: `/cars/{car}/now`, `/cars/{car}/thermal`, `/cars/{car}/awake-reasons`, `/cars/{car}/series`,
 //! `/cars/{car}/signals/latest`, `/cars/{car}/signals`.
 //!
 //! Each handler turns the query into the engine's query types and runs the engine's query ([`engine::query`]) off the
@@ -26,6 +26,7 @@ pub(crate) const CSV_MAX_PAGES: usize = 200;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/cars/{car}/now", get(now))
+        .route("/api/v1/cars/{car}/thermal", get(thermal))
         .route("/api/v1/cars/{car}/awake-reasons", get(awake_reasons))
         .route("/api/v1/cars/{car}/series", get(series))
         .route("/api/v1/cars/{car}/signals/latest", get(signals_latest))
@@ -327,6 +328,18 @@ async fn now(State(app): State<AppState>, CarParam(car): CarParam, p: Params) ->
         })
         .await?;
     crate::csv::answer(&p, "now", value)
+}
+
+/// The thermal system's newest readings ([`q::thermal`]); as [`now`], it only reads and never waits for a writer.
+async fn thermal(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
+    let e = app.service::<Engine>()?;
+    let value = app
+        .blocking_reads(move |_| {
+            let view = q::thermal::thermal_view(&e, car).map_err(failed)?;
+            serde_json::to_value(view).map_err(ApiError::server)
+        })
+        .await?;
+    crate::csv::answer(&p, "thermal", value)
 }
 
 /// `/now` with the Wall Connector's live part.

@@ -101,6 +101,17 @@ pub struct LiveCanNow {
     pub doing_since_ms: Option<u64>,
 }
 
+/// A car's live thermal readings as they stand ([`Engine::live_can_thermal`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveThermal {
+    /// One the stream gave and no longer gives is there as none.
+    pub thermal: model::Thermal,
+    /// The newest frame's own time (ms).
+    pub newest_frame_ms: u64,
+    /// How long ago the newest frame arrived here.
+    pub age_ms: u64,
+}
+
 /// A watched signal as it stands ([`Engine::live_can_watched`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WatchedNow {
@@ -126,6 +137,8 @@ struct CarLive {
     /// What the stream says the car does and when it changed to it (frame time, ms).
     doing: Option<(u8, u64)>,
     newest_us: u64,
+    /// The newest frame's time when the stream last came again after a pause ([`RESUME_GAP_MS`], µs).
+    resumed_us: u64,
     arrived_ms: u64,
     frames: u64,
     /// Every signal of the frames read, by name, while named signals are kept ([`Engine::set_live_can_named`]).
@@ -166,6 +179,7 @@ impl CarLive {
             time_to_full: None,
             doing: None,
             newest_us: 0,
+            resumed_us: 0,
             arrived_ms: now,
             frames: 0,
         }
@@ -316,6 +330,7 @@ impl Engine {
             let resumed = gap_us > RESUME_GAP_MS.saturating_mul(1000);
             if resumed {
                 c.seen = 0;
+                c.resumed_us = c.newest_us;
             }
             if gap_us > fresh_ms.saturating_mul(1000) {
                 // (what the stream said before a pause the Overview showed as stopped is no word on now: the car may
@@ -325,6 +340,7 @@ impl Engine {
                 c.gear_held = None;
                 c.charging_held = None;
                 c.doing = None;
+                c.builder.forget_thermal(before_us);
             }
             // (the Overview's first Now of a stream that starts or comes again goes at once, and its next as the gap
             // after the one before ends: the tick is woken by each batch of frames of a car it shows, crate::live_tick)
@@ -385,6 +401,19 @@ impl Engine {
             charging_held: c.charging_held,
             time_to_full_since_ms: c.time_to_full.map(|(_, since)| since),
             doing_since_ms: c.doing.map(|(_, since)| since),
+        })
+    }
+
+    /// A car's live thermal readings ([`timeline::thermal`]), while frames came in the last [`IDLE_MS`].
+    pub fn live_can_thermal(&self, car: CarId) -> Option<LiveThermal> {
+        let car_live = lock(&self.inner.live_can.state).cars.get(&car)?.clone();
+        let c = lock(&car_live);
+        c.now.as_ref()?;
+        let age_ms = crate::now_ms().saturating_sub(c.arrived_ms);
+        (age_ms <= IDLE_MS).then(|| LiveThermal {
+            thermal: c.builder.thermal_live(c.newest_us, c.resumed_us),
+            newest_frame_ms: c.newest_us / 1000,
+            age_ms,
         })
     }
 
@@ -484,6 +513,10 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     pub(crate) fn kit() -> (tempfile::TempDir, Engine, CarId) {
+        kit_with(crate::Options::default())
+    }
+
+    pub(crate) fn kit_with(opts: crate::Options) -> (tempfile::TempDir, Engine, CarId) {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
@@ -506,7 +539,7 @@ pub(crate) mod tests {
             })
             .unwrap()
             .id;
-        let e = Engine::new(db, ingest::Store::new(data.join("can"), v), crate::Options::default());
+        let e = Engine::new(db, ingest::Store::new(data.join("can"), v), opts);
         (dir, e, car)
     }
 

@@ -237,6 +237,9 @@ async fn another_cars_bricks_are_neither_read_nor_streamed_to_an_admin_of_some_c
     let missing = answer(some.get("/api/v1/cars/c9/now").await);
     assert_eq!(hidden.0, 404, "{hidden:?}");
     assert_eq!(hidden, missing, "a hidden car is one that does not exist");
+    // (nor its thermal readings through theirs)
+    let hidden = answer(some.get("/api/v1/cars/c2/thermal").await);
+    assert_eq!((hidden.0, &hidden), (404, &answer(some.get("/api/v1/cars/c9/thermal").await)));
     let events = s.app.events.clone();
     let publish = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;

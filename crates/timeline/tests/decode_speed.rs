@@ -109,6 +109,8 @@ fn feeding_frames_gives_what_every_decoded_signal_gives() {
         let mut fed = read.samples.clone();
         for s in fed.iter_mut().chain(by_name.iter_mut()) {
             s.extra.bricks = None;
+            // (and so are the thermal readings)
+            s.extra.thermal = None;
         }
         assert_eq!(fed, by_name, "{}", log.name);
         assert_eq!(read.vin, vin);

@@ -102,6 +102,9 @@ pub struct SampleBuilder {
     /// The pack's bricks as the log sent them: the newest voltage of each brick (0x401) and the coolest and warmest
     /// sensor (0x332), with when each was sent. Fixed memory (at most 111 bricks); the log's last sample takes it.
     bricks: model::PackBricks,
+    /// The newest thermal readings ([`crate::thermal`]); the log's last sample takes them. `None` for a set without
+    /// any (the legacy S/X one).
+    thermal: Option<Box<crate::thermal::ThermalSlots>>,
     /// When the GPS heading last read anything but raw 0 or 1 ([`model::heading_near_north`], µs): a raw 0 or 1 is
     /// the car's heading only while it does ([`HEADING_TRUST_MS`]).
     heading_seen: Option<u64>,
@@ -124,6 +127,7 @@ impl SampleBuilder {
             internal_gps: None,
             internal_frames: 0,
             bricks: model::PackBricks::default(),
+            thermal: (profile == dbc::Profile::Tesla3Y).then(Box::default),
             heading_seen: None,
         }
     }
@@ -202,6 +206,13 @@ impl SampleBuilder {
                 self.internal_fix(layout, frame);
                 return;
             }
+        }
+        // (read from the bytes by a table of their own: the DBC set does not name all of their messages)
+        if let Some(thermal) = &mut self.thermal
+            && crate::thermal::has_thermal(frame.id)
+            && !frame.extended
+        {
+            thermal.feed(|bus| decoder.is_bus(frame.bus, bus), frame.id, frame.payload(), frame.time_us);
         }
         if !std::ptr::eq(decoder.dbc(), self.dbc) {
             // a decoder of another DBC set: by the series' names
@@ -309,6 +320,12 @@ impl SampleBuilder {
         {
             last.extra.bricks = Some(Box::new(std::mem::take(&mut self.bricks)));
         }
+        // and so do its newest thermal readings
+        if let Some(thermal) = self.thermal.as_ref().map(|t| t.newest()).filter(|t| !t.is_empty())
+            && let Some(last) = self.out.last_mut()
+        {
+            last.extra.thermal = Some(Box::new(thermal));
+        }
         (self.out, self.vin.vin().cloned())
     }
 
@@ -388,6 +405,19 @@ impl SampleBuilder {
     /// The best signal of a field with a fresh value: (its value, its kind).
     fn best(&self, field: Field, end_us: u64) -> Option<(f64, Kind)> {
         self.best_cand(field, end_us).map(|(v, k, _)| (v, k))
+    }
+
+    /// The thermal readings as the live stream has them at `now_us`, after a pause it came again from at `resumed_us`:
+    /// one it no longer sends is none ([`crate::thermal::THERMAL_HOLD_MS`]).
+    pub fn thermal_live(&self, now_us: u64, resumed_us: u64) -> model::Thermal {
+        self.thermal.as_ref().map(|t| t.live(now_us, resumed_us)).unwrap_or_default()
+    }
+
+    /// Forgets the thermal readings sent up to `t_us`.
+    pub fn forget_thermal(&mut self, t_us: u64) {
+        if let Some(t) = &mut self.thermal {
+            t.forget(t_us);
+        }
     }
 
     /// The values as they stand at `time_us` (each signal's last value up to then, held as a second's sample holds
@@ -658,6 +688,7 @@ impl SampleBuilder {
             },
             // (the log's last sample takes them in `finish`)
             bricks: None,
+            thermal: None,
         }
     }
 
@@ -990,9 +1021,10 @@ pub const MAX_LIVE_MESSAGES: usize = 64;
 /// Series the battery % is worked out from besides its fields ([`SampleBuilder::soc`]).
 const LIVE_SERIES: &[&str] = &["BMS_nominalEnergyRemaining", "BMS_nominalFullPackEnergy", "BMS_energyBuffer"];
 
-/// The CAN messages the live view reads, by id, sorted, each with whether it has pages (a multiplexer): what the CAN
-/// Bridge is asked to stream live, at most [`MAX_LIVE_MESSAGES`]. None of them carries a position or an elevation (a
-/// message with one is left out whatever else it carries).
+/// The CAN messages the live view reads (the thermal readings', [`crate::thermal`], among them), by id, sorted, each
+/// with whether it has pages (a multiplexer): what the CAN Bridge is asked to stream live, at most
+/// [`MAX_LIVE_MESSAGES`]. None of them carries a position or an elevation (a message with one is left out whatever
+/// else it carries).
 pub fn live_message_ids(profile: dbc::Profile) -> Vec<(u32, bool)> {
     let t = table(profile);
     let mut wanted: std::collections::HashSet<usize> =
@@ -1005,15 +1037,19 @@ pub fn live_message_ids(profile: dbc::Profile) -> Vec<(u32, bool)> {
     let gps: std::collections::HashSet<usize> =
         t.gps.iter().flatten().copied().chain(t.fields[Field::Elevation as usize].iter().copied()).collect();
     let dbc = profile.dbc();
-    let mut out: Vec<(u32, bool)> = t
+    let mut out: std::collections::BTreeMap<u32, bool> = t
         .by_message
         .iter()
         .filter(|(_, ws)| ws.iter().any(|w| !w.internal && w.cands.iter().any(|c| wanted.contains(c))))
         .filter(|(_, ws)| !ws.iter().any(|w| w.internal || w.cands.iter().any(|c| gps.contains(c))))
         .map(|(id, _)| (*id, dbc.messages.get(id).is_some_and(|m| m.mux.is_some())))
         .collect();
-    out.sort_unstable();
-    out
+    if profile == dbc::Profile::Tesla3Y {
+        for (id, paged) in crate::thermal::thermal_ids() {
+            *out.entry(id).or_insert(false) |= paged;
+        }
+    }
+    out.into_iter().collect()
 }
 
 pub fn drop_carried_soc(points: &mut [Sample]) {

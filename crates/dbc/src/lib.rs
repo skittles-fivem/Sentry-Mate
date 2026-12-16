@@ -456,6 +456,17 @@ enum Role {
     Other,
 }
 
+impl Role {
+    fn of(buses: &BTreeMap<String, String>, internal: &[String], bus: u8) -> Role {
+        let iface = format!("can{bus}");
+        match buses.get(&iface) {
+            Some(want) => Role::Car(want.clone()),
+            None if internal.contains(&iface) => Role::Internal,
+            None => Role::Other,
+        }
+    }
+}
+
 impl Decoder {
     pub fn new(profile: Profile, sidecar: &serde_json::Value) -> Decoder {
         Decoder {
@@ -475,6 +486,14 @@ impl Decoder {
         &self.buses
     }
 
+    /// Whether an interface is the car's bus `name` (as the DBC names it: `VehicleBus`, `ChassisBus`), whatever
+    /// message its frame carries (also one the set does not name).
+    pub fn is_bus(&self, bus: u8, name: &str) -> bool {
+        let role = self.roles.iter().find(|(b, _)| *b == bus).map(|(_, r)| r);
+        let is = |r: &Role| matches!(r, Role::Car(want) if want == name);
+        role.map_or_else(|| is(&Role::of(&self.buses, &self.internal, bus)), is)
+    }
+
     /// The signals of one frame, as (signal, value). Empty when it isn't decoded on its bus.
     /// The message a frame carries, when its interface is one of the car's buses and the message is that bus's (or
     /// the Screenmate's own position on an internal bus, while the car sends none: `true` then, and only
@@ -485,13 +504,7 @@ impl Decoder {
         let role = match self.roles.iter().find(|(bus, _)| *bus == frame.bus) {
             Some((_, role)) => role,
             None => {
-                let iface = format!("can{}", frame.bus);
-                let role = match self.buses.get(&iface) {
-                    Some(want) => Role::Car(want.clone()),
-                    None if self.internal.contains(&iface) => Role::Internal,
-                    None => Role::Other,
-                };
-                self.roles.push((frame.bus, role));
+                self.roles.push((frame.bus, Role::of(&self.buses, &self.internal, frame.bus)));
                 &self.roles[self.roles.len() - 1].1
             }
         };

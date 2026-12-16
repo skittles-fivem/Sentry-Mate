@@ -679,6 +679,13 @@ async fn errors_and_methods() {
     assert_eq!(p["map_colors"], "original");
     let r = admin.patch("/api/v1/me/preferences", json!({ "map_colors": "inverted" })).await;
     assert_eq!((r.status, r.json()["error"]["fields"]["map_colors"].is_string()), (422, true));
+    // the Thermal page's pressures: psi unless the person picks bar, whatever their unit of pressure is
+    assert_eq!(p["thermal_pressure"], "psi");
+    let p = admin.patch("/api/v1/me/preferences", json!({ "thermal_pressure": "bar" })).await.json();
+    assert_eq!((&p["thermal_pressure"], &p["units"]["pressure"]), (&json!("bar"), &json!("psi")));
+    assert_eq!(admin.get("/api/v1/me/preferences").await.json()["thermal_pressure"], "bar");
+    let r = admin.patch("/api/v1/me/preferences", json!({ "thermal_pressure": "kpa" })).await;
+    assert_eq!((r.status, r.json()["error"]["fields"]["thermal_pressure"].is_string()), (422, true));
     s.app.set_defaults(web::units::Defaults {
         units: web::units::Units { distance: web::units::Distance::Mi, ..Default::default() },
         ..Default::default()
