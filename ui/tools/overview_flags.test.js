@@ -352,7 +352,7 @@ test('the Wall Connector\'s figures follow the charge on a page left open: read 
 
 test('in °F and psi the coolant and each tyre\'s pressure have a decimal, as the other temperatures', { skip, timeout: 120000 }, async () => {
   const browser = await playwright.chromium.launch();
-  const server = await devServer();
+  const server = await devServer([]);
   try {
     for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
       const r = await overview(browser, server.origin, 'c1', viewport, { temperature: 'f', pressure: 'psi' }, process.env.SHOTS ? path.join(process.env.SHOTS, `psi-${viewport.width}.png`) : null);
