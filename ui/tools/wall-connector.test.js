@@ -310,6 +310,8 @@ for (const pack of PACKS) {
         const tempsOf = (id) => page.locator(`.wcr-conn[data-connector="${id}"] .wcr-temps`);
         assert.match(await tempsOf('wc2').innerText(), /Temperatures\s*now\s*Handle\s*\d[\d.]*\s*°[CF]\s*Electronics\s*\d[\d.]*\s*°[CF]\s*Processor\s*\d[\d.]*\s*°[CF]/i, name);
         assert.match(await tempsOf('wc3').innerText(), /not read yet\s*Handle\s*—\s*Electronics\s*—\s*Processor\s*—/i, name);
+        assert.deepEqual(await page.locator('.wcr-conn').evaluateAll((l) => l.map((e) => [e.dataset.connector, /last read/.test(e.innerText)]).sort()),
+          [['wc1', true], ['wc2', true], ['wc3', false]], `${name}: one that never answered has no last read`);
         assert.match(await page.locator('.page-actions a:has-text("Settings")').getAttribute('href'), /\/settings\/integrations#wall-connector$/);
         // no strip of its own under the title: the period is the top bar's, the controls sit in the panels they change
         assert.equal(await page.locator('.wcr-page > .panel:not(.tbl-panel):has(.filter-bar), .wcr-filters, .wcr-page .filter-bar').count(), 0, `${name}: no standalone toolbar box`);

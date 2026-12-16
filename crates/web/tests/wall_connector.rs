@@ -43,8 +43,13 @@ struct Fake {
 }
 
 async fn fake() -> Fake {
+    fake_at("127.0.0.1:0").await
+}
+
+/// One more connector at an address of its own (the port is the same for every connector).
+async fn fake_at(addr: &str) -> Fake {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let l = tokio::net::TcpListener::bind(addr).await.unwrap();
     let port = l.local_addr().unwrap().port();
     let alert: Arc<Mutex<Option<String>>> = Arc::default();
     let charging: Arc<std::sync::atomic::AtomicBool> = Arc::default();
@@ -2338,7 +2343,7 @@ async fn the_report_has_the_hottest_of_each_day_and_the_temperatures_now() {
         place: Some(home.id),
     };
     let a = w.svc.add(draft("Garage", "127.0.0.1", vec![w.car])).unwrap();
-    // (a second one on this machine that its port's fake answers too)
+    let _second = fake_at(&format!("127.0.0.2:{}", w.fake.port)).await;
     let b = w.svc.add(draft("Shared", "127.0.0.2", vec![w.car, second])).unwrap();
     w.db.upsert(w.car, &[home_charge(w.car, home.id, day, 2, 9.0)]).unwrap();
     w.db.upsert(second, &[home_charge(second, home.id, day + 3 * 3_600_000, 2, 9.0)]).unwrap();
@@ -2383,14 +2388,26 @@ async fn the_report_has_the_hottest_of_each_day_and_the_temperatures_now() {
     assert_eq!(admin.get(live).await.json()["connectors"].as_array().map(Vec::len), Some(2));
     assert_eq!(admin.get(&format!("{live}?connector=wc9")).await.code().as_deref(), Some("no_such_wall_connector"));
 
-    // an account that sees the first car alone: not how warm the shared one is (another car may be charging), and
-    // nothing of the other car's session
+    // an account that sees the first car alone: not how warm the shared one is, nor when it was last read (it is read
+    // more often while a car is plugged in, and that may be the other car), and nothing of the other car's session
+    for _ in 0..100 {
+        if admin.get(&format!("{live}?connector={}", b.id)).await.json()["connectors"][0]["last_contact_ms"].is_u64() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let mut watch = w.s.watch(&mut admin, &[w.car]).await;
     for path in [live.to_string(), q.clone()] {
         let got = watch.get(&path).await.json();
         let cs = got["connectors"].as_array().unwrap();
-        let temps = |id: &str| cs.iter().find(|c| c["id"] == id).unwrap()["temps"].clone();
-        assert_eq!((temps(&a.id)["handle_c"].clone(), temps(&b.id)), (json!(22.0), Value::Null), "{path}: {got}");
+        let of = |id: &str, key: &str| cs.iter().find(|c| c["id"] == id).unwrap()[key].clone();
+        assert_eq!((&of(&a.id, "temps")["handle_c"], of(&b.id, "temps")), (&json!(22.0), Value::Null), "{path}: {got}");
+        assert!(of(&a.id, "last_contact_ms").is_u64(), "{path}: {got}");
+        assert_eq!(of(&b.id, "last_contact_ms"), Value::Null, "{path}: {got}");
+        // (and it was read: an account that sees every car is told when)
+        let all = admin.get(&path).await.json();
+        let shared = all["connectors"].as_array().unwrap().iter().find(|c| c["id"] == b.id.as_str()).cloned().unwrap();
+        assert!(shared["last_contact_ms"].is_u64(), "{path}: {all}");
     }
     let rep = watch.get(&q).await.json();
     assert!(rep["buckets"].as_array().unwrap().iter().all(|b| b["handle_temp_max_c"].is_null()), "{rep}");

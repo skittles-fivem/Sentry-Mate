@@ -183,6 +183,15 @@ def _last_contact(app, wc, now):
     return now - now % step
 
 
+def _contact(app, wc, now):
+    """When it last answered, None when it never did: as the server, where only a good read of the vitals counts."""
+    if wc["sim"] == "unreachable":
+        return None
+    if wc["sim"] != "ok":
+        return wc["failing_since_ms"] if wc["firmware_version"] else None
+    return _last_contact(app, wc, now)
+
+
 def _session_of(app, car, seg, now, wc):
     live = in_progress(seg, now)
     f = seg.figures(now if live else None)
@@ -287,7 +296,7 @@ def view(app, wc, now):
         "paused": wc["paused"], "version": wc["version"], "added_ms": wc["added_ms"],
         "firmware_version": wc["firmware_version"], "part_number": wc["part_number"],
         "serial_number": wc["serial_number"],
-        "status": {"state": st, "last_contact_ms": None if st in ("unreachable",) else last, "last_error": err,
+        "status": {"state": st, "last_contact_ms": _contact(app, wc, now), "last_error": err,
                    "failing_since_ms": wc["failing_since_ms"] if st in ("no_api", "unreachable", "error") else None,
                    "next_ms": last + pace * 1000 if pace and st != "paused" else None, "pace_s": pace or None,
                    "reads": reads, "errors": 3 + wc["errors_extra"] + (reads if st in ("no_api", "unreachable") else 0)},
@@ -685,7 +694,7 @@ def network_rows(req):
     if req.account is not None and req.account["cars"] != "all":
         return []  # not for an admin of some cars
     return [{"purpose": "wall_connector", "host": wc["host"], "enabled": not wc["paused"],
-             "last_used_ms": _last_contact(req.app, wc, req.now) if wc["sim"] != "unreachable" else None}
+             "last_used_ms": _contact(req.app, wc, req.now)}
             for wc in _t(req)["items"].values()]
 
 
@@ -925,12 +934,12 @@ def report(req):
     for wc in shown:
         v = view(app, wc, now)
         # its lifetime counters count every car it charged: only for an account that sees all of them
-        temps = _temps(req, wc, v["vitals"])
+        temps, contact = _temps(req, wc, v["vitals"]), _contact_shown(req, wc, v)
         if not _sees_all_of(req, wc):
             v = {**v, "lifetime": None}
             wc = {**wc, "foldbacks": None}
         cons.append({"id": wc["id"], "name": wc["name"], "place": place_of(wc),
-                     "state": v["status"]["state"], "last_contact_ms": v["status"]["last_contact_ms"],
+                     "state": v["status"]["state"], "last_contact_ms": contact,
                      "temps": temps,
                      "lifetime": ({k2: v["lifetime"][k2] for k2 in ("energy_kwh", "charge_starts", "contactor_cycles", "connector_cycles", "thermal_foldbacks", "alert_count", "charging_time_s")} if v["lifetime"] else None),
                      "thermal_foldbacks_since_added": wc["foldbacks"], "alerts": list(v["alerts"])})
@@ -958,6 +967,12 @@ def _temps(req, wc, v):
             "mcu_c": v.get("mcu_temp_c")}
 
 
+def _contact_shown(req, wc, v):
+    """When it was last read; None for an account that does not see every car it may charge (it is read more often
+    while a car is plugged in)."""
+    return v["status"]["last_contact_ms"] if _sees_all_of(req, wc) else None
+
+
 def report_live(req):
     """Each connector's state and temperatures now: what the open report page reads every few seconds."""
     want = req.q("connector")
@@ -967,7 +982,7 @@ def report_live(req):
     out = []
     for wc in conns:
         v = view(req.app, wc, req.now)
-        out.append({"id": wc["id"], "state": v["status"]["state"], "last_contact_ms": v["status"]["last_contact_ms"],
+        out.append({"id": wc["id"], "state": v["status"]["state"], "last_contact_ms": _contact_shown(req, wc, v),
                     "temps": _temps(req, wc, v["vitals"])})
     return {"connectors": out}
 

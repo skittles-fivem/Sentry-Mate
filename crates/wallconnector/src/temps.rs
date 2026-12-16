@@ -7,7 +7,9 @@
 //!
 //! A filler inside that range can only be told by its jump. [`Steady`] holds back one reading that is more than
 //! [`JUMP_C`] from the one just before it, until the next reading says the same: a lone spike is dropped, and a
-//! handle that really is that hot shows one reading later.
+//! handle that really is that hot shows one reading later. A first reading (after a start, or a long time without one)
+//! has nothing to be compared with: above [`FIRST_C`] it is held back the same way, so a spike that comes first is not
+//! kept as an open session's highest, nor told as a hot handle.
 
 use crate::api::Vitals;
 
@@ -19,6 +21,9 @@ pub const MOST_C: f64 = 125.0;
 pub const JUMP_C: f64 = 40.0;
 /// Two readings further apart than this are not compared (ms): a longer time can change a temperature by that much.
 pub const JUMP_WITHIN_MS: u64 = 90_000;
+
+/// A reading with none just before it has to be read twice above this (°C): where a handle is told as hot.
+pub const FIRST_C: f64 = crate::HANDLE_HOT_C;
 
 /// `c` when it can be a reading, else none.
 pub fn real(c: Option<f64>) -> Option<f64> {
@@ -36,8 +41,11 @@ impl Sensor {
     fn take(&mut self, t_ms: u64, c: Option<f64>) -> Option<f64> {
         let c = real(c)?;
         let far = |from: f64| (c - from).abs() > JUMP_C;
-        let jumped = self.last.is_some_and(|(at, was)| t_ms.saturating_sub(at) <= JUMP_WITHIN_MS && far(was));
-        if jumped && self.held.is_none_or(far) {
+        let doubtful = match self.last.filter(|(at, _)| t_ms.saturating_sub(*at) <= JUMP_WITHIN_MS) {
+            Some((_, was)) => far(was),
+            None => c > FIRST_C,
+        };
+        if doubtful && self.held.is_none_or(far) {
             self.held = Some(c);
             return None;
         }
@@ -98,8 +106,13 @@ mod tests {
         assert_eq!(fed(&[(0, 30.0), (5_000, 65.0), (10_000, 100.0)]), [Some(30.0), Some(65.0), Some(100.0)]);
         // after a long time nothing is compared
         assert_eq!(fed(&[(0, 10.0), (JUMP_WITHIN_MS + 1, 60.0)]), [Some(10.0), Some(60.0)]);
-        // a first reading that was the spike is put right by the two after it
-        assert_eq!(fed(&[(0, 100.0), (5_000, 30.0), (10_000, 30.0)]), [Some(100.0), None, Some(30.0)]);
+        // a first reading that is the spike is dropped too; real heat found at a start is read twice
+        assert_eq!(fed(&[(0, 100.0), (5_000, 30.0), (10_000, 30.0)]), [None, Some(30.0), Some(30.0)]);
+        assert_eq!(fed(&[(0, 71.0), (5_000, 72.0), (10_000, 73.0)]), [None, Some(72.0), Some(73.0)]);
+        assert_eq!(fed(&[(0, FIRST_C), (5_000, 61.0)]), [Some(FIRST_C), Some(61.0)]);
+        // the same after a long time without a reading
+        let late = JUMP_WITHIN_MS + 1;
+        assert_eq!(fed(&[(0, 30.0), (late, 100.0), (late + 5_000, 31.0)]), [Some(30.0), None, Some(31.0)]);
         // a filler in between is no reading and says nothing of the ones around it
         assert_eq!(fed(&[(0, 30.0), (5_000, 255.0), (10_000, 31.0)]), [Some(30.0), None, Some(31.0)]);
     }

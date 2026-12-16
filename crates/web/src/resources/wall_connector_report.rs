@@ -789,10 +789,17 @@ fn hotter(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     a.into_iter().chain(b).reduce(f64::max)
 }
 
-/// Whether `v` sees every car connector `c` may charge: what it counts and how warm it is now say when any of them
-/// charges.
+/// Whether `v` sees every car connector `c` may charge: what it counts, how warm it is now and how often it is read
+/// say when any of them charges.
 fn sees_all_of(v: &Viewer, c: &Connector) -> bool {
     v.sees_every_car() || (!c.cars.is_empty() && c.cars.iter().all(|car| v.sees(*car)))
+}
+
+/// When connector `c` was last read; `null` for an account that does not see every car it may charge
+/// ([`sees_all_of`]): it is read every few seconds while a car is plugged in and once a minute otherwise, so this time,
+/// asked again and again, says whether one is.
+fn last_contact(v: &Viewer, c: &Connector, st: &wallconnector::Status) -> Option<u64> {
+    st.last_contact_ms.filter(|_| sees_all_of(v, c))
 }
 
 /// Connector `c`'s temperatures as last read (each `null` while not known), and when; `null` for an account that does
@@ -824,7 +831,7 @@ async fn live(State(app): State<AppState>, v: Viewer, p: Params) -> ApiResult<Js
                 json!({
                     "id": c.id,
                     "state": st.state.word(),
-                    "last_contact_ms": st.last_contact_ms,
+                    "last_contact_ms": last_contact(&v, c, st),
                     "temps": temps(&v, c, st),
                 })
             })
@@ -1063,7 +1070,7 @@ fn build(
                 "name": c.name,
                 "place": c.place.and_then(place_shown),
                 "state": st.state.word(),
-                "last_contact_ms": st.last_contact_ms,
+                "last_contact_ms": last_contact(v, c, st),
                 "temps": temps(v, c, st),
                 "lifetime": l.map(|l| json!({
                     "energy_kwh": l.energy_wh.map(|wh| wh / 1000.0),

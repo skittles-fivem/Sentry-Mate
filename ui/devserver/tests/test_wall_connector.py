@@ -38,6 +38,8 @@ class WallConnector(ServerCase):
         wc3 = by["wc3"]
         self.assertEqual((wc3["status"]["state"], wc3["status"]["last_error"]["code"]), ("no_api", "no_api"))
         self.assertIsNone(wc3["vitals"])
+        self.assertIsNone(wc3["status"]["last_contact_ms"], "it never answered")
+        self.assertIsNotNone(wc1["status"]["last_contact_ms"])
         self.assertEqual(self.c.get(BASE + "/wc1")["id"], "wc1")
         self.c.error("GET", BASE + "/wc9", 404, "no_such_wall_connector")
 
@@ -222,6 +224,8 @@ class WallConnectorReport(ServerCase):
         self.assertTrue(all(15 < live["wc2"]["temps"][k] < 60 for k in ("handle_c", "pcba_c", "mcu_c")))
         # one that was never read: nothing known
         self.assertEqual(set(live["wc3"]["temps"].values()), {None})
+        self.assertIsNone(live["wc3"]["last_contact_ms"])
+        self.assertIsNotNone(live["wc2"]["last_contact_ms"])
         self.assertEqual([c["id"] for c in self.c.get(self.REP + "/live?connector=wc2")["connectors"]], ["wc2"])
         self.c.error("GET", self.REP + "/live?connector=wc9", 404, "no_such_wall_connector")
         # a watch account of c1: wc3 names no car, so how warm it is may be another car's charge
