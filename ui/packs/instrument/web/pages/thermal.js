@@ -36,7 +36,7 @@ const SEEN_MS = 2000;
 const WIDE_REM = 54, WIDE_PX = 904;
 
 // the lists: [label, reading, its words from its value and all the readings, the car's own name where it is another]
-const temp = (v) => joined(temperature(v), NBSP), turns = (v) => joined(rpm(v), NBSP), litres = (v) => joined(flowRate(v, 1), NBSP);
+const temp = (v) => joined(temperature(v), NBSP), turns = (v) => joined(rpm(v), NBSP), litres = (v) => joined(flowRate(v), NBSP);
 const COOLANT = [
   ['Octovalve', 'octovalve_deg', octovalveWords], ['Coolant bottle', 'coolant_ok', (v, r) => bottleWords(r.is('coolant_ok'))], ['Outside air', 'outside_c', temp, 'Ambient Air'], ['Radiator fan', 'fan_rpm', turns],
   ['Motor loop pump', 'powertrain_pump_rpm', turns, 'PT Pump'], ['Motor loop inlet', 'powertrain_inlet_c', temp, 'PT Loop Inlet'], ['Motor loop flow', 'powertrain_flow_lpm', litres, 'PT Loop Flow'],
@@ -45,13 +45,13 @@ const COOLANT = [
   ['Autopilot computer', 'autopilot_c', (v, r) => (r.sleeps('autopilot_c') ? 'Asleep' : temp(v)), 'Autopilot'], ['Infotainment computer', 'infotainment_c', temp, 'Infotainment'], ['Battery, warmest', 'battery_max_c', temp, 'HV Battery Max'], ['Battery, coolest', 'battery_min_c', temp, 'HV Battery Min'],
 ];
 const refrigerantRows = (unit) => {
-  const press = (v) => joined(pressure(v, unit(), unit() === 'bar' ? 1 : 0), NBSP);
+  const press = (v) => joined(pressure(v, unit()), NBSP);
   return [
     ['Heat pump mode', 'heat_pump_mode', (v, r) => r.mode ?? DASH], ['Compressor', 'compressor_rpm', (v, r) => (r.comp === false ? 'Off' : v ? turns(v) : r.comp ? 'Running' : DASH)],
     ['Cold gas pressure', 'suction_kpa', press, 'Suction'], ['Cold gas temperature', 'suction_c', temp, 'Suction'],
     ['Hot gas pressure', 'discharge_kpa', press, 'Discharge'], ['Hot gas temperature', 'discharge_c', temp, 'Discharge'],
     ['Liquid pressure', 'liquid_kpa', press], ['Liquid temperature', 'liquid_c', temp],
-    ['Left cabin condenser valve', 'cabin_left_pct', valveWords, 'CCL'], ['Right cabin condenser valve', 'cabin_right_pct', valveWords, 'CCR'], ['Liquid-cooled condenser valve', 'lcc_pct', valveWords, 'LCC'], ['Condenser shut-off valve', 'lcc_solenoid', (v, r) => (r.open.sol == null ? DASH : r.open.sol ? 'Open' : 'Closed'), 'LCC Solenoid'],
+    ['Left cabin condenser valve', 'cabin_left_pct', valveWords, 'CCL'], ['Right cabin condenser valve', 'cabin_right_pct', valveWords, 'CCR'], ['Liquid-cooled condenser valve', 'lcc_pct', valveWords, 'LCC'], ['Condenser on/off valve', 'lcc_solenoid', (v, r) => (r.open.sol == null ? DASH : r.open.sol ? 'Open' : 'Closed'), 'LCC Solenoid'],
     ['Recirculation valve', 'recirc_pct', valveWords, 'Recirc'], ['Chiller valve', 'chiller_pct', valveWords], ['Evaporator valve', 'evaporator_pct', valveWords],
   ];
 };

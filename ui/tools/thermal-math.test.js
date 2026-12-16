@@ -21,7 +21,7 @@ test('no reading is a dash with no unit, never a 0', async () => {
   const m = await load('pages/thermal-math.js');
   for (const p of [m.temperature(null), m.pressure(null, 'psi'), m.pressure(null, 'bar'), m.rpm(null), m.flowRate(null)]) assert.equal(m.joined(p), '—');
   assert.deepEqual([m.octovalveWords(null), m.valveWords(null), m.modeWords(null), m.modeWords('')], ['—', '—', null, null]);
-  assert.deepEqual([m.joined(m.rpm(0), ' '), m.joined(m.temperature(0)), m.joined(m.flowRate(0), ' ')], ['0 RPM', '0°C', '0 L/min']);
+  assert.deepEqual([m.joined(m.rpm(0), ' '), m.joined(m.temperature(0)), m.joined(m.flowRate(0), ' ')], ['0 RPM', '0.0°C', '0.0 L/min']);
   for (const b of [null, {}, body({}), { at_ms: null, live: { state: 'stopped', age_ms: null }, values: {} }]) {
     const r = m.readingsOf(b);
     assert.deepEqual([r.num('suction_kpa'), r.loop, r.comp, r.newest, r.live && b?.at_ms == null], [null, null, null, null, false]);
@@ -32,10 +32,10 @@ test('no reading is a dash with no unit, never a 0', async () => {
 
 test('psi or bar, and the temperature unit of the person', async () => {
   const m = await load('pages/thermal-math.js'), u = await load('shared/units.js');
-  assert.deepEqual([m.pressure(1600, 'psi'), m.pressure(1600, 'bar'), m.pressure(1437, 'bar', 1)], [{ number: '232', unit: 'psi' }, { number: '16', unit: 'bar' }, { number: '14.4', unit: 'bar' }]);
-  assert.equal(m.joined(m.temperature(57)), '57°C');
+  assert.deepEqual([m.pressure(1600, 'psi'), m.pressure(1600, 'bar'), m.pressure(1437, 'bar')], [{ number: '232.1', unit: 'psi' }, { number: '16.0', unit: 'bar' }, { number: '14.4', unit: 'bar' }]);
+  assert.equal(m.joined(m.temperature(57)), '57.0°C');
   u.setUnits({ units: { temperature: 'f', pressure: 'bar' } });
-  assert.equal(m.joined(m.temperature(57)), '135°F');
+  assert.equal(m.joined(m.temperature(57)), '134.6°F');
   assert.equal(m.pressure(1600, 'psi').unit, 'psi', 'the page has its own pressure unit');
   u.setUnits({ units: { temperature: 'c' } });
   assert.deepEqual([undefined, {}, { thermal_pressure: 'psi' }, { thermal_pressure: 'bar' }, { thermal_pressure: 'x' }].map(m.pressureUnit), ['psi', 'psi', 'psi', 'bar', 'psi']);

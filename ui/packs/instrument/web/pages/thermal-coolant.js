@@ -10,12 +10,12 @@ import { DASH } from '../shared/units.js';
 import { path } from './thermal-path.js';
 import { LOOPS, bottleWords, flowRate, loopParts, rpm, temperature } from './thermal-math.js';
 
-const deg = (k) => (r) => temperature(r.num(k)), turns = (k) => (r) => rpm(r.num(k)), litres = (k) => (r) => flowRate(r.num(k), r.num(k) < 10 ? 1 : 0);
+const deg = (k) => (r) => temperature(r.num(k)), turns = (k) => (r) => rpm(r.num(k)), litres = (k) => (r) => flowRate(r.num(k));
 const MID = 'middle';
 
 /* Both layouts: where each length runs (lengths), what joins two of them inside the valve (joins: from the end of the first
- * to the start of the second), the arrows on both ([x, y, degrees]: one on every stretch between two parts, one in every
- * passage), and the passage the radiator's two pipes share while it is bypassed (dead: [points]). */
+ * to the start of the second), an arrow on each length ([x, y, degrees]),
+ * and the passage the radiator's two pipes share while it is bypassed (dead: [points]). */
 
 /* ---- wide: the valve's ports are two to a side, P on the left, then clockwise R, C, B */
 const X = 692, Y = 266, HALF = 104, NAME = 48, A = 56, D = 80; // the valve's centre, half its side, the strip with its name, how far a port is from the middle, where a slant turns
@@ -34,13 +34,8 @@ const WIDE = {
     PB: [[X - D, UP, 20], [EAST, Y + D, 20]], CR: [[X + D, LOW, 20], [WEST, Y - D, 20]],
   },
   dead: [[WEST, Y - 86, 12], [EAST, Y - 86, 12]],
-  arrows: {
-    P: [[576, LOW, 180], [392, LOW, 180], [208, LOW, 180], [207, UP, 0], [350, UP, 0], [576, UP, 0]],
-    R: [[WEST, 92, -90], [EAST, 92, 90]], C: [[805, UP, 0], [977, UP, 0], [930, LOW, 180]],
-    B: [[EAST, 382, 90], [EAST, 469, 90], [691, 513, 180], [WEST, 430, -90]],
-    PR: [[WEST - 8, UP - 8, -45]], RC: [[EAST + 8, UP - 8, 45]], CB: [[EAST + 8, LOW + 8, 135]], BP: [[WEST - 8, LOW + 8, -135]], PC: [[X, UP, 0]],
-    RP: [[X - 12, Y - 12, 135]], BC: [[X + 12, Y + 12, -45]], PB: [[X - 12, Y + 12, 45]], CR: [[X + 12, Y - 12, -135]],
-  },
+  // one on each length, where it is open to see: the moving fluid says the rest
+  arrows: { P: [576, UP, 0], R: [EAST, 92, 90], C: [930, LOW, 180], B: [WEST, 430, -90] },
   valve: [X - HALF, Y - HALF - NAME, 2 * HALF, 2 * HALF + NAME],
 };
 
@@ -59,13 +54,7 @@ const TALL = {
     PC: [[T.p1, T.top + 47, 14], [T.c1, T.top + 47, 14]], RC: step(T.r1, T.c1), PB: step(T.p1, T.b1), CR: step(T.c0, T.r0),
   },
   dead: [[T.r0, T.top + 17, 12], [T.r1, T.top + 17, 12]],
-  arrows: {
-    P: [[T.p0, 321, -90], [T.p0, 217, -90], [T.p0, 119, -90], [T.p1, 119, 90], [T.p1, 201, 90], [T.p1, 313, 90]],
-    R: [[T.r0, 307, -90], [T.r1, 307, 90]], C: [[T.c1, 499, 90], [T.c1, 603, 90], [T.c0, 552, -90]],
-    B: [[T.b1, 499, 90], [T.b1, 597, 90], [T.b1, 739, 90], [T.p0, 640, -90]],
-    PR: [[228, T.top + 24, 0]], RP: [[188, T.top + 47, 180]], BP: [[T.p0, 425, -90]], CB: [[173, T.bottom - 24, 180]], BC: [[173, T.bottom - 47, 0]],
-    PC: [[239, T.top + 47, 0]], RC: [[T.r1, T.top + 32, 90]], PB: [[162, T.top + 61, 180]], CR: [[239, T.top + 61, 0]],
-  },
+  arrows: { P: [T.p1, 201, 90], R: [T.r1, 307, 90], C: [T.c0, 552, -90], B: [T.p0, 640, -90] },
   valve: [6, 332, 338, 156],
 };
 const layout = (tall) => (tall ? TALL : WIDE);
@@ -97,7 +86,7 @@ export function drawCoolant(kit, { tall }) {
     loopParts(loop).forEach(([names, speed], i) => {
       const q = [...names].flatMap((n, k) => [...L.lengths[n], ...L.joins[n + (names[k + 1] ?? names[0])]]);
       const middle = [(q.at(-1)[0] + q[0][0]) / 2, (q.at(-1)[1] + q[0][1]) / 2];
-      pipe([middle, ...q, middle], { state: (r) => (r.loop !== loop ? null : r.still[speed] ? 'still' : 'on'), tone: i ? 'coolant2' : 'coolant', speed, closed: true, arrows: rings[i].flatMap(([n, next]) => [...L.arrows[n], ...L.arrows[n + next]]) });
+      pipe([middle, ...q, middle], { state: (r) => (r.loop !== loop ? null : r.still[speed] ? 'still' : 'on'), tone: i ? 'coolant2' : 'coolant', speed, closed: true, arrows: [...names].map((n) => L.arrows[n]) });
     });
   }
   // a length the valve leaves out, and all four while it is not known how the valve stands: grey, joined to nothing
@@ -112,14 +101,12 @@ const radiator = (r) => (r.loop == null ? '' : cooling(r) ? 'In use' : 'Bypassed
 const toneOf = (n) => (r) => (loopParts(r.loop)[1]?.[0].includes(n) ? 'coolant2' : 'coolant');
 /** Coolant moves through this length. */
 const runs = (n) => (r) => loopParts(r.loop).some(([names, speed]) => names.includes(n) && !r.still[speed]);
-/** In the card of the power electronics: arrows from one to the next, and the line they are on (a computer has the room). */
-function order({ el, on, toned, arrow }, g, arrows, rail) {
-  const s = el(g, 'g', { class: 'th-order' }), flowing = on(el(s, 'g'), runs('P'));
-  paintTone(toned, s);
-  if (rail) { el(s, 'path', { d: `M${rail[0]} ${rail.at(-1)}V${rail[1]}`, class: 'th-rail' }); for (const y of rail.slice(1)) el(s, 'circle', { cx: rail[0], cy: y, r: 4.5, class: 'th-stop' }); s.append(flowing); }
-  for (const a of arrows) arrow(flowing, ...a, 0.6);
+/** In the card of the power electronics: the line they are on, in the order the coolant meets them. */
+function rail({ el, toned }, g, x, ys) {
+  const s = toned(el(g, 'g'), (r) => (runs('P')(r) ? 'coolant' : null));
+  el(s, 'path', { d: `M${x} ${ys.at(-1)}V${ys[0]}`, class: 'th-rail' });
+  for (const y of ys) el(s, 'circle', { cx: x, cy: y, r: 4.5, class: 'th-stop' });
 }
-const paintTone = (toned, g) => toned(g, (r) => (runs('P')(r) ? 'coolant' : null));
 /** The Autopilot computer's temperature, or that it is asleep. */
 function autopilot({ value, text, on }, ...at) {
   on(value(...at, deg('autopilot_c')), (r) => !r.sleeps('autopilot_c'));
@@ -141,17 +128,17 @@ function partsWide(kit) {
   const put = (x, y, width, name, opts) => { const g = card(x, y - 31, width, 62, opts); text(g, x + 12, y - 9, name, 'th-strong'); return g; };
   const pair = (g, x, y, name, of, gap) => { text(g, x, y, name); value(g, x + gap, y + 1, of); };
   // P
-  let g = put(408, LOW, 156, 'Motor loop pump', { car: CAR.pump });
-  wheel(g, 435, LOW + 11, 14, 'powertrain_pump_rpm', toneOf('P')); value(g, 456, LOW + 18, turns('powertrain_pump_rpm'));
-  g = put(220, LOW, 156, 'Motor loop inlet', { car: CAR.inlet });
-  value(g, 232, LOW + 18, deg('powertrain_inlet_c')); value(g, 364, LOW + 18, litres('powertrain_flow_lpm'), 'th-num', 'end');
-  g = card(4, 166, 192, 200, { car: CAR.electronics }); text(g, 16, 191, 'Power electronics', 'th-strong');
+  let g = put(418, LOW, 146, 'Motor loop pump', { car: CAR.pump });
+  wheel(g, 444, LOW + 11, 14, 'powertrain_pump_rpm', toneOf('P')); value(g, 464, LOW + 18, turns('powertrain_pump_rpm'));
+  g = put(222, LOW, 172, 'Motor loop inlet', { car: CAR.inlet });
+  value(g, 234, LOW + 18, deg('powertrain_inlet_c')); value(g, 382, LOW + 18, litres('powertrain_flow_lpm'), 'th-num', 'end');
+  g = card(2, 166, 196, 200, { car: CAR.electronics }); text(g, 14, 191, 'Power electronics', 'th-strong');
   ELECTRONICS.forEach(([name, key], i) => {
     // (from the bottom up: the coolant comes in below and leaves above)
     const y = 343 - i * 39;
-    text(g, 38, y, name); value(g, 184, y + 1, deg(key), 'th-num', 'end');
+    text(g, 36, y, name); value(g, 188, y + 1, deg(key), 'th-num', 'end');
   });
-  order(kit, g, [318, 279, 240].map((y) => [22, y, -90]), [22, 221, 260, 299, 338]);
+  rail(kit, g, 22, [221, 260, 299, 338]);
   g = put(218, UP, 121, 'Coolant bottle', { car: CAR.bottle }); bottle(kit, g, 230, UP + 17);
   g = put(361, UP, 204, 'Liquid-cooled condenser', { car: CAR.lcc, tone: 'hot', lit: warms }); text(g, 373, UP + 17, 'Valve'); words(g, 553, UP + 17, condenser, 'th-state', 'end');
   // R
@@ -165,10 +152,10 @@ function partsWide(kit) {
   wheel(g, 842, UP + 11, 14, 'battery_pump_rpm', toneOf('C')); value(g, 863, UP + 18, turns('battery_pump_rpm'));
   g = put(987, UP, 170, 'Chiller', { car: CAR.chiller, tone: 'cold', lit: chills }); text(g, 999, UP + 17, 'Valve'); words(g, 1145, UP + 17, chiller, 'th-state', 'end');
   // B
-  g = put(EAST - 75, 426, 150, 'Battery loop inlet', { car: CAR.batteryInlet });
-  value(g, EAST - 63, 444, deg('battery_inlet_c')); value(g, EAST + 63, 444, litres('battery_flow_lpm'), 'th-num', 'end');
-  g = put(710, 513, 296, 'Computers', { car: CAR.computers }); text(g, 722, 530, 'Autopilot'); autopilot(kit, g, 788, 531); pair(g, 856, 530, 'Infotainment', deg('infotainment_c'), 86);
-  g = put(404, 513, 268, 'Battery', { car: CAR.battery }); pair(g, 416, 530, 'Warmest', deg('battery_max_c'), 64); pair(g, 544, 530, 'Coolest', deg('battery_min_c'), 58);
+  g = put(EAST - 87, 426, 174, 'Battery loop inlet', { car: CAR.batteryInlet });
+  value(g, EAST - 75, 444, deg('battery_inlet_c')); value(g, EAST + 75, 444, litres('battery_flow_lpm'), 'th-num', 'end');
+  g = put(710, 513, 326, 'Computers', { car: CAR.computers }); text(g, 722, 530, 'Autopilot'); autopilot(kit, g, 788, 531); pair(g, 872, 530, 'Infotainment', deg('infotainment_c'), 86);
+  g = put(360, 513, 312, 'Battery', { car: CAR.battery }); pair(g, 372, 530, 'Battery temp', deg('battery_min_c'), 82); text(g, 530, 530, 'Inlet temp'); value(g, 660, 531, deg('battery_inlet_c'), 'th-num', 'end');
 }
 
 function partsTall(kit) {
@@ -184,8 +171,7 @@ function partsTall(kit) {
   };
   // P
   let g = card(6, 6, 338, 102, { car: CAR.electronics }); text(g, 18, 28, 'Power electronics', 'th-strong');
-  ELECTRONICS.forEach(([name, key], i) => { const x = i > 1 ? 182 : 18, y = i % 3 ? 56 : 94; text(g, x, y, name); value(g, x + 150 - (i > 1 ? 0 : 4), y + 1, deg(key), 'th-num', 'end'); });
-  order(kit, g, [[26, 71, -90], [173, 51, 0], [T.p1, 71, 90]]);
+  ELECTRONICS.forEach(([name, key], i) => { const x = i > 1 ? 172 : 18, y = i % 3 ? 56 : 94; text(g, x, y, name); value(g, i > 1 ? 334 : 152, y + 1, deg(key), 'th-num', 'end'); });
   inlet(p0, 130, 'Motor inlet', 'powertrain_inlet_c', 'powertrain_flow_lpm', CAR.inlet);
   pump(p0, 228, 52, 'Motor pump', 'powertrain_pump_rpm', 'P', CAR.pump);
   g = card(p1 - 56, 130, 112, 58, { car: CAR.bottle }); text(g, p1, 154, 'Coolant bottle', 'th-strong', MID); bottle(kit, g, p1, 175, MID);
@@ -204,5 +190,5 @@ function partsTall(kit) {
   g = card(76, 608, 110, 118, { car: CAR.computers }); text(g, 86, 630, 'Computers', 'th-strong');
   text(g, 86, 652, 'Autopilot'); autopilot(kit, g, 86, 673); text(g, 86, 696, 'Infotainment'); value(g, 86, 717, deg('infotainment_c'));
   g = card(6, 752, 338, 62, { car: CAR.battery }); text(g, 18, 774, 'Battery', 'th-strong');
-  text(g, 18, 800, 'Warmest'); value(g, 164, 801, deg('battery_max_c'), 'th-num', 'end'); text(g, 186, 800, 'Coolest'); value(g, 332, 801, deg('battery_min_c'), 'th-num', 'end');
+  text(g, 18, 800, 'Battery temp'); value(g, 164, 801, deg('battery_min_c'), 'th-num', 'end'); text(g, 186, 800, 'Inlet temp'); value(g, 332, 801, deg('battery_inlet_c'), 'th-num', 'end');
 }

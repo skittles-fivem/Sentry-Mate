@@ -79,7 +79,7 @@ function drawWide({ run, tap, fluid, exchanger, card, text, words, value, wheel,
   exchanger(860, 54, 222, 84, 'Left cabin condenser', 'hot', 'Warms the cabin air', ['ccl']);
   exchanger(860, 164, 222, 84, 'Right cabin condenser', 'hot', 'Warms the cabin air', ['ccr']);
   exchanger(860, 290, 222, 166, 'Liquid-cooled condenser', 'hot', 'Warms the coolant', ['lcc', 'sol']);
-  for (const k of HOT) tap(806, sinks[k], 0, k, 'hot', 806, sinks[k] + (k === 'sol' ? 50 : 32), MID, k === 'sol' ? 'Shut-off' : null);
+  for (const k of HOT) tap(806, sinks[k], 0, k, 'hot', 806, sinks[k] + (k === 'sol' ? 50 : 32), MID, k === 'sol' ? 'On/off valve' : null);
   for (const k in sources) tap(84, sources[k], 0, k, 'liquid', 84, sources[k] + 32);
   tap(meet, 440, 180, 'recirc', 'hot', meet, 490, MID, 'Recirculation');
 
@@ -105,13 +105,13 @@ function drawTall({ run, tap, fluid, exchanger, card, text, words, value }) {
   exchanger(108, 18, 198, 56, 'Left cabin condenser', 'hot', 'Warms the cabin air', ['ccl']);
   exchanger(108, 98, 198, 56, 'Right cabin condenser', 'hot', 'Warms the cabin air', ['ccr']);
   exchanger(108, 180, 198, 106, 'Liquid-cooled condenser', 'hot', 'Warms the coolant', ['lcc', 'sol']);
-  for (const k of HOT) tap(64, sinks[k], 0, k, 'hot', 64, sinks[k] + (k === 'sol' ? 47 : 30), MID, k === 'sol' ? 'Shut-off' : null);
+  for (const k of HOT) tap(64, sinks[k], 0, k, 'hot', 64, sinks[k] + (k === 'sol' ? 47 : 30), MID, k === 'sol' ? 'On/off valve' : null);
   tap(side, meet, 90, 'recirc', 'hot', 38, meet + 14, 'start', 'Recirculation');
-  const g = card(134, 380, 116, 92, { car: CAR.comp, lit: running });
+  const g = card(134, 380, 108, 92, { car: CAR.comp, lit: running });
   text(g, 146, 404, 'Compressor', 'th-strong'); words(g, 146, 426, compressor, 'th-state'); value(g, 146, 455, (r) => rpm(r.num('compressor_rpm')));
-  fluid('Hot gas', 'hot', 'discharge_kpa', 'discharge_c', CAR.discharge, [40, up - 14], [102, up - 14], [172, up - 14]);
-  fluid('Cold gas', 'cold', 'suction_kpa', 'suction_c', CAR.suction, [40, down + 26], [110, down + 26], [180, down + 26]);
-  fluid('Liquid', 'liquid', 'liquid_kpa', 'liquid_c', CAR.liquid, [318, meet - 18, 'end'], [318, meet + 5, 'end'], [318, meet + 27, 'end']);
+  fluid('Hot gas', 'hot', 'discharge_kpa', 'discharge_c', CAR.discharge, [40, up - 14], [102, up - 14], [178, up - 14]);
+  fluid('Cold gas', 'cold', 'suction_kpa', 'suction_c', CAR.suction, [40, down + 26], [110, down + 26], [186, down + 26]);
+  fluid('Liquid', 'liquid', 'liquid_kpa', 'liquid_c', CAR.liquid, [322, meet - 18, 'end'], [322, meet + 5, 'end'], [322, meet + 27, 'end']);
   exchanger(50, 572, 188, 56, 'Cabin evaporator', 'cold', 'Cools the cabin air', ['evap']);
   exchanger(50, 660, 188, 56, 'Chiller', 'cold', 'Cools the coolant', ['chill']);
   for (const k in sources) tap(282, sources[k], 180, k, 'liquid', 282, sources[k] + 31);

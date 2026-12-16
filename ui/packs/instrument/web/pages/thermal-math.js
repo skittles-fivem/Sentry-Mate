@@ -26,7 +26,7 @@ const PARTS = Object.freeze({ bypass: [['PCB', 'coolant']], series: [['PRCB', 'c
 export const loopParts = (loop) => PARTS[loop] ?? [];
 
 /** The valves of the refrigerant circuit -> their reading: percent open, or for `sol`, the liquid-cooled condenser's
- * shut-off valve, whether it is. */
+ * on/off valve, whether it is open. */
 export const VALVES = Object.freeze({ recirc: 'recirc_pct', lcc: 'lcc_pct', sol: 'lcc_solenoid', ccr: 'cabin_right_pct', ccl: 'cabin_left_pct', chill: 'chiller_pct', evap: 'evaporator_pct' });
 /** Under this many percent a valve counts as closed. */
 export const OPEN_PCT = 1;
@@ -142,12 +142,12 @@ const none = (unit) => ({ number: DASH, unit: '', of: unit });
 const whole = (v) => formatNumber(v, { maximumFractionDigits: 0, useGrouping: false, signDisplay: 'negative' });
 const of = (v, kind, opts) => { const p = parts(v ?? 0, kind, opts); if (v == null) return none(p.unit); return { number: p.number, unit: p.unit }; };
 
-/** A temperature in the person's unit, whole as on the car's screen. */
-export const temperature = (c) => of(c, 'temperature', { digits: 0 });
+/** A temperature in the person's unit, with a decimal. */
+export const temperature = (c) => of(c, 'temperature', { digits: 1 });
 /** A pressure in the page's own unit (psi or bar). */
-export const pressure = (kpa, unit, digits = 0) => of(kpa, 'pressure', { units: { pressure: unit }, digits });
+export const pressure = (kpa, unit) => of(kpa, 'pressure', { units: { pressure: unit }, digits: 1 });
 export const rpm = (v) => (v == null ? none('RPM') : { number: whole(v), unit: 'RPM' });
-export const flowRate = (v, digits = 0) => (v == null ? none('L/min') : { number: formatNumber(v, { minimumFractionDigits: digits, maximumFractionDigits: digits }), unit: 'L/min' });
+export const flowRate = (v) => (v == null ? none('L/min') : { number: formatNumber(v, { minimumFractionDigits: 1, maximumFractionDigits: 1 }), unit: 'L/min' });
 /** The two pieces as one text, a temperature's unit close up as on the car's screen. */
 export const joined = (p, sep = '') => (p.unit ? p.number + sep + p.unit : p.number);
 /** The octovalve in words: its name, its position when that has no name yet, or the dash. */

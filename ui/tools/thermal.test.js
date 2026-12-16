@@ -86,9 +86,9 @@ test('it opens from the menu and from the Temperatures card, and the screen is i
 
 test('psi at first, bar remembered with the account; temperatures in the person\'s unit', OPTS, () => withPage([], LAPTOP, async ({ page, context, origin }) => {
   await open(page, `${origin}/cars/c1/thermal?screen=refrigerant`);
-  assert.equal(await read(page, 'discharge_kpa'), '218 psi');
-  assert.equal(await read(page, 'discharge_c'), '66\u00a0°C');
-  assert.ok((await drawn(page, 'refrigerant')).includes('218\u2009psi'));
+  assert.equal(await read(page, 'discharge_kpa'), '217.6 psi');
+  assert.equal(await read(page, 'discharge_c'), '66.0\u00a0°C');
+  assert.ok((await drawn(page, 'refrigerant')).includes('217.6\u2009psi'));
   const saved = page.waitForResponse((r) => r.request().method() === 'PATCH' && /me\/preferences/.test(r.url()));
   await page.getByRole('button', { name: 'bar', exact: true }).click();
   assert.equal((await saved).status(), 200);
@@ -96,9 +96,9 @@ test('psi at first, bar remembered with the account; temperatures in the person\
   await prefs(context, origin, { units: { temperature: 'f' } });
   await open(page, `${origin}/cars/c1/thermal?screen=refrigerant`);
   assert.equal(await read(page, 'discharge_kpa'), '15.0 bar');
-  assert.equal(await read(page, 'discharge_c'), '151\u00a0°F');
+  assert.equal(await read(page, 'discharge_c'), '150.8\u00a0°F');
   const t = await drawn(page, 'refrigerant');
-  assert.ok(t.includes('15\u2009bar') && t.includes('151\u2009°F') && !t.some((x) => /psi|°C/.test(x)), t.join('|'));
+  assert.ok(t.includes('15.0\u2009bar') && t.includes('150.8\u2009°F') && !t.some((x) => /psi|°C/.test(x)), t.join('|'));
 }));
 
 test('live: a pushed reading shows within a second, in place; the fluids move, and stop when the stream does', OPTS, () => withPage(['--live-now', 'live'], LAPTOP, async ({ page, origin }) => {
@@ -217,7 +217,7 @@ test('the motors\' oil and the fluids: side by side on a computer, one under the
     const words = () => fluids.locator('dd').allTextContents();
     assert.deepEqual(await oil.locator('thead th').allTextContents(), ['Front motor', 'Rear motor']);
     const [temp, flow] = await cells();
-    assert.deepEqual(temp, ['Temperature', '22 °C', '39 °C']);
+    assert.deepEqual(temp, ['Temperature', '22.0 °C', '39.0 °C']);
     assert.ok(flow[0] === 'Flow' && flow.slice(1).every((x) => /^\d\.\d L\/min$/.test(x)), flow.join('|'));
     assert.deepEqual(await words(), ['OK', 'OK', 'OK']);
     assert.equal(await oil.locator('.note').isVisible(), false);
@@ -230,7 +230,7 @@ test('the motors\' oil and the fluids: side by side on a computer, one under the
     // still working it out, and low on washer fluid: the words change in place
     await sends(page, origin, { values: { front_oil_c: 14, front_oil_sure: false, front_oil_flow_lpm: 0, washer_fluid_ok: false, brake_fluid_ok: null } });
     await page.waitForFunction(() => document.querySelector('[data-fluid="washer_fluid_ok"]').textContent === 'Low', null, { timeout: 5000 });
-    assert.deepEqual((await cells()).map((r) => r[1]), ['about 14 °C', '0.0 L/min']);
+    assert.deepEqual((await cells()).map((r) => r[1]), ['about 14.0 °C', '0.0 L/min']);
     assert.equal(await oil.locator('.note').textContent(), 'The car is still working out the oil temperature. This takes about 8 minutes after it wakes.');
     assert.deepEqual(await words(), ['OK', '—No reading', 'Low']);
     const colour = (s) => page.locator(s).evaluate((e) => getComputedStyle(e).color);
@@ -240,7 +240,7 @@ test('the motors\' oil and the fluids: side by side on a computer, one under the
     assert.ok((await cells()).every((r) => r.slice(1).every((x) => x === '—No reading')));
     await prefs(context, origin, { units: { temperature: 'f' } });
     await open(page, `${origin}/cars/c2/thermal`);
-    assert.deepEqual([await oil.locator('thead th').allTextContents(), (await cells())[0]], [['Rear motor'], ['Temperature', 'about 57 °F']], 'one motor has one column');
+    assert.deepEqual([await oil.locator('thead th').allTextContents(), (await cells())[0]], [['Rear motor'], ['Temperature', 'about 57.2 °F']], 'one motor has one column');
   });
 });
 
@@ -315,7 +315,7 @@ test('what the valves do: cabin heat and how the octovalve stands, with the car\
   assert.equal(await rings(), 0, 'no joins that are not known');
 }));
 
-test('the order the coolant and the refrigerant take: an arrow on every stretch, in the octovalve too, on a computer and a phone', OPTS, async () => {
+test('the order the coolant and the refrigerant take: one arrow on each length of coolant pipe, none in the octovalve, on a computer and a phone', OPTS, async () => {
   for (const view of [LAPTOP, PHONE]) await withPage(['--live-now', 'live'], view, async ({ page, origin }) => {
     const set = (values) => sends(page, origin, { values });
     await set({ octovalve_deg: 95, powertrain_pump_rpm: 3300 });
@@ -327,25 +327,23 @@ test('the order the coolant and the refrigerant take: an arrow on every stretch,
       const cards = Object.fromEntries([...svg.querySelectorAll('.th-card')].map((g) => [g.querySelector('title').textContent, box(g.querySelector('rect'))]));
       const rows = Object.fromEntries([...svg.querySelectorAll('.th-card text')].map((t) => [t.textContent, box(t)]));
       // (the pipes' own arrows: those between the rows of a card are in the card)
-      return { cards, rows, valve: box(svg.querySelector('.th-octo > rect')), arrows: [...svg.querySelectorAll('.th-heads .th-arrow')].filter(seen).map(box), inCard: [...svg.querySelectorAll('.th-order .th-arrow')].filter(seen).length,
+      return { cards, rows, valve: box(svg.querySelector('.th-octo > rect')), arrows: [...svg.querySelectorAll('.th-heads .th-arrow')].filter(seen).map(box), inCard: [...svg.querySelectorAll('.th-card .th-arrow')].filter(seen).length,
         grey: [...svg.querySelectorAll('.th-idle .th-pipe')].filter((e) => seen(e) && !e.dataset.tone).map(box) };
     });
     const inside = (a, v) => a.x > v.l && a.x < v.r && a.y > v.t && a.y < v.b;
-    const s = await look(), order = ['PT Pump', 'PT Loop Inlet', 'PCS and Drive Inverters', 'Coolant Bottle', 'LCC'];
-    // between each part and the next one on its straight pipe there is an arrow
-    const between = (p, q) => s.arrows.some((a) => a.x > Math.min(p.x, q.x) - 60 && a.x < Math.max(p.x, q.x) + 60 && ((a.l >= Math.min(p.r, q.r) - 3 && a.r <= Math.max(p.l, q.l) + 3) || (a.t >= Math.min(p.b, q.b) - 3 && a.b <= Math.max(p.t, q.t) + 3)));
-    for (const [p, q] of [...order.slice(1).map((q, i) => [order[i], q]), ['Battery Pump', 'Chiller'], ['Battery Loop Inlet', 'Autopilot and Infotainment'], ['Autopilot and Infotainment', 'HV Battery']]) assert.ok(between(s.cards[p], s.cards[q]), `no arrow from ${p} to ${q}`);
-    assert.equal(s.arrows.filter((a) => inside(a, s.valve)).length, 3, 'each passage has its arrow');
+    const s = await look();
+    assert.ok(!s.arrows.some((a) => inside(a, s.valve) || Object.values(s.cards).some((c) => a.l < c.r - 3 && a.r > c.l + 3 && a.t < c.b - 3 && a.b > c.t + 3)), 'no arrow in the valve or over a card');
+    assert.equal(s.arrows.length, 3, 'one arrow on each of the three lengths in use');
     assert.ok(s.grey.some((g) => inside(g, s.valve)), 'the bypassed radiator has a grey passage');
     // the coolant comes in beside the DC-DC converter and leaves beside the front inverter
     const far = (row, card) => Math.hypot(view === LAPTOP ? 0 : row.x - card.x, row.y - card.y), near = (card, names) => names.sort((a, b) => far(s.rows[a], card) - far(s.rows[b], card))[0], names = ['DC-DC', 'Charger', 'Rear inverter', 'Front inverter'];
     assert.deepEqual([near(s.cards['PT Loop Inlet'], [...names]), near(s.cards['Coolant Bottle'], [...names])], ['DC-DC', 'Front inverter']);
-    assert.equal(s.inCard, 3);
+    assert.equal(s.inCard, 0);
     const until = (f, a) => page.waitForFunction(f, a, { timeout: 5000 });
     await set({ octovalve_deg: 125, powertrain_pump_rpm: 0, coolant_ok: false, lcc_pct: 0, lcc_solenoid: null });
     await until(() => document.querySelector('[data-reading="coolant_ok"]').textContent === 'Low');
     const p = await look();
-    assert.equal(p.arrows.filter((a) => inside(a, p.valve)).length, 2, 'a loop that stands has grey passages with no arrow');
+    assert.equal(p.arrows.length, 2, 'a loop that stands has no arrow');
     assert.equal(p.inCard, 0);
     assert.ok((await drawn(page, 'coolant')).includes('Low'));
     // one of its two valves says nothing: both drawings say so of the condenser
@@ -362,6 +360,24 @@ test('the order the coolant and the refrigerant take: an arrow on every stretch,
       return { n: new Set(arrows.map((a) => `${Math.round(a.x)} ${Math.round(a.y)}`)).size, hidden: arrows.filter((a) => cards.some((c) => a.left < c.right - 3 && a.right > c.left + 3 && a.top < c.bottom - 3 && a.bottom > c.top + 3)).length };
     });
     assert.ok(hit.n >= 17 && hit.hidden === 0, JSON.stringify(hit));
+  });
+});
+
+test('long readings with their decimals fit: no words over each other or out of their card', OPTS, async () => {
+  for (const view of [LAPTOP, PHONE]) await withPage(['--live-now', 'live'], view, async ({ page, context, origin }) => {
+    await prefs(context, origin, { units: { temperature: 'f' } });
+    const hot = Object.fromEntries(['powertrain_inlet_c', 'battery_inlet_c', 'outside_c', 'dcdc_c', 'charger_c', 'infotainment_c', 'autopilot_c', 'battery_max_c', 'battery_min_c', 'rear_inverter_c', 'front_inverter_c', 'suction_c', 'discharge_c', 'liquid_c'].map((k) => [k, 48.2]));
+    await sends(page, origin, { values: { ...hot, powertrain_flow_lpm: 14.4, battery_flow_lpm: 14.4, powertrain_pump_rpm: 6060, battery_pump_rpm: 5850, fan_rpm: 1840, compressor_rpm: 8990, suction_kpa: 1600, discharge_kpa: 2400, liquid_kpa: 2400 } });
+    await open(page, `${origin}/cars/c1/thermal?screen=both`);
+    const bad = await page.evaluate(() => [...document.querySelectorAll('.th-svg')].flatMap((svg) => {
+      const b = (e) => { const r = e.getBoundingClientRect(); return { l: r.left, r: r.right, t: r.top, b: r.bottom, s: e.textContent }; };
+      const all = [...svg.querySelectorAll('text')].filter((e) => !e.closest('[display="none"]') && e.textContent), l = all.map(b), out = [];
+      // (a line's box is taller than its letters)
+      l.forEach((p, i) => l.slice(i + 1).forEach((q) => { if (p.l < q.r && p.r > q.l && p.t + 4 < q.b - 4 && p.b - 4 > q.t + 4) out.push(`${p.s} over ${q.s}`); }));
+      for (const g of svg.querySelectorAll('.th-card')) { const c = b(g.querySelector('rect')); for (const e of g.querySelectorAll('text')) { const x = b(e); if (!e.closest('[display="none"]') && x.s && (x.l < c.l || x.r > c.r)) out.push(`${x.s} out of its card`); } }
+      return out;
+    }));
+    assert.deepEqual(bad, []);
   });
 });
 

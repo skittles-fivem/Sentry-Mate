@@ -36,7 +36,7 @@ export function oilPanel({ front = true } = {}) {
       for (const m of motors) {
         const c = r.num(`${m.key}_oil_c`);
         figure(m.temp, temperature(c), c != null && r.is(`${m.key}_oil_sure`) !== true);
-        figure(m.flow, flowRate(r.num(`${m.key}_oil_flow_lpm`), 1));
+        figure(m.flow, flowRate(r.num(`${m.key}_oil_flow_lpm`)));
         writeAge(m.age, r, r.at(`${m.key}_oil_c`), tz);
       }
       const says = oilNote(r, motors.map((m) => m.key));
