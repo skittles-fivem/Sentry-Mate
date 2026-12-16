@@ -9,7 +9,9 @@
 //!   are; a charge an invoice or the car's free Supercharging prices (both worked out when read) is left alone. An
 //!   import that later brings a real cost for the charge replaces the place's ([`crate::costs::put_imported`]).
 //! - **Imported rows that change**: a place's cost of an imported charge whose end or energy changed since is worked
-//!   out again, and one whose row is gone is taken off.
+//!   out again (with no price for it any more it keeps the one it has), and one whose row is gone is taken off (not
+//!   while an import reads the row's stretch again: it comes back, [`crate::importer::reading_again`]).
+//! - **One charge that can't be read** (a damaged day of its curve) is passed over, the others are priced.
 //! - **Only the rows shown** are priced: an imported charge hidden by the overlap rules gets its cost once it shows.
 //! - **When** ([`Engine::place_costs_soon`]): at the server's start, after a place or its price is saved, after an
 //!   import, a rebuild, a move of rows, a change of what an overlap shows or of the free Supercharging days. One run
@@ -77,10 +79,10 @@ struct Todo {
     had: Option<CostEntry>,
 }
 
-/// A charge priced: the cost it gets (`None`: the one it had goes).
+/// A charge priced: the cost it gets.
 struct Priced {
     todo: Todo,
-    cost: Option<CostEntry>,
+    cost: CostEntry,
 }
 
 fn stopped() -> Error {
@@ -121,16 +123,22 @@ pub fn run(e: &Engine) -> Result<u64> {
             // (sent past [`Engine::emit`]: costs move no row and no invoice match)
             let _ = e.inner.events.send(crate::Event::Rows { car, kinds: vec!["charges"], from_ms: lo, to_ms: hi });
         }
-        if !done.map_err(engine_err)? {
-            // a place was saved meanwhile: this car and the rest again, at the places as they are now
-            {
-                let mut w = lock(&e.inner.place_costs_wanted);
-                for &(c, a, b) in &cars[i..] {
-                    w.add(c, a, b);
+        match done.map_err(engine_err) {
+            Ok(true) => {}
+            Ok(false) => {
+                // a place was saved meanwhile: this car and the rest again, at the places as they are now
+                {
+                    let mut w = lock(&e.inner.place_costs_wanted);
+                    for &(c, a, b) in &cars[i..] {
+                        w.add(c, a, b);
+                    }
                 }
+                e.place_costs_queue();
+                return Ok(n);
             }
-            e.place_costs_queue();
-            return Ok(n);
+            Err(x) if e.is_stopping() => return Err(x),
+            // (the other cars are priced all the same; the next start looks at this one again)
+            Err(x) => e.failed(&x),
         }
     }
     let counted: u64 = records::get(e.db(), NS, COUNTED)?.unwrap_or(0);
@@ -179,10 +187,19 @@ impl CarJob<'_> {
             if next && !self.write(std::mem::take(&mut batch))? {
                 return Ok(false);
             }
-            let curve =
-                if costs::needs_curve(self.places, &t.ch) { costs::curve_of(e, car, &t.ch)? } else { Vec::new() };
-            let cost = costs::place_cost(e, self.places, &t.ch, &curve, &c.time_zone, self.cycles);
-            if cost.is_some() || t.had.is_some() {
+            let curve = if costs::needs_curve(self.places, &t.ch) {
+                match costs::curve_of(e, car, &t.ch) {
+                    Ok(v) => v,
+                    Err(x) => {
+                        tracing::warn!("costs: car {car}: charge {} has no price, its curve: {x}", t.ch.id);
+                        continue;
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            // (with no price for it any more, a charge keeps the cost it has)
+            if let Some(cost) = costs::place_cost(e, self.places, &t.ch, &curve, &c.time_zone, self.cycles) {
                 batch.push(Priced { todo: t, cost });
             }
         }
@@ -209,7 +226,8 @@ impl CarJob<'_> {
             let had = kept.1.remove(&ch.id);
             let wanted = match &had {
                 None => costs::covered(self.places, &ch, car_tz),
-                // (a logged charge that grew is priced again as it is rebuilt, [`costs::settle`])
+                // (a logged charge that grew, one priced here while it was still going too, is priced again as it is
+                // rebuilt, [`costs::settle`])
                 Some(k) => ch.source != Source::Live && costs::outdated(k, &ch),
             };
             if wanted && e.invoice_cost(car, &ch)?.is_none() && costs::free_now(e, &ch, car_tz).is_none() {
@@ -241,7 +259,7 @@ impl CarJob<'_> {
         let mut marks = Vec::new();
         let span = &mut self.span;
         // (counted first: a crash between the two is told of with the next run's)
-        let most = same.iter().filter(|p| p.cost.is_some() && p.todo.had.is_none()).count() as u64;
+        let most = same.iter().filter(|p| p.todo.had.is_none()).count() as u64;
         if most > 0 {
             let so_far: u64 = records::get(e.db(), NS, COUNTED)?.unwrap_or(0);
             records::put(e.db(), NS, COUNTED, &(so_far + most))?;
@@ -253,16 +271,9 @@ impl CarJob<'_> {
                 if all.get(&ch.id) != p.todo.had.as_ref() {
                     continue;
                 }
-                match p.cost {
-                    Some(c) => {
-                        given += u64::from(p.todo.had.is_none());
-                        marks.push(ch.id);
-                        all.insert(ch.id, c);
-                    }
-                    None => {
-                        all.remove(&ch.id);
-                    }
-                }
+                given += u64::from(p.todo.had.is_none());
+                marks.push(ch.id);
+                all.insert(ch.id, p.cost);
                 *span = (span.0.min(ch.start_ms), span.1.max(ch.end_ms.max(ch.start_ms) + 1));
                 any = true;
             }
@@ -301,6 +312,10 @@ impl CarJob<'_> {
                 if gone(id, &k)? {
                     out.insert(id, k);
                 }
+            }
+            // (looked at after the rows: a row an import took away to read it again was marked so before it went)
+            if !out.is_empty() && crate::importer::reading_again(e.db(), car)? {
+                out.retain(|id, _| !crate::importer::is_teslafi(*id));
             }
             if !out.is_empty() {
                 records::change_costs(e.db(), car, t, |all| {

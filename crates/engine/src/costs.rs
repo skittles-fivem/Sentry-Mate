@@ -37,6 +37,7 @@ pub fn settle(
     {
         return Ok(Some(free));
     }
+    let mut grown = false;
     if let Some(kept) = kept {
         if typed {
             // a rate typed per kWh or per minute follows the charge as it is now
@@ -47,8 +48,10 @@ pub fn settle(
             return Ok(Some(now));
         }
         // a place's price worked out before the charge was whole (logs that came late or out of order: it was
-        // settled as far as it was known, and has grown since) is worked out again, at the price as it is now
-        if !(ended && kept.source == "tariff" && kept.of.is_some_and(|of| grew(&of, ch))) {
+        // settled as far as it was known, and has grown since) is worked out again, at the price as it is now, and
+        // kept, its end seen or not: a cost kept is always that of the whole charge as it is stored
+        grown = kept.source == "tariff" && kept.of.is_some_and(|of| grew(&of, ch));
+        if !grown {
             return Ok(Some(kept));
         }
     }
@@ -56,7 +59,7 @@ pub fn settle(
         return Ok(None);
     }
     let Some(c) = price_now(e, ch, curve, car_tz) else { return Ok(None) };
-    if ended {
+    if ended || grown {
         records::put_cost(db, car, ch.id, ch.start_ms, Some(c.clone()))?;
     }
     Ok(Some(c))
@@ -436,6 +439,16 @@ pub(crate) fn put_imported(e: &Engine, car: CarId, ch: &Charge, c: CostEntry) ->
         !aside
     })?;
     if aside { put_replaced(e, car, ch.id, Some(&c)) } else { Ok(()) }
+}
+
+/// Whether a charge has its import's own cost, kept or put aside behind a typed one. A 0 kept in the currency of the
+/// place's price ([`place_cost`]: its import was told none) is not it yet.
+pub(crate) fn has_imports_own(e: &Engine, car: CarId, ch: &Charge) -> Result<bool> {
+    let own = |k: &CostEntry| imports_own(ch, k) && k.place.is_none();
+    Ok(match records::cost(&e.inner.db, car, ch.id, ch.start_ms)? {
+        Some(k) if k.source == "manual" => replaced(e, car, ch.id)?.is_some_and(|b| own(&b)),
+        k => k.is_some_and(|k| own(&k)),
+    })
 }
 
 /// What a tariff cost of `ch` is worked out from.

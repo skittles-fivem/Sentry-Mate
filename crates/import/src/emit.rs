@@ -11,7 +11,7 @@ use crate::map::{self, ChargeCtx, DriveCtx, Mapped};
 use crate::odo::{self, OdoCheck};
 use crate::report::{CarTally, Links, Report, Skip, TableReport, Tally, widen};
 use crate::rows::{
-    AddressRow, Batch, ChargePointRow, ChargeRow, DriveRow, PlaceRow, PositionRow, Sink, StateRow, UpdateRow,
+    AddressRow, Batch, ChargePointRow, ChargeRow, DriveRow, PlaceRow, PositionRow, SeenCost, Sink, StateRow, UpdateRow,
 };
 use crate::schema::{Addr, Car, CarSetting, Chg, Class, ColumnMap, Cp, Drv, Geo, Pos, Row, St, Table, Upd, classify};
 use crate::state::ImportState;
@@ -94,6 +94,8 @@ pub(crate) struct Emit<'s> {
     buffered: usize,
     places: Vec<PlaceRow>,
     addresses: Vec<AddressRow>,
+    /// Costs of charges imported before.
+    costs: Vec<SeenCost>,
     current: Option<ColumnMap>,
     notes: Vec<&'static str>,
     /// Each car slot's odometer readings so far ([`crate::odo`]).
@@ -134,6 +136,7 @@ impl<'s> Emit<'s> {
             buffered: 0,
             places: Vec::new(),
             addresses: Vec::new(),
+            costs: Vec::new(),
             current: None,
             notes: Vec::new(),
             odo: std::collections::HashMap::new(),
@@ -283,7 +286,7 @@ impl<'s> Emit<'s> {
     }
 
     fn globals(&self) -> usize {
-        self.places.len() + self.addresses.len()
+        self.places.len() + self.addresses.len() + self.costs.len()
     }
 
     fn flush(&mut self, slot: usize, t: Table) -> Result<(), Error> {
@@ -311,6 +314,23 @@ impl<'s> Emit<'s> {
         }
         if !self.addresses.is_empty() {
             self.sink.addresses(std::mem::take(&mut self.addresses)).map_err(Error::Sink)?;
+        }
+        if !self.costs.is_empty() {
+            self.sink.charge_costs(std::mem::take(&mut self.costs)).map_err(Error::Sink)?;
+        }
+        Ok(())
+    }
+
+    /// The cost of a charge that was not let in, where an earlier import took it.
+    fn seen_cost(&mut self, id: i64, row: &Row<'_, '_>) -> Result<(), Error> {
+        let Some(&Route::To { slot, .. }) = row.i64(Cp::car_id).and_then(|c| self.routes.by_tm.get(&c)) else {
+            return Ok(());
+        };
+        let (Some(cost), Some(start_ms)) = (row.f64(Cp::cost), row.ms(Cp::start_date)) else { return Ok(()) };
+        self.costs.push(SeenCost { car: self.routes.slots[slot].car, tm_id: id, start_ms, cost });
+        self.report.peak_buffered_rows = self.report.peak_buffered_rows.max(self.buffered + self.globals());
+        if self.costs.len() >= self.batch_rows || self.buffered + self.globals() > self.max_buffered {
+            self.flush_globals()?;
         }
         Ok(())
     }
@@ -424,7 +444,9 @@ impl<'s> Emit<'s> {
             }
             Table::ChargingProcesses => {
                 let Some(id) = self.id(t, row.req_i64(Cp::id)) else { return Ok(()) };
-                let Some(at) = self.admit(t, id, row.i64(Cp::car_id), row.ms(Cp::start_date)) else { return Ok(()) };
+                let Some(at) = self.admit(t, id, row.i64(Cp::car_id), row.ms(Cp::start_date)) else {
+                    return self.seen_cost(id, &row);
+                };
                 let car = self.routes.slots[at.slot].car;
                 let cx = ChargeCtx {
                     labels: &self.labels,

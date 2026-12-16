@@ -265,7 +265,8 @@ pub fn update(e: &Engine, src: &dyn InvoiceRates) -> crate::query::QResult<Updat
     let cars = crate::query::all_cars(e)?;
     let now = e.places();
     for id in changed {
-        let n = crate::query::places::reprice(e, &cars, id, None, None, true, false)?.charges;
+        // (those that got a cost: one of a day before the first invoice price still has none)
+        let n = crate::query::places::reprice(e, &cars, id, None, None, true, false)?.repriced;
         out.charges_priced += n;
         out.changes.push(Audited {
             at_ms: now_ms(),

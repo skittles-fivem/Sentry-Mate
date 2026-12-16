@@ -1,7 +1,7 @@
 //! A sink that keeps everything it is given, and the fixtures.
 #![allow(dead_code, clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
-use import::{AddressRow, Batch, CarReport, ImportState, PlaceRow, Sink, SinkError, Target, TmCar};
+use import::{AddressRow, Batch, CarReport, ImportState, PlaceRow, SeenCost, Sink, SinkError, Target, TmCar};
 use model::CarId;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -25,6 +25,8 @@ pub struct Keep {
     pub places: Vec<PlaceRow>,
     pub addresses: Vec<AddressRow>,
     pub reports: Vec<CarReport>,
+    /// What charges imported before cost.
+    pub costs: Vec<SeenCost>,
     /// Fail on the n-th batch.
     pub fail_at: Option<usize>,
 }
@@ -41,6 +43,7 @@ impl Keep {
         self.places.clear();
         self.addresses.clear();
         self.reports.clear();
+        self.costs.clear();
     }
 
     pub fn report(&self, tm_car_id: i64) -> &CarReport {
@@ -141,6 +144,12 @@ impl Sink for Keep {
 
     fn addresses(&mut self, rows: Vec<AddressRow>) -> Result<(), SinkError> {
         self.addresses.extend(rows);
+        Ok(())
+    }
+
+    fn charge_costs(&mut self, rows: Vec<SeenCost>) -> Result<(), SinkError> {
+        assert!(!rows.is_empty());
+        self.costs.extend(rows);
         Ok(())
     }
 

@@ -7,9 +7,10 @@
 //! [`Options::max_open`](crate::Options::max_open) each), so the caller keeps one per car and rewrites it after each
 //! import.
 //!
-//! What it doesn't catch: a row TeslaMate changes after it was imported (a cost typed in later) isn't taken again,
-//! and a row whose insert was still being committed while the earlier backup was made (TeslaMate writes a position
-//! every few seconds while driving) can be passed over. Backups made while the car is parked avoid the second.
+//! What it doesn't catch: a row TeslaMate changes after it was imported isn't taken again (only what a charge cost
+//! is: [`Sink::charge_costs`](crate::Sink::charge_costs)), and a row whose insert was still being committed while the
+//! earlier backup was made (TeslaMate writes a position every few seconds while driving) can be passed over. Backups
+//! made while the car is parked avoid the second.
 
 use crate::schema::Table;
 use serde::{Deserialize, Serialize};

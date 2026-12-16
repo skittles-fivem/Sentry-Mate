@@ -49,6 +49,21 @@ pub fn is_imported(id: u64) -> bool {
     id & TM_BIT != 0
 }
 
+/// Whether an id is a TeslaFi row's.
+pub(crate) fn is_teslafi(id: u64) -> bool {
+    id & (TM_BIT | TF_BIT) == TM_BIT | TF_BIT
+}
+
+fn again_key(car: CarId) -> String {
+    format!("car/{car}/teslafi-read-again")
+}
+
+/// Whether a TeslaFi import took away rows of a car to read their stretch again and has not stored them all yet (one
+/// cut part way is run again, also after a restart): what is kept for those rows waits for them.
+pub(crate) fn reading_again(db: &db::Db, car: CarId) -> Result<bool> {
+    Ok(records::get::<bool>(db, NS, &again_key(car))?.unwrap_or(false))
+}
+
 /// Where a car of the backup goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Match {
@@ -207,6 +222,26 @@ impl<'a> DbSink<'a> {
 
 fn err(e: impl std::fmt::Display) -> SinkError {
     e.to_string().into()
+}
+
+/// An import's own cost of a charge.
+fn own_cost(source: Source, amount: f64, currency: &str) -> records::CostEntry {
+    records::CostEntry {
+        amount,
+        currency: currency.to_string(),
+        source: source.site().map_or("teslamate", model::ImportSite::word).into(),
+        mode: None,
+        entered: None,
+        energy_basis: None,
+        place: None,
+        parts: Vec::new(),
+        session_fee: None,
+        gap_ms: 0,
+        at_ms: now_ms(),
+        cycle: None,
+        of: None,
+        billed: None,
+    }
 }
 
 /// A car's zone for an import whose times are local wall time: the owner's or its position's, `None` when it would
@@ -381,23 +416,7 @@ impl DbSink<'_> {
                     c.source = src;
                     b.spans.push((c.start_ms, c.end_ms));
                     if let (Some(amount), Some(cur)) = (c.cost, &self.currency) {
-                        let entry = records::CostEntry {
-                            amount,
-                            currency: cur.clone(),
-                            source: src.site().map_or("teslamate", model::ImportSite::word).into(),
-                            mode: None,
-                            entered: None,
-                            energy_basis: None,
-                            place: None,
-                            parts: Vec::new(),
-                            session_fee: None,
-                            gap_ms: 0,
-                            cycle: None,
-                            of: None,
-                            billed: None,
-                            at_ms: now_ms(),
-                        };
-                        b.costs.push((c.id, c.start_ms, entry));
+                        b.costs.push((c.id, c.start_ms, own_cost(src, amount, cur)));
                     }
                     b.charges.push(c);
                 }
@@ -480,22 +499,7 @@ impl import::Sink for DbSink<'_> {
                     c.car = car;
                     c.source = self.source;
                     if let (Some(amount), Some(cur)) = (c.cost, &self.currency) {
-                        let entry = records::CostEntry {
-                            amount,
-                            currency: cur.clone(),
-                            source: self.source.site().map_or("teslamate", model::ImportSite::word).into(),
-                            mode: None,
-                            entered: None,
-                            energy_basis: None,
-                            place: None,
-                            parts: Vec::new(),
-                            session_fee: None,
-                            gap_ms: 0,
-                            at_ms: now_ms(),
-                            cycle: None,
-                            of: None,
-                            billed: None,
-                        };
+                        let entry = own_cost(self.source, amount, cur);
                         crate::costs::put_imported(self.engine, car, &c, entry).map_err(err)?;
                     }
                     self.widen(car, c.start_ms, c.end_ms);
@@ -560,12 +564,39 @@ impl import::Sink for DbSink<'_> {
                 }
             }
             Batch::Cleared(spans) => {
+                // (marked before the first row goes, until the car's import is done)
+                if self.source == Source::Teslafi {
+                    records::put(db, NS, &again_key(car), &true).map_err(err)?;
+                }
                 for (a, b) in spans {
                     let d = db.delete_imported_window(car, self.source, a, b.saturating_add(1)).map_err(err)?;
                     self.removed += d.drives + d.charges + d.states + d.updates;
                     self.widen(car, a, b);
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The costs of charges an earlier import stored, in the currency this one was told (without one they stay as they
+    /// are): a charge that has no cost of its import's own yet gets it, over its place's price.
+    fn charge_costs(&mut self, rows: Vec<import::SeenCost>) -> Result<(), SinkError> {
+        let Some(currency) = self.currency.clone() else { return Ok(()) };
+        self.go_on()?;
+        for r in rows {
+            if self.lots.contains_key(&r.car) {
+                continue;
+            }
+            let id = self.id(r.car, r.tm_id);
+            let ch = self.engine.inner.db.get::<model::Charge>(r.car, id).map_err(err)?;
+            // (another start: a row of another TeslaMate database with the same number)
+            let Some(ch) = ch.filter(|c| c.start_ms == r.start_ms) else { continue };
+            if crate::costs::has_imports_own(self.engine, r.car, &ch).map_err(err)? {
+                continue;
+            }
+            let entry = own_cost(self.source, r.cost, &currency);
+            crate::costs::put_imported(self.engine, r.car, &ch, entry).map_err(err)?;
+            self.widen(r.car, ch.start_ms, ch.end_ms);
         }
         Ok(())
     }
@@ -643,7 +674,11 @@ impl import::Sink for DbSink<'_> {
 
     fn car_done(&mut self, report: CarReport, state: Option<ImportState>) -> Result<(), SinkError> {
         if let (Some(car), Some(state)) = (report.car.filter(|c| !self.lots.contains_key(c)), state) {
-            records::put(&self.engine.inner.db, NS, &format!("car/{car}/import"), &state).map_err(err)?;
+            let db = &self.engine.inner.db;
+            records::put(db, NS, &format!("car/{car}/import"), &state).map_err(err)?;
+            if self.source == Source::Teslafi && reading_again(db, car).map_err(err)? {
+                db.kv().delete(NS, &again_key(car)).map_err(err)?;
+            }
         }
         self.reports.push(report);
         Ok(())

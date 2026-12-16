@@ -1351,9 +1351,8 @@ pub fn events(
         let mut n = 0usize;
         each::<Charge>(e, car, reach, top, None, &shown, true, |mut ch| {
             let place = name_at(ch.position.as_ref());
-            if let Some(k) = super::charges::cost_of(e, &c, &ch)? {
-                ch.cost = Some(k.amount);
-            }
+            // (as the lists show it: an import's amount of unknown currency is no cost)
+            ch.cost = super::charges::cost_of(e, &c, &ch)?.map(|k| k.amount);
             let id = ch.id.to_string();
             if has("charge_ended") && cx.live != Some(ch.id) && (a..b).contains(&ch.end_ms) {
                 let k = (ch.end_ms as f64, format!("charge_ended:{id}"));

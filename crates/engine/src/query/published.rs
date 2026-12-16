@@ -73,9 +73,8 @@ pub fn drive_charge_events(e: &Engine, car: CarId, from_ms: u64, to_ms: u64, lim
     let mut n = 0usize;
     each::<Charge>(e, car, reach, to_ms, None, &shown, true, |mut ch| {
         let place = name_at(ch.position.as_ref());
-        if let Some(k) = super::charges::cost_of(e, &c, &ch)? {
-            ch.cost = Some(k.amount);
-        }
+        // (as the lists show it: an import's amount of unknown currency is no cost)
+        ch.cost = super::charges::cost_of(e, &c, &ch)?.map(|k| k.amount);
         if cx.live != Some(ch.id) && within(ch.end_ms) && settled(ch.end_ms) {
             out.push(Published {
                 key: format!("charge_ended:{}", ch.id),

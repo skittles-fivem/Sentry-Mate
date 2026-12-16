@@ -5,7 +5,7 @@
 mod common;
 
 use common::{Keep, fixture, read_fixture};
-use import::{Compression, Encoding, Error, ImportState, Options, Skip, Table, import, import_file};
+use import::{Compression, Encoding, Error, ImportState, Options, SeenCost, Skip, Table, import, import_file};
 use model::{ChargeKind, PlaceKind, PricePlan, Source, State};
 use std::io::Write;
 
@@ -479,6 +479,7 @@ fn a_newer_backup_adds_only_whats_new() {
     import_file(&fixture("teslamate-4.4.0.sql"), &mut k, &o).unwrap();
     let rows_first = k.rows();
     let first = k.states.clone();
+    assert!(k.costs.is_empty(), "a charge let in brings its cost with it: {:?}", k.costs);
     k.clear();
 
     // The same backup again: nothing new.
@@ -486,6 +487,8 @@ fn a_newer_backup_adds_only_whats_new() {
     assert_eq!(k.rows(), 0, "{:?}", k.batches);
     assert_eq!((k.places.len(), k.addresses.len()), (2, 3), "places and addresses always come, to be replaced");
     assert_eq!(k.states, first);
+    // (but for what the charges cost: one has a cost, one has none, one is still open)
+    assert_eq!(k.costs, [SeenCost { car: 20, tm_id: 1, start_ms: 1_709_283_600_000, cost: 12.34 }]);
     assert_eq!(r.table(Table::Positions).skipped(Skip::AlreadyImported), 24);
     assert_eq!(
         (r.table(Table::Drives).skipped(Skip::AlreadyImported), r.table(Table::Drives).skipped(Skip::Open)),

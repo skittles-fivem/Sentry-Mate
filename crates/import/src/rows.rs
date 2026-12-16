@@ -153,6 +153,16 @@ pub struct ChargeRow {
     pub tm: ChargeRefs,
 }
 
+/// What a charge an earlier import took cost, as this backup has it (TeslaMate's amount, its currency not said).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SeenCost {
+    pub car: CarId,
+    pub tm_id: i64,
+    /// The charge's start in this backup (another one than the stored row's: another TeslaMate database).
+    pub start_ms: u64,
+    pub cost: f64,
+}
+
 /// A point of a charge's curve: `power_kw` is the charger's power (positive into the car), `voltage_v` and
 /// `current_a` the charger's as the car reported them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -278,6 +288,12 @@ pub trait Sink {
     /// car of the backup, at the end, one car at a time; a second TeslaMate car that is the same car as an earlier
     /// one comes with `None` (the first one carried the state). Not called when the import stops before its end.
     fn car_done(&mut self, report: CarReport, state: Option<ImportState>) -> Result<(), SinkError>;
+    /// What charges cost that an earlier import took (their rows are not handed over again): so a backup imported
+    /// again with its currency, or a newer one with a cost typed in since, brings it. Of any of the cars, at most
+    /// [`Options::batch_rows`](crate::Options) at a time.
+    fn charge_costs(&mut self, _rows: Vec<SeenCost>) -> Result<(), SinkError> {
+        Ok(())
+    }
     /// The time zone (IANA) of a car [`Sink::car`] gave, for an import whose times are local wall time (TeslaFi's):
     /// `None` when it has none.
     fn time_zone(&mut self, _car: CarId) -> Option<String> {
