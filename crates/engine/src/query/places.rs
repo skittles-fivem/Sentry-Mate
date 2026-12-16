@@ -711,7 +711,9 @@ fn cost_pair(
             .and_then(|x| p.place_at(x.lat, x.lon))
             .is_some_and(|pl| p.prices(pl.id).iter().any(|d| !d.price.rates.is_empty()))
     };
-    let curve = if tou(before) || tou(after) { costs::curve_of(e, car, ch)? } else { Vec::new() };
+    // (an import without its energy is priced by its curve, as the background run does)
+    let by_curve = |p: &Places| tou(p) || ch.source != Source::Live && costs::needs_curve(p, ch);
+    let curve = if by_curve(before) || by_curve(after) { costs::curve_of(e, car, ch)? } else { Vec::new() };
     let now = match kept {
         Some(k) => Some(k),
         // it has none until it is saved

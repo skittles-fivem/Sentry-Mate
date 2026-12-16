@@ -302,9 +302,12 @@ pub(crate) fn price_with(
 /// pricing many charges one after another (against one set of places), never longer.
 #[derive(Default)]
 pub(crate) struct Cycles {
-    /// Place and cycle start: the start, car, id and kWh of its charges, in order.
-    read: std::collections::HashMap<(model::PlaceId, u64), Vec<((u64, CarId, u64), f64)>>,
+    /// The charges of each place and cycle start.
+    read: std::collections::HashMap<(model::PlaceId, u64), Vec<InCycle>>,
 }
+
+/// A charge in a billing cycle: what it is ordered by (its start, car and id), and its kWh.
+type InCycle = ((u64, CarId, u64), f64);
 
 impl Cycles {
     /// The kWh charged at `place` (matched among `places`) in the cycle `[start, end)` up to `ch`, by every car: the
@@ -319,8 +322,7 @@ impl Cycles {
         ch: &Charge,
     ) -> std::result::Result<f64, QueryError> {
         let me = (ch.start_ms, ch.car, ch.id);
-        let key = (place, start);
-        if !self.read.contains_key(&key) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.read.entry((place, start)) {
             let mut all = Vec::new();
             for car in crate::query::all_cars(e)? {
                 let shown = crate::query::system::Shown::new(e, car, None)?;
@@ -334,9 +336,9 @@ impl Cycles {
                 })?;
             }
             all.sort_by_key(|x| x.0);
-            self.read.insert(key, all);
+            slot.insert(all);
         }
-        let all = self.read.get(&key).map_or(&[][..], Vec::as_slice);
+        let all = self.read.get(&(place, start)).map_or(&[][..], Vec::as_slice);
         Ok(all.iter().take_while(|x| x.0 < me).map(|x| x.1).sum())
     }
 }

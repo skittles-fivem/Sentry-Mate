@@ -174,10 +174,10 @@ impl CarJob<'_> {
                 return Err(stopped().into());
             }
             let month = records::month_of(t.ch.start_ms);
-            if batch.len() >= BATCH || batch.last().is_some_and(|p| records::month_of(p.todo.ch.start_ms) != month) {
-                if !self.write(std::mem::take(&mut batch))? {
-                    return Ok(false);
-                }
+            let next = batch.len() >= BATCH
+                || batch.last().is_some_and(|p| records::month_of(p.todo.ch.start_ms) != month);
+            if next && !self.write(std::mem::take(&mut batch))? {
+                return Ok(false);
             }
             let curve =
                 if costs::needs_curve(self.places, &t.ch) { costs::curve_of(e, car, &t.ch)? } else { Vec::new() };

@@ -170,8 +170,8 @@ fn cost(amount: f64, source: &str) -> Option<(f64, String)> {
     Some((amount, source.into()))
 }
 
-/// The total of everything, as each page has it: the list's rows summed, the list's totals, the charging
-/// statistics, the statistics, and a trip over it all.
+/// The total of everything, as each page has it: the list's rows summed, the list's totals, the charging statistics
+/// and the statistics.
 fn everywhere(e: &Engine, car: CarId) -> Vec<f64> {
     let q = ChargesQuery::default();
     let l = query::charges::charges(e, &[car], &q, &Paging { limit: Some(200), ..Paging::default() }).unwrap();
@@ -526,4 +526,25 @@ async fn ten_thousand_charges_with_tiers_are_priced_soon() {
     println!("saved in {saved:?}, all priced after {done:?}, a dry reprice in {:?}", t.elapsed());
     assert_eq!((r.charges, r.repriced), (10_000, 0));
     assert!(done < Duration::from_secs(60), "{done:?}");
+}
+
+/// An import that says no energy is priced by its curve: the preview counts it, and the run prices it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_without_its_energy_is_priced_by_its_curve() {
+    let d = data();
+    let mut ch = d.charge(TM, 1, T0 + DAY);
+    (ch.energy_added_kwh, ch.energy_used_kwh) = (None, None);
+    d.put(std::slice::from_ref(&ch));
+    let pts: Vec<ChargePoint> = (ch.start_ms..=ch.end_ms)
+        .step_by(MIN as usize)
+        .map(|t_ms| ChargePoint { t_ms, power_kw: Some(9.0), ..ChargePoint::default() })
+        .collect();
+    d.db.write_points(d.car, TM, ch.start_ms, ch.end_ms + 1, &pts).unwrap();
+    let e = d.start().await;
+    let pid = home(&e, d.car, None);
+    e.idle().await;
+    let eff = save(&e, d.car, pid, price(flat(0.30)));
+    assert_eq!((eff.charges_priced, eff.charges_repriced), (1, 0), "{eff:?}");
+    e.idle().await;
+    assert_eq!(shown(&e, &ch), cost(5.4, "tariff"), "two hours at 9 kW, 18 kWh at 0.30");
 }
