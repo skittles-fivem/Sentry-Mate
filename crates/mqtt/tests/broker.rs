@@ -1143,9 +1143,11 @@ async fn coalesces_2000_cars_while_the_broker_is_away() {
 
     b.open.store(true, Ordering::SeqCst);
     let t = Instant::now();
+    // every car's last message is in and all are acknowledged: the second round below counts from here
     wait_for("every car", || {
         let got = b.got();
-        got.iter().filter(|g| g.topic.ends_with("/soc")).count() >= cars as usize
+        got.iter().filter(|g| g.topic.ends_with("/location")).count() >= cars as usize
+            && m.stats().delivered as usize == got.len()
     })
     .await;
     let sent = t.elapsed();

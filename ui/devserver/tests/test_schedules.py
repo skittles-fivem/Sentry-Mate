@@ -218,7 +218,8 @@ class Schedules(ServerCase):
         # what changes only the Sentry USB's own list waits for nothing
         own = self.send("sched-delete", base_version=412, item="bh-1765380700")
         self.assertFalse(own["waiting"])
-        d = self.until(lambda d: self.row(ids[-1])["status"] == "done", "the last one")
+        # (looked for in the answer checked below: another one is of a later moment)
+        d = self.until(lambda d: any(p["id"] == ids[-1] and p["status"] == "done" for p in d["pending"]), "the last one")
         self.assertEqual({p["status"] for p in d["pending"]}, {"done"})
         self.assertFalse(any(p["waiting"] for p in d["pending"]))
 
