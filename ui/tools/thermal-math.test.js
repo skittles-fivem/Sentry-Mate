@@ -6,6 +6,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
 
@@ -127,4 +128,17 @@ test('a pipe\'s length and the place on it nearest to a point', async () => {
   assert.ok(Math.abs(bent.length - (160 + (Math.PI * 20) / 2)) < 1e-6);
   assert.match(String(bent), /A20\S* 20\S* 0 0 1 100 /);
   assert.equal(bent.nearest(100, 100), Math.floor(bent.length));
+});
+
+test('the page asks for the readings the server names, and shows every one of them', () => {
+  // (the list both servers are tested on)
+  const { values } = JSON.parse(fs.readFileSync(path.join(path.dirname(__dirname), 'devserver', 'tests', 'thermal_shape.json'), 'utf8'));
+  const dir = path.join(WEB, 'pages'), used = new Set();
+  for (const f of fs.readdirSync(dir).filter((x) => /^thermal.*\.js$/.test(x))) {
+    const text = fs.readFileSync(path.join(dir, f), 'utf8');
+    for (const [, name] of text.matchAll(/'([a-z]+(?:_[a-z]+)*_(?:c|rpm|lpm|kpa|pct|deg|ok|on|mode|solenoid))'/g)) used.add(name);
+    // (the oil's, one name for each motor)
+    for (const [, rest] of text.matchAll(/`\$\{m(?:\.key)?\}(_oil_[a-z_]+)`/g)) for (const m of ['front', 'rear']) used.add(m + rest);
+  }
+  assert.deepEqual([...used].sort(), Object.keys(values).sort());
 });

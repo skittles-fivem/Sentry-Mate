@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import time
 import unittest
 
@@ -10,18 +12,24 @@ from mockapi.live import THERMAL_KEYS
 from .helpers import ServerCase
 from .test_live import read_events
 
+# the names the real server answers with, held to by its own tests too (crates/web/tests/thermal_live.rs, crates/engine)
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "thermal_shape.json"), encoding="utf-8") as f:
+    SHAPE = json.load(f)
+KINDS = {"number": (int, float), "switch": (bool,), "word": (str,)}
+
 
 class Thermal(ServerCase):
     def read(self, car):
         b = self.c.get(f"/api/v1/cars/{car}/thermal")
-        self.assertEqual(set(b), {"at_ms", "seq", "live", "values"})
+        self.assertEqual(set(b), set(SHAPE["thermal"]))
         self.assertIsNone(b["seq"], "only watch=1 has a number")
-        self.assertEqual(set(b["live"]), {"state", "age_ms"})
+        self.assertEqual(set(b["live"]), set(SHAPE["live"]))
         self.assertIn(b["live"]["state"], ("live", "stopped", "hidden"))
-        self.assertEqual(set(b["values"]), set(THERMAL_KEYS))
+        self.assertEqual(set(b["values"]), set(SHAPE["values"]))
         for k, w in b["values"].items():
             if w is not None:
-                self.assertEqual(set(w), {"value", "at_ms", "live"}, k)
+                self.assertEqual(set(w), set(SHAPE["reading"]), k)
+                self.assertIn(type(w["value"]), KINDS[SHAPE["values"][k]], k)
                 self.assertIs(w["live"], b["live"]["state"] == "live", k)
         return b
 
@@ -56,7 +64,7 @@ class Thermal(ServerCase):
     def test_the_cells_of_a_lithium_12_v_battery(self):
         n = self.c.get("/api/v1/cars/c1/now")
         c = n["lv_cells"]
-        self.assertEqual(set(c), {"at_ms", "live", "v", "imbalance_v", "temp_c", "target_v"})
+        self.assertEqual(set(c), set(SHAPE["lv_cells"]))
         self.assertEqual(len(c["v"]), 4)
         self.assertAlmostEqual(sum(c["v"]), n["lv_v"]["value"], delta=0.1)
         self.assertEqual([self.c.get(f"/api/v1/cars/{x}/now")["lv_cells"] for x in ("c2", "c3")], [None, None])
@@ -97,7 +105,9 @@ class Live(ServerCase):
         self.assertTrue(got)
         seq, state = first["seq"], dict(first["values"])
         for d in got:
-            self.assertEqual(set(d), {"car", "seq", "prev", "at_ms", "sent_ms", "live", "values"})
+            self.assertEqual(set(d), set(SHAPE["event"]))
+            self.assertEqual(set(d["live"]), set(SHAPE["live"]))
+            self.assertLessEqual(set(d["values"]), set(SHAPE["values"]))
             self.assertEqual((d["car"], d["prev"]), ("c1", seq))
             self.assertGreater(d["seq"], seq)
             seq = d["seq"]

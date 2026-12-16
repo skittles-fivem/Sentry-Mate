@@ -5,6 +5,7 @@
 use engine::{Engine, Options};
 use model::{Car, CarId};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
@@ -395,4 +396,59 @@ async fn a_sold_cars_stream_is_no_longer_shown() {
     k.engine.live_can_frames(car, &[octovalve(5)]);
     wait(1_500).await;
     assert_eq!(seen.all().len(), n, "{:?}", seen.all());
+}
+
+/// A frame of the page `page` of a message, sent at `t_ms`, with these fields `(start bit, raw value)`.
+fn paged(t_ms: u64, id: u32, page: u64, fields: &[(u32, u64)]) -> logfmt::Frame {
+    let raw = fields.iter().fold(page, |v, (start, raw)| v | raw << start);
+    logfmt::Frame { time_us: t_ms * 1000, ..frame(id, raw.to_le_bytes()) }
+}
+
+/// The answers, the event and the Now's 12 V cells have the fields the demo server is tested on
+/// (ui/devserver/tests/thermal_shape.json, test_thermal.py), so a page made with that one works with this one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_answers_have_the_fields_of_the_demo_servers() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ui/devserver/tests/thermal_shape.json");
+    let shape: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let want = |what: &str| -> BTreeSet<String> { serde_json::from_value(shape[what].clone()).unwrap() };
+    let names = |v: &Value| -> BTreeSet<String> { v.as_object().unwrap().keys().cloned().collect() };
+    let k = kit(Options::default(), Duration::from_secs(30)).await;
+    let mut admin = k.s.admin().await;
+    let car = k.cars[0];
+    // a lithium 12 V battery: three frames with its cells, the last two seconds ago
+    let began = now_ms() - 8_000;
+    for n in 0..3 {
+        let t = began + n * 3_000;
+        let frames = [
+            paged(t, 0x261, 1, &[(32, 2_884)]),
+            paged(t + 10, 0x261, 2, &[(3, 1_580)]),
+            paged(t + 20, 0x677, 1, &[(8, 15_770), (24, 3_951), (40, 3)]),
+            paged(t + 30, 0x677, 4, &[(24, 3_944), (40, 3_938), (56, 2)]),
+            paged(t + 40, 0x677, 0, &[(41, 119)]),
+            paged(t + 50, 0x73A, 0, &[(8, 3_942), (24, 3_938), (37, 3_951), (50, 3_945)]),
+        ];
+        assert!(k.engine.live_can_frames(car, &frames));
+    }
+    k.engine.live_can_frames(car, &[octovalve(95)]);
+    let seen = listen(&admin).await;
+    for query in ["", "?watch=1"] {
+        let answer = thermal(&mut admin, car, query).await;
+        assert_eq!(names(&answer), want("thermal"), "{query}");
+        assert_eq!(names(&answer["live"]), want("live"), "{query}");
+        assert_eq!(names(&answer["values"]), names(&shape["values"]), "{query}");
+        assert_eq!(names(&answer["values"]["octovalve_deg"]), want("reading"), "{query}");
+    }
+    wait(5).await;
+    k.engine.live_can_frames(car, &[octovalve(125)]);
+    let is = |e: &Value| e["values"]["octovalve_deg"]["value"] == 125.0;
+    let all = seen.until("the change", |v| v.iter().any(is)).await;
+    let event = all.iter().find(|e| is(e)).unwrap();
+    assert_eq!(names(event), want("event"));
+    assert_eq!(names(&event["live"]), want("live"));
+    assert_eq!(names(&event["values"]["octovalve_deg"]), want("reading"));
+    let r = admin.get(&format!("/api/v1/cars/c{car}/now")).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let cells = r.json()["lv_cells"].clone();
+    assert_eq!(names(&cells), want("lv_cells"));
+    assert_eq!(cells["v"], json!([3.942, 3.938, 3.951, 3.945]));
 }

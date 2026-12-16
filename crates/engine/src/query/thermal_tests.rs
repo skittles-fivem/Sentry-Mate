@@ -489,10 +489,29 @@ fn a_legacy_car_has_every_reading_null() {
 }
 
 /// The readings are in a table apart from the DBC sets and in no stored history: a server with them does not make
-/// any car's history stale. This digest of the DBC sets changes only with an edit of theirs, which rebuilds every
-/// car's history; when one is meant, put the new one here.
+/// any car's history stale. The messages only they read are in no set: one put there would rebuild every car's
+/// history ([`crate::full::derived_version`] has a digest of the sets).
 #[test]
-fn the_thermal_readings_leave_the_histories_version_as_it_was() {
-    let v = crate::full::derived_version();
-    assert_eq!(v.rsplit_once(".dbc-").map(|(_, d)| d), Some("fdbaad34"), "{v}");
+fn the_thermal_readings_are_in_no_dbc_set() {
+    for p in [dbc::Profile::Tesla3Y, dbc::Profile::TeslaSxLegacy] {
+        for id in [0x3FC, 0x677, 0x73A] {
+            assert!(!p.dbc().messages.contains_key(&id), "{id:x} in {}", p.name());
+        }
+    }
+}
+
+/// The demo server (ui/devserver) and the page are tested on the names and kinds of
+/// ui/devserver/tests/thermal_shape.json: they are these.
+#[test]
+fn the_demo_servers_readings_have_these_names_and_kinds() {
+    use timeline::thermal::{THERMAL_NAMES, ThermalKind, thermal_kind};
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ui/devserver/tests/thermal_shape.json");
+    let shape: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let kind = |name: &str| match thermal_kind(name) {
+        ThermalKind::Number => "number",
+        ThermalKind::Flag | ThermalKind::Switch(..) => "switch",
+        ThermalKind::Word(_) => "word",
+    };
+    let ours: serde_json::Map<String, Value> = THERMAL_NAMES.iter().map(|&n| (n.to_string(), json!(kind(n)))).collect();
+    assert_eq!(Value::Object(ours), shape["values"]);
 }
