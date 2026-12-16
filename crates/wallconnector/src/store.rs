@@ -303,7 +303,8 @@ impl Store {
         Ok(self.sessions_saved(id)?.into_iter().map(|s| s.for_market(market)).collect())
     }
 
-    /// Connector `id`'s sessions, oldest first, exactly as saved. What the poller goes on from and writes again
+    /// Connector `id`'s sessions, oldest first, as saved (but for temperatures that are no
+    /// reading, [`Session::mend_temps`]). What the poller goes on from and writes again
     /// (an open session after a restart, the curve on a stop), so that reading them for a part number never
     /// rewrites what was saved.
     pub(crate) fn sessions_saved(&self, id: &str) -> Result<Vec<Session>, StoreError> {
@@ -311,7 +312,34 @@ impl Store {
             return Err(StoreError::NotFound);
         }
         let (p, l) = self.sessions_path(id);
-        Ok(self.read::<SessionsFile>(&p, &l)?.sessions)
+        Ok(self.sessions_read(&p, &l)?.0.sessions)
+    }
+
+    /// A connector's log, its temperatures that are no reading taken out ([`Session::mend_temps`]): every read of the
+    /// file goes through here, so none is ever shown, and whatever is written next leaves them out. And whether
+    /// any was.
+    fn sessions_read(&self, path: &Path, label: &str) -> Result<(SessionsFile, bool), StoreError> {
+        let mut f: SessionsFile = self.read(path, label)?;
+        let mut mended = false;
+        for s in &mut f.sessions {
+            mended |= s.mend_temps();
+        }
+        Ok((f, mended))
+    }
+
+    /// Writes connector `id`'s log again without the temperatures a version before kept that are no reading, when it
+    /// has any. Nothing is written otherwise. Whether it was.
+    pub fn mend(&self, id: &str) -> Result<bool, StoreError> {
+        if !id_ok(id) {
+            return Err(StoreError::NotFound);
+        }
+        let _g = lock(&self.inner.lock);
+        let (p, l) = self.sessions_path(id);
+        let (f, mended) = self.sessions_read(&p, &l)?;
+        if mended {
+            self.write(&p, &l, &f)?;
+        }
+        Ok(mended)
     }
 
     /// What connector `id`'s part number says about its supply (not known for one that is not there).
@@ -349,7 +377,7 @@ impl Store {
             return Err(StoreError::NotFound);
         }
         let (p, l) = self.sessions_path(id);
-        let mut f: SessionsFile = self.read(&p, &l)?;
+        let mut f = self.sessions_read(&p, &l)?.0;
         let x = f.sessions.iter_mut().find(|x| x.id == session).ok_or(StoreError::NotFound)?;
         // (the car said or kept before: taking a kept car back is a change too)
         let before = (x.car, x.assigned);
@@ -376,7 +404,7 @@ impl Store {
             return Err(StoreError::NotFound);
         }
         let (p, l) = self.sessions_path(id);
-        let mut f: SessionsFile = self.read(&p, &l)?;
+        let mut f = self.sessions_read(&p, &l)?.0;
         let x = f.sessions.iter_mut().find(|x| x.id == session).ok_or(StoreError::NotFound)?;
         if x.assigned || x.car.is_some() {
             return Ok(false);
@@ -401,7 +429,7 @@ impl Store {
             return Err(StoreError::NotFound);
         }
         let (p, l) = self.sessions_path(id);
-        let mut f: SessionsFile = self.read(&p, &l)?;
+        let mut f = self.sessions_read(&p, &l)?.0;
         let x = f.sessions.iter_mut().find(|x| x.id == session).ok_or(StoreError::NotFound)?;
         if x.assigned || x.car.is_some() {
             return Ok(false);
@@ -442,8 +470,10 @@ impl Store {
         if !self.file()?.items.iter().any(|c| c.id == s.connector) {
             return Err(StoreError::NotFound);
         }
+        let mut s = s.clone();
+        s.mend_temps();
         let (p, l) = self.sessions_path(&s.connector);
-        let mut f: SessionsFile = self.read(&p, &l)?;
+        let mut f = self.sessions_read(&p, &l)?.0;
         match f.sessions.iter_mut().find(|x| x.id == s.id) {
             Some(x) => {
                 // an admin's word on the car stays (the poller's copy of an open session does not carry it), and so
@@ -478,5 +508,83 @@ impl Store {
         let summaries = self.summaries_of(&s.connector, &f.sessions);
         lock(&self.inner.summaries).insert(s.connector.clone(), summaries);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::Point;
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = Vault::create(&data, &t.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        (t, Store::new(&data, Arc::new(v)))
+    }
+
+    fn connector() -> Connector {
+        Connector {
+            id: String::new(),
+            name: "Garage".into(),
+            host: "127.0.0.1".into(),
+            cars: Vec::new(),
+            place: None,
+            paused: false,
+            added_ms: 0,
+            version: 0,
+            identity: Identity::default(),
+            foldbacks_seen: None,
+            known_market: Market::Unknown,
+        }
+    }
+
+    /// A session as a version before kept it.
+    fn kept(id: &str, start: u64, handle_max: f64, pcba_max: f64, curve: &[f64]) -> Session {
+        let mut s = Session::start(id, start);
+        (s.handle_temp_max_c, s.pcba_temp_max_c) = (Some(handle_max), Some(pcba_max));
+        s.energy_wh = Some(4_000.0);
+        s.points = (0u64..)
+            .zip(curve)
+            .map(|(i, c)| Point { t_ms: start + i * 5_000, handle_temp_c: Some(*c), ..Point::default() })
+            .collect();
+        s.end(start + 60_000);
+        s
+    }
+
+    #[test]
+    fn what_a_version_before_kept_is_mended_once_and_only_where_it_is_wrong() {
+        let (_t, st) = store();
+        let id = st.add(connector(), 1).unwrap().id;
+        assert!(!st.mend(&id).unwrap(), "no log: nothing to mend");
+        let (path, label) = st.sessions_path(&id);
+        assert!(!path.exists(), "and nothing written");
+        let sessions = vec![
+            kept(&id, 1_000, 255.0, 255.0, &[]),
+            kept(&id, 100_000, 255.0, 41.5, &[28.0, 255.0, 33.5, 31.0]),
+            kept(&id, 200_000, 34.0, 44.0, &[30.0, 34.0]),
+        ];
+        // (as the file was on the disk before the update)
+        st.write(&path, &label, &SessionsFile { sessions: sessions.clone() }).unwrap();
+        let maxima = |s: &[Session]| -> Vec<(Option<f64>, Option<f64>)> {
+            s.iter().map(|s| (s.handle_temp_max_c, s.pcba_temp_max_c)).collect()
+        };
+        let right = [(None, None), (Some(33.5), Some(41.5)), (Some(34.0), Some(44.0))];
+        // every read gives them right, before anything is written
+        assert_eq!(maxima(&st.sessions(&id).unwrap()), right);
+        assert_eq!(maxima(&st.summaries(&id).unwrap()), right);
+        assert!(st.mend(&id).unwrap());
+        let on_disk: SessionsFile = st.read(&path, &label).unwrap();
+        assert_eq!(maxima(&on_disk.sessions), right);
+        let curve: Vec<_> = on_disk.sessions[1].points.iter().map(|p| p.handle_temp_c).collect();
+        assert_eq!(curve, [Some(28.0), None, Some(33.5), Some(31.0)]);
+        // nothing else of a session changes, and a right one not at all
+        assert_eq!(on_disk.sessions[1].energy_wh, Some(4_000.0));
+        assert_eq!(on_disk.sessions[2], sessions[2]);
+        // the next start finds nothing to do
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!st.mend(&id).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 }

@@ -6,9 +6,11 @@
 //! Field names differ a little between firmware versions (`currentA_a` or `current_a_a`, `grid_hz` or
 //! `grid_freq_hz`, a flag as `true` or `1`, a number as `"231.5"`): every field is looked up by its name with case
 //! and underscores left out, through a short list of known other names. A field that is missing is `None`, never an
-//! error; a field this crate does not know is kept, as sent, in `raw`. Only an answer that is not a JSON object is
+//! error; a temperature that cannot be one (a sensor's filler, [`temps::real`]) is `None` too; a field this crate does
+//! not know is kept, as sent, in `raw`. Only an answer that is not a JSON object is
 //! refused ([`ParseError`]).
 
+use crate::temps;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -208,9 +210,9 @@ impl Vitals {
             voltage_b_v: f.f64(&["voltageB_v", "voltage_b_v", "voltageB"]),
             voltage_c_v: f.f64(&["voltageC_v", "voltage_c_v", "voltageC"]),
             relay_coil_v: f.f64(&["relay_coil_v"]),
-            pcba_temp_c: f.f64(&["pcba_temp_c", "pcb_temp_c"]),
-            handle_temp_c: f.f64(&["handle_temp_c"]),
-            mcu_temp_c: f.f64(&["mcu_temp_c"]),
+            pcba_temp_c: temps::real(f.f64(&["pcba_temp_c", "pcb_temp_c"])),
+            handle_temp_c: temps::real(f.f64(&["handle_temp_c"])),
+            mcu_temp_c: temps::real(f.f64(&["mcu_temp_c"])),
             uptime_s: f.u64(&["uptime_s"]),
             input_thermopile_uv: f.f64(&["input_thermopile_uv"]),
             prox_v: f.f64(&["prox_v"]),
@@ -375,7 +377,7 @@ impl Lifetime {
             contactor_cycles_loaded: f.u64(&["contactor_cycles_loaded"]),
             alert_count: f.u64(&["alert_count", "alerts"]),
             thermal_foldbacks: f.u64(&["thermal_foldbacks", "thermal_foldback_count"]),
-            avg_startup_temp: f.f64(&["avg_startup_temp", "avg_startup_temp_c"]),
+            avg_startup_temp: temps::real(f.f64(&["avg_startup_temp", "avg_startup_temp_c"])),
             charge_starts: f.u64(&["charge_starts"]),
             energy_wh: f.f64(&["energy_wh", "energy"]),
             connector_cycles: f.u64(&["connector_cycles"]),
@@ -458,6 +460,13 @@ mod tests {
         assert_eq!(b.current_a_a, Some(31.9));
         assert_eq!(a.contactor_closed, b.contactor_closed);
         assert_eq!(b.voltage_a_v, Some(121.0));
+    }
+
+    #[test]
+    fn a_sensors_filler_is_no_temperature() {
+        let v = Vitals::parse(br#"{"handle_temp_c": 255, "pcba_temp_c": "255.0", "mcu_temp_c": 27.7}"#).unwrap();
+        assert_eq!((v.handle_temp_c, v.pcba_temp_c, v.mcu_temp_c), (None, None, Some(27.7)));
+        assert!(v.raw.is_empty());
     }
 
     #[test]

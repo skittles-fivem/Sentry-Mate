@@ -20,6 +20,7 @@ pub mod http;
 pub mod poller;
 pub mod session;
 pub mod store;
+pub mod temps;
 
 pub use api::{Lifetime, Market, Read, Version, Vitals, Wifi};
 pub use http::{Http, HttpError, Timeouts};

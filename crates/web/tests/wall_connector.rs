@@ -2324,3 +2324,75 @@ async fn the_cars_charging_now_are_not_laid_over_a_session_of_a_connector_out_of
     assert_eq!(said(&w), None, "no car is written down for it");
     w.svc.stop();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_report_has_the_hottest_of_each_day_and_the_temperatures_now() {
+    let w = world().await;
+    let second = second_car(&w);
+    let home = add_home(&w);
+    let day = 1_780_000_000_000u64;
+    let draft = |name: &str, host: &str, cars: Vec<CarId>| wallconnector::Draft {
+        name: name.into(),
+        host: host.into(),
+        cars,
+        place: Some(home.id),
+    };
+    let a = w.svc.add(draft("Garage", "127.0.0.1", vec![w.car])).unwrap();
+    // (a second one on this machine that its port's fake answers too)
+    let b = w.svc.add(draft("Shared", "127.0.0.2", vec![w.car, second])).unwrap();
+    w.db.upsert(w.car, &[home_charge(w.car, home.id, day, 2, 9.0)]).unwrap();
+    w.db.upsert(second, &[home_charge(second, home.id, day + 3 * 3_600_000, 2, 9.0)]).unwrap();
+    let hot = |id: &str, start: u64, handle: Option<f64>, pcba: Option<f64>| {
+        let mut s = wall_session(id, start, 2, 10.0);
+        (s.handle_temp_max_c, s.pcba_temp_max_c) = (handle, pcba);
+        s
+    };
+    // the first one's hottest handle was kept as 255 °C by a version before
+    w.svc.store().put_session(&hot(&a.id, day, Some(255.0), Some(44.5))).unwrap();
+    w.svc.store().put_session(&hot(&b.id, day + 3 * 3_600_000, Some(33.5), Some(41.0))).unwrap();
+    let q = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day - 86_400_000, day + 86_400_000);
+    let mut admin = w.s.admin().await;
+    let rep = admin.get(&q).await.json();
+    let of = |rep: &Value, id: &str| -> Value {
+        rep["items"].as_array().unwrap().iter().find(|s| s["connector"] == id).cloned().unwrap()
+    };
+    let pair = |x: &Value| (x["handle_temp_max_c"].clone(), x["pcba_temp_max_c"].clone());
+    assert_eq!(pair(&of(&rep, &a.id)), (Value::Null, json!(44.5)), "{rep}");
+    assert_eq!(pair(&of(&rep, &b.id)), (json!(33.5), json!(41.0)), "{rep}");
+    let known: Vec<_> = rep["buckets"].as_array().unwrap().iter().map(&pair).filter(|x| !x.1.is_null()).collect();
+    assert_eq!(known, [(json!(33.5), json!(44.5))], "the hottest of the day's sessions, nothing on the others: {rep}");
+    let csv = admin.get(&format!("{q}&format=csv")).await.text();
+    let header: Vec<&str> = csv.lines().next().unwrap().split(',').collect();
+    assert!(header.contains(&"handle_temp_max_c") && header.contains(&"pcba_temp_max_c"), "{csv}");
+
+    // now: what the connector last said, a sensor it does not send not known
+    let live = "/api/v1/wall-connector-report/live";
+    let mut got = Value::Null;
+    for _ in 0..100 {
+        got = admin.get(&format!("{live}?connector={}", a.id)).await.json();
+        if got["connectors"][0]["temps"]["at_ms"].is_u64() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let one = &got["connectors"][0];
+    assert_eq!(got["connectors"].as_array().map(Vec::len), Some(1), "{got}");
+    assert_eq!((one["state"].clone(), one["temps"]["handle_c"].clone()), (json!("ok"), json!(22.0)), "{got}");
+    assert_eq!((one["temps"]["pcba_c"].clone(), one["temps"]["mcu_c"].clone()), (Value::Null, Value::Null), "{got}");
+    assert!(!got.to_string().contains("127.0.0"), "no address");
+    assert_eq!(admin.get(live).await.json()["connectors"].as_array().map(Vec::len), Some(2));
+    assert_eq!(admin.get(&format!("{live}?connector=wc9")).await.code().as_deref(), Some("no_such_wall_connector"));
+
+    // an account that sees the first car alone: not how warm the shared one is (another car may be charging), and
+    // nothing of the other car's session
+    let mut watch = w.s.watch(&mut admin, &[w.car]).await;
+    for path in [live.to_string(), q.clone()] {
+        let got = watch.get(&path).await.json();
+        let cs = got["connectors"].as_array().unwrap();
+        let temps = |id: &str| cs.iter().find(|c| c["id"] == id).unwrap()["temps"].clone();
+        assert_eq!((temps(&a.id)["handle_c"].clone(), temps(&b.id)), (json!(22.0), Value::Null), "{path}: {got}");
+    }
+    let rep = watch.get(&q).await.json();
+    assert!(rep["buckets"].as_array().unwrap().iter().all(|b| b["handle_temp_max_c"].is_null()), "{rep}");
+    w.svc.stop();
+}

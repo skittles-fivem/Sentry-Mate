@@ -16,6 +16,7 @@
 //! handle and PCBA temperatures, and a curve of at most [`MAX_POINTS`] points.
 
 use crate::api::{Market, PHASE_MIN_A, Vitals};
+use crate::temps;
 use serde::{Deserialize, Serialize};
 
 /// Points kept per session at most (thinned evenly once there are more).
@@ -201,12 +202,13 @@ impl Session {
                 self.phases = Some(self.phases.map_or(n, |p| p.max(n)));
             }
         }
+        let handle = temps::real(v.handle_temp_c);
         let max = |old: Option<f64>, new: Option<f64>| match (old, new) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         };
-        self.handle_temp_max_c = max(self.handle_temp_max_c, v.handle_temp_c);
-        self.pcba_temp_max_c = max(self.pcba_temp_max_c, v.pcba_temp_c);
+        self.handle_temp_max_c = max(self.handle_temp_max_c, handle);
+        self.pcba_temp_max_c = max(self.pcba_temp_max_c, temps::real(v.pcba_temp_c));
         let rebooted = matches!((self.sum.last_uptime_s, v.uptime_s), (Some(a), Some(b)) if b < a);
         if v.uptime_s.is_some() {
             self.sum.last_uptime_s = v.uptime_s;
@@ -251,7 +253,7 @@ impl Session {
             voltage_v: voltage,
             power_kw: power,
             energy_wh: self.energy_wh,
-            handle_temp_c: v.handle_temp_c,
+            handle_temp_c: handle,
         });
         if self.points.len() > MAX_POINTS {
             // every other point dropped, the first and the newest kept
@@ -263,6 +265,28 @@ impl Session {
             });
             self.points.extend(last);
         }
+    }
+
+    /// Takes out the temperatures that are no reading ([`temps::real`]) and that a version before kept (a filler of
+    /// 255 °C as the hottest of a session): off the curve, and a highest handle temperature that is one comes from the
+    /// curve's own points where they have any, else it is not known. The curve has no PCBA temperature, so a highest
+    /// one that is no reading is not known. Whether anything changed.
+    pub fn mend_temps(&mut self) -> bool {
+        let bad = |c: Option<f64>| c.is_some() && temps::real(c).is_none();
+        let mut changed = false;
+        for p in self.points.iter_mut().filter(|p| bad(p.handle_temp_c)) {
+            p.handle_temp_c = None;
+            changed = true;
+        }
+        if bad(self.handle_temp_max_c) {
+            self.handle_temp_max_c = self.points.iter().filter_map(|p| p.handle_temp_c).reduce(f64::max);
+            changed = true;
+        }
+        if bad(self.pcba_temp_max_c) {
+            self.pcba_temp_max_c = None;
+            changed = true;
+        }
+        changed
     }
 
     /// Ends it at `t_ms`.
@@ -843,6 +867,23 @@ mod tests {
         let old: Session =
             serde_json::from_str(r#"{"id": 5, "connector": "wc1", "start_ms": 5, "last_ms": 5}"#).unwrap();
         assert_eq!((old.auto_car, old.auto_charged), (None, false));
+    }
+
+    #[test]
+    fn a_temperature_that_is_no_reading_is_no_maximum_and_no_point() {
+        let mut b = Builder::new("wc1", None);
+        let hot = |h: f64, p: f64| {
+            let mut x = charging(16.0, Some(0.0));
+            (x.handle_temp_c, x.pcba_temp_c) = (Some(h), Some(p));
+            x
+        };
+        b.feed(0, &hot(255.0, 255.0));
+        assert_eq!(b.open().map(|s| (s.handle_temp_max_c, s.pcba_temp_max_c)), Some((None, None)));
+        b.feed(5_000, &hot(31.0, 42.0));
+        b.feed(10_000, &hot(255.0, -40.0));
+        let s = b.open().unwrap();
+        assert_eq!((s.handle_temp_max_c, s.pcba_temp_max_c), (Some(31.0), Some(42.0)));
+        assert_eq!(s.points.iter().map(|p| p.handle_temp_c).collect::<Vec<_>>(), [None, Some(31.0), None]);
     }
 
     #[test]

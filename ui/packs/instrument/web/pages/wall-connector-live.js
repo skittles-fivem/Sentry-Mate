@@ -52,7 +52,7 @@ export function wallChargePanel(w, c = {}) {
       ['Energy into the pack', c.energy_added_kwh != null ? format(c.energy_added_kwh, 'energy') : '—', { icon: 'battery' }],
       ['Current', w.current_peak_a != null ? `up to ${format(w.current_peak_a, 'current')}${w.current_avg_a != null ? `, ${format(w.current_avg_a, 'current')} on average` : ''}` : '—', { icon: 'bolt' }],
       ['Voltage', w.voltage_avg_v != null ? `${format(w.voltage_avg_v, 'voltage')}${w.phases ? `, ${w.phases} ${w.phases === 1 ? 'phase' : 'phases'}` : ''}` : '—', { icon: 'pulse' }],
-      ['Hottest', w.handle_temp_max_c != null ? `handle ${format(w.handle_temp_max_c, 'temperature')}${w.pcba_temp_max_c != null ? `, electronics ${format(w.pcba_temp_max_c, 'temperature')}` : ''}` : '—', { icon: 'thermo' }],
+      ['Hottest', [['handle', w.handle_temp_max_c], ['electronics', w.pcba_temp_max_c]].filter(([, c]) => c != null).map(([what, c]) => `${what} ${format(c, 'temperature')}`).join(', ') || '—', { icon: 'thermo' }],
     ]),
     h('p', { class: 'note' }, 'The Wall Connector counts what the supply gave the car; the car counts what went into its pack. The difference is the car\'s charger and cable losses. This charge\'s own cost above is unchanged: a cost entered by hand or from the place\'s price stays.'));
 }

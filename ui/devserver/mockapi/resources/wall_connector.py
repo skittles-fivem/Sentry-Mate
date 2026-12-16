@@ -756,7 +756,9 @@ def _report_sessions(app, wc, now):
                         "end_ms": None if live else end, "car": car, "energy_kwh": kwh, "in_progress": live,
                         "pack_kwh": r(kwh * (0.9 if car != "c3" else 0.93), 3), "current_peak_a": amps,
                         "power_peak_kw": r(amps * 240 / 1000, 2), "phases": 1,
-                        "handle_temp_max_c": r(29 + 4 * h01("wc-rep-h", d), 1), "charge": None})
+                        # (one session whose handle sensor gave no reading)
+                        "handle_temp_max_c": None if d == 4 else r(29 + 4 * h01("wc-rep-h", d), 1),
+                        "pcba_temp_max_c": r(40 + 5 * h01("wc-rep-p", d), 1), "charge": None})
     else:
         for car, seg in _matching(app, wc, now):
             s = _session_of(app, car, seg, now, wc)
@@ -765,7 +767,8 @@ def _report_sessions(app, wc, now):
                         "car": car, "energy_kwh": s["energy_kwh"], "in_progress": s["end_ms"] is None,
                         "pack_kwh": r(f["added"], 3), "current_peak_a": s["current_peak_a"],
                         "power_peak_kw": r((s["current_peak_a"] or 0) * (s["voltage_avg_v"] or 240) / 1000, 2),
-                        "phases": s["phases"], "handle_temp_max_c": s["handle_temp_max_c"], "charge": str(seg.id)})
+                        "phases": s["phases"], "handle_temp_max_c": s["handle_temp_max_c"],
+                        "pcba_temp_max_c": s["pcba_temp_max_c"], "charge": str(seg.id)})
     out.sort(key=lambda x: x["start_ms"], reverse=True)
     return out
 
@@ -823,6 +826,7 @@ def report(req):
                           "efficiency": _eff(x["pack_kwh"], wall) if car else None,
                           "current_peak_a": x["current_peak_a"], "power_peak_kw": x["power_peak_kw"],
                           "phases": x["phases"], "handle_temp_max_c": x["handle_temp_max_c"],
+                          "pcba_temp_max_c": x["pcba_temp_max_c"],
                           "cost": r(wall * PRICE_PER_KWH, 2), "currency": "USD", "charge": x["charge"],
                           "in_progress": x["in_progress"], "_pack": x["pack_kwh"]})
     items.sort(key=lambda x: x["start_ms"], reverse=True)
@@ -886,7 +890,7 @@ def report(req):
 
     def _empty_bucket():
         # as the server: a key only for a car (or the unknown car) that drew energy that day
-        return {"by_car": {}, "energy_kwh": 0.0, "power_peak_kw": 0.0}
+        return {"by_car": {}, "energy_kwh": 0.0, "power_peak_kw": 0.0, "handle_temp_max_c": None, "pcba_temp_max_c": None}
 
     buckets = {}
     for x in items:
@@ -897,6 +901,8 @@ def report(req):
             bk["by_car"][who] = r(bk["by_car"].get(who, 0.0) + x["energy_kwh"], 3)
         bk["energy_kwh"] = r(bk["energy_kwh"] + x["energy_kwh"], 3)
         bk["power_peak_kw"] = max(bk["power_peak_kw"], x["power_peak_kw"] or 0.0)
+        for t in ("handle_temp_max_c", "pcba_temp_max_c"):
+            bk[t] = max((c for c in (bk[t], x[t]) if c is not None), default=None)
     out_b = []
     k = start_of(a)
     if -(-(b - k) // (span * DAY)) > MAX_BUCKETS:
@@ -919,11 +925,13 @@ def report(req):
     for wc in shown:
         v = view(app, wc, now)
         # its lifetime counters count every car it charged: only for an account that sees all of them
-        if not (full or (wc["cars"] and all(st.sees(req.account, c) for c in wc["cars"]))):
+        temps = _temps(req, wc, v["vitals"])
+        if not _sees_all_of(req, wc):
             v = {**v, "lifetime": None}
             wc = {**wc, "foldbacks": None}
         cons.append({"id": wc["id"], "name": wc["name"], "place": place_of(wc),
                      "state": v["status"]["state"], "last_contact_ms": v["status"]["last_contact_ms"],
+                     "temps": temps,
                      "lifetime": ({k2: v["lifetime"][k2] for k2 in ("energy_kwh", "charge_starts", "contactor_cycles", "connector_cycles", "thermal_foldbacks", "alert_count", "charging_time_s")} if v["lifetime"] else None),
                      "thermal_foldbacks_since_added": wc["foldbacks"], "alerts": list(v["alerts"])})
     out_items = []
@@ -933,6 +941,35 @@ def report(req):
             "from_ms": a, "to_ms": b, "group": group, "time_zone": zone,
             "totals": totals, "cars": cars, "unknown": unknown, "guest": guest, "buckets": out_b,
             "items": out_items, "source": "Data from the Wall Connector"}
+
+
+def _sees_all_of(req, wc):
+    """Whether the account sees every car the connector may charge."""
+    sees = [req.store.sees(req.account, c) for c in (wc["cars"] or req.app.ds.car_ids_featured())]
+    return req.account["cars"] == "all" or (all(sees) if wc["cars"] else False)
+
+
+def _temps(req, wc, v):
+    """Its temperatures as last read; None for an account that does not see every car it may charge."""
+    if not _sees_all_of(req, wc):
+        return None
+    v = v or {}
+    return {"at_ms": v.get("at_ms"), "handle_c": v.get("handle_temp_c"), "pcba_c": v.get("pcba_temp_c"),
+            "mcu_c": v.get("mcu_temp_c")}
+
+
+def report_live(req):
+    """Each connector's state and temperatures now: what the open report page reads every few seconds."""
+    want = req.q("connector")
+    conns = [w for w in _t(req)["items"].values() if sees_connector(req, w) and want in (None, w["id"])]
+    if want is not None and not conns:
+        raise not_found("no_such_wall_connector", "There is no such Wall Connector.")
+    out = []
+    for wc in conns:
+        v = view(req.app, wc, req.now)
+        out.append({"id": wc["id"], "state": v["status"]["state"], "last_contact_ms": v["status"]["last_contact_ms"],
+                    "temps": _temps(req, wc, v["vitals"])})
+    return {"connectors": out}
 
 
 def sees_connector(req, wc):
@@ -1009,3 +1046,4 @@ def register(router):
     router.add(base + "/{id}/sessions/{session}", GET=session_one, admin=allm)
     router.add(base + "/{id}/sessions/{session}/car", PUT=put_session_car, admin=allm)
     router.add("/api/v1/wall-connector-report", GET=report)
+    router.add("/api/v1/wall-connector-report/live", GET=report_live)

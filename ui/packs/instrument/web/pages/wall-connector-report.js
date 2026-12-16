@@ -5,16 +5,17 @@
 // - totals: energy from the wall, sessions, cost of that energy, charging efficiency (pack energy in / wall energy);
 // - per car: kWh, sessions, share, cost and efficiency, with "Unknown car" (sessions no car could be matched to; admins
 //   and accounts that see every car); nothing of the cars this account may not see (the totals are its cars' alone);
-// - a chart of the energy per day or week stacked by car, and the peak power;
-// - the sessions: start, end, car, kWh from the wall and into the pack, efficiency, peak current, phases, hottest handle.
+// - a chart of the energy per day or week stacked by car, the peak power, and the hottest handle and electronics;
+// - the sessions: start, end, car, kWh from the wall and into the pack, efficiency, peak current, phases, hottest handle and electronics.
 //   An admin can say which car a session was (PUT .../sessions/{session}/car, no password) or have it worked out again;
-// - each connector's lifetime counters, thermal foldbacks and alerts.
+// - each connector's temperatures now (handle, electronics, processor), lifetime counters, thermal foldbacks and alerts.
 // Every figure says where it came from: "Data from the Wall Connector". Live: a charge that starts or ends ("rows" events)
-// loads the report again.
+// loads the report again; the temperatures and
+// each connector's state are read every 5 s (GET /wall-connector-report/live), as the connector is while a car is plugged in.
 
 import * as state from '../shared/state.js';
 import { h, replace, cssVar } from '../shared/dom.js';
-import { format, formatMoney } from '../shared/units.js';
+import { format, formatMoney, unitLabel } from '../shared/units.js';
 import { formatNumber } from '../shared/i18n.js';
 import { wcPercent, WC_SOURCE, WC_STATE } from '../shared/wallconnector.js';
 import { icon } from '../core/icons.js';
@@ -22,7 +23,7 @@ import { pageHead, panel, metric, csvButton, pill } from '../core/page.js';
 import { dataTable } from '../core/table.js';
 import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
-import { loadUPlot, mountPlot, valueAxis, colors, hexA, chartFont } from '../core/chart.js';
+import { loadUPlot, mountPlot, valueAxis, colors, hexA, chartFont, toUnits } from '../core/chart.js';
 import { rpx } from '../core/display.js';
 import { dateTime, ago, dur } from '../core/fmt.js';
 
@@ -31,6 +32,12 @@ export const css = true;
 
 const enc = encodeURIComponent;
 const PATH = 'wall-connector-report';
+const LIVE_PATH = 'wall-connector-report/live';
+const LIVE_MS = 5000;
+// an idle connector is read once a minute: temperatures up to this old are its temperatures now
+const FRESH_MS = 120_000;
+// the temperatures' colours, as on the other pages' temperature charts
+const TEMPS = [['handle_temp_max_c', 'Handle', '--warm'], ['pcba_temp_max_c', 'Electronics', '--c-power']];
 const DAY = 86_400_000;
 const GROUPS = [['day', 'Day', 'One bar per day'], ['week', 'Week', 'One bar per week, Monday to Sunday']];
 // one colour per car, in order; the unknown car has its own
@@ -168,11 +175,19 @@ export async function mount(ctx) {
     const peakBox = h('div', { class: 'wcr-chart wcr-chart--peak', role: 'img', 'aria-label': `Peak power per ${rep.group}` });
     const read = h('p', { class: 'wcr-readout', 'aria-live': 'polite' }, 'Point at a bar for its day.');
     const readPeak = h('p', { class: 'wcr-readout', 'aria-live': 'polite' }, 'Point at a bar for its peak power.');
+    const tempHint = `Point at a ${rep.group} for its highest temperatures.`;
+    const tempBox = h('div', { class: 'wcr-chart wcr-chart--peak wcr-chart--temp', role: 'img', 'aria-label': `Hottest handle and electronics per ${rep.group}` });
+    const readTemp = h('p', { class: 'wcr-readout', 'aria-live': 'polite' }, tempHint);
+    const anyTemp = bs.some((b) => TEMPS.some(([k]) => b[k] != null));
+    const temps = [h('h3', { class: 'wcr-sub' }, `Hottest per ${rep.group} (${unitLabel('temperature')})`),
+      ...(anyTemp ? [h('div', { class: 'legend', role: 'group', 'aria-label': 'Temperatures in the chart' },
+        TEMPS.map(([, name, col]) => h('span', { class: 'legend-chip wcr-chip' }, h('i', { class: 'legend-swatch', vars: { '--c': `var(${col})` } }), name))), tempBox, readTemp]
+        : [h('p', { class: 'note' }, 'No temperature was read in this period.')])];
     const legend = h('div', { class: 'legend', role: 'group', 'aria-label': 'Cars in the chart' },
       keys.map((k) => h('span', { class: 'legend-chip wcr-chip' }, h('i', { class: 'legend-swatch', vars: { '--c': `var(${colorOf(k)})` } }), h('span', { class: 'name-cut' }, nameOf(k)))));
     replace(chartSlot, panel({ title: `Energy per ${rep.group}`, icon: 'stats', cls: 'wcr-chart-panel',
       side: h('span', { class: 'wcr-filter' }, h('span', { class: 'faint' }, 'kWh from the wall, by car. One bar per'), groupSeg) },
-      bs.length && keys.length ? [legend, box, read, h('h3', { class: 'wcr-sub' }, 'Peak power'), peakBox, readPeak]
+      bs.length && keys.length ? [legend, box, read, h('h3', { class: 'wcr-sub' }, 'Peak power'), peakBox, readPeak, ...temps]
         : emptyState({ icon: 'stats', title: 'Nothing to draw', text: 'No session in this period.' })));
     if (!bs.length || !keys.length) { ctx.ready(); return; }
     loadUPlot().then(() => {
@@ -220,6 +235,28 @@ export async function mount(ctx) {
           }] },
         };
       }, [xs, bs.map((b) => b.power_peak_kw || null)], ctx);
+      if (anyTemp) {
+        mountPlot(tempBox, (width, height) => {
+          const dot = rpx(xs.length > 120 ? 3 : 6);
+          return {
+            width, height, padding: [rpx(10), rpx(14), 0, 0], legend: { show: false },
+            cursor: { y: false, points: { size: rpx(9), width: rpx(2), stroke: colors().cursor }, drag: { x: false, y: false } },
+            // (a temperature has no zero to start from: the axis is fitted to what was read)
+            scales: { x: xScale, y: { range: (_, a, b) => { const pad = Math.max(3, ((b ?? 0) - (a ?? 0)) * 0.15); return [(a ?? 0) - pad, (b ?? 0) + pad]; } } },
+            axes: [axis(), valueAxis({ digits: 0, size: 52 })],
+            // (a day without a session breaks the line: its temperature is not known)
+            series: [{}, ...TEMPS.map(([, name, c]) => { const col = cssVar(c); return { label: name, stroke: col, width: rpx(2), spanGaps: false, points: { show: true, space: 0, size: dot, width: 0, stroke: col, fill: col } }; })],
+            hooks: { setCursor: [(u) => {
+              const i = u.cursor.idx;
+              if (i == null || u.cursor.left < 0) { readTemp.textContent = tempHint; return; }
+              const known = TEMPS.filter(([k]) => bs[i][k] != null);
+              replace(readTemp, h('b', null, label(i)), ...(known.length
+                ? known.map(([k, name, c]) => h('span', { class: 'wcr-read-item' }, h('i', { class: 'wcr-swatch', vars: { '--c': `var(${c})` } }), `${name} ${format(bs[i][k], 'temperature')}`))
+                : [h('span', { class: 'wcr-read-item' }, bs[i].power_peak_kw ? 'no temperature' : 'no session')]));
+            }] },
+          };
+        }, [xs, ...TEMPS.map(([k]) => toUnits(bs.map((b) => b[k] ?? null), 'temperature'))], ctx);
+      }
       ctx.ready();
     });
   }
@@ -277,7 +314,8 @@ export async function mount(ctx) {
         { key: 'efficiency', label: 'Efficiency', num: true, sort: true, value: (s) => s.efficiency ?? -1, render: (s) => (s.efficiency == null ? h('span', { class: 'faint' }, '—') : pct(s.efficiency)) },
         { key: 'current_peak_a', label: 'Peak current', num: true, sort: true, value: (s) => s.current_peak_a ?? -1, render: (s) => (s.current_peak_a == null ? '—' : format(s.current_peak_a, 'current')) },
         { key: 'phases', label: 'Phases', num: true, sort: true, value: (s) => s.phases ?? 0, render: (s) => (s.phases == null ? '—' : formatNumber(s.phases)) },
-        { key: 'handle_temp_max_c', label: 'Hottest handle', num: true, sort: true, value: (s) => s.handle_temp_max_c ?? -1, render: (s) => (s.handle_temp_max_c == null ? '—' : format(s.handle_temp_max_c, 'temperature')) },
+        { key: 'handle_temp_max_c', label: 'Hottest handle', num: true, sort: true, value: (s) => s.handle_temp_max_c ?? -Infinity, render: (s) => (s.handle_temp_max_c == null ? '—' : format(s.handle_temp_max_c, 'temperature')) },
+        { key: 'pcba_temp_max_c', label: 'Hottest electronics', num: true, sort: true, value: (s) => s.pcba_temp_max_c ?? -Infinity, render: (s) => (s.pcba_temp_max_c == null ? '—' : format(s.pcba_temp_max_c, 'temperature')) },
         { key: 'cost', label: 'Cost', num: true, sort: true, value: (s) => s.cost ?? -1, render: (s) => money(s.cost, s.currency) || '—' },
       ].filter(Boolean),
       sort: { key: 'start', dir: 'desc' },
@@ -287,18 +325,66 @@ export async function mount(ctx) {
   }
 
   /* ---------- the connectors */
+  // what changes by itself of a connector while the page is open: its state, when it was last read, its temperatures
+  // (each drawn again only when it says something else)
+  const liveParts = new Map();
+  function partsOf(c) {
+    const p = { state: h('span', { class: 'wcr-live' }), last: h('span', { class: 'faint' }), age: h('span', { class: 'faint' }), figs: h('div', { class: 'wcr-temps-figs' }), was: {} };
+    p.temps = c.temps ? h('div', { class: 'wcr-temps', role: 'group', 'aria-label': `Temperatures of ${c.name}` },
+      h('p', { class: 'wcr-temps-head' }, h('b', null, 'Temperatures'), p.age), p.figs) : null;
+    liveParts.set(c.id, p);
+    return p;
+  }
+  function paintLive(c) {
+    const p = liveParts.get(c.id);
+    if (!p) return;
+    const draw = (what, key, f) => { if (p.was[what] !== key) { p.was[what] = key; f(); } };
+    const st = WC_STATE[c.state] || [c.state, 'plain', ''];
+    draw('state', c.state, () => replace(p.state, pill(st[0], { tone: st[1] })));
+    const last = c.last_contact_ms ? `last read ${ago(c.last_contact_ms)}` : '';
+    draw('last', last, () => { p.last.textContent = last; });
+    p.last.title = c.last_contact_ms ? dateTime(c.last_contact_ms, tz) : '';
+    const t = c.temps;
+    if (!t || !p.temps) return;
+    const old = t.at_ms != null && ctx.api.now() - t.at_ms > FRESH_MS;
+    const age = t.at_ms == null ? 'not read yet' : old ? `as read ${ago(t.at_ms)}` : 'now';
+    draw('age', age, () => { p.age.textContent = age; });
+    p.temps.classList.toggle('is-old', old);
+    draw('figs', [t.handle_c, t.pcba_c, t.mcu_c].join(), () => replace(p.figs,
+      metric('Handle', t.handle_c, 'temperature', { size: 'sm' }),
+      metric('Electronics', t.pcba_c, 'temperature', { size: 'sm' }),
+      metric('Processor', t.mcu_c, 'temperature', { size: 'sm' })));
+  }
+  let reading = false;
+  async function readLive() {
+    if (reading || document.hidden || !liveParts.size) return;
+    reading = true;
+    try {
+      const got = await ctx.api.get(LIVE_PATH, connector ? { connector } : {});
+      if (!ctx.alive()) return;
+      for (const x of got.connectors || []) {
+        const c = rep.connectors.find((y) => y.id === x.id);
+        if (c) Object.assign(c, { state: x.state, last_contact_ms: x.last_contact_ms, temps: x.temps });
+      }
+    } catch { /* (the ages below go on counting from the last answer) */ } finally { reading = false; }
+    if (ctx.alive()) for (const c of rep.connectors) paintLive(c);
+  }
+
   function paintConnectors() {
+    liveParts.clear();
     replace(connSlot, panel({ title: rep.connectors.length === 1 ? 'The Wall Connector' : 'The Wall Connectors', icon: 'plug', cls: 'wcr-conns',
       side: admin ? h('a', { class: 'link', href: SETTINGS() }, 'Settings') : null },
     h('div', { class: 'wcr-conn-list' }, rep.connectors.map((c) => {
-      const st = WC_STATE[c.state] || [c.state, 'plain', ''];
       const l = c.lifetime;
+      const p = partsOf(c);
+      paintLive(c);
       return h('div', { class: 'wcr-conn', dataset: { connector: c.id } },
-        h('div', { class: 'wcr-conn-head' }, h('h3', null, c.name), pill(st[0], { tone: st[1] }),
+        h('div', { class: 'wcr-conn-head' }, h('h3', null, c.name), p.state,
           c.place ? h('span', { class: 'faint' }, c.place.name) : null,
-          c.last_contact_ms ? h('span', { class: 'faint', title: dateTime(c.last_contact_ms, tz) }, `last read ${ago(c.last_contact_ms)}`) : null),
+          p.last),
         (c.alerts || []).length ? h('div', { class: 'wc-alerts' }, c.alerts.map((a) => h('p', { class: 'wc-alert', role: 'alert' }, icon('warn', 'ico--sm'), h('span', null, h('b', null, 'Alert: '), a)))) : null,
         c.thermal_foldbacks_since_added ? h('p', { class: 'wc-alert' }, icon('warn', 'ico--sm'), h('span', null, `It slowed charging for heat ${c.thermal_foldbacks_since_added} ${c.thermal_foldbacks_since_added === 1 ? 'time' : 'times'} since it was added (a thermal foldback).`)) : null,
+        p.temps,
         l ? h('div', { class: 'wcr-life' },
           metric('Energy, lifetime', l.energy_kwh, 'energy', { size: 'sm' }),
           metric('Charge starts', l.charge_starts, 'count', { size: 'sm' }),
@@ -313,6 +399,8 @@ export async function mount(ctx) {
   }
 
   paint();
+  ctx.every(LIVE_MS, readLive);
+  ctx.on(document, 'visibilitychange', readLive);
   // (a burst loads once, and words that keep coming, as in a rebuild, never put it off)
   let rowsT = 0;
   ctx.events('rows', (ev) => {

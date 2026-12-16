@@ -23,7 +23,7 @@
 //! **Who sees what.** Every signed-in account reads it, over the cars it may see: those cars' sessions in detail,
 //! nothing of the rest: other cars' sessions (and an unknown car's, for an account that does not see every car,
 //! admin or not) are left out whole, from the totals, shares, efficiency and days too, so no window it asks for shows
-//! one. Nor does such an account get the lifetime counters of a connector that may charge a car it does not see.
+//! one. Nor does such an account get the lifetime counters or the temperatures now of a connector that may charge a car it does not see.
 //! An account that does not see every car (an admin of some cars too) sees only the connectors that charge one of
 //! its cars (or name no car), and a connector's place only where the places allow it (a watch account: the places
 //! its cars have used); another connector is `404 no_such_wall_connector`. An admin of some cars changes the car
@@ -50,6 +50,7 @@ const DAY_MS: u64 = 86_400_000;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/wall-connector-report", get(report))
+        .route("/api/v1/wall-connector-report/live", get(live))
         .route("/api/v1/integrations/wall-connectors/{id}/sessions/{session}/car", axum::routing::put(assign))
 }
 
@@ -772,6 +773,70 @@ impl Sum {
     }
 }
 
+/// A day or week of the report: what its sessions drew, by car, and their highest power and temperatures.
+#[derive(Default)]
+struct Bucket {
+    start_ms: u64,
+    by_car: Map<String, Value>,
+    kwh: f64,
+    peak_kw: f64,
+    handle_c: Option<f64>,
+    pcba_c: Option<f64>,
+}
+
+/// The higher of two temperatures, either of which may not be known.
+fn hotter(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    a.into_iter().chain(b).reduce(f64::max)
+}
+
+/// Whether `v` sees every car connector `c` may charge: what it counts and how warm it is now say when any of them
+/// charges.
+fn sees_all_of(v: &Viewer, c: &Connector) -> bool {
+    v.sees_every_car() || (!c.cars.is_empty() && c.cars.iter().all(|car| v.sees(*car)))
+}
+
+/// Connector `c`'s temperatures as last read (each `null` while not known), and when; `null` for an account that does
+/// not see every car it may charge ([`sees_all_of`]).
+fn temps(v: &Viewer, c: &Connector, st: &wallconnector::Status) -> Value {
+    if !sees_all_of(v, c) {
+        return Value::Null;
+    }
+    let x = st.vitals.as_ref();
+    json!({
+        "at_ms": st.vitals_ms,
+        "handle_c": x.and_then(|x| x.handle_temp_c),
+        "pcba_c": x.and_then(|x| x.pcba_temp_c),
+        "mcu_c": x.and_then(|x| x.mcu_temp_c),
+    })
+}
+
+/// `GET /wall-connector-report/live?connector=`: each connector's state and temperatures as last read (from memory:
+/// nothing is asked of a connector), which the open page reads every few seconds in place of the whole report.
+async fn live(State(app): State<AppState>, v: Viewer, p: Params) -> ApiResult<Json<Value>> {
+    let only = super::now::text(&p, "connector")?;
+    let svc = app.service::<WallConnectorService>()?;
+    app.blocking(move |_| {
+        let items: Vec<Value> = svc
+            .list()
+            .iter()
+            .filter(|(c, _)| sees_connector(&v, c) && only.as_ref().is_none_or(|o| *o == c.id))
+            .map(|(c, st)| {
+                json!({
+                    "id": c.id,
+                    "state": st.state.word(),
+                    "last_contact_ms": st.last_contact_ms,
+                    "temps": temps(&v, c, st),
+                })
+            })
+            .collect();
+        if only.is_some() && items.is_empty() {
+            return Err(ApiError::not_found("no_such_wall_connector"));
+        }
+        Ok(Json(json!({ "connectors": items })))
+    })
+    .await
+}
+
 /// The day (or the week, from Monday) `ms` falls in, in `tz`: its key (`2026-05-25`) and its local midnight. Days
 /// are counted as dates, so a week across a change of clocks still starts on its Monday.
 fn period_of(ms: u64, group: &str, tz: engine::tz::Tz) -> (String, u64) {
@@ -882,8 +947,8 @@ fn build(
     // the sessions an admin said were none of the cars here (a guest's)
     let mut guest = Sum::default();
     // one bucket per day or week (from Monday) of the period, empty ones too: the chart plots them in a row
-    let mut buckets: BTreeMap<String, (u64, Map<String, Value>, f64, f64)> =
-        periods.into_iter().map(|(k, start)| (k, (start, Map::new(), 0.0, 0.0))).collect();
+    let mut buckets: BTreeMap<String, Bucket> =
+        periods.into_iter().map(|(k, start_ms)| (k, Bucket { start_ms, ..Bucket::default() })).collect();
     let mut items = Vec::new();
     for a in &rows {
         // another car's session (and an unknown car's, for an account that does not see every car) is left out
@@ -923,13 +988,15 @@ fn build(
         // the period it falls in (its start, in the viewer's own time zone, else the server's; local midnights, DST or not); a key only
         // for energy drawn
         let (bkey, bstart) = period_of(s.start_ms.max(from), group, tz);
-        let b = buckets.entry(bkey).or_insert_with(|| (bstart, Map::new(), 0.0, 0.0));
+        let b = buckets.entry(bkey).or_insert_with(|| Bucket { start_ms: bstart, ..Bucket::default() });
         if kwh > 0.0 {
-            let prev = b.1.get(&key).and_then(Value::as_f64).unwrap_or(0.0);
-            b.1.insert(key.clone(), json!(round(prev + kwh, 3)));
+            let prev = b.by_car.get(&key).and_then(Value::as_f64).unwrap_or(0.0);
+            b.by_car.insert(key.clone(), json!(round(prev + kwh, 3)));
         }
-        b.2 += kwh;
-        b.3 = b.3.max(s.power_peak_kw.unwrap_or(0.0));
+        b.kwh += kwh;
+        b.peak_kw = b.peak_kw.max(s.power_peak_kw.unwrap_or(0.0));
+        b.handle_c = hotter(b.handle_c, s.handle_temp_max_c);
+        b.pcba_c = hotter(b.pcba_c, s.pcba_temp_max_c);
         let eff = pack
             .filter(|p| *p > 0.0 && kwh > 0.0)
             .map(|p| p / kwh)
@@ -955,6 +1022,7 @@ fn build(
             "power_peak_kw": s.power_peak_kw.map(|x| round(x, 2)),
             "phases": s.phases,
             "handle_temp_max_c": s.handle_temp_max_c,
+            "pcba_temp_max_c": s.pcba_temp_max_c,
             "cost": c.as_ref().map(|x| round(x.0, 2)),
             "currency": c.as_ref().map(|x| x.1.clone()),
             "charge": a.charge.as_ref().map(|ch| ch.id.to_string()),
@@ -989,13 +1057,14 @@ fn build(
         .filter(|(c, _)| only.is_none_or(|o| o == c.id))
         .map(|(c, st)| {
             // its lifetime counters count every car it charged: only for an account that sees all of them
-            let l = st.lifetime.as_ref().filter(|_| sees_all || (!c.cars.is_empty() && c.cars.iter().all(|car| v.sees(*car))));
+            let l = st.lifetime.as_ref().filter(|_| sees_all_of(v, c));
             json!({
                 "id": c.id,
                 "name": c.name,
                 "place": c.place.and_then(place_shown),
                 "state": st.state.word(),
                 "last_contact_ms": st.last_contact_ms,
+                "temps": temps(v, c, st),
                 "lifetime": l.map(|l| json!({
                     "energy_kwh": l.energy_wh.map(|wh| wh / 1000.0),
                     "charge_starts": l.charge_starts,
@@ -1012,8 +1081,16 @@ fn build(
         .collect();
     let buckets: Vec<Value> = buckets
         .into_iter()
-        .map(|(k, (start, by, total, peak))| {
-            json!({ "key": k, "start_ms": start, "by_car": by, "energy_kwh": round(total, 3), "power_peak_kw": round(peak, 2) })
+        .map(|(k, b)| {
+            json!({
+                "key": k,
+                "start_ms": b.start_ms,
+                "by_car": b.by_car,
+                "energy_kwh": round(b.kwh, 3),
+                "power_peak_kw": round(b.peak_kw, 2),
+                "handle_temp_max_c": b.handle_c,
+                "pcba_temp_max_c": b.pcba_c,
+            })
         })
         .collect();
     let mut t = sum_json(&totals);

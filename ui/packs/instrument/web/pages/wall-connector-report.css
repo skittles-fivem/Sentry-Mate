@@ -9,6 +9,7 @@
 .wcr-chart { height: round(15rem, var(--e)); min-width: 0; }
 .wcr-chart--peak { height: round(9rem, var(--e)); }
 .wcr-sub { margin: round(0.75rem, var(--e)) 0 0; font-size: 0.9375rem; font-weight: 600; }
+.wcr-sub + .legend { margin-top: round(0.5rem, var(--e)); }
 .wcr-readout { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.25rem, var(--e)) round(1rem, var(--e)); min-height: round(1.5rem, var(--e)); margin: 0; font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); }
 .wcr-readout b { color: var(--text); font-weight: 600; }
 .wcr-read-item { display: inline-flex; align-items: center; gap: round(0.375rem, var(--e)); }
@@ -19,6 +20,12 @@
 .wcr-conn + .wcr-conn { padding-top: round(1.25rem, var(--e)); border-top: 1px solid var(--line); }
 .wcr-conn-head { display: flex; align-items: center; flex-wrap: wrap; gap: round(0.375rem, var(--e)) round(0.75rem, var(--e)); }
 .wcr-conn-head h3 { margin: 0; font-size: 1.0625rem; font-weight: 600; }
+.wcr-live { display: inline-flex; }
+.wcr-temps { display: flex; flex-direction: column; gap: round(0.5rem, var(--e)); margin-bottom: round(0.5rem, var(--e)); }
+.wcr-temps-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: round(0.25rem, var(--e)) round(0.5rem, var(--e)); margin: 0; font-size: max(0.8125rem, var(--fs-floor)); }
+.wcr-temps-head b { font-weight: 600; }
+.wcr-temps-figs { display: grid; grid-template-columns: repeat(3, minmax(0, round(9rem, var(--e)))); gap: round(1rem, var(--e)) round(1.125rem, var(--e)); }
+.wcr-temps.is-old .metric-value { color: var(--text-2); }
 .wcr-life { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, round(9rem, var(--e))), 1fr)); gap: round(1rem, var(--e)) round(1.125rem, var(--e)); }
 .wcr-conns .wc-alerts { display: flex; flex-direction: column; gap: round(0.375rem, var(--e)); }
 .wcr-conns .wc-alert { display: flex; align-items: flex-start; gap: round(0.5rem, var(--e)); margin: 0; padding: round(0.5rem, var(--e)) round(0.75rem, var(--e)); border: 1px solid var(--warm-line); border-radius: round(0.5rem, var(--e)); background: var(--warm-soft); font-size: max(0.8125rem, var(--fs-floor)); overflow-wrap: anywhere; }
@@ -28,3 +35,5 @@
 .wcr-chart-panel .panel-head { flex-wrap: wrap; row-gap: round(0.5rem, var(--e)); }
 .wcr-chart-panel .panel-head > .wcr-filter { margin-left: auto; justify-content: flex-end; }
 .wcr-csv { margin-left: auto; }
+/* on a phone a session's figures stand two beside each other: the car's picker stays in its half */
+@media (max-width: 40rem) { .wcr-assign { min-width: 0; width: round(9rem, var(--e)); } }

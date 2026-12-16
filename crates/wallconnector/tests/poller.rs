@@ -755,3 +755,26 @@ async fn an_open_session_the_poller_goes_on_with_is_written_as_it_was_saved_not_
     assert_eq!((shown.phases, shown.energy_wh), (one.phases, one.energy_wh));
     assert!((shown.power_peak_kw.unwrap() - right_kw).abs() < 1e-6, "{:?}", shown.power_peak_kw);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sensor_with_no_reading_is_no_live_value_no_maximum_and_no_notice() {
+    let fake = start(Scene { plugged: true, charging: true, handle_c: 255.0, ..Scene::default() }).await;
+    let (_t, data, v) = vault();
+    let s = Service::new(&data, v, options(fake.port));
+    s.start();
+    let c = s.add(draft("Garage")).unwrap();
+    assert!(until(|| s.status(&c.id).session.is_some()).await);
+    let st = s.status(&c.id);
+    let v = st.vitals.unwrap();
+    assert_eq!((v.handle_temp_c, v.pcba_temp_c, v.mcu_temp_c), (None, Some(41.2), Some(38.0)));
+    assert_eq!(st.session.unwrap().handle_temp_max_c, None);
+    assert!(s.problems().is_empty(), "{:?}", s.problems());
+    // the sensor answers again
+    fake.set(|s| s.handle_c = 33.0);
+    assert!(until(|| s.status(&c.id).vitals.is_some_and(|v| v.handle_temp_c == Some(33.0))).await);
+    fake.set(|s| s.handle_c = 255.0);
+    assert!(until(|| s.status(&c.id).vitals.is_some_and(|v| v.handle_temp_c.is_none())).await);
+    assert_eq!(s.status(&c.id).session.unwrap().handle_temp_max_c, Some(33.0));
+    assert!(s.problems().is_empty(), "{:?}", s.problems());
+    s.stop();
+}

@@ -288,7 +288,28 @@ for (const pack of PACKS) {
         assert.match(text, /Data from the Wall Connector/);
         assert.match(text, /Lifetime|Energy, lifetime/);
         assert.match(text, /Thermal foldbacks/);
-        assert.ok(await page.locator('.wcr-chart canvas').count() >= 2, `${name}: the energy and peak power charts are drawn`);
+        // (a chart is drawn as it comes near the screen)
+        await page.locator('.wcr-chart--temp').scrollIntoViewIfNeeded();
+        await page.waitForFunction(() => document.querySelectorAll('.wcr-chart canvas').length === 3, null, { timeout: 15000 });
+        assert.match(text, /Hottest per day \(°[CF]\)/i, `${name}: the hottest of each day, with its unit`);
+        // pointing at a day says both, in the person's unit
+        await page.waitForTimeout(300);
+        const tempRead = page.locator('.wcr-chart--temp + .wcr-readout');
+        const over = await page.locator('.wcr-chart--temp .u-over').boundingBox();
+        const says = [];
+        for (let k = 1; k < 30; k++) {
+          await page.mouse.move(over.x + over.width * k / 30, over.y + over.height / 2);
+          says.push(await tempRead.innerText());
+        }
+        assert.ok(says.some((x) => /Handle\s*\d+(\.\d)?\s*°[CF]\s*Electronics\s*\d+(\.\d)?\s*°[CF]/.test(x)), `${name}: ${says.join(' | ')}`);
+        assert.ok(says.some((x) => /no session/.test(x)), `${name}: a day without a session: ${says.join(' | ')}`);
+        await page.mouse.move(1, 1);
+        await page.evaluate(() => scrollTo(0, 0));
+        assert.match(await page.locator('.wcr-page .tbl-panel').last().innerText(), /Hottest handle\s*[\s\S]*Hottest electronics/i, `${name}: both columns`);
+        // the temperatures now, in each connector's panel: a dash where none was ever read
+        const tempsOf = (id) => page.locator(`.wcr-conn[data-connector="${id}"] .wcr-temps`);
+        assert.match(await tempsOf('wc2').innerText(), /Temperatures\s*now\s*Handle\s*\d[\d.]*\s*°[CF]\s*Electronics\s*\d[\d.]*\s*°[CF]\s*Processor\s*\d[\d.]*\s*°[CF]/i, name);
+        assert.match(await tempsOf('wc3').innerText(), /not read yet\s*Handle\s*—\s*Electronics\s*—\s*Processor\s*—/i, name);
         assert.match(await page.locator('.page-actions a:has-text("Settings")').getAttribute('href'), /\/settings\/integrations#wall-connector$/);
         // no strip of its own under the title: the period is the top bar's, the controls sit in the panels they change
         assert.equal(await page.locator('.wcr-page > .panel:not(.tbl-panel):has(.filter-bar), .wcr-filters, .wcr-page .filter-bar').count(), 0, `${name}: no standalone toolbar box`);
@@ -306,11 +327,35 @@ for (const pack of PACKS) {
         assert.equal(await sideways(page), 0, `${name}: no sideways scroll`);
         const bad = await pixelIn(page, '.wcr-page');
         assert.deepEqual(bad, [], `${name}: pixel problems in the report:\n${bad.join('\n')}`);
+        // they follow the connector while the page is open, and say their age once they are old
+        {
+          const l = await context.newPage();
+          let c = 31, age = 0;
+          await l.route((u) => u.pathname === '/api/v1/wall-connector-report/live', async (route) => {
+            // (asked whole: the page's later reads are answered 304, without a body, while nothing changed)
+            const res = await route.fetch({ headers: { ...route.request().headers(), 'if-none-match': '' } });
+            const body = await res.json();
+            const x = body.connectors.find((y) => y.id === 'wc2');
+            x.temps = { ...x.temps, at_ms: x.temps.at_ms - age, handle_c: c, pcba_c: null };
+            await route.fulfill({ response: res, json: body });
+          });
+          await l.goto(server.origin + '/reports/wall-connector');
+          const box = l.locator('.wcr-conn[data-connector="wc2"] .wcr-temps');
+          const says2 = (re) => l.waitForFunction((src) => new RegExp(src, 'i').test(document.querySelector('.wcr-conn[data-connector="wc2"] .wcr-temps')?.innerText || ''), re, { timeout: 20000 });
+          await says2('now\\s*Handle\\s*(31|88|87\\.8)(\\.0)?\\s*°[CF]\\s*Electronics\\s*—');
+          const high = (await box.boundingBox()).height;
+          c = 35; age = 12 * 60_000;
+          await says2('as read 12\\s+min ago\\s*Handle\\s*(35|95)(\\.0)?\\s*°[CF]');
+          assert.equal((await box.boundingBox()).height, high, `${name}: an age moves nothing`);
+          await l.close();
+        }
         // a connector, then a week per bar
         await page.locator('select[aria-label="Which Wall Connector"]').selectOption('wc2');
         await page.waitForFunction(() => /wc2/.test(location.search) && document.querySelectorAll('.wcr-conn').length === 1, null, { timeout: 15000 });
         await page.locator('.seg-btn:has-text("Week")').click();
         await page.waitForFunction(() => /energy per week/i.test(document.body.innerText), null, { timeout: 15000 });
+        assert.match(await root.innerText(), /hottest per week/i, name);
+        await page.waitForFunction(() => document.querySelectorAll('.wcr-conn').length === 1 && document.querySelector('.wcr-conn .wcr-temps'), null, { timeout: 15000 });
         // a link to one connector keeps the picker, with every connector in it
         if (name === 'computer') {
           const d = await open(context, server.origin, '/reports/wall-connector?connector=wc2', 'wall-connector-report');

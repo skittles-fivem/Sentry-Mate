@@ -14,6 +14,7 @@ use crate::api::{Lifetime, ParseError, Read, Version, Vitals, Wifi};
 use crate::http::{Http, HttpError};
 use crate::session::{Builder, Session, Step};
 use crate::store::Store;
+use crate::temps::Steady;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -364,6 +365,15 @@ impl Poller {
         let mut last_slow: Option<u64> = None;
         let mut last_wifi: Option<u64> = None;
         let mut last_saved: u64 = 0;
+        let mut steady = Steady::default();
+        // (a server that kept a sensor's filler as a session's hottest puts its log right by itself)
+        match self.store.mend(&self.id) {
+            Ok(true) => {
+                tracing::info!(connector = %self.id, "wall connector log: temperatures that are no reading taken out")
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(connector = %self.id, "wall connector log not mended: {e}"),
+        }
         loop {
             let Ok(c) = self.store.get(&self.id) else { return };
             if c.paused {
@@ -400,9 +410,10 @@ impl Poller {
             b.set_market(c.market());
             let now = now_ms();
             let wait = match self.read(&c.host, Read::Vitals, Vitals::parse).await {
-                Ok(v) => {
+                Ok(mut v) => {
                     errors = 0;
                     let at = now_ms();
+                    steady.apply(at, &mut v);
                     let step = b.feed(at, &v);
                     let to_save = match step {
                         Step::Ended(s) => Some(*s),

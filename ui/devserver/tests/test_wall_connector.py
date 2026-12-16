@@ -197,15 +197,40 @@ class WallConnectorReport(ServerCase):
         self.assertTrue(all(sum(b["by_car"].values()) - b["energy_kwh"] < 0.01 for b in d["buckets"]))
         self.assertTrue(any(b["by_car"].get("unknown", 0) > 0 for b in d["buckets"]))
         # an empty bucket has no keys; a key only for a car that drew energy
-        self.assertTrue(any(b == {"key": b["key"], "start_ms": b["start_ms"], "by_car": {}, "energy_kwh": 0.0, "power_peak_kw": 0.0}
+        self.assertTrue(any(b == {"key": b["key"], "start_ms": b["start_ms"], "by_car": {}, "energy_kwh": 0.0, "power_peak_kw": 0.0,
+                                 "handle_temp_max_c": None, "pcba_temp_max_c": None}
                             for b in d["buckets"]))
         self.assertTrue(all(v > 0 for b in d["buckets"] for v in b["by_car"].values()))
         self.assertEqual({"connector", "connector_name", "session", "start_ms", "end_ms", "car", "car_name", "assigned", "guest", "car_by", "unknown_why", "energy_kwh",
-                          "pack_kwh", "efficiency", "current_peak_a", "power_peak_kw", "phases", "handle_temp_max_c", "cost",
+                          "pack_kwh", "efficiency", "current_peak_a", "power_peak_kw", "phases", "handle_temp_max_c", "pcba_temp_max_c", "cost",
                           "currency", "charge", "in_progress"}, set(d["items"][0]))
         self.assertTrue(any(x["car"] is None for x in d["items"]))
         self.assertIsNone(next(x for x in d["items"] if x["car"] is None)["car_name"])
         self.assertEqual(d["items"], sorted(d["items"], key=lambda x: -x["start_ms"]))
+
+    def test_1b_the_hottest_of_each_day_and_the_temperatures_now(self):
+        d = self.c.get(self.REP)
+        for key in ("handle_temp_max_c", "pcba_temp_max_c"):
+            days = [b[key] for b in d["buckets"] if b[key] is not None]
+            self.assertGreater(len(days), 10)
+            self.assertEqual(max(days), max(x[key] for x in d["items"] if x[key] is not None))
+        self.assertTrue(any(x["handle_temp_max_c"] is None for x in d["items"]), "a session whose handle was not read")
+        live = {c["id"]: c for c in self.c.get(self.REP + "/live")["connectors"]}
+        self.assertEqual(set(live), {"wc1", "wc2", "wc3"})
+        self.assertEqual(set(live["wc2"]), {"id", "state", "last_contact_ms", "temps"})
+        self.assertEqual(set(live["wc2"]["temps"]), {"at_ms", "handle_c", "pcba_c", "mcu_c"})
+        self.assertTrue(all(15 < live["wc2"]["temps"][k] < 60 for k in ("handle_c", "pcba_c", "mcu_c")))
+        # one that was never read: nothing known
+        self.assertEqual(set(live["wc3"]["temps"].values()), {None})
+        self.assertEqual([c["id"] for c in self.c.get(self.REP + "/live?connector=wc2")["connectors"]], ["wc2"])
+        self.c.error("GET", self.REP + "/live?connector=wc9", 404, "no_such_wall_connector")
+        # a watch account of c1: wc3 names no car, so how warm it is may be another car's charge
+        w = self.server.client()
+        w.json("POST", "/api/v1/session", {"name": "watch", "password": PW})
+        for path in (self.REP, self.REP + "/live"):
+            mine = {c["id"]: c["temps"] for c in w.get(path)["connectors"]}
+            self.assertEqual((set(mine), mine["wc3"]), ({"wc2", "wc3"}, None))
+            self.assertIsNotNone(mine["wc2"]["handle_c"])
 
     def test_2_filters(self):
         one = self.c.get(self.REP + "?connector=wc2")
