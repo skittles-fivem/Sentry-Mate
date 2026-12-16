@@ -69,6 +69,7 @@ mod rank;
 pub use pipeline::NEW_CAR_NAME;
 mod hot;
 mod memo;
+pub mod place_costs;
 pub mod placing;
 pub mod query;
 pub mod records;
@@ -422,6 +423,8 @@ pub(crate) enum Work {
     },
     /// The places' prices from Supercharger invoices worked out again ([`invoice_prices::run`]).
     InvoicePrices,
+    /// Past charges without a cost given their place's price ([`place_costs::run`]).
+    PlaceCosts,
 }
 
 /// A car's newest values as the live stream gets them while a rebuild of the car runs.
@@ -782,6 +785,9 @@ pub(crate) struct Inner {
     /// A run of the places' invoice prices is queued ([`invoice_prices::run`]); one runs at a time.
     pub(crate) invoice_prices_queued: std::sync::atomic::AtomicBool,
     pub(crate) invoice_prices_run: Mutex<()>,
+    /// A run that prices past charges without a cost is queued ([`place_costs::run`]), and the charges it looks at.
+    pub(crate) place_costs_queued: std::sync::atomic::AtomicBool,
+    pub(crate) place_costs_wanted: Mutex<place_costs::Wanted>,
     /// The cars' GPS layout fits ([`gps_fit`]), and the one that runs (one at a time).
     pub(crate) gps_fits: Mutex<gps_fit::Fits>,
     pub(crate) gps_fit_one: Mutex<()>,
@@ -1221,6 +1227,8 @@ impl Engine {
                 invoice_gen: AtomicU64::new(0),
                 invoice_prices_queued: std::sync::atomic::AtomicBool::new(false),
                 invoice_prices_run: Mutex::new(()),
+                place_costs_queued: std::sync::atomic::AtomicBool::new(false),
+                place_costs_wanted: Mutex::default(),
                 gps_fits: Mutex::default(),
                 gps_fit_one: Mutex::new(()),
                 gps_fit_wait: Mutex::new(std::time::Duration::from_secs(1)),
@@ -1759,6 +1767,8 @@ impl Engine {
         self.send(Work::Reconcile { car: None });
         // the places' prices from invoices, as the sessions and charges kept now give them
         self.invoice_prices_soon();
+        // and past charges without a cost, imported ones too, their place's price
+        self.place_costs_soon();
         // a full rebuild a restart cut off carries on
         self.full_resume();
         // and a re-dating of stored data, and what follows one done
@@ -1994,6 +2004,7 @@ impl Engine {
                     Work::ApiBuild { car } => e.work_api_build(car),
                     Work::OffCan { input, car } => e.work_off_can(input, car),
                     Work::InvoicePrices => invoice_prices::run(&e),
+                    Work::PlaceCosts => place_costs::run(&e).map(|_| ()),
                 });
                 if let Err(err) = r {
                     e.failed(&err);
@@ -2331,6 +2342,7 @@ impl WorkingGuard {
             Work::ApiBuild { car } => ("the stored API data built into the timeline".to_string(), Some(*car)),
             Work::OffCan { input, car, .. } => (format!("{input:?}'s readings"), Some(*car)),
             Work::InvoicePrices => ("the places' prices from invoices".to_string(), None),
+            Work::PlaceCosts => ("the costs of past charges at their places' prices".to_string(), None),
         };
         let id = e.inner.next_working.fetch_add(1, Ordering::SeqCst);
         let now = now_ms();

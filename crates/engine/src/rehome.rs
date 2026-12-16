@@ -686,6 +686,7 @@ pub fn move_rows(e: &Engine, from: CarId, to: &Dest, source: Source, spans: &[(u
             from_ms: a,
             to_ms: z.saturating_add(1),
         });
+        e.place_costs_in(c, a, z.saturating_add(1));
     }
     Ok(Some(Move { from_car: Some(from), to_car, held: lot, moved, at_ms: now_ms() }))
 }
@@ -725,6 +726,7 @@ pub fn assign(e: &Engine, id: &str, car: CarId) -> Result<Move> {
         from_ms: a,
         to_ms: z.saturating_add(1),
     });
+    e.place_costs_in(car, a, z.saturating_add(1));
     e.warm(Some(car));
     Ok(Move { from_car: None, to_car: Some(car), held: Some(id.to_string()), moved, at_ms: now_ms() })
 }

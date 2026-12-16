@@ -94,6 +94,7 @@ const BY_GROUP = {
     'place-deleted': 'Removed a place',
     'place-invoice-priced': 'Priced a place from its Supercharger invoices',
     'place-repriced': 'Repriced a place’s charges',
+    'past-charges-priced': 'Priced past charges without a cost',
     'key-assigned': 'Assigned a key',
     'key-unassigned': 'Unassigned a key',
     'key-preferred': 'Chose the preferred key',

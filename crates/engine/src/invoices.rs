@@ -371,6 +371,8 @@ impl Engine {
 
     /// The charges of a car around a session changed their cost.
     fn emit_invoice_rows(&self, car: CarId, from: u64, to: u64) {
+        // (a charge no session is matched to any more takes its place's price)
+        self.place_costs_in(car, from.saturating_sub(TIME_SLACK_MS), to + TIME_SLACK_MS);
         self.emit(crate::Event::Rows {
             car,
             kinds: vec!["charges"],

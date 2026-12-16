@@ -301,9 +301,7 @@ def charge_cost(app, car_id, c, f, now, pricing=None):
         inv = invoices.charge_cost(app, c, f, gap_ms)
         if inv is not None:
             return inv
-    if c.source == "teslamate":
-        if c.tm_cost is None:
-            return None, None, _no_cost(gap_ms)
+    if placing.own_cost(c):
         amount = round(c.tm_cost * (grid or added), 2)
         cost = {"amount": amount, "currency": "USD", "source": "teslamate"}
         return cost, {"value": c.tm_cost, "basis": "grid" if grid else "pack"}, {

@@ -476,6 +476,33 @@ for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
     });
   });
 
+  test(`${pack}: a price given to a place says which past charges get a cost, and they have it`, { skip: SKIP, timeout: 180000 }, async () => {
+    await withPack(pack, [], async ({ origin, context }) => {
+      const places = (await (await context.request.get(`${origin}/api/v1/places?limit=200`)).json()).items;
+      const charges = async (id) => (await (await context.request.get(`${origin}/api/v1/charges?places=${id}&limit=200`)).json()).items;
+      let place = null;
+      for (const p of places.filter((x) => !x.price && !x.prices?.length && x.counts.charges)) {
+        if ((await charges(p.id)).some((c) => !c.cost)) { place = p; break; }
+      }
+      assert.ok(place, 'the made-up data has a place without a price whose past charges have no cost (else this checks nothing)');
+      const { page, errors } = await openPage(context, `${origin}/places?place=${place.id}`, 'places');
+      assert.match(await page.locator('.pl-reprice').innerText(), /without a cost then get it by themselves/);
+      await page.locator('main button', { hasText: 'Charging here has a price' }).click();
+      const price = page.locator('main input[name="per_kwh"]');
+      await price.waitFor({ timeout: 15000 });
+      await price.fill('0.2');
+      const figure = page.locator('.pl-effect-figs', { hasText: 'Past charges that get a cost' });
+      await figure.waitFor({ timeout: 15000 });
+      const saved = page.waitForResponse((r) => r.request().method() === 'PATCH' && /\/places\//.test(new URL(r.url()).pathname));
+      await page.locator('main button[type="submit"]', { hasText: 'Save changes' }).first().click();
+      const eff = (await (await saved).json()).effect;
+      assert.ok(eff.charges_priced > 0 && !eff.charges_repriced, JSON.stringify(eff));
+      await page.getByText(/past charges? without a cost gets? its price/).first().waitFor({ timeout: 15000 });
+      assert.ok((await charges(place.id)).every((c) => c.cost), 'every past charge there has a cost now');
+      assert.deepEqual(errors, []);
+    });
+  });
+
   test(`${pack}: a place's price below zero, or above what the server takes, is said under its field and not sent`, { skip: SKIP, timeout: 180000 }, async () => {
     await withPack(pack, [], async ({ origin, context }) => {
       const place = (await (await context.request.get(`${origin}/api/v1/places?limit=200`)).json()).items.find((x) => x.price?.per_kwh != null && !x.price.tiers);

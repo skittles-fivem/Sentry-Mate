@@ -2203,12 +2203,23 @@ impl Engine {
             .collect();
         let t_costs = Instant::now();
         crate::costs::carry(self, car, &old, &charges)?;
+        // (an ended charge marked as having no cost, at a place that has a price for its day: one carried from
+        // before, priced once the rows are stored)
+        let mut unpriced: Option<(u64, u64)> = None;
         for ch in &mut charges {
             ch.place = ch.position.as_ref().and_then(|p| places.place_at(p.lat, p.lon)).map(|p| p.id);
             let curve: Vec<ChargePoint> =
                 t.charge_points.iter().filter(|(id, _)| *id == ch.id).map(|(_, p)| p.clone()).collect();
             let ended = newest > ch.end_ms + self.inner.opts.params.charge_gap_ms;
             ch.cost = crate::costs::settle(self, car, ch, &curve, &tz, ended)?.map(|c| c.amount);
+            if ended
+                && ch.cost.is_none()
+                && crate::costs::covered(&places, ch, &tz)
+                && crate::costs::kept_none(self, car, ch.id)?
+            {
+                let s = unpriced.get_or_insert((ch.start_ms, ch.start_ms + 1));
+                *s = (s.0.min(ch.start_ms), s.1.max(ch.start_ms + 1));
+            }
         }
         let us = |t: Instant| u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.inner.counters.window_parts[8].fetch_add(us(t_costs), Ordering::Relaxed);
@@ -2252,6 +2263,9 @@ impl Engine {
         self.inner.counters.window_parts[11].fetch_add(us(t_state), Ordering::Relaxed);
         records::put_meta(db, car, meta)?;
         self.emit(Event::Rows { car, kinds: vec!["drives", "charges", "states", "visits"], from_ms: from, to_ms: to });
+        if let Some((a, b)) = unpriced {
+            self.place_costs_in(car, a, b);
+        }
         // (worked out only for someone listening: nobody listens to a full rebuild's engine over its shadow, and the
         // view reads the car's last 30 days of drives, imported ones included, for its range estimate; during a
         // rebuild at most once a second, and the rebuild's end sends the last)

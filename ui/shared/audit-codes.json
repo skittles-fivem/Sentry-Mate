@@ -92,6 +92,7 @@
   {"code":"mqtt-rediscovered","group":"integrations","item":"settings"},
   {"code":"mqtt-tested","group":"integrations","item":"settings"},
   {"code":"password-changed","group":"accounts","item":"account"},
+  {"code":"past-charges-priced","group":"cars","item":null},
   {"code":"place-changed","group":"cars","item":"place"},
   {"code":"place-created","group":"cars","item":"place"},
   {"code":"place-deleted","group":"cars","item":"place"},

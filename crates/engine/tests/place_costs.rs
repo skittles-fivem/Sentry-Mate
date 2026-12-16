@@ -1,0 +1,529 @@
+//! Past charges without a cost, priced by themselves at their place's price ([`engine::place_costs`]): imported ones
+//! and logged ones of before the place had a price, after the update, a price saved, an import, a restart in the
+//! middle; and what is never changed by it. Rows seeded straight into the database; made-up values, the open sea.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use engine::costs::{self, Mode};
+use engine::importer::{DbSink, imported_id_of};
+use engine::query::charges::ChargesQuery;
+use engine::query::places::{Asker, Change, Draft, Patch, Price, Rate, typed};
+use engine::query::{Paging, Period};
+use engine::{Engine, Options, query};
+use import::{Batch, Sink};
+use model::{CarId, Charge, ChargeKind, ChargePoint, Position, Source, State, StateSpan};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// 2026-01-01T00:00:00Z.
+const T0: u64 = 1_767_225_600_000;
+const MIN: u64 = 60_000;
+const H: u64 = 3_600_000;
+const DAY: u64 = 24 * H;
+const HOME: (f64, f64) = (-30.0, -140.0);
+const TM: Source = Source::Teslamate;
+
+/// A server's data: the engine is opened over it, again after a restart.
+struct Data {
+    db: db::Db,
+    vault: Arc<vault::Vault>,
+    car: CarId,
+    dir: tempfile::TempDir,
+}
+
+fn data() -> Data {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+    let vault = Arc::new(v);
+    let db = db::Db::open(&data, vault.clone(), db::Options::default()).unwrap();
+    let car = db
+        .create_car(model::Car {
+            id: 0,
+            name: "Made-up".into(),
+            vehicle_keys: Vec::new(),
+            preferred_key: None,
+            vin: None,
+            profile_setting: None,
+            time_zone: "UTC".into(),
+            time_zone_typed: Some(true),
+            efficiency_wh_km: None,
+            created_ms: T0,
+            inputs: Default::default(),
+        })
+        .unwrap()
+        .id;
+    Data { db, vault, car, dir }
+}
+
+impl Data {
+    /// An engine over the data, not started.
+    fn open(&self) -> Engine {
+        let store = ingest::Store::new(self.dir.path().join("data").join("can"), self.vault.clone());
+        Engine::new(self.db.clone(), store, Options { workers: 1, ..Options::default() })
+    }
+
+    /// The server starts, and is done with what a start does.
+    async fn start(&self) -> Engine {
+        let e = self.open();
+        e.start().unwrap();
+        e.idle().await;
+        e
+    }
+
+    fn put(&self, rows: &[Charge]) {
+        self.db.upsert(self.car, rows).unwrap();
+    }
+
+    /// A charge at home from `start`: 22 kWh from the grid, 20 into the pack, over two hours.
+    fn charge(&self, source: Source, n: i64, start: u64) -> Charge {
+        let id = if source == Source::Live {
+            timeline::charge_id(self.car, start)
+        } else {
+            imported_id_of(source, self.car, n)
+        };
+        Charge {
+            id,
+            car: self.car,
+            start_ms: start,
+            end_ms: start + 2 * H,
+            position: Some(Position { t_ms: start, lat: HOME.0, lon: HOME.1, ..Position::default() }),
+            place: None,
+            address: None,
+            kind: Some(ChargeKind::Ac),
+            charger_phases_max: None,
+            charger_voltage_max_v: None,
+            energy_added_kwh: Some(20.0),
+            energy_used_kwh: Some(22.0),
+            energy_spans: None,
+            start_soc: Some(40.0),
+            end_soc: Some(70.0),
+            start_range_km: None,
+            end_range_km: None,
+            power_max_kw: Some(11.0),
+            outside_temp_avg_c: None,
+            battery_temp_avg_c: None,
+            cost: None,
+            source,
+            inputs: if source == Source::Live { [model::Input::Smo].into_iter().collect() } else { Default::default() },
+            rules_version: timeline::RULES_VERSION,
+        }
+    }
+
+    /// The cost kept of a charge, as it is in the database.
+    fn kept(&self, ch: &Charge) -> Option<(f64, String)> {
+        let month = chrono::DateTime::from_timestamp_millis(ch.start_ms as i64).unwrap().format("%Y-%m");
+        let raw = self.db.kv().get("engine", &format!("car/{}/costs/{month}", self.car)).unwrap()?;
+        let all: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&raw).unwrap();
+        let k = all.get(&ch.id.to_string())?;
+        Some((k["amount"].as_f64().unwrap(), k["source"].as_str().unwrap().to_string()))
+    }
+}
+
+fn flat(per_kwh: f64) -> Price {
+    Price {
+        currency: "EUR".into(),
+        per_kwh: Some(per_kwh),
+        per_minute: None,
+        rates: Vec::new(),
+        session_fee: None,
+        tiers: None,
+    }
+}
+
+fn home(e: &Engine, car: CarId, price: Option<Price>) -> model::PlaceId {
+    let d = Draft {
+        name: "Home".into(),
+        kind: "home".into(),
+        lat: HOME.0,
+        lon: HOME.1,
+        radius_m: 100.0,
+        time_zone: Some("UTC".into()),
+        prices: Vec::new(),
+        price_at: None,
+    };
+    let s = query::places::create(e, &Asker::admin(vec![car]), d.with_price(price)).unwrap();
+    s.place.id.trim_start_matches('p').parse().unwrap()
+}
+
+fn save(e: &Engine, car: CarId, id: model::PlaceId, patch: Patch) -> query::places::Effect {
+    let who = Asker::admin(vec![car]);
+    let v = query::places::place(e, &who, id).unwrap().version;
+    match query::places::update(e, &who, id, v, patch).unwrap() {
+        Change::Done(s) => s.effect,
+        Change::Stale(v) => panic!("stale: {v}"),
+    }
+}
+
+fn price(p: Price) -> Patch {
+    Patch { price: Some(Some(p)), ..Patch::default() }
+}
+
+/// A charge's amount and where it is from, on its own page.
+fn shown(e: &Engine, ch: &Charge) -> Option<(f64, String)> {
+    let c = query::charges::charge(e, ch.car, ch.id).unwrap().charge.cost?;
+    Some((c.amount, c.source))
+}
+
+fn cost(amount: f64, source: &str) -> Option<(f64, String)> {
+    Some((amount, source.into()))
+}
+
+/// The total of everything, as each page has it: the list's rows summed, the list's totals, the charging
+/// statistics, the statistics, and a trip over it all.
+fn everywhere(e: &Engine, car: CarId) -> Vec<f64> {
+    let q = ChargesQuery::default();
+    let l = query::charges::charges(e, &[car], &q, &Paging { limit: Some(200), ..Paging::default() }).unwrap();
+    let rows: f64 = l.items.iter().filter_map(|c| c.cost.as_ref()).map(|c| c.amount).sum();
+    let sum = |v: &[query::Money]| v.iter().map(|m| m.amount).sum::<f64>();
+    let st = query::reports::statistics(e, &[car], "all", &Period::all(), &Paging::default()).unwrap();
+    let st = serde_json::to_value(&st).unwrap();
+    let stat = st["items"][0]["cost_by_currency"][0]["amount"].as_f64().unwrap_or(0.0);
+    assert_eq!(st["items"][0]["charges_estimated"], 0, "nothing is left to estimate: {st}");
+    vec![
+        (rows * 100.0).round() / 100.0,
+        sum(&l.totals.cost_by_currency),
+        sum(&query::charges::charging_stats(e, &[car], &q).unwrap().cost_by_currency),
+        stat,
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_the_update_past_charges_without_a_cost_have_their_places_price() {
+    let d = data();
+    // an older server's data: home at 0.30, and charges of before logging began, none priced
+    let older = d.start().await;
+    home(&older, d.car, Some(flat(0.30)));
+    older.idle().await;
+    assert!(older.stop_writers(Duration::from_secs(30)));
+    drop(older);
+    let imported = d.charge(TM, 1, T0 + DAY);
+    // (no energy from the grid: what went into the pack, whatever its curve of whole kW adds up to)
+    let mut fi = d.charge(Source::Teslafi, 2, T0 + 2 * DAY);
+    (fi.energy_used_kwh, fi.cost) = (Some(0.0), None);
+    // its import was told no currency: an amount gives way to the place's price, a 0 is 0 in any currency
+    let mut unnamed = d.charge(TM, 3, T0 + 3 * DAY);
+    unnamed.cost = Some(99.0);
+    let mut free = d.charge(TM, 4, T0 + 4 * DAY);
+    free.cost = Some(0.0);
+    // a logged one that had none when the price was saved on the older server: marked so
+    let marked = d.charge(Source::Live, 0, T0 + 5 * DAY);
+    let mark = format!("car/{}/cost-kept-none/{}", d.car, marked.id);
+    d.db.kv().put("engine", &mark, b"true").unwrap();
+    // one somewhere else
+    let mut away = d.charge(TM, 6, T0 + 6 * DAY);
+    away.position = Some(Position { lat: 10.0, lon: -140.0, ..Position::default() });
+    d.put(&[imported.clone(), fi.clone(), unnamed.clone(), free.clone(), marked.clone(), away.clone()]);
+
+    let e = d.start().await;
+    assert_eq!(shown(&e, &imported), cost(6.6, "tariff"), "22 kWh at 0.30");
+    assert_eq!(shown(&e, &fi), cost(6.0, "tariff"), "20 kWh at 0.30");
+    assert_eq!(shown(&e, &unnamed), cost(6.6, "tariff"));
+    assert_eq!(shown(&e, &free), cost(0.0, "teslamate"));
+    assert_eq!(shown(&e, &marked), cost(6.6, "tariff"));
+    assert!(d.db.kv().get("engine", &mark).unwrap().is_none(), "the mark is gone");
+    assert_eq!(shown(&e, &away), None, "no saved place: none");
+    assert_eq!(everywhere(&e, d.car), vec![25.8; 4]);
+    // one entry for the audit log, not one a charge
+    let told = e.place_cost_audits().unwrap();
+    assert_eq!(told.iter().map(|a| a.charges).collect::<Vec<_>>(), [5]);
+    assert!(e.place_cost_audits().unwrap().is_empty(), "taken once");
+    // a run again has nothing to do
+    e.place_costs_soon();
+    e.idle().await;
+    assert!(e.place_cost_audits().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_price_saved_later_fills_the_charges_without_a_cost_and_leaves_the_others() {
+    let d = data();
+    let (a, b, typed_on) = (d.charge(TM, 1, T0 + DAY), d.charge(TM, 2, T0 + 40 * DAY), d.charge(TM, 3, T0 + 41 * DAY));
+    let live = d.charge(Source::Live, 0, T0 + 42 * DAY);
+    d.put(&[a.clone(), b.clone(), typed_on.clone(), live.clone()]);
+    let e = d.start().await;
+    let pid = home(&e, d.car, None);
+    e.idle().await;
+    assert_eq!(shown(&e, &a), None, "a place without a price");
+    costs::set_manual(&e, d.car, typed_on.id, Mode::Total, 1.23, "EUR", false).unwrap();
+
+    // a price from February on: January's charge is on no priced day
+    let dated = vec![engine::placing::DatedPrice { from: Some("2026-02-01".into()), ..typed(flat(0.50)) }];
+    let eff = save(&e, d.car, pid, Patch { prices: Some(dated), ..Patch::default() });
+    assert_eq!((eff.charges_priced, eff.charges_repriced), (2, 0), "{eff:?}");
+    e.idle().await;
+    assert_eq!(shown(&e, &a), None, "no price covers its day");
+    assert_eq!(shown(&e, &b), cost(11.0, "tariff"));
+    assert_eq!(shown(&e, &live), cost(11.0, "tariff"));
+    assert_eq!(shown(&e, &typed_on), cost(1.23, "manual"));
+
+    // another price, from the start: only the one still without a cost gets it
+    let all = vec![typed(flat(1.0))];
+    let eff = save(&e, d.car, pid, Patch { prices: Some(all), ..Patch::default() });
+    assert_eq!((eff.charges_priced, eff.charges_repriced), (1, 2), "{eff:?}");
+    e.idle().await;
+    assert_eq!(shown(&e, &a), cost(22.0, "tariff"));
+    assert_eq!(shown(&e, &b), cost(11.0, "tariff"), "a cost kept stays");
+    assert_eq!(shown(&e, &live), cost(11.0, "tariff"));
+
+    // a reprice reaches the imported one its place priced, not the typed one
+    let r = query::places::reprice(&e, &[d.car], pid, None, None, false, false).unwrap();
+    assert_eq!((r.charges, r.repriced, r.unchanged), (3, 2, 1), "{r:?}");
+    assert_eq!((shown(&e, &b), shown(&e, &typed_on)), (cost(22.0, "tariff"), cost(1.23, "manual")));
+
+    // the typed cost taken off: the place's price, and a place removed leaves every cost as it is
+    costs::clear_manual(&e, d.car, typed_on.id).unwrap();
+    e.idle().await;
+    assert_eq!(shown(&e, &typed_on), cost(22.0, "tariff"));
+    query::places::delete(&e, &Asker::admin(vec![d.car]), pid, None).unwrap();
+    e.idle().await;
+    assert_eq!(everywhere(&e, d.car), vec![88.0; 4]);
+}
+
+/// Stores an import's batch as an import does, done.
+fn import(e: &Engine, car: CarId, currency: Option<&str>, batches: Vec<Batch>) {
+    let mut sink = DbSink::new(e);
+    sink.currency = currency.map(Into::into);
+    for b in batches {
+        sink.batch(car, b).unwrap();
+    }
+    sink.finish();
+}
+
+fn rows(v: &[(i64, &Charge)]) -> Batch {
+    let row = |(n, c): &(i64, &Charge)| import::ChargeRow { tm_id: *n, charge: (*c).clone(), tm: Default::default() };
+    Batch::Charges(v.iter().map(row).collect())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_imports_own_cost_holds_and_wins_later_and_rows_gone_leave_nothing() {
+    let d = data();
+    let e = d.start().await;
+    let pid = home(&e, d.car, Some(flat(0.30)));
+    let (mut own, mut zero, none, gone) = (
+        d.charge(TM, 1, T0 + DAY),
+        d.charge(TM, 2, T0 + 2 * DAY),
+        d.charge(TM, 3, T0 + 3 * DAY),
+        d.charge(TM, 4, T0 + 4 * DAY),
+    );
+    (own.cost, zero.cost) = (Some(5.0), Some(0.0));
+    import(&e, d.car, Some("USD"), vec![rows(&[(1, &own), (2, &zero), (3, &none), (4, &gone)])]);
+    e.idle().await;
+    assert_eq!(shown(&e, &own), cost(5.0, "teslamate"));
+    assert_eq!(shown(&e, &zero), cost(0.0, "teslamate"), "0 is a cost");
+    assert_eq!(shown(&e, &none), cost(6.6, "tariff"), "priced after the import");
+    // a reprice at another price leaves the import's own
+    save(&e, d.car, pid, price(flat(0.40)));
+    let r = query::places::reprice(&e, &[d.car], pid, None, None, false, false).unwrap();
+    assert_eq!((r.charges, r.repriced), (2, 2), "{r:?}");
+    assert_eq!(shown(&e, &own), cost(5.0, "teslamate"));
+
+    // a later import brings a real cost for the one the place priced: it wins; over a typed one it waits behind
+    let (mut real, mut behind) = (none.clone(), gone.clone());
+    (real.cost, behind.cost) = (Some(7.5), Some(8.5));
+    costs::set_manual(&e, d.car, gone.id, Mode::Total, 1.0, "EUR", false).unwrap();
+    import(&e, d.car, Some("USD"), vec![rows(&[(3, &real), (4, &behind)])]);
+    e.idle().await;
+    assert_eq!(shown(&e, &none), cost(7.5, "teslamate"));
+    assert_eq!(shown(&e, &gone), cost(1.0, "manual"));
+    costs::clear_manual(&e, d.car, gone.id).unwrap();
+    assert_eq!(shown(&e, &gone), cost(8.5, "teslamate"));
+
+    // rows read again as another charge, and rows taken away: the place's cost follows, then goes
+    let (mut x, y) = (d.charge(TM, 5, T0 + 35 * DAY), d.charge(TM, 6, T0 + 36 * DAY));
+    import(&e, d.car, None, vec![rows(&[(5, &x), (6, &y)])]);
+    e.idle().await;
+    assert_eq!((d.kept(&x), d.kept(&y)), (cost(8.8, "tariff"), cost(8.8, "tariff")));
+    (x.end_ms, x.energy_used_kwh) = (x.end_ms + H, Some(33.0));
+    let removed = Batch::Removed(vec![(import::Table::ChargingProcesses, 6)]);
+    import(&e, d.car, None, vec![rows(&[(5, &x)]), removed]);
+    e.idle().await;
+    assert_eq!(d.kept(&x), cost(13.2, "tariff"), "33 kWh at 0.40");
+    assert_eq!(d.kept(&y), None, "nothing left behind");
+    import(&e, d.car, None, vec![Batch::Cleared(vec![(T0 + 35 * DAY, T0 + 36 * DAY)])]);
+    e.idle().await;
+    assert_eq!(d.kept(&x), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_charge_both_logged_and_imported_counts_once() {
+    let d = data();
+    let start = T0 + 3 * DAY;
+    let (live, tm, older) = (d.charge(Source::Live, 0, start), d.charge(TM, 1, start + MIN), d.charge(TM, 2, T0 + DAY));
+    d.put(&[live.clone(), tm.clone(), older.clone()]);
+    let awake = |source, a, b| db::StateRow {
+        id: if source == TM { imported_id_of(TM, d.car, 1) } else { a },
+        span: StateSpan {
+            car: d.car,
+            start_ms: a,
+            end_ms: b,
+            state: State::Online,
+            source,
+            buses: Vec::new(),
+            inputs: Default::default(),
+        },
+    };
+    d.db.upsert(d.car, &[awake(TM, T0, start + DAY), awake(Source::Live, start - H, start + DAY)]).unwrap();
+    let e = d.start().await;
+    home(&e, d.car, Some(flat(0.30)));
+    e.idle().await;
+    assert_eq!(d.kept(&older), cost(6.6, "tariff"));
+    assert_eq!(d.kept(&live), cost(6.6, "tariff"));
+    assert_eq!(d.kept(&tm), None, "hidden behind the logged one");
+    assert_eq!(everywhere(&e, d.car), vec![13.2; 4]);
+    // the imported one shown instead: it has its cost, and still one of the two counts
+    let o = query::system::overlaps(&e, d.car, &Paging::default()).unwrap();
+    let o = serde_json::to_value(&o).unwrap();
+    let id = o["items"][0]["id"].as_str().unwrap_or_else(|| panic!("{o}")).to_string();
+    query::system::set_overlap(&e, d.car, &id, "import:teslamate", None).unwrap();
+    e.idle().await;
+    assert_eq!(d.kept(&tm), cost(6.6, "tariff"));
+    assert_eq!(everywhere(&e, d.car), vec![13.2; 4]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn time_of_use_tiers_and_fees_are_the_same_on_every_page() {
+    let d = data();
+    // from 23:00 to 01:00, its curve flat at whole kW: half at each rate, whatever the kW add up to
+    let night = d.charge(TM, 1, T0 + DAY + 23 * H);
+    d.put(std::slice::from_ref(&night));
+    let pts: Vec<ChargePoint> = (night.start_ms..=night.end_ms)
+        .step_by(MIN as usize)
+        .map(|t_ms| ChargePoint { t_ms, power_kw: Some(9.0), ..ChargePoint::default() })
+        .collect();
+    d.db.write_points(d.car, TM, night.start_ms, night.end_ms + 1, &pts).unwrap();
+    let e = d.start().await;
+    let rate = Rate {
+        name: "Night".into(),
+        per_kwh: Some(0.10),
+        per_minute: None,
+        days: "all".into(),
+        from: "00:00".into(),
+        to: "06:00".into(),
+    };
+    let pid = home(&e, d.car, Some(Price { rates: vec![rate], session_fee: Some(1.0), ..flat(0.50) }));
+    e.idle().await;
+    // 11 kWh at 0.50, 11 at 0.10, the fee
+    assert_eq!(shown(&e, &night), cost(7.6, "tariff"));
+    assert_eq!(everywhere(&e, d.car), vec![7.6; 4]);
+    let page = query::charges::charge(&e, d.car, night.id).unwrap().cost_breakdown;
+    let parts: Vec<f64> = page.parts.iter().map(|p| p.cost).collect();
+    assert_eq!((parts, page.session_fee), (vec![1.1, 5.5], Some(1.0)));
+
+    // tiers: each charge follows on from the month's kWh before it, the imported ones too
+    let (a, b) = (d.charge(TM, 2, T0 + 33 * DAY), d.charge(Source::Live, 0, T0 + 34 * DAY));
+    let step = |from_kwh, per_kwh| places::Tier { from_kwh, per_kwh };
+    let tiers = places::Tiers { steps: vec![step(0.0, 1.0), step(30.0, 2.0)], cycle_day: 1, base_kwh: 0.0 };
+    save(&e, d.car, pid, price(Price { per_kwh: None, tiers: Some(tiers), ..flat(0.0) }));
+    d.put(&[a.clone(), b.clone()]);
+    e.place_costs_soon();
+    e.idle().await;
+    assert_eq!(shown(&e, &a), cost(22.0, "tariff"));
+    assert_eq!(shown(&e, &b), cost(8.0 + 14.0 * 2.0, "tariff"), "8 kWh left of the first step");
+    assert_eq!(shown(&e, &night), cost(7.6, "tariff"));
+    assert_eq!(everywhere(&e, d.car), vec![65.6; 4]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn free_supercharging_stays_free_and_comes_off_to_the_places_price() {
+    let d = data();
+    let mut dc = d.charge(TM, 1, T0 + DAY);
+    (dc.kind, dc.energy_used_kwh) = (Some(ChargeKind::Dc), None);
+    d.put(std::slice::from_ref(&dc));
+    let e = d.start().await;
+    let set = |free: serde_json::Value| {
+        let version = query::fleet::car_settings(&e, d.car).unwrap().body.version;
+        let body = serde_json::json!({ "version": version, "free_supercharging": free });
+        query::fleet::patch_settings(&e, d.car, body.as_object().unwrap()).unwrap();
+    };
+    set(serde_json::json!([{ "from_date": "2026-01-01", "to_date": null }]));
+    let pid = home(&e, d.car, Some(flat(0.30)));
+    save(&e, d.car, pid, Patch { name: Some("Made-up Supercharger".into()), ..Patch::default() });
+    // (priced while it was called Home, or not: free either way)
+    e.idle().await;
+    assert_eq!(shown(&e, &dc), cost(0.0, "free_supercharging"));
+    set(serde_json::json!([]));
+    e.idle().await;
+    assert_eq!(shown(&e, &dc), cost(6.0, "tariff"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_in_the_middle_goes_on_and_is_told_once() {
+    let d = data();
+    let older = d.start().await;
+    home(&older, d.car, Some(flat(0.30)));
+    older.idle().await;
+    assert!(older.stop_writers(Duration::from_secs(30)));
+    // three years of two charges a day, up to the new year
+    const N: u64 = 2000;
+    let all: Vec<Charge> = (0..N).map(|i| d.charge(TM, 1 + i as i64, T0 - (i + 1) * 12 * H)).collect();
+    d.put(&all);
+    let priced = || all.iter().filter(|c| d.kept(c).is_some()).count() as u64;
+
+    let cut = d.open();
+    cut.start().unwrap();
+    let began = Instant::now();
+    while d.kept(&all[all.len() - 1]).is_none() && began.elapsed() < Duration::from_secs(60) {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(cut.stop_writers(Duration::from_secs(30)));
+    let before = priced();
+    println!("{before} of {N} priced when it stopped");
+    assert!(before > 0);
+    // (what it had told of already, were it done before the stop)
+    let told = cut.place_cost_audits().unwrap();
+
+    let e = d.start().await;
+    assert_eq!(priced(), N);
+    let told: Vec<u64> = told.into_iter().chain(e.place_cost_audits().unwrap()).map(|a| a.charges).collect();
+    assert_eq!(told, [N], "one entry, with the charges of before the restart");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_with_nothing_to_price_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    std::fs::create_dir_all(&path).unwrap();
+    let (v, _) = vault::Vault::create(&path, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+    let v = Arc::new(v);
+    let db = db::Db::open(&path, v.clone(), db::Options::default()).unwrap();
+    let e = Engine::new(db.clone(), ingest::Store::new(path.join("can"), v), Options::default());
+    e.start().unwrap();
+    e.idle().await;
+    assert!(db.kv().keys("place-costs").unwrap().is_empty());
+    assert!(db.kv().keys("engine").unwrap().iter().all(|k| !k.contains("cost")));
+
+    // a car with charges and no place, nor one with a price
+    let d = data();
+    let ch = d.charge(TM, 1, T0 + DAY);
+    d.put(std::slice::from_ref(&ch));
+    let e = d.start().await;
+    home(&e, d.car, None);
+    e.idle().await;
+    assert!(d.db.kv().keys("place-costs").unwrap().is_empty());
+    assert!(d.db.kv().keys("engine").unwrap().iter().all(|k| !k.contains("cost")));
+}
+
+/// Ten thousand charges over ten years at a place with tiers and time-of-use rates: priced within seconds, and the
+/// preview of another price as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ten_thousand_charges_with_tiers_are_priced_soon() {
+    let d = data();
+    let all: Vec<Charge> = (0..10_000u64).map(|i| d.charge(TM, 1 + i as i64, T0 - (i + 1) * 8 * H)).collect();
+    d.put(&all);
+    let e = d.start().await;
+    let step = |from_kwh, per_kwh| places::Tier { from_kwh, per_kwh };
+    let tiers = places::Tiers { steps: vec![step(0.0, 0.2), step(500.0, 0.1)], cycle_day: 1, base_kwh: 0.0 };
+    let tiered = |fee| Price { per_kwh: None, tiers: Some(tiers.clone()), session_fee: Some(fee), ..flat(0.0) };
+    let t = Instant::now();
+    let pid = home(&e, d.car, Some(tiered(1.0)));
+    let saved = t.elapsed();
+    e.idle().await;
+    let done = t.elapsed();
+    assert!(all.iter().step_by(997).all(|c| d.kept(c).is_some()));
+    let t = Instant::now();
+    let r = query::places::reprice(&e, &[d.car], pid, None, None, false, true).unwrap();
+    println!("saved in {saved:?}, all priced after {done:?}, a dry reprice in {:?}", t.elapsed());
+    assert_eq!((r.charges, r.repriced), (10_000, 0));
+    assert!(done < Duration::from_secs(60), "{done:?}");
+}

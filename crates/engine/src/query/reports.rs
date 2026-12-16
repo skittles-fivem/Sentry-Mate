@@ -253,7 +253,7 @@ pub struct StatRow {
     pub cost_per_100km: Vec<Money>,
     /// The charges with a cost (typed, a place's price, free Supercharging, an invoice, an import's).
     pub charges_priced: u64,
-    /// The charges without one given an estimate: their place's price as it is now, else the car's
+    /// The charges without one given an estimate: their place's price of their day, else the car's
     /// `default_price_per_kwh`. Estimates are never added into `cost_by_currency`.
     pub charges_estimated: u64,
     pub cost_estimated_by_currency: Vec<Money>,
@@ -526,8 +526,8 @@ fn cents(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-/// What a charge without a cost is estimated at: its place's price as it is now (a price set after the charge
-/// ended), else the car's default price per kWh on the energy from the grid, else the energy added.
+/// What a charge without a cost is estimated at: its place's price of its day (it gets that for good within moments,
+/// [`crate::place_costs`]), else the car's default price per kWh on the energy from the grid, else the energy added.
 fn estimate(
     e: &Engine,
     places: &crate::placing::Places,

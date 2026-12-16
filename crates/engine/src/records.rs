@@ -1396,17 +1396,32 @@ pub(crate) fn cost(db: &Db, car: CarId, charge: u64, start_ms: u64) -> Result<Op
 }
 
 pub(crate) fn put_cost(db: &Db, car: CarId, charge: u64, start_ms: u64, c: Option<CostEntry>) -> Result<()> {
-    let key = format!("car/{car}/costs/{}", month_of(start_ms));
-    let mut all: BTreeMap<u64, CostEntry> = get(db, NS, &key)?.unwrap_or_default();
-    match c {
+    change_costs(db, car, start_ms, |all| match c {
         Some(c) => {
             all.insert(charge, c);
+            true
         }
-        None => {
-            all.remove(&charge);
-        }
+        None => all.remove(&charge).is_some(),
+    })
+}
+
+/// Changes of the costs kept for a month are made one at a time: a record is read, changed and written whole.
+static COSTS_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Changes the costs kept of the charges that start in the month of `start_ms` in one write; `f` answers whether it
+/// changed any (nothing is written else).
+pub(crate) fn change_costs(
+    db: &Db,
+    car: CarId,
+    start_ms: u64,
+    f: impl FnOnce(&mut BTreeMap<u64, CostEntry>) -> bool,
+) -> Result<()> {
+    let _one = crate::lock(&COSTS_WRITE);
+    let mut all = costs(db, car, start_ms)?;
+    if !f(&mut all) {
+        return Ok(());
     }
-    put(db, NS, &key, &all)
+    put(db, NS, &format!("car/{car}/costs/{}", month_of(start_ms)), &all)
 }
 
 /// Every entry of a car whose span meets `[from_ms, to_ms)` (and, with `around`, the nearest decoded log before and

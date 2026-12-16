@@ -310,6 +310,8 @@ fn dated(car: CarId, b: &Bundle, f: &dyn Fn(u64) -> u64) -> Bundle {
     for p in &mut n.points {
         p.t_ms = f(p.t_ms);
     }
+    // a place's price was the one at the old time: the charge gets that of its new time once it is moved
+    n.costs.retain(|(_, start, cost)| cost.source != "tariff" || f(*start) == *start);
     for (id, start, cost) in &mut n.costs {
         *id = new_id(car, *id, f);
         *start = f(*start);
@@ -965,6 +967,7 @@ impl Engine {
             from_ms: a,
             to_ms: z,
         });
+        self.place_costs_in(car, a, z);
         self.teslafi_utc_rebuild(&done);
         if !self.is_stopping() {
             self.warm(Some(car));
@@ -997,6 +1000,30 @@ mod tests {
             state: None,
             done: UtcRepaired::default(),
         }
+    }
+
+    /// A place's price belongs to the time a charge had: it goes with a move in time; a typed cost and the import's
+    /// own go with the charge, as does the place's of a charge that stays where it was.
+    #[test]
+    fn a_moved_charge_leaves_its_places_price_behind() {
+        let cost = |source: &str| -> crate::records::CostEntry {
+            serde_json::from_value(serde_json::json!({
+                "amount": 3.0, "currency": "USD", "source": source, "mode": null, "entered": null,
+                "energy_basis": null, "place": null, "session_fee": null, "gap_ms": 0, "at_ms": 1,
+            }))
+            .unwrap()
+        };
+        let mut b = Bundle::new(SRC);
+        let id = |n: i64| crate::importer::imported_id_of(SRC, 7, n);
+        b.costs = vec![
+            (id(1), 1_000, cost("tariff")),
+            (id(2), 1_000, cost("manual")),
+            (id(3), 1_000, cost("teslafi")),
+            (id(4), 9_000, cost("tariff")),
+        ];
+        let n = dated(7, &b, &|t| if t < 5_000 { t + 60_000 } else { t });
+        let left: Vec<(&str, u64)> = n.costs.iter().map(|c| (c.2.source.as_str(), c.1)).collect();
+        assert_eq!(left, [("manual", 61_000), ("teslafi", 61_000), ("tariff", 9_000)]);
     }
 
     #[test]

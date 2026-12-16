@@ -807,6 +807,8 @@ pub fn set_overlap(
         from_ms: o.start_ms,
         to_ms: o.end_ms,
     });
+    // (the charges now shown that had none because they were hidden)
+    e.place_costs_in(car, o.start_ms, o.end_ms.saturating_add(1));
     Ok(Patched::Done(o))
 }
 

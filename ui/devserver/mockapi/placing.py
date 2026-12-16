@@ -175,6 +175,11 @@ def price_on(p, ms, tz=None):
     return copy.deepcopy(hit["price"]) if hit else None
 
 
+def own_cost(c):
+    """Whether an imported charge came with a cost of its own."""
+    return c.source == "teslamate" and c.tm_cost is not None
+
+
 def pricing(app, c):
     """(place used for pricing or None, price or None) for a charge: its frozen price if it has one,
     else the place it is at now with that place's price of the charge's day."""
@@ -188,13 +193,16 @@ def pricing(app, c):
 
 
 def freeze_costs(app, affected):
-    """Before a place change: charges that ended keep the price they were costed with."""
+    """Before a place change: charges that ended keep the price they were costed with. One without a cost is left
+    to the prices as they are after it (the server prices it in the background)."""
     st = app.store
     now = app.clock.now()
     for c in affected:
-        if c.id in st.charge_price or c.source != "can" or c.data_end > now:
+        if c.id in st.charge_price or own_cost(c) or c.data_end > now:
             continue
         place, price = pricing(app, c)
+        if price is None:
+            continue
         st.charge_price[c.id] = {"place": place, "price": copy.deepcopy(price), "at_ms": now}
 
 

@@ -207,7 +207,7 @@ export function openPriceEditor({ client, place, admin = true, cls = {}, currenc
         h('p', { class: 'pp-hint' }, 'Each price holds from its first day until the next one starts, so a charge is costed at the price of its own day. A price you type always wins over one worked out from Supercharger invoices.'),
         list.length ? h('ul', { class: 'pp-list' }, rows) : h('p', { class: 'pp-none' }, 'No price: charges here get no cost.'),
         admin ? h('div', { class: 'pp-add' }, btn(list.length ? 'Add a price from a date' : 'Add a price', null, () => paintEntry(null))) : null,
-        dirty ? h('p', { class: 'pp-hint' }, 'Charges that already ended keep their cost; reprice them on the place’s page to use these prices.') : null);
+        dirty ? h('p', { class: 'pp-hint' }, 'Past charges without a cost get these prices by themselves. Those with a cost keep it; reprice them on the place’s page.') : null);
     }
 
     function paintEntry(i) {

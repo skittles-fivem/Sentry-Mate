@@ -196,6 +196,11 @@ impl<'a> DbSink<'a> {
                 from_ms: a,
                 to_ms: b.saturating_add(1),
             });
+            // the charges it brought without a cost
+            self.engine.place_costs_in(car, a, b.saturating_add(1));
+        }
+        if self.places_added > 0 {
+            self.engine.place_costs_soon();
         }
     }
 }
@@ -491,7 +496,7 @@ impl import::Sink for DbSink<'_> {
                             of: None,
                             billed: None,
                         };
-                        records::put_cost(db, car, c.id, c.start_ms, Some(entry)).map_err(err)?;
+                        crate::costs::put_imported(self.engine, car, &c, entry).map_err(err)?;
                     }
                     self.widen(car, c.start_ms, c.end_ms);
                     v.push(c);
@@ -538,12 +543,21 @@ impl import::Sink for DbSink<'_> {
                     rows.iter().filter(|(x, _)| *x == t).map(|(_, id)| self.id(car, *id)).collect()
                 };
                 let mut n = 0;
+                let charges = ids(import::Table::ChargingProcesses);
+                let mut gone = Vec::new();
+                for &id in &charges {
+                    gone.extend(db.get::<model::Charge>(car, id).map_err(err)?);
+                }
                 n += db.delete::<model::Drive>(car, &ids(import::Table::Drives)).map_err(err)?;
-                n += db.delete::<model::Charge>(car, &ids(import::Table::ChargingProcesses)).map_err(err)?;
+                n += db.delete::<model::Charge>(car, &charges).map_err(err)?;
                 n += db.delete::<StateRow>(car, &ids(import::Table::States)).map_err(err)?;
                 n += db.delete::<UpdateRow>(car, &ids(import::Table::Updates)).map_err(err)?;
                 self.removed += n;
                 self.touched.insert(car);
+                for c in gone {
+                    // (told of with the rest: the cost its place gave it goes)
+                    self.widen(car, c.start_ms, c.end_ms);
+                }
             }
             Batch::Cleared(spans) => {
                 for (a, b) in spans {

@@ -549,7 +549,30 @@ pub fn audit_invoice_prices(app: &AppState) -> usize {
     n
 }
 
-/// Takes the engine's invoice price changes into the audit log every [`INVOICE_AUDIT_EVERY`], off the async threads.
+/// Writes the engine's runs that gave past charges without a cost their place's price ([`engine::place_costs`]) not in
+/// the audit log yet: `past-charges-priced`, one per run, by the server itself. Blocking. Answers how many were written.
+pub fn audit_place_costs(app: &AppState) -> usize {
+    if crate::moving::data_moved(app) {
+        return 0;
+    }
+    let Ok(e) = app.service::<Engine>() else { return 0 };
+    let taken = e.place_cost_audits().unwrap_or_else(|err| {
+        tracing::warn!("past charges priced: their audit entries could not be read: {err}");
+        Vec::new()
+    });
+    let mut n = 0;
+    for a in taken {
+        let details = crate::ctx::audit_details(None, &a.summary());
+        match app.accounts.audit().record(None, None, "past-charges-priced", &details) {
+            Ok(()) => n += 1,
+            Err(err) => tracing::warn!("audit: {err}"),
+        }
+    }
+    n
+}
+
+/// Takes the engine's invoice price changes and the past charges it priced into the audit log every
+/// [`INVOICE_AUDIT_EVERY`], off the async threads.
 pub fn spawn_invoice_audit(app: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -559,7 +582,7 @@ pub fn spawn_invoice_audit(app: AppState) -> tokio::task::JoinHandle<()> {
                 let a = app.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     let _writer = writer;
-                    audit_invoice_prices(&a)
+                    audit_invoice_prices(&a) + audit_place_costs(&a)
                 })
                 .await;
             }

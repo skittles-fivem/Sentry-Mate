@@ -117,6 +117,7 @@ const EFFECT_KEYS: &[&str] = &[
     "charges_taken",
     "taken_from",
     "charges_repriced",
+    "charges_priced",
     "examples",
     "example_rows",
 ];
@@ -277,13 +278,15 @@ async fn places_crud_preview_reprice_suggestions_and_at_over_decoded_days() {
     let at_home: Vec<&Value> = after.iter().filter(|c| c["place"]["id"] == json!(hid)).collect();
     assert!(!at_home.is_empty(), "{after:?}");
     assert!(at_home.iter().all(|c| c["place"]["name"] == "Made-up home"));
-    // ...but costs stay put: the ended charges had no cost (no place) and keep none until a reprice
+    // the ended charges had no cost (no place): they get the place's price by themselves
+    k._engine.idle().await;
+    let after: Vec<Value> = charges(&mut admin, &a).await;
+    let at_home: Vec<&Value> = after.iter().filter(|c| c["place"]["id"] == json!(hid)).collect();
     let ended_home: Vec<&&Value> = at_home.iter().filter(|c| !c["end_ms"].is_null()).collect();
     assert!(!ended_home.is_empty());
-    assert!(ended_home.iter().all(|c| c["cost"].is_null()), "{ended_home:?}");
+    assert!(ended_home.iter().all(|c| c["cost"]["currency"] == "EUR"), "{ended_home:?}");
     let r = admin.post(&format!("/api/v1/places/{hid}/reprice"), json!({ "only_without_cost": true })).await;
-    assert_eq!(r.status, 200, "{}", r.text());
-    assert!(r.json()["repriced"].as_u64().unwrap() >= ended_home.len() as u64, "{}", r.text());
+    assert_eq!((r.status, r.json()["charges"].as_u64()), (200, Some(0)), "{}", r.text());
     assert!(
         charges(&mut admin, &a)
             .await
@@ -721,28 +724,36 @@ async fn ended_at(c: &mut Client, car: &str, place: &str) -> Vec<(String, Value)
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "slow: full tests (cargo test -- --include-ignored)"]
-async fn a_past_charge_without_a_cost_keeps_none_until_a_reprice() {
+async fn a_past_charge_without_a_cost_gets_its_places_price_and_keeps_it() {
     let k = seeded().await;
     let a = k.cars[0].clone();
     let mut admin = k.s.admin().await;
 
-    // the preview counts the past charges a reprice after saving would price
+    // the preview counts the past charges that get a cost once it is saved, apart from those a reprice would change
     let price = json!({ "currency": "USD", "per_kwh": 0.5 });
     let pv = admin.post("/api/v1/places/preview", home_draft(price.clone())).await.json();
-    assert!(pv["charges_repriced"].as_u64().unwrap() > 0, "{pv}");
+    let priced = pv["charges_priced"].as_u64().unwrap();
+    assert!(priced > 0 && pv["charges_repriced"] == 0, "{pv}");
 
-    // a new priced place over charges that ended without a cost: they keep none, in the list and the detail
+    // a new priced place over charges that ended without a cost: they get its price, in the list and the detail
     let r = admin.post("/api/v1/places", home_draft(price)).await;
     assert_eq!(r.status, 201, "{}", r.text());
+    assert_eq!(r.json()["effect"]["charges_priced"], priced, "{}", r.text());
     let hid = r.json()["id"].as_str().unwrap().to_string();
+    k._engine.idle().await;
     let ended = ended_at(&mut admin, &a, &hid).await;
     assert!(!ended.is_empty());
-    assert!(ended.iter().all(|(_, c)| c.is_null()), "{ended:?}");
+    assert!(ended.iter().all(|(_, c)| c["currency"] == "USD" && c["source"] == "tariff"), "{ended:?}");
     let (one, _) = &ended[0];
     let d = ok(&mut admin, &format!("/api/v1/cars/{a}/charges/{one}")).await;
-    assert!(d["cost"].is_null(), "{d}");
+    assert_eq!(d["cost"], ended[0].1, "{d}");
+    // one line of the audit log for all of them, by the server
+    assert_eq!(web::resources::places::audit_place_costs(&k.s.app), 1);
+    assert_eq!(web::resources::places::audit_place_costs(&k.s.app), 0, "taken once");
+    let log = ok(&mut admin, "/api/v1/audit?limit=50").await.to_string();
+    assert!(log.contains(&format!("Gave {priced} past charge")), "{log}");
 
-    // a price change on the place does not price them either
+    // a price change on the place changes none of them
     let r = admin
         .patch(
             &format!("/api/v1/places/{hid}"),
@@ -750,13 +761,16 @@ async fn a_past_charge_without_a_cost_keeps_none_until_a_reprice() {
         )
         .await;
     assert_eq!(r.status, 200, "{}", r.text());
-    assert!(ended_at(&mut admin, &a, &hid).await.iter().all(|(_, c)| c.is_null()));
+    k._engine.idle().await;
+    assert_eq!(ended_at(&mut admin, &a, &hid).await, ended);
 
-    // only a reprice gives them a cost, at the price of today; a dry run first changes nothing
+    // only a reprice does, at the price of today; a dry run first changes nothing
     let dry = admin.post(&format!("/api/v1/places/{hid}/reprice"), json!({ "dry_run": true })).await.json();
     assert!(dry["repriced"].as_u64().unwrap() >= ended.len() as u64, "{dry}");
-    assert!(ended_at(&mut admin, &a, &hid).await.iter().all(|(_, c)| c.is_null()));
+    assert_eq!(ended_at(&mut admin, &a, &hid).await, ended);
     let r = admin.post(&format!("/api/v1/places/{hid}/reprice"), json!({ "only_without_cost": true })).await;
+    assert_eq!((r.status, r.json()["charges"].as_u64()), (200, Some(0)), "{}", r.text());
+    let r = admin.post(&format!("/api/v1/places/{hid}/reprice"), json!({})).await;
     assert_eq!(r.status, 200, "{}", r.text());
     let priced = ended_at(&mut admin, &a, &hid).await;
     assert!(priced.iter().all(|(_, c)| c["currency"] == "USD" && c["source"] == "tariff"), "{priced:?}");

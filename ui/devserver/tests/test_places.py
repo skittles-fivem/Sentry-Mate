@@ -159,6 +159,30 @@ class PlacesWrite(ServerCase):
         only = self.c.json("POST", "/api/v1/places/p30/reprice", {"only_without_cost": True, "dry_run": True})
         self.assertEqual(only["charges"], 0)
 
+    def test_3b_past_charges_without_a_cost_get_their_places_price(self):
+        a, b = NOW - 300 * DAY, NOW - 2 * DAY
+        q = f"/api/v1/charges?from_ms={a}&to_ms={b}"
+        rows = self.walk(q, limit=500)
+        # an imported charge without a cost of its own has its place's price; with one it keeps that
+        tm = [x for x in rows if x["source"] == "teslamate" and x["place"]]
+        self.assertTrue({"tariff", "teslamate"} <= {x["cost"]["source"] for x in tm if x["cost"]}, "both kinds are in the data")
+        # a charge at a place without a price has none; a price saved there gives it one, and says so before
+        bare = next(x for x in rows if x["cost"] is None and x["place"])
+        pid = bare["place"]["id"]
+        price = {"currency": "USD", "per_kwh": 0.2}
+        prev = self.c.json("POST", "/api/v1/places/preview", {"id": pid, "price": price})
+        self.assertGreater(prev["charges_priced"], 0)
+        made = self.c.json("PATCH", f"/api/v1/places/{pid}",
+                           {"version": self.c.get(f"/api/v1/places/{pid}")["version"], "price": price})
+        self.assertEqual(made["effect"]["charges_priced"], prev["charges_priced"])
+        one = f"/api/v1/cars/{bare['car']}/charges/{bare['id']}"
+        cost = self.c.get(one)["cost"]
+        self.assertEqual(cost["source"], "tariff")
+        # a dearer price later leaves it as it is
+        self.c.json("PATCH", f"/api/v1/places/{pid}", {"version": made["version"],
+                                                       "price": {"currency": "USD", "per_kwh": 0.9}})
+        self.assertEqual(self.c.get(one)["cost"], cost)
+
     def test_4_delete_unnames_history(self):
         prev = self.c.json("POST", "/api/v1/places/preview", {"place": "p4", "delete": True})
         self.assertGreater(prev["drives_unnamed"], 0)

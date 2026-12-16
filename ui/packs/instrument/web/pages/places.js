@@ -6,8 +6,9 @@
 //   /places?new=1[&lat=&lon=&radius=]   the editor for a new place (from a recorded position, a suggestion,
 //                                   or a drive, charge or stop that has no place yet).
 // Matching is live on the server: a saved change renames every drive, charge and stop inside the circle at
-// once; of overlapping circles the nearest centre wins. Costs stay put: charges that ended keep the cost
-// they had until someone reprices them (POST /places/{place}/reprice) for a chosen span.
+// once; of overlapping circles the nearest centre wins. Costs stay put: charges that have a cost keep it
+// until someone reprices them (POST /places/{place}/reprice) for a chosen span; past charges without one,
+// imported ones too, get the place's price by themselves once it is saved.
 // The editor asks POST /places/preview after each change, so the effect on history is known before saving.
 
 import * as state from '../shared/state.js';
@@ -178,9 +179,10 @@ function effectFigures(e, { deleting = false } = {}) {
     metric(deleting ? 'Drives lose the name' : 'Drives lose a name', e.drives_unnamed, 'count', { size: 'sm', explain: deleting ? 'they show their street address again' : 'now outside, or a nearer centre wins' }),
     deleting ? null : metric('Charges gain the name', e.charges_named, 'count', { size: 'sm', explain: 'and this place’s price for new costs' }),
     metric(deleting ? 'Charges lose the name' : 'Charges lose a name', e.charges_unnamed ?? 0, 'count', { size: 'sm', explain: 'their cost stays as it is' }),
-    deleting ? null : metric('Past charges a reprice would change', e.charges_repriced, 'count', { size: 'sm', explain: 'only if you reprice them; nothing changes by itself' }));
+    deleting || e.charges_priced == null ? null : metric('Past charges that get a cost', e.charges_priced, 'count', { size: 'sm', explain: 'they have none now; done by itself after saving' }),
+    deleting ? null : metric('Past charges a reprice would change', e.charges_repriced, 'count', { size: 'sm', explain: 'they have a cost and keep it unless you reprice them' }));
 }
-const CHANGE_WORD = { named: 'gains the name', unnamed: 'loses the name', repriced: 'would cost differently' };
+const CHANGE_WORD = { named: 'gains the name', unnamed: 'loses the name', priced: 'gets a cost', repriced: 'would cost differently' };
 /** A few of the drives and charges a change touches, each a link with its date, car and change (example_rows);
  *  bare ids only when the server sent no example_rows. done: the change was made (a reprice that ran). */
 function examplesLine(ctx, e, cars = [], { done = false } = {}) {
@@ -763,7 +765,7 @@ async function mountEditor(ctx, q) {
       h('p', { class: 'pl-formula' }, part.join('  +  ')),
       d.mode === 'tiers' ? tierExample(c) : null,
       h('p', null, 'When a charge ends inside this circle it gets this cost by itself, worked out in 15-minute steps so each step uses the rate of its time. A cost typed on a charge by hand always wins, and free Supercharging stays free.'),
-      h('p', { class: 'faint' }, 'Charges that already ended keep the cost they have. To price them with this place’s price, save first, then use Reprice past charges.'));
+      h('p', { class: 'faint' }, 'Past charges here without a cost, imported ones too, get this price by themselves after you save. Those that have a cost keep it, unless you use Reprice past charges.'));
   }
   function tierExample(c) {
     const ex = TI.workedExample(d.tiers, d.session_fee);
@@ -831,7 +833,7 @@ async function mountEditor(ctx, q) {
       return;
     }
     if (my !== effGen || !ctx.alive()) return;
-    const none = !e.drives_named && !e.drives_unnamed && !e.charges_named && !(e.charges_unnamed) && !e.charges_repriced;
+    const none = !e.drives_named && !e.drives_unnamed && !e.charges_named && !(e.charges_unnamed) && !e.charges_priced && !e.charges_repriced;
     replace(effBody, none
       ? h('p', { class: 'pl-ok' }, icon('check', 'ico--sm'), cur && !dirty ? 'Nothing to save: this is the place as it is now.' : 'Saving changes no name on any drive or charge, and no past charge would cost differently.')
       : [effectFigures(e), examplesLine(ctx, e, cars)]);
@@ -1073,7 +1075,7 @@ async function mountEditor(ctx, q) {
     if (touched && eff.charges_repriced > 0 && res.price) {
       const choice = await openDialog({
         title: 'Reprice past charges too?',
-        body: [h('p', null, `${plural(eff.charges_repriced, 'past charge', 'past charges')} here would cost differently with this price. They keep their cost unless you reprice them. A cost typed by hand is never changed.`)],
+        body: [h('p', null, `${plural(eff.charges_repriced, 'past charge', 'past charges')} here would cost differently with this price. They keep their cost unless you reprice them. A cost typed by hand, an invoice’s or an import’s own is never changed.`)],
         actions: [{ label: 'Keep their costs', value: 'keep' }, { label: 'Choose a span first', value: 'span' }, { label: `Reprice all ${formatNumber(eff.charges_repriced)}`, value: 'all', kind: 'primary' }],
       });
       if (choice === 'all') {
@@ -1083,7 +1085,8 @@ async function mountEditor(ctx, q) {
     }
     const words = isNew ? `Added ${res.name}.` : `Saved ${res.name}.`;
     const named = (eff.drives_named || 0) + (eff.charges_named || 0);
-    flash(`${words} ${named ? `${plural(eff.drives_named || 0, 'drive', 'drives')} and ${plural(eff.charges_named || 0, 'charge', 'charges')} now show its name.` : ''}`.trim(), { next: true });
+    const priced = eff.charges_priced ? ` ${plural(eff.charges_priced, 'past charge', 'past charges')} without a cost ${eff.charges_priced === 1 ? 'gets' : 'get'} its price.` : '';
+    flash(`${words} ${named ? `${plural(eff.drives_named || 0, 'drive', 'drives')} and ${plural(eff.charges_named || 0, 'charge', 'charges')} now show its name.` : ''}${priced}`.trim().replace(/  +/g, ' '), { next: true });
     ctx.navigate(listUrl());
   }
 
@@ -1112,14 +1115,14 @@ async function mountEditor(ctx, q) {
       const money = (list) => (list?.length ? formatMoneyList(list) : DASH);
       const show = (res, done) => replace(out,
         h('div', { class: 'pl-effect-figs' },
-          metric('Charges in the span', res.charges, 'count', { size: 'sm', explain: 'recorded here, ended, no cost typed by hand' }),
+          metric('Charges in the span', res.charges, 'count', { size: 'sm', explain: 'ended, no typed, invoice or import cost' }),
           metric(done ? 'Repriced' : 'Would change', res.repriced, 'count', { size: 'sm', explain: `${formatNumber(res.unchanged)} keep the same cost` }),
           metric('Cost before', money(res.cost_before), null, { size: 'sm', explain: 'of these charges, per currency' }),
           metric(done ? 'Cost now' : 'Cost after', money(res.cost_after), null, { size: 'sm', explain: 'with the saved price, per currency' })),
         examplesLine(ctx, res, cars, { done }));
       show(r, false);
       if (dry || !r.repriced) { if (!dry && !r.repriced) flash('No charge in that span would change.', { kind: 'info' }); return; }
-      const ok = await confirmDialog(`Reprice ${plural(r.repriced, 'past charge', 'past charges')} at ${cur.name} with today’s price? Their old costs are replaced. A cost typed by hand is never touched.`, { title: 'Reprice past charges?', ok: `Reprice ${formatNumber(r.repriced)}` });
+      const ok = await confirmDialog(`Reprice ${plural(r.repriced, 'past charge', 'past charges')} at ${cur.name} with its saved prices? Their old costs are replaced. A cost typed by hand, an invoice’s or an import’s own is never touched.`, { title: 'Reprice past charges?', ok: `Reprice ${formatNumber(r.repriced)}` });
       if (!ok) return;
       try {
         const done = await ctx.api.post(`places/${enc(cur.id)}/reprice`, { ...sp, dry_run: false });
@@ -1130,9 +1133,9 @@ async function mountEditor(ctx, q) {
       } catch (e) { flash(e.message || 'The reprice failed.', { kind: 'error' }); }
     };
     repricePanel = !cur.price ? panel({ title: 'Reprice past charges', icon: 'reset', cls: 'pl-reprice', id: 'reprice', cover: 'web.geofences.form.retro-costs' },
-      note(`${cur.name} has no saved price, so there is nothing to reprice past charges with. Give it a price and save; then past charges here can be priced for a span you choose.`))
+      note(`${cur.name} has no saved price, so there is nothing to reprice past charges with. Give it a price and save: past charges here without a cost then get it by themselves.`))
       : panel({ title: 'Reprice past charges', icon: 'reset', cls: 'pl-reprice', id: 'reprice', cover: 'web.geofences.form.retro-costs' },
-      note(`Applies the saved price of ${cur.name} to charges here that already ended, for the days you pick (in ${tz.replace(/_/g, ' ')}). Leave a day blank for no limit. Check shows the change first; nothing is changed until you confirm.`),
+      note(`Past charges without a cost already get this price by themselves. This also replaces the costs of those that have one, for the days you pick (in ${tz.replace(/_/g, ' ')}; blank for no limit). Costs typed by hand, from an invoice or of an import stay. Check shows the change first; nothing changes until you confirm.`),
       h('div', { class: 'pl-row pl-reprice-row' },
         h('label', { class: 'form-row' }, h('span', { class: 'form-label' }, 'First day'), fromIn),
         h('label', { class: 'form-row' }, h('span', { class: 'form-label' }, 'Last day'), toIn),

@@ -5,7 +5,7 @@
 //! Matching is live ([`crate::placing`]): every read matches drives, charges and stops against the places as they are
 //! now, so a saved change renames every row at once. Costs stay put: before a change is saved, every ended charge it
 //! moves (or whose place's price it changes) keeps the cost it shows now ([`costs::settle`]); a price reaches past
-//! charges only through [`reprice`].
+//! charges that have a cost only through [`reprice`], those without one by itself ([`crate::place_costs`]).
 //!
 //! Everything here streams the history a page of rows at a time ([`each`]): counts, the preview and repricing keep
 //! only running totals and at most 8 examples, suggestions keep one group per spot.
@@ -661,6 +661,9 @@ pub struct Effect {
     pub drives_taken: u64,
     pub charges_taken: u64,
     pub taken_from: Vec<Taken>,
+    /// Past charges without a cost that get one by themselves once it is saved ([`crate::place_costs`]).
+    pub charges_priced: u64,
+    /// Past charges with a cost that a reprice after saving would change.
     pub charges_repriced: u64,
     pub examples: Vec<String>,
     pub example_rows: Vec<Example>,
@@ -686,7 +689,7 @@ pub struct Preview {
 }
 
 /// Whether a charge has ended long enough ago that its cost is kept.
-fn ended(e: &Engine, ch: &Charge, now: u64) -> bool {
+pub(crate) fn ended(e: &Engine, ch: &Charge, now: u64) -> bool {
     ch.end_ms.saturating_add(e.options().params.charge_gap_ms) < now
 }
 
@@ -697,9 +700,10 @@ fn cost_pair(
     car: CarId,
     tz: &str,
     ch: &Charge,
-    before: &Places,
-    after: &Places,
+    before: (&Places, &mut costs::Cycles),
+    after: (&Places, &mut costs::Cycles),
 ) -> QResult<(Option<records::CostEntry>, Option<records::CostEntry>)> {
+    let (before, after, cycles, cycles_after) = (before.0, after.0, before.1, after.1);
     let kept = records::cost(e.db(), car, ch.id, ch.start_ms)?;
     let tou = |p: &Places| {
         ch.position
@@ -710,11 +714,11 @@ fn cost_pair(
     let curve = if tou(before) || tou(after) { costs::curve_of(e, car, ch)? } else { Vec::new() };
     let now = match kept {
         Some(k) => Some(k),
-        // it keeps having no cost
-        None if costs::kept_none(e, car, ch.id)? => None,
-        None => costs::price_in(e, before, ch, &curve, tz),
+        // it has none until it is saved
+        None if ch.source != Source::Live || costs::kept_none(e, car, ch.id)? => None,
+        None => costs::price_with(e, before, ch, &curve, tz, cycles),
     };
-    Ok((now, costs::price_in(e, after, ch, &curve, tz)))
+    Ok((now, costs::place_cost(e, after, ch, &curve, tz, cycles_after)))
 }
 
 /// The effect of going from `before` to `after` for the drives and charges of `cars`, where `focus` are the places
@@ -738,6 +742,7 @@ fn effect(
         pb != pa
     };
     let now = now_ms();
+    let (mut cycles, mut cycles_after) = (costs::Cycles::default(), costs::Cycles::default());
     for &car in cars {
         let shown = Shown::new(e, car, None)?;
         let live = live_drive(e, car)?;
@@ -786,27 +791,37 @@ fn effect(
                 out.note("charge", ch.id, car, ch.start_ms, if in_focus(a) { "named" } else { "unnamed" });
             }
             let touched = in_focus(a) || in_focus(b);
-            if !touched || ch.source != Source::Live || !ended(e, &ch, now) {
+            if !touched || !ended(e, &ch, now) {
                 return Ok(true);
             }
             let kept = records::cost(e.db(), car, ch.id, ch.start_ms)?;
-            // a typed cost, and an invoice's, are not the place's to change
-            if kept.as_ref().is_some_and(|k| k.source == "manual") || e.invoice_cost(car, &ch)?.is_some() {
+            // a typed cost, an import's own and an invoice's are not the place's to change
+            if kept.as_ref().is_some_and(|k| k.source == "manual" || costs::imports_own(&ch, k))
+                || e.invoice_cost(car, &ch)?.is_some()
+            {
                 return Ok(true);
             }
             if in_focus(a) {
-                let (cur, new) = cost_pair(e, car, &tz, &ch, before, after)?;
-                if cur.as_ref().map(|c| (c.amount, &c.currency)) != new.as_ref().map(|c| (c.amount, &c.currency)) {
+                let (cur, new) = cost_pair(e, car, &tz, &ch, (before, &mut cycles), (after, &mut cycles_after))?;
+                if cur.is_none() && new.is_some() {
+                    if costs::free_now(e, &ch, &tz).is_none() {
+                        out.charges_priced += 1;
+                        if !moved {
+                            out.note("charge", ch.id, car, ch.start_ms, "priced");
+                        }
+                    }
+                } else if cur.as_ref().map(|c| (c.amount, &c.currency)) != new.as_ref().map(|c| (c.amount, &c.currency))
+                {
                     out.charges_repriced += 1;
                     if !moved {
                         out.note("charge", ch.id, car, ch.start_ms, "repriced");
                     }
                 }
             }
-            if freeze && kept.is_none() && (moved || price_changed(b, a)) {
+            if freeze && ch.source == Source::Live && kept.is_none() && (moved || price_changed(b, a)) {
                 let curve = costs::curve_of(e, car, &ch)?;
-                // the cost it shows now, kept; one with none keeps that it has none (only a reprice prices it)
-                if costs::settle(e, car, &ch, &curve, &tz, true)?.is_none() {
+                // the cost it shows now, kept; one with none shows none until the run after saving prices it
+                if costs::settle(e, car, &ch, &curve, &tz, true)?.is_none() && !costs::kept_none(e, car, ch.id)? {
                     costs::put_kept_none(e, car, ch.id, true)?;
                 }
             }
@@ -1288,6 +1303,8 @@ fn changed(e: &Engine, cars: &[CarId]) {
     for &car in cars {
         e.emit(crate::Event::Rows { car, kinds: vec!["drives", "charges", "visits"], from_ms: 0, to_ms: now });
     }
+    // the past charges without a cost there, at the prices as they are now
+    e.place_costs_soon();
 }
 
 /// Every car (the effect of a change is on every car's rows, whoever makes it).
@@ -1430,8 +1447,9 @@ pub struct Repriced {
 }
 
 /// `POST /places/{place}/reprice`: the place's price as it is now applied to its past charges that started in
-/// `[from_ms, to_ms)` (CAN charges that ended, of the cars given). A typed cost is never changed and not counted;
-/// `only_without_cost` takes only charges without a cost. Streams the charges a page at a time.
+/// `[from_ms, to_ms)` (those that ended, logged here or imported, of the cars given). A typed cost, an invoice's and
+/// an import's own are never changed and not counted; `only_without_cost` takes only charges without a cost. Streams
+/// the charges a page at a time.
 pub fn reprice(
     e: &Engine,
     cars: &[CarId],
@@ -1454,31 +1472,33 @@ pub fn reprice(
     let mut out =
         Repriced { place: place_ref(place), from_ms: a, to_ms: b, only_without_cost, dry_run, ..Default::default() };
     let (mut before, mut after): (BTreeMap<String, f64>, BTreeMap<String, f64>) = Default::default();
+    let mut cycles = costs::Cycles::default();
     for &car in cars {
         let tz = super::car_of(e, car)?.time_zone;
-        let shown = Shown::new(e, car, Some(super::SourceFilter::Live))?;
         let mut changed_here = false;
-        each::<Charge>(e, car, a, b, Some(super::SourceFilter::Live), &shown, false, |ch| {
+        each_priceable(e, car, a, b, |ch| {
             let here = ch.position.as_ref().and_then(|p| places.place_at(p.lat, p.lon)).map(|p| p.id);
             if here != Some(place) || !ended(e, &ch, now) {
                 return Ok(true);
             }
             let kept = records::cost(e.db(), car, ch.id, ch.start_ms)?;
-            // a typed cost, and an invoice's, are not the place's to change
-            if kept.as_ref().is_some_and(|k| k.source == "manual") || e.invoice_cost(car, &ch)?.is_some() {
+            // a typed cost, an import's own and an invoice's are not the place's to change
+            if kept.as_ref().is_some_and(|k| k.source == "manual" || costs::imports_own(&ch, k))
+                || e.invoice_cost(car, &ch)?.is_some()
+            {
                 return Ok(true);
             }
-            let curve = costs::curve_of(e, car, &ch)?;
+            let curve = if costs::needs_curve(&places, &ch) { costs::curve_of(e, car, &ch)? } else { Vec::new() };
             let old = match &kept {
                 Some(k) => Some(k.clone()),
-                None if costs::kept_none(e, car, ch.id)? => None,
-                None => costs::price_in(e, &places, &ch, &curve, &tz),
+                None if ch.source != Source::Live || costs::kept_none(e, car, ch.id)? => None,
+                None => costs::price_with(e, &places, &ch, &curve, &tz, &mut cycles),
             };
             if only_without_cost && old.is_some() {
                 return Ok(true);
             }
             out.charges += 1;
-            let new = costs::price_in(e, &places, &ch, &curve, &tz);
+            let new = costs::place_cost(e, &places, &ch, &curve, &tz, &mut cycles);
             for (box_, c) in [(&mut before, &old), (&mut after, &new)] {
                 if let Some(c) = c {
                     *box_.entry(c.currency.clone()).or_default() += c.amount;
@@ -1517,6 +1537,14 @@ pub fn reprice(
     Ok(out)
 }
 
+/// The charges of a car that start in `[a, b)` a price may reach: every logged one, and the imported ones shown (one
+/// the overlap rules hide is the same charge again).
+fn each_priceable(e: &Engine, car: CarId, a: u64, b: u64, mut f: impl FnMut(Charge) -> QResult<bool>) -> QResult<()> {
+    use super::SourceFilter::{Import, Live};
+    each::<Charge>(e, car, a, b, Some(Live), &Shown::new(e, car, Some(Live))?, false, &mut f)?;
+    each::<Charge>(e, car, a, b, Some(Import(None)), &Shown::new(e, car, None)?, false, &mut f)
+}
+
 /// The ended charges at `place` whose kept cost is the place's price from Supercharger invoices (a `tariff` cost
 /// priced there, on a day the place's price in force is an invoice's, [`PriceSource::Invoice`]) priced again at that
 /// price as it is now. For [`crate::invoice_prices`]: once after a server reads its kept invoice PDFs with a newer
@@ -1533,9 +1561,8 @@ pub(crate) fn reprice_invoice_priced(e: &Engine, cars: &[CarId], place: PlaceId)
     let mut n = 0;
     for &car in cars {
         let car_tz = super::car_of(e, car)?.time_zone;
-        let shown = Shown::new(e, car, Some(super::SourceFilter::Live))?;
         let (mut from, mut to) = (u64::MAX, 0);
-        each::<Charge>(e, car, 0, now + 1, Some(super::SourceFilter::Live), &shown, false, |ch| {
+        each_priceable(e, car, 0, now + 1, |ch| {
             let here = ch.position.as_ref().and_then(|p| places.place_at(p.lat, p.lon)).map(|p| p.id);
             if here != Some(place) || !ended(e, &ch, now) {
                 return Ok(true);
@@ -1548,7 +1575,7 @@ pub(crate) fn reprice_invoice_priced(e: &Engine, cars: &[CarId], place: PlaceId)
             if places.price_on(place, &day).is_none_or(|p| p.source != PriceSource::Invoice) {
                 return Ok(true);
             }
-            let curve = costs::curve_of(e, car, &ch)?;
+            let curve = if costs::needs_curve(&places, &ch) { costs::curve_of(e, car, &ch)? } else { Vec::new() };
             // (a charge the price no longer prices keeps the cost it has)
             let Some(new) = costs::price_in(e, &places, &ch, &curve, &car_tz) else { return Ok(true) };
             if (new.amount, &new.currency) == (kept.amount, &kept.currency) {

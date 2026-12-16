@@ -2144,7 +2144,9 @@ pub fn patch_settings(e: &Engine, car: CarId, body: &Body) -> QResult<Patched<Sc
     if let Some(x) = chemistry {
         s.chemistry = x;
     }
+    let mut free_changed = false;
     if let Some(x) = free {
+        free_changed = s.free_supercharging != x;
         s.free_supercharging = x;
     }
     if let Some(x) = capacity {
@@ -2199,6 +2201,11 @@ pub fn patch_settings(e: &Engine, car: CarId, body: &Body) -> QResult<Patched<Sc
     drop(one);
     if order_changed {
         e.rebuild_for_order(car)?;
+    }
+    if free_changed {
+        // (what its DC charges cost is worked out as they are read; one free no longer takes its place's price)
+        e.emit(crate::Event::Rows { car, kinds: vec!["charges"], from_ms: 0, to_ms: crate::now_ms() });
+        e.place_costs_in(car, 0, u64::MAX);
     }
     let d = vehicle_defaults_of(e, &c, &o)?;
     Ok(Patched::Done(scoped(&c, settings_view(e, &c, &o, d)?)))

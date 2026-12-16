@@ -151,6 +151,7 @@ pub const CODES: &[Code] = &[
     c("mqtt-rediscovered", INT, Some("settings"), "Sent every car to the MQTT broker again"),
     c("mqtt-tested", INT, Some("settings"), "Tested the MQTT connection"),
     c("password-changed", A, Some("account"), "Changed a password"),
+    c("past-charges-priced", CARS, None, "Gave past charges without a cost their place's price"),
     c("place-changed", CARS, Some("place"), "Changed a place"),
     c("place-created", CARS, Some("place"), "Added a place"),
     c("place-deleted", CARS, Some("place"), "Deleted a place"),

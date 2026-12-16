@@ -4001,6 +4001,7 @@ impl Engine {
             from_ms: 0,
             to_ms: u64::MAX,
         });
+        self.place_costs_in(car, 0, u64::MAX);
         self.emit_now(car);
         self.full_after_switch(car, redo, positions)?;
         Ok(true)

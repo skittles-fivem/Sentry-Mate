@@ -2,7 +2,8 @@
 would do to history, repricing past charges, suggestions and the place at a point.
 
 Names change history at once (every drive, charge, stop and timeline row shows a place as it is
-now). Costs do not: before a change, charges that ended keep the price they had (placing.freeze_costs),
+now). Costs do not: before a change, charges that ended keep the price they had (placing.freeze_costs; those
+without a cost get the new one),
 and POST /places/{place}/reprice applies the place's current price to past charges on request.
 """
 
@@ -450,13 +451,13 @@ def effect(req, old_places, new_places, focus):
     """What changes between two place sets, for the history near the edited place.
 
     Returns ({drives_named, drives_unnamed, charges_named, charges_unnamed, drives_taken, charges_taken,
-    taken_from, charges_repriced, examples}, the charge pieces whose place or price changes, to freeze
-    their costs before saving). `charges_repriced` counts the past charges a reprice after saving would
-    change. `drives_taken` and `charges_taken` count what moves from another place to the edited one
+    taken_from, charges_priced, charges_repriced, examples}, the charge pieces whose place or price changes,
+    to freeze their costs before saving). `charges_priced` counts the past charges without a cost that get
+    one once it is saved, `charges_repriced` those with a cost a reprice after saving would change. `drives_taken` and `charges_taken` count what moves from another place to the edited one
     (also part of the named counts); `taken_from` names those places, most taken first."""
     circles = [(p["lat"], p["lon"], p["radius_m"]) for p in focus if p]
     focus_ids = {p["id"] for p in focus if p}
-    named, unnamed, c_named, c_unnamed, repriced = set(), set(), set(), set(), set()
+    named, unnamed, c_named, c_unnamed, repriced, priced = set(), set(), set(), set(), set(), set()
     taken = {}  # other place id -> {"place": {id, name}, "drives": set, "charges": set}
     affected, examples, example_rows = [], [], []
     st = req.store
@@ -496,11 +497,15 @@ def effect(req, old_places, new_places, focus):
             note("charge", rid, piece, h, "named" if aid in focus_ids else "unnamed")
         if moved or (bid in focus_ids and placing.prices_of(before) != placing.prices_of(after)):
             affected.append(piece)
-        if aid in focus_ids and st.costs.get(rid) is None and piece.source == "can" and piece.data_end <= req.now:
+        if aid in focus_ids and st.costs.get(rid) is None and not placing.own_cost(piece) and piece.data_end <= req.now:
             f = piece.figures()
             cur, _, _ = charge_cost(req.app, h.car.id, piece, f, req.now)
             new, _, _ = charge_cost(req.app, h.car.id, piece, f, req.now, pricing=(_pinfo(after), placing.price_on(after, piece.start)))
-            if (cur or {}).get("amount") != (new or {}).get("amount"):
+            if cur is None and new is not None:
+                priced.add(rid)
+                if not moved:
+                    note("charge", rid, piece, h, "priced")
+            elif (cur or {}).get("amount") != (new or {}).get("amount"):
                 repriced.add(rid)
                 if not moved:
                     note("charge", rid, piece, h, "repriced")
@@ -510,7 +515,7 @@ def effect(req, old_places, new_places, focus):
             "charges_unnamed": len(c_unnamed),
             "drives_taken": len(set().union(*(t["drives"] for t in taken.values()))),
             "charges_taken": len(set().union(*(t["charges"] for t in taken.values()))),
-            "taken_from": taken_from, "charges_repriced": len(repriced), "examples": examples,
+            "taken_from": taken_from, "charges_priced": len(priced), "charges_repriced": len(repriced), "examples": examples,
             "example_rows": example_rows}, affected
 
 
@@ -644,7 +649,7 @@ def reprice(req):
         for cid in _cars(req):
             h = req.ds.history(cid)
             for c in h.charges:
-                if not (a <= c.start < b) or c.start > req.now or not h.shown(c) or c.source != "can":
+                if not (a <= c.start < b) or c.start > req.now or not h.shown(c) or placing.own_cost(c):
                     continue
                 if c.data_end > req.now or placing.piece_pid(req.app, c) != pl["id"] or st.costs.get(c.id):
                     continue

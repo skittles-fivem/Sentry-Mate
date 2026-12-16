@@ -3,8 +3,9 @@
 //! fee and a price per minute where set) from its curve, the energy taken from the grid
 //! where known. Once a charge has ended its cost is kept ([`records::CostEntry`]) and stays put: rebuilding the
 //! charge, or changing the place's price, does not change it (only a charge that has grown since, its logs having
-//! come late, is priced again as a whole). A price change reaches past charges only through
-//! [`reprice`], and a cost typed in ([`set_manual`]) is never repriced. A charge matched to a Supercharger invoice
+//! come late, is priced again as a whole). A price change reaches past charges that have a cost only through
+//! [`reprice`]; one without a cost, imported or logged here, gets its place's price in the background
+//! ([`crate::place_costs`]). A cost typed in ([`set_manual`]) is never repriced. A charge matched to a Supercharger invoice
 //! ([`crate::invoices`]) costs what the invoice says, over any price; a typed cost still wins over it.
 
 use crate::query::{CarRef, QueryError};
@@ -65,8 +66,9 @@ fn none_key(car: CarId, charge: u64) -> String {
     format!("car/{car}/cost-kept-none/{charge}")
 }
 
-/// Whether an ended charge keeps having no cost: it had none when a place change was saved over it (no place, or a
-/// place without a price), so a price given after it ended reaches it only through a reprice.
+/// Whether an ended charge is marked as having no cost: it had none when a place change was saved over it (no place,
+/// or a place without a price). It shows none until the background run prices it ([`crate::place_costs`]), so no
+/// list shows a first guess meanwhile; the mark goes once it has a cost.
 pub(crate) fn kept_none(e: &Engine, car: CarId, charge: u64) -> Result<bool> {
     Ok(records::get::<bool>(&e.inner.db, records::NS, &none_key(car, charge))?.unwrap_or(false))
 }
@@ -200,7 +202,7 @@ fn free_supercharging(e: &Engine, places: &crate::placing::Places, ch: &Charge, 
 /// The cost at the price of the place it is at among `places` (the saved ones, or a draft set for a preview): the
 /// place's price in force on the day the charge started, in the place's time zone (else the car's). With tiered prices
 /// the charge follows on from the kWh of the earlier charges at that place in its billing cycle (every car's, matched
-/// among `places`), as [`cycle_kwh`].
+/// among `places`), as [`Cycles`] reads them.
 pub fn price_in(
     e: &Engine,
     places: &crate::placing::Places,
@@ -208,19 +210,32 @@ pub fn price_in(
     curve: &[ChargePoint],
     car_tz: &str,
 ) -> Option<CostEntry> {
+    price_with(e, places, ch, curve, car_tz, &mut Cycles::default())
+}
+
+/// [`price_in`] with the billing cycles read so far (pricing many charges: each cycle's charges are read once).
+pub(crate) fn price_with(
+    e: &Engine,
+    places: &crate::placing::Places,
+    ch: &Charge,
+    curve: &[ChargePoint],
+    car_tz: &str,
+    cycles: &mut Cycles,
+) -> Option<CostEntry> {
     let pos = ch.position.as_ref()?;
     let place = places.place_at(pos.lat, pos.lon)?;
     let extra = places.extra(place.id);
     let tz = extra.and_then(|x| x.time_zone.as_deref()).unwrap_or(car_tz);
     let day = crate::tz::date_str(ch.start_ms, crate::tz::zone(tz));
     let given = &places.price_on(place.id, &day)?.price;
+    let grid_kwh = grid_of(ch);
     let plan = &crate::query::places::plan_of(given);
     let mut tariff = places::Tariff::new(plan, tz).or_else(|_| places::Tariff::new(plan, "UTC")).ok()?;
     if let Some(t) = given.tiers.as_ref() {
         tariff = tariff.with_tiers(t).ok()?;
     }
     let cycle = match tariff.cycle_of(ch.start_ms) {
-        Some((start_ms, end_ms)) => Some((start_ms, end_ms, cycle_kwh(e, places, place.id, start_ms, ch).ok()?)),
+        Some(span) => Some((span.0, span.1, cycles.before(e, places, place.id, span, ch).ok()?)),
         None => None,
     };
     let before = cycle.map_or(0.0, |c| c.2);
@@ -228,9 +243,11 @@ pub fn price_in(
     let rate_per_minute = tariff.rate_at(ch.start_ms).and_then(|i| given.rates.get(i)).and_then(|r| r.per_minute);
     let per_minute = rate_per_minute.or(given.per_minute).unwrap_or(0.0);
     let minutes = ch.end_ms.saturating_sub(ch.start_ms) as f64 / 60_000.0;
-    let known = ch.energy_used_kwh.or(ch.energy_added_kwh);
+    let known = grid_kwh.or(ch.energy_added_kwh);
     let c = if curve.len() >= 2 {
-        let opts = places::CostOptions { grid_kwh: ch.energy_used_kwh, ..places::CostOptions::default() };
+        // (an import's curve has whole kW: it tells when the energy was taken, the charge itself how much)
+        let total = if ch.source == Source::Live { grid_kwh } else { known };
+        let opts = places::CostOptions { grid_kwh: total, ..places::CostOptions::default() };
         let by_curve = tariff.charge_cost_after(curve, &opts, before);
         match known.filter(|k| k.is_finite() && *k > 0.0) {
             // a curve with no energy under it (its points too far apart, or all at 0 kW as an API's whole kW say
@@ -265,7 +282,7 @@ pub fn price_in(
         source: "tariff".into(),
         mode: None,
         entered: None,
-        energy_basis: Some(if ch.energy_used_kwh.is_some() { "grid" } else { "pack" }.into()),
+        energy_basis: Some(if grid_kwh.is_some() { "grid" } else { "pack" }.into()),
         place: Some(place.id),
         parts,
         session_fee: plan.session_fee,
@@ -281,42 +298,142 @@ pub fn price_in(
     })
 }
 
-/// The kWh charged at `place` (matched among `places`) from `from_ms` up to `ch`, by every car: the charges shown
-/// (imported history settled as the lists settle it) that started before it, or at the same moment and listed before
-/// it (by car, then id). Each counts its grid energy, else what went into the pack.
-pub fn cycle_kwh(
+/// The kWh of the charges at places with tiered prices, by billing cycle, as [`Cycles::before`] reads them: kept for
+/// pricing many charges one after another (against one set of places), never longer.
+#[derive(Default)]
+pub(crate) struct Cycles {
+    /// Place and cycle start: the start, car, id and kWh of its charges, in order.
+    read: std::collections::HashMap<(model::PlaceId, u64), Vec<((u64, CarId, u64), f64)>>,
+}
+
+impl Cycles {
+    /// The kWh charged at `place` (matched among `places`) in the cycle `[start, end)` up to `ch`, by every car: the
+    /// charges shown (imported history settled as the lists settle it) that started before it, or at the same moment
+    /// and listed before it (by car, then id). Each counts its grid energy, else what went into the pack.
+    fn before(
+        &mut self,
+        e: &Engine,
+        places: &crate::placing::Places,
+        place: model::PlaceId,
+        (start, end): (u64, u64),
+        ch: &Charge,
+    ) -> std::result::Result<f64, QueryError> {
+        let me = (ch.start_ms, ch.car, ch.id);
+        let key = (place, start);
+        if !self.read.contains_key(&key) {
+            let mut all = Vec::new();
+            for car in crate::query::all_cars(e)? {
+                let shown = crate::query::system::Shown::new(e, car, None)?;
+                crate::query::drives::each::<Charge>(e, car, start, end, None, &shown, false, |o| {
+                    let here = o.position.as_ref().and_then(|p| places.place_at(p.lat, p.lon)).map(|p| p.id);
+                    let kwh = grid_of(&o).or(o.energy_added_kwh).filter(|k| k.is_finite() && *k > 0.0);
+                    if let (true, Some(kwh)) = (here == Some(place), kwh) {
+                        all.push(((o.start_ms, o.car, o.id), kwh));
+                    }
+                    Ok(true)
+                })?;
+            }
+            all.sort_by_key(|x| x.0);
+            self.read.insert(key, all);
+        }
+        let all = self.read.get(&key).map_or(&[][..], Vec::as_slice);
+        Ok(all.iter().take_while(|x| x.0 < me).map(|x| x.1).sum())
+    }
+}
+
+/// The grid energy a charge is priced over, where known: an import's 0 (a charger it could not read) is not.
+fn grid_of(ch: &Charge) -> Option<f64> {
+    ch.energy_used_kwh.filter(|k| ch.source == Source::Live || k.is_finite() && *k > 0.0)
+}
+
+/// The cost a past charge without one gets at its place ([`crate::place_costs`], a reprice): the place's price of its
+/// day. An imported charge its import said was free (a 0 without the currency its import was not told) costs 0 in the
+/// price's currency; any other amount of unknown currency gives way to the place's price.
+pub(crate) fn place_cost(
     e: &Engine,
     places: &crate::placing::Places,
-    place: model::PlaceId,
-    from_ms: u64,
     ch: &Charge,
-) -> std::result::Result<f64, QueryError> {
-    let mut sum = 0.0;
-    let me = (ch.start_ms, ch.car, ch.id);
-    for car in crate::query::all_cars(e)? {
-        let shown = crate::query::system::Shown::new(e, car, None)?;
-        crate::query::drives::each::<Charge>(
-            e,
-            car,
-            from_ms,
-            ch.start_ms.saturating_add(1),
-            None,
-            &shown,
-            false,
-            |o| {
-                if (o.start_ms, o.car, o.id) >= me {
-                    return Ok(true);
-                }
-                let here = o.position.as_ref().and_then(|p| places.place_at(p.lat, p.lon)).map(|p| p.id);
-                if here == Some(place) {
-                    sum +=
-                        o.energy_used_kwh.or(o.energy_added_kwh).filter(|k| k.is_finite() && *k > 0.0).unwrap_or(0.0);
-                }
-                Ok(true)
-            },
-        )?;
+    curve: &[ChargePoint],
+    car_tz: &str,
+    cycles: &mut Cycles,
+) -> Option<CostEntry> {
+    let priced = price_with(e, places, ch, curve, car_tz, cycles)?;
+    match ch.source.site() {
+        Some(site) if ch.cost == Some(0.0) => Some(CostEntry {
+            amount: 0.0,
+            source: site.word().into(),
+            energy_basis: None,
+            parts: Vec::new(),
+            session_fee: None,
+            gap_ms: 0,
+            cycle: None,
+            of: None,
+            ..priced
+        }),
+        _ => Some(priced),
     }
-    Ok(sum)
+}
+
+/// Whether a charge is at a saved place with a price in force on its day.
+pub(crate) fn covered(places: &crate::placing::Places, ch: &Charge, car_tz: &str) -> bool {
+    let place = ch.position.as_ref().and_then(|p| places.place_at(p.lat, p.lon));
+    place.is_some_and(|p| {
+        let tz = places.extra(p.id).and_then(|x| x.time_zone.as_deref()).unwrap_or(car_tz);
+        places.price_on(p.id, &crate::tz::date_str(ch.start_ms, crate::tz::zone(tz))).is_some()
+    })
+}
+
+/// Whether pricing a charge takes its curve: a logged one's always (as it is settled); an import's where its place has
+/// prices by the hour, or the charge does not say its energy.
+pub(crate) fn needs_curve(places: &crate::placing::Places, ch: &Charge) -> bool {
+    ch.source == Source::Live
+        || grid_of(ch).or(ch.energy_added_kwh).is_none()
+        || ch
+            .position
+            .as_ref()
+            .and_then(|p| places.place_at(p.lat, p.lon))
+            .is_some_and(|p| places.prices(p.id).iter().any(|d| !d.price.rates.is_empty()))
+}
+
+/// Whether a kept cost is the import's own (an admin's, a place's price and free Supercharging are not).
+pub(crate) fn imports_own(ch: &Charge, k: &CostEntry) -> bool {
+    ch.source.site().is_some_and(|s| k.source == s.word())
+}
+
+/// Whether a place's cost was worked out from the charge as it was before it changed (its end or energy).
+pub(crate) fn outdated(k: &CostEntry, ch: &Charge) -> bool {
+    let now = priced_of(ch);
+    k.source == "tariff"
+        && k.of.is_some_and(|of| {
+            of.end_ms != now.end_ms
+                || match (of.kwh, now.kwh) {
+                    (Some(a), Some(b)) => (a - b).abs() > 0.01,
+                    (a, b) => a.is_some() != b.is_some(),
+                }
+        })
+}
+
+/// Whether two readings of a charge are priced the same.
+pub(crate) fn priced_alike(a: &Charge, b: &Charge) -> bool {
+    let of = |c: &Charge| {
+        (c.start_ms, c.end_ms, c.energy_used_kwh, c.energy_added_kwh, c.cost.filter(|_| c.source != Source::Live))
+    };
+    let at = |c: &Charge| c.position.as_ref().map(|p| (p.lat, p.lon));
+    of(a) == of(b) && at(a) == at(b)
+}
+
+/// Keeps an import's own cost of a charge, over a place's price it was given before. A typed cost holds: the import's
+/// is put aside, as the cost it had before ([`clear_manual`] brings it back).
+pub(crate) fn put_imported(e: &Engine, car: CarId, ch: &Charge, c: CostEntry) -> Result<()> {
+    let mut aside = false;
+    records::change_costs(&e.inner.db, car, ch.start_ms, |all| {
+        aside = all.get(&ch.id).is_some_and(|k| k.source == "manual");
+        if !aside {
+            all.insert(ch.id, c.clone());
+        }
+        !aside
+    })?;
+    if aside { put_replaced(e, car, ch.id, Some(&c)) } else { Ok(()) }
 }
 
 /// What a tariff cost of `ch` is worked out from.
@@ -476,6 +593,8 @@ pub fn clear_manual(e: &Engine, car: CarId, charge: u64) -> Result<bool, QueryEr
         from_ms: ch.start_ms,
         to_ms: ch.end_ms.max(ch.start_ms + 1),
     });
+    // (an imported one with no cost of its own gets its place's price)
+    e.place_costs_in(car, ch.start_ms, ch.start_ms + 1);
     Ok(true)
 }
 

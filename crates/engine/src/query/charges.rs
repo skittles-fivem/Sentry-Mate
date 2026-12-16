@@ -203,7 +203,8 @@ pub(crate) fn ctx(e: &Engine, c: &Car) -> QResult<Ctx> {
     Ok(Ctx { places: e.places(), live, towns: super::towns::Towns::new(e) })
 }
 
-/// The cost a charge shows: kept, else from the place's price now (a charge still going), else the imported one.
+/// The cost a charge shows: kept (an imported one's own, or its place's price given since: [`crate::place_costs`]),
+/// else from the place's price now (a logged charge).
 pub(crate) fn cost_of(e: &Engine, c: &Car, ch: &Charge) -> QResult<Option<CostEntry>> {
     cost_live(e, c, ch, false)
 }
@@ -217,9 +218,10 @@ fn cost_live(e: &Engine, c: &Car, ch: &Charge, live: bool) -> QResult<Option<Cos
     if !typed && let Some(inv) = e.invoice_cost(c.id, ch)? {
         return Ok(Some(inv));
     }
-    // free Supercharging (the car's settings) wins over a place price, kept or not; only a typed cost holds
-    if ch.source == Source::Live
-        && !typed
+    // free Supercharging (the car's settings) wins over a place price, kept or not; only a typed cost holds, and an
+    // import's own
+    if !typed
+        && !kept.as_ref().is_some_and(|k| costs::imports_own(ch, k))
         && let Some(free) = costs::free_now(e, ch, &c.time_zone)
     {
         return Ok(Some(free));
@@ -229,7 +231,7 @@ fn cost_live(e: &Engine, c: &Car, ch: &Charge, live: bool) -> QResult<Option<Cos
         return Ok(Some(costs::typed_now(k, ch)));
     }
     if ch.source == Source::Live {
-        // an ended charge that had no cost when a place change was saved keeps none until a reprice
+        // an ended charge that had no cost when a place change was saved has none until the background run prices it
         if !live && costs::kept_none(e, c.id, ch.id)? {
             return Ok(None);
         }
@@ -703,7 +705,7 @@ fn view_with(c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> ChargeV
     let ms = ch.end_ms.saturating_sub(ch.start_ms);
     let place = ch.position.as_ref().and_then(|p| x.places.place_at(p.lat, p.lon));
     // an imported charge's TeslaMate cost is kept (as an entry) only in the currency the import was started with:
-    // without one, its amount alone could not be told apart from another currency's, so it shows no cost
+    // without one, its amount alone could not be told apart from another currency's, so it shows none of its own
     let tax = kept.and_then(|k| k.billed).and_then(|b| b.tax);
     let cost = kept.map(|k| Cost {
         amount: k.amount,
