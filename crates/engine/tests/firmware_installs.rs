@@ -92,6 +92,8 @@ fn a_flapping_install_is_one_update_and_stored_ones_regroup_with_their_name() {
             "the settled set, not the values in between"
         );
 
+        // (the look at every car that a start asks for regroups too: done first, or it can come between the steps below)
+        engine.idle().await;
         // stored as found before installs were grouped: one update per step
         tokio::task::block_in_place(|| engine.fw_store_ungrouped_for_tests(id)).unwrap();
         let steps = updates(&engine, id);
