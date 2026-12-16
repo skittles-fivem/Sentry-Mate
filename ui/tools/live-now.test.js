@@ -5,7 +5,7 @@
 //     says near-live, not live, asleep or offline, by the server's clock only; the note says the values are live
 //     instead of how long the logs take;
 //   - in Chromium, on a desktop (1440 x 900) and a phone (390 x 844): the pill on the Now, each value of the stream
-//     marked "Live stream", the note replaced, nothing wider than the screen; stopped, the amber pill and the logs'
+//     not marked one by one, the note replaced, nothing wider than the screen; stopped, the amber pill and the logs'
 //     note again, no value marked; the Overview switch under the Live stream switch (disabled with a note while the
 //     stream is off, on with it, off and on at a click, off with the stream), and the Overview's pill once a frame came
 //     ("Live stream not shown here", linking to the switch, while it is off).
@@ -289,7 +289,7 @@ async function overview(context, origin) {
   return { page, errors };
 }
 
-// what the Now shows of the live stream: the pill, the values marked "Live stream", the Vehicle panel's note
+// what the Now shows of the live stream: the pill, any value marked "Live stream", the Vehicle panel's note
 const shown = (page) => page.evaluate(() => {
   const p = document.querySelector('.now-live');
   const note = [...document.querySelectorAll('.note')].find((n) => /Every signal/.test(n.textContent || ''));
@@ -297,8 +297,9 @@ const shown = (page) => page.evaluate(() => {
     state: p?.dataset.state ?? null,
     // (the pill's age sits in a box with unseen copies of its widest shape: those are not its words)
     text: p ? (() => { const c = p.cloneNode(true); c.querySelectorAll('.steady-size').forEach((x) => x.remove()); return c.textContent.trim(); })() : '',
-    marked: document.querySelectorAll('.src-via--live').length,
-    words: [...document.querySelectorAll('.src-via--live')].map((n) => n.textContent.trim()),
+    // (the words "Live stream" beside a value: the pill and the inputs line say it once for the page)
+    marked: [...document.querySelectorAll('.aged, dd')].filter((n) => /Live stream/.test(n.textContent)).length,
+    titled: [...document.querySelectorAll('.aged[title]')].filter((n) => /live stream/i.test(n.title)).length,
     note: (note?.textContent || '').trim(),
     wide: document.scrollingElement.scrollWidth > window.innerWidth + 1,
   };
@@ -322,7 +323,7 @@ test('a screen reader is told when the stream starts or stops, not each second t
   assert.equal(stopped([]).spoken, stopped(INPUTS).spoken);
 });
 
-test('a car whose Overview shows its live stream: the green pill, the values marked, the note replaced (desktop and phone)', { skip: !playwright && 'Playwright is not installed', timeout: 240000 }, async () => {
+test('a car whose Overview shows its live stream: the green pill alone says so, the note replaced (desktop and phone)', { skip: !playwright && 'Playwright is not installed', timeout: 240000 }, async () => {
   const browser = await playwright.chromium.launch();
   const server = await devServer(['--live-now', 'live']);
   try {
@@ -332,8 +333,8 @@ test('a car whose Overview shows its live stream: the green pill, the values mar
       await page.waitForSelector('.now-live[data-state="live"]', { timeout: 15000 });
       const s = await shown(page);
       assert.match(s.text, /^Live · [0-4] s ago$/, `${name}: ${JSON.stringify(s)}`);
-      assert.ok(s.marked >= 3, `${name}: the stream's values are marked: ${JSON.stringify(s)}`);
-      assert.ok(s.words.every((w) => w === 'Live stream'), `${name}: ${JSON.stringify(s.words)}`);
+      assert.equal(s.marked, 0, `${name}: no value repeats what the pill says: ${JSON.stringify(s)}`);
+      assert.ok(s.titled >= 3, `${name}: a value of the stream says so when pointed at: ${JSON.stringify(s)}`);
       assert.match(s.note, /^Live from the car's stream, as the values change, up to 4 times a second;/, `${name}: ${s.note}`);
       assert.ok(!/Logs arrive about/.test(s.note), `${name}: not the logs' note: ${s.note}`);
       assert.ok(!/\bnull\b|undefined|NaN/.test(s.text + s.note), `${name}: ${JSON.stringify(s)}`);

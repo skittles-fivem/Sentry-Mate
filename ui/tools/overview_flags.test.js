@@ -243,7 +243,7 @@ test('never seen: the display, keep accessory power, the power state, parking br
   } finally { await server.stop(); await browser.close(); }
 });
 
-test('the columns line up: both lists of Doors and modes share theirs, each name on one line beside a value marked Live stream, and the Wall Connector\'s figures sit under the charge\'s', { skip, timeout: 180000 }, async () => {
+test('the columns line up: both lists of Doors and modes share theirs, each name on one line, and the Wall Connector\'s figures sit under the charge\'s', { skip, timeout: 180000 }, async () => {
   const browser = await playwright.chromium.launch();
   const server = await devServer([]);
   try {
@@ -254,14 +254,6 @@ test('the columns line up: both lists of Doors and modes share theirs, each name
       await page.goto(`${server.origin}/cars/c2`);
       await page.waitForFunction(() => document.documentElement.dataset.ready === 'car' && document.querySelector('.flag-grid--modes') && document.querySelector('.wc-live-grid'), null, { timeout: 30000 });
       const r = await page.evaluate(() => {
-        // the widest a row gets: every value with the mark of a car that streams
-        for (const dd of document.querySelectorAll('.flag-grid dd')) {
-          if (dd.querySelector('.src-via')) continue;
-          const m = document.createElement('span');
-          m.className = 'src-via src-via--live';
-          m.innerHTML = '<i class="src-m src-m--smo_live"></i><span>Live stream</span>';
-          dd.append(' ', m);
-        }
         const cols = (el) => getComputedStyle(el).gridTemplateColumns;
         const doors = [...document.querySelectorAll('.flag-grid')];
         const charge = [...document.querySelectorAll('.charge-grid')];

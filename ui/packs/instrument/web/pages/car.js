@@ -3,8 +3,8 @@
 // event stream (`now` events, merged field by field), with /now read again each time the stream opens (what changed
 // while it was down, a server restart say); every value carries its own time. A car whose Overview shows
 // its CAN Bridge's live stream (`now.live`, an admin's switch) has a pill on the Now: green "Live · 4 s ago" while
-// frames come, amber "Live stream stopped ... · showing Tesla API / SMO" after (live-now.js), and each value the
-// stream sent says "Live stream". Without the stream the same place says what is shown instead: "Near-live · SMO logs
+// frames come, amber "Live stream stopped ... · showing Tesla API / SMO" after (live-now.js), once for the
+// whole page: a value the stream sent says so only when pointed at. Without the stream the same place says what is shown instead: "Near-live · SMO logs
 // 11 s behind" (quick logs, by the server's clock), "Not live · newest value 4 min ago from Tesla API", asleep or offline
 // ("Not live · car asleep, newest value 2 h ago"); the top bar's "Connected" says only that the page is connected.
 // The period part (figures, battery chart, charging chart, activity strip) reloads when a drive, charge or parked
@@ -121,31 +121,19 @@ function merge(into, delta) {
 }
 
 const at = (x) => (x && typeof x === 'object' && 'at_ms' in x ? x.at_ms : null);
-// the input a live value came from ({ value, at_ms, sources }): a small mark for any input but SMO (the Tesla API),
-// so a value the API sent is never mistaken for one measured on the car's bus. The live inputs line explains it.
-const SHOW_VIA = false;
-function via(pair) {
-  const s = pair && typeof pair === 'object' ? pair.sources?.[0] : null;
-  // a value of the car's live stream always says so: it is shown, never stored, and goes back to the logs' value
-  if (s?.kind === 'smo_live') {
-    return h('span', { class: 'src-via src-via--live', title: s.label || 'Live stream from the car' }, h('i', { class: 'src-m src-m--smo_live', 'aria-hidden': 'true' }), h('span', null, 'Live stream'));
-  }
-  if (!s || s.kind === 'smo' || !SHOW_VIA) return null;
-  return h('span', { class: 'src-via', title: s.label || 'Data from the Tesla API' }, h('i', { class: `src-m src-m--${s.kind}`, 'aria-hidden': 'true' }), h('span', null, s.kind === 'tesla_api' ? 'API' : s.kind === 'teslafi_api' ? 'TeslaFi' : s.kind === 'teslamate_local' ? 'TeslaMate' : s.label || s.kind));
-}
 // where a value came from is not shown beside it (the main view stays clean): its source is the value's hover title,
-// and the Live inputs line names the inputs
+// the pill says whether the car's live stream is on, and the Live inputs line names the inputs
 const srcTitle = (pair) => { const x = pair && typeof pair === 'object' ? pair.sources?.[0] : null; return x && x.kind !== 'smo' ? (x.label || x.kind) : null; };
 const withVia = (pair, content) => { const t = srcTitle(pair); return t ? h('span', { class: 'aged', title: t }, content) : content; };
 // how much older than SMO's newest value a value shown only while driving may be (the set speed, the speed limit, the
 // drive units' power), ms: as LIVE_MS of the Stream Deck's stats (crates/web/src/resources/stream_deck/stats.rs)
 const LIVE_MS = 5000;
-// a value with its own age when it is older than the snapshot (a tyre read an hour ago), and its input
+// a value with its own age when it is older than the snapshot (a tyre read an hour ago), (its input when pointed at)
 function aged(pair, content, newest) {
   const t = at(pair);
   if (t == null) return content;
   const old = newest != null && newest - t > 10 * 60000;
-  return h('span', { class: 'aged', title: `Recorded ${ago(t)}${pair.sources?.[0]?.label ? `; ${pair.sources[0].label}` : ''}` }, content, via(pair), old ? h('span', { class: 'aged-note' }, ` · ${ago(t)}`) : null);
+  return h('span', { class: 'aged', title: `Recorded ${ago(t)}${pair.sources?.[0]?.label ? `; ${pair.sources[0].label}` : ''}` }, content, old ? h('span', { class: 'aged-note' }, ` · ${ago(t)}`) : null);
 }
 
 /* ------------------------------------------------------------------ the gauge */
