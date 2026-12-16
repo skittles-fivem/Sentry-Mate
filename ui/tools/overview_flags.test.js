@@ -85,15 +85,21 @@ function cards() {
   };
 }
 
-async function overview(browser, origin, car, viewport = { width: 1440, height: 900 }) {
+async function overview(browser, origin, car, viewport = { width: 1440, height: 900 }, units = null, shot = null) {
   const context = await browser.newContext({ viewport });
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
+  if (units) {
+    const v = (await (await page.request.get(`${origin}/api/v1/me/preferences`)).json()).version;
+    const set = await page.request.fetch(`${origin}/api/v1/me/preferences`, { method: 'PATCH', data: { version: v, units } });
+    assert.ok(set.ok(), await set.text());
+  }
   await page.goto(`${origin}/cars/${car}`);
   await page.waitForFunction(() => document.documentElement.dataset.ready === 'car', null, { timeout: 30000 });
   await page.waitForFunction(() => document.querySelector('.flag-grid'), null, { timeout: 20000 });
   const r = await page.evaluate(cards);
+  if (shot) await page.screenshot({ path: shot });
   await context.close();
   assert.deepEqual(errors, [], `${car}: page errors`);
   assert.ok(r.found, `${car}: the Doors and modes card`);
@@ -119,7 +125,7 @@ test('awake: the Temperatures and Tyres cards are back in place of the Vehicle v
     // driving: each drive unit with its stator, magnet and inverter and its power; the coolant; no pins (the port is closed)
     assert.deepEqual(Object.keys(y.parts), ['Front motor', 'Rear motor', 'Coolant'], JSON.stringify(y.parts));
     for (const k of ['Front motor', 'Rear motor']) assert.match(y.parts[k], /^\d+ °C · magnet \d+ °C · inverter \d+ °C · [−-]?[\d.]+ kW$/, `${k}: ${y.parts[k]}`);
-    assert.match(y.parts.Coolant, /^\d+ °C$/);
+    assert.match(y.parts.Coolant, /^\d+\.\d °C$/);
     // the tyres on their wheels, each with its temperature
     assert.deepEqual(Object.keys(y.tyres), WHEELS, JSON.stringify(y.tyres));
     for (const k of WHEELS) assert.match(y.tyres[k].c || '', /^\d+ °C$/, `${k}: ${JSON.stringify(y.tyres[k])}`);
@@ -178,7 +184,7 @@ test('parked with Sentry on, only the vehicle bus awake: the vehicle-bus values 
     // the drive units, all three temperatures of each, current and without their power; the coolant
     assert.equal(r.parts['Rear motor'], '22 °C · magnet 21 °C · inverter 20 °C');
     assert.equal(r.parts['Front motor'], '20 °C · magnet 19 °C · inverter 18 °C');
-    assert.equal(r.parts.Coolant, '20 °C');
+    assert.match(r.parts.Coolant, /^(19|20)\.\d °C$/);
     assert.ok(!('Charge port pins' in r.parts), 'the port is closed: no pin temperatures');
     // the tyres' temperatures and the set point (the coolant at the battery's inlet is not on the Overview)
     assert.equal(r.tyres['Front left'].c, '12 °C');
@@ -338,5 +344,18 @@ test('the Wall Connector\'s figures follow the charge on a page left open: read 
     assert.equal(await p2.locator('.wc-live').count(), 0, 'not plugged in: no block');
     plugged = true; stream = true; since = Date.now();
     await p2.waitForFunction(() => document.querySelector('.wc-live'), null, { timeout: 50_000 });
+  } finally { await server.stop(); await browser.close(); }
+});
+
+test('in °F and psi the coolant and each tyre\'s pressure have a decimal, as the other temperatures', { skip, timeout: 120000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer();
+  try {
+    for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+      const r = await overview(browser, server.origin, 'c1', viewport, { temperature: 'f', pressure: 'psi' }, process.env.SHOTS ? path.join(process.env.SHOTS, `psi-${viewport.width}.png`) : null);
+      assert.match(r.parts.Coolant, /^\d+\.\d °F$/);
+      for (const k of WHEELS) assert.match(r.tyres[k].kpa, /^\d+\.\d psi$/, JSON.stringify(r.tyres));
+      assert.equal(r.wide, false);
+    }
   } finally { await server.stop(); await browser.close(); }
 });

@@ -713,7 +713,7 @@ export async function mount(ctx) {
           [['magnet', u.magnet], ['inverter', u.inverter]].filter(([, x]) => x != null).flatMap(([w, x]) => [h('span', { class: 'faint kv-sep' }, ' · '), h('span', { class: 'faint' }, `${w} ${format(x, 'temperature', { digits: 0 })}`)]),
           u.kw != null ? [h('span', { class: 'faint kv-sep' }, ' · '), h('span', { class: 'faint' }, format(u.kw, 'power'))] : null), newest),
         { title: 'The motor’s stator, rotor magnet and inverter, as the car sends them' }]),
-        pt == null ? null : ['Coolant', aged(n.powertrain_inlet_c, format(pt, 'temperature', { digits: 0 }), newest), { title: 'The coolant at the drive unit’s inlet' }],
+        pt == null ? null : ['Coolant', aged(n.powertrain_inlet_c, format(pt, 'temperature'), newest), { title: 'The coolant at the drive unit’s inlet' }],
         // the charge port's pins: sent while the car charges or its port door is open
         pins ? ['Charge port pins', aged(pins.pair, degrees(pins.values), newest), { title: 'The charge port’s pin temperatures, as the car sends them while it charges or its port door is open' }] : null,
       ])) : null,
@@ -725,6 +725,8 @@ export async function mount(ctx) {
     // pressure where the car sends one. Until the sensors are known to sit on their wheels they are named by the car's
     // own slots ("Sensor 1" to "Sensor 4") and no wheel of the drawing is marked
     const tyres = tv.kpa;
+    // a tenth of a psi: the sensors send steps of about a third of one (bar has its two decimals already)
+    const pressure = getUnits().pressure === 'psi' ? { digits: 1 } : {};
     const byWheel = tv.mapped || tyres.every((p) => p == null);
     const tyre = ([, label], i, right) => {
       const v = tyres[i];
@@ -732,9 +734,9 @@ export async function mount(ctx) {
       const tc = val(n.tyres_c?.[i]);
       return h('div', { class: ['tire', right && 'tire--r', isLow && 'is-low'] },
         h('span', { class: 'tire-pos' }, byWheel ? label : `Sensor ${i + 1}`),
-        h('span', { class: 'tire-val' }, aged(n.tyres_kpa?.[i], quantity(v, 'pressure', { why: v == null ? 'No reading' : null }), newest)),
+        h('span', { class: 'tire-val' }, aged(n.tyres_kpa?.[i], quantity(v, 'pressure', { ...pressure, why: v == null ? 'No reading' : null }), newest)),
         typeof tc === 'number' ? h('span', { class: 'tire-temp' }, aged(n.tyres_c[i], format(tc, 'temperature', { digits: 0 }), newest)) : null,
-        isLow ? h('span', { class: 'tire-note' }, `${format(tv.against[i] - v, 'pressure')} under`) : null);
+        isLow ? h('span', { class: 'tire-note' }, `${format(tv.against[i] - v, 'pressure', pressure)} under`) : null);
     };
     const wheel = (i) => (byWheel && tv.low[i] === true ? 'wheel is-low' : 'wheel');
     const tyrePanel = panel({ title: 'Tyres', icon: 'tire', cover: 'summary.flag.tire_pressure_warning', side: h('span', { class: 'faint' }, agoEl(at(n.tyres_kpa?.[0]) ?? newest, tz)) },
