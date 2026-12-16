@@ -73,9 +73,9 @@ fn a_logs_readings_are_kept_and_an_older_log_or_reading_never_takes_their_place(
         t,
         &[
             ("suction_kpa", Some(412.5), t - 700),
-            ("liquid_c", Some(55.375), t - 400),
-            ("compressor_on", Some(356.0), t - 100),
-            ("compressor_rpm", Some(3910.0), t - 100),
+            ("liquid_c", Some(48.375), t - 400),
+            ("compressor_on", Some(280.0), t - 100),
+            ("compressor_rpm", Some(3080.0), t - 100),
             ("heat_pump_mode", Some(10.0), t - 200),
             ("lcc_solenoid", Some(2.0), t - 200),
         ],
@@ -83,9 +83,9 @@ fn a_logs_readings_are_kept_and_an_older_log_or_reading_never_takes_their_place(
     let v = json(&thermal_view(&e, car).unwrap());
     assert_eq!(v["at_ms"], json!(t));
     assert_eq!(v["values"]["suction_kpa"], json!({ "value": 412.5, "at_ms": t - 700 }));
-    assert_eq!(v["values"]["liquid_c"], json!({ "value": 55.4, "at_ms": t - 400 }), "to the tenth, as the Now's");
+    assert_eq!(v["values"]["liquid_c"], json!({ "value": 48.4, "at_ms": t - 400 }), "to the tenth, as the Now's");
     assert_eq!(v["values"]["compressor_on"], json!({ "value": true, "at_ms": t - 100 }));
-    assert_eq!(v["values"]["compressor_rpm"]["value"], json!(3910.0));
+    assert_eq!(v["values"]["compressor_rpm"]["value"], json!(3080.0));
     assert_eq!(v["values"]["heat_pump_mode"]["value"], json!("cabin_heat_from_coolant"));
     assert_eq!(v["values"]["lcc_solenoid"]["value"], json!(false), "closed");
     assert!(v["values"]["discharge_c"].is_null());
@@ -124,7 +124,7 @@ fn the_live_stream_is_over_the_stored_readings_while_it_is_live_and_shown() {
     let t = now_ms();
     store(&e, car, t - 30_000, &[("octovalve_deg", Some(5.0), t - 30_000), ("suction_kpa", Some(400.0), t - 30_000)]);
     assert!(e.live_can_open(car).unwrap().contains(&(0x2C1, true)), "the bridge is asked for them");
-    assert!(e.live_can_frames(car, &[octovalve(t, 125), compressor(t, 356)]));
+    assert!(e.live_can_frames(car, &[octovalve(t, 125), compressor(t, 280)]));
     // the switch off: hidden, and none of the stream's values
     let v = thermal_view(&e, car).unwrap();
     assert_eq!((v.live.state, v.live.age_ms.is_some(), v.at_ms), ("hidden", true, Some(t - 30_000)));
@@ -136,7 +136,7 @@ fn the_live_stream_is_over_the_stored_readings_while_it_is_live_and_shown() {
     assert_eq!((v.live.state, v.at_ms), ("live", Some(t)));
     let octo = v.values["octovalve_deg"].as_ref().unwrap();
     assert_eq!((&octo.value, octo.at_ms), (&ThermalWord::Number(125.0), t));
-    assert_eq!(v.values["compressor_rpm"].as_ref().unwrap().value, ThermalWord::Number(3910.0));
+    assert_eq!(v.values["compressor_rpm"].as_ref().unwrap().value, ThermalWord::Number(3080.0));
     assert_eq!(v.values["suction_kpa"].as_ref().unwrap().at_ms, t - 30_000, "what the stream never sent is stored");
     // a log newer than the stream's frame
     store(&e, car, t + 500, &[("octovalve_deg", Some(65.0), t + 500)]);

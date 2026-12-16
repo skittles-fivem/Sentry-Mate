@@ -16,7 +16,7 @@ import { afterScroll, scrolling } from '../core/stage.js';
 import { drawCoolant } from './thermal-coolant.js';
 import { drawRefrigerant } from './thermal-refrigerant.js';
 import { createDrawing, screenSvg } from './thermal-draw.js';
-import { READ_IDLE_MS, READ_LIVE_MS, flowRate, joined, octovalveWords, pressure, pressureUnit, readingsOf, rpm, screenOf, temperature, valveWords } from './thermal-math.js';
+import { READ_IDLE_MS, READ_LIVE_MS, compressorWords, flowRate, joined, octovalveWords, pressure, pressureUnit, readingsOf, rpm, screenOf, shutOffWords, temperature, valveWords } from './thermal-math.js';
 
 export const id = 'thermal';
 export const css = true;
@@ -27,7 +27,7 @@ const UNIT_NAMES = [['psi', 'psi'], ['bar', 'bar']];
 // a reading this much older than the newest one says its own age in the list
 const OLDER_MS = 60_000;
 
-// the lists: [label, reading, its words from its value]
+// the lists: [label, reading, its words from its value (a number) and all readings]
 const temp = (v) => joined(temperature(v)), turns = (v) => joined(rpm(v), NBSP), litres = (v) => joined(flowRate(v, 1), NBSP);
 const COOLANT = [
   ['Outside air', 'outside_c', temp], ['Radiator fan', 'fan_rpm', turns], ['Octovalve', 'octovalve_deg', octovalveWords],
@@ -42,8 +42,8 @@ const refrigerantRows = (unit) => {
     ['Suction pressure', 'suction_kpa', press], ['Suction temperature', 'suction_c', temp],
     ['Discharge pressure', 'discharge_kpa', press], ['Discharge temperature', 'discharge_c', temp],
     ['Liquid pressure', 'liquid_kpa', press], ['Liquid temperature', 'liquid_c', temp],
-    ['Compressor', 'compressor_rpm', (v) => (v == null ? DASH : v > 0 ? turns(v) : 'Off')], ['Heat pump mode', 'heat_pump_mode', null],
-    ['Chiller valve', 'chiller_pct', valveWords], ['Recirculation valve', 'recirc_pct', valveWords], ['Liquid cooled condenser valve', 'lcc_pct', valveWords],
+    ['Compressor', 'compressor_on', (_, r) => compressorWords(r)], ['Heat pump mode', 'heat_pump_mode', (_, r) => r.mode ?? DASH],
+    ['Chiller valve', 'chiller_pct', valveWords], ['Recirculation valve', 'recirc_pct', valveWords], ['Liquid cooled condenser valve', 'lcc_pct', valveWords], ['Liquid cooled condenser shut-off valve', 'lcc_solenoid', (_, r) => shutOffWords(r.flag('lcc_solenoid'))],
     ['Left cabin condenser valve', 'cabin_left_pct', valveWords], ['Right cabin condenser valve', 'cabin_right_pct', valveWords], ['Evaporator valve', 'evaporator_pct', valveWords],
   ];
 };
@@ -58,7 +58,7 @@ function readingsList(title, icon, rows) {
     update(r, tz) {
       let any = false;
       for (const l of lines) {
-        const text = l.words ? l.words(r.num(l.key)) : r.mode ?? DASH, at = r.at(l.key), missing = text === DASH;
+        const text = l.words(r.num(l.key), r), at = r.at(l.key), missing = text === DASH;
         if (!missing) any = true;
         // (a dash alone says nothing when it is read out)
         if (l.missing !== missing) { l.missing = missing; l.text = null; replace(l.out, missing ? [h('span', { 'aria-hidden': 'true' }, DASH), h('span', { class: 'sr-only' }, 'No reading')] : ''); }

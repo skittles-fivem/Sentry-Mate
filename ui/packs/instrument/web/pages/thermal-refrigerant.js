@@ -124,7 +124,7 @@ export function drawRefrigerant(kit, { pressureUnit }) {
   svg = whole;
   el(svg, 'path', { d: 'M1411 440H1577L1600 461L1623 440H1710.500V713H1628L1602 697L1577 713H1411Q1401 713 1401 703V450Q1401 440 1411 440Z', fill: '#9d9992', stroke: '#cbc8be', 'stroke-width': 1.4, 'stroke-linejoin': 'round' });
   el(svg, 'path', { d: 'M1428 425H1455V446H1428Z', fill: '#f3d9c9', opacity: 0.55 });
-  dot(svg, 1431, 531, has('compressor_rpm')); text(svg, 'Compressor', 1455, 1646, 543.5, 32.5);
+  dot(svg, 1431, 531, known); text(svg, 'Compressor', 1455, 1646, 543.5, 32.5);
   for (const [word, x2, test] of [['RUNNING', 1580, (r) => r.comp === true], ['OFF', 1507, (r) => r.comp === false]]) text(on(el(svg, 'g'), test), word, 1457, x2, 578, 26.5, 500, '#eeece6');
   el(on(el(svg, 'g'), unknown), 'text', { x: 1457, y: 578, 'font-size': 26.5, 'font-weight': 500, fill: '#eeece6' }, DASH);
   text(svg, 'RPM:', 1432, 1516, 630, 32.5, 500, '#f1efe9'); value(svg, (r) => ({ number: rpm(r.num('compressor_rpm')).number, unit: '' }), 1527, 630, 32.5, 1.02, 600, '#fff');
@@ -132,7 +132,7 @@ export function drawRefrigerant(kit, { pressureUnit }) {
   // [x, y, radius, the reading it stands for]: the valves, and the three places where the pressures are measured
   const ring = [[588, 588.5, 37, 'suction_kpa'], [669, 625, 36, 'discharge_kpa'], [604, 709, 56, VALVES.recirc], [737, 695, 52.5, VALVES.lcc], [861.5, 667, 53, VALVES.sol], [1005, 660, 52.5, VALVES.ccr], [1135, 673.5, 52.5, VALVES.ccl], [941.5, 775, 37, 'liquid_kpa'], [991, 881.5, 52, VALVES.chill], [1264, 860, 52.5, VALVES.evap]];
   const vc = el(defs, 'clipPath', { id: id('r-valves') });
-  for (const [x, y, r, k] of ring) { const c = el(svg, 'circle', { cx: x, cy: y, r }); paint((s) => c.setAttribute('fill', s.num(k) != null ? '#3bf000' : C.unknown)); el(vc, 'circle', { cx: x, cy: y, r }); }
+  for (const [x, y, r, k] of ring) { const c = el(svg, 'circle', { cx: x, cy: y, r }); paint((s) => c.setAttribute('fill', s.at(k) != null ? '#3bf000' : C.unknown)); el(vc, 'circle', { cx: x, cy: y, r }); }
   const thru = el(svg, 'g', { 'clip-path': url('r-valves'), opacity: 0.36 });
   const keep = el(defs, 'clipPath', { id: id('r-thru') }); el(keep, 'path', { d: 'M640 585H700V662H640ZM1118 615H1156V730H1118Z' }); // (only the two open valves carry the main flow)
   for (const k in stubOf) stroke(stubOf[k], C.red, 26, {}, on(el(thru, 'g'), (m) => known(m) && m.open[k] != null)); const SEE = { ...RED, sw: 24, seg: '#fff2a0' };

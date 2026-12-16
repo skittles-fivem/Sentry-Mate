@@ -77,19 +77,19 @@ test('it opens from the menu and from the Temperatures card, and the screen is i
 
 test('psi at first, bar remembered with the account; temperatures in the person\'s unit', OPTS, () => withPage([], LAPTOP, async ({ page, context, origin }) => {
   await open(page, `${origin}/cars/c1/thermal?screen=refrigerant`);
-  assert.equal(await read(page, 'discharge_kpa'), '232 psi');
-  assert.equal(await read(page, 'discharge_c'), '57°C');
-  assert.ok((await drawn(page, 'refrigerant')).includes('232psi'));
+  assert.equal(await read(page, 'discharge_kpa'), '218 psi');
+  assert.equal(await read(page, 'discharge_c'), '66°C');
+  assert.ok((await drawn(page, 'refrigerant')).includes('218psi'));
   const saved = page.waitForResponse((r) => r.request().method() === 'PATCH' && /me\/preferences/.test(r.url()));
   await page.getByRole('button', { name: 'bar', exact: true }).click();
   assert.equal((await saved).status(), 200);
-  assert.equal(await read(page, 'discharge_kpa'), '16.0 bar');
+  assert.equal(await read(page, 'discharge_kpa'), '15.0 bar');
   await prefs(context, origin, { units: { temperature: 'f' } });
   await open(page, `${origin}/cars/c1/thermal?screen=refrigerant`);
-  assert.equal(await read(page, 'discharge_kpa'), '16.0 bar');
-  assert.equal(await read(page, 'discharge_c'), '135°F');
+  assert.equal(await read(page, 'discharge_kpa'), '15.0 bar');
+  assert.equal(await read(page, 'discharge_c'), '151°F');
   const t = await drawn(page, 'refrigerant');
-  assert.ok(t.includes('16bar') && t.includes('135°F') && !t.some((x) => /psi|°C/.test(x)), t.join('|'));
+  assert.ok(t.includes('15bar') && t.includes('151°F') && !t.some((x) => /psi|°C/.test(x)), t.join('|'));
 }));
 
 test('live: a new reading shows within about a second, the fluids move, and stop when the stream does', OPTS, () => withPage(['--live-now', 'live'], LAPTOP, async ({ page, origin }) => {
@@ -124,7 +124,7 @@ test('the person asks for less motion: the drawing stays still while live', OPTS
 
 test('a sleeping car says so and shows how old its last readings are, with nothing moving', OPTS, () => withPage(['--now-scene', 'asleep'], LAPTOP, async ({ page, origin }) => {
   const old = await (await page.request.get(`${origin}/api/v1/cars/c1/now`)).json();
-  await answers(page, (v, b) => { b.at_ms = old.at_ms - 7_200_000; for (const k in v) v[k] = null; v.compressor_rpm = { value: 2500, at_ms: b.at_ms }; v.cabin_left_pct = { value: 100, at_ms: b.at_ms }; });
+  await answers(page, (v, b) => { b.at_ms = old.at_ms - 7_200_000; for (const k in v) v[k] = null; v.compressor_on = { value: true, at_ms: b.at_ms }; v.cabin_left_pct = { value: 100, at_ms: b.at_ms }; });
   await open(page, `${origin}/cars/c1/thermal?screen=refrigerant`);
   assert.match(await page.locator('.th-status').textContent(), /^AsleepLast readings 2\sh/);
   const a = await offsets(page);

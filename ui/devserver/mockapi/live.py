@@ -559,13 +559,13 @@ def _can_extras(can, driving, vals, ts, since, legacy=False, port_open=False, ch
     }, ts)
 
 
-# the Thermal page's readings (/cars/{car}/thermal), by name; the last two no car sends yet
+# the Thermal page's readings (/cars/{car}/thermal), by name
 THERMAL_KEYS = ("powertrain_pump_rpm", "battery_pump_rpm", "powertrain_flow_lpm", "battery_flow_lpm",
                 "powertrain_inlet_c", "battery_inlet_c", "outside_c", "dcdc_c", "charger_c", "infotainment_c",
                 "battery_max_c", "battery_min_c", "rear_inverter_c", "front_inverter_c", "suction_kpa", "discharge_kpa",
-                "liquid_kpa", "suction_c", "discharge_c", "liquid_c", "compressor_rpm", "chiller_pct", "recirc_pct",
+                "liquid_kpa", "suction_c", "discharge_c", "liquid_c", "compressor_on", "compressor_rpm", "chiller_pct", "recirc_pct",
                 "lcc_pct", "cabin_left_pct", "cabin_right_pct", "evaporator_pct", "octovalve_deg", "heat_pump_mode",
-                "fan_rpm", "autopilot_c")
+                "fan_rpm", "autopilot_c", "lcc_solenoid")
 
 
 def thermal_object(app, car_id, t):
@@ -596,14 +596,15 @@ def thermal_object(app, car_id, t):
         warm = out["powertrain_inlet_c"]["value"]
         charging = n.get("state") == "charging"
         for k, v in {
-            "powertrain_pump_rpm": 3300 + 30 * step, "battery_pump_rpm": 3390 + 30 * step,
+            "powertrain_pump_rpm": 3600 + 30 * step, "battery_pump_rpm": 3750 + 30 * step,
             "powertrain_flow_lpm": round(9.0 + 0.1 * step, 1), "battery_flow_lpm": round(9.2 + 0.1 * step, 1),
-            "dcdc_c": round(warm + 1.4, 1), "charger_c": round(warm + (9.0 if charging else 0.3), 1), "infotainment_c": 24.0,
-            "suction_kpa": 303.0, "discharge_kpa": 1600.0, "liquid_kpa": 1400.0,
-            "suction_c": 3.0, "discharge_c": 57.0, "liquid_c": 46.0, "compressor_rpm": 2550 + 10 * step,
-            "chiller_pct": 46.0, "recirc_pct": 0.0, "lcc_pct": 100.0 if charging else 0.0,
+            "dcdc_c": round(warm + 1.4, 1), "charger_c": round(warm + (9.0 if charging else 0.3), 1), "infotainment_c": 23.0,
+            "autopilot_c": 35.0, "fan_rpm": (1400 if charging else 800) + 40 * (step % 2),
+            "suction_kpa": 337.5, "discharge_kpa": 1500.0, "liquid_kpa": 1437.5,
+            "suction_c": 6.5, "discharge_c": 66.0, "liquid_c": 50.0, "compressor_on": True, "compressor_rpm": 3080 + 10 * step,
+            "chiller_pct": 46.0, "recirc_pct": 0.0, "lcc_pct": 100.0 if charging else 0.0, "lcc_solenoid": charging,
             "cabin_left_pct": 0.0 if charging else 100.0, "cabin_right_pct": 0.0, "evaporator_pct": 0.0,
-            "octovalve_deg": 125 if charging else 95, "heat_pump_mode": "battery_heat" if charging else "cabin_heat",
+            "octovalve_deg": 65 if charging else 95, "heat_pump_mode": "battery_heat" if charging else "cabin_heat",
         }.items():
             put(k, v, at)
     newest = n.get("at_ms")
