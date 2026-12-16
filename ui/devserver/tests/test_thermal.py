@@ -38,7 +38,7 @@ class Thermal(ServerCase):
         v = b["values"]
         self.assertEqual((v["octovalve_deg"]["value"], v["heat_pump_mode"]["value"]), (95, "cabin_heat"))
         self.assertGreater(v["discharge_kpa"]["value"], v["suction_kpa"]["value"])
-        self.assertEqual(len(v), 42)
+        self.assertEqual(len(v), 43)
         self.assertTrue(all(v.values()), v)
         self.assertTrue(v["rear_oil_sure"]["value"] and v["front_oil_sure"]["value"] and v["washer_fluid_ok"]["value"])
         self.assertIs(v["compressor_on"]["value"], True)
