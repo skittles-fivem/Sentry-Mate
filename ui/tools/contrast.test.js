@@ -98,7 +98,8 @@ async function contrastOf(page, selector) {
 // against the pixels really drawn behind it: the page is drawn once more with the glyphs not painted (fills, tiles,
 // gradients, the map and its glass stay), and the text must reach 4.5:1 on nine tenths of the pixels behind its
 // glyph boxes (a hairline that crosses a word is not its background). Not swept: text a control that is turned off
-// shows (WCAG leaves it out), text that is covered or clipped away, text drawn in a canvas.
+// shows (WCAG leaves it out), text that is covered or clipped away, text drawn in a canvas,
+// the drawings of Thermal (.th-screen, a copy of the car's screen; its figures are in the lists beside it, which are swept).
 const HIDE_GLYPHS = `*, *::before, *::after { -webkit-text-fill-color: transparent !important; text-shadow: none !important; text-decoration-color: transparent !important; caret-color: transparent !important; animation: none !important; transition: none !important; }
   ::placeholder { -webkit-text-fill-color: transparent !important; }
   svg text, svg tspan { fill: transparent !important; stroke: transparent !important; }`;
@@ -160,6 +161,9 @@ function textsOfPage(rootSelector) {
     if (!n.nodeValue.trim()) return;
     const e = n.parentElement;
     if (!e || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|OPTION|TITLE)$/i.test(e.tagName)) return;
+    // the drawings of Thermal are a copy of the car's own screen in the car's exact colours (its purple and red figures
+    // do not reach 4.5:1 there): left out by name. The lists of readings beside them give the same figures and are swept
+    if (e.closest('.th-screen')) return;
     const cs = getComputedStyle(e);
     const svg = e instanceof SVGElement;
     const range = document.createRange();

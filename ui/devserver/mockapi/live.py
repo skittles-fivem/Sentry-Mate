@@ -559,6 +559,61 @@ def _can_extras(can, driving, vals, ts, since, legacy=False, port_open=False, ch
     }, ts)
 
 
+# the Thermal page's readings (/cars/{car}/thermal), by name; the last two no car sends yet
+THERMAL_KEYS = ("powertrain_pump_rpm", "battery_pump_rpm", "powertrain_flow_lpm", "battery_flow_lpm",
+                "powertrain_inlet_c", "battery_inlet_c", "outside_c", "dcdc_c", "charger_c", "infotainment_c",
+                "battery_max_c", "battery_min_c", "rear_inverter_c", "front_inverter_c", "suction_kpa", "discharge_kpa",
+                "liquid_kpa", "suction_c", "discharge_c", "liquid_c", "compressor_rpm", "chiller_pct", "recirc_pct",
+                "lcc_pct", "cabin_left_pct", "cabin_right_pct", "evaporator_pct", "octovalve_deg", "heat_pump_mode",
+                "fan_rpm", "autopilot_c")
+
+
+def thermal_object(app, car_id, t):
+    """`GET /cars/{car}/thermal`: the newest reading of each, or null. Made-up, plausible figures: c1 and the other
+    modern cars warm the cabin from the battery's coolant (c2, charging, the battery from outside air). The readings the Now has too
+    are the Now's own, so the pages agree. A car with no CAN Bridge, a legacy Model S/X and the scenes `asleep` (the
+    last readings are hours behind the car's newest CAN data) and `never-seen` have none but those. While c1's live
+    stream runs (`--live-now live`) the pumps and the compressor move a little each second."""
+    n = now_object(app, car_id, t)
+    lv = n.get("live")
+    out = dict.fromkeys(THERMAL_KEYS)
+
+    def put(key, v, at):
+        out[key] = W(v, at)
+    for k in ("powertrain_inlet_c", "battery_inlet_c", "outside_c", "rear_inverter_c", "front_inverter_c"):
+        w = n.get(k)
+        if w is not None:
+            put(k, w["value"], w["at_ms"])
+    b = n.get("bricks") or {}
+    for k, of in (("battery_max_c", "warmest_c"), ("battery_min_c", "coolest_c")):
+        if b.get(of):
+            put(k, b[of]["value"], b[of]["at_ms"])
+    h = app.ds.history(car_id)
+    scene = getattr(app.cfg, "now_scene", "data") if car_id == "c1" else "data"
+    at = (n.get("powertrain_inlet_c") or {}).get("at_ms")
+    if h is not None and h.car.profile != "tesla-sx-legacy" and at is not None and scene not in ("asleep", "never-seen"):
+        step = (t // 1000) % 5 if lv and lv["state"] == "live" else 0
+        warm = out["powertrain_inlet_c"]["value"]
+        charging = n.get("state") == "charging"
+        for k, v in {
+            "powertrain_pump_rpm": 3300 + 30 * step, "battery_pump_rpm": 3390 + 30 * step,
+            "powertrain_flow_lpm": round(9.0 + 0.1 * step, 1), "battery_flow_lpm": round(9.2 + 0.1 * step, 1),
+            "dcdc_c": round(warm + 1.4, 1), "charger_c": round(warm + (9.0 if charging else 0.3), 1), "infotainment_c": 24.0,
+            "suction_kpa": 303.0, "discharge_kpa": 1600.0, "liquid_kpa": 1400.0,
+            "suction_c": 3.0, "discharge_c": 57.0, "liquid_c": 46.0, "compressor_rpm": 2550 + 10 * step,
+            "chiller_pct": 46.0, "recirc_pct": 0.0, "lcc_pct": 100.0 if charging else 0.0,
+            "cabin_left_pct": 0.0 if charging else 100.0, "cabin_right_pct": 0.0, "evaporator_pct": 0.0,
+            "octovalve_deg": 125 if charging else 95, "heat_pump_mode": "battery_heat" if charging else "cabin_heat",
+        }.items():
+            put(k, v, at)
+    newest = n.get("at_ms")
+    for k in ("battery_max_c", "battery_min_c"):
+        if out[k] is not None and newest is not None and out[k]["at_ms"] + CAN_READING_STALE_MS < newest:
+            out[k] = None
+    live = {"state": "stopped", "age_ms": None} if not lv else {"state": lv["state"], "age_ms": max(0, t - lv["arrived_ms"])}
+    return {"at_ms": newest, "live": live, "values": out}
+
+
 def pack_bricks(app, car):
     """--pack-bricks: the brick count car c1 reports instead of its own 96 (110: a Model S/X's five modules lying across
     the car; 108, 92: the guessed layouts; any other number, say 64: a pack with no published layout). 0: as the car has it."""

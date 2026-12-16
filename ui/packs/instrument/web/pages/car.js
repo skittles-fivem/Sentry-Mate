@@ -675,7 +675,7 @@ export async function mount(ctx) {
     const units = driveUnits(n, live);
     const pins = chargePins(n);
     const pt = val(n.powertrain_inlet_c);
-    const temps = panel({ title: 'Temperatures', icon: 'thermo', side: h('span', { class: 'faint' }, agoEl(newest, tz)) },
+    const temps = panel({ title: 'Temperatures', icon: 'thermo', cls: 'temps-card', side: [h('span', { class: 'faint temps-age' }, agoEl(newest, tz)), panelLink(ctx.link('thermal'), 'Thermal', { title: 'The coolant and refrigerant loops, live' })] },
       h('div', { class: 'temp-rows' },
         [['Outside', n.outside_c, null, ['summary.stat.outside_temp', 'overview.stat.outside_temp']],
           ['Cabin', n.cabin_c, [[18, 24]], ['summary.stat.inside_temp', 'overview.stat.inside_temp']],

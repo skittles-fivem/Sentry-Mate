@@ -27,7 +27,8 @@ test('every page id builds a URL that parses back to the same page and ids', () 
   }
   assert.ok(S.PAGE_IDS.includes('settings-integrations'));
   assert.ok(S.PAGE_IDS.includes('settings-car-control'));
-  assert.equal(S.PAGE_IDS.length, 30, '28 pages plus sign-in and set-up');
+  assert.ok(S.PAGE_IDS.includes('thermal') && S.CAR_PAGES.includes('thermal'));
+  assert.equal(S.PAGE_IDS.length, 31, '29 pages plus sign-in and set-up');
 });
 
 test('old addresses of moved sections lead to where they are now', () => {

@@ -83,6 +83,7 @@ const HOVER_LINES = 10; // hover findings listed per size in the readable report
 const ROUTES = {
   fleet: ['/'],
   car: ['/cars/{car}'],
+  thermal: ['/cars/{car}/thermal', '/cars/{car}/thermal?screen=refrigerant', '/cars/{car}/thermal?screen=both'],
   controls: ['/cars/{car}/controls'],
   timeline: ['/cars/{car}/timeline'],
   'signals-chart': ['/cars/{car}/signals-chart'],

@@ -289,7 +289,8 @@ def delete_one_session(req):
 # ------------------------------------------------------------------ preferences
 
 UNITS = {"distance": ("km", "mi"), "temperature": ("c", "f"), "pressure": ("bar", "psi")}
-PREF_ENUMS = {"range": ("car", "ideal"), "theme": ("light", "dark", "device"), "map_colors": ("dimmed", "original")}
+PREF_ENUMS = {"range": ("car", "ideal"), "theme": ("light", "dark", "device"), "map_colors": ("dimmed", "original"),
+              "thermal_pressure": ("psi", "bar")}
 
 
 def get_prefs(req):
@@ -300,7 +301,7 @@ def get_prefs(req):
 PREF_WORDS = {"units": "units", "range": "range kind", "theme": "theme", "language": "language",
               "interface_size": "text size", "follow_screen": "follow the screen", "map_colors": "map colours",
               "map_style": "map style", "car_order": "car order", "pinned_cars": "pinned cars", "main_car": "main car",
-              "last_car": "last car", "time_zone": "time zone"}
+              "last_car": "last car", "time_zone": "time zone", "thermal_pressure": "Thermal page pressure"}
 
 
 def patch_prefs(req):
@@ -308,7 +309,7 @@ def patch_prefs(req):
     body = req.json()
     bad, rule = {}, {}
     allowed = {"units", "range", "theme", "language", "interface_size", "follow_screen", "map_colors", "map_style", "ui_pack",
-               "car_order", "pinned_cars", "main_car", "last_car", "time_zone"}
+               "car_order", "pinned_cars", "main_car", "last_car", "time_zone", "thermal_pressure"}
     for k in body:
         if k not in allowed:
             bad[k] = "Unknown field."

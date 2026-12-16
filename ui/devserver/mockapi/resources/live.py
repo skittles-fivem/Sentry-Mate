@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 from ..conventions import page
-from ..live import now_object
+from ..live import now_object, thermal_object
 from .. import sources as S
 from ..util import r
 
 
 def get_now(req):
     return now_object(req.app, req.car, req.now)
+
+
+def get_thermal(req):
+    return thermal_object(req.app, req.car, req.now)
 
 
 def awake_reasons(req):
@@ -48,4 +52,5 @@ def awake_reasons(req):
 
 def register(router):
     router.add("/api/v1/cars/{car}/now", GET=get_now)
+    router.add("/api/v1/cars/{car}/thermal", GET=get_thermal)
     router.add("/api/v1/cars/{car}/awake-reasons", GET=awake_reasons)

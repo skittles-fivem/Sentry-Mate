@@ -74,6 +74,7 @@ DEFAULT_PREFS = {
     "follow_screen": True,
     "map_colors": "dimmed",
     "map_style": "default",
+    "thermal_pressure": "psi",  # the Thermal page's own pressure unit
     "ui_pack": None,
     "car_order": [],
     "pinned_cars": [],

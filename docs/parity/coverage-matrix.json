@@ -12,6 +12,10 @@
    "name": "Car overview",
    "route": "/cars/{car}"
   },
+  "thermal": {
+   "name": "Thermal",
+   "route": "/cars/{car}/thermal"
+  },
   "controls": {
    "name": "Controls",
    "route": "/cars/{car}/controls"

@@ -306,12 +306,16 @@ class Preferences(ServerCase):
     def test_get_patch(self):
         p = self.c.get("/api/v1/me/preferences")
         self.assertEqual(set(p), {"units", "range", "theme", "language", "interface_size", "follow_screen", "map_colors",
-                                  "map_style", "ui_pack", "car_order", "pinned_cars", "main_car", "last_car", "time_zone"})
+                                  "map_style", "ui_pack", "car_order", "pinned_cars", "main_car", "last_car", "time_zone",
+                                  "thermal_pressure"})
         self.assertEqual((p["main_car"], p["last_car"]), (None, None))
         self.assertEqual(p["map_colors"], "dimmed")
         self.assertIs(p["follow_screen"], True)
         self.assertEqual(p["language"], "auto")  # a new account follows its browser until it picks one
         self.assertEqual(p["ui_pack"], "instrument")
+        self.assertEqual(p["thermal_pressure"], "psi")
+        self.assertEqual(self.c.json("PATCH", "/api/v1/me/preferences", {"thermal_pressure": "bar"})["thermal_pressure"], "bar")
+        self.c.error("PATCH", "/api/v1/me/preferences", 422, "invalid", body={"thermal_pressure": "kpa"})
         q = self.c.json("PATCH", "/api/v1/me/preferences", {"units": {"distance": "mi"}, "pinned_cars": ["c3"]})
         self.assertEqual(q["units"], {"distance": "mi", "temperature": "c", "pressure": "bar"})
         self.assertEqual(q["pinned_cars"], ["c3"])

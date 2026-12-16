@@ -66,8 +66,8 @@ export const mount = placeholder();
 ```
 
 Registering a page: its id, title, menu group, icon, one-line description, finder words, whether it needs a car
-and its default period are in `core/pages.js` (`PAGES`). The route is in `shared/state.js` (`ROUTES`). All 24
-page ids and `sign-in` and `setup` are already registered; a new page only needs its module.
+and its default period are in `core/pages.js` (`PAGES`). The route is in `shared/state.js` (`ROUTES`). Every
+page id and `sign-in` and `setup` are already registered; a new page only needs its module.
 
 When a page is mounted again: another page, car, drive, charge or period builds it again from scratch. A change of
 the query that the page made itself (`ctx.setQuery`) does not; nor does a `ctx.setQuery` that changes nothing. Back,
@@ -292,7 +292,9 @@ Interface size, Follow screen size and theme controls; `core/prefs.js` the accou
 ## Design tokens and classes
 
 Colours are CSS custom properties on `:root` (dark) and `:root[data-theme="light"]`; never write a colour into a
-page's CSS or JS, read the token (`cssVar('--live')` in JS).
+page's CSS or JS, read the token (`cssVar('--live')` in JS). One exception: the drawings of Thermal
+(`pages/thermal-draw.js`, `thermal-coolant.js`, `thermal-refrigerant.js`) are a copy of the car's screen in its own
+colours, the same in both themes; the lists beside them give the same figures in the tokens.
 
 | Tokens | For |
 |---|---|

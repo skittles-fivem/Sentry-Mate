@@ -55,6 +55,10 @@
 
 .now-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--gap); margin-bottom: var(--gap); }
 .now-row--2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+/* (a narrow card: the age and the link go under the title, no word is cut) */
+.temps-card .panel-head { flex-wrap: wrap; gap: round(0.25rem, var(--e)) round(0.75rem, var(--e)); }
+.temps-card .panel-title, .temps-age { white-space: nowrap; }
+.temps-age { margin-left: auto; }
 .temp-rows { display: flex; flex-direction: column; gap: round(0.75rem, var(--e)); margin-top: round(0.125rem, var(--e)); }
 .temp-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "label val" "scale scale"; align-items: baseline; row-gap: round(0.4375rem, var(--e)); }
 .temp-row .temp-label { grid-area: label; }
