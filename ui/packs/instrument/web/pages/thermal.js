@@ -22,7 +22,7 @@ import { createDrawing, drawingSvg } from './thermal-draw.js';
 import { thermalFeed } from './thermal-feed.js';
 import { dash, fluidsPanel, oilPanel } from './thermal-fluids.js';
 import { drawRefrigerant, refrigerantScale, refrigerantSize } from './thermal-refrigerant.js';
-import { OLDER_MS, bottleWords, flowRate, joined, octovalveWords, pressure, pressureUnit, readingsOf, rpm, screenOf, temperature, valveWords } from './thermal-math.js';
+import { OLDER_MS, bottleWords, flowRate, heatPerDegree, joined, octovalveWords, pressure, pressureUnit, readingsOf, rpm, screenOf, temperature, valveWords } from './thermal-math.js';
 
 export const id = 'thermal';
 export const css = true;
@@ -38,7 +38,7 @@ const WIDE_REM = 54, WIDE_PX = 904;
 // the lists: [label, reading, its words from its value and all the readings, the car's own name where it is another]
 const temp = (v) => joined(temperature(v), NBSP), turns = (v) => joined(rpm(v), NBSP), litres = (v) => joined(flowRate(v), NBSP);
 const COOLANT = [
-  ['Octovalve', 'octovalve_deg', octovalveWords], ['Coolant bottle', 'coolant_ok', (v, r) => bottleWords(r.is('coolant_ok'))], ['Outside air', 'outside_c', temp, 'Ambient Air'], ['Radiator fan', 'fan_rpm', turns],
+  ['Octovalve', 'octovalve_deg', octovalveWords], ['Coolant bottle', 'coolant_ok', (v, r) => bottleWords(r.is('coolant_ok'))], ['Outside air', 'outside_c', temp, 'Ambient Air'], ['Radiator fan', 'fan_rpm', turns], ['Radiator efficiency', 'radiator_w_per_c', (v) => joined(heatPerDegree(v), NBSP)],
   ['Motor loop pump', 'powertrain_pump_rpm', turns, 'PT Pump'], ['Motor loop inlet', 'powertrain_inlet_c', temp, 'PT Loop Inlet'], ['Motor loop flow', 'powertrain_flow_lpm', litres, 'PT Loop Flow'],
   ['Battery loop pump', 'battery_pump_rpm', turns, 'Battery Pump'], ['Battery loop inlet', 'battery_inlet_c', temp], ['Battery loop flow', 'battery_flow_lpm', litres],
   ['DC-DC converter', 'dcdc_c', temp, 'PCS DCDC'], ['Charger', 'charger_c', temp, 'PCS Charger'], ['Rear inverter', 'rear_inverter_c', temp, 'Rear Drive Inverter'], ['Front inverter', 'front_inverter_c', temp, 'Front Drive Inverter'],

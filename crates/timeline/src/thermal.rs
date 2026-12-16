@@ -45,6 +45,7 @@ pub const THERMAL_NAMES: &[&str] = &[
     "octovalve_deg",
     "heat_pump_mode",
     "fan_rpm",
+    "radiator_w_per_c",
     "autopilot_c",
     "lcc_solenoid",
     "rear_oil_c",
@@ -225,6 +226,10 @@ const LAYOUTS: &[Layout] = &[
     at("octovalve_deg", 0x2C1, (0x03, 2), 16, 8, 1.0).max(180.0),
     at("heat_pump_mode", 0x2C1, (0x03, 1), 46, 4, 1.0).kind(ThermalKind::Word(HEAT_PUMP_MODES)),
     at("fan_rpm", 0x2BF, (0x07, 2), 56, 8, 40.0),
+    // the heat the radiator moves for each degree between its coolant and the air, as the car works it out from the air
+    // that goes through it: 0 parked with the fan off, more with the fan's and the car's speed. (The DBC's place for it
+    // on this page is an older car software's)
+    at("radiator_w_per_c", 0x381, (0x1F, 15), 34, 7, 8.0),
     // (its top bit says the value is one: from 0 °C up. About once a second, at times some seconds apart)
     Layout { offset: -128.0, ..at("autopilot_c", 0x3FC, NO_PAGE, 0, 8, 1.0) }.chassis_bus().hold(SELDOM_HOLD_MS),
     at("lcc_solenoid", 0x2BF, (0x0F, 1), 40, 2, 1.0).switch(1, 2),

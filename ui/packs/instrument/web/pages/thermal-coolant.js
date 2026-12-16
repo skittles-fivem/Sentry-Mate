@@ -8,7 +8,7 @@
 import { setAttr } from '../shared/live.js';
 import { DASH } from '../shared/units.js';
 import { path } from './thermal-path.js';
-import { LOOPS, bottleWords, flowRate, loopParts, rpm, temperature } from './thermal-math.js';
+import { LOOPS, bottleWords, flowRate, heatPerDegree, loopParts, rpm, temperature } from './thermal-math.js';
 
 const deg = (k) => (r) => temperature(r.num(k)), turns = (k) => (r) => rpm(r.num(k)), litres = (k) => (r) => flowRate(r.num(k));
 const MID = 'middle';
@@ -54,7 +54,7 @@ const TALL = {
     PC: [[T.p1, T.top + 47, 14], [T.c1, T.top + 47, 14]], RC: step(T.r1, T.c1), PB: step(T.p1, T.b1), CR: step(T.c0, T.r0),
   },
   dead: [[T.r0, T.top + 17, 12], [T.r1, T.top + 17, 12]],
-  arrows: { P: [T.p1, 201, 90], R: [T.r1, 307, 90], C: [T.c0, 552, -90], B: [T.p0, 640, -90] },
+  arrows: { P: [T.p1, 201, 90], R: [T.r1, 313, 90], C: [T.c0, 552, -90], B: [T.p0, 640, -90] },
   valve: [6, 332, 338, 156],
 };
 const layout = (tall) => (tall ? TALL : WIDE);
@@ -70,19 +70,13 @@ const CAR = {
 const ELECTRONICS = [['DC-DC', 'dcdc_c'], ['Charger', 'charger_c'], ['Rear inverter', 'rear_inverter_c'], ['Front inverter', 'front_inverter_c']];
 
 export function drawCoolant(kit, { tall }) {
-  const L = layout(tall), { el, on, under, part, pipe } = kit, [x, y, width, height] = L.valve;
+  const L = layout(tall), { el, under, part, pipe } = kit, [x, y, width, height] = L.valve;
   const body = part(CAR.octo, { class: 'th-octo' }, under);
   el(body, 'rect', { x, y, width, height, rx: 16 });
-  /** The passages through the valve's body while it stands this way. */
-  const bores = (loop, lines) => { const g = on(el(body, 'g', { class: 'th-bores' }), (r) => r.loop === loop); for (const pts of lines) { const b = el(g, 'g', { class: 'th-bore' }), d = String(path(pts)); el(b, 'path', { d }); el(b, 'path', { d }); } };
-  const passage = (n, next) => [L.lengths[n].at(-1), ...L.joins[n + next], L.lengths[next][0]];
 
   // each way the valve stands: its rings. Only the joins inside the valve differ
   for (const loop in LOOPS) {
-    const rings = loopParts(loop).map(([names]) => [...names].map((n, k) => [n, names[k + 1] ?? names[0]])), dead = [L.lengths.R[0], ...L.dead, L.lengths.R.at(-1)];
-    const bypassed = !rings.flat().some(([n]) => n === 'R');
-    bores(loop, [...rings.flat().map((j) => passage(...j)), ...(bypassed ? [dead] : [])]);
-    if (bypassed) pipe(dead, { state: (r) => (r.loop === loop ? 'idle' : null) });
+    if (!loopParts(loop).some(([names]) => names.includes('R'))) pipe([L.lengths.R[0], ...L.dead, L.lengths.R.at(-1)], { state: (r) => (r.loop === loop ? 'idle' : null) });
     loopParts(loop).forEach(([names, speed], i) => {
       const q = [...names].flatMap((n, k) => [...L.lengths[n], ...L.joins[n + (names[k + 1] ?? names[0])]]);
       const middle = [(q.at(-1)[0] + q[0][0]) / 2, (q.at(-1)[1] + q[0][1]) / 2];
@@ -95,6 +89,7 @@ export function drawCoolant(kit, { tall }) {
 }
 
 const octovalve = (r) => (r.loop ? LOOPS[r.loop] : r.num('octovalve_deg') == null ? DASH : 'Unknown position');
+const efficiency = (r) => heatPerDegree(r.num('radiator_w_per_c'));
 const cooling = (r) => r.loop != null && r.loop !== 'bypass';
 const radiator = (r) => (r.loop == null ? '' : cooling(r) ? 'In use' : 'Bypassed');
 // the colour of the ring a length of pipe is in
@@ -142,9 +137,9 @@ function partsWide(kit) {
   g = put(218, UP, 121, 'Coolant bottle', { car: CAR.bottle }); bottle(kit, g, 230, UP + 17);
   g = put(361, UP, 204, 'Liquid-cooled condenser', { car: CAR.lcc, tone: 'hot', lit: warms }); text(g, 373, UP + 17, 'Valve'); words(g, 553, UP + 17, condenser, 'th-state', 'end');
   // R
-  g = card(X - 168, 8, 336, 62, { car: CAR.radiator, lit: cooling });
-  text(g, 536, 30, 'Radiator', 'th-strong'); words(g, 848, 30, radiator, 'th-state', 'end');
-  pair(g, 536, 56, 'Outside air', deg('outside_c'), 74); wheel(g, 702, 50, 14, 'fan_rpm'); pair(g, 724, 56, 'Fan', turns('fan_rpm'), 30);
+  g = card(X - 240, 8, 480, 62, { car: CAR.radiator, lit: cooling });
+  text(g, 464, 30, 'Radiator', 'th-strong'); words(g, 920, 30, radiator, 'th-state', 'end');
+  pair(g, 464, 56, 'Outside air', deg('outside_c'), 74); wheel(g, 634, 50, 14, 'fan_rpm'); pair(g, 656, 56, 'Fan', turns('fan_rpm'), 30); text(g, 780, 56, 'Efficiency'); value(g, 920, 57, efficiency, 'th-num', 'end');
   // the valve: its name on a strip that the pipes go under
   g = card(X - HALF, Y - HALF - NAME, 2 * HALF, NAME, { car: CAR.octo }); text(g, X, Y - HALF - 29, 'Octovalve', 'th-name', MID); words(g, X, Y - HALF - 11, octovalve, 'th-strong', MID);
   // C
@@ -177,9 +172,9 @@ function partsTall(kit) {
   g = card(p1 - 56, 130, 112, 58, { car: CAR.bottle }); text(g, p1, 154, 'Coolant bottle', 'th-strong', MID); bottle(kit, g, p1, 175, MID);
   g = card(p1 - 56, 214, 112, 80, { car: CAR.lcc, tone: 'hot', lit: warms }); text(g, p1, 237, 'Liquid-cooled', 'th-strong', MID); text(g, p1, 255, 'condenser', 'th-strong', MID); words(g, p1, 279, condenser, 'th-state', MID);
   // R
-  g = card(249, 130, 95, 150, { car: CAR.radiator, lit: cooling });
-  text(g, 258, 152, 'Radiator', 'th-strong'); words(g, 258, 171, radiator, 'th-state');
-  text(g, 258, 196, 'Outside air'); value(g, 258, 218, deg('outside_c')); text(g, 258, 245, 'Fan'); wheel(g, 328, 240, 10, 'fan_rpm'); value(g, 258, 267, turns('fan_rpm'));
+  g = card(249, 118, 95, 176, { car: CAR.radiator, lit: cooling });
+  text(g, 258, 139, 'Radiator', 'th-strong'); words(g, 258, 157, radiator, 'th-state');
+  text(g, 258, 178, 'Outside air'); value(g, 258, 198, deg('outside_c')); text(g, 258, 221, 'Fan'); wheel(g, 328, 216, 10, 'fan_rpm'); value(g, 258, 241, turns('fan_rpm')); text(g, 258, 264, 'Efficiency'); value(g, 258, 284, efficiency);
   // the valve: its name on a strip that the pipes go under
   g = card(6, 332, 338, 30, { car: CAR.octo }); text(g, 18, 352, 'Octovalve'); words(g, 332, 352, octovalve, 'th-strong', 'end');
   // C

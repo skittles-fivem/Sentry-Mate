@@ -19,7 +19,7 @@ const body = (values, live = { state: 'live', age_ms: 200 }) => ({ at_ms: NOW, l
 
 test('no reading is a dash with no unit, never a 0', async () => {
   const m = await load('pages/thermal-math.js');
-  for (const p of [m.temperature(null), m.pressure(null, 'psi'), m.pressure(null, 'bar'), m.rpm(null), m.flowRate(null)]) assert.equal(m.joined(p), '—');
+  for (const p of [m.temperature(null), m.pressure(null, 'psi'), m.pressure(null, 'bar'), m.rpm(null), m.flowRate(null), m.heatPerDegree(null)]) assert.equal(m.joined(p), '—');
   assert.deepEqual([m.octovalveWords(null), m.valveWords(null), m.modeWords(null), m.modeWords('')], ['—', '—', null, null]);
   assert.deepEqual([m.joined(m.rpm(0), ' '), m.joined(m.temperature(0)), m.joined(m.flowRate(0), ' ')], ['0 RPM', '0.0°C', '0.0 L/min']);
   for (const b of [null, {}, body({}), { at_ms: null, live: { state: 'stopped', age_ms: null }, values: {} }]) {

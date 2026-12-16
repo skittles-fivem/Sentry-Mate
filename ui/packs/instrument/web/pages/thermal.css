@@ -38,9 +38,6 @@
 .th-arrow { fill: var(--tone); stroke: var(--ground); stroke-width: 2.5; stroke-linejoin: round; paint-order: stroke; }
 
 .th-octo rect { fill: var(--card); stroke: var(--line-3); stroke-width: 1.5; }
-/* a passage through the octovalve: a bore in its body, with the pipe's own fluid and arrow in it */
-.th-bore path { fill: none; stroke: var(--line-3); stroke-width: 25; }
-.th-bore path + path { stroke: var(--ground); stroke-width: 22; }
 /* the order the coolant takes through the power electronics */
 .th-rail { fill: none; stroke: color-mix(in srgb, var(--tone) 38%, var(--ground)); stroke-width: 4; }
 .th-stop { fill: var(--card); stroke: var(--tone); stroke-width: 2; }
@@ -73,8 +70,6 @@
 .th-svg[data-layout="tall"] .th-pipe { stroke-width: 10; }
 .th-svg[data-layout="tall"] .th-idle .th-pipe { stroke-width: 7; }
 .th-svg[data-layout="tall"] .th-flow { stroke-width: 5; }
-.th-svg[data-layout="tall"] .th-bore path { stroke-width: 21; }
-.th-svg[data-layout="tall"] .th-bore path + path { stroke-width: 18; }
 
 /* the list: folded on a computer, open on a phone */
 .th-list { margin-top: round(0.75rem, var(--e)); border-top: 1px solid var(--line); padding-top: round(0.625rem, var(--e)); }

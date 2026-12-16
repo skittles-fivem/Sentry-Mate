@@ -569,7 +569,7 @@ THERMAL_KEYS = ("powertrain_pump_rpm", "battery_pump_rpm", "powertrain_flow_lpm"
                 "battery_max_c", "battery_min_c", "rear_inverter_c", "front_inverter_c", "suction_kpa", "discharge_kpa",
                 "liquid_kpa", "suction_c", "discharge_c", "liquid_c", "compressor_on", "compressor_rpm", "chiller_pct", "recirc_pct",
                 "lcc_pct", "cabin_left_pct", "cabin_right_pct", "evaporator_pct", "octovalve_deg", "heat_pump_mode",
-                "fan_rpm", "autopilot_c", "lcc_solenoid", "coolant_ok", "brake_fluid_ok", "washer_fluid_ok",
+                "fan_rpm", "radiator_w_per_c", "autopilot_c", "lcc_solenoid", "coolant_ok", "brake_fluid_ok", "washer_fluid_ok",
                 "rear_oil_c", "rear_oil_sure", "rear_oil_flow_lpm", "front_oil_c", "front_oil_sure", "front_oil_flow_lpm")
 
 
@@ -607,7 +607,7 @@ def thermal_object(app, car_id, t):
             "powertrain_pump_rpm": 3600 + 30 * step, "battery_pump_rpm": 3750 + 30 * step,
             "powertrain_flow_lpm": round(9.0 + 0.1 * step, 1), "battery_flow_lpm": round(9.2 + 0.1 * step, 1),
             "dcdc_c": round(warm + 1.4, 1), "charger_c": round(warm + (9.0 if charging else 0.3), 1), "infotainment_c": 23.0,
-            "autopilot_c": 35.0, "fan_rpm": (1400 if charging else 800) + 40 * (step % 2),
+            "autopilot_c": 35.0, "fan_rpm": (1400 if charging else 800) + 40 * (step % 2), "radiator_w_per_c": 104.0 if charging else 64.0,
             "suction_kpa": 337.5, "discharge_kpa": 1500.0, "liquid_kpa": 1437.5,
             "suction_c": 6.5, "discharge_c": 66.0, "liquid_c": 50.0, "compressor_on": True, "compressor_rpm": 3080 + 10 * step,
             "chiller_pct": 46.0, "recirc_pct": 0.0, "lcc_pct": 100.0 if charging else 0.0, "lcc_solenoid": charging,

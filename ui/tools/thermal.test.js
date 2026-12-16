@@ -367,7 +367,7 @@ test('long readings with their decimals fit: no words over each other or out of 
   for (const view of [LAPTOP, PHONE]) await withPage(['--live-now', 'live'], view, async ({ page, context, origin }) => {
     await prefs(context, origin, { units: { temperature: 'f' } });
     const hot = Object.fromEntries(['powertrain_inlet_c', 'battery_inlet_c', 'outside_c', 'dcdc_c', 'charger_c', 'infotainment_c', 'autopilot_c', 'battery_max_c', 'battery_min_c', 'rear_inverter_c', 'front_inverter_c', 'suction_c', 'discharge_c', 'liquid_c'].map((k) => [k, 48.2]));
-    await sends(page, origin, { values: { ...hot, powertrain_flow_lpm: 14.4, battery_flow_lpm: 14.4, powertrain_pump_rpm: 6060, battery_pump_rpm: 5850, fan_rpm: 1840, compressor_rpm: 8990, suction_kpa: 1600, discharge_kpa: 2400, liquid_kpa: 2400 } });
+    await sends(page, origin, { values: { ...hot, powertrain_flow_lpm: 14.4, battery_flow_lpm: 14.4, powertrain_pump_rpm: 6060, battery_pump_rpm: 5850, fan_rpm: 1840, radiator_w_per_c: 232, compressor_rpm: 8990, suction_kpa: 1600, discharge_kpa: 2400, liquid_kpa: 2400 } });
     await open(page, `${origin}/cars/c1/thermal?screen=both`);
     const bad = await page.evaluate(() => [...document.querySelectorAll('.th-svg')].flatMap((svg) => {
       const b = (e) => { const r = e.getBoundingClientRect(); return { l: r.left, r: r.right, t: r.top, b: r.bottom, s: e.textContent }; };

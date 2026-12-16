@@ -147,6 +147,8 @@ export const temperature = (c) => of(c, 'temperature', { digits: 1 });
 /** A pressure in the page's own unit (psi or bar). */
 export const pressure = (kpa, unit) => of(kpa, 'pressure', { units: { pressure: unit }, digits: 1 });
 export const rpm = (v) => (v == null ? none('RPM') : { number: whole(v), unit: 'RPM' });
+/** How well the radiator moves heat, in the car's own unit: watts for each degree. */
+export const heatPerDegree = (v) => (v == null ? none('W/°C') : { number: whole(v), unit: 'W/°C' });
 export const flowRate = (v) => (v == null ? none('L/min') : { number: formatNumber(v, { minimumFractionDigits: 1, maximumFractionDigits: 1 }), unit: 'L/min' });
 /** The two pieces as one text, a temperature's unit close up as on the car's screen. */
 export const joined = (p, sep = '') => (p.unit ? p.number + sep + p.unit : p.number);

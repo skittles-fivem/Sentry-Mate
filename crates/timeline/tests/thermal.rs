@@ -62,6 +62,7 @@ fn every_reading_is_read_from_its_place_and_page() {
         (3.0, 0x381, &bytes(1, &[(25, 8, 90)])),
         (3.1, 0x381, &bytes(21, &[(16, 11, 800)])),
         (3.2, 0x381, &bytes(14, &[(45, 11, 700)])),
+        (3.25, 0x381, &bytes(15, &[(34, 7, 29)])),
         (3.3, 0x2A1, &bytes(0, &[(0, 16, 123)])),
         (3.4, 0x2C1, &bytes(2, &[(16, 8, 125)])),
         (3.5, 0x2C1, &bytes(1, &[(46, 4, 10)])),
@@ -72,6 +73,7 @@ fn every_reading_is_read_from_its_place_and_page() {
         ("powertrain_pump_rpm", 3000.0),
         ("battery_pump_rpm", 3300.0),
         ("fan_rpm", 1080.0),
+        ("radiator_w_per_c", 232.0),
         ("liquid_kpa", 2000.0),
         ("lcc_solenoid", 2.0),
         ("chiller_pct", 20.5),
@@ -172,6 +174,7 @@ fn filler_and_values_no_sensor_has_are_no_reading_and_clear_the_one_before() {
         // (signed: all ones are -1, a reading, but a frame of nothing else is filler)
         ("dcdc_c", 0x2A4, bytes(0, &[(33, 11, 2047)]), ff),
         ("fan_rpm", 0x2BF, bytes(2, &[(56, 8, 0)]), bytes(2, &[(56, 8, 255)])),
+        ("radiator_w_per_c", 0x381, bytes(15, &[]), bytes(15, &[(34, 7, 127)])),
         // (neither open nor closed)
         ("lcc_solenoid", 0x2BF, bytes(1, &[(40, 2, 1)]), bytes(1, &[])),
         ("lcc_solenoid", 0x2BF, bytes(1, &[(40, 2, 1)]), bytes(1, &[(40, 2, 3)])),

@@ -36,6 +36,7 @@
     "octovalve_deg": "number",
     "heat_pump_mode": "word",
     "fan_rpm": "number",
+    "radiator_w_per_c": "number",
     "autopilot_c": "number",
     "lcc_solenoid": "switch",
     "rear_oil_c": "number",
