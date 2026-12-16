@@ -87,6 +87,29 @@
 .th-v:empty, .th-age:empty { display: none; }
 .th-age { margin-left: round(0.5rem, var(--e)); font-weight: 400; }
 
+/* the motors' oil and the car's fluids: one under the other until there is room for both */
+.th-more { display: grid; gap: var(--gap); margin-top: var(--gap); align-items: stretch; }
+@container page (min-width: 44rem) { .th-more { grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr); } }
+.th-oil table { width: 100%; border-collapse: collapse; }
+.th-oil :is(th, td) { padding: round(0.5rem, var(--e)) 0; text-align: right; font-weight: 400; vertical-align: baseline; }
+.th-oil thead :is(th, td) { padding-top: 0; font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); vertical-align: bottom; }
+.th-oil tbody th { text-align: left; }
+.th-oil tbody th, .th-fluids dt { font-size: 0.9375rem; color: var(--text-2); }
+.th-oil tbody tr + tr > *, .th-fluids .kv-row + .kv-row { border-top: 1px solid var(--line); }
+.th-oil :is(th, td) + :is(th, td) { padding-left: round(0.75rem, var(--e)); width: 32%; }
+.th-fig { font-family: var(--font-display); font-size: 1.125rem; font-weight: 500; font-variant-numeric: tabular-nums; }
+.th-oil .unit, .th-about { margin: 0; font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); }
+.th-about { margin-right: round(0.125rem, var(--e)); }
+.th-oil td { white-space: nowrap; }
+.th-oil .th-age { display: block; margin: 0; }
+.th-oil-note { margin: round(0.625rem, var(--e)) 0 0; }
+.th-fluids .kv { gap: 0; }
+.th-fluids .kv-row { padding: round(0.5rem, var(--e)) 0; min-height: round(2.5rem, var(--e)); }
+.th-fluids > .panel-head { margin-bottom: round(0.375rem, var(--e)); }
+.th-fluid-word { font-size: 0.9375rem; font-weight: 600; }
+.th-fluid-word[data-state="ok"] { color: var(--live-ink); }
+.th-fluid-word[data-state="low"] { color: var(--warm-ink); }
+
 /* both side by side once each one is wide enough for its wide drawing */
 @container page (min-width: 130rem) {
   .th-page[data-screen="both"] .th-screens { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
@@ -96,5 +119,6 @@
   .th-page[data-screen="both"] .th-screens { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
 }
 
+:root[data-phone] .th-more :is(thead th, .unit, .th-about, .note, .th-age) { font-size: 0.875rem; }
 :root[data-phone] .th-panel { padding: round(0.875rem, var(--e)) round(0.25rem, var(--e)); }
 :root[data-phone] .th-panel > :is(.panel-head, .th-list) { margin-inline: round(0.625rem, var(--e)); }

@@ -15,6 +15,8 @@ open, and each topic (a job's kind and id, a car's health, the connections, the 
 changed (leaving out a top-level `read_ms`) and its gap since the last one passed: 0.5 s for a job, 1 s for health
 and connections, 2 s for storage. `health` goes to the streams that see the car; the others to admins' streams only.
 A topic that takes long to work out is looked at less often (at most a twentieth of the time goes to it).
+
+`thermal` goes only to the streams of a sign-in session that watches the car's Thermal page (thermal_feed.py).
 """
 
 from __future__ import annotations
@@ -427,6 +429,7 @@ class EventHub:
             self.notch_at = None
             return
         self._safely(lambda: self.live_nows(streams))
+        self._safely(lambda: self.app.thermal.look(streams))
         from . import uploads
         uploads.advance(app, app.clock.now())
         mono = time.monotonic()

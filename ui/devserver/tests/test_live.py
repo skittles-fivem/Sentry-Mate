@@ -227,8 +227,8 @@ class EventDeltas(ServerCase):
 
         def walk(v, path):
             if isinstance(v, dict):
-                if path[:1] == ["bricks"]:
-                    # the pack's bricks have a shape of their own (the time of the last word, the voltages in one
+                if path[:1] in (["bricks"], ["lv_cells"]):
+                    # the pack's bricks and the 12 V battery's cells have a shape of their own (the time of the last word, the voltages in one
                     # array, a temperature with its sensor), none of them a value of one input
                     return
                 if "at_ms" in v:

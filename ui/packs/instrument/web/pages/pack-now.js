@@ -20,6 +20,9 @@ export const packAmps = (a) => format(Number.isFinite(a) ? Math.abs(a) : a, 'cur
 /** The 12 V battery's voltage in words: "15.7 V"; "—" without a reading. */
 export const lvVolts = (v) => format(v, 'voltage', { digits: PACK_DIGITS });
 
+/** The voltage of one of its cells, or how far they are apart: "3.94 V"; "—" without a reading. */
+export const lvCell = (v) => format(v, 'voltage', { digits: 2 });
+
 /** The 12 V battery's state by its own current (A, positive charging it): resting, charging or discharging; null without one. */
 export function lvState(a) {
   if (!Number.isFinite(a)) return null;

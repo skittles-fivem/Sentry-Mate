@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from ..conventions import page
-from ..live import now_object, thermal_object
+from ..errors import bad_input
+from ..live import now_object
 from .. import sources as S
 from ..util import r
 
@@ -13,7 +14,10 @@ def get_now(req):
 
 
 def get_thermal(req):
-    return thermal_object(req.app, req.car, req.now)
+    watch = req.query.get("watch")
+    if watch not in (None, ["1"]):
+        raise bad_input({"watch": "Takes 1 only."})
+    return req.app.thermal.read(req.car, req.session.get("token") if watch else None)
 
 
 def awake_reasons(req):

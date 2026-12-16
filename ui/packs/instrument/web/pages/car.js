@@ -40,7 +40,7 @@ import { bannerWords } from './health-test-words.js';
 import { historyRows, trailDriveId } from './provisional.js';
 import { liveStatus, liveNote, liveRate, isLive, liveOverdue, livePollMs, panelsFor, changedKeys, behindWords, logLagS, LIVE_FAST_MS } from './live-now.js';
 import { follow } from '../shared/live.js';
-import { packVolts, packAmps, lvVolts, lvState as lvStateOf } from './pack-now.js';
+import { packVolts, packAmps, lvVolts, lvCell, lvState as lvStateOf } from './pack-now.js';
 
 export const id = 'car';
 export const css = true;
@@ -369,6 +369,18 @@ export async function mount(ctx) {
       metric('12 V battery', lv == null ? null : aged(n.lv_v, lvVolts(lv), n.at_ms), null, { size: 'sm', explain: lv != null && lvNow ? `low-voltage battery · ${lvNow}` : 'low-voltage battery', why: 'No reading: the 12 V battery’s voltage comes only from a CAN log' }));
   }
 
+  // what the car says of a lithium 12 V battery, under that row: its four cells, how far they are apart, its temperature
+  // and the voltage it is charged to. Nothing at all for a car that does not send them
+  function lvDetails(n) {
+    const c = n.lv_cells;
+    if (!c || c.v?.length !== 4) return null;
+    const row = (name, text) => h('div', null, h('dt', null, name), h('dd', null, text));
+    return h('div', { class: 'lv-cells', role: 'group', 'aria-label': '12 V battery details' },
+      h('p', { class: 'lv-cells-head' }, aged({ value: c.v, at_ms: c.at_ms }, '12 V battery cells', n.at_ms)),
+      h('dl', null, c.v.map((v, i) => row(`Cell ${i + 1}`, lvCell(v)))),
+      h('dl', null, row('Imbalance', lvCell(c.imbalance_v)), row('Temperature', format(c.temp_c, 'temperature')), row('Target', lvVolts(c.target_v))));
+  }
+
   function paintGauge() {
     const n = now, c = n.charge || {};
     const soc = val(n.soc_pct);
@@ -423,6 +435,7 @@ export async function mount(ctx) {
         metric('In the pack', val(n.energy_remaining_kwh), 'energy', { size: 'sm', explain: 'energy remaining' }),
         metric('Full charge', full, 'range', { size: 'sm', explain: 'range at 100 %' })),
       packStats(n),
+      lvDetails(n),
       h('div', { class: 'gauge-est', cover: ['summary.stat.range_estimated', 'nr.dash.est-range'] },
         h('span', null, "Sentry Mate's estimate: "), h('b', null, format(val(n.est_range_km), 'range')),
         h('span', { class: 'faint' }, n.est_basis === 'wh_per_km_30d' ? ' · energy left over the last 30 days’ consumption' : ' · from energy left and recent consumption')));

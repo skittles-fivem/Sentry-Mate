@@ -1,9 +1,9 @@
 // The Thermal page in Chromium on the dev server: it opens from the menu, right under Overview, and from the Overview's
 // Temperatures card; the switch between the screens is in the address and Back undoes it; psi at first, bar remembered
-// with the account; temperatures in the person's unit; a new reading shows within about a second while live; nothing moves when the
+// with the account; temperatures in the person's unit; a new reading is pushed and shows within a second, in place; nothing moves when the
 // person asks for less motion, when the car is not live or when its stream stops; a car that never sent any has dashes
 // and neutral parts; no id is used twice; a computer has the whole drawing in its window; a phone has an upright one with
-// words of 14 px, the list open under it, and nothing scrolls sideways.
+// words of 14 px, the list open under it, and nothing scrolls sideways. Under the drawing: each motor's oil and the fluids.
 // Run: node --test ui/tools/thermal.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -51,7 +51,12 @@ const drawn = (page, screen) => page.evaluate((s) => [...document.querySelectorA
 const offsets = (page) => page.evaluate(() => [...document.querySelectorAll('.th-panel:not([hidden]) [stroke-dashoffset]')].filter((e) => !e.closest('[display="none"]')).map((e) => e.getAttribute('stroke-dashoffset')).join());
 const prefs = async (context, origin, data) => assert.equal((await context.request.patch(`${origin}/api/v1/me/preferences`, { headers: { 'X-Sentry-Mate': '1' }, data })).status(), 200);
 /** The page's reading answered from here: change(values, body) edits the dev server's answer. */
-const answers = (page, change) => page.route('**/api/v1/cars/*/thermal', async (r) => { const res = await r.fetch(), b = await res.json(); change(b.values, b); await r.fulfill({ response: res, json: b }); });
+const answers = (page, change) => page.route(/\/api\/v1\/cars\/[^/]+\/thermal(\?|$)/, async (r) => { const res = await r.fetch(), b = await res.json(); change(b.values, b); await r.fulfill({ response: res, json: b }); });
+/** What the car sends from now on (the dev server's /__dev/thermal): the open page gets it pushed. */
+const sends = async (page, origin, data) => assert.equal((await page.request.post(`${origin}/__dev/thermal`, { data: { car: 'c1', ...data } })).status(), 200);
+const shows = (page, key, text, timeout = 5000) => page.waitForFunction(([k, t]) => document.querySelector(`[data-reading="${k}"]`).textContent.replace(/\s/g, ' ') === t, [key, text], { timeout });
+/** How often the page has read its readings so far. */
+const counted = (page) => { let n = 0; page.on('request', (r) => { if (/\/thermal\?watch=1$/.test(r.url())) n++; }); return () => n; };
 
 test('it opens from the menu and from the Temperatures card, and the screen is in the address', OPTS, () => withPage([], LAPTOP, async ({ page, origin }) => {
   await open(page, `${origin}/cars/c1`, 'car');
@@ -60,10 +65,14 @@ test('it opens from the menu and from the Temperatures card, and the screen is i
   await page.locator('.temps-card .panel-link').click();
   await page.waitForFunction(() => document.documentElement.dataset.ready === 'thermal');
   assert.equal(new URL(page.url()).pathname, '/cars/c1/thermal');
+  // the pressure unit shows only where there are pressures
+  const unit = page.getByRole('group', { name: 'Pressure unit' });
+  assert.equal(await unit.isVisible(), false);
   const shown = () => page.locator('.th-panel:visible').evaluateAll((l) => l.map((e) => e.dataset.screen));
   assert.deepEqual(await shown(), ['coolant']);
   await page.getByRole('button', { name: 'Both', exact: true }).click();
   assert.deepEqual(await shown(), ['coolant', 'refrigerant']);
+  assert.equal(await unit.isVisible(), true);
   await page.getByRole('button', { name: 'Refrigerant', exact: true }).click();
   assert.deepEqual(await shown(), ['refrigerant']);
   assert.match(page.url(), /screen=refrigerant/);
@@ -92,27 +101,146 @@ test('psi at first, bar remembered with the account; temperatures in the person\
   assert.ok(t.includes('15\u2009bar') && t.includes('151\u2009°F') && !t.some((x) => /psi|°C/.test(x)), t.join('|'));
 }));
 
-test('live: a new reading shows within about a second, the fluids move, and stop when the stream does', OPTS, () => withPage(['--live-now', 'live'], LAPTOP, async ({ page, origin }) => {
-  let rpm = 4000, state = 'live';
-  await answers(page, (v, b) => { v.powertrain_pump_rpm.value = rpm; b.live.state = state; });
+test('live: a pushed reading shows within a second, in place; the fluids move, and stop when the stream does', OPTS, () => withPage(['--live-now', 'live'], LAPTOP, async ({ page, origin }) => {
+  const reads = counted(page);
+  await sends(page, origin, { values: { powertrain_pump_rpm: 4000 } });
   await open(page, `${origin}/cars/c1/thermal`);
   assert.match(await page.locator('.th-status').textContent(), /^Live$/);
   await page.waitForFunction(() => document.querySelector('[data-reading="powertrain_pump_rpm"]').textContent.startsWith('4000'));
   const a = await offsets(page);
   await page.waitForTimeout(400);
   assert.notEqual(await offsets(page), a, 'the coolant moves');
-  rpm = 5010;
-  const t = Date.now();
-  await page.waitForFunction(() => document.querySelector('[data-reading="powertrain_pump_rpm"]').textContent.startsWith('5010'), null, { timeout: 5000 });
-  assert.ok(Date.now() - t < 2500, `shown after ${Date.now() - t} ms`);
+  // (the drawing and its flow stay the same elements, and the flow goes on from where it was)
+  await page.waitForTimeout(1500);
+  await page.evaluate(() => {
+    const flow = [...document.querySelectorAll('.th-flow')].find((e) => !e.closest('[display="none"]'));
+    window.was = { svg: document.querySelector('.th-svg'), flow, steps: [] };
+    const step = () => { window.was.steps.push(Number(flow.getAttribute('stroke-dashoffset'))); requestAnimationFrame(step); };
+    step();
+  });
+  const before = reads(), t = Date.now();
+  await sends(page, origin, { values: { powertrain_pump_rpm: 5010 } });
+  await shows(page, 'powertrain_pump_rpm', '5010 RPM');
+  assert.ok(Date.now() - t < 1500, `shown after ${Date.now() - t} ms`);
   assert.ok((await drawn(page, 'coolant')).includes('5010\u2009RPM'));
-  state = 'stopped';
+  await page.waitForTimeout(3000);
+  assert.ok(reads() - before <= 1, `pushed, not read: ${reads() - before} reads`);
+  const same = await page.evaluate(() => {
+    const { svg, flow, steps } = window.was, moves = steps.slice(1).map((x, i) => x - steps[i]).filter(Boolean);
+    // (the flow's offset falls; it goes back up once for each whole pattern)
+    return { kept: svg === document.querySelector('.th-svg') && flow.isConnected && !flow.closest('[display="none"]'), moves: moves.length, back: moves.filter((x) => x > 0 && x < 30).length };
+  });
+  assert.ok(same.kept && same.moves > 20 && same.back === 0, JSON.stringify(same));
+  await sends(page, origin, { live: 'stopped' });
   await page.waitForFunction(() => document.querySelector('.th-status').dataset.state === 'still', null, { timeout: 5000 });
   const b = await offsets(page);
   await page.waitForTimeout(400);
   assert.equal(await offsets(page), b, 'still once the stream stopped');
   assert.equal(await read(page, 'powertrain_pump_rpm'), '5010 RPM', 'the last reading stays');
 }));
+
+test('a lost event is put right with no blink, and a part that stopped sending is a dash, the Autopilot computer asleep', OPTS, () => withPage(['--live-now', 'live'], LAPTOP, async ({ page, origin }) => {
+  await open(page, `${origin}/cars/c1/thermal`);
+  await page.waitForTimeout(1200);
+  await page.evaluate(() => {
+    window.seen = new Set();
+    const out = document.querySelector('[data-reading="dcdc_c"]'), status = document.querySelector('.th-status');
+    new MutationObserver(() => { window.seen.add(out.textContent); window.seen.add(status.dataset.state); }).observe(document.querySelector('.th-page'), { subtree: true, childList: true, characterData: true, attributes: true });
+  });
+  await sends(page, origin, { values: { fan_rpm: 1111 }, drop: 1 });
+  await shows(page, 'fan_rpm', '1111 RPM');
+  // the watching ends at the server: the page notices that nothing comes
+  await sends(page, origin, { values: { fan_rpm: 2222 }, forget: true });
+  await shows(page, 'fan_rpm', '2222 RPM', 12000);
+  const seen = await page.evaluate(() => [...window.seen]);
+  assert.ok(seen.includes('live') && !seen.some((x) => /—|still/.test(x)), seen.join('|'));
+  await sends(page, origin, { values: { dcdc_c: null, autopilot_c: null } });
+  await shows(page, 'dcdc_c', '—No reading');
+  assert.equal(await read(page, 'autopilot_c'), 'Asleep', 'its bus sleeps while the car is awake');
+  assert.ok((await drawn(page, 'coolant')).includes('Asleep'));
+  await sends(page, origin, { live: 'stopped' });
+  await shows(page, 'autopilot_c', '—No reading');
+}));
+
+test('an uploaded log\'s reading moves nothing while the stream is live', OPTS, () => withPage(['--live-now', 'live'], LAPTOP, async ({ page, origin }) => {
+  const old = (value) => ({ value, age_ms: 120_000, live: false });
+  await sends(page, origin, { values: { powertrain_pump_rpm: old(4000), battery_pump_rpm: old(4000), fan_rpm: old(900) } });
+  await open(page, `${origin}/cars/c1/thermal`);
+  assert.equal(await read(page, 'powertrain_pump_rpm'), '4000 RPM');
+  assert.match(await page.locator('.th-status').textContent(), /^Live$/);
+  const a = await offsets(page);
+  await page.waitForTimeout(600);
+  assert.equal(await offsets(page), a);
+}));
+
+test('without the event stream it is read every second; a server that went away is "Not live" with the age', OPTS, () => withPage(['--live-now', 'live'], LAPTOP, async ({ page, origin }) => {
+  await page.route('**/api/v1/events', (r) => r.abort());
+  let away = false;
+  await page.route(/\/thermal\?watch=1$/, (r) => (away ? r.abort() : r.continue()));
+  await open(page, `${origin}/cars/c1/thermal`);
+  await sends(page, origin, { values: { fan_rpm: 1111 } });
+  await shows(page, 'fan_rpm', '1111 RPM', 4000);
+  away = true;
+  await page.waitForTimeout(6000);
+  assert.equal(await page.locator('.th-status').getAttribute('data-state'), 'live', 'a short gap changes nothing');
+  await page.waitForFunction(() => document.querySelector('.th-status').dataset.state === 'still', null, { timeout: 15000 });
+  assert.match(await page.locator('.th-status').textContent(), /^Not live\s*Last readings .*(ago|now)/);
+  assert.equal(await read(page, 'fan_rpm'), '1111 RPM', 'the last reading stays');
+}));
+
+test('left or hidden, the page stops asking', OPTS, () => withPage(['--live-now', 'live'], LAPTOP, async ({ page, origin }) => {
+  const reads = counted(page);
+  await open(page, `${origin}/cars/c1/thermal`);
+  const hide = (on) => page.evaluate((v) => { Object.defineProperty(document, 'hidden', { configurable: true, get: () => v }); document.dispatchEvent(new Event('visibilitychange')); }, on);
+  await page.waitForTimeout(1500);
+  await hide(true);
+  const a = reads();
+  await page.waitForTimeout(13_500);
+  assert.equal(reads(), a);
+  await hide(false);
+  await page.waitForTimeout(500);
+  assert.equal(reads(), a + 1, 'seen again, it is read at once');
+  await page.locator('.sidebar .nav-link', { hasText: 'Overview' }).click();
+  await page.waitForFunction(() => document.documentElement.dataset.ready === 'car');
+  const b = reads();
+  await page.waitForTimeout(13_000);
+  assert.equal(reads(), b);
+}));
+
+test('the motors\' oil and the fluids: side by side on a computer, one under the other on a phone', OPTS, async () => {
+  for (const view of [LAPTOP, PHONE]) await withPage(['--live-now', 'live'], view, async ({ page, context, origin }) => {
+    await open(page, `${origin}/cars/c1/thermal`);
+    const oil = page.getByRole('region', { name: 'Motor oil' }), fluids = page.getByRole('region', { name: 'Fluids' });
+    const cells = () => oil.locator('tbody tr').evaluateAll((l) => l.map((r) => [...r.children].map((c) => c.textContent.replace(/\s/g, ' '))));
+    const words = () => fluids.locator('dd').allTextContents();
+    assert.deepEqual(await oil.locator('thead th').allTextContents(), ['Front motor', 'Rear motor']);
+    const [temp, flow] = await cells();
+    assert.deepEqual(temp, ['Temperature', '22 °C', '39 °C']);
+    assert.ok(flow[0] === 'Flow' && flow.slice(1).every((x) => /^\d\.\d L\/min$/.test(x)), flow.join('|'));
+    assert.deepEqual(await words(), ['OK', 'OK', 'OK']);
+    assert.equal(await oil.locator('.note').isVisible(), false);
+    const look = await page.evaluate(() => {
+      const b = (s) => document.querySelector(s).getBoundingClientRect(), pic = b('.th-screens'), o = b('.th-oil'), f = b('.th-fluids');
+      return { under: o.top >= pic.bottom && f.top >= pic.bottom, beside: f.left >= o.right && Math.abs(f.top - o.top) < 1, below: f.top >= o.bottom && Math.abs(f.left - o.left) < 1, over: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        least: Math.min(...[...document.querySelectorAll('.th-more :is(th, dt, td, .unit, .th-fluid-word)')].filter((e) => e.textContent).map((e) => parseFloat(getComputedStyle(e).fontSize))) };
+    });
+    assert.ok(look.under && look.over <= 0 && (view === PHONE ? look.below && look.least >= 14 : look.beside), JSON.stringify(look));
+    // still working it out, and low on washer fluid: the words change in place
+    await sends(page, origin, { values: { front_oil_c: 14, front_oil_sure: false, front_oil_flow_lpm: 0, washer_fluid_ok: false, brake_fluid_ok: null } });
+    await page.waitForFunction(() => document.querySelector('[data-fluid="washer_fluid_ok"]').textContent === 'Low', null, { timeout: 5000 });
+    assert.deepEqual((await cells()).map((r) => r[1]), ['about 14 °C', '0.0 L/min']);
+    assert.equal(await oil.locator('.note').textContent(), 'The car is still working out the oil temperature. This takes about 8 minutes after it wakes.');
+    assert.deepEqual(await words(), ['OK', '—No reading', 'Low']);
+    const colour = (s) => page.locator(s).evaluate((e) => getComputedStyle(e).color);
+    assert.notEqual(await colour('[data-fluid="washer_fluid_ok"]'), await colour('[data-fluid="coolant_ok"]'));
+    await sends(page, origin, { values: Object.fromEntries(['rear', 'front'].flatMap((m) => ['c', 'sure', 'flow_lpm'].map((k) => [`${m}_oil_${k}`, null]))) });
+    await page.waitForFunction(() => document.querySelector('.th-oil .note').textContent === 'Shown while the motors are awake.', null, { timeout: 5000 });
+    assert.ok((await cells()).every((r) => r.slice(1).every((x) => x === '—No reading')));
+    await prefs(context, origin, { units: { temperature: 'f' } });
+    await open(page, `${origin}/cars/c2/thermal`);
+    assert.deepEqual([await oil.locator('thead th').allTextContents(), (await cells())[0]], [['Rear motor'], ['Temperature', 'about 57 °F']], 'one motor has one column');
+  });
+});
 
 test('the person asks for less motion: the drawing stays still while live', OPTS, () => withPage(['--live-now', 'live'], { ...LAPTOP, reducedMotion: 'reduce' }, async ({ page, origin }) => {
   await open(page, `${origin}/cars/c1/thermal?screen=both`);
@@ -169,27 +297,26 @@ test('a laptop: the whole drawing in the window, and no word under 10 px', OPTS,
 }));
 
 test('what the valves do: cabin heat and how the octovalve stands, with the car\'s names on the parts', OPTS, () => withPage(['--live-now', 'live'], LAPTOP, async ({ page, origin }) => {
-  let octovalve = 95;
-  await answers(page, (v) => { v.octovalve_deg.value = octovalve; });
+  await sends(page, origin, { values: { octovalve_deg: 95 } });
   await open(page, `${origin}/cars/c1/thermal?screen=both`);
   assert.equal(await page.locator('.th-doing').textContent(), 'Warming the cabin with heat from the coolant');
   const states = await page.locator('.th-valve').evaluateAll((l) => Object.fromEntries(l.map((e) => [e.querySelector('title').textContent, e.dataset.state])));
   assert.deepEqual(states, { 'CCL Valve': 'open', 'CCR Valve': 'open', 'LCC Valve': 'closed', 'LCC Solenoid': 'closed', 'Evaporator Valve': 'closed', 'Chiller Valve': 'open', 'Recirc Valve': 'closed' });
   const rings = () => page.locator('.th-panel[data-screen="coolant"] .th-live .th-pipe:visible').count();
   assert.equal(await rings(), 1);
-  octovalve = 125;
+  await sends(page, origin, { values: { octovalve_deg: 125 } });
   await page.waitForFunction(() => [...document.querySelectorAll('.th-panel[data-screen="coolant"] text')].some((t) => t.textContent === 'Parallel'), null, { timeout: 5000 });
   assert.equal(await rings(), 2, 'two loops');
   assert.equal(await page.evaluate(() => new Set([...document.querySelectorAll('.th-panel[data-screen="coolant"] .th-flow')].filter((e) => !e.closest('[display="none"]')).map((e) => e.getAttribute('stroke-dasharray').split(' ').length)).size), 2, 'each loop has dashes of its own');
-  octovalve = 40;
+  await sends(page, origin, { values: { octovalve_deg: 40 } });
   await page.waitForFunction(() => [...document.querySelectorAll('.th-panel[data-screen="coolant"] text')].some((t) => t.textContent === 'Unknown position'), null, { timeout: 5000 });
   assert.equal(await rings(), 0, 'no joins that are not known');
 }));
 
 test('the order the coolant and the refrigerant take: an arrow on every stretch, in the octovalve too, on a computer and a phone', OPTS, async () => {
   for (const view of [LAPTOP, PHONE]) await withPage(['--live-now', 'live'], view, async ({ page, origin }) => {
-    const set = { octovalve_deg: 95, powertrain_pump_rpm: 3300 };
-    await answers(page, (v) => { for (const k in set) v[k] = set[k] === null ? null : { value: set[k], at_ms: v.outside_c.at_ms }; });
+    const set = (values) => sends(page, origin, { values });
+    await set({ octovalve_deg: 95, powertrain_pump_rpm: 3300 });
     await open(page, `${origin}/cars/c1/thermal?screen=both`);
     /** The boxes on screen: the cards by the car's name, the valve's body, the arrows that show and the electronics' rows. */
     const look = () => page.evaluate(() => {
@@ -213,7 +340,7 @@ test('the order the coolant and the refrigerant take: an arrow on every stretch,
     assert.deepEqual([near(s.cards['PT Loop Inlet'], [...names]), near(s.cards['Coolant Bottle'], [...names])], ['DC-DC', 'Front inverter']);
     assert.equal(s.inCard, 3);
     const until = (f, a) => page.waitForFunction(f, a, { timeout: 5000 });
-    set.octovalve_deg = 125; set.powertrain_pump_rpm = 0; set.coolant_ok = false; set.lcc_pct = 0; set.lcc_solenoid = null;
+    await set({ octovalve_deg: 125, powertrain_pump_rpm: 0, coolant_ok: false, lcc_pct: 0, lcc_solenoid: null });
     await until(() => document.querySelector('[data-reading="coolant_ok"]').textContent === 'Low');
     const p = await look();
     assert.equal(p.arrows.filter((a) => inside(a, p.valve)).length, 2, 'a loop that stands has grey passages with no arrow');
@@ -222,10 +349,10 @@ test('the order the coolant and the refrigerant take: an arrow on every stretch,
     // one of its two valves says nothing: both drawings say so of the condenser
     const lcc = (s2, name) => page.evaluate(([a, b]) => [...document.querySelectorAll(`.th-panel[data-screen="${a}"] .th-card`)].find((g) => g.querySelector('title').textContent === b).lastElementChild.textContent, [s2, name]);
     assert.deepEqual([await lcc('coolant', 'LCC'), await lcc('refrigerant', 'Liquid Cooled Condenser (LCC)')], ['Unknown', 'Unknown']);
-    set.lcc_solenoid = false;
+    await set({ lcc_solenoid: false });
     await until(() => [...document.querySelectorAll('.th-panel[data-screen="refrigerant"] .th-card text')].filter((t) => t.textContent === 'Not in use').length === 2);
     // every stretch of the refrigerant has arrows that touch no card
-    set.evaporator_pct = 40; set.recirc_pct = 30; set.lcc_pct = 50; set.lcc_solenoid = true;
+    await set({ evaporator_pct: 40, recirc_pct: 30, lcc_pct: 50, lcc_solenoid: true });
     await until(() => ![...document.querySelectorAll('.th-panel[data-screen="refrigerant"] .th-valve')].some((v) => v.dataset.state !== 'open'));
     const hit = await page.evaluate(() => {
       const svg = document.querySelector('.th-panel[data-screen="refrigerant"] .th-svg'), b = (e) => e.getBoundingClientRect();

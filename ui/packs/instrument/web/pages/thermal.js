@@ -4,8 +4,9 @@
 // layout and an upright one; the width of its panel picks it.
 // ?screen=coolant|refrigerant|both is the open one; the pressure unit (psi or bar) is the person's own for this page
 // (preference `thermal_pressure`), temperatures follow their units.
-// API: GET cars/{car}/thermal: the newest readings, each with its time or null, and whether the car's live view is
-// live. Read about once a second while it is and the page is in view, every 15 s otherwise.
+// Under them the motors' oil and the car's fluid bottles (thermal-fluids.js).
+// API: GET cars/{car}/thermal: the newest readings, each with its time or null, and whether the car's live view is live;
+// then what changes is pushed while the page is in view (thermal-feed.js).
 
 import { h, replace } from '../shared/dom.js';
 import { setAttr, setText } from '../shared/live.js';
@@ -18,8 +19,10 @@ import { onPrefs, savePrefs } from '../core/prefs.js';
 import { afterScroll, scrolling } from '../core/stage.js';
 import { coolantScale, coolantSize, drawCoolant } from './thermal-coolant.js';
 import { createDrawing, drawingSvg } from './thermal-draw.js';
+import { thermalFeed } from './thermal-feed.js';
+import { dash, fluidsPanel, oilPanel } from './thermal-fluids.js';
 import { drawRefrigerant, refrigerantScale, refrigerantSize } from './thermal-refrigerant.js';
-import { READ_IDLE_MS, READ_LIVE_MS, bottleWords, flowRate, joined, octovalveWords, pressure, pressureUnit, readingsOf, rpm, screenOf, temperature, valveWords } from './thermal-math.js';
+import { OLDER_MS, SLEEPERS, bottleWords, flowRate, joined, octovalveWords, pressure, pressureUnit, readingsOf, rpm, screenOf, temperature, valveWords } from './thermal-math.js';
 
 export const id = 'thermal';
 export const css = true;
@@ -27,8 +30,10 @@ export const css = true;
 const pathOf = (cid) => `cars/${encodeURIComponent(cid)}/thermal`;
 const SCREEN_NAMES = [['coolant', 'Coolant'], ['refrigerant', 'Refrigerant'], ['both', 'Both']];
 const UNIT_NAMES = [['psi', 'psi'], ['bar', 'bar']];
-// a reading this much older than the newest one says its own age in the list
-const OLDER_MS = 60_000;
+// looked at again, the page keeps what it last showed this long for a new answer before it says "Not live"
+const SEEN_MS = 2000;
+// car id -> the readings of SLEEPERS it sent while this tab was open
+const heardOf = new Map();
 // a panel narrower than this has the upright drawing: in the wide one the words would be under 10 px
 const WIDE_REM = 54, WIDE_PX = 904;
 
@@ -39,7 +44,7 @@ const COOLANT = [
   ['Motor loop pump', 'powertrain_pump_rpm', turns, 'PT Pump'], ['Motor loop inlet', 'powertrain_inlet_c', temp, 'PT Loop Inlet'], ['Motor loop flow', 'powertrain_flow_lpm', litres, 'PT Loop Flow'],
   ['Battery loop pump', 'battery_pump_rpm', turns, 'Battery Pump'], ['Battery loop inlet', 'battery_inlet_c', temp], ['Battery loop flow', 'battery_flow_lpm', litres],
   ['DC-DC converter', 'dcdc_c', temp, 'PCS DCDC'], ['Charger', 'charger_c', temp, 'PCS Charger'], ['Rear inverter', 'rear_inverter_c', temp, 'Rear Drive Inverter'], ['Front inverter', 'front_inverter_c', temp, 'Front Drive Inverter'],
-  ['Autopilot computer', 'autopilot_c', temp, 'Autopilot'], ['Infotainment computer', 'infotainment_c', temp, 'Infotainment'], ['Battery, warmest', 'battery_max_c', temp, 'HV Battery Max'], ['Battery, coolest', 'battery_min_c', temp, 'HV Battery Min'],
+  ['Autopilot computer', 'autopilot_c', (v, r) => (r.sleeps('autopilot_c') ? 'Asleep' : temp(v)), 'Autopilot'], ['Infotainment computer', 'infotainment_c', temp, 'Infotainment'], ['Battery, warmest', 'battery_max_c', temp, 'HV Battery Max'], ['Battery, coolest', 'battery_min_c', temp, 'HV Battery Min'],
 ];
 const refrigerantRows = (unit) => {
   const press = (v) => joined(pressure(v, unit(), unit() === 'bar' ? 1 : 0), NBSP);
@@ -71,10 +76,10 @@ function readingsList(title, rows) {
       for (const l of lines) {
         const text = l.words(r.num(l.key), r), at = r.at(l.key), missing = text === DASH;
         // (a dash alone says nothing when it is read out)
-        if (l.missing !== missing) { l.missing = missing; l.text = null; replace(l.out, missing ? [h('span', { 'aria-hidden': 'true' }, DASH), h('span', { class: 'sr-only' }, 'No reading')] : ''); }
+        if (l.missing !== missing) { l.missing = missing; l.text = null; replace(l.out, missing ? dash() : ''); }
         if (!missing && l.text !== text) { l.text = text; setText(l.out, text); }
         setAttr(l.out, 'data-low', l.key === 'coolant_ok' && r.is(l.key) === false ? '' : null);
-        const old = at != null && r.newest - at > OLDER_MS ? at : null;
+        const old = at != null && r.newest - at > OLDER_MS && !r.sleeps(l.key) ? at : null;
         if (l.old !== old) { l.old = old; replace(l.age, old == null ? '' : agoEl(old, tz)); }
       }
     },
@@ -91,13 +96,20 @@ export async function prefetch(ctx) { await ctx.api.get(pathOf(ctx.carId)); }
 
 export async function mount(ctx) {
   const { car, carId: cid, tz } = ctx;
-  let body = null, came = performance.now();
-  const take = (v) => { body = v; came = performance.now(); };
-  try { take(await ctx.api.get(pathOf(cid), null, { fresh: true })); } catch (e) { ctx.fail(e); return null; }
+  // (with it the server pushes what changes, for 30 s each time it is asked)
+  const read = () => ctx.api.get(pathOf(cid), { watch: 1 }, { fresh: true });
+  let first;
+  try { first = await read(); } catch (e) { ctx.fail(e); return null; }
   if (!ctx.alive()) return null;
 
   let screen = screenOf(ctx.query), unit = pressureUnit(ctx.prefs), asleep = car.now?.state === 'asleep';
-  const reading = () => readingsOf(body, performance.now() - came);
+  if (!heardOf.has(cid)) heardOf.set(cid, new Set());
+  const heard = heardOf.get(cid);
+  let feed = { body: first, elapsed: () => 0 };
+  const reading = () => {
+    for (const k of SLEEPERS) if (feed.body?.values?.[k]) heard.add(k);
+    return readingsOf(feed.body, feed.elapsed(), heard);
+  };
 
   /* ---------- the drawings, each with its list */
   const mode = h('b');
@@ -125,6 +137,9 @@ export async function mount(ctx) {
     return s;
   });
 
+  // (a car with one motor has no front one)
+  const more = [oilPanel({ front: car.vehicle?.motors?.value !== 1 }), fluidsPanel()];
+
   /* ---------- the head */
   const status = h('span', { class: 'th-status' }), doing = h('span', { class: 'th-doing' });
   const unitPick = choice('Pressure unit', UNIT_NAMES, (u) => {
@@ -135,7 +150,7 @@ export async function mount(ctx) {
   const screenPick = choice('Screen', SCREEN_NAMES, (s) => { if (s !== screen) { show(s); ctx.setQuery({ screen: s === 'coolant' ? null : s }); } });
   let said = null;
   function paintStatus(r) {
-    const state = r.live ? 'live' : asleep ? 'asleep' : body.live?.state === 'hidden' ? 'hidden' : 'still';
+    const state = r.live ? 'live' : asleep ? 'asleep' : feed.body.live?.state === 'hidden' ? 'hidden' : 'still';
     setText(doing, !r.says ? '' : r.live ? r.says : `Last known: ${r.says[0].toLowerCase()}${r.says.slice(1)}`);
     const now = `${state}|${state === 'live' ? '' : r.newest}`;
     if (said === now) return;
@@ -152,6 +167,7 @@ export async function mount(ctx) {
     const r = reading();
     wasLive = r.live;
     for (const s of screens) if (!s.el.hidden) { s.fit(); s.drawing.update(r); s.list.update(r, tz); }
+    for (const p of more) p.update(r, tz);
     setText(mode, r.mode ?? DASH);
     paintStatus(r);
     wake();
@@ -161,6 +177,8 @@ export async function mount(ctx) {
     page.dataset.screen = next;
     screenPick.set(next);
     for (const s of screens) s.el.hidden = next !== 'both' && s.key !== next;
+    // (the coolant screen has no pressure)
+    unitPick.el.hidden = next === 'coolant';
     draw();
   }
   function setUnit(u) { unit = u; unitPick.set(u); draw(); }
@@ -184,7 +202,8 @@ export async function mount(ctx) {
 
   const page = h('div', { class: 'th-page' },
     pageHead({ eyebrow: car.name, title: 'Thermal', titleExtra: h('span', { class: 'th-sub' }, status, doing), actions: [screenPick.el, unitPick.el] }),
-    h('div', { class: 'th-screens' }, screens.map((s) => s.el)));
+    h('div', { class: 'th-screens' }, screens.map((s) => s.el)),
+    h('div', { class: 'th-more' }, more.map((p) => p.el)));
   unitPick.set(unit);
   replace(ctx.view, page);
   show(screen);
@@ -202,32 +221,29 @@ export async function mount(ctx) {
     ctx.onCleanup(() => size.disconnect());
   }
 
-  /* ---------- reading again */
-  let timer = 0, busy = false;
-  function plan() {
-    clearTimeout(timer);
-    if (ctx.alive() && !document.hidden) timer = setTimeout(read, reading().live ? READ_LIVE_MS : READ_IDLE_MS);
-  }
-  async function read() {
-    if (busy) return;
-    busy = true;
-    try {
-      const v = await ctx.api.get(pathOf(cid), null, { fresh: true });
-      if (ctx.alive()) { take(v); afterScroll(() => { if (ctx.alive()) draw(); }); }
-    } catch { /* the last readings stay, and stop being live by their age */ } finally { busy = false; plan(); }
-  }
-  ctx.onCleanup(() => clearTimeout(timer));
-  ctx.on(document, 'visibilitychange', () => { if (document.hidden) clearTimeout(timer); else { read(); wake(); } });
-  plan();
-  // the car's Now says sooner than the slow reading that its stream began, or that it fell asleep
-  ctx.events('now', (ev) => {
-    const n = ev.data?.now;
-    if (ev.data?.car !== cid || !n) return;
-    if (n.state && (n.state === 'asleep') !== asleep) { asleep = n.state === 'asleep'; paintStatus(reading()); }
-    if (n.live?.state === 'live' && !wasLive && !document.hidden && performance.now() - came > READ_LIVE_MS) read();
+  /* ---------- new readings: pushed as they change, read while the event stream is down */
+  let due = false, seenAt = -Infinity;
+  const drawSoon = () => {
+    if (due) return;
+    due = true;
+    afterScroll(() => { due = false; if (ctx.alive()) draw(); });
+  };
+  feed = thermalFeed({
+    car: cid, first, read, visible: !document.hidden, onChange: drawSoon,
+    events: (onEvent, onStatus) => ctx.api.events((ev) => onEvent(ev.data), { types: ['thermal'], onStatus }),
   });
-  // answers that stop coming: the readings stop being live by themselves
-  ctx.every(1000, () => { if (wasLive && !reading().live) draw(); });
+  ctx.onCleanup(() => feed.stop());
+  ctx.on(document, 'visibilitychange', () => {
+    if (!document.hidden) seenAt = performance.now();
+    feed.show(!document.hidden);
+    wake();
+  });
+  ctx.events('now', (ev) => {
+    const state = ev.data?.car === cid ? ev.data.now?.state : null;
+    if (state && (state === 'asleep') !== asleep) { asleep = state === 'asleep'; paintStatus(reading()); }
+  });
+  // nothing new for too long: the readings stop being live by themselves
+  ctx.every(1000, () => { if (wasLive && !document.hidden && performance.now() - seenAt > SEEN_MS && !reading().live) draw(); });
   ctx.onCleanup(onUnitsChange(draw));
   ctx.onCleanup(onPrefs((p) => { const u = pressureUnit(p); if (u !== unit) setUnit(u); }));
   return { onQuery(query) { const s = screenOf(query); if (s !== screen) show(s); } };

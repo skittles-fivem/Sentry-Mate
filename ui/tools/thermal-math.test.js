@@ -12,8 +12,9 @@ const { pathToFileURL } = require('url');
 const WEB = path.join(path.dirname(__dirname), 'packs', 'instrument', 'web');
 const load = (f) => import(pathToFileURL(path.join(WEB, f)).href);
 const NOW = 1_800_000_000_000;
+// (a reading given as [value, time] is an uploaded log's, not the stream's)
 const body = (values, live = { state: 'live', age_ms: 200 }) => ({ at_ms: NOW, live,
-  values: Object.fromEntries(Object.entries(values).map(([k, v]) => [k, v == null ? null : Array.isArray(v) ? { value: v[0], at_ms: v[1] } : { value: v, at_ms: NOW }])) });
+  values: Object.fromEntries(Object.entries(values).map(([k, v]) => [k, v == null ? null : Array.isArray(v) ? { value: v[0], at_ms: v[1], live: false } : { value: v, at_ms: NOW, live: live?.state === 'live' }])) });
 
 test('no reading is a dash with no unit, never a 0', async () => {
   const m = await load('pages/thermal-math.js');
@@ -57,6 +58,22 @@ test('the coolant bottle is OK or Low, and a loop stands only when its pumps are
   const r = m.readingsOf(body({ coolant_ok: false, powertrain_pump_rpm: 0, battery_pump_rpm: 2000 }));
   assert.deepEqual([r.is('coolant_ok'), r.still], [false, { coolant: false, powertrain: true, battery: false }]);
   assert.deepEqual(m.readingsOf(body({ powertrain_pump_rpm: 0 })).still, { coolant: false, powertrain: true, battery: false }, 'a pump that says nothing may be running');
+});
+
+test('the line under the motors\' oil: why there is nothing, or that the temperature is still rough', async () => {
+  const { oilNote, readingsOf } = await load('pages/thermal-math.js'), says = (v, m = ['front', 'rear']) => oilNote(readingsOf(body(v)), m);
+  assert.equal(says({}), 'Shown while the motors are awake.');
+  assert.match(says({ rear_oil_c: 14, rear_oil_sure: false }), /^The car is still working out the oil temperature\./);
+  assert.equal(says({ rear_oil_c: 39, rear_oil_sure: true, rear_oil_flow_lpm: 0 }), '');
+  assert.match(says({ rear_oil_c: 39, rear_oil_sure: true, front_oil_c: 5 }), /still working out/, 'not known to be sure');
+  assert.equal(says({ rear_oil_c: 39, rear_oil_sure: true, front_oil_c: 5 }, ['rear']), '');
+});
+
+test('the Autopilot computer sleeps while the rest of the car sends; never heard, or the stream down, it is a dash', async () => {
+  const { readingsOf } = await load('pages/thermal-math.js'), sleeps = (v, o = {}) => readingsOf(body(v, o.live), 0, o.heard).sleeps('autopilot_c');
+  const heard = new Set(['autopilot_c']), stopped = { state: 'stopped', age_ms: null };
+  assert.deepEqual([sleeps({ autopilot_c: 35 }), sleeps({ autopilot_c: [35, NOW - 90000] }), sleeps({ autopilot_c: null }), sleeps({ autopilot_c: null }, { heard }), sleeps({ autopilot_c: null }, { heard, live: stopped })], [false, true, false, true, false]);
+  assert.equal(readingsOf(body({}), 0, new Set(['dcdc_c'])).sleeps('dcdc_c'), false, 'only a part on a bus of its own');
 });
 
 test('one line says what the car is doing, only when the compressor and the valves do', async () => {

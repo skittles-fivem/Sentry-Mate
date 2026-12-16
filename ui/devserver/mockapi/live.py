@@ -287,6 +287,7 @@ def now_object(app, car_id, t):
     # the car's live stream over it while its Overview shows it (`live`: null otherwise), as the server's shown_view
     from .resources import live_links
     live_links.overlay(app, car_id, t, obj)
+    obj["lv_cells"] = lv_cells(obj, car_id, t)
     obj["off_can"] = offcan.off_can(app, car_id, t, obj)
     # the Wall Connector this car charges at now (the connector's own reading), else null
     from .resources import wall_connector
@@ -565,7 +566,8 @@ THERMAL_KEYS = ("powertrain_pump_rpm", "battery_pump_rpm", "powertrain_flow_lpm"
                 "battery_max_c", "battery_min_c", "rear_inverter_c", "front_inverter_c", "suction_kpa", "discharge_kpa",
                 "liquid_kpa", "suction_c", "discharge_c", "liquid_c", "compressor_on", "compressor_rpm", "chiller_pct", "recirc_pct",
                 "lcc_pct", "cabin_left_pct", "cabin_right_pct", "evaporator_pct", "octovalve_deg", "heat_pump_mode",
-                "fan_rpm", "autopilot_c", "lcc_solenoid", "coolant_ok")
+                "fan_rpm", "autopilot_c", "lcc_solenoid", "coolant_ok", "brake_fluid_ok", "washer_fluid_ok",
+                "rear_oil_c", "rear_oil_sure", "rear_oil_flow_lpm", "front_oil_c", "front_oil_sure", "front_oil_flow_lpm")
 
 
 def thermal_object(app, car_id, t):
@@ -573,7 +575,9 @@ def thermal_object(app, car_id, t):
     modern cars warm the cabin from the battery's coolant (c2, charging, the battery from outside air). The readings the Now has too
     are the Now's own, so the pages agree. A car with no CAN Bridge, a legacy Model S/X and the scenes `asleep` (the
     last readings are hours behind the car's newest CAN data) and `never-seen` have none but those. While c1's live
-    stream runs (`--live-now live`) the pumps and the compressor move a little each second."""
+    stream runs (`--live-now live`) the pumps and the compressor move a little each second. c2 has one motor, woke a
+    moment ago (its oil temperature is not sure yet) and is low on washer fluid. Each reading says whether the car's live
+    stream gives it (`live`). What `/__dev/thermal` set (thermal_feed.dev) goes over all this."""
     n = now_object(app, car_id, t)
     lv = n.get("live")
     out = dict.fromkeys(THERMAL_KEYS)
@@ -605,14 +609,49 @@ def thermal_object(app, car_id, t):
             "chiller_pct": 46.0, "recirc_pct": 0.0, "lcc_pct": 100.0 if charging else 0.0, "lcc_solenoid": charging,
             "cabin_left_pct": 0.0 if charging else 100.0, "cabin_right_pct": 0.0 if charging else 100.0, "evaporator_pct": 0.0,
             "octovalve_deg": 65 if charging else 95, "heat_pump_mode": "battery_heat" if charging else "cabin_heat", "coolant_ok": True,
+            "brake_fluid_ok": True, "washer_fluid_ok": car_id != "c2",
+            "rear_oil_c": 14 if car_id == "c2" else 39, "rear_oil_sure": car_id != "c2",
+            "rear_oil_flow_lpm": round(1.2 + 0.06 * step, 2),
         }.items():
             put(k, v, at)
+        if car_id != "c2":
+            put("front_oil_c", 22, at)
+            put("front_oil_sure", True, at)
+            put("front_oil_flow_lpm", round(1.8 + 0.06 * step, 2), at)
     newest = n.get("at_ms")
     for k in ("battery_max_c", "battery_min_c"):
         if out[k] is not None and newest is not None and out[k]["at_ms"] + CAN_READING_STALE_MS < newest:
             out[k] = None
     live = {"state": "stopped", "age_ms": None} if not lv else {"state": lv["state"], "age_ms": max(0, t - lv["arrived_ms"])}
+    own = app.thermal_dev.get(car_id) or {"values": {}, "stopped_ms": None}
+    stopped = own["stopped_ms"]
+    if stopped is not None:
+        newest, live = min(newest or stopped, stopped), {"state": "stopped", "age_ms": None}
+    flows = live["state"] == "live"
+    for k, w in out.items():
+        if k in own["values"]:
+            v = own["values"][k]
+            at2 = newest if newest is not None else t
+            out[k] = {"value": v["value"], "at_ms": at2 - v.get("age_ms", 0), "live": flows and v.get("live", True)} \
+                if isinstance(v, dict) else None if v is None else {"value": v, "at_ms": at2, "live": flows}
+        elif w is not None:
+            out[k] = {"value": w["value"], "at_ms": w["at_ms"] if stopped is None else min(w["at_ms"], stopped), "live": flows}
     return {"at_ms": newest, "live": live, "values": out}
+
+
+def lv_cells(obj, car, t):
+    """The Now's `lv_cells`: the four cells of a lithium 12 V battery with how far they are apart, its temperature and the
+    voltage it is charged to. Made up, for car c1 alone (beside its `lv_v`, a new frame every 3 s of the live stream);
+    null for the others, which have the voltage only."""
+    lv = obj.get("lv_v")
+    if car != "c1" or lv is None or obj.get("at_ms") is None or obj["at_ms"] - lv["at_ms"] > CAN_READING_STALE_MS \
+            or obj.get("state") == "asleep":
+        return None
+    live = (obj.get("live") or {}).get("state") == "live"
+    k = (t // 3000) % 4 if live else 0
+    v = [round(lv["value"] / 4 + d / 1000, 3) for d in (6 + k, -9, 12 - k, 1)]
+    return {"at_ms": lv["at_ms"] // 3000 * 3000 if live else lv["at_ms"], "live": live, "v": v,
+            "imbalance_v": 0.019, "temp_c": 9.5, "target_v": 15.8}
 
 
 def pack_bricks(app, car):

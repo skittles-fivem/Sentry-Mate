@@ -79,6 +79,15 @@ Every answer names the build of the interface in `X-Sentry-Mate-Build`, as the r
 tab open across it loads its next page in full (`ui/tools/server-update.test.js`). A file under a build's address
 (`/_v/<build>/core/app.js`) is the file of that path now, as the real server answers a tab loaded before an update.
 
+`GET /cars/{car}/thermal?watch=1` has the car's thermal readings pushed to the session's event streams for 30 s, as
+`thermal` events with only what changed (`mockapi/thermal_feed.py`). Car c1 has a lithium 12 V battery (`lv_cells` in its
+Now); car c2 has one motor whose oil temperature is not sure yet and is low on washer fluid.
+
+`POST /__dev/thermal` `{ car, values?, live?, drop?, forget? }` (the dev server only, no sign-in) says what a car's thermal
+readings are from now on: `values` `{ fan_rpm: 1500, dcdc_c: null, outside_c: { value: 4, age_ms: 120000, live: false } }`
+(the last one an uploaded log's); `live: "stopped"` ends its stream (`"live"`: as before); `drop: 1` loses the next event;
+`forget: true` ends the watching (`ui/tools/thermal.test.js`).
+
 `POST /__dev/live-frame` `{ car, age_ms?, values? }` (the dev server only, no sign-in) stands for a CAN frame of a car's live stream
 arriving `age_ms` ago (default now): the car's entry in `GET /integrations/live-links` then has `last_frame_ms` and
 `age_ms` (by the server's clock; both null again 10 minutes later or once the stream is turned off). `409 live_off` while

@@ -23,6 +23,7 @@ from .config import Clock
 from .conventions import Req, Response, json_bytes, to_csv
 from .dataset import Dataset
 from .errors import ApiError, bad_input, csrf, no_such_car, not_allowed, not_found, not_signed_in
+from . import thermal_feed
 from .events import EventHub, frame
 from .packs import Packs
 from .router import Router
@@ -97,6 +98,8 @@ class App:
             resources.software.warm(self)
             resources.fleet.warm(self)
         self.events = EventHub(self)
+        self.thermal_dev = {}  # car -> what `/__dev/thermal` set (thermal_feed.dev)
+        self.thermal = thermal_feed.ThermalFeed(self)
         self.router = Router()
         resources.register_all(self.router)
         resources.car_commands.start(self)
@@ -253,6 +256,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.send(405, b"", None, {"Allow": "POST"}, api=True)
                 try:
                     out = resources.live_links.dev_frame(self.app, self.read_body())
+                except ApiError as e:
+                    return self.send_error_obj(e)
+                return self.send(200, json_bytes(out), "application/json; charset=utf-8", api=True)
+            if path == "/__dev/thermal":  # the dev server only: what a car's thermal readings are from now on
+                if method != "POST":
+                    return self.send(405, b"", None, {"Allow": "POST"}, api=True)
+                try:
+                    out = thermal_feed.dev(self.app, self.read_body())
                 except ApiError as e:
                     return self.send_error_obj(e)
                 return self.send(200, json_bytes(out), "application/json; charset=utf-8", api=True)

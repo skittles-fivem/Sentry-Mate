@@ -9,8 +9,10 @@ import { formatNumber } from '../shared/i18n.js';
 /** The page follows the car's stream this closely while it is live (ms), and looks this seldom otherwise. */
 export const READ_LIVE_MS = 1000;
 export const READ_IDLE_MS = 15_000;
-/** A live view this old (ms) is not live any more, and a reading this far behind the newest data is not current. */
+/** A live view this old (ms) is not live any more. */
 export const FRESH_MS = 15_000;
+/** A reading this much older (ms) than the newest one says its own age. */
+export const OLDER_MS = 60_000;
 
 /** The car's names for how the octovalve joins the pipes. */
 export const LOOPS = Object.freeze({ bypass: 'Series Radiator Bypass', series: 'Series', parallel: 'Parallel', ambient: 'Ambient Source' });
@@ -33,6 +35,9 @@ export const OPEN_PCT = 1;
  * runs, whatever its RPM, as the car draws it. Fans and pump wheels: degrees a second for each RPM. */
 const COOLANT_PER_RPM = 0.096, REFRIGERANT_SPEED = 145, WHEEL_PER_RPM = 300 / 3300;
 
+/** Readings of a computer bus that the car puts to sleep while the rest of it is awake. */
+export const SLEEPERS = new Set(['autopilot_c']);
+
 const numberOf = (pair) => (pair && typeof pair.value === 'number' && Number.isFinite(pair.value) ? pair.value : null);
 
 export function loopOf(deg) {
@@ -54,11 +59,13 @@ export function isLive(body, elapsedMs = 0) {
  *   num(name)  the reading or null (is(name): one that is true or false)   at(name)  its time or null       now(name)  it, only while it is current
  *   standing(valve)  a valve in words   loop, open { valve: true | false | null }, comp (the compressor runs: true | false | null), mode (words or null)
  *   still { coolant, powertrain, battery }  the pumps of that loop are known to stand: nothing moves in it
+ *   sleeps(name)  the reading's part sends nothing while the rest of the car does (the Autopilot computer on its own bus)
  *   newest     the time of the newest reading (null: none at all)   live   speed { coolant, powertrain, battery, refrigerant }
  *   says       what the car is doing, in one line (null: not known)
  *   spin(name) how fast a wheel with this reading turns (degrees a second; 0 unless it is current)
+ * `heard`: the names of readings this car is known to have sent before.
  */
-export function readingsOf(body, elapsedMs = 0) {
+export function readingsOf(body, elapsedMs = 0, heard = null) {
   const values = body?.values || {};
   const num = (k) => numberOf(values[k]);
   const is = (k) => (typeof values[k]?.value === 'boolean' ? values[k].value : null);
@@ -66,7 +73,8 @@ export function readingsOf(body, elapsedMs = 0) {
   const live = isLive(body, elapsedMs);
   const times = Object.keys(values).map(at).filter((x) => x != null);
   const newest = times.length ? Math.max(...times) : null;
-  const current = (k) => live && at(k) != null && at(k) >= (body.at_ms ?? newest) - FRESH_MS;
+  // (the server says of each reading whether the car's stream gave it and it still holds)
+  const current = (k) => live && at(k) != null && values[k].live === true;
   const now = (k) => (current(k) ? num(k) : null);
   // whether the compressor runs: its own reading, else its speed
   const on = is('compressor_on'), turns = num('compressor_rpm');
@@ -78,6 +86,7 @@ export function readingsOf(body, elapsedMs = 0) {
   const stands = (...k) => k.every((x) => num(x) === 0);
   return {
     num, is, at, now, live, newest, open,
+    sleeps: (k) => SLEEPERS.has(k) && live && !current(k) && (at(k) != null || !!heard?.has(k)),
     standing: (v) => (open[v] == null ? 'Unknown' : open[v] && num(VALVES[v]) != null ? valveWords(num(VALVES[v])) : open[v] ? 'Open' : 'Closed'),
     loop: loopOf(num('octovalve_deg')),
     comp,
@@ -151,7 +160,13 @@ export function octovalveWords(deg) {
   const loop = loopOf(deg);
   return loop ? LOOPS[loop] : `Unknown position (${whole(deg)}°)`;
 }
-/** The coolant bottle in words: the car says it has enough, or not. */
+/** The line under the motors' oil, '' for none: why there is nothing, or that a temperature shown is still rough. */
+export function oilNote(r, motors) {
+  if (motors.every((m) => r.num(`${m}_oil_c`) == null && r.num(`${m}_oil_flow_lpm`) == null)) return 'Shown while the motors are awake.';
+  if (motors.some((m) => r.num(`${m}_oil_c`) != null && r.is(`${m}_oil_sure`) !== true)) return 'The car is still working out the oil temperature. This takes about 8 minutes after it wakes.';
+  return '';
+}
+/** A fluid's bottle in words: the car says it has enough, or not. */
 export const bottleWords = (ok) => (ok == null ? DASH : ok ? 'OK' : 'Low');
 /** A valve in words. */
 export function valveWords(pct) {

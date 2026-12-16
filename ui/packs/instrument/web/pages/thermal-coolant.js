@@ -120,6 +120,11 @@ function order({ el, on, toned, arrow }, g, arrows, rail) {
   for (const a of arrows) arrow(flowing, ...a, 0.6);
 }
 const paintTone = (toned, g) => toned(g, (r) => (runs('P')(r) ? 'coolant' : null));
+/** The Autopilot computer's temperature, or that it is asleep. */
+function autopilot({ value, text, on }, ...at) {
+  on(value(...at, deg('autopilot_c')), (r) => !r.sleeps('autopilot_c'));
+  on(text(...at, 'Asleep', 'th-state'), (r) => r.sleeps('autopilot_c'));
+}
 /** What the car says of the coolant bottle. */
 function bottle({ words, paint }, ...at) {
   const t = words(...at.slice(0, 3), (r) => bottleWords(r.is('coolant_ok')), 'th-state', at[3]);
@@ -162,7 +167,7 @@ function partsWide(kit) {
   // B
   g = put(EAST - 75, 426, 150, 'Battery loop inlet', { car: CAR.batteryInlet });
   value(g, EAST - 63, 444, deg('battery_inlet_c')); value(g, EAST + 63, 444, litres('battery_flow_lpm'), 'th-num', 'end');
-  g = put(710, 513, 296, 'Computers', { car: CAR.computers }); pair(g, 722, 530, 'Autopilot', deg('autopilot_c'), 66); pair(g, 856, 530, 'Infotainment', deg('infotainment_c'), 86);
+  g = put(710, 513, 296, 'Computers', { car: CAR.computers }); text(g, 722, 530, 'Autopilot'); autopilot(kit, g, 788, 531); pair(g, 856, 530, 'Infotainment', deg('infotainment_c'), 86);
   g = put(404, 513, 268, 'Battery', { car: CAR.battery }); pair(g, 416, 530, 'Warmest', deg('battery_max_c'), 64); pair(g, 544, 530, 'Coolest', deg('battery_min_c'), 58);
 }
 
@@ -197,7 +202,7 @@ function partsTall(kit) {
   // B
   inlet(b1, 510, 'Battery inlet', 'battery_inlet_c', 'battery_flow_lpm', CAR.batteryInlet);
   g = card(76, 608, 110, 118, { car: CAR.computers }); text(g, 86, 630, 'Computers', 'th-strong');
-  text(g, 86, 652, 'Autopilot'); value(g, 86, 673, deg('autopilot_c')); text(g, 86, 696, 'Infotainment'); value(g, 86, 717, deg('infotainment_c'));
+  text(g, 86, 652, 'Autopilot'); autopilot(kit, g, 86, 673); text(g, 86, 696, 'Infotainment'); value(g, 86, 717, deg('infotainment_c'));
   g = card(6, 752, 338, 62, { car: CAR.battery }); text(g, 18, 774, 'Battery', 'th-strong');
   text(g, 18, 800, 'Warmest'); value(g, 164, 801, deg('battery_max_c'), 'th-num', 'end'); text(g, 186, 800, 'Coolest'); value(g, 332, 801, deg('battery_min_c'), 'th-num', 'end');
 }
