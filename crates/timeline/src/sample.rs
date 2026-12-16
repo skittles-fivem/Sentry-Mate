@@ -1106,12 +1106,8 @@ const LIVE_FIELDS: &[Field] = &[
 pub const MAX_LIVE_MESSAGES: usize = 72;
 /// Series the battery % and the usable % are worked out from besides their fields ([`SampleBuilder::soc`],
 /// [`SampleBuilder::usable_soc`]): all of 0x352.
-const LIVE_SERIES: &[&str] = &[
-    "BMS_nominalEnergyRemaining",
-    "BMS_expectedEnergyRemaining",
-    "BMS_nominalFullPackEnergy",
-    "BMS_energyBuffer",
-];
+const LIVE_SERIES: &[&str] =
+    &["BMS_nominalEnergyRemaining", "BMS_expectedEnergyRemaining", "BMS_nominalFullPackEnergy", "BMS_energyBuffer"];
 
 /// The CAN messages the live view reads (the thermal readings', [`crate::thermal`], among them), by id, sorted, each
 /// with whether it has pages (a multiplexer): what the CAN Bridge is asked to stream live, at most
