@@ -830,7 +830,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 .car-marker--asleep { --m: var(--st-asleep); --ring: #E4E5FF; }
 .car-marker--muted { --m: var(--st-unknown); --ring: var(--text-2); }
 .car-marker--asleep::before, .car-marker--muted::before { animation: none; opacity: 0.5; }
-.car-marker-heading { position: absolute; z-index: 1; left: 50%; top: 50%; width: round(0.8125rem, var(--e)); height: round(0.8125rem, var(--e)); margin: round(-0.40625rem, var(--e)) 0 0 round(-0.40625rem, var(--e)); fill: var(--bg-1); transform: rotate(var(--rot, 0deg)); }
+.car-marker-heading { position: absolute; z-index: 1; inset: 0; width: round(0.8125rem, 2px); height: round(0.8125rem, 2px); margin: auto; fill: var(--bg-1); transform: rotate(var(--rot, 0deg)); }
 @keyframes halo { 0%, 100% { transform: scale(0.85); opacity: 0.9; } 50% { transform: scale(1.15); opacity: 0.5; } }
 /* while the page scrolls (core/app.js sets data-scrolling) the endless pulses hold still: each of their frames
    would make the browser draw the window again under the scrolling page */
@@ -939,11 +939,11 @@ ul { margin: 0; padding: 0; list-style: none; }
 .tl-item[data-state="charging"]:hover { background: linear-gradient(90deg, rgba(245, 181, 74, 0.1), rgba(146, 176, 236, 0.05) 55%); }
 .tl-time { font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); white-space: nowrap; }
 .tl-rail { position: relative; align-self: stretch; }
-.tl-rail::before { content: ""; position: absolute; left: 50%; top: 0; bottom: 0; width: round(0.125rem, var(--e)); margin-left: -1px; background: var(--line-2); }
+.tl-rail::before { content: ""; position: absolute; inset: 0; width: round(0.125rem, var(--e)); margin-inline: auto; background: var(--line-2); }
 .tl-item:first-child .tl-rail::before { top: 50%; }
 .tl-item:last-child .tl-rail::before { bottom: 50%; }
-.tl-rail i { position: absolute; left: 50%; top: 50%; width: round(0.75rem, var(--e)); height: round(0.75rem, var(--e)); margin: round(-0.375rem, var(--e)) 0 0 round(-0.375rem, var(--e)); border-radius: 50%; background: var(--dot, var(--text-3)); box-shadow: 0 0 0 round(0.1875rem, var(--e)) var(--panel-solid); }
-.tl-item[data-state="driving"] .tl-rail i, .tl-item[data-state="charging"] .tl-rail i { width: round(0.875rem, var(--e)); height: round(0.875rem, var(--e)); margin: round(-0.4375rem, var(--e)) 0 0 round(-0.4375rem, var(--e)); box-shadow: 0 0 0 round(0.1875rem, var(--e)) var(--panel-solid), 0 0 round(0.625rem, var(--e)) var(--dot); }
+.tl-rail i { position: absolute; inset: 0; width: round(0.75rem, var(--e)); height: round(0.75rem, var(--e)); margin: auto; border-radius: 50%; background: var(--dot, var(--text-3)); box-shadow: 0 0 0 round(0.1875rem, var(--e)) var(--panel-solid); }
+.tl-item[data-state="driving"] .tl-rail i, .tl-item[data-state="charging"] .tl-rail i { width: round(0.875rem, var(--e)); height: round(0.875rem, var(--e)); box-shadow: 0 0 0 round(0.1875rem, var(--e)) var(--panel-solid), 0 0 round(0.625rem, var(--e)) var(--dot); }
 .tl-item[data-state="asleep"] .tl-rail i { background: var(--panel-solid); border: round(0.125rem, var(--e)) solid var(--st-asleep); }
 .tl-item[data-state="unknown"] .tl-rail i { background: var(--panel-solid); border: round(0.125rem, var(--e)) dashed var(--st-unknown); }
 .tl-item[data-state="pending"] .tl-rail i { background: var(--panel-solid); border: round(0.125rem, var(--e)) dashed var(--live-line); }
