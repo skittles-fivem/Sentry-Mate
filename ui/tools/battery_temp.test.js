@@ -1,9 +1,9 @@
 // The car overview's battery temperature (ui/packs/instrument/web/pages/battery-temp.js and the Temperatures card):
-//   - the bar's range: always 0 to 65 °C, with the cold range (below 8 °C), the everyday 15 to 35 °C and the
+//   - the bar's range: always 0 to 65 °C, with the cold range (below 10 °C), the everyday 15 to 35 °C and the
 //     Supercharging 40 to 60 °C shaded; 40 to 60 °C is the normal band while the pack is preconditioned for
 //     Supercharging or DC charging; a hotter reading stretches the bar and is never clipped; only above 40 °C (60 °C
 //     while warmed) is it marked high;
-//   - the cold-battery snowflake: on below 8 °C, off above 11 °C (52 °F, as the owner saw the car do it) (no flicker between); a spell keeps its variant
+//   - the cold-battery snowflake: on below 10 °C, off above 11 °C (52 °F, as the owner saw the car do it) (no flicker between); a spell keeps its variant
 //     on every refresh; spells starting in buckets of the other parity get the other variant; about 1 % get C;
 //   - in Chromium on the dev API server: the card with a warmed pack, a heated cold one, a too-hot one and the three
 //     snowflakes; a failing history read is not tried again in the same 15 minutes; a colder live reading shows the
@@ -51,13 +51,13 @@ test('the battery bar widens while the pack is warmed, and stretches to fit', as
   assert.equal(batteryRange({ batteryC: 40 }).max, 65);
 });
 
-test('a cold spell: on below 8 °C, off above 11 °C, one variant per spell', async () => {
+test('a cold spell: on below 10 °C, off above 11 °C, one variant per spell', async () => {
   const { coldSpell, snowVariant, hash32, COLD } = await import(MODULE);
-  assert.deepEqual(COLD, { on_c: 8, off_c: 11 });
+  assert.deepEqual(COLD, { on_c: 10, off_c: 11 });
   const t0 = 1_780_000_000_000 - (1_780_000_000_000 % Q);
   const t = (i) => t0 + i * Q;
-  // 20 °C, then 7 °C (on), 10.5 °C (still on: no flicker), 12 °C (off), 10.5 °C (still off), 7.5 °C (on again), 11 °C (still on)
-  const temps = [20, 7, 10.5, 12, 10.5, 7.5, 11];
+  // 20 °C, then 9 °C (on), 10.5 °C (still on: no flicker), 12 °C (off), 10.5 °C (still off), 8 °C (on again), 11 °C (still on)
+  const temps = [20, 9, 10.5, 12, 10.5, 8, 11];
   const tMs = temps.map((_, i) => t(i));
   const at = (n) => coldSpell({ tMs: tMs.slice(0, n), mins: temps.slice(0, n) });
   assert.deepEqual(at(1), { cold: false, startMs: null, estimated: true });
@@ -191,7 +191,7 @@ test('the Temperatures card: a warmed pack, a too-hot one and the three snowflak
       assert.equal(await battery(o.card).evaluate((e) => e.classList.contains('is-high')), false);
       const bands = await battery(o.card).locator('.temp-band').evaluateAll((es) => es.map((e) => [e.className, e.style.getPropertyValue('--x'), e.style.getPropertyValue('--w')]));
       const at = (lo, hi) => [`${(lo / 65 * 100).toFixed(1)}%`, `${((hi - lo) / 65 * 100).toFixed(1)}%`];
-      assert.deepEqual(bands, [['temp-band temp-band--cold', ...at(0, 8)], ['temp-band', ...at(15, 35)], ['temp-band temp-band--super', ...at(40, 60)]]);
+      assert.deepEqual(bands, [['temp-band temp-band--cold', ...at(0, 10)], ['temp-band', ...at(15, 35)], ['temp-band temp-band--super', ...at(40, 60)]]);
       assert.equal(await battery(o.card).locator('.temp-snow').count(), 0, 'warm: no snowflake');
       assert.equal(await o.page.locator('.gauge-snow').count(), 0, 'warm: none on the gauge');
       assert.equal(o.reads.series, 0, 'warm: no history read');
@@ -251,8 +251,8 @@ test('the Temperatures card: a warmed pack, a too-hot one and the three snowflak
     assert.equal(o.reads.series, 1, 'one read per bucket');
     assert.deepEqual(o.errors, []);
     await o.context.close();
-    // 11 °C (not cold), then 7 °C in the same bucket: the snowflake at once, from the history already read
-    o = await overview(browser, server, { batteryC: 11, coldFrom: null, live: { values: [7], gate: new Promise((r) => { open = r; }) } });
+    // 11 °C (not cold), then 9 °C in the same bucket: the snowflake at once, from the history already read
+    o = await overview(browser, server, { batteryC: 11, coldFrom: null, live: { values: [9], gate: new Promise((r) => { open = r; }) } });
     await o.page.waitForFunction(() => document.querySelector('.temp-rows'), null, { timeout: 15000 });
     await o.page.waitForTimeout(1500);
     assert.equal(await battery(o.card).locator('.temp-snow').count(), 0, '11 °C is not cold');
