@@ -158,6 +158,8 @@ test('a lost event is put right with no blink, and a part that stopped sending i
   await shows(page, 'dcdc_c', '—No reading');
   assert.equal(await read(page, 'autopilot_c'), 'Asleep', 'its bus sleeps while the car is awake');
   assert.ok((await drawn(page, 'coolant')).includes('Asleep'));
+  await open(page, `${origin}/cars/c1/thermal`);
+  assert.equal(await read(page, 'autopilot_c'), 'Asleep', 'also on a page opened while it sleeps');
   await sends(page, origin, { live: 'stopped' });
   await shows(page, 'autopilot_c', '—No reading');
 }));

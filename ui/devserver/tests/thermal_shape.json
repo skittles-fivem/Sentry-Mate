@@ -1,6 +1,6 @@
 {
   "thermal": ["at_ms", "live", "seq", "values"],
-  "live": ["age_ms", "state"],
+  "live": ["age_ms", "asleep", "state"],
   "reading": ["at_ms", "live", "value"],
   "event": ["at_ms", "car", "live", "prev", "sent_ms", "seq", "values"],
   "lv_cells": ["at_ms", "imbalance_v", "live", "target_v", "temp_c", "v"],

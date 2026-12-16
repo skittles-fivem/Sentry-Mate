@@ -112,6 +112,9 @@ pub struct LiveThermal {
     pub newest_frame_ms: u64,
     /// How long ago the newest frame arrived here.
     pub age_ms: u64,
+    /// The readings of a computer bus that sends nothing though the stream has been up long enough to know, each with
+    /// whether the stream ever had it.
+    pub quiet: Vec<(&'static str, bool)>,
 }
 
 /// A watched signal as it stands ([`Engine::live_can_watched`]).
@@ -143,6 +146,9 @@ struct CarLive {
     newest_us: u64,
     /// The newest frame's time when the stream last came again after a pause ([`RESUME_GAP_MS`], µs).
     resumed_us: u64,
+    /// The newest frame's time when the stream began, or came again after a pause that made the Overview show it as
+    /// stopped (µs).
+    began_us: u64,
     arrived_ms: u64,
     frames: u64,
     /// Every signal of the frames read, by name, while named signals are kept ([`Engine::set_live_can_named`]).
@@ -189,6 +195,7 @@ impl CarLive {
             doing: None,
             newest_us: 0,
             resumed_us: 0,
+            began_us: 0,
             arrived_ms: now,
             frames: 0,
         }
@@ -363,9 +370,14 @@ impl Engine {
             let resumed = gap_us > RESUME_GAP_MS.saturating_mul(1000);
             if resumed {
                 c.seen = 0;
+                c.builder.thermal_paused(before_us, c.resumed_us);
                 c.resumed_us = c.newest_us;
             }
+            if before_us == 0 {
+                c.began_us = c.newest_us;
+            }
             if gap_us > fresh_ms.saturating_mul(1000) {
+                c.began_us = c.newest_us;
                 // (what the stream said before a pause the Overview showed as stopped is no word on now: the car may
                 // have driven or charged in it, so what it does, and since when, start at the first frames after it.
                 // The gear and charging held go with it, never apart: a held gear let go under a kept "since" would
@@ -448,6 +460,7 @@ impl Engine {
             thermal: c.builder.thermal_live(c.newest_us, c.resumed_us),
             newest_frame_ms: c.newest_us / 1000,
             age_ms,
+            quiet: c.builder.thermal_quiet(c.newest_us, c.began_us),
         })
     }
 

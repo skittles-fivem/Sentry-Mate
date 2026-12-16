@@ -111,6 +111,14 @@ const WAKE_FRAMES: u8 = 2;
 
 const NO_PAGE: (u8, u8) = (0, 0);
 
+/// The bus the car puts to sleep while the rest of it is awake (never in Drive or Reverse).
+const SLEEPING_BUS: &str = "ChassisBus";
+
+/// Whether what was sent at `t_us` is past its hold at `now_us`, the hold counted from `resumed_us` at the earliest.
+pub(crate) fn ran_out(t_us: u64, now_us: u64, resumed_us: u64, hold_us: u64) -> bool {
+    now_us.saturating_sub(t_us.max(resumed_us)) > hold_us
+}
+
 const fn at(name: &'static str, id: u32, page: (u8, u8), start: u32, len: u32, scale: f64) -> Layout {
     Layout {
         name,
@@ -141,7 +149,7 @@ impl Layout {
         Layout { offset, min: -39.95, max: 200.0, ..self }
     }
     const fn chassis_bus(self) -> Layout {
-        Layout { bus: "ChassisBus", ..self }
+        Layout { bus: SLEEPING_BUS, ..self }
     }
     const fn hold(self, hold_ms: u64) -> Layout {
         Layout { hold_ms, ..self }
@@ -323,6 +331,8 @@ struct Slot {
     waking: u8,
     /// A word other than the last one, and how many frames in a row said it ([`Layout::agree`]).
     other: Option<(Option<f64>, u8)>,
+    /// The last word's hold had run out before the stream paused: the pause does not bring it back.
+    gone: bool,
 }
 
 /// The newest of each reading as the frames come ([`crate::SampleBuilder`]). Fixed memory.
@@ -376,7 +386,28 @@ impl ThermalSlots {
             }
             slot.other = None;
             slot.last = Some((word, t_us));
+            slot.gone = false;
         }
+    }
+
+    /// The live stream came again after a pause that began at `before_us` (`resumed_us`: when it last came again
+    /// before that). Only what still held then has its hold counted anew ([`ThermalSlots::live`]).
+    pub(crate) fn paused(&mut self, before_us: u64, resumed_us: u64) {
+        for (l, s) in LAYOUTS.iter().zip(&mut self.slots) {
+            s.gone |= s.last.is_some_and(|(_, t)| ran_out(t, before_us, resumed_us, l.hold_ms * 1000));
+        }
+        self.lv.paused(before_us, resumed_us);
+    }
+
+    /// The readings of the bus the car puts to sleep whose message did not come for its hold (counted from `began_us`
+    /// at the earliest, when the stream began), each with whether the stream ever had it.
+    pub(crate) fn quiet(&self, now_us: u64, began_us: u64) -> Vec<(&'static str, bool)> {
+        LAYOUTS
+            .iter()
+            .zip(&self.slots)
+            .filter(|(l, s)| l.bus == SLEEPING_BUS && ran_out(s.seen.unwrap_or(0), now_us, began_us, l.hold_ms * 1000))
+            .map(|(l, s)| (l.name, s.seen.is_some()))
+            .collect()
     }
 
     /// Forgets what was sent up to `t_us` (the live view after a long pause of the stream).
@@ -408,12 +439,13 @@ impl ThermalSlots {
     }
 
     /// The readings as the live stream has them at `now_us`: one not sent again for its hold (counted
-    /// from `resumed_us` at the earliest, when the stream came again after a pause) is none as of now.
+    /// from `resumed_us` at the earliest, when the stream came again after a pause) is none as of now, and one that
+    /// had run out before the pause stays none ([`ThermalSlots::paused`]).
     pub(crate) fn live(&self, now_us: u64, resumed_us: u64) -> model::Thermal {
         let mut out = model::Thermal::default();
         for (l, s) in LAYOUTS.iter().zip(&self.slots) {
             if let Some((v, t)) = s.last {
-                if now_us.saturating_sub(t.max(resumed_us)) > l.hold_ms * 1000 {
+                if s.gone || ran_out(t, now_us, resumed_us, l.hold_ms * 1000) {
                     out.set(l.name, None, now_us / 1000);
                 } else {
                     out.set(l.name, v, t / 1000);

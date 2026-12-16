@@ -7,6 +7,7 @@
 //! readings ([`model::Thermal`], under [`LV_NAMES`], which `/thermal` does not name), all seven with the time of the
 //! cell frame they were judged at: the newer of two logs, or of a log and the stream, wins whole.
 
+use crate::thermal::ran_out;
 use std::collections::VecDeque;
 
 /// The details' names among the thermal readings: the cells (V), then the imbalance (V), the battery's temperature
@@ -60,6 +61,8 @@ pub(crate) struct LvSlots {
     spreads: VecDeque<u16>,
     /// The newest verdict: `None` in it, the car has no such battery or its frames do not agree.
     word: Option<(Option<Details>, u64)>,
+    /// The verdict's hold had run out before the stream paused: the pause does not bring it back.
+    gone: bool,
 }
 
 fn bits(data: &[u8; 8], start: u32, len: u32) -> u64 {
@@ -135,6 +138,7 @@ impl LvSlots {
             target_v: fresh(self.target_v, t_us).filter(|v| (12.0..=17.0).contains(v)),
         };
         self.word = Some((Some(details), t_us));
+        self.gone = false;
     }
 
     /// Whether four cells are a 16 V lithium battery's: each 2.5 to 4.4 V, their sum within 5 % of the 12 V system's
@@ -153,6 +157,11 @@ impl LvSlots {
         self.word = Some((None, t_us));
     }
 
+    /// The live stream came again after a pause ([`crate::thermal::ThermalSlots::paused`]).
+    pub(crate) fn paused(&mut self, before_us: u64, resumed_us: u64) {
+        self.gone |= self.word.is_some_and(|(_, t)| ran_out(t, before_us, resumed_us, CELLS_HOLD_US));
+    }
+
     /// Starts anew (the live view after a long pause of the stream), but reads no cell frame a second time.
     pub(crate) fn forget(&mut self) {
         *self = LvSlots { cells_us: self.cells_us, ..LvSlots::default() };
@@ -166,10 +175,12 @@ impl LvSlots {
     }
 
     /// The same as the live stream has it at `now_us`: none once the cells were not sent for [`CELLS_HOLD_US`] (counted
-    /// from `resumed_us` at the earliest).
+    /// from `resumed_us` at the earliest), and while they had run out before the stream's last pause.
     pub(crate) fn live(&self, now_us: u64, resumed_us: u64, out: &mut model::Thermal) {
         match self.word {
-            Some((Some(_), t)) if now_us.saturating_sub(t.max(resumed_us)) > CELLS_HOLD_US => put(out, None, now_us),
+            Some((Some(_), t)) if self.gone || ran_out(t, now_us, resumed_us, CELLS_HOLD_US) => {
+                put(out, None, now_us);
+            }
             _ => self.newest(out),
         }
     }

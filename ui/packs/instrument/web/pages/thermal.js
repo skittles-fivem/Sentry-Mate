@@ -22,7 +22,7 @@ import { createDrawing, drawingSvg } from './thermal-draw.js';
 import { thermalFeed } from './thermal-feed.js';
 import { dash, fluidsPanel, oilPanel } from './thermal-fluids.js';
 import { drawRefrigerant, refrigerantScale, refrigerantSize } from './thermal-refrigerant.js';
-import { OLDER_MS, SLEEPERS, bottleWords, flowRate, joined, octovalveWords, pressure, pressureUnit, readingsOf, rpm, screenOf, temperature, valveWords } from './thermal-math.js';
+import { OLDER_MS, bottleWords, flowRate, joined, octovalveWords, pressure, pressureUnit, readingsOf, rpm, screenOf, temperature, valveWords } from './thermal-math.js';
 
 export const id = 'thermal';
 export const css = true;
@@ -32,8 +32,6 @@ const SCREEN_NAMES = [['coolant', 'Coolant'], ['refrigerant', 'Refrigerant'], ['
 const UNIT_NAMES = [['psi', 'psi'], ['bar', 'bar']];
 // looked at again, the page keeps what it last showed this long for a new answer before it says "Not live"
 const SEEN_MS = 2000;
-// car id -> the readings of SLEEPERS it sent while this tab was open
-const heardOf = new Map();
 // a panel narrower than this has the upright drawing: in the wide one the words would be under 10 px
 const WIDE_REM = 54, WIDE_PX = 904;
 
@@ -103,13 +101,8 @@ export async function mount(ctx) {
   if (!ctx.alive()) return null;
 
   let screen = screenOf(ctx.query), unit = pressureUnit(ctx.prefs), asleep = car.now?.state === 'asleep';
-  if (!heardOf.has(cid)) heardOf.set(cid, new Set());
-  const heard = heardOf.get(cid);
   let feed = { body: first, elapsed: () => 0 };
-  const reading = () => {
-    for (const k of SLEEPERS) if (feed.body?.values?.[k]) heard.add(k);
-    return readingsOf(feed.body, feed.elapsed(), heard);
-  };
+  const reading = () => readingsOf(feed.body, feed.elapsed());
 
   /* ---------- the drawings, each with its list */
   const mode = h('b');

@@ -70,11 +70,14 @@ test('the line under the motors\' oil: why there is nothing, or that the tempera
   assert.equal(says({ rear_oil_c: 39, rear_oil_sure: true, front_oil_c: 5 }, ['rear']), '');
 });
 
-test('the Autopilot computer sleeps while the rest of the car sends; never heard, or the stream down, it is a dash', async () => {
-  const { readingsOf } = await load('pages/thermal-math.js'), sleeps = (v, o = {}) => readingsOf(body(v, o.live), 0, o.heard).sleeps('autopilot_c');
-  const heard = new Set(['autopilot_c']), stopped = { state: 'stopped', age_ms: null };
-  assert.deepEqual([sleeps({ autopilot_c: 35 }), sleeps({ autopilot_c: [35, NOW - 90000] }), sleeps({ autopilot_c: null }), sleeps({ autopilot_c: null }, { heard }), sleeps({ autopilot_c: null }, { heard, live: stopped })], [false, true, false, true, false]);
-  assert.equal(readingsOf(body({}), 0, new Set(['dcdc_c'])).sleeps('dcdc_c'), false, 'only a part on a bus of its own');
+test('the Autopilot computer sleeps when the server says so, on the first answer too; else it has its reading or a dash', async () => {
+  const { readingsOf } = await load('pages/thermal-math.js');
+  const sleeps = (v, asleep, live = {}, elapsed = 0) => readingsOf(body({ autopilot_c: v }, { state: 'live', age_ms: 200, asleep, ...live }), elapsed).sleeps('autopilot_c');
+  const said = ['autopilot_c'], log = [35, NOW - 90000];
+  assert.deepEqual([sleeps(null, said), sleeps(log, said)], [true, true]);
+  assert.deepEqual([sleeps(35, []), sleeps(null, []), sleeps(log, []), sleeps(null, undefined)], [false, false, false, false], 'awake, never sent, or not known yet');
+  assert.deepEqual([sleeps(null, said, {}, 20000), sleeps(null, said, { state: 'stopped', age_ms: null })], [false, false], 'the stream is down');
+  assert.equal(readingsOf(body({}, { state: 'live', age_ms: 200, asleep: said })).sleeps('dcdc_c'), false);
 });
 
 test('one line says what the car is doing, only when the compressor and the valves do', async () => {

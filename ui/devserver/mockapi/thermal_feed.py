@@ -63,7 +63,7 @@ class ThermalFeed:
             return self.cars[car]["body"]
         was = old["body"]
         moved = {k: v for k, v in body["values"].items() if v != was["values"].get(k)}
-        other = body["live"]["state"] != was["live"]["state"] \
+        other = any(body["live"][k] != was["live"][k] for k in ("state", "asleep")) \
             or any(_value(v) != _value(was["values"].get(k)) for k, v in moved.items())
         since = mono - old["sent"]
         if not asked and not (other and since >= GAP_S or body["live"]["state"] == "live" and since >= REFRESH_S):
@@ -92,7 +92,7 @@ class ThermalFeed:
 def dev(app, raw):
     """`POST /__dev/thermal` `{ car, values?, live?, drop?, forget? }`: what the car's thermal readings are from now on.
     `values`: `{ name: value | null }`, or for an uploaded log's reading `{ value, age_ms, live: false }`, over the
-    made-up ones and kept. `live`: `live`, or `stopped` (the stream ended: every reading keeps the time it has now).
+    made-up ones and kept (`autopilot_c: null`: its computer sleeps). `live`: `live`, or `stopped` (the stream ended: every reading keeps the time it has now).
     `drop`: the next that many `thermal` events are lost. `forget`: the watching ends, as 30 s after the last read."""
     try:
         body = json.loads(raw or b"{}")

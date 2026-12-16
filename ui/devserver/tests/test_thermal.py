@@ -50,7 +50,7 @@ class Thermal(ServerCase):
         self.assertGreater(v["autopilot_c"]["value"], v["infotainment_c"]["value"])
         n = self.c.get("/api/v1/cars/c1/now")
         self.assertEqual(v["powertrain_inlet_c"]["value"], n["powertrain_inlet_c"]["value"])
-        self.assertEqual(b["live"], {"state": "stopped", "age_ms": None})
+        self.assertEqual(b["live"], {"state": "stopped", "age_ms": None, "asleep": []})
 
     def test_a_car_that_sends_none(self):
         self.assertEqual([k for k in ("compressor_rpm", "octovalve_deg", "suction_kpa") if self.read("c3")["values"][k]], [])
@@ -120,9 +120,12 @@ class Live(ServerCase):
         self.dev(values={"fan_rpm": 1600}, drop=1)
         time.sleep(0.1)
         self.assertEqual(self.c.get("/api/v1/cars/c1/thermal?watch=1")["values"]["fan_rpm"]["value"], 1600)
+        self.assertEqual(now["live"]["asleep"], [])
+        self.dev(values={"autopilot_c": None})
+        self.assertEqual(self.c.get("/api/v1/cars/c1/thermal")["live"]["asleep"], ["autopilot_c"])
         self.dev(live="stopped")
         b = self.c.get("/api/v1/cars/c1/thermal")
-        self.assertEqual(b["live"], {"state": "stopped", "age_ms": None})
+        self.assertEqual(b["live"], {"state": "stopped", "age_ms": None, "asleep": []})
         self.assertFalse(any(w["live"] for w in b["values"].values() if w))
         self.dev(live="live")
 

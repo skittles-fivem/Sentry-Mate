@@ -422,6 +422,20 @@ impl SampleBuilder {
         out
     }
 
+    /// The live stream came again after a pause that began at `before_us`, having last come again at `resumed_us`: a
+    /// thermal reading or cell whose hold had run out by then stays none until it is sent again.
+    pub fn thermal_paused(&mut self, before_us: u64, resumed_us: u64) {
+        if let Some(t) = &mut self.thermal {
+            t.paused(before_us, resumed_us);
+        }
+    }
+
+    /// The thermal readings whose computer bus sends nothing at `now_us` on a stream that began at `began_us`, each
+    /// with whether the stream ever had it.
+    pub fn thermal_quiet(&self, now_us: u64, began_us: u64) -> Vec<(&'static str, bool)> {
+        self.thermal.as_ref().map(|t| t.quiet(now_us, began_us)).unwrap_or_default()
+    }
+
     /// Forgets the thermal readings sent up to `t_us`.
     pub fn forget_thermal(&mut self, t_us: u64) {
         if let Some(t) = &mut self.thermal {

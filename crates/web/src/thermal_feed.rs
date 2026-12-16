@@ -175,7 +175,7 @@ impl ThermalFeed {
         {
             return Ok((last.seq, view, left.min(next)));
         }
-        let state_changed = last.view.live.state != view.live.state;
+        let state_changed = last.view.live.state != view.live.state || last.view.live.asleep != view.live.asleep;
         let refresh =
             view.live.state == "live" && f.times.is_none_or(|t| now.saturating_duration_since(t) >= TIMES_EVERY);
         // (a read takes every newer time with it: its answer is the whole state)

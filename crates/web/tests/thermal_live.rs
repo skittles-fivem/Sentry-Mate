@@ -268,7 +268,7 @@ async fn a_stopped_stream_is_told_by_the_clock() {
     // the stream turned off: nothing of it is left
     k.engine.live_can_close(car);
     let off = seen.until("let go", |v| v.last().is_some_and(|e| e["values"]["octovalve_deg"] == Value::Null)).await;
-    assert_eq!(off.last().unwrap()["live"], json!({ "state": "stopped", "age_ms": null }));
+    assert_eq!(off.last().unwrap()["live"], json!({ "state": "stopped", "age_ms": null, "asleep": [] }));
 }
 
 /// Nobody watches: no event, and nothing is worked out. A page that stopped asking: the same, a while after.

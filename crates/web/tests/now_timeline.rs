@@ -672,7 +672,7 @@ async fn thermal_carries_the_newest_readings_of_the_uploaded_logs() {
     let mut admin = k.s.admin().await;
     let v = ok(&mut admin, &format!("/api/v1/cars/{}/thermal", k.car)).await;
     let last = |log: u64| t0 + log * 60_000 + 59_010;
-    assert_eq!(v["live"], json!({ "state": "stopped", "age_ms": null }), "{v}");
+    assert_eq!(v["live"], json!({ "state": "stopped", "age_ms": null, "asleep": [] }), "{v}");
     assert_eq!(v["values"]["suction_kpa"], json!({ "value": 412.5, "at_ms": last(0) + 2, "live": false }), "{v}");
     assert_eq!(v["values"]["compressor_on"], json!({ "value": false, "at_ms": last(1) + 1, "live": false }), "{v}");
     assert_eq!(v["values"]["compressor_rpm"]["value"], json!(0.0), "{v}");

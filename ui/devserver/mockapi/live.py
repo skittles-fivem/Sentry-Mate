@@ -580,7 +580,8 @@ def thermal_object(app, car_id, t):
     last readings are hours behind the car's newest CAN data) and `never-seen` have none but those. While c1's live
     stream runs (`--live-now live`) the pumps and the compressor move a little each second. c2 has one motor, woke a
     moment ago (its oil temperature is not sure yet) and is low on washer fluid. Each reading says whether the car's live
-    stream gives it (`live`). What `/__dev/thermal` set (thermal_feed.dev) goes over all this."""
+    stream gives it (`live`); `live.asleep` names the one whose computer sleeps. What `/__dev/thermal` set
+    (thermal_feed.dev) goes over all this."""
     n = now_object(app, car_id, t)
     lv = n.get("live")
     out = dict.fromkeys(THERMAL_KEYS)
@@ -639,6 +640,8 @@ def thermal_object(app, car_id, t):
                 if isinstance(v, dict) else None if v is None else {"value": v, "at_ms": at2, "live": flows}
         elif w is not None:
             out[k] = {"value": w["value"], "at_ms": w["at_ms"] if stopped is None else min(w["at_ms"], stopped), "live": flows}
+    # (a part on a bus the car puts to sleep: it sent its reading before, and `/__dev/thermal` says it stopped)
+    live["asleep"] = [k for k in ("autopilot_c",) if flows and own["values"].get(k, 0) is None]
     return {"at_ms": newest, "live": live, "values": out}
 
 

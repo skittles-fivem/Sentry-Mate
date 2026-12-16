@@ -28,6 +28,9 @@ pub struct ThermalLive {
     pub state: &'static str,
     /// How long ago its newest frame arrived; `None` with no live view of the car.
     pub age_ms: Option<u64>,
+    /// While it is `live`: the readings the car has sent before and now does not, because it put their computer's bus
+    /// to sleep (`autopilot_c`). One a car never sent is not here.
+    pub asleep: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -99,15 +102,17 @@ impl ThermalStored {
         // (the stream of a car marked sold is no longer the car's: as with the Now, nothing is said of it)
         let view = e.live_can_thermal(car).filter(|_| !self.sold);
         let fresh = view.as_ref().is_some_and(|v| v.age_ms <= e.inner.opts.live_now_fresh_ms);
-        let live = ThermalLive {
+        let mut live = ThermalLive {
             state: match (fresh, shown) {
                 (true, true) => "live",
                 (true, false) => "hidden",
                 (false, _) => "stopped",
             },
             age_ms: view.as_ref().filter(|_| fresh || shown).map(|v| v.age_ms),
+            asleep: Vec::new(),
         };
-        // (stopped, its last word stays while no log has a newer one: an older log would be a step back)
+        // (stopped, its last word stays while no log has a newer one: an older log would be a step back. Ten minutes
+        // without a frame and the live view is let go, crate::live_can::IDLE_MS: then the logs' are the newest known)
         let stream = view.filter(|_| shown);
         let mut thermal = self.thermal.clone();
         let mut at_ms = self.at_ms;
@@ -123,6 +128,12 @@ impl ThermalStored {
             let live = fresh && stream.as_ref().is_some_and(|s| s.thermal.get(name) == Some((v, at_ms)));
             Some(ThermalValue { value: word(name, v)?, at_ms, live })
         };
-        ThermalView { at_ms, live, values: THERMAL_NAMES.iter().map(|n| (*n, value(n))).collect() }
+        let values: BTreeMap<_, _> = THERMAL_NAMES.iter().map(|n| (*n, value(n))).collect();
+        if let Some(s) = stream.as_ref().filter(|_| fresh && !self.none) {
+            let held = |name: &str| values.get(name).is_some_and(|v| v.as_ref().is_some_and(|v| v.live));
+            let known = |name: &str| self.thermal.word(name).is_some();
+            live.asleep = s.quiet.iter().filter(|(n, had)| !held(n) && (*had || known(n))).map(|(n, _)| *n).collect();
+        }
+        ThermalView { at_ms, live, values }
     }
 }

@@ -55,7 +55,7 @@ fn a_car_that_sent_nothing_has_every_reading_null() {
     let (_dir, e, car) = kit();
     let v = thermal_view(&e, car).unwrap();
     assert_eq!(v.at_ms, None);
-    assert_eq!(json(&v)["live"], json!({ "state": "stopped", "age_ms": null }));
+    assert_eq!(json(&v)["live"], json!({ "state": "stopped", "age_ms": null, "asleep": [] }));
     assert_eq!(v.values.len(), timeline::thermal::THERMAL_NAMES.len());
     assert!(v.values.values().all(Option::is_none));
     assert!(json(&v)["values"]["fan_rpm"].is_null() && json(&v)["values"].get("autopilot_c").is_some());
@@ -219,6 +219,102 @@ fn a_short_pause_of_the_stream_keeps_the_readings_until_they_come_again_and_a_lo
     assert!(!has(&e));
 }
 
+/// A part that stopped sending before the stream paused: the pause does not bring its old reading back, only a new
+/// frame does. One still held when the pause began is kept through it.
+#[test]
+fn a_reading_that_ran_out_before_a_short_pause_stays_none_after_it() {
+    let (_dir, e, car) = kit();
+    let t = now_ms() - 90_000;
+    e.set_live_now_cars([car]);
+    assert!(e.live_can_open(car).is_some());
+    let has = |e: &Engine, n: &str| thermal_view(e, car).unwrap().values[n].is_some();
+    assert!(e.live_can_frames(car, &[octovalve(t, 125), compressor(t, 100)]));
+    for s in 1..=11 {
+        assert!(e.live_can_frames(car, &[compressor(t + s * 1_000, 100)]));
+    }
+    assert!(!has(&e, "octovalve_deg"), "its hold ran out");
+    // the stream pauses for four seconds, twice; the compressor's reading was held when each pause began
+    for s in [15, 19] {
+        assert!(e.live_can_frames(car, &[frame(t + s * 1_000, 0x2A4, [0; 8])]));
+        assert_eq!((has(&e, "octovalve_deg"), has(&e, "compressor_on")), (false, true), "{s} s");
+    }
+    assert!(e.live_can_frames(car, &[octovalve(t + 19_500, 125)]));
+    assert!(has(&e, "octovalve_deg"), "sent again");
+}
+
+/// The same of the 12 V battery's cells.
+#[test]
+fn cells_that_ran_out_before_a_short_pause_stay_none_after_it() {
+    let (_dir, e, car) = kit();
+    let t = now_ms() - 90_000;
+    e.set_live_now_cars([car]);
+    assert!(e.live_can_open(car).is_some());
+    let frames: Vec<_> = (0..13).flat_map(|n| half_second(t + n * 500, n)).collect();
+    assert!(e.live_can_frames(car, &frames));
+    let cell = |e: &Engine| e.live_can_now(car).unwrap().lv.get("lv_cell1_v").map(|(v, _)| v);
+    assert_eq!(cell(&e), Some(3.942));
+    for s in 7..=37 {
+        assert!(e.live_can_frames(car, &[compressor(t + s * 1_000, 100)]));
+    }
+    assert_eq!(cell(&e), None, "its hold ran out");
+    assert!(e.live_can_frames(car, &[compressor(t + 41_000, 100)]));
+    assert_eq!(cell(&e), None, "a pause of four seconds");
+    let again: Vec<_> = (0..13).flat_map(|n| half_second(t + 42_000 + n * 500, n)).collect();
+    assert!(e.live_can_frames(car, &again));
+    assert_eq!(cell(&e), Some(3.942));
+}
+
+/// Its bus sleeps while the rest of the car sends: said only once the stream has been up for the reading's hold, and
+/// only of a car that sent it before, on the stream or in a log.
+#[test]
+fn the_autopilot_computer_is_asleep_once_its_bus_is_quiet_on_a_live_stream() {
+    let (_dir, e, car) = kit();
+    let _rt = runtime(&e);
+    let t = now_ms() - 200_000;
+    let chip = |t: u64, raw: u8| {
+        let mut f = frame(t, 0x3FC, [raw, 0, 0, 0, 0, 0, 0, 0]);
+        f.bus = 1;
+        f
+    };
+    let sends = |e: &Engine, from_s: u64, to_s: u64| {
+        for s in from_s..=to_s {
+            assert!(e.live_can_frames(car, &[compressor(t + s * 1_000, 100)]));
+        }
+    };
+    let says = |e: &Engine| {
+        let v = thermal_view(e, car).unwrap();
+        (v.live.asleep, v.values["autopilot_c"].as_ref().map(|v| v.live))
+    };
+    let asleep = vec!["autopilot_c"];
+    e.set_live_now_cars([car]);
+    assert!(e.live_can_open(car).is_some());
+    sends(&e, 0, 20);
+    assert_eq!(says(&e), (vec![], None), "never sent");
+    // a log has one: its bus has been quiet for longer than the hold
+    store(&e, car, t - 60_000, &[("autopilot_c", Some(35.0), t - 60_000)]);
+    assert_eq!(says(&e), (asleep.clone(), Some(false)));
+    // awake, then quiet again, and through a short pause of the stream
+    assert!(e.live_can_frames(car, &[chip(t + 21_000, 128 + 41)]));
+    assert_eq!(says(&e), (vec![], Some(true)));
+    sends(&e, 22, 36);
+    assert_eq!(says(&e), (vec![], Some(true)), "still held");
+    sends(&e, 37, 37);
+    assert_eq!(says(&e), (asleep.clone(), None));
+    sends(&e, 41, 41);
+    assert_eq!(says(&e), (asleep.clone(), None));
+    // its frame without a temperature: none, but awake
+    assert!(e.live_can_frames(car, &[chip(t + 42_000, 0)]));
+    assert_eq!(says(&e), (vec![], None));
+    // the stream comes again after a long pause: not known for the first 15 s
+    sends(&e, 80, 95);
+    assert_eq!(says(&e), (vec![], Some(false)), "the log's, meanwhile");
+    sends(&e, 96, 96);
+    assert_eq!(says(&e), (asleep, Some(false)));
+    // switched off on the Overview: nothing of the stream is said
+    e.set_live_now_cars([]);
+    assert_eq!(says(&e).0, Vec::<&str>::new());
+}
+
 /// The stream stopped: its last word stays with its own time, no longer live, until a log has a newer one. An older
 /// log never takes its place.
 #[test]
@@ -243,7 +339,10 @@ fn a_stopped_streams_last_word_stays_until_a_log_has_a_newer_one() {
     // with the switch off nothing of the stream is here, stopped or not
     e.set_live_now_cars([]);
     let v = json(&thermal_view(&e, car).unwrap());
-    assert_eq!((&v["live"], &v["at_ms"]), (&json!({ "state": "stopped", "age_ms": null }), &json!(t + 1_000)));
+    assert_eq!(
+        (&v["live"], &v["at_ms"]),
+        (&json!({ "state": "stopped", "age_ms": null, "asleep": [] }), &json!(t + 1_000))
+    );
 }
 
 fn bytes(page: u64, fields: &[(u32, u64)]) -> [u8; 8] {

@@ -35,9 +35,6 @@ export const OPEN_PCT = 1;
  * runs, whatever its RPM, as the car draws it. Fans and pump wheels: degrees a second for each RPM. */
 const COOLANT_PER_RPM = 0.096, REFRIGERANT_SPEED = 145, WHEEL_PER_RPM = 300 / 3300;
 
-/** Readings of a computer bus that the car puts to sleep while the rest of it is awake. */
-export const SLEEPERS = new Set(['autopilot_c']);
-
 const numberOf = (pair) => (pair && typeof pair.value === 'number' && Number.isFinite(pair.value) ? pair.value : null);
 
 export function loopOf(deg) {
@@ -59,13 +56,12 @@ export function isLive(body, elapsedMs = 0) {
  *   num(name)  the reading or null (is(name): one that is true or false)   at(name)  its time or null       now(name)  it, only while it is current
  *   standing(valve)  a valve in words   loop, open { valve: true | false | null }, comp (the compressor runs: true | false | null), mode (words or null)
  *   still { coolant, powertrain, battery }  the pumps of that loop are known to stand: nothing moves in it
- *   sleeps(name)  the reading's part sends nothing while the rest of the car does (the Autopilot computer on its own bus)
+ *   sleeps(name)  the server says that the reading's part sleeps while the rest of the car sends (the Autopilot computer on its own bus)
  *   newest     the time of the newest reading (null: none at all)   live   speed { coolant, powertrain, battery, refrigerant }
  *   says       what the car is doing, in one line (null: not known)
  *   spin(name) how fast a wheel with this reading turns (degrees a second; 0 unless it is current)
- * `heard`: the names of readings this car is known to have sent before.
  */
-export function readingsOf(body, elapsedMs = 0, heard = null) {
+export function readingsOf(body, elapsedMs = 0) {
   const values = body?.values || {};
   const num = (k) => numberOf(values[k]);
   const is = (k) => (typeof values[k]?.value === 'boolean' ? values[k].value : null);
@@ -86,7 +82,7 @@ export function readingsOf(body, elapsedMs = 0, heard = null) {
   const stands = (...k) => k.every((x) => num(x) === 0);
   return {
     num, is, at, now, live, newest, open,
-    sleeps: (k) => SLEEPERS.has(k) && live && !current(k) && (at(k) != null || !!heard?.has(k)),
+    sleeps: (k) => live && !current(k) && !!body.live.asleep?.includes(k),
     standing: (v) => (open[v] == null ? 'Unknown' : open[v] && num(VALVES[v]) != null ? valveWords(num(VALVES[v])) : open[v] ? 'Open' : 'Closed'),
     loop: loopOf(num('octovalve_deg')),
     comp,
