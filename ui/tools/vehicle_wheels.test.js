@@ -124,3 +124,36 @@ for (const [sizeName, size] of SIZES) {
     }
   });
 }
+
+test('the facts inputs disagree on show every input\'s value in its row\'s own words', { skip: !playwright && 'Playwright is not installed', timeout: 120000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer();
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    // as the server says them: every value as text
+    await page.route(/\/api\/v1\/cars\/c2(\?.*)?$/, async (route) => {
+      const res = await route.fetch();
+      const body = await res.json();
+      const car = body.vehicle ? body : body.car || body.data;
+      car.vehicle.disagreements = [
+        { field: 'wheel_in', values: [{ value: '19', source: 'owner' }, { value: '21', source: 'can' }] },
+        { field: 'performance', values: [{ value: 'true', source: 'can' }, { value: 'false', source: 'vin' }] },
+        { field: 'nominal_kwh', values: [{ value: '82 kWh', source: 'vin' }, { value: '60-62 kWh', source: 'owner' }] },
+        { field: 'steering', values: [{ value: 'left', source: 'vin' }, { value: 'right', source: 'owner' }] },
+      ];
+      await route.fulfill({ response: res, json: body });
+    });
+    await page.goto(`${server.origin}/cars/c2`);
+    await page.waitForSelector('#vehicle-info .vi-dis-list li', { timeout: 30000 });
+    assert.deepEqual((await page.locator('#vehicle-info .vi-dis-list li').allTextContents()).map((s) => s.trim()), [
+      'Wheel size: 19 in (Owner, shown), 21 in (CAN)',
+      'Performance: Yes (CAN, shown), No (VIN)',
+      'Pack when new (full): 82 kWh (VIN, shown), 60-62 kWh (Owner)',
+      'Steering: Left-hand drive (VIN, shown), Right-hand drive (Owner)',
+    ]);
+  } finally {
+    await server.stop();
+    await browser.close();
+  }
+});

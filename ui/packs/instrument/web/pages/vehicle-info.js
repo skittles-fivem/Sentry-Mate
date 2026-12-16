@@ -88,6 +88,13 @@ const GROUPS = [
 const LABEL = Object.fromEntries(GROUPS.flatMap(([, , rows]) => rows.map(([k, l]) => [k, l])));
 const WORDS = Object.fromEntries(GROUPS.flatMap(([, , rows]) => rows.map(([k, , w]) => [k, w])));
 const words = (k, v) => (v == null ? null : WORDS[k] ? WORDS[k](v) : typeof v === 'boolean' ? yesNo(v) : typeof v === 'object' ? JSON.stringify(v) : String(v));
+// an input's value in a disagreement: the server says it as text there ("19", "true", "82 kWh"), so a number or a
+// yes or no is read back before its row's own words
+const said = (k, v) => {
+  if (typeof v !== 'string' || k.endsWith('_kwh')) return String(v ?? '');
+  const x = v === 'true' ? true : v === 'false' ? false : v.trim() !== '' && Number.isFinite(Number(v)) ? Number(v) : v;
+  return words(k, x) || v;
+};
 // wheel names compared as the server does: letters and digits only, lower case
 const wheelKey = (s) => String(s ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
 const OTHER = '__other__';
@@ -138,7 +145,7 @@ export function vehicleInfoPanel(ctx) {
       dis.length ? h('div', { class: 'vi-alert', role: 'note' }, icon('warn', 'ico--sm'), h('div', null,
         h('b', null, dis.length === 1 ? 'Two inputs disagree. ' : `Inputs disagree on ${dis.length} facts. `),
         h('ul', { class: 'vi-dis-list' }, dis.map((d) => h('li', null, h('b', null, `${LABEL[d.field] || d.field}: `),
-          (d.values || []).map((x, i) => [i ? ', ' : '', `${words(d.field, x.value)} (${FACT_SOURCE[x.source]?.[0] || x.source}${i === 0 ? ', shown' : ''})`])))))) : null,
+          (d.values || []).map((x, i) => [i ? ', ' : '', `${said(d.field, x.value)} (${FACT_SOURCE[x.source]?.[0] || x.source}${i === 0 ? ', shown' : ''})`])))))) : null,
       h('div', { class: 'vi-groups' }, GROUPS.map(([title, ic, rows]) => h('section', { class: 'vi-group', 'aria-label': title },
         h('h3', { class: 'vi-group-title' }, icon(ic, 'ico--sm'), title),
         h('dl', { class: 'vi-list' }, rows.map(([k, label, , edit]) => factRow(k, label, v[k], edit, disOf.get(k),

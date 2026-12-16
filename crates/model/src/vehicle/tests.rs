@@ -448,6 +448,49 @@ fn an_unknown_can_wheel_code_beats_a_stale_api_name_and_the_factory_tyre() {
 }
 
 #[test]
+fn the_silver_gemini_is_one_wheel_by_the_stores_name_and_the_cars() {
+    // the car's wheel setting 17 (the software's APOLLO_19_SILVER) on a car built with 21 inch wheels, whose old name
+    // the Tesla API and an import still have
+    let old = || TextBuild { wheel_type: Some("Uberturbine21".into()), ..TextBuild::default() };
+    let with = |wheel_type: u32, pick: Option<&str>| {
+        vehicle_info(&VehicleInputs {
+            vin: Some("7SAYGDEF0NF".into()),
+            can: CanBuild { wheel_type: Some(wheel_type), tire_type: Some(18), ..CanBuild::default() },
+            tesla_api: old(),
+            import: Some((FactSource::Teslamate, old())),
+            owner: pick.map(|p| ("wheel".to_string(), OwnerValue::Text(p.into()))).into_iter().collect(),
+            ..VehicleInputs::default()
+        })
+    };
+    let about_wheels = |v: &VehicleInfo| -> Vec<(&'static str, Vec<String>)> {
+        let of = v.disagreements.iter().filter(|d| d.field.starts_with("wheel"));
+        of.map(|d| (d.field, d.values.iter().map(|x| x.value.clone()).collect())).collect()
+    };
+    let v = with(17, None);
+    assert_eq!((v.wheel.value.as_deref(), v.wheel_in.value), (Some("Gemini 19 Silver"), Some(19)));
+    assert!(v.wheel_choices.iter().any(|c| c.name == "Gemini 19" && c.detected), "{:?}", v.wheel_choices);
+    assert_eq!(about_wheels(&v), vec![]);
+    for pick in ["Gemini 19", "gemini 19", "Apollo 19 Silver"] {
+        let v = with(17, Some(pick));
+        assert_eq!((v.wheel.value.as_deref(), v.wheel.source), (Some(pick), Some(FactSource::Owner)));
+        assert_eq!(v.wheel_in.value, Some(19));
+        assert_eq!(about_wheels(&v), vec![], "{pick}");
+    }
+    // another wheel than the car's setting is still a disagreement, in name and size
+    let both = |a: &str, b: &str| vec![a.to_string(), b.to_string()];
+    assert_eq!(
+        about_wheels(&with(17, Some("Induction 20"))),
+        vec![("wheel", both("Induction 20", "Gemini 19 Silver")), ("wheel_in", both("20", "19"))]
+    );
+    // the Tesla API's word for it is the same wheel of the picker
+    let api = TextBuild { wheel_type: Some("Apollo19".into()), ..TextBuild::default() };
+    let v =
+        vehicle_info(&VehicleInputs { vin: Some("7SAYGDEF0NF".into()), tesla_api: api, ..VehicleInputs::default() });
+    let names: Vec<(&str, bool)> = v.wheel_choices.iter().map(|c| (c.name.as_str(), c.detected)).collect();
+    assert_eq!(names, vec![("Gemini 19", true), ("Induction 20", false), ("Uberturbine 21", false)]);
+}
+
+#[test]
 fn can_wins_over_the_vin_and_disagreements_are_listed() {
     let can = CanBuild {
         chassis_type: Some(3),
@@ -908,7 +951,7 @@ fn the_wheels_picker_and_a_size_that_follows_the_wheel() {
         ..VehicleInputs::default()
     });
     let last = v.wheel_choices.iter().find(|c| c.detected).unwrap();
-    assert_eq!((last.name.as_str(), last.wheel_in, last.year_from), ("Apollo 19 Silver Cap Kit", 19, None));
+    assert_eq!((last.name.as_str(), last.wheel_in, last.year_from), ("Gemini 19", 19, Some(2020)));
     // no model: nothing to list
     assert!(vehicle_info(&VehicleInputs::default()).wheel_choices.is_empty());
 }

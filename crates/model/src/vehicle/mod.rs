@@ -510,6 +510,13 @@ impl<T: FactValue> Field<T> {
             self.cands.push(Cand { value, source, confidence, note: None, comparable: false });
         }
     }
+    /// The inputs so far are the car as it is now: the rest (from its build, or kept by another site from an unknown
+    /// day) only stand in, and one that differs is older news, no disagreement.
+    fn older_from(&mut self, at: usize) {
+        for c in self.cands.iter_mut().skip(at) {
+            c.comparable = false;
+        }
+    }
     /// The first input's value, by the order the inputs were added; a disagreement when two comparable inputs say
     /// different things.
     fn resolve(self, out: &mut Vec<Disagreement>) -> Fact<T> {
@@ -519,8 +526,9 @@ impl<T: FactValue> Field<T> {
         if differ {
             let mut values: Vec<SaidBy> = Vec::new();
             for c in &comparable {
-                if !values.iter().any(|v| v.source == c.source) {
-                    values.push(SaidBy { value: c.value.shown(), source: c.source });
+                let value = c.value.shown();
+                if !values.iter().any(|v| v.source == c.source && v.value == value) {
+                    values.push(SaidBy { value, source: c.source });
                 }
             }
             out.push(Disagreement { field: self.name, values });
@@ -1265,7 +1273,17 @@ pub fn vehicle_info(inp: &VehicleInputs) -> VehicleInfo {
     }
     match can_wheel {
         Some(r) => {
-            wheel.add(Some(r.label.to_string()), Can, High, note(r.src.source));
+            // (the owner's pick by the store's name and the car's own name of the same wheel are no disagreement:
+            // Gemini 19, which the car's software calls Apollo)
+            let same = owner_wheel
+                .as_deref()
+                .and_then(|n| wheel_design_of(&designs, n))
+                .is_some_and(|o| detected_design.is_some_and(|d| std::ptr::eq(d, o)));
+            if same {
+                wheel.add_words(Some(r.label.to_string()), Can, High);
+            } else {
+                wheel.add(Some(r.label.to_string()), Can, High, note(r.src.source));
+            }
             wheel_in.add(r.value.and_then(|v| v.parse().ok()), Can, High, note("GTW_wheelType"));
         }
         None => {
@@ -1282,6 +1300,7 @@ pub fn vehicle_info(inp: &VehicleInputs) -> VehicleInfo {
             }
         }
     }
+    let now = wheel_in.cands.len();
     if unknown_wheel.is_none() {
         if let Some(r) = can_row(t, "GTW_tireType", can.tire_type) {
             wheel_in.add(
@@ -1300,6 +1319,11 @@ pub fn vehicle_info(inp: &VehicleInputs) -> VehicleInfo {
         );
         wheel.add_words(import.wheel_type.clone(), import_site, Medium);
         wheel_in.add(import.wheel_type.as_deref().and_then(inches_in), import_site, Low, None);
+    }
+    // the car's own wheel setting is the wheels it has on: the factory tyre, and the size in a name the Tesla API or
+    // an import kept, may be of the wheels before them
+    if can_wheel.is_some_and(|r| r.value.is_some()) {
+        wheel_in.older_from(now);
     }
     // the wheel setting changing, as the car's logs have shown it: only to the code the car sends now
     let wheel_changed = inp

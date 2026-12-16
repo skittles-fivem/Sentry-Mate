@@ -26,10 +26,10 @@ GTW_wheelType,5,GEMINI_19_STAGGERED,19,Gemini 19 Staggered,model3dbc Model3CAN.d
 GTW_wheelType,14,STILETTO_20_DARK_SQUARE,20,Stiletto 20 Dark Square,model3dbc Model3CAN.dbc VAL_ 2047 GTW_wheelType,high
 GTW_wheelType,15,INDUCTION_20_BLACK,20,Induction 20 Black,model3dbc Model3CAN.dbc VAL_ 2047 GTW_wheelType,high
 GTW_wheelType,16,UBERTURBINE_21_BLACK,21,Uberturbine 21 Black,model3dbc Model3CAN.dbc VAL_ 2047 GTW_wheelType,high
-GTW_wheelType,17,APOLLO_19_SILVER,19,Apollo 19 Silver,model3dbc Model3CAN.dbc VAL_ 2047 GTW_wheelType,high
+GTW_wheelType,17,APOLLO_19_SILVER,19,Gemini 19 Silver,model3dbc Model3CAN.dbc VAL_ 2047 GTW_wheelType,high
 GTW_wheelType,18,PINWHEEL_18_CAP_KIT,18,Pinwheel 18 Cap Kit,model3dbc Model3CAN.dbc VAL_ 2047 GTW_wheelType,high
 GTW_wheelType,19,ZEROG_20_GUNPOWDER,20,Zerog 20 Gunpowder,model3dbc Model3CAN.dbc VAL_ 2047 GTW_wheelType,high
-GTW_wheelType,20,APOLLO_19_SILVER_CAP_KIT,19,Apollo 19 Silver Cap Kit,model3dbc Model3CAN.dbc VAL_ 2047 GTW_wheelType,high
+GTW_wheelType,20,APOLLO_19_SILVER_CAP_KIT,19,Gemini 19 Silver Cap Kit,model3dbc Model3CAN.dbc VAL_ 2047 GTW_wheelType,high
 GTW_tireType,1,MICHELIN_ALL_SEASON_18,18,Michelin All Season 18,model3dbc Model3CAN.dbc VAL_ 2047 GTW_tireType,high
 GTW_tireType,2,MICHELIN_SUMMER_18,18,Michelin Summer 18,model3dbc Model3CAN.dbc VAL_ 2047 GTW_tireType,high
 GTW_tireType,3,HANKOOK_SUMMER_19,19,Hankook Summer 19,model3dbc Model3CAN.dbc VAL_ 2047 GTW_tireType,high

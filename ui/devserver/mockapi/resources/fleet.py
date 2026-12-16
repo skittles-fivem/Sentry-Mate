@@ -521,7 +521,7 @@ def car_detail(req, cid=None):
     # when the server first knew the car: a day before its first data here
     it["created_ms"] = (h.first_ms if h is not None and h.first_ms else req.now - 400 * 86_400_000) - 86_400_000
     # made-up: c1's wheel setting changed a few weeks ago (the server keeps the change per car, past the days it reads),
-    # to the code its CAN wheel is (17, Apollo 19 Silver), as the server sends it only then; an owner's pick of a wheel
+    # to the code its CAN wheel is (17, Gemini 19 Silver), as the server sends it only then; an owner's pick of a wheel
     # does not hide it, as on the server
     if cid == "c1":
         day = int(req.now) // 86_400_000 - 23

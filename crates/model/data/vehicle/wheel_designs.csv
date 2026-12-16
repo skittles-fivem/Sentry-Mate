@@ -17,7 +17,8 @@ model,year_from,year_to,name,wheel_in,performance,aliases,source,confidence
 3,2024,,Photon,18,false,,Tesla design studio (2024 refresh),medium
 3,2024,,Nova,19,false,,Tesla design studio (2024 refresh),medium
 3,2024,,Warp,20,true,,Tesla design studio (2024 Performance),medium
-Y,2020,2024,Gemini,19,false,,Tesla design studio history; GTW_wheelType GEMINI_19,medium
+# Apollo is the car software's and the Tesla API's name of the silver Gemini (option code WY9S is sold as 19 Gemini Wheels)
+Y,2020,2024,Gemini,19,false,Apollo 19,Tesla design studio history; GTW_wheelType GEMINI_19 and APOLLO_19_SILVER,medium
 Y,2020,2024,Induction,20,false,,Tesla design studio history; GTW_wheelType INDUCTION_20,medium
 Y,2020,2024,Uberturbine,21,true,,Tesla design studio history; GTW_wheelType UBERTURBINE_21,medium
 Y,2025,,Crossflow,19,false,,Tesla design studio (2025 refresh),medium
