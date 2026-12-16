@@ -94,7 +94,7 @@ async function overview(browser, origin, car, viewport = { width: 1440, height: 
   page.on('pageerror', (e) => errors.push(e.message));
   if (units) {
     const v = (await (await page.request.get(`${origin}/api/v1/me/preferences`)).json()).version;
-    const set = await page.request.fetch(`${origin}/api/v1/me/preferences`, { method: 'PATCH', data: { version: v, units } });
+    const set = await page.request.fetch(`${origin}/api/v1/me/preferences`, { method: 'PATCH', headers: { 'X-Sentry-Mate': '1' }, data: { version: v, units } });
     assert.ok(set.ok(), await set.text());
   }
   await page.goto(`${origin}/cars/${car}`);

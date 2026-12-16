@@ -79,6 +79,16 @@ let loaded = pageBuild(), latest = null, seenAt = 0;
 // whether `loaded` is the page's own build (else the first answer's)
 const named = loaded !== null;
 let started = false;
+// the address a starting tab is loading in full by itself, and since when: the page the router asks for meanwhile is
+// that same load, not a second one
+let leavingFor = null, leavingAt = 0;
+const LEAVING_MS = 5000;
+function leave() {
+  started = true;
+  const href = globalThis.location?.href;
+  if (href) { leavingFor = placeKey(href); leavingAt = Date.now(); }
+  reloadPage();
+}
 
 /** The tab's first page is drawn: from now on a new build waits for the next page (loadPage), it never reloads the page shown. */
 export function firstPageDrawn() { started = true; }
@@ -101,8 +111,7 @@ let workerReplaced = false;
  */
 export function workerUpdated() {
   if (starting()) {
-    started = true;
-    reloadPage();
+    leave();
   } else {
     workerReplaced = true;
   }
@@ -130,8 +139,7 @@ export function observeBuild(value) {
   seenAt = Date.now();
   // a page from a copy kept from another build, still starting: load it in full once, now
   if (named && latest !== loaded && starting() && mayLoadForBuild()) {
-    started = true;
-    reloadPage();
+    leave();
   }
 }
 
@@ -242,6 +250,7 @@ export async function loadPage(load, { href = globalThis.location?.href, fetch =
   watchBuild();
   // a tab that heard nothing from the server for a while asks first (the update may have come in the meantime)
   if (latest !== null && Date.now() - seenAt > STALE_MS) await Promise.race([checkBuild(), new Promise((r) => setTimeout(r, CHECK_WAIT_MS))]);
+  if (href && leavingFor === placeKey(href) && Date.now() - leavingAt < LEAVING_MS) return never();
   if ((buildChanged() || workerReplaced) && href && (!starting() || mayLoadForBuild())) { reloadPage(href); return never(); }
   return Promise.resolve().then(load).then((mod) => {
     const st = storage();

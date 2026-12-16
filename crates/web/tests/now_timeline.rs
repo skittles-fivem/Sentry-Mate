@@ -56,9 +56,14 @@ async fn seeded_with(logs: Vec<(String, Vec<u8>, Vec<u8>)>, from: u64, to: u64) 
     let engine = Engine::new(db.clone(), store.clone(), engine::Options { workers: 2, ..engine::Options::default() });
     let judge = ingest::Judge::new(store.clone()).on_judged(engine.listener());
     engine.start().unwrap();
+    let few = logs.len() <= 3;
     for (name, bytes, side) in logs {
         put(&store, &judge, &name, &bytes).await;
         put(&store, &judge, &format!("{name}.json"), &side).await;
+        // (a few logs: one after the other, as a car sends them; two read at once may end in either order)
+        if few {
+            engine.idle().await;
+        }
     }
     engine.idle().await;
     let cars = engine::query::all_cars(&engine).unwrap();

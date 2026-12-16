@@ -271,7 +271,10 @@ async fn upload_check_match_import_and_discard() {
         );
     }
     assert!(!costs.is_empty());
-    assert!(costs.iter().all(|c| c["currency"] == "EUR" && c["source"] == "teslamate"), "{costs:?}");
+    // (a charge its backup has no cost for gets the price of its place, in the same currency)
+    assert!(costs.iter().all(|c| c["currency"] == "EUR"), "{costs:?}");
+    assert!(costs.iter().all(|c| c["source"] == "teslamate" || c["source"] == "tariff"), "{costs:?}");
+    assert!(costs.iter().any(|c| c["source"] == "teslamate"), "{costs:?}");
     // the history is there: the car here has imported drives, and a new car was made
     let drives = admin.get(&format!("/api/v1/cars/{here}/drives?source=teslamate")).await;
     assert_eq!(drives.status, 200, "{}", drives.text());
