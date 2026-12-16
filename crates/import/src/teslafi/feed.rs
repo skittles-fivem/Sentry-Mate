@@ -161,6 +161,8 @@ pub fn read(fields: &BTreeMap<String, String>, tz: chrono_tz::Tz, prev_ms: Optio
     let vin = row.text(Col::Vin).filter(|v| vin_info(v).is_some()).map(|v| v.trim().to_ascii_uppercase());
     let mut sample = p.sample();
     sample.t_ms = t_ms - t_ms % 1000;
+    // (beside the battery %, so the two stay together in the Now; the import of a download keeps it apart)
+    sample.extra.usable_soc = p.usable_soc;
     if sample.charging == Some(false) {
         // (a live poll: the charger's volts and amps 0 while the car does not charge, so the charge's last figures do
         // not stand in the Now and on MQTT; none while that is not known. The import of a download keeps none, as
@@ -214,6 +216,7 @@ mod tests {
             ("odometer", "10000.0"),
             ("odometerF", "16093.4"),
             ("battery_level", "64"),
+            ("usable_battery_level", "62"),
             ("battery_range", "200.0"),
             ("inside_temp", "21.5"),
             ("inside_tempF", "70.7"),
@@ -232,6 +235,7 @@ mod tests {
         assert_eq!(p.sample.speed_kmh, Some(80.5));
         assert_eq!(p.sample.gear, Some(Gear::D));
         assert_eq!(p.sample.odometer_km, Some(16093.44));
+        assert_eq!((p.sample.soc, p.sample.extra.usable_soc), (Some(64.0), Some(62.0)));
         assert_eq!(p.sample.range_km, Some(321.87));
         assert_eq!(p.sample.inside_temp_c, Some(21.5));
         assert_eq!(p.sample.outside_temp_c, None, "the string NULL is no value");

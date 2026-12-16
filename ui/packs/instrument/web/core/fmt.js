@@ -26,6 +26,13 @@ export const num = (v, digits = 0) => (v == null || Number.isNaN(v) ? DASH : for
 export const money = (list) => (Array.isArray(list) && list.length ? formatMoneyList(list) : DASH);
 /** The value of a live { value, at_ms } pair, or the plain value. */
 export const val = (x) => (x && typeof x === 'object' && 'value' in x ? x.value : x ?? null);
+/**
+ * The battery % to show for a car's Now (or its place in the list of cars): what can be used now, as the car's screen
+ * and the Tesla app show it (lower than the stored % while the battery is cold), else the stored %. Show it as a whole
+ * number, rounded once to the nearest, from this figure: 78.46 is 78, where a 78.5 made of it first would be 79. (How
+ * the Tesla app rounds is not known.)
+ */
+export const batteryNow = (n) => val(n?.usable_soc_pct) ?? val(n?.soc_pct);
 
 /** '5:30 PM' in the zone. */
 export const time = (ms, tz) => (ms == null ? DASH : formatTime(ms, tz));

@@ -66,6 +66,35 @@ pub(crate) fn soc_from_energy(remaining: Option<f64>, full: Option<f64>, buffer:
     Some(((rem - buf) / usable * 100.0).clamp(0.0, 100.0))
 }
 
+/// The stored energy and the energy usable now (0x352 pages 0 and 1) are held this long (ms) for the usable %: the
+/// pages come in turn, each every second or two and at times some ten seconds apart, so a page older than this has
+/// stopped and is not put against the other.
+const USABLE_HOLD_MS: u64 = 15_000;
+/// The energy usable now may read this much (kWh) above the stored energy: rounding, and a pack that charged between
+/// the two pages.
+const USABLE_SLACK_KWH: f64 = 0.5;
+/// The stored energy over the full pack is the car's own battery % (SOCUI292) within this (points); where it is not,
+/// the car works its % out another way and the energies say nothing of a usable one.
+const STORED_PCT_SLACK: f64 = 2.0;
+
+/// The usable battery % where the car sends none of its own (`UI_uSOE`): the energy usable now
+/// (`BMS_expectedEnergyRemaining`) over the full pack, which a cold pack holds below the battery % (`soc`, the stored
+/// energy over the same full pack). Never above `soc`. `None` when a value is missing or 0 (no reading), or when they
+/// don't fit together.
+pub(crate) fn usable_from_energy(
+    usable: Option<f64>,
+    stored: Option<f64>,
+    full: Option<f64>,
+    soc: Option<f64>,
+) -> Option<f64> {
+    let (usable, stored, full, soc) = (usable?, stored?, full?, soc?);
+    if !(full > 10.0 && usable > 0.0 && stored > 0.0 && usable <= stored + USABLE_SLACK_KWH) {
+        return None;
+    }
+    ((stored / full * 100.0 - soc).abs() <= STORED_PCT_SLACK)
+        .then(|| (usable / full * 100.0).min(soc).clamp(0.0, 100.0))
+}
+
 /// What the battery % has been so far in the log.
 #[derive(Debug, Clone, Copy, Default)]
 struct SocCheck {
@@ -669,7 +698,7 @@ impl SampleBuilder {
             climate_on: hvac.map(|c| c >= 1.0),
             preconditioning_cabin: hvac.map(|c| c == 2.0),
             preconditioning_battery,
-            usable_soc: num(Field::UsableSoc),
+            usable_soc: self.usable_soc(end_us),
             // (the Now's own: the engine keeps a sample's estimated % there, apart from the car's figure)
             soc_estimate: None,
             plugged_in: flag(Field::Cable),
@@ -779,6 +808,25 @@ impl SampleBuilder {
             check.anchor = Some((soc, r));
         }
         (Some(soc), Some(basis))
+    }
+
+    /// The usable battery %: the car's own (`UI_uSOE`), else worked out from the pack's energies
+    /// ([`usable_from_energy`]). It is never the battery % itself ([`SampleBuilder::soc`]), nor kept in the stored
+    /// points: the Now's alone.
+    fn usable_soc(&self, end_us: u64) -> Option<f64> {
+        let soc = self.best(Field::Soc, end_us).map(|(v, _)| v);
+        let own = self.best(Field::UsableSoc, end_us).map(|(v, _)| v);
+        // (a UI_uSOE of 0 while the battery % is 5 or more is no reading, as in `soc`)
+        own.filter(|u| !(*u < 1.0 && soc.is_some_and(|s| s >= 5.0)))
+            .or_else(|| {
+                usable_from_energy(
+                    self.series("BMS_expectedEnergyRemaining", end_us, USABLE_HOLD_MS),
+                    self.series("BMS_nominalEnergyRemaining", end_us, USABLE_HOLD_MS),
+                    self.series("BMS_nominalFullPackEnergy", end_us, PACK_HOLD_MS),
+                    soc,
+                )
+            })
+            .or(own)
     }
 
     /// Latitude, longitude and accuracy of one message, the best with all three fresh. A position is kept only when
@@ -1056,8 +1104,14 @@ const LIVE_FIELDS: &[Field] = &[
 /// The bridge is asked for at most this many messages ([`live_message_ids`]): it sends each one at least once a
 /// second (and as its bytes change, at most every 100 ms), so the stream's load grows with their number.
 pub const MAX_LIVE_MESSAGES: usize = 72;
-/// Series the battery % is worked out from besides its fields ([`SampleBuilder::soc`]).
-const LIVE_SERIES: &[&str] = &["BMS_nominalEnergyRemaining", "BMS_nominalFullPackEnergy", "BMS_energyBuffer"];
+/// Series the battery % and the usable % are worked out from besides their fields ([`SampleBuilder::soc`],
+/// [`SampleBuilder::usable_soc`]): all of 0x352.
+const LIVE_SERIES: &[&str] = &[
+    "BMS_nominalEnergyRemaining",
+    "BMS_expectedEnergyRemaining",
+    "BMS_nominalFullPackEnergy",
+    "BMS_energyBuffer",
+];
 
 /// The CAN messages the live view reads (the thermal readings', [`crate::thermal`], among them), by id, sorted, each
 /// with whether it has pages (a multiplexer): what the CAN Bridge is asked to stream live, at most
@@ -1643,6 +1697,89 @@ mod tests {
         let late = got.last().unwrap();
         assert_eq!(late.1, Some(SocBasis::RatedRange));
         assert!(late.0.unwrap() > 72.0);
+    }
+
+    /// A 2-page 0x352 in the car's own battery % terms: a pack of 75 kWh holding 60 (80 %), `usable` kWh of it usable
+    /// now; the full pack and `stored` on page 0, `usable` on page 1, half a second later.
+    fn pages(b: &mut SampleBuilder, s: f64, stored: f64, usable: Option<f64>) {
+        b.value(at(s), "SOCUI292", stored / 75.0 * 100.0);
+        // (UI_uSOE's "no reading")
+        b.value(at(s), "UI_uSOE", 102.0);
+        b.value(at(s + 0.1), "BMS_nominalFullPackEnergy", 75.0);
+        b.value(at(s + 0.1), "BMS_nominalEnergyRemaining", stored);
+        if let Some(u) = usable {
+            b.value(at(s + 0.6), "BMS_expectedEnergyRemaining", u);
+        }
+    }
+
+    fn usable_at(b: SampleBuilder, i: usize) -> (Option<f64>, Option<f64>, Option<f64>) {
+        let (s, _) = b.finish();
+        let round = |v: Option<f64>| v.map(|v| (v * 100.0).round() / 100.0);
+        (round(s[i].soc), round(s[i].extra.usable_soc), s[i].energy_remaining_kwh)
+    }
+
+    #[test]
+    fn the_usable_percent_is_worked_out_from_the_packs_pages_where_the_car_sends_none() {
+        let new = || SampleBuilder::new(dbc::Profile::Tesla3Y, SampleParams::default());
+        let run = |stored: f64, usable: Option<f64>| {
+            let mut b = new();
+            for s in 0..6 {
+                pages(&mut b, f64::from(s), stored, usable);
+            }
+            usable_at(b, 3)
+        };
+        // a cold pack: 58.5 of 75 kWh usable; the battery % and the stored energy stay what they were
+        assert_eq!(run(60.0, Some(58.5)), (Some(80.0), Some(78.0), Some(60.0)));
+        // a warm one: the same
+        assert_eq!(run(60.0, Some(60.0)), (Some(80.0), Some(80.0), Some(60.0)));
+        // a little above the stored energy is rounding: never above the battery %. Well above it is no reading
+        assert_eq!(run(60.0, Some(60.3)).1, Some(80.0));
+        assert_eq!(run(60.0, Some(61.0)).1, None);
+        // no page 1, or one that reads 0: none, never the stored one
+        assert_eq!(run(60.0, None), (Some(80.0), None, Some(60.0)));
+        assert_eq!(run(60.0, Some(0.0)).1, None);
+    }
+
+    #[test]
+    fn a_page_that_stopped_or_a_percent_worked_out_another_way_gives_no_usable_percent() {
+        let new = || SampleBuilder::new(dbc::Profile::Tesla3Y, SampleParams::default());
+        // page 1 stops after second 3: still held at second 12 (the pages come in turn), gone at 25
+        for (i, want) in [(12, Some(78.0)), (25, None)] {
+            let mut b = new();
+            for s in 0..30 {
+                pages(&mut b, f64::from(s), 60.0, (s < 4).then_some(58.5));
+            }
+            assert_eq!(usable_at(b, i).1, want, "second {i}");
+        }
+        // the stored energy stops (page 1 alone is not put against an old one)
+        let mut b = new();
+        pages(&mut b, 0.0, 60.0, Some(58.5));
+        for s in 1..30 {
+            b.value(at(f64::from(s)), "SOCUI292", 80.0);
+            b.value(at(f64::from(s)), "BMS_expectedEnergyRemaining", 58.5);
+        }
+        assert_eq!(usable_at(b, 25).1, None);
+        // a car whose battery % is not the stored energy over the full pack (72 % here): the energies say nothing
+        assert_eq!(usable_from_energy(Some(58.5), Some(60.0), Some(75.0), Some(72.0)), None);
+        // no battery % of the car's: nothing is worked out in its place
+        assert_eq!(usable_from_energy(Some(58.5), Some(60.0), Some(75.0), None), None);
+    }
+
+    #[test]
+    fn the_cars_own_usable_percent_comes_before_the_packs_pages() {
+        let mut b = SampleBuilder::new(dbc::Profile::Tesla3Y, SampleParams::default());
+        for s in 0..6 {
+            pages(&mut b, f64::from(s), 60.0, Some(58.5));
+            b.value(at(f64::from(s) + 0.7), "UI_uSOE", 77.0);
+        }
+        assert_eq!(usable_at(b, 3).1, Some(77.0));
+        // its 0 beside a battery % of 80 is no reading: the pages' stands
+        let mut b = SampleBuilder::new(dbc::Profile::Tesla3Y, SampleParams::default());
+        for s in 0..6 {
+            pages(&mut b, f64::from(s), 60.0, Some(58.5));
+            b.value(at(f64::from(s) + 0.7), "UI_uSOE", 0.0);
+        }
+        assert_eq!(usable_at(b, 3), (Some(80.0), Some(78.0), Some(60.0)));
     }
 
     #[test]

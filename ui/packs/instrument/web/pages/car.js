@@ -19,7 +19,7 @@ import { formatNumber } from '../shared/i18n.js';
 import { inMenu } from '../core/control-access.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, panelLink, metric, kv, csvButton, pill } from '../core/page.js';
-import { statePill, stateLabel, ago, agoEl, when, dur, val, TYRES } from '../core/fmt.js';
+import { statePill, stateLabel, ago, agoEl, when, dur, val, batteryNow, TYRES } from '../core/fmt.js';
 import { timelineRow } from './timeline.js';
 import { createMap, carMarker, addRoute, padClear, mapFallback } from '../core/map.js';
 import { SPOT_ZOOM } from '../shared/maptiles.js';
@@ -371,9 +371,14 @@ export async function mount(ctx) {
 
   function paintGauge() {
     const n = now, c = n.charge || {};
-    const soc = val(n.soc_pct);
+    // the % the car's screen and the app show: what can be used now, else (not known) the stored one. The stored one is
+    // in the hover title, and the range at 100 % goes on being worked out with it
+    const soc = batteryNow(n), stored = val(n.soc_pct), socFrom = val(n.usable_soc_pct) != null ? n.usable_soc_pct : n.soc_pct;
+    const tenth = (v) => format(v, 'percent', { digits: 1 });
+    const differs = stored != null && soc != null && tenth(stored) !== tenth(soc);
+    const socTitle = differs ? `Can be used now: ${tenth(soc)}. Stored in the battery: ${tenth(stored)}. The colder the battery, the less of it can be used until it warms up.` : null;
     // the car's own figure keeps its own time: one well older than the newest data says how old it is
-    const socAt = at(n.soc_pct), socOld = soc != null && socAt != null && n.at_ms != null && n.at_ms - socAt > 10 * 60000;
+    const socAt = at(socFrom), socOld = soc != null && socAt != null && n.at_ms != null && n.at_ms - socAt > 10 * 60000;
     // ideal when the viewer chose it and the car gives one; else the range the car shows, named as that (a Model 3/Y's
     // CAN gives no ideal range)
     const ideal = getUnits().range === 'ideal' && val(n.ideal_range_km) != null;
@@ -381,7 +386,7 @@ export async function mount(ctx) {
     const limit = val(c.limit_pct);
     const charging = n.state === 'charging';
     const tone = n.stale || n.state === 'unknown' ? 'stale' : charging ? 'charging' : soc != null && soc < 20 ? 'low' : 'live';
-    const full = val(rangePair) != null && soc ? (val(rangePair) / soc) * 100 : null;
+    const full = val(rangePair) != null && stored ? (val(rangePair) / stored) * 100 : null;
     const pills = [];
     if (n.state === 'driving') {
       pills.push(h('span', { class: ['pill pill--lg pill--live', n.stale && 'is-stale'] }, icon('steer'), `Driving · ${format(val(n.speed_kph), 'speed')}`));
@@ -410,11 +415,11 @@ export async function mount(ctx) {
       h('div', { class: 'gauge-main' },
         h('div', {
           class: ['gauge-wrap', `gauge--${tone}`], role: 'img', cover: ['overview.stat.battery_level', 'nr.dash.battery-level', 'nr.dash.battery-level.bands', 'summary.stat.soc'],
-          'aria-label': `Battery ${format(soc, 'percent', { digits: 1 })}, ${format(val(rangePair), 'range')} ${ideal ? 'ideal range' : 'range as the car shows'}${limit != null ? `, charge limit ${pct(limit)}` : ''}${snow ? ', battery cold' : ''}. Bands: under 20 %, 20 to 80 %, over 80 %.`,
+          'aria-label': `Battery ${pct(soc)}${differs ? ` (${tenth(stored)} stored)` : ''}, ${format(val(rangePair), 'range')} ${ideal ? 'ideal range' : 'range as the car shows'}${limit != null ? `, charge limit ${pct(limit)}` : ''}${snow ? ', battery cold' : ''}. Bands: under 20 %, 20 to 80 %, over 80 %.`,
         }, g, label,
         h('div', { class: 'gauge-center' },
-          h('div', { class: 'gauge-soc' }, soc != null ? format(soc, 'percent', { unit: false, digits: 1 }) : '—', h('sup', null, '%')),
-          socOld ? h('div', { class: 'gauge-caption', title: `Recorded ${ago(socAt)}${n.soc_pct.sources?.[0]?.label ? `; ${n.soc_pct.sources[0].label}` : ''}` }, `as of ${ago(socAt)}`) : null,
+          h('div', { class: 'gauge-soc', title: socTitle }, soc != null ? format(soc, 'percent', { unit: false }) : '—', h('sup', null, '%')),
+          socOld ? h('div', { class: 'gauge-caption', title: `Recorded ${ago(socAt)}${socFrom.sources?.[0]?.label ? `; ${socFrom.sources[0].label}` : ''}` }, `as of ${ago(socAt)}`) : null,
           h('div', { class: 'gauge-range', cover: ['summary.stat.range_preferred', 'overview.stat.range', 'nr.dash.ideal-range'] }, snow, aged(rangePair, format(val(rangePair), 'range'), n.at_ms)),
           h('div', { class: 'gauge-caption' }, `${ideal ? 'ideal range' : 'range as the car shows'}${n.stale ? ', last known' : ''}`))),
         h('div', { class: 'gauge-status' }, pills)),

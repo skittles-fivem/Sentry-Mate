@@ -9,7 +9,7 @@ import * as state from '../shared/state.js';
 import { h, replace } from '../shared/dom.js';
 import { format } from '../shared/units.js';
 import { icon } from './icons.js';
-import { ago, stateLabel, carMeta } from './fmt.js';
+import { ago, stateLabel, carMeta, batteryNow } from './fmt.js';
 
 let dlg = null, input = null, list = null, foot = null, active = -1, rows = [], timer = 0, seq = 0, showSold = false, lastPage = null;
 let asking = null;   // the list of cars asked last: cancelled once a newer search asks or the switcher closes (the server stops it)
@@ -24,7 +24,7 @@ function mark(text, q) {
 }
 
 function option(c, q, current) {
-  const n = c.now || {};
+  const n = c.now || {}, soc = batteryNow(n);
   const st = n.state || 'unknown';
   const where = n.place?.name || null;
   const meta = [carMeta(c), where].filter(Boolean).join(' · ');
@@ -37,7 +37,7 @@ function option(c, q, current) {
     h('span', { class: 'sw-opt-name' }, h('span', { class: 'sw-opt-name-text' }, mark(c.name, q)), state.isSold(c) ? h('span', { class: 'tag tag--plain' }, 'Sold') : null, c.id === current ? h('span', { class: 'tag tag--plain' }, 'Open now') : null),
     h('span', { class: 'sw-opt-meta' }, mark(meta, q))),
   state.isSold(c) ? h('span', { class: 'sw-opt-side' }, h('span', null, c.sold_date ? `Sold on ${c.sold_date}` : 'Sold'), h('span', { class: 'age age--old' }, n.at_ms ? `last data ${ago(n.at_ms)}` : 'no data')) : h('span', { class: 'sw-opt-side' },
-    h('span', null, `${stateLabel(st)}${n.soc_pct != null ? ` · ${format(n.soc_pct, 'percent')}` : ''}`),
+    h('span', null, `${stateLabel(st)}${soc != null ? ` · ${format(soc, 'percent')}` : ''}`),
     h('span', { class: ['age', n.stale ? 'age--stale' : 'age--old'] }, n.at_ms ? ago(n.at_ms) : 'no data yet')),
   h('span', { class: 'kbd enter', 'aria-hidden': 'true' }, 'Enter'));
   return o;

@@ -155,7 +155,8 @@ def get_battery(req):
                                                "health_pct", "warranty_pct")},
                 "range": {k: None for k in ("full_now_km", "full_now_from_energy_km", "full_new_km", "new_source",
                                             "lost_km")},
-                "energy_now_kwh": None, "soc_pct": _v(n.get("soc_pct")), "usable_soc_pct": None,
+                "energy_now_kwh": None, "soc_pct": _v(n.get("soc_pct")),
+                "usable_soc_pct": _v(n.get("usable_soc_pct")),
                 "band": {"low_pct": 20, "high_pct": 80, "charge_limit_pct": None},
                 "chemistry": {"value": None, "source": None, "confidence": None, "evidence": None},
                 "brick_spread_v": None,
@@ -177,10 +178,6 @@ def get_battery(req):
     chem = _chemistry(req, h)
     soc = _v(n.get("soc_pct"))
     usable_soc = _v(n.get("usable_soc_pct"))
-    energy = _v(n.get("energy_remaining_kwh"))
-    if usable_soc is None and energy is not None and full - car.buffer_kwh > 0:
-        # the pack's energy above its buffer over its usable capacity, as the server works it out
-        usable_soc = r(min(100.0, max(0.0, (energy - car.buffer_kwh) / (full - car.buffer_kwh) * 100)), 1)
     notes = []
     notes.append({"owner": "new_value_typed", "early_bms": "new_value_from_early_readings",
                   "imported_charges": "new_value_from_imported_charges",

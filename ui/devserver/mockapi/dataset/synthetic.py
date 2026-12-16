@@ -123,7 +123,7 @@ class SyntheticFleet:
             "now": {
                 "state": st, "since_ms": since, "at_ms": at_ms, "received_ms": received,
                 "stale": now_ms - received > HOUR,
-                "soc_pct": soc, "range_km": round(soc / 100 * full_km, 1),
+                "soc_pct": soc, "usable_soc_pct": None, "range_km": round(soc / 100 * full_km, 1),
                 "ideal_range_km": round(soc / 100 * full_km * 1.08, 1),
                 "place": None if st == "driving" else {"id": None, "name": depot[0]},
                 "plugged": plugged,

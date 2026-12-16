@@ -928,7 +928,7 @@ def synthetic_now(app, car_id, t, meta):
         "received_ms": n["received_ms"], "delay_s": 75, "stale": n["stale"],
         "buses": [{"bus": "vehicle", "awake": awake, "at_ms": at}, {"bus": "chassis", "awake": awake, "at_ms": at}],
         "driving": n["state"] == "driving",
-        "soc_pct": W(n["soc_pct"], at), "range_km": W(n["range_km"], at),
+        "soc_pct": W(n["soc_pct"], at), "usable_soc_pct": W(n["usable_soc_pct"], at), "range_km": W(n["range_km"], at),
         "ideal_range_km": W(n.get("ideal_range_km"), at),
         "location": {"lat": W(depot[1], at), "lon": W(depot[2], at), "accuracy_m": W(8.0, at),
                      "elevation_m": None, "heading_deg": None, "place": None, "address": None},
@@ -963,7 +963,8 @@ def list_item(app, car_id, t):
         "last_activity_ms": last,
         "now": {
             "state": n["state"], "since_ms": n["since_ms"], "at_ms": n["at_ms"], "received_ms": n["received_ms"],
-            "stale": n["stale"], "soc_pct": _v(n.get("soc_pct")), "range_km": _v(n.get("range_km")),
+            "stale": n["stale"], "soc_pct": _v(n.get("soc_pct")), "usable_soc_pct": _v(n.get("usable_soc_pct")),
+            "range_km": _v(n.get("range_km")),
             "ideal_range_km": _v(n.get("ideal_range_km")),
             "place": pl, "plugged": _v(ch.get("plugged")),
             "charge_power_kw": _v(ch.get("power_kw")) if _v(ch.get("status")) == "charging" else None,
@@ -1024,9 +1025,12 @@ def attention(app, car_id, t, n=None):
         if prev is not None and prev.kind == "gap" and prev.reason == "failed_check":
             out.append({"car": car_id, "code": "trust_failed", "since_ms": prev.start,
                         "detail": {"reason": "signature_mismatch", "log_start_ms": prev.start}})
-    soc = _v(n.get("soc_pct"))
-    if soc is not None and soc < 15:
-        out.append({"car": car_id, "code": "low_battery", "since_ms": n["at_ms"], "detail": {"soc_pct": soc}})
+    # judged by the % the pages show: what can be used now where it is known, else what is stored
+    soc, usable = _v(n.get("soc_pct")), _v(n.get("usable_soc_pct"))
+    shown = soc if usable is None else usable
+    if shown is not None and shown < 15:
+        detail = {"soc_pct": soc} if usable is None else {"soc_pct": soc, "usable_soc_pct": usable}
+        out.append({"car": car_id, "code": "low_battery", "since_ms": n["at_ms"], "detail": detail})
     ty = n.get("tyres_kpa")
     if ty:
         rec = car.tyre_rec_kpa

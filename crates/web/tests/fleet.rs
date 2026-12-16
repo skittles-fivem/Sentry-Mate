@@ -140,6 +140,7 @@ async fn the_cars_list_pages_sorts_filters_and_hides_what_an_account_may_not_see
         "received_ms",
         "stale",
         "soc_pct",
+        "usable_soc_pct",
         "range_km",
         "ideal_range_km",
         "place",

@@ -30,6 +30,11 @@ class Battery(ServerCase):
             items = self.c.get("/api/v1/cars")
             row = next(x for x in (items.get("items") if isinstance(items, dict) else items) if x["id"] == car)
             self.assertEqual(row["now"]["soc_pct"], b["soc_pct"], car)
+            # and what can be used now, never above it
+            usable = (n["usable_soc_pct"] or {}).get("value")
+            self.assertEqual((row["now"]["usable_soc_pct"], b["usable_soc_pct"]), (usable, usable), car)
+            if usable is not None:
+                self.assertLessEqual(usable, b["soc_pct"], car)
 
     def test_health_and_sources(self):
         b1 = self.c.get("/api/v1/cars/c1/battery")

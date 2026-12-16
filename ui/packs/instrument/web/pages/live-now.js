@@ -239,7 +239,7 @@ const PANEL_FIELDS = {
   inputs: ['inputs', 'live'],
   banner: ['state', 'stale'],
   healthTest: ['flags'],
-  gauge: ['state', 'stale', 'since_ms', 'soc_pct', 'range_km', 'ideal_range_km', 'charge', 'speed_kph', 'gear', 'flags',
+  gauge: ['state', 'stale', 'since_ms', 'soc_pct', 'usable_soc_pct', 'range_km', 'ideal_range_km', 'charge', 'speed_kph', 'gear', 'flags',
     'energy_remaining_kwh', 'pack_v', 'pack_a', 'est_range_km', 'est_basis', 'battery_c'],
   place: ['state', 'since_ms', 'location', 'drive', 'charge'],
   marker: ['state', 'location'],

@@ -107,6 +107,84 @@ fn a_now_with_no_times_at_all_is_one_reading_as_old_as_the_now() {
     assert_eq!(v.battery_inlet_c.unwrap().at_ms, t);
 }
 
+/// The battery % and the usable % as the Overview, the list of cars and the Battery page give them: the same on all.
+fn both(k: &Kit) -> (Option<f64>, Option<f64>) {
+    let n = now_view(&k.e, k.car, crate::query::vehicle::BuildRead::Kept).unwrap();
+    let now = (n.soc_pct.map(|v| v.value), n.usable_soc_pct.map(|v| v.value));
+    let (q, p) = (crate::query::fleet::CarsQuery::default(), crate::query::Paging::default());
+    let list = serde_json::to_value(crate::query::fleet::cars(&k.e, &[k.car], &q, &p).unwrap()).unwrap();
+    let row = &list["items"][0]["now"];
+    assert_eq!((row["soc_pct"].as_f64(), row["usable_soc_pct"].as_f64()), now, "the list of cars");
+    let page = serde_json::to_value(crate::query::battery::battery(&k.e, k.car).unwrap()).unwrap();
+    assert_eq!((page["soc_pct"].as_f64(), page["usable_soc_pct"].as_f64()), now, "the Battery page");
+    now
+}
+
+/// A battery % and a usable % at `t_ms`.
+fn level(t_ms: u64, soc: f64, usable: Option<f64>) -> Sample {
+    let mut s = Sample { t_ms, soc: Some(soc), ..Sample::default() };
+    s.extra.usable_soc = usable;
+    s
+}
+
+#[test]
+fn a_now_stored_before_the_update_shows_the_tesla_apis_usable_percent_on_every_page() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 2 * 3_600_000;
+    // as an older version left a car that went to sleep cold: the usable % only beside the samples
+    k.e.note_now_live(k.car, &[level(t, 80.0, None)], Input::TeslaApi).unwrap();
+    let mut rec = crate::records::ApiMetaRec::default();
+    rec.meta.at_ms = t + 400;
+    rec.meta.usable_battery_level = Some(78.0);
+    crate::records::put_api_meta(k.e.db(), k.car, Input::TeslaApi, &rec).unwrap();
+    assert_eq!(both(&k), (Some(80.0), None), "the pages agree before too");
+    assert!(k.e.now_usable_put_right(k.car).unwrap());
+    assert_eq!(both(&k), (Some(80.0), Some(78.0)));
+    // once: nothing to do at the next start
+    assert!(!k.e.now_usable_put_right(k.car).unwrap());
+    // SMO's battery % took over since: the API's usable % is not beside it, nor put back
+    k.e.note_now_live(k.car, &[level(t + 60_000, 81.0, None)], Input::Smo).unwrap();
+    assert_eq!(both(&k), (Some(81.0), None));
+    assert!(!k.e.now_usable_put_right(k.car).unwrap());
+}
+
+#[test]
+fn another_readings_usable_percent_is_not_put_in_and_one_an_older_version_mixed_in_is_taken_out() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 2 * 3_600_000;
+    k.e.note_now_live(k.car, &[level(t, 80.0, None)], Input::TeslaApi).unwrap();
+    let mut rec = crate::records::ApiMetaRec::default();
+    rec.meta.at_ms = t - 60_000;
+    rec.meta.usable_battery_level = Some(70.0);
+    crate::records::put_api_meta(k.e.db(), k.car, Input::TeslaApi, &rec).unwrap();
+    assert!(!k.e.now_usable_put_right(k.car).unwrap());
+    assert_eq!(both(&k), (Some(80.0), None));
+    // a usable % with no time of its own beside the car's own battery %
+    k.e.note_now_live(k.car, &[level(t + 60_000, 81.0, None)], Input::Smo).unwrap();
+    edit_now(&k, |n| n.sample.extra.usable_soc = Some(40.0));
+    assert!(k.e.now_usable_put_right(k.car).unwrap());
+    assert_eq!(both(&k), (Some(81.0), None));
+}
+
+#[test]
+fn a_low_battery_is_said_by_the_percent_the_pages_show() {
+    let k = kit();
+    let t = crate::now_ms() / 1_000 * 1_000 - 30 * 60_000;
+    let low = || {
+        let p = crate::query::Paging::default();
+        let a = crate::query::fleet::attention(&k.e, &[k.car], &p).unwrap();
+        a.items.into_iter().find(|a| a.code == "low_battery").map(|a| a.detail)
+    };
+    // (stored, usable): the warning goes by the usable one, and names both
+    k.e.note_now_live(k.car, &[level(t, 10.4, Some(8.6))], Input::Smo).unwrap();
+    assert_eq!(low(), Some(serde_json::json!({ "soc_pct": 10.4, "usable_soc_pct": 8.6 })));
+    k.e.note_now_live(k.car, &[level(t + 60_000, 12.0, Some(10.5))], Input::Smo).unwrap();
+    assert_eq!(low(), None);
+    // none known: the stored one
+    k.e.note_now_live(k.car, &[level(t + 20 * 60_000, 9.6, None)], Input::Smo).unwrap();
+    assert_eq!(low(), Some(serde_json::json!({ "soc_pct": 9.6 })));
+}
+
 /// A frame of the car at `t_ms` saying whether it charges, with the charge's power and time to full when it does.
 fn charge_frame(t_ms: u64, charging: bool) -> Sample {
     let mut s = Sample { t_ms, charging: Some(charging), ..Sample::default() };

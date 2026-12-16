@@ -12,7 +12,7 @@ import { icon } from '../core/icons.js';
 import { pageHead, panel, panelLink } from '../core/page.js';
 import { dataTable } from '../core/table.js';
 import { emptyState } from '../core/states.js';
-import { statePill, STATES, ago, agoEl, carMeta, when, dur } from '../core/fmt.js';
+import { statePill, STATES, ago, agoEl, carMeta, when, dur, batteryNow } from '../core/fmt.js';
 import { getPrefs, savePrefs, isAdmin } from '../core/prefs.js';
 import { flash } from '../core/flash.js';
 import { srcMark } from '../core/source.js';
@@ -44,7 +44,7 @@ function attention(a, car) {
     case 'trust_failed': return { text: `A log failed its check${d.reason ? ` (${String(d.reason).replace(/_/g, ' ')})` : ''}; its time shows as unknown.`, href: state.linkTo('health', c), go: 'Data health' };
     case 'gps_inputs_disagree': return { text: 'One input’s GPS positions are out of step with the others’; its positions are not used there.', href: state.linkTo('health', c), go: 'Data health' };
     case 'logs_missing': return { text: 'Some logs are missing on the server; the car was asked to send them again.', href: state.linkTo('health', c), go: 'Data health' };
-    case 'low_battery': return { text: `Battery low: ${format(d.soc_pct, 'percent')}.`, href: state.linkTo('car', c), go: 'Overview' };
+    case 'low_battery': return { text: `Battery low: ${format(batteryNow(d), 'percent')}.`, href: state.linkTo('car', c), go: 'Overview' };
     case 'tyre_low': return { text: `${TYRE[d.tyre] || 'A'} tyre at ${format(d.pressure_kpa, 'pressure')}, ${format(d.recommended_kpa, 'pressure')} recommended.`, href: state.linkTo('car', c), go: 'Overview' };
     case 'door_open_asleep': return { text: `${DOOR[d.door] || 'A door'} open while the car sleeps.`, href: state.linkTo('car', c), go: 'Overview' };
     default: return { text: a.code.replace(/_/g, ' '), href: state.linkTo('car', c), go: 'Overview' };
@@ -152,9 +152,9 @@ export async function mount(ctx) {
     { key: 'state', label: 'State', render: (c) => isSold(c) ? h('span', { class: 'cell-since' }, h('b', { class: 'sold-word' }, 'Sold'), h('span', null, c.sold_date ? `on ${c.sold_date}` : 'date not given')) : h('span', { class: 'cell-since' },
       statePill(c.now?.state, { stale: c.now?.stale }),
       h('span', null, c.now?.since_ms ? `since ${when(c.now.since_ms, shownZone(c.time_zone))}` : 'no data yet')) },
-    { key: 'soc', label: 'Battery', sort: 'soc', firstDir: 'desc', title: 'Battery charge and estimated range, last known value', render: (c) => {
+    { key: 'soc', label: 'Battery', sort: 'soc', firstDir: 'desc', title: 'Battery % as the car shows it (what can be used now) and estimated range, last known value', render: (c) => {
       if (isSold(c)) return soldCell(c);
-      const soc = c.now?.soc_pct;
+      const soc = batteryNow(c.now);
       const bar = h('span', { class: ['bar', soc != null && soc < 20 && 'bar--low', c.now?.stale && 'bar--muted'] }, h('i'));
       setVars(bar, { '--w': `${Math.max(0, Math.min(100, soc ?? 0))}%` });
       return h('span', { class: 'cell-batt' }, bar, h('span', { class: 'cell-batt-text' }, h('b', null, format(soc, 'percent')), h('span', null, format(c.now?.range_km, 'range'))));

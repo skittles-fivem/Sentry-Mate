@@ -1,6 +1,10 @@
-// The battery % in Chromium on the dev API server: the Overview's gauge and the Battery page's Now card show the car's
-// own figure (`soc_pct` of /now and /battery; the gauge to a tenth), "—" when there is none (the server never stands in a worked-out %), and
-// no "usable" line under it at all (the owner found a second, lower % misleading; the usable % stays in the CSVs).
+// The battery % in Chromium on the dev API server: the Overview's gauge, the Battery page's Now card, the car switcher
+// and All cars show one whole %, what can be used now (`usable_soc_pct`, below the stored % while the battery is cold, as
+// the car's screen and the Tesla app show it), else the stored one (`soc_pct`), "—" without either. It is rounded once,
+// to the nearest, from the figure as sent (78.46 is 78, 78.6 is 79; how the Tesla app rounds is not known). All cars'
+// "Battery low" line says the same figure as its row. The stored % is in the gauge's hover title and the Battery page's line, only
+// while the two differ; there is no second "usable" line. The range at 100 % goes on using the stored %. (That the
+// gauge follows the live stream's: live-now.test.js.)
 // Run: node --test ui/tools/battery-percent.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -56,7 +60,7 @@ async function open(context, origin, car, where, change) {
 const wrap = (v, at) => (v == null ? null : { value: v, at_ms: at, sources: [{ kind: 'smo', label: 'SMO' }] });
 
 for (const pack of ['instrument']) {
-  test(`${pack}: the battery % is the car's figure, "—" without one, and no usable line under the same figure`, { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async () => {
+  test(`${pack}: the battery % is what can be used now, else the stored one, "—" without either, and the stored one stays to see`, { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async () => {
     const browser = await playwright.chromium.launch();
     const server = await devServer(pack);
     try {
@@ -78,6 +82,9 @@ for (const pack of ['instrument']) {
         const out = await page.evaluate(() => ({
           soc: document.querySelector('.gauge-soc')?.innerText.replace(/\s+/g, ''),
           usable: document.querySelector('.gauge-usable')?.innerText || null,
+          title: document.querySelector('.gauge-soc')?.title || '',
+          label: document.querySelector('.gauge-wrap')?.getAttribute('aria-label') || '',
+          full: [...document.querySelectorAll('.gauge-stats .metric')].map((m) => m.innerText).find((t) => /Full charge/i.test(t)) || '',
         }));
         assert.deepEqual(errors, []);
         await page.close();
@@ -89,6 +96,7 @@ for (const pack of ['instrument']) {
         const out = await page.evaluate(() => ({
           soc: document.querySelector('.bat-soc-val')?.innerText.replace(/\s+/g, ''),
           side: document.querySelector('.bat-now-side')?.innerText || '',
+          line: document.querySelector('.bat-soc .explain')?.innerText || '',
         }));
         assert.deepEqual(errors, []);
         await page.close();
@@ -96,18 +104,55 @@ for (const pack of ['instrument']) {
       };
 
       // the car shows 99 and its usable % is 99: the one figure, no usable line, on both pages
-      assert.deepEqual(await gauge(99, 99), { soc: '99.0%', usable: null });
+      const warm = await gauge(99, 99);
+      assert.deepEqual([warm.soc, warm.usable, warm.title], ['99%', null, '']);
+      assert.match(warm.label, /^Battery 99\s?%, /);
       const same = await card(99, 99);
       assert.equal(same.soc, '99%');
       assert.doesNotMatch(same.side, /^Usable/im);
-      // a cold pack's usable 90 under the screen's 99: still only the car's figure
-      assert.deepEqual(await gauge(99, 90), { soc: '99.0%', usable: null });
-      // the Overview's gauge gives the car's fine figure to a tenth
-      assert.deepEqual(await gauge(89.4, 89.4), { soc: '89.4%', usable: null });
-      assert.doesNotMatch((await card(99, 90)).side, /^Usable/im);
-      // no figure of the car's: "—" (never a worked-out %)
-      assert.deepEqual(await gauge(null, null), { soc: '—%', usable: null });
+      assert.doesNotMatch(same.line, /Stored/);
+      // a cold pack: what can be used now, the stored one in the title and the spoken label
+      const cold = await gauge(79.8, 78.46);
+      assert.deepEqual([cold.soc, cold.usable], ['78%', null]);
+      assert.match(cold.title, /used now: 78\.5\s?%.*Stored in the battery: 79\.8\s?%/);
+      assert.match(cold.label, /^Battery 78\s?% \(79\.8\s?% stored\), /);
+      // the range at 100 % is worked out with the stored %, as before
+      const before = await gauge(79.8, null);
+      assert.deepEqual([before.soc, before.title], ['80%', ''], 'no usable %: the stored one');
+      assert.ok(before.full && before.full === cold.full, `${before.full} / ${cold.full}`);
+      const coldCard = await card(79.8, 78.46);
+      assert.equal(coldCard.soc, '78%');
+      assert.match(coldCard.line, /Stored in the battery: 79\.8\s?%/);
+      assert.doesNotMatch(coldCard.side, /^Usable/im);
+      assert.equal((await card(79.8, null)).soc, '80%');
+      assert.equal((await card(79.8, 78.6)).soc, '79%');
+      // neither: "—"
+      assert.equal((await gauge(null, null)).soc, '—%');
       assert.equal((await card(null, null)).soc, '—%');
+
+      // All cars and the car switcher: the same %, from the list of cars
+      const page = await context.newPage();
+      await page.route((u) => u.pathname === '/api/v1/cars', async (route) => {
+        const res = await route.fetch().catch(() => null);
+        if (!res) return; // (the page closed meanwhile)
+        const body = await res.json();
+        for (const c of body.items || []) { c.now.soc_pct = 79.8; c.now.usable_soc_pct = c.id === car ? 78.46 : null; }
+        await route.fulfill({ response: res, json: body }).catch(() => {});
+      });
+      await page.route((u) => u.pathname === '/api/v1/fleet/attention', (route) => route.fulfill({ json: { items: [
+        { car, code: 'low_battery', since_ms: null, detail: { soc_pct: 9.6, usable_soc_pct: 7.8 } },
+      ], next: null } }).catch(() => {}));
+      await page.goto(`${server.origin}/`);
+      const cells = page.locator('.fleet-table .cell-batt b');
+      await cells.first().waitFor({ timeout: 20000 });
+      const sorted = (l) => [...new Set(l.map((t) => t.replace(/\s+/g, '')))].sort();
+      assert.deepEqual(sorted(await cells.allInnerTexts()), ['78%', '80%']);
+      await page.getByText(/Battery low: 8\s?%\./).first().waitFor({ timeout: 20000 });
+      await page.keyboard.press('Control+k');
+      const opt = page.locator(`.sw-opt[data-car="${car}"] .sw-opt-side > span`).first();
+      await opt.waitFor({ timeout: 20000 });
+      assert.match(await opt.innerText(), /· 78\s?%$/);
+      await page.close();
       await context.close();
     } finally {
       await server.stop();

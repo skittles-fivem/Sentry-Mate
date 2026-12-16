@@ -73,6 +73,11 @@ fn minute(t0: u64, i: u64, screen: bool) -> (String, Vec<u8>, Vec<u8>) {
         log += &frame(t + 4, &[("BMS_nominalFullPackEnergy", 78.0), ("BMS_nominalEnergyRemaining", 72.75)]);
         log += &frame(t + 5, &[("BMS_energyBuffer", 3.0)]);
     }
+    packed(log, start, i)
+}
+
+/// A minute's log as SMO uploads it: its name, the packed log and its side file.
+fn packed(log: String, start: u64, i: u64) -> (String, Vec<u8>, Vec<u8>) {
     let stamp = chrono::DateTime::from_timestamp_millis(start as i64).unwrap().format("%Y%m%dT%H%M%SZ");
     let name = format!("{KEY}_{stamp}_{}.log.xz", i + 1);
     let mut xz = Vec::new();
@@ -114,6 +119,11 @@ async fn upload(k: &Kit, name: &str, bytes: &[u8]) {
     let r = k.store.receive(name, bytes.to_vec().into(), 0, bytes.len() as u64, &sha).await.unwrap();
     assert!(r.complete);
     k.judge.arrived(name).await.unwrap();
+}
+
+async fn put_up(k: &Kit, (name, log, side): (String, Vec<u8>, Vec<u8>)) {
+    upload(k, &name, &log).await;
+    upload(k, &format!("{name}.json"), &side).await;
 }
 
 fn rt() -> tokio::runtime::Runtime {
@@ -276,5 +286,115 @@ fn the_battery_level_chart_is_the_screens_99_not_a_mean_with_the_api_levels_in_t
         let vals: Vec<f64> = b["buckets"].as_array().unwrap().iter().filter_map(|x| x["soc_pct"].as_f64()).collect();
         assert!(!vals.is_empty(), "{level}");
         assert!(vals.iter().all(|v| *v == 99.0), "{vals:?}");
+    });
+}
+
+/// SMO's minute `i` of a parked car with a cold pack: 75 kWh full and 60 stored (80 %), `usable` kWh usable now on
+/// 0x352's other page (`None`: the page is not sent); `UI_uSOE` reads 102, no reading.
+fn cold_minute(t0: u64, i: u64, usable: Option<f64>) -> (String, Vec<u8>, Vec<u8>) {
+    let start = t0 + i * 60_000;
+    let mut log = String::from("# canbridge v1 app=test\n");
+    for k in 0..60u64 {
+        let t = start + 10 + k * 1000;
+        log += &frame(t, &[("BMS_uiChargeStatus", 0.0)]);
+        log += &frame(t + 1, &[("BattVoltage132", 400.0), ("SmoothBattCurrent132", 0.0)]);
+        log += &frame(t + 2, &[("SOCUI292", 80.0)]);
+        log += &frame(t + 3, &[("UI_uSOE", 102.0)]);
+        log += &frame(t + 4, &[("BMS_nominalFullPackEnergy", 75.0), ("BMS_nominalEnergyRemaining", 60.0)]);
+        if let Some(u) = usable {
+            log += &frame(t + 500, &[("BMS_energyBuffer", 3.0), ("BMS_expectedEnergyRemaining", u)]);
+        }
+    }
+    packed(log, start, i)
+}
+
+/// The stored and the usable % of a Now (`{ value, .. }` pairs) or of a plain answer.
+fn both(v: &serde_json::Value) -> (Option<f64>, Option<f64>) {
+    let get = |k: &str| v[k]["value"].as_f64().or(v[k].as_f64());
+    (get("soc_pct"), get("usable_soc_pct"))
+}
+
+/// The Battery page's.
+fn both_bat(bat: &serde_json::Value) -> (Option<f64>, Option<f64>) {
+    let (soc, usable) = bat_now(bat);
+    (soc.as_f64(), usable.as_f64())
+}
+
+#[test]
+fn a_cold_packs_usable_percent_is_on_the_now_the_battery_page_and_the_list_and_the_history_keeps_the_stored_one() {
+    rt().block_on(async {
+        let k = kit();
+        let t0 = wall_ms() - 30 * 60_000;
+        for i in 0..4 {
+            put_up(&k, cold_minute(t0, i, Some(58.86))).await;
+        }
+        k.engine.idle().await;
+        let car = k.db.car_for_key(KEY).unwrap().expect("a car for the key");
+        let listed = || {
+            let l = tokio::task::block_in_place(|| {
+                query::fleet::cars(&k.engine, &[car], &query::fleet::CarsQuery::default(), &query::Paging::default())
+            });
+            json(&l.unwrap())["items"][0]["now"].clone()
+        };
+        let (now, bat, line) = shown(&k, car, t0, t0 + 4 * 60_000);
+        // 58.86 of 75 kWh: 78.48 %, to two decimals (so a page's whole % is 78, never 79 from a rounded 78.5)
+        assert_eq!(both(&now), (Some(80.0), Some(78.48)), "{now}");
+        assert_eq!(both_bat(&bat), (Some(80.0), Some(78.48)));
+        assert_eq!(both(&listed()), (Some(80.0), Some(78.48)));
+        // the stored energy, and the battery's line, are what they were
+        assert_eq!(now["energy_remaining_kwh"]["value"], 60.0);
+        assert!(line.iter().flatten().all(|v| *v == 80.0) && line.iter().flatten().count() > 0, "{line:?}");
+        let pts =
+            tokio::task::block_in_place(|| k.db.read_points::<Sample>(car, Input::Smo, t0, t0 + 4 * 60_000)).unwrap();
+        assert!(!pts.is_empty() && pts.iter().all(|p| p.extra.usable_soc.is_none()), "never in the stored points");
+        // the page stops: its last % is the car's for ten minutes, then the stored one stands alone
+        put_up(&k, cold_minute(t0, 6, None)).await;
+        k.engine.idle().await;
+        let (now, ..) = shown(&k, car, t0, t0 + 7 * 60_000);
+        assert_eq!(both(&now), (Some(80.0), Some(78.48)), "{now}");
+        put_up(&k, cold_minute(t0, 20, None)).await;
+        k.engine.idle().await;
+        let (now, bat, _) = shown(&k, car, t0, t0 + 21 * 60_000);
+        assert_eq!(both(&now), (Some(80.0), None), "{now}");
+        assert_eq!(both_bat(&bat), (Some(80.0), None));
+        assert_eq!(both(&listed()), (Some(80.0), None));
+        // and it is back with the page
+        put_up(&k, cold_minute(t0, 21, Some(60.0))).await;
+        k.engine.idle().await;
+        let (now, ..) = shown(&k, car, t0, t0 + 22 * 60_000);
+        assert_eq!(both(&now), (Some(80.0), Some(80.0)), "a warm pack: the same: {now}");
+    });
+}
+
+#[test]
+fn an_apis_usable_percent_never_stands_over_the_cars_while_it_comes() {
+    rt().block_on(async {
+        let k = kit();
+        let t0 = wall_ms() - 30 * 60_000;
+        for i in 0..2 {
+            put_up(&k, cold_minute(t0, i, Some(58.5))).await;
+        }
+        k.engine.idle().await;
+        let car = k.db.car_for_key(KEY).unwrap().expect("a car for the key");
+        let api = |t_ms: u64, soc: f64, usable: f64| {
+            let extra = model::SampleExtra { usable_soc: Some(usable), ..Default::default() };
+            k.engine.feed_points(
+                Input::TeslaApi,
+                car,
+                vec![Sample { t_ms, soc: Some(soc), extra, ..Sample::default() }],
+                Vec::new(),
+            );
+        };
+        let last = t0 + 2 * 60_000;
+        api(last + 5 * 60_000, 81.0, 76.0);
+        k.engine.idle().await;
+        let (now, ..) = shown(&k, car, t0, last);
+        assert_eq!(both(&now), (Some(80.0), Some(78.0)), "{now}");
+        // the car silent for more than ten minutes: both are the API's, together
+        api(last + 12 * 60_000, 75.0, 74.0);
+        k.engine.idle().await;
+        let (now, ..) = shown(&k, car, t0, last);
+        assert_eq!(both(&now), (Some(75.0), Some(74.0)), "{now}");
+        assert_eq!(now["usable_soc_pct"]["sources"][0]["kind"], "tesla_api");
     });
 }

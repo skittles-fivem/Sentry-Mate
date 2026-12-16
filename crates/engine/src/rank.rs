@@ -2,7 +2,7 @@
 //! the Overview's live values are put over it by ([`crate::query::now::with_live_as`]), so both rank inputs alike.
 //! Pure: no db, no clock.
 
-use model::{Input, SocBasis, SourceOrder};
+use model::{Input, Origin, SocBasis, SourceOrder};
 
 /// Values whose SMO reading beats a newer API one for a minute: the API's times lag behind the car. (For `soc` this
 /// orders the API inputs among themselves; the screen's figure over theirs is [`soc_takes`].)
@@ -69,9 +69,46 @@ pub(crate) fn soc_takes(
     }
 }
 
+/// How far (points) a usable battery % may read above the battery % beside it: rounding. One further above is of
+/// another moment.
+const USABLE_OVER_SOC: f64 = 0.5;
+
+/// Whether a usable battery % (the part of it a cold battery can give now) goes with the battery % shown, each given as
+/// its value, when it was recorded (ms) and where it came from. Only one from the same input does (an input's usable %
+/// is of its own battery %: beside another's newer figure it is of an earlier moment), no more than
+/// [`SOC_FALLBACK_AFTER_MS`] older than it (but for the local TeslaMate's, which sends each only when it changes), and
+/// never above it. The live stream is SMO's.
+pub(crate) fn usable_beside(usable: (f64, u64, Origin), soc: (f64, u64, Origin)) -> bool {
+    let input = |o: Origin| if o == Origin::SmoLive { Origin::Smo } else { o };
+    input(usable.2) == input(soc.2)
+        && usable.0 <= soc.0 + USABLE_OVER_SOC
+        && (usable.2 == Origin::TeslamateLocal || usable.1.saturating_add(SOC_FALLBACK_AFTER_MS) >= soc.1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_usable_percent_goes_only_with_its_own_inputs_battery_percent_of_about_the_same_time() {
+        let t = 10_000_000;
+        let (smo, live, api, tm) = (Origin::Smo, Origin::SmoLive, Origin::TeslaApi, Origin::TeslamateLocal);
+        assert!(usable_beside((78.0, t, smo), (80.0, t, smo)));
+        assert!(usable_beside((78.0, t, smo), (80.0, t + 1_000, live)), "the live stream is SMO's");
+        assert!(usable_beside((78.0, t, api), (80.0, t, api)));
+        // an API's beside the car's own figure, however close in time, or another API's: never
+        assert!(!usable_beside((40.0, t, api), (45.0, t + 1_000, smo)));
+        assert!(!usable_beside((40.0, t, api), (45.0, t, live)));
+        assert!(!usable_beside((40.0, t, api), (45.0, t, Origin::TeslafiApi)));
+        // above the battery % by more than rounding: the car drove on since
+        assert!(usable_beside((80.3, t, smo), (80.0, t, smo)));
+        assert!(!usable_beside((80.6, t, smo), (80.0, t, smo)));
+        // ten minutes behind it, but for the local TeslaMate's
+        let late = t + SOC_FALLBACK_AFTER_MS;
+        assert!(usable_beside((78.0, t, smo), (80.0, late, smo)));
+        assert!(!usable_beside((78.0, t, smo), (80.0, late + 1, smo)));
+        assert!(usable_beside((78.0, t, tm), (80.0, late + 1, tm)));
+    }
 
     fn api_first() -> SourceOrder {
         serde_json::from_str(r#"["tesla_api","smo","teslafi_api","teslamate_local"]"#).unwrap_or_default()

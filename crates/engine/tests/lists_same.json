@@ -142,7 +142,8 @@
             "since_ms": 1767502800000,
             "soc_pct": 6.0,
             "stale": true,
-            "state": "driving"
+            "state": "driving",
+            "usable_soc_pct": null
           },
           "profile": "tesla-3y",
           "sold": false,
@@ -180,7 +181,8 @@
             "since_ms": 1767506400000,
             "soc_pct": 40.0,
             "stale": true,
-            "state": "parked"
+            "state": "parked",
+            "usable_soc_pct": null
           },
           "profile": "tesla-3y",
           "sold": false,
@@ -218,7 +220,8 @@
             "since_ms": 1767510000000,
             "soc_pct": 80.0,
             "stale": true,
-            "state": "parked"
+            "state": "parked",
+            "usable_soc_pct": null
           },
           "profile": "tesla-3y",
           "sold": false,
@@ -256,7 +259,8 @@
             "since_ms": 1767427200000,
             "soc_pct": 50.0,
             "stale": true,
-            "state": "parked"
+            "state": "parked",
+            "usable_soc_pct": null
           },
           "profile": "tesla-3y",
           "sold": false,
@@ -293,7 +297,8 @@
             "since_ms": 1767441600000,
             "soc_pct": 70.0,
             "stale": true,
-            "state": "parked"
+            "state": "parked",
+            "usable_soc_pct": null
           },
           "profile": "tesla-3y",
           "sold": false,
@@ -331,7 +336,8 @@
             "since_ms": 1767438000000,
             "soc_pct": 60.0,
             "stale": true,
-            "state": "parked"
+            "state": "parked",
+            "usable_soc_pct": null
           },
           "profile": "tesla-3y",
           "sold": false,
@@ -366,7 +372,8 @@
             "since_ms": 1767348000000,
             "soc_pct": 5.0,
             "stale": true,
-            "state": "parked"
+            "state": "parked",
+            "usable_soc_pct": null
           },
           "profile": "tesla-3y",
           "sold": true,
@@ -403,7 +410,8 @@
             "since_ms": null,
             "soc_pct": null,
             "stale": true,
-            "state": "unknown"
+            "state": "unknown",
+            "usable_soc_pct": null
           },
           "profile": "tesla-sx-legacy",
           "sold": false,
@@ -442,7 +450,8 @@
             "since_ms": 1767506400000,
             "soc_pct": 40.0,
             "stale": true,
-            "state": "parked"
+            "state": "parked",
+            "usable_soc_pct": null
           },
           "profile": "tesla-3y",
           "sold": false,
@@ -480,7 +489,8 @@
             "since_ms": 1767427200000,
             "soc_pct": 50.0,
             "stale": true,
-            "state": "parked"
+            "state": "parked",
+            "usable_soc_pct": null
           },
           "profile": "tesla-3y",
           "sold": false,
@@ -519,7 +529,8 @@
             "since_ms": 1767502800000,
             "soc_pct": 6.0,
             "stale": true,
-            "state": "driving"
+            "state": "driving",
+            "usable_soc_pct": null
           },
           "profile": "tesla-3y",
           "sold": false,
@@ -556,7 +567,8 @@
             "since_ms": null,
             "soc_pct": null,
             "stale": true,
-            "state": "unknown"
+            "state": "unknown",
+            "usable_soc_pct": null
           },
           "profile": "tesla-sx-legacy",
           "sold": false,
@@ -588,7 +600,8 @@
             "since_ms": 1767441600000,
             "soc_pct": 70.0,
             "stale": true,
-            "state": "parked"
+            "state": "parked",
+            "usable_soc_pct": null
           },
           "profile": "tesla-3y",
           "sold": false,
@@ -623,7 +636,8 @@
             "since_ms": 1767348000000,
             "soc_pct": 5.0,
             "stale": true,
-            "state": "parked"
+            "state": "parked",
+            "usable_soc_pct": null
           },
           "profile": "tesla-3y",
           "sold": true,
@@ -661,7 +675,8 @@
             "since_ms": 1767438000000,
             "soc_pct": 60.0,
             "stale": true,
-            "state": "parked"
+            "state": "parked",
+            "usable_soc_pct": null
           },
           "profile": "tesla-3y",
           "sold": false,
@@ -699,7 +714,8 @@
             "since_ms": 1767510000000,
             "soc_pct": 80.0,
             "stale": true,
-            "state": "parked"
+            "state": "parked",
+            "usable_soc_pct": null
           },
           "profile": "tesla-3y",
           "sold": false,

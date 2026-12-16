@@ -221,6 +221,8 @@ test('the values come as they change, up to four a second; the panels drawn betw
   assert.deepEqual(set(['at_ms', 'received_ms']), []);
   assert.deepEqual(set(['live']), ['inputs']);
   assert.deepEqual(set(['location']), ['live', 'marker', 'place']);
+  // (the gauge's big %: what can be used now)
+  assert.deepEqual(set(['usable_soc_pct']), ['gauge', 'live']);
   // (the gauge too: its cold snowflake)
   assert.deepEqual(set(['battery_c']), ['cold', 'gauge', 'live']);
   assert.deepEqual(set(['state']), ['banner', 'gauge', 'head', 'live', 'marker', 'place']);
@@ -475,11 +477,19 @@ test('the Overview switch: under the Live stream switch, disabled until the stre
       await (await page.$('#live-stream')).screenshot({ path: path.join(SHOTS, 'livenow-setting.png') });
     }
     // a frame arrives: the Overview shows it live
-    const f = await context.request.post(`${server.origin}/__dev/live-frame`, { data: { car: 'c1' } });
-    assert.equal(f.status(), 200, await f.text());
+    const frame = async (usable) => {
+      const f = await context.request.post(`${server.origin}/__dev/live-frame`, { data: { car: 'c1', values: { soc_pct: 79.8, usable_soc_pct: usable } } });
+      assert.equal(f.status(), 200, await f.text());
+    };
+    await frame(78.46);
     {
       const { page: p, errors: e } = await overview(context, server.origin);
       await p.waitForSelector('.now-live[data-state="live"]', { timeout: 15000 });
+      // the gauge's big % is what a cold battery can give now, and follows the stream
+      const big = (want) => p.waitForFunction((w) => document.querySelector('.gauge-soc')?.innerText.replace(/\s+/g, '') === w, want, { timeout: 15000 });
+      await big('78%');
+      await frame(76.2);
+      await big('76%');
       assert.deepEqual(e, []);
       await p.close();
     }

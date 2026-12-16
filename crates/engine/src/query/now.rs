@@ -1843,18 +1843,10 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
         // the car's own figure alone, at its own time (the screen's, else an API's `battery_level`); none: "—"
         soc_pct: vf(s.car_soc(), 1, t("soc")),
         soc_bms_pct: vf(s.soc_bms, 1, t("soc_bms")),
-        // (the car's usable % reads 0 while the screen's % is well above it, as in a charge that has just begun: no
-        // reading, not a usable battery of 0 %)
-        usable_soc_pct: vf(
-            s.extra.usable_soc.filter(|u| *u >= 1.0 || s.car_soc().is_none_or(|p| p < 5.0)),
-            1,
-            t("extra.usable_soc"),
-        )
-        .or_else(|| {
-            m.and_then(|m| {
-                vf(m.usable_battery_level.filter(|u| *u >= 1.0 || s.car_soc().is_none_or(|p| p < 5.0)), 1, api_at)
-            })
-        }),
+        // what can be used now (the car's own, else worked out from the pack's energies, else an API input's): the
+        // Now's alone, as the list of cars and the Battery page read it, so all three agree. To two decimals: the
+        // pages show a whole %, and 78.46 sent as 78.5 would be rounded twice, to 79
+        usable_soc_pct: usable_beside(vf(usable_of(&s), 2, t("extra.usable_soc")), vf(s.car_soc(), 1, t("soc"))),
         range_km: vf(s.range_km, 1, t("range_km")),
         ideal_range_km: vf(s.ideal_range_km, 1, t("ideal_range_km")),
         est_range_km: vf(est_range, 1, t("energy_remaining_kwh")),
@@ -1968,6 +1960,19 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
     })
 }
 
+/// The usable % of a sample, a car's Now's or the live stream's: one of 0 while the battery % is well above it, as in a
+/// charge that has just begun, is no reading, not a usable battery of 0 %. (A stored Now has one only where it goes
+/// with its battery %, [`crate::rank::usable_beside`].)
+pub(crate) fn usable_of(s: &Sample) -> Option<f64> {
+    s.extra.usable_soc.filter(|u| *u >= 1.0 || s.car_soc().is_none_or(|p| p < 5.0))
+}
+
+/// The usable % where it goes with the battery % shown beside it ([`crate::rank::usable_beside`]), else none.
+fn usable_beside(usable: Option<V<f64>>, soc: Option<V<f64>>) -> Option<V<f64>> {
+    let of = |v: V<f64>| (v.value, v.at_ms, v.origin);
+    usable.filter(|u| soc.is_none_or(|s| crate::rank::usable_beside(of(*u), of(s))))
+}
+
 /// One value the live stream carries: how a live sample gives it, where it goes in a Now, and to how many decimals (as
 /// [`now_view`] rounds it).
 type LiveGet = fn(&Sample) -> Option<f64>;
@@ -2009,8 +2014,7 @@ const LIVE_VALUES: &[(LiveGet, LiveSlot, i32)] = &[
     (|s| s.charge_power_kw, |n| &mut n.charge.power_kw, 1),
     (|s| s.extra.charge_limit_pct, |n| &mut n.charge.limit_pct, 0),
     (|s| s.soc_bms, |n| &mut n.soc_bms_pct, 1),
-    // (a usable % of 0 beside a screen % well above it is no reading, as on the Now)
-    (|s| s.extra.usable_soc.filter(|u| *u >= 1.0 || s.car_soc().is_none_or(|p| p < 5.0)), |n| &mut n.usable_soc_pct, 1),
+    (usable_of, |n| &mut n.usable_soc_pct, 2),
     (|s| possible_odometer(s.odometer_km), |n| &mut n.odometer_km, 3),
     (|s| s.extra.rear_magnet_c, |n| &mut n.rear_magnet_c, 1),
     (|s| s.extra.front_magnet_c, |n| &mut n.front_magnet_c, 1),
@@ -2260,6 +2264,8 @@ pub fn with_live_as(
     for (i, (get, slot, digits)) in LIVE_VALUES.iter().enumerate() {
         put_live(slot(n), r(get(live).filter(|x| x.is_finite()), *digits), t, smo, gone(i) && i != ODOMETER_AT);
     }
+    // (an API's, or an older one, does not stand beside the stream's battery %)
+    n.usable_soc_pct = usable_beside(n.usable_soc_pct, n.soc_pct);
     for (i, (get, slot)) in LIVE_WORDS.iter().enumerate() {
         put_live(slot(n), get(live), t, smo, gone(WORDS_BIT + i));
     }

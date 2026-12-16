@@ -86,7 +86,7 @@ const NOTES = {
   new_value_from_imported_charges_energy_added: 'The car was logged late and there are no BMS energy readings, so “when new” is the earliest imported charges’ energy added over the % added. That counts charging losses and reads a few % high: type the real figure if you know it.',
   new_value_from_pack_code: 'There are no early readings, so “when new” is only the pack-size code. Type the real figure for a true health figure.',
   new_value_from_vehicle_info: '“When new” is the pack when new of the car’s build (VIN and CAN; Vehicle info names its source), ahead of the earliest imported charges, which come from a history that may begin years into the car’s life. Health compares usable now with usable when new. Tesla’s own battery test measures the pack and can differ: to use it, type the usable kWh when new it implies (usable now over its %) under Reference values.',
-  cold_battery_locks_part: 'The pack is cold: part of the energy is locked until it warms up, so usable is below battery %.',
+  cold_battery_locks_part: 'The pack is cold: part of the energy is locked until it warms up, so the battery % the car shows is below what is stored.',
   lfp_charge_to_100_weekly: 'LFP pack: charge to 100 % about once a week so the car can recalibrate its battery %.',
   imported_history_estimated: 'Part of the history is imported; figures from it are estimated.',
   no_history: 'There is no history for this car yet.',
@@ -200,22 +200,28 @@ export async function mount(ctx) {
   const nowSlot = h('div', { class: 'bat-now' });
   // "Live" only while the car is watched and its readings are recent: a sold car or old readings are the last known ones
   const nowSide = h('span', { class: 'faint' }, state.isSold(car) ? 'Last known' : 'Live');
+  const seen = {}; // what the live events said so far: each names only what changed
   function paintNow(live = {}) {
-    const soc = live.soc ?? bat.soc_pct, usable = live.usable ?? bat.usable_soc_pct, kwh = live.kwh ?? bat.energy_now_kwh;
+    for (const [k, x] of Object.entries(live)) if (x !== undefined && (x !== null || k === 'usable')) seen[k] = x;
+    // `shown` is the % the car's screen and the app show (what can be used now), else the stored one; the figures worked
+    // out with a % go on using the stored one (`soc`)
+    const soc = seen.soc ?? bat.soc_pct, usable = 'usable' in seen ? seen.usable : bat.usable_soc_pct, kwh = seen.kwh ?? bat.energy_now_kwh;
+    const shown = usable ?? soc;
+    const locked = usable != null && soc != null && Math.abs(soc - usable) >= 0.5;
     const band = bat.band || {};
-    const lim = live.limit ?? band.charge_limit_pct;
-    // (no "usable %" here: the owner found a second, lower % misleading next to the battery % the car shows)
+    const lim = seen.limit ?? band.charge_limit_pct;
+    // (one big %, the one the car shows; the stored one is only named in the line under it, and only while they differ)
     replace(nowSlot,
       h('div', { class: 'bat-now-top' },
         h('div', { class: 'bat-soc', cover: 'bh.soc.current' },
           h('span', { class: 'metric-label' }, 'Battery'),
-          h('span', { class: 'bat-soc-val' }, soc == null ? '—' : formatNumber(soc, { maximumFractionDigits: 0 }), h('small', null, '%')),
-          h('span', { class: 'explain' }, soc == null ? 'No reading yet.' : 'The battery % the car shows.')),
+          h('span', { class: 'bat-soc-val' }, shown == null ? '—' : formatNumber(shown, { maximumFractionDigits: 0 }), h('small', null, '%')),
+          h('span', { class: 'explain' }, shown == null ? 'No reading yet.' : locked ? `The battery % the car shows: what can be used now. Stored in the battery: ${pct(soc, 1)}; the rest can be used once it warms up.` : 'The battery % the car shows.')),
         h('div', { class: 'bat-now-side' },
           metric('Stored energy', kwh, 'energy', { size: 'sm', cover: 'bh.bar.stored_energy', explain: cap.usable_kwh ? `of ${format(cap.usable_kwh, 'energy')} usable when full` : 'Usable energy in the pack now.', why: 'Not reported' }))),
       h('div', { class: 'soc-track-wrap', cover: 'bh.soc.band' },
-        h('div', { class: 'soc-track', role: 'img', 'aria-label': `Battery ${pct(soc)}, everyday band ${pct(band.low_pct)} to ${pct(band.high_pct)}, charge limit ${pct(lim)}`,
-          vars: { '--soc': `${soc ?? 0}%`,'--lo': `${band.low_pct ?? 20}%`, '--hi': `${band.high_pct ?? 80}%`, '--lim': `${lim ?? 0}%` } },
+        h('div', { class: 'soc-track', role: 'img', 'aria-label': `Battery ${pct(shown)}, everyday band ${pct(band.low_pct)} to ${pct(band.high_pct)}, charge limit ${pct(lim)}`,
+          vars: { '--soc': `${shown ?? 0}%`,'--lo': `${band.low_pct ?? 20}%`, '--hi': `${band.high_pct ?? 80}%`, '--lim': `${lim ?? 0}%` } },
           h('i', { class: 'soc-band' }), h('i', { class: 'soc-fill' }),
           lim != null ? h('i', { class: 'soc-limit', title: `Charge limit set in the car: ${pct(lim)}` }) : null),
         h('div', { class: 'soc-scale', 'aria-hidden': 'true', vars: { '--lo': `${band.low_pct ?? 20}%`, '--hi': `${band.high_pct ?? 80}%`, '--lim': `${lim ?? 0}%` } },
@@ -240,7 +246,8 @@ export async function mount(ctx) {
       if (ev.data?.car !== cid) return;
       const d = ev.data.now || {};
       const v = (x) => (x && typeof x === 'object' && 'value' in x ? x.value : undefined);
-      const live = { soc: v(d.soc_pct), usable: v(d.usable_soc_pct), kwh: v(d.energy_remaining_kwh), limit: v(d.charge?.limit_pct) };
+      // (a usable % sent as null is gone: the stored one shows)
+      const live = { soc: v(d.soc_pct), usable: d.usable_soc_pct === null ? null : v(d.usable_soc_pct), kwh: v(d.energy_remaining_kwh), limit: v(d.charge?.limit_pct) };
       // "Live" by the same rule as the first paint: not sold, not marked stale, readings from the last hour; an event
       // that tells neither (only the car's inputs changed) leaves the label as it is
       const asOf = d.at_ms ?? d.received_ms;
@@ -248,7 +255,7 @@ export async function mount(ctx) {
         const old = state.isSold(car) || d.stale === true || (asOf != null && now() - asOf > 3600000);
         replace(nowSide, old ? 'Last known' : 'Live');
       }
-      if (Object.values(live).some((x) => x != null)) paintNow(Object.fromEntries(Object.entries(live).filter(([, x]) => x != null)));
+      if (Object.values(live).some((x) => x !== undefined)) paintNow(live);
     });
 
     /* ---------- Capacity and health */

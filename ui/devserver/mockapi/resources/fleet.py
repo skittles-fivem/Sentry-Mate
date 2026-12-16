@@ -31,12 +31,18 @@ def _num(cid):
     return int(cid[1:])
 
 
+def _shown_soc(item):
+    """The battery % the list shows: what can be used now where it is known, else the stored one."""
+    n = item["now"]
+    return n["soc_pct"] if n.get("usable_soc_pct") is None else n["usable_soc_pct"]
+
+
 def _key(sort, item, prefs, reverse):
     n = _num(item["id"])
     if sort == "name":
         return (item["name"].lower(), n)
     if sort == "soc":
-        return (nk(item["now"]["soc_pct"], reverse), n)
+        return (nk(_shown_soc(item), reverse), n)
     if sort == "custom":
         pins = prefs["pinned_cars"]
         order = prefs["car_order"]
@@ -99,7 +105,7 @@ def list_cars(req):
     soc_desc = sort == "soc" and d == "desc"
     if sort == "soc":
         # soc: ascending keys; desc walks backwards. Nulls last both ways via nk().
-        cands = [((nk(it["now"]["soc_pct"], soc_desc), _num(it["id"])), it) for _, it in cands]
+        cands = [((nk(_shown_soc(it), soc_desc), _num(it["id"])), it) for _, it in cands]
         reverse = soc_desc
     cands.sort(key=lambda x: x[0])
     keys = [k for k, _ in cands]

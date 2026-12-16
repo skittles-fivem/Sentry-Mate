@@ -203,6 +203,8 @@ pub fn reading(v: &Value, now_ms: u64) -> Reading {
         extra: model::SampleExtra {
             tires_mapped: tpms_bar.iter().any(Option::is_some).then_some(true),
             charger_phases,
+            // beside the battery %, so the two stay together in the Now (a cold pack's is lower)
+            usable_soc: f(v, "charge_state", "usable_battery_level"),
             ..model::SampleExtra::default()
         },
         ..Sample::default()

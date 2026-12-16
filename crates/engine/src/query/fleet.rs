@@ -35,6 +35,8 @@ pub struct CarNow {
     pub received_ms: Option<u64>,
     pub stale: bool,
     pub soc_pct: Option<f64>,
+    /// What of it can be used now (below it while the battery is cold), as the car's app shows; none when not known.
+    pub usable_soc_pct: Option<f64>,
     pub range_km: Option<f64>,
     pub ideal_range_km: Option<f64>,
     pub place: Option<PlaceBrief>,
@@ -344,15 +346,17 @@ fn attention_with(
             detail: serde_json::json!({ "reason": reason, "log_start_ms": start }),
         });
     }
-    if let Some(n) = &x.summary.now
-        && let Some(soc) = n.sample.car_soc().filter(|&s| s < 10.0)
-    {
-        // (when it went low is not kept)
-        out.push(Noted {
-            code: "low_battery",
-            since_ms: None,
-            detail: serde_json::json!({ "soc_pct": r(Some(soc), 1) }),
-        });
+    // a low battery is judged by the % the pages show: what can be used now where it is known, else what is stored
+    if let Some(n) = &x.summary.now {
+        let (soc, usable) = (n.sample.car_soc(), super::now::usable_of(&n.sample));
+        if usable.or(soc).is_some_and(|s| s < 10.0) {
+            let mut detail = serde_json::json!({ "soc_pct": r(soc, 1) });
+            if let Some(u) = r(usable, 2) {
+                detail["usable_soc_pct"] = u.into();
+            }
+            // (when it went low is not kept)
+            out.push(Noted { code: "low_battery", since_ms: None, detail });
+        }
     }
     Ok(out)
 }
@@ -384,6 +388,7 @@ pub(crate) fn item(e: &Engine, x: &FleetEntry, now: u64) -> CarItem {
             received_ms: None,
             stale: n.is_none_or(|n| now.saturating_sub(n.at_ms) > STALE_MS),
             soc_pct: r(s.and_then(model::Sample::car_soc), 1),
+            usable_soc_pct: r(s.and_then(super::now::usable_of), 2),
             range_km: r(s.and_then(|s| s.range_km), 1),
             ideal_range_km: r(s.and_then(|s| s.ideal_range_km), 1),
             place: place.map(|p| PlaceBrief { id: place_ref(p.id), name: p.name.clone() }),
@@ -542,7 +547,9 @@ fn cars_sorted(
         }
         "soc" => {
             let desc = super::parse_dir(q.dir.as_deref(), true)?;
-            paginate(items, |i| (i.now.soc_pct.unwrap_or(-1.0), i.id.0.to_string()), desc, sig, paging, cheap_total)
+            // (by the % the list shows: the usable one where there is one)
+            let shown = |i: &CarItem| i.now.usable_soc_pct.or(i.now.soc_pct).unwrap_or(-1.0);
+            paginate(items, |i| (shown(i), i.id.0.to_string()), desc, sig, paging, cheap_total)
         }
         "custom" => {
             let rank = |i: &CarItem| -> f64 {

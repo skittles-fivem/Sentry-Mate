@@ -695,6 +695,65 @@ pub(crate) mod tests {
         assert_eq!(e.db().entry(car).unwrap().and_then(|x| x.summary.now), before);
     }
 
+    /// A cold pack's pages of 0x352 as the stream sends them, in turn: the usable % follows page 1 at once, on the
+    /// Overview too; a page that stops leaves the stream with none, and the Overview with the stored Now's.
+    #[test]
+    fn the_usable_percent_follows_the_live_stream() {
+        let (_dir, e, car) = kit();
+        // (half a minute ago: none of the frames is ahead of the clock)
+        let t = (crate::now_ms() - 30_000) * 1000;
+        let ids = e.live_can_open(car).unwrap();
+        assert!(ids.contains(&(0x352, true)), "{ids:x?}");
+        // 0x292's SOCUI292 of 80 %; page 0: 75 kWh full, 60 stored; page 1: `usable` kWh
+        let soc = |at: u64| frame(at, 0, 0x292, &[0, 0x80, 0x0C, 0, 0, 0, 0, 0]);
+        let kwh = |v: f64| ((v / 0.02).round() as u16).to_le_bytes();
+        let stored = |at: u64| {
+            let (f, n) = (kwh(75.0), kwh(60.0));
+            frame(at, 0, 0x352, &[0, 0, f[0], f[1], n[0], n[1], 0, 0])
+        };
+        let usable = |at: u64, v: f64| frame(at, 0, 0x352, &[1, 0, 0x2C, 0x01, kwh(v)[0], kwh(v)[1], 0, 0]);
+        let at = |s: f64| t + (s * 1_000_000.0) as u64;
+        let shown = || {
+            let mut n = crate::query::now::now_view(&e, car, crate::query::vehicle::BuildRead::Kept).unwrap();
+            let view = e.live_can_now(car).unwrap();
+            let now = view.arrived_ms;
+            crate::query::now::shown_over(&mut n, &view, None, now, 15_000, 250);
+            (n.soc_pct.map(|v| v.value), n.usable_soc_pct.map(|v| (v.value, v.origin)))
+        };
+        assert!(e.live_can_frames(car, &[soc(at(0.0)), stored(at(0.1))]));
+        assert_eq!(shown(), (Some(80.0), None), "no page 1 yet: the stored % alone");
+        assert!(e.live_can_frames(car, &[usable(at(0.6), 58.86)]));
+        assert_eq!(shown(), (Some(80.0), Some((78.48, model::Origin::SmoLive))));
+        assert!(e.live_can_frames(car, &[soc(at(2.0)), stored(at(2.1)), usable(at(2.6), 58.80)]));
+        assert_eq!(shown().1, Some((78.4, model::Origin::SmoLive)));
+        // page 1 stops, page 0 goes on
+        assert!(e.live_can_frames(car, &[soc(at(20.0)), stored(at(20.1))]));
+        assert_eq!(shown(), (Some(80.0), None));
+    }
+
+    /// The stream of a car whose CAN gives no usable %, over a Now with the Tesla API's two figures of a minute ago:
+    /// the stream's battery % stands alone, never under the API's older usable one.
+    #[test]
+    fn an_apis_usable_percent_does_not_stand_beside_the_live_streams_battery_percent() {
+        let (_dir, e, car) = kit();
+        let t = crate::now_ms() - 30_000;
+        let mut read = model::Sample { t_ms: t - 60_000, soc: Some(76.0), ..model::Sample::default() };
+        read.extra.usable_soc = Some(75.0);
+        e.note_now_live(car, &[read], model::Input::TeslaApi).unwrap();
+        let shown = || {
+            let mut n = crate::query::now::now_view(&e, car, crate::query::vehicle::BuildRead::Kept).unwrap();
+            if let Some(view) = e.live_can_now(car) {
+                let now = view.arrived_ms;
+                crate::query::now::shown_over(&mut n, &view, None, now, 15_000, 250);
+            }
+            (n.soc_pct.map(|v| v.value), n.usable_soc_pct.map(|v| v.value))
+        };
+        assert_eq!(shown(), (Some(76.0), Some(75.0)));
+        e.live_can_open(car).unwrap();
+        assert!(e.live_can_frames(car, &[frame(t * 1000, 0, 0x292, &[0, 0x80, 0x0C, 0, 0, 0, 0, 0])]));
+        assert_eq!(shown(), (Some(80.0), None));
+    }
+
     #[test]
     fn a_closed_cars_view_is_let_go_at_once_its_listeners_told_and_its_frames_not_read_until_opened_again() {
         let (_dir, e, car) = kit();

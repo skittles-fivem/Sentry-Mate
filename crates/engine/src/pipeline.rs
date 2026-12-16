@@ -1515,6 +1515,42 @@ impl Engine {
         }
     }
 
+    /// Puts the usable battery % of a Now stored by an older version right, with nothing decoded or rebuilt: one that
+    /// does not go with its battery % is taken out ([`usable_paired`]), and where the battery % is the Tesla API's, the
+    /// usable % of the same reading, which older versions kept only beside the samples, is put in. A car that sleeps
+    /// for days shows it at once, on every page. Whether the Now changed.
+    pub(crate) fn now_usable_put_right(&self, car: CarId) -> Result<bool> {
+        let db = &self.inner.db;
+        let l = self.now_lock(car);
+        let _now = lock(&l);
+        let Some(mut n) = self.now_kept(car)? else { return Ok(false) };
+        let (mut at, mut from) = (records::now_at(db, car)?, records::now_from(db, car)?);
+        let was = n.sample.extra.usable_soc;
+        usable_paired(&mut n.sample, &mut at, &mut from);
+        if n.sample.extra.usable_soc.is_none()
+            && n.sample.car_soc().is_some()
+            && from.get("soc") == Some(&Input::TeslaApi)
+            && let Some(&soc_at) = at.get("soc")
+        {
+            let api = records::api_meta(db, car, Input::TeslaApi)?.meta;
+            // (the same reading: a sample's time is its reading's, cut to the second)
+            if api.usable_battery_level.is_some() && api.at_ms / 1000 == soc_at / 1000 {
+                n.sample.extra.usable_soc = api.usable_battery_level;
+                at.insert(USABLE_SOC.to_string(), soc_at);
+                from.insert(USABLE_SOC.to_string(), Input::TeslaApi);
+                usable_paired(&mut n.sample, &mut at, &mut from);
+            }
+        }
+        if n.sample.extra.usable_soc == was {
+            return Ok(false);
+        }
+        records::put_now_times_through(db, car, &at, &from)?;
+        self.now_held_follows(&n);
+        self.now_written(car);
+        db.set_now(n)?;
+        Ok(true)
+    }
+
     pub(crate) fn now_hold(&self, on: bool) {
         *lock(&self.inner.now_held) = on.then(std::collections::BTreeMap::new);
     }
@@ -2284,6 +2320,18 @@ impl Engine {
                 out
             }
         };
+        // the usable battery % of Nows an older version stored, or a full rebuild made from readings stored by one:
+        // every car's before the looks at their logs, which take seconds a car
+        for &c in &cars {
+            if self.is_stopping() {
+                break;
+            }
+            match self.now_usable_put_right(c) {
+                Ok(true) => self.emit_now(c),
+                Ok(false) => {}
+                Err(e) => self.failed(&e),
+            }
+        }
         for c in cars {
             // the server stopping (or its data moved away): the next start goes on
             if self.is_stopping() {
@@ -3989,6 +4037,27 @@ fn soc_takes(
     crate::rank::soc_takes(t, input, kept, order)
 }
 
+/// The usable battery %'s name among the times and inputs of the Now's values.
+const USABLE_SOC: &str = "extra.usable_soc";
+
+/// Takes the usable battery % out of a Now's values where it does not go with their battery %
+/// ([`crate::rank::usable_beside`]). One with no time of its own beside values that have one is of some older moment.
+fn usable_paired(
+    to: &mut Sample,
+    at: &mut std::collections::BTreeMap<String, u64>,
+    from: &mut std::collections::BTreeMap<String, Input>,
+) {
+    let (Some(usable), Some(soc)) = (to.extra.usable_soc, to.car_soc()) else { return };
+    let input = |f: &str| from.get(f).copied().unwrap_or(Input::Smo);
+    let of = |f: &str| (at.get(f).copied().unwrap_or(0), model::Origin::from(input(f)));
+    let ((usable_at, usable_from), (soc_at, soc_from)) = (of(USABLE_SOC), of("soc"));
+    if !crate::rank::usable_beside((usable, usable_at, usable_from), (soc, soc_at, soc_from)) {
+        to.extra.usable_soc = None;
+        at.remove(USABLE_SOC);
+        from.remove(USABLE_SOC);
+    }
+}
+
 /// Each value of `s` that is there and newer over `to`, noting when it was recorded in `at` (field name → ms) and
 /// which input sent it in `from` (only the API's are noted).
 fn overlay(
@@ -4076,6 +4145,18 @@ fn overlay(
             note("soc", at, from);
         }
     }
+    // the usable %, by the battery %'s own rule (SMO's while it comes, an API's once SMO has sent none for a while)
+    // and only from the input whose battery % the Now has: the Now keeps the two as one pair ([`usable_paired`]), so
+    // every reader of it (the Overview, the list of cars, the Battery page) shows the same
+    if s.extra.usable_soc.is_some() {
+        let of = |f: &str| from.get(f).copied().unwrap_or(Input::Smo);
+        let kept = to.extra.usable_soc.and(at.get(USABLE_SOC)).map(|&k| (k, of(USABLE_SOC), None));
+        if (to.car_soc().is_none() || of("soc") == input) && crate::rank::soc_takes(s.t_ms, input, kept, order) {
+            to.extra.usable_soc = s.extra.usable_soc;
+            note(USABLE_SOC, at, from);
+        }
+    }
+    usable_paired(to, at, from);
     // the four tyre pressures are one value, with their order (`extra.tires_mapped`: a Now kept from an older server may
     // not know it, every input does), so all four come from one input (keys of older Nows, one per
     // slot, go)
@@ -4229,7 +4310,6 @@ fn overlay(
         climate_on,
         preconditioning_cabin,
         preconditioning_battery,
-        usable_soc,
         plugged_in,
         charge_port_open,
         charge_limit_pct,
@@ -4731,6 +4811,46 @@ mod soc_tests {
         assert_eq!((soc, from), (Some(4.7), None));
         let (soc, _) = shown(&[can(10_000, 0.0, SocBasis::BmsEnergy), can(11_000, 4.7, SocBasis::Screen)]);
         assert_eq!(soc, Some(4.7));
+    }
+
+    /// The battery % and the usable % of the Now after the samples are laid over it in turn.
+    fn pair(layers: &[(Input, Sample)]) -> (Option<f64>, Option<f64>) {
+        let (mut now, mut at, mut from) = (Sample::default(), BTreeMap::new(), BTreeMap::new());
+        for (input, s) in layers {
+            overlay(&mut now, s, &mut at, &mut from, *input, &model::SourceOrder::default());
+        }
+        (now.car_soc(), now.extra.usable_soc)
+    }
+
+    /// The sample with a usable % too.
+    fn with((input, mut s): (Input, Sample), usable: f64) -> (Input, Sample) {
+        s.extra.usable_soc = Some(usable);
+        (input, s)
+    }
+
+    #[test]
+    fn an_api_usable_percent_never_stands_over_the_cars_own_newer_battery_percent() {
+        // a car whose CAN gives no usable %: the API read 41 and 40 usable, then its polls stopped while the car
+        // charged (the pages show the usable % first, so they would have stayed at 40)
+        let t = 10_000_000;
+        let read = with(api(Input::TeslaApi, t, 41.0), 40.0);
+        assert_eq!(pair(std::slice::from_ref(&read)), (Some(41.0), Some(40.0)));
+        let smo = can(t + MIN, 45.0, SocBasis::Screen);
+        assert_eq!(pair(&[read.clone(), smo.clone()]), (Some(45.0), None));
+        // an API reading after it, while the car's own figure still stands
+        let again = with(api(Input::TeslaApi, t + 2 * MIN, 46.0), 45.0);
+        assert_eq!(pair(&[read.clone(), smo.clone(), again]), (Some(45.0), None));
+        // the car silent for ten minutes: both are the API's
+        let later = with(api(Input::TeslaApi, t + 12 * MIN, 50.0), 49.0);
+        assert_eq!(pair(&[read, smo, later]), (Some(50.0), Some(49.0)));
+    }
+
+    #[test]
+    fn a_usable_percent_the_battery_percent_fell_below_goes() {
+        let t = 10_000_000;
+        let cold = with(can(t, 80.0, SocBasis::Screen), 78.0);
+        assert_eq!(pair(&[cold.clone(), can(t + MIN, 79.0, SocBasis::Screen)]), (Some(79.0), Some(78.0)));
+        assert_eq!(pair(&[cold, can(t + 5 * MIN, 72.0, SocBasis::Screen)]), (Some(72.0), None));
     }
 
     #[test]

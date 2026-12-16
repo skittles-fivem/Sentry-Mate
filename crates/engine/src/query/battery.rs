@@ -469,15 +469,6 @@ fn pack_row(p: &PackReading, recent_buffer: Option<f64>, rated: Option<f64>) -> 
         .filter(|rd| [rd.usable_kwh, rd.full_pack_kwh].into_iter().flatten().all(|k| plausible(k, rated)))
 }
 
-/// The usable charge level (%) from the pack's energy: the energy it holds now above the buffer it keeps back, over
-/// its usable capacity (the full pack less that buffer), as the car works it out; without a known buffer, the energy
-/// over the usable capacity. Between 0 and 100.
-fn usable_pct(energy_kwh: Option<f64>, buffer_kwh: Option<f64>, usable_kwh: Option<f64>) -> Option<f64> {
-    let (now, usable) = (energy_kwh?, usable_kwh.filter(|u| *u > 0.0)?);
-    let above = now - buffer_kwh.unwrap_or(0.0);
-    (now.is_finite() && usable.is_finite()).then(|| (above / usable * 100.0).clamp(0.0, 100.0))
-}
-
 /// The id of the charge going on now, if any (it has no capacity reading yet).
 fn live_charge(e: &Engine, c: &Car) -> QResult<Option<u64>> {
     Ok(super::charges::ctx(e, c)?.live)
@@ -1334,9 +1325,8 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
         .or(from_energy);
     let (chem, chem_src, found) = super::fleet::chemistry_of(e, car)?;
     let energy_now = smp.energy_remaining_kwh.or(newest.as_ref().and_then(|p| p.energy_kwh));
-    // (the car's usable % as the Now gives it: one of 0 while the battery % is well above it is no reading)
-    let car_usable = smp.extra.usable_soc.filter(|u| *u >= 1.0 || smp.car_soc().is_none_or(|p| p < 5.0));
-    let usable_soc = car_usable.or_else(|| usable_pct(energy_now, buffer, usable));
+    // (the usable % as the Now gives it, or none: the page shows it, so nothing else is worked out in its place)
+    let usable_soc = super::now::usable_of(&smp);
     let lfp = chem == Some("lfp");
     let has_history = drives_n + charges_n > 0 || newest.is_some();
 
@@ -1426,7 +1416,7 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
             }),
             energy_now_kwh: r(energy_now, 2),
             soc_pct: r(smp.car_soc(), 1),
-            usable_soc_pct: r(usable_soc, 1),
+            usable_soc_pct: r(usable_soc, 2),
             band: json!({
                 "low_pct": 20, "high_pct": if lfp { 100 } else { 80 },
                 "charge_limit_pct": r(newest.as_ref().and_then(|p| p.charge_limit_pct), 0),
@@ -2888,20 +2878,6 @@ mod tests {
         assert!(!plausible(454.2, Some(75.0)) && !plausible(20.0, Some(75.0)) && !plausible(f64::NAN, Some(75.0)));
         // no size known: what Car settings takes
         assert!(plausible(75.0, None) && !plausible(454.2, None) && !plausible(5.0, None));
-    }
-
-    #[test]
-    fn the_usable_level_is_the_energy_above_the_buffer_over_the_usable_capacity() {
-        // 64.3 kWh usable (67.6 full less 3.3 kept back), 35.45 kWh held: 32.15 above the buffer is 50 %
-        let u = usable_pct(Some(35.45), Some(3.3), Some(64.3)).unwrap();
-        assert!((u - 50.0).abs() < 1e-9, "{u}");
-        // the buffer not known: the energy over the usable capacity
-        assert!((usable_pct(Some(32.15), None, Some(64.3)).unwrap() - 50.0).abs() < 1e-9);
-        // never below 0 or above 100, nothing without both
-        assert_eq!(usable_pct(Some(2.0), Some(3.3), Some(64.3)), Some(0.0));
-        assert_eq!(usable_pct(Some(80.0), Some(3.3), Some(64.3)), Some(100.0));
-        assert_eq!(usable_pct(None, Some(3.3), Some(64.3)), None);
-        assert_eq!(usable_pct(Some(30.0), Some(3.3), None), None);
     }
 }
 
