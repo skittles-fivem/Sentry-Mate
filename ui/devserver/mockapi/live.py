@@ -649,9 +649,9 @@ def lv_cells(obj, car, t):
         return None
     live = (obj.get("live") or {}).get("state") == "live"
     k = (t // 3000) % 4 if live else 0
-    v = [round(lv["value"] / 4 + d / 1000, 3) for d in (6 + k, -9, 12 - k, 1)]
+    v = [round(lv["value"] / 4 + d / 1000, 3) for d in (6 + 4 * k, -9, 12 - 4 * k, 1)]
     return {"at_ms": lv["at_ms"] // 3000 * 3000 if live else lv["at_ms"], "live": live, "v": v,
-            "imbalance_v": 0.019, "temp_c": 9.5, "target_v": 15.8}
+            "imbalance_v": 0.022, "temp_c": 9.5, "target_v": 15.8}
 
 
 def pack_bricks(app, car):

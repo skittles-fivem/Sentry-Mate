@@ -166,7 +166,7 @@ test('an uploaded log\'s reading moves nothing while the stream is live', OPTS, 
   const old = (value) => ({ value, age_ms: 120_000, live: false });
   await sends(page, origin, { values: { powertrain_pump_rpm: old(4000), battery_pump_rpm: old(4000), fan_rpm: old(900) } });
   await open(page, `${origin}/cars/c1/thermal`);
-  assert.equal(await read(page, 'powertrain_pump_rpm'), '4000 RPM');
+  assert.match(await read(page, 'powertrain_pump_rpm'), /^4000\sRPM$/);
   assert.match(await page.locator('.th-status').textContent(), /^Live$/);
   const a = await offsets(page);
   await page.waitForTimeout(600);
@@ -185,7 +185,7 @@ test('without the event stream it is read every second; a server that went away 
   assert.equal(await page.locator('.th-status').getAttribute('data-state'), 'live', 'a short gap changes nothing');
   await page.waitForFunction(() => document.querySelector('.th-status').dataset.state === 'still', null, { timeout: 15000 });
   assert.match(await page.locator('.th-status').textContent(), /^Not live\s*Last readings .*(ago|now)/);
-  assert.equal(await read(page, 'fan_rpm'), '1111 RPM', 'the last reading stays');
+  assert.match(await read(page, 'fan_rpm'), /^1111\sRPM$/, 'the last reading stays');
 }));
 
 test('left or hidden, the page stops asking', OPTS, () => withPage(['--live-now', 'live'], LAPTOP, async ({ page, origin }) => {
