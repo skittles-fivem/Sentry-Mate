@@ -54,13 +54,16 @@ test('instrument: the Timeline\'s dots and line share one middle at every Interf
   await withPack('instrument', async ({ origin, browser }) => {
     const places = [
       { route: '/cars/c1', viewport: { width: 5120, height: 2160 }, within: '.today-tl' },
+      // (the same screen at 110 and 125 percent: a pixel of the page is no whole pixel of the screen)
+      { route: '/cars/c1', viewport: { width: 4655, height: 1964 }, dpr: 1.1, within: '.today-tl' },
+      { route: '/cars/c1', viewport: { width: 4096, height: 1728 }, dpr: 1.25, within: '.today-tl' },
       { route: '/cars/c1/timeline', viewport: { width: 1440, height: 900 }, within: '.tl-rows' },
       { route: '/cars/c1/timeline', viewport: { width: 390, height: 844 }, within: '.tl-rows' },
     ];
     const sizes = new Set();
-    for (const { route, viewport, within } of places) {
+    for (const { route, viewport, within, dpr = 1 } of places) {
       for (const size of [80, 90, 100, 110, 125]) {
-        const context = await browser.newContext({ viewport });
+        const context = await browser.newContext({ viewport, deviceScaleFactor: dpr });
         const page = await context.newPage();
         await page.addInitScript((n) => { try { localStorage.setItem('sentrymate.device-size', JSON.stringify(n)); } catch { /* opaque origin */ } }, size);
         await page.goto(origin + route);
@@ -70,7 +73,7 @@ test('instrument: the Timeline\'s dots and line share one middle at every Interf
           const r = rail.getBoundingClientRect(), d = rail.querySelector('i').getBoundingClientRect(), l = getComputedStyle(rail, '::before');
           return { dot: d.left + d.width / 2, off: d.top + d.height / 2 - (r.top + r.height / 2), line: r.left + parseFloat(l.left) + parseFloat(l.marginLeft) + parseFloat(l.width) / 2, width: d.width };
         }), within);
-        const at = `${within} ${viewport.width} px, size ${size}`;
+        const at = `${within} ${viewport.width} px, size ${size}, ${dpr * 100} percent`;
         assert.ok(got.length >= 1, `${at}: rows to look at (${got.length})`);
         for (const g of got) {
           sizes.add(`${size} ${g.width}`);
