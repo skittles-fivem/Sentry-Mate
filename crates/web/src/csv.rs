@@ -128,13 +128,29 @@ pub fn response(name: &str, body: String) -> Response {
 /// Rows (of one shape) as a CSV answer named `<name>.csv`, written a chunk at a time while it is sent: the columns
 /// are the first row's (in its order), a value another row has under a new name is left out.
 pub fn stream<T: serde::Serialize + Send + 'static>(name: &str, rows: Vec<T>) -> Response {
+    stream_from(name, move |row| {
+        for r in &rows {
+            if !row(serde_json::to_value(r).unwrap_or(Value::Null)) {
+                break;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// As [`stream`], with the rows `read` gives one by one (it stops once it is told false: the download was
+/// cancelled). When `read` fails the download breaks off: it never passes for a whole one.
+pub fn stream_from(
+    name: &str,
+    read: impl FnOnce(&mut dyn FnMut(Value) -> bool) -> std::io::Result<()> + Send + 'static,
+) -> Response {
     const CHUNK: usize = 256;
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
     tokio::task::spawn_blocking(move || {
         let mut columns: Vec<String> = Vec::new();
         let mut out = String::from("\u{feff}");
-        for (i, row) in rows.iter().enumerate() {
-            let item = serde_json::to_value(row).unwrap_or(Value::Null);
+        let (mut i, mut gone) = (0usize, false);
+        let done = read(&mut |item: Value| {
             let mut flat = Vec::new();
             flatten("", &item, &mut flat);
             if i == 0 {
@@ -149,12 +165,21 @@ pub fn stream<T: serde::Serialize + Send + 'static>(name: &str, rows: Vec<T>) ->
                 .collect();
             out.push_str(&line.join(","));
             out.push_str("\r\n");
-            if (i + 1) % CHUNK == 0 && tx.blocking_send(Ok(bytes::Bytes::from(std::mem::take(&mut out)))).is_err() {
-                return; // the download was cancelled
+            i += 1;
+            if i % CHUNK == 0 {
+                gone = tx.blocking_send(Ok(bytes::Bytes::from(std::mem::take(&mut out)))).is_err();
             }
+            !gone
+        });
+        if gone {
+            return;
         }
         if !out.is_empty() {
             let _ = tx.blocking_send(Ok(bytes::Bytes::from(out)));
+        }
+        if let Err(e) = done {
+            tracing::warn!("a CSV download stopped: {e}");
+            let _ = tx.blocking_send(Err(e));
         }
     });
     let mut res = axum::body::Body::from_stream(Chunks(rx)).into_response();

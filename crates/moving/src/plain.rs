@@ -191,6 +191,8 @@ pub fn rule(path: &str) -> Rule {
         ["accounts", "sessions.journal"] => Rule::Leave(Out::Sessions),
         ["accounts", "setup.sealed"] => Rule::Leave(Out::SetupCode),
         ["audit", _] => Rule::Keep,
+        // (the SMO app's own log: the app leaves tokens, keys, passwords, the VIN and positions out of it)
+        ["app-logs", _, _] => Rule::Keep,
         ["tls", ..] => Rule::Leave(Out::Tls),
         ["tokens", ..] | ["tokens.json"] => Rule::Leave(Out::UploadTokens),
         ["can", _, "uploading", ..] => Rule::Leave(Out::Uploading),
@@ -1186,6 +1188,8 @@ mod tests {
         assert_eq!(rule("db/kv/names.key"), Rule::Leave(Out::KvFiles));
         assert_eq!(rule("db/settings.log"), Rule::Leave(Out::SettingsFiles));
         assert_eq!(rule("db/places.snap"), Rule::Keep);
+        assert_eq!(rule("app-logs/k1/2026-12-16.0001.log"), Rule::Keep);
+        assert_eq!(label_of("app-logs/k1/2026-12-16.0001.log"), "app-logs/k1/2026-12-16.0001.log");
         assert_eq!(rule("tesla/accounts/ta1.json"), Rule::Strip(Strip::Tesla));
         assert_eq!(rule("something-new/x"), Rule::Leave(Out::Unknown));
     }

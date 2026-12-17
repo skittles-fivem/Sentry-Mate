@@ -1,7 +1,8 @@
 // Settings: Cars (/settings/cars and /settings/cars/{car}): per-car settings, and how each car's CAN
 // Bridge is tied to it. Without a car: every car the account sees (searched and paged by the server),
 // keys waiting for a car, and how a car appears. With a car: its name, what it reports about itself,
-// its upload tokens and CAN Bridge keys (with the outcome of its uploads; an admin names a key, can-key-name.js), its
+// its upload tokens and CAN Bridge keys (with the outcome of its uploads; an admin names a key, can-key-name.js), a link
+// to the SMO app's own log (settings-app-log.js), its
 // Live stream switch (#live-stream: while it is on, the car's CAN Bridge streams its values with the car's upload
 // token; off until an admin turns it on with their password; never for a sold car) and, under it, whether the car's
 // Overview shows the stream (#live-overview: only while the stream is on, on and off with it), its time zone, battery
@@ -706,7 +707,9 @@ async function mountCar(ctx) {
       empty: () => emptyState({ icon: 'chip', title: 'No key tied to this car', text: 'The first log sent with this car\'s upload token ties its key here. A key waiting below can be assigned by hand.' }),
     });
     replace(slots.uploads,
-      panel({ title: 'Uploads, tokens and keys', icon: 'upload', side: h('span', { class: 'faint' }, 'Admins only') }, outcome()),
+      panel({ title: 'Uploads, tokens and keys', icon: 'upload', side: h('span', { class: 'faint' }, 'Admins only') }, outcome(),
+        h('div', { class: 'sc-app-log' }, panelLink(state.buildUrl('settings-app-log', { car: cid }), 'SMO app log'),
+          h('span', { class: 'faint' }, 'What the SMO app on the car’s Screenmate says about itself: errors, freezes and restarts.'))),
       tokens.el, keys.el, liveSlot, waitingTable(ctx, S.waiting, car(), refresh));
     paintLive();
   }

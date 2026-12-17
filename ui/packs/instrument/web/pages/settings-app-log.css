@@ -1,0 +1,62 @@
+/* Settings: the SMO app's own log (settings-app-log.js) */
+.al { display: flex; flex-direction: column; gap: var(--gap); }
+.al-figs .metric-value { white-space: normal; overflow-wrap: anywhere; }
+.al-bad .metric-value { color: var(--danger-ink); }
+.al-lines { scroll-margin-top: calc(var(--topbar-h) + round(1rem, var(--e))); }
+.al .tag--danger { color: var(--danger-ink); background: var(--danger-soft); }
+
+.al-filters { display: flex; flex-wrap: wrap; gap: round(0.5rem, var(--e)); margin-bottom: round(0.75rem, var(--e)); }
+.al-pick { max-width: round(14rem, var(--e)); min-width: 0; }
+.al-pick--run { max-width: round(18rem, var(--e)); }
+.al-search { flex: 1 1 round(12rem, var(--e)); min-width: 0; max-width: round(24rem, var(--e)); }
+.al-err { margin-bottom: round(0.5rem, var(--e)); }
+
+/* the button for new lines floats over the rows under the top bar, and takes no room */
+.al-top { height: 1px; margin-bottom: -1px; }
+.al-newbar { position: sticky; top: calc(var(--topbar-h) + var(--safe-t, 0px) + round(0.5rem, var(--e))); z-index: 3; display: flex; justify-content: center; height: 0; }
+
+.al-list { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--line); }
+.al-newer { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--line); }
+.al-list[aria-busy="true"] { opacity: 0.6; }
+.al-row { border-bottom: 1px solid var(--line); }
+.al-head {
+  display: grid; grid-template-columns: round(1rem, var(--e)) round(11rem, var(--e)) round(5.5rem, var(--e)) round(7rem, var(--e)) minmax(0, 1fr);
+  align-items: start; column-gap: round(0.625rem, var(--e)); width: 100%; min-height: var(--tap, 0); padding: round(0.5rem, var(--e)) 0;
+  border: 0; background: none; color: var(--text); font: inherit; font-size: max(0.8125rem, var(--fs-floor)); text-align: left; cursor: pointer;
+}
+.al-head:focus-visible { outline-offset: round(-0.125rem, var(--e)); border-radius: var(--radius-xs); }
+@media (hover: hover) { .al-head:hover { background: var(--glass); } }
+/* (each part as high as a line of text, so the icon and the level sit in its middle) */
+.al-head > .al-chev { height: 1lh; color: var(--text-3); }
+.al-head[aria-expanded="true"] .al-chev { transform: rotate(90deg); }
+/* (an app's text: whatever turns the writing direction in it ends with its cell) */
+.al-time, .al-tag, .al-msg, .al-full, .al-facts dd, .al-mark span { unicode-bidi: isolate; }
+.al-level { display: flex; align-items: center; height: 1lh; }
+.al-time { color: var(--text-2); font-variant-numeric: tabular-nums; }
+.al-tag { color: var(--text-2); overflow-wrap: anywhere; }
+.al-msg { min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; white-space: pre-wrap; overflow-wrap: anywhere; }
+.al-head[aria-expanded="true"] .al-msg { -webkit-line-clamp: 1; color: var(--text-3); }
+
+.al-body { padding: 0 0 round(0.75rem, var(--e)) round(1.625rem, var(--e)); }
+.al-full { margin: 0; padding: round(0.625rem, var(--e)) round(0.75rem, var(--e)); border-radius: var(--radius-xs); background: var(--surface-sunken); color: var(--text); font-family: var(--font-mono); font-size: max(0.78125rem, var(--fs-floor)); white-space: pre-wrap; overflow-wrap: anywhere; }
+.al-facts { display: flex; flex-wrap: wrap; gap: round(0.25rem, var(--e)) round(1.25rem, var(--e)); margin: round(0.5rem, var(--e)) 0; font-size: max(0.78125rem, var(--fs-floor)); }
+.al-facts > div { display: flex; flex-wrap: wrap; column-gap: round(0.375rem, var(--e)); min-width: 0; }
+.al-facts dt { color: var(--text-3); }
+.al-facts dd { margin: 0; min-width: 0; color: var(--text-2); overflow-wrap: anywhere; }
+
+/* between two lines: the app's start, a silence */
+.al-mark { display: flex; align-items: center; gap: round(0.5rem, var(--e)); padding: round(0.375rem, var(--e)) round(0.5rem, var(--e)); border-bottom: 1px solid var(--line); background: var(--glass); color: var(--text-2); font-size: max(0.78125rem, var(--fs-floor)); font-weight: 600; }
+.al-mark--gap { border-color: var(--warm-line); background: var(--warm-soft); color: var(--warm-ink); }
+
+.al-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: round(0.5rem, var(--e)) round(1rem, var(--e)); margin-top: round(0.75rem, var(--e)); color: var(--text-3); font-size: max(0.78125rem, var(--fs-floor)); }
+
+/* too narrow for the columns: time, level and tag in one line, the message under them */
+@container page (max-width: 56rem) {
+  .al-head { grid-template-columns: round(1rem, var(--e)) auto auto minmax(0, 1fr); row-gap: round(0.25rem, var(--e)); }
+  .al-msg { grid-column: 2 / -1; }
+}
+:root[data-phone] .al-filters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+:root[data-phone] .al-pick { width: 100%; max-width: none; }
+:root[data-phone] :is(.al-pick--run, .al-search) { grid-column: 1 / -1; width: 100%; max-width: none; }
+:root[data-phone] .al-body { padding-left: 0; }
+:root[data-phone] .al-foot .btn { flex: 1 1 100%; }

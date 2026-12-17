@@ -264,3 +264,31 @@ fn a_swap_cut_short_is_finished_or_dropped_at_start() {
     assert!(!left.iter().any(|n| n.starts_with("next-")), "{left:?}");
     assert!(left.contains(&"cert.pem.77-00ff.tmp".to_string()), "{left:?}");
 }
+
+/// A request refused before its body is read is still answered: the connection is not reset with the answer lost.
+#[tokio::test]
+async fn a_refused_app_log_with_a_full_body_gets_its_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+    let v = Arc::new(v);
+    let id = Identity::load_or_create(&dir.path().join("tls"), &["sentry-mate.local".into()], &v).unwrap();
+    let tokens = Tokens::open(dir.path().join("tokens.json"), v.clone()).await.unwrap();
+    let (token, _) = tokens.create("Model Y").await.unwrap();
+    let store = Store::new(dir.path().join("can"), v);
+    let up = Uploads::new(store.clone(), tokens, Judge::new(store));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(serve_tls(listener, id.tls_config().unwrap(), router(up)));
+    // the most a request may have, and more than it may
+    for (length, status, code) in [(262_144, "409", "no_car"), (400_000, "409", "no_car")] {
+        let head = format!(
+            "POST /api/can/app-logs HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+        );
+        let req = head + &"x".repeat(length);
+        let res = client(addr, &id, &[&rustls::version::TLS13], &req).await.unwrap();
+        assert!(res.starts_with(&format!("HTTP/1.1 {status}")), "{length}: {res}");
+        assert!(res.contains(code), "{length}: {res}");
+    }
+}

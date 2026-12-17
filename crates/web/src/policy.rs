@@ -67,6 +67,7 @@ pub const ADMIN_READS: &[&str] = &[
     "/import-holds",
     "/logs",
     "/cars/{car}/logs",
+    "/cars/{car}/app-logs",
     "/integrations",
     "/cars/{car}/control/pairing",
 ];
@@ -483,6 +484,11 @@ mod tests {
         assert_eq!(access(&Method::PATCH, "/api/v1/me/preferences"), OwnAccount);
         assert_eq!(access(&g, "/api/v1/cars/{car}/drives"), Signed);
         assert_eq!(access(&g, "/api/v1/accounts/{account}"), Admin);
+        // (a rule covers whole path parts: the CAN logs' does not cover the SMO app's)
+        for p in ["/app-logs", "/app-logs/summary", "/app-logs/file", "/logs"] {
+            assert_eq!(access(&g, &format!("/api/v1/cars/{{car}}{p}")), Admin, "{p}");
+        }
+        assert_eq!(access(&Method::DELETE, "/api/v1/cars/{car}/app-logs"), Admin);
         assert_eq!(access(&g, "/api/v1/settings/mqtt"), Admin);
         assert_eq!(access(&g, "/api/v1/settings/mqtt/status"), Signed);
         assert_eq!(access(&g, "/api/v1/cars/{car}/upload-tokens/{token}"), Admin);

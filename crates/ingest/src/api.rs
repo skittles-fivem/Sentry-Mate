@@ -9,6 +9,7 @@
 //! - `POST /api/can/logs/<name>`  one chunk, with `Upload-Offset`, `Upload-Length`, `Upload-SHA256`; a log that
 //!   failed its check (or its sidecar) sent again replaces the stored copy; a wanted name with another SHA-256 than
 //!   it was stored with is refused (`409 wanted_mismatch`)
+//! - `POST /api/can/app-logs`     the app's own log, kept apart from all of the above (see [`crate::app_logs`])
 //!
 //! HTTPS only (`403 https_only` otherwise), `Authorization: Bearer <token>`, every answer JSON, anything else 404.
 
@@ -113,6 +114,17 @@ impl Window {
         }
     }
 
+    /// Counts a hit for `who` unless it has `limit` in the window already: then how long until one more is let in (a
+    /// refused request is not counted, so waiting that long is enough).
+    fn take(&mut self, who: &str, now: Instant) -> Result<(), Duration> {
+        if self.count(who, now) >= self.limit {
+            let first = self.hits.get(who).and_then(|q| q.front()).copied().unwrap_or(now);
+            return Err(WINDOW.saturating_sub(now.duration_since(first)));
+        }
+        self.hit(who, now);
+        Ok(())
+    }
+
     fn count(&mut self, who: &str, now: Instant) -> usize {
         let Some(q) = self.hits.get_mut(who) else {
             return 0;
@@ -167,12 +179,16 @@ pub struct Uploads {
     pub store: Store,
     pub tokens: Tokens,
     pub judge: Judge,
+    /// The app's own log (no CAN log: none of the parts above hears of it).
+    pub app_logs: Arc<crate::AppLogs>,
     /// The data folder's write gate: every upload holds it while it writes (see the `gate` crate).
     pub gate: gate::Gate,
     /// How long an upload waits at the gate during a pause before it is answered `503 moving`.
     gate_wait: Duration,
     bad_tokens: Mutex<Window>,
     per_token: Mutex<Window>,
+    /// The app log's requests per token, apart from the uploads'.
+    app_log_requests: Mutex<Window>,
     refused: Mutex<Option<RefusedCall>>,
     /// Where the live streams' frames go ([`crate::live`]); none: no live stream.
     live: Mutex<Option<Arc<dyn crate::live::LiveSink>>>,
@@ -250,14 +266,31 @@ impl Uploads {
 
     /// Uploads that go through the data folder's write gate, waiting at most `wait` at a pause.
     pub fn with_gate(store: Store, tokens: Tokens, judge: Judge, gate: gate::Gate, wait: Duration) -> Arc<Uploads> {
+        // (the data folder: the one the logs' folder is in)
+        let data = store.dir().parent().unwrap_or(store.dir()).to_path_buf();
+        let app_logs = crate::AppLogs::new(&data, store.vault().clone(), gate.clone());
+        Uploads::with_app_logs(store, tokens, judge, gate, wait, app_logs)
+    }
+
+    /// [`Uploads::with_gate`] with these app logs (tests: with limits of their own).
+    pub fn with_app_logs(
+        store: Store,
+        tokens: Tokens,
+        judge: Judge,
+        gate: gate::Gate,
+        wait: Duration,
+        app_logs: Arc<crate::AppLogs>,
+    ) -> Arc<Uploads> {
         Arc::new(Uploads {
             store,
             tokens,
             judge,
+            app_logs,
             gate,
             gate_wait: wait,
             bad_tokens: Mutex::new(Window::new(MAX_BAD_TOKENS, MAX_TRACKED)),
             per_token: Mutex::new(Window::new(MAX_REQUESTS_PER_TOKEN, MAX_TRACKED)),
+            app_log_requests: Mutex::new(Window::new(crate::app_logs::MAX_REQUESTS, MAX_TRACKED)),
             refused: Mutex::new(None),
             live: Mutex::new(None),
             live_streams: Mutex::new((HashMap::new(), 0)),
@@ -299,6 +332,18 @@ impl Uploads {
             return Err(ApiError::new(429, "slow_down", "Too many requests with this token; wait a few minutes."));
         }
         Ok(())
+    }
+
+    /// A request of the app's log with the token `id`: `429` with how long to wait past its requests in the window.
+    pub(crate) fn app_log_request(&self, id: &str) -> Result<(), ApiError> {
+        lock_window(&self.app_log_requests).take(id, Instant::now()).map_err(|wait| {
+            ApiError::new(429, "slow_down", "Too many app log requests with this token; wait a few minutes.")
+                .retry_after(wait.as_secs() + 1)
+        })
+    }
+
+    pub(crate) fn gate_wait(&self) -> Duration {
+        self.gate_wait
     }
 
     /// A live stream of `key` begins: its number (the older one of the key is no longer current).
@@ -371,16 +416,21 @@ fn contact(up: &Uploads, token_id: &str, key: Option<&str>, call: Call) {
     c.save_soon(&up.gate);
 }
 
-async fn check_token(up: &Uploads, headers: &HeaderMap, conn: Conn) -> Result<Token, ApiError> {
-    let now = Instant::now();
-    let given = headers
+/// The token a request shows.
+pub(crate) fn given_token(headers: &HeaderMap) -> Option<String> {
+    headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
         .map(str::trim)
-        .filter(|t| !t.is_empty() && t.len() < 200);
-    let found = match given {
-        Some(t) => up.tokens.find(t).await,
+        .filter(|t| !t.is_empty() && t.len() < 200)
+        .map(str::to_string)
+}
+
+async fn check_token(up: &Uploads, headers: &HeaderMap, conn: Conn) -> Result<Token, ApiError> {
+    let now = Instant::now();
+    let found = match given_token(headers) {
+        Some(t) => up.tokens.find(&t).await,
         None => None,
     };
     let Some(token) = found else {
@@ -445,6 +495,7 @@ async fn ping(AxState(up): St, req: Request) -> Result<Json<serde_json::Value>, 
         "maxParallel": crate::server::MAX_PARALLEL_UPLOADS,
         "formats": logfmt::FORMATS,
         "wanted": wanted,
+        "appLogs": { "version": crate::app_logs::VERSION, "maxBody": crate::app_logs::MAX_BODY },
     })))
 }
 
@@ -544,7 +595,7 @@ async fn checks_of(up: &Uploads, states: &[(String, FileState)]) -> HashMap<Stri
     out
 }
 
-fn header_u64(h: &HeaderMap, name: &str) -> Option<u64> {
+pub(crate) fn header_u64(h: &HeaderMap, name: &str) -> Option<u64> {
     let v = h.get(name)?.to_str().ok()?.trim();
     if v.is_empty() || v.len() > 19 || !v.bytes().all(|c| c.is_ascii_digit()) {
         return None;
@@ -676,6 +727,7 @@ pub fn router(up: Arc<Uploads>) -> Router {
         .route("/api/can/logs/ping", get(ping))
         .route("/api/can/logs/status", post(status))
         .route("/api/can/logs/{name}", post(upload))
+        .route(crate::app_logs::PATH, post(crate::app_logs::receive))
         .route(crate::live::PATH, get(crate::live::what).post(crate::live::stream))
         .fallback(not_found)
         .with_state(up)

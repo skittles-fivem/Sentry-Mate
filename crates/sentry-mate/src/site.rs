@@ -340,7 +340,7 @@ impl web::resources::certificate::CertificateMaker for Renewer {
 
 /// The web side's state: accounts and their audit log in the data folder, the web's own files in `web/`, the setup
 /// code beside the key file, the ports the server listens on (for `/network`), the move's side of the upload port
-/// (`offer`: whether its uploads are paused), and the MQTT publisher's side (for [`web::resources::mqtt::spawn`]). The server settings are applied at once (the preference defaults, the tile
+/// (`offer`: whether its uploads are paused), the cars' SMO app logs (the uploads' own instance), and the MQTT publisher's side (for [`web::resources::mqtt::spawn`]). The server settings are applied at once (the preference defaults, the tile
 /// origins).
 #[allow(clippy::too_many_arguments)]
 pub fn web_state(
@@ -353,6 +353,7 @@ pub fn web_state(
     claim: web::moving::ClaimKeep,
     offer: Option<Arc<moving::old::Offer>>,
     certificates: Option<Arc<dyn web::resources::certificate::CertificateMaker>>,
+    app_logs: Option<Arc<ingest::AppLogs>>,
 ) -> Result<web::AppState, Fail> {
     let audit = Arc::new(accounts::Audit::open(data.join("audit"), v.clone(), accounts::system_clock())?);
     let options = accounts::Options { hashing, ..accounts::Options::default() };
@@ -427,6 +428,10 @@ pub fn web_state(
     };
     let app = match certificates {
         Some(c) => app.service(Arc::new(web::resources::certificate::Certificates(c))),
+        None => app,
+    };
+    let app = match app_logs {
+        Some(l) => app.service(l),
         None => app,
     };
     let app = match offer {
@@ -1085,6 +1090,7 @@ mod tests {
             accounts::Hashing::FAST_FOR_TESTS,
             None,
             web::moving::ClaimKeep::default(),
+            None,
             None,
             None,
         )

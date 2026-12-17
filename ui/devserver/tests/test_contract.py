@@ -150,7 +150,7 @@ class Contract(ServerCase):
         c = client or self.c
         st, hd, raw = c.request(method, path, body, headers=headers)
         data = None
-        if raw and "json" in (hd.get("content-type") or ""):
+        if raw and "json" in (hd.get("content-type") or "") and "ndjson" not in hd["content-type"]:
             data = json.loads(raw)
         return st, hd, raw, data
 
@@ -184,7 +184,8 @@ class Contract(ServerCase):
     }
     # files, not JSON: the content type each answers with
     FILES = {"/api/v1/cars/{car}/logs/files/{name}": "application/x-xz",
-             "/api/v1/cars/{car}/logs/window": "text/plain; charset=utf-8"}
+             "/api/v1/cars/{car}/logs/window": "text/plain; charset=utf-8",
+             "/api/v1/cars/{car}/app-logs/file": "application/x-ndjson"}
     GET_IDS = {"/api/v1/cars/{car}/overlaps": {"car": "c3"}, "/api/v1/cars/{car}/health": {"car": "c3"},
                # the car with a picture (the seeded one; c1 has none until its write recipe below makes one)
                "/api/v1/cars/{car}/picture": {"car": "c2"},
@@ -401,6 +402,7 @@ class Contract(ServerCase):
              lambda: (None, {"all": True, "confirm_password": "sentry-mate-dev"}, None)),
             ("DELETE", "/api/v1/cars/{car}/logs/use-unsigned",
              lambda: (None, {"all": True, "confirm_password": "sentry-mate-dev"}, None)),
+            ("DELETE", "/api/v1/cars/{car}/app-logs", lambda: (None, None, None)),
             ("PUT", "/api/v1/cars/{car}/gps-layout",
              lambda: (None, {"layout": "lat 0|28@1- (1e-6,0); lon 28|28@1- (1e-6,16.777216)"}, None)),
             ("POST", "/api/v1/cars/{car}/repair", lambda: (None, {"table": "drives"}, None)),

@@ -147,6 +147,7 @@ const ROUTES: &[(&str, &str, Case)] = &[
     ("POST", "/api/v1/cars/{car}/repair", Elsewhere("system.rs")),
     ("POST", "/api/v1/cars/{car}/logs/use-unsigned", Elsewhere("unsigned_logs.rs")),
     ("DELETE", "/api/v1/cars/{car}/logs/use-unsigned", Elsewhere("unsigned_logs.rs")),
+    ("DELETE", "/api/v1/cars/{car}/app-logs", Elsewhere("app_logs.rs")),
     ("POST", "/api/v1/system/storage/compact", Walk),
     ("PUT", "/api/v1/cars/{car}/gps-layout", Walk),
     ("POST", "/api/v1/cars/{car}/gps-layout/fits/{fit}/apply", Elsewhere("gps_fit.rs")),

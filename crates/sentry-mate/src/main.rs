@@ -2255,7 +2255,8 @@ async fn start(
     let confirm = spawn_confirm(data, v.clone());
 
     // logs whose sidecar never came are judged without it (only cars with logs waiting are looked at); unfinished
-    // uploads are dropped after two days (only the cars' `uploading/` folders are looked in). Each through the gate.
+    // uploads are dropped after two days (only the cars' `uploading/` folders are looked in), and the SMO app logs'
+    // lines after 30. Each through the gate.
     let housekeeping = up.clone();
     let moved_now = offer.is_moved();
     let housekeeping = tokio::spawn(async move {
@@ -2276,6 +2277,11 @@ async fn start(
                 let dropped = housekeeping.store.clean_stale(ingest::store::STALE_PARTIAL_MS).await;
                 if dropped > 0 {
                     tracing::info!("dropped {dropped} unfinished upload(s) older than two days");
+                }
+                let logs = housekeeping.app_logs.clone();
+                let cleaned = tokio::task::spawn_blocking(move || logs.clean(ingest::store::now_ms())).await;
+                if let Ok(Err(e)) = cleaned {
+                    tracing::warn!("the SMO app logs' old lines: {e}");
                 }
             }
             n += 1;
@@ -2316,8 +2322,9 @@ async fn start_web(
     let ports = web::resources::mqtt::Network { web_port: net.web, upload_port: net.upload };
     let live = renewer.live.clone();
     let certs: Arc<dyn web::resources::certificate::CertificateMaker> = renewer;
+    let app_logs = uploads.app_logs.clone();
     let app = tokio::task::spawn_blocking(move || {
-        site::web_state(&d, &k, v2, &e2, hashing, Some(ports), claim, Some(offer), Some(certs))
+        site::web_state(&d, &k, v2, &e2, hashing, Some(ports), claim, Some(offer), Some(certs), Some(app_logs))
     })
     .await?
     .map_err(|e| e as Box<dyn std::error::Error>)?;
@@ -2339,6 +2346,8 @@ async fn start_web(
     if !moved {
         web::resources::live_link::forget_old_links(&app);
         uploads.set_live_sink(web::resources::live_link::sink(&app));
+        // the SMO app's own log is taken for the cars here, and the pages hear of new lines
+        uploads.app_logs.set_cars(web::resources::app_logs::cars(&app));
         // the cars whose Overview shows their live stream (each car's own switch, in the same sealed file)
         let a = app.clone();
         tokio::task::spawn_blocking(move || web::resources::live_link::start(&a)).await?;

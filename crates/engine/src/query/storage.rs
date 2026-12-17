@@ -90,6 +90,7 @@ fn classify(parts: &[&str]) -> Option<(String, &'static str, String)> {
         ["web", "imports", ..] => c("imports.uploads", "imports", "Backups uploaded to import"),
         ["web", "overview.sealed"] => c("server.overview", "server", "The connections overview's tracker"),
         ["web", ..] => c("server.web", "server", "UI packs and display settings"),
+        [ingest::app_logs::DIR, ..] => c("server.app-logs", "server", "The SMO app's own log"),
         ["accounts", ..] => c("server.accounts", "server", "Accounts and sessions"),
         ["audit", ..] => c("server.audit", "server", "The audit log"),
         ["maps", ..] => c("server.tiles", "server", "Offline map tiles"),

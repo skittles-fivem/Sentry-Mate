@@ -650,6 +650,7 @@ async fn on_a_moved_server_nothing_that_runs_by_itself_writes() {
         web::moving::ClaimKeep::default(),
         Some(offer),
         None,
+        None,
     )
     .unwrap();
     assert!(web::moving::data_moved(&app));

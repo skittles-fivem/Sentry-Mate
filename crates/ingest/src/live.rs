@@ -103,12 +103,7 @@ pub fn what_entry(o: &Opened) -> serde_json::Value {
 }
 
 fn token_of(h: &HeaderMap) -> Option<String> {
-    h.get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
-        .map(str::trim)
-        .filter(|t| !t.is_empty() && t.len() < 200)
-        .map(str::to_string)
+    crate::api::given_token(h)
 }
 
 /// The live sink's open of an upload token (its car's live stream), off the async threads. With what the request

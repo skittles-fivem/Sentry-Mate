@@ -50,6 +50,8 @@ pub const CODES: &[Code] = &[
     c("account-changed", A, Some("account"), "Changed an account"),
     c("account-created", A, Some("account"), "Added an account"),
     c("account-removed", A, Some("account"), "Removed an account"),
+    c("app-log-deleted", CARS, Some("car"), "Deleted a car's SMO app log"),
+    c("app-log-downloaded", CARS, Some("car"), "Downloaded a car's SMO app log"),
     c("can-key-renamed", CARS, Some("key"), "Named a CAN Bridge key"),
     c("can-log-downloaded", CARS, Some("car"), "Downloaded a CAN log"),
     c(

@@ -5,6 +5,7 @@
 use crate::AppState;
 use axum::Router;
 
+pub mod app_logs;
 pub mod battery;
 pub mod car_picture;
 pub mod certificate;
@@ -58,6 +59,7 @@ pub fn routes() -> Router<AppState> {
         .merge(software::routes())
         .merge(places::routes())
         .merge(logs::routes())
+        .merge(app_logs::routes())
         .merge(settings::routes())
         .merge(mqtt::routes())
         .merge(mqtt_broker::routes())

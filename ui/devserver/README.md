@@ -113,6 +113,11 @@ number from 1 to one day), with `--freeze-clock` too, and answers `{ now_ms }`: 
 `POST /__dev/control` `{ scenario }` (the dev server only, no sign-in) changes the scenario of `--control` while the
 server runs, and tells open pages. Without `--control` it is `409 control_flag_needed`.
 
+`/cars/{car}/app-logs` (admins only; `mockapi/resources/app_logs.py`): made-up lines of the SMO app's own log for `c1` (three
+runs, a freeze of 13 hours, a crash with its stack trace, a message that holds HTML), none for the other cars. Deleting
+them tells the open pages (`app_log`). Nothing comes in by itself: `POST /__dev/app-log` `{ car, msg, level?, tag? }` (the
+dev server only, no sign-in) adds a line, as if the app had sent it. `ui/devserver/tests/test_app_logs.py`.
+
 `POST /integrations/overview/{connection}/clear` starts a connection's counters again from the virtual "now" (its hours
 before count nothing; the problems stay) and is audited, as on the real server (`ui/tools/connections-clear.test.js`).
 

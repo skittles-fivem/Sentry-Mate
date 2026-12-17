@@ -42,6 +42,7 @@ export const ROUTES = Object.freeze([
   ['software', '/cars/:car/software'],
   ['places', '/places'],
   ['settings-cars', '/settings/cars/:car'],
+  ['settings-app-log', '/settings/cars/:car/app-log'],
   ['settings-cars', '/settings/cars'],
   ['settings-display', '/settings/display'],
   ['settings-maps', '/settings/maps'],
@@ -102,7 +103,7 @@ export const PAGE_IDS = Object.freeze([...new Set(ROUTES.map((r) => r.page))]);
 /** Pages that show a period, and the detail pages under them; links to them carry the chosen one. */
 export const PERIOD_PAGES = Object.freeze(['car', 'timeline', 'drives', 'drive', 'trip', 'logbook', 'charges', 'charge', 'battery', 'efficiency', 'statistics', 'travel', 'wall-connector-report', 'software', 'health']);
 /** Pages tied to one car: switching car keeps the page. Detail pages go back to their list. */
-export const CAR_PAGES = Object.freeze(['car', 'thermal', 'controls', 'timeline', 'drives', 'trip', 'logbook', 'charges', 'battery', 'efficiency', 'statistics', 'software', 'settings-cars', 'health', 'signals-chart', 'schedules']);
+export const CAR_PAGES = Object.freeze(['car', 'thermal', 'controls', 'timeline', 'drives', 'trip', 'logbook', 'charges', 'battery', 'efficiency', 'statistics', 'software', 'settings-cars', 'health', 'signals-chart', 'schedules', 'settings-app-log']);
 /**
  * Pages with a period of their own, not the tab's: the car overview (live values first, the period below). It
  * opens on its default unless its address names a period (a deep link, or one picked there on this visit);

@@ -461,6 +461,7 @@ Sentry Six Manager's [docs/can-bridge-api.md](https://github.com/skittles-fivem/
 | Logs per car key | 200,000, then `507 car_full` (no command deletes logs yet) |
 | Free disk | a new upload needs twice its size plus 2 GiB free, else `507 no_space` |
 | Wrong tokens | 20 per address per 10 minutes (IPv6: per /64), then `429` |
+| SMO app log | 120 requests per token per 10 minutes, counted apart from the uploads, then `429`; 256 KiB a request; 30 days or 50 MB kept per car key; not stored with less than 4.25 GiB free ([The SMO app's own log](cars-and-bridge.md#the-smo-apps-own-log)) |
 | Requests per token | 1200 per 10 minutes, then `429` (a chunk that is stored does not count, unless it finishes a sidecar whose log is not here; an empty chunk is refused with `400 empty_chunk`) |
 
 A log whose sidecar hasn't come after 10 minutes is judged without it (checked every minute). What `status` says of
@@ -491,6 +492,7 @@ The data folder (contents sealed unless said):
 | `.moving/`, `.importing/` | A move or an import coming in, until it switches. Removed then. |
 | `.export/` | An export's snapshot while it is written. Removed after. |
 | `db/` | Each car's history (drives, charges, states, time series), made from the logs: rebuilt from them if lost. |
+| `app-logs/<car key>/` | The SMO app's own log, a file per day or half a megabyte. |
 | `accounts/`, `audit/` | The web UI's accounts, sessions and their audit log. |
 | `web/` | The web UI's own files: uploaded UI packs, the pack chosen, preferences. |
 | `web/overview.sealed` | The connections overview's hourly counters (7 days, per connection) and its problem log, saved every few minutes and on a stop. A missing or damaged file just starts them again empty. |

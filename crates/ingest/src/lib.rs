@@ -6,6 +6,7 @@
 //! folder or every car's files, and no history file is rewritten whole on an upload.
 
 pub mod api;
+pub mod app_logs;
 mod cache;
 pub mod contacts;
 pub mod error;
@@ -21,6 +22,7 @@ pub mod store;
 pub mod tokens;
 
 pub use api::{Conn, Exporter, Memory, RefusedCall, Uploads, router};
+pub use app_logs::AppLogs;
 pub use contacts::{Call, Contact, Contacts};
 pub use error::ApiError;
 pub use judge::{Judge, Judged, OnJudged};

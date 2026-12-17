@@ -101,6 +101,7 @@ const ROUTES = {
   software: ['/cars/{car}/software'],
   places: ['/places'],
   'settings-cars': ['/settings/cars/{car}', '/settings/cars'],
+  'settings-app-log': ['/settings/cars/{car}/app-log'],
   'settings-display': ['/settings/display'],
   'settings-maps': ['/settings/maps'],
   // the Overview, All settings (the short list), then each kind of connection's own page (its status, settings, cars and

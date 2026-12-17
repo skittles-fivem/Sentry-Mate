@@ -66,6 +66,11 @@ fn fill_more(s: &Server) {
     std::fs::create_dir_all(s.data.join("audit")).unwrap();
     let mut r = v.records(&s.data.join("audit/2026-11.0001.log"), "audit/2026-11.0001").unwrap();
     r.append(b"{\"action\":\"sign-in\"}\n").unwrap();
+    // the SMO app's own log, as ingest keeps it
+    let line =
+        br#"{"run":"9f2c4e10a7b3d852","seq":1,"t":1797530400123,"level":"info","tag":"app","msg":"a made-up start"}"#;
+    let logs = ingest::AppLogs::new(&s.data, v.clone(), gate::Gate::memory());
+    assert_eq!(logs.store(KEY, line, 1_797_530_401_000).unwrap().saved, 1);
 }
 
 fn make(s: &Server) -> PlainSnapshot {
@@ -109,6 +114,8 @@ async fn a_plain_export_holds_no_secret_reads_back_from_any_byte_and_restores() 
     // the CAN logs come opened
     let log: Vec<u8> = (0..20_000).map(|b| (b % 251) as u8).collect();
     assert!(find(&all, &log[..4000]));
+    // so does the SMO app's own log
+    assert!(find(&all, b"a made-up start"));
     let m: serde_json::Value = serde_json::from_str(snap.manifest()).unwrap();
     assert_eq!(m["kind"], "plain_no_secrets");
     assert_eq!(m["unknown"], serde_json::json!(["something-new/x.sealed"]));

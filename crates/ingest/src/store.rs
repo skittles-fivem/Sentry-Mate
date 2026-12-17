@@ -320,7 +320,7 @@ fn bad_name() -> ApiError {
     ApiError::new(400, "bad_name", "That is not a CAN Bridge log name.")
 }
 
-fn free_space(dir: &Path) -> u64 {
+pub(crate) fn free_space(dir: &Path) -> u64 {
     let mut d = dir.to_path_buf();
     loop {
         if let Ok(s) = rustix::fs::statvfs(&d) {

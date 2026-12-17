@@ -73,6 +73,8 @@ const BY_GROUP = {
     'car-overlap': 'Found overlapping data',
     'car-picture-changed': 'Changed a car’s picture',
     'car-picture-removed': 'Removed a car’s picture',
+    'app-log-downloaded': 'Downloaded the SMO app’s log',
+    'app-log-deleted': 'Deleted the SMO app’s log',
     'can-log-downloaded': 'Downloaded a CAN log',
     'can-window-downloaded': 'Downloaded a window of a CAN key’s frames',
     'can-logs-missing': 'Found CAN logs missing on the server',

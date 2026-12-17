@@ -24,6 +24,8 @@
 //!   list was or becomes "every car"), then a `prefs` event.
 //! - `job`, `health`, `connections`, `storage`, `feed`: live figures ([`crate::live`]), each sent when it changed and
 //!   at most a few times a second; jobs, connections, storage and the feeds to admins only, a car's health to whoever sees it.
+//! - `app_log`: a car's SMO app log got lines, or was deleted ([`crate::resources::app_logs`]): to the admins who
+//!   see the car.
 //! - A stream ends when its session ends, or when the two-step rules limit its account to setting up two-step
 //!   sign-in (checked at once on [`Event::SessionsEnded`] and [`Event::PolicyChanged`], and with every keep-alive),
 //!   and when it falls [`LAG_LIMIT`] events behind (it would miss a delta): the browser reconnects and loads again.
@@ -100,9 +102,10 @@ pub enum Event {
     /// Sessions of this account ended (signed out, revoked, password changed, account removed), or its two-step
     /// sign-in was turned off: its streams check their session again.
     SessionsEnded { account: AccountId },
-    /// A live figure changed ([`crate::live`]): `job`, `health`, `connections` or `storage`, sent as `data` to the
-    /// streams that see `car` (every stream when none), only admins' when `admins_only`, only those of admins who see
-    /// every car when `every_car` (the Supercharger invoices' fetching: of every car's sessions).
+    /// A live figure changed ([`crate::live`]): `job`, `health`, `connections` or `storage`, or a car's SMO app log
+    /// (`app_log`), sent as `data` to the streams that see `car` (every stream when none), only admins' when
+    /// `admins_only`, only those of admins who see every car when `every_car` (the Supercharger invoices' fetching: of
+    /// every car's sessions).
     Live { name: &'static str, car: Option<CarId>, admins_only: bool, every_car: bool, data: Arc<Value> },
     /// A car command's state ([`crate::control::service`]): to the admins who see the car and to `account`, who sent
     /// it.

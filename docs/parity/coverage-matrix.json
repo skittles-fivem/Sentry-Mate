@@ -80,6 +80,10 @@
    "name": "Settings: Cars",
    "route": "/settings/cars/{car}"
   },
+  "settings-app-log": {
+   "name": "SMO app log",
+   "route": "/settings/cars/{car}/app-log"
+  },
   "settings-display": {
    "name": "Settings: Display and units",
    "route": "/settings/display"

@@ -246,7 +246,7 @@ fn safe_name(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' }).collect()
 }
 
-fn attachment(mut res: Response, content_type: &'static str, name: &str) -> Response {
+pub(crate) fn attachment(mut res: Response, content_type: &'static str, name: &str) -> Response {
     let h = res.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{}\"", safe_name(name))) {
@@ -262,7 +262,7 @@ const CHUNK: usize = 64 * 1024;
 /// A body written on a blocking thread a piece at a time as it is sent: `produce` gets a sink that takes bytes and
 /// says false once the download went away. It runs with a cancel flag ([`engine::query::decoding::with_cancel`]) set
 /// as soon as the download goes away, so a log being unpacked between two pieces stops too.
-fn streamed(produce: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool) + Send + 'static) -> Response {
+pub(crate) fn streamed(produce: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool) + Send + 'static) -> Response {
     use std::sync::atomic::{AtomicBool, Ordering};
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
     let flag = std::sync::Arc::new(AtomicBool::new(false));

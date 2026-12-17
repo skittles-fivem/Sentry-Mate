@@ -6,6 +6,7 @@
 - [The CAN Bridge app](#the-can-bridge-app)
 - [Check it works](#check-it-works)
 - [How the bridge uploads](#how-the-bridge-uploads)
+- [The SMO app's own log](#the-smo-apps-own-log)
 - [Running next to TeslaMate and Sentry Six Manager](#running-next-to-teslamate-and-sentry-six-manager)
 - [Bringing in TeslaFi's history](#bringing-in-teslafis-history)
 - [Data sources](#data-sources)
@@ -291,6 +292,54 @@ once known), and a complete one also its `check`:
 - **Limits** (see [Ports and limits](commands.md#ports-and-limits)): 32 connections per car's address, 6
   anonymous ones from an address that is not a car's, 512 in all of which 192 anonymous. Over a limit the answer is
   `503 too_many_connections` with `Retry-After: 5`: wait that long and send fewer at once.
+
+## The SMO app's own log
+
+SMO (the CAN Bridge app on the car's Screenmate) can send its own log, so a freeze or a crash of the app leaves a
+trace you can read: errors, stalls, restarts and its status. It comes by itself with an SMO build that has it, over the
+same address, certificate pin and upload token. There is nothing to set up. It is in **Settings → Cars**, the car's
+page, **Uploads, tokens and keys**, **SMO app log**, for admins who see the car.
+
+It is no CAN log and is kept apart from them: it is never in `wanted`, the checks, the trust records, the missing
+logs, the upload counts, the last contact, the timeline or a rebuild.
+
+- **The ping says it is taken:** `GET /api/can/logs/ping` answers `"appLogs": {"version": 1, "maxBody": 262144}`. The
+  app sends nothing to a server that does not say so.
+- **`POST /api/can/app-logs`**, `Content-Type: application/x-ndjson`, with `Content-Length`, at most `maxBody` bytes
+  (256 KiB), one JSON object a line:
+
+  ```
+  {"run":"9f2c4e10a7b3d852","seq":412,"t":1797530400123,"level":"error","tag":"can","msg":"no CAN frames for 60 s; reconnecting","build":180,"data":{"lastFrameAgeS":61}}
+  ```
+
+  | Field | What |
+  |---|---|
+  | `run` | 16 hex digits, new each time the app starts. |
+  | `seq` | Counts up from 1 within a run. The run and this number tell a line of a car from all others. |
+  | `t` | The Screenmate's clock, Unix ms. It can be wrong, so the server also keeps when it received the line. |
+  | `level` | `debug`, `info`, `warn` or `error`. |
+  | `tag` | A short lowercase word (`app`, `can`, `live`, `crash` ...). Any word is taken, at most 32 characters kept. |
+  | `msg` | Text, with line breaks for a stack trace. At most 4,000 characters are kept; a longer one is cut. |
+  | `build` | Optional: the app's build number. |
+  | `data` | Optional: a JSON object, at most 8 KB. A bigger one is replaced by `{"tooLarge": <its bytes>}`. |
+
+  Other fields are ignored. The car is the token's, whatever the body says.
+- **`200 {"ok":true,"saved":12,"duplicates":3,"bad":0}`** once the lines are on the disk: the app then deletes its copy.
+  A line the server has already (the same `run` and `seq`) is a duplicate and not stored again. A line that can't be
+  read is counted in `bad` and skipped, the others are stored.
+- **Refused:** `401 bad_token`; `409 no_car` (the token has no car yet: it gets its car with the first CAN log it
+  uploads; or the car is gone); `413 too_large`; `429 slow_down` with `Retry-After`; `503` with `Retry-After`
+  (`no_space`: the disk is nearly full; `not_stored`; `moving` and `moved` as for an upload); `400 bad_request` (cut
+  short on its way). The errors have the uploads' form.
+- **Limits of its own:** 120 requests per token in 10 minutes, counted apart from the uploads' 1,200. One
+  request of a car is answered at a time (another meanwhile is `429 slow_down`, 5 seconds). It stops storing with less
+  than 4.25 GiB free, before even the biggest upload is refused (twice its size and 2 GiB), so it never takes an
+  upload's room.
+- **Kept** sealed in `data/app-logs/<car key>/`, 30 days or 50 MB per car key, whichever comes first: the oldest are
+  deleted first, about half a megabyte or a whole day at a time (so the last lines of a day stay up to 31 days). They
+  go along in an export, a restore and a move, as the car's other data does.
+- The app leaves tokens, keys, passwords, the VIN and positions out of it. The server copies none of its text into its
+  own log.
 
 ## Running next to TeslaMate and Sentry Six Manager
 

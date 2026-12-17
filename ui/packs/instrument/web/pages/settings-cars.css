@@ -32,6 +32,7 @@
 .sc-outcome-head { font-weight: 600; }
 .sc-outcome-text { color: var(--text-2); margin-top: round(0.25rem, var(--e)); max-width: round(60rem, var(--e)); }
 .sc-outcome .panel-link { align-self: center; white-space: nowrap; }
+.sc-app-log { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.25rem, var(--e)) round(0.75rem, var(--e)); margin-top: round(0.75rem, var(--e)); font-size: max(0.78125rem, var(--fs-floor)); }
 .sc-acts { flex-wrap: nowrap; }
 .sc-acts > .btn { flex: none; } /* never squeezed under its label's width (and so off whole pixels) in a column that is a hair too narrow */
 .sc-secret-row { flex-wrap: wrap; margin: round(0.75rem, var(--e)) 0; }
