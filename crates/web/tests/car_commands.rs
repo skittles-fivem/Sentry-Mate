@@ -1649,6 +1649,13 @@ async fn a_record_that_cant_be_read_stops_no_car() {
     let login = Kit::pair_car(&mut admin, k.blue, &blue).await;
     let id = k.sent(&mut admin, "climate-on", json!({})).await;
     k.until(&mut admin, &id, "done").await;
+    // (the Pi's log is held before the clock moves: else the server asks for it once more, and an entry that comes
+    // after the records are damaged below has it write its good link record over the damaged one)
+    wait("its first log is held", async || {
+        let v = ok(admin.get(&k.url("/control/pi-log")).await);
+        v["items"].as_array().unwrap().iter().any(|e| e["id"] == json!(id) && e["segment"] == 1)
+    })
+    .await;
     k.later(&mut admin, &link, MIN).await;
     drop(link);
     let hour = web::control::store::hour_of(&id).unwrap();

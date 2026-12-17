@@ -338,6 +338,13 @@ async fn the_pi_connecting_again_is_no_takeover() {
 async fn a_stolen_login_is_noticed_and_the_third_time_turns_the_control_off() {
     let (k, mut admin, mut link) = Kit::ready().await;
     k.later(&mut admin, &link, 1000).await;
+    // (that status has the server ask for the Pi's log: once it is whole, nothing is on its way to the Pi any more)
+    wait("the Pi's log is here", async || {
+        let held = ok(admin.get(&k.url("/control/pi-log")).await)["items"][0]["n"].as_u64();
+        let log = k.world().log.len() as u64;
+        log > 2 && held == Some(log)
+    })
+    .await;
     for times in 1..=3 {
         let before = k.world().got.len();
         // someone with the broker's password, who can't sign
