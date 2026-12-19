@@ -1563,6 +1563,9 @@ pub struct FitStatus {
     /// How long the fit waited for rebuilds so far (ms): not counted as the speed it reads at.
     #[serde(default)]
     pub waited_ms: u64,
+    /// How much of `waited_ms` was over when the logs began (the wait was while the positions were read).
+    #[serde(default)]
+    pub waited_before_logs_ms: u64,
 }
 
 impl FitStatus {
@@ -1591,8 +1594,9 @@ impl FitStatus {
         if self.state != FitState::Running || self.phase != Some(Phase::Logs) || self.waiting.is_some() {
             return None;
         }
-        // (the time spent waiting for a rebuild is not the speed of reading)
-        let elapsed = now.saturating_sub(self.logs_started_ms?).saturating_sub(self.waited_ms);
+        // (the time spent waiting for a rebuild since the logs began is not the speed of reading)
+        let waited = self.waited_ms.saturating_sub(self.waited_before_logs_ms);
+        let elapsed = now.saturating_sub(self.logs_started_ms?).saturating_sub(waited);
         let done = self.done.min(self.logs_total);
         if done == 0 || elapsed == 0 {
             return None;
@@ -1694,6 +1698,7 @@ impl Engine {
                 applied_ms: None,
                 applied_by: None,
                 waited_ms: 0,
+                waited_before_logs_ms: 0,
             };
             fits.jobs.insert(car, s.clone());
             (s, writer)
@@ -1716,6 +1721,7 @@ impl Engine {
                         e.gps_fit_update(car, id, |s| {
                             if st.phase == Phase::Logs && s.phase != Some(Phase::Logs) {
                                 s.logs_started_ms = Some(now_ms());
+                                s.waited_before_logs_ms = s.waited_ms;
                             }
                             (s.phase, s.done, s.total) = (Some(st.phase), st.done, st.total);
                             if st.positions_total + st.logs_total > 0 {
@@ -2413,6 +2419,7 @@ mod tests {
             outcome: None,
             waiting: None,
             waited_ms: 0,
+            waited_before_logs_ms: 0,
             applied_ms: None,
             applied_by: None,
         }
@@ -2456,6 +2463,12 @@ mod tests {
         // all of it waited: no speed yet
         s.waited_ms = 22_000;
         assert_eq!(s.eta_ms(at + 22_000), None);
+        // ten minutes waited while the positions were read, before the logs began: none of it is taken off
+        (s.waited_ms, s.waited_before_logs_ms) = (600_000, 600_000);
+        assert_eq!(s.eta_ms(at + 22_000), Some(202_020));
+        // and 12 s more since: only those are
+        s.waited_ms += 12_000;
+        assert_eq!(s.eta_ms(at + 22_000), Some(91_827));
     }
 
     /// The time left is from the speed the logs were read at, `None` until there is one.

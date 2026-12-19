@@ -89,7 +89,14 @@ export async function mount(ctx) {
   const { car, tz } = ctx;
   const cid = car.id, chid = ctx.state.charge;
   const base = `cars/${encodeURIComponent(cid)}/charges/${encodeURIComponent(chid)}`;
-  let c;
+  let c = null;
+  // a charge still going: build again when it ends. Heard from before the charge is read: the stream sends a change
+  // once, so one that comes while the page loads builds it again once it is ready
+  let changed = false;
+  const stop = ctx.events('rows', (ev) => {
+    if (ev.data?.car !== cid || !(ev.data.kinds || []).includes('charges')) return;
+    if (c) ctx.refresh(); else changed = true;
+  });
   try { c = await ctx.api.get(base); } catch (e) {
     if (e.status === 404) {
       e.message = `There is no charge with this number for ${car.name}. It may have been rebuilt under a new number, or it belongs to a car your account may not see; find it on Charges.`;
@@ -99,6 +106,8 @@ export async function mount(ctx) {
   }
   if (!ctx.alive()) return;
   const live = !!c.flags?.in_progress;
+  if (!live) stop(); // a finished charge is not built again
+  else if (changed) ctx.refresh(); // (once this page is ready and on screen)
   const t0 = c.start_ms, t1 = c.end_ms ?? ctx.api.now();
   const dc = c.kind === 'dc', ac = c.kind === 'ac';
   // where the data came from: SMO measures; the Tesla API alone and an import only estimate the energy
@@ -128,7 +137,6 @@ export async function mount(ctx) {
   const when = `${formatDate(t0, tz, { year: false })}, ${formatTime(t0, tz)}`;
   ctx.setTitle(`Charge ${when}`);
   ctx.setCrumbs([{ label: 'All cars', href: '/' }, { label: car.name, href: ctx.link('car') }, { label: 'Charges', href: ctx.link('charges') }, { label: when }]);
-  if (live) ctx.events('rows', (ev) => { if (ev.data?.car === cid && (ev.data.kinds || []).includes('charges')) ctx.refresh(); });
 
   const driveBefore = around[0]?.items?.[0]?.ref?.drive || null;
   const driveAfter = around[1] || null;

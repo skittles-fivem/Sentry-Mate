@@ -498,6 +498,7 @@ pub(crate) fn moving_error(e: moving::Error) -> ApiError {
     match e {
         moving::Error::MoveUnderWay(m) => ApiError::conflict("move_under_way", m),
         moving::Error::Finished(m) => ApiError::conflict("finished", m),
+        moving::Error::MayBeDone(m) => ApiError::conflict("not_ready", m),
         moving::Error::Move(m) if m.contains("undo") => ApiError::conflict("moved", m),
         moving::Error::Move(m) => ApiError::conflict("not_ready", m),
         moving::Error::WrongRecoveryKey => ApiError::new(422, "wrong_recovery_key", e.to_string()),
@@ -506,6 +507,12 @@ pub(crate) fn moving_error(e: moving::Error) -> ApiError {
         e => ApiError::server(format!("moving: {e}")),
     }
 }
+
+/// Why an admin of some cars may not move the server, make or take its export files, or touch its recovery key. Each
+/// of those handlers asks it first on every request, so an account limited while a file is made or kept can no longer
+/// reach it. (The other server's side of a move proves its move code and is no account: [`moving::old`].)
+pub(crate) const EVERY_CAR: &str =
+    "Moving the server, its export files and its recovery key are only for an admin who sees every car.";
 
 /// The account's password again (and its two-step code when it has one on): `403 wrong_password` /
 /// `403 wrong_two_step` with `fields`.
@@ -573,13 +580,15 @@ fn paused(app: &AppState) -> bool {
     app.service::<moving::old::Offer>().is_ok_and(|o| o.is_paused())
 }
 
-async fn system_move(State(app): State<AppState>, Admin(_): Admin) -> ApiResult<Json<Value>> {
+async fn system_move(State(app): State<AppState>, Admin(v): Admin) -> ApiResult<Json<Value>> {
+    v.every_car(EVERY_CAR)?;
     let s = site(&app)?;
     app.blocking_writes(move |app| old_view(&s, app).map(Json)).await
 }
 
 /// `POST /system/move` `{ password, two_step?, anywhere?, replace? }`: a move code, shown this once.
 async fn make_code(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> ApiResult<Response> {
+    v.every_car(EVERY_CAR)?;
     body.only(&["password", "two_step", "anywhere", "replace"])?;
     let (anywhere, replace) = (body.bool("anywhere")?.unwrap_or(false), body.bool("replace")?.unwrap_or(false));
     confirm(&app, &v, &body).await?;
@@ -604,6 +613,7 @@ async fn make_code(State(app): State<AppState>, Admin(v): Admin, body: JsonBody)
 }
 
 async fn cancel_move(State(app): State<AppState>, Admin(v): Admin) -> ApiResult<Json<Value>> {
+    v.every_car(EVERY_CAR)?;
     let s = site(&app)?;
     let (out, what) = app
         .blocking_writes(move |app| {
@@ -632,6 +642,7 @@ async fn cancel_move(State(app): State<AppState>, Admin(v): Admin) -> ApiResult<
 }
 
 async fn undo_move(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> ApiResult<Json<Value>> {
+    v.every_car(EVERY_CAR)?;
     body.only(&["password", "two_step", "confirm"])?;
     if body.bool("confirm")? != Some(true) {
         return Err(ApiError::bad_input("confirm", "Required: true (stop the new server first)."));
@@ -1166,7 +1177,8 @@ async fn retry_pending(s: &Arc<MoveSite>, app: &AppState) -> ApiResult<()> {
     Ok(())
 }
 
-async fn exports(State(app): State<AppState>, Admin(_): Admin, q: crate::Params) -> ApiResult<Response> {
+async fn exports(State(app): State<AppState>, Admin(v): Admin, q: crate::Params) -> ApiResult<Response> {
+    v.every_car(EVERY_CAR)?;
     q.wants_csv()?;
     let s = site(&app)?;
     retry_pending(&s, &app).await?;
@@ -1179,6 +1191,7 @@ async fn exports(State(app): State<AppState>, Admin(_): Admin, q: crate::Params)
 }
 
 async fn make_export(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> ApiResult<Response> {
+    v.every_car(EVERY_CAR)?;
     body.only(&["password", "two_step", "kind"])?;
     let kind = match body.str("kind")? {
         None | Some("sealed") => ExportKind::Sealed,
@@ -1340,7 +1353,8 @@ fn the_export<'a>(st: &'a mut SiteState, id: &str) -> ApiResult<&'a mut ExportSl
     st.export.as_mut().filter(|e| e.id == id).ok_or_else(|| ApiError::not_found("no_such_export"))
 }
 
-async fn export_one(State(app): State<AppState>, Admin(_): Admin, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+async fn export_one(State(app): State<AppState>, Admin(v): Admin, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    v.every_car(EVERY_CAR)?;
     let s = site(&app)?;
     retry_pending(&s, &app).await?;
     let now = app.now();
@@ -1352,6 +1366,7 @@ async fn export_one(State(app): State<AppState>, Admin(_): Admin, Path(id): Path
 /// Removes the export file; one being made is cancelled (it stops at its next file or MiB, and the writes it paused
 /// go on).
 async fn remove_export(State(app): State<AppState>, Admin(v): Admin, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    v.every_car(EVERY_CAR)?;
     let s = site(&app)?;
     retry_pending(&s, &app).await?;
     let cancelled = {
@@ -1419,6 +1434,7 @@ async fn export_file(
     method: axum::http::Method,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
+    v.every_car(EVERY_CAR)?;
     let s = site(&app)?;
     retry_pending(&s, &app).await?;
     let now = app.now();
@@ -1669,7 +1685,7 @@ async fn fresh(
         let _gate = s.setup_gate();
         let code = claimed(app, &s, &headers)?;
         refuse_if_busy(&s)?;
-        let client = accounts::Client::new(conn.ip, &crate::policy::device(&headers));
+        let client = conn.client(&crate::policy::device(&headers));
         let local = client.local;
         let ns = match app.accounts.setup(&code, &name, &password, &client) {
             Ok(ns) => ns,
@@ -1967,11 +1983,15 @@ async fn setup_job(State(app): State<AppState>, headers: HeaderMap) -> ApiResult
     .await
 }
 
+/// `?anyway=true`: a move also when the old server, asked to finish it, doesn't say whether it handed its data over
+/// (`409 not_ready` without it).
 async fn give_up_job(
     State(app): State<AppState>,
     Extension(conn): Extension<Conn>,
     headers: HeaderMap,
+    q: crate::Params,
 ) -> ApiResult<Json<Value>> {
+    let anyway = q.bool("anyway")?.unwrap_or(false);
     let s = site(&app)?;
     app.blocking_writes(move |app| {
         claimed(app, &s, &headers)?;
@@ -1988,7 +2008,8 @@ async fn give_up_job(
                     "It is switching to the copied data; it finishes by itself.",
                 ));
             }
-            moving::pull::cancel(&s.data, &s.keys).map_err(moving_error)?;
+            let give_up = if anyway { moving::pull::cancel_anyway } else { moving::pull::cancel };
+            give_up(&s.data, &s.keys).map_err(moving_error)?;
             let from = job["from"].as_str().unwrap_or("the old server");
             let details = crate::ctx::audit_details(
                 Some(&job_target(&job)),

@@ -126,6 +126,8 @@ pub(crate) struct Config {
     /// Least time between two rounds asked for by Home Assistant's birth message, and the most each waits first.
     pub birth_gap: Duration,
     pub birth_jitter: Duration,
+    /// The longest a stop waits for the broker, before what it has not acknowledged goes back to the queue.
+    pub stop_wait: Duration,
     /// The broker and how it is trusted, for the log.
     pub describe: String,
 }
@@ -139,6 +141,7 @@ struct Conn {
     up_notify: Notify,
     /// PUBACKs received on this connection.
     acked: AtomicU64,
+    acked_notify: Notify,
 }
 
 enum Ended {
@@ -164,9 +167,17 @@ impl Flight {
         }
     }
 
-    fn unconfirmed(&mut self, acked: u64) -> Vec<Item> {
+    /// The items the broker had not confirmed when the connection ended. What `cache` has as sent of their cars may
+    /// not have arrived, so it no longer counts ([`SentCache::unconfirmed`]).
+    fn unconfirmed(&mut self, acked: u64, cache: &mut SentCache) -> Vec<Item> {
         self.confirm(acked);
-        self.items.drain(..).map(|(_, item)| item).collect()
+        let items: Vec<Item> = self.items.drain(..).map(|(_, item)| item).collect();
+        for item in &items {
+            if let Item::State(car, Pending::Now(_)) = item {
+                cache.unconfirmed(*car);
+            }
+        }
+        items
     }
 }
 
@@ -192,11 +203,15 @@ pub(crate) async fn run(shared: std::sync::Arc<Shared>, cfg: Config, mut stop: w
             tokio::select! {
                 e = driver => e,
                 () = publisher => Ended::Closed,
+                () = overdue(stop.clone(), cfg.stop_wait) => Ended::Closed,
             }
         };
         shared.connected.store(false, Ordering::SeqCst);
-        let unconfirmed = flight.unconfirmed(conn.acked.load(Ordering::SeqCst));
+        let unconfirmed = flight.unconfirmed(conn.acked.load(Ordering::SeqCst), &mut cache);
         shared.queue().requeue(unconfirmed);
+        if *stop.borrow() {
+            return;
+        }
         match ended {
             Ended::Closed => return,
             Ended::Lost(code, e) => {
@@ -221,6 +236,15 @@ pub(crate) async fn run(shared: std::sync::Arc<Shared>, cfg: Config, mut stop: w
     }
 }
 
+/// Ends once a stop was asked for `wait` ago: the broker had its time to acknowledge what it was sent (a dead link
+/// says nothing at all).
+async fn overdue(mut stop: watch::Receiver<bool>, wait: Duration) {
+    if stop.wait_for(|s| *s).await.is_err() {
+        return std::future::pending().await;
+    }
+    tokio::time::sleep(wait).await;
+}
+
 /// Reads the network until the connection ends; never blocks on the publisher. `birth`: the topic subscribed to.
 async fn drive(eventloop: &mut EventLoop, conn: &Conn, shared: &Shared, cfg: &Config, birth: Option<&str>) -> Ended {
     let describe = &cfg.describe;
@@ -238,6 +262,7 @@ async fn drive(eventloop: &mut EventLoop, conn: &Conn, shared: &Shared, cfg: &Co
             }
             Ok(rumqttc::Event::Incoming(Packet::PubAck(_))) => {
                 conn.acked.fetch_add(1, Ordering::SeqCst);
+                conn.acked_notify.notify_one();
                 shared.delivered.fetch_add(1, Ordering::SeqCst);
             }
             Ok(rumqttc::Event::Incoming(Packet::Publish(p))) => {
@@ -434,7 +459,8 @@ fn subscribe_refused(shared: &Shared, topic: &str) {
 }
 
 /// Publishes what waits, once the broker has accepted the connection. Returns only when told to stop before the
-/// connection is up; when stopping with it up, says `offline` and disconnects, and the driver ends the connection.
+/// connection is up; when stopping with it up, says `offline`, waits for the acknowledgements and disconnects, and the
+/// driver ends the connection.
 #[allow(clippy::too_many_arguments)]
 async fn publish(
     client: &AsyncClient,
@@ -474,6 +500,11 @@ async fn publish(
     loop {
         if *stop.borrow() {
             send(client, &mut seq, Message { topic: status, payload: "offline".into(), retain: true, car: None }).await;
+            // what is still unacknowledged when the connection ends counts as not sent and goes out again later: so
+            // the broker says first that it has everything (one that does not: see [`overdue`])
+            while conn.acked.load(Ordering::SeqCst) < seq {
+                conn.acked_notify.notified().await;
+            }
             let _ = client.disconnect().await;
             return std::future::pending().await;
         }
@@ -591,8 +622,8 @@ fn changed(layout: &Layout, car: CarId, n: &NowItem, sent: &mut Sent) -> Vec<Mes
         let slot = &mut sent.fields[f.index()];
         // a value that was sent and is no longer known (the route ended, the charge stopped) is cleared on the
         // broker with an empty retained message, once, also when it was sent on an earlier connection of this run
-        // (it went unknown while the link was down); one never sent stays unpublished, but for those an older build
-        // left a retained value on that was no reading ([`clears_left_unknown`])
+        // (it went unknown while the link was down); one never sent stays unpublished, but for those an earlier run
+        // may have left a retained value on ([`clears_left_unknown`])
         let payload = match render::field_payload(layout, f, &n.now, n.place.as_deref()) {
             Some(p) => p,
             None if *slot != 0 || left || clears_left_unknown(f) => String::new(),
@@ -601,6 +632,7 @@ fn changed(layout: &Layout, car: CarId, n: &NowItem, sent: &mut Sent) -> Vec<Mes
         let h = fingerprint(&payload);
         if *slot != h {
             *slot = h;
+            sent.touched |= 1u128 << f.index();
             let topic = layout.topics.field(car, f.key());
             if payload.is_empty() && layout.discovery && discovery::takes_none(f) {
                 // Home Assistant ignores an empty message on a number or binary sensor, and an enum refuses it, so
@@ -617,17 +649,33 @@ fn changed(layout: &Layout, car: CarId, n: &NowItem, sent: &mut Sent) -> Vec<Mes
     out
 }
 
-/// The fields an older build published a retained value on that was no reading: the recommended tyre pressures, sent
+/// The fields an earlier run may have left a retained value on that this run can't know of.
+///
+/// Those an older build published a value on that was no reading: the recommended tyre pressures, sent
 /// as 0 bar from the raw 0 of a car with none to give; the ideal range, sent from a Model 3/Y's `UI_idealRange` (a
 /// counter, not a range: no longer read); the heading, sent as 0 from a car whose `UI_gpsVehicleHeading` is only ever
 /// raw 0 or 1. The broker and Home Assistant keep that value through a restart, and this run's record of what was sent
 /// starts empty, so an unknown one is cleared once on each connection (Home Assistant's `None`, then the empty
 /// retained message), whether or not this run sent it. A known one (an API input's ideal range, a real heading) is
 /// published as before.
+///
+/// And the values of a route or a charge, unknown most of the time: their clear was lost for good when the link
+/// dropped before the broker confirmed it (builds before [`SentCache::unconfirmed`]), and never sent when the route or
+/// the charge ended while the server was stopped.
 fn clears_left_unknown(f: Field) -> bool {
     matches!(
         f,
-        Field::TirePressureFrontRecommended | Field::TirePressureRearRecommended | Field::RangeIdeal | Field::Heading
+        Field::TirePressureFrontRecommended
+            | Field::TirePressureRearRecommended
+            | Field::RangeIdeal
+            | Field::Heading
+            | Field::EnergyAtDestination
+            | Field::ChargePower
+            | Field::ChargeKind
+            | Field::TimeToFull
+            | Field::EnergyToCharge
+            | Field::ChargerPhases
+            | Field::ChargeCurrentLimit
     )
 }
 
@@ -696,42 +744,106 @@ mod tests {
         let mut l = layout(false, Units::default());
         l.discovery = false;
         let mut sent = Sent::default();
-        let topic = "sentry-mate/cars/c7/energy_at_destination";
+        let topic = "sentry-mate/cars/c7/speed_limit";
         let of = |msgs: &[Message]| msgs.iter().find(|m| m.topic == topic).map(|m| (m.payload.clone(), m.retain));
-        // never navigated: nothing is published for the destination
-        assert_eq!(of(&changed(&l, 7, &item(80.0), &mut sent)), None);
-        let mut route = item(80.0);
-        route.now.sample.extra.navigating = Some(true);
-        route.now.sample.extra.energy_at_destination_kwh = Some(42.0);
-        assert_eq!(of(&changed(&l, 7, &route, &mut sent)), Some(("42".to_string(), true)));
-        // the route ended: the broker's retained 42 is cleared with an empty retained message, once
-        let mut ended = item(80.0);
-        ended.now.sample.extra.navigating = Some(false);
-        assert_eq!(of(&changed(&l, 7, &ended, &mut sent)), Some((String::new(), true)));
-        assert_eq!(of(&changed(&l, 7, &ended, &mut sent)), None, "cleared once, not again");
-        // and a new route's figure is sent again, the same one too
-        assert_eq!(of(&changed(&l, 7, &route, &mut sent)), Some(("42".to_string(), true)));
+        // never known: nothing is published for the speed limit
+        let unknown = item(80.0);
+        assert_eq!(of(&changed(&l, 7, &unknown, &mut sent)), None);
+        let known = with_speed_limit();
+        assert_eq!(of(&changed(&l, 7, &known, &mut sent)), Some(("80".to_string(), true)));
+        // no longer known: the broker's retained 80 is cleared with an empty retained message, once
+        assert_eq!(of(&changed(&l, 7, &unknown, &mut sent)), Some((String::new(), true)));
+        assert_eq!(of(&changed(&l, 7, &unknown, &mut sent)), None, "cleared once, not again");
+        // and the figure is sent again, the same one too
+        assert_eq!(of(&changed(&l, 7, &known, &mut sent)), Some(("80".to_string(), true)));
+    }
+
+    /// A car that knows its road's speed limit (a value not cleared unless this run sent it: it is none of
+    /// [`clears_left_unknown`]).
+    fn with_speed_limit() -> NowItem {
+        let mut it = item(80.0);
+        it.now.sample.extra.speed_limit_kph = Some(80.0);
+        it
     }
 
     #[test]
     fn a_value_that_went_unknown_while_the_link_was_down_is_cleared_on_the_next_connection() {
         let l = layout(false, Units::default());
         let mut cache = SentCache::new(4);
-        let topic = "sentry-mate/cars/c7/energy_at_destination";
-        let mut route = item(80.0);
-        route.now.sample.extra.navigating = Some(true);
-        route.now.sample.extra.energy_at_destination_kwh = Some(42.0);
+        let topic = "sentry-mate/cars/c7/speed_limit";
         let state = |it: &NowItem| Item::State(7, Pending::Now(Box::new(it.clone())));
-        assert_eq!(on(&messages_for(&l, &state(&route), &mut cache), topic), [("42".to_string(), true)]);
-        // the link drops, the route ends meanwhile: the next connection clears it, once
+        assert_eq!(on(&messages_for(&l, &state(&with_speed_limit()), &mut cache), topic), [("80".to_string(), true)]);
+        // the link drops, the value goes unknown meanwhile: the next connection clears it, once
         cache.clear();
-        let ended = item(80.0);
+        let unknown = item(80.0);
         let clear = [(NONE.to_string(), false), (String::new(), true)];
-        assert_eq!(on(&messages_for(&l, &state(&ended), &mut cache), topic), clear);
-        assert_eq!(on(&messages_for(&l, &state(&ended), &mut cache), topic), []);
+        assert_eq!(on(&messages_for(&l, &state(&unknown), &mut cache), topic), clear);
+        assert_eq!(on(&messages_for(&l, &state(&unknown), &mut cache), topic), []);
         // and the one after has nothing left to clear
         cache.clear();
-        assert_eq!(on(&messages_for(&l, &state(&ended), &mut cache), topic), []);
+        assert_eq!(on(&messages_for(&l, &state(&unknown), &mut cache), topic), []);
+    }
+
+    /// A clear handed to a connection that dropped before the broker confirmed it goes out again on the next one (the
+    /// broker may still hold the value), also when a round of everything again came between the two; once confirmed,
+    /// not again.
+    #[test]
+    fn a_clear_the_broker_never_confirmed_is_sent_again_on_the_next_connection() {
+        let l = layout(false, Units::default());
+        let topic = "sentry-mate/cars/c7/speed_limit";
+        let known = Item::State(7, Pending::Now(Box::new(with_speed_limit())));
+        let unknown = Item::State(7, Pending::Now(Box::new(item(80.0))));
+        let clear = [(NONE.to_string(), false), (String::new(), true)];
+        for round_between in [false, true] {
+            let mut cache = SentCache::new(4);
+            let mut flight = Flight::default();
+            let sent = messages_for(&l, &known, &mut cache).len() as u64;
+            flight.push(sent, known.clone());
+            let msgs = messages_for(&l, &unknown, &mut cache);
+            assert_eq!(on(&msgs, topic), clear);
+            let last = sent + msgs.len() as u64;
+            flight.push(last, unknown.clone());
+            if round_between {
+                cache.clear();
+                let msgs = messages_for(&l, &unknown, &mut cache);
+                assert_eq!(on(&msgs, topic), [], "cleared on this connection already");
+                flight.push(last + msgs.len() as u64, unknown.clone());
+            }
+            // the link drops with the known value confirmed, the clear not
+            let again = flight.unconfirmed(sent, &mut cache);
+            assert_eq!(again.len(), if round_between { 2 } else { 1 });
+            cache.clear();
+            let msgs = messages_for(&l, &unknown, &mut cache);
+            assert_eq!(on(&msgs, topic), clear, "a round between: {round_between}");
+            // this one is confirmed: the connection after has nothing left to clear
+            let count = msgs.len() as u64;
+            flight.push(count, unknown.clone());
+            assert!(flight.unconfirmed(count, &mut cache).is_empty());
+            cache.clear();
+            assert_eq!(on(&messages_for(&l, &unknown, &mut cache), topic), []);
+        }
+    }
+
+    /// A route's and a charge's values an earlier run left on the broker (their clear lost with the link, or the
+    /// server stopped when they ended) are cleared while unknown, though this run never sent them.
+    #[test]
+    fn a_route_and_a_charge_left_on_the_broker_by_an_earlier_run_are_cleared() {
+        let l = layout(false, Units::default());
+        let mut sent = Sent::default();
+        let msgs = changed(&l, 7, &item(80.0), &mut sent);
+        let clear = [(NONE.to_string(), false), (String::new(), true)];
+        for key in [
+            "energy_at_destination",
+            "charge_power",
+            "charge_kind",
+            "time_to_full",
+            "energy_to_charge",
+            "charger_phases",
+            "charge_current_limit",
+        ] {
+            assert_eq!(on(&msgs, &format!("sentry-mate/cars/c7/{key}")), clear, "{key}");
+        }
+        assert!(changed(&l, 7, &item(80.0), &mut sent).is_empty(), "once");
     }
 
     /// An older build published an ideal range from a Model 3/Y's `UI_idealRange` counter, and a heading of 0 from a
@@ -793,7 +905,7 @@ mod tests {
         real.now.sample.extra.tire_recommended_rear_bar = Some(3.1);
         assert_eq!(on(&messages_for(&l, &state(&real), &mut cache), topic), [("3.1".to_string(), true)]);
         // other values never sent stay unpublished
-        assert_eq!(on(&msgs, "sentry-mate/cars/c7/energy_at_destination"), []);
+        assert_eq!(on(&msgs, "sentry-mate/cars/c7/speed_limit"), []);
     }
 
     /// Every message on `topic`, as (payload, retained), in the order they go out.
@@ -945,7 +1057,8 @@ mod tests {
         let i = first.iter().position(|m| m.payload == NONE).unwrap();
         let mut f = Flight::default();
         f.push(first.len() as u64, state.clone());
-        assert_eq!(f.unconfirmed(i as u64 + 1), vec![state.clone()], "the None alone acknowledged: not confirmed");
+        let left = f.unconfirmed(i as u64 + 1, &mut cache);
+        assert_eq!(left, vec![state.clone()], "the None alone acknowledged: not confirmed");
         // a new connection starts with nothing sent on it (worker.rs `cache.clear()`): the same messages, in order
         cache.clear();
         let again = messages_for(&l, &state, &mut cache);
@@ -1126,6 +1239,50 @@ mod tests {
         assert_eq!(count(), before + 1);
     }
 
+    /// A broker that takes the connection and then never says a word: a stop does not wait for it for long, and an
+    /// event it was handed but never acknowledged is there for the next publisher.
+    #[tokio::test]
+    async fn a_stop_on_a_silent_link_keeps_the_event_it_had_sent() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen, mut handed) = watch::channel(false);
+        tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            assert!(tcp.read(&mut buf).await.unwrap() > 0, "the CONNECT");
+            tcp.write_all(&[0x20, 2, 0, 0]).await.unwrap();
+            buf.clear();
+            while tcp.read_buf(&mut buf).await.is_ok_and(|n| n > 0) {
+                if buf.windows(6).any(|w| w == b"/event") {
+                    let _ = seen.send(true);
+                }
+            }
+        });
+        let cfg = Config {
+            layout: layout(false, Units::default()),
+            options: MqttOptions::new("sentry-mate-test", "127.0.0.1", port),
+            connect_timeout_s: 30,
+            cache_cars: 4,
+            reconnect_min: Duration::from_millis(10),
+            reconnect_max: Duration::from_millis(10),
+            birth_gap: Duration::ZERO,
+            birth_jitter: Duration::ZERO,
+            stop_wait: Duration::from_millis(20),
+            describe: "test".into(),
+        };
+        let shared = std::sync::Arc::new(Shared::new(Queue::new(4, 4)));
+        let event = crate::Event::DriveStarted { drive: Box::new(crate::render::tests::drive(7)), start_place: None };
+        shared.queue().put_event(event.clone());
+        let (stop, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(run(shared.clone(), cfg, stop_rx));
+        handed.wait_for(|s| *s).await.unwrap();
+        assert_eq!(shared.queue().events_len(), 0, "the connection has it");
+        stop.send(true).unwrap();
+        task.await.unwrap();
+        assert_eq!(shared.queue().take_events(), [event]);
+    }
+
     #[test]
     fn flight_confirms_in_order() {
         let ev = |soc| Item::State(1, Pending::Now(Box::new(item(soc))));
@@ -1135,7 +1292,7 @@ mod tests {
         f.push(9, ev(3.0));
         f.confirm(4);
         assert_eq!(f.items.len(), 2);
-        let left = f.unconfirmed(5);
+        let left = f.unconfirmed(5, &mut SentCache::new(4));
         assert_eq!(left, vec![ev(3.0)]);
         assert!(f.items.is_empty());
     }

@@ -120,7 +120,7 @@ def summary(req):
         regions.add((a.get("country_code"), a.get("region")))
         countries.add(a.get("country_code"))
         unnamed += v["pid"] is None
-        for d in derive.visit_days(v, req.now, req.day_tz(v["car"])):
+        for d in derive.visit_days(v, req.now, req.day_tz(v["car"]), f["a"], f["b"]):
             days.add((v["car"], d))
     # driving and charging in the same period, for the same cars (as the lists give them)
     dist = 0.0
@@ -210,7 +210,7 @@ def grouped(req, level):
         g["_lat"] += v["lat"]
         g["_lon"] += v["lon"]
         g["_places"].add(v["pid"] or _pos_key(v))
-        for d in derive.visit_days(v, req.now, req.day_tz(v["car"])):
+        for d in derive.visit_days(v, req.now, req.day_tz(v["car"]), f["a"], f["b"]):
             g["_days"].add((v["car"], d))
         g["dwell_ms"] += _dwell(v, f, req.now)
         left = v["left_ms"] if v["left_ms"] is not None else req.now
@@ -262,8 +262,9 @@ def days(req):
     per = {}
     for v in vs:
         tz = req.day_tz(v["car"])
-        for d in derive.visit_days(v, req.now, tz):
+        for d in derive.visit_days(v, req.now, tz, f["a"], f["b"]):
             a, b = derive.day_bounds(d, tz)
+            b = min(b, f["b"])  # the period's end may fall inside the day
             x = max(a, v["arrived_ms"])
             y = min(b, v["left_ms"] if v["left_ms"] is not None else req.now)
             if y <= x:

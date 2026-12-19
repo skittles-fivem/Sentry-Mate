@@ -103,26 +103,50 @@ pub(crate) fn read(xz: &[u8], budget: u64, mut on_line: impl FnMut(&[u8])) -> Re
 
 /// [`read`], unpacking no further once `on_line` returns false (whoever reads the lines is gone).
 pub(crate) fn read_while(xz: &[u8], budget: u64, mut on_line: impl FnMut(&[u8]) -> bool) -> Result<u64, QueryError> {
+    let mut used = 0u64;
+    read_to_end(xz, |l| {
+        used += l.len() as u64 + 1;
+        used <= budget && on_line(l)
+    })?;
+    Ok(used.min(budget))
+}
+
+/// How the read of a log ended ([`read_to_end`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// Every line of it was read.
+    Whole,
+    /// `on_line` wanted no more.
+    Stopped,
+    /// Lines are missing after what was read (or all of them): why.
+    Short(String),
+}
+
+/// Reads `xz` line by line into `on_line` until it returns false, and says how that ended; `Err` once the query is
+/// cancelled.
+pub(crate) fn read_to_end(xz: &[u8], mut on_line: impl FnMut(&[u8]) -> bool) -> Result<Ended, QueryError> {
     if cancelled() {
         return Err(stopped());
     }
-    let (mut used, mut n, mut gone) = (0u64, 0u32, false);
-    let _ = logfmt::read_log_while(xz, logfmt::Limits::default(), |l| {
+    let (mut n, mut gone, mut enough) = (0u32, false, false);
+    let read = logfmt::read_log_while(xz, logfmt::Limits::default(), |l| {
         n = n.wrapping_add(1);
         if n % LOOK_EVERY == 0 && cancelled() {
             gone = true;
             return false;
         }
-        used += l.len() as u64 + 1;
-        if used > budget {
-            return false;
-        }
-        on_line(l)
+        enough = !on_line(l);
+        !enough
     });
     if gone || cancelled() {
         return Err(stopped());
     }
-    Ok(used.min(budget))
+    Ok(match read {
+        _ if enough => Ended::Stopped,
+        Ok(s) if s.truncated => Ended::Short("it is longer than one read of a log goes".into()),
+        Ok(_) => Ended::Whole,
+        Err(e) => Ended::Short(e.to_string()),
+    })
 }
 
 #[cfg(test)]
@@ -165,6 +189,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(lines, 10);
+        // how a read ended is said: whole, as far as the reader wanted, or short of its end
+        assert_eq!(read_to_end(&xz, |_| true).unwrap(), Ended::Whole);
+        assert_eq!(read_to_end(&xz, |_| false).unwrap(), Ended::Stopped);
+        assert!(matches!(read_to_end(&xz[..xz.len() / 2], |_| true).unwrap(), Ended::Short(_)));
     }
 
     #[test]

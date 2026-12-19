@@ -390,6 +390,43 @@ async fn off_until_added_plaintext_refused_then_added_and_removed() {
     }
 }
 
+/// A test asks for no password, so it never sends a saved one to a server with another certificate than the one pinned
+/// when it was typed: the password is wanted again. The same pin, however it is written, goes on.
+#[tokio::test]
+async fn a_test_never_sends_a_saved_password_under_another_certificate_pin() {
+    let w = world().await;
+    let mut admin = w.s.admin().await;
+    let t = "/api/v1/integrations/teslamate";
+    let test = "/api/v1/integrations/teslamate/test";
+    let (_refusing, port) = closed_port();
+    let side =
+        |pin: Value| json!({ "host": "127.0.0.1", "port": port, "tls": true, "pin_sha256": pin, "username": "reader" });
+    let with_pw = |pin: Value| {
+        let mut s = side(pin);
+        s["password"] = json!(PASSWORD);
+        s
+    };
+    let pin = || json!("ab".repeat(32));
+    let mut database = with_pw(pin());
+    database["enabled"] = json!(false);
+    let body =
+        json!({ "version": 0, "mqtt": with_pw(pin()), "database": database, "confirm_password": ADMIN_PASSWORD });
+    let r = admin.put(t, body).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    for target in ["mqtt", "database"] {
+        for other in [json!("cd".repeat(32)), Value::Null] {
+            let r = admin.post(test, json!({ "target": target, target: side(other.clone()) })).await;
+            assert_eq!((r.status, r.code().as_deref()), (422, Some("password_resend")), "{other}: {}", r.text());
+            assert!(r.json()["error"]["fields"][format!("{target}.password")].is_string(), "{}", r.text());
+        }
+        // (the port is closed: it fails, but it was tried)
+        let colons = json!(vec!["AB"; 32].join(":"));
+        let r = admin.post(test, json!({ "target": target, target: side(colons) })).await;
+        assert_eq!((r.status, r.json()["ok"].clone()), (200, json!(false)), "{}", r.text());
+        clean(&r);
+    }
+}
+
 /// The car's `local TeslaMate` input of its data sources (`GET /cars/{car}/settings`): `(on, last_ms)`.
 async fn local_input(admin: &mut Client, car: CarId) -> (Value, Value) {
     let r = admin.get(&format!("/api/v1/cars/c{car}/settings")).await;

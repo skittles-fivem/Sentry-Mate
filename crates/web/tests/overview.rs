@@ -174,6 +174,37 @@ async fn a_can_bridge_s_last_contact_is_its_last_request() {
     assert_eq!(smo["last_ok_ms"], json!(now - 47 * HOUR_MS));
 }
 
+/// What was noted while the server's clock was ahead (a request and a log, in the contacts and in the car's record) is
+/// not told as the last contact once the clock is right: the car would look live, and its silence go unsaid, until the
+/// clock got there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_contact_noted_as_later_than_now_does_not_keep_a_car_live() {
+    let t = setup_with(true).await;
+    let mut admin = t.s.admin().await;
+    let now = overview(&mut admin).await["read_ms"].as_u64().unwrap();
+    let tokens = t.tokens.as_ref().unwrap();
+    let tok = tokens.list().await.remove(0);
+    let ahead = now + 5 * HOUR_MS;
+    tokens.contacts().log_arrived_at("k0000000000000001", ahead);
+    tokens.contacts().seen_at(&tok.id, Some("k0000000000000001"), ingest::Call::Ping, ahead);
+    let arrived = |at_ms: u64| {
+        let meta = engine::records::CarMeta { last_arrived_ms: Some(at_ms), ..Default::default() };
+        engine::records::put_car_meta(t._engine.db(), 1, &meta).unwrap();
+    };
+    arrived(ahead);
+    let smo = conn(&overview(&mut admin).await, "smo:c1");
+    assert_eq!((smo["status"].clone(), smo["status_reason"].clone()), (json!("idle"), json!("no_upload_yet")), "{smo}");
+    assert_eq!((smo["last_ok_ms"].clone(), smo["newest_log_ms"].clone()), (json!(null), json!(null)), "{smo}");
+    let h = admin.get("/api/v1/cars/c1/health").await.json();
+    assert_eq!((h["last_upload_ms"].clone(), h["newest_log_ms"].clone()), (json!(null), json!(null)), "{h}");
+    assert!(!t._engine.smo_live(1));
+
+    arrived(now - 60_000);
+    let smo = conn(&overview(&mut admin).await, "smo:c1");
+    assert_eq!(smo["newest_log_ms"], json!(now - 60_000), "{smo}");
+    assert!(t._engine.smo_live(1));
+}
+
 /// The Overview of many cars reads the upload tokens once for all its rows (each token's file looked at once, none
 /// decrypted when none changed), not once for each car: at 256 cars with a token each that was 67 000 token reads
 /// and up to a minute for one answer. Each row still says whether its car has a token in use, as the car's health

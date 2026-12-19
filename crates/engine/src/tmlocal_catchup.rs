@@ -1,11 +1,12 @@
 //! The local TeslaMate database catch-up stored as a TeslaMate import: the dump [`tmlocal::catchup::dump`] wrote
-//! (pg_dump-style `COPY` blocks) goes through the same import as TeslaMate's own backup ([`DbSink`]), so its rows are
-//! [`model::Source::Teslamate`] (origin `import:teslamate`) with the same ids as a backup's, and each car's
+//! (pg_dump-style `COPY` blocks, sealed) goes through the same import as TeslaMate's own backup ([`DbSink`]), so its
+//! rows are [`model::Source::Teslamate`] (origin `import:teslamate`) with the same ids as a backup's, and each car's
 //! [`import::ImportState`] makes the next catch-up (or a later backup) add only what is new. Only the matched cars
 //! take rows; every other car of the dump is left out, never made.
 
 use crate::importer::{DbSink, Match};
-use crate::{Engine, Error, Result};
+use crate::records::{self, NS};
+use crate::{Engine, Error, Result, rehome};
 use import::{AddressRow, Batch, CarReport, ImportState, PlaceRow, SinkError, Table, Target, TmCar};
 use model::CarId;
 use std::collections::HashMap;
@@ -14,6 +15,7 @@ use tmlocal::catchup::Counts;
 
 /// Leaves out every TeslaMate car that isn't matched; the rest goes to [`DbSink`].
 struct Matched<'a> {
+    db: &'a db::Db,
     inner: DbSink<'a>,
     counts: Counts,
 }
@@ -23,7 +25,14 @@ impl import::Sink for Matched<'_> {
         if !self.inner.matches.contains_key(&car.tm_id) {
             return Ok(None);
         }
-        self.inner.car(car)
+        // (the dump has zeros for the VIN's serial: taken for a whole VIN, it would mark the car as another than the
+        // one of its real VIN, and a later backup of it would not be matched to it. The admin said which car it is)
+        let car = TmCar { full_vin: None, ..car.clone() };
+        let target = self.inner.car(&car)?;
+        if let (Some(t), Some(v)) = (&target, &car.vin) {
+            drop_made_up_tag(self.db, t.car, &v.vin_prefix).map_err(|e| SinkError::from(e.to_string()))?;
+        }
+        Ok(target)
     }
 
     fn batch(&mut self, car: CarId, batch: Batch) -> Result<(), SinkError> {
@@ -52,9 +61,43 @@ impl import::Sink for Matched<'_> {
     }
 }
 
+/// Takes the tag of a made-up whole VIN (`prefix` and a serial of zeros, which earlier catch-ups took for the car's)
+/// off `car`; its other tags stay. Whether it had it.
+fn drop_made_up_tag(db: &db::Db, car: CarId, prefix: &str) -> Result<bool> {
+    let mut tags = rehome::vin_tags(db, car)?;
+    if tags.is_empty() || !tags.remove(&rehome::vin_tag(db, &import::FullVin::new(&format!("{prefix}000000")))) {
+        return Ok(false);
+    }
+    let key = format!("car/{car}/vin_tags");
+    if tags.is_empty() {
+        db.kv().delete(NS, &key)?;
+    } else {
+        records::put(db, NS, &key, &tags)?;
+    }
+    Ok(true)
+}
+
 impl Engine {
+    /// Repairs what the catch-ups of earlier versions stored: the tag of a made-up whole VIN (a serial of zeros) goes
+    /// from every car that has one, so an import of the car's real VIN finds it again. Run at each start (a few small
+    /// reads per car; nothing is written once done); a catch-up does the same for its own cars. How many had one.
+    pub fn drop_made_up_vin_tags(&self) -> Result<usize> {
+        let Some(_writer) = self.writer() else { return Err(Error::Other(crate::STOPPED_HERE.into())) };
+        let db = &self.inner.db;
+        let mut n = 0;
+        for c in rehome::all_cars(db)? {
+            if let Some(v) = &c.vin
+                && drop_made_up_tag(db, c.id, &v.vin_prefix)?
+            {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
     /// Stores a local TeslaMate catch-up dump for the matched cars (`(TeslaMate car id, car here)`), as a TeslaMate
-    /// import: what earlier catch-ups or backups took is passed over. Blocking (reads the file twice and writes the
+    /// import: what earlier catch-ups or backups took is passed over. The file is sealed with this server's vault
+    /// ([`tmlocal::catchup::open_dump`]); a plain one is refused. Blocking (reads the file twice and writes the
     /// db): call it off the async threads. A car matched to no car here is not in `cars` and is left out.
     ///
     /// It writes the db by itself, on a thread the engine's stop does not end: none starts once the engine is stopping
@@ -74,10 +117,11 @@ impl Engine {
         if cars.iter().any(|&(_, c)| self.teslafi_utc_pending(c)) {
             return Err(Error::Other(crate::import_rezone::TESLAFI_UTC_BUSY.into()));
         }
-        let mut sink = Matched { inner: DbSink::new(self), counts: Counts::default() };
+        let mut sink = Matched { db: &self.inner.db, inner: DbSink::new(self), counts: Counts::default() };
         sink.inner.matches = cars.iter().map(|&(tm, car)| (tm, Match::Car(car))).collect::<HashMap<_, _>>();
         sink.inner.stop = Some(self.inner.stopping.clone());
-        let r = import::import_file(dump, &mut sink, &import::Options::default());
+        let vault = self.store().vault();
+        let r = import::import(|| tmlocal::catchup::open_dump(vault, dump), &mut sink, &import::Options::default());
         sink.inner.finish();
         match r {
             Ok(_) => Ok(sink.counts),
@@ -91,7 +135,11 @@ impl Engine {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use std::io::Write;
+
+    /// [`DUMP`] as a catch-up writes it: sealed.
+    fn sealed_dump(e: &Engine, path: &Path) {
+        e.store().vault().write_file(path, tmlocal::catchup::DUMP_LABEL, DUMP.as_bytes()).unwrap();
+    }
 
     /// A catch-up file of one car: its row, a closed drive with its two positions.
     const DUMP: &str = "-- Sentry Mate catch-up (made-up rows)\n\
@@ -139,7 +187,10 @@ COPY public.positions (id, car_id, drive_id, date, latitude, longitude, odometer
             .unwrap()
             .id;
         let path = dir.path().join("catch-up.sql");
-        std::fs::File::create(&path).unwrap().write_all(DUMP.as_bytes()).unwrap();
+        // (a plain one, as an older version wrote it, is not read)
+        std::fs::write(&path, DUMP).unwrap();
+        assert!(e.teslamate_local_catch_up(&path, &[(1, car)]).is_err());
+        sealed_dump(&e, &path);
         let before = e.inner.db.fleet(&db::FleetQuery { search: None, limit: 50, after: None }).unwrap().cars.len();
         let n = e.teslamate_local_catch_up(&path, &[(1, car)]).unwrap();
         assert_eq!(n, Counts { drives: 1, charges: 0, positions: 2 });
@@ -179,7 +230,7 @@ COPY public.positions (id, car_id, drive_id, date, latitude, longitude, odometer
             .unwrap()
             .id;
         let path = dir.path().join("catch-up.sql");
-        std::fs::File::create(&path).unwrap().write_all(DUMP.as_bytes()).unwrap();
+        sealed_dump(&e, &path);
         e.stopping();
         let r = e.teslamate_local_catch_up(&path, &[(1, car)]);
         assert!(r.as_ref().is_err_and(Engine::stopped_here), "{r:?}");

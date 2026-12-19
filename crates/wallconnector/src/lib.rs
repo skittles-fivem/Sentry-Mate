@@ -231,11 +231,19 @@ struct Task {
     join: Option<tokio::task::JoinHandle<()>>,
 }
 
+impl Task {
+    fn new() -> Task {
+        Task { shared: Arc::new(Shared::new()), join: None }
+    }
+}
+
 struct Inner {
     store: Store,
     opts: Options,
     tasks: Mutex<HashMap<String, Task>>,
     started: std::sync::atomic::AtomicBool,
+    /// Reads the connectors again after a start that could not ([`Service::start_later`]).
+    starting: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 /// The Wall Connector input of one server.
@@ -264,6 +272,7 @@ impl Service {
                 opts,
                 tasks: Mutex::new(HashMap::new()),
                 started: std::sync::atomic::AtomicBool::new(false),
+                starting: Mutex::new(None),
             }),
         }
     }
@@ -272,14 +281,38 @@ impl Service {
         &self.inner.store
     }
 
-    /// Starts a task per connector (inside a tokio runtime). Nothing without a connectors file.
+    /// Starts a task per connector (inside a tokio runtime). Nothing without a connectors file. One that is there but
+    /// can't be read now is read again until it can.
     pub fn start(&self) {
-        self.inner.started.store(true, std::sync::atomic::Ordering::SeqCst);
-        if !self.inner.store.exists() {
-            return;
+        let mut starting = lock(&self.inner.starting);
+        if let Some(j) = starting.take() {
+            j.abort();
         }
-        for c in self.inner.store.list().unwrap_or_default() {
-            self.spawn(&c.id);
+        self.inner.started.store(true, std::sync::atomic::Ordering::SeqCst);
+        match self.inner.store.list() {
+            Ok(all) => all.iter().for_each(|c| self.spawn(&c.id)),
+            Err(e) => {
+                tracing::warn!("the Wall Connectors' settings could not be read, trying again: {e}");
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    *starting = Some(rt.spawn(self.clone().start_later()));
+                }
+            }
+        }
+    }
+
+    /// Reads the connectors again until they can be read, and starts their tasks. The waits: as after a failed read, at
+    /// most [`Pace::idle`].
+    async fn start_later(self) {
+        let pace = self.inner.opts.pace;
+        let mut unread: u32 = 1;
+        loop {
+            tokio::time::sleep(pace.after_error(unread).min(pace.idle)).await;
+            if let Ok(all) = self.inner.store.list() {
+                tracing::info!("the Wall Connectors' settings can be read again");
+                all.iter().for_each(|c| self.spawn(&c.id));
+                return;
+            }
+            unread = unread.saturating_add(1);
         }
     }
 
@@ -290,7 +323,13 @@ impl Service {
 
     /// Stops every task, the open sessions written first.
     pub fn stop(&self) {
-        self.inner.started.store(false, std::sync::atomic::Ordering::SeqCst);
+        {
+            let mut starting = lock(&self.inner.starting);
+            self.inner.started.store(false, std::sync::atomic::Ordering::SeqCst);
+            if let Some(j) = starting.take() {
+                j.abort();
+            }
+        }
         let mut tasks = lock(&self.inner.tasks);
         for t in tasks.values_mut() {
             Poller::flush(&t.shared, &self.inner.store);
@@ -301,32 +340,31 @@ impl Service {
     }
 
     fn shared(&self, id: &str) -> Arc<Shared> {
-        lock(&self.inner.tasks)
-            .entry(id.to_string())
-            .or_insert_with(|| Task { shared: Arc::new(Shared::new()), join: None })
-            .shared
-            .clone()
+        lock(&self.inner.tasks).entry(id.to_string()).or_insert_with(Task::new).shared.clone()
     }
 
     fn spawn(&self, id: &str) {
-        if !self.running() || tokio::runtime::Handle::try_current().is_err() {
+        if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
-        let shared = self.shared(id);
+        // (looked at under the tasks' lock: a stop or a removal that lands meanwhile ends the task this starts, or this
+        // sees it and starts none)
+        let mut tasks = lock(&self.inner.tasks);
+        if !self.running() || matches!(self.inner.store.get(id), Err(StoreError::NotFound)) {
+            return;
+        }
+        let t = tasks.entry(id.to_string()).or_insert_with(Task::new);
+        if let Some(old) = t.join.take() {
+            old.abort();
+        }
         let poller = Poller {
             id: id.to_string(),
             store: self.inner.store.clone(),
             http: self.inner.opts.http.clone(),
             pace: self.inner.opts.pace,
-            shared,
+            shared: t.shared.clone(),
         };
-        let mut tasks = lock(&self.inner.tasks);
-        if let Some(t) = tasks.get_mut(id) {
-            if let Some(old) = t.join.take() {
-                old.abort();
-            }
-            t.join = Some(tokio::spawn(poller.run()));
-        }
+        t.join = Some(tokio::spawn(poller.run()));
     }
 
     /// Every connector with its status, oldest first (its open session read for its part number,
@@ -732,7 +770,8 @@ impl Service {
 
 impl WallEnergy {
     /// The energy from the wall of `over` (sessions of connector `c` that charged one charge, from `from_ms` to
-    /// `to_ms`): `None` without a session, or when one has no energy.
+    /// `to_ms`): `None` without a session, or when one has no energy. `energy_kwh` is the whole of the sessions': a
+    /// caller that knows of other charges they gave sets this one's share.
     pub fn of(c: &Connector, over: &[&Session], from_ms: u64, to_ms: u64) -> Option<WallEnergy> {
         if over.is_empty() {
             return None;
@@ -804,6 +843,21 @@ mod tests {
         x.last_ms = 901_000;
         x.energy_wh = Some(3750.0);
         x
+    }
+
+    /// A connector removed while a change of it was about to start its task: no task is left reading it.
+    #[tokio::test]
+    async fn a_removed_connector_gets_no_task() {
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = Vault::create(&data, &t.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let svc = Service::new(&data, Arc::new(v), Options::default());
+        let c = svc.add(Draft { host: "192.0.2.40".into(), ..Draft::default() }).unwrap();
+        svc.store().remove(&c.id, c.version).unwrap();
+        svc.start();
+        svc.spawn(&c.id);
+        assert!(svc.running() && lock(&svc.inner.tasks).is_empty());
     }
 
     #[test]

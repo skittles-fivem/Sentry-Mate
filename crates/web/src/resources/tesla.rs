@@ -834,6 +834,12 @@ fn created(v: Value) -> Response {
     (StatusCode::CREATED, Json(v)).into_response()
 }
 
+/// Runs `work`, the last step of a change that spends a sign-in or a token, to its end with its audit entry, also when
+/// the browser that asked goes away meanwhile.
+async fn to_the_end<T: Send + 'static>(work: impl Future<Output = ApiResult<T>> + Send + 'static) -> ApiResult<T> {
+    tokio::spawn(work).await.unwrap_or_else(|e| Err(ApiError::server(format!("tesla: {e}"))))
+}
+
 async fn added(app: &AppState, v: &Viewer, a: &Account, how: &str) -> ApiResult<Response> {
     let n = a.cars.len();
     let summary = format!("Added the Tesla account {} {how} ({n} car{}).", a.label, if n == 1 { "" } else { "s" });
@@ -851,8 +857,11 @@ async fn add(State(app): State<AppState>, Admin(v): Admin, headers: HeaderMap, b
     let token = token_of(&body, "refresh_token")?.ok_or_else(|| ApiError::bad_input("refresh_token", "Required."))?;
     reconfirm(&app, &v, &body, &headers).await?;
     let s = svc(&app)?;
-    let a = s.add_with_refresh_token(&label, region, token, app.now()).await.map_err(|e| failed(&s, None, e))?;
-    added(&app, &v, &a, "with a refresh token").await
+    to_the_end(async move {
+        let a = s.add_with_refresh_token(&label, region, token, app.now()).await.map_err(|e| failed(&s, None, e))?;
+        added(&app, &v, &a, "with a refresh token").await
+    })
+    .await
 }
 
 /// `POST /integrations/tesla/sign-in` `{ region, redirect? }`: the address of Tesla's sign-in page. Nothing is
@@ -891,8 +900,11 @@ async fn sign_in_finish(
     reconfirm(&app, &v, &body, &headers).await?;
     let s = svc(&app)?;
     let pasted = zeroize::Zeroizing::new(pasted);
-    let a = s.sign_in_finish(&id, &pasted, &label, app.now()).await.map_err(|e| failed(&s, None, e))?;
-    added(&app, &v, &a, "by signing in at Tesla").await
+    to_the_end(async move {
+        let a = s.sign_in_finish(&id, &pasted, &label, app.now()).await.map_err(|e| failed(&s, None, e))?;
+        added(&app, &v, &a, "by signing in at Tesla").await
+    })
+    .await
 }
 
 /// `PATCH /integrations/tesla/accounts/{account}` `{ version, label?, paused?, location?, refresh_token? }`.
@@ -950,9 +962,13 @@ async fn change(
         audited = true;
     }
     if let Some(t) = token {
-        let a = s.replace_token(&id, after.version, t, app.now()).await.map_err(|e| failed(&s, Some(&id), e))?;
-        let summary = format!("Gave the Tesla account {} a new refresh token (checked with Tesla).", a.label);
-        v.audit(&app, "tesla-token-replaced", Some(&target), &summary).await?;
+        let (app, v, id, version) = (app.clone(), v.clone(), id.clone(), after.version);
+        to_the_end(async move {
+            let a = s.replace_token(&id, version, t, app.now()).await.map_err(|e| failed(&s, Some(&id), e))?;
+            let summary = format!("Gave the Tesla account {} a new refresh token (checked with Tesla).", a.label);
+            v.audit(&app, "tesla-token-replaced", Some(&target), &summary).await
+        })
+        .await?;
         audited = true;
     }
     if !audited {

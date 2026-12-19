@@ -8,7 +8,8 @@
 //   3. works out the period in the car's time zone (the URL's, else the tab's, else the page's default);
 //   4. imports pages/<id>.js (and links pages/<id>.css while the page is mounted, if it says css = true) with
 //      shared/build.js's loadPage: after a server update the tab loads the address in full instead, and a
-//      file that fails is tried once more that way before the page says page_failed;
+//      file that fails is tried once more that way before the page says page_failed (a live refresh takes the module
+//      the tab has: the page on screen is never reloaded, a form in it may be half filled);
 //   5. calls mount(ctx). The page draws into ctx.view and calls ctx.ready() after its first render with
 //      data, or ctx.fail(err) when it cannot load. See core/README.md for ctx.
 // Leaving a page cancels everything it started (ctx.api, ctx.on, ctx.every, ctx.events, ctx.onCleanup).
@@ -285,7 +286,13 @@ function putBack(view, kept) {
   }
 }
 
-function stageView(view, finishOld) {
+// a page that never says ready (nor fails) takes the old one's place this long after its mount returned
+const STAGE_MS = 12000;
+// a page a live refresh put on screen stays at least as long as it took to come, at most this long, before the next live
+// refresh: the controls of the page on screen are dead while the next one is built
+const REST_MS = 10000;
+// onSwap runs as soon as the new page is in the view: what it draws later goes there, not into the stage taken away
+function stageView(view, finishOld, onSwap) {
   // the old page's clean-up is let go of once it is handed on or run: the new page keeps this stage as long as it
   // lives, and would keep the page before it, and that one the page before, each with everything it drew
   const takeOld = () => { const f = finishOld; finishOld = null; return f; };
@@ -296,8 +303,7 @@ function stageView(view, finishOld) {
     visibility: 'hidden', pointerEvents: 'none', zIndex: '-1',
   });
   document.body.append(stage);
-  let done = false, quietT = 0, mo = null;
-  const maxT = setTimeout(() => commit(), 12000);
+  let done = false, ready = false, quietT = 0, maxT = 0, mo = null;
   const end = () => { done = true; clearTimeout(maxT); clearTimeout(quietT); mo?.disconnect(); stage.remove(); if (staged?.stage === stage) staged = null; };
   function commit() {
     if (done) return;
@@ -312,7 +318,8 @@ function stageView(view, finishOld) {
     for (let e = document.activeElement; e && e !== view && view.contains(e); e = e.parentElement) path.unshift([...e.parentElement.children].indexOf(e));
     holdScroll(view);
     view.replaceChildren(...nodes);
-    putBack(view, kept);
+    onSwap();
+    putBack(view, kept); // (the page's own handlers may draw)
     setStale(false); // the page built again has checked answers only
     takeOld()?.();
     if (path.length) {
@@ -321,10 +328,19 @@ function stageView(view, finishOld) {
       e?.focus?.({ preventScroll: true });
     }
   }
+  // The page's mount returned. One that is not ready yet stays off screen until it says ready or fails, however long its
+  // reads take (a busy server, a computer that slept): the old page is never swapped for an empty one. One that says
+  // neither is shown after STAGE_MS, once it has no request under way and has drawn something.
+  function mounted(busy) {
+    if (done || ready) return;
+    maxT = setTimeout(() => { if (busy() > 0 || !stage.hasChildNodes()) mounted(busy); else commit(); }, STAGE_MS);
+  }
   // after ready: wait until the new page has stopped changing (charts drawn, late parts loaded)
   // and has no request of its own under way (a route or a list that loads after ready), at most 6 s
   function settle(busy = () => 0) {
     if (done) return;
+    ready = true;
+    clearTimeout(maxT);
     const later = setTimeout(() => commit(), 6000);
     const again = () => {
       clearTimeout(quietT);
@@ -335,7 +351,7 @@ function stageView(view, finishOld) {
     again();
   }
   const drop = (keepOld) => { if (done) return null; end(); const f = takeOld(); if (keepOld) return f; f?.(); return null; };
-  staged = { stage, commit, settle, drop };
+  staged = { stage, commit, mounted, settle, drop };
   return staged;
 }
 
@@ -415,7 +431,24 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
     if (!document.activeElement || document.activeElement === document.body) frame.view().focus({ preventScroll: true });
   };
   const id = wall ? 'two-step-setup' : s.page;
-  const st = live ? stageView(frame.view(), finishOld) : null;
+  // (staging: a live refresh not on screen yet)
+  let shownOnce = false, refreshAsked = false, refreshWaits = false, staging = live, restUntil = 0;
+  // a refresh asked for before this page was ready and on screen: now that it is both
+  const askedRefresh = () => {
+    if (!refreshAsked || !shownOnce || staging) return;
+    refreshAsked = false;
+    setTimeout(() => rec.ctx.refresh(), 0);
+  };
+  const startedAt = performance.now();
+  const onSwap = () => {
+    view = frame.view();
+    if (rec.ctx) rec.ctx.view = view;
+    staging = false;
+    const now = performance.now();
+    restUntil = now + Math.min(now - startedAt, REST_MS);
+    askedRefresh();
+  };
+  const st = live ? stageView(frame.view(), finishOld, onSwap) : null;
   finishOld = null;
   let view = st ? st.stage : frame.view();
   let first = null; // the first draw's box (firstStage), once the page module is in
@@ -499,7 +532,8 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
   let car = null;
   if (s.car) {
     try {
-      car = await scope.get(api.apiPath`cars/${s.car}`, null, { maxAgeMs: 15000 });
+      // (a kept record may be from before the last change: what the live stream said since goes over it)
+      car = frame.withHeard(await scope.get(api.apiPath`cars/${s.car}`, null, { maxAgeMs: 15000 }));
     } catch (err) {
       if (api.isAbort(err) || !alive()) return;
       // not found, or not for this account (a 403 that is not the two-step set-up): the id is not kept in this browser
@@ -533,11 +567,14 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
   // the page module and its style sheet
   let mod;
   try {
-    mod = await loadPage(async () => {
+    const load = async () => {
       const m = await pageModule(id);
       if (m.css) await pageCss(id);
       return m;
-    });
+    };
+    // (a live refresh after a server update: the tab has this module already, and loading the address in full would
+    // lose what is typed, open or scrolled to; the next page loads in full)
+    mod = await (live ? load() : loadPage(load));
   } catch (err) {
     if (!alive()) return;
     console.error(err);
@@ -555,7 +592,6 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
     view = first.stage;
   }
 
-  let shownOnce = false, refreshAsked = false, refreshWaits = false;
   const moves = !!info.period && periodMoves(s.period);
   let onDay = null;
   const ctx = {
@@ -577,7 +613,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
       if (!warmedMain) { warmedMain = true; warmModules(MAIN.map((m) => () => pageModule(m))); }
       firstReadyDone();
       shownOnce = true;
-      if (refreshAsked) { refreshAsked = false; setTimeout(() => ctx.refresh(), 0); }
+      askedRefresh();
       st?.settle(() => scope.busy);
       // ready (once the fonts the page uses are in: a late swap would re-flow the text it just drew) and one snap of
       // what the page drew, after ready() too
@@ -634,16 +670,18 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
     navigate: (href, opts) => state.navigate(href, opts),
     reload: () => mount(state.current(), { keepScroll: true }),
     // live data changed (a 'rows' event): build the page again without taking the one on screen away first
-    // (asked before this page was ready: once it is, so a slow first load is never started over and over)
+    // (asked before this page was ready and on screen: once it is, so a slow load is never started over and over, and a
+    // finished page is never thrown away for the next one)
     refresh: () => {
       if (!alive()) return;
-      if (!shownOnce) { refreshAsked = true; return; }
+      if (!shownOnce || staging) { refreshAsked = true; return; }
+      if (refreshWaits) return;
+      const again = () => { refreshWaits = false; ctx.refresh(); };
+      const rest = restUntil - performance.now();
+      if (rest > 0) { refreshWaits = true; setTimeout(again, rest); return; }
       // the new page is built in one task of tens of ms (its tables, charts and maps), and its swap waits for the scroll
       // to rest anyway: building it then takes no frame from a scroll
-      if (scrolling()) {
-        if (!refreshWaits) { refreshWaits = true; afterScroll(() => { refreshWaits = false; ctx.refresh(); }); }
-        return;
-      }
+      if (scrolling()) { refreshWaits = true; afterScroll(again); return; }
       mount(state.current(), { keepScroll: true, live: true });
     },
   };
@@ -693,7 +731,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
   // start a whole-page snap of its own)
   setTimeout(() => afterScroll(rec.release), 2000);
   rec.drawn = true; // (a live refresh too: its page is the one whose place Back must find)
-  if (live) { showPending(); return; }
+  if (live) { st.mounted(() => scope.busy); showPending(); return; }
   // a link to a section of a page (/cars/c1/charges?…#habits): open the page there (it wins over a place kept for Back)
   let target = null;
   try { target = location.hash.length > 1 ? document.getElementById(decodeURIComponent(location.hash.slice(1))) : null; } catch { /* not valid percent-encoding: no section to open */ }

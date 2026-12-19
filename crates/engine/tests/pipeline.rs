@@ -2311,10 +2311,11 @@ fn a_bad_journal_record_loses_only_its_change_and_says_so() {
         assert_eq!((l.expected, l.found, l.from_ms, l.to_ms), (Some(IMPORTED + 5), Some(IMPORTED + 4), None, None));
         assert!(l.why.contains("no kept upload"), "{}", l.why);
         assert_eq!(aside_files(&fx), ["NOTE.txt", "drives.log", "drives.snap"], "both files kept");
-        // the whole history was rebuilt, so the carried id's purpose went to the drive made again
+        // the whole history was rebuilt, and the drive made again kept the id it was read with, its purpose on it
+        assert!(rows.iter().any(|d| d.id == fx.carried) && rows.iter().all(|d| d.id != fx.plain));
         let p = purposes(e.db(), fx.car, false);
-        assert_eq!((p.len(), p.get(&fx.plain).map(String::as_str)), (3, Some("on the carried id")), "{p:?}");
-        assert_eq!(r.relinked, 1, "{r:#?}");
+        assert_eq!((p.len(), p.get(&fx.carried).map(String::as_str)), (3, Some("on the carried id")), "{p:?}");
+        assert_eq!(r.relinked, 0, "{r:#?}");
         // the rows made from the logs are counted as made again (the rebuild cleared the one that read)
         assert_eq!(r.rebuilt, Some(1), "{r:#?}");
         // the purpose kept aside before is not this repair's loss
@@ -2434,21 +2435,85 @@ fn rows_an_earlier_check_moved_to_another_car_are_not_put_back_and_are_said() {
     });
 }
 
+/// The server killed once the table was written again and before the rebuild that follows began: the rebuild is asked
+/// for by whoever looks after the report next, and by the next start of itself, so the drives made from the logs come
+/// back.
 #[test]
-fn a_repair_no_rebuild_follows_is_ended_and_says_so() {
+fn a_repair_cut_off_before_its_rebuild_gets_it() {
+    let rt = rt();
+    rt.block_on(async {
+        for killed in [false, true] {
+            let fx = fixture(0).await;
+            cut_in_half(&fx.file("drives.snap"));
+            let kept = || Some(Kept { drives: fx.imported.clone(), gone: Vec::new() });
+            let mut e = restart(&fx, kept());
+            e.idle().await;
+            let r = e.repair_drives_table_without_rebuild(fx.car).unwrap().expect("repaired");
+            assert!(r.running(), "no rebuild has run");
+            assert!(drive_rows(&e, fx.car).iter().all(|d| d.source != Source::Live));
+            if killed {
+                drop(e);
+                e = restart(&fx, kept());
+            } else {
+                e.settle_repair(fx.car).unwrap();
+            }
+            e.idle().await;
+            assert_mended_from_a_cut_snapshot(&fx, &e);
+            let r = e.repair_report(fx.car).unwrap().unwrap();
+            assert!(!r.notes.iter().any(|n| n.contains("did not end")), "{:?}", r.notes);
+        }
+    });
+}
+
+/// A repair whose rebuild was cancelled is ended and says so, and no start asks for it again. One that a server before
+/// ended so because the server had stopped is taken up again, once.
+#[test]
+fn a_repair_whose_rebuild_was_cancelled_is_ended_and_says_so() {
     let rt = rt();
     rt.block_on(async {
         let fx = fixture(0).await;
         cut_in_half(&fx.file("drives.snap"));
-        let e = restart(&fx, Some(Kept { drives: fx.imported.clone(), gone: Vec::new() }));
+        let kept = || Some(Kept { drives: fx.imported.clone(), gone: Vec::new() });
+        let e = restart(&fx, kept());
         e.idle().await;
-        let r = e.repair_drives_table_without_rebuild(fx.car).unwrap().expect("repaired");
-        assert!(r.running(), "no rebuild has run");
+        e.repair_drives_table_without_rebuild(fx.car).unwrap().expect("repaired");
+        // the job is held before it starts until it is cancelled
+        let hold = Arc::new(std::sync::Barrier::new(2));
+        e.job_start_hook_set(Some(hold.clone()));
         e.settle_repair(fx.car).unwrap();
+        let job = e.jobs().into_iter().next().expect("the rebuild is asked for");
+        assert!(e.cancel(job.id));
+        std::thread::spawn(move || hold.wait());
+        e.idle().await;
+        assert_eq!(e.job(job.id).unwrap().status, engine::JobStatus::Cancelled);
+        e.settle_repair(fx.car).unwrap();
+        let ended = e.repair_report(fx.car).unwrap().unwrap();
+        assert!(ended.finished_ms.is_some(), "{ended:#?}");
+        assert!(ended.notes.iter().any(|n| n.contains("did not end")), "{:?}", ended.notes);
+        let lost = ended.lost.iter().find(|l| l.what == "drives made from logs").expect("said lost");
+        assert!(lost.why.contains("did not end"), "{lost:#?}");
+        assert!(!e.rebuild_pending(fx.car), "a cancelled rebuild is still noted as asked for");
+        drop(e);
+        let e = restart(&fx, kept());
+        e.idle().await;
+        assert_eq!(e.repair_report(fx.car).unwrap().unwrap(), ended, "asked for again though it was cancelled");
+
+        // as a server before kept it
+        let key = format!("car/{}/repair/drives", fx.car);
+        let raw = e.db().kv().get("engine", &key).unwrap().unwrap();
+        let mut old: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert!(old.as_object_mut().unwrap().remove("given_up").is_some());
+        e.db().kv().put("engine", &key, &serde_json::to_vec(&old).unwrap()).unwrap();
+        drop(e);
+        let e = restart(&fx, kept());
+        e.idle().await;
+        let live: Vec<u64> = drive_rows(&e, fx.car).iter().filter(|d| d.source == Source::Live).map(|d| d.id).collect();
+        assert_eq!(live, vec![fx.plain], "the drive from the logs is not back");
         let r = e.repair_report(fx.car).unwrap().unwrap();
-        assert!(r.finished_ms.is_some(), "{r:#?}");
-        assert!(r.notes.iter().any(|n| n.contains("did not end")), "{:?}", r.notes);
-        assert!(!r.lost.iter().any(|l| l.what == "drives made from logs" && !l.why.contains("did not end")), "{r:#?}");
+        assert!(r.finished_ms.is_some() && r.lost.is_empty() && r.unmatched == 0, "{r:#?}");
+        assert!(!r.notes.iter().any(|n| n.contains("did not end")), "{:?}", r.notes);
+        let p = purposes(e.db(), fx.car, false);
+        assert_eq!(p.get(&fx.plain).map(String::as_str), Some("on the carried id"), "{p:?}");
     });
 }
 
@@ -3154,5 +3219,161 @@ fn a_whole_rebuild_asked_for_with_no_writer_after_the_stop_ended_puts_no_mark() 
         assert!(r.is_err(), "a rebuild job was started once the engine had stopped: {r:?}");
         assert!(!k.engine.rebuild_pending(car), "a mark was written after the stop ended");
         assert_eq!(k.engine.writers_running(), 0, "a writer was left running");
+    });
+}
+
+/// A server killed (no orderly stop, so nothing marked by it) while the whole rebuild a preferred key asked for still
+/// waits out its settle time: the next start does it, once. Cancelled, it is not asked for again.
+#[test]
+fn a_whole_rebuild_asked_for_outlives_a_kill_before_it_begins() {
+    rt().block_on(async {
+        let k = kit_with(Options { workers: 2, rebuild_settle_ms: 120_000, ..Options::default() });
+        let car = car_of_minutes(&k, 4).await;
+        k.engine.set_preferred(KEY, true).unwrap();
+        let job = k.engine.jobs().into_iter().next().expect("a rebuild job");
+        assert!(job.waiting, "{job:?}");
+        let runs = |e: &Engine| e.rebuild_history().unwrap().into_iter().filter(|r| r.state == "done").count();
+        let next = || async {
+            let e = Engine::new(k.db.clone(), k.store.clone(), Options { workers: 2, ..Options::default() });
+            e.start().unwrap();
+            e.idle().await;
+            (runs(&e), e.rebuild_pending(car), e.stats().failures)
+        };
+        let (first, second) = (next().await, next().await);
+        // (the first engine, not killed here, would wait for its job at the end)
+        assert!(k.engine.cancel(job.id));
+        k.engine.idle().await;
+        assert_eq!(first, (1, false, 0), "the rebuild asked for before the kill");
+        assert_eq!(second, (1, false, 0), "done once");
+
+        let cause = engine::versions::Cause::owner(None);
+        let job = k.engine.rebuild_because(Scope::car(car), engine::jobs::What::WHOLE, cause, true).unwrap();
+        assert!(k.engine.rebuild_pending(car));
+        assert!(k.engine.cancel(job.id));
+        k.engine.idle().await;
+        assert!(!k.engine.rebuild_pending(car), "still asked for though it was cancelled");
+        assert_eq!(next().await, (1, false, 0));
+    });
+}
+
+/// A whole rebuild asked for before a kill is left to a full rebuild that comes first: the one the new version calls
+/// for, not planned yet as the start looks at the car, then one held in its grace. Its switch settles it, the history
+/// in use never made again in place; a run cancelled leaves it to a job then; one asked for again after the copy was
+/// made stays owed past the switch.
+#[test]
+fn a_whole_rebuild_asked_for_before_a_kill_is_left_to_the_full_rebuild_that_comes_first() {
+    use engine::full::{FullStatus, Phase, When};
+    rt().block_on(async {
+        for what in ["switched", "cancelled", "asked for again"] {
+            let slow = || Options { workers: 2, rebuild_settle_ms: 600_000, ..Options::default() };
+            let k = kit_with(slow());
+            let car = car_of_minutes(&k, 4).await;
+            k.engine.set_preferred(KEY, true).unwrap();
+            let killed = k.engine.jobs().into_iter().next().expect("a rebuild job");
+            k.engine.set_car_version(car, "decode-2.rules-3.dbc-00000000").unwrap();
+
+            let e = Engine::new(k.db.clone(), k.store.clone(), slow());
+            e.start().unwrap();
+            e.idle().await;
+            assert!(e.jobs().is_empty(), "{what}: before the plan: {:#?}", e.jobs());
+            e.full_rebuild_auto_plan(600_000).unwrap().expect("planned");
+            e.reconcile(Some(car));
+            e.idle().await;
+            assert!(e.jobs().is_empty(), "{what}: in its grace: {:#?}", e.jobs());
+            assert!(e.rebuild_pending(car), "{what}: the note is gone with nothing done");
+
+            if what == "cancelled" {
+                assert!(e.cancel_full_rebuild().unwrap());
+                e.idle().await;
+                let jobs = e.jobs();
+                assert!(jobs.len() == 1 && jobs[0].kind == "car", "{jobs:#?}");
+                assert!(!e.rebuild_pending(car), "not done once the run was cancelled");
+            } else {
+                let again = what == "asked for again";
+                if again {
+                    e.full_rebuild_hold_at(Some(Phase::Decoding));
+                }
+                e.full_rebuild_when(When::Now).unwrap();
+                let mut asked = None;
+                if again {
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                    while e.full_rebuild_status().unwrap().unwrap().phase != Phase::Decoding {
+                        assert!(std::time::Instant::now() < until, "never at its decoding");
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    let cause = engine::versions::Cause::import_moved();
+                    let job = e.rebuild_because(Scope::car(car), engine::jobs::What::WHOLE, cause, true).unwrap();
+                    asked = Some(job.id);
+                    e.full_rebuild_hold_at(None);
+                }
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while e.full_rebuild_status().unwrap().unwrap().running() {
+                    assert!(std::time::Instant::now() < until, "the full rebuild did not end");
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                assert_eq!(e.full_rebuild_status().unwrap().unwrap().status, FullStatus::Done);
+                if let Some(id) = asked {
+                    let note = k.db.kv().get("engine", &format!("car/{car}/rebuild_asked")).unwrap();
+                    assert!(note.is_some(), "what was asked for after the copy went with the switch");
+                    assert!(e.cancel(id));
+                }
+                e.idle().await;
+                assert_eq!(e.jobs().len(), usize::from(again), "made again in place: {:#?}", e.jobs());
+                assert!(!e.rebuild_pending(car), "{what}");
+            }
+            assert_eq!(e.stats().failures, 0, "{what}: {:?}", e.stats().last_error);
+            // (the first engine, not killed here, would wait for its job at the end)
+            k.engine.cancel(killed.id);
+            k.engine.idle().await;
+        }
+    });
+}
+
+/// A preferred key an older server stored, which noted nothing of the rebuild it asks for: the next start makes the
+/// car's history again, once, where its stored seconds are another key's, and leaves one that follows the key alone,
+/// though no such rebuild is among those kept.
+#[test]
+fn a_preferred_key_an_older_server_stored_is_followed_once_where_the_history_does_not() {
+    rt().block_on(async {
+        for lost in [true, false] {
+            let k = kit();
+            send(&k, 0).await;
+            k.engine.idle().await;
+            let car = the_car(&k);
+            let prefer = |key: &str| {
+                let mut c = k.db.car(car).unwrap().unwrap();
+                c.vehicle_keys = vec![KEY.into(), KEY2.into()];
+                c.preferred_key = Some(key.into());
+                k.db.update_car(c).unwrap();
+            };
+            prefer(if lost { KEY } else { KEY2 });
+            // the second recorder sees the car a degree further east (made up, to tell the two apart)
+            let east = LON + 1.0;
+            send_of(&k, KEY2, 0, east).await;
+            for i in 1..3 {
+                send(&k, i).await;
+                send_of(&k, KEY2, i, east).await;
+            }
+            k.engine.idle().await;
+            let lons = || -> Vec<f64> {
+                let p = k.db.read_points::<model::Sample>(car, model::Stream::Smo, T0_MS, T0_MS + 180_000).unwrap();
+                p.iter().filter_map(|s| s.lon).collect()
+            };
+            let of_key2 = |v: &[f64]| v.len() > 30 && v.iter().all(|l| (l - east).abs() < 0.1);
+            assert_eq!(of_key2(&lons()), !lost, "{:?}", lons());
+            // (as the older server left it)
+            prefer(KEY2);
+            k.db.kv().delete("engine", &format!("car/{car}/preferred_asked")).unwrap();
+            for _ in 0..2 {
+                let e = Engine::new(k.db.clone(), k.store.clone(), Options { workers: 2, ..Options::default() });
+                e.start().unwrap();
+                e.idle().await;
+                assert_eq!(e.stats().failures, 0, "{:?}", e.stats().last_error);
+                let runs = e.rebuild_history().unwrap().into_iter().filter(|r| r.state == "done").count();
+                assert_eq!(runs, usize::from(lost), "lost: {lost}");
+                assert!(!e.rebuild_pending(car));
+                assert!(of_key2(&lons()), "{:?}", lons());
+            }
+        }
     });
 }

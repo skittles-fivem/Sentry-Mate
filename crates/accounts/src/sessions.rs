@@ -6,6 +6,8 @@
 //! - **Kept in a sealed journal** (see [`crate::journal`]): a line when a session starts or ends (synced at once, so
 //!   a sign-out survives a crash), and "last seen" updates gathered in memory and written together at most once a
 //!   minute ([`SEEN_FLUSH_MS`]), so requests never rewrite a file. A crash loses at most a minute of "last seen".
+//!   On a server whose data moved away requests write none ([`crate::Accounts::no_last_seen_while`]).
+//!   An end that could not be written (a full disk) is kept and written with the next line, or by the upkeep.
 //! - **CSRF**: each session's token is derived from its cookie token ([`csrf_token`]), so nothing more is stored and
 //!   it changes with every sign-in. Every change the web layer accepts must carry it in [`CSRF_HEADER`].
 //!
@@ -28,13 +30,13 @@ use crate::error::{Error, Result, corrupt};
 use crate::journal::Journal;
 use crate::{AccountId, one_line};
 use base64::Engine;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use subtle::ConstantTimeEq;
 use vault::Vault;
 use zeroize::Zeroizing;
@@ -177,6 +179,9 @@ struct State {
     by_account: HashMap<AccountId, Vec<Hash>>,
     dirty: HashSet<Hash>,
     oldest_dirty_ms: Option<u64>,
+    /// Sessions ended here whose `end` line is not known to be on the disk yet: each write puts them in front, and
+    /// only one that went well takes them out, else a restart would bring the session back.
+    unwritten_ends: HashSet<Hash>,
 }
 
 impl State {
@@ -195,6 +200,17 @@ impl State {
         }
         self.dirty.remove(h);
         Some(live)
+    }
+
+    /// Removes a session whose times don't say that it has ended: its `end` line is to be written.
+    fn end(&mut self, h: &Hash) -> Option<Live> {
+        let live = self.remove(h)?;
+        self.unwritten_ends.insert(*h);
+        Some(live)
+    }
+
+    fn ends_to_write(&self) -> Vec<Hash> {
+        self.unwritten_ends.iter().copied().collect()
     }
 
     /// Every live session as a `new` line, as of now (for compaction); nothing is left to flush after it.
@@ -240,6 +256,23 @@ pub(crate) struct Sessions {
     /// Set by [`Sessions::retire`] (under `state`): the journal is another instance's from then on, and nothing here
     /// writes it again, neither a change, a flush nor the drop.
     retired: AtomicBool,
+    /// While it says yes, requests write no "last seen" times ([`crate::Accounts::no_last_seen_while`]).
+    unseen: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl crate::Accounts {
+    /// While `when` says yes, requests write no "last seen" times: they are gathered in memory and written once it
+    /// says no again. For a server whose data moved away: an open page would change the journal about once a minute,
+    /// and the new server, which copies it, could find the two different again and again. It is asked at each use of
+    /// a session, so it must be quick. The first one given stays.
+    pub fn no_last_seen_while(&self, when: impl Fn() -> bool + Send + Sync + 'static) {
+        self.sessions.unseen.get_or_init(|| Box::new(when));
+    }
+}
+
+/// The `end` lines of `ends`, then `events`.
+fn with_ends(ends: &[Hash], events: Vec<Event>) -> Vec<Event> {
+    ends.iter().map(|h| Event::End { h: hex::encode(h) }).chain(events).collect()
 }
 
 fn parse_hash(s: &str) -> Option<Hash> {
@@ -276,8 +309,13 @@ impl Sessions {
             }
             Err(_) => {}
         })?;
-        let s =
-            Sessions { state: Mutex::new(st), journal: Mutex::new(journal), vault, retired: AtomicBool::new(false) };
+        let s = Sessions {
+            state: Mutex::new(st),
+            journal: Mutex::new(journal),
+            vault,
+            retired: AtomicBool::new(false),
+            unseen: OnceLock::new(),
+        };
         s.sweep(now);
         Ok(s)
     }
@@ -286,19 +324,36 @@ impl Sessions {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Writes lines for changes just made to `st` (compacting instead when the journal has grown enough).
+    /// Writes lines for changes just made to `st`, the ends still to be written first (compacting instead when the
+    /// journal has grown enough: what it writes then leaves the ended ones out).
     fn write(&self, mut st: MutexGuard<'_, State>, events: Vec<Event>) -> Result<()> {
         if self.is_retired() {
             return Err(retired());
         }
         let mut j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+        let ends = st.ends_to_write();
         if j.wants_compaction(st.by_hash.len()) {
             let all = st.snapshot();
             drop(st);
-            return j.rewrite(&self.vault, &all);
+            j.rewrite(&self.vault, &all)?;
+        } else {
+            drop(st);
+            j.append(&self.vault, &with_ends(&ends, events))?;
         }
-        drop(st);
-        j.append(&self.vault, &events)
+        // (`state` is never waited for while the journal is held)
+        drop(j);
+        self.ends_written(&ends);
+        Ok(())
+    }
+
+    fn ends_written(&self, ends: &[Hash]) {
+        if ends.is_empty() {
+            return;
+        }
+        let mut st = self.lock();
+        for h in ends {
+            st.unwritten_ends.remove(h);
+        }
     }
 
     /// Starts a session; returns its token (for the cookie, never kept) and how it is listed.
@@ -320,7 +375,6 @@ impl Sessions {
             device: one_line(device, 120),
         };
         let view = live.view(&h);
-        let mut events = Vec::with_capacity(2);
         let mut st = self.lock();
         // the least recently used beyond the limit are signed out
         while st.by_account.get(&account).is_some_and(|l| l.len() >= MAX_PER_ACCOUNT) {
@@ -329,25 +383,30 @@ impl Sessions {
                 .get(&account)
                 .and_then(|l| l.iter().min_by_key(|x| st.by_hash.get(*x).map_or(0, |s| s.seen_ms)).copied());
             let Some(old) = oldest else { break };
-            st.remove(&old);
-            events.push(Event::End { h: hex::encode(old) });
+            st.end(&old);
         }
-        events.push(Event::New {
+        let new = Event::New {
             h: hex::encode(h),
             a: account,
             c: now,
             s: now,
             ip: live.address.clone(),
             d: live.device.clone(),
-        });
+        };
         st.insert(h, live);
-        self.write(st, events)?;
+        if let Err(e) = self.write(st, vec![new]) {
+            // nobody was given its token: it is not a device that is signed in
+            self.lock().end(&h);
+            return Err(e);
+        }
         Ok((token, h, view))
     }
 
     /// The session of a cookie token, if it is live; notes that it was used now, from `address`.
     pub(crate) fn touch(&self, token: &str, address: IpAddr, now: u64) -> Result<(Hash, SessionView)> {
         let h = token_hash(token).ok_or(Error::NotSignedIn)?;
+        // (asked before `state` is taken: what it looks at has locks of its own)
+        let unseen = self.unseen.get().is_some_and(|when| when());
         let mut st = self.lock();
         let Some(l) = st.by_hash.get_mut(&h) else { return Err(Error::NotSignedIn) };
         if l.expires_ms() <= now {
@@ -366,7 +425,7 @@ impl Sessions {
             st.dirty.insert(h);
             st.oldest_dirty_ms.get_or_insert(now);
         }
-        if st.oldest_dirty_ms.is_some_and(|t| t + SEEN_FLUSH_MS <= now) && !self.is_retired() {
+        if !unseen && st.oldest_dirty_ms.is_some_and(|t| t + SEEN_FLUSH_MS <= now) && !self.is_retired() {
             // write what has gathered, unless the journal is busy (then the next request does)
             let j = match self.journal.try_lock() {
                 Ok(j) => Some(j),
@@ -374,19 +433,24 @@ impl Sessions {
                 Err(TryLockError::WouldBlock) => None,
             };
             if let Some(mut j) = j {
-                let events = st.take_dirty();
+                let ends = st.ends_to_write();
+                let events = with_ends(&ends, st.take_dirty());
                 drop(st);
-                // a failed write loses only "last seen" times
-                let _ = j.append(&self.vault, &events);
+                // a failed write loses only "last seen" times (the ends wait for the next one)
+                let written = j.append(&self.vault, &events).is_ok();
+                drop(j);
+                if written {
+                    self.ends_written(&ends);
+                }
             }
         }
         Ok((h, view))
     }
 
-    /// Writes the "last seen" times gathered so far.
+    /// Writes the "last seen" times gathered so far, and the ends that could not be written before.
     pub(crate) fn flush(&self) -> Result<()> {
         let mut st = self.lock();
-        if st.dirty.is_empty() || self.is_retired() {
+        if (st.dirty.is_empty() && st.unwritten_ends.is_empty()) || self.is_retired() {
             return Ok(());
         }
         let events = st.take_dirty();
@@ -396,8 +460,8 @@ impl Sessions {
     /// Ends one session (by its hash). The account it was of, if it was live.
     pub(crate) fn end(&self, h: &Hash) -> Result<Option<AccountId>> {
         let mut st = self.lock();
-        let Some(live) = st.remove(h) else { return Ok(None) };
-        self.write(st, vec![Event::End { h: hex::encode(h) }])?;
+        let Some(live) = st.end(h) else { return Ok(None) };
+        self.write(st, Vec::new())?;
         Ok(Some(live.account))
     }
 
@@ -406,8 +470,8 @@ impl Sessions {
         let mut st = self.lock();
         let found = st.by_account.get(&account).and_then(|l| l.iter().find(|h| public_id(h) == id).copied());
         let Some(h) = found else { return Ok(false) };
-        st.remove(&h);
-        self.write(st, vec![Event::End { h: hex::encode(h) }])?;
+        st.end(&h);
+        self.write(st, Vec::new())?;
         Ok(true)
     }
 
@@ -423,10 +487,9 @@ impl Sessions {
             return Ok(0);
         }
         for h in &hashes {
-            st.remove(h);
+            st.end(h);
         }
-        let events = hashes.iter().map(|h| Event::End { h: hex::encode(h) }).collect();
-        self.write(st, events)?;
+        self.write(st, Vec::new())?;
         Ok(hashes.len())
     }
 
@@ -456,7 +519,7 @@ impl Sessions {
         self.lock().by_hash.len()
     }
 
-    /// The last write of this instance (the "last seen" times gathered, when `flush`): the journal is about to be
+    /// The last write of this instance (what [`Sessions::flush`] would write, when `flush`): the journal is about to be
     /// another instance's (a restart in the same process opens it again, an import's switch replaces it). From now on
     /// nothing here writes it, neither a change (refused), a request's batch, a flush nor the drop: an instance that
     /// outlives the new one's opening (a clone of the old server's state still held somewhere) never writes beside it.
@@ -467,10 +530,11 @@ impl Sessions {
         // always taken, even with nothing to write: a write that saw `retired` unset may have let `state` go and still
         // be appending (it holds the journal), and the journal must be done with before it is opened again
         let mut j = self.journal.lock().unwrap_or_else(|e| e.into_inner());
-        if !flush || st.dirty.is_empty() {
+        if !flush || (st.dirty.is_empty() && st.unwritten_ends.is_empty()) {
             return Ok(());
         }
-        let events = st.take_dirty();
+        let ends = st.ends_to_write();
+        let events = with_ends(&ends, st.take_dirty());
         drop(st);
         j.append(&self.vault, &events)
     }
@@ -533,6 +597,112 @@ mod tests {
 
     fn lock_journal(s: &Sessions) -> MutexGuard<'_, Journal> {
         s.journal.lock().unwrap()
+    }
+
+    #[test]
+    fn no_last_seen_is_written_while_the_data_moved_away_and_all_of_it_after() {
+        let (_t, data, v) = crate::journal::tests::vault();
+        let path = data.join("sessions.journal");
+        let s = Sessions::open(Arc::new(v), &path, T0).unwrap();
+        let (tok, _, _) = s.create(1, ip("192.0.2.2"), "Firefox", T0).unwrap();
+        let moved = Arc::new(AtomicBool::new(true));
+        let m = moved.clone();
+        assert!(s.unseen.set(Box::new(move || m.load(Ordering::SeqCst))).is_ok());
+        let before = lock_journal(&s).lines();
+        // a page left open for an hour, from another address half way
+        for i in 1..=60 {
+            let from = if i < 30 { "192.0.2.2" } else { "192.0.2.9" };
+            s.touch(&tok, ip(from), T0 + i * 60_000).unwrap();
+        }
+        assert_eq!(lock_journal(&s).lines(), before, "a use of the session was written");
+        assert_eq!(s.list(1, T0 + 3_600_000)[0].last_seen_ms, T0 + 3_600_000, "it is known here all the same");
+        // the move undone: the next use writes what was gathered
+        moved.store(false, Ordering::SeqCst);
+        s.touch(&tok, ip("192.0.2.9"), T0 + 3_601_000).unwrap();
+        assert_eq!(lock_journal(&s).lines(), before + 1);
+    }
+
+    #[test]
+    fn an_end_whose_write_failed_is_written_later_and_survives_a_restart() {
+        // the three ways a session is ended, each with the disk full at that moment
+        type EndOne = fn(&Sessions, &Hash) -> Result<()>;
+        let ways: [(&str, EndOne); 3] = [
+            ("end", |s, h| s.end(h).map(|_| ())),
+            ("end_by_id", |s, h| s.end_by_id(1, &public_id(h)).map(|_| ())),
+            ("end_account", |s, _| s.end_account(1, None).map(|_| ())),
+        ];
+        // what writes it after: the upkeep, another change, the last write before a restart, or the drop alone
+        type Later = fn(&Sessions);
+        let laters: [(&str, Later); 4] = [
+            ("flush", |s| s.flush().unwrap()),
+            ("another change", |s| {
+                s.create(3, ip("192.0.2.3"), "Safari", T0 + 1).unwrap();
+            }),
+            ("retire", |s| s.retire(true).unwrap()),
+            ("drop", |_| ()),
+        ];
+        for (way, end) in ways {
+            for (later, write) in laters {
+                let (_t, data, v) = crate::journal::tests::vault();
+                let v = Arc::new(v);
+                let path = data.join("sessions.journal");
+                let s = Sessions::open(v.clone(), &path, T0).unwrap();
+                let (lost, h, _) = s.create(1, ip("192.0.2.1"), "a lost phone", T0).unwrap();
+                let (kept, _, _) = s.create(2, ip("192.0.2.2"), "Firefox", T0).unwrap();
+                lock_journal(&s).fail_next_append = true;
+                assert!(end(&s, &h).is_err(), "{way}: the person is told");
+                assert!(matches!(s.touch(&lost, ip("192.0.2.1"), T0), Err(Error::NotSignedIn)), "{way}");
+                write(&s);
+                drop(s);
+                let s = Sessions::open(v, &path, T0 + 2).unwrap();
+                let back = s.touch(&lost, ip("192.0.2.1"), T0 + 2);
+                assert!(matches!(back, Err(Error::NotSignedIn)), "{way}, then {later}: it came back");
+                s.touch(&kept, ip("192.0.2.2"), T0 + 2).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_written_end_is_written_once_and_a_session_that_was_not_is_none() {
+        let (_t, data, v) = crate::journal::tests::vault();
+        let s = Sessions::open(Arc::new(v), &data.join("s.journal"), T0).unwrap();
+        let (_, h, _) = s.create(1, ip("192.0.2.1"), "first", T0).unwrap();
+        s.end(&h).unwrap();
+        let lines = lock_journal(&s).lines();
+        s.flush().unwrap();
+        assert_eq!(lock_journal(&s).lines(), lines);
+        // a sign-in whose line could not be written gave nobody a token: it is not listed
+        lock_journal(&s).fail_next_append = true;
+        assert!(s.create(1, ip("192.0.2.1"), "never given", T0).is_err());
+        assert!(s.list(1, T0).is_empty());
+    }
+
+    #[test]
+    fn a_new_password_ends_the_other_devices_also_when_that_could_not_be_written_at_once() {
+        use crate::{Accounts, Audit, Client, Hashing, Options, SignIn};
+        let (t, data, v) = crate::journal::tests::vault();
+        let v = Arc::new(v);
+        let clock: crate::Clock = Arc::new(|| T0);
+        let open = || {
+            let audit = Arc::new(Audit::open(data.join("audit"), v.clone(), clock.clone()).unwrap());
+            let options = Options { hashing: Hashing::FAST_FOR_TESTS, clock: clock.clone(), ..Options::default() };
+            Accounts::open(data.join("accounts"), v.clone(), audit, options).unwrap()
+        };
+        let acc = open();
+        let home = Client::new(ip("192.0.2.2"), "Firefox");
+        let code = acc.start_setup(&t.path().join("SETUP-CODE.txt")).unwrap().code;
+        let ns = acc.setup(&code, "owner", "a first long passphrase", &home).unwrap();
+        let me = acc.authenticate(&ns.token, &home).unwrap();
+        let Ok(SignIn::Done(other)) = acc.sign_in("owner", "a first long passphrase", &home) else {
+            panic!("the owner has no two-step sign-in")
+        };
+        lock_journal(&acc.sessions).fail_next_append = true;
+        assert!(acc.set_password(&me, "a first long passphrase", me.account.id, "a second long passphrase").is_err());
+        drop(acc);
+        let acc = open();
+        assert!(matches!(acc.authenticate(&other.token, &home), Err(Error::NotSignedIn)));
+        acc.authenticate(&ns.token, &home).unwrap();
+        assert!(matches!(acc.sign_in("owner", "a second long passphrase", &home), Ok(SignIn::Done(_))));
     }
 
     #[test]

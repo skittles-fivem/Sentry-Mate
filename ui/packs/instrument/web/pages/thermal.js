@@ -94,13 +94,26 @@ export async function prefetch(ctx) { await ctx.api.get(pathOf(ctx.carId)); }
 
 export async function mount(ctx) {
   const { car, carId: cid, tz } = ctx;
+  // asleep or not: the newest word. Heard from before the load on (the stream sends a change once). `car` may have been
+  // read a moment before that, so /now is read as well: its answer counts unless the stream said something meanwhile
+  let asleep = car.now?.state === 'asleep', heard = false, repaint = null;
+  const setState = (state) => {
+    if (!state || (state === 'asleep') === asleep) return;
+    asleep = !asleep;
+    repaint?.();
+  };
+  ctx.events('now', (ev) => {
+    const state = ev.data?.car === cid ? ev.data.now?.state : null;
+    if (state) { heard = true; setState(state); }
+  });
+  ctx.api.get(`cars/${encodeURIComponent(cid)}/now`, null, { fresh: true }).then((n) => { if (!heard && ctx.alive()) setState(n?.state); }, () => {});
   // (with it the server pushes what changes, for 30 s each time it is asked)
   const read = () => ctx.api.get(pathOf(cid), { watch: 1 }, { fresh: true });
   let first;
   try { first = await read(); } catch (e) { ctx.fail(e); return null; }
   if (!ctx.alive()) return null;
 
-  let screen = screenOf(ctx.query), unit = pressureUnit(ctx.prefs), asleep = car.now?.state === 'asleep';
+  let screen = screenOf(ctx.query), unit = pressureUnit(ctx.prefs);
   let feed = { body: first, elapsed: () => 0 };
   const reading = () => readingsOf(feed.body, feed.elapsed());
 
@@ -200,6 +213,7 @@ export async function mount(ctx) {
   unitPick.set(unit);
   replace(ctx.view, page);
   show(screen);
+  repaint = () => paintStatus(reading());
   ctx.ready();
 
   if (globalThis.IntersectionObserver) {
@@ -230,10 +244,6 @@ export async function mount(ctx) {
     if (!document.hidden) seenAt = performance.now();
     feed.show(!document.hidden);
     wake();
-  });
-  ctx.events('now', (ev) => {
-    const state = ev.data?.car === cid ? ev.data.now?.state : null;
-    if (state && (state === 'asleep') !== asleep) { asleep = state === 'asleep'; paintStatus(reading()); }
   });
   // nothing new for too long: the readings stop being live by themselves
   ctx.every(1000, () => { if (wasLive && !document.hidden && performance.now() - seenAt > SEEN_MS && !reading().live) draw(); });

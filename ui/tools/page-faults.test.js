@@ -528,6 +528,82 @@ for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
     });
   });
 
+  test(`${pack}: renaming a place sends no price, whatever mix of prices it has, and the editor shows them all`, { skip: SKIP, timeout: 180000 }, async () => {
+    await withPack(pack, [], async ({ origin, context }) => {
+      const place = (await (await context.request.get(`${origin}/api/v1/places?limit=200`)).json()).items.find((x) => x.price);
+      assert.ok(place, 'the made-up data has a priced place');
+      const rate = (per_kwh, per_minute) => ({ name: 'Peak', days: 'all', from: '16:00', to: '21:00', per_kwh, per_minute });
+      const price = (p) => ({ currency: 'USD', per_kwh: null, per_minute: null, session_fee: null, tiers: null, rates: [], ...p });
+      const tiers = { steps: [{ from_kwh: 0, per_kwh: 0.16 }, { from_kwh: 1000, per_kwh: 0.1 }], cycle_day: 1, base_kwh: 0 };
+      const cases = [
+        ['a rate with both, a standard price per kWh', 'both', price({ per_kwh: 0.3, rates: [rate(0.4, 0.1)] })],
+        ['a rate per kWh, a standard price per minute', 'both', price({ per_minute: 0.05, rates: [rate(0.4, null)] })],
+        ['a rate per minute, a standard price per kWh', 'both', price({ per_kwh: 0.3, rates: [rate(null, 0.1)] })],
+        ['a rate per minute, tiered prices', 'tiers', price({ tiers, rates: [rate(null, 0.1)] })],
+      ];
+      for (const [name, mode, p] of cases) {
+        let sent = null;
+        const { page, errors } = await openPage(context, `${origin}/places?place=${place.id}`, 'places', (pg) => pg.route(new RegExp(`/api/v1/places/${place.id}(\\?|$)`), (r) => {
+          const shown = { ...place, price: p, prices: [{ from: null, source: 'typed', price: p }], price_source: 'typed' };
+          if (r.request().method() !== 'PATCH') return r.fulfill({ json: shown });
+          sent = JSON.parse(r.request().postData());
+          return r.fulfill({ json: { ...shown, ...sent, effect: {} } });
+        }));
+        assert.equal(await page.locator('[aria-label="Priced by"] button[aria-pressed="true"]').getAttribute('data-v'), mode, name);
+        for (const k of ['per_kwh', 'per_minute']) {
+          const el = page.locator(`main input[data-path="price.rates.0.${k}"]`);
+          assert.equal(await el.inputValue(), p.rates[0][k] == null ? '' : String(p.rates[0][k]), `${name}: the rate's ${k}`);
+          if (p[k] != null) assert.equal(await page.locator(`main input[name="${k}"]`).inputValue(), String(p[k]), `${name}: the standard ${k}`);
+        }
+        await page.fill('main input[name="name"]', 'Renamed place');
+        const saved = page.waitForResponse((r) => r.request().method() === 'PATCH' && /\/places\//.test(new URL(r.url()).pathname));
+        await page.locator('main button[type="submit"]', { hasText: 'Save changes' }).first().click();
+        await saved;
+        assert.deepEqual(Object.keys(sent).sort(), ['name', 'version'], `${name}: only the name was sent`);
+        assert.deepEqual(errors, []);
+        await page.close();
+      }
+    });
+  });
+
+  test(`${pack}: a place without a time zone says it follows the car's, and any zone can be chosen`, { skip: SKIP, timeout: 180000 }, async () => {
+    await withPack(pack, [], async ({ origin, context }) => {
+      const place = (await (await context.request.get(`${origin}/api/v1/places?limit=200`)).json()).items.find((x) => x.price);
+      let sent = null;
+      const { page, errors } = await openPage(context, `${origin}/places?place=${place.id}`, 'places', (pg) => pg.route(new RegExp(`/api/v1/places/${place.id}(\\?|$)`), (r) => {
+        if (r.request().method() !== 'PATCH') return r.fulfill({ json: { ...place, time_zone: null } });
+        sent = JSON.parse(r.request().postData());
+        return r.fulfill({ json: { ...place, ...sent, effect: {} } });
+      }));
+      const zone = page.locator('main select[name="time_zone"]');
+      assert.equal(await zone.inputValue(), '');
+      assert.match(await zone.evaluate((s) => s.selectedOptions[0].textContent), /Automatic: the car.s own zone/);
+      assert.match(await page.locator('.pl-price-body').innerText(), /clock in the car.s own time zone/);
+      assert.doesNotMatch(await page.locator('.pl-price-body').innerText(), /below zero is allowed/);
+      // the first real zone of the list, which was the one shown as if chosen
+      const first = await zone.locator('option').nth(1).getAttribute('value');
+      await zone.selectOption(first);
+      const saved = page.waitForResponse((r) => r.request().method() === 'PATCH' && /\/places\//.test(new URL(r.url()).pathname));
+      await page.locator('main button[type="submit"]', { hasText: 'Save changes' }).first().click();
+      await saved;
+      assert.deepEqual(sent, { time_zone: first, version: place.version });
+      assert.deepEqual(errors, []);
+    });
+  });
+
+  test(`${pack}: the Battery page's charge level for All time asks from the start of the history`, { skip: SKIP, timeout: 180000 }, async () => {
+    await withPack(pack, [], async ({ origin, context }) => {
+      const asked = [];
+      const { errors } = await openPage(context, `${origin}/cars/c1/battery?preset=all`, 'battery', (pg) => pg.on('request', (r) => {
+        const u = new URL(r.url());
+        if (u.pathname.endsWith('/battery-level')) asked.push([u.searchParams.get('from_ms'), u.searchParams.get('bucket')]);
+      }));
+      assert.ok(asked.length, 'the page read the charge level');
+      assert.ok(asked.every(([from, bucket]) => from === '0' && bucket === null), JSON.stringify(asked));
+      assert.deepEqual(errors, []);
+    });
+  });
+
   test(`${pack}: Charges and Statistics for cars that are not there say so once, and ask the server for none of them`, { skip: SKIP, timeout: 180000 }, async () => {
     await withPack(pack, [], async ({ origin, context }) => {
       for (const [route, id] of [['/charges?cars=zzz', 'charges'], ['/statistics?cars=zzz,yyy', 'statistics']]) {

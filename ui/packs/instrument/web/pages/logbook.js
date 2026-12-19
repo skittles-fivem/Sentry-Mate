@@ -3,6 +3,7 @@
 //   start and end and the odometer kilometres missing before each drive), a page at a time (limit, after or
 //   offset, at_ms for Jump to date; purpose, q, sort on the server); every page carries the totals, the counts
 //   per purpose, the continuity check and the rows per rule of the whole period. CSV and PDF hold every row.
+//   A period of more drives than the server lists (truncated) says so above the figures; its CSV is refused.
 // - The table is a box of about ten rows that scrolls under its header; only the rows in view are drawn
 //   (core/table.js windowTable).
 // - A purpose per drive (business, commute, private) with a relation and a note: typed by an admin
@@ -60,6 +61,20 @@ export async function mount(ctx) {
   let places = [];     // for rule names and the rule form
   let rules = [];
 
+  // the car's drives changed: read again, once per 2 s at most (a rebuild says so every second). Heard from before the
+  // first read: the stream sends a change once, and one that comes while the page loads is read once it is ready
+  let rowsTimer = 0, loaded = false, changedSince = false;
+  ctx.events('rows', (ev) => {
+    const d = ev?.data || {};
+    if (d.car !== cid || !(d.kinds || []).includes('drives') || rowsTimer) return;
+    rowsTimer = setTimeout(() => {
+      rowsTimer = 0;
+      if (!ctx.alive()) return;
+      if (loaded) refresh(); else changedSince = true;
+    }, 2000);
+  });
+  ctx.onCleanup(() => clearTimeout(rowsTimer));
+
   const root = h('div', { class: 'lb-page' });
 
   /* ---------- head: the car, the period and the exports */
@@ -103,6 +118,16 @@ export async function mount(ctx) {
     side: h('div', { class: 'lb-export-btns' }, exportCsv, exportPdf),
   }, totalsSlot,
   h('p', { class: 'note' }, 'The table below has its own Download CSV, with the purpose filter and the search applied. The full CSV and the PDF hold every drive of the period.'));
+
+  // A period of more drives than a logbook lists: the first ones only, and said.
+  const cutSlot = h('section', { class: 'panel panel-pad', hidden: true });
+  function paintCut() {
+    const count = data?.truncated ? data.count : null;
+    if (!changed(cutSlot, count)) return;
+    cutSlot.hidden = count == null;
+    replace(cutSlot, count == null ? null : h('p', { class: 'note lb-unset', role: 'status' }, icon('warn', 'ico--sm'),
+      ` This period has more drives than one logbook lists. Only its first ${formatNumber(count)} drives are in the table, the counts, the continuity check and the PDF; the totals per purpose count every drive. The CSV is not made for it: choose a shorter period.`));
+  }
 
   /* ---------- continuity */
   const contSlot = h('div');
@@ -301,6 +326,7 @@ export async function mount(ctx) {
   /* ---------- loading */
   function paintSummary() {
     if (!ctx.alive()) return;
+    paintCut();
     paintTotals();
     paintContinuity();
     paintRules();
@@ -324,7 +350,7 @@ export async function mount(ctx) {
     paintRules();
   }
 
-  root.append(head, filters, h('div', { class: 'lb-summary' }, exportPanel, contPanel), table.el, rulesPanel);
+  root.append(head, filters, cutSlot, h('div', { class: 'lb-summary' }, exportPanel, contPanel), table.el, rulesPanel);
 
   // Fetch first: the router's loading skeleton stays up until the answer is in, so the page never
   // claims "no drives" or "0 rows" while the request is still in flight.
@@ -413,14 +439,7 @@ export async function mount(ctx) {
     return busy;
   }
 
-  // the car's drives changed: read again, once per 2 s at most (a rebuild says so every second)
-  let rowsTimer = 0;
-  ctx.events('rows', (ev) => {
-    const d = ev?.data || {};
-    if (d.car !== cid || !(d.kinds || []).includes('drives') || rowsTimer) return;
-    rowsTimer = setTimeout(() => { rowsTimer = 0; if (ctx.alive()) refresh(); }, 2000);
-  });
-  ctx.onCleanup(() => clearTimeout(rowsTimer));
-
   ctx.ready();
+  loaded = true;
+  if (changedSince) refresh();
 }

@@ -69,6 +69,31 @@ pub struct Row {
     pub detected_by: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed_modules: Option<Vec<String>>,
+    /// What is known of a parked row's two ends (its battery %, range and their changes are worked out from them for
+    /// the rows of a page, [`fill_energy`]); nothing on the other rows.
+    #[serde(skip)]
+    pub(crate) ends: Ends,
+}
+
+/// One end of a parked row: the battery % and the rated range there.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct ParkedEnd {
+    soc: Option<f64>,
+    range_km: Option<f64>,
+    /// It lies inside the stay (a gap in the data or a health test cut the row there), not at a drive or charge: only
+    /// the row's own samples say what the car had there.
+    cut: bool,
+}
+
+impl ParkedEnd {
+    const CUT: ParkedEnd = ParkedEnd { soc: None, range_km: None, cut: true };
+}
+
+/// A parked row's start and end.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Ends {
+    start: ParkedEnd,
+    end: ParkedEnd,
 }
 
 fn point(w: &super::Where) -> Point {
@@ -150,6 +175,8 @@ type Piece = (u64, u64, Row);
 /// Rows of the stretch `[x, y)` between `before` and `after` (`after` none: the stretch still going, `y` now): parked,
 /// cut at unknown spans of [`GAP_MS`] or more into gap rows. `unknowns` are the stretch's unknown spans (with their
 /// reason when it is known already). `now_reasons` are what keeps the car awake now, for the parked row still going.
+/// `before` and `after` say what the battery had at the stretch's two ends alone: a row cut by a gap has its values at
+/// the cut from its own samples ([`fill_energy`]).
 #[allow(clippy::too_many_arguments)]
 fn stretch_rows(
     x: u64,
@@ -165,7 +192,7 @@ fn stretch_rows(
 ) {
     let open = after.is_none();
     let at = before.end.clone().or(before.start.clone());
-    let (soc0, range0) = (before.soc_end_pct, before.range_end_km);
+    let first = ParkedEnd { soc: before.soc_end_pct, range_km: before.range_end_km, cut: false };
     let (soc1, range1) = match after {
         Some(n) => (
             r(n.soc_end_pct.zip(n.soc_delta_pct).map(|(e, d)| e - d), 1),
@@ -173,6 +200,16 @@ fn stretch_rows(
         ),
         None => (r(now_soc.0, 1), r(now_soc.1, 1)),
     };
+    let last = ParkedEnd { soc: soc1, range_km: range1, cut: false };
+    // where the stretch's last values were read: its end, or (still going, and silent up to now) where the data stopped
+    let mut read_to = y;
+    if open {
+        for &(ga, gb, _) in unknowns.iter().rev() {
+            if gb >= read_to {
+                read_to = read_to.min(ga);
+            }
+        }
+    }
     let parked = |from: u64, to: u64, out: &mut Vec<Row>| {
         if to <= from {
             return;
@@ -187,11 +224,11 @@ fn stretch_rows(
             odometer_km: before.odometer_km,
             distance_km: None,
             duration_ms: to - from,
-            soc_end_pct: soc1,
-            soc_delta_pct: r(soc1.zip(soc0).map(|(a, b)| a - b), 1),
-            range_end_km: range1,
-            range_delta_km: r(range1.zip(range0).map(|(a, b)| a - b), 1),
-            // the energy is read for the rows of a page only ([`fill_energy`])
+            // the battery %, the range and the energy are filled in for the rows of a page only ([`fill_energy`])
+            soc_end_pct: None,
+            soc_delta_pct: None,
+            range_end_km: None,
+            range_delta_km: None,
             energy_delta_kwh: None,
             energy_basis: None,
             outside_avg_c: None,
@@ -209,6 +246,10 @@ fn stretch_rows(
             version_source: None,
             detected_by: None,
             changed_modules: None,
+            ends: Ends {
+                start: if from == x { first } else { ParkedEnd::CUT },
+                end: if to == y || to == read_to { last } else { ParkedEnd::CUT },
+            },
         });
     };
     let mut cur = x;
@@ -247,6 +288,7 @@ fn stretch_rows(
             version_source: None,
             detected_by: None,
             changed_modules: None,
+            ends: Ends::default(),
         });
         cur = gb;
     }
@@ -395,6 +437,7 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
             version_source: None,
             detected_by: None,
             changed_modules: None,
+            ends: Ends::default(),
         })
     };
     let charge_row = |ch: &Charge| -> QResult<Row> {
@@ -441,6 +484,7 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
             version_source: None,
             detected_by: None,
             changed_modules: None,
+            ends: Ends::default(),
         })
     };
     let mut pieces: Vec<Piece> = Vec::new();
@@ -574,6 +618,7 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
             version_source: named.source,
             detected_by: ev.map(|_| "fingerprint"),
             changed_modules: ev.map(super::firmware::modules_of),
+            ends: Ends::default(),
         });
     }
     health_test_rows(e, car, now, &mut out)?;
@@ -584,7 +629,8 @@ pub(crate) fn all_rows_of(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
 
 /// Takes the time `[start, end)` out of the parked rows: a row wholly inside it is dropped, one that runs into it ends
 /// where it starts, one that runs out of it starts where it ends, and one that spans it is both (the part after it a
-/// row of its own, `parked:{end}`). A row still open ends at `open_end` for the counting.
+/// row of its own, `parked:{end}`). A row still open ends at `open_end` for the counting. An end the cut made has none
+/// of the stay's values ([`ParkedEnd::cut`]).
 fn cut_parked(out: &mut Vec<Row>, start: u64, end: u64, open_end: u64) {
     let mut after = Vec::new();
     out.retain_mut(|row| {
@@ -616,16 +662,19 @@ fn cut_parked(out: &mut Vec<Row>, start: u64, end: u64, open_end: u64) {
             let mut tail = row.clone();
             tail.id = format!("parked:{end}");
             tail.start_ms = end;
+            tail.ends.start = ParkedEnd::CUT;
             trim(&mut tail, end, row_end);
             after.push(tail);
         }
         if row.start_ms < start {
             trim(row, row.start_ms, start);
             row.end_ms = Some(start);
+            row.ends.end = ParkedEnd::CUT;
         } else {
             trim(row, end, row_end);
             row.id = format!("parked:{end}");
             row.start_ms = end;
+            row.ends.start = ParkedEnd::CUT;
         }
         true
     });
@@ -710,13 +759,17 @@ fn health_test_rows(e: &Engine, car: CarId, now: u64, out: &mut Vec<Row>) -> QRe
             version_source: None,
             detected_by: Some(t.detected_by.word()),
             changed_modules: None,
+            ends: Ends::default(),
         });
     }
     Ok(())
 }
 
-/// The energy the pack lost over each parked row (negative, `energy_basis` `measured` from its own counter or
-/// energy remaining, `estimated` from the range lost), as `/parked` measures a spell.
+/// Each parked row's battery % and range at its end and how far they moved, and the energy the pack lost over it
+/// (negative, `energy_basis` `measured` from its own counter or energy remaining, `estimated` from the range lost), as
+/// `/parked` measures a spell. At an end a gap or a health test cut, the values are those of the row's own sample
+/// nearest to it: never one from across the cut, whose loss is not this row's. With no sample in the row they are
+/// not known there.
 fn fill_energy(e: &Engine, car: CarId, rated_wh_km: Option<f64>, rows: &mut [Row]) -> QResult<()> {
     let now = crate::now_ms();
     let mut sampler: Option<super::parked::Sampler<'_>> = None;
@@ -726,11 +779,22 @@ fn fill_energy(e: &Engine, car: CarId, rated_wh_km: Option<f64>, rows: &mut [Row
             Some(s) => s,
             None => sampler.insert(super::parked::Sampler::new(e, car, Source::Live, &super::parked::END_FIELDS)?),
         };
-        let first = s.at(x, x.saturating_sub(super::parked::EDGE_MS), y)?;
-        let last = s.at(y, x, y.saturating_add(super::parked::EDGE_MS))?;
-        let range1 = row.range_end_km;
-        let range0 = range1.zip(row.range_delta_km).map(|(e, d)| e - d);
-        let (k, method) = super::parked::energy_of(Some(&first), Some(&last), range0, range1, rated_wh_km);
+        let Ends { mut start, mut end } = row.ends;
+        let first = s.at(x, if start.cut { x } else { x.saturating_sub(super::parked::EDGE_MS) }, y)?;
+        let last = s.at(y, x, if end.cut { y } else { y.saturating_add(super::parked::EDGE_MS) })?;
+        for (at, read) in [(&mut start, &first), (&mut end, &last)] {
+            if at.cut {
+                // (in [`super::parked::END_FIELDS`]: the battery % third, the rated range fourth)
+                at.soc = r(read.get(2).copied().flatten(), 1);
+                at.range_km = r(read.get(3).copied().flatten(), 1);
+            }
+        }
+        row.soc_end_pct = end.soc;
+        row.soc_delta_pct = r(end.soc.zip(start.soc).map(|(b, a)| b - a), 1);
+        row.range_end_km = end.range_km;
+        row.range_delta_km = r(end.range_km.zip(start.range_km).map(|(b, a)| b - a), 1);
+        let (k, method) =
+            super::parked::energy_of(Some(&first), Some(&last), start.range_km, end.range_km, rated_wh_km);
         row.energy_delta_kwh = r(k.map(|k| -k), 3);
         row.energy_basis = k.map(|_| if method == "range" { "estimated" } else { "measured" });
     }
@@ -944,9 +1008,14 @@ pub fn states(e: &Engine, car: CarId, period: &Period, paging: &Paging) -> QResu
             }
             Ok(true)
         })?;
-        for d in super::drives::rows(e, car, period, Some(super::SourceFilter::Live))? {
-            driving += d.end_ms.min(b_eff).saturating_sub(d.start_ms.max(a));
-        }
+        // (a drive that began before the period and goes on into it too: its time in the period is driven, not parked)
+        let shown = super::system::Shown::new(e, car, Some(super::SourceFilter::Live))?;
+        super::reports::overlapping::<Drive>(e, car, a, b_eff, Some(Source::Live), false, |d| {
+            if shown.keep(d.source, d.inputs, d.start_ms) {
+                driving += d.end_ms.min(b_eff).saturating_sub(d.start_ms.max(a));
+            }
+            Ok(true)
+        })?;
     }
     let (items, next) = super::drives::page_of(best, limit, &sig)?;
     let whole = b_eff.saturating_sub(first.unwrap_or(a).max(a));
@@ -1099,10 +1168,12 @@ pub fn activity(e: &Engine, car: CarId, period: &Period) -> QResult<Scoped<Activ
 pub const STRIP_SEGMENTS: u64 = 1500;
 
 /// `/cars/{car}/activity` for the strip: [`activity`] with segments shorter than the period's `1/max` folded into
-/// the one before them (or after, at the start), so the answer stays near `max` segments however long the period.
+/// the one before them (or after, at the start), so the answer stays near `max` segments however long the period. The
+/// period counts from its first segment: the whole history asks from 1970, and nothing is drawn before the first data.
 pub fn activity_strip(e: &Engine, car: CarId, period: &Period, max: u64) -> QResult<Scoped<Activity>> {
     let mut act = activity(e, car, period)?;
-    let min = (act.body.to_ms.saturating_sub(act.body.from_ms) / max.max(1)).max(1);
+    let from = act.body.items.first().map_or(act.body.from_ms, |s| s.start_ms);
+    let min = (act.body.to_ms.saturating_sub(from) / max.max(1)).max(1);
     act.body.items = fold(std::mem::take(&mut act.body.items), min);
     Ok(act)
 }
@@ -1506,6 +1577,7 @@ mod tests {
             version_source: None,
             detected_by: None,
             changed_modules: None,
+            ends: Ends::default(),
         }
     }
 
@@ -1513,8 +1585,13 @@ mod tests {
     fn a_test_inside_a_parked_row_leaves_the_time_before_and_after_it() {
         const H: u64 = 3_600_000;
         let mut rows = vec![parked(8 * H, Some(20 * H))];
+        let end = |soc: f64| ParkedEnd { soc: Some(soc), range_km: None, cut: false };
+        rows[0].ends = Ends { start: end(80.0), end: end(70.0) };
         cut_parked(&mut rows, 10 * H, 11 * H, 30 * H);
         rows.sort_by_key(|r| r.start_ms);
+        // the stay's values stay at its own two ends: what the car had at the cuts is for the rows' samples to say
+        assert_eq!(rows[0].ends, Ends { start: end(80.0), end: ParkedEnd::CUT });
+        assert_eq!(rows[1].ends, Ends { start: ParkedEnd::CUT, end: end(70.0) });
         let got: Vec<(&str, u64, Option<u64>, u64, u64)> = rows
             .iter()
             .map(|r| (r.id.as_str(), r.start_ms, r.end_ms, r.duration_ms, r.parked_ms.as_ref().unwrap().asleep))

@@ -171,8 +171,30 @@ def get_states(req):
     }
 
 
+STRIP_SEGMENTS = 1500
+
+
+def _fold(segs, least):
+    """As the real server's strip: a segment shorter than `least` ms goes into the one it touches, whatever its kind."""
+    out = []
+    for s in segs:
+        prev = out[-1] if out else None
+        if prev is not None and prev["end_ms"] >= s["start_ms"]:
+            same = (prev["kind"] == s["kind"] and prev["ref"] is None and s["ref"] is None
+                    and prev["sources"] == s["sources"])
+            if s["end_ms"] - s["start_ms"] < least or same:
+                prev["end_ms"] = max(prev["end_ms"], s["end_ms"])
+                continue
+            if prev["end_ms"] - prev["start_ms"] < least:
+                s["start_ms"] = min(s["start_ms"], prev["start_ms"])
+                out.pop()
+        out.append(s)
+    return out
+
+
 def get_activity(req):
     a, b = req.period(DAY)
+    full = req.bool_param("full", False) or req.csv
     h = req.history()
     items = []
     if h is not None:
@@ -188,6 +210,9 @@ def get_activity(req):
                     items[-1]["end_ms"] = y
                 else:
                     items.append({"kind": kind, "start_ms": x, "end_ms": y, "ref": ref, **S.of_seg(s)})
+    if not full and items:
+        # (from the first segment on: the whole history asks from 1970)
+        items = _fold(items, max(1, (min(b, req.now) - items[0]["start_ms"]) // STRIP_SEGMENTS))
     return {"car": req.car, "time_zone": req.tz(), "from_ms": a, "to_ms": min(b, req.now), "items": items,
             "next": None}
 

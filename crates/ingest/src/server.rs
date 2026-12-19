@@ -31,6 +31,7 @@ use crate::api::{Conn, EXPORTER_LABEL, Exporter, TokenShown};
 use axum::Router;
 use axum::response::IntoResponse;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
@@ -92,9 +93,9 @@ pub struct Identity {
 const KEY_LABEL: &str = "tls/key";
 const NEXT_CERT: &str = "next-cert.pem";
 const NEXT_KEY: &str = "next-key.sealed";
-/// The common name `rcgen` gives the certificates it makes (issuer and subject): how a certificate this server made
-/// is told from the owner's own.
-const MADE_HERE_CN: &[u8] = b"rcgen self signed cert";
+/// The common name of the certificates older versions made (issuer and subject): how one of those is told from the
+/// owner's own. A newer one is told by its serial number ([`made_here_serial`]), which tells a stranger nothing.
+const OLD_MADE_HERE_CN: &[u8] = b"rcgen self signed cert";
 
 fn other(e: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::other(e.to_string())
@@ -106,6 +107,8 @@ impl Identity {
         self.chain.first().map(|c| hex::encode(Sha256::digest(c.as_ref()))).unwrap_or_default()
     }
 
+    /// The pair in `dir`, as it is. With none there, a new one for `localhost` and the `names` that say nothing of
+    /// the home network ([`private_name`]).
     pub fn load_or_create(dir: &Path, names: &[String], vault: &vault::Vault) -> std::io::Result<Identity> {
         let (cert, plain_key, sealed) = (dir.join("cert.pem"), dir.join("key.pem"), dir.join("key.sealed"));
         std::fs::create_dir_all(dir)?;
@@ -118,16 +121,24 @@ impl Identity {
             std::fs::remove_file(&plain_key)?;
         }
         if !cert.exists() || !sealed.exists() {
-            let (cert_pem, key_pem) = make(names)?;
+            let (private, names): (Vec<String>, Vec<String>) =
+                names.iter().cloned().partition(|n| cert_name(n).is_some_and(|n| private_name(&n)));
+            if !private.is_empty() {
+                tracing::warn!(
+                    "left out of the certificate, which anyone who reaches a port can read: {}. Save them under \
+                     Settings: Server and access (Change names), where they can also be put in it",
+                    private.join(", ")
+                );
+            }
+            let (cert_pem, key_pem) = make(&names)?;
             vault.write_file(&sealed, KEY_LABEL, key_pem.as_bytes()).map_err(other)?;
             // whole or not at all, like every file of the data folder (a copy never sees half a certificate)
             vault::write_private(&cert, cert_pem.as_bytes())?;
         }
-        let chain = rustls_pemfile::certs(&mut std::io::BufReader::new(std::fs::File::open(&cert)?))
-            .collect::<Result<Vec<_>, _>>()?;
+        let chain =
+            CertificateDer::pem_slice_iter(&std::fs::read(&cert)?).collect::<Result<Vec<_>, _>>().map_err(other)?;
         let pem = vault.read_file(&sealed, KEY_LABEL).map_err(other)?.ok_or_else(|| other("no TLS key"))?;
-        let key = rustls_pemfile::private_key(&mut &pem[..])?
-            .ok_or_else(|| other("the TLS key file holds no private key"))?;
+        let key = PrivateKeyDer::from_pem_slice(&pem).map_err(|_| other("the TLS key file holds no private key"))?;
         if chain.is_empty() {
             return Err(other("cert.pem holds no certificate"));
         }
@@ -136,7 +147,7 @@ impl Identity {
 
     /// rustls settings: TLS 1.3 only, HTTP/1.1.
     pub fn tls_config(&self) -> Result<Arc<rustls::ServerConfig>, rustls::Error> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut c = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_no_client_auth()
@@ -145,13 +156,14 @@ impl Identity {
         Ok(Arc::new(c))
     }
 
-    /// Whether this server made the certificate (self-signed, with the name `rcgen` gives it), not the owner.
+    /// Whether this server made the certificate (self-signed, with the serial number it gives one, or the name older
+    /// versions gave it), not the owner.
     pub fn made_here(&self) -> bool {
-        self.chain.first().is_some_and(|c| made_here(c.as_ref()))
+        self.chain.first().is_some_and(|c| made_here(c.as_ref(), self.key.secret_der()))
     }
 
     fn certified(&self) -> Result<CertifiedKey, rustls::Error> {
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
         let c = CertifiedKey::from_der(self.chain.clone(), self.key.clone_key(), &provider)?;
         Ok(c)
     }
@@ -192,8 +204,50 @@ pub fn cert_names(names: &[String]) -> (Vec<String>, Vec<String>) {
     (good, bad)
 }
 
+/// Whether a name (as [`cert_name`] writes it) says something of the home network and is of no use outside it: a
+/// private, link-local, shared (100.64.0.0/10) or loopback address, a name without a dot, or one under an ending
+/// that the internet doesn't have (`.local`, `.lan`, `.home`, `.internal` and the like). Anyone who opens a
+/// connection can read the certificate, so such a name goes in only when the owner asks for it. `localhost` says
+/// nothing: every certificate made here has it. (The settings page has the same rule: `homeName` in
+/// `ui/packs/instrument/web/pages/settings-server.js`.)
+pub fn private_name(n: &str) -> bool {
+    if let Ok(ip) = n.parse::<IpAddr>() {
+        return match ip.to_canonical() {
+            IpAddr::V4(a) => {
+                let o = a.octets();
+                let shared = o[0] == 100 && (o[1] & 0xc0) == 64;
+                shared || a.is_private() || a.is_loopback() || a.is_link_local() || a.is_unspecified()
+            }
+            // fc00::/7 (unique local), fe80::/10 (link-local) and fec0::/10 (the old site-local)
+            IpAddr::V6(a) => {
+                let first = a.segments()[0];
+                let local = (first & 0xfe00) == 0xfc00 || (first & 0xff80) == 0xfe80;
+                local || a.is_loopback() || a.is_unspecified()
+            }
+        };
+    }
+    const ENDINGS: [&str; 10] =
+        ["local", "lan", "home", "internal", "localdomain", "localhost", "intranet", "corp", "private", "arpa"];
+    match n.rsplit_once('.') {
+        None => n != "localhost",
+        // (all digits at the end: a piece of an address)
+        Some((_, end)) => ENDINGS.contains(&end) || end.bytes().all(|b| b.is_ascii_digit()),
+    }
+}
+
+/// The serial number of a certificate made here with this key (DER): 20 bytes like any other's, which only the
+/// key's holder can tell from random ones. The first byte keeps it positive and at its whole length.
+fn made_here_serial(key: &[u8]) -> [u8; 20] {
+    let h = Sha256::new().chain_update(b"sentry-mate certificate serial\0").chain_update(key).finalize();
+    let mut s = [0u8; 20];
+    s.copy_from_slice(&h[..20]);
+    s[0] = (s[0] & 0x3f) | 0x40;
+    s
+}
+
 /// A new self-signed certificate for `localhost` and `names` (the same generator the first start uses): its PEM
-/// and its key's PEM. What is not a name ([`cert_name`]) is left out, never written in as a DNS name.
+/// and its key's PEM. What is not a name ([`cert_name`]) is left out, never written in as a DNS name. Its common
+/// name is `localhost`, as many self-signed ones have.
 fn make(names: &[String]) -> std::io::Result<(String, zeroize::Zeroizing<String>)> {
     let mut sans = vec!["localhost".to_string()];
     let (good, bad) = cert_names(names);
@@ -205,8 +259,16 @@ fn make(names: &[String]) -> std::io::Result<(String, zeroize::Zeroizing<String>
             sans.push(n);
         }
     }
-    let made = rcgen::generate_simple_self_signed(sans).map_err(other)?;
-    Ok((made.cert.pem(), zeroize::Zeroizing::new(made.key_pair.serialize_pem())))
+    // (a P-256 key, as every certificate made here had: the devices that pin it know that kind; the library's own
+    // choice is another)
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(other)?;
+    let mut params = rcgen::CertificateParams::new(sans).map_err(other)?;
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params.distinguished_name.push(rcgen::DnType::CommonName, "localhost");
+    let key_der = zeroize::Zeroizing::new(key.serialize_der());
+    params.serial_number = Some(made_here_serial(&key_der).to_vec().into());
+    let cert = params.self_signed(&key).map_err(other)?;
+    Ok((cert.pem(), zeroize::Zeroizing::new(key.serialize_pem())))
 }
 
 fn sync_dir(dir: &Path) {
@@ -270,10 +332,10 @@ fn der(b: &[u8]) -> Option<Element<'_>> {
     Some((tag, &rest[..len], &b[..head + len], &rest[len..]))
 }
 
-/// Whether a certificate (DER) is one this server made: its issuer is its subject, and that names `rcgen`'s
-/// common name.
-fn made_here(cert: &[u8]) -> bool {
-    let issuer_and_subject = || -> Option<(&[u8], &[u8])> {
+/// Whether a certificate (DER) with this key (DER) is one this server made: its issuer is its subject, and it has
+/// the serial number one made here has, or the common name of the ones older versions made.
+fn made_here(cert: &[u8], key: &[u8]) -> bool {
+    let parts = || -> Option<(&[u8], &[u8], &[u8])> {
         let (0x30, c, _, _) = der(cert)? else { return None };
         let (0x30, tbs, _, _) = der(c)? else { return None };
         let mut rest = tbs;
@@ -281,14 +343,16 @@ fn made_here(cert: &[u8]) -> bool {
         if rest.first() == Some(&0xa0) {
             rest = der(rest)?.3;
         }
-        let (_, _, _, rest) = der(rest)?; // the serial number
+        let (_, serial, _, rest) = der(rest)?;
         let (_, _, _, rest) = der(rest)?; // the signature algorithm
         let (0x30, _, issuer, rest) = der(rest)? else { return None };
         let (_, _, _, rest) = der(rest)?; // validity
         let (0x30, _, subject, _) = der(rest)? else { return None };
-        Some((issuer, subject))
+        Some((serial, issuer, subject))
     };
-    issuer_and_subject().is_some_and(|(i, s)| i == s && i.windows(MADE_HERE_CN.len()).any(|w| w == MADE_HERE_CN))
+    let Some((serial, issuer, subject)) = parts() else { return false };
+    let old = || issuer.windows(OLD_MADE_HERE_CN.len()).any(|w| w == OLD_MADE_HERE_CN);
+    issuer == subject && (serial == made_here_serial(key) || old())
 }
 
 /// Why no new certificate was made.
@@ -360,7 +424,7 @@ impl LiveCert {
 
     /// rustls settings that serve whatever certificate this holds: TLS 1.3 only, HTTP/1.1.
     pub fn tls_config(self: &Arc<Self>) -> Result<Arc<rustls::ServerConfig>, rustls::Error> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut c = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_no_client_auth()
@@ -375,8 +439,9 @@ impl LiveCert {
         !self.made_here() || self.dir.join("key.pem").exists()
     }
 
-    /// Makes a new self-signed certificate for `localhost` and `names`, seals its key, puts the pair in place
-    /// (crash-safe: see [`Identity`]) and serves it from now on. Blocking (file writes). Answers its SHA-256.
+    /// Makes a new self-signed certificate for `localhost` and `names` (all of them: the caller leaves out the ones
+    /// strangers are not to read, [`private_name`]), seals its key, puts the pair in place (crash-safe: see
+    /// [`Identity`]) and serves it from now on. Blocking (file writes). Answers its SHA-256.
     /// Refused when the server runs with the owner's own certificate ([`own`](Self::own)).
     pub fn renew(&self, names: &[String]) -> Result<String, RenewError> {
         let _one = self.making.lock().unwrap_or_else(|e| e.into_inner());
@@ -830,11 +895,27 @@ mod tests {
 
         // in the certificate: the address as an IP address, nothing of the rest
         let (pem, _) = make(&names).unwrap();
-        let der = rustls_pemfile::certs(&mut pem.as_bytes()).next().unwrap().unwrap();
+        let der = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
         let has = |b: &[u8]| der.windows(b.len()).any(|w| w == b);
         assert!(has(&[0x87, 4, 192, 0, 2, 5]), "an IP address SAN");
         assert!(has(b"nas.lan") && has(b"localhost"));
         assert!(!has(b"192.0.2.5") && !has(b"bad name") && !has(b"*.lan"));
+    }
+
+    #[test]
+    fn names_of_the_home_network_are_told_from_public_ones() {
+        let private = "169.254.0.7 100.64.0.7 127.0.0.1 0.0.0.0 fd00::7 fe80::7 ::1 ::ffff:169.254.0.7 nas nas.local \
+                       nas.lan nas.home a.nas.internal nas.home.arpa nas.localdomain 10.0.0";
+        for n in private.split(' ') {
+            assert!(private_name(n), "{n}");
+        }
+        for a in [[10, 0, 0, 7], [172, 16, 0, 7], [192, 168, 0, 7]] {
+            assert!(private_name(&IpAddr::from(a).to_string()), "{a:?}");
+        }
+        let public = "localhost car.example.org lan.example.org 192.0.2.5 172.32.0.7 100.128.0.7 2001:db8::7";
+        for n in public.split(' ') {
+            assert!(!private_name(n), "{n}");
+        }
     }
 
     #[test]

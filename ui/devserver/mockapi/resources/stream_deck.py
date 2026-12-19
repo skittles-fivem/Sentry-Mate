@@ -3,9 +3,10 @@ picks, the values of their Now on Stream Deck keys, and the plugin that reads it
 
 As the real server: making a link asks for the admin's own password again (and the code with two-step sign-in on);
 the token is answered once and only its SHA-256 is kept; a new link stops the older one; `car=` that is not one of the
-link's cars answers as a car that does not exist; wrong tokens are counted per address. The stats are the plugin's own
-list (ui/streamdeck/com.sentrymate.stats.sdPlugin/stats.js), worked out from the mock's Now. Nothing is served over
-HTTPS here (the dev server is plain HTTP on this computer): the real server answers only over TLS.
+link's cars answers as a car that does not exist; wrong tokens are counted per address, and with no link every token is
+a wrong one. The stats are the plugin's own list (ui/streamdeck/com.sentrymate.stats.sdPlugin/stats.js), worked out from
+the mock's Now. Nothing is served over HTTPS here (the dev server is plain HTTP on this computer): the real server
+answers only over TLS.
 """
 
 from __future__ import annotations
@@ -117,14 +118,52 @@ def _mine(req, link):
         raise ApiError(403, "not_allowed", EVERY_CAR)
 
 
+def _maker_gone(req, link):
+    """Whether the account that made the link may no longer read its cars itself (the link goes on working)."""
+    from .auth import maker_now
+    a = maker_now(req.store, link["made_by"], link["made_ms"])
+    return a is None or not all(req.store.sees(a, c) for c in _cars(req, link))
+
+
+def _maker_told(req, link):
+    """The maker's name, when the account may know of them."""
+    from .auth import _account_seen
+    a = next((x for x in req.store.accounts.values() if x["name"] == link["made_by"]), None)
+    return link["made_by"] if req.account["cars"] == "all" or (a and _account_seen(req, a)) else None
+
+
+def left_by(req, a):
+    """The link in the answer of the account `a`, when it made it and it works on though its maker is gone."""
+    link = _state(req.store)["link"]
+    if link is None or link["made_by"] != a["name"] or a["created_ms"] > link["made_ms"]:
+        return []
+    if not _theirs(req, link) or not _maker_gone(req, link):
+        return []
+    return [{"kind": "stream_deck", "id": None, "name": "Stream Deck link", "car": None}]
+
+
+def notices(req):
+    link = _state(req.store)["link"]
+    if link is None or not _theirs(req, link) or not _maker_gone(req, link):
+        return []
+    by = _maker_told(req, link)
+    return [{"code": "stream_deck_maker_gone", "level": "warning",
+             "message": f"The Stream Deck link still works, but the account that made it{f' ({by})' if by else ''} may "
+                        "no longer see its cars. Make a new link if your deck uses it, or turn it off.",
+             "since_ms": None, "fix_link": "/settings/integrations#stream-deck",
+             "detail": {"made_by": by, "made_ms": link["made_ms"]}}]
+
+
 def view(req, link):
-    """The link as the account may see it: only its cars they see, and while it reads another car not when it was
-    made, and `changeable` false (as the server)."""
+    """The link as the account may see it: only its cars they see, and while it reads another car not when or by whom
+    it was made, and `changeable` false (as the server)."""
     z = plugin_zip()
     whole = link is None or _theirs(req, link)
     return {
         "enabled": link is not None,
         "made_ms": link["made_ms"] if link and whole else None,
+        "made_by": _maker_told(req, link) if link and whole else None,
+        "maker_gone": _maker_gone(req, link) if link and whole else None,
         "changeable": whole,
         "cars": [{"id": c, "name": _name(req.store, c)} for c in _cars(req, link)
                  if req.store.sees(req.account, c)] if link else [],
@@ -208,14 +247,14 @@ def _token(req):
 
 def _admit(req, budget="plain"):
     """The link, the token checked; `budget`: what the request counts against (`plain`: PER_MINUTE, `watch`: a
-    waiting request's own WATCH_PER_MINUTE)."""
+    waiting request's own WATCH_PER_MINUTE). With no link every token is a wrong one, counted and answered as one, so a
+    stranger can't tell whether there is a link."""
     st = req.store
     s = _state(st)
     link = s["link"]
-    if link is None:
-        raise ApiError(404, "no_link", "There is no Stream Deck link: an admin makes one in Settings: Integrations.")
     t = _token(req)
-    right = t is not None and hmac.compare_digest(hashlib.sha256(t.encode()).hexdigest(), link["token_sha256"])
+    right = (link is not None and t is not None
+             and hmac.compare_digest(hashlib.sha256(t.encode()).hexdigest(), link["token_sha256"]))
     now = req.now
     if not right:
         addr = req.headers.get("X-Forwarded-For") or "127.0.0.1"
@@ -226,7 +265,8 @@ def _admit(req, budget="plain"):
             raise ApiError(429, "throttled", "Too many requests: wait a moment.",
                            headers={"Retry-After": str(max(1, (since + WRONG_WINDOW_MS - now + 999) // 1000))})
         s["wrong"][addr] = (n + 1, since)
-        raise ApiError(401, "bad_token", "The Stream Deck link's token is missing or wrong: paste the whole link again.")
+        raise ApiError(401, "bad_token", "The Stream Deck link's token is missing or wrong, or the link was turned off: "
+                                         "paste the whole link again, or ask an admin for a new one.")
     used = s.setdefault("watched", [0, 0]) if budget == "watch" else s["used"]
     limit = WATCH_PER_MINUTE if budget == "watch" else PER_MINUTE
     if now - used[1] >= 60_000:

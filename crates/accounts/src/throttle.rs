@@ -1,11 +1,13 @@
-//! Slowing down guessing: failed sign-ins (wrong passwords, codes, setup codes and password confirmations) are counted
-//! per address and per account, and after a few the next try has to wait: 30 s, then twice as long each time, up to
-//! 15 minutes. A right answer clears the count.
+//! Slowing down guessing: failed sign-ins (wrong passwords, codes and setup codes) are counted per address and per
+//! account, wrong passwords and codes typed again for a change per session, and after a few the next try has to wait:
+//! 30 s, then twice as long each time, up to 15 minutes. A right answer clears the count.
 //!
 //! - **Per address** stops one machine trying many accounts; **per account** stops many machines (a botnet) trying
 //!   one account. The account count is kept apart for the home network and outside it, so guessing from the internet
 //!   can't lock the owner out at home. Two-step codes have a count of their own per account, cleared only by a right
 //!   code: knowing the password doesn't buy faster guessing of codes.
+//! - **Per session** for what a signed-in person types again: a stranger's wrong sign-ins never hold back the owner's
+//!   password change or the switch that turns car control off, from wherever the owner is signed in.
 //! - **Unknown accounts are counted the same way as real ones** (by the name typed), so the answers say nothing about
 //!   which accounts exist.
 //! - **A try is counted when it starts**, before the slow password check, and cleared if it was right: a burst of
@@ -34,6 +36,18 @@ struct Strikes {
     last_ms: u64,
 }
 
+impl Strikes {
+    /// The clock was set back since the last failure (it was ahead, say, until the time was synced): the failure and
+    /// what its wait had left to run count from now on, not from a time still to come, so nobody waits for as long as
+    /// the clock moved. The count stays.
+    fn follow_clock(&mut self, now: u64) {
+        if self.last_ms > now {
+            self.until_ms = now + self.until_ms.saturating_sub(self.last_ms);
+            self.last_ms = now;
+        }
+    }
+}
+
 /// The wait after `failures` failures.
 pub fn wait_after(failures: u32) -> u64 {
     if failures < FREE_FAILURES {
@@ -57,7 +71,12 @@ impl Throttle {
         self.map.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn wait_ms(map: &HashMap<String, Strikes>, keys: &[String], now: u64) -> u64 {
+    fn wait_ms(map: &mut HashMap<String, Strikes>, keys: &[String], now: u64) -> u64 {
+        for k in keys {
+            if let Some(s) = map.get_mut(k) {
+                s.follow_clock(now);
+            }
+        }
         keys.iter()
             .filter_map(|k| map.get(k))
             .filter(|s| s.last_ms + FORGET_AFTER_MS > now)
@@ -72,7 +91,7 @@ impl Throttle {
 
     /// Whether these keys may try now (nothing is counted).
     pub(crate) fn check(&self, keys: &[String], now: u64) -> Result<()> {
-        match Self::wait_ms(&self.lock(), keys, now) {
+        match Self::wait_ms(&mut self.lock(), keys, now) {
             0 => Ok(()),
             ms => Err(Self::refuse(ms)),
         }
@@ -82,7 +101,7 @@ impl Throttle {
     /// [`Throttle::success`] clears it.
     pub(crate) fn begin(&self, keys: &[String], now: u64) -> Result<()> {
         let mut map = self.lock();
-        match Self::wait_ms(&map, keys, now) {
+        match Self::wait_ms(&mut map, keys, now) {
             0 => {}
             ms => return Err(Self::refuse(ms)),
         }
@@ -113,7 +132,7 @@ impl Throttle {
     /// anyone back, fewest failures first (a key whose wait has just ended still knows how long the next one is),
     /// then those holding back, again fewest failures first.
     fn make_room(map: &mut HashMap<String, Strikes>, max: usize, now: u64) {
-        map.retain(|_, s| s.last_ms + FORGET_AFTER_MS > now);
+        Self::forget_old(map, now);
         let target = max - max / 10;
         if map.len() <= target {
             return;
@@ -127,9 +146,16 @@ impl Throttle {
         }
     }
 
+    fn forget_old(map: &mut HashMap<String, Strikes>, now: u64) {
+        map.retain(|_, s| {
+            s.follow_clock(now);
+            s.last_ms + FORGET_AFTER_MS > now
+        });
+    }
+
     /// Forgets keys whose last failure was a day ago.
     pub(crate) fn sweep(&self, now: u64) {
-        self.lock().retain(|_, s| s.last_ms + FORGET_AFTER_MS > now);
+        Self::forget_old(&mut self.lock(), now);
     }
 
     /// How many keys are remembered now.
@@ -191,6 +217,32 @@ mod tests {
         t.begin(&k, later).unwrap();
         t.check(&k, later).unwrap();
         t.sweep(later + FORGET_AFTER_MS + 1);
+        assert_eq!(t.tracked(), 0);
+    }
+
+    #[test]
+    fn a_clock_set_back_makes_nobody_wait_for_as_long_as_it_moved() {
+        let t = Throttle::new(100);
+        let (one, many) = (keys("ip:192.0.2.1"), keys("ip:192.0.2.2"));
+        let (now, ahead) = (1_000_000, 1_000_000 + 3 * 3600 * 1000);
+        t.begin(&one, ahead).unwrap();
+        for _ in 0..FREE_FAILURES {
+            t.begin(&many, ahead).unwrap();
+        }
+        // one mistake while the clock was three hours ahead: no wait, as ever
+        t.check(&one, now).unwrap();
+        // five: the wait they earned, from now, and it ends
+        assert!(matches!(t.check(&many, now), Err(Error::Throttled { retry_after_s: 30 })));
+        assert!(matches!(t.check(&many, now + 29_000), Err(Error::Throttled { retry_after_s: 1 })));
+        // the count went on: the next wait is longer
+        t.begin(&many, now + 30_000).unwrap();
+        assert!(matches!(t.check(&many, now + 30_000), Err(Error::Throttled { retry_after_s: 60 })));
+        // and a key nobody asks for is forgotten a day after the clock was set back, not a day after its time
+        let t = Throttle::new(100);
+        t.begin(&one, ahead).unwrap();
+        t.sweep(now);
+        assert_eq!(t.tracked(), 1);
+        t.sweep(now + FORGET_AFTER_MS);
         assert_eq!(t.tracked(), 0);
     }
 

@@ -154,7 +154,9 @@ def view(req):
     b = _t(req).mqtt_broker
     from .integrations import cert_sha256
     names = list(req.store.cert_names)
-    host = next((n for n in names if n != "localhost"), names[0] if names else None)
+    # (the saved host names first: the certificate may leave a name of the home network out)
+    known = req.store.server_settings["host_names"] + names
+    host = next((n for n in known if n != "localhost"), names[0] if names else None)
     port = 443
     url = (lambda s: f"{s}://[{host}]:{port}" if host and ":" in host else f"{s}://{host}:{port}" if host else None)
     sha = cert_sha256(req.store)
@@ -175,7 +177,7 @@ def view(req):
     return {
         "enabled": on, "set_up": set_up_now, "version": b["version"], "enabled_ms": b["enabled_ms"], "port": port,
         "hosts": names, "certificate": {"sha256": sha, "own": bool(getattr(req.store, "cert_own", False))},
-        "logins": [_login(l, sum(1 for c in clients if c["login"] == l["id"])) for l in b["logins"]],
+        "logins": [_login(req, l, sum(1 for c in clients if c["login"] == l["id"])) for l in b["logins"]],
         "topics": {"enabled": b["topics"]["enabled"], "cars": _cars_view(req, b)},
         "status": {
             "running": on, "clients": clients,
@@ -196,12 +198,43 @@ def view(req):
     }
 
 
-def _login(l, connected):
+def _maker_gone(req, l):
+    """Whether the account that made the login is no longer an admin who sees every car (None: not known)."""
+    if not l.get("made_by"):
+        return None
+    from .auth import maker_now
+    a = maker_now(req.store, l["made_by"], l["made_by_ms"])
+    return a is None or a["cars"] != "all"
+
+
+def left_by(req, a):
+    """The logins in the answer of the account `a`: those it made that work on though their maker is gone."""
+    b = _t(req).mqtt_broker
+    if b is None or not b["enabled"]:
+        return []
+    return [{"kind": "mqtt_login", "id": l["id"], "name": l["name"], "car": None} for l in b["logins"]
+            if l.get("made_by") == a["name"] and a["created_ms"] <= l["made_by_ms"] and _maker_gone(req, l)]
+
+
+def notices(req):
+    b = _t(req).mqtt_broker
+    left = [l for l in b["logins"] if _maker_gone(req, l)] if b and b["enabled"] else []
+    if not left:
+        return []
+    names = ", ".join(f"{l['name']} (made by {l['made_by']})" for l in left)
+    return [{"code": "mqtt_login_maker_gone", "level": "warning",
+             "message": f"The built-in MQTT broker still lets in {names}, though that account is no longer an admin who "
+                        "sees every car. Give a login you use a new password, or remove it.",
+             "since_ms": None, "fix_link": "/settings/integrations#mqtt-broker",
+             "detail": {"logins": [l["id"] for l in left]}}]
+
+
+def _login(req, l, connected):
     return {"id": l["id"], "name": l["name"], "username": l["username"], "access": l["access"],
             "kind": l.get("kind"), "car": l.get("car"), "disabled": bool(l.get("disabled")),
             "prefix": l["prefix"] if l["access"] == "bridge" else None,
             "read": list(l["read"]) if l["access"] == "read" else [], "created_ms": l["created_ms"],
-            "connected": connected}
+            "connected": connected, "made_by": l.get("made_by"), "maker_gone": _maker_gone(req, l)}
 
 
 def _password():
@@ -371,7 +404,8 @@ def add_login(req):
             raise conflict("mqtt_broker_off", "Turn the built-in MQTT broker on first.")
         if len(b["logins"]) >= MAX_LOGINS:
             raise invalid({"name": "At most 16 logins: remove one first."})
-        l = {"name": name, "access": access, "prefix": None, "read": [], "created_ms": req.now}
+        l = {"name": name, "access": access, "prefix": None, "read": [], "created_ms": req.now,
+             "made_by": req.account["name"], "made_by_ms": req.now}
         if access == "bridge":
             p = prefix or BRIDGE
             if not prefix_ok(p):
@@ -408,7 +442,7 @@ def add_login(req):
             else f"read only under {', '.join(l['read'])}")
     st.record(req.account, "mqtt-broker-login-added", f"mqtt-broker:{l['id']}",
               f"Added the MQTT broker login {name} (user {l['username']}, {what}).")
-    return {"login": _login(l, 0), "password": pw, "version": b["version"], "_created": True}
+    return {"login": _login(req, l, 0), "password": pw, "version": b["version"], "_created": True}
 
 
 def _login_of(req):
@@ -438,11 +472,12 @@ def reset_login(req):
         _not_carlink(l)
         pw = _password()
         l["sha256"] = _sha(pw)
+        l["made_by"], l["made_by_ms"] = req.account["name"], req.now  # the login is this admin's now
         b["version"] += 1
         st.rev += 1
     st.record(req.account, "mqtt-broker-login-reset", f"mqtt-broker:{l['id']}",
               f"Gave the MQTT broker login {l['name']} a new password; its clients were disconnected.")
-    return {"login": _login(l, 0), "password": pw, "version": b["version"]}
+    return {"login": _login(req, l, 0), "password": pw, "version": b["version"]}
 
 
 def remove_login(req):

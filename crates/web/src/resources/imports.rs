@@ -52,6 +52,7 @@ use engine::query::imports::{self as im, BackupCar, TeslafiSettings};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -124,8 +125,9 @@ pub struct Imports {
     fail_starts: AtomicBool,
     /// For tests: the next chunk stored is not saved in its job (the server killed between the two).
     lose_chunk_save: AtomicBool,
-    /// While set, the start-up pass dates TeslaFi rows an older server read as UTC again ([`repair_teslafi_times`]):
-    /// no import starts (it would read and write the cars' import states beside it).
+    /// While set, the start-up pass dates TeslaFi rows an older server read as UTC again ([`repair_teslafi_times`]) or
+    /// remembers TeslaFi months an older server lost ([`remember_teslafi_stretches`]): no import starts (it would read
+    /// and write the cars' import states beside it).
     repairing: AtomicBool,
 }
 
@@ -441,6 +443,10 @@ struct Job {
     /// `checked_ms`, what tells an abandoned import ([`ABANDONED_MS`]).
     #[serde(default)]
     active_ms: u64,
+    /// The account that started the upload (`None`: an older server's job). Not in the view: an admin of some cars
+    /// keeps seeing their own import, whatever cars its rows went to ([`import_seen`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by: Option<accounts::AccountId>,
 }
 
 /// The version of TeslaFi's matching (whole VINs; rows without a VIN only where they plainly carry on): a done import
@@ -666,8 +672,7 @@ fn load(app: &AppState, all: &Imports) -> ApiResult<()> {
     }
     if let Some(e) = engine {
         for id in resume {
-            let Some(j) = all.lock().jobs.get(&id).cloned() else { continue };
-            if let Err(x) = start_can(app, all, e.clone(), j) {
+            if let Err(x) = start_can(app, all, e.clone(), &id, "importing") {
                 restart_failed(app, all, &id, "import", &x.message);
             }
         }
@@ -697,14 +702,95 @@ fn restart_failed(app: &AppState, all: &Imports, id: &str, what: &str, error: &s
     }
 }
 
-/// A job by id (`404 no_such_import`).
-fn job(all: &Imports, id: &str) -> ApiResult<Job> {
-    all.lock().jobs.get(id).cloned().ok_or_else(|| ApiError::not_found("no_such_import"))
+/// The cars here an import names: those its rows went to, are matched to or fit, those its rows were moved off or to,
+/// and those its report names (a CAN export's logs go by their keys).
+fn named_cars(j: &Job) -> std::collections::BTreeSet<model::CarId> {
+    let id = |v: &Value| v.as_str().and_then(crate::ids::parse_car);
+    let mut cars = job_cars(j);
+    cars.extend(j.cars.iter().filter_map(|c| c.car.suggested));
+    for x in j.moves.iter().chain(&j.holds) {
+        cars.extend(id(&x["from_car"]));
+        cars.extend(id(&x["to_car"]));
+    }
+    for c in report_cars(j) {
+        cars.extend(id(&c["match"]));
+        cars.extend(id(&c["car"]));
+    }
+    cars
 }
 
-fn view_of(all: &Imports, j: &Job) -> Value {
+/// The cars of an import's report.
+fn report_cars(j: &Job) -> &[Value] {
+    j.report.as_ref().and_then(|r| r["cars"].as_array()).map(Vec::as_slice).unwrap_or_default()
+}
+
+/// Whether an admin may know of an import. One of some cars knows of their own imports, and of another's only once it
+/// names cars they see and no other: not while its cars are not known, nor when a car of it has no car here yet,
+/// goes to a new one or is left out with none here it fits. Any other import answers as one that does not exist.
+fn import_seen(v: &crate::ctx::Viewer, j: &Job) -> bool {
+    if v.sees_every_car() || j.by == Some(v.id()) {
+        return true;
+    }
+    let placed = |c: &CarRow| match c.matched.as_deref() {
+        None => false,
+        Some("new") => j.went.contains_key(&c.car.tm_car) || j.made.contains_key(&c.car.tm_car),
+        // (left out with no car here it fits: one they are not told of, unless it holds nothing)
+        Some("leave_out") => c.car.suggested.is_some() || (c.car.drives == 0 && c.car.charges == 0),
+        Some(_) => true,
+    };
+    let cars = named_cars(j);
+    !cars.is_empty()
+        && cars.iter().all(|c| v.sees(*c))
+        && j.cars.iter().all(placed)
+        && (!j.is_can() || report_cars(j).iter().all(|c| c["car"].is_string()))
+}
+
+/// The import as an admin who may know of it reads it: all of it, or (their own, when they see only some cars)
+/// without what is of a car they do not see: a match, a suggestion or a report's car that names one is null, a move
+/// or a lot off or to one is left out.
+fn shown_to<'a>(v: &crate::ctx::Viewer, j: &'a Job) -> Cow<'a, Job> {
+    if v.sees_every_car() {
+        return Cow::Borrowed(j);
+    }
+    let hidden = |c: &Value| c.as_str().and_then(crate::ids::parse_car).is_some_and(|c| !v.sees(c));
+    let mut j = j.clone();
+    for c in &mut j.cars {
+        if c.matched.as_deref().and_then(crate::ids::parse_car).is_some_and(|m| !v.sees(m)) {
+            c.matched = None;
+        }
+        c.car.suggested = c.car.suggested.filter(|s| v.sees(*s));
+    }
+    for rows in [&mut j.moves, &mut j.holds] {
+        rows.retain(|x| !hidden(&x["from_car"]) && !hidden(&x["to_car"]));
+    }
+    if let Some(r) = &mut j.report {
+        for c in r.get_mut("cars").and_then(Value::as_array_mut).into_iter().flatten() {
+            if hidden(&c["match"]) {
+                c["match"] = Value::Null;
+            }
+            if hidden(&c["car"]) {
+                // (a CAN export's: the chain is of every log the car has here)
+                for k in ["car", "car_name", "chain", "chain_gaps", "chain_forks"] {
+                    c[k] = Value::Null;
+                }
+            }
+        }
+        if let Some(cars) = r.pointer_mut("/time_zone_corrected/cars").and_then(Value::as_array_mut) {
+            cars.retain(|c| !hidden(c));
+        }
+    }
+    Cow::Owned(j)
+}
+
+/// An import by id as it is now (`404 no_such_import`, also for one `v` may not know of: [`import_seen`]).
+fn seen_job(st: &Jobs, v: &crate::ctx::Viewer, id: &str) -> ApiResult<Job> {
+    let j = st.jobs.get(id).filter(|j| import_seen(v, j));
+    j.cloned().ok_or_else(|| ApiError::not_found("no_such_import"))
+}
+
+fn view_of(all: &Imports, v: &crate::ctx::Viewer, j: &Job) -> Value {
     let st = all.lock();
-    j.view(st.live.get(&j.id))
+    shown_to(v, j).view(st.live.get(&j.id))
 }
 
 /// Runs account-free work off the async threads with the jobs loaded.
@@ -729,13 +815,18 @@ pub async fn unfinished(app: &AppState) -> Option<String> {
         .flatten()
 }
 
-async fn list(State(app): State<AppState>, p: Params) -> ApiResult<Response> {
-    let rows = with_jobs(&app, |_, all| {
+/// `GET /imports`: the imports, newest first (an admin of some cars gets only those they may know of: [`import_seen`]).
+async fn list(State(app): State<AppState>, Admin(v): Admin, p: Params) -> ApiResult<Response> {
+    let rows = with_jobs(&app, move |_, all| {
         let st = all.lock();
-        let mut v: Vec<(u64, String, Value)> =
-            st.jobs.values().map(|j| (j.started_ms, j.id.clone(), j.view(st.live.get(&j.id)))).collect();
-        v.sort_by(|a, b| (b.0, &b.1).cmp(&(a.0, &a.1)));
-        Ok(v)
+        let mut rows: Vec<(u64, String, Value)> = st
+            .jobs
+            .values()
+            .filter(|j| import_seen(&v, j))
+            .map(|j| (j.started_ms, j.id.clone(), shown_to(&v, j).view(st.live.get(&j.id))))
+            .collect();
+        rows.sort_by(|a, b| (b.0, &b.1).cmp(&(a.0, &a.1)));
+        Ok(rows)
     })
     .await?;
     if p.wants_csv()? {
@@ -825,7 +916,7 @@ async fn create(
         return Err(ApiError::invalid("compression", "Must be plain, gzip, xz or zip."));
     }
     let now = app.now();
-    let (n2, c2) = (name.clone(), compression.clone());
+    let (n2, c2, by) = (name.clone(), compression.clone(), v.id());
     let made = with_jobs(&app, move |app, all| {
         let mut st = all.lock();
         // an import left uploading or ready for long gives its place to this one (it fails, kept until discarded)
@@ -874,6 +965,7 @@ async fn create(
             made: BTreeMap::new(),
             resumes: 0,
             active_ms: now,
+            by: Some(by),
         };
         save(app, &j)?;
         st.jobs.insert(j.id.clone(), j.clone());
@@ -890,10 +982,10 @@ async fn create(
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
 
-async fn one(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+async fn one(State(app): State<AppState>, Admin(v): Admin, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     with_jobs(&app, move |_, all| {
-        let j = job(all, &id)?;
-        Ok(Json(view_of(all, &j)))
+        let j = seen_job(&all.lock(), &v, &id)?;
+        Ok(Json(view_of(all, &v, &j)))
     })
     .await
 }
@@ -959,10 +1051,11 @@ async fn chunk_of(app: AppState, v: crate::ctx::Viewer, id: String, k: usize, re
     if bytes.is_empty() {
         return Err(ApiError::bad_input("body", "Send the chunk's bytes."));
     }
+    let seer = v.clone();
     let (done, out) = with_jobs(&app, move |app, all| {
         let one = all.chunk_lock(&if k == 0 { id.clone() } else { format!("{id}/{k}") });
         let mut held = one.lock().unwrap_or_else(|e| e.into_inner());
-        let j = job(all, &id)?;
+        let j = seen_job(&all.lock(), &seer, &id)?;
         if j.status != "uploading" {
             return Err(ApiError::conflict(
                 "not_uploading",
@@ -1064,7 +1157,7 @@ async fn chunk_of(app: AppState, v: crate::ctx::Viewer, id: String, k: usize, re
         if done {
             spawn_check(app, &j.id)?;
         }
-        let mut out = view_of(all, &j);
+        let mut out = view_of(all, &seer, &j);
         if let Value::Object(m) = &mut out {
             m.insert("offset".into(), json!(len));
         }
@@ -1502,8 +1595,10 @@ fn spawn_check(app: &AppState, id: &str) -> ApiResult<()> {
 }
 
 async fn discard(State(app): State<AppState>, Admin(v): Admin, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    let id2 = id.clone();
+    let (id2, seer) = (id.clone(), v.clone());
     let (name, status) = with_jobs(&app, move |app, all| {
+        // (before anything is told to stop: not an import this account may not know of)
+        seen_job(&all.lock(), &seer, &id2)?;
         // compaction packing one of its files stops at its next block and lets go of the folder
         let packing = all.packing_of(&id2);
         packing.discarded.store(true, Ordering::SeqCst);
@@ -1613,12 +1708,13 @@ fn checked(j: &Job) -> ApiResult<()> {
     Ok(())
 }
 
-async fn cars(State(app): State<AppState>, Path(id): Path<String>, q: Params) -> ApiResult<Response> {
+async fn cars(State(app): State<AppState>, Admin(v): Admin, Path(id): Path<String>, q: Params) -> ApiResult<Response> {
     q.wants_csv()?;
     with_jobs(&app, move |_, all| {
-        let j = job(all, &id)?;
+        let j = seen_job(&all.lock(), &v, &id)?;
         checked(&j)?;
-        crate::csv::answer(&q, "import-cars", json!({ "import": j.id, "items": car_rows(&j), "next": null }))
+        let items = car_rows(&shown_to(&v, &j));
+        crate::csv::answer(&q, "import-cars", json!({ "import": j.id, "items": items, "next": null }))
     })
     .await
 }
@@ -1670,7 +1766,10 @@ async fn match_cars(
     );
     let seer = v.clone();
     let out = with_jobs(&app, move |app, all| {
-        let mut j = job(all, &id)?;
+        // read, changed, saved and put back under the one lock, so another change (a match, a start, a discard) comes
+        // before it or after it, never in between
+        let mut st = all.lock();
+        let mut j = seen_job(&st, &seer, &id)?;
         checked(&j)?;
         if !matches!(j.status.as_str(), "checking" | "ready") {
             return Err(ApiError::conflict(
@@ -1720,8 +1819,9 @@ async fn match_cars(
         }
         j.active_ms = app.now();
         save(app, &j)?;
-        all.lock().jobs.insert(j.id.clone(), j.clone());
-        Ok(json!({ "import": j.id, "items": car_rows(&j), "next": null }))
+        st.jobs.insert(j.id.clone(), j.clone());
+        drop(st);
+        Ok(json!({ "import": j.id, "items": car_rows(&shown_to(&seer, &j)), "next": null }))
     })
     .await?;
     let iid = out["import"].as_str().unwrap_or_default().to_string();
@@ -1763,13 +1863,12 @@ async fn start(
     let e = app.service::<Engine>()?;
     let seer = v.clone();
     let (out, name) = with_jobs(&app, move |app, all| {
-        let mut j = job(all, &id)?;
-        if j.status != "ready" {
-            return Err(ApiError::conflict(
-                "not_ready",
-                format!("This import is {}; it can start once the whole file is checked.", j.status),
-            ));
-        }
+        let all2 = imports(app)?;
+        // looked at and claimed under the one lock: of two starts at once the second finds it importing, a match made
+        // meanwhile is in it or comes after it, and the start-up repair (which takes the lock to begin) waits for it
+        let mut st = all.lock();
+        let mut j = seen_job(&st, &seer, &id)?;
+        startable(&st, &j, "ready")?;
         if !j.is_teslafi() && tf != TeslafiSettings::default() {
             let field = if tf.time_zone.is_some() {
                 "time_zone"
@@ -1781,12 +1880,13 @@ async fn start(
             return Err(ApiError::invalid(field, "Only for a TeslaFi import."));
         }
         if j.is_can() {
-            // (started by hand: the restarts it may take by itself are counted from here)
-            j.resumes = 0;
-            j.active_ms = app.now();
-            return start_can(app, all, e, j);
+            drop(st);
+            let j = start_can(app, all, e, &id, "ready")?;
+            return Ok((view_of(all, &seer, &j), j.name));
         }
-        if j.cars.iter().any(|c| c.matched.is_none()) {
+        // (a match to a car this account does not see is none to it: it chooses one, or an admin who sees that car
+        // starts the import)
+        if shown_to(&seer, &j).cars.iter().any(|c| c.matched.is_none()) {
             return Err(ApiError::conflict(
                 "cars_unmatched",
                 "Match every imported car first (a car, new, or leave out).",
@@ -1849,7 +1949,6 @@ async fn start(
         if all.repairing.load(Ordering::SeqCst) || job_cars(&j).into_iter().any(|c| e.teslafi_utc_pending(c)) {
             return Err(repairing_now());
         }
-        let was = j.clone();
         // a zone the start says only as the check's default did, a zone that reads as UTC (the Import page fills its
         // box with the check's zone: a job an older server checked keeps UTC, its default, which reads a car's local
         // times hours off) is no choice: the import reads each car where it was, as an import saying none does
@@ -1866,18 +1965,10 @@ async fn start(
         }
         save(app, &j)?;
         let live = Live::new(if j.is_teslafi() { 1 } else { 2 });
-        {
-            let mut st = all.lock();
-            // (looked at again under the lock the start-up repair takes to begin: one of the two goes first)
-            if all.repairing.load(Ordering::SeqCst) {
-                drop(st);
-                save(app, &was)?;
-                return Err(repairing_now());
-            }
-            st.jobs.insert(j.id.clone(), j.clone());
-            st.live.insert(j.id.clone(), live.clone());
-        }
-        let (app2, id2, all2) = (app.clone(), j.id.clone(), imports(app)?);
+        st.jobs.insert(j.id.clone(), j.clone());
+        st.live.insert(j.id.clone(), live.clone());
+        drop(st);
+        let (app2, id2) = (app.clone(), j.id.clone());
         let tables_before: Vec<CarRow> =
             j.cars.iter().filter(|c| c.matched.as_deref() != Some(WITH)).cloned().collect();
         let teslafi = j.is_teslafi();
@@ -1948,7 +2039,7 @@ async fn start(
                 }
             });
         });
-        let view = view_of(all, &j);
+        let view = view_of(all, &seer, &j);
         Ok((view, j.name))
     })
     .await?;
@@ -1957,24 +2048,43 @@ async fn start(
     Ok(Json(out))
 }
 
+/// `409 not_ready` unless the import stands at `was` and no pass of it runs (asked under the lock that then claims it).
+fn startable(st: &Jobs, j: &Job, was: &str) -> ApiResult<()> {
+    if j.status != was || st.live.contains_key(&j.id) {
+        return Err(ApiError::conflict(
+            "not_ready",
+            format!("This import is {}; it can start once the whole file is checked.", j.status),
+        ));
+    }
+    Ok(())
+}
+
 /// Pass 2 of a CAN export: each log checked, stored and judged as an upload is (a run started again skips what an
-/// earlier one stored).
-fn start_can(app: &AppState, all: &Imports, e: Arc<Engine>, mut j: Job) -> ApiResult<(Value, String)> {
+/// earlier one stored). `was`: `ready` for a start by hand, `importing` for one a restart cut off.
+fn start_can(app: &AppState, all: &Imports, e: Arc<Engine>, id: &str, was: &str) -> ApiResult<Job> {
     let all2 = imports(app)?;
     if all.fail_starts.load(Ordering::SeqCst) {
         return Err(ApiError::server("saving the import: refused for the test"));
     }
-    j.status = "importing".into();
-    j.pass = 2;
-    j.error = None;
-    j.bytes_read = 0;
-    save(app, &j)?;
     let live = Live::watched(app.now());
-    {
+    let j = {
         let mut st = all.lock();
+        let mut j = st.jobs.get(id).cloned().ok_or_else(|| ApiError::not_found("no_such_import"))?;
+        startable(&st, &j, was)?;
+        if was == "ready" {
+            // (started by hand: the restarts it may take by itself are counted from here)
+            j.resumes = 0;
+            j.active_ms = app.now();
+        }
+        j.status = "importing".into();
+        j.pass = 2;
+        j.error = None;
+        j.bytes_read = 0;
+        save(app, &j)?;
         st.jobs.insert(j.id.clone(), j.clone());
         st.live.insert(j.id.clone(), live.clone());
-    }
+        j
+    };
     tracing::info!("import {}: CAN import started (resumed {} times)", j.id, j.resumes);
     let (app2, id2) = (app.clone(), j.id.clone());
     spawn_watchdog(app, &all2, &j.id);
@@ -2027,8 +2137,7 @@ fn start_can(app: &AppState, all: &Imports, e: Arc<Engine>, mut j: Job) -> ApiRe
             }
         });
     });
-    let view = view_of(all, &j);
-    Ok((view, j.name))
+    Ok(j)
 }
 
 /// Looks at a running CAN import every [`Imports::watch_every`] until it no longer runs ([`watch_once`]).
@@ -2273,9 +2382,8 @@ async fn assign_hold(
                 if let Some(m) = &mv {
                     j.moves.push(move_view(&e2, m, "assigned"));
                 }
-                let j = j.clone();
-                drop(st);
-                save(app, &j)?;
+                // (under the lock: a discard meanwhile would have its job put back)
+                save(app, j)?;
             }
         }
         Ok((lot, mv))
@@ -2469,9 +2577,7 @@ async fn assign_holds(State(app): State<AppState>, Admin(v): Admin, body: JsonBo
                         j.moves.push(move_view(&e2, m, "assigned"));
                     }
                 }
-                let j = j.clone();
-                drop(st);
-                if let Err(x) = save(app, &j) {
+                if let Err(x) = save(app, j) {
                     tracing::error!("import-holds: saving import {id} after {done} lots: {}", x.message);
                     later.get_or_insert(x);
                 }
@@ -2591,19 +2697,27 @@ pub fn spawn_rehome(app: &AppState) -> tokio::task::JoinHandle<()> {
         if let Err(e) = rehome(&app) {
             tracing::warn!("checking imported rows' cars: {}", e.message);
         }
+        // (before the times are repaired, which finds only stretches remembered; after it, for a car whose repair was
+        // under way)
+        if let Err(e) = remember_teslafi_stretches(&app) {
+            tracing::warn!("remembering TeslaFi months again: {}", e.message);
+        }
         if let Err(e) = repair_teslafi_times(&app) {
             tracing::warn!("dating TeslaFi rows read as UTC again: {}", e.message);
+        }
+        if let Err(e) = remember_teslafi_stretches(&app) {
+            tracing::warn!("remembering TeslaFi months again: {}", e.message);
         }
     })
 }
 
-/// `409 import_running` for a TeslaFi or TeslaMate import asked to start while the start-up repair runs, or into a
+/// `409 import_running` for a TeslaFi or TeslaMate import asked to start while a start-up repair runs, or into a
 /// car whose repair is stored (one a rebuild held off, or an error or a restart cut off: tried again every few
 /// minutes, and at the next start).
 fn repairing_now() -> ApiError {
     ApiError::conflict(
         "import_running",
-        "The server is correcting the times of TeslaFi rows an older version read as UTC (it tries again every few \
+        "The server is correcting what an older version stored wrong of TeslaFi imports (it tries again every few \
          minutes until it is done, and at each start). Start the import again once it is done.",
     )
 }
@@ -2674,6 +2788,172 @@ fn default_utc(report: Option<&Value>, said: Option<&str>) -> bool {
     from == Some("default") && said.is_some_and(utc_like) && name.is_some_and(utc_like)
 }
 
+/// The zones an import's rows may have been read in: the one its report names (several when the repair of times gave
+/// its stretches different ones), the one its start said, then the car's own when its owner set it. Each with where it
+/// came from, as a stretch keeps it: none for one reading as UTC, which is how an older server kept a stretch read in
+/// its default zone (the repair of times then still finds it).
+fn zones_read(e: &Engine, j: &Job, car: model::CarId) -> Vec<(String, Option<String>)> {
+    let said = j.report.as_ref().map_or(&Value::Null, |r| &r["time_zone"]);
+    let from = said["from"].as_str().unwrap_or("setting");
+    let mut all: Vec<(String, &str)> =
+        said["name"].as_str().into_iter().flat_map(|n| n.split(", ")).map(|z| (z.to_string(), from)).collect();
+    all.extend(j.teslafi.as_ref().and_then(|t| t.time_zone.clone()).map(|z| (z, "setting")));
+    let car = e.db().car(car).ok().flatten();
+    all.extend(car.as_ref().and_then(|c| c.typed_zone()).map(|z| (z.to_string(), "car")));
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
+    for (zone, from) in all {
+        if import::teslafi::valid_time_zone(&zone) && !out.iter().any(|o| o.0 == zone) {
+            let from = (!utc_like(&zone)).then(|| from.to_string());
+            out.push((zone, from));
+        }
+    }
+    out
+}
+
+/// Reads an import's kept files again for what `car`'s import state lost of it, in each zone they may have been read
+/// in until the rows the car holds are the ones they give.
+fn remember_import(
+    app: &AppState,
+    e: &Engine,
+    j: &Job,
+    car: model::CarId,
+) -> Result<engine::importer::Remembered, import::Error> {
+    use engine::importer::{Remembered, teslafi_remember};
+    let parts = j.parts();
+    let live = Live::new(1);
+    for (zone, from) in zones_read(e, j, car) {
+        let tf = TeslafiSettings { time_zone: Some(zone), ..j.teslafi.clone().unwrap_or_default() };
+        let (from, plan) = (from.as_deref(), replay_plan(j, car));
+        let found = if parts.len() > 1 {
+            teslafi_remember(e, several_files(app, &j.id, &parts, &live), &tf, from, plan)?
+        } else {
+            let one = opener(app, &j.id)()?;
+            let one = im::TeslafiFiles::<_, Vec<io::Result<(String, Backup)>>>::One(one);
+            teslafi_remember(e, one, &tf, from, plan)?
+        };
+        if found != Remembered::Otherwise {
+            return Ok(found);
+        }
+    }
+    Ok(Remembered::Otherwise)
+}
+
+/// TeslaFi stretches a car's import state lost, put back at the start, once: an older server's TeslaMate import that
+/// ran beside a TeslaFi one wrote back the state it had read before it, so the next month did not join on (a drive
+/// over the month's end in two, the update between the two not listed). Each done import whose rows the car still
+/// holds in no stretch remembered is read again from its kept files ([`engine::importer::teslafi_remember`]: rows
+/// held already are left as they are, none is stored twice). Left alone, and said in the server's log: an import whose
+/// files are not kept, one some rows of which were moved off the car, and one whose files give other rows than the car
+/// holds. No TeslaFi or TeslaMate import starts while it writes. It is noted done once every import was looked at;
+/// before that (a stop, an error, a car whose repair of times is stored) the next call or start looks again.
+fn remember_teslafi_stretches(app: &AppState) -> ApiResult<()> {
+    use engine::importer::{Remembered, TESLAFI_STRETCHES, teslafi_unremembered};
+    let all = imports(app)?;
+    let e = app.service::<Engine>()?;
+    load(app, &all)?;
+    // (as the repair of times: a server no one has set up yet notes nothing)
+    if app.accounts.needs_setup() && engine::rehome::car_ids(&e).map_err(ApiError::server)?.is_empty() {
+        return Ok(());
+    }
+    if engine::rehome::done_once(e.db(), TESLAFI_STRETCHES).map_err(ApiError::server)? {
+        return Ok(());
+    }
+    let (mut jobs, mut looked) = {
+        let st = all.lock();
+        let jobs: Vec<Job> = st.jobs.values().filter(|j| j.is_teslafi() && j.status == "done").cloned().collect();
+        (jobs, st.unreadable.is_empty())
+    };
+    // (in the order they were imported)
+    jobs.sort_by_key(|j| (j.finished_ms.unwrap_or(j.started_ms), j.id.clone()));
+    let mut held_off = None;
+    for j in &jobs {
+        let span = j.report.as_ref().map_or(&Value::Null, |r| &r["span"]);
+        let (Some(a), Some(b)) = (span["from_ms"].as_u64(), span["to_ms"].as_u64()) else { continue };
+        for car in job_cars(j) {
+            if e.is_stopping() {
+                return Ok(());
+            }
+            if !app.car_exists(car) {
+                continue;
+            }
+            match teslafi_unremembered(&e, car, a, b) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(x) => {
+                    tracing::warn!(car, "looking for TeslaFi months no longer remembered: {x}");
+                    looked = false;
+                    continue;
+                }
+            }
+            let me = crate::ids::car(car);
+            if j.moves.iter().any(|m| m["from_car"].as_str() == Some(me.as_str())) {
+                tracing::info!(car, "import {}: some of its rows were moved off the car: left as it is", j.id);
+                continue;
+            }
+            let names = kept_names(&folder(app, &j.id));
+            if !(0..j.parts().len()).all(|k| names.contains(&backup_file(k))) {
+                tracing::info!(car, "import {}: its months are no longer remembered, its files are not kept", j.id);
+                continue;
+            }
+            if e.teslafi_utc_pending(car) {
+                looked = false;
+                continue;
+            }
+            if held_off.is_none() {
+                held_off = hold_imports_off(&all, &e);
+                if held_off.is_none() {
+                    return Ok(());
+                }
+            }
+            match remember_import(app, &e, j, car) {
+                Ok(Remembered::Back(n)) => tracing::info!(car, "import {}: {n} TeslaFi months remembered again", j.id),
+                Ok(Remembered::Nothing) => {}
+                Ok(Remembered::Otherwise) => {
+                    tracing::info!(car, "import {}: its files give other rows than the car holds: left as it is", j.id);
+                }
+                // (the database's, a stop's, a write of the car under way: looked at again)
+                Err(import::Error::Sink(x)) => {
+                    tracing::warn!(car, "import {}: remembering its months again: {x}", j.id);
+                    looked = false;
+                }
+                Err(x) => tracing::warn!(car, "import {}: its files could not be read again: {x}", j.id),
+            }
+        }
+    }
+    if looked && !e.is_stopping() {
+        engine::rehome::mark_done(e.db(), TESLAFI_STRETCHES).map_err(ApiError::server)?;
+    }
+    Ok(())
+}
+
+/// No TeslaFi or TeslaMate import starts while it is held ([`Imports::repairing`]).
+struct HeldOff<'a>(&'a AtomicBool);
+
+impl Drop for HeldOff<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Waits until no TeslaFi or TeslaMate import runs and holds new ones off (one that starts later looks at the flag
+/// under the same lock). `None`: the server is stopping.
+fn hold_imports_off<'a>(all: &'a Imports, e: &Engine) -> Option<HeldOff<'a>> {
+    loop {
+        if e.is_stopping() {
+            return None;
+        }
+        {
+            let st = all.lock();
+            let busy = st.live.keys().chain(st.discarded.iter()).any(|id| st.jobs.get(id).is_none_or(|j| !j.is_can()));
+            if !busy {
+                all.repairing.store(true, Ordering::SeqCst);
+                return Some(HeldOff(&all.repairing));
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
 /// TeslaFi rows an older server read as UTC (a car with no zone of its own on a server whose default zone was still
 /// UTC), dated again where the car was, at the start, once: no one imports again ([`engine::import_rezone`]). What an
 /// import's start said is no sign of a choice of UTC (the import page always sent the zone its check read, the
@@ -2723,30 +3003,12 @@ fn repair_round(app: &AppState, all: &Imports, e: &Engine) -> ApiResult<Option<e
     // with a car to correct, it begins once no TeslaFi or TeslaMate import runs (one that starts later waits for the
     // pass: it looks at the flag under the same lock); without one, the pass only notes itself done, beside any import
     let needed = e.teslafi_utc_needed().map_err(ApiError::server)?;
-    if needed {
-        loop {
-            if e.is_stopping() {
-                return Ok(None);
-            }
-            {
-                let st = all.lock();
-                let busy =
-                    st.live.keys().chain(st.discarded.iter()).any(|id| st.jobs.get(id).is_none_or(|j| !j.is_can()));
-                if !busy {
-                    all.repairing.store(true, Ordering::SeqCst);
-                    break;
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-    }
-    struct Clear<'a>(&'a AtomicBool);
-    impl Drop for Clear<'_> {
-        fn drop(&mut self) {
-            self.0.store(false, Ordering::SeqCst);
-        }
-    }
-    let _clear = Clear(&all.repairing);
+    let _held_off = if needed {
+        let Some(held) = hold_imports_off(all, e) else { return Ok(None) };
+        Some(held)
+    } else {
+        None
+    };
     let jobs: Vec<Job> = all.lock().jobs.values().filter(|j| j.is_teslafi()).cloned().collect();
     let mut pass = e.teslafi_utc_repair().map_err(ApiError::server)?;
     // a car whose repair failed with an error (its rows taken off may be stored in its job only): tried again
@@ -2864,9 +3126,7 @@ fn follow_up(
                 }
             }
         }
-        let job = job.clone();
-        drop(st);
-        save(app, &job)?;
+        save(app, job)?;
     }
     let car = e.db().car(done.car).ok().flatten().map_or_else(|| car_id.clone(), |c| c.name);
     let imports = match names.as_slice() {
@@ -2992,9 +3252,7 @@ fn rehome(app: &AppState) -> ApiResult<()> {
             job.moves.extend(views);
             job.holds = lots.iter().map(lot_view).collect();
             job.rehomed = REHOME_VERSION;
-            let job = job.clone();
-            drop(st);
-            save(app, &job)?;
+            save(app, job)?;
         }
     }
     // without an import's files: what each car's own odometer says. A server no one has set up yet, with no car,
@@ -3055,6 +3313,18 @@ pub(crate) fn views_now(app: &AppState) -> Vec<(String, Value)> {
 /// ([`engine::repair::Unavailable::Unreadable`]: the repair fails and says what can't be read).
 pub fn replay(app: &AppState) -> Arc<dyn engine::repair::ImportReplay> {
     Arc::new(Replay { app: app.downgrade() })
+}
+
+/// Which cars of an import's file went to `car` (matched to it, or made for it as `new`), to read the file again.
+fn replay_plan(j: &Job, car: model::CarId) -> engine::importer::ReplayPlan {
+    let me = crate::ids::car(car);
+    let mine = |c: &&CarRow| c.matched.as_deref() == Some(me.as_str()) || j.went.get(&c.car.tm_car) == Some(&car);
+    let joins = j.cars.iter().filter(|c| c.matched.as_deref() == Some(WITH));
+    engine::importer::ReplayPlan {
+        car,
+        mine: j.cars.iter().filter(mine).map(|c| c.car.tm_car).collect(),
+        joins: joins.filter_map(|c| c.car.joins.map(|to| (c.car.tm_car, to))).collect(),
+    }
 }
 
 struct Replay {
@@ -3142,13 +3412,7 @@ impl engine::repair::ImportReplay for Replay {
                 out.gone.push(gone("its upload is not kept".into()));
                 continue;
             }
-            let joins: HashMap<i64, i64> = j
-                .cars
-                .iter()
-                .filter(|c| c.matched.as_deref() == Some(WITH))
-                .filter_map(|c| c.car.joins.map(|to| (c.car.tm_car, to)))
-                .collect();
-            let plan = engine::importer::ReplayPlan { car, mine: mine.iter().map(|c| c.car.tm_car).collect(), joins };
+            let plan = replay_plan(&j, car);
             let drives = match Replay::read(app, e, &j, plan) {
                 Ok(d) => d,
                 Err(why) => {

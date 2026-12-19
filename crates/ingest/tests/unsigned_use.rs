@@ -6,6 +6,7 @@ use base64::Engine;
 use ingest::judge::{Book, Pick, Pin, Record, Status};
 use ingest::{Judge, Store};
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+use p256::elliptic_curve::Generate;
 use p256::pkcs8::EncodePublicKey;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -88,8 +89,8 @@ async fn car() -> Car {
     let judge = Judge::new(t.store.clone())
         .wait_ms(0)
         .on_judged(Arc::new(move |j: &ingest::Judged| sink.lock().unwrap().push(j.name.clone())));
-    let key = SigningKey::random(&mut rand_core::OsRng);
-    let other = SigningKey::random(&mut rand_core::OsRng);
+    let key = SigningKey::generate();
+    let other = SigningKey::generate();
     let (a, b) = (log_name(30), log_name(31));
     let side_a = signed(&key, &a, b"minute 30", 0, ("-", trust::GENESIS_SHA));
     let sha_a = hex::encode(Sha256::digest(b"minute 30"));
@@ -261,7 +262,7 @@ async fn the_owner_uses_unsigned_logs_and_never_a_bad_or_another_keys_one() {
 #[tokio::test]
 async fn unsigned_logs_judged_by_older_rules_learn_why_they_are_unsigned() {
     let t = setup();
-    let key = SigningKey::random(&mut rand_core::OsRng);
+    let key = SigningKey::generate();
     let (a, b, cc) = (log_name(0), log_name(1), log_name(2));
     store(&t, &a, b"minute 0").await;
     store(&t, &b, b"minute 1").await;
@@ -280,6 +281,7 @@ async fn unsigned_logs_judged_by_older_rules_learn_why_they_are_unsigned() {
         length: None,
         sidecar_sha256: None,
         unsigned: None,
+        before: None,
     };
     // as the version before left them: unsigned, the kind not kept
     let mut book = Book {

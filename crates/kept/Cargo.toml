@@ -12,8 +12,8 @@ workspace = true
 [dependencies]
 vault = { path = "../vault" }
 brotli = { version = "9", default-features = false, features = ["std"] }
-getrandom = { version = "0.3", features = ["std"] }
-sha2 = "0.10"
+getrandom = { version = "0.4", features = ["std"] }
+sha2 = "0.11"
 thiserror = "2"
 
 [dev-dependencies]

@@ -93,10 +93,10 @@ impl Broker {
         let made = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
         let fingerprint = mqtt::security::fingerprint(made.cert.der());
         let acceptor = (tls != Tls::None).then(|| {
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
             let versions: &[&rustls::SupportedProtocolVersion] =
                 if tls == Tls::V12Only { &[&rustls::version::TLS12] } else { &[&rustls::version::TLS13] };
-            let key = rustls::pki_types::PrivateKeyDer::Pkcs8(made.key_pair.serialize_der().into());
+            let key = rustls::pki_types::PrivateKeyDer::Pkcs8(made.signing_key.serialize_der().into());
             let config = rustls::ServerConfig::builder_with_provider(provider)
                 .with_protocol_versions(versions)
                 .unwrap()
@@ -936,6 +936,40 @@ async fn the_none_and_the_clear_stay_in_order_when_sent_again_after_a_drop() {
     m.stop().await;
 }
 
+/// A value that went unknown just before the link dropped, its clear never confirmed: the broker may still hold the
+/// value, so the next connection clears it again.
+#[tokio::test]
+async fn a_clear_lost_with_the_link_is_sent_on_the_next_connection() {
+    let topic = "sentry-mate/cars/c1/speed_limit";
+    let last = "sentry-mate/cars/c1/location";
+    let unknown = now(1, 80.0);
+    let mut known = now(1, 80.0);
+    known.sample.extra.speed_limit_kph = Some(80.0);
+    // how many messages a connection takes before the clear
+    let at = {
+        let b = Broker::start(Tls::V13, None).await;
+        let m = Mqtt::start(&settings(&b)).unwrap().unwrap();
+        m.publish_now(&info("One"), &known, None);
+        wait_for("the car", || b.latest().contains_key(last)).await;
+        m.publish_now(&info("One"), &unknown, None);
+        wait_for("the clear", || on_topic(&b, topic).len() == 3).await;
+        m.stop().await;
+        b.got().iter().position(|g| g.topic == topic && g.payload == "None").unwrap()
+    };
+    // the first connection acknowledges all before the `None`, takes that one, and drops before the clear
+    let cut = Cut { after: at + 1, acked: at, linger: Duration::from_millis(200), every: false };
+    let b = Broker::start(Tls::V13, Some(cut)).await;
+    let m = Mqtt::start(&settings(&b)).unwrap().unwrap();
+    m.publish_now(&info("One"), &known, None);
+    wait_for("the car", || b.latest().contains_key(last)).await;
+    m.publish_now(&info("One"), &unknown, None);
+    // (the car's last topic: all the second connection says of it came before)
+    wait_for("the second connection's values", || b.got().iter().any(|g| g.conn == 1 && g.topic == last)).await;
+    let want = [(0, "80", true), (0, "None", false), (1, "None", false), (1, "", true)];
+    assert_eq!(on_topic(&b, topic), want.map(|(c, p, r)| (c, p.to_string(), r)));
+    m.stop().await;
+}
+
 #[tokio::test]
 async fn unconfirmed_messages_are_sent_again_after_a_drop() {
     // the first connection takes 5 messages, acknowledges none, and drops
@@ -993,6 +1027,72 @@ async fn only_unconfirmed_messages_are_sent_again() {
     m.stop().await;
 }
 
+fn drive_event(id: u64) -> Event {
+    let mut d = drive(1);
+    d.id = id;
+    Event::DriveStarted { drive: Box::new(d), start_place: None }
+}
+
+/// The drive each event the broker got is about, in the order they came.
+fn event_drives(b: &Broker) -> Vec<String> {
+    let mut drives = Vec::new();
+    for g in b.got().iter().filter(|g| g.topic.ends_with("/event")) {
+        let payload: serde_json::Value = serde_json::from_str(&g.payload).unwrap();
+        drives.push(payload["drive"].as_str().unwrap().to_string());
+    }
+    drives
+}
+
+/// The next publisher (a saved change starts one) gets every event that did not go out, and none that did.
+#[tokio::test]
+async fn a_stop_gives_back_the_events_that_did_not_go_out() {
+    // no connection yet: all of them
+    let b = Broker::start(Tls::None, None).await;
+    b.open.store(false, Ordering::SeqCst);
+    let mut s = settings(&b);
+    s.broker = format!("mqtt://{}", b.addr);
+    s.cert_sha256 = None;
+    s.password = None;
+    s.allow_unencrypted = true;
+    let m = Mqtt::start(&s).unwrap().unwrap();
+    for id in 1..=3 {
+        m.publish_event(drive_event(id));
+    }
+    assert_eq!(m.stop().await, [drive_event(1), drive_event(2), drive_event(3)]);
+
+    // stopped in the middle of sending: each went out or is given back, never both
+    b.open.store(true, Ordering::SeqCst);
+    let m = Mqtt::start(&s).unwrap().unwrap();
+    for id in 1..=500 {
+        m.publish_event(drive_event(id));
+    }
+    wait_for("the first events", || !event_drives(&b).is_empty()).await;
+    let left = m.stop().await;
+    let mut all = event_drives(&b);
+    let sent = all.len() as u64;
+    assert_eq!(left, (sent + 1..=500).map(drive_event).collect::<Vec<_>>());
+    all.extend((sent + 1..=500).map(|id| id.to_string()));
+    assert_eq!(all, (1..=500).map(|id: u64| id.to_string()).collect::<Vec<_>>());
+}
+
+/// Events the broker was sent but never acknowledged are given back too: the link died with them on it.
+#[tokio::test]
+async fn a_stop_gives_back_the_events_never_acknowledged() {
+    // "online" and the first event are acknowledged, nothing after
+    let cut = Cut { after: usize::MAX, acked: 2, linger: Duration::ZERO, every: true };
+    let b = Broker::start(Tls::V13, Some(cut)).await;
+    let m = Mqtt::start(&settings(&b)).unwrap().unwrap();
+    for id in 1..=3 {
+        m.publish_event(drive_event(id));
+    }
+    wait_for("the events", || event_drives(&b).len() == 3).await;
+    let (left, ()) = tokio::join!(m.stop(), async {
+        wait_for("offline", || b.got().iter().any(|g| g.payload == "offline")).await;
+        b.drop_connection();
+    });
+    assert_eq!(left, [drive_event(2), drive_event(3)]);
+}
+
 #[tokio::test]
 async fn a_broker_that_drops_each_connection_at_once_is_not_hammered() {
     // e.g. another client with the same id, or a broker that refuses what we publish by closing the link: each
@@ -1017,9 +1117,9 @@ async fn a_copy_of_the_pinned_certificate_without_its_key_is_refused() {
     let real = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let other = rcgen::KeyPair::generate().unwrap();
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(other.serialize_der().into());
-    let signer = rustls::crypto::ring::sign::any_supported_type(&key).unwrap();
+    let signer = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).unwrap();
     let certified = rustls::sign::CertifiedKey::new(vec![real.cert.der().clone()], signer);
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_no_client_auth()

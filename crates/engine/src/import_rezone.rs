@@ -51,7 +51,7 @@
 //! refused here too, a full rebuild waits ([`Engine::rezone_pending`]), and the local TeslaMate catch-up waits for the
 //! pass, and is refused while a job of one of its cars is stored.
 
-use crate::importer::{import_state, imported_id_of};
+use crate::importer::{import_state, imported_id_of, put_import_state};
 use crate::records::{self, NS};
 use crate::rehome::{self, Bundle};
 use crate::rezone::{redate, same_zone};
@@ -926,8 +926,8 @@ impl Engine {
             records::put(db, NS, &key, &job)?;
             self.teslafi_utc_wrote()?;
         }
-        // the car's import state as it is now (TeslaMate's marks, other stretches kept), its stretches dated again (a
-        // later month joins on), kept in the job first: done again after a crash, the same state is written
+        // the car's TeslaFi stretches as they are now, those of the job dated again (a later month joins on), kept in
+        // the job first: done again after a crash, the same stretches are written (TeslaMate's marks stay as stored)
         {
             let _held = lock(&l);
             if job.step != Step::State {
@@ -941,7 +941,7 @@ impl Engine {
                 self.teslafi_utc_wrote()?;
             }
             if let Some(state) = &job.state {
-                records::put(db, NS, &format!("car/{car}/import"), state)?;
+                put_import_state(db, car, SRC, state)?;
             }
         }
         self.teslafi_utc_wrote()?;

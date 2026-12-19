@@ -9,6 +9,11 @@
 //! key trusted before stays trusted for the logs that came while it was ([`Former`]), as Sentry Six Manager keeps
 //! them verified.
 //!
+//! A log sent again that had a verdict (the server lost its file) is judged as the log it was, not as one that came
+//! only now, when it is the very same file ([`Before`]): by when it first came, unsigned from before its car was paired
+//! as it was used, and with the owner's word it had. A file with other bytes under its name is a new one. What a
+//! version before this lost that way is put right once per key ([`crate::again`]).
+//!
 //! The server and an owner's command can use a car key's records at the same time: each holds the key's lock file
 //! while it does (see [`crate::ledger`]), and a head kept in memory is read again when another process changed it.
 //!
@@ -17,11 +22,12 @@
 //! bounded cache), each key has its own lock so keys never wait on each other, and the sweep looks only at the keys
 //! that have logs waiting for their sidecar.
 
+use crate::again;
 use crate::cache::{KeyLocks, Lru};
 use crate::ledger::{self, Change, Head, Ledger};
 use crate::store::Store;
 use crate::store::now_ms;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
@@ -72,6 +78,46 @@ pub struct Record {
     /// see [`Record::unsigned_kind`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsigned: Option<UnsignedKind>,
+    /// A waiting log that was sent again: what it was before (its verdict took that into account; `None` then). Also
+    /// on a log that a version before this refused only for being sent again, and that could not be judged again yet
+    /// ([`crate::again`]): until its next verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<Box<Before>>,
+}
+
+/// What a log was judged as before it was sent again. It counts only for a file with the same bytes.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Before {
+    /// The SHA-256 of the file it was judged with.
+    pub sha256: String,
+    /// When that file first came.
+    pub arrived_ms: u64,
+    /// It was unsigned from a car not paired then: its data was used.
+    #[serde(default)]
+    pub unsigned_used: bool,
+    /// The owner said to use it anyway.
+    #[serde(default)]
+    pub override_use: bool,
+}
+
+impl Before {
+    /// What the log of this record was (a waiting one's: what it was before it waited; one's whose verdict is still to
+    /// be put right: what is kept with it). `None`: not known for sure, so the log is judged as one that comes now.
+    pub(crate) fn of(r: &Record) -> Option<Box<Before>> {
+        if r.status == Status::Waiting {
+            return r.before.clone();
+        }
+        let sha = r.original().0?;
+        if let Some(b) = r.before.as_ref().filter(|b| b.sha256.eq_ignore_ascii_case(sha)) {
+            return Some(b.clone());
+        }
+        Some(Box::new(Before {
+            sha256: sha.to_string(),
+            arrived_ms: r.arrived_ms,
+            unsigned_used: r.status == Status::Unsigned,
+            override_use: r.override_use,
+        }))
+    }
 }
 
 /// Why a log has no signature.
@@ -148,7 +194,11 @@ impl Record {
         })
     }
 
-    /// The key that signed it, when its signature checks out (verified, or failed only for being another key's).
+    /// Whether it failed only for being signed by a key not trusted (for logs that came when it did).
+    pub(crate) fn by_another_key(&self) -> bool {
+        self.status == Status::Failed && self.reason.as_deref() == Some(SIGNED_BY_ANOTHER_KEY)
+    }
+
     /// The log's SHA-256 and length as it was stored: kept with the record, else its signed link's.
     pub fn original(&self) -> (Option<&str>, Option<u64>) {
         let link = self.link.as_ref();
@@ -160,9 +210,26 @@ impl Record {
         self.sidecar_sha256.is_some() || self.link.is_some()
     }
 
+    /// Whether this verdict is of the log as it is stored now (its SHA-256 `sha`), or with `sidecar` of its sidecar:
+    /// `false` when that file came after the log was judged and its own judging failed or was cut off. A log waiting
+    /// for its sidecar waits for just that file. A record from before these hashes were kept names none: a verified
+    /// one is taken at its word (nothing takes the place of its files), and so is an unsigned one, whose data is used
+    /// (its car may be paired by now, and judging it again would then refuse it); any other is judged again, which
+    /// fills them in.
+    pub fn judged_with(&self, sidecar: bool, sha: &str) -> bool {
+        if self.status == Status::Waiting {
+            return !sidecar;
+        }
+        let judged = if sidecar { &self.sidecar_sha256 } else { &self.sha256 };
+        match judged {
+            Some(judged) => judged.eq_ignore_ascii_case(sha),
+            None => self.status == Status::Verified || (self.status == Status::Unsigned && self.sha256.is_none()),
+        }
+    }
+
+    /// The key that signed it, when its signature checks out (verified, or failed only for being another key's).
     pub fn signed_by(&self) -> Option<&str> {
-        let good = self.status == Status::Verified
-            || (self.status == Status::Failed && self.reason.as_deref() == Some(SIGNED_BY_ANOTHER_KEY));
+        let good = self.status == Status::Verified || self.by_another_key();
         self.link.as_ref().filter(|_| good).map(|l| l.key_fingerprint.as_str())
     }
 }
@@ -251,7 +318,7 @@ pub struct Arrivals {
     pub waiting: u64,
 }
 
-/// What [`Judge::rejudge_old`] did: failed logs judged again, and how many of them are verified now.
+/// What [`Judge::rejudge_old`] did: logs judged again, and how many of them are verified now.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Rejudged {
     pub judged: u64,
@@ -843,6 +910,14 @@ pub(crate) fn prepare(store: &Store, log_name: &str, force: bool) -> std::io::Re
     Ok(Some(Prepared { log, side, side_sha, judged }))
 }
 
+/// When a log came, for its verdict.
+pub(crate) struct Came {
+    /// When this copy of it did: its wait for its sidecar counts from then.
+    pub(crate) ms: u64,
+    /// What it was before it was sent again.
+    pub(crate) before: Option<Box<Before>>,
+}
+
 /// A log's verdict against the key's `head` (its pairing): its record and the changes that make it so (pairing
 /// first, then the record). On a blocking thread (a log judged without its sidecar is read here).
 fn settle(
@@ -851,10 +926,10 @@ fn settle(
     head: &Head,
     log_name: &str,
     pre: Prepared,
-    arrived_ms: u64,
+    came: Came,
     force: bool,
 ) -> std::io::Result<(Record, Vec<Change>)> {
-    let waited = now_ms().saturating_sub(arrived_ms) >= wait_ms;
+    let waited = now_ms().saturating_sub(came.ms) >= wait_ms;
     let ((sha, len), check) = match pre.judged {
         Some(j) => j,
         None if force || waited => hash_check(store, log_name, &serde_json::Value::Null)?,
@@ -866,15 +941,19 @@ fn settle(
                 link: None,
                 override_use: false,
                 judged_ms: now_ms(),
-                arrived_ms,
+                arrived_ms: came.ms,
                 sha256: None,
                 length: None,
                 sidecar_sha256: None,
                 unsigned: None,
+                before: came.before,
             };
             return Ok((r.clone(), vec![Change::Log { name: log_name.to_string(), record: r }]));
         }
     };
+    // sent again, the very same file: it is the log it was, here since it first came
+    let same = came.before.as_deref().filter(|b| b.sha256.eq_ignore_ascii_case(&sha));
+    let arrived_ms = same.map_or(came.ms, |b| b.arrived_ms.min(came.ms));
     // signed by a key the owner trusted before the one trusted now, and here while it was: still verified
     let earlier = match &check {
         Check::Signed(l) => {
@@ -884,6 +963,12 @@ fn settle(
     };
     let verdict = match trust::judge(&check, head.pin.as_ref().map(|p| p.fingerprint.as_str())) {
         Verdict::Failed(r) if earlier && r == SIGNED_BY_ANOTHER_KEY => Verdict::Verified,
+        // used as it was since before its car was paired: still not signed, it stays so
+        Verdict::Failed(_) | Verdict::CouldNotSign(_)
+            if matches!(check, Check::NotSigned { .. }) && same.is_some_and(|b| b.unsigned_used) =>
+        {
+            Verdict::Unsigned
+        }
         v => v,
     };
     let link = match &check {
@@ -921,10 +1006,15 @@ fn settle(
         length: Some(len),
         sidecar_sha256: pre.side_sha,
         unsigned,
+        before: None,
     };
     // the owner's word stands while the log still failed only for being unsigned: judged again as anything else
-    // (verified, or bad), it is dropped
-    r.override_use = head.overrides.contains(log_name) && r.unsigned_only();
+    // (verified, or bad), it is dropped; it was on the file it was before, never on another sent under its name
+    let word = match &came.before {
+        Some(_) => same.is_some_and(|b| b.override_use),
+        None => head.overrides.contains(log_name),
+    };
+    r.override_use = word && r.unsigned_only();
     changes.push(Change::Log { name: log_name.to_string(), record: r.clone() });
     Ok((r, changes))
 }
@@ -1026,6 +1116,15 @@ impl Ctx {
         f(&View::Disk(&self.ledger(key), head))
     }
 
+    /// The records of these logs (the key held), of those that have one: from the key's mirror, else its files.
+    fn records_of(&self, key: &str, head: &Head, names: &BTreeSet<String>) -> std::io::Result<HashMap<String, Record>> {
+        if let Some(m) = self.shared.mirror_of(key, head) {
+            let m = read_lock(&m);
+            return Ok(names.iter().filter_map(|n| Some((n.clone(), m.logs.get(n)?.clone()))).collect());
+        }
+        self.ledger(key).lookup_many(head, names)
+    }
+
     /// [`Ctx::view`] for a head just read from the files (the key held): the mirror is made now when there is none.
     pub(crate) fn view_read<T>(
         &self,
@@ -1085,13 +1184,13 @@ impl Ctx {
     fn settle_all(
         &self,
         head: &mut Head,
-        items: Vec<(String, u64, bool, bool)>,
+        items: Vec<(String, Came, bool, bool)>,
         prepared: Vec<Option<Prepared>>,
     ) -> std::io::Result<(Vec<Vec<Change>>, usize, usize)> {
         let (mut groups, mut judged, mut now_verified) = (Vec::new(), 0, 0);
-        for ((name, arrived_ms, force, was_verified), pre) in items.into_iter().zip(prepared) {
+        for ((name, came, force, was_verified), pre) in items.into_iter().zip(prepared) {
             let Some(pre) = pre else { continue };
-            let (r, ch) = settle(&self.store, self.wait_ms, head, &name, pre, arrived_ms, force)?;
+            let (r, ch) = settle(&self.store, self.wait_ms, head, &name, pre, came, force)?;
             judged += 1;
             if !was_verified && r.status == Status::Verified {
                 now_verified += 1;
@@ -1105,9 +1204,15 @@ impl Ctx {
     }
 }
 
-/// Prepares many logs at once on the judges' threads (`skip_gone_sidecar`: one judged with its sidecar whose sidecar
-/// is gone now is left out, as `None`). From a blocking thread; in batches, so their sidecars are never all in memory.
-fn prepare_many(store: &Store, items: &[(String, bool, bool)], urgent: bool) -> std::io::Result<Vec<Option<Prepared>>> {
+/// Prepares many logs at once on the judges' threads (a log's name, whether to check it without its sidecar if that
+/// is missing, and whether it was judged with one: then it is left out, as `None`, when its sidecar is gone now), each
+/// with its own error: one that can't be read says nothing of the others. From a blocking thread; in batches, so their
+/// sidecars are never all in memory.
+fn prepare_each(
+    store: &Store,
+    items: &[(String, bool, bool)],
+    urgent: bool,
+) -> std::io::Result<Vec<std::io::Result<Option<Prepared>>>> {
     let mut out = Vec::with_capacity(items.len());
     for part in items.chunks(1024) {
         let jobs: Vec<Box<dyn FnOnce() -> std::io::Result<Option<Prepared>> + Send>> = part
@@ -1122,11 +1227,14 @@ fn prepare_many(store: &Store, items: &[(String, bool, bool)], urgent: bool) -> 
                 }) as Box<dyn FnOnce() -> std::io::Result<Option<Prepared>> + Send>
             })
             .collect();
-        for r in crate::pool::run_all(urgent, jobs)? {
-            out.push(r?);
-        }
+        out.extend(crate::pool::run_all(urgent, jobs)?);
     }
     Ok(out)
+}
+
+/// [`prepare_each`] for logs that are judged together or not at all: the first error ends it.
+fn prepare_many(store: &Store, items: &[(String, bool, bool)], urgent: bool) -> std::io::Result<Vec<Option<Prepared>>> {
+    prepare_each(store, items, urgent)?.into_iter().collect()
 }
 
 pub struct Judge {
@@ -1135,6 +1243,9 @@ pub struct Judge {
     shared: Arc<Shared>,
     /// Arrivals waiting for their key, per key: whoever holds the key next judges them all.
     queued: Mutex<std::collections::HashMap<String, Vec<Queued>>>,
+    /// Waiting logs the last sweep could not read, per key (none: not there): told in the log when that changes, not
+    /// at every sweep.
+    unread: Mutex<HashMap<String, usize>>,
     pub(crate) wait_ms: u64,
     compact_after: usize,
     on_judged: Option<OnJudged>,
@@ -1252,6 +1363,7 @@ impl Judge {
             store,
             shared,
             queued: Mutex::new(std::collections::HashMap::new()),
+            unread: Mutex::new(HashMap::new()),
             wait_ms: WAIT_MS,
             compact_after: COMPACT_AFTER,
             on_judged: None,
@@ -1413,8 +1525,10 @@ impl Judge {
         let done = blocking(move || {
             let mut head = head;
             let marker = !head.waiting.is_empty();
-            let mirror = ctx.shared.mirror_of(&key_s, &head);
-            let ledger = ctx.ledger(&key_s);
+            // the records of these logs from before: a log the server lost and was sent again, or one whose sidecar
+            // comes now
+            let log_names: BTreeSet<String> = items.iter().map(|i| i.1.clone()).collect();
+            let known = ctx.records_of(&key_s, &head, &log_names)?;
             // the records judged so far in this batch (a log and its sidecar may both be in it)
             let mut fresh: std::collections::HashMap<String, Record> = std::collections::HashMap::new();
             let (mut groups, mut out) = (Vec::new(), Vec::new());
@@ -1432,28 +1546,16 @@ impl Judge {
                         _ => prepare(&ctx.store, &log_name, false)?,
                     };
                     let Some(pre) = pre else { return Ok(None) };
+                    let prior = fresh.get(&log_name).or_else(|| known.get(&log_name));
                     // when the log came: from the waiting list, or (a sidecar after its log was judged without it)
-                    // its record
-                    let arrived_ms = match head.waiting.get(&log_name) {
-                        Some(&t) => Some(t),
-                        None if sidecar => match fresh.get(&log_name) {
-                            Some(r) => Some(r.arrived_ms),
-                            None => match &mirror {
-                                Some(m) => read_lock(m).logs.get(&log_name).map(|r| r.arrived_ms),
-                                None => ledger.lookup(&head, &log_name)?.map(|r| r.arrived_ms),
-                            },
-                        },
-                        None => None,
+                    // its record; a log that has one is sent again: this copy came now
+                    let ms = match (head.waiting.get(&log_name), prior) {
+                        (Some(&t), _) => t,
+                        (None, Some(r)) if sidecar => r.arrived_ms,
+                        _ => now_ms(),
                     };
-                    let (record, changes) = settle(
-                        &ctx.store,
-                        ctx.wait_ms,
-                        &head,
-                        &log_name,
-                        pre,
-                        arrived_ms.unwrap_or_else(now_ms),
-                        false,
-                    )?;
+                    let came = Came { ms, before: prior.and_then(Before::of) };
+                    let (record, changes) = settle(&ctx.store, ctx.wait_ms, &head, &log_name, pre, came, false)?;
                     for c in &changes {
                         head.apply(c);
                     }
@@ -1470,12 +1572,13 @@ impl Judge {
         match done {
             Ok((head, out)) => {
                 self.put_head(key, head);
-                for ((name, tx), r) in names.iter().zip(txs).zip(out) {
-                    // a log (or sidecar) the server had lost, back as it was: off the list of those it asks the car for
-                    if let Err(e) = self.missing_arrived(key, name, r.as_ref().ok().and_then(Option::as_ref)).await {
-                        // not the name: it holds the car's key, and the server's log is kept in the clear
-                        tracing::warn!("CAN upload: could not update a car's missing logs: {e}");
-                    }
+                // a log (or sidecar) the server had lost, back as it was: off the list of those it asks the car for
+                let back = names.into_iter().zip(&out).map(|(n, r)| (n, r.as_ref().ok().cloned().flatten())).collect();
+                if let Err(e) = self.missing_arrived(key, back).await {
+                    // not the name: it holds the car's key, and the server's log is kept in the clear
+                    tracing::warn!("CAN upload: could not update a car's missing logs: {e}");
+                }
+                for (tx, r) in txs.into_iter().zip(out) {
                     let _ = tx.send(r);
                 }
             }
@@ -1508,6 +1611,8 @@ impl Judge {
         Ok(n)
     }
 
+    /// [`Judge::sweep`] of one key. A log whose stored file can't be read is left waiting, and the others are judged:
+    /// it is looked at again by the next sweep (a disk's error may pass).
     async fn sweep_key(&self, key: &str) -> std::io::Result<usize> {
         let _held = self.hold(key).await?;
         let head = self.take_head(key).await?;
@@ -1518,20 +1623,60 @@ impl Judge {
             .filter(|&(_, &t)| now.saturating_sub(t) >= self.wait_ms)
             .map(|(k, &t)| (k.clone(), t))
             .collect();
-        let n = due.len();
         let (ctx, key_s) = (self.ctx(), key.to_string());
-        let head = blocking(move || {
+        let (head, judged, unread) = blocking(move || {
             let mut head = head;
+            let names: BTreeSet<String> = due.iter().map(|(name, _)| name.clone()).collect();
+            let known = ctx.records_of(&key_s, &head, &names)?;
             let want: Vec<(String, bool, bool)> = due.iter().map(|(name, _)| (name.clone(), true, false)).collect();
-            let prepared = prepare_many(&ctx.store, &want, true)?;
-            let items = due.into_iter().map(|(name, t)| (name, t, true, true)).collect();
+            let (mut items, mut prepared, mut unread) = (Vec::new(), Vec::new(), Vec::new());
+            for ((name, ms), pre) in due.into_iter().zip(prepare_each(&ctx.store, &want, true)?) {
+                match pre {
+                    Ok(pre) => {
+                        let before = known.get(&name).and_then(Before::of);
+                        items.push((name, Came { ms, before }, true, true));
+                        prepared.push(pre);
+                    }
+                    Err(e) => unread.push(e),
+                }
+            }
             let (groups, _, _) = ctx.settle_all(&mut head, items, prepared)?;
+            let judged: Vec<(String, Option<Record>)> = groups
+                .iter()
+                .flatten()
+                .filter_map(|c| match c {
+                    Change::Log { name, record } => Some((name.clone(), Some(record.clone()))),
+                    _ => None,
+                })
+                .collect();
             // the marker is there (that is how this key was found): commit removes it once nothing waits
-            ctx.commit(&key_s, head, true, groups, Fold::WhenLong)
+            Ok((ctx.commit(&key_s, head, true, groups, Fold::WhenLong)?, judged, unread))
         })
         .await?;
         self.put_head(key, head);
+        self.tell_unread(key, &unread);
+        let n = judged.len();
+        // logs the server had lost, back and judged now: off the list of those it asks the car for
+        if let Err(e) = self.missing_arrived(key, judged).await {
+            tracing::warn!("judging the waiting logs of a car: could not update its missing logs: {e}");
+        }
         Ok(n)
+    }
+
+    /// Says in the log how many waiting logs of a key a sweep could not read, when that is not what the last one found.
+    fn tell_unread(&self, key: &str, unread: &[std::io::Error]) {
+        let mut told = self.unread.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = match unread.len() {
+            0 => told.remove(key).unwrap_or(0),
+            n => told.insert(key.to_string(), n).unwrap_or(0),
+        };
+        // (not the names nor the key: the server's log is kept in the clear)
+        if let Some(e) = unread.first().filter(|_| unread.len() != before) {
+            tracing::warn!(
+                "judging the waiting logs of a car: {} can't be read and stay waiting (tried again every sweep): {e}",
+                unread.len()
+            );
+        }
     }
 
     /// Judges every log of a key again (after a pairing change, or records from older rules).
@@ -1566,14 +1711,14 @@ impl Judge {
         let (ctx, key_s) = (self.ctx(), key.to_string());
         blocking(move || {
             let mut head = head;
-            // (name, arrived, judged with or without its sidecar already, had its sidecar, verified)
-            let names: Vec<(String, u64, bool, bool, bool)> = ctx.view(&key_s, &head, |v| {
+            // (name, when it came, judged with or without its sidecar already, had its sidecar, verified)
+            let names: Vec<(String, Came, bool, bool, bool)> = ctx.view(&key_s, &head, |v| {
                 let mut out = Vec::new();
                 v.for_each(|name, r| {
                     if which(r) {
                         out.push((
                             name.to_string(),
-                            r.arrived_ms,
+                            Came { ms: r.arrived_ms, before: r.before.clone() },
                             r.status != Status::Waiting,
                             r.had_sidecar(),
                             r.status == Status::Verified,
@@ -1586,7 +1731,7 @@ impl Judge {
             let marker = !head.waiting.is_empty();
             let want: Vec<(String, bool, bool)> = names.iter().map(|n| (n.0.clone(), n.2, n.3)).collect();
             let prepared = prepare_many(&ctx.store, &want, false)?;
-            let items = names.into_iter().map(|(n, t, force, _, was)| (n, t, force, was)).collect();
+            let items = names.into_iter().map(|(n, came, force, _, was)| (n, came, force, was)).collect();
             let (groups, judged, now_verified) = ctx.settle_all(&mut head, items, prepared)?;
             let mut all = vec![changes];
             all.extend(groups);
@@ -1598,24 +1743,110 @@ impl Judge {
 
     /// Once per key after an update to newer rules ([`trust::RULES_VERSION`]): its logs that failed their check (or
     /// could not be signed) and were judged by older rules are judged again, all at once (see
-    /// [`Judge::rejudge_locked`]); verified logs are left as they are. Nothing is sent again. `None`: the key was
-    /// judged by these rules already.
+    /// [`Judge::rejudge_locked`]); verified logs are left as they are. Nothing is sent again. Before that, once per key
+    /// too, the logs an older version judged as new when they were sent again are put right
+    /// ([`Judge::repair_sent_again`]). `None`: the key was judged by these rules already, with nothing to put right.
     pub async fn rejudge_old(&self, key: &str) -> std::io::Result<Option<Rejudged>> {
         if !ledger::valid_key(key) {
             return Err(bad_key());
         }
         let _held = self.hold(key).await?;
         let mut head = self.take_head(key).await?;
+        let mut done = Rejudged::default();
+        // (first: what it goes by is in the key's journal, which the rest folds away)
+        if head.repaired < again::REPAIRED {
+            (head, done) = self.repair_sent_again(key, head).await?;
+        }
         if head.v >= trust::RULES_VERSION {
             self.put_head(key, head);
-            return Ok(None);
+            return Ok((done.judged > 0).then_some(done));
         }
         let rules = Change::Rules { v: trust::RULES_VERSION };
         head.apply(&rules);
         let old = |r: &Record| r.v < trust::RULES_VERSION && matches!(r.status, Status::Failed | Status::CouldNotSign);
         let (head, judged, verified) = self.rejudge_locked(key, head, vec![rules], old).await?;
         self.put_head(key, head);
-        Ok(Some(Rejudged { judged: judged as u64, verified: verified as u64 }))
+        done.judged += judged as u64;
+        done.verified += verified as u64;
+        Ok(Some(done))
+    }
+
+    /// The logs of a key (held) that a version before this one refused, or took the owner's word from, only because
+    /// they were sent again: those whose records show it ([`again::find`]) are judged again as what they were, each
+    /// from its stored file. One whose files are not here now, or can't be read, keeps its verdict with what it was
+    /// beside it ([`Record::before`]): it is judged by that when it is sent again, or by the look for missing logs
+    /// once its files read. So this is done once, whatever could be read. Sidecars such logs are without now are asked
+    /// of the car again.
+    async fn repair_sent_again(&self, key: &str, head: Head) -> std::io::Result<(Head, Rejudged)> {
+        let (ctx, key_s, missing) = (self.ctx(), key.to_string(), self.missing_file(key));
+        blocking(move || {
+            let mut head = head;
+            let ledger = ctx.ledger(&key_s);
+            let found = again::find(&ledger, &head)?;
+            // (before the records that show them are folded away)
+            crate::missing::ask_for_sidecars(&missing, &ctx.store, &found.sidecars)?;
+            let marker = !head.waiting.is_empty();
+            let want: Vec<_> = found.logs.iter().map(|(n, l)| (n.clone(), true, l.sidecar)).collect();
+            let mut groups: Vec<Vec<Change>> =
+                found.noted.into_iter().map(|(name, record)| vec![Change::Log { name, record }]).collect();
+            for c in groups.iter().flatten() {
+                head.apply(c);
+            }
+            let (mut items, mut prepared, mut left) = (Vec::new(), Vec::new(), BTreeMap::new());
+            for ((name, l), pre) in found.logs.into_iter().zip(prepare_each(&ctx.store, &want, false)?) {
+                match pre {
+                    // (not without a sidecar it had, when that can't be read)
+                    Ok(Some(pre)) if pre.side_sha.is_some() || !l.sidecar => {
+                        items.push((name, Came { ms: l.before.arrived_ms, before: Some(l.before) }, true, false));
+                        prepared.push(Some(pre));
+                    }
+                    _ => {
+                        left.insert(name, l.before);
+                    }
+                }
+            }
+            let left_names: BTreeSet<String> = left.keys().cloned().collect();
+            if !left.is_empty() {
+                tracing::warn!(
+                    "CAN log checks: {} logs of a car to judge again are not here or can't be read now: they are \
+                     judged again once they are",
+                    left.len()
+                );
+                for (name, record) in ledger.lookup_many(&head, &left_names)? {
+                    let before = left.remove(&name);
+                    let c = Change::Log { name, record: Record { before, ..record } };
+                    head.apply(&c);
+                    groups.push(vec![c]);
+                }
+            }
+            let (judged_groups, judged, verified) = ctx.settle_all(&mut head, items, prepared)?;
+            groups.extend(judged_groups);
+            // the key offered to the owner may be the former one, for logs that are verified now (or will be once they
+            // can be read)
+            if (verified > 0 || !left_names.is_empty())
+                && let Some(offered) = head.new_key.clone()
+            {
+                let now_good: HashSet<String> = groups
+                    .iter()
+                    .flatten()
+                    .filter_map(|c| match c {
+                        Change::Log { name, record } if record.status == Status::Verified => Some(name.clone()),
+                        _ => None,
+                    })
+                    .chain(left_names)
+                    .collect();
+                let other = again::other_key(&ledger, &head, &offered, &now_good)?;
+                if other.as_ref() != Some(&offered) {
+                    let c = Change::NewKey { fingerprint: other };
+                    head.apply(&c);
+                    groups.push(vec![c]);
+                }
+            }
+            head.repaired = again::REPAIRED;
+            let head = ctx.commit(&key_s, head, marker, groups, Fold::Whole)?;
+            Ok((head, Rejudged { judged: judged as u64, verified: verified as u64 }))
+        })
+        .await
     }
 
     /// The owner trusts another key that signed this car key's logs (checked by its fingerprint in the app): it
@@ -2358,9 +2589,13 @@ fn arrivals_of(l: &View, _: &Head) -> std::io::Result<Arrivals> {
 
 /// What [`Judge::last_arrived`] reads from a key's records.
 fn last_arrived_of(l: &View, h: &Head) -> std::io::Result<Option<u64>> {
-    let mut last: Option<u64> = h.waiting.values().copied().max();
+    let now = crate::store::now_ms();
+    // (not one noted while the server's clock was ahead)
+    let mut last: Option<u64> = h.waiting.values().copied().filter(|&t| !crate::contacts::ahead(t, now)).max();
     l.for_each(|_, r| {
-        last = last.max(Some(r.arrived_ms));
+        if !crate::contacts::ahead(r.arrived_ms, now) {
+            last = last.max(Some(r.arrived_ms));
+        }
         ControlFlow::Continue(())
     })?;
     Ok(last)

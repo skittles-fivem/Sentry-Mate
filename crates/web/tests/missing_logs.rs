@@ -108,3 +108,86 @@ async fn a_deleted_log_is_found_shown_and_cleared_when_it_comes_back() {
     assert_eq!(h["missing_logs"]["count"], 0, "{h}");
     assert!(!h["reasons"].as_array().unwrap().iter().any(|r| r == "logs_missing"), "{h}");
 }
+
+/// A log stored but never judged (the server stopped between the two) is judged by the look, and a day pack that can't
+/// be read is told to the owner as that, never as logs the car was asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_look_judges_what_was_left_and_tells_of_a_pack_it_cannot_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+    let v = Arc::new(v);
+    let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+    let store = ingest::Store::with_limits(data.join("can"), v, 0, 200_000, |_| u64::MAX);
+    let engine = Engine::new(
+        db.clone(),
+        store.clone(),
+        engine::Options { workers: 2, new_keys: engine::NewKeys::NewCar, ..engine::Options::default() },
+    );
+    let judge = ingest::Judge::new(store.clone()).on_judged(engine.listener());
+    engine.start().unwrap();
+    let sc = synth::Scenario::new(11).days(1).rates(synth::Rates::Light).with_trouble(false);
+    let logs: Vec<_> = sc.logs().take(3).collect();
+    let key = sc.vehicle_key();
+    for (i, log) in logs.iter().enumerate() {
+        let files = [(log.name.clone(), log.bytes.clone()), (log.sidecar_name(), log.sidecar_bytes())];
+        for (name, bytes) in files {
+            if i == 1 {
+                let (sha, len) = (hex::encode(Sha256::digest(&bytes)), bytes.len() as u64);
+                store.receive(&name, bytes.into(), 0, len, &sha).await.unwrap();
+            } else {
+                put_log(&store, &judge, &name, &bytes).await;
+            }
+        }
+    }
+    engine.idle().await;
+    assert!(engine.judge().record(&key, &logs[1].name).await.is_none());
+    let (e2, d2) = (engine.clone(), db.clone());
+    let s = TestServer::start_with(move |b| b.cars(Arc::new(EngineCars(d2))).service(Arc::new(e2))).await;
+    let mut admin = s.admin().await;
+    let gate = gate::Gate::memory();
+    assert_eq!(web::resources::system::scan_missing_logs(&s.app, &gate).await, 0);
+    let rec = engine.judge().record(&key, &logs[1].name).await.expect("judged by the look");
+    assert_eq!(rec.status, ingest::judge::Status::Verified);
+    engine.idle().await;
+    let car = format!("c{}", engine::query::all_cars(&engine).unwrap()[0]);
+    let health = format!("/api/v1/cars/{car}/health");
+    let unreadable = |h: &Value| h["reasons"].as_array().unwrap().iter().any(|r| r == "logs_unreadable");
+    let h = ok(&mut admin, &health).await;
+    assert_eq!(h["missing_logs"]["unreadable_days"], serde_json::json!([]), "{h}");
+    assert!(!unreadable(&h), "{h}");
+
+    // the log's day packed, and the pack cut short
+    let id = ingest::Store::pack_of(&logs[1].name).unwrap();
+    let day = id.rsplit('/').next().unwrap();
+    store.pack_day(&key, day).unwrap();
+    let pack = data.join("can").join(&key).join("packs").join(format!("{day}.pack"));
+    let bytes = std::fs::read(&pack).unwrap();
+    std::fs::write(&pack, &bytes[..bytes.len() / 2]).unwrap();
+    assert_eq!(web::resources::system::scan_missing_logs(&s.app, &gate).await, 0);
+    assert!(engine.judge().wanted(&key).await.unwrap().is_empty());
+    let a = ok(&mut admin, "/api/v1/audit?group=cars&limit=100").await;
+    let said: Vec<&str> = a["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["action"] == "can-logs-missing")
+        .filter_map(|r| r["summary"].as_str())
+        .collect();
+    assert_eq!(said.len(), 1, "{a}");
+    assert!(said[0].contains("Could not read") && said[0].contains(day), "{said:?}");
+    // Data health names the day and is not healthy, with nothing counted as missing
+    let h = ok(&mut admin, &health).await;
+    assert_eq!(h["missing_logs"]["unreadable_days"], serde_json::json!([day]), "{h}");
+    assert_eq!(h["missing_logs"]["count"], 0, "{h}");
+    assert!(unreadable(&h), "{h}");
+    assert_eq!(h["healthy"], false, "{h}");
+
+    // the pack put back: the next look clears it
+    std::fs::write(&pack, &bytes).unwrap();
+    assert_eq!(web::resources::system::scan_missing_logs(&s.app, &gate).await, 0);
+    let h = ok(&mut admin, &health).await;
+    assert_eq!(h["missing_logs"]["unreadable_days"], serde_json::json!([]), "{h}");
+    assert!(!unreadable(&h), "{h}");
+}

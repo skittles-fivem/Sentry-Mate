@@ -62,7 +62,9 @@ export function streamDeckSection(ctx, { cars = [] } = {}) {
     const facts = d.enabled
       ? kv([
         ['Cars', d.cars.length ? deckCarNames(d.cars) : d.changeable === false ? h('span', { class: 'faint' }, 'none of yours') : h('span', { class: 'warn' }, 'none left: make a new link')],
-        d.made_ms != null ? ['Made', h('span', { title: dateTime(d.made_ms, LOCAL) }, ago(d.made_ms))] : null,
+        d.made_ms != null ? ['Made', h('span', { title: dateTime(d.made_ms, LOCAL) }, ago(d.made_ms), d.made_by ? ` by ${d.made_by}` : '')] : null,
+        // (it works on without its maker: an admin decides)
+        d.maker_gone ? ['Its maker', h('span', { class: 'warn' }, 'may no longer see these cars: make a new link if your deck uses it, or turn it off')] : null,
         ['Certificate', pinShort ? h('span', null, code(pinShort), ' ', h('span', { class: 'faint' }, 'pinned in the link')) : h('span', { class: 'faint' }, 'not pinned: the computer must trust it')],
       ])
       : h('ol', { class: 'ta-step-list' }, DECK_STEPS.map(([t, x]) => h('li', null, h('b', null, t), '. ', x)));

@@ -3,6 +3,8 @@
 //   - the names in the certificate start with localhost, as the real server's do;
 //   - the upload address is the one the page was opened at, with the certificate's names only offered as maybe old
 //     (every other way to open it: address-to-enter.test.js), and the page says the CAN Bridge pins the SHA-256;
+//   - the page says which names of the home network strangers can read in the certificate in use, and that a new one
+//     leaves them out (and each device then needs the new fingerprint); every host name can be removed and saved;
 //   - with the owner's own certificate (--own-certificate) the page offers no "Make a new certificate" (the server
 //     refuses it there) and says how to change the files instead, also in the "certificate expires" row.
 // And its Storage panel in every built-in pack, at desktop size (admins only; folded to one line until opened, the
@@ -172,6 +174,53 @@ test('instrument: Settings: Server, the upload address from the host name the pa
   }
 });
 
+/* ------------------------------------------------------------------ the names strangers can read */
+
+test('instrument: Settings: Server, the home network names in the certificate', { skip: !playwright && 'Playwright is not installed', timeout: 120000 }, async () => {
+  const server = await devServer('instrument');
+  const browser = await playwright.chromium.launch();
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    await page.route('**/api/v1/network', async (route) => {
+      const headers = { ...route.request().headers() };
+      delete headers['if-none-match'];
+      const res = await route.fetch({ headers });
+      const d = await res.json();
+      d.certificate.names = ['localhost', 'nas.lan', 'fd00::7', 'car.example.org', '192.0.2.10'];
+      await route.fulfill({ response: res, json: d });
+    });
+    await page.goto(`${server.origin}/settings/server`);
+    await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-server', null, { timeout: 30000 });
+    const told = page.locator('.ss-safety .ss-cert-told');
+    assert.deepEqual(await told.locator('code').allTextContents(), ['nas.lan', 'fd00::7'], 'only the ones of the home network');
+    assert.match(await told.innerText(), /Strangers[\s\S]*A new certificate leaves them out[\s\S]*new SHA-256/);
+    // the next certificate: without the saved sentry-mate.local, and the dialog says so
+    const dlg = page.locator('dialog[open]');
+    await page.locator('.ss-safety .panel-head').getByRole('button', { name: 'Make a new certificate' }).click();
+    const lists = dlg.locator('.ss-newcert-names');
+    assert.deepEqual(await lists.allTextContents(), ['localhost', 'sentry-mate.local'], 'in it, and left out');
+    await page.keyboard.press('Escape');
+    await dlg.waitFor({ state: 'detached' });
+    // every name can be taken away and saved
+    await page.getByRole('button', { name: 'Change names' }).click();
+    assert.match(await dlg.locator('.ss-name').innerText(), /sentry-mate\.local[\s\S]*not in the certificate/i);
+    await dlg.getByRole('button', { name: 'Remove sentry-mate.local' }).click();
+    const [req] = await Promise.all([
+      page.waitForRequest((r) => r.method() === 'PATCH' && r.url().endsWith('/api/v1/settings')),
+      dlg.getByRole('button', { name: 'Save host names' }).click(),
+    ]);
+    assert.deepEqual(req.postDataJSON().host_names, []);
+    assert.deepEqual(errors, []);
+    await context.close();
+  } finally {
+    await browser.close();
+    await server.stop();
+  }
+});
+
 /* ------------------------------------------------------------------ the Storage panel, in every built-in pack */
 
 const DETAIL = /\/api\/v1\/system\/storage\/detail(\?|$)/;
@@ -296,6 +345,44 @@ for (const pack of BUILTIN_PACKS) {
       } finally { await server.stop(); }
     } finally {
       await browser.close();
+    }
+  });
+}
+
+/* ------------------------------------------------------------------ an admin of some cars */
+
+// Moving, exporting and the recovery key open every car's history: the page offers an admin of some cars none of them
+// and asks the server for nothing it would refuse; the admin of every car has them all.
+for (const pack of BUILTIN_PACKS) {
+  test(`${pack}: Settings: Server offers the move, the export file and the recovery key to an admin of every car only`, { skip: !playwright && 'Playwright is not installed', timeout: 120000 }, async () => {
+    const browser = await playwright.chromium.launch();
+    const server = await devServer(pack);
+    const H = { 'X-Sentry-Mate': '1' };
+    const look = async (context) => {
+      const page = await context.newPage();
+      const errors = [], refused = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      page.on('response', (r) => { const p = new URL(r.url()).pathname; if (r.status() === 403 && p.startsWith('/api/v1/system/')) refused.push(p); });
+      await page.goto(`${server.origin}/settings/server`);
+      await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-server', null, { timeout: 30000 });
+      const key = await page.locator('button', { hasText: 'Make a new recovery key' }).count();
+      const out = { move: await page.locator('#move').count(), key, errors, refused };
+      await page.close();
+      return out;
+    };
+    try {
+      const every = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      assert.deepEqual(await look(every), { move: 1, key: 1, errors: [], refused: [] });
+      const made = await every.request.post(`${server.origin}/api/v1/accounts`, { headers: H,
+        data: { name: 'fleet', password: 'made-up-pass-9', role: 'admin', cars: ['c1'], confirm_password: 'sentry-mate-dev' } });
+      assert.equal(made.status(), 201, await made.text());
+      const some = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const signed = await some.request.post(`${server.origin}/api/v1/session`, { headers: H, data: { name: 'fleet', password: 'made-up-pass-9' } });
+      assert.equal(signed.status(), 200, await signed.text());
+      assert.deepEqual(await look(some), { move: 0, key: 0, errors: [], refused: [] });
+    } finally {
+      await browser.close();
+      await server.stop();
     }
   });
 }

@@ -347,42 +347,59 @@ async fn an_import_stopped_part_way_carries_on_without_the_recovery_key() {
 async fn a_switch_stopped_at_any_step_ends_the_same_on_the_next_start() {
     let old = server();
     fill(&old).await;
+    // (no audit log: a first start's must not stay beside the imported data)
+    for p in ["accounts/account-1.sealed", "accounts/policy.sealed", "web/overview.sealed"] {
+        old.vault.write_file(&old.data.join(p), &moving::plain::label_of(p), b"made-up").unwrap();
+    }
     let path = old.dir.path().join("x.smexport");
     std::fs::write(&path, export(&old, APP)).unwrap();
     let want = carried(&old.data);
-    for steps in 0..20 {
-        let new = server();
-        ingest::server::Identity::load_or_create(&new.data.join("tls"), &[], &new.vault).unwrap();
-        let opts = opts();
-        let ex = moving::import::open_file(&path, APP).unwrap();
-        let mut imp = moving::import::begin(&new.data, &new.keys, &ex, &old.recovery, &opts).unwrap();
-        imp.run(|_| ControlFlow::Continue(())).unwrap();
-        drop(imp);
-        let stopped = moving::import::switch_steps(&new.data, &new.keys, steps);
-        if stopped.is_ok() {
-            assert!(steps > 5, "all steps done at {steps}");
-            break;
-        }
-        assert!(
-            !matches!(moving::import::pending(&new.data, &new.keys), moving::Pending::Unreadable),
-            "step {steps}: the state still reads"
-        );
-        if steps > 0 {
-            assert!(matches!(moving::import::cancel(&new.data, &new.keys), Err(moving::Error::Switching) | Ok(false)));
-        }
-        // the next start
-        moving::import::tidy(&new.data, &new.keys);
-        match moving::import::pending(&new.data, &new.keys) {
-            moving::Pending::None => {}
-            _ => {
-                moving::import::switch(&new.data, &new.keys).unwrap();
+    let mut opts = opts();
+    opts.first_start_also = moving::import::WEB_FIRST_START.iter().map(|n| n.to_string()).collect();
+    let ex = moving::import::open_file(&path, APP).unwrap();
+    // a new server that never started, one that started and wrote all a first start does, and one stopped before that
+    let all = ["accounts/setup.sealed", "audit/2026-11.0001.log", "db/kv/names.key", "web/overview.sealed"];
+    for (started, wrote) in [(false, &all[..0]), (true, &all[..]), (true, &all[1..2])] {
+        for steps in 0..30 {
+            let (_d, data, keys) = empty();
+            if started {
+                let (v, _) = Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+                ingest::server::Identity::load_or_create(&data.join("tls"), &[], &v).unwrap();
+                for p in wrote {
+                    v.write_file(&data.join(p), &moving::plain::label_of(p), b"first start").unwrap();
+                }
             }
+            let mut imp = moving::import::begin(&data, &keys, &ex, &old.recovery, &opts).unwrap();
+            imp.run(|_| ControlFlow::Continue(())).unwrap();
+            drop(imp);
+            if moving::import::switch_steps(&data, &keys, steps).is_ok() {
+                assert!(steps > 5, "all steps done at {steps}");
+                assert!(carried(&data) == want, "not stopped");
+                break;
+            }
+            assert!(
+                !matches!(moving::import::pending(&data, &keys), moving::Pending::Unreadable),
+                "step {steps}: the state still reads"
+            );
+            if steps > 0 {
+                assert!(matches!(moving::import::cancel(&data, &keys), Err(moving::Error::Switching) | Ok(false)));
+            }
+            // the next start
+            moving::import::tidy(&data, &keys);
+            match moving::import::pending(&data, &keys) {
+                moving::Pending::None => {}
+                _ => {
+                    moving::import::switch(&data, &keys).unwrap();
+                }
+            }
+            moving::import::tidy(&data, &keys);
+            let got = carried(&data);
+            let names: Vec<_> = got.keys().collect();
+            assert!(got == want, "started {started} {wrote:?}, stopped after {steps} steps: {names:?}");
+            let v = Vault::open(&data, &keys).unwrap();
+            assert_eq!(v.key_id(), old.vault.key_id(), "step {steps}");
+            assert!(!data.join(moving::import::STAGING).exists(), "step {steps}");
         }
-        moving::import::tidy(&new.data, &new.keys);
-        assert_eq!(carried(&new.data), want, "stopped after {steps} steps");
-        let v = Vault::open(&new.data, &new.keys).unwrap();
-        assert_eq!(v.key_id(), old.vault.key_id(), "step {steps}");
-        assert!(!new.data.join(moving::import::STAGING).exists(), "step {steps}");
     }
 }
 
@@ -406,6 +423,17 @@ async fn not_enough_space_or_a_newer_export_is_refused_before_a_file_is_written(
     std::fs::write(&path, export(&old, "99.0.0")).unwrap();
     assert!(matches!(moving::import::open_file(&path, APP), Err(moving::Error::NewerApp { .. })));
     assert!(moving::import::open_file(&path, "99.0.0").is_ok());
+    // made by a build of the same version that writes a newer data format; none said: a build from before it was
+    let h = moving::import::open_file(&path, "99.0.0").unwrap().header;
+    let with = |data_format: u32| {
+        let h = moving::Header { data_format, ..h.clone() };
+        let json = serde_json::to_vec(&h).unwrap();
+        let head = [&b"SMEX\x01"[..], &(json.len() as u32).to_be_bytes()[..], &json[..]].concat();
+        moving::ExportFile::from_head(&head, h.size, "99.0.0").map(|_| ())
+    };
+    let newer = moving::DATA_FORMAT + 1;
+    assert!(matches!(with(newer), Err(moving::Error::NewerFormat(f)) if f == newer));
+    assert!(!matches!(with(0), Err(moving::Error::NewerFormat(_))));
     assert!(matches!(moving::import::open_file(&old.data.join("migrated.json"), APP), Err(moving::Error::NotAnExport)));
 }
 
@@ -476,6 +504,7 @@ fn made_up(s: &Server, files: &[(&str, u8, &[u8])], files_mtime: u64, tail: &[u8
     let mut header = moving::Header {
         format: 1,
         app: APP.into(),
+        data_format: moving::DATA_FORMAT,
         id: hex::encode(id),
         made_ms: 1_794_924_000_000,
         key_id: part.key_id.clone(),

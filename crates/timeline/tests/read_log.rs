@@ -79,6 +79,25 @@ fn frame_times_going_back_and_forth_make_a_bounded_number_of_samples() {
     assert_eq!(read.facts.last_frame_ms, Some(T0_US / 1000 + 5000));
 }
 
+/// Two buses' frames a little out of order at every change of second: the samples still come in time order, one per
+/// second (the store takes no others), and the newest one has the pack's bricks.
+#[test]
+fn frames_that_step_back_over_a_second_still_give_samples_in_time_order() {
+    let mut log = String::new();
+    let mut line = |t: u64, frame: &str| writeln!(log, "({}.{:06}) {frame}", t / 1_000_000, t % 1_000_000).unwrap();
+    // page 0 of 0x401: bricks 1 to 3 at 4 V
+    line(T0_US + 999_800, "can0 401#0000409C409C409C");
+    for s in 1..=20 {
+        line(T0_US + s * 1_000_000 + 100, "can0 33A#0000000000470000");
+        line(T0_US + s * 1_000_000 - 100, "can1 132#0000000000000000");
+    }
+    let read = read_log(&xz(&log), &serde_json::json!({}), Profile::Tesla3Y, SampleParams::default()).unwrap();
+    let seconds: Vec<u64> = read.samples.iter().map(|s| (s.t_ms - T0_US / 1000) / 1000).collect();
+    assert_eq!(seconds, (0..=20).collect::<Vec<u64>>());
+    let with: Vec<bool> = read.samples.iter().map(|s| s.extra.bricks.is_some()).collect();
+    assert_eq!(with.iter().position(|&b| b), Some(20), "the newest sample alone has the bricks: {with:?}");
+}
+
 fn xz(text: &str) -> Vec<u8> {
     let mut out = Vec::new();
     lzma_rs::xz_compress(&mut text.as_bytes(), &mut out).unwrap();

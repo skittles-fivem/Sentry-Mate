@@ -349,9 +349,11 @@ async fn server_settings() {
     assert_eq!(t.s.client().get("/api/v1/settings").await.status, 401);
 }
 
+/// A whole MQTT setting, with the admin's password for the changes that ask for it (saving a broker, publishing more).
 fn mqtt_body(version: u64) -> Value {
     json!({
         "version": version,
+        "confirm_password": web::testkit::ADMIN_PASSWORD,
         "enabled": false,
         "host": "broker.example",
         "port": 8883,
@@ -483,14 +485,15 @@ async fn mqtt_settings_status_preview_and_test() {
     let st = ok(&mut watch, "/api/v1/settings/mqtt/status").await;
     assert_eq!(st["enabled"], false);
     assert_eq!(st["connected"], false);
-    assert_eq!(st["broker"], "broker.example:8883");
-    assert_eq!(st["tls"], true);
     for k in ["delivered", "waiting", "dropped", "rediscoveries", "last_rediscover_ms", "last_error", "last_error_ms"] {
         assert!(st.get(k).is_some(), "{k}: {st}");
     }
     // the publisher's counters and its last error move as any car's values go out: an account that does not see
-    // every car gets none of them (null); one that sees every car gets them
+    // every car gets none of them (null); one that sees every car gets them. Where the broker is, is for an admin
+    // who sees every car, as the settings themselves
     for k in [
+        "broker",
+        "tls",
         "delivered",
         "waiting",
         "dropped",
@@ -503,6 +506,7 @@ async fn mqtt_settings_status_preview_and_test() {
         assert_eq!(st[k], Value::Null, "{k}: {st}");
     }
     let every = ok(&mut admin, "/api/v1/settings/mqtt/status").await;
+    assert_eq!((&every["broker"], &every["tls"]), (&json!("broker.example:8883"), &json!(true)));
     for k in ["delivered", "waiting", "dropped", "rediscoveries"] {
         assert!(every[k].is_u64(), "{k}: {every}");
     }
@@ -638,6 +642,49 @@ async fn only_an_admin_who_sees_every_car_reads_changes_or_tests_the_mqtt_link()
     let r = some.get("/api/v1/settings/mqtt").await;
     assert_eq!(r.status, 403);
     assert!(!r.text().contains("broker.example") && !r.text().contains("made-up-password"), "{}", r.text());
+    let st = ok(&mut some, "/api/v1/settings/mqtt/status").await;
+    assert_eq!((&st["broker"], &st["tls"]), (&Value::Null, &Value::Null), "{st}");
+}
+
+/// What a watch account reads of the server says nothing of the home network and holds no key: no host name, proxy,
+/// MQTT broker, address service or typed tile address, with the fields still there. What is saved stays, and an admin
+/// reads it all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_account_is_not_told_the_servers_names_proxy_broker_and_services() {
+    let t = seeded_cars(0, |b, _, _| b.cars(Arc::new(web::FixedCars([1, 2].into_iter().collect())))).await;
+    let mut admin = t.s.admin().await;
+    let mut watch = t.s.watch(&mut admin, &[1]).await;
+    let version = ok(&mut admin, "/api/v1/settings").await["version"].clone();
+    let tiles = "https://tiles.example.org/{z}/{x}/{y}.png?key=made-up-tiles";
+    let change = json!({
+        "version": version,
+        "geocode": { "mode": "online", "url": "https://geo.example.org/v1?key=made-up-lookup" },
+        "tiles": { "mode": "offline", "online_url": tiles },
+        "outbound": { "proxy": "http://proxy.example.org:3128" },
+        "host_names": ["nas.lan"],
+    });
+    let r = admin.patch("/api/v1/settings", change).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    save_mqtt(&mut admin, mqtt_body(0)).await;
+
+    let paths = ["/api/v1/settings", "/api/v1/settings/mqtt/status", "/api/v1/geocode/status"];
+    let secret = ["nas.lan", "proxy.example.org", "geo.example.org", "made-up", "broker.example", "tiles.example.org"];
+    let mut all = String::new();
+    for p in paths {
+        let r = watch.get(p).await;
+        assert_eq!(r.status, 200, "{p}: {}", r.text());
+        for s in secret {
+            assert!(!r.text().contains(s), "{p} tells {s}: {}", r.text());
+        }
+        all.push_str(&admin.get(p).await.text());
+    }
+    for s in secret {
+        assert!(all.contains(s), "an admin is told {s}: {all}");
+    }
+    let s = ok(&mut watch, "/api/v1/settings").await;
+    assert_eq!((&s["host_names"], &s["outbound"]), (&json!([]), &json!({ "proxy": null })));
+    assert_eq!((&s["geocode"]["mode"], &s["geocode"]["url"]), (&json!("online"), &Value::Null));
+    assert_eq!((&s["tiles"]["mode"], &s["tiles"]["online_url"]), (&json!("offline"), &Value::Null));
 }
 
 /// A made-up car with no logs, added to the server's fleet.
@@ -819,6 +866,88 @@ async fn the_saved_mqtt_password_never_follows_a_new_broker() {
     assert_eq!((r.status, r.json()["password_set"].clone()), (200, json!(false)), "{}", r.text());
 }
 
+/// An admin's session alone can't have more published, or to another broker: turned on, the position, a car more or
+/// another address asks for the password again, and nothing is saved without it. What was saved before that was asked
+/// goes on publishing by itself, and publishing less or a text asks for nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn publishing_more_or_elsewhere_asks_for_the_password() {
+    let t = bare().await;
+    let (one, two) = (made_up_car(&t.engine, "Car 1"), made_up_car(&t.engine, "Car 2"));
+    let (c1, c2) = (format!("c{one}"), format!("c{two}"));
+    let path = "/api/v1/settings/mqtt";
+    // a setting an older version stored: it publishes after the start, nobody asked
+    let broker = Broker::start().await;
+    let stored = json!({
+        "enabled": true, "broker": format!("mqtt://127.0.0.1:{}", broker.port), "allow_unencrypted": true,
+        "prefix": "sm", "cars": [one], "version": 4,
+    });
+    t.engine.db().set_setting(web::resources::mqtt::KEY, stored).unwrap();
+    let task = web::resources::mqtt::spawn(t.s.app.clone());
+    wait_until("the publisher's connection", || !broker.clients().is_empty()).await;
+
+    let mut admin = t.s.admin().await;
+    let with = |version: u64, change: Value| {
+        let mut b = on_body(version, broker.port, "sm", false);
+        b.as_object_mut().unwrap().remove("confirm_password");
+        b["cars"] = json!([c1]);
+        for (k, x) in change.as_object().unwrap() {
+            b[k] = x.clone();
+        }
+        b
+    };
+    let before = ok(&mut admin, path).await;
+    assert_eq!((&before["version"], &before["cars"]), (&json!(4), &json!([c1])));
+    for change in [
+        json!({ "publish_location": true }),
+        json!({ "cars": null }),
+        json!({ "cars": [c1, c2] }),
+        json!({ "cars": [c2] }),
+        json!({ "host": "broker.example.org" }),
+        json!({ "port": 18883 }),
+        json!({ "tls": true }),
+        // (also while it is turned off: the test goes to the saved broker)
+        json!({ "enabled": false, "host": "broker.example.org" }),
+    ] {
+        let r = admin.put(path, with(4, change.clone())).await;
+        assert_eq!((r.status, r.code().as_deref()), (403, Some("password_needed")), "{change}: {}", r.text());
+    }
+    let wrong = json!({ "publish_location": true, "confirm_password": "not-the-password" });
+    let r = admin.put(path, with(4, wrong)).await;
+    assert_eq!((r.status, r.code().as_deref()), (403, Some("wrong_password")), "{}", r.text());
+    assert_eq!(ok(&mut admin, path).await, before, "nothing saved");
+
+    // the rules and the version come before the password
+    let r = admin.put(path, with(3, json!({ "publish_location": true }))).await;
+    assert_eq!((r.status, r.code().as_deref()), (409, Some("stale_version")), "{}", r.text());
+    let r = admin.put(path, with(4, json!({ "publish_location": true, "namespace": "a/+" }))).await;
+    assert_eq!((r.status, r.code().as_deref()), (422, Some("invalid")), "{}", r.text());
+
+    // with it: saved, and the password is neither stored nor answered
+    let pw = web::testkit::ADMIN_PASSWORD;
+    let more = json!({ "publish_location": true, "cars": null, "confirm_password": pw });
+    let r = admin.put(path, with(4, more)).await;
+    assert_eq!((r.status, r.json()["publish_location"].clone()), (200, json!(true)), "{}", r.text());
+    assert!(!r.text().contains(pw), "{}", r.text());
+    let kept = t.engine.db().setting(web::resources::mqtt::KEY).unwrap().unwrap().to_string();
+    assert!(!kept.contains(pw) && !kept.contains("confirm"), "{kept}");
+
+    // less, or a text: none asked
+    let less = [
+        json!({ "publish_location": true, "cars": null, "no_place_text": "nowhere" }),
+        json!({ "publish_location": true }),
+        json!({ "publish_location": false, "namespace": "sm2" }),
+        json!({ "enabled": false, "cars": [] }),
+    ];
+    for (n, change) in (5..).zip(less) {
+        let r = admin.put(path, with(n, change.clone())).await;
+        assert_eq!(r.status, 200, "{change}: {}", r.text());
+    }
+    // on again: asked
+    let r = admin.put(path, with(9, json!({ "cars": [] }))).await;
+    assert_eq!((r.status, r.code().as_deref()), (403, Some("password_needed")), "{}", r.text());
+    task.abort();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn turning_mqtt_on_connects() {
     use tokio::io::AsyncReadExt;
@@ -846,8 +975,8 @@ async fn turning_mqtt_on_connects() {
     task.abort();
 }
 
-/// `host_names`: an empty list means the running certificate's names (so what GET answers can always be sent back),
-/// IPv6 addresses are names too; the release check saves (and checks at once); and the frame follows the settings in
+/// `host_names`: an empty list that was saved stays empty (the running certificate's names don't come back), IPv6
+/// addresses are names too; the release check saves (and checks at once); and the frame follows the settings in
 /// the order they were saved, however close together two changes come.
 #[tokio::test(flavor = "multi_thread")]
 async fn host_names_release_check_and_changes_close_together() {
@@ -857,8 +986,10 @@ async fn host_names_release_check_and_changes_close_together() {
     let v = s["version"].as_u64().unwrap();
     let r = admin.patch("/api/v1/settings", json!({ "version": v, "host_names": [] })).await;
     assert_eq!(r.status, 200, "{}", r.text());
-    assert_eq!(r.json()["host_names"], json!(["sentry-mate.test"]), "the default names");
+    assert_eq!(r.json()["host_names"], json!([]), "none, not the running certificate's");
     let s = ok(&mut admin, "/api/v1/settings").await;
+    assert_eq!(s["host_names"], json!([]), "also when it is read again");
+    assert!(s.get("no_host_names").is_none(), "{s}");
     let r = admin.patch("/api/v1/settings", json!({ "version": v + 1, "host_names": s["host_names"] })).await;
     assert_eq!(r.status, 200, "what GET answers goes back: {}", r.text());
     let r = admin
@@ -958,6 +1089,16 @@ struct Broker {
 
 impl Broker {
     async fn start() -> Broker {
+        Broker::serving(false).await
+    }
+
+    /// One whose link dies with an event on it: from the first event on it acknowledges nothing, and it closes the
+    /// connection when the publisher says `offline`.
+    async fn losing_events() -> Broker {
+        Broker::serving(true).await
+    }
+
+    async fn serving(loses_events: bool) -> Broker {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let log = Arc::new(std::sync::Mutex::new(BrokerLog::default()));
@@ -965,7 +1106,7 @@ impl Broker {
         tokio::spawn(async move {
             loop {
                 let Ok((tcp, _)) = listener.accept().await else { return };
-                tokio::spawn(serve_mqtt(tcp, l2.clone()));
+                tokio::spawn(serve_mqtt(tcp, l2.clone(), loses_events));
             }
         });
         Broker { port, log }
@@ -980,12 +1121,13 @@ impl Broker {
     }
 }
 
-async fn serve_mqtt(mut s: tokio::net::TcpStream, log: Arc<std::sync::Mutex<BrokerLog>>) {
+async fn serve_mqtt(mut s: tokio::net::TcpStream, log: Arc<std::sync::Mutex<BrokerLog>>, loses_events: bool) {
     use rumqttc::mqttbytes::v4::{ConnAck, ConnectReturnCode, Packet, PubAck};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut buf = bytes::BytesMut::new();
     let mut chunk = vec![0u8; 16 * 1024];
     let mut client = String::new();
+    let mut dead = false;
     loop {
         loop {
             let packet = match Packet::read(&mut buf, 1 << 20) {
@@ -1006,7 +1148,12 @@ async fn serve_mqtt(mut s: tokio::net::TcpStream, log: Arc<std::sync::Mutex<Brok
                         payload: String::from_utf8(p.payload.to_vec()).unwrap(),
                         retain: p.retain,
                     });
-                    (p.qos == rumqttc::mqttbytes::QoS::AtLeastOnce).then(|| Packet::PubAck(PubAck::new(p.pkid)))
+                    dead |= loses_events && p.topic.ends_with("/event");
+                    if dead && p.payload.as_ref() == b"offline" {
+                        return;
+                    }
+                    (!dead && p.qos == rumqttc::mqttbytes::QoS::AtLeastOnce)
+                        .then(|| Packet::PubAck(PubAck::new(p.pkid)))
                 }
                 Packet::PingReq => Some(Packet::PingResp),
                 Packet::Disconnect => return,
@@ -1241,6 +1388,225 @@ async fn publisher_errors_are_codes() {
     task.abort();
 }
 
+/// A port of this computer nothing listens on.
+fn dead_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// Reads `path` until `done` says so of the answer, and gives that answer.
+async fn read_until(c: &mut Client, path: &str, done: impl Fn(&Value) -> bool) -> Value {
+    let start = std::time::Instant::now();
+    loop {
+        let v = ok(c, path).await;
+        if done(&v) {
+            return v;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(60), "waited too long: {v}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// Saves `b` (an [`on_body`], its version set here) over the MQTT setting of now.
+async fn save_mqtt(c: &mut Client, mut b: Value) {
+    b["version"] = ok(c, "/api/v1/settings/mqtt").await["version"].clone();
+    let r = c.put("/api/v1/settings/mqtt", b).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+}
+
+/// A made-up drive that began `ago_min` minutes ago, stored and said as the engine says its own. Its id.
+fn made_up_drive(e: &Engine, car: CarId, ago_min: u64) -> String {
+    let start_ms = engine::now_ms() - ago_min * 60_000;
+    let d = model::Drive {
+        id: start_ms,
+        car,
+        start_ms,
+        end_ms: start_ms + 30_000,
+        start: None,
+        end: None,
+        start_place: None,
+        end_place: None,
+        start_address: None,
+        end_address: None,
+        start_odometer_km: Some(100.0),
+        end_odometer_km: Some(101.0),
+        distance_km: Some(1.0),
+        speed_max_kmh: None,
+        power_max_kw: None,
+        power_min_kw: None,
+        energy_used_kwh: None,
+        start_soc: None,
+        end_soc: None,
+        start_range_km: None,
+        end_range_km: None,
+        outside_temp_avg_c: None,
+        inside_temp_avg_c: None,
+        ascent_m: None,
+        descent_m: None,
+        source: model::Source::Live,
+        inputs: model::Inputs::NONE,
+        rules_version: 1,
+    };
+    e.db().upsert(car, &[d]).unwrap();
+    e.emit_for_tests(engine::Event::Rows { car, kinds: vec!["drives"], from_ms: start_ms, to_ms: start_ms + 30_000 });
+    start_ms.to_string()
+}
+
+/// An event that waits for a broker that is away goes to the broker saved next, also when that one was handed it and
+/// never acknowledged it, and one that comes while a save restarts the publisher goes out too; none goes twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_change_loses_no_waiting_event() {
+    let t = bare().await;
+    let car = made_up_car(&t.engine, "Car 1");
+    let task = web::resources::mqtt::spawn(t.s.app.clone());
+    let mut admin = t.s.admin().await;
+    save_mqtt(&mut admin, on_body(0, dead_port(), "sm", false)).await;
+    // (drives stored before the publisher began are no news to it: one more until one waits)
+    let mut ago = 600;
+    let waiting = loop {
+        let id = made_up_drive(&t.engine, car, ago);
+        ago -= 5;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if ok(&mut admin, "/api/v1/settings/mqtt/status").await["waiting"].as_u64().unwrap() > 0 {
+            break id;
+        }
+        assert!(ago > 100, "no event ever waited");
+    };
+
+    let losing = Broker::losing_events().await;
+    let broker = Broker::start().await;
+    save_mqtt(&mut admin, on_body(0, losing.port, "sm", false)).await;
+    wait_until("the event on the link that dies", || drives_got(&losing).contains(&waiting)).await;
+    save_mqtt(&mut admin, on_body(0, broker.port, "sm", false)).await;
+    wait_until("the event that waited", || drives_got(&broker).contains(&waiting)).await;
+
+    // a drive that comes while the next save stops and starts the publisher
+    save_mqtt(&mut admin, on_body(0, broker.port, "sm2", false)).await;
+    let during = made_up_drive(&t.engine, car, 20);
+    wait_until("the event of the restart", || drives_got(&broker).contains(&during)).await;
+    let got = drives_got(&broker);
+    let once: std::collections::BTreeSet<&String> = got.iter().collect();
+    assert_eq!(once.len(), got.len(), "each once: {got:?}");
+    task.abort();
+}
+
+/// The drives whose events `b` got, in order.
+fn drives_got(b: &Broker) -> Vec<String> {
+    b.got()
+        .iter()
+        .filter(|g| g.topic.ends_with("/event"))
+        .map(|g| serde_json::from_str::<Value>(&g.payload).unwrap()["drive"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Makes one drive after another, the nth begun `ago_min(n)` minutes ago, until one of them goes out (the first ones
+/// may be no news yet).
+async fn until_a_drive_goes_out(what: &str, e: &Engine, car: CarId, b: &Broker, ago_min: impl Fn(u64) -> u64) {
+    let mut made = Vec::new();
+    for n in 0..400 {
+        made.push(made_up_drive(e, car, ago_min(n)));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if drives_got(b).iter().any(|d| made.contains(d)) {
+            return;
+        }
+    }
+    panic!("{what}: none of {} drives went out", made.len());
+}
+
+/// A car whose drives table can't be read as publishing starts: once it is repaired, its drives from before the start
+/// are no news, also those only the repair's rebuild puts back, nor does a save send them. A drive that begins after
+/// the start goes out, and so does an older one that comes once the repair is over (a late upload).
+#[tokio::test(flavor = "multi_thread")]
+async fn old_events_of_a_car_repaired_since_the_start_are_no_news() {
+    let t = bare().await;
+    let car = made_up_car(&t.engine, "Car 1");
+    let dir = t._dir.path().join("data/db/cars").join(car.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("drives.snap"), b"not a table").unwrap();
+    let task = web::resources::mqtt::spawn(t.s.app.clone());
+    let mut admin = t.s.admin().await;
+    let broker = Broker::start().await;
+    save_mqtt(&mut admin, on_body(0, broker.port, "sm", false)).await;
+    wait_until("the publisher to meet the damage", || !t.engine.db().damaged().is_empty()).await;
+
+    // the table reads again, its rebuild still to come, which then puts an old drive back
+    t.engine.repair_drives_table_without_rebuild(car).unwrap().expect("repaired");
+    let old = made_up_drive(&t.engine, car, 600);
+    until_a_drive_goes_out("after the repair", &t.engine, car, &broker, |_| 0).await;
+    // (and another, publishing having surely begun by now)
+    let back = made_up_drive(&t.engine, car, 590);
+    let old_out = || drives_got(&broker).iter().any(|d| *d == old || *d == back);
+    until_a_drive_goes_out("after another", &t.engine, car, &broker, |_| 0).await;
+    assert!(!old_out(), "an old drive went out as new");
+    // a save looks at every car again
+    save_mqtt(&mut admin, on_body(0, broker.port, "sm2", false)).await;
+    until_a_drive_goes_out("after the save", &t.engine, car, &broker, |_| 0).await;
+    assert!(!old_out(), "an old drive went out as new after a save");
+
+    // the repair ends: an old drive that comes from then on is a late upload's
+    t.engine.settle_repair(car).unwrap();
+    t.engine.idle().await;
+    t.engine.settle_repair(car).unwrap();
+    assert!(!t.engine.repair_report(car).unwrap().unwrap().running(), "the repair is over");
+    until_a_drive_goes_out("a late upload", &t.engine, car, &broker, |n| 500 - n).await;
+    let got = drives_got(&broker);
+    assert!(!old_out(), "an old drive went out as new: {got:?}");
+    let once: std::collections::BTreeSet<&String> = got.iter().collect();
+    assert_eq!(once.len(), got.len(), "each once: {got:?}");
+    task.abort();
+}
+
+/// A car whose rebuild a restart cut off as publishing starts: the old drives the rebuild puts back are no news, a
+/// drive that begins meanwhile goes out, and so does an older one that comes once the rebuild is over (a late upload).
+#[tokio::test(flavor = "multi_thread")]
+async fn old_events_a_rebuild_puts_back_after_the_start_are_no_news() {
+    let t = bare().await;
+    t.engine.idle().await;
+    let car = made_up_car(&t.engine, "Car 1");
+    // (its mark as a restart finds it, its old drives cleared)
+    let key = format!("car/{car}/rebuild");
+    let mark = json!({ "from_ms": 0, "to_ms": u64::MAX, "started_ms": 1, "cleared": true });
+    t.engine.db().kv().put("engine", &key, &serde_json::to_vec(&mark).unwrap()).unwrap();
+    let task = web::resources::mqtt::spawn(t.s.app.clone());
+    let mut admin = t.s.admin().await;
+    let broker = Broker::start().await;
+    save_mqtt(&mut admin, on_body(0, broker.port, "sm", false)).await;
+    until_a_drive_goes_out("during the rebuild", &t.engine, car, &broker, |_| 0).await;
+
+    let old = made_up_drive(&t.engine, car, 600);
+    until_a_drive_goes_out("after the old one", &t.engine, car, &broker, |_| 0).await;
+    assert!(!drives_got(&broker).contains(&old), "an old drive went out as new");
+
+    t.engine.db().kv().delete("engine", &key).unwrap();
+    until_a_drive_goes_out("a late upload", &t.engine, car, &broker, |n| 500 - n).await;
+    assert!(!drives_got(&broker).contains(&old), "an old drive went out as new once the rebuild was over");
+    task.abort();
+}
+
+/// `last_used_ms` is when a message was last delivered: a save that points MQTT at a broker that does not answer
+/// leaves it, and one delivered by the publisher a save started moves it on, however few that one delivered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_is_no_use_of_the_mqtt_connection() {
+    let t = bare().await;
+    let task = web::resources::mqtt::spawn(t.s.app.clone());
+    let mut admin = t.s.admin().await;
+    let used = |n: &Value| -> Option<u64> {
+        n["outbound"].as_array().unwrap().iter().find(|o| o["purpose"] == "mqtt").unwrap()["last_used_ms"].as_u64()
+    };
+    let broker = Broker::start().await;
+    save_mqtt(&mut admin, on_body(0, broker.port, "sm", false)).await;
+    let first = used(&read_until(&mut admin, "/api/v1/network", |n| used(n).is_some()).await);
+
+    t.s.advance(60_000);
+    save_mqtt(&mut admin, on_body(0, broker.port, "sm", true)).await;
+    let second = used(&read_until(&mut admin, "/api/v1/network", |n| used(n) > first).await);
+
+    t.s.advance(60_000);
+    save_mqtt(&mut admin, on_body(0, dead_port(), "sm", true)).await;
+    read_until(&mut admin, "/api/v1/settings/mqtt/status", |s| !s["last_error"].is_null()).await;
+    assert_eq!(used(&ok(&mut admin, "/api/v1/network").await), second, "nothing was delivered since");
+    task.abort();
+}
+
 /// The program's side of a new certificate, for the tests: the real one, or (`own`) a server that runs with its
 /// owner's certificate.
 struct Maker {
@@ -1261,11 +1627,8 @@ impl web::resources::certificate::CertificateMaker for Maker {
     }
 }
 
-/// `POST /network/certificate`: an admin with the password again; the saved host names go in, `/network` shows the
-/// new SHA-256 at once; refused while a move code waits, and when the server runs with its owner's own
-/// certificate; recorded in the audit log. (No logs: none are needed, and it stays in the fast set.)
-#[tokio::test(flavor = "multi_thread")]
-async fn a_new_certificate() {
+/// A server with no cars that can make itself a new certificate.
+async fn with_maker() -> (Seeded, Arc<Maker>) {
     let maker = Arc::new(std::sync::Mutex::new(None::<Arc<Maker>>));
     let m2 = maker.clone();
     let t =
@@ -1281,6 +1644,59 @@ async fn a_new_certificate() {
         })
         .await;
     let maker = maker.lock().unwrap().clone().unwrap();
+    (t, maker)
+}
+
+/// The names of the home network in a certificate an older version made: a new one leaves them out, while the host
+/// names and the addresses made from them stay as they were without anything saved by hand. They go in only when an
+/// admin asks for them, and an empty list gives a certificate for `localhost` alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_certificate_leaves_out_the_names_of_the_home_network() {
+    let (t, maker) = with_maker().await;
+    let old = vec!["nas.lan".to_string(), "fd00::7".to_string(), "car.example".to_string()];
+    let l = maker.live.clone();
+    tokio::task::spawn_blocking(move || l.renew(&old)).await.unwrap().unwrap();
+    let mut admin = t.s.admin().await;
+    let before = ok(&mut admin, "/api/v1/network").await;
+    assert_eq!(before["certificate"]["names"], json!(["localhost", "nas.lan", "fd00::7", "car.example"]));
+    let upload = json!("https://nas.lan:10100/api/can/logs");
+    assert_eq!(before["upload_address"], upload);
+    let s = ok(&mut admin, "/api/v1/settings").await;
+    assert_eq!(s["host_names"], json!(["nas.lan", "fd00::7", "car.example"]));
+    assert_eq!(s["cert_private_names"], json!(false));
+
+    let path = "/api/v1/network/certificate";
+    let pw = json!({ "password": web::testkit::ADMIN_PASSWORD });
+    let r = admin.post(path, pw.clone()).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!((&r.json()["names"], &r.json()["upload_address"]), (&json!(["localhost", "car.example"]), &upload));
+    let after = ok(&mut admin, "/api/v1/settings").await;
+    assert_eq!((&after["host_names"], &after["version"]), (&s["host_names"], &s["version"]));
+    assert_eq!(ok(&mut admin, "/api/v1/network").await["upload_address"], upload);
+
+    // asked for plainly
+    let change = json!({ "version": s["version"], "cert_private_names": "yes" });
+    assert_eq!(admin.patch("/api/v1/settings", change).await.status, 400);
+    let r = admin.patch("/api/v1/settings", json!({ "version": s["version"], "cert_private_names": true })).await;
+    assert_eq!((r.status, &r.json()["cert_private_names"]), (200, &json!(true)), "{}", r.text());
+    let r = admin.post(path, pw.clone()).await;
+    assert_eq!(r.json()["names"], before["certificate"]["names"], "{}", r.text());
+
+    // none at all
+    let v = ok(&mut admin, "/api/v1/settings").await["version"].clone();
+    let r = admin.patch("/api/v1/settings", json!({ "version": v, "host_names": [] })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = admin.post(path, pw).await;
+    assert_eq!(r.json()["names"], json!(["localhost"]), "{}", r.text());
+    assert_eq!(ok(&mut admin, "/api/v1/settings").await["host_names"], json!([]));
+}
+
+/// `POST /network/certificate`: an admin with the password again; the saved host names go in, `/network` shows the
+/// new SHA-256 at once; refused while a move code waits, and when the server runs with its owner's own
+/// certificate; recorded in the audit log. (No logs: none are needed, and it stays in the fast set.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_certificate() {
+    let (t, maker) = with_maker().await;
     let mut admin = t.s.admin().await;
     let mut watch = t.s.watch(&mut admin, &[]).await;
     let pw = web::testkit::ADMIN_PASSWORD;

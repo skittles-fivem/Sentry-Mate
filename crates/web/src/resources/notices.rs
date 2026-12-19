@@ -4,10 +4,13 @@
 //! file reads), so a notice goes as soon as its cause is fixed.
 //!
 //! The program says where to look with a [`Sources`] service; without one there is nothing to say. The move adds its
-//! own ([`move_notices`]): a move code waiting, a new server copying this one, the data moved away; the Tesla API
-//! input its own (a Tesla account that needs a new sign-in or that Tesla refuses), for admins, and so do TeslaFi and
-//! the local TeslaMate (its broker refused, a password refused, a pin that does not match, the broker gone quiet, a
-//! database catch-up failed); car control its own (another admin came to see a car with control on); the release check its own (a newer build published), for admins.
+//! own ([`move_notices`]): a move code waiting, a new server copying this one, the data moved away; the Stream Deck
+//! link and the built-in MQTT broker theirs (still on though the admin who made it is none any more); the design
+//! everyone gets its own (put there by an admin of only some cars); the Tesla API input its own (a Tesla account that
+//! needs a new sign-in or that Tesla refuses), for admins, and so do TeslaFi and the local TeslaMate (its broker
+//! refused, a password refused, a pin that does not match, the broker gone quiet, a database catch-up failed); car
+//! control its own (another admin came to see a car with control on); the release check its own (a newer build
+//! published), for admins.
 
 use crate::{ApiResult, AppState};
 use axum::Router;
@@ -37,6 +40,10 @@ pub struct Sources {
 pub const CERTIFICATE_WARN_DAYS: u64 = 30;
 const DAY_MS: u64 = 86_400_000;
 
+/// The notices of [`notices`] about the vault's keys, which say where a key lies: for an admin who sees every car only,
+/// as the recovery key itself. The certificate's are for everyone: any browser may stop connecting.
+const KEY_NOTICES: &[&str] = &["recovery_key_unsaved", "key_file_open", "key_file_with_data"];
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Notice {
     pub code: &'static str,
@@ -60,6 +67,9 @@ async fn list(State(app): State<AppState>, v: crate::Viewer, q: crate::Params) -
     let items = app
         .blocking(move |app| {
             let mut out = src.map(|s| notices(&s, now)).unwrap_or_default();
+            if !(v.is_admin() && v.sees_every_car()) {
+                out.retain(|n| !KEY_NOTICES.contains(&n.code));
+            }
             // the move is for admins only, like `/system/move`: its codes, addresses and times
             if v.is_admin()
                 && let Ok(site) = crate::moving::site(app)
@@ -76,8 +86,11 @@ async fn list(State(app): State<AppState>, v: crate::Viewer, q: crate::Params) -
                 out.extend(super::teslamate_local::notices(app));
                 // (a connector's troubles say when it charged, whichever car)
                 out.extend(super::wall_connector::notices(app));
+                out.extend(super::mqtt_broker::notices(app));
+                out.extend(crate::packs::notices(app));
             }
             if v.is_admin() {
+                out.extend(super::stream_deck::notices(app, &v));
                 out.extend(crate::control::settings::notices(app, &v));
                 out.extend(crate::control::service::notices(app, &v));
                 out.extend(crate::control::sched::notices(app, &v));

@@ -352,6 +352,9 @@ impl OpenCars {
         self.lru().map.get(&id).is_some_and(|(s, _)| s.waiting.load(Ordering::SeqCst) > 0)
     }
 
+    /// Takes a car out of the cache whoever still uses it: only one marked [`CarData::removed`] under its lock, so the
+    /// uses still waiting for it end there. A car that stays keeps its slot (unloaded, it reads its files again):
+    /// else those waiting would go on under the old lock beside new uses under another.
     pub(crate) fn forget(&self, id: CarId) {
         if let Some((s, _)) = self.lru().map.remove(&id) {
             s.uncount();

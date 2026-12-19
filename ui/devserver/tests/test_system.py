@@ -4,6 +4,7 @@ storage that adds up from the cars to the server."""
 
 from __future__ import annotations
 
+import copy
 import os
 import threading
 
@@ -64,6 +65,18 @@ class RangeShown(ServerCase):
 
 
 class Settings(ServerCase):
+    def test_an_admin_of_some_cars_changes_nothing_of_every_car(self):
+        some = self.limited_admin("some-set")
+        s = some.get("/api/v1/settings")
+        for change in ({"geocode": {"mode": "online", "url": "https://geo.example.org/"}},
+                       {"tiles": {"labels": not s["tiles"]["labels"]}}, {"default_time_zone": "Asia/Tokyo"},
+                       {"outbound": {"proxy": "http://proxy.example.org:3128"}},
+                       {"trusted_proxies": ["192.0.2.5"]},
+                       {"import_gap_fill": {"enabled": not s["import_gap_fill"]["enabled"]}},
+                       {"full_rebuild": {"auto": not s["full_rebuild"]["auto"]}}):
+            some.error("PATCH", "/api/v1/settings", 403, "not_allowed", body=dict(change, version=s["version"]))
+        self.assertEqual(some.get("/api/v1/settings"), s)
+
     def test_1_checks(self):
         s = self.c.get("/api/v1/settings")
         self.assertEqual(s["version"], 1)
@@ -83,6 +96,32 @@ class Settings(ServerCase):
         self.assertEqual(e["version"], 1)
         self.assertEqual(self.c.get("/api/v1/settings"), s)  # nothing saved
         self.assertIsNone(s["outbound"]["proxy"])
+
+    def test_1b_proxies_and_certificate_names(self):
+        c = self.server.client()
+
+        def change(status=None, **body):
+            body["version"] = c.get("/api/v1/settings")["version"]
+            if status is None:
+                return c.json("PATCH", "/api/v1/settings", body)
+            return c.error("PATCH", "/api/v1/settings", status, "bad_input" if status == 400 else "invalid", body=body)[0]
+
+        before = copy.deepcopy(self.server.app.store.server_settings)
+        self.assertEqual((before["trusted_proxies"], before["cert_private_names"]), ([], False))
+        try:
+            s = change(trusted_proxies=[" 192.0.2.5 ", "192.0.2.77/24", "2001:DB8::1/64", "192.0.2.5/32"])
+            self.assertEqual(s["trusted_proxies"], ["192.0.2.5", "192.0.2.0/24", "2001:db8::/64"])
+            e = change(422, trusted_proxies=["192.0.2.5", "0.0.0.0/0", "nas.lan", "192.0.2.0/255.255.255.0"])
+            self.assertEqual(set(e["fields"]), {"trusted_proxies.1", "trusted_proxies.2", "trusted_proxies.3"})
+            self.assertIn("trusted_proxies", change(422, trusted_proxies=["192.0.2.5"] * 11)["fields"])
+            self.assertIn("trusted_proxies", change(400, trusted_proxies="192.0.2.5")["fields"])
+            self.assertIn("cert_private_names", change(400, cert_private_names="yes")["fields"])
+            self.assertIs(change(cert_private_names=True)["cert_private_names"], True)
+            # no host names: saved as none, not as the certificate's
+            self.assertEqual(change(host_names=[])["host_names"], [])
+            self.assertEqual(c.get("/api/v1/settings")["host_names"], [])
+        finally:
+            self.server.app.store.server_settings = before
 
     def test_2_defaults_follow(self):
         watch = self.server.client()
@@ -305,7 +344,8 @@ class Health(ServerCase):
 class MissingLogs(ServerCase):
     """The "Missing on the server" figures (ingest::missing): car c2 with 3 logs asked of the car again."""
 
-    KEYS = {"count", "oldest_ms", "found_ms", "asked", "asked_ms", "gone", "gone_oldest_ms", "scanned_ms"}
+    KEYS = {"count", "oldest_ms", "found_ms", "asked", "asked_ms", "gone", "gone_oldest_ms", "scanned_ms",
+            "unreadable_days"}
 
     def test_a_car_with_three_wanted_logs(self):
         h = self.c.get("/api/v1/cars/c2/health")
@@ -318,12 +358,18 @@ class MissingLogs(ServerCase):
         self.assertLessEqual(m["found_ms"], m["asked_ms"])
         self.assertLessEqual(m["scanned_ms"], NOW)
         self.assertIn("logs_missing", h["reasons"])
+        self.assertEqual(len(m["unreadable_days"]), 1)
+        self.assertRegex(m["unreadable_days"][0], r"^\d{4}-\d\d-\d\d$")
+        self.assertIn("logs_unreadable", h["reasons"])
         self.assertFalse(h["healthy"])
 
     def test_nothing_missing_elsewhere(self):
-        m = self.c.get("/api/v1/cars/c1/health")["missing_logs"]
+        h = self.c.get("/api/v1/cars/c1/health")
+        m = h["missing_logs"]
         self.assertEqual((m["count"], m["gone"], m["asked"], m["oldest_ms"]), (0, 0, False, None))
         self.assertIsNotNone(m["scanned_ms"])
+        self.assertEqual(m["unreadable_days"], [])
+        self.assertNotIn("logs_unreadable", h["reasons"])
 
     def test_the_connections_overview_counts_them(self):
         rows = self.c.get("/api/v1/integrations/overview")["connections"]
@@ -546,7 +592,9 @@ class WatchSystem(ServerCase):
         self.c.error("GET", "/api/v1/cars/c3/health", 404, "no_such_car")
         self.assertIn("healthy", self.c.get("/api/v1/cars/c1/health"))
         self.assertIn("tiles", self.c.get("/api/v1/maps/config"))
-        self.assertTrue(self.c.get("/api/v1/notices")["items"])
+        # (the certificate and the recovery key are an admin's of every car to read of)
+        codes = {n["code"] for n in self.c.get("/api/v1/notices")["items"]}
+        self.assertFalse(codes & {"certificate_expiring", "recovery_key_unsaved"}, codes)
 
 
 class UiPacks(ServerCase):

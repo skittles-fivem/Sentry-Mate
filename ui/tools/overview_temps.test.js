@@ -1,7 +1,8 @@
 // The figures of the Overview's Temperatures card that only the car's CAN bus gives
 // (ui/packs/instrument/web/pages/car-temps-math.js): each drive unit with its stator, magnet and inverter, the power
 // beside it only through the page's rule for figures shown while driving, a unit, a reading or the pins left out where
-// the car sent nothing, the hottest pin, and the climate set points' LO and HI. Needs no browser.
+// the car sent nothing, the hottest pin, the climate set points' LO and HI, that rule itself, and the % a charge's
+// figures go to. Needs no browser.
 // Run: node --test ui/tools/overview_temps.test.js
 'use strict';
 
@@ -56,4 +57,34 @@ test('a set point of 15 is LO and 28 is HI, the API\'s words as they are, a numb
   const { setpointOf } = await import(MODULE);
   assert.deepEqual([15, 15.5, 21, 27.5, 28, 'LO', 'HI', null, undefined, '', NaN].map((v) => setpointOf(v === null || v === undefined ? v : w(v))),
     [{ text: 'LO' }, { value: 15.5 }, { value: 21 }, { value: 27.5 }, { text: 'HI' }, { text: 'LO' }, { text: 'HI' }, null, null, null, null]);
+});
+
+test('a figure shown only while driving goes once the car stopped sending it, also with the live stream over an older log', async () => {
+  const { whileDriving, driveUnits } = await import(MODULE);
+  // a log that ended with cruise on, then the live stream, which has had no set speed since
+  const n = (streamAt, over = {}) => full({ state: 'driving', set_speed_kph: w(105), speed_limit_kph: w(100), rear_motor_c: w(96),
+    inputs: [...(streamAt == null ? [] : [{ kind: 'smo_live', last_ms: streamAt }]), { kind: 'tesla_api', last_ms: NOW + 60_000 }, { kind: 'smo', last_ms: NOW }], ...over });
+  const shown = (x) => { const live = whileDriving(x); return [live(x.set_speed_kph), live(x.speed_limit_kph), ...driveUnits(x, live).map((u) => u.kw)]; };
+  assert.deepEqual(shown(n(null)), [105, 100, 12.5, -30], 'the logs alone: the newest log\'s own');
+  assert.deepEqual(shown(n(NOW + 5000)), [105, 100, 12.5, -30]);
+  assert.deepEqual(shown(n(NOW + 30_000)), [null, null, null, null], 'the stream goes on without them');
+  // the stream's own, held a moment between two refreshes
+  const own = n(NOW + 30_000, { set_speed_kph: w(90, NOW + 28_000) });
+  assert.equal(whileDriving(own)(own.set_speed_kph), 90);
+  // not driving, or no value of the CAN bus to measure against: none
+  assert.deepEqual(shown(n(null, { state: 'parked' })), [null, null, null, null]);
+  assert.deepEqual(shown(n(null, { inputs: [{ kind: 'tesla_api', last_ms: NOW }] })), [null, null, null, null]);
+  assert.equal(whileDriving(null)(w(1)), null);
+});
+
+test('a charge\'s figures go to the server\'s target, else to the limit', async () => {
+  const { chargeTarget } = await import(MODULE);
+  assert.equal(chargeTarget({ limit_pct: w(80), target_pct: 100 }), 100, 'a battery health test charges to 100 %');
+  assert.equal(chargeTarget({ limit_pct: w(80), target_pct: 80 }), 80);
+  assert.equal(chargeTarget({ limit_pct: w(80), target_pct: null }), 80);
+  assert.equal(chargeTarget({ limit_pct: null, target_pct: null }), null);
+  assert.equal(chargeTarget(null), null);
+  // the map's card says the same target as the Charging now card, and no bare dash without one
+  const car = require('fs').readFileSync(path.join(path.dirname(__dirname), 'packs', 'instrument', 'web', 'pages', 'car.js'), 'utf8');
+  assert.match(car, /const target = chargeTarget\(c\);\s+if \(c\.finish_ms\) rows\.push\(\[target != null \? `Reaches \$\{pct\(target\)\}` : 'Done'/);
 });

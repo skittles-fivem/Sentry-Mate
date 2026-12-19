@@ -54,8 +54,8 @@ impl Fake {
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let pem = ck.cert.pem();
         let certs: Vec<CertificateDer<'static>> = vec![ck.cert.der().clone()];
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.key_pair.serialize_der()));
-        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
+        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_no_client_auth()
@@ -198,6 +198,38 @@ async fn an_etag_is_sent_back_and_a_304_reuses_the_answer() {
     assert_eq!(seen.len(), 2);
     assert!(!seen[0].headers.contains_key("if-none-match"));
     assert_eq!(seen[1].headers.get("if-none-match").map(String::as_str), Some("W/\"made-up-1\""));
+}
+
+/// Only the newest comparison is kept: an unchanged head sends its ETag and reuses the answer on a `304`, and another
+/// head drops the comparison before it (asked for again, it is a first question).
+#[tokio::test]
+async fn only_the_newest_comparison_is_kept() {
+    const LATER: &str = "def5678aaaabbbbccccddddeeeeffff000011112";
+    let fake = Fake::start().await;
+    let gh = fake.client(clock());
+    let ahead = json!({ "status": "ahead", "ahead_by": 1, "behind_by": 0,
+                        "commits": [{ "sha": "x", "commit": { "message": "A made-up change" } }] });
+    let publish = |head: &str, status: u16, body: serde_json::Value| {
+        fake.answer(release::github::runs_path(), 200, vec![], runs(head));
+        let etag = format!("W/\"made-up-{head}\"");
+        fake.answer(release::github::compare_path(THIS, head), status, vec![("etag", etag)], body);
+    };
+    // (the ETag the last request sent)
+    let sent = || fake.seen().last().and_then(|s| s.headers.get("if-none-match").cloned());
+
+    publish(NEWEST, 200, ahead.clone());
+    assert!(matches!(gh.check(&this_build()).await, Ok(Outcome::Newer(_))));
+    assert_eq!(sent(), None);
+    publish(NEWEST, 304, json!(null));
+    assert!(matches!(gh.check(&this_build()).await, Ok(Outcome::Newer(_))), "the kept answer was not reused");
+    assert_eq!(sent(), Some(format!("W/\"made-up-{NEWEST}\"")));
+
+    publish(LATER, 200, ahead.clone());
+    assert!(matches!(gh.check(&this_build()).await, Ok(Outcome::Newer(_))));
+    assert_eq!(sent(), None);
+    publish(NEWEST, 200, ahead.clone());
+    assert!(matches!(gh.check(&this_build()).await, Ok(Outcome::Newer(_))));
+    assert_eq!(sent(), None, "the comparison with the build before was still kept");
 }
 
 #[tokio::test]

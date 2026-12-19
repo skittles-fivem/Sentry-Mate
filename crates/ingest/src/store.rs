@@ -167,6 +167,15 @@ pub struct Version {
     stamp: Stamp,
 }
 
+/// Whether a finished file is here ([`Store::look`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Look {
+    Here,
+    Gone,
+    /// Its day's pack is there but can't be read (it is damaged, or the read failed): it may hold the file.
+    Unreadable,
+}
+
 /// Where one day's pack is.
 struct PackFile {
     file: PathBuf,
@@ -177,7 +186,7 @@ struct PackFile {
 }
 
 /// The UTC day of a log's start, as packs are named.
-fn day_of(started_ms: i64) -> String {
+pub(crate) fn day_of(started_ms: i64) -> String {
     let (y, m, d) = trust::name::civil_from_days(started_ms.div_euclid(DAY_MS));
     format!("{y:04}-{m:02}-{d:02}")
 }
@@ -441,17 +450,27 @@ impl Inner {
     /// Whether a finished file of this name is here, in the car's folder or in its day pack. A pack that doesn't
     /// open is logged and answers no (reading or uploading the name says the error).
     fn finished(&self, name: &str) -> bool {
-        let Ok((file, _)) = self.file_of(name) else { return false };
-        if file.exists() {
-            return true;
+        self.look(name) == Look::Here
+    }
+
+    /// [`Inner::finished`] that tells a file that is gone from one whose day pack can't be read.
+    fn look(&self, name: &str) -> Look {
+        if self.in_folder(name) {
+            return Look::Here;
         }
         match self.packed(name) {
-            Ok(e) => e.is_some(),
+            Ok(Some(_)) => Look::Here,
+            Ok(None) => Look::Gone,
             Err(e) => {
                 tracing::error!("CAN logs: {e}");
-                false
+                Look::Unreadable
             }
         }
+    }
+
+    /// Whether a finished file of this name is in the car's folder itself (not asked of its day pack).
+    fn in_folder(&self, name: &str) -> bool {
+        self.file_of(name).is_ok_and(|(file, _)| file.exists())
     }
 
     /// The version of a finished file now (its own file, else its day's pack). `None`: neither is here.
@@ -1511,6 +1530,27 @@ impl Store {
 
     pub fn exists(&self, name: &str) -> bool {
         self.0.finished(name)
+    }
+
+    /// [`Store::exists`] that tells a file that is gone from one whose day pack can't be read.
+    pub fn look(&self, name: &str) -> Look {
+        self.0.look(name)
+    }
+
+    /// Whether a finished file is in the car's folder itself: a stat, no pack is opened.
+    pub(crate) fn in_folder(&self, name: &str) -> bool {
+        self.0.in_folder(name)
+    }
+
+    /// The names of the finished files in a car's folder itself (not those only in its packs).
+    pub(crate) fn folder_names(&self, key: &str) -> Vec<String> {
+        self.0.loose_days(key, None).into_values().flatten().collect()
+    }
+
+    /// The names of the files in a day's pack (none: there is no pack of that day).
+    pub(crate) fn pack_names(&self, key: &str, day: &str) -> Result<HashSet<String>, PackError> {
+        let index = self.0.pack_index(&self.0.pack_file(key, day))?;
+        Ok(index.iter().flat_map(|ix| ix.iter()).map(|e| e.name.clone()).collect())
     }
 
     /// Drops unfinished uploads older than `max_age_ms` (an app that gave up, or someone filling the disk). Looks in

@@ -9,7 +9,7 @@ import time
 from urllib.parse import quote
 
 from ..conventions import page
-from ..errors import ApiError, bad_input, conflict, invalid, not_found, throttled
+from ..errors import ApiError, bad_input, conflict, invalid, not_allowed, not_found, throttled
 from ..store import keep_recovery_codes, new_recovery_codes, take_code
 
 _throttle_lock = threading.Lock()
@@ -465,6 +465,21 @@ def _every(req):
     return req.account["cars"] == "all"
 
 
+def maker_now(store, name, made_ms):
+    """The account that made something at `made_ms` while it is an admin (a later one of the same name is another)."""
+    return next((a for a in store.accounts.values()
+                 if a["name"] == name and a["role"] == "admin" and a["created_ms"] <= made_ms), None)
+
+
+def _still_on(req, a):
+    """What the account `a` gave out that still works though it may no longer read it itself (as the server's
+    `still_on`); not what an earlier account of the same name made."""
+    from .fleet import left_by as tokens_left
+    from .mqtt_broker import left_by as logins_left
+    from .stream_deck import left_by as deck_left
+    return deck_left(req, a) + (logins_left(req, a) if _every(req) else []) + tokens_left(req, a)
+
+
 # a name in use, as an admin of some cars is told it (the server's accounts_admin::NAME_IN_USE)
 NAME_IN_USE = "That name can't be used here: pick another."
 
@@ -541,6 +556,17 @@ def _admins(st):
     return [a for a in st.accounts.values() if a["role"] == "admin"]
 
 
+def _admins_stay(st, a, role, cars):
+    """As the real server: one admin always stays, and one who sees every car (an admin of some cars can give nobody
+    every car). `role` and `cars` are the account's after the change, None when it is removed."""
+    if a["role"] == "admin" and role != "admin" and len(_admins(st)) == 1:
+        raise conflict("last_admin", "This is the last admin account. Make another admin first.")
+    others = [x for x in _admins(st) if x is not a and x["cars"] == "all" and not x.get("password_needed")]
+    if a["role"] == "admin" and a["cars"] == "all" and (role != "admin" or cars != "all") and not others:
+        raise conflict("last_full_admin", "There must be one admin left who sees every car: give another admin all "
+                                          "cars first.")
+
+
 def patch_account(req):
     st = req.store
     a = _account(req)
@@ -570,8 +596,7 @@ def patch_account(req):
     # asked for only when something really changes (a page may send the unchanged role and cars along)
     if ("role" in body and body["role"] != a["role"]) or (cars is not None and cars != a["cars"]) or "password" in body:
         _reconfirm(req, given)
-    if body.get("role") == "watch" and a["role"] == "admin" and len(_admins(st)) == 1:
-        raise conflict("last_admin", "This is the last admin account. Make another admin first.")
+    _admins_stay(st, a, body.get("role", a["role"]), a["cars"] if cars is None else cars)
     old_cars, old_role = a["cars"], a["role"]
     with st.lock:
         if "name" in body:
@@ -600,7 +625,9 @@ def patch_account(req):
         req.app.events.account_cars_changed(a, old_cars, cars, st.get_prefs(a))
     from .car_control_settings import account_changed
     account_changed(req, a, (old_role, old_cars))
-    return account_view(a, st)
+    out = account_view(a, st)
+    left = _still_on(req, a) if (a["role"], a["cars"]) != (old_role, old_cars) else []
+    return {**out, "still_on": left} if left else out
 
 
 def delete_account(req):
@@ -611,8 +638,7 @@ def delete_account(req):
         if k not in ("confirm_password", "code", "version"):
             raise bad_input({k: "Unknown field."})
     _reconfirm(req, body)
-    if a["role"] == "admin" and len(_admins(st)) == 1:
-        raise conflict("last_admin", "This is the last admin account. Make another admin first.")
+    _admins_stay(st, a, None, None)
     with st.lock:
         st.accounts.pop(a["id"], None)
         for tok, s in list(st.sessions.items()):
@@ -622,7 +648,8 @@ def delete_account(req):
     st.record(req.account, "account-removed", f"account:{a['id']}", f"Removed the account {a['name']}.")
     from .car_control_settings import account_removed
     account_removed(req, a["id"])
-    return {"deleted": True, "id": a["id"]}
+    left = _still_on(req, a)
+    return {"deleted": True, "id": a["id"], **({"still_on": left} if left else {})}
 
 
 def delete_account_two_step(req):
@@ -752,6 +779,8 @@ def put_policy(req):
     for k in body:
         if k not in ("everyone", "outside", "confirm_password", "code"):
             raise bad_input({k: "Unknown field."})
+    if not _every(req):
+        raise not_allowed("The two-step rule is for every account: only an admin who sees every car can change it.")
     new = dict(st.two_step_policy)
     for k in ("everyone", "outside"):
         if k in body:

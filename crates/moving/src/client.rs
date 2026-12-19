@@ -251,7 +251,7 @@ impl Client {
         tcp.set_nodelay(true)?;
         tcp.set_read_timeout(Some(self.timeout))?;
         tcp.set_write_timeout(Some(self.timeout))?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let seen = Arc::new(Mutex::new(None));
         let verifier = Verifier { pin: self.pin, seen: seen.clone(), provider: provider.clone() };
         let mut config = ClientConfig::builder_with_provider(provider)

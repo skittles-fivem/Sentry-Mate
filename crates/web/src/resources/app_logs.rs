@@ -97,7 +97,7 @@ async fn lines(
     let keys = keys_of(&app, car).await?;
     if csv {
         // (every matching line, whatever the page, read as it is sent)
-        let turn = app.heavy.turn(v.id()).await?;
+        let turn = app.heavy.download_turn(v.id()).await?;
         audit_download(&app, &v, car, &p).await?;
         return Ok(crate::csv::stream_from("app-log", move |send| {
             let _turn = turn;
@@ -130,7 +130,7 @@ async fn download(
     let logs = app.service::<AppLogs>()?;
     let keys = keys_of(&app, car).await?;
     // the turn first: a download refused for being one too many (429, 503) is not in the audit log
-    let turn = app.heavy.turn(v.id()).await?;
+    let turn = app.heavy.download_turn(v.id()).await?;
     audit_download(&app, &v, car, &p).await?;
     let day = chrono::DateTime::from_timestamp_millis(app.now() as i64)
         .map(|d| d.format("%Y-%m-%d").to_string())

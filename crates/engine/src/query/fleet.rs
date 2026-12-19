@@ -318,7 +318,8 @@ fn attention_with(
             }),
         });
     }
-    let last_seen = meta.newest_ms.or(meta.last_arrived_ms);
+    let last_upload = meta.arrived_ms(now);
+    let last_seen = meta.newest_ms.or(last_upload);
     let silent = match last_seen {
         Some(t) => now.saturating_sub(t) > 24 * STALE_MS,
         // (a car that only has imported or API history, with no key and no token: no upload is expected of it)
@@ -330,7 +331,7 @@ fn attention_with(
         out.push(Noted {
             code: "upload_silence",
             since_ms: last_seen,
-            detail: serde_json::json!({ "last_upload_ms": meta.last_arrived_ms }),
+            detail: serde_json::json!({ "last_upload_ms": last_upload }),
         });
     }
     let judged = match reads {

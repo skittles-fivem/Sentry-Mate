@@ -18,7 +18,7 @@ use crate::records;
 use crate::{Engine, costs, now_ms, tz};
 use model::{CarId, Charge, Drive, Place, PlaceId, PlaceKind, PricePlan, Source};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::broadcast;
 
@@ -164,19 +164,25 @@ pub(crate) fn price_of(p: &Place, extra: Option<&PlaceExtra>) -> Option<Price> {
     })
 }
 
-/// The plan charges are priced at, of a price as the API gives it (a price left out is 0: the checks see to it that
-/// no hour is left without one).
+/// The price per kWh a rate with none of its own has: the place's standard one (of tiered prices the first step's,
+/// which stands for them: the steps price the charges), `None` for a place priced by minutes or a fee alone.
+fn standard_per_kwh(p: &Price) -> Option<f64> {
+    p.per_kwh.or_else(|| p.tiers.as_ref().and_then(|t| t.steps.first()).map(|s| s.per_kwh))
+}
+
+/// The plan charges are priced at, of a price as the API gives it. A rate without a price per kWh has the standard one;
+/// a price left out everywhere is 0 (the checks see to it that no hour is left without one).
 pub fn plan_of(p: &Price) -> PricePlan {
+    let standard = standard_per_kwh(p).unwrap_or(0.0);
     PricePlan {
         currency: p.currency.clone(),
-        // tiered prices: the first step's price stands for the place's (the steps price the charges)
-        per_kwh: p.per_kwh.or_else(|| p.tiers.as_ref().and_then(|t| t.steps.first()).map(|s| s.per_kwh)).unwrap_or(0.0),
+        per_kwh: standard,
         rates: p
             .rates
             .iter()
             .map(|rt| model::Rate {
                 name: rt.name.clone(),
-                per_kwh: rt.per_kwh.unwrap_or(0.0),
+                per_kwh: rt.per_kwh.unwrap_or(standard),
                 days: parse_days(&rt.days).unwrap_or_else(|| (0..7).collect()),
                 from: rt.from.clone(),
                 to: rt.to.clone(),
@@ -184,6 +190,23 @@ pub fn plan_of(p: &Price) -> PricePlan {
             .collect(),
         session_fee: p.session_fee,
     }
+}
+
+/// Whether a cost's parts, worked out at `p`, hold energy of a rate without a price per kWh priced at 0 though `p` has
+/// a standard price for it: servers before charged such a rate's kWh nothing.
+pub fn rate_left_free(p: &Price, parts: &[records::CostPart]) -> bool {
+    let steps = p.tiers.as_ref().map_or(&[][..], |t| &t.steps[..]);
+    // (a price has 5 decimals: a smaller one is 0)
+    let priced = p.per_kwh.is_some_and(|v| v >= 0.00001) || steps.iter().any(|s| s.per_kwh >= 0.00001);
+    // (a step's part has its range, a rate's none)
+    let free = |x: &records::CostPart| x.per_kwh == 0.0 && x.kwh > 0.0 && x.from_kwh.is_none();
+    // (not where another rate of that name is free as typed: which of the two a part is of cannot be told, and it
+    // would look wrong again after every repair)
+    let no_price = |name: &str| {
+        let mut named = p.rates.iter().filter(|rt| rt.name.trim() == name).peekable();
+        named.peek().is_some() && named.all(|rt| rt.per_kwh.is_none())
+    };
+    priced && parts.iter().any(|x| free(x) && x.rate.as_deref().is_some_and(no_price))
 }
 
 /// Today in a place's time zone (UTC when it has none), `YYYY-MM-DD`.
@@ -401,22 +424,63 @@ pub struct PlacesQuery {
     pub sort: Option<String>,
 }
 
-/// Who asks: the cars they see, and whether they see every place (an admin) or only those their cars have used.
+/// Who asks: the cars they see, and whether they see every place (an admin who sees every car) or only those their
+/// cars have used and those they made themselves.
 #[derive(Debug, Clone)]
 pub struct Asker {
     pub cars: Vec<CarId>,
     pub every_place: bool,
+    /// The account of an admin: who a place is made by, and whose own places they see though no car of theirs has used
+    /// one yet (`None`: a watch account, which makes none).
+    pub by: Option<u64>,
 }
 
 impl Asker {
     pub fn admin(cars: Vec<CarId>) -> Asker {
-        Asker { cars, every_place: true }
+        Asker { cars, every_place: true, by: None }
     }
 }
 
-/// The places the asker sees, by id (`None`: all of them), from the counts over their cars.
-fn seen(who: &Asker, counts: &BTreeMap<PlaceId, (Counts, Option<u64>)>) -> Option<Vec<PlaceId>> {
-    (!who.every_place).then(|| counts.iter().filter(|(_, (c, _))| c.used()).map(|(id, _)| *id).collect())
+/// Which account made each place (place id → account id), under this key of the engine's records. A place made before
+/// this was kept, or by an import, is not in it.
+const MADE_BY: &str = "places/made_by";
+
+fn makers(e: &Engine) -> QResult<BTreeMap<PlaceId, u64>> {
+    Ok(records::get(e.db(), records::NS, MADE_BY)?.unwrap_or_default())
+}
+
+/// Keeps who made a place, or (`None`) forgets it with the place. Held by [`WRITES`].
+fn set_maker(e: &Engine, id: PlaceId, by: Option<u64>) -> QResult<()> {
+    let mut m = makers(e)?;
+    let was = match by {
+        Some(a) => m.insert(id, a),
+        None => m.remove(&id),
+    };
+    if was != by {
+        records::put(e.db(), records::NS, MADE_BY, &m)?;
+    }
+    Ok(())
+}
+
+/// The places the asker sees, by id (`None`: all of them): those used by `counts` (over their cars) and those they
+/// made.
+fn seen(e: &Engine, who: &Asker, counts: &ByPlace) -> QResult<Option<BTreeSet<PlaceId>>> {
+    if who.every_place {
+        return Ok(None);
+    }
+    let mut ids: BTreeSet<PlaceId> = counts.iter().filter(|(_, (c, _))| c.used()).map(|(id, _)| *id).collect();
+    if let Some(by) = who.by {
+        ids.extend(makers(e)?.into_iter().filter(|(_, a)| *a == by).map(|(id, _)| id));
+    }
+    Ok(Some(ids))
+}
+
+/// Whether the asker sees the place ([`seen`]).
+fn sees(e: &Engine, who: &Asker, id: PlaceId) -> QResult<bool> {
+    if who.every_place {
+        return Ok(true);
+    }
+    Ok(seen(e, who, &counts(e, &who.cars)?)?.is_none_or(|ids| ids.contains(&id)))
 }
 
 /// `/places`: every place the asker sees, with counts for their cars (or `q.car`'s alone).
@@ -425,9 +489,12 @@ pub fn places(e: &Engine, who: &Asker, q: &PlacesQuery, paging: &Paging) -> QRes
     if q.car.is_some_and(|c| !who.cars.contains(&c)) {
         return Err(QueryError::NoSuchCar);
     }
-    // an admin sees every place: the counts over every car are needed only for a watch account's places
+    // (who sees every place needs no counts over every car to tell which are theirs)
     let all_counts = if who.every_place && q.car.is_some() { None } else { Some(counts(e, &who.cars)?) };
-    let shown_ids = all_counts.as_ref().and_then(|c| seen(who, c));
+    let shown_ids = match &all_counts {
+        Some(c) => seen(e, who, c)?,
+        None => None,
+    };
     let counts = match (q.car, all_counts) {
         (Some(c), _) => counts(e, &[c])?,
         (None, Some(all)) => all,
@@ -457,7 +524,8 @@ pub fn places(e: &Engine, who: &Asker, q: &PlacesQuery, paging: &Paging) -> QRes
         })
         .collect();
     let sort = q.sort.as_deref().unwrap_or("name");
-    let sig = format!("places|{:?}|{}|{:?}|{:?}|{:?}|{sort}", who.cars, who.every_place, q.car, q.search, q.kind);
+    let whose = (&who.cars, who.every_place, who.by);
+    let sig = format!("places|{whose:?}|{:?}|{:?}|{:?}|{sort}", q.car, q.search, q.kind);
     let key = |v: &PlaceView| -> f64 {
         match sort {
             "visits" => v.counts.visits as f64,
@@ -507,10 +575,10 @@ pub fn place(e: &Engine, who: &Asker, id: PlaceId) -> QResult<PlaceView> {
     let pl = e.places();
     let p = pl.get(id).ok_or(QueryError::NotFound("no_such_place"))?;
     let mut counts = counts(e, &who.cars)?;
-    let (c, last) = counts.remove(&id).unwrap_or_default();
-    if !who.every_place && !c.used() {
+    if seen(e, who, &counts)?.is_some_and(|ids| !ids.contains(&id)) {
         return Err(QueryError::NotFound("no_such_place"));
     }
+    let (c, last) = counts.remove(&id).unwrap_or_default();
     Ok(view(p, &pl, c, last))
 }
 
@@ -544,9 +612,9 @@ pub fn at(e: &Engine, who: &Asker, lat: f64, lon: f64) -> QResult<At> {
     }
     let pl = e.places();
     let circles = pl.places_at(lat, lon);
-    // counts only where a circle holds the point (an admin's are needed only for the place it is at)
+    // counts only where a circle holds the point
     let counts = if circles.is_empty() { ByPlace::new() } else { counts(e, &who.cars)? };
-    let ids = seen(who, &counts);
+    let ids = seen(e, who, &counts)?;
     let near: Vec<(&Place, f64)> =
         circles.into_iter().filter(|(p, _)| ids.as_ref().is_none_or(|i| i.contains(&p.id))).collect();
     let candidates = near
@@ -1227,18 +1295,9 @@ pub enum PreviewOf {
 /// changed. A place the asker doesn't see is `422` on `place` (delete) or `id` (edit), as if there were none.
 pub fn preview(e: &Engine, who: &Asker, what: PreviewOf) -> QResult<Preview> {
     let now = e.places();
-    let sees = |id: PlaceId| -> QResult<bool> {
-        if now.get(id).is_none() {
-            return Ok(false);
-        }
-        if who.every_place {
-            return Ok(true);
-        }
-        Ok(counts(e, &who.cars)?.get(&id).is_some_and(|(c, _)| c.used()))
-    };
     match what {
         PreviewOf::Delete(id) => {
-            if !sees(id)? {
+            if now.get(id).is_none() || !sees(e, who, id)? {
                 return Err(QueryError::invalid("place", "No such place."));
             }
             let after = with(&now, id, None);
@@ -1246,10 +1305,10 @@ pub fn preview(e: &Engine, who: &Asker, what: PreviewOf) -> QResult<Preview> {
             Ok(Preview { effect, place: Some(place_ref(id)), delete: true })
         }
         PreviewOf::Edit(id, patch) => {
-            if !sees(id)? {
+            let Some(cur) = now.get(id) else { return Err(QueryError::invalid("id", "No such place.")) };
+            if !sees(e, who, id)? {
                 return Err(QueryError::invalid("id", "No such place."));
             }
-            let Some(cur) = now.get(id) else { return Err(QueryError::invalid("id", "No such place.")) };
             let mut d = draft_of(cur, &now);
             patch.apply(&mut d);
             check(&d)?;
@@ -1315,7 +1374,7 @@ fn every_car(e: &Engine) -> QResult<Vec<CarId>> {
 }
 
 fn saved_view(e: &Engine, who: &Asker, id: PlaceId) -> QResult<PlaceView> {
-    place(e, &Asker { cars: who.cars.clone(), every_place: true }, id)
+    place(e, &Asker { every_place: true, ..who.clone() }, id)
 }
 
 /// Adds a place (checked). Its time zone defaults to the nearest known place's. The effect counts over the asker's
@@ -1334,6 +1393,7 @@ pub fn create(e: &Engine, who: &Asker, mut d: Draft) -> QResult<Saved> {
     let (place, extra) = to_model(0, &d, extra);
     let added = e.db().add_place(place)?;
     placing::set_extra(e.db(), added.id, Some(&extra))?;
+    set_maker(e, added.id, who.by)?;
     changed(e, &every_car(e)?);
     Ok(Saved { place: saved_view(e, who, added.id)?, effect })
 }
@@ -1350,11 +1410,15 @@ fn freeze_and_effect(e: &Engine, who: &Asker, before: &Places, after: &Places, f
     effect(e, &mine, before, after, focus, false)
 }
 
-/// Changes a place: `patch` merged onto it, when `version` is the one it has.
+/// Changes a place: `patch` merged onto it, when `version` is the one it has. One the asker does not see is
+/// `no_such_place`, whatever the version (a stale one would say that the place is there).
 pub fn update(e: &Engine, who: &Asker, id: PlaceId, version: u64, patch: Patch) -> QResult<Change<Saved>> {
     let _w = crate::lock(&WRITES);
     let now = e.places();
     let cur = now.get(id).ok_or(QueryError::NotFound("no_such_place"))?;
+    if !sees(e, who, id)? {
+        return Err(QueryError::NotFound("no_such_place"));
+    }
     let mut extra = now.extra(id).cloned().unwrap_or_default();
     let have = extra.version.max(1);
     if version != have {
@@ -1378,11 +1442,14 @@ pub fn update(e: &Engine, who: &Asker, id: PlaceId, version: u64, patch: Patch) 
     Ok(Change::Done(Saved { place: saved_view(e, who, id)?, effect }))
 }
 
-/// Deletes a place (when `version`, if given, is the one it has).
+/// Deletes a place (when `version`, if given, is the one it has); one the asker does not see as in [`update`].
 pub fn delete(e: &Engine, who: &Asker, id: PlaceId, version: Option<u64>) -> QResult<Change<Deleted>> {
     let _w = crate::lock(&WRITES);
     let now = e.places();
     let cur = now.get(id).ok_or(QueryError::NotFound("no_such_place"))?;
+    if !sees(e, who, id)? {
+        return Err(QueryError::NotFound("no_such_place"));
+    }
     let have = now.extra(id).map_or(1, |x| x.version.max(1));
     if version.is_some_and(|v| v != have) {
         return Ok(Change::Stale(have));
@@ -1392,6 +1459,7 @@ pub fn delete(e: &Engine, who: &Asker, id: PlaceId, version: Option<u64>) -> QRe
     let effect = freeze_and_effect(e, who, &now, &after, &[id])?;
     e.db().remove_place(id)?;
     placing::set_extra(e.db(), id, None)?;
+    set_maker(e, id, None)?;
     changed(e, &every_car(e)?);
     Ok(Change::Done(Deleted { deleted: true, id: place_ref(id), name, effect }))
 }
@@ -1713,6 +1781,69 @@ mod tests {
             unreachable!()
         };
         assert!(fields.contains_key("price.rates.0.per_kwh"), "{fields:?}");
+    }
+
+    #[test]
+    fn a_rate_without_a_price_per_kwh_has_the_standard_one() {
+        const H: u64 = 3_600_000;
+        let at = |per_kwh: Option<f64>, peak: Option<f64>| Price {
+            currency: "EUR".into(),
+            per_kwh,
+            per_minute: Some(0.05),
+            rates: vec![Rate {
+                name: "Peak".into(),
+                per_kwh: peak,
+                per_minute: Some(0.10),
+                days: "all".into(),
+                from: "16:00".into(),
+                to: "21:00".into(),
+            }],
+            session_fee: None,
+            tiers: None,
+        };
+        let tariff = |p: &Price| places::Tariff::new(&plan_of(p), "UTC").unwrap();
+        let curve = |from: u64, hours: u64| -> Vec<model::ChargePoint> {
+            (0..=hours * 60)
+                .map(|i| model::ChargePoint {
+                    t_ms: from + i * 60_000,
+                    power_kw: Some(20.0),
+                    ..model::ChargePoint::default()
+                })
+                .collect()
+        };
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} for {b}");
+        let opts = places::CostOptions::default();
+        // 40 kWh in two hours inside Peak: 12.00 for the energy (and 12.00 for the minutes, which the charge adds)
+        let t = tariff(&at(Some(0.30), None));
+        near(t.energy_cost(40.0, 17 * H, 0.0).total, 12.0);
+        near(t.charge_cost(&curve(17 * H, 2), &opts).total, 12.0);
+        // across Peak's end: the same price on both sides
+        near(t.charge_cost(&curve(20 * H, 2), &opts).total, 12.0);
+        // a rate's own price holds, 0 too; a place priced by minutes alone charges no energy
+        near(tariff(&at(Some(0.30), Some(0.5))).energy_cost(40.0, 17 * H, 0.0).total, 20.0);
+        near(tariff(&at(Some(0.30), Some(0.0))).energy_cost(40.0, 17 * H, 0.0).total, 0.0);
+        near(tariff(&at(None, None)).energy_cost(40.0, 17 * H, 0.0).total, 0.0);
+
+        // a cost a server before kept with that energy free is told from the others
+        let part = |rate: Option<&str>, per_kwh: f64| records::CostPart {
+            rate: rate.map(str::to_string),
+            per_kwh,
+            kwh: 40.0,
+            cost: 40.0 * per_kwh,
+            from_kwh: None,
+            to_kwh: None,
+        };
+        assert!(rate_left_free(&at(Some(0.30), None), &[part(None, 0.30), part(Some("Peak"), 0.0)]));
+        assert!(!rate_left_free(&at(Some(0.30), None), &[part(None, 0.30), part(Some("Peak"), 0.30)]));
+        assert!(!rate_left_free(&at(Some(0.30), Some(0.0)), &[part(Some("Peak"), 0.0)]), "free as typed");
+        assert!(!rate_left_free(&at(None, None), &[part(Some("Peak"), 0.0)]), "by minutes alone");
+        let mut twice = at(Some(0.30), None);
+        twice.rates.extend(at(None, Some(0.0)).rates);
+        assert!(!rate_left_free(&twice, &[part(Some("Peak"), 0.0)]), "another Peak is free as typed");
+        let tiers =
+            places::Tiers { steps: vec![places::Tier { from_kwh: 0.0, per_kwh: 0.16 }], cycle_day: 1, base_kwh: 0.0 };
+        let tiered = Price { tiers: Some(tiers), ..at(None, None) };
+        assert!(rate_left_free(&tiered, &[part(Some("Peak"), 0.0)]));
     }
 
     fn plan_of_one_rate() -> PricePlan {

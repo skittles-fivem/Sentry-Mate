@@ -452,6 +452,23 @@ class ImportHolds(ServerCase):
         everything = {h["hold"]: h for h in c.get("/api/v1/import-holds")["items"]}
         self.assertEqual((everything["h1"]["status"], everything["h2"]["status"]), ("waiting", "waiting"))
 
+    def test_an_admin_of_some_cars_is_told_of_no_import_that_names_another_car(self):
+        # im2 moved rows from Comet (c1) to Maple (c2); im1 is Atlas' (c3)
+        some = self.limited_admin("some-im", cars=("c1",))
+        self.assertEqual(some.get("/api/v1/imports")["items"], [])
+        for method, path, body in (
+                ("GET", "im2", None), ("GET", "im2/cars", None), ("DELETE", "im2", None), ("POST", "im2/start", {}),
+                ("PUT", "im2/cars", {"items": [{"tm_car": 1, "match": "leave_out"}]})):
+            some.error(method, f"/api/v1/imports/{path}", 404, "no_such_import", body=body)
+        atlas = self.limited_admin("atlas-im", cars=("c3",))
+        self.assertIn("im1", [x["id"] for x in atlas.get("/api/v1/imports")["items"]])
+        self.assertEqual(atlas.get("/api/v1/imports/im1/cars")["items"][0]["match"], "c3")
+        # their own stays theirs while its cars are not known yet
+        own = some.json("POST", "/api/v1/imports", {"name": "x.sql", "bytes_total": 5}, expect=201)["id"]
+        self.assertEqual([x["id"] for x in some.get("/api/v1/imports")["items"]], [own])
+        atlas.error("GET", f"/api/v1/imports/{own}", 404, "no_such_import")
+        some.json("DELETE", f"/api/v1/imports/{own}")
+
     def test_an_admin_limited_to_some_cars_may_not_take_rows_that_fit_a_car_it_does_not_see(self):
         c = self.c
         c.json("POST", "/api/v1/accounts", {"name": "lim1", "password": "made-up-pass-9", "role": "admin", "cars": ["c1"],

@@ -111,6 +111,10 @@ class Battery(ServerCase):
         self.assertEqual(y["bucket"], "day")
         self.assertEqual(y["band"]["high_pct"], 100)
         self.assertGreater(y["share_above_80_pct"], 0)
+        whole = self.c.get("/api/v1/cars/c1/battery-level?from_ms=0&moving=false")  # from the first reading, not 1970
+        self.assertEqual(whole["bucket"], "day")
+        self.assertGreater(whole["from_ms"], NOW - 20 * 365 * DAY)
+        self.assertTrue(any(b["soc_pct"] is not None for b in whole["buckets"][:7]))
         off = self.c.get(f"/api/v1/cars/c1/battery-level?from_ms={NOW - DAY}&moving=false")
         self.assertEqual(off["moving"]["mean"], [])
 

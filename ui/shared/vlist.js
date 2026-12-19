@@ -158,10 +158,14 @@ export function windowList(opts) {
     total = pg.total ?? Math.max(total ?? 0, at + (pg.items || []).length);
   }
 
+  // the page, or null when a newer load took this one's place (its request cancelled: no error of the list)
   function ask(params, my) {
     return load({ ...params, limit, signal: ctrl?.signal }).then((pg) => {
       if (my !== gen || dead) return null;
       return pg;
+    }, (e) => {
+      if (my !== gen || dead || e?.name === 'AbortError') return null;
+      throw e;
     });
   }
 
@@ -171,7 +175,12 @@ export function windowList(opts) {
     const my = gen;
     const params = cursors.has(start) ? { after: cursors.get(start) } : { offset: start };
     const p = ask(params, my).then((pg) => {
-      if (!pg) return;
+      if (!pg) {
+        // cancelled with no newer load (the page was left, its list still drawn while the next one is built): asked again
+        // at a later scroll, not at every frame
+        if (my === gen) failed.set(start, Date.now());
+        return;
+      }
       keep(pg);
       opts.onPage?.(pg);
       schedule();
@@ -251,7 +260,7 @@ export function windowList(opts) {
   }
 
   return {
-    /** The first chunk, then drawn from the top. Rejects when it fails (the page shows its error). */
+    /** The first chunk, then drawn from the top. Rejects when it fails (the page shows its error); null when a newer load took its place. */
     async start() {
       fresh();
       const my = gen;

@@ -39,6 +39,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::Notify;
 use vault::Vault;
 
@@ -72,6 +73,9 @@ pub enum ServiceError {
     Http(HttpError),
     #[error("{0}")]
     Store(StoreError),
+    /// The server stopped in the middle of it.
+    #[error("the work was cut off")]
+    CutOff,
 }
 
 impl ServiceError {
@@ -95,6 +99,7 @@ impl ServiceError {
             ServiceError::Store(StoreError::NotFound) => "no_such_tesla_account",
             ServiceError::Store(StoreError::Stale) => "stale",
             ServiceError::Store(_) => "storage",
+            ServiceError::CutOff => "cut_off",
         }
     }
 }
@@ -189,6 +194,14 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// Runs `work`, which spends a sign-in or a refresh token, in a task of its own: who asked may go away meanwhile (a
+/// browser tab closed), and what Tesla gave is still stored and the work still ends.
+async fn to_the_end<T: Send + 'static>(
+    work: impl Future<Output = Result<T, ServiceError>> + Send + 'static,
+) -> Result<T, ServiceError> {
+    tokio::spawn(work).await.unwrap_or(Err(ServiceError::CutOff))
+}
+
 fn clean_label(label: &str) -> String {
     let l: String = label.trim().chars().filter(|c| !c.is_control()).take(64).collect();
     if l.is_empty() { "Tesla account".to_string() } else { l }
@@ -262,11 +275,36 @@ impl<S: Sink> Service<S> {
         }
     }
 
-    /// Stops every poller (shutdown, or before a move switches servers).
+    /// Stops every poller at once. A token refresh under way still stores what Tesla answers while the runtime lives:
+    /// before the process ends or another server takes the data, [`Service::stop_and_settle`].
     pub fn stop(&self) {
         for (_, t) in lock(&self.inner.tasks).drain() {
             t.join.abort();
         }
+    }
+
+    /// Stops every poller (shutdown, or before a move switches servers) and waits, `wait` at most, for a token refresh
+    /// under way: its answer holds the only refresh token Tesla still takes. New tokens whose save failed are tried
+    /// once more. `false`: one was still out after `wait`, or could not be stored.
+    pub async fn stop_and_settle(&self, wait: Duration) -> bool {
+        let tasks: Vec<Task> = lock(&self.inner.tasks).drain().map(|(_, t)| t).collect();
+        for t in &tasks {
+            t.join.abort();
+        }
+        let store = &self.inner.store;
+        let settled = async {
+            // (ended first: one in the middle of a step may send its refresh just now)
+            for t in tasks {
+                let _ = t.join.await;
+            }
+            let mut ok = true;
+            for (id, renewal) in store.renewals() {
+                let _turn = renewal.turn.clone().lock_owned().await;
+                ok &= !matches!(store.save_unsaved(&renewal, &id), Some(Err(_)));
+            }
+            ok
+        };
+        tokio::time::timeout(wait, settled).await.unwrap_or(false)
     }
 
     /// Clients built so far: 0 means this server has not made a single connection to Tesla.
@@ -382,7 +420,8 @@ impl<S: Sink> Service<S> {
     }
 
     /// Adds an account from a refresh token made elsewhere: refreshed once at once (which checks it and rotates
-    /// it; the other app's copy stops working within a day), then the vehicle list is read.
+    /// it; the other app's copy stops working within a day), then the vehicle list is read. Goes on to its end when the
+    /// caller goes away.
     pub async fn add_with_refresh_token(
         &self,
         label: &str,
@@ -394,9 +433,13 @@ impl<S: Sink> Service<S> {
             return Err(ServiceError::Auth(AuthError::Refused));
         }
         let http = self.client(region)?;
-        let tokens = auth::refresh(&http, &refresh_token).await.map_err(ServiceError::Auth)?;
-        let refresh = tokens.refresh.clone().unwrap_or(refresh_token);
-        self.add(label, region, Redirect::default(), tokens, refresh, http, now_ms).await
+        let (me, label) = (self.clone(), label.to_string());
+        to_the_end(async move {
+            let tokens = auth::refresh(&http, &refresh_token).await.map_err(ServiceError::Auth)?;
+            let refresh = tokens.refresh.clone().unwrap_or(refresh_token);
+            me.add(&label, region, Redirect::default(), tokens, refresh, http, now_ms).await
+        })
+        .await
     }
 
     /// Starts a sign-in: the address of Tesla's page to open in the browser.
@@ -421,7 +464,8 @@ impl<S: Sink> Service<S> {
         Ok(SignInStarted { id, url, expires_ms })
     }
 
-    /// Finishes a sign-in with the pasted callback address. A sign-in is used once.
+    /// Finishes a sign-in with the pasted callback address. A sign-in is used once. Goes on to its end when the
+    /// caller goes away.
     pub async fn sign_in_finish(
         &self,
         id: &str,
@@ -439,11 +483,15 @@ impl<S: Sink> Service<S> {
         };
         let http = self.client(region)?;
         let code = s.code_from(http.endpoints(), pasted, now_ms).map_err(ServiceError::Auth)?;
-        let tokens = s.finish(&http, &code).await.map_err(ServiceError::Auth)?;
-        let Some(refresh) = tokens.refresh.clone() else {
-            return Err(ServiceError::Auth(AuthError::BadAnswer));
-        };
-        self.add(label, region, s.redirect, tokens, refresh, http, now_ms).await
+        let (me, label) = (self.clone(), label.to_string());
+        to_the_end(async move {
+            let tokens = s.finish(&http, &code).await.map_err(ServiceError::Auth)?;
+            let Some(refresh) = tokens.refresh.clone() else {
+                return Err(ServiceError::Auth(AuthError::BadAnswer));
+            };
+            me.add(&label, region, s.redirect, tokens, refresh, http, now_ms).await
+        })
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -528,6 +576,7 @@ impl<S: Sink> Service<S> {
     }
 
     /// A new refresh token for an account (after `sign_in_needed`): checked by one refresh before it is stored.
+    /// Goes on to its end when the caller goes away.
     pub async fn replace_token(
         &self,
         id: &str,
@@ -540,24 +589,29 @@ impl<S: Sink> Service<S> {
             return Err(ServiceError::Stale);
         }
         let http = self.client(account.region)?;
-        let tokens = auth::refresh(&http, &refresh_token).await.map_err(ServiceError::Auth)?;
-        let creds = Credentials {
-            refresh: tokens.refresh.clone().unwrap_or(refresh_token),
-            access: Some(tokens.access),
-            access_expires_ms: now_ms + tokens.expires_in_s * 1000,
-        };
-        // Stored whatever the version is now: the old token is spent.
-        let (a, ()) = self.inner.store.update(id, None, |a, c| {
-            *c = creds;
-            a.state = AccountState::Ok;
-            a.last_error = None;
-        })?;
-        if lock(&self.inner.tasks).contains_key(id) {
-            self.wake(id);
-        } else {
-            self.spawn(id, Some(http))?;
-        }
-        Ok(a)
+        let (me, id) = (self.clone(), id.to_string());
+        to_the_end(async move {
+            let tokens = auth::refresh(&http, &refresh_token).await.map_err(ServiceError::Auth)?;
+            let creds = Credentials {
+                refresh: tokens.refresh.clone().unwrap_or(refresh_token),
+                access: Some(tokens.access),
+                access_expires_ms: now_ms + tokens.expires_in_s * 1000,
+            };
+            // Stored whatever the version is now: the old token is spent.
+            let (a, ()) = me.inner.store.update(&id, None, |a, c| {
+                *c = creds;
+                a.state = AccountState::Ok;
+                a.last_error = None;
+            })?;
+            let running = lock(&me.inner.tasks).contains_key(&id);
+            if running {
+                me.wake(&id);
+            } else {
+                me.spawn(&id, Some(http))?;
+            }
+            Ok(a)
+        })
+        .await
     }
 
     pub fn update(&self, id: &str, version: u64, change: Change) -> Result<Account, ServiceError> {
@@ -617,6 +671,12 @@ impl<S: Sink> Service<S> {
                     return Err(ServiceError::CarTaken);
                 }
                 taken.push(*car);
+            }
+        }
+        // a new car chosen for a vehicle that was not waiting for one: another than any made for it before
+        for c in account.cars.iter().filter(|c| c.matched != Some(Match::New)) {
+            if matches.iter().any(|(v, m)| v == &c.vehicle && *m == Some(Match::New)) {
+                self.inner.sink.new_car_done(&store::new_car_ask(id, account.added_ms, &c.vehicle));
             }
         }
         let (a, ()) = store.update(id, Some(version), |a, _| {

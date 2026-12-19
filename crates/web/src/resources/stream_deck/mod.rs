@@ -285,8 +285,53 @@ fn theirs(app: &AppState, v: &Viewer, l: &Link) -> bool {
     v.sees_every_car() || cars_of(app, l).into_iter().all(|c| v.sees(c))
 }
 
+/// Whether the account that made the link may no longer read its cars itself: removed, no longer an admin, or given
+/// other cars. The link goes on working (a household's deck is never cut off by itself): the page and a notice say it,
+/// and an admin turns it off or makes a new one.
+fn maker_gone(app: &AppState, l: &Link) -> bool {
+    let Some(a) = crate::accounts_admin::maker_now(app, &l.made_by, l.made_ms) else { return true };
+    a.cars.is_some()
+        && app.accounts.car_access(a.id).is_ok_and(|seen| cars_of(app, l).into_iter().any(|c| !seen.allows(c)))
+}
+
+/// Whether `v` may be told the link's maker by name: an admin of some cars only an account they may know of.
+fn maker_told(app: &AppState, v: &Viewer, l: &Link) -> bool {
+    if v.sees_every_car() {
+        return true;
+    }
+    let cars = app.accounts.account_named(&l.made_by).and_then(|a| app.accounts.car_access(a.id).ok());
+    cars.is_some_and(|c| crate::accounts_admin::account_seen(v, &c))
+}
+
+/// The link, when the account `a` made it and it still works though they may no longer read its cars ([`maker_gone`]),
+/// as an account's answer lists it; only for an admin who may change it.
+pub(crate) fn left_by(app: &AppState, v: &Viewer, a: &accounts::AccountView) -> Option<Value> {
+    let made = |l: &Link| l.made_by == a.name && a.created_ms <= l.made_ms;
+    let l = app.deck.link().ok().flatten().filter(|l| made(l) && theirs(app, v, l))?;
+    maker_gone(app, &l).then(|| json!({ "kind": "stream_deck", "id": null, "name": "Stream Deck link", "car": null }))
+}
+
+/// A notice while a link is on whose maker may no longer read its cars ([`maker_gone`]), for an admin who may turn it
+/// off. Blocking.
+pub(crate) fn notices(app: &AppState, v: &Viewer) -> Option<super::notices::Notice> {
+    let l = app.deck.link().ok().flatten().filter(|l| theirs(app, v, l) && maker_gone(app, l))?;
+    let by = maker_told(app, v, &l).then_some(l.made_by.as_str());
+    let who = by.map(|n| format!(" ({n})")).unwrap_or_default();
+    Some(super::notices::Notice {
+        code: "stream_deck_maker_gone",
+        level: "warning",
+        message: format!(
+            "The Stream Deck link still works, but the account that made it{who} may no longer see its cars. Make a \
+             new link if your deck uses it, or turn it off."
+        ),
+        since_ms: None,
+        fix_link: Some("/settings/integrations#stream-deck".into()),
+        detail: Some(json!({ "made_by": by, "made_ms": l.made_ms })),
+    })
+}
+
 /// The settings page's view of the link for `v`: only the link's cars they see, and when it reads another car, not
-/// when it was made (the link is another admin's) and `changeable` false. Blocking.
+/// when or by whom it was made (the link is another admin's) and `changeable` false. Blocking.
 fn answer(app: &AppState, v: &Viewer, l: Option<&Link>) -> Value {
     let whole = l.is_none_or(|l| theirs(app, v, l));
     let cars: Vec<Value> = l
@@ -302,6 +347,8 @@ fn answer(app: &AppState, v: &Viewer, l: Option<&Link>) -> Value {
     json!({
         "enabled": l.is_some(),
         "made_ms": l.filter(|_| whole).map(|l| l.made_ms),
+        "made_by": l.filter(|l| whole && maker_told(app, v, l)).map(|l| l.made_by.as_str()),
+        "maker_gone": l.filter(|_| whole).map(|l| maker_gone(app, l)),
         "changeable": whole,
         "cars": cars,
         "pin": pin(app),
@@ -425,7 +472,11 @@ fn no_link() -> ApiError {
 }
 
 fn bad_token() -> ApiError {
-    ApiError::new(401, "bad_token", "The Stream Deck link's token is missing or wrong: paste the whole link again.")
+    ApiError::new(
+        401,
+        "bad_token",
+        "The Stream Deck link's token is missing or wrong, or the link was turned off: paste the whole link again, or ask an admin for a new one.",
+    )
 }
 
 /// The token of a request: `Authorization: Bearer`, else `?token=`.
@@ -477,6 +528,18 @@ fn choice(app: &AppState, p: &Params) -> ApiResult<stats::Choice> {
     Ok(c)
 }
 
+/// Whether a counter's window of `ms` that began at `start` still runs. One that began later than now does not: the
+/// server's clock was set back since, and it would run for as long as the clock moved.
+fn running(start: u64, now: u64, ms: u64) -> bool {
+    now.checked_sub(start).is_some_and(|d| d < ms)
+}
+
+/// Whether an answer worked out at `at` is one of the last [`CACHE_MS`]. One from later than now is not (see
+/// [`running`]).
+fn still_kept(at: u64, now: u64) -> bool {
+    now.checked_sub(at).is_some_and(|d| d <= CACHE_MS)
+}
+
 /// Addresses the wrong-token counter keeps at most.
 const WRONG_MAX: usize = 10_000;
 
@@ -485,13 +548,13 @@ const WRONG_MAX: usize = 10_000;
 /// limit does): the map never grows past the cap, and the sweep runs only for a new address.
 fn strike(wrong: &mut HashMap<IpAddr, (u32, u64)>, addr: IpAddr, now: u64) -> Result<(), u64> {
     if !wrong.contains_key(&addr) && wrong.len() >= WRONG_MAX {
-        wrong.retain(|_, (_, at)| now.saturating_sub(*at) < WRONG_WINDOW_MS);
+        wrong.retain(|_, (_, at)| running(*at, now, WRONG_WINDOW_MS));
         if wrong.len() >= WRONG_MAX {
             wrong.clear();
         }
     }
     let e = wrong.entry(addr).or_insert((0, now));
-    if now.saturating_sub(e.1) >= WRONG_WINDOW_MS {
+    if !running(e.1, now, WRONG_WINDOW_MS) {
         *e = (0, now);
     }
     if e.0 >= WRONG_FREE {
@@ -503,7 +566,7 @@ fn strike(wrong: &mut HashMap<IpAddr, (u32, u64)>, addr: IpAddr, now: u64) -> Re
 
 /// Counts one request against a budget of `limit` a minute: `Err(seconds to wait)` once the minute's are used.
 fn spend(used: &mut (u32, u64), limit: u32, now: u64) -> Result<(), u64> {
-    if now.saturating_sub(used.1) >= 60_000 {
+    if !running(used.1, now, 60_000) {
         *used = (0, now);
     }
     if used.0 >= limit {
@@ -513,23 +576,31 @@ fn spend(used: &mut (u32, u64), limit: u32, now: u64) -> Result<(), u64> {
     Ok(())
 }
 
-/// Checks the token (and the counters), under the lock; `budget`: what the request counts against. Blocking.
+/// Checks the token (and the counters), under the lock; `budget`: what the request counts against. With no link every
+/// token is a wrong one, counted and answered as one, so a stranger can't tell whether there is a link. Blocking.
 fn admit(app: &AppState, ip: IpAddr, token: Option<&str>, budget: Budget) -> ApiResult<Link> {
-    let Some(link) = app.deck.link()? else { return Err(no_link()) };
-    let now = app.now();
+    let link = app.deck.link()?;
+    if link.is_none() && budget == Budget::Not {
+        // (a request whose token was right when it came, looked at again: its link was turned off since)
+        return Err(no_link());
+    }
     let addr = crate::policy::address_key(ip);
-    let right = token.is_some_and(|t| {
-        let want = hex::decode(&link.token_sha256).unwrap_or_default();
-        let got = Sha256::digest(t.as_bytes());
-        want.len() == got.len() && bool::from(got.as_slice().ct_eq(&want))
+    let right = link.filter(|link| {
+        token.is_some_and(|t| {
+            let want = hex::decode(&link.token_sha256).unwrap_or_default();
+            let got = Sha256::digest(t.as_bytes());
+            want.len() == got.len() && bool::from(got.as_slice().ct_eq(&want))
+        })
     });
     let mut m = app.deck.mem();
-    if !right {
+    // (read under the lock: a request never counts at a time before the one counted last, but after a clock set back)
+    let now = app.now();
+    let Some(link) = right else {
         if let Err(wait) = strike(&mut m.wrong, addr, now) {
             return Err(ApiError::throttled(wait));
         }
         return Err(bad_token());
-    }
+    };
     let spent = match budget {
         Budget::Not => Ok(()),
         Budget::Plain => spend(&mut m.used, PER_MINUTE, now),
@@ -562,16 +633,12 @@ fn car_answer(app: &AppState, car: CarId, c: stats::Choice, cached: bool) -> Api
     if cached
         && live.is_none()
         && let Some((at, v)) = app.deck.mem().cache.get(&key)
-        && now.saturating_sub(*at) <= CACHE_MS
+        && still_kept(*at, now)
     {
         return Ok(v.clone());
     }
     // (a request that is not answered from the kept answers does not take the kept Now either)
-    let kept = if cached {
-        app.deck.mem().views.get(&car).filter(|k| now.saturating_sub(k.at) <= CACHE_MS).cloned()
-    } else {
-        None
-    };
+    let kept = if cached { app.deck.mem().views.get(&car).filter(|k| still_kept(k.at, now)).cloned() } else { None };
     // (the car's store read as a Now on the live stream reads it, never waiting long for work that holds it; what a
     // read held so gave, what it gave before or nothing, is never kept as the car's view nor its answer)
     let mut held = false;
@@ -582,7 +649,9 @@ fn car_answer(app: &AppState, car: CarId, c: stats::Choice, cached: bool) -> Api
             held |= behind;
             let k = View { at: now, view, history: None };
             let mut m = app.deck.mem();
-            m.views.retain(|_, k| now.saturating_sub(k.at) <= CACHE_MS);
+            // (by the time now: another request may have kept one since this one began)
+            let t = app.now();
+            m.views.retain(|_, k| still_kept(k.at, t));
             if !behind {
                 m.views.insert(car, k.clone());
             }
@@ -619,7 +688,8 @@ fn car_answer(app: &AppState, car: CarId, c: stats::Choice, cached: bool) -> Api
     }
     let mut m = app.deck.mem();
     if m.cache.len() >= 64 {
-        m.cache.retain(|_, (at, _)| now.saturating_sub(*at) <= CACHE_MS);
+        let t = app.now();
+        m.cache.retain(|_, (at, _)| still_kept(*at, t));
     }
     m.cache.insert(key, (now, v.clone()));
     Ok(v)
@@ -1041,6 +1111,40 @@ mod tests {
         assert_eq!(spend(&mut used, 3, 1_000), Err(60));
         assert_eq!(spend(&mut used, 3, 60_999), Err(1));
         assert!(spend(&mut used, 3, 61_000).is_ok(), "a new minute");
+    }
+
+    #[test]
+    fn a_clock_set_back_starts_the_counters_again_and_drops_the_kept_answers() {
+        const T: u64 = 1_790_000_000_000;
+        const AHEAD: u64 = T + 3 * 3_600_000;
+        // a minute used up while the clock was three hours ahead
+        let mut used = (0, 0);
+        for _ in 0..3 {
+            assert!(spend(&mut used, 3, AHEAD).is_ok());
+        }
+        assert_eq!(spend(&mut used, 3, AHEAD), Err(60));
+        assert!(spend(&mut used, 3, T).is_ok(), "the clock set right: a new minute");
+        assert_eq!(used, (1, T));
+        // the wrong tokens of an address, the same
+        let mut w = HashMap::new();
+        let a: IpAddr = "192.0.2.1".parse().unwrap();
+        for _ in 0..WRONG_FREE {
+            strike(&mut w, a, AHEAD).unwrap();
+        }
+        assert!(strike(&mut w, a, AHEAD).is_err());
+        assert!(strike(&mut w, a, T).is_ok());
+        assert_eq!(w[&a], (1, T));
+        // and the sweep of a full map drops the windows from then, not the one that runs
+        let mut w = HashMap::from([(a, (1, T))]);
+        for i in 1..WRONG_MAX as u32 {
+            w.insert(IpAddr::V4(std::net::Ipv4Addr::from(i)), (1, AHEAD));
+        }
+        strike(&mut w, "192.0.2.2".parse().unwrap(), T).unwrap();
+        assert_eq!(w.len(), 2);
+        // a kept answer: for CACHE_MS, never one from later than now
+        assert!(still_kept(T, T) && still_kept(T, T + CACHE_MS));
+        assert!(!still_kept(T, T + CACHE_MS + 1));
+        assert!(!still_kept(AHEAD, T));
     }
 
     // a deck asking again after each answer, at the fastest the gap allows, stays within the waiting budget, twice;

@@ -1,8 +1,8 @@
 //! Client addresses: whether one is on the home network, and the key failed sign-ins are counted under.
 //!
 //! The home network here is what can't be routed from the internet: loopback, the private IPv4 ranges, link-local,
-//! and IPv6 unique local addresses. The web layer decides which address a request comes from (the socket's, or a
-//! trusted proxy's `X-Forwarded-For`) and may count more ranges as home (a VPN, an office); it passes the answer in
+//! and IPv6 unique local addresses. The web layer decides which address a request comes from (the socket's, or the one
+//! a proxy of the owner's list, [`Net`], names in `X-Forwarded-For`) and passes the answer in
 //! [`crate::Client::local`], so this is the default, not the only rule.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -74,6 +74,57 @@ pub fn parse_address(text: &str) -> Option<IpAddr> {
     }
 }
 
+/// An address or a range of them (`192.0.2.5`, `192.0.2.0/24`, `2001:db8::/64`), as the owner's list of reverse proxies
+/// names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Net {
+    /// The first address of the range.
+    first: IpAddr,
+    bits: u8,
+}
+
+/// An address's first `bits` bits, the rest 0.
+fn masked(ip: IpAddr, bits: u8) -> IpAddr {
+    match ip {
+        IpAddr::V4(a) => {
+            let m = u32::MAX.checked_shl(32 - u32::from(bits.min(32))).unwrap_or(0);
+            IpAddr::V4(Ipv4Addr::from(u32::from(a) & m))
+        }
+        IpAddr::V6(a) => {
+            let m = u128::MAX.checked_shl(128 - u32::from(bits.min(128))).unwrap_or(0);
+            IpAddr::V6(Ipv6Addr::from(u128::from(a) & m))
+        }
+    }
+}
+
+impl Net {
+    /// Reads an address or a range. `None`: not one, or one so wide (an IPv4 range below /8, an IPv6 one below /7)
+    /// that it is no list of proxies.
+    pub fn parse(text: &str) -> Option<Net> {
+        let (addr, bits) = text.trim().split_once('/').map_or((text.trim(), None), |(a, b)| (a, Some(b)));
+        let first = canonical(addr.parse::<IpAddr>().ok()?);
+        let (least, most) = if first.is_ipv4() { (8, 32) } else { (7, 128) };
+        let bits = match bits {
+            None => most,
+            Some(b) if b.bytes().all(|c| c.is_ascii_digit()) => b.parse::<u8>().ok()?,
+            Some(_) => return None,
+        };
+        (least..=most).contains(&bits).then(|| Net { first: masked(first, bits), bits })
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let ip = canonical(ip);
+        ip.is_ipv4() == self.first.is_ipv4() && masked(ip, self.bits) == self.first
+    }
+}
+
+impl std::fmt::Display for Net {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let one = if self.first.is_ipv4() { 32 } else { 128 };
+        if self.bits == one { write!(f, "{}", self.first) } else { write!(f, "{}/{}", self.first, self.bits) }
+    }
+}
+
 /// The key failed tries from an address are counted under: the address itself for IPv4, the /64 for IPv6 (one home
 /// or one server gets a whole /64, so counting single IPv6 addresses would let it try 2^64 times).
 pub(crate) fn throttle_key(ip: IpAddr) -> String {
@@ -90,6 +141,28 @@ pub(crate) fn throttle_key(ip: IpAddr) -> String {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
     use super::*;
+
+    #[test]
+    fn a_range_holds_its_addresses_and_no_others() {
+        let net = |s: &str| Net::parse(s).unwrap();
+        let ip = |s: &str| parse_address(s).unwrap();
+        assert!(net("192.0.2.5").contains(ip("192.0.2.5")) && net("192.0.2.5").contains(ip("::ffff:192.0.2.5")));
+        assert!(!net("192.0.2.5").contains(ip("192.0.2.6")));
+        assert!(net("192.0.2.77/25").contains(ip("192.0.2.127")) && !net("192.0.2.77/25").contains(ip("192.0.2.128")));
+        assert!(net("2001:db8::/64").contains(ip("2001:db8::ffff:1")));
+        assert!(!net("2001:db8::/64").contains(ip("2001:db8:0:1::1")));
+        assert!(!net("2001:db8::/64").contains(ip("192.0.2.5")));
+        // as they are kept
+        let kept: Vec<String> = [" 192.0.2.77/24 ", "192.0.2.5/32", "2001:DB8:0::1", "::ffff:192.0.2.9"]
+            .iter()
+            .map(|s| net(s).to_string())
+            .collect();
+        assert_eq!(kept, ["192.0.2.0/24", "192.0.2.5", "2001:db8::1", "192.0.2.9"]);
+        // not a range, or nearly the whole internet
+        for bad in ["", "nas.lan", "192.0.2.0/33", "192.0.2.0/", "192.0.2.0/+24", "0.0.0.0/0", "::/0"] {
+            assert_eq!(Net::parse(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn ipv6_counts_by_its_64() {

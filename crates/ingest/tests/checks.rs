@@ -602,3 +602,126 @@ async fn a_log_that_could_not_be_judged_is_an_error_and_is_judged_when_sent_agai
     assert_eq!(put(&t, &n, &log).await.0, StatusCode::CREATED);
     assert_eq!(check_of(&t, &n).await, verified());
 }
+
+/// Makes every judging of the car key fail while it is there: a folder where the key's lock file should be.
+fn break_judging(t: &T) -> std::path::PathBuf {
+    let lock = t._dir.path().join("data").join("can").join(KEY).join("trust.lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir_all(&lock).unwrap();
+    lock
+}
+
+/// The good copy of a failed log, stored in its place but not judged: the old verdict was of the bad copy, so the same
+/// bytes sent again are judged. Before, the log stayed failed for good, with its good copy here.
+#[tokio::test]
+async fn a_replaced_log_that_could_not_be_judged_is_judged_when_sent_again() {
+    let t = setup(60_000).await;
+    let key = car_key();
+    send(&t, &key, 0, &log_bytes(0)).await;
+    let mut bad = log_bytes(1);
+    bad[3] ^= 1;
+    send(&t, &key, 1, &bad).await;
+    assert_eq!(check_of(&t, &name(1)).await, failed("mismatch"));
+    let lock = break_judging(&t);
+    assert_eq!(put(&t, &name(1), &log_bytes(1)).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(t.up.store.read(&name(1)).await.unwrap().unwrap().to_vec(), log_bytes(1), "the good copy is stored");
+    std::fs::remove_dir(&lock).unwrap();
+    assert_eq!(put(&t, &name(1), &log_bytes(1)).await.0, StatusCode::CREATED);
+    assert_eq!(check_of(&t, &name(1)).await, verified());
+    assert!(t.up.store.quarantined(KEY).await.is_empty(), "the bad copy goes once the new one verifies");
+    // the same bytes once more: judged already, so nothing is judged again
+    let before = t.up.judge.record(KEY, &name(1)).await.unwrap();
+    let changes = t.up.judge.changes(KEY).await;
+    assert_eq!(put(&t, &name(1), &log_bytes(1)).await.0, StatusCode::CREATED);
+    assert_eq!(t.up.judge.changes(KEY).await, changes);
+    assert_eq!(t.up.judge.record(KEY, &name(1)).await.unwrap().judged_ms, before.judged_ms);
+}
+
+/// The same for a sidecar that came after its log was judged without it.
+#[tokio::test]
+async fn a_late_sidecar_that_could_not_be_judged_is_judged_when_sent_again() {
+    let t = setup(0).await;
+    let key = car_key();
+    send(&t, &key, 0, &log_bytes(0)).await;
+    put(&t, &name(1), &log_bytes(1)).await;
+    assert_eq!(check_of(&t, &name(1)).await, failed("unsigned"));
+    let side = sidecar(&key, &name(1), &log_bytes(1), 1, (&name(0), &sha(&log_bytes(0))));
+    let side_name = format!("{}.json", name(1));
+    let lock = break_judging(&t);
+    assert_eq!(put(&t, &side_name, &side).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    std::fs::remove_dir(&lock).unwrap();
+    assert_eq!(put(&t, &side_name, &side).await.0, StatusCode::CREATED);
+    assert_eq!(check_of(&t, &name(1)).await, verified());
+}
+
+/// What a server killed between storing a file and judging it leaves, with nothing sent again: the scan finds the logs
+/// with no verdict (also in a day pack, and of a car key with no verdict at all), a good copy still under the bad
+/// one's verdict and a sidecar that came after its log was judged; each is judged then.
+#[tokio::test]
+async fn the_scan_finds_stored_logs_that_were_never_judged() {
+    async fn store(t: &T, name: &str, bytes: &[u8], replace: bool) {
+        let (body, len) = (bytes.to_vec().into(), bytes.len() as u64);
+        let r = t.up.store.receive_replacing(name, body, 0, len, &sha(bytes), replace).await.unwrap();
+        assert!(r.complete && !r.already && r.replaced == replace, "{name}");
+    }
+    let t = setup(0).await;
+    let key = car_key();
+    let side = |i: u64| sidecar(&key, &name(i), &log_bytes(i), i, (&name(i - 1), &sha(&log_bytes(i - 1))));
+    let side_name = |i: u64| format!("{}.json", name(i));
+    send(&t, &key, 0, &log_bytes(0)).await;
+    store(&t, &name(1), &log_bytes(1), false).await;
+    store(&t, &side_name(1), &side(1), false).await;
+    let mut bad = log_bytes(2);
+    bad[3] ^= 1;
+    send(&t, &key, 2, &bad).await;
+    put(&t, &name(3), &log_bytes(3)).await;
+    t.up.store.pack_day(KEY, "2026-11-22").unwrap();
+    store(&t, &name(2), &log_bytes(2), true).await;
+    store(&t, &side_name(3), &side(3), false).await;
+    store(&t, &name(4), &log_bytes(4), false).await;
+    store(&t, &side_name(4), &side(4), false).await;
+    let new_key = "0123456789ab";
+    store(&t, &format!("{new_key}_20261122T100000Z_0000.log.xz"), b"made-up log of another car", false).await;
+    assert_eq!(t.up.judge.keys().await.unwrap(), vec![new_key.to_string(), KEY.to_string()]);
+
+    let scan = t.up.judge.scan_missing(KEY, Default::default()).await.unwrap();
+    assert!(scan.new.is_empty(), "{scan:?}");
+    assert_eq!(scan.unjudged, vec![name(1), name(2), side_name(3), name(4)]);
+    for n in &scan.unjudged {
+        t.up.judge.judge_left(n).await.unwrap();
+    }
+    assert_eq!(words(&t, 5).await, vec!["verified".to_string(); 5]);
+    assert!(t.up.store.quarantined(KEY).await.is_empty());
+    let scan = t.up.judge.scan_missing(KEY, Default::default()).await.unwrap();
+    assert!(scan.unjudged.is_empty(), "{scan:?}");
+}
+
+/// A log judged unsigned before its car was paired is used; a sidecar without a signature that was stored later but not
+/// judged does not have the scan judge it again, which would refuse its data now that the car is paired. The same holds
+/// for a record from before the hashes were kept. A signed sidecar does have it judged.
+#[tokio::test]
+async fn the_scan_leaves_an_unsigned_log_that_is_used_as_it_is() {
+    let t = setup(0).await;
+    let key = car_key();
+    put(&t, &name(0), &log_bytes(0)).await;
+    let unsigned = t.up.judge.record(KEY, &name(0)).await.unwrap();
+    assert_eq!(unsigned.status, ingest::judge::Status::Unsigned);
+    let (side_name, side) = (format!("{}.json", name(0)), b"{}".to_vec());
+    let (side_sha, len) = (sha(&side), side.len() as u64);
+    t.up.store.receive(&side_name, side.into(), 0, len, &side_sha).await.unwrap();
+    send(&t, &key, 1, &log_bytes(1)).await;
+    let scan = t.up.judge.scan_missing(KEY, Default::default()).await.unwrap();
+    assert!(scan.unjudged.is_empty(), "{scan:?}");
+
+    let mut old = unsigned;
+    assert!(!old.judged_with(true, &side_sha), "judged with no sidecar");
+    old.sha256 = None;
+    assert!(old.judged_with(false, "aa") && old.judged_with(true, "bb"));
+
+    std::fs::remove_file(t._dir.path().join("data").join("can").join(KEY).join(&side_name)).unwrap();
+    let side = sidecar(&key, &name(0), &log_bytes(0), 0, ("-", trust::GENESIS_SHA));
+    let (side_sha, len) = (sha(&side), side.len() as u64);
+    t.up.store.receive(&side_name, side.into(), 0, len, &side_sha).await.unwrap();
+    let scan = t.up.judge.scan_missing(KEY, Default::default()).await.unwrap();
+    assert_eq!(scan.unjudged, vec![side_name]);
+}

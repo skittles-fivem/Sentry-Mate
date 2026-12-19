@@ -339,8 +339,9 @@ pub fn token(e: &Engine, car: Option<CarId>, id: &str) -> QResult<TokenRow> {
     Err(QueryError::NotFound("no_such_token"))
 }
 
-/// Makes a token for a car (`car`: its first upload ties its key to that car) or for a new car (`None`).
-pub fn create_token(e: &Engine, car: Option<CarId>) -> QResult<NewToken> {
+/// Makes a token for a car (`car`: its first upload ties its key to that car) or for a new car (`None`). `made_by`: the
+/// name of the account that makes it, kept with it ([`ingest::Tokens::create_by`]).
+pub fn create_token(e: &Engine, car: Option<CarId>, made_by: Option<&str>) -> QResult<NewToken> {
     let Some(tokens) = e.tokens() else {
         return Err(QueryError::Engine(crate::Error::Store("the upload tokens are not open here".into())));
     };
@@ -351,7 +352,7 @@ pub fn create_token(e: &Engine, car: Option<CarId>) -> QResult<NewToken> {
         None => (String::new(), Vec::new()),
     };
     let rt = e.handle()?;
-    let (secret, t) = rt.block_on(tokens.create_for(&name, &keys)).map_err(crate::Error::Io)?;
+    let (secret, t) = rt.block_on(tokens.create_by(&name, &keys, made_by)).map_err(crate::Error::Io)?;
     if let Some(c) = car {
         let _one = crate::lock(&e.inner.claim);
         let mut m = records::token_cars(e.db())?;

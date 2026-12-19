@@ -37,7 +37,11 @@ class StreamDeck(ServerCase):
         self.assertEqual(d["path"], READ)
         self.assertEqual(d["stats"][0], {"id": "state", "label": "State"})
         anon = Client(self.server.port)
-        anon.error("GET", READ, 404, "no_link")
+        # as a wrong token, counted and slowed down as one: a stranger can't tell whether there is a link
+        for _ in range(20):
+            anon.error("GET", f"{READ}?token=smd_wrong", 401, "bad_token")
+        anon.error("GET", READ, 429, "throttled")
+        anon.error("GET", WC, 429, "throttled")
 
     def test_2_lifecycle(self):
         self.c.error("POST", BASE, 403, "password_needed", body={"cars": ["c1"]})
@@ -106,7 +110,7 @@ class StreamDeck(ServerCase):
         self.assertIn(anon.get(f"{READ}?token={newer['token']}&car=c2")["car"]["id"], "c2")
         # turned off
         self.assertFalse(self.c.json("DELETE", BASE)["enabled"])
-        anon.error("GET", f"{READ}?token={newer['token']}", 404, "no_link")
+        anon.error("GET", f"{READ}?token={newer['token']}", 401, "bad_token")
         self.c.error("DELETE", BASE, 404, "no_link")
 
         acts = [e["action"] for e in self.c.get("/api/v1/audit?limit=200")["items"]]

@@ -34,7 +34,11 @@ def server_settings(now):
         "release_check": {"enabled": False},
         "outside_links": {"maps": False, "release_notes": False},
         "outbound": {"proxy": None},
+        # the reverse proxies whose X-Forwarded-For is believed (the dev server only keeps the list)
+        "trusted_proxies": [],
         "host_names": ["sentry-mate.local"],
+        # a new certificate leaves the names of the home network out unless this is on
+        "cert_private_names": False,
         # the zone new cars start in (set from the first admin's browser at set-up)
         "default_time_zone": "America/Chicago",
         # an import fills what live history lacks (a car's own `import_gap_fill` wins)

@@ -68,13 +68,35 @@ export async function mount(ctx) {
   const base = `cars/${encodeURIComponent(cid)}/drives/${encodeURIComponent(did)}`;
   // speed bands of 10 in the viewer's own unit: 10 km/h, or 10 mph (16.09344 km/h)
   const mph = getUnits().distance === 'mi';
-  let d;
+  let d = null;
+  // a drive still going: build again when it ends, and keep the 'so far' figures moving meanwhile. Heard from before the
+  // drive is read: the stream sends a change once, so what comes while the page loads is kept for when its answers are in
+  let changed = false, paintLive = null;
+  const soFar = {}; // the distance and the energy last heard of
+  const follows = [
+    ctx.events('rows', (ev) => {
+      if (ev.data?.car !== cid || !(ev.data.kinds || []).includes('drives')) return;
+      if (d) ctx.refresh(); else changed = true;
+    }),
+    ctx.events('now', (ev) => {
+      const dr = ev.data?.car === cid ? ev.data.now?.drive : null;
+      if (!dr || (dr.drive_id != null && dr.drive_id !== did)) return;
+      for (const k of ['distance_km', 'energy_kwh']) if (dr[k] != null) soFar[k] = dr[k];
+      if (!d) return;
+      d = { ...d, ...soFar };
+      paintLive?.();
+    }),
+  ];
   try { d = await driveRead(ctx); } catch (e) {
     if (e.status === 404) e.message = 'There is no drive with this number for this car. It may have been rebuilt under a new number; find it on Drives.';
     ctx.fail(e, { retry: null }); return;
   }
   if (!ctx.alive()) return;
   const live = !!d.flags?.in_progress;
+  if (live) {
+    d = { ...d, ...soFar };
+    if (changed) ctx.refresh(); // (once this page is ready and on screen)
+  } else for (const stop of follows) stop(); // a finished drive is not built again
   const t0 = d.start_ms, t1 = d.end_ms ?? ctx.api.now();
   const fields = seriesFields();
   // uPlot loads with the data, so the charts are drawn with the page (their space never opens up later)
@@ -95,18 +117,6 @@ export async function mount(ctx) {
   const estWh = d.est_wh_per_km;
   series.values.est_range_km = (series.values.energy_remaining_kwh || []).map((e) => (e == null || !estWh ? null : (e * 1000) / estWh));
   let repaintSel = null;
-  // a drive still going: build again when it ends, and keep the 'so far' figures moving meanwhile
-  if (live) {
-    ctx.events('rows', (ev) => { if (ev.data?.car === cid && (ev.data.kinds || []).includes('drives')) ctx.refresh(); });
-    ctx.events('now', (ev) => {
-      const dr = ev.data?.car === cid ? ev.data.now?.drive : null;
-      if (!dr || (dr.drive_id != null && dr.drive_id !== did)) return;
-      if (dr.distance_km != null) d.distance_km = dr.distance_km;
-      if (dr.energy_kwh != null) d.energy_kwh = dr.energy_kwh;
-      paintFigures();
-      repaintSel?.();
-    });
-  }
 
   ctx.setTitle(`Drive ${formatDate(t0, tz, { weekday: false, year: false })}, ${formatTime(t0, tz)}`);
   ctx.setCrumbs([{ label: 'All cars', href: '/' }, { label: car.name, href: ctx.link('car') }, { label: 'Drives', href: ctx.link('drives') }, { label: `${formatDate(t0, tz, { year: false })}, ${formatTime(t0, tz)}` }]);
@@ -153,6 +163,7 @@ export async function mount(ctx) {
       metric('Climate', d.hvac_kwh, 'energy', { explain: 'heating and cooling', why: 'Not sent by this car' }));
   };
   paintFigures();
+  paintLive = () => { paintFigures(); repaintSel?.(); };
   // the battery strip names each end's range: ideal when the viewer chose it and the car gave one there, else as the
   // car shows it
   const end = (idealKm, carKm) => (wantIdeal && idealKm != null ? [idealKm, 'ideal'] : [carKm, 'as the car shows']);

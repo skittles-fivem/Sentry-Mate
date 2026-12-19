@@ -211,23 +211,35 @@ export async function mount(ctx) {
 
   /* ---------- the server's defaults, which a person's own choice above wins over */
   const serverPanel = h('div', { class: 'settings-server' });
-  function paintServer() {
-    if (!server) { replace(serverPanel, panel({ title: 'Server defaults', icon: 'server' }, h('p', { class: 'note' }, 'The server settings could not be loaded. Your own choices above still work.'))); return; }
-    const ro = !admin;
-    const patch = async (body, what) => {
+  // saved one at a time, so each save sends the version the one before it got back (two quick changes never clash), and
+  // drawn again once the last one waiting is answered, so a change still on its way stays on screen
+  let last = Promise.resolve(), waiting = 0, owed = false;
+  function patch(body, what) {
+    waiting++;
+    const run = last.then(async () => {
       try {
         server = await ctx.api.patch('settings', { version: server.version, ...body });
+        owed = true;
         flash(`${what} saved.`);
-        if (!ctx.alive()) return true;
-        paintServer(); paintDefaults();
         return true;
       } catch (e) {
         if (e?.name === 'AbortError') return false;
-        if (e.status === 409) { server = await ctx.api.get('settings').catch(() => server); if (ctx.alive()) { paintServer(); paintDefaults(); } flash('Someone else changed the settings; this page shows theirs now.', { kind: 'info' }); return false; }
+        if (e.status === 409) { server = await ctx.api.get('settings').catch(() => server); owed = true; flash('Someone else changed the settings; this page shows theirs now.', { kind: 'info' }); return false; }
         flash(`Could not save: ${e.message}`, { kind: 'error' });
         return false;
       }
-    };
+    }).finally(() => {
+      waiting--;
+      if (!owed || waiting || !ctx.alive()) return;
+      owed = false;
+      paintServer(); paintDefaults();
+    });
+    last = run.catch(() => {});
+    return run;
+  }
+  function paintServer() {
+    if (!server) { replace(serverPanel, panel({ title: 'Server defaults', icon: 'server' }, h('p', { class: 'note' }, 'The server settings could not be loaded. Your own choices above still work.'))); return; }
+    const ro = !admin;
     // a server choice: read-only (buttons disabled) for anyone but an admin
     const sChoice = (name, options, current, onPick) => choice(name, options, current, onPick, { readOnly: ro });
     replace(serverPanel,

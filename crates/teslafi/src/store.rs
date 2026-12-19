@@ -6,7 +6,7 @@
 //! Only a VIN's prefix (no serial) and a keyed tag of the whole VIN are stored; the tag tells two cars that share a
 //! prefix apart, and cannot be worked back without the vault's key.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::path::{Path, PathBuf};

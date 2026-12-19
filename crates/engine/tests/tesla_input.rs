@@ -1599,24 +1599,6 @@ fn history(k: &Kit, car: u32) -> serde_json::Value {
     })
 }
 
-/// A history without the rows' ids (and what points at them), to compare two builds whose ids may differ.
-fn without_ids(mut v: serde_json::Value) -> serde_json::Value {
-    fn strip(v: &mut serde_json::Value) {
-        match v {
-            serde_json::Value::Object(m) => {
-                for k in ["id", "drive", "charge"] {
-                    m.remove(k);
-                }
-                m.values_mut().for_each(strip);
-            }
-            serde_json::Value::Array(a) => a.iter_mut().for_each(strip),
-            _ => {}
-        }
-    }
-    strip(&mut v);
-    v
-}
-
 /// A GPS layout change reads the positions again of only the logs whose positions came from the Screenmate's own
 /// GPS frames: the other logs are not decoded again, and the history comes out exactly as a whole rebuild of the
 /// car makes it.
@@ -1722,16 +1704,16 @@ fn logs_that_come_late_leave_a_drive_the_id_it_had() {
         assert_ne!(after[0].id, start_id(car, trip), "the id of its first piece, not of its start");
         assert_eq!(k.engine.unsettled_for_tests(car).unwrap(), vec![], "no row waits for a log");
 
-        // a whole rebuild of the car keeps no stored id (as before): it gives the drive the id of its start
+        // a whole rebuild of the car gives the drive made again the id it had, so what points at it stays with it
         let whole = k.engine.rebuild(engine::Scope::car(car)).unwrap();
         assert_eq!(job_done(&k, whole.id).await.done, 5);
         let rebuilt = drives(&k, car);
         assert_eq!(rebuilt.len(), 1, "{rebuilt:?}");
-        assert_eq!(rebuilt[0].id, start_id(car, trip), "a whole rebuild numbers the drive by its start");
+        assert_eq!(rebuilt[0].id, before[0].id, "a whole rebuild keeps the drive's id");
     });
 }
 
-/// The id a whole rebuild gives the drive of `trip`: the one of its start.
+/// The id the drive of `trip` gets when it is first made whole: the one of its start.
 fn start_id(car: u32, trip: Trip) -> String {
     let start_s = (T0 + trip.a * 1000) / 1000;
     ((u64::from(car) << 32) | start_s).to_string()
@@ -2574,9 +2556,8 @@ fn a_source_order_change_joins_the_inputs_again_as_a_whole_rebuild_would() {
         let whole = k.engine.rebuild(engine::Scope::car(car)).unwrap();
         job_done(&k, whole.id).await;
         assert_eq!(k.engine.stats().logs_decoded, decoded + 5);
-        // the same history; only a drive's id can differ: the narrow rebuild keeps the one the drive had (so what
-        // points at it stays with it), a whole rebuild makes it again from the first piece of the drive it builds
-        assert_eq!(without_ids(history(&k, car)), without_ids(narrow), "the whole rebuild's history");
+        // the same history, the ids too: both keep the one a drive had (so what points at it stays with it)
+        assert_eq!(history(&k, car), narrow, "the whole rebuild's history");
     });
 }
 

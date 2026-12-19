@@ -40,6 +40,8 @@ pub struct Kit {
     pub login: (String, String),
     pub pi: Arc<Mutex<World>>,
     cert: PathBuf,
+    /// The broker's task, with car control in it: it holds the server, so it ends only with a restart.
+    broker: Option<tokio::task::JoinHandle<()>>,
     _dir: tempfile::TempDir,
 }
 
@@ -145,7 +147,7 @@ impl Kit {
         let s = TestServer::start_with(build(&engine, [car, blue], &cert)).await;
         std::fs::copy(s.dir.path().join("data/tls/cert.pem"), &cert).unwrap();
         let pi = Arc::new(Mutex::new(World::new(&format!("c{car}"), s.clock_ms.clone())));
-        let k = Kit { s, engine, car, blue, login: Default::default(), pi, cert, _dir: dir };
+        let mut k = Kit { s, engine, car, blue, login: Default::default(), pi, cert, broker: None, _dir: dir };
         let mut admin = k.s.admin().await;
         let on = json!({ "version": 0, "enabled": true, "confirm_password": ADMIN_PASSWORD });
         ok(admin.put(BROKER, on).await);
@@ -269,9 +271,9 @@ impl Kit {
         ok(c.put(path, body).await)
     }
 
-    async fn spawn(&self) {
+    async fn spawn(&mut self) {
         // (as `serve` does)
-        web::resources::mqtt_broker::spawn(self.s.app.clone());
+        self.broker = Some(web::resources::mqtt_broker::spawn(self.s.app.clone()));
         let b = self.s.app.service::<BrokerService>().unwrap();
         wait("the broker started", async || b.applied().is_some()).await;
         // (it was on before this start: nothing says when the rest runs)
@@ -279,7 +281,43 @@ impl Kit {
     }
 
     pub async fn restart(&mut self) {
-        self.s.restart(build(&self.engine, [self.car, self.blue], &self.cert)).await;
+        self.restart_inner(None).await;
+    }
+
+    /// [`Kit::restart`], with `between` run once the old server is gone and before the new one starts: what is done to
+    /// its records while the program is stopped.
+    pub async fn restart_with(&mut self, between: impl FnOnce() + Send + 'static) {
+        self.restart_inner(Some(Box::new(between))).await;
+    }
+
+    async fn restart_inner(&mut self, between: Option<Box<dyn FnOnce() + Send>>) {
+        // (a restart of the program ends all of it: the broker's task holds the old server, whose car control would
+        // else go on looking at the clock and the pairings beside the new one, over the same records and key files)
+        if let Some(old) = self.broker.take() {
+            old.abort();
+            let _ = old.await;
+        }
+        let f = build(&self.engine, [self.car, self.blue], &self.cert);
+        let Some(between) = between else {
+            self.s.restart_between(f, axum::Router::new(), |_, _| {}).await;
+            self.spawn().await;
+            return;
+        };
+        // (the aborted task leaves work of the old car control already on a blocking thread, and its pairing watches
+        // hold it while they look: `between` waits until nothing holds the old server any more, 5 s at most, as old
+        // connections still closing hold it too)
+        let old = self.s.app.downgrade();
+        self.s
+            .restart_between(f, axum::Router::new(), move |_, _| {
+                for _ in 0..100 {
+                    if old.upgrade().is_none() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                between();
+            })
+            .await;
         self.spawn().await;
     }
 

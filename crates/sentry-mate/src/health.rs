@@ -68,7 +68,7 @@ pub async fn web_answers(port: u16, wait: Duration) -> bool {
 }
 
 async fn get_health(port: u16) -> std::io::Result<bool> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(std::io::Error::other)?

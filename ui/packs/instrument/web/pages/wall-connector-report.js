@@ -165,11 +165,13 @@ export async function mount(ctx) {
     const nameOf = (k) => (k === 'unknown' ? 'Unknown car' : k === 'guest' ? 'Not one of our cars' : rep.cars.find((c) => c.car === k)?.name || k);
     const colorOf = (k) => (k === 'unknown' || k === 'guest' ? UNKNOWN_COLOR : carColor.get(k) || CAR_COLORS[0]);
     const xs = bs.map((_, i) => i);
+    // (a bucket starts at midnight in the report's zone, which need not be the page's)
+    const repTz = rep.time_zone || 'UTC';
     const label = (i) => {
       const b = bs[i];
-      return rep.group === 'week' ? `Week of ${dateTime(b.start_ms, tz).split(',').slice(0, 2).join(',')}` : dateTime(b.start_ms, tz).split(',').slice(0, 2).join(',');
+      return rep.group === 'week' ? `Week of ${dateTime(b.start_ms, repTz).split(',').slice(0, 2).join(',')}` : dateTime(b.start_ms, repTz).split(',').slice(0, 2).join(',');
     };
-    const short = (i) => new Intl.DateTimeFormat(undefined, { timeZone: rep.time_zone || 'UTC', month: 'short', day: 'numeric' }).format(bs[i].start_ms);
+    const short = (i) => new Intl.DateTimeFormat(undefined, { timeZone: repTz, month: 'short', day: 'numeric' }).format(bs[i].start_ms);
     const cum = keys.map((_, k) => bs.map((b) => keys.slice(0, k + 1).reduce((a, key) => a + (b.by_car[key] || 0), 0)));
     const box = h('div', { class: 'wcr-chart', role: 'img', 'aria-label': `Energy from the Wall Connector per ${rep.group}, stacked by car` });
     const peakBox = h('div', { class: 'wcr-chart wcr-chart--peak', role: 'img', 'aria-label': `Peak power per ${rep.group}` });

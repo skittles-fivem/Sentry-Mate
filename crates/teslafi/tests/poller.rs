@@ -124,6 +124,77 @@ async fn the_pace_follows_the_car_and_a_poll_goes_on_once() {
 }
 
 #[tokio::test]
+async fn a_new_car_made_before_a_stop_is_the_one_matched_after_it() {
+    let (_t, data, v) = vault();
+    let store = Store::new(&data, v);
+    let id = account(&store, false);
+    store.update(&id, None, None, |a| a.cars[0].matched = Some(Match::New)).unwrap();
+    let (script, sink) = (Script::default(), Arc::new(MemSink::default()));
+    // the server stopped once car 55 was made, before its match was saved
+    sink.asks.lock().unwrap().push((tesla::store::new_car_ask(&id, NOW, "fv1"), 55));
+    let mut p = poller(&store, &id, &script, &sink);
+    script.push(Ok(poll(1, "2027-01-15 08:00:00", "Idling", json!({}))));
+    p.tick(NOW).await.unwrap();
+    assert_eq!(store.get(&id).unwrap().cars[0].matched, Some(Match::Car { car: 55 }));
+    assert!(sink.new_cars.lock().unwrap().is_empty(), "a second, empty car");
+    assert!(sink.asks.lock().unwrap().is_empty());
+}
+
+/// 2026-11-01 00:00 UTC, the night the clocks go back in Chicago: 01:00 comes at 06:00 UTC (CDT) and at 07:00 (CST).
+const NOV_1: u64 = 1_793_491_200_000;
+
+fn utc(hour: u64, min: u64) -> u64 {
+    NOV_1 + (hour * 60 + min) * 60_000
+}
+
+/// The times (UTC) the polls (`Date`, read at) of a car in Chicago are handed on with, and the steady offset said last.
+async fn handed_on(polls: &[Value], read_ms: &[u64]) -> (Vec<u64>, Option<i64>) {
+    let (_t, data, v) = vault();
+    let store = Store::new(&data, v);
+    let id = account(&store, true);
+    store.update(&id, None, None, |a| a.time_zone = Some("America/Chicago".into())).unwrap();
+    let (script, sink) = (Script::default(), Arc::new(MemSink::default()));
+    let mut p = poller(&store, &id, &script, &sink);
+    for (v, at) in polls.iter().zip(read_ms) {
+        script.push(Ok(v.clone()));
+        p.tick(*at).await.unwrap();
+    }
+    assert_eq!(script.asked.lock().unwrap().len(), polls.len(), "a poll was not read");
+    let times = sink.points.lock().unwrap().iter().map(|x| x.1[0].t_ms).collect();
+    (times, p.status().steady_offset_ms)
+}
+
+#[tokio::test]
+async fn polls_of_the_second_pass_through_the_repeated_hour_are_dated_in_it() {
+    let at = |id: u64, time: &str| poll(id, &format!("2026-11-01 {time}:00"), "Idling", json!({}));
+    let late = |t: u64| t + 30_000;
+    // the last poll is from before the hour, the next one from its second pass: that one and all after it are right
+    let want = [utc(5, 40), utc(7, 10), utc(7, 14), utc(8, 5)];
+    let polls = [at(1, "00:40"), at(2, "01:10"), at(3, "01:14"), at(4, "02:05")];
+    assert_eq!(handed_on(&polls, &want.map(late)).await, (want.to_vec(), Some(30_000)));
+    // a poll in the first pass, the next in the second, its wall time later
+    let want = [utc(6, 5), utc(7, 20)];
+    assert_eq!(handed_on(&[at(1, "01:05"), at(2, "01:20")], &want.map(late)).await.0, want);
+    // the first pass stays the first
+    let want = [utc(5, 40), utc(6, 10), utc(6, 14)];
+    assert_eq!(handed_on(&[at(1, "00:40"), at(2, "01:10"), at(3, "01:14")], &want.map(late)).await.0, want);
+    // also when its poll is first read hours later (an outage)
+    let read = [late(utc(5, 40)), utc(11, 0)];
+    assert_eq!(handed_on(&[at(1, "00:40"), at(2, "01:50")], &read).await.0, [utc(5, 40), utc(6, 50)]);
+}
+
+#[tokio::test]
+async fn a_sleeping_cars_poll_read_again_an_hour_later_is_no_new_poll() {
+    let with_id = poll(1, "2026-11-01 01:10:00", "Idling", json!({}));
+    let mut without = with_id.clone();
+    without.as_object_mut().unwrap().remove("data_id");
+    for p in [with_id, without] {
+        let read = [utc(6, 10) + 30_000, utc(7, 10) + 30_000];
+        assert_eq!(handed_on(&[p.clone(), p], &read).await.0, [utc(6, 10)]);
+    }
+}
+
+#[tokio::test]
 async fn a_new_poll_hands_on_the_values_not_on_the_can_bus_once() {
     let (_t, data, v) = vault();
     let store = Store::new(&data, v);

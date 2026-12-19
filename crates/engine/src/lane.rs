@@ -840,12 +840,13 @@ impl Engine {
     /// to the switch): the logs of the car's keys the judge holds (not waiting for their sidecar) that the history in
     /// use has no record of go to the car's lane, behind its live logs, and the lane rebuilds the windows noted left
     /// to rebuild. What a restart lost of the lanes, a log the lane panicked on, one whose car could not be read and
-    /// windows whose rebuild failed are in the history in use then, not only after the switch. Logs whose record is
-    /// stale are left to the full rebuild, which makes them again. CAN keys taken from the car that a restart or an
-    /// error stopped part way are carried on first ([`Engine::finish_dropped_keys`], the car's lock taken as live work
-    /// takes it): their entries and samples taken out now, and the windows that notes left to the lane, so the keys'
-    /// drives, charges and positions are not shown until the switch (another owner's car's, maybe). A failure there is
-    /// tried again a little later ([`Engine::reconcile_later`]); the rest of the look goes on.
+    /// windows whose rebuild failed are in the history in use then, not only after the switch; so is a log the server
+    /// had lost that is back ([`Engine::log_to_redo`]). Logs whose record is stale are left to the full rebuild, which
+    /// makes them again. CAN keys taken from the car that a restart or an error stopped part way are carried on first
+    /// ([`Engine::finish_dropped_keys`], the car's lock taken as live work takes it): their entries and samples taken
+    /// out now, and the windows that notes left to the lane, so the keys' drives, charges and positions are not shown
+    /// until the switch (another owner's car's, maybe). A failure there is tried again a little later
+    /// ([`Engine::reconcile_later`]); the rest of the look goes on.
     pub(crate) fn lane_look(&self, car: CarId) -> Result<()> {
         let db = &self.inner.db;
         match self.finish_dropped_keys(car, true) {
@@ -861,7 +862,7 @@ impl Engine {
             .get(&car)
             .map(|l| l.live.iter().chain(l.bulk.iter()).map(|t| t.name.clone()).collect())
             .unwrap_or_default();
-        let mut todo: Vec<(u64, String, String)> = Vec::new();
+        let mut todo: Vec<(u64, String, String, ingest::judge::Record)> = Vec::new();
         for key in &c.vehicle_keys {
             let book = self.inner.judge.book_here(key);
             for (name, r) in book.logs {
@@ -869,18 +870,19 @@ impl Engine {
                     continue;
                 }
                 let Some(start) = records::name_start_ms(&name) else { continue };
-                todo.push((start, key.clone(), name));
+                todo.push((start, key.clone(), name, r));
             }
         }
-        todo.sort();
+        todo.sort_by(|x, y| (x.0, &x.1, &x.2).cmp(&(y.0, &y.1, &y.2)));
         let mut day: Option<(u32, std::sync::Arc<records::DayRec>)> = None;
         let mut handed = 0;
-        for (start, key, name) in todo {
+        for (start, key, name, r) in todo {
             let d = records::day_of(start);
             if day.as_ref().is_none_or(|(x, _)| *x != d) {
                 day = Some((d, records::day_shared(db, car, d)?));
             }
-            if day.as_ref().is_some_and(|(_, rec)| rec.logs.contains_key(&name)) {
+            let made = day.as_ref().and_then(|(_, rec)| rec.logs.get(&name));
+            if made.is_some_and(|e| !self.log_to_redo(&name, e, &r)) {
                 continue;
             }
             if lock(&self.inner.lanes.panicked).get(&name).is_some_and(|&n| n >= PANICS_MAX) {

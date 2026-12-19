@@ -11,6 +11,16 @@
 //! - **Imported rows that change**: a place's cost of an imported charge whose end or energy changed since is worked
 //!   out again (with no price for it any more it keeps the one it has), and one whose row is gone is taken off (not
 //!   while an import reads the row's stretch again: it comes back, [`crate::importer::reading_again`]).
+//! - **Logged charges that changed**: a place's cost kept of a charge that has grown since, or that a late log split
+//!   in two, is worked out again ([`crate::costs::stale`]; a rebuild does so itself, this mends what a server before
+//!   left). A cost, and a drive's purpose, kept by another month than the charge or drive starts in now, or under an
+//!   id that a rebuild of before its ids were kept took from it, goes to that one ([`crate::costs::mend_months`], in a
+//!   run over all of a car): a typed cost over a place's price the charge was given since.
+//! - **Energy left free**: servers before charged the kWh of a rate without a price per kWh nothing, where its place
+//!   has a standard price. A place's cost that is that and nothing else ([`crate::costs::rate_left_free`]) is worked out
+//!   again, once: the first run over every car that finds a place with rates notes it is done ([`FREE_RATES`]).
+//! - **A price per minute an import did not get to store** (the server killed between its writes): the place is
+//!   finished and its charges, at 0 until then, priced at it ([`crate::importer::finish_cut_places`]).
 //! - **One charge that can't be read** (a damaged day of its curve) is passed over, the others are priced.
 //! - **Only the rows shown** are priced: an imported charge hidden by the overlap rules gets its cost once it shows.
 //! - **When** ([`Engine::place_costs_soon`]): at the server's start, after a place or its price is saved, after an
@@ -22,7 +32,7 @@
 
 use crate::costs::{self, Cycles};
 use crate::placing::Places;
-use crate::query::QResult;
+use crate::query::{QResult, logbook};
 use crate::records::{self, CostEntry};
 use crate::{Engine, Error, Result, lock, now_ms};
 use model::{CarId, Charge, Source};
@@ -36,11 +46,12 @@ const NS: &str = "place-costs";
 const COUNTED: &str = "counted";
 /// The entries the audit log has not taken yet.
 const PENDING: &str = "audit";
+/// Set once the costs with a rate's energy left free are worked out again: one made since is no fault of a server
+/// before (a rate typed at 0, and its price taken out later).
+const FREE_RATES: &str = "free-rates-mended";
 const MAX_PENDING: usize = 100;
 /// The most charges written at once (the car is held while they are).
 const BATCH: usize = 200;
-/// Before any Tesla that could be logged: the first month looked at for costs left behind.
-const FIRST_MS: u64 = 1_325_376_000_000;
 
 /// What the next run looks at.
 #[derive(Debug, Default)]
@@ -77,6 +88,8 @@ impl Audited {
 struct Todo {
     ch: Charge,
     had: Option<CostEntry>,
+    /// The cost it has left a rate's energy free ([`costs::rate_left_free`]).
+    free: bool,
 }
 
 /// A charge priced: the cost it gets.
@@ -108,14 +121,27 @@ pub fn run(e: &Engine) -> Result<u64> {
     } else {
         want.cars.into_iter().map(|(c, (a, b))| (c, a, b)).collect()
     };
+    // (a place whose import was cut off before its price per minute was stored: finished first, so its charges are
+    // priced at it below)
+    if want.all
+        && let Err(x) = crate::importer::finish_cut_places(e)
+    {
+        if e.is_stopping() {
+            return Err(x);
+        }
+        tracing::warn!("places: one whose import was cut off could not be finished: {x}");
+    }
     let places = e.places();
+    let with_rates = places.all().iter().any(|p| places.prices(p.id).iter().any(|d| !d.price.rates.is_empty()));
+    let mend_free = want.all && with_rates && !records::get::<bool>(e.db(), NS, FREE_RATES)?.unwrap_or(false);
+    let mut all_done = true;
     let mut cycles = Cycles::default();
     let mut n = 0;
     for (i, &(car, from, to)) in cars.iter().enumerate() {
         if e.db().car(car)?.is_none() {
             continue;
         }
-        let mut job = CarJob { e, car, places: &places, cycles: &mut cycles, n: 0, span: (u64::MAX, 0) };
+        let mut job = CarJob { e, car, places: &places, cycles: &mut cycles, mend_free, n: 0, span: (u64::MAX, 0) };
         let done = job.run(from, to);
         let (got, (lo, hi)) = (job.n, job.span);
         n += got;
@@ -129,6 +155,8 @@ pub fn run(e: &Engine) -> Result<u64> {
                 // a place was saved meanwhile: this car and the rest again, at the places as they are now
                 {
                     let mut w = lock(&e.inner.place_costs_wanted);
+                    // (every car, for what a run over them all alone does)
+                    w.all |= mend_free;
                     for &(c, a, b) in &cars[i..] {
                         w.add(c, a, b);
                     }
@@ -138,8 +166,14 @@ pub fn run(e: &Engine) -> Result<u64> {
             }
             Err(x) if e.is_stopping() => return Err(x),
             // (the other cars are priced all the same; the next start looks at this one again)
-            Err(x) => e.failed(&x),
+            Err(x) => {
+                all_done = false;
+                e.failed(&x);
+            }
         }
+    }
+    if mend_free && all_done {
+        records::put(e.db(), NS, FREE_RATES, &true)?;
     }
     let counted: u64 = records::get(e.db(), NS, COUNTED)?.unwrap_or(0);
     if counted > 0 {
@@ -163,6 +197,8 @@ struct CarJob<'a> {
     car: CarId,
     places: &'a Arc<Places>,
     cycles: &'a mut Cycles,
+    /// Whether costs that left a rate's energy free are worked out again ([`FREE_RATES`]).
+    mend_free: bool,
     /// Charges that got a cost.
     n: u64,
     /// The starts and ends of the charges changed.
@@ -172,8 +208,18 @@ struct CarJob<'a> {
 impl CarJob<'_> {
     /// `false`: the places changed meanwhile.
     fn run(&mut self, from: u64, to: u64) -> QResult<bool> {
-        self.sweep(from, to)?;
         let (e, car) = (self.e, self.car);
+        if (from, to) == (0, u64::MAX) {
+            self.mend_costs()?;
+            // (the charges are priced all the same)
+            if let Err(x) = self.mend_purposes() {
+                if e.is_stopping() {
+                    return Err(x);
+                }
+                tracing::warn!("car {car}: the purposes of its drives could not be looked at: {x}");
+            }
+        }
+        self.sweep(from, to)?;
         let c = crate::query::car_of(e, car)?;
         let priced: Vec<Todo> = self.todo(from, to, &c.time_zone)?;
         let mut batch: Vec<Priced> = Vec::new();
@@ -199,11 +245,52 @@ impl CarJob<'_> {
                 Vec::new()
             };
             // (with no price for it any more, a charge keeps the cost it has)
-            if let Some(cost) = costs::place_cost(e, self.places, &t.ch, &curve, &c.time_zone, self.cycles) {
+            let cost = match t.had.as_ref().filter(|_| !t.free).and_then(|k| costs::part_of(k, &t.ch, &curve)) {
+                Some(part) => Some(part),
+                None => costs::place_cost(e, self.places, &t.ch, &curve, &c.time_zone, self.cycles),
+            };
+            if let Some(cost) = cost {
                 batch.push(Priced { todo: t, cost });
             }
         }
         self.write(batch)
+    }
+
+    /// Puts the costs kept where their charge does not find them (by another month, under an id it had) by it.
+    fn mend_costs(&mut self) -> QResult<()> {
+        let (e, car) = (self.e, self.car);
+        if costs::strays(e, car)?.is_empty() {
+            return Ok(());
+        }
+        let l = e.car_lock(car);
+        let Some(_held) = e.lock_live_with(car, &l, || !e.is_stopping()) else { return Err(stopped().into()) };
+        for ch in costs::mend_months(e, car)? {
+            self.span = (self.span.0.min(ch.start_ms), self.span.1.max(ch.end_ms.max(ch.start_ms) + 1));
+        }
+        Ok(())
+    }
+
+    /// Puts the purposes kept where their drive does not find them (by another month, under an id it had) by it.
+    fn mend_purposes(&self) -> QResult<()> {
+        let (e, car) = (self.e, self.car);
+        // (two drives closer than the parking that ends one would have been one)
+        let near = e.inner.opts.params.park_ms;
+        if logbook::strays(e.db(), car)?.is_empty() && logbook::homeless(e.db(), car, near)?.is_empty() {
+            return Ok(());
+        }
+        let l = e.car_lock(car);
+        let Some(_held) = e.lock_live_with(car, &l, || !e.is_stopping()) else { return Err(stopped().into()) };
+        let mut moved = vec![logbook::mend_months(e.db(), car)?];
+        // (a drive that is not there may only not be made yet while a rebuild of the car, or a repair of its drives,
+        // is under way: the repair puts the purposes back itself, and counts them)
+        let repairing = e.repair_report(car)?.is_some_and(|r| r.running());
+        if !repairing && records::rebuild_mark(e.db(), car)?.is_none() {
+            moved.push(logbook::mend_homeless(e.db(), car, near)?);
+        }
+        for (from_ms, to_ms) in moved.into_iter().flatten() {
+            let _ = e.inner.events.send(crate::Event::Rows { car, kinds: vec!["drives"], from_ms, to_ms });
+        }
+        Ok(())
     }
 
     /// The charges to price, oldest first.
@@ -224,14 +311,24 @@ impl CarJob<'_> {
                 kept = (month, records::costs(e.db(), car, ch.start_ms)?);
             }
             let had = kept.1.remove(&ch.id);
+            let free = match &had {
+                Some(k) if self.mend_free && k.source == "manual" => {
+                    costs::drop_free_behind(e, self.places, &ch, car_tz)?;
+                    false
+                }
+                Some(k) => self.mend_free && costs::rate_left_free(self.places, k, &ch, car_tz),
+                None => false,
+            };
             let wanted = match &had {
                 None => costs::covered(self.places, &ch, car_tz),
-                // (a logged charge that grew, one priced here while it was still going too, is priced again as it is
-                // rebuilt, [`costs::settle`])
-                Some(k) => ch.source != Source::Live && costs::outdated(k, &ch),
+                Some(_) if free => true,
+                // (a logged charge that grew or was split is priced again as it is rebuilt, [`costs::settle`]: one
+                // found here was left so by a server before, or priced here while it was still going)
+                Some(k) if ch.source == Source::Live => costs::stale(e, car, k, &ch)?,
+                Some(k) => costs::outdated(k, &ch),
             };
             if wanted && e.invoice_cost(car, &ch)?.is_none() && costs::free_now(e, &ch, car_tz).is_none() {
-                out.push(Todo { ch, had });
+                out.push(Todo { ch, had, free });
             }
             Ok(true)
         })?;
@@ -292,7 +389,7 @@ impl CarJob<'_> {
     /// another car or time).
     fn sweep(&self, from: u64, to: u64) -> QResult<()> {
         let (e, car) = (self.e, self.car);
-        let (mut t, end) = (from.max(FIRST_MS), to.min(now_ms().saturating_add(records::DAY_MS)));
+        let (mut t, end) = (from.max(costs::FIRST_MS), to.min(now_ms().saturating_add(records::DAY_MS)));
         let last = records::month_of(end);
         loop {
             let month = records::month_of(t);

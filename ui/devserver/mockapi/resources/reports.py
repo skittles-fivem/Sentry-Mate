@@ -140,7 +140,7 @@ def _stat_rows(req, h, kind, a, b):
     if not ps:
         return []
     bk = Buckets(ps)
-    acc = [{"ms": 0, "drives": 0, "km": 0.0, "kwh": 0.0, "temp_w": 0.0, "temp_ms": 0, "added": 0.0, "grid": 0.0,
+    acc = [{"ms": 0, "drives": 0, "km": 0.0, "km_e": 0.0, "kwh": 0.0, "temp_w": 0.0, "temp_ms": 0, "added": 0.0, "grid": 0.0,
             "charges": 0, "cost": {}, "basis": {}, "priced": 0, "estimated": 0, "est": {}, "stand": 0.0, "unknown": 0, "dropped": 0, "open_drive": False,
             "open_charge": False, "tm": 0} for _ in ps]
     for d in derive.shown_drives(h, lo, end, req.now):
@@ -153,6 +153,8 @@ def _stat_rows(req, h, kind, a, b):
         g["ms"] += x["duration_ms"]
         g["km"] += x["distance_km"] or 0
         g["kwh"] += x["energy_kwh"] or 0
+        if x["energy_kwh"] is not None:
+            g["km_e"] += x["distance_km"] or 0
         if x["outside_avg_c"] is not None:
             g["temp_w"] += x["outside_avg_c"] * x["duration_ms"]
             g["temp_ms"] += x["duration_ms"]
@@ -205,13 +207,13 @@ def _stat_rows(req, h, kind, a, b):
         for k, v in g["est"].items():
             total[k] = total.get(k, 0.0) + v
         days = max(1.0, (pe_ - ps_) / DAY)
-        net = g["kwh"] / g["km"] * 1000 if g["km"] > 0.1 else None
-        gross = (g["kwh"] + g["stand"]) / g["km"] * 1000 if g["km"] > 0.1 else None
+        net = g["kwh"] / g["km_e"] * 1000 if g["km_e"] > 0.1 else None
+        gross = (g["kwh"] + g["stand"]) / g["km_e"] * 1000 if g["km_e"] > 0.1 else None
         rows.append({
             "car": car.id, "time_zone": tz, "period_start_ms": ps_, "period_end_ms": pe_, "label": lab,
             "time_driven_ms": g["ms"], "drives": g["drives"],
             "distance_odometer_km": r(max(0.0, o1 - o0), 3) if o0 is not None and o1 is not None else None,
-            "distance_logged_km": r(g["km"], 3),
+            "distance_logged_km": r(g["km"], 3), "distance_with_energy_km": r(g["km_e"], 3),
             "outside_avg_c": r(g["temp_w"] / g["temp_ms"], 1) if g["temp_ms"] else None,
             "driving_efficiency_pct": r(car.rated_wh_per_km / net * 100, 1) if net else None,
             "driving_efficiency_rated_wh_per_km": r(car.rated_wh_per_km, 1), "driving_efficiency_rated_source": "measured",

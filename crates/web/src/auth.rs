@@ -6,7 +6,7 @@
 //! | `POST /setup` | `{ code, name, password }`: the first admin, with the one-time setup code from the log; signs in and shows the recovery key once |
 //! | `POST /session` | `{ name, password }` -> `{ status: "done", me }` or `{ status: "two_step_pending", pending, expires_ms }` |
 //! | `POST /session/two-step` | `{ pending, code }`: an authenticator code or a recovery code -> `{ status: "done", me }` |
-//! | `DELETE /session` | signs this browser out |
+//! | `DELETE /session` | signs this browser out (like every answer that clears the session's cookie, it also clears the browser's cache: [`crate::server`]) |
 //! | `GET /me` | `{ id, name, role, cars, two_step, two_step_required, two_step_setup_only }` |
 //! | `GET`/`DELETE /me/sessions[/{session}]` | the account's signed-in browsers; `DELETE /me/sessions` ends every other one |
 //! | `PUT /me/password` | `{ password, new_password, code }`: the other sessions end |
@@ -16,7 +16,8 @@
 //! a `code` (from the app, or a recovery code) as well as the password: without it or wrong `401 wrong_code`.
 //!
 //! The sign-in answers never say whether an account exists; tries are throttled by the accounts crate (per name and
-//! per address, home and outside counted apart). Every step is in the audit log (the accounts crate records it).
+//! per address, home and outside counted apart), and only so many are checked or wait at once
+//! ([`accounts::MAX_SIGN_INS`]). Every step is in the audit log (the accounts crate records it).
 
 use crate::ctx::{JsonBody, Viewer, cars_json};
 use crate::error::{ApiError, ApiResult};
@@ -75,7 +76,7 @@ pub fn me_json(app: &AppState, a: &AccountView, cars: &CarAccess, local: bool) -
 }
 
 fn client(conn: &Conn, headers: &HeaderMap) -> Client {
-    Client::new(conn.ip, &crate::policy::device(headers))
+    conn.client(&crate::policy::device(headers))
 }
 
 fn with_cookie(mut res: Response, cookie: &str) -> Response {
@@ -152,14 +153,19 @@ async fn sign_in(
     let (name, password) = (body.req_str("name")?.to_string(), body.req_str("password")?.to_string());
     let c = client(&conn, &headers);
     let local = c.local;
-    app.blocking_writes(move |app| match app.accounts.sign_in(&name, &password, &c)? {
-        SignIn::Done(ns) => signed_in_answer(app, &ns, local),
-        SignIn::NeedCode { pending, expires_ms } => Ok(Json(json!({
-            "status": "two_step_pending",
-            "pending": pending.as_str(),
-            "expires_ms": expires_ms,
-        }))
-        .into_response()),
+    // (refused at once while too many wait: each holds a thread that every other request needs too)
+    let place = app.accounts.sign_in_place(local)?;
+    app.blocking_writes(move |app| {
+        let _place = place;
+        match app.accounts.sign_in(&name, &password, &c)? {
+            SignIn::Done(ns) => signed_in_answer(app, &ns, local),
+            SignIn::NeedCode { pending, expires_ms } => Ok(Json(json!({
+                "status": "two_step_pending",
+                "pending": pending.as_str(),
+                "expires_ms": expires_ms,
+            }))
+            .into_response()),
+        }
     })
     .await
 }

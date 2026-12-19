@@ -20,6 +20,10 @@
 //!   shown once; only its SHA-256 is kept. Access: `bridge` (publish and read under its prefix, `canbridge` by
 //!   default: the CAN Bridge app) or `read` (read only under its prefixes, `sentrymate` by default: Sentry USB). A
 //!   reader gets only the prefixes it lists: one car's prefix keeps it to that car.
+//! - **Who made a login** is kept with it (`made_by`: the admin who added it or gave it its password now). When that
+//!   account is gone or no longer an admin who sees every car, the login goes on working (a bridge in a car is never cut
+//!   off by itself), the page says so (`maker_gone`) and a notice names it ([`notices`]). For a login made before this
+//!   was kept it is read from the audit log at the next start ([`note_makers`]).
 //! - **Car control's logins** (`kind: "carlink"`, one car's: docs/car-control.md, C.2) are made when a Pi is paired
 //!   ([`crate::control::pairing`]), never here: this page lists them and refuses to change or remove them
 //!   (`car_control_login`). What they may not do closes their connection, audited `car-link-refused` (at most once a
@@ -105,6 +109,13 @@ pub struct StoredLogin {
     /// A reader's prefixes.
     pub read: Vec<String>,
     pub created_ms: u64,
+    /// The account of the admin who added it, or who gave it the password it has now. `None`: stored before this was
+    /// kept, and not looked for yet ([`note_makers`]), or car control's; an empty text: looked for and not known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub made_by: Option<String>,
+    /// When `made_by` did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub made_by_ms: Option<u64>,
     /// A car-control login that may not sign in until its car is paired again (docs/car-control.md, B.4).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub disabled: bool,
@@ -125,6 +136,12 @@ impl StoredLogin {
     /// Whether car control made it (for a paired Pi).
     pub fn is_carlink(&self) -> bool {
         self.kind == CARLINK
+    }
+
+    /// The account that made it and when, if that is known.
+    fn maker(&self) -> Option<(&str, u64)> {
+        let name = self.made_by.as_deref().filter(|n| !n.is_empty())?;
+        Some((name, self.made_by_ms.unwrap_or(self.created_ms)))
     }
 
     /// What it may do. `None` for a kind this version does not know, or a car-control login without a car: it can't
@@ -324,16 +341,24 @@ pub(crate) fn apply_now(app: &AppState, s: Option<&Stored>) {
 
 // ---- reading
 
-/// Where a car's Pi reaches the broker: `mqtts://<host>:<web port>`, the host the first name of the certificate another
-/// machine can dial (`None`: it has none).
+/// Where a car's Pi reaches the broker: `mqtts://<host>:<web port>`, the host the first of the saved host names, else
+/// of the certificate's, that another machine can dial (`None`: there is none).
 pub(crate) fn pi_address(app: &AppState) -> Option<String> {
-    let mut names = super::certificate::running(app)?.0;
+    let mut names = known_names(app, &super::certificate::running(app)?.0);
     names.retain(|n| dialable(n));
     let port = app.service::<super::mqtt::Network>().ok()?.web_port;
     Some(format!("mqtts://{}:{port}", host_of(&names)?))
 }
 
-/// Whether a certificate's name is one host another machine can reach: no wildcard, not this machine to itself.
+/// The saved host names, then the certificate's (`names`): it may leave a name of the home network out, which an
+/// address made here still has.
+fn known_names(app: &AppState, names: &[String]) -> Vec<String> {
+    let mut all = super::settings::saved_host_names(app);
+    all.extend_from_slice(names);
+    all
+}
+
+/// Whether a name is one host another machine can reach: no wildcard, not this machine to itself.
 fn dialable(name: &str) -> bool {
     let n = name.trim_end_matches('.').to_ascii_lowercase();
     if let Ok(ip) = n.parse::<std::net::IpAddr>() {
@@ -346,19 +371,111 @@ fn dialable(name: &str) -> bool {
         || n.ends_with(".localhost"))
 }
 
-/// The first name of the certificate other than `localhost`, as a URL's host (an IPv6 address in brackets).
+/// The first name other than `localhost`, as a URL's host (an IPv6 address in brackets).
 fn host_of(names: &[String]) -> Option<String> {
     let n = names.iter().find(|n| *n != "localhost").or(names.first())?;
     Some(if n.contains(':') { format!("[{n}]") } else { n.clone() })
 }
 
-fn login_json(l: &StoredLogin, connected: usize) -> Value {
+/// Whether the account that made the login is no longer an admin who sees every car, or is gone (`None`: not known).
+fn maker_gone(app: &AppState, l: &StoredLogin) -> Option<bool> {
+    let (name, at) = l.maker()?;
+    Some(crate::accounts_admin::maker_now(app, name, at).is_none_or(|a| a.cars.is_some()))
+}
+
+/// The logins the account `a` made that still work though they may no longer read the broker ([`maker_gone`]), as an
+/// account's answer lists them. Blocking.
+pub(crate) fn left_by(app: &AppState, a: &accounts::AccountView) -> Vec<Value> {
+    let stored = app.service::<Engine>().ok().and_then(|e| load(&e).ok().flatten());
+    let logins = stored.filter(|s| s.enabled).map(|s| s.logins).unwrap_or_default();
+    let made = |l: &StoredLogin| l.maker().is_some_and(|(n, at)| n == a.name && a.created_ms <= at);
+    logins
+        .iter()
+        .filter(|l| made(l) && maker_gone(app, l) == Some(true))
+        .map(|l| json!({ "kind": "mqtt_login", "id": l.id, "name": l.name, "car": null }))
+        .collect()
+}
+
+/// A notice while the broker is on with logins whose maker is gone ([`maker_gone`]), for an admin who sees every car.
+/// Blocking.
+pub(crate) fn notices(app: &AppState) -> Option<super::notices::Notice> {
+    let e = app.service::<Engine>().ok()?;
+    let s = load(&e).ok().flatten().filter(|s| s.enabled)?;
+    let left: Vec<&StoredLogin> = s.logins.iter().filter(|l| maker_gone(app, l) == Some(true)).collect();
+    if left.is_empty() {
+        return None;
+    }
+    let names: Vec<String> =
+        left.iter().map(|l| format!("{} (made by {})", l.name, l.maker().map_or("", |(n, _)| n))).collect();
+    Some(super::notices::Notice {
+        code: "mqtt_login_maker_gone",
+        level: "warning",
+        message: format!(
+            "The built-in MQTT broker still lets in {}, though that account is no longer an admin who sees every car. \
+             Give a login you use a new password, or remove it.",
+            names.join(", ")
+        ),
+        since_ms: None,
+        fix_link: Some("/settings/integrations#mqtt-broker".into()),
+        detail: Some(json!({ "logins": left.iter().map(|l| l.id.as_str()).collect::<Vec<_>>() })),
+    })
+}
+
+/// Who made the logins stored before that was kept (`made_by`), read once from the audit log: the newest entry of each
+/// login's making or new password, not older than the login (the ids start again after the broker was removed). One with
+/// no entry, or whose entry names no account, is kept as not known, so that it is looked for once. Nothing is written
+/// when there is none to look for. Blocking.
+pub fn note_makers(app: &AppState) -> ApiResult<()> {
+    let _one = super::settings::CHANGES.lock().unwrap_or_else(|p| p.into_inner());
+    let e = app.service::<Engine>()?;
+    let Some(mut s) = load(&e)? else { return Ok(()) };
+    let mut left: BTreeMap<String, u64> = BTreeMap::new();
+    for l in s.logins.iter().filter(|l| l.kind.is_empty() && l.made_by.is_none()) {
+        left.insert(format!("mqtt-broker:{}", l.id), l.created_ms);
+    }
+    let Some(oldest) = left.values().min().copied() else { return Ok(()) };
+    let mut found: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    let mut cursor: Option<String> = None;
+    'log: loop {
+        let page = app.accounts.audit().list(accounts::audit::MAX_PAGE, cursor.as_deref())?;
+        for x in page.entries {
+            if x.t_ms < oldest || left.is_empty() {
+                break 'log;
+            }
+            if !matches!(x.action.as_str(), "mqtt-broker-login-added" | "mqtt-broker-login-reset") {
+                continue;
+            }
+            let Some(t) = crate::ctx::split_details(&x.details).0 else { continue };
+            if left.get(&t).is_some_and(|made| x.t_ms >= *made) {
+                left.remove(&t);
+                found.insert(t, (x.account.unwrap_or_default(), x.t_ms));
+            }
+        }
+        match page.next {
+            Some(n) => cursor = Some(n),
+            None => break,
+        }
+    }
+    for l in s.logins.iter_mut().filter(|l| l.kind.is_empty() && l.made_by.is_none()) {
+        match found.remove(&format!("mqtt-broker:{}", l.id)) {
+            Some((name, at)) => (l.made_by, l.made_by_ms) = (Some(name), Some(at)),
+            None => l.made_by = Some(String::new()),
+        }
+    }
+    // (stopping: left for the next start)
+    let Some(_writer) = e.hold_writer() else { return Ok(()) };
+    // (the version stays: nothing an admin set changed, and a page open meanwhile may still save)
+    save(&e, &s)
+}
+
+fn login_json(app: &AppState, l: &StoredLogin, connected: usize) -> Value {
     json!({
         "id": l.id, "name": l.name, "username": l.username, "access": l.access,
         "kind": Some(&l.kind).filter(|k| !k.is_empty()), "car": l.car, "disabled": l.disabled,
         "prefix": if l.access == "bridge" { l.prefix.clone() } else { None },
         "read": if l.access == "read" { l.read.clone() } else { Vec::new() },
         "created_ms": l.created_ms, "connected": connected,
+        "made_by": l.maker().map(|(n, _)| n), "maker_gone": maker_gone(app, l),
     })
 }
 
@@ -371,12 +488,15 @@ fn view(app: &AppState, s: Option<&Stored>) -> Value {
     let port = app.service::<super::mqtt::Network>().ok().map(|n| n.web_port);
     let status = svc(app).map(|x| x.broker.snapshot()).unwrap_or_default();
     let e = app.service::<Engine>().ok();
-    let host = host_of(&names);
+    let host = host_of(&known_names(app, &names));
     let addr = |scheme: &str| host.as_ref().zip(port).map(|(h, p)| format!("{scheme}://{h}:{p}"));
     let empty = Stored::default();
     let st = s.unwrap_or(&empty);
-    let logins: Vec<Value> =
-        st.logins.iter().map(|l| login_json(l, status.clients.iter().filter(|c| c.login == l.id).count())).collect();
+    let logins: Vec<Value> = st
+        .logins
+        .iter()
+        .map(|l| login_json(app, l, status.clients.iter().filter(|c| c.login == l.id).count()))
+        .collect();
     let bridge = st.logins.iter().find(|l| l.access == "bridge");
     let car_live =
         |car: CarId| e.as_ref().and_then(|e| e.live_can_named(car)).is_some_and(|n| n.age_ms <= topics::STALE_MS);
@@ -781,6 +901,7 @@ async fn add_login(
     reconfirm(&app, &v, &body, &headers).await?;
     let password = new_password()?;
     let hash = sha256_hex(&password);
+    let by = v.name().to_string();
     let (_, after, id) = changing(&app, move |app, cur| {
         let Some(mut s) = cur else {
             return Err(ApiError::conflict("mqtt_broker_off", "Turn the built-in MQTT broker on first."));
@@ -788,7 +909,15 @@ async fn add_login(
         if s.logins.len() >= MAX_LOGINS {
             return Err(ApiError::invalid("name", "At most 16 logins: remove one first."));
         }
-        let mut l = StoredLogin { name, access: access.clone(), created_ms: app.now(), ..StoredLogin::default() };
+        let now = app.now();
+        let mut l = StoredLogin {
+            name,
+            access: access.clone(),
+            created_ms: now,
+            made_by: Some(by),
+            made_by_ms: Some(now),
+            ..StoredLogin::default()
+        };
         if access == "bridge" {
             let p = prefix.unwrap_or_else(|| BRIDGE_PREFIX.to_string());
             if !topic::valid_prefix(&p) {
@@ -850,7 +979,7 @@ async fn add_login(
     };
     let summary = format!("Added the MQTT broker login {} (user {}, {what}).", l.name, l.username);
     v.audit(&app, "mqtt-broker-login-added", Some(&format!("mqtt-broker:{}", l.id)), &summary).await?;
-    let out = json!({ "login": login_json(&l, 0), "password": password, "version": s.version });
+    let out = json!({ "login": login_json(&app, &l, 0), "password": password, "version": s.version });
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
 
@@ -936,11 +1065,14 @@ async fn reset_login(
     let password = new_password()?;
     let hash = sha256_hex(&password);
     let id2 = id.clone();
-    let (_, after, ()) = changing(&app, move |_, cur| {
+    let by = v.name().to_string();
+    let (_, after, ()) = changing(&app, move |app, cur| {
         let mut s = cur.ok_or_else(|| ApiError::not_found("no_such_login"))?;
         let l = s.logins.iter_mut().find(|l| l.id == id2).ok_or_else(|| ApiError::not_found("no_such_login"))?;
         not_carlink(l)?;
         l.password_sha256 = hash;
+        // (the old password works no more: the login is this admin's now)
+        (l.made_by, l.made_by_ms) = (Some(by), Some(app.now()));
         s.version += 1;
         Ok((Some(s), ()))
     })
@@ -951,7 +1083,7 @@ async fn reset_login(
     };
     let summary = format!("Gave the MQTT broker login {} a new password; its clients were disconnected.", l.name);
     v.audit(&app, "mqtt-broker-login-reset", Some(&format!("mqtt-broker:{id}")), &summary).await?;
-    Ok(Json(json!({ "login": login_json(&l, 0), "password": password, "version": s.version })))
+    Ok(Json(json!({ "login": login_json(&app, &l, 0), "password": password, "version": s.version })))
 }
 
 /// `DELETE .../logins/{id}` `{ confirm_password, code? }`: removed; its clients are disconnected now and the retained
@@ -1091,8 +1223,11 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
         s.hold_links(true);
         crate::control::pairing::at_start(&app).await;
         // (under the settings' lock: a change made meanwhile is never put back)
-        let (e2, s2) = (e.clone(), s.clone());
+        let (e2, s2, app2) = (e.clone(), s.clone(), app.clone());
         let applied = tokio::task::spawn_blocking(move || {
+            if let Err(err) = note_makers(&app2) {
+                tracing::warn!("who made the MQTT broker's logins could not be read from the audit log: {err:?}");
+            }
             let _one = super::settings::CHANGES.lock().unwrap_or_else(|p| p.into_inner());
             load(&e2).map(|st| s2.apply(st.as_ref(), true))
         });

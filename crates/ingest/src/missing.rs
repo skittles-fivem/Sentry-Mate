@@ -19,19 +19,30 @@
 //! `GET /api/can/logs/ping` lists them as `wanted` (at most [`WANTED_MAX`], oldest first) for the car its token is
 //! tied to. A name leaves the list once it arrives again and is judged with the SHA-256 it was stored with (an upload
 //! of a wanted name with other bytes is refused, `409 wanted_mismatch`, unless that SHA-256 was never known), when the
-//! scan finds its file back, or when nothing names it any more. The app says which it no longer holds
+//! scan finds its file back, or when nothing names it any more. (The sidecar of a log that came back without it stays
+//! listed while the log has a record, though that names no sidecar now.) The app says which it no longer holds
 //! (`not_held` of `POST /api/can/logs/status`): those stay listed for the owner (lost for good), and are no longer
 //! asked for. See `docs/can-bridge-wanted.md`.
 //!
 //! A log "is here" when its stored form exists ([`crate::store::Store::exists`]: the finished file under its name);
-//! [`Judge::verify_stored`] hashes it against its record when asked (not during the scan: the scan reads no log).
+//! [`Judge::verify_stored`] hashes it against its record when asked (not during the scan: the scan reads no log but
+//! the few whose bad copy is in `quarantine/`).
+//!
+//! A log whose day pack can't be read is not missing: the pack may hold it, and the store takes nothing over a damaged
+//! pack, so the car is not asked for it. Its day is told instead ([`Missing::unreadable_days`]), for the owner to put
+//! the pack back from a backup; a name listed before stays listed, not asked for, until its pack reads or is gone.
+//!
+//! The scan also looks the other way, from the files to the records: a log that was stored but whose judging failed or
+//! was cut off (a full disk, a power cut) has no verdict, or an old one ([`Scan::unjudged`]), and is judged then. So is
+//! one whose wrong verdict could not be put right while its files did not read ([`crate::again`]), once they do.
 //! Every change is made with the car key held (its lock and lock file, as the trust records are), so the server, the
 //! scan and an owner's command never write over each other's changes.
 
+use crate::again::LostSidecar;
 use crate::judge::{Judge, Record, Status, blocking};
-use crate::ledger::{self, valid_key};
-use crate::store::now_ms;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::ledger::{self, Head, Ledger, valid_key};
+use crate::store::{Look, PACKS, Store, day_of, now_ms};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
@@ -77,6 +88,9 @@ pub struct MissingLog {
     /// When the app said it no longer holds it either: lost for good, no longer asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gone_ms: Option<u64>,
+    /// Its day's pack can't be read now, so whether it is missing can't be told: not asked for and not counted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
 }
 
 /// A car key's missing logs.
@@ -89,6 +103,9 @@ pub struct Missing {
     /// By name (a log's, or a sidecar's `<log>.json`).
     #[serde(default)]
     pub logs: BTreeMap<String, MissingLog>,
+    /// The UTC days (`YYYY-MM-DD`) whose pack the scan could not read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable_days: Vec<String>,
 }
 
 /// What a scan of one key found.
@@ -100,6 +117,11 @@ pub struct Scan {
     pub wanted: usize,
     /// On the list now, and the car no longer has them either.
     pub gone: usize,
+    /// The UTC days (`YYYY-MM-DD`) whose pack can't be read, that the scan before could.
+    pub unreadable: Vec<String>,
+    /// Stored logs (or their sidecars) that were never judged, or whose wrong verdict can be put right now, oldest
+    /// first: for [`Judge::judge_left`].
+    pub unjudged: Vec<String>,
 }
 
 /// The counts the owner's pages show of a car key's missing logs.
@@ -122,14 +144,15 @@ pub struct Counts {
 impl Missing {
     /// The names still asked for, oldest first (by their start, then their sequence; a log before its sidecar).
     pub fn wanted(&self) -> Vec<String> {
-        let mut v: Vec<&String> = self.logs.iter().filter(|(_, m)| m.gone_ms.is_none()).map(|(n, _)| n).collect();
+        let asked = |m: &MissingLog| m.gone_ms.is_none() && !m.unreadable;
+        let mut v: Vec<&String> = self.logs.iter().filter(|(_, m)| asked(m)).map(|(n, _)| n).collect();
         v.sort_by_key(|n| order(n));
         v.into_iter().take(WANTED_MAX).cloned().collect()
     }
 
     pub fn counts(&self) -> Counts {
         let mut c = Counts { scanned_ms: self.scanned_ms, ..Counts::default() };
-        for (name, m) in &self.logs {
+        for (name, m) in self.logs.iter().filter(|(_, m)| !m.unreadable) {
             let start = LogName::parse(name).and_then(|n| u64::try_from(n.started_ms).ok());
             let min = |a: Option<u64>, b: Option<u64>| match (a, b) {
                 (Some(a), Some(b)) => Some(a.min(b)),
@@ -168,8 +191,106 @@ fn bad_key() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "not a CAN Bridge key")
 }
 
+/// The stored files of a car key as a scan sees them, one UTC day after the other (its records come in name order):
+/// each day's pack is opened once for all its names, also one that can't be read.
+struct Stored<'a> {
+    store: &'a Store,
+    key: &'a str,
+    /// The day the scan is at, and the names in its pack.
+    day: Option<String>,
+    pack: HashSet<String>,
+    /// The days looked at so far, and those whose pack can't be read.
+    days: HashSet<String>,
+    unreadable: BTreeSet<String>,
+    unjudged: BTreeSet<String>,
+}
+
+impl<'a> Stored<'a> {
+    fn new(store: &'a Store, key: &'a str) -> Stored<'a> {
+        Stored {
+            store,
+            key,
+            day: None,
+            pack: HashSet::new(),
+            days: HashSet::new(),
+            unreadable: BTreeSet::new(),
+            unjudged: BTreeSet::new(),
+        }
+    }
+
+    /// The scan comes to `day`. `known`: the logs with a record met so far.
+    fn turn_to(&mut self, day: &str, known: &HashSet<Box<str>>) {
+        if self.day.as_deref() == Some(day) {
+            return;
+        }
+        self.leave(known);
+        match self.store.pack_names(self.key, day) {
+            Ok(names) => self.pack = names,
+            Err(e) => {
+                tracing::error!("CAN logs: the logs packed on {day} of a car can't be read: {e}");
+                self.unreadable.insert(day.to_string());
+            }
+        }
+        self.days.insert(day.to_string());
+        self.day = Some(day.to_string());
+    }
+
+    /// The records of the day are all met: the logs in its pack that have none were never judged.
+    fn leave(&mut self, known: &HashSet<Box<str>>) {
+        let names = std::mem::take(&mut self.pack);
+        self.unjudged.extend(names.into_iter().filter(|n| no_record(n, known)));
+    }
+
+    /// Every record is met: the packs of days with no record, and the car's folder.
+    fn finish(&mut self, known: &HashSet<Box<str>>) {
+        for (day, _) in self.store.pack_sizes(self.key) {
+            if !self.days.contains(&day) {
+                self.turn_to(&day, known);
+            }
+        }
+        self.leave(known);
+        let names = self.store.folder_names(self.key);
+        self.unjudged.extend(names.into_iter().filter(|n| no_record(n, known)));
+    }
+
+    fn look(&mut self, name: &str) -> Look {
+        if self.store.in_folder(name) {
+            return Look::Here;
+        }
+        let Some(day) = LogName::parse(name).map(|n| day_of(n.started_ms)) else { return Look::Gone };
+        if self.unreadable.contains(&day) {
+            return Look::Unreadable;
+        }
+        if self.day.as_deref() == Some(day.as_str()) && self.pack.contains(name) {
+            return Look::Here;
+        }
+        // (asked of the pack as it is now: the file may have been packed since the day's names were read)
+        let look = self.store.look(name);
+        if look == Look::Unreadable {
+            self.unreadable.insert(day);
+        }
+        look
+    }
+}
+
+/// Whether a stored file is a log with no record among `known`.
+fn no_record(name: &str, known: &HashSet<Box<str>>) -> bool {
+    !known.contains(name) && LogName::parse(name).is_some_and(|n| !n.sidecar)
+}
+
+/// Whether a log judged without its sidecar `side`, which is here now, is to be judged again with it. An unsigned one
+/// is used as it is: only when the sidecar is signed (with another one nothing is gained, and a car paired since would
+/// have its data refused).
+fn worth_judging(store: &Store, r: &Record, side: &str) -> bool {
+    if r.status != Status::Unsigned {
+        return true;
+    }
+    let json = store.read_here(side).ok().flatten().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    json.is_some_and(|v| v["integrity"]["signed"] == true)
+}
+
 /// One key's missing-logs file.
-struct File {
+pub(crate) struct File {
     path: PathBuf,
     label: String,
     vault: std::sync::Arc<vault::Vault>,
@@ -196,7 +317,7 @@ impl File {
 }
 
 impl Judge {
-    fn missing_file(&self, key: &str) -> File {
+    pub(crate) fn missing_file(&self, key: &str) -> File {
         File {
             path: self.dir.join(key).join(FILE),
             label: format!("can/{key}/{FILE}"),
@@ -334,19 +455,22 @@ impl Judge {
         Ok(Some(sha.eq_ignore_ascii_case(&want)))
     }
 
-    /// The car keys with records here, in name order.
+    /// The car keys with records or stored logs here, in name order.
     pub async fn keys(&self) -> io::Result<Vec<String>> {
         let dir = self.dir.clone();
         blocking(move || {
             let mut v = Vec::new();
             for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
                 let Some(k) = e.file_name().to_str().filter(|k| valid_key(k)).map(str::to_string) else { continue };
-                // any of its trust files (a key's first records are in its journal, before a head is written)
-                let has_trust =
-                    std::fs::read_dir(e.path()).into_iter().flatten().flatten().any(|f| {
-                        f.file_name().to_str().is_some_and(|n| n.starts_with("trust") && n != ledger::LOCK_FILE)
-                    });
-                if has_trust {
+                // any of its trust files (a key's first records are in its journal, before a head is written), or a
+                // log (one whose judging was cut off has no record yet)
+                let ours = |n: &str| {
+                    (n.starts_with("trust") && n != ledger::LOCK_FILE)
+                        || n == PACKS
+                        || LogName::parse(n).is_some_and(|l| !l.sidecar)
+                };
+                let mut files = std::fs::read_dir(e.path()).into_iter().flatten().flatten();
+                if files.any(|f| f.file_name().to_str().is_some_and(ours)) {
                     v.push(k);
                 }
             }
@@ -356,13 +480,26 @@ impl Judge {
         .await
     }
 
+    /// Judges a stored log that has no verdict, or not one of its files as they are ([`Scan::unjudged`]: the log's
+    /// name, or its sidecar's), as when it arrives. Once it verifies, its bad copy (if it was sent again in place of
+    /// one) is no longer kept.
+    pub async fn judge_left(&self, name: &str) -> io::Result<Option<Record>> {
+        let rec = self.arrived(name).await?;
+        if rec.as_ref().is_some_and(|r| r.status == Status::Verified) {
+            self.store.drop_quarantined(name.strip_suffix(".json").unwrap_or(name)).await;
+        }
+        Ok(rec)
+    }
+
     /// Looks for a car key's missing logs (see the module): one pass over its records, a stat per log and sidecar,
-    /// no log read. `uploading`: its names still arriving (not a gap). The list written is what is missing now; a name
-    /// that was on it keeps when it was found and asked for.
+    /// no log read (but one whose bad copy is kept). `uploading`: its names still arriving (not a gap). The list
+    /// written is what is missing now; a name that was on it keeps when it was found and asked for. Nothing is judged
+    /// here: the stored logs without a verdict are told ([`Scan::unjudged`]).
     pub async fn scan_missing(&self, key: &str, uploading: HashSet<String>) -> io::Result<Scan> {
         if !valid_key(key) {
             return Err(bad_key());
         }
+        let sent_again = self.store.quarantined(key).await;
         let held = self.hold(key).await?;
         let head = self.take_head(key).await?;
         let (ctx, h, store, f) = (self.ctx(), head.clone(), self.store.clone(), self.missing_file(key));
@@ -377,6 +514,9 @@ impl Judge {
             // (prev name, prev SHA-256, signing key, index, arrived) of each verified log that names one
             let mut links: Vec<(String, String, String, u64, u64)> = Vec::new();
             let mut found: BTreeMap<String, MissingLog> = BTreeMap::new();
+            let mut stored = Stored::new(&store, &key_s);
+            // the records of the files sent again in place of a bad copy
+            let mut replaced: Vec<(String, Record)> = Vec::new();
             let entry = |r: &Record, sha: Option<String>, length: Option<u64>| MissingLog {
                 found_ms: now,
                 known: Known::Record,
@@ -386,18 +526,40 @@ impl Judge {
                 asked_ms: None,
                 held_ms: None,
                 gone_ms: None,
+                unreadable: false,
             };
             // (the key's records in memory when they are kept there)
             ctx.view(&key_s, &h, |v| {
                 v.for_each(|name, r| {
+                    if let Some(n) = LogName::parse(name) {
+                        stored.turn_to(&day_of(n.started_ms), &known);
+                    }
                     known.insert(name.into());
-                    if !store.exists(name) {
+                    let log = stored.look(name);
+                    if log == Look::Gone {
                         let (sha, len) = r.original();
                         found.insert(name.to_string(), entry(r, sha.map(str::to_string), len));
                     }
-                    let side = format!("{name}.json");
-                    if r.had_sidecar() && !store.exists(&side) {
-                        found.insert(side, entry(r, r.sidecar_sha256.clone(), None));
+                    // its verdict is still to be put right, by what is kept with it: once its files read
+                    if r.before.is_some() && r.status != Status::Waiting && log == Look::Here {
+                        let side = format!("{name}.json");
+                        if !r.had_sidecar() || store.read_here(&side).is_ok_and(|b| b.is_some()) {
+                            stored.unjudged.insert(name.to_string());
+                        }
+                    }
+                    // a sidecar that came after the log was judged without it is looked for too
+                    let late = r.sidecar_sha256.is_none() && !matches!(r.status, Status::Verified | Status::Waiting);
+                    if r.had_sidecar() || late {
+                        let side = format!("{name}.json");
+                        match stored.look(&side) {
+                            Look::Gone if r.had_sidecar() => {
+                                found.insert(side, entry(r, r.sidecar_sha256.clone(), None));
+                            }
+                            Look::Here if late && log == Look::Here && worth_judging(&store, r, &side) => {
+                                stored.unjudged.insert(side);
+                            }
+                            _ => {}
+                        }
                     }
                     if let Some(l) = r.link.as_ref() {
                         let e = lowest.entry(l.key_fingerprint.clone()).or_insert(l.index);
@@ -413,8 +575,22 @@ impl Judge {
                         }
                     }
                     ControlFlow::Continue(())
-                })
+                })?;
+                for name in &sent_again {
+                    if let Some(r) = v.lookup(name.strip_suffix(".json").unwrap_or(name))? {
+                        replaced.push((name.clone(), r));
+                    }
+                }
+                Ok(())
             })?;
+            stored.finish(&known);
+            // sent again in place of a bad copy, but the verdict is still the bad copy's
+            for (name, r) in replaced {
+                let judged = |sha: &str| r.status == Status::Waiting || r.judged_with(name.ends_with(".json"), sha);
+                if store.hash_here(&name).is_ok_and(|(sha, _)| !judged(&sha)) {
+                    stored.unjudged.insert(name);
+                }
+            }
             for (prev, prev_sha, fp, index, arrived_ms) in links {
                 let ours = LogName::parse(&prev).is_some_and(|n| n.vehicle_key == key_s && !n.sidecar);
                 let older_here = lowest.get(&fp).is_some_and(|&i| i < index);
@@ -424,7 +600,7 @@ impl Judge {
                     || found.contains_key(&prev)
                     || uploading.contains(&prev)
                     || now.saturating_sub(arrived_ms) < gap_after
-                    || store.exists(&prev)
+                    || stored.look(&prev) != Look::Gone
                 {
                     continue;
                 }
@@ -439,6 +615,7 @@ impl Judge {
                         asked_ms: None,
                         held_ms: None,
                         gone_ms: None,
+                        unreadable: false,
                     },
                 );
             }
@@ -457,16 +634,45 @@ impl Judge {
                             m.length = b.length.or(m.length);
                         }
                         m.verdict = b.verdict.clone().or(m.verdict.take());
+                        // found only now: its day's pack could not be read before
+                        if b.unreadable {
+                            new.push(name.clone());
+                        }
                     }
                     None => new.push(name.clone()),
                 }
             }
             new.sort_by_key(|n| order(n));
-            let after = Missing { v: 1, scanned_ms: Some(now), logs: found };
+            for (name, b) in &before.logs {
+                if found.contains_key(name) {
+                    continue;
+                }
+                // (a log that came back without its sidecar has a record that names none: it is still missing)
+                let side_of_known = || name.strip_suffix(".json").is_some_and(|log| known.contains(log));
+                match stored.look(name) {
+                    Look::Unreadable => {
+                        found.insert(name.clone(), MissingLog { unreadable: true, ..b.clone() });
+                    }
+                    Look::Gone if side_of_known() => {
+                        found.insert(name.clone(), MissingLog { unreadable: false, ..b.clone() });
+                    }
+                    _ => {}
+                }
+            }
+            let Stored { unreadable, unjudged, .. } = stored;
+            let unreadable_days: Vec<String> = unreadable.into_iter().collect();
+            let unreadable = unreadable_days.iter().filter(|d| !before.unreadable_days.contains(d)).cloned().collect();
+            let after = Missing { v: 1, scanned_ms: Some(now), logs: found, unreadable_days };
             let counts = after.counts();
             // (written when nothing is missing too: when the server last looked is shown)
             f.write(&after)?;
-            Ok(Scan { new, wanted: counts.wanted as usize, gone: counts.gone as usize })
+            Ok(Scan {
+                new,
+                wanted: counts.wanted as usize,
+                gone: counts.gone as usize,
+                unreadable,
+                unjudged: unjudged.into_iter().collect(),
+            })
         })
         .await;
         self.put_head(key, head);
@@ -474,89 +680,135 @@ impl Judge {
         r
     }
 
-    /// A log or sidecar finished arriving (the key held, its record just written when both are here): off the
-    /// missing list once it is what was stored (its SHA-256, when known) and judged. A log that came back from a
-    /// chain gap may name another one before it the server never had: that one is asked for next.
-    pub(crate) async fn missing_arrived(&self, key: &str, name: &str, rec: Option<&Record>) -> io::Result<()> {
-        if !self.may_miss(key) {
+    /// Logs or sidecars finished arriving (the key held, the record of each just written when both are here), or logs
+    /// that waited for their sidecar were judged without it: off the missing list once each is what was stored (its
+    /// SHA-256, when known) and judged. A log that came back from a chain gap may name another one before it the
+    /// server never had: that one is asked for next.
+    pub(crate) async fn missing_arrived(&self, key: &str, came: Vec<(String, Option<Record>)>) -> io::Result<()> {
+        if came.is_empty() || !self.may_miss(key) {
             return Ok(());
         }
-        let f = self.missing_file(key);
-        let (name, rec, store, key_s) = (name.to_string(), rec.cloned(), self.store.clone(), key.to_string());
-        let log = name.strip_suffix(".json").unwrap_or(&name).to_string();
-        // the log before a log back from the list, when nothing of it is here
-        let prev = rec
-            .as_ref()
-            .and_then(|r| r.link.as_ref())
-            .filter(|l| l.prev_name != "-")
-            .filter(|l| LogName::parse(&l.prev_name).is_some_and(|n| n.vehicle_key == key_s && !n.sidecar))
-            .map(|l| (l.prev_name.clone(), l.prev_sha256.to_ascii_lowercase()));
-        let prev_known = match &prev {
-            Some((p, _)) => {
-                let (ledger, head) = (self.ledger(key), self.take_head(key).await?);
-                let p2 = p.clone();
-                let r = blocking(move || Ok((ledger.lookup(&head, &p2)?.is_some(), head))).await?;
-                self.put_head(key, r.1);
-                r.0
-            }
-            None => true,
-        };
-        blocking(move || {
-            let mut m = f.read()?;
-            let mut changed = false;
-            let judged = rec.as_ref().filter(|r| r.status != Status::Waiting);
-            // the names this arrival may settle: the file itself, and its log or sidecar (now judged together)
-            let side = format!("{log}.json");
-            for n in [log.as_str(), side.as_str()] {
-                let Some(l) = m.logs.get(n) else { continue };
-                if !store.exists(n) {
-                    continue;
-                }
-                let back = if n == log {
-                    judged.is_some_and(|r| match (&l.sha256, r.sha256.as_deref()) {
-                        (Some(want), Some(got)) => want.eq_ignore_ascii_case(got),
-                        (Some(_), None) => false,
-                        (None, _) => true,
-                    })
-                } else {
-                    match (&l.sha256, judged.and_then(|r| r.sidecar_sha256.as_deref())) {
-                        (Some(want), Some(got)) => want.eq_ignore_ascii_case(got),
-                        (Some(_), None) => false,
-                        (None, _) => judged.is_some() || n == name,
-                    }
-                };
-                if back {
-                    let was = m.logs.remove(n);
-                    changed = true;
-                    if let (Some(was), Some((p, sha))) = (was, &prev)
-                        && n == log
-                        && was.known == Known::Chain
-                        && !prev_known
-                        && !m.logs.contains_key(p)
-                        && !store.exists(p)
-                    {
-                        let now = now_ms();
-                        m.logs.insert(
-                            p.clone(),
-                            MissingLog {
-                                found_ms: now,
-                                known: Known::Chain,
-                                sha256: Some(sha.clone()),
-                                length: None,
-                                verdict: None,
-                                asked_ms: None,
-                                held_ms: None,
-                                gone_ms: None,
-                            },
-                        );
-                    }
-                }
-            }
-            if changed {
-                f.write(&m)?;
-            }
-            Ok(())
+        let (f, store, ledger) = (self.missing_file(key), self.store.clone(), self.ledger(key));
+        let (key_s, head) = (key.to_string(), self.take_head(key).await?);
+        let (head, r) = blocking(move || {
+            let r = settle_missing(&f, &store, &ledger, &head, &key_s, &came);
+            Ok((head, r))
         })
-        .await
+        .await?;
+        self.put_head(key, head);
+        r
     }
+}
+
+/// Puts sidecars that logs had before they were sent again on a key's list (the key held), those that are not here nor
+/// on it: a scan of a version before this took them off.
+pub(crate) fn ask_for_sidecars(f: &File, store: &Store, lost: &[LostSidecar]) -> io::Result<()> {
+    if lost.is_empty() {
+        return Ok(());
+    }
+    let mut m = f.read()?;
+    let mut changed = false;
+    for l in lost {
+        let side = format!("{}.json", l.log);
+        let look = store.look(&side);
+        // (another file of the log's name is here now: that sidecar is not its own)
+        let other = || store.hash_here(&l.log).is_ok_and(|(sha, _)| !sha.eq_ignore_ascii_case(&l.log_sha256));
+        if m.logs.contains_key(&side) || look == Look::Here || other() {
+            continue;
+        }
+        m.logs.insert(
+            side,
+            MissingLog {
+                found_ms: now_ms(),
+                known: Known::Record,
+                sha256: l.sha256.clone(),
+                length: None,
+                verdict: Some(l.verdict.clone()),
+                asked_ms: None,
+                held_ms: None,
+                gone_ms: None,
+                unreadable: look == Look::Unreadable,
+            },
+        );
+        changed = true;
+    }
+    if changed {
+        f.write(&m)?;
+    }
+    Ok(())
+}
+
+/// [`Judge::missing_arrived`] on a blocking thread: the list is read and written once for them all.
+fn settle_missing(
+    f: &File,
+    store: &Store,
+    ledger: &Ledger,
+    head: &Head,
+    key: &str,
+    came: &[(String, Option<Record>)],
+) -> io::Result<()> {
+    let mut m = f.read()?;
+    let mut changed = false;
+    for (name, rec) in came {
+        let log = name.strip_suffix(".json").unwrap_or(name);
+        let judged = rec.as_ref().filter(|r| r.status != Status::Waiting);
+        // the names this arrival may settle: the file itself, and its log or sidecar (now judged together)
+        let side = format!("{log}.json");
+        for n in [log, side.as_str()] {
+            let Some(l) = m.logs.get(n) else { continue };
+            if !store.exists(n) {
+                continue;
+            }
+            let back = if n == log {
+                judged.is_some_and(|r| match (&l.sha256, r.sha256.as_deref()) {
+                    (Some(want), Some(got)) => want.eq_ignore_ascii_case(got),
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                })
+            } else {
+                match (&l.sha256, judged.and_then(|r| r.sidecar_sha256.as_deref())) {
+                    (Some(want), Some(got)) => want.eq_ignore_ascii_case(got),
+                    (Some(_), None) => false,
+                    (None, _) => judged.is_some() || n == name.as_str(),
+                }
+            };
+            if !back {
+                continue;
+            }
+            let was = m.logs.remove(n);
+            changed = true;
+            if n != log || was.is_none_or(|w| w.known != Known::Chain) {
+                continue;
+            }
+            // the log before a log back from a gap, when nothing of it is here
+            let Some(prev) = rec.as_ref().and_then(|r| r.link.as_ref()) else { continue };
+            // (the first log of a chain names `-`, no log)
+            let ours = LogName::parse(&prev.prev_name).is_some_and(|n| n.vehicle_key == key && !n.sidecar);
+            if !ours
+                || m.logs.contains_key(&prev.prev_name)
+                || ledger.lookup(head, &prev.prev_name)?.is_some()
+                || store.look(&prev.prev_name) != Look::Gone
+            {
+                continue;
+            }
+            m.logs.insert(
+                prev.prev_name.clone(),
+                MissingLog {
+                    found_ms: now_ms(),
+                    known: Known::Chain,
+                    sha256: Some(prev.prev_sha256.to_ascii_lowercase()),
+                    length: None,
+                    verdict: None,
+                    asked_ms: None,
+                    held_ms: None,
+                    gone_ms: None,
+                    unreadable: false,
+                },
+            );
+        }
+    }
+    if changed {
+        f.write(&m)?;
+    }
+    Ok(())
 }

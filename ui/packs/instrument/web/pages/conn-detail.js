@@ -499,9 +499,10 @@ function logsView(ctx, car, { key: wantKey = null } = {}, signal) {
 
   // a new log: the newest page again, its new rows on top (only in the newest window)
   // one that came while the list was scrolled down or on an older window comes in once back at the top of the newest
-  let lastSeen = null, missed = false;
+  // (and one that came while the list loads, once it is in)
+  let lastSeen = null, missed = false, loaded = false;
   async function newLogs() {
-    if (windowAt !== 0 || !atTop()) { missed = true; return; }
+    if (!loaded || windowAt !== 0 || !atTop()) { missed = true; return; }
     missed = false;
     try {
       const q = table.params().q;
@@ -519,13 +520,17 @@ function logsView(ctx, car, { key: wantKey = null } = {}, signal) {
   follow(ctx.api, {
     type: 'connections', signal, pollMs: 15000,
     pick: (d) => (d?.connections || []).find((c) => c.id === `smo:${car}`) || null,
+    // the first word counts too: it may be the one of a log that came after the list was read
     onValue: (c) => {
-      const mark = c ? `${c.newest_log_ms}|${c.day?.count}` : null;
-      if (lastSeen != null && mark !== lastSeen) newLogs();
+      if (!c) return;
+      const mark = `${c.newest_log_ms}|${c.day?.count}`;
+      if (mark !== lastSeen) newLogs();
       lastSeen = mark;
     },
     onLive: (up) => liveDot.classList.toggle('is-down', !up),
   });
+
+  table.ready.catch(() => {}).then(() => { loaded = true; if (missed) newLogs(); });
 
   const win = windowTool(ctx, car, () => keys, () => keySel.value || keys[0] || null);
   const el = h('div', { class: 'cd-body' },

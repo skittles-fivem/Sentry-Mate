@@ -57,6 +57,9 @@ pub enum Error {
     MoveUnderWay(String),
     #[error("{0}")]
     Finished(String),
+    /// A move can't be given up now: its finish was asked for, and the old server doesn't say whether it handed over.
+    #[error("{0}")]
+    MayBeDone(String),
     #[error("the export was cancelled")]
     Cancelled,
 }

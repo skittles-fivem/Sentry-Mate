@@ -2,7 +2,7 @@
 //!
 //! It is served by the server itself, not by a pack, so its scope is the whole site (`/`) and an uploaded pack
 //! cannot change it. `no-cache` with an `ETag` (`304` when unchanged): the browser checks it for updates on every
-//! load. The same CSP as the pack files. Brotli or gzip when the request accepts it.
+//! load. The same CSP as the pack files (never naming a tile server). Brotli or gzip when the request accepts it.
 //!
 //! What the worker keeps: the page (`index.html`) in `sm-shell-v2`, answered at once and checked again behind (the
 //! network first for a full load past the cache, `?_fresh=`, and when the kept page is of another build than an
@@ -21,9 +21,7 @@
 //! ui/shared/offline.js) lets go of the site the same way, and the page registers no worker for a day.
 //! [`reset`] (`GET /sw-reset`) drops the copy from the server's side, with `Clear-Site-Data`.
 
-use crate::AppState;
 use crate::packs::{self, compress};
-use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use sha2::{Digest, Sha256};
@@ -51,7 +49,7 @@ static COPIES: LazyLock<Copies> = LazyLock::new(|| {
 });
 
 /// `GET /sw.js`.
-pub async fn script(State(app): State<AppState>, headers: HeaderMap) -> Response {
+pub async fn script(headers: HeaderMap) -> Response {
     let c = &*COPIES;
     let (br, gz) = packs::Encoding::accepted(&headers);
     let (name, body): (Option<&'static str>, &[u8]) = match (&c.br, &c.gz) {
@@ -80,11 +78,11 @@ pub async fn script(State(app): State<AppState>, headers: HeaderMap) -> Response
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    let tiles = app.tiles();
-    if let Ok(v) = HeaderValue::from_str(&packs::csp(&tiles)) {
+    // (the worker never fetches from another site, and anyone may read this answer: no tile server is named in it)
+    if let Ok(v) = HeaderValue::from_str(&packs::csp(&[])) {
         h.insert(header::CONTENT_SECURITY_POLICY, v);
     }
-    h.insert(header::REFERRER_POLICY, HeaderValue::from_static(packs::referrer_policy(&tiles)));
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static(packs::referrer_policy(&[])));
     res
 }
 

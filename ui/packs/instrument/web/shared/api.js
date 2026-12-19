@@ -333,7 +333,8 @@ export function createClient(options = {}) {
         markNet(false);
         throw new ApiError({ status: 0, code: 'network', method, path });
       }
-      clock.observeHeaders(res.headers, sent, localNow());
+      // (a kept answer of the service worker tells the server's time too, a little less exactly: only for the first)
+      if (!clock.known || res.headers?.get?.(STALE_HEADER) == null) clock.observeHeaders(res.headers, sent, localNow());
       observeBuild(res.headers?.get?.(BUILD_HEADER));
       markNet(true);
       if (res.status === 429 && method === 'GET' && attempt === 0 && retry429) {

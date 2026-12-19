@@ -28,17 +28,19 @@
 //!   see the car.
 //! - A stream ends when its session ends, or when the two-step rules limit its account to setting up two-step
 //!   sign-in (checked at once on [`Event::SessionsEnded`] and [`Event::PolicyChanged`], and with every keep-alive),
+//!   when the owner's list of reverse proxies changed (the same checks: it was judged at home or not by the old one,
+//!   and the browser's next stream is judged by the new one),
 //!   and when it falls [`LAG_LIMIT`] events behind (it would miss a delta): the browser reconnects and loads again.
 
 use crate::ctx::Viewer;
 use crate::error::ApiResult;
-use crate::{AppState, ids};
+use crate::{AppState, Conn, ids};
 use accounts::{AccountId, CarAccess};
-use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use axum::{Extension, Router};
 use bytes::Bytes;
 use model::CarId;
 use serde_json::{Value, json};
@@ -127,8 +129,9 @@ pub enum Event {
     /// What changed of a car's thermal readings ([`crate::thermal_feed`]): to the streams of a session whose page shows
     /// them.
     Thermal { car: CarId, data: Arc<Value> },
-    /// The two-step rules changed: every stream checks its session again (one that is now limited to setting up
-    /// two-step sign-in, or not let in from where it is, ends).
+    /// The two-step rules, or the owner's list of reverse proxies, changed: every stream checks its session again (one
+    /// that is now limited to setting up two-step sign-in, or not let in from where it is, ends; so does every one
+    /// opened under another list of proxies).
     PolicyChanged,
 }
 
@@ -234,10 +237,10 @@ fn frame(name: &str, id: u64, data: &Value) -> Bytes {
     Bytes::from(format!("event: {name}\nid: {id}\ndata: {data}\n\n"))
 }
 
-async fn stream(State(app): State<AppState>, v: Viewer) -> ApiResult<Response> {
+async fn stream(State(app): State<AppState>, v: Viewer, Extension(conn): Extension<Conn>) -> ApiResult<Response> {
     let rx = app.events.subscribe();
     let (tx, out) = mpsc::channel::<Bytes>(64);
-    tokio::spawn(run(app, v, rx, tx));
+    tokio::spawn(run(app, v, conn, rx, tx));
     let mut res = axum::body::Body::from_stream(Frames(out)).into_response();
     let h = res.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream; charset=utf-8"));
@@ -249,6 +252,8 @@ async fn stream(State(app): State<AppState>, v: Viewer) -> ApiResult<Response> {
 struct St {
     app: AppState,
     v: Viewer,
+    /// The request the stream was opened with.
+    conn: Conn,
     access: CarAccess,
     admin: bool,
     /// Per car, the number of the Now last sent ([`Event::Now`]'s `seq`): a delta goes only on top of it.
@@ -540,9 +545,14 @@ impl St {
         Some(frame("prefs", self.next_id(), &prefs))
     }
 
-    /// Signs the stream's session in again: `None` when it ended, or when it may now only set up two-step sign-in
-    /// (no car is shown to it then; the page reconnects and is told so). Takes in the account's role and cars as now.
+    /// Signs the stream's session in again: `None` when it ended, when it may now only set up two-step sign-in (no
+    /// car is shown to it then; the page reconnects and is told so), or when the list of proxies is no longer the one
+    /// that said whether the stream is at home (its session is left alone: the reconnect's headers say who it is now).
+    /// Takes in the account's role and cars as now.
     async fn recheck(&mut self) -> Option<CarAccess> {
+        if !self.conn.judged_as_now() {
+            return None;
+        }
         let token = zeroize::Zeroizing::new(self.v.token().to_string());
         let client = self.v.client().clone();
         let signed =
@@ -747,7 +757,7 @@ fn changes(before: &CarAccess, after: &CarAccess) -> Vec<(Option<CarId>, FleetCh
     }
 }
 
-async fn run(app: AppState, v: Viewer, mut rx: broadcast::Receiver<Arc<Event>>, tx: mpsc::Sender<Bytes>) {
+async fn run(app: AppState, v: Viewer, conn: Conn, mut rx: broadcast::Receiver<Arc<Event>>, tx: mpsc::Sender<Bytes>) {
     let _open = crate::thermal_feed::stream_opened(&app, v.session_id());
     let app_opening = app.events.opening.clone();
     let access = v.cars().clone();
@@ -755,6 +765,7 @@ async fn run(app: AppState, v: Viewer, mut rx: broadcast::Receiver<Arc<Event>>, 
     let mut st = St {
         app,
         v,
+        conn,
         access,
         admin,
         whole_sent: HashMap::new(),

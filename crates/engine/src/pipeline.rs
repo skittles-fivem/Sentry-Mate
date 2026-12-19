@@ -72,6 +72,15 @@ pub(crate) fn fresh_but_rules(e: &LogEntry, r: &ingest::judge::Record, profile: 
     e.usable == r.usable() && e.status == status_word(&r.status) && e.profile == profile
 }
 
+/// Whether a log decoded without its sidecar (`facts`: its times are its frames' and nothing says why it was closed)
+/// reads otherwise with this one. Never so once it was decoded with it.
+fn sidecar_adds(facts: &timeline::LogFacts, side: &serde_json::Value) -> bool {
+    let s = timeline::LogFacts::from_sidecar(side);
+    let start = if s.start_ms > 0 { s.start_ms } else { facts.start_ms };
+    let end = if s.end_ms > 0 { s.end_ms } else { facts.end_ms };
+    (s.closed, start, end.max(start)) != (facts.closed, facts.start_ms, facts.end_ms)
+}
+
 /// How far before its name's start a left-out log's hole may begin, and how long after it it may end. A log holds a
 /// minute of frames (frames queued before it opened come a few seconds early); its sidecar's span is not signed.
 pub(crate) const HOLE_BEFORE_MS: u64 = 60_000;
@@ -496,6 +505,11 @@ impl Engine {
             }
             let changed = c.preferred_key != was;
             if changed {
+                // (the rebuild it asks for noted first: a server killed from here on does it at its next start)
+                if self.handle().is_ok() {
+                    self.note_whole_asked(car)?;
+                    records::put_preferred_asked(db, car)?;
+                }
                 db.update_car(c)?;
             }
             changed
@@ -745,6 +759,36 @@ impl Engine {
         }
     }
 
+    /// Whether a log whose entry is as its check says ([`fresh`]) is to be worked on again all the same, its file
+    /// readable now:
+    /// - the server had lost it when it was worked on, and it is back (the car sent it again, a backup was restored);
+    /// - it was decoded while its sidecar was lost, and that is back;
+    /// - it has more samples than its span has seconds, so some were never written: a version before took them as they
+    ///   came from a log whose frame times step back (its span could even be the wrong way round).
+    ///
+    /// Working on it ends each of these, so it is never asked for over and over. A file is read only for an entry
+    /// that may be one of them (hardly any).
+    pub(crate) fn log_to_redo(&self, name: &str, e: &LogEntry, r: &ingest::judge::Record) -> bool {
+        let read = |n: &str| self.inner.store.read_here(n).ok().flatten();
+        let redo = match &e.outcome {
+            Outcome::Hole { reason, .. } => reason == "not_stored",
+            Outcome::Decoded { samples_from_ms: Some(a), samples_to_ms: Some(b), samples, .. }
+                if u64::from(*samples) * 1000 > b.saturating_sub(*a) =>
+            {
+                true
+            }
+            Outcome::Decoded { facts, .. } => {
+                facts.closed == timeline::Closed::Unknown
+                    && r.had_sidecar()
+                    && facts.start_ms == facts.first_frame_ms.unwrap_or(0)
+                    && read(&format!("{name}.json"))
+                        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                        .is_some_and(|side| sidecar_adds(facts, &side))
+            }
+        };
+        redo && read(name).is_some()
+    }
+
     /// Works on one log of `car` (its lock held): decoded (or left out) and recorded, then the window it changes is
     /// rebuilt. A log already worked on the same way is left as it is unless `force`.
     ///
@@ -793,11 +837,11 @@ impl Engine {
         if !force
             && let Some(e) = &old
             && fresh(e, &record, c.profile().dbc_name())
+            && !self.log_to_redo(name, e, &record)
         {
             // (kept from before the arrival time was noted: noted once, then left)
             let mut meta = records::meta(db, car)?;
-            if meta.last_arrived_ms.is_none_or(|t| t < record.arrived_ms) {
-                meta.last_arrived_ms = Some(record.arrived_ms);
+            if meta.note_arrived(record.arrived_ms) {
                 records::put_meta(db, car, &meta)?;
             }
             // (its data were in when the rows that waited for it were made)
@@ -981,7 +1025,7 @@ impl Engine {
         self.inner.counters.decode_ms.fetch_add(took, Ordering::Relaxed);
         meta.last_done_ms = Some(now_ms());
         meta.last_took_ms = Some(took);
-        meta.last_arrived_ms = meta.last_arrived_ms.max(Some(record.arrived_ms));
+        meta.note_arrived(record.arrived_ms);
         records::put_meta(db, car, &meta)?;
 
         if rebuild {
@@ -1091,6 +1135,13 @@ impl Engine {
         let profile = dbc::Profile::from_name(c.profile().dbc_name());
         let gps = self.gps_layout(c.id)?;
         Ok(timeline::read_log_with(&bytes, &side, profile, self.inner.opts.sample, gps).ok().map(|r| r.samples))
+    }
+
+    /// [`Engine::decode_samples`] as the car's series gives them back once written (what it does not keep of a sample
+    /// left out), to compare with what is stored. `None` also where the log's stored file does not read.
+    pub(crate) fn samples_as_stored(&self, c: &Car, name: &str) -> Option<Vec<Sample>> {
+        let samples = self.decode_samples(c, name).ok().flatten()?;
+        db::segment::decode(&db::segment::encode(&samples)).ok()
     }
 
     /// The car's newest values, from an input's samples. Each value keeps when it was recorded
@@ -2170,6 +2221,13 @@ impl Engine {
                 *cid = charges_carried.ids[i];
             }
         }
+        // (a drive's purpose is kept by the month it starts in, as a charge's cost is below)
+        let moved: Vec<(u64, u64, u64)> = t
+            .drives
+            .iter()
+            .filter_map(|d| stored_drives.iter().find(|s| s.0 == d.id).map(|s| (d.id, s.1, d.start_ms)))
+            .collect();
+        crate::query::logbook::follow_starts(db, car, &moved)?;
         // (the rows made now noted, once written, against the live logs still waiting that may move their start, those
         // taken out no longer: [`crate::lane::WindowRows`])
         let drive_rows = crate::lane::WindowRows {
@@ -2206,12 +2264,17 @@ impl Engine {
         // (an ended charge marked as having no cost, at a place that has a price for its day: one carried from
         // before, priced once the rows are stored)
         let mut unpriced: Option<(u64, u64)> = None;
+        // (the window's charges as they are now, those after it as stored)
+        let starts: Vec<u64> = charges.iter().map(|c| c.start_ms).collect();
+        let another = |a: u64, b: u64| -> Result<bool> {
+            Ok(starts.iter().any(|s| (a..b).contains(s)) || crate::costs::starts_in(self, car, a.max(to), b)?)
+        };
         for ch in &mut charges {
             ch.place = ch.position.as_ref().and_then(|p| places.place_at(p.lat, p.lon)).map(|p| p.id);
             let curve: Vec<ChargePoint> =
                 t.charge_points.iter().filter(|(id, _)| *id == ch.id).map(|(_, p)| p.clone()).collect();
             let ended = newest > ch.end_ms + self.inner.opts.params.charge_gap_ms;
-            ch.cost = crate::costs::settle(self, car, ch, &curve, &tz, ended)?.map(|c| c.amount);
+            ch.cost = crate::costs::settle_among(self, car, ch, &curve, &tz, ended, &another)?.map(|c| c.amount);
             if ended
                 && ch.cost.is_none()
                 && crate::costs::covered(&places, ch, &tz)
@@ -2810,6 +2873,16 @@ impl Engine {
         if job.is_none_or(|j| !j.full) {
             self.build_fresh_soon(car);
         }
+        // (whole rebuilds asked for that the server was killed before they began, a repair's too: asked for now the look
+        // is over, also when it failed, as the table it met damaged may be the one to mend)
+        if job.is_none() {
+            let again = self.repair_carry_on(car).and_then(|()| self.preferred_key_followed(car));
+            if let Err(x) = again.and_then(|()| self.ask_again(car))
+                && !self.is_stopping()
+            {
+                tracing::warn!("car {car}: a rebuild asked for before the start was not asked for again: {x}");
+            }
+        }
         r
     }
 
@@ -2861,6 +2934,7 @@ impl Engine {
                     && now.started_ms == m.started_ms
                 {
                     now.cleared = true;
+                    now.cleared_ms = Some(now_ms());
                     records::put_rebuild_mark(db, car, Some(&now))?;
                 }
             }
@@ -2911,9 +2985,11 @@ impl Engine {
                 day_cache = Some((d, records::day_shared(db, car, d)?));
             }
             let rec = day_cache.as_ref().map(|(_, r)| r);
-            // also a log whose check changed while no one was told (a key distrusted, a log judged again)
+            // also a log whose check changed while no one was told (a key distrusted, a log judged again), and one the
+            // server had lost that is back
             let fresh = rec
                 .and_then(|d| d.logs.get(&name))
+                .filter(|e| !self.log_to_redo(&name, e, &r))
                 .is_some_and(|e| fresh(e, &r, profile) || (hold && fresh_but_rules(e, &r, profile)));
             if !fresh {
                 let len = r.length.unwrap_or(0);
@@ -3232,10 +3308,27 @@ impl Engine {
             // (not a mark a rebuild job has put since and clears now, its gate held: it is that job's)
             let gate = self.clear_gate(car);
             let free = self.try_clear_gate(car, &gate);
+            let mut rebuilt = None;
             if free.is_some() {
+                rebuilt = records::rebuild_mark(db, car)?;
+                if rebuilt.is_some() {
+                    self.give_ids_back(car)?;
+                }
                 records::put_rebuild_mark(db, car, None)?;
             }
             drop(free);
+            // (a rebuild a restart cut off, finished by this look: a repair of the drives table it makes the rows of is
+            // done with it. A job does so itself)
+            if job.is_none()
+                && let Some(m) = rebuilt.as_ref().filter(|m| m.cleared)
+            {
+                self.repair_after_rebuild(car, m.cleared_ms.unwrap_or(m.started_ms), m.from_ms, m.to_ms)?;
+            }
+            // (what is kept under an id no row has is left alone while a rebuild may still make that row: looked at
+            // now that it is done)
+            if rebuilt.is_some() {
+                self.place_costs_in(car, 0, u64::MAX);
+            }
         }
         // a narrow rebuild asked for and not done (a restart came before its job, or its job was cancelled)
         if job.is_none() {
@@ -3261,6 +3354,105 @@ impl Engine {
             self.redo_inputs(car, None)?;
         }
         Ok(())
+    }
+
+    /// Gives the drives and charges a rebuild in place made again the ids they had before it cleared them
+    /// ([`records::ClearedRows`]), as a full rebuild's switch does, so what points at them stays with them: a
+    /// typed cost or purpose, a cost kept (by the month the row starts in now). Once the rebuild is done, all of the
+    /// car's noted windows built and its mark still there: which piece of a row was made first, and so which id it had
+    /// meanwhile, depends on the windows built on the way. A stop in between does it again at the next look.
+    fn give_ids_back(&self, car: CarId) -> Result<()> {
+        fn made_again<T: db::Item>(
+            db: &db::Db,
+            car: CarId,
+            noted: &records::ClearedRows,
+            of: &[records::RowSpan],
+        ) -> Result<Vec<(T, records::RowSpan)>> {
+            let (Some(a), Some(b)) = (of.iter().map(|r| r.1).min(), of.iter().map(|r| r.2).max()) else {
+                return Ok(Vec::new());
+            };
+            let (a, b) = (a.saturating_sub(DAY_MS), b.saturating_add(DAY_MS));
+            let rows = all_rows::<T>(db, car, a, b, Some(Source::Live))?;
+            let spans: Vec<records::RowSpan> = rows.iter().map(|r| (r.id(), r.start_ms(), r.end_ms())).collect();
+            let was: std::collections::HashMap<u64, records::RowSpan> =
+                noted.made_again(of, &spans).into_iter().collect();
+            Ok(rows.into_iter().filter_map(|r| was.get(&r.id()).copied().map(|w| (r, w))).collect())
+        }
+        /// The rows that start where the rows `now` do, in one write (those between them as they are).
+        fn put_back<T: db::Item>(db: &db::Db, car: CarId, now: Vec<T>) -> Result<Option<(u64, u64)>> {
+            let (Some(a), Some(b)) = (now.iter().map(T::start_ms).min(), now.iter().map(T::start_ms).max()) else {
+                return Ok(None);
+            };
+            let b = b.saturating_add(1);
+            let starts: std::collections::HashSet<u64> = now.iter().map(T::start_ms).collect();
+            let mut rows = all_rows::<T>(db, car, a, b, Some(Source::Live))?;
+            rows.retain(|r| r.start_ms() >= a && r.start_ms() < b && !starts.contains(&r.start_ms()));
+            let end = now.iter().map(T::end_ms).max().unwrap_or(b).max(b);
+            rows.extend(now);
+            db.replace_window::<T>(car, a, b, &rows)?;
+            Ok(Some((a, end)))
+        }
+        let db = &self.inner.db;
+        if records::cleared_rows(db, car)?.is_none() {
+            return Ok(());
+        }
+        self.let_live_in(car);
+        let l = self.car_lock(car);
+        let _held = lock(&l);
+        let _by = self.held_by(car, "its rebuild giving the drives and charges made again their ids");
+        // (as it is under the lock: a full rebuild that switched the car meanwhile took it away)
+        let Some(noted) = records::cleared_rows(db, car)? else { return Ok(()) };
+        let mut drives = Vec::new();
+        for (mut d, was) in made_again::<Drive>(db, car, &noted, &noted.drives)? {
+            crate::query::logbook::take_over(db, car, (was.0, was.1), d.id, d.start_ms)?;
+            d.id = was.0;
+            drives.push(d);
+        }
+        let mut charges = Vec::new();
+        for (mut c, was) in made_again::<Charge>(db, car, &noted, &noted.charges)? {
+            let made = c.id;
+            c.id = was.0;
+            crate::costs::take_back(self, car, was, made, &c)?;
+            charges.push(c);
+        }
+        let again = charges.clone();
+        for (a, b) in [put_back(db, car, drives)?, put_back(db, car, charges)?].into_iter().flatten() {
+            self.emit(Event::Rows { car, kinds: vec!["drives", "charges"], from_ms: a, to_ms: b });
+        }
+        // (a cost kept of a charge that has grown since, or a rate typed per kWh, follows the charge, as when its
+        // window is built)
+        let tz = db.car(car)?.map_or_else(|| "UTC".to_string(), |c| self.car_zone(&c).0);
+        for mut c in again {
+            let curve = crate::costs::curve_of(self, car, &c)?;
+            let ended = crate::costs::ended(self, car, &c)?;
+            let cost = crate::costs::settle(self, car, &c, &curve, &tz, ended)?.map(|k| k.amount);
+            if cost != c.cost {
+                c.cost = cost;
+                db.upsert(car, std::slice::from_ref(&c))?;
+                self.emit(Event::Rows { car, kinds: vec!["charges"], from_ms: c.start_ms, to_ms: c.end_ms + 1 });
+            }
+        }
+        records::put_cleared_rows(db, car, None)
+    }
+
+    /// Notes the drives and charges a rebuild in place is about to take out of `[from_ms, to_ms)`
+    /// ([`records::ClearedRows`]). A clearing with no rebuild's mark (a full rebuild's copy) notes none: its switch
+    /// keeps the ids of the history in use.
+    fn note_cleared(&self, car: CarId, from_ms: u64, to_ms: u64) -> Result<()> {
+        fn rows<T: db::Item>(db: &db::Db, car: CarId, from: u64, to: u64) -> Result<Vec<records::RowSpan>> {
+            let mut rows = all_rows::<T>(db, car, from, to, Some(Source::Live))?;
+            rows.retain(|r| r.start_ms() >= from && r.start_ms() < to);
+            Ok(rows.iter().map(|r| (r.id(), r.start_ms(), r.end_ms())).collect())
+        }
+        let db = &self.inner.db;
+        let Some(mark) = records::rebuild_mark(db, car)? else { return Ok(()) };
+        let (drives, charges) = (rows::<Drive>(db, car, from_ms, to_ms)?, rows::<Charge>(db, car, from_ms, to_ms)?);
+        if drives.is_empty() && charges.is_empty() {
+            return Ok(());
+        }
+        let mut noted = records::cleared_rows(db, car)?.unwrap_or_default();
+        noted.add((mark.from_ms, mark.to_ms), drives, charges);
+        records::put_cleared_rows(db, car, Some(&noted))
     }
 
     /// Takes out everything worked out from CAN logs for `[from_ms, to_ms)`, and the records of the logs that start in
@@ -3438,9 +3630,12 @@ impl Engine {
         let (asked_from, asked_to) = (from_ms, to_ms);
         let (mut from_ms, mut to_ms) = (from_ms, to_ms);
         loop {
-            let err = match db.delete_window(car, from_ms, to_ms) {
+            // (the rows about to go noted first, for their ids)
+            let noted = self.note_cleared(car, from_ms, to_ms);
+            let err = match noted.and_then(|()| Ok(db.delete_window(car, from_ms, to_ms)?)) {
                 Ok(_) => break,
-                Err(e) => e,
+                Err(Error::Db(e)) => e,
+                Err(e) => return Err(e),
             };
             let aside = match db.set_aside_damaged_can_series(car, &err)? {
                 Some(span) => Some(span),

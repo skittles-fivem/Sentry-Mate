@@ -24,7 +24,7 @@ import { brandMark, icon } from '../core/icons.js';
 import { field, form } from '../core/form.js';
 import * as session from '../core/session.js';
 import { flash } from '../core/flash.js';
-import { confirmDialog, passwordOk } from '../core/dialog.js';
+import { confirmDialog, openDialog, passwordOk } from '../core/dialog.js';
 import { errorWords } from '../core/states.js';
 import { dateTime, dur, DASH } from '../core/fmt.js';
 import { keyBox, etaText } from './settings-server-move.js';
@@ -45,6 +45,8 @@ const errText = (e) => (e?.fields ? Object.values(e.fields).join(' ') : e?.messa
 const wait = (e) => `Wait ${e?.retryAfterMs ? Math.ceil(e.retryAfterMs / 1000) : 60} s, then try again.`;
 const FINAL = new Set(['done', 'failed']);
 const RESUMABLE = new Set(['cancelled', 'bad_session', 'not_proven']);  // stopped: a new code from the same server carries on
+const GIVE_UP_MS = 120000;   // giving up a move waits for the old server's answer (about 90 s at most)
+const sentence = (t) => (t ? `${t[0].toUpperCase()}${t.slice(1)}${/[.!?]$/.test(t) ? '' : '.'}` : '');
 
 const MOVE_STEPS = [
   ['connecting', 'Connecting', 'Checks the code'],
@@ -80,7 +82,7 @@ export async function mount(ctx) {
   const tz = ctx.tz;
   const card = h('section', { class: 'panel su-card', 'aria-labelledby': 'auth-title' });
   replace(ctx.view, h('div', { class: 'auth su' }, card));
-  const S = { setup: null, job: null, up: { file: null, active: false, error: null, t0: 0, b0: 0 } };
+  const S = { setup: null, job: null, giving: false, up: { file: null, active: false, run: 0, error: null, t0: 0, b0: 0 } };
   let timer = null;
   ctx.onCleanup(() => clearTimeout(timer));
   const stop = () => { clearTimeout(timer); timer = null; };
@@ -282,7 +284,7 @@ export async function mount(ctx) {
           const msg = {
             move_too_old: 'The old server runs a newer Sentry Mate than this one. Update this server first (on TrueNAS: Apps, Update on the Sentry Mate app), then try again: the code still works.',
             move_not_home_network: 'The code works only from the old server\'s home network. On the old server, make a new code with "From anywhere" ticked.',
-            move_not_offered: 'No move code waits at that address. Make one there first (Settings: Server and access, Move to another server), or check the address.',
+            move_not_offered: 'No move code waits at that address, or the code is wrong (a server elsewhere does not say which). Check the address and the code, or make a new code there (Settings: Server and access, Move to another server).',
           }[e.code];
           if (msg) { f.setMessage(msg); return; }
           if (e.code === 'setup_busy') { await loadJob(); return; }
@@ -426,25 +428,29 @@ export async function mount(ctx) {
     const up = S.up;
     if (up.active || !up.file) return;
     up.active = true; up.error = null; up.t0 = Date.now(); up.b0 = S.job.received || 0;
+    // given up (and perhaps another started): an answer of this run still on its way changes nothing any more
+    const run = ++up.run;
+    const current = () => ctx.alive() && up.run === run;
     const file = up.file;
     const max = S.chunkMax || S.job.chunk_max_bytes || (1024 * 1024 - 1024);
     let off = S.job.received || 0, tries = 0;
-    while (off < file.size && ctx.alive() && up.active) {
+    while (off < file.size && current()) {
       try {
         const buf = await file.slice(off, Math.min(file.size, off + max)).arrayBuffer();
+        if (!current()) return;
         const r = await ctx.api.patch('setup/restore', buf, { headers: {
           'Content-Type': 'application/offset+octet-stream', 'Upload-Offset': String(off), 'Upload-Length': String(file.size) } });
-        if (!ctx.alive()) return;
+        if (!current()) return;
         tries = 0;
         S.job = r;
         off = r.received;
         paintJob();
         if (r.state !== 'uploading') break;
       } catch (e) {
-        if (!ctx.alive()) return;
+        if (!current()) return;
         if (['wrong_offset', 'network', 'timeout'].includes(e?.code) && tries < 3) {
           tries++;
-          try { const j = await ctx.api.get('setup/job'); if (!ctx.alive()) return; S.job = j; off = j.received; if (j.state !== 'uploading') break; } catch { /* try the chunk again */ }
+          try { const j = await ctx.api.get('setup/job'); if (!current()) return; S.job = j; off = j.received; if (j.state !== 'uploading') break; } catch { /* try the chunk again */ }
           continue;
         }
         if (common(e)) { up.active = false; return; }
@@ -452,6 +458,7 @@ export async function mount(ctx) {
         break;
       }
     }
+    if (!current()) return;
     up.active = false;
     if (off >= file.size) up.file = null;
     if (up.error) { restoreStepAfterStop(); return; }
@@ -465,18 +472,56 @@ export async function mount(ctx) {
 
   /* ================================================================ a move or restore under way */
   const J = {};
+  // the server asks the old one first: that can take about 90 s, and the button says so meanwhile
+  function showGiving() {
+    const b = J.give;
+    if (!b) return;
+    b.disabled = S.giving;
+    b.setAttribute('aria-busy', S.giving ? 'true' : 'false');
+    b.lastChild.nodeValue = S.giving ? (J.giveMove ? 'Asking the old server: up to 2 minutes…' : 'Giving it up…') : J.giveMove ? 'Give up the move' : 'Give up the restore';
+  }
+  /** Asks the server to give the job up: null once it is, else the error. */
+  async function askGiveUp(anyway) {
+    S.giving = true; showGiving();
+    try { await ctx.api.del('setup/job', { params: anyway ? { anyway: true } : undefined, timeoutMs: GIVE_UP_MS }); return null; } catch (e) { return e; } finally { S.giving = false; showGiving(); }
+  }
   async function giveUp(job) {
+    if (S.giving) return;
     const move = job.kind === 'move_here';
     const ok = await confirmDialog(move
       ? 'What was copied here so far is removed, and the old server is told. Nothing on the old server changes: it keeps taking uploads. You go back to the three choices.'
       : 'The part of the file uploaded so far is removed. You go back to the three choices.',
     { title: move ? 'Give up the move?' : 'Give up the restore?', ok: 'Give it up', danger: true });
     if (!ok) return;
-    S.up.active = false; S.up.file = null;
-    try { await ctx.api.del('setup/job'); } catch (e) {
-      if (e.code === 'finished') { flash('Too late: it is switching to the data already, and finishes by itself.', { kind: 'info' }); poll(); return; }
-      if (e.code !== 'no_such_job' && !common(e)) { flash(`Could not give it up: ${errText(e)}`, { kind: 'error' }); return; }
-      if (e.code !== 'no_such_job') return;
+    const sending = S.up.active;
+    S.up.run++; S.up.active = false; S.up.file = null;
+    // not given up: the sending stopped all the same, so the page shows where the server has it now
+    const still = async () => {
+      if (!sending) { poll(); return; }
+      try { await loadJob(); } catch { if (ctx.alive()) jobStep(); }
+    };
+    let e = await askGiveUp(false);
+    if (!ctx.alive()) return;
+    // the old server may have handed its data over already: the copy here can be the only one that is kept up, so
+    // removing it is a choice of its own
+    if (move && e?.status === 409 && e.code === 'not_ready') {
+      const anyway = await openDialog({
+        title: 'Remove the copy anyway?',
+        body: [h('p', null, sentence(errText(e))),
+          h('p', null, h('b', null, 'This can delete the only copy with the newest data.'), ' It can’t be undone. If the old server may still come back, keep the copy, turn the old server on and try again.')],
+        actions: [{ label: 'Keep the copy', value: false, focus: true }, { label: 'Remove the copy anyway', value: true, kind: 'danger' }],
+      });
+      if (!ctx.alive()) return;
+      if (anyway !== true) { await still(); return; }
+      e = await askGiveUp(true);
+      if (!ctx.alive()) return;
+    }
+    if (e && e.code !== 'no_such_job') {
+      if (common(e)) return;
+      if (e.code === 'finished') flash(sentence(errText(e)), { kind: 'info', ms: 20000 });   // (it can say what to do on the old server)
+      else flash(`Could not give it up: ${errText(e)}`, { kind: 'error' });
+      await still();
+      return;
     }
     S.job = null;
     choose('Given up. Nothing was kept; choose again.');
@@ -582,6 +627,7 @@ export async function mount(ctx) {
         ? h('p', { class: 'note su-halfway' }, h('b', null, 'If it stops half way:'), ' nothing on the old server changes. A lost connection is tried again by itself and it carries on where it stopped. Closing this page does not stop it: open the address again and type the set-up code to follow it.')
         : h('p', { class: 'note su-halfway' }, h('b', null, 'If it stops half way:'), ' nothing is used until every part is checked. An upload that stopped carries on when you choose the same file again.');
       const giveBtn = btn(move ? 'Give up the move' : 'Give up the restore', () => giveUp(S.job), { kind: 'ghost', ic: 'x' });
+      J.give = giveBtn; J.giveMove = move; showGiving();
       if (k === 'done' && j.result?.kind === 'plain_no_secrets') {
         const saved = h('input', { type: 'checkbox', id: 'su-saved' });
         const go = btn('Sign in', () => goSignIn(null), { kind: 'primary', ic: 'user' });
@@ -638,7 +684,7 @@ export async function mount(ctx) {
             old_server_unreachable: `Nothing answers at ${j.from}. Turn the old server on, check it is on the network, then press Carry on again: the code still works.`,
             move_too_old: 'The old server runs a newer Sentry Mate than this one. Update this server first (on TrueNAS: Apps, Update), then press Carry on again.',
             move_not_home_network: 'The code works only from the old server\'s home network. On the old server, make a new code with "From anywhere" ticked.',
-            move_not_offered: 'No move code waits on the old server. Make one there first, then type it here.',
+            move_not_offered: 'No move code waits on the old server, or the code is wrong (a server elsewhere does not say which). Check the code, or make a new one there and type it here.',
             setup_busy: 'The move is not stopped any more (perhaps another browser carried it on). This page shows it again.',
           }[e.code];
           if (msg) { f.setMessage(msg); if (e.code === 'setup_busy') await loadJob(); return; }
@@ -745,11 +791,12 @@ export async function mount(ctx) {
     timer = setTimeout(async () => {
       try {
         const n = await ctx.api.get('setup/job');
-        if (!ctx.alive()) return;
+        if (!ctx.alive() || S.job !== j) return;   // (given up, or carried on, meanwhile)
         S.job = n; J.lost = false;
         paintJob();
       } catch (e) {
-        if (!ctx.alive()) return;
+        if (!ctx.alive() || S.job !== j) return;
+        if (S.giving) { poll(); return; }   // (the answer to giving it up says how it ended)
         if (common(e)) return;
         if (e.code === 'no_such_job') { S.job = null; choose('Nothing is under way any more: it was given up, perhaps in another browser. Choose again.'); return; }
         if (!J.lost) { J.lost = true; flash('The page lost touch with this server for a moment. It keeps asking; whatever is under way goes on.', { kind: 'info' }); }

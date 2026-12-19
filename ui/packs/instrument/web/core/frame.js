@@ -106,6 +106,7 @@ function showCarIn(b, car) {
   if (!car) {
     name.textContent = 'Choose a car';
     sub.textContent = 'No car open';
+    b.removeAttribute('aria-label');
     b.removeAttribute('data-state');
     dot.classList.remove('is-stale');
     return;
@@ -253,7 +254,7 @@ export function setCrumbs(list) {
 /** A page changed a car (renamed it, moved its time zone): the sidebar card and the clock follow at once. */
 export function carChanged(car) {
   if (!car || shown.car?.id !== car.id) return;
-  shown.car = { ...shown.car, ...car };
+  shown.car = withHeard({ ...shown.car, ...car });
   if (car.time_zone) shown.tz = car.time_zone;
   tickClock();
   showCarInSidebar(shown.car);
@@ -356,33 +357,65 @@ async function lastCarForSidebar() {
 
 /* ------------------------------------------------------------------ live events */
 
+// What the stream said of each car since it opened, by car id: the car's state, whether it is stale, and since when. It
+// sends a change once, so a record kept from a moment before would put the old state back (withHeard). Only ever put
+// over a record the server gave this account, and forgotten when the stream ends (one that opens sends every car's whole
+// Now again), when the person signs out and when the car is taken from the account.
+const HEARD = ['state', 'stale', 'since_ms'];
+const heard = new Map();
+
+/** The car's record with what the live stream has said of its state since (the record itself is never changed). */
+export function withHeard(car) {
+  const word = car ? heard.get(car.id) : null;
+  if (!word || Object.keys(word).every((k) => car.now?.[k] === word[k])) return car;
+  return { ...car, now: { ...car.now, ...word } };
+}
+
 function startEvents() {
   stopEvents?.();
   stopEvents = api.events((ev) => {
     if (ev.type === 'prefs' && ev.data) applyPrefs(ev.data);
     else if (ev.type === 'notice') loadNotices();
-    else if (ev.type === 'fleet') { loadCarCount(); if (shown.car) refreshCar(); }
-    else if (ev.type === 'now' && shown.car && ev.data?.car === shown.car.id) liveCar(ev.data.now);
-  }, { types: ['prefs', 'notice', 'fleet', 'now'] });
+    else if (ev.type === 'fleet') {
+      // a car this account may not see any more: nothing kept of it is shown again
+      if (ev.data?.change === 'removed') {
+        heard.delete(ev.data.car);
+        if (shown.car?.id === ev.data.car) { shown.car = null; showCarInSidebar(null); }
+      }
+      if (ev.data?.change === 'removed' || ev.data?.change === 'list_changed') api.invalidate('cars');
+      loadCarCount();
+      if (shown.car) refreshCar();
+    } else if (ev.type === 'now' && ev.data?.now) liveCar(ev.data.car, ev.data.now);
+  }, { types: ['prefs', 'notice', 'fleet', 'now'], onStatus: (info) => { if (info.state !== 'open') heard.clear(); } });
 }
 // A live `now` delta carries what the side bar shows of the car (its state, and whether it is stale): take it from
 // the event instead of asking for the car again, which would repeat the router's GET of the page being loaded.
-function liveCar(d) {
-  if (!d || !shown.car) return;
-  const n = { ...(shown.car.now || {}) };
-  let changed = false;
-  for (const k of ['state', 'stale', 'since_ms']) if (k in d && d[k] !== n[k]) { n[k] = d[k]; changed = true; }
-  if (!changed) return;
-  shown.car = { ...shown.car, now: n };
-  showCarInSidebar(shown.car);
+function liveCar(id, d) {
+  const word = { ...heard.get(id) };
+  for (const k of HEARD) if (k in d) word[k] = d[k];
+  heard.set(id, word);
+  if (shown.car?.id !== id) return;
+  const car = withHeard(shown.car);
+  if (car === shown.car) return;
+  shown.car = car;
+  showCarInSidebar(car);
 }
 let carTimer = 0;
 function refreshCar() {
   if (carTimer) return; // at most one refresh every 2 s, also while live values keep coming
   carTimer = setTimeout(async () => {
     carTimer = 0;
-    if (!shown.car) return;
-    try { shown.car = await api.get(api.apiPath`cars/${shown.car.id}`); showCarInSidebar(shown.car); } catch { /* keep the last one */ }
+    const id = shown.car?.id;
+    if (!id) return;
+    try {
+      const car = withHeard(await api.get(api.apiPath`cars/${id}`));
+      if (shown.car?.id !== id) return; // another car was opened meanwhile: this answer is not about it
+      shown.car = car;
+      showCarInSidebar(car);
+    } catch (e) {
+      // not for this account any more: nothing of it stays; any other failure keeps the last one
+      if (e?.status === 404 && shown.car?.id === id) { shown.car = null; showCarInSidebar(null); }
+    }
   }, 2000);
 }
 
@@ -433,6 +466,10 @@ export function initFrame() {
       early = false;
       started = false;
       stopEvents?.(); stopEvents = null;
+      // the next person to sign in here may not see this car
+      heard.clear();
+      shown.car = null;
+      showCarInSidebar(null);
     }
   });
 }
@@ -474,7 +511,7 @@ export async function update({ s, info, car, period, tz = null }) {
   if (car) showCarInSidebar(car);
   else if (s.page !== 'sign-in' && s.page !== 'setup') {
     const my = s;
-    const c = await lastCarForSidebar();
+    const c = withHeard(await lastCarForSidebar());
     // a page without a car shows the last car's clock
     if (state.current() === my) { showCarInSidebar(c); shown.car = c; if (c) { shown.tz = c.time_zone; tickClock(); } showAllowed(); }
   }

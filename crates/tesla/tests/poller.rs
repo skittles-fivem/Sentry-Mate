@@ -445,6 +445,22 @@ async fn unmatched_cars_are_not_polled_and_new_ones_become_cars() {
     assert!(r.p.tick(r.now).await.is_none());
 }
 
+#[tokio::test]
+async fn a_new_car_whose_match_cannot_be_saved_is_made_once() {
+    let mut r = rig(Some(Match::New), tesla::Cadence::default());
+    r.store.fail_writes_for_tests(u32::MAX);
+    r.run(5 * MIN).await;
+    assert_eq!(r.sink.new_cars.lock().unwrap().len(), 1, "a car more at each try");
+    assert_eq!(r.store.get("ta1").unwrap().cars[0].matched, Some(Match::New), "the save did not fail");
+    // the server starts again and the disk takes writes: the car made then is the one matched
+    r.restart();
+    r.store.fail_writes_for_tests(0);
+    r.run(6 * MIN).await;
+    assert_eq!(r.sink.new_cars.lock().unwrap().len(), 1);
+    assert_eq!(r.store.get("ta1").unwrap().cars[0].matched, Some(Match::Car { car: 101 }));
+    assert!(r.sink.asks.lock().unwrap().is_empty(), "a new car chosen again later would be this one");
+}
+
 /// A rig whose account knows only another vehicle (made up, matched to car 7), so the one Tesla lists (`1001`,
 /// `VIN_A`) is new to it at the next list.
 fn rig_with_a_new_vehicle() -> Rig {
@@ -783,4 +799,119 @@ async fn a_huge_retry_after_neither_panics_nor_drops_the_wait() {
     assert!(next >= T0 + 3_600_000, "no wait: {}", next.saturating_sub(T0));
     r.run(3 * 3_600_000).await;
     assert_eq!(r.tesla.calls("list").len(), 1);
+}
+
+/// The poller's first tick, its token due for renewal, with the save of the renewed tokens failing (as on a disk full
+/// for a moment).
+async fn renewed_but_not_saved() -> Rig {
+    let mut r = rig(Some(Match::Car { car: 7 }), tesla::Cadence::default());
+    r.store.update("ta1", None, |_, c| c.access_expires_ms = T0).unwrap();
+    r.store.fail_writes_for_tests(1);
+    r.run(1).await;
+    assert_eq!(r.tesla.calls("refresh").len(), 1);
+    assert_eq!(r.store.credentials("ta1").unwrap().refresh.expose(), "rt-0", "the save did not fail");
+    assert_eq!(r.store.get("ta1").unwrap().last_error.unwrap().code, "store_failed");
+    r
+}
+
+#[tokio::test]
+async fn renewed_tokens_that_could_not_be_saved_are_saved_by_a_later_try() {
+    // the poller goes on, or is replaced meanwhile (a settings change)
+    for restart in [false, true] {
+        let mut r = renewed_but_not_saved().await;
+        if restart {
+            r.restart();
+        }
+        r.run(2 * MIN).await;
+        assert_eq!(r.tesla.calls("refresh").len(), 1, "the spent refresh token was sent again");
+        assert_eq!(r.store.credentials("ta1").unwrap().refresh.expose(), "rt-1");
+        let a = r.store.get("ta1").unwrap();
+        assert_eq!((a.state, a.last_error), (AccountState::Ok, None));
+        assert!(a.last_ok_ms.is_some(), "the read after it was not stored");
+        assert!(!r.tesla.calls("list").is_empty());
+        r.tesla.set(|w| assert!(w.stored_before_use, "used before it was stored"));
+        assert!(!r.sink.changed.lock().unwrap().contains(&AccountState::SignInNeeded));
+    }
+}
+
+#[tokio::test]
+async fn renewed_tokens_are_saved_also_once_the_account_is_paused() {
+    let mut r = renewed_but_not_saved().await;
+    r.store.update("ta1", None, |a, _| a.paused = true).unwrap();
+    r.run(2 * MIN).await;
+    assert_eq!(r.store.credentials("ta1").unwrap().refresh.expose(), "rt-1");
+    assert_eq!((r.tesla.calls("refresh").len(), r.tesla.calls("list").len()), (1, 0));
+    // the error is over, but nothing was read of Tesla
+    let a = r.store.get("ta1").unwrap();
+    assert_eq!((a.state, a.last_error, a.last_ok_ms), (AccountState::Ok, None, None));
+    assert_eq!(r.p.status().last_ok_ms, None);
+}
+
+#[tokio::test]
+async fn a_half_added_account_whose_renewed_tokens_were_saved_late_is_completed() {
+    // the poller goes on, or is replaced meanwhile (a settings change)
+    for restart in [false, true] {
+        let mut r = rig(None, tesla::Cadence::default());
+        // as a server that stopped before its vehicles were read left it, its token due for renewal
+        r.store
+            .update("ta1", None, |a, c| {
+                a.cars.clear();
+                a.state = AccountState::Checking;
+                c.access_expires_ms = T0;
+            })
+            .unwrap();
+        r.restart();
+        r.store.fail_writes_for_tests(1);
+        r.run(1).await;
+        assert_eq!(r.store.get("ta1").unwrap().last_error.unwrap().code, "store_failed");
+        if restart {
+            r.restart();
+        }
+        r.run(2 * MIN).await;
+        assert_eq!(r.tesla.calls("refresh").len(), 1, "the spent refresh token was sent again");
+        assert_eq!(r.store.credentials("ta1").unwrap().refresh.expose(), "rt-1");
+        assert_eq!(r.tesla.calls("list").len(), 1, "its vehicles were not read");
+        let a = r.store.get("ta1").unwrap();
+        assert_eq!((a.state, a.last_error, a.cars.len()), (AccountState::Ok, None, 1));
+        assert!(a.last_ok_ms.is_some());
+    }
+}
+
+#[tokio::test]
+async fn an_admins_new_sign_in_wins_over_renewed_tokens_not_saved_yet() {
+    let mut r = renewed_but_not_saved().await;
+    r.store
+        .update("ta1", None, |a, c| {
+            c.refresh = Secret::new("rt-admin");
+            c.access = Some(Secret::new("at-admin"));
+            c.access_expires_ms = T0 + 8 * 3_600_000;
+            a.state = AccountState::Ok;
+            a.last_error = None;
+        })
+        .unwrap();
+    r.tesla.set(|w| {
+        w.valid_refresh = "rt-admin".into();
+        w.valid_access = "at-admin".into();
+    });
+    r.run(2 * MIN).await;
+    assert_eq!(r.store.credentials("ta1").unwrap().refresh.expose(), "rt-admin");
+    assert_eq!(r.tesla.calls("refresh").len(), 1);
+    assert!(!r.tesla.calls("list").is_empty());
+    assert_eq!(r.store.get("ta1").unwrap().state, AccountState::Ok);
+}
+
+#[tokio::test]
+async fn while_renewed_tokens_cannot_be_saved_nothing_is_asked_of_tesla() {
+    let mut r = renewed_but_not_saved().await;
+    r.store.fail_writes_for_tests(u32::MAX);
+    r.run(10 * MIN).await;
+    assert_eq!((r.tesla.calls("refresh").len(), r.tesla.calls("list").len()), (1, 0));
+    assert_eq!(r.store.credentials("ta1").unwrap().refresh.expose(), "rt-0");
+    // the disk has room again
+    r.store.fail_writes_for_tests(0);
+    r.run(11 * MIN).await;
+    assert_eq!(r.tesla.calls("refresh").len(), 1, "the spent refresh token was sent again");
+    assert_eq!(r.store.credentials("ta1").unwrap().refresh.expose(), "rt-1");
+    assert_eq!(r.store.get("ta1").unwrap().state, AccountState::Ok);
+    assert!(!r.tesla.calls("list").is_empty());
 }

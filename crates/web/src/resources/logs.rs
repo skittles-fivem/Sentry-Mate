@@ -19,6 +19,7 @@
 use super::now::{answer, failed, list_answer, period};
 use crate::accounts_admin::{confirm_code, confirm_password};
 use crate::ctx::{Admin, target};
+use crate::heavy::{self, Sent};
 use crate::{ApiError, ApiResult, AppState, CarParam, JsonBody, Params, Viewer};
 use axum::Json;
 use axum::Router;
@@ -31,6 +32,7 @@ use engine::query as q;
 use ingest::judge::Pick;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
 
 /// Names one request may give.
 pub const NAMES_MAX: usize = 100_000;
@@ -261,8 +263,15 @@ const CHUNK: usize = 64 * 1024;
 
 /// A body written on a blocking thread a piece at a time as it is sent: `produce` gets a sink that takes bytes and
 /// says false once the download went away. It runs with a cancel flag ([`engine::query::decoding::with_cancel`]) set
-/// as soon as the download goes away, so a log being unpacked between two pieces stops too.
+/// as soon as the download goes away, so a log being unpacked between two pieces stops too. A client that is there but
+/// takes nothing for [`heavy::STALLED`] (a paused download) ends it too: `produce` and what it holds (its turn) go, and
+/// the body breaks off for whoever reads on, never passing for a whole one.
 pub(crate) fn streamed(produce: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool) + Send + 'static) -> Response {
+    streamed_within(heavy::STALLED, produce)
+}
+
+/// [`streamed`], given up once nothing was taken for `wait`.
+fn streamed_within(wait: Duration, produce: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool) + Send + 'static) -> Response {
     use std::sync::atomic::{AtomicBool, Ordering};
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
     let flag = std::sync::Arc::new(AtomicBool::new(false));
@@ -276,6 +285,7 @@ pub(crate) fn streamed(produce: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool) + Sen
     tokio::task::spawn_blocking(move || {
         let mut buf: Vec<u8> = Vec::with_capacity(CHUNK + 1024);
         let mut gone = false;
+        let mut stalled = false;
         let seen = flag.clone();
         let mut sink = |b: &[u8]| {
             if gone || seen.load(Ordering::Relaxed) {
@@ -283,8 +293,10 @@ pub(crate) fn streamed(produce: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool) + Sen
                 return false;
             }
             buf.extend_from_slice(b);
-            if buf.len() >= CHUNK && tx.blocking_send(Ok(bytes::Bytes::from(std::mem::take(&mut buf)))).is_err() {
-                gone = true;
+            if buf.len() >= CHUNK {
+                let sent = heavy::send_within(&tx, Ok(bytes::Bytes::from(std::mem::take(&mut buf))), wait);
+                stalled = sent == Sent::Stalled;
+                gone = sent != Sent::Yes;
             }
             !gone
         };
@@ -292,7 +304,13 @@ pub(crate) fn streamed(produce: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool) + Sen
         // the watcher's hold on the channel goes, so the body ends
         watch.abort();
         if !gone && !buf.is_empty() {
-            let _ = tx.blocking_send(Ok(bytes::Bytes::from(buf)));
+            stalled = heavy::send_within(&tx, Ok(bytes::Bytes::from(buf)), wait) == Sent::Stalled;
+        }
+        if stalled {
+            // (the pieces still waiting go out if the client reads on, then this: no thread waits for it meanwhile)
+            tokio::spawn(async move {
+                let _ = tx.send(Err(std::io::Error::other("the download stood still for too long"))).await;
+            });
         }
     });
     axum::body::Body::from_stream(crate::csv::Chunks(rx)).into_response()
@@ -333,7 +351,7 @@ async fn file(
         _ => "as uploaded",
     };
     // the turn first: a download refused for being one too many (429, 503) is not in the audit log
-    let turn = if how == "candump" { Some(app.heavy.turn(v.id()).await?) } else { None };
+    let turn = if how == "candump" { Some(app.heavy.download_turn(v.id()).await?) } else { None };
     let summary = format!("Downloaded the CAN log {name} of {} ({words})", app.car_name(car));
     v.audit(&app, "can-log-downloaded", Some(&target("car", Some(car), "")), &summary).await?;
     let base = name.strip_suffix(".log.xz").unwrap_or(&name).to_string();
@@ -401,7 +419,7 @@ async fn window(
         app.car_name(car)
     );
     // the turn first: a download refused for being one too many (429, 503) is not in the audit log
-    let turn = app.heavy.turn(v.id()).await?;
+    let turn = app.heavy.download_turn(v.id()).await?;
     v.audit(&app, "can-window-downloaded", Some(&target("car", Some(car), "")), &summary).await?;
     let short: String = key.chars().take(16).collect();
     let res = streamed(move |sink| {
@@ -416,4 +434,36 @@ async fn window(
             attachment(res, "text/csv; charset=utf-8", &format!("can-{short}-{a}-{b}-signals.csv"))
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
+    use super::*;
+
+    /// A download whose client is there but reads nothing (paused) ends by itself and gives its turn back, and breaks
+    /// off when it is read on: it never passes for a whole file.
+    #[tokio::test]
+    async fn a_download_nobody_reads_gives_its_turn_back_and_breaks_off() {
+        let h = heavy::Heavy::new(1, Duration::from_secs(20));
+        let turn = h.download_turn(1).await.unwrap();
+        let res = streamed_within(Duration::from_millis(50), move |sink| {
+            let _turn = turn;
+            while sink(&[b'x'; 1024]) {}
+        });
+        assert!(h.download_turn(2).await.is_ok(), "a download nobody reads kept its turn");
+        assert!(axum::body::to_bytes(res.into_body(), usize::MAX).await.is_err(), "it passed for a whole one");
+    }
+
+    /// One that is read to its end is whole.
+    #[tokio::test]
+    async fn a_download_that_is_read_is_whole() {
+        let res = streamed_within(Duration::from_secs(20), |sink| {
+            for _ in 0..1000 {
+                assert!(sink(&[b'x'; 1024]));
+            }
+        });
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(body.len(), 1000 * 1024);
+    }
 }

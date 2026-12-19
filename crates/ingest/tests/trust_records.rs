@@ -6,6 +6,7 @@ use base64::Engine;
 use ingest::judge::{Book, Pin, Record, Status, Trusted};
 use ingest::{Judge, Store};
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+use p256::elliptic_curve::Generate;
 use p256::pkcs8::EncodePublicKey;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -127,7 +128,7 @@ async fn a_journal_record_cut_by_a_crash_is_dropped_and_the_state_before_is_inta
 async fn the_journal_is_folded_into_generations_and_the_chain_reads_across_them() {
     let t = setup();
     let judge = Judge::new(t.store.clone()).compact_after(5);
-    let key = SigningKey::random(&mut rand_core::OsRng);
+    let key = SigningKey::generate();
     let logs = chain_of(&key, 12);
     for (name, log, side) in &logs {
         arrive(&t, &judge, &format!("{name}.json"), side).await;
@@ -156,8 +157,8 @@ async fn the_journal_is_folded_into_generations_and_the_chain_reads_across_them(
 async fn the_owner_trusts_another_key_and_the_old_keys_logs_stay_verified() {
     let t = setup();
     let judge = Judge::new(t.store.clone()).compact_after(3);
-    let first = SigningKey::random(&mut rand_core::OsRng);
-    let second = SigningKey::random(&mut rand_core::OsRng);
+    let first = SigningKey::generate();
+    let second = SigningKey::generate();
     let a = chain_of(&first, 2);
     for (name, log, side) in &a {
         arrive(&t, &judge, name, log).await;
@@ -182,7 +183,7 @@ async fn the_owner_trusts_another_key_and_the_old_keys_logs_stay_verified() {
     assert_eq!(signers.pin.unwrap().fingerprint, fp(&first));
 
     // only a key that signed some of the car key's logs can be trusted; the one trusted already is said so
-    let stranger = SigningKey::random(&mut rand_core::OsRng);
+    let stranger = SigningKey::generate();
     assert_eq!(judge.trust_key(KEY, &fp(&stranger)).await.unwrap(), Trusted::NotSeen);
     assert_eq!(judge.trust_key(KEY, &fp(&first).to_uppercase()).await.unwrap(), Trusted::Already);
     // typed without colons, in capitals: the key as the logs name it is kept
@@ -228,8 +229,8 @@ async fn the_owner_trusts_another_key_and_the_old_keys_logs_stay_verified() {
 async fn trusting_another_key_is_kept_whole_or_not_at_all() {
     let t = setup();
     let judge = Judge::new(t.store.clone()).compact_after(3);
-    let first = SigningKey::random(&mut rand_core::OsRng);
-    let second = SigningKey::random(&mut rand_core::OsRng);
+    let first = SigningKey::generate();
+    let second = SigningKey::generate();
     for (name, log, side) in &chain_of(&first, 2) {
         arrive(&t, &judge, name, log).await;
         arrive(&t, &judge, &format!("{name}.json"), side).await;
@@ -267,7 +268,7 @@ async fn trusting_another_key_is_kept_whole_or_not_at_all() {
 #[tokio::test]
 async fn trust_records_of_the_format_before_are_read_and_moved_over() {
     let t = setup();
-    let key = SigningKey::random(&mut rand_core::OsRng);
+    let key = SigningKey::generate();
     let logs = chain_of(&key, 2);
     // one key's records as the version before kept them: the whole book in one sealed trust.json
     let (done, waiting) = (&logs[0], &logs[1]);
@@ -295,6 +296,7 @@ async fn trust_records_of_the_format_before_are_read_and_moved_over() {
         length: None,
         sidecar_sha256: None,
         unsigned: None,
+        before: None,
     };
     let mut book = Book {
         v: trust::RULES_VERSION,
@@ -349,8 +351,8 @@ async fn trust_records_of_the_format_before_are_read_and_moved_over() {
 async fn a_key_trusted_by_a_command_while_the_server_runs_is_seen_at_once() {
     let t = setup();
     let server = Judge::new(t.store.clone());
-    let first = SigningKey::random(&mut rand_core::OsRng);
-    let second = SigningKey::random(&mut rand_core::OsRng);
+    let first = SigningKey::generate();
+    let second = SigningKey::generate();
     let a = chain_of(&first, 2);
     for (name, log, side) in &a {
         arrive(&t, &server, name, log).await;
@@ -442,7 +444,7 @@ async fn every_written_record_is_told_once_it_is_on_disk_and_waiting_ones_are_no
 #[tokio::test]
 async fn failed_logs_judged_by_older_rules_are_judged_again_once() {
     let t = setup();
-    let key = SigningKey::random(&mut rand_core::OsRng);
+    let key = SigningKey::generate();
     let logs = chain_of(&key, 4);
     for (i, (name, log, side)) in logs.iter().enumerate() {
         // log 2 changed after it was signed
@@ -471,6 +473,7 @@ async fn failed_logs_judged_by_older_rules_are_judged_again_once() {
         length: None,
         sidecar_sha256: None,
         unsigned: None,
+        before: None,
     };
     // as an older version left them: log 1 judged before its sidecar came (and never again), log 2's file changed
     let mut book = Book {

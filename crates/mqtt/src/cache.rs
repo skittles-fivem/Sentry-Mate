@@ -19,13 +19,16 @@ pub(crate) struct Sent {
     /// The fields an earlier connection of this run left a value on (a bit by [`Field::index`]): one no longer known
     /// on this connection is cleared, as on the one that sent it, though nothing was sent on this one yet.
     pub left: u128,
+    /// The fields this run ever sent anything on, a clear included (a bit each, as `left`): those the broker may hold
+    /// a value of when it did not confirm what was sent last ([`SentCache::unconfirmed`]).
+    pub touched: u128,
 }
 
-const _: () = assert!(Field::COUNT <= 128, "Sent::left has a bit for each field");
+const _: () = assert!(Field::COUNT <= 128, "Sent::left and Sent::touched have a bit for each field");
 
 impl Default for Sent {
     fn default() -> Sent {
-        Sent { discovery: 0, fields: [0; Field::COUNT], left: 0 }
+        Sent { discovery: 0, fields: [0; Field::COUNT], left: 0, touched: 0 }
     }
 }
 
@@ -44,7 +47,7 @@ impl Sent {
             let on = if h == 0 { self.left >> i & 1 == 1 } else { h != empty };
             left |= u128::from(on) << i;
         }
-        Sent { left, ..Sent::default() }
+        Sent { left, touched: self.touched, ..Sent::default() }
     }
 }
 
@@ -84,6 +87,15 @@ impl SentCache {
     pub fn forget(&mut self, car: CarId) {
         self.hot.remove(&car);
         self.cold.remove(&car);
+    }
+
+    /// The connection dropped before the broker confirmed all it was sent of `car`: a clear among it may never have
+    /// arrived (nor one sent before a round of everything again on that connection), so every field this run sent
+    /// anything on counts as left with a value, and one unknown on the next connection is cleared there.
+    pub fn unconfirmed(&mut self, car: CarId) {
+        if let Some(s) = self.hot.get_mut(&car).or_else(|| self.cold.get_mut(&car)) {
+            *s = Sent { left: s.left | s.touched, touched: s.touched, ..Sent::default() };
+        }
     }
 
     /// A new connection (or a round of everything again): nothing counts as sent on it, so every value goes out again,

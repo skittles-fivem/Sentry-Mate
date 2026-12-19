@@ -1649,21 +1649,34 @@ async fn a_record_that_cant_be_read_stops_no_car() {
     let login = Kit::pair_car(&mut admin, k.blue, &blue).await;
     let id = k.sent(&mut admin, "climate-on", json!({})).await;
     k.until(&mut admin, &id, "done").await;
-    // (the Pi's log is held before the clock moves: else the server asks for it once more, and an entry that comes
-    // after the records are damaged below has it write its good link record over the damaged one)
+    // (some of the first log has to be held, so that the one after the damage is the second)
     wait("its first log is held", async || {
         let v = ok(admin.get(&k.url("/control/pi-log")).await);
         v["items"].as_array().unwrap().iter().any(|e| e["id"] == json!(id) && e["segment"] == 1)
     })
     .await;
     k.later(&mut admin, &link, MIN).await;
+    // (that status may have the server ask for the rest of the log, and an entry that comes after the records are
+    // damaged below has it write its good link record over the damaged one: none does once the log is held whole)
+    wait("all of its first log is held", async || {
+        let held = ok(admin.get(&k.url("/control/pi-log")).await)["items"][0]["n"].as_u64();
+        held == Some(k.world().log.len() as u64)
+    })
+    .await;
     drop(link);
     let hour = web::control::store::hour_of(&id).unwrap();
-    for (ns, key) in [("car-links", k.slug()), ("car-commands", format!("{}/{hour:08}", k.slug()))] {
-        assert!(k.engine.db().kv().get(ns, &key).unwrap().is_some(), "{ns} {key}");
-        k.engine.db().kv().put(ns, &key, b"not a record").unwrap();
+    let damaged = [("car-links", k.slug()), ("car-commands", format!("{}/{hour:08}", k.slug()))];
+    for (ns, key) in &damaged {
+        assert!(k.engine.db().kv().get(ns, key).unwrap().is_some(), "{ns} {key}");
     }
-    k.restart().await;
+    // (damaged while the server is stopped: no part of the old one is left to write them again)
+    let e = k.engine.clone();
+    k.restart_with(move || {
+        for (ns, key) in &damaged {
+            e.db().kv().put(ns, key, b"not a record").unwrap();
+        }
+    })
+    .await;
     admin = k.s.sign_in_admin().await;
     // the other car's Pi, paired and never heard
     let other = Link::open(&k, &login, Some(blue.clone()), None).await;
@@ -1677,11 +1690,17 @@ async fn a_record_that_cant_be_read_stops_no_car() {
     let id = k.sent(&mut admin, "climate-off", json!({})).await;
     k.until(&mut admin, &id, "done").await;
     k.later(&mut admin, &link, MIN).await;
-    wait("its log is here", async || {
-        let v = ok(admin.get(&k.url("/control/pi-log")).await);
-        v["items"].as_array().unwrap().iter().any(|e| e["id"] == json!(id) && e["segment"] == 2)
-    })
-    .await;
+    // (what was seen last is said: whether the entry is in another segment, never came, or its log is still asked for)
+    let mut seen = Value::Null;
+    for _ in 0..400 {
+        seen = ok(admin.get(&k.url("/control/pi-log")).await);
+        if seen["items"].as_array().unwrap().iter().any(|e| e["id"] == json!(id) && e["segment"] == 2) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let reach = ok(admin.get(&k.url("/control")).await)["reachability"].clone();
+    panic!("its log is not here within 10 s: {seen}; {reach}; the Pi's log has {} entries", k.world().log.len());
 }
 
 /// The CAN key of the made-up logs.

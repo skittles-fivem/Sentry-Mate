@@ -961,6 +961,45 @@ fn samples_marked(e: &Engine, car: CarId, d: &Drive) -> QResult<crate::tesla_in:
     Ok(crate::tesla_in::LiveFused { samples, marks: Vec::new() })
 }
 
+/// The seconds of a live drive with their speed alone, and their marks, as [`samples_marked`] gives them: what its
+/// speed bands take, from the inputs' speed columns (a long period's drives read whole, every field of every input,
+/// would take minutes). Where SMO is not the car's first input, whether a second is an API's alone rests on the
+/// other fields too: the drive is read whole then.
+fn speeds_marked(e: &Engine, car: CarId, d: &Drive) -> QResult<crate::tesla_in::LiveFused> {
+    let order = e.source_order(car);
+    if order.rank(model::Input::Smo) != 0 {
+        return samples_marked(e, car, d);
+    }
+    let p = &e.options().fuse;
+    let (a, b) = (d.start_ms, d.end_ms.max(d.start_ms) + 1);
+    let mut read: Vec<(Vec<Sample>, model::Input)> = Vec::new();
+    for (rank, input) in order.iter().enumerate() {
+        let m = p.read_margin_ms(input, rank);
+        let (lo, hi) = (a.saturating_sub(m), b.saturating_add(m));
+        let f = e.db().read_fields::<Sample>(car, model::Stream::from(input), lo, hi, &["speed_kmh"])?;
+        let col = f.values.into_iter().next().map(|(_, col)| col).unwrap_or_default();
+        let speeds = f.t_ms.into_iter().zip(col);
+        read.push((speeds.map(|(t_ms, speed_kmh)| Sample { t_ms, speed_kmh, ..Sample::default() }).collect(), input));
+    }
+    let by: Vec<(&[Sample], model::Input)> = read.iter().map(|(v, i)| (v.as_slice(), *i)).collect();
+    let mut f = timeline::fuse_ordered(&by, &order, p);
+    f.samples.retain(|s| (a..b).contains(&s.t_ms));
+    f.marks.retain(|m| (a..b).contains(&m.0));
+    Ok(crate::tesla_in::LiveFused { samples: f.samples, marks: f.marks })
+}
+
+/// The time (ms) a drive spent in each speed band, by the band's number.
+type Bands = std::collections::BTreeMap<u64, u64>;
+
+/// Adds a step of a drive to its speed bands of `width` km/h: its first sample's `speed` held for the `dt` ms to the
+/// next one. A step longer than `limit` ([`gap_limit`]) has no data, and a car standing still is in no band. The
+/// detail and `/drive-stats` both count by it.
+fn band_step(bands: &mut Bands, width: f64, speed: Option<f64>, dt: u64, limit: u64) {
+    if let Some(v) = speed.filter(|v| *v > 0.5 && dt <= limit) {
+        *bands.entry((v / width).floor() as u64).or_default() += dt;
+    }
+}
+
 /// `/cars/{car}/drives/{drive}`; `speed_band_kph` is 1 to 100 (default 10).
 pub fn drive(e: &Engine, car: CarId, id: u64, speed_band_kph: Option<f64>) -> QResult<DriveDetail> {
     let c = car_of(e, car)?;
@@ -986,7 +1025,7 @@ pub fn drive(e: &Engine, car: CarId, id: u64, speed_band_kph: Option<f64>) -> QR
             .map(|ch| ch.id.to_string())
     };
     let crate::tesla_in::LiveFused { samples: s, marks } = samples_marked(e, car, &d)?;
-    let mut bands: std::collections::BTreeMap<u64, u64> = Default::default();
+    let mut bands = Bands::new();
     // the energy back into the pack: the negative battery power over the drive (each sample's power held until the
     // next, for the gap limit at most: an API's readings are far apart)
     let (mut regen, mut with_power) = (0.0, false);
@@ -999,12 +1038,7 @@ pub fn drive(e: &Engine, car: CarId, id: u64, speed_band_kph: Option<f64>) -> QR
                 regen += -p * dt.min(limit) as f64 / 3_600_000.0;
             }
         }
-        if dt > limit {
-            continue;
-        }
-        if let Some(v) = w[0].speed_kmh.filter(|v| *v > 0.5) {
-            *bands.entry((v / band).floor() as u64).or_default() += dt;
-        }
+        band_step(&mut bands, band, w[0].speed_kmh, dt, limit);
     }
     let speed_bands = bands
         .into_iter()
@@ -1429,8 +1463,10 @@ pub fn drive_stats(
     let mut dist: Vec<f64> = Vec::new();
     let mut best: Option<MaxSpeed> = None;
     let mut dest: std::collections::BTreeMap<String, Destination> = Default::default();
-    let mut bands: std::collections::BTreeMap<u64, u64> = Default::default();
+    let mut bands = Bands::new();
     each::<Drive>(e, car, a, b, None, &shown, false, |d| {
+        // (a drive at a time: a cancelled query ends here)
+        super::decoding::go_on()?;
         let v = view(&c, &d, &x);
         let at = |w: &Where| w.place.as_ref().and_then(|p| parse_place(&p.id)).is_some_and(|id| exclude.contains(&id));
         if at(&v.start) || at(&v.end) {
@@ -1455,18 +1491,25 @@ pub fn drive_stats(
                 n.count += 1;
             }
         }
-        // the time spent in each band, from the drive's speed column alone
+        // the time spent in each band, as the drive's own page counts it
+        if d.source == Source::Live && !d.inputs.without_smo().is_empty() {
+            // an API read the car too, or alone: the speeds of the seconds the drive was built from
+            let crate::tesla_in::LiveFused { samples: s, marks } = speeds_marked(e, car, &d)?;
+            for w in s.windows(2) {
+                let limit = gap_limit(e, api_second(&marks, w[0].t_ms) || api_second(&marks, w[1].t_ms));
+                let dt = w[1].t_ms.saturating_sub(w[0].t_ms);
+                band_step(&mut bands, STAT_BAND_KPH, w[0].speed_kmh, dt, limit);
+            }
+            return Ok(true);
+        }
+        // SMO's or an import's alone: the speed column is all it takes
         let f =
             e.db().read_fields::<Sample>(car, d.source, d.start_ms, d.end_ms.max(d.start_ms) + 1, &["speed_kmh"])?;
         if let Some((_, col)) = f.values.first() {
+            let limit = gap_limit(e, false);
             for i in 1..f.t_ms.len() {
                 let dt = f.t_ms[i].saturating_sub(f.t_ms[i - 1]);
-                if dt > 10_000 {
-                    continue;
-                }
-                if let Some(s) = col[i - 1].filter(|s| *s > 0.5) {
-                    *bands.entry((s / STAT_BAND_KPH).floor() as u64).or_default() += dt;
-                }
+                band_step(&mut bands, STAT_BAND_KPH, col[i - 1], dt, limit);
             }
         }
         Ok(true)

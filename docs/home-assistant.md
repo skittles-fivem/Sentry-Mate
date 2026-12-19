@@ -61,7 +61,9 @@ own Mosquitto add-on or a container next to it. Give each side its own broker us
 
 On the Sentry Mate side, every step is on **Settings → Integrations**. Only an admin who sees every car can change it,
 because it publishes every car (an admin of some cars sees a read-only view). A "Set up Home Assistant" checklist at
-the top of the Home Assistant panel shows how far you are, with a button to each field.
+the top of the Home Assistant panel shows how far you are, with a button to each field. A change that publishes more
+than before (publishing turned on, the position, another car) or to another broker asks for your password again, and
+the two-step code if you use one; what is set up already goes on without asking.
 
 1. **The broker.** In the **MQTT broker** panel, type the broker's **Host** (`broker.example`) and **Port** (8883 with
    TLS, 1883 without), then the **User name** and **Password** of Sentry Mate's broker user. Leave **Encrypt the
@@ -211,9 +213,12 @@ retained), which Home Assistant shows as **unknown** on any sensor, and every te
 empty message as `None` too (its `value_template`), so the empty message right after, or a retained one Home
 Assistant reads after a restart, leaves it unknown (a number or an on/off sensor needs no template: it ignores the
 empty message). The place is the one exception: empty there means at no saved place, a value of its own. Home
-Assistant trims what a template gives, so a text on such a sensor loses any spaces at either end. A value that went unknown while the link was down is cleared once
-Sentry Mate is connected again; one that went unknown while Sentry Mate itself was stopped stays until the car sends
-it again.
+Assistant trims what a template gives, so a text on such a sensor loses any spaces at either end. A value that went
+unknown while the link was down, or just before it dropped, is cleared once Sentry Mate is connected again. One that
+went unknown while Sentry Mate itself was stopped stays until the car sends it again, but for the energy at the
+destination and the while-charging values (charge power, charger type and phases, current limit, time to full, energy
+to finish): those are cleared on each connection while unknown. An API value that goes stale is cleared then, even if
+its input stopped answering.
 
 ## When Home Assistant restarts
 

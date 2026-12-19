@@ -255,9 +255,15 @@ impl Store {
         Ok(())
     }
 
-    /// Where a catch-up's dump is written while it is stored (deleted right after).
+    /// Where a catch-up's dump is written while it is stored (deleted right after): this name and a number, as
+    /// `catchup.dump.0`.
     pub fn dump_path(&self) -> PathBuf {
         self.inner.path.with_file_name("catchup.dump")
+    }
+
+    /// The vault the settings and a catch-up's dump are sealed with.
+    pub(crate) fn vault(&self) -> &Vault {
+        &self.inner.vault
     }
 
     /// Adds (`version` 0, nothing stored yet) or replaces the settings (`version`: the one the caller read). The

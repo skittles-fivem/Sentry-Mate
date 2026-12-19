@@ -61,11 +61,13 @@ services:
       # change the left number.
       - "10101:10101"
 
-    # OPTIONAL: the names / addresses you reach TrueNAS by, for the
+    # OPTIONAL: the public names you reach TrueNAS by, for the
     # certificate. Read only when it is made, on first start; the bridge
-    # pins its SHA-256 and does not check names.
+    # pins its SHA-256 and does not check names. Anyone who can reach a
+    # port can read them, so names and addresses of your home network
+    # (truenas.local, a LAN address) are left out (docs/security.md).
 #    environment:
-#      SENTRY_MATE_NAMES: 192.0.2.20,truenas.local
+#      SENTRY_MATE_NAMES: sentry.example.org
 
     # Both lines are needed, each with a dataset of its own. Without one it
     # does not start, and the log says which.

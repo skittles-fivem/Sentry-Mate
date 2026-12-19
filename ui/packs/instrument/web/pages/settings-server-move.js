@@ -1,4 +1,4 @@
-// Settings: Server and access, "Move to another server" (admin only; part of pages/settings-server.js).
+// Settings: Server and access, "Move to another server" (only for an admin who sees every car; part of pages/settings-server.js).
 // Two ways to take everything to a new Sentry Mate server, with no shell:
 //   - a move code (POST /system/move): both servers are on at once; the new one copies over the network,
 //     this one keeps taking uploads, and the new one takes over by itself. Shown once, big, with Copy.
@@ -121,7 +121,7 @@ export function askPassword(ctx, { title, intro, submit, danger = false, extra =
   return done.then(() => result);
 }
 
-/* ---------------------------------------------------------------- the recovery key, from Settings (admin) */
+/* ---------------------------------------------------------------- the recovery key, from Settings (an admin who sees every car) */
 
 /** The key in a dialog, with Copy, Download and the tick "I have saved it" (POST /system/recovery-key/saved). */
 async function keyDialog(ctx, key, { title, intro, file }) {
@@ -566,7 +566,7 @@ export function movePanel(ctx, { tz, zone }) {
 
   /* ---------------------------------------------------------------- the panel */
   const el = panel({ title: 'Move to another server', icon: 'share', pad: true, id: 'move', cls: 'mv',
-    side: h('span', { class: 'faint' }, 'Admins only') },
+    side: h('span', { class: 'faint' }, 'Admins who see every car') },
   h('p', { class: 'mv-lead' }, 'Take everything to a new Sentry Mate server: logs, cars, accounts, upload tokens and the certificate. No shell and no commands: start the new server with empty folders, then use one of these. ',
     'The CAN Bridge keeps its token and its certificate SHA-256; at most its server address changes.'),
   h('div', { class: 'mv-ways' },

@@ -31,7 +31,7 @@
 //!
 //! The sessions (`items`) download as CSV (`format=csv`).
 
-use super::wall_connector::WallConnectorService;
+use super::wall_connector::{WallConnectorService, share_of};
 use crate::ctx::{Admin, target_of_car};
 use crate::{ApiError, ApiResult, AppState, JsonBody, Params, Viewer, ids};
 use axum::extract::{Path, State};
@@ -725,20 +725,56 @@ fn round(x: f64, places: i32) -> f64 {
     (x * 10f64.powi(places)).round() / 10f64.powi(places)
 }
 
-/// A session's cost: as its charge at the place's price over the wall's kWh, else the place's flat price.
-fn cost(e: &Engine, a: &Attributed, kwh: f64) -> Option<(f64, String)> {
-    if let Some(ch) = &a.charge {
-        let mut priced = ch.clone();
-        priced.energy_used_kwh = Some(kwh);
-        priced.energy_spans = None;
-        let tz = e.db().car(ch.car).ok().flatten().map(|c| c.time_zone).unwrap_or_else(|| "UTC".into());
-        if let Some(c) = engine::costs::price_now(e, &priced, &[], &tz).filter(|c| c.source != "free_supercharging") {
-            return Some((c.amount, c.currency));
+/// What charge `ch` costs at its place's price over the wall's kWh, in those of the sessions it went with among `all`
+/// that `within` picks. It is priced over all of them at once, each one's share of it ([`share_of`]) at the rates of
+/// its own hours ([`engine::costs::price_at_wall`]), so its minutes and session fee count once however many sessions it
+/// went with, and its page and the report give the same cost. `None` without a price.
+pub(super) fn cost_within(
+    e: &Engine,
+    ch: &Charge,
+    all: &[Attributed],
+    within: impl Fn(&Attributed) -> bool,
+) -> Option<(f64, String)> {
+    let mut its: Vec<&Attributed> =
+        all.iter().filter(|a| a.car == Some(ch.car) && a.charges.iter().any(|x| x.id == ch.id)).collect();
+    its.sort_by_key(|a| a.session.start_ms);
+    if !its.iter().any(|a| within(a)) {
+        return None;
+    }
+    let sessions: Vec<(u64, u64, f64)> = its
+        .iter()
+        .map(|a| {
+            let s = &a.session;
+            let kwh = s.energy_kwh().unwrap_or(0.0) * share_of(s, &a.charges, ch.id);
+            (s.start_ms, s.end_ms.unwrap_or(s.last_ms), kwh)
+        })
+        .collect();
+    let (costs, currency) = engine::costs::price_at_wall(e, ch, &sessions)?;
+    let sum: f64 = its.iter().zip(costs).filter(|(a, _)| within(a)).map(|(_, c)| c).sum();
+    Some((round(sum, 2), currency))
+}
+
+/// A session's cost: what its charges cost in it ([`cost_within`], `all` the sessions they may have gone with), the
+/// share of those without a price of their own at the connector's place's flat price (its session fee once), as is a
+/// session with no charge.
+fn cost(e: &Engine, a: &Attributed, all: &[Attributed], kwh: f64) -> Option<(f64, String)> {
+    let flat = |kwh: f64| {
+        let p = e.db().place(a.connector.place?).ok().flatten()?.price?;
+        Some((kwh * p.per_kwh + p.session_fee.unwrap_or(0.0), p.currency))
+    };
+    if a.charges.is_empty() {
+        return flat(kwh);
+    }
+    let here = |x: &Attributed| x.session.id == a.session.id && x.connector.id == a.connector.id;
+    let (mut costs, mut without) = (Vec::new(), None::<f64>);
+    for ch in &a.charges {
+        match cost_within(e, ch, all, here) {
+            Some(c) => costs.push(c),
+            None => *without.get_or_insert(0.0) += kwh * share_of(&a.session, &a.charges, ch.id),
         }
     }
-    let place = e.db().place(a.connector.place?).ok().flatten()?;
-    let p = place.price?;
-    Some((kwh * p.per_kwh + p.session_fee.unwrap_or(0.0), p.currency))
+    costs.extend(without.and_then(flat));
+    costs.into_iter().reduce(|x, y| (x.0 + y.0, x.1))
 }
 
 #[derive(Default)]
@@ -929,12 +965,18 @@ fn build(
     let sees_every = v.sees_every_car();
     // (an unknown car's sessions may be any car's: for an account that sees every car only, admin or not)
     let sees_all = sees_every;
-    let rows: Vec<Attributed> =
-        attributed(e, svc, only, from, to, now).into_iter().filter(|a| sees_connector(v, &a.connector)).collect();
+    // a session counts whole in the period it starts in, and only there: one that began before `from` is the period
+    // before's, else two periods in a row would both count it
+    let rows: Vec<Attributed> = attributed(e, svc, only, from, to, now)
+        .into_iter()
+        .filter(|a| a.session.start_ms >= from && sees_connector(v, &a.connector))
+        .collect();
     // how long each charge is shared with the sessions it went with, at any connector and a day either side of the
-    // period: a charge that spans two sessions gives each its share of the pack's energy, never the whole to both
+    // period: a charge that spans two sessions gives each its share of the pack's energy and of its cost, never the
+    // whole to both
+    let around = attributed(e, svc, None, from.saturating_sub(DAY_MS), to.saturating_add(DAY_MS), now);
     let mut shared: std::collections::HashMap<(CarId, u64), u64> = std::collections::HashMap::new();
-    for a in attributed(e, svc, None, from.saturating_sub(DAY_MS), to.saturating_add(DAY_MS), now) {
+    for a in &around {
         for ch in &a.charges {
             *shared.entry((ch.car, ch.id)).or_default() += a.session.overlap_ms(ch.start_ms, ch.end_ms).max(1);
         }
@@ -980,7 +1022,7 @@ fn build(
                 c.energy_added_kwh.map(|k| k * (mine / all).min(1.0))
             })
             .reduce(|x, y| x + y);
-        let c = cost(e, a, kwh);
+        let c = cost(e, a, &around, kwh);
         totals.add(kwh, pack, c.as_ref());
         match mine {
             Some(car) => by_car.entry(car).or_default().add(kwh, pack, c.as_ref()),
@@ -994,7 +1036,7 @@ fn build(
         };
         // the period it falls in (its start, in the viewer's own time zone, else the server's; local midnights, DST or not); a key only
         // for energy drawn
-        let (bkey, bstart) = period_of(s.start_ms.max(from), group, tz);
+        let (bkey, bstart) = period_of(s.start_ms, group, tz);
         let b = buckets.entry(bkey).or_insert_with(|| Bucket { start_ms: bstart, ..Bucket::default() });
         if kwh > 0.0 {
             let prev = b.by_car.get(&key).and_then(Value::as_f64).unwrap_or(0.0);

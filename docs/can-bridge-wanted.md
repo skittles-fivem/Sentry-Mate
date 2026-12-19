@@ -48,8 +48,12 @@ should have (from its records of what arrived, and from the next log's `prev_nam
    puts it back on the list.
 3. Wanted uploads go with the others (`maxParallel` in all), oldest first, at a low priority behind logs not
    sent yet.
-4. A resent log is judged again as on arrival. Once it is `verified` again (status `check`) the app may delete it,
-   as for any log. It leaves `wanted` at the next ping.
+4. A resent log is judged as the log it was, when it is the very same file: a log of a signing key trusted before is
+   `verified` by when it first came, and one the server used although it is unsigned (from before its car was paired,
+   or on the owner's word) is used again (its `check` stays `failed`, `unsigned`, as it was). Once it is `verified`
+   again (status `check`) the app may delete it, as for any log. It leaves `wanted` once it is judged: at the next
+   ping, or after the 10 minutes a log waits for a sidecar that does not come. That sidecar stays in `wanted`: send it
+   and the log is judged again with it.
 
 ## Refusal
 

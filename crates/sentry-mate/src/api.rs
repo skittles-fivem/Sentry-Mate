@@ -301,7 +301,8 @@ async fn new_car_tokens(State(app): State<AppState>, p: Params) -> ApiResult<Res
 }
 
 async fn create_new_car_token(State(app): State<AppState>, v: Viewer) -> ApiResult<Response> {
-    created(&app, &v, None, |e| q::keys::create_token(e, None)).await
+    let by = v.name().to_string();
+    created(&app, &v, None, move |e| q::keys::create_token(e, None, Some(&by))).await
 }
 
 async fn revoke_new_car_token(
@@ -320,7 +321,8 @@ async fn car_tokens(State(app): State<AppState>, CarParam(car): CarParam, p: Par
 }
 
 async fn create_car_token(State(app): State<AppState>, v: Viewer, CarParam(car): CarParam) -> ApiResult<Response> {
-    created(&app, &v, Some(car), move |e| q::keys::create_token(e, Some(car))).await
+    let by = v.name().to_string();
+    created(&app, &v, Some(car), move |e| q::keys::create_token(e, Some(car), Some(&by))).await
 }
 
 async fn car_token(

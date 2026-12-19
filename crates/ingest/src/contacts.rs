@@ -21,6 +21,10 @@
 //! server and the engine share one [`Contacts`]
 //! ([`crate::Tokens::with_contacts`]); another instance over the same folder only reads the file, again whenever it
 //! changed.
+//!
+//! **A clock that was ahead** (a server that starts before its time is set right) leaves times later than now, in the
+//! file too. They are never shown (as if not known), and the next contact or log takes their place. They are not
+//! dropped when the file is read: the clock may be the wrong one then (behind), and the times right.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -37,6 +41,13 @@ pub const SAVE_EVERY_MS: u64 = 60_000;
 /// Hours of logs arrived per car key kept (7 days, as the connections overview keeps its counters).
 pub const ARRIVAL_HOURS: u64 = 168;
 const HOUR_MS: u64 = 3_600_000;
+/// A time this much later than now is still taken as now (a clock moved by a little).
+const AHEAD_MS: u64 = 60_000;
+
+/// Whether `at_ms` is later than now: it was recorded while the server's clock was ahead.
+pub fn ahead(at_ms: u64, now_ms: u64) -> bool {
+    at_ms > now_ms.saturating_add(AHEAD_MS)
+}
 
 /// Which request it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,9 +102,10 @@ fn newer(slot: &mut Option<Contact>, c: Contact) -> bool {
 }
 
 impl Book {
-    fn note(map: &mut HashMap<String, Contact>, who: &str, c: Contact) {
+    /// Keeps `c` when it is newer than the one kept, or that one is from a clock that was [`ahead`].
+    fn note(map: &mut HashMap<String, Contact>, who: &str, c: Contact, now_ms: u64) {
         match map.get_mut(who) {
-            Some(o) if c.at_ms >= o.at_ms => *o = c,
+            Some(o) if c.at_ms >= o.at_ms || ahead(o.at_ms, now_ms) => *o = c,
             Some(_) => {}
             None => {
                 map.insert(who.to_string(), c);
@@ -204,10 +216,11 @@ impl Contacts {
 
     pub fn seen_at(&self, token_id: &str, key: Option<&str>, call: Call, at_ms: u64) {
         let c = Contact { at_ms, call };
+        let now = crate::store::now_ms();
         let mut g = self.lock();
-        Book::note(&mut g.book.tokens, token_id, c);
+        Book::note(&mut g.book.tokens, token_id, c, now);
         if let Some(k) = key {
-            Book::note(&mut g.book.keys, k, c);
+            Book::note(&mut g.book.keys, k, c, now);
         }
         g.dirty = true;
         g.recorded = true;
@@ -219,31 +232,42 @@ impl Contacts {
     }
 
     pub fn log_arrived_at(&self, key: &str, at_ms: u64) {
+        let now = crate::store::now_ms();
         let mut g = self.lock();
         let t = g.book.logs.entry(key.to_string()).or_insert(at_ms);
-        *t = (*t).max(at_ms);
+        if at_ms > *t || ahead(*t, now) {
+            *t = at_ms;
+        }
         // counted in the hour it arrived, so a day of logs that the server works through later is still a day of
-        // hours (older hours than [`ARRIVAL_HOURS`] before the newest are forgotten)
+        // hours (those more than [`ARRIVAL_HOURS`] before this one are forgotten: not before the newest, which a clock
+        // that was ahead may have put years on)
+        let hour = at_ms / HOUR_MS;
         let hours = g.book.arrivals.entry(key.to_string()).or_default();
-        *hours.entry(at_ms / HOUR_MS).or_default() += 1;
-        if let Some(&newest) = hours.keys().next_back() {
-            let first = (newest + 1).saturating_sub(ARRIVAL_HOURS);
-            if hours.keys().next().is_some_and(|&h| h < first) {
-                *hours = hours.split_off(&first);
-            }
+        *hours.entry(hour).or_default() += 1;
+        let first = (hour + 1).saturating_sub(ARRIVAL_HOURS);
+        if hours.keys().next().is_some_and(|&h| h < first) {
+            *hours = hours.split_off(&first);
+        }
+        // (hours later than this one are kept: a clock that is behind now would make the right ones look so; as many
+        // again at most)
+        while hours.len() as u64 > 2 * ARRIVAL_HOURS {
+            hours.pop_last();
         }
         g.dirty = true;
         g.recorded = true;
     }
 
     /// The logs that arrived whole per hour (hours since 1970; only hours with some) of any of `keys` (a car's), from
-    /// the hour of `from_ms` on, as far as recorded here.
+    /// the hour of `from_ms` on, as far as recorded here (none later than now).
     pub fn arrivals<'a>(&self, keys: impl IntoIterator<Item = &'a str>, from_ms: u64) -> BTreeMap<u64, u64> {
+        let now = crate::store::now_ms();
         let g = self.read_lock();
         let mut out = BTreeMap::new();
         for k in keys {
             for (h, n) in g.book.arrivals.get(k).into_iter().flat_map(|m| m.range(from_ms / HOUR_MS..)) {
-                *out.entry(*h).or_default() += n;
+                if !ahead(h * HOUR_MS, now) {
+                    *out.entry(*h).or_default() += n;
+                }
             }
         }
         out
@@ -251,20 +275,23 @@ impl Contacts {
 
     /// The last contact with this token.
     pub fn token(&self, token_id: &str) -> Option<Contact> {
-        self.read_lock().book.tokens.get(token_id).copied()
+        let now = crate::store::now_ms();
+        self.read_lock().book.tokens.get(token_id).copied().filter(|c| !ahead(c.at_ms, now))
     }
 
     /// The last contact from this car key's bridge.
     pub fn key(&self, key: &str) -> Option<Contact> {
-        self.read_lock().book.keys.get(key).copied()
+        let now = crate::store::now_ms();
+        self.read_lock().book.keys.get(key).copied().filter(|c| !ahead(c.at_ms, now))
     }
 
     /// The newest last contact of any of `keys` (a car's).
     pub fn newest<'a>(&self, keys: impl IntoIterator<Item = &'a str>) -> Option<Contact> {
+        let now = crate::store::now_ms();
         let g = self.read_lock();
         let mut out = None;
         for k in keys {
-            if let Some(c) = g.book.keys.get(k) {
+            if let Some(c) = g.book.keys.get(k).filter(|c| !ahead(c.at_ms, now)) {
                 newer(&mut out, *c);
             }
         }
@@ -273,7 +300,8 @@ impl Contacts {
 
     /// When a log of this key last arrived whole (as far as recorded here).
     pub fn newest_log(&self, key: &str) -> Option<u64> {
-        self.read_lock().book.logs.get(key).copied()
+        let now = crate::store::now_ms();
+        self.read_lock().book.logs.get(key).copied().filter(|t| !ahead(*t, now))
     }
 
     /// Writes the file now when something changed since the last save (blocking: off the async threads). Returns
@@ -315,7 +343,8 @@ impl Contacts {
         let (me, gate) = (self.clone(), gate.clone());
         rt.spawn(async move {
             let due = me.lock().saved_ms.saturating_add(me.every_ms);
-            let wait = due.saturating_sub(crate::store::now_ms());
+            // (never longer than that: the last save may be from a clock that was ahead)
+            let wait = due.saturating_sub(crate::store::now_ms()).min(me.every_ms);
             if wait > 0 {
                 tokio::time::sleep(Duration::from_millis(wait)).await;
             }
@@ -403,6 +432,73 @@ mod tests {
         let got = c.arrivals(["k1"], 0);
         assert_eq!(got, BTreeMap::from([(1_023, 4), (1_000 + ARRIVAL_HOURS + 10, 1)]), "the hours 0 and 5 are gone");
         assert!(got.len() as u64 <= ARRIVAL_HOURS);
+    }
+
+    #[test]
+    fn times_from_a_clock_that_was_ahead_are_not_shown_and_the_next_ones_take_their_place() {
+        const DAY_MS: u64 = 24 * HOUR_MS;
+        let now = crate::store::now_ms();
+        let (_d, v, file) = vault();
+        for (i, wrong) in [now + 3 * HOUR_MS, now + 30 * DAY_MS, now + 3_000 * DAY_MS].into_iter().enumerate() {
+            let c = Contacts::open(&file, "tokens/contacts.sealed", v.clone());
+            let (tok, key) = (format!("t{i}"), format!("k{i}"));
+            c.seen_at(&tok, Some(&key), Call::Upload, wrong);
+            c.log_arrived_at(&key, wrong);
+            assert!(c.save().unwrap());
+            // a file an older server left so: nothing of it is shown, and another key's true contact is
+            let c = Contacts::open(&file, "tokens/contacts.sealed", v.clone());
+            assert_eq!((c.token(&tok), c.key(&key), c.newest_log(&key)), (None, None, None));
+            assert_eq!(c.arrivals([key.as_str()], 0), BTreeMap::new());
+            c.seen_at("other", Some("other"), Call::Status, now - HOUR_MS);
+            let other = Some(Contact { at_ms: now - HOUR_MS, call: Call::Status });
+            assert_eq!(c.newest([key.as_str(), "other"]), other);
+            // the clock set right: the next contact and log count, and an older one still does not go back
+            c.seen_at(&tok, Some(&key), Call::Ping, now);
+            c.log_arrived_at(&key, now);
+            c.seen_at(&tok, Some(&key), Call::Status, now - 50);
+            c.log_arrived_at(&key, now - 50);
+            let ping = Some(Contact { at_ms: now, call: Call::Ping });
+            assert_eq!((c.token(&tok), c.key(&key), c.newest([key.as_str()])), (ping, ping, ping));
+            assert_eq!(c.newest_log(&key), Some(now));
+            assert_eq!(c.arrivals([key.as_str()], 0).values().sum::<u64>(), 2, "each counted in its own hour");
+            assert!(c.save().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_clock_behind_keeps_the_right_hours_and_the_hours_stay_bounded() {
+        let c = Contacts::memory();
+        let now = crate::store::now_ms();
+        c.log_arrived_at("k1", now);
+        // a server that starts in 1970 until its time is set
+        c.log_arrived_at("k1", 5_000);
+        assert_eq!(c.arrivals(["k1"], now), BTreeMap::from([(now / HOUR_MS, 1)]));
+        c.log_arrived_at("k1", now);
+        assert_eq!(c.arrivals(["k1"], 0), BTreeMap::from([(now / HOUR_MS, 2)]), "the hour of 1970 is gone");
+        // however many hours a clock that was ahead left (its first log drops the hours long before it)
+        for h in (1..=3 * ARRIVAL_HOURS).rev() {
+            c.log_arrived_at("k1", now + h * HOUR_MS);
+        }
+        c.log_arrived_at("k1", now);
+        assert!(c.lock().book.arrivals["k1"].len() as u64 <= 2 * ARRIVAL_HOURS);
+        let got = c.arrivals(["k1"], 0);
+        assert_eq!(got.get(&(now / HOUR_MS)), Some(&1));
+        // (the next hour shows too when it begins within [`AHEAD_MS`])
+        assert!(got.keys().all(|h| *h <= now / HOUR_MS + 1), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn a_last_save_from_a_clock_that_was_ahead_does_not_hold_the_next() {
+        let (_d, v, file) = vault();
+        let c = Arc::new(Contacts::open(&file, "tokens/contacts.sealed", v).save_every_ms(0));
+        c.lock().saved_ms = crate::store::now_ms() + 3 * HOUR_MS;
+        c.seen("t1", Some("k1"), Call::Ping);
+        c.save_soon(&gate::Gate::memory());
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !file.exists() && std::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(file.exists());
     }
 
     #[test]

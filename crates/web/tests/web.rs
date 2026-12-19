@@ -707,7 +707,7 @@ async fn tls_1_3_only() {
     )
     .unwrap();
     roots.add(id.chain[0].clone()).unwrap();
-    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_protocol_versions(&[&rustls::version::TLS12])
         .unwrap()
         .with_root_certificates(roots)
@@ -783,7 +783,7 @@ async fn a_body_sent_slowly_is_cut_off() {
     let tls = tokio_rustls::TlsConnector::from(s.tls.clone()).connect(name, tcp).await.unwrap();
     let (mut rd, mut wr) = tokio::io::split(tls);
     let head = "POST /api/v1/session HTTP/1.1\r\nHost: localhost\r\nX-Sentry-Mate: 1\r\n\
-                Content-Type: application/json\r\nContent-Length: 100000\r\n\r\n{";
+                Content-Type: application/json\r\nContent-Length: 10000\r\n\r\n{";
     wr.write_all(head.as_bytes()).await.unwrap();
     let started = std::time::Instant::now();
     let writer = tokio::spawn(async move {

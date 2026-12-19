@@ -8,8 +8,8 @@
 mod common;
 
 use accounts::{
-    Accounts, Audit, Clock, Confirm, Error, Hashing, NewAccount, Options, RIGHT_PASSWORDS_PER_MINUTE, Role, SignIn,
-    SignedIn, TwoStepPolicy,
+    Accounts, Audit, Clock, Confirm, Error, Hashing, MAX_SIGN_INS, NewAccount, Options, RIGHT_PASSWORDS_PER_MINUTE,
+    Role, SignIn, SignedIn, TwoStepPolicy,
 };
 use common::{HOME, OUTSIDE, OWNER_PASSWORD, T0, client, code_at};
 use std::cell::Cell;
@@ -358,4 +358,76 @@ fn one_account_holds_at_most_one_hash_slot() {
     h.clear_hook();
     assert!(admin.is_ok(), "the admin got the other slot: {admin:?}");
     assert!(started.elapsed() < Duration::from_secs(5), "and didn't wait for it: {:?}", started.elapsed());
+}
+
+#[test]
+fn a_flood_of_sign_ins_is_cut_off_and_leaves_home_and_signed_in_people_free() {
+    let h = Hooked::new(2);
+    let owner = h.owner();
+    // as many as may wait at once from outside: the next is told so at once, one from home is not
+    let mut held: Vec<_> = (0..MAX_SIGN_INS).map(|_| h.acc.sign_in_place(false).unwrap()).collect();
+    assert!(matches!(h.acc.sign_in_place(false), Err(Error::Busy)));
+    assert!(matches!(h.acc.sign_in_place(false), Err(Error::Busy)), "a refused one takes no place");
+    assert!(h.acc.sign_in_place(true).is_ok());
+    held.pop();
+    assert!(h.acc.sign_in_place(false).is_ok(), "a place given back is free again");
+    // strangers hold both hash slots (the clock's second read on their threads is inside the password check) until the
+    // owner, signed in from outside, has typed the password again
+    let release = Arc::new(AtomicBool::new(false));
+    let inside = Arc::new(AtomicU64::new(0));
+    let (r2, i2) = (release.clone(), inside.clone());
+    h.set_hook(move |name, n| {
+        if name.starts_with("stranger") && n == 2 {
+            i2.fetch_add(1, Ordering::SeqCst);
+            while !r2.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+    let strangers: Vec<_> = (0..2)
+        .map(|i| {
+            let acc = h.acc.clone();
+            on_thread(&format!("stranger{i}"), move || {
+                acc.sign_in(&format!("nobody{i}"), "a guess", &client(&format!("203.0.113.{}", 60 + i))).map(|_| ())
+            })
+        })
+        .collect();
+    while inside.load(Ordering::SeqCst) < 2 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let confirmed = h.acc.confirm_password_only(&owner, OWNER_PASSWORD);
+    let changed = h.acc.set_password(&owner, OWNER_PASSWORD, owner.account.id, "another fine passphrase");
+    release.store(true, Ordering::SeqCst);
+    for t in strangers {
+        assert!(matches!(t.join().unwrap(), Err(Error::WrongCredentials)));
+    }
+    h.clear_hook();
+    assert!(confirmed.is_ok(), "{confirmed:?}");
+    assert!(changed.is_ok(), "{changed:?}");
+}
+
+// ---------------------------------------------------------------- a stranger can't hold back who is signed in
+
+#[test]
+fn wrong_sign_ins_for_the_owners_name_do_not_stop_the_owner_from_confirming() {
+    let h = Hooked::new(2);
+    let home = h.owner();
+    let SignIn::Done(ns) = h.acc.sign_in("owner", OWNER_PASSWORD, &client(OUTSIDE)).unwrap() else { panic!() };
+    let away = h.acc.authenticate(&ns.token, &client(OUTSIDE)).unwrap();
+    let secret = h.acc.start_two_step(&home).unwrap().secret.to_string();
+    h.acc.confirm_two_step(&home, OWNER_PASSWORD, &code_at(&secret, T0)).unwrap();
+    // a stranger guesses for the owner's name, from the address the owner is at too (one proxy, one café)
+    while !matches!(h.acc.sign_in("owner", "a wrong guess", &client(OUTSIDE)), Err(Error::Throttled { .. })) {}
+    // car control goes off with the password, and a change that needs the code too goes through
+    h.acc.confirm_password_only(&away, OWNER_PASSWORD).unwrap();
+    h.time.fetch_add(30_000, Ordering::SeqCst);
+    h.acc.sign_in("owner", "a wrong guess", &client(OUTSIDE)).err().unwrap();
+    let code = code_at(&secret, T0 + 30_000);
+    h.acc.confirm(&away, OWNER_PASSWORD, Some(&code)).unwrap();
+    // guessing from a browser left open is slowed as before, and holds back no other session
+    for _ in 0..accounts::throttle::FREE_FAILURES {
+        assert!(matches!(h.acc.confirm_password_only(&away, "a wrong guess"), Err(Error::WrongPassword)));
+    }
+    assert!(matches!(h.acc.confirm_password_only(&away, OWNER_PASSWORD), Err(Error::Throttled { .. })));
+    h.acc.confirm_password_only(&home, OWNER_PASSWORD).unwrap();
 }

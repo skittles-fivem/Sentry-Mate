@@ -54,6 +54,10 @@ pub struct State {
     pub products: Value,
     pub data: HashMap<String, Value>,
     pub canned: VecDeque<Canned>,
+    /// The token endpoint does what it was asked, then holds each answer until it gets a permit here.
+    pub hold_tokens: Option<Arc<tokio::sync::Semaphore>>,
+    /// The same for the vehicle list.
+    pub hold_products: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 pub struct Fake {
@@ -101,7 +105,7 @@ fn certs() -> (String, Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
     let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let pem = ck.cert.pem();
     let der = ck.cert.der().clone();
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.key_pair.serialize_der()));
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
     (pem, vec![der], key)
 }
 
@@ -111,7 +115,7 @@ fn server_config(
     alpn: &[u8],
 ) -> rustls::ServerConfig {
     // An empty `alpn`: the server names no protocol at all (an HTTP/1.1-only server).
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -261,10 +265,17 @@ impl Fake {
                             let user_agent = header("user-agent").unwrap_or_default();
                             let body = r.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
                             let body = String::from_utf8_lossy(&body).into_owned();
-                            Ok::<_, std::convert::Infallible>(handle(
-                                &st,
-                                Seen { method, path, query, bearer, body, user_agent, version },
-                            ))
+                            let (token, products) = (path == "/oauth2/v3/token", path == "/api/1/products");
+                            let answer = handle(&st, Seen { method, path, query, bearer, body, user_agent, version });
+                            let hold = {
+                                let s = st.lock().unwrap();
+                                let tokens = s.hold_tokens.clone().filter(|_| token);
+                                tokens.or_else(|| s.hold_products.clone().filter(|_| products))
+                            };
+                            if let Some(h) = hold {
+                                h.acquire().await.unwrap().forget();
+                            }
+                            Ok::<_, std::convert::Infallible>(answer)
                         }
                     });
                     let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
@@ -361,6 +372,8 @@ pub struct MemSink {
     pub auto: Mutex<Vec<(String, String, Option<tesla::Match>)>>,
     /// Each whole VIN a matched vehicle reported: (car, VIN).
     pub whole_vins: Mutex<Vec<(u32, String)>>,
+    /// The new cars asked for whose match is not saved yet: (ask, car).
+    pub asks: Mutex<Vec<(String, u32)>>,
 }
 
 impl tesla::Sink for MemSink {
@@ -368,6 +381,19 @@ impl tesla::Sink for MemSink {
         let mut n = self.new_cars.lock().unwrap();
         n.push(car.clone());
         Ok(100 + u32::try_from(n.len()).unwrap())
+    }
+    fn new_car_for(&self, ask: &str, car: &tesla::NewCar) -> Result<u32, tesla::SinkError> {
+        // the car made for the same ask, as the engine answers
+        let mut asks = self.asks.lock().unwrap();
+        if let Some((_, c)) = asks.iter().find(|(a, _)| a == ask) {
+            return Ok(*c);
+        }
+        let made = self.new_car(car)?;
+        asks.push((ask.to_string(), made));
+        Ok(made)
+    }
+    fn new_car_done(&self, ask: &str) {
+        self.asks.lock().unwrap().retain(|(a, _)| a != ask);
     }
     fn points(&self, car: u32, samples: &[model::Sample], facts: &[tesla::ApiFact]) -> Result<(), tesla::SinkError> {
         self.points.lock().unwrap().push((car, samples.to_vec(), facts.to_vec()));

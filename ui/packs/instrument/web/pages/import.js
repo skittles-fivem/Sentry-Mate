@@ -163,8 +163,8 @@ const FAILURES = {
   mixed_cars: 'The file holds rows that point at cars the file does not describe. Make a fresh, complete backup and try again.',
   no_car: 'The file holds no car. A backup made before TeslaMate saw a car has nothing to import.',
   truncated: 'The file ends part-way through. It was cut short when it was copied; copy it again.',
-  one_file_only: 'A TeslaMate backup / CAN export is imported on its own: upload it alone. Several files at once are for TeslaFi\'s CSVs only.',
-  not_a_teslafi_export: 'Several files go up as one TeslaFi import, and one of them is not a TeslaFi export (the server names it below). Discard this import and upload only TeslaFi\'s CSVs (.csv, .csv.gz or a .zip of them), or that other file on its own.',
+  one_file_only: 'A TeslaMate backup / CAN export is imported on its own: upload it alone. Several files at once are for TeslaFi\'s CSVs only: if the others are TeslaFi\'s, upload them again without the file the server names below.',
+  not_all_teslafi: 'Several files go up as one TeslaFi import, and one of them is not a TeslaFi export (the server names it below). Discard this import and upload only TeslaFi\'s CSVs (.csv, .csv.gz or a .zip of them), or that other file on its own.',
   not_a_can_export: 'This zip is not a Sentry Six Manager CAN export. In Sentry Six Manager, download the CAN export bundle (Nerd panel, Logs + ids.csv, the car\'s key, From before its first log to now) and upload that .zip as it is. A TeslaMate backup is uploaded as the .sql file itself (or .sql.gz, .sql.xz), not zipped.',
   unreadable: 'The file cannot be read as a zip (it is damaged, cut short, encrypted or packed with a method other than deflate). Download it again and upload it as it is.',
   read_failed: 'The server could not read the uploaded file back. Upload it again.',
@@ -280,7 +280,7 @@ export async function mount(ctx) {
     return;
   }
 
-  const S = { jobs: [], cars: [], job: null, match: [], matchErr: null, overlaps: [], holds: [], holdPick: new Map(), groupPick: new Map(), holdsShown: LINES_SHOWN, allPick: null, sending: false };
+  const S = { jobs: [], cars: [], job: null, match: [], matchErr: null, matching: [], starting: false, overlaps: [], holds: [], holdPick: new Map(), groupPick: new Map(), holdsShown: LINES_SHOWN, allPick: null, sending: false };
   // files: the chosen File of each job file (by its index) still to send; sent: each file's offset while sending
   const up = { files: new Map(), sent: new Map(), active: false, paused: false, stop: false, failed: [], startedAt: 0, sentAt0: 0 };
 
@@ -442,6 +442,8 @@ export async function mount(ctx) {
         : `The upload of ${up.failed.map((x) => `${x.name} (at ${bytes(x.off)})`).join(', ')} stopped: ${errorWords(f1.e).text} Choose the files again to go on from there.`);
     }
     if (up.stop) up.files.clear();
+    // the sending ended: the panel offers "Go on" or the file chooser, whatever the read below says (or if it fails)
+    paintAll();
     await refreshJob();
   }
 
@@ -477,19 +479,23 @@ export async function mount(ctx) {
     const j = S.job;
     replace(startErr); startErr.hidden = true;
     if (!j) return;
-    startBtn.disabled = true;
+    const body = isTf(j) ? tfChoice() : {};
+    if (body == null) return;
+    // until it is answered nothing else is sent for it: not a second start, nor a match (refused once it runs)
+    S.starting = true;
+    paintUpload(); paintMatch();
     try {
-      const body = isTf(j) ? tfChoice() : {};
-      if (body == null) { startBtn.disabled = false; return; }
       const r = await ctx.api.post(`imports/${enc(j.id)}/start`, body);
+      S.starting = false;
       if (!ctx.alive()) return;
       setJob(r);
       flash('Import started. You can leave this page; it goes on without it.');
     } catch (e) {
+      S.starting = false;
       if (!ctx.alive()) return;
       replace(startErr, icon('warn', 'ico--sm'), e?.fields ? Object.entries(e.fields).map(([k, v]) => `${k === 'time_zone' ? 'Time zone' : k === 'distance_unit' ? 'Distance' : k === 'temperature_unit' ? 'Temperature' : k}: ${v}`).join(' ') : startWords(e));
       startErr.hidden = false;
-      startBtn.disabled = false;   // a failed start can be tried again (refreshJob below sets it right if the job moved on)
+      paintUpload(); paintMatch();   // a failed start can be tried again (refreshJob below sets it right if the job moved on)
       await refreshJob();
       return;
     }
@@ -536,18 +542,19 @@ export async function mount(ctx) {
         h('p', { class: 'im-file' }, icon('logs', 'ico--sm'), h('b', { class: 'mono' }, j.name), ` · ${bytes(j.bytes_total)}`),
         upBar, upText, upFiles,
         up.active
-          ? h('div', { class: 'row' }, h('button', { class: 'btn btn--sm', type: 'button', onclick: () => { up.paused = true; } }, 'Pause'),
+          ? h('div', { class: 'row' }, h('button', { class: 'btn btn--sm', type: 'button', disabled: up.paused, onclick: () => { up.paused = true; paintUpload(); } }, up.paused ? 'Pausing' : 'Pause'),
             h('span', { class: 'setting-note' }, `Sent over HTTPS in chunks of about 1 MB, each with its SHA-256, so a chunk that arrives damaged is sent again${jobFiles(j).length > 1 ? `; up to ${PARALLEL} files at the same time` : ''}.`))
           : h('div', { class: 'im-resume' },
             h('p', null, up.paused ? 'Paused. ' : 'This upload stopped (the page was closed or the connection broke). ',
               jobFiles(j).length > 1 ? `The server has ${bytes(uploadedOf(j))} of these files. Choose the same files again (all at once is fine) to go on from there; each goes on where it stopped.`
                 : `The server has the first ${bytes(j.uploaded_bytes)}. Choose the same file again to go on from there.`),
-            up.files.size && up.paused ? h('button', { class: 'btn btn--sm btn--primary', type: 'button', onclick: () => upload(S.job) }, 'Go on') : drop)));
+            up.files.size && up.paused ? h('button', { class: 'btn btn--sm btn--primary', type: 'button', onclick: () => { showUpErr(null); upload(S.job); } }, 'Go on') : drop)));
     }
     parts.push(upErr);
     // what failed, in words
     if (j && j.status === 'failed') {
-      const code = j.error?.code;
+      // a file that is not TeslaFi's among several, or no TeslaFi data in the one file: the server's code is the same
+      const code = j.error?.code === 'not_a_teslafi_export' && jobFiles(j).length > 1 ? 'not_all_teslafi' : j.error?.code;
       replace(failBox, h('p', { class: 'im-fail-head' }, icon('warn', 'ico--sm'), endHead(j) || (j.checked_ms ? 'The import failed' : 'The check found a problem')),
         h('p', null, FAILURES[code] || j.error?.message || 'The server gave no reason.'),
         FAILURES[code] && j.error?.message ? h('p', { class: 'setting-note' }, 'The server says: ', j.error.message) : null,
@@ -565,9 +572,12 @@ export async function mount(ctx) {
 
     // Start: possible only when checked and every car has a match
     const unmatched = S.match.filter((c) => c.match == null).length;
-    const canStart = j?.status === 'ready' && !unmatched;
+    // and the server has answered every choice: a match that came after the start would be refused
+    const saving = j?.status === 'ready' && onTheWay().length > 0;
+    const canStart = j?.status === 'ready' && !unmatched && !saving && !S.starting;
     startBtn.disabled = !canStart;
     replace(startWhy, !j ? 'Choose a file first.'
+      : saving ? 'Saving where the cars go.'
       : j.status === 'ready' ? (isTf(j) && !unmatched ? 'Checked and matched: confirm the time zone and units below, then start.' : isCan(j) ? 'Checked: ready to start. Each log goes to the car of its car key.' : unmatched ? `Match ${unmatched === 1 ? 'the last imported car' : `${unmatched} imported cars`} below first.` : 'Checked and matched: ready to start.')
         : j.status === 'uploading' || j.status === 'checking' ? 'Possible once the whole file is uploaded and checked.'
           : j.status === 'importing' ? 'Running now.' : j.status === 'done' ? 'This import is done. Upload a file to import again.'
@@ -650,20 +660,45 @@ export async function mount(ctx) {
   const progressPanel = panel({ title: 'Progress', icon: 'pulse', side: h('span', { class: 'im-age' }) }, progBox);
 
   /* ---------------------------------------------------------------- matching the cars */
+  // The matches are read and sent one at a time, each once the one before it is answered. Side by side, the server
+  // could take two in the other order, and an older answer drawn last would show a choice that no longer holds.
+  let matchTurn = Promise.resolve();
+  const inTurn = (fn) => { const p = matchTurn.then(fn); matchTurn = p.catch(() => {}); return p; };
   async function loadMatch() {
-    S.match = []; S.matchErr = null;
+    S.matchErr = null;
     const j = S.job;
-    if (!j || !['checking', 'ready'].includes(j.status)) return;
-    try { S.match = (await ctx.api.get(`imports/${enc(j.id)}/cars`)).items || []; } catch (e) { if (e?.code !== 'not_checked') S.matchErr = e; }
+    if (!j || !['checking', 'ready'].includes(j.status)) { S.match = []; return; }
+    await inTurn(async () => {
+      let items = [];
+      try { items = (await ctx.api.get(`imports/${enc(j.id)}/cars`)).items || []; } catch (e) { if (e?.code !== 'not_checked') S.matchErr = e; }
+      if (S.job?.id === j.id) S.match = items;
+    });
   }
-  async function setMatch(c, value) {
+  // the choices not answered yet for the import shown (one discarded meanwhile may still have some)
+  const onTheWay = () => S.matching.filter((x) => x.job === S.job?.id);
+  // the cars as chosen here: a choice still on its way shows as chosen, not as the server last said
+  function chosenMatch() {
+    const way = new Map(onTheWay().map((x) => [x.tm_car, x.match]));
+    return way.size ? S.match.map((c) => (way.has(c.tm_car) ? { ...c, match: way.get(c.tm_car) } : c)) : S.match;
+  }
+  function setMatch(c, value) {
+    const id = S.job.id, item = { job: id, tm_car: c.tm_car, match: value };
+    S.matching.push(item);
+    paintUpload();   // Start waits for the answer
+    return inTurn(() => sendMatch(id, item, c, value));
+  }
+  async function sendMatch(id, item, c, value) {
+    const answered = () => { S.matching = S.matching.filter((x) => x !== item); };
+    if (S.job?.id !== id) { answered(); return; }   // discarded meanwhile
     try {
-      const r = await ctx.api.put(`imports/${enc(S.job.id)}/cars`, { items: [{ tm_car: c.tm_car, match: value }] });
-      if (!ctx.alive()) return;
+      const r = await ctx.api.put(`imports/${enc(id)}/cars`, { items: [{ tm_car: c.tm_car, match: value }] });
+      answered();
+      if (!ctx.alive() || S.job?.id !== id) return;
       S.match = r.items || S.match;
       flash(value === 'new' ? `${c.name} will be added as a new car.` : value === 'leave_out' ? `${c.name} will be left out.` : `${c.name} goes to ${carName(value)}.`);
     } catch (e) {
-      if (!ctx.alive()) return;
+      answered();
+      if (!ctx.alive() || S.job?.id !== id) return;
       flash(e?.fields ? Object.values(e.fields).join(' ') : errorWords(e).text, { kind: 'error' });
     }
     paintMatch(); paintUpload(); paintReport();
@@ -678,11 +713,11 @@ export async function mount(ctx) {
       { key: 'charges', label: 'Charges', num: true, sort: true, render: (c) => cnt(c.charges) },
       { key: 'first_ms', label: 'History', sort: true, render: (c) => `${date(c.first_ms, tz)} – ${date(c.last_ms, tz)}`, csv: false },
       { key: 'match', label: 'Goes to', csv: (c) => c.match ?? 'not chosen', render: (c) => {
-        const taken = new Set(S.match.filter((x) => x.tm_car !== c.tm_car && x.match && x.match !== 'new' && x.match !== 'leave_out').map((x) => x.match));
+        const taken = new Set(chosenMatch().filter((x) => x.tm_car !== c.tm_car && x.match && x.match !== 'new' && x.match !== 'leave_out').map((x) => x.match));
         // sold cars last, in a "Sold cars" group, unless chosen or suggested (same VIN prefix)
         const carOpts = soldParts(S.cars, [c.match, c.suggested]);
         const carOpt = (x) => h('option', { value: x.id, selected: c.match === x.id, disabled: taken.has(x.id) }, `${x.name}${x.id === c.suggested ? ' (same VIN prefix)' : ''}${taken.has(x.id) ? ' (taken)' : ''}`);
-        const sel = h('select', { class: 'input select im-select', 'aria-label': `Where ${c.name}'s history goes`, disabled: S.job?.status !== 'ready' && S.job?.status !== 'checking',
+        const sel = h('select', { class: 'input select im-select', 'aria-label': `Where ${c.name}'s history goes`, disabled: S.starting || (S.job?.status !== 'ready' && S.job?.status !== 'checking'),
           onchange: () => setMatch(c, sel.value) },
         c.match == null ? h('option', { value: '', selected: true, disabled: true }, 'Choose…') : null,
         carOpts.main.map(carOpt),
@@ -712,7 +747,7 @@ export async function mount(ctx) {
   function paintMatch() {
     const show = S.job && ['checking', 'ready'].includes(S.job.status) && !isCan(S.job);
     matchWrap.hidden = !show;
-    if (show) matchTable.setRows(S.match);
+    if (show) matchTable.setRows(chosenMatch());
     paintTfStep();
   }
 
@@ -930,6 +965,9 @@ export async function mount(ctx) {
   /* ---------------------------------------------------------------- TeslaFi's report */
   function paintTfReport(rep) {
     reportTables.hidden = false; carsWrap.hidden = !(rep.cars || []).length;
+    const uploads = Array.isArray(rep.uploads) ? rep.uploads : [];
+    filesWrap.hidden = uploads.length < 2;
+    filesTable.setRows(uploads.map((u, i) => ({ ...u, order: i })));
     const rws = rep.rows || {}, f = rep.found || {};
     const sk = rowsOf(rws.skipped);
     const rows = Object.entries(rep.tables || {}).map(([name, t], i) => ({ name, order: i, read: t.read, imported: t.imported, would: t.found ?? (t.read - rowsOf(t.skipped)), skipped: rowsOf(t.skipped), bad: [], tf: true }));

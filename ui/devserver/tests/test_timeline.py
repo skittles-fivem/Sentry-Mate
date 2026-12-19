@@ -96,3 +96,25 @@ class States(ServerCase):
         self.assertEqual(items[0]["start_ms"], d["from_ms"])
         allowed = {"driving", "charging", "online", "online_vehicle_bus_only", "asleep", "unknown", "updating"}
         self.assertTrue(kinds <= allowed)
+
+    def test_activity_full(self):
+        # over a long period the strip folds what is too short to draw; full=1 gives each drive its own times
+        lo = NOW - 30 * 86_400_000
+        path = f"/api/v1/cars/c1/activity?from_ms={lo}&to_ms={NOW}"
+        strip = self.c.get(path)["items"]
+        full = self.c.get(path + "&full=1")["items"]
+        least = (NOW - lo) // 1500
+        short = [x for x in full if x["kind"] == "driving" and x["end_ms"] - x["start_ms"] < least]
+        self.assertTrue(short)
+        self.assertLess(len(strip), len(full))
+        spans = {(x["kind"], x["start_ms"], x["end_ms"]) for x in strip}
+        self.assertFalse([x for x in short if ("driving", x["start_ms"], x["end_ms"]) in spans])
+
+    def test_activity_of_the_whole_history(self):
+        # the whole history asks from 1970: what is too short to draw counts from the first data
+        path = "/api/v1/cars/c1/activity"
+        first = self.c.get(f"{path}?from_ms=0&to_ms={NOW}")["items"][0]["start_ms"]
+        to = first + 5 * 86_400_000  # (1/1500 of it is under 5 minutes: shorter than the way to work)
+        whole = self.c.get(f"{path}?from_ms=0&to_ms={to}")["items"]
+        self.assertEqual(whole, self.c.get(f"{path}?from_ms={first}&to_ms={to}")["items"])
+        self.assertIn("driving", {x["kind"] for x in whole})

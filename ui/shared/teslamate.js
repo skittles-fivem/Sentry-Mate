@@ -73,7 +73,7 @@ export const UNENCRYPTED_WARNING = 'Without TLS the password and every value tra
 
 const API_WORDS = {
   plaintext_password: 'A password over plain TCP can be read by anyone on the network: turn TLS on, tick "Allow unencrypted (local network only)", or for a host that takes no password press "Remove the saved password…" first.',
-  password_resend: 'The saved password goes only to the host it was typed for: type it again for the new host, port or TLS setting. For a host that takes no password, first press "Remove the saved password…", then save.',
+  password_resend: 'The saved password goes only to the host it was typed for: type it again for the new host, port, TLS setting or certificate pin. For a host that takes no password, first press "Remove the saved password…", then save.',
   car_taken: 'That car is already matched to another TeslaMate car. Leave that one out first, or pick another car.',
   teslamate_not_added: 'The local TeslaMate is not added any more: another admin may have removed it. The page now shows what there is.',
   stale_version: 'Someone else changed this a moment ago, so nothing was saved. The page now shows their change: make yours again if it is still needed.',
@@ -135,11 +135,13 @@ export function tmSaved(part, saved) {
 }
 
 const PIN_RX = /^(?:[0-9A-Fa-f]{64}|(?:[0-9A-Fa-f]{2}:){31}[0-9A-Fa-f]{2})$/;
+// a pin as the server compares it: without colons, in small letters ('' for none)
+const plainPin = (p) => String(p || '').replace(/:/g, '').toLowerCase();
 const HOST_RX = /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*|\[?[0-9A-Fa-f:]+\]?)$/;
 
 /**
  * The server's rules on a draft, before it is sent: { 'mqtt.host': text, ... } (empty when it is fine). `saved`:
- * the part as GET answered it (password_set, host, port, tls), or null when nothing is saved.
+ * the part as GET answered it (password_set, host, port, tls, pin_sha256), or null when nothing is saved.
  */
 export function tmCheck(part, draft, saved) {
   const f = {};
@@ -161,7 +163,8 @@ export function tmCheck(part, draft, saved) {
   }
   if (Object.keys(f).length) return f;
   const kept = !('password' in draft) && !!saved?.password_set;
-  if (kept && (draft.host !== (saved.host || null) || draft.port !== saved.port || draft.tls !== !!saved.tls)) f[k('password')] = API_WORDS.password_resend;
+  if (kept && (draft.host !== (saved.host || null) || draft.port !== saved.port || draft.tls !== !!saved.tls
+    || (draft.tls && plainPin(draft.pin_sha256) !== plainPin(saved.pin_sha256)))) f[k('password')] = API_WORDS.password_resend;
   else if ((typeof draft.password === 'string' || kept) && !draft.tls && !draft.allow_unencrypted) f[k('password')] = API_WORDS.plaintext_password;
   return f;
 }

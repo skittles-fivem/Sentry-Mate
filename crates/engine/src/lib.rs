@@ -770,6 +770,8 @@ pub(crate) struct Inner {
     pub(crate) job_clear_hook: Mutex<Option<full::ExitHook>>,
     /// Tests: the rebuild jobs about to start meet here once.
     pub(crate) job_start_hook: Mutex<Option<Arc<std::sync::Barrier>>>,
+    /// The cars a whole rebuild was noted on since this engine was made ([`Engine::asked_copied`]).
+    pub(crate) asked_here: Mutex<std::collections::HashSet<CarId>>,
     /// The rebuild jobs running now, and the most at once (tests).
     pub(crate) rebuilds_running: AtomicU64,
     pub(crate) rebuilds_overlap: AtomicU64,
@@ -1217,6 +1219,7 @@ impl Engine {
                 full_since_seed_end_hook: Mutex::new(None),
                 job_clear_hook: Mutex::new(None),
                 job_start_hook: Mutex::new(None),
+                asked_here: Mutex::default(),
                 rebuilds_running: AtomicU64::new(0),
                 rebuilds_overlap: AtomicU64::new(0),
                 full_auto: std::sync::atomic::AtomicBool::new(true),
@@ -1724,8 +1727,8 @@ impl Engine {
     }
 
     /// The car's state word changes later with no new data ([`query::now::state_changes_at`]: a quiet minute
-    /// becomes a sleep, a last sign of charging runs out): its Now is sent once more then, as a sleeping car sends
-    /// nothing that would. One timer per car and time.
+    /// becomes a sleep, a last sign of charging runs out), or a mark of age turns: its Now is sent
+    /// once more then, as a sleeping car sends nothing that would. One timer per car and time.
     fn now_again_when_it_changes(&self, car: CarId) {
         let Ok(handle) = self.handle() else { return };
         let Some(due) = query::now::state_changes(self, car) else { return };
@@ -1764,6 +1767,10 @@ impl Engine {
         handle.spawn(async move { engine.run(rx).await });
         // the cars whose history was made with another decoding: held for a full rebuild, not redone in place
         self.check_versions();
+        // the made-up whole VINs earlier local TeslaMate catch-ups marked cars with
+        if let Err(e) = self.drop_made_up_vin_tags() {
+            tracing::warn!("removing made-up VIN marks: {e}");
+        }
         self.send(Work::Reconcile { car: None });
         // the places' prices from invoices, as the sessions and charges kept now give them
         self.invoice_prices_soon();

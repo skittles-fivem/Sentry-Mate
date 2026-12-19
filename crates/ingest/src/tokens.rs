@@ -49,6 +49,9 @@ pub struct Token {
     pub vehicle_key: Option<String>,
     pub created_ms: u64,
     pub revoked: bool,
+    /// The account of the admin who made it on the web (`None`: made by a command, or before this was kept).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_by: Option<String>,
 }
 
 /// What `<sha256>.json` holds.
@@ -63,6 +66,9 @@ struct Stored {
     /// refused at its first upload.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     may_take: Vec<String>,
+    /// [`Token::made_by`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    made_by: Option<String>,
 }
 
 /// What `<sha256>.key` holds.
@@ -223,8 +229,14 @@ impl Tokens {
         for t in old.tokens.into_iter().filter(|t| valid_hash(&t.hash)) {
             let (file, label) = self.file_of(&t.hash, "json");
             if !file.exists() {
-                let s =
-                    Stored { id: t.id, car: t.car, created_ms: t.created_ms, revoked: t.revoked, may_take: Vec::new() };
+                let s = Stored {
+                    id: t.id,
+                    car: t.car,
+                    created_ms: t.created_ms,
+                    revoked: t.revoked,
+                    may_take: Vec::new(),
+                    made_by: t.made_by,
+                };
                 self.write(&file, &label, &s)?;
             }
             if let Some(k) = t.vehicle_key {
@@ -281,6 +293,7 @@ impl Tokens {
             vehicle_key: None,
             created_ms: s.created_ms,
             revoked: s.revoked,
+            made_by: s.made_by,
         })
     }
 
@@ -318,6 +331,17 @@ impl Tokens {
     /// [`Tokens::create`] for a car that has keys already: its first upload may also take one of `keys` (a
     /// replacement token for a car whose token was lost or revoked).
     pub async fn create_for(&self, car: &str, keys: &[String]) -> std::io::Result<(String, Token)> {
+        self.create_by(car, keys, None).await
+    }
+
+    /// [`Tokens::create_for`], made by the account `made_by`: kept with the token, so that once the account is removed
+    /// the other admins can be told which tokens it made.
+    pub async fn create_by(
+        &self,
+        car: &str,
+        keys: &[String],
+        made_by: Option<&str>,
+    ) -> std::io::Result<(String, Token)> {
         let mut raw = [0u8; 32];
         getrandom::fill(&mut raw).map_err(std::io::Error::other)?;
         let token = format!("{PREFIX}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw));
@@ -330,6 +354,7 @@ impl Tokens {
             vehicle_key: None,
             created_ms: crate::store::now_ms(),
             revoked: false,
+            made_by: made_by.map(str::to_string),
         };
         let (file, label) = self.file_of(&t.hash, "json");
         if let Some(k) = keys.iter().find(|k| !crate::ledger::valid_key(k)) {
@@ -338,7 +363,14 @@ impl Tokens {
         let mut may_take = keys.to_vec();
         may_take.sort();
         may_take.dedup();
-        let s = Stored { id: t.id.clone(), car: t.car.clone(), created_ms: t.created_ms, revoked: false, may_take };
+        let s = Stored {
+            id: t.id.clone(),
+            car: t.car.clone(),
+            created_ms: t.created_ms,
+            revoked: false,
+            may_take,
+            made_by: t.made_by.clone(),
+        };
         self.write(&file, &label, &s)?;
         // (not in the index yet: the next list reads its file, as it reads one another process made)
         Ok((token, t))
@@ -539,7 +571,7 @@ impl Tokens {
             Some(b) => serde_json::from_slice::<Stored>(&b).map_err(other)?.may_take,
             None => Vec::new(),
         };
-        let s = Stored { id: t.id, car: t.car, created_ms: t.created_ms, revoked: true, may_take };
+        let s = Stored { id: t.id, car: t.car, created_ms: t.created_ms, revoked: true, may_take, made_by: t.made_by };
         self.write(&file, &label, &s)?;
         self.cache.lock().unwrap_or_else(PoisonError::into_inner).remove(&t.hash);
         // (the next list reads it again: its file's new stamp, read after this write, could be another process's
@@ -737,6 +769,7 @@ mod tests {
                         created_ms: t.created_ms,
                         revoked: false,
                         may_take: Vec::new(),
+                        made_by: None,
                     };
                     cli.write(&json, &json_label, &st).unwrap();
                 }
@@ -752,6 +785,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn who_made_a_token_is_kept_with_it_and_one_stored_without_still_loads() {
+        let (_d, v, data) = setup().await;
+        let t = Tokens::open(data.join("tokens.json"), v.clone()).await.unwrap();
+        let (tok, made) = t.create_by("car a", &[], Some("alice")).await.unwrap();
+        assert_eq!(made.made_by.as_deref(), Some("alice"));
+        // a file as the versions before wrote it
+        let h = hash("smt_before");
+        let old = serde_json::json!({ "id": "b1", "car": "car b", "created_ms": 5, "revoked": false });
+        let file = data.join("tokens").join(format!("{h}.json"));
+        v.write_file(&file, &format!("tokens/{h}.json"), &serde_json::to_vec(&old).unwrap()).unwrap();
+        let fresh = Tokens::open(data.join("tokens.json"), v.clone()).await.unwrap();
+        assert_eq!(fresh.find(&tok).await.unwrap().made_by.as_deref(), Some("alice"));
+        assert_eq!(fresh.find("smt_before").await.unwrap().made_by, None);
+        // kept when it is revoked
+        assert!(fresh.revoke(&made.id).await.unwrap());
+        let gone = fresh.list().await.into_iter().find(|x| x.id == made.id).unwrap();
+        assert_eq!((gone.revoked, gone.made_by.as_deref()), (true, Some("alice")));
+    }
+
+    #[tokio::test]
     async fn the_single_file_of_before_is_moved_into_the_folder() {
         let (_d, v, data) = setup().await;
         let old = |id: &str, h: String, key: Option<&str>, revoked: bool| Token {
@@ -761,6 +814,7 @@ mod tests {
             vehicle_key: key.map(str::to_string),
             created_ms: 5,
             revoked,
+            made_by: None,
         };
         let tokens = vec![
             old("a1", hash("smt_one"), Some("key-one"), false),

@@ -566,6 +566,8 @@ export function periodParams(r) {
 }
 
 const isDayStart = (ms, tz) => isMs(ms) && startOf(ms, 'day', tz) === ms;
+/** Whether a period is one whole calendar year in the zone: 1 January 00:00 to the next (exclusive). */
+export const isWholeYear = (from, to, tz) => isMs(from) && startOf(from, 'year', tz) === from && to === addPeriod(from, 'year', 1, tz);
 
 /** 'Last 7 days', 'This year', or for a custom period its dates ('Nov 1 – 16, 2026') or date-times. */
 export function periodLabel(r, tz, now = null) {
@@ -579,15 +581,16 @@ export function periodLabel(r, tz, now = null) {
 
 /**
  * The period n lengths later (n = 1) or earlier (n = -1), as a custom period. Periods that start at the
- * start of a day move by whole calendar days, so they stay aligned across clock changes; 'year' moves to
- * the whole year before or after. 'all' and periods with no lower limit do not move (null).
+ * start of a day move by whole calendar days, so they stay aligned across clock changes; 'year', and a custom period
+ * that is one whole calendar year, move to the whole year before or after (a leap year is a day longer). 'all' and
+ * periods with no lower limit do not move (null).
  */
 export function shiftPeriod(r, n, { tz, now = null } = {}) {
   if (!r || !isMs(r.from_ms) || !n) return null;
   const to = r.to_ms ?? now;
   if (!isMs(to)) return null;
   let from2, to2;
-  if (r.preset === 'year') {
+  if (r.preset === 'year' || isWholeYear(r.from_ms, to, tz)) {
     from2 = addPeriod(r.from_ms, 'year', n, tz);
     to2 = addPeriod(from2, 'year', 1, tz);
   } else if (isDayStart(r.from_ms, tz)) {

@@ -56,6 +56,13 @@ fn fill_more(s: &Server) {
         "teslamate-local/config.json",
         br#"{"config":{"mqtt":{"password_set":true},"database":{"password_set":true}},"mqtt_password":"made-up-mqtt-password","db_password":"made-up-db-password"}"#,
     );
+    w(
+        "wall-connector/connectors.json",
+        "wall-connector/connectors.json",
+        br#"{"items":[{"id":"w1","label":"Garage wall","identity":{"serial_number":"MADEUP-SERIAL-1","part_number":"1"}}]}"#,
+    );
+    w("wall-connector/sessions/w1.json", "wall-connector/sessions/w1.json", br#"{"sessions":["a made-up one"]}"#);
+    w("web/live-streams.sealed", "web/live-streams", br#"{"cars":{"c1":{"stream":true}}}"#);
     w("accounts/account-1.sealed", "accounts/1", br#"{"password":"$argon2id$made-up"}"#);
     w("accounts/cars-1.sealed", "accounts/1/cars", b"[1]");
     w("something-new/x.sealed", "something-new/x.sealed", b"who knows");
@@ -126,6 +133,9 @@ async fn a_plain_export_holds_no_secret_reads_back_from_any_byte_and_restores() 
     assert!(!find(&all, b"car/1/vin_tags"));
     assert!(m["stripped"].to_string().contains("VIN tags are re-made on the new server"), "{m}");
     assert!(m["add_again"].as_array().unwrap().len() >= 4, "{m}");
+    assert!(!m["add_again"].to_string().contains("Wall Connector"), "their serial numbers come back by themselves");
+    assert!(m["add_again"].to_string().contains("1 file(s) this version does not know"), "{m}");
+    assert!(!find(&all, b"MADEUP-SERIAL-1"), "a Wall Connector's serial number is in the file");
     // any tar opens it
     let t = old.dir.path().join("x.tar");
     std::fs::write(&t, &all).unwrap();
@@ -189,6 +199,16 @@ async fn a_plain_export_holds_no_secret_reads_back_from_any_byte_and_restores() 
     assert!(!new.data.join("tokens").exists() && !new.data.join("tokens.json").exists());
     let t = String::from_utf8(open(&new.data, &v, "tesla/accounts/ta1.json").unwrap().to_vec()).unwrap();
     assert!(t.contains("Family") && !t.contains("made-up"), "{t}");
+    // the Wall Connectors and their charging sessions, and the cars' live stream switches
+    let w = open(&new.data, &v, "wall-connector/connectors.json").unwrap();
+    let w: serde_json::Value = serde_json::from_slice(&w).unwrap();
+    assert_eq!(w["items"][0]["label"], "Garage wall");
+    assert_eq!(w["items"][0]["identity"], serde_json::json!({ "serial_number": null, "part_number": "1" }));
+    for p in ["wall-connector/sessions/w1.json", "web/live-streams.sealed"] {
+        let there = open(&new.data, &v, p);
+        assert!(there.is_some(), "{p} came along");
+        assert_eq!(there, open(&old.data, &old.vault, p), "{p}");
+    }
     let mut lines = Vec::new();
     v.records_read(&new.data.join("audit/2026-11.0001.log"), "audit/2026-11.0001")
         .unwrap()
@@ -205,6 +225,47 @@ async fn a_plain_export_holds_no_secret_reads_back_from_any_byte_and_restores() 
             assert!(!find(&bytes, &log[..4000]), "{path} holds a log in the clear");
         }
     }
+}
+
+/// The file's first two members (the readme and the manifest) come in pieces of any size, and a restart inside them
+/// carries on: no piece has to hold both.
+#[test]
+fn the_first_members_come_in_pieces_of_any_size() {
+    let old = server();
+    let snap = make(&old);
+    let all = bytes_of(&snap, &old.vault, 0, None);
+    let n = all.len();
+    let pf = PlainFile::from_head(&all[..n.min(65_536)], n as u64, APP).unwrap();
+    let new = server();
+    let o = opts();
+    for piece in [1usize, 511, 512, 3000] {
+        let mut imp = plain_import::begin(&new.data, &new.keys, new.vault.clone(), &pf, &o).unwrap();
+        for c in all.chunks(piece) {
+            imp.feed(c).unwrap();
+        }
+        assert!(imp.complete(), "in pieces of {piece}");
+    }
+    // the place saved at every member's end, and a restart after `cut` bytes
+    let mut o = opts();
+    o.checkpoint = 1;
+    let mut at_manifest = false;
+    for cut in (100..n).step_by(900) {
+        let mut imp = plain_import::begin(&new.data, &new.keys, new.vault.clone(), &pf, &o).unwrap();
+        imp.feed(&all[..cut]).unwrap();
+        drop(imp);
+        let mut imp = match plain_import::resume(&new.data, &new.keys, new.vault.clone(), &pf, &o).unwrap() {
+            plain_import::Resume::Same(i) => *i,
+            _ => panic!("no resume after {cut}"),
+        };
+        let from = imp.received() as usize;
+        assert!(from <= cut);
+        at_manifest |= all[from..].starts_with(b"manifest.json\0");
+        for c in all[from..].chunks(700) {
+            imp.feed(c).unwrap();
+        }
+        assert!(imp.complete(), "carried on from {from}");
+    }
+    assert!(at_manifest, "one restart was between the readme and the manifest");
 }
 
 #[test]
@@ -224,4 +285,20 @@ fn a_damaged_or_changed_file_is_refused() {
     assert!(r.is_err(), "a changed byte is found");
     assert!(PlainFile::from_head(&all[..1000], n as u64, APP).is_err() || n < 1000);
     assert!(PlainFile::from_head(&all[..65_536.min(n)], n as u64 + 1, APP).is_err(), "the wrong size");
+}
+
+#[test]
+fn a_file_of_a_newer_data_format_is_refused() {
+    let old = server();
+    let snap = make(&old);
+    let all = bytes_of(&snap, &old.vault, 0, None);
+    let n = all.len() as u64;
+    assert!(PlainFile::from_head(&all[..all.len().min(65_536)], n, APP).is_ok());
+    // the same app version, another format (one digit, so nothing else moves)
+    let said = format!("\"data_format\": {}", moving::DATA_FORMAT);
+    let at = all.windows(said.len()).position(|w| w == said.as_bytes()).unwrap();
+    let mut newer = all.clone();
+    newer[at + said.len() - 1] = b'9';
+    let e = PlainFile::from_head(&newer[..newer.len().min(65_536)], n, APP).map(|_| ()).unwrap_err();
+    assert!(matches!(e, moving::Error::NewerFormat(9)), "{e}");
 }

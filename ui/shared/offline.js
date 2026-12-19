@@ -11,7 +11,8 @@
 // requests fail while the page's do not (a certificate the browser was told to accept may not hold for a worker's
 // requests) lets go of the site, and the page then registers no worker for HOLD_MS and loads itself again past
 // it. Offline the page reaches nothing, asks nothing, and the kept copy stays. It never throws and logs nothing.
-// clearServiceWorker() drops everything the worker keeps (call it on sign-out).
+// clearServiceWorker() drops everything the worker keeps, and what this browser noted of the account and its cars (call
+// it on sign-out).
 
 import { forgetAllOrients } from './orientstore.js';
 
@@ -145,10 +146,15 @@ function ask(worker, g, msg, ms = REPLY_MS) {
   });
 }
 
-/** Drops what the worker keeps (its memory and its caches); never throws. */
+// what this browser notes of the account that was signed in: that it was (prefetch.js signedInHint), the ids of its
+// cars (state.js: the one opened last, the main, pinned and ordered ones) and what it may control of each (the
+// Instrument pack's core/control-access.js). The server says all of it again after a sign-in.
+const ACCOUNT_KEYS = ['sentrymate.signed-in', 'sentrymate.last-car', 'sentrymate.car-prefs',
+  'sentry-mate:control-access'];
+
+/** Drops what the worker keeps (its memory and its caches) and this browser's notes of the account; never throws. */
 export async function clearServiceWorker(g = globalThis) {
-  // the routers' note that this browser is signed in (prefetch.js signedInHint)
-  try { g.localStorage?.removeItem('sentrymate.signed-in'); } catch { /* storage off */ }
+  for (const k of ACCOUNT_KEYS) { try { g.localStorage?.removeItem(k); } catch { /* storage off */ } }
   forgetAllOrients(g); // and the pack numbering kept under each car's id
   const tasks = [];
   const sw = g.navigator && g.navigator.serviceWorker;

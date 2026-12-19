@@ -116,7 +116,9 @@ impl Judge {
                     if named && !wanted.remove(name) {
                         return ControlFlow::Continue(());
                     }
-                    if r.override_use == on {
+                    // (a log sent again waits for its sidecar with the word it had: that can be taken back too)
+                    let has = r.override_use || r.before.as_ref().is_some_and(|b| b.override_use);
+                    if has == on {
                         // as asked already (an unused log asked to stop: nothing to stop)
                         return ControlFlow::Continue(());
                     }
@@ -133,6 +135,9 @@ impl Judge {
                     }
                     let mut now = r.clone();
                     now.override_use = on;
+                    if let Some(b) = &mut now.before {
+                        b.override_use = on;
+                    }
                     out.changed.push((name.to_string(), now));
                     ControlFlow::Continue(())
                 })?;

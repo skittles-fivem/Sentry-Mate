@@ -1094,10 +1094,10 @@ fn res_and_status_cases(f: &mut File) {
 
 /// The P-256 point of a fixed made-up scalar, base64url uncompressed (for `key-add`).
 fn p256_pub(scalar: u8) -> (String, String) {
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    use p256::elliptic_curve::sec1::ToSec1Point;
     let sk = p256::SecretKey::from_slice(&[scalar; 32]).unwrap();
-    let pt = sk.public_key().to_encoded_point(false);
-    let cpt = sk.public_key().to_encoded_point(true);
+    let pt = sk.public_key().to_sec1_point(false);
+    let cpt = sk.public_key().to_sec1_point(true);
     (b64url(pt.as_bytes()), b64url(cpt.as_bytes()))
 }
 

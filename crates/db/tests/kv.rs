@@ -243,10 +243,99 @@ fn a_damaged_bundle_is_reported_and_takes_no_record_with_it() {
     t2.db.kv().put("engine", "after it", b"x").unwrap();
     assert!(t2.db.kv().keys("engine").is_err());
     assert_eq!(t2.db.kv().keys_readable("engine").unwrap(), ["after it"]);
-    // a record written now is read from its own file, and a compaction refuses rather than write over the bundle
+    // a record written now is read from its own file, and a compaction leaves it there rather than write over the
+    // bundle
     t2.db.kv().put("engine", key, b"new").unwrap();
     assert_eq!(t2.db.kv().get("engine", key).unwrap().as_deref(), Some(&b"new"[..]));
-    assert!(t2.db.kv().compact(&|| false).is_err());
+    let done = t2.db.kv().compact(&|| false).unwrap();
+    assert_eq!((done.records, done.stopped), (0, false));
+    assert!(done.damaged.len() == 1 && done.damaged[0].contains(".kvb is damaged"), "{done:?}");
     assert_eq!(t2.db.kv().get("engine", key).unwrap().as_deref(), Some(&b"new"[..]), "its own file is still there");
     assert_eq!(std::fs::read(&bundle).unwrap(), b, "the damaged bundle is left as it is");
+}
+
+#[test]
+fn a_damaged_file_keeps_nothing_else_from_being_packed() {
+    let t = test_db(Options::default());
+    let kv = t.db.kv();
+    let ext = |x: &str| -> Vec<std::path::PathBuf> {
+        let files = all_files(&t.data.join("db/kv"));
+        files.into_iter().filter(|f| f.extension().is_some_and(|e| e == x)).collect()
+    };
+    let spoil = |f: &std::path::Path| {
+        let mut b = std::fs::read(f).unwrap();
+        let last = b.len() - 1;
+        b[last] ^= 1;
+        std::fs::write(f, &b).unwrap();
+        b
+    };
+    // one of three records of the first namespace's does not read
+    let names = ["one", "two", "three"];
+    for ns in names {
+        for k in ["a", "b", "c"] {
+            kv.put(ns, k, ns.as_bytes()).unwrap();
+        }
+    }
+    let record = ext("kv").into_iter().next().unwrap();
+    let bad = spoil(&record);
+    let done = kv.compact(&|| false).unwrap();
+    assert_eq!((done.records, done.bundles, done.stopped), (8, 3, false), "{done:?}");
+    assert_eq!(done.damaged.len(), 1, "{done:?}");
+    let name = record.file_name().unwrap().to_str().unwrap();
+    assert!(done.damaged[0].contains(name), "{done:?} does not name {name}");
+    assert_eq!(ext("kv"), std::slice::from_ref(&record));
+    assert_eq!(std::fs::read(&record).unwrap(), bad, "left as it was");
+    // and a bundle that does not read: the other namespaces' records are packed, its own stay files of their own
+    let bundle = ext("kvb").into_iter().next().unwrap();
+    let bad = spoil(&bundle);
+    for ns in names {
+        kv.put(ns, "d", b"later").unwrap();
+    }
+    let done = kv.compact(&|| false).unwrap();
+    assert_eq!((done.records, done.bundles, done.damaged.len()), (2, 2, 1), "{done:?}");
+    assert!(done.damaged[0].contains(bundle.file_name().unwrap().to_str().unwrap()), "{done:?}");
+    assert_eq!(std::fs::read(&bundle).unwrap(), bad, "left as it was");
+    for ns in names {
+        assert_eq!(kv.get(ns, "d").unwrap().as_deref(), Some(&b"later"[..]), "{ns}");
+    }
+}
+
+/// A compaction that splits a namespace further while its keys are listed: the listing knows the old bundles and has
+/// opened none when the compaction begins, and still finds every key.
+#[test]
+fn keys_listed_while_a_compaction_splits_the_namespace_are_all_there() {
+    let t = test_db(Options::default());
+    let mut rng = Rng::new(9);
+    let mut want = Vec::new();
+    let mut add = |n: usize| {
+        for _ in 0..n {
+            let k = format!("k{}", rng.u64());
+            let v: Vec<u8> = (0..60_000).map(|_| rng.u64() as u8).collect();
+            t.db.kv().put("big", &k, &v).unwrap();
+            want.push(k);
+        }
+    };
+    // 1.8 MB: one bundle; 2.4 MB: to be split by a hex digit
+    add(30);
+    t.db.kv().compact(&|| false).unwrap();
+    add(10);
+    want.sort();
+    let pass = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let (db, begun) = (t.db.clone(), pass.clone());
+    t.db.kv().while_listing_for_tests(Some(std::sync::Arc::new(move |kv: &db::Kv| {
+        let db = db.clone();
+        let p = std::thread::spawn(move || db.kv().compact(&|| false).unwrap());
+        // until the pass waits for the listing to end, or (were it not to wait) has moved everything
+        while !p.is_finished() && !kv.records_move_for_tests() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        *begun.lock().unwrap() = Some(p);
+    })));
+    let got = t.db.kv().keys("big").unwrap();
+    t.db.kv().while_listing_for_tests(None);
+    assert_eq!(got, want);
+    let done = pass.lock().unwrap().take().unwrap().join().unwrap();
+    assert_eq!((done.records, done.stopped), (10, false));
+    assert_eq!(t.db.kv().keys("big").unwrap(), want);
+    assert!(kv_files(&t, "kvb") > 1, "the namespace was split");
 }

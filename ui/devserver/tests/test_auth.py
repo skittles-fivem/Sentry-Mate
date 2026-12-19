@@ -129,6 +129,14 @@ class Accounts(ServerCase):
         c.error("PATCH", "/api/v1/accounts/a1", 409, "last_admin", body={"version": admin["version"], "role": "watch", **pw})
         c.error("DELETE", "/api/v1/accounts/a1", 409, "last_admin", body=pw)
         c.json("PATCH", f"/api/v1/accounts/{alex['id']}", {"version": alex["version"], "role": "admin", **pw})
+        # nor may the last admin who sees every car be limited, demoted or removed, with an admin of some cars beside it
+        alex = c.get(f"/api/v1/accounts/{alex['id']}")
+        alex = c.json("PATCH", f"/api/v1/accounts/{alex['id']}", {"version": alex["version"], "cars": ["c1"], **pw})
+        for change in ({"cars": ["c1"]}, {"role": "watch"}):
+            c.error("PATCH", "/api/v1/accounts/a1", 409, "last_full_admin",
+                    body={"version": admin["version"], **change, **pw})
+        c.error("DELETE", "/api/v1/accounts/a1", 409, "last_full_admin", body=pw)
+        c.json("PATCH", f"/api/v1/accounts/{alex['id']}", {"version": alex["version"], "cars": "all", **pw})
 
 
 class TwoStep(ServerCase):

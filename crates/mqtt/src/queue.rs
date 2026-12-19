@@ -146,6 +146,11 @@ impl Queue {
         None
     }
 
+    /// Every event still waiting, oldest first, when the publisher stops.
+    pub fn take_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.events).into()
+    }
+
     /// After a long outage with many cars waiting, gives the memory back once the queue has drained.
     fn shrink_when_idle(&mut self) {
         const KEEP: usize = 1024;

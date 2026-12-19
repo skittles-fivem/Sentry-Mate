@@ -1324,8 +1324,17 @@ fn derived_engine_key(car: CarId, key: &str) -> bool {
     let p = format!("car/{car}");
     let Some(rest) = key.strip_prefix(&p) else { return false };
     rest.is_empty()
-        || ["/dirty", "/dirty_going", "/rebuild", "/fw/history", "/api_dirty", "/api_dirty_going", "/health/tests"]
-            .contains(&rest)
+        || [
+            "/dirty",
+            "/dirty_going",
+            "/rebuild",
+            "/cleared_rows",
+            "/fw/history",
+            "/api_dirty",
+            "/api_dirty_going",
+            "/health/tests",
+        ]
+        .contains(&rest)
         || rest.starts_with("/redo/")
         || rest.starts_with("/day/")
         || rest.starts_with("/fw/day/")
@@ -1398,7 +1407,8 @@ fn merged_inputs(a: &CarMeta, b: &CarMeta) -> CarMeta {
     m.tmlocal_days = union(&a.tmlocal_days, &b.tmlocal_days);
     m.tmlocal_last_ms = a.tmlocal_last_ms.max(b.tmlocal_last_ms);
     m.tmlocal_received_ms = a.tmlocal_received_ms.max(b.tmlocal_received_ms);
-    m.last_arrived_ms = a.last_arrived_ms.max(b.last_arrived_ms);
+    let now = now_ms();
+    m.last_arrived_ms = a.arrived_ms(now).max(b.arrived_ms(now));
     m
 }
 
@@ -2162,6 +2172,37 @@ impl Engine {
     pub(crate) fn full_will_make(&self, car: CarId) -> bool {
         let Ok(Some(r)) = self.full_get() else { return false };
         r.will_make_at(car, now_ms(), || self.full_switch_state() != SwitchState::Untouched)
+    }
+
+    /// Whether a whole rebuild of `car` asked for and not begun is left to a full rebuild, which decodes every log
+    /// anyway, beside the history in use: one that will make the car ([`Engine::full_will_make`]), or the one this
+    /// server's version calls for, not planned yet ([`Engine::full_plan_due`]). Not one whose switch of the car is
+    /// done, though what follows it is not: what is owed then is not its to do.
+    pub(crate) fn full_comes_first(&self, car: CarId) -> bool {
+        let switched = self.full_get().ok().flatten().is_some_and(|r| {
+            let again = r.cars.iter().skip(r.index + 1).any(|c| *c == car) || r.queued.iter().any(|p| p.car == car);
+            r.running() && r.car() == Some(car) && r.switch_records_done && !again
+        });
+        !switched && self.full_will_make(car) || self.full_plan_due(car)
+    }
+
+    /// Whether the full rebuild this server's version calls for of `car` is still to be planned by the web side's
+    /// watch ([`Engine::full_rebuild_auto_plan`]): a start's first look at the car may come before it.
+    fn full_plan_due(&self, car: CarId) -> bool {
+        if !self.version_held(car) || !self.full_rebuild_auto() {
+            return false;
+        }
+        let db = &self.inner.db;
+        // (a car left half switched is planned whatever was planned for this version)
+        if records::get::<bool>(db, NS, &half_key(car)).ok().flatten() == Some(true) {
+            return true;
+        }
+        let now_v = derived_version();
+        if records::get::<String>(db, NS, AUTO_KEY).ok().flatten().as_deref() == Some(now_v.as_str()) {
+            return false;
+        }
+        let planned = records::get::<(String, Vec<CarId>)>(db, NS, AUTO_CARS_KEY).ok().flatten();
+        planned.is_none_or(|(v, cars)| v != now_v || !cars.contains(&car))
     }
 
     /// The run ended or paused with these cars not switched: each is looked at again, so what it owes that was left
@@ -3238,11 +3279,9 @@ impl Engine {
             }
             // (a log the shadow has a record of that the judge judged again since, a key re-pinned or its sidecar
             // come late, is pending too: its record is not what working on it now gives, and the catch-up's work on
-            // it, which finds that, makes it again)
-            if day
-                .as_ref()
-                .is_some_and(|(_, rec)| rec.logs.get(&name).is_none_or(|e| !crate::pipeline::fresh(e, &r, profile)))
-            {
+            // it, which finds that, makes it again; so is one the server had lost that is back)
+            let made = day.as_ref().and_then(|(_, rec)| rec.logs.get(&name));
+            if made.is_none_or(|e| !crate::pipeline::fresh(e, &r, profile) || self.log_to_redo(&name, e, &r)) {
                 out.push((start, key, name));
             }
         }
@@ -3472,6 +3511,8 @@ impl Engine {
         // newest moved). What is stored before the last pass is in the copy, and is built in again: never missed.
         let seed_dirty = records::api_dirty(db, car)?;
         let seed_last = api_lasts(&self.full_inputs_now(car)?);
+        // the whole rebuilds asked for whose change the copy has: done with the switch
+        self.asked_copied(car)?;
         let record = self.full_get()?.ok_or_else(|| crate::Error::Other("the full rebuild's record is gone".into()))?;
         let held = self.full_hold(&record);
         let (shadow, report) = db.shadow_report(SHADOW, car)?;
@@ -3882,9 +3923,11 @@ impl Engine {
                 sdb.upsert(car, &api_updates)?;
                 // the drives and charges made again keep the ids they have in the history in use (as a window's
                 // rebuild keeps them), so what points at them (costs typed or kept, purposes, notes) stays with them
+                // (those a rebuild in place cleared and did not give back yet have the ids they had before it)
                 self.full_switch_step(SwitchStep::KeepingIds)?;
-                keep_ids::<model::Drive>(db, sdb, car, |d, id| d.id = id)?;
-                keep_ids::<model::Charge>(db, sdb, car, |c, id| {
+                let cleared = records::cleared_rows(db, car)?.unwrap_or_default();
+                keep_ids::<model::Drive>(db, sdb, car, (&cleared, cleared.drives.as_slice()), |d, id| d.id = id)?;
+                keep_ids::<model::Charge>(db, sdb, car, (&cleared, cleared.charges.as_slice()), |c, id| {
                     c.id = id;
                     if let Ok(Some(k)) = records::cost(db, car, id, c.start_ms) {
                         c.cost = Some(k.amount);
@@ -3928,6 +3971,14 @@ impl Engine {
             self.adopt_rebuilt_now(car, sdb)?;
             self.full_switch_step(SwitchStep::Records)?;
             self.full_switch_records(car, sdb, &seed)?;
+            // what is kept by the month a row starts in goes with a row whose start the new history has in another
+            // month (after the swap, also when an attempt before this one made it: it can run again; the background
+            // run the switch's end asks for does what could not be done here)
+            let costs = crate::costs::mend_months(self, car).map(|_| ());
+            let purposes = crate::query::logbook::mend_months(db, car).map(|_| ());
+            if let Err(err) = costs.and(purposes) {
+                tracing::warn!("full rebuild: car {car}: costs or purposes by the month could not be moved: {err}");
+            }
             {
                 let mut t = lock(&self.inner.full_switch_test);
                 if *t == Some((SwitchStep::Records, SwitchTest::FailAfter)) {
@@ -3955,6 +4006,10 @@ impl Engine {
             let redo = a.as_ref().map(|c| (&c.preferred_key, &c.vehicle_keys))
                 != b.as_ref().map(|c| (&c.preferred_key, &c.vehicle_keys))
                 || self.source_order(car) != se.source_order(car);
+            // (a whole rebuild asked for before the copy was made is done with this history: never made again in place)
+            if !redo {
+                self.asked_switched(car)?;
+            }
             (redo, positions)
         };
         // (a shadow an older server decoded, its switch finished after an update: the car is still out of date, made
@@ -4123,7 +4178,9 @@ impl Engine {
         meta.tmlocal_days = inputs.tmlocal_days;
         meta.tmlocal_last_ms = inputs.tmlocal_last_ms;
         meta.tmlocal_received_ms = inputs.tmlocal_received_ms;
-        meta.last_arrived_ms = meta.last_arrived_ms.max(real_meta.last_arrived_ms);
+        // (neither where it came while the server's clock was ahead: never carried into the new history)
+        let now = now_ms();
+        meta.last_arrived_ms = meta.arrived_ms(now).max(real_meta.arrived_ms(now));
         // (the decoding the shadow was made with, which named it at its first log: an older server's when an update
         // came mid-switch, so the car stays out of date until made again)
         if meta.version.is_none() {
@@ -4190,7 +4247,15 @@ impl Engine {
     }
 
     pub fn set_full_rebuild_auto(&self, on: bool) {
-        self.inner.full_auto.store(on, Ordering::SeqCst);
+        let was = self.inner.full_auto.swap(on, Ordering::SeqCst);
+        // (none is planned by itself any more: the whole rebuilds left to it ([`Engine::full_plan_due`]) are asked for)
+        if was && !on {
+            for car in self.version_stale() {
+                if records::rebuild_asked(&self.inner.db, car).is_ok_and(|a| !a.is_empty()) {
+                    self.send(Work::Reconcile { car: Some(car) });
+                }
+            }
+        }
     }
 
     /// How long a new version's full rebuild waits before it starts by itself ([`AUTO_GRACE_MS`] unless set).
@@ -4238,12 +4303,24 @@ impl Engine {
 /// Gives the shadow's live rows of a kind the ids of the rows `real` has where they are the same row made again
 /// ([`crate::pipeline::carry_ids`]: its own id if `real` has it, else the first one it overlaps that no other took).
 /// A row's id comes from its start when it is first made and stays when a late log moves the start, so a history
-/// built from scratch can name a row otherwise than the one in use.
-fn keep_ids<T: db::Item>(real: &Db, shadow: &Db, car: CarId, set_id: impl Fn(&mut T, u64)) -> Result<()> {
-    let old: Vec<(u64, u64, u64)> = crate::pipeline::all_rows::<T>(real, car, 0, u64::MAX, Some(Source::Live))?
+/// built from scratch can name a row otherwise than the one in use. `noted`: the rows a rebuild in place of `real`
+/// cleared and has not given their ids back ([`crate::Engine::give_ids_back`]): they count as they were, made again
+/// since or not.
+fn keep_ids<T: db::Item>(
+    real: &Db,
+    shadow: &Db,
+    car: CarId,
+    (cleared, noted): (&records::ClearedRows, &[records::RowSpan]),
+    set_id: impl Fn(&mut T, u64),
+) -> Result<()> {
+    let mut old: Vec<(u64, u64, u64)> = crate::pipeline::all_rows::<T>(real, car, 0, u64::MAX, Some(Source::Live))?
         .iter()
         .map(|r| (r.id(), r.start_ms(), r.end_ms()))
         .collect();
+    let again: std::collections::HashSet<u64> = cleared.made_again(noted, &old).into_iter().map(|(id, _)| id).collect();
+    old.retain(|r| !again.contains(&r.0));
+    let there: std::collections::HashSet<u64> = old.iter().map(|r| r.0).collect();
+    old.extend(noted.iter().filter(|r| !there.contains(&r.0)));
     let mut rows = crate::pipeline::all_rows::<T>(shadow, car, 0, u64::MAX, Some(Source::Live))?;
     let ids: Vec<u64> = rows.iter().map(db::Item::id).collect();
     let spans: Vec<(u64, u64)> = rows.iter().map(|r| (r.start_ms(), r.end_ms())).collect();
@@ -4286,6 +4363,7 @@ mod tests {
             "car/7/day/20000",
             "car/7/dirty",
             "car/7/rebuild",
+            "car/7/cleared_rows",
             "car/7/fw/day/3",
             "car/7/fw/sum/3",
             "car/7/fw/history",
@@ -4311,6 +4389,9 @@ mod tests {
             "car/70",
             "keys/waiting",
             "car/7/cost-before-typed/9",
+            "car/7/rebuild_asked",
+            "car/7/rebuild_asked_copied",
+            "car/7/repair/drives",
         ] {
             assert!(!derived_engine_key(c, k), "{k}");
         }

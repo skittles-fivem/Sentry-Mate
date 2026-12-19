@@ -7,7 +7,8 @@
 //! - the image takes the binary from the one Dockerfile stage the image workflow replaces with the binary it built;
 //! - this public repo carries none of the markers that once came with the owner's car data or a local session path;
 //! - example addresses are from the documentation range (192.0.2.x), never a private home range, except where the
-//!   code that sorts addresses into home and outside is tested or described.
+//!   code that sorts addresses into home and outside is tested or described;
+//! - a new format of the files in the data folder comes with a new data format number and version.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -400,7 +401,7 @@ fn private_addresses_are_found_whole() {
 /// listed address that is gone has to leave the list too.
 #[test]
 fn example_addresses_are_from_the_documentation_range() {
-    let allowed: [(&str, &[&str]); 6] = [
+    let allowed: [(&str, &[&str]); 8] = [
         // the rule that sorts addresses into home and outside, tested at the edges of each private range
         (
             "crates/accounts/tests/net.rs",
@@ -423,6 +424,9 @@ fn example_addresses_are_from_the_documentation_range() {
         ("crates/wallconnector/src/http.rs", &["10.1.2.3", "172.16.0.1", "192.168.1.20", "192.168.1.2"]),
         // the pages' own home-network rule: when "on your home network or over a VPN" is said of an address
         ("ui/shared/tests/reach.test.js", &["192.168.0.9", "10.0.0.9", "172.16.0.9", "172.31.0.9"]),
+        // the mock server's copy of the rule that keeps home addresses out of a new certificate, and its test
+        ("ui/devserver/mockapi/resources/integrations.py", &["10.0.0.0", "172.16.0.0", "192.168.0.0"]),
+        ("ui/devserver/tests/test_integrations.py", &["10.0.0.5"]),
         // Docker's bridge gateway, which that rule takes for the home network
         ("docs/security.md", &["172.18.0.1"]),
     ];
@@ -508,4 +512,31 @@ fn only_the_tesla_crates_own_tests_point_it_at_a_fake_tesla() {
         }
     }
     assert!(hits.is_empty(), "test-endpoints turned on outside the tesla crates' own tests:\n{}", hits.join("\n"));
+}
+
+/// The formats of the files in the data folder, as the code names them, and what stands for them: a build that writes
+/// files an older one can't read must say so, or an older server takes an export or a move it can't read. When this
+/// fails because a format changed: raise `moving::DATA_FORMAT` by one and the workspace's version (Cargo.toml, and
+/// every crate of ours in Cargo.lock), then bring this list up to date.
+#[test]
+fn a_new_format_on_disk_raises_the_data_format_and_the_version() {
+    assert_eq!(moving::DATA_FORMAT, 1);
+    // the first version that says data format 1 (the builds before it say 0.1.0 and compare the version alone)
+    let version: Vec<u32> = env!("CARGO_PKG_VERSION").split('.').map(|n| n.parse().unwrap()).collect();
+    assert!(version.as_slice() >= [0, 1, 1].as_slice(), "{version:?}");
+    for (file, says) in [
+        ("crates/db/src/file.rs", "pub const FORMAT_VERSION: u16 = 1;"),
+        ("crates/db/src/file.rs", "    SegmentPack = 11,\n}"),
+        ("crates/db/src/segment/pack.rs", "const VERSION_GROUPS: u16 = 2;"),
+        ("crates/import/src/state.rs", "pub const STATE_VERSION: u32 = 1;"),
+        ("crates/import/src/teslafi/mod.rs", "pub const STATE_VERSION: u32 = 1;"),
+        ("crates/ingest/src/ledger.rs", "pub(crate) const FORMAT: u32 = 2;"),
+        ("crates/ingest/src/pack.rs", "const VERSION: u8 = 1;"),
+        ("crates/kept/src/file.rs", "pub const MAGIC: &[u8; 6] = b\"SMKPK\\x01\";"),
+        ("crates/vault/src/records.rs", "pub const MAGIC: &[u8; 6] = b\"SMPRT\\x02\";"),
+        ("crates/vault/src/stream.rs", "pub const MAGIC: &[u8; 6] = b\"SMENC\\x01\";"),
+    ] {
+        let text = std::fs::read_to_string(repo().join(file)).unwrap().replace("\r\n", "\n");
+        assert!(text.contains(says), "{file} no longer says `{says}`: a new format on disk?");
+    }
 }

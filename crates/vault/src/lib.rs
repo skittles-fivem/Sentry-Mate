@@ -261,7 +261,7 @@ fn key_id(key: &[u8; 32]) -> String {
 fn wrap(kek: &[u8; 32], what: &[u8], purpose: &[u8]) -> Result<Wrapped, Error> {
     let nonce = random::<24>()?;
     let ct = XChaCha20Poly1305::new(kek.into())
-        .encrypt(XNonce::from_slice(&*nonce), Payload { msg: what, aad: purpose })
+        .encrypt(&XNonce::from(*nonce), Payload { msg: what, aad: purpose })
         .map_err(|_| Error::Damaged)?;
     Ok(Wrapped { nonce: B64.encode(*nonce), ct: B64.encode(ct) })
 }
@@ -271,7 +271,7 @@ fn unwrap(kek: &[u8; 32], w: &Wrapped, purpose: &[u8]) -> Option<Zeroizing<[u8; 
     let ct = B64.decode(&w.ct).ok()?;
     let pt = Zeroizing::new(
         XChaCha20Poly1305::new(kek.into())
-            .decrypt(XNonce::from_slice(&nonce), Payload { msg: &ct, aad: purpose })
+            .decrypt(&XNonce::try_from(&nonce[..]).ok()?, Payload { msg: &ct, aad: purpose })
             .ok()?,
     );
     let mut key = Zeroizing::new([0u8; 32]);

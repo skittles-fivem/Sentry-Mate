@@ -77,6 +77,13 @@ class Teslamate(ServerCase):
         # with TLS (and a pin) it is fine
         t = self.put(dict(m, port=8883, tls=True, pin_sha256=":".join(["AB"] * 32), password=SECRET))
         self.assertEqual(t["mqtt"]["pin_sha256"], "ab" * 32)
+        # kept with the same pin, however it is written; another one, or none, needs it again (a test too)
+        tls = dict(m, port=8883, tls=True)
+        self.put(dict(tls, pin_sha256="AB" * 32))
+        for pin in ("cd" * 32, None):
+            self.put_error(422, "password_resend", dict(tls, pin_sha256=pin))
+            self.c.error("POST", BASE + "/test", 422, "password_resend",
+                         body={"target": "mqtt", "mqtt": dict(tls, pin_sha256=pin)})
         t = self.put(dict(m, password=None))
         self.assertFalse(t["mqtt"]["password_set"])
         self.no_password(self.c.get("/api/v1/audit?limit=500"))

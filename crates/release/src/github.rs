@@ -128,6 +128,7 @@ fn hh_mm(ms: u64) -> String {
 pub struct GitHub {
     fetch: Arc<dyn Fetch>,
     clock: Clock,
+    /// By path: the runs list and the newest comparison, never more.
     kept: Mutex<HashMap<String, (String, hyper::body::Bytes)>>,
     wait_until_ms: Mutex<Option<u64>>,
     last_sent_ms: Mutex<Option<u64>>,
@@ -274,8 +275,15 @@ impl GitHub {
         }
         match a.status {
             200 => {
+                let mut kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
+                let runs = runs_path();
+                if path != runs {
+                    // a comparison: the ones with builds published before are not asked for again, and each can be
+                    // megabytes, so only the newest is kept
+                    kept.retain(|p, _| *p == runs);
+                }
                 if let Some(t) = a.etag {
-                    self.kept.lock().unwrap_or_else(|p| p.into_inner()).insert(path.to_string(), (t, a.body.clone()));
+                    kept.insert(path.to_string(), (t, a.body.clone()));
                 }
                 Ok(a.body)
             }

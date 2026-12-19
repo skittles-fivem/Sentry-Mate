@@ -16,6 +16,84 @@ async fn watch_account(admin: &mut web::testkit::Client) -> Value {
     list["items"].as_array().unwrap().iter().find(|a| a["name"] == WATCH).unwrap().clone()
 }
 
+/// The upload tokens an admin made go on working when they get other cars or are removed: the answer of that change
+/// lists them, but not a revoked one, nor those an earlier account of the same name made.
+#[tokio::test]
+async fn the_upload_tokens_an_admin_leaves_behind_are_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+    let v = Arc::new(v);
+    let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+    let cars = ["Red Car", "Blue Car"].map(|name| {
+        let car = model::Car {
+            id: 0,
+            name: name.into(),
+            vehicle_keys: Vec::new(),
+            preferred_key: None,
+            vin: None,
+            profile_setting: None,
+            time_zone: "UTC".into(),
+            time_zone_typed: Some(false),
+            efficiency_wh_km: None,
+            created_ms: 1,
+            inputs: Default::default(),
+        };
+        db.create_car(car).unwrap().id
+    });
+    let [red, blue] = cars;
+    let tokens = Arc::new(ingest::Tokens::open(data.join("tokens.json"), v.clone()).await.unwrap());
+    let options = engine::Options { workers: 1, ..engine::Options::default() };
+    let e = engine::Engine::new(db, ingest::Store::new(data.join("can"), v), options);
+    e.set_tokens(tokens);
+    e.start().unwrap();
+    let e2 = e.clone();
+    let s = TestServer::start_with(move |b| {
+        b.cars(Arc::new(web::FixedCars(cars.into_iter().collect()))).service(Arc::new(e2))
+    })
+    .await;
+    let mut admin = s.admin().await;
+    s.admin_of(&mut admin, &[red]).await;
+    // as `POST /cars/{car}/upload-tokens` and `POST /upload-tokens` make them
+    let made = tokio::task::spawn_blocking(move || {
+        use engine::query::keys::{create_token, revoke_token};
+        let id = |car| create_token(&e, car, Some("fleet")).unwrap().row.id;
+        let made = [id(Some(red)), id(None)];
+        revoke_token(&e, Some(red), &id(Some(red))).unwrap();
+        create_token(&e, Some(red), Some("owner")).unwrap();
+        made
+    })
+    .await
+    .unwrap();
+    let of_red = json!({ "kind": "upload_token", "id": made[0], "name": "Red Car", "car": web::ids::car(red) });
+
+    // other cars: the token of the car they no longer see (one for a new car is still theirs)
+    let list = admin.get("/api/v1/accounts").await.json();
+    let fleet = list["items"].as_array().unwrap().iter().find(|a| a["name"] == "fleet").unwrap().clone();
+    let at = format!("/api/v1/accounts/{}", fleet["id"].as_str().unwrap());
+    let change = json!({ "version": fleet["version"], "cars": [web::ids::car(blue)],
+                         "confirm_password": ADMIN_PASSWORD });
+    let r = admin.patch(&at, change).await;
+    assert_eq!((r.status, &r.json()["still_on"]), (200, &json!([of_red])), "{}", r.text());
+
+    // removed: both
+    let r = admin.delete(&at, json!({ "confirm_password": ADMIN_PASSWORD })).await;
+    let left = r.json()["still_on"].as_array().cloned().unwrap_or_default();
+    assert_eq!((r.status, left.len()), (200, 2), "{}", r.text());
+    let of_new = json!({ "kind": "upload_token", "id": made[1], "name": "", "car": null });
+    assert!(left.contains(&of_red) && left.contains(&of_new), "{left:?}");
+
+    // a later account of the same name made none of them
+    s.advance(60 * 60 * 1000);
+    s.admin_of(&mut admin, &[red]).await;
+    let list = admin.get("/api/v1/accounts").await.json();
+    let fleet = list["items"].as_array().unwrap().iter().find(|a| a["name"] == "fleet").unwrap().clone();
+    let at = format!("/api/v1/accounts/{}", fleet["id"].as_str().unwrap());
+    let r = admin.delete(&at, json!({ "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!((r.status, r.json().get("still_on")), (200, None), "{}", r.text());
+}
+
 #[tokio::test]
 async fn a_refused_password_changes_neither_role_nor_cars() {
     let s = server().await;
@@ -99,6 +177,15 @@ async fn the_audit_log_says_which_cars_an_account_was_given() {
 async fn ones_own_new_password_and_cars_in_one_change() {
     let s = server().await;
     let mut admin = s.admin().await;
+    // (a second admin who sees every car: one always stays)
+    let r = admin
+        .post(
+            "/api/v1/accounts",
+            json!({ "name": "other", "password": "a long enough password here", "role": "admin", "cars": "all",
+                    "confirm_password": ADMIN_PASSWORD }),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
     let list = admin.get("/api/v1/accounts").await.json();
     let me = list["items"].as_array().unwrap().iter().find(|a| a["name"] == web::testkit::ADMIN).unwrap().clone();
     let r = admin

@@ -1,0 +1,224 @@
+// What the live stream says of a car's rows while a page of its past loads, in Chromium on the dev API server with a
+// made-up event stream that sends only what a test tells it to (the stream sends a change once):
+// - a drive or a charge that ends while its own page loads is shown as finished, not as in progress; the distance and
+//   the energy heard meanwhile are on the page; a finished one is not built again, and one that failed to load stays so;
+// - Travel, Trip, Logbook and Places show the rows that came while they loaded.
+// Run: node --test ui/tools/rows-while-loading.test.js. Skipped when Playwright is not installed.
+'use strict';
+
+const { test, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('path');
+const { spawn } = require('child_process');
+
+const UI_DIR = path.dirname(__dirname);
+const REPO_DIR = path.dirname(UI_DIR);
+let playwright = null;
+try { playwright = require('playwright'); } catch { /* not installed: skip */ }
+const OPTS = { skip: !playwright && 'Playwright is not installed', timeout: 120000 };
+
+function devServer() {
+  return new Promise((resolve, reject) => {
+    const child = spawn('python3', [path.join(UI_DIR, 'devserver', 'serve.py'), '--pack', path.join(UI_DIR, 'packs', 'instrument'),
+      '--port', '0'], { cwd: REPO_DIR, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '', err = '';
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`no dev server in 60 s: ${err}`)); }, 60000);
+    child.stderr.on('data', (d) => { err = (err + d).slice(-5000); });
+    child.stdout.on('data', (d) => {
+      out += d;
+      const m = /listening on (http:\/\/\S+?)\/?\s/.exec(out);
+      if (m) {
+        clearTimeout(timer);
+        resolve({ origin: m[1], stop: () => new Promise((r) => { child.once('exit', r); child.kill('SIGTERM'); }) });
+      }
+    });
+    child.once('exit', (code) => { clearTimeout(timer); reject(new Error(`the dev server stopped (${code}): ${err}`)); });
+  });
+}
+
+let browser = null, server = null;
+before(async () => {
+  if (!playwright) return;
+  browser = await playwright.chromium.launch();
+  server = await devServer();
+});
+after(async () => {
+  await browser?.close();
+  await server?.stop();
+});
+
+// Before the page's own scripts: a stream that opens at once and sends what window.__send is given.
+function fakeStream() {
+  const open = new Set();
+  window.EventSource = class extends EventTarget {
+    constructor(url) {
+      super();
+      this.url = String(url);
+      this.readyState = 0;
+      setTimeout(() => {
+        if (this.readyState === 2) return;
+        this.readyState = 1;
+        open.add(this);
+        this.dispatchEvent(new Event('open'));
+        this.dispatchEvent(new MessageEvent('nows', { data: '{}' }));
+      }, 0);
+    }
+    close() { this.readyState = 2; open.delete(this); }
+  };
+  window.__send = (type, data) => {
+    for (const es of open) es.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(data) }));
+    return open.size;
+  };
+}
+
+/** A page of its own on the made-up stream; body(page) runs on it, and no script error may happen meanwhile. */
+async function withPage(body) {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'en-US', serviceWorkers: 'block' });
+  await context.addInitScript(fakeStream);
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  try {
+    await body(page);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+}
+
+const send = (page, type, data) => page.evaluate(([t, d]) => window.__send(t, d), [type, data]);
+const rows = (kind) => ({ car: 'c1', kinds: [kind], from_ms: null, to_ms: null });
+const ready = (page, id) => page.waitForFunction((p) => document.documentElement.dataset.ready === p, id, { timeout: 30000 });
+/** The page `id` is ready and its text has (or, with `not`, has no longer) what the pattern says. */
+const says = (page, id, pattern, not = false) => page.waitForFunction(([p, re, no]) => document.documentElement.dataset.ready === p
+  && new RegExp(re).test(document.querySelector('main').textContent) !== no, [id, pattern, not], { timeout: 30000 });
+/** Sends an event to a page on screen; answers whether the page began to build itself again (it does so at once). */
+const rebuilds = (page, type, data) => page.evaluate(([t, d]) => { window.__send(t, d); return !!document.querySelector('.view-stage'); }, [type, data]);
+
+/** Something to wait for: { done, settle }. */
+function gate() {
+  let settle;
+  const done = new Promise((r) => { settle = r; });
+  return { done, settle };
+}
+
+/** GET `pathname` with `change(body)` made as it is asked for (which settles `asked`); the answer goes out once `held`
+ * is settled. */
+async function answer(page, pathname, change, { asked = gate(), held = null } = {}) {
+  await page.route((u) => u.pathname === pathname, async (route) => {
+    const { 'if-none-match': _, ...headers } = route.request().headers(); // (whole each time, never a 304)
+    const res = await route.fetch({ headers });
+    const body = await res.json();
+    change(body);
+    asked.settle();
+    await held?.done;
+    const { etag: __, ...out } = res.headers();
+    await route.fulfill({ status: 200, headers: out, json: body }).catch(() => {}); // (the page may have left it)
+  });
+}
+
+/** The car's newest finished drive or charge, for a test to say it is still going. */
+async function newest(page, list) {
+  const res = await page.request.get(`${server.origin}/api/v1/cars/c1/${list}?limit=50`);
+  const row = (await res.json()).items.find((x) => x.end_ms != null && !x.flags.in_progress);
+  assert.ok(row, `the made-up car has a finished one in ${list}`);
+  return row.id;
+}
+const asGoing = (b) => { b.flags = { ...b.flags, in_progress: true }; b.end_ms = null; };
+
+// `late`: the read under way when the row closes: the page's first one, or one after it
+for (const [id, list, late, words] of [
+  ['drive', 'drives', 'series', 'Drive in progress'], ['drive', 'drives', null, 'Drive in progress'],
+  ['charge', 'charges', 'curve', 'Charging now'], ['charge', 'charges', null, 'Charging now'],
+]) {
+  test(`a ${id} that ends while its page reads ${late ? `its ${late}` : 'it'} is shown as finished`, OPTS, () => withPage(async (page) => {
+    const row = await newest(page, list);
+    const base = `/api/v1/cars/c1/${list}/${row}`;
+    const asked = gate(), held = gate();
+    let going = true;
+    await answer(page, base, (b) => { if (going) asGoing(b); }, late ? {} : { asked, held });
+    if (late) await answer(page, late === 'series' ? '/api/v1/cars/c1/series' : `${base}/${late}`, () => {}, { asked, held });
+    await page.goto(`${server.origin}/cars/c1/${list}/${row}`);
+    await asked.done;
+    going = false; // (the answer under way is from before this)
+    assert.equal(await send(page, 'rows', rows(list)), 1, 'the one stream');
+    held.settle();
+    await says(page, id, words, true);
+  }));
+}
+
+test('a drive under way shows the distance heard while its page loads', OPTS, () => withPage(async (page) => {
+  const row = await newest(page, 'drives');
+  const asked = gate(), held = gate();
+  await answer(page, `/api/v1/cars/c1/drives/${row}`, asGoing);
+  await answer(page, '/api/v1/cars/c1/series', () => {}, { asked, held });
+  await page.goto(`${server.origin}/cars/c1/drives/${row}`);
+  await asked.done;
+  assert.equal(await send(page, 'now', { car: 'c1', now: { drive: { drive_id: row, distance_km: 4321 } } }), 1, 'the one stream');
+  held.settle();
+  await ready(page, 'drive');
+  const figures = () => page.locator('.drive-figures').innerText();
+  assert.match(await figures(), /4,321|2,68[45]/); // (km or miles)
+  // and the live part goes on from there
+  await send(page, 'now', { car: 'c1', now: { drive: { drive_id: row, distance_km: 5432 } } });
+  assert.match(await figures(), /5,432|3,37[56]/);
+}));
+
+for (const [id, list, late] of [['drive', 'drives', 'series'], ['charge', 'charges', 'curve']]) {
+  test(`a finished ${id} is not built again by events`, OPTS, () => withPage(async (page) => {
+    const row = await newest(page, list);
+    const base = `/api/v1/cars/c1/${list}/${row}`;
+    const asked = gate(), held = gate(), lateAsked = gate(), lateHeld = gate();
+    let reads = 0;
+    await answer(page, base, () => { reads++; }, { asked, held });
+    await answer(page, late === 'series' ? '/api/v1/cars/c1/series' : `${base}/${late}`, () => {}, { asked: lateAsked, held: lateHeld });
+    await page.goto(`${server.origin}/cars/c1/${list}/${row}`);
+    await asked.done;
+    await send(page, 'rows', rows(list));
+    held.settle();
+    await lateAsked.done;
+    await send(page, 'rows', rows(list));
+    lateHeld.settle();
+    await ready(page, id);
+    assert.equal(await rebuilds(page, 'rows', rows(list)), false);
+    assert.equal(reads, 1);
+  }));
+}
+
+test('a drive under way whose page failed to load is not read over and over', OPTS, () => withPage(async (page) => {
+  const row = await newest(page, 'drives');
+  const asked = gate(), held = gate();
+  let reads = 0;
+  await answer(page, `/api/v1/cars/c1/drives/${row}`, (b) => { reads++; asGoing(b); });
+  await page.route((u) => u.pathname === '/api/v1/cars/c1/series', async (route) => {
+    asked.settle();
+    await held.done;
+    await route.fulfill({ status: 500, json: { error: { code: 'server_error', message: 'made up' } } });
+  });
+  await page.goto(`${server.origin}/cars/c1/drives/${row}`);
+  await asked.done;
+  await send(page, 'rows', rows('drives'));
+  held.settle();
+  await page.locator('main [role=alert]').first().waitFor({ timeout: 30000 });
+  assert.equal(await rebuilds(page, 'rows', rows('drives')), false);
+  assert.equal(reads, 1);
+}));
+
+// the page, a read of its first load, what that read has before and after the change, and the words for the new one
+const spot = (label) => ({ lat: 37.5, lon: -122.1, radius_m: 100, visits: 9, dwell_ms: 3600000, cars: ['c1'], label, address: null, last_visit_ms: null, kind: 'other' });
+for (const [id, at, read, put, then, now, words] of [
+  ['travel', '/travel', 'visits/summary', (b, v) => { b.visits = v; }, 7011, 7012, '7,012 stops'],
+  ['trip', '/cars/c1/trip', 'cars/c1/trip', (b, v) => { b.distance.odometer_km = v; }, 6011, 7012, '7,012|4,357'],
+  ['logbook', '/cars/c1/logbook', 'cars/c1/logbook', (b, v) => { b.count = v; }, 7011, 7012, '7,012'],
+  ['places', '/places', 'places/suggestions', (b, v) => { b.items = [spot(v)]; }, 'Old made-up spot', 'New made-up spot', 'New made-up spot'],
+]) {
+  test(`${id}: rows that come while it loads are on the page`, OPTS, () => withPage(async (page) => {
+    const asked = gate(), held = gate();
+    let value = then;
+    await answer(page, `/api/v1/${read}`, (b) => put(b, value), { asked, held });
+    await page.goto(`${server.origin}${at}`);
+    await asked.done;
+    value = now; // (the answer under way is from before this)
+    assert.equal(await send(page, 'rows', rows('drives')), 1, 'the one stream');
+    held.settle();
+    await says(page, id, words);
+  }));
+}

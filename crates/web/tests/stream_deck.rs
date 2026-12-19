@@ -187,7 +187,7 @@ async fn a_link_is_made_shown_once_kept_as_a_hash_and_turned_off() {
     let v = admin.get(BASE).await.json();
     assert_eq!(v["enabled"], false);
     assert_eq!(v["stats"].as_array().unwrap().len(), web::resources::stream_deck::stats::STATS.len());
-    assert_eq!(d.read(READ, "smd_anything").await.code().as_deref(), Some("no_link"));
+    assert_eq!(d.read(READ, "smd_anything").await.code().as_deref(), Some("bad_token"));
 
     // the password again; at least one car, named one by one
     let r = admin.post(BASE, json!({ "cars": ["c1"] })).await;
@@ -227,7 +227,7 @@ async fn a_link_is_made_shown_once_kept_as_a_hash_and_turned_off() {
     let r = admin.delete(BASE, Value::Null).await;
     assert_eq!(r.status, 200, "{}", r.text());
     assert_eq!(r.json()["enabled"], false);
-    assert_eq!(d.read(READ, &token2).await.code().as_deref(), Some("no_link"));
+    assert_eq!(d.read(READ, &token2).await.code().as_deref(), Some("bad_token"));
     assert!(!file.exists());
     let r = admin.delete(BASE, Value::Null).await;
     assert_eq!((r.status, r.code().as_deref()), (404, Some("no_link")));
@@ -242,6 +242,47 @@ async fn a_link_is_made_shown_once_kept_as_a_hash_and_turned_off() {
     assert!(acts.iter().any(|(a, _)| a == "stream-deck-link-off"));
     assert!(!acts.iter().any(|(a, _)| a == "change"), "every change wrote its own entry");
     let _ = &d.engine;
+}
+
+/// A stranger gets the same answers from every deck route before a link is made, while there is one and once it is
+/// off, with no token and with a wrong one, up to the wait after too many tries: not even that a link exists is told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stranger_cannot_tell_whether_there_is_a_link() {
+    let d = deck().await;
+    let mut admin = d.s.admin().await;
+    let paths = [
+        READ,
+        "/api/v1/deck/now/battery",
+        "/api/v1/deck/live",
+        "/api/v1/deck/wall-connector",
+        "/api/v1/deck/wall-connector/wc1",
+        "/api/v1/deck/wall-connector/wc1/power",
+    ];
+    let mut seen = Vec::new();
+    for when in ["none", "on", "off"] {
+        match when {
+            "on" => drop(make(&mut admin, &["c1"]).await),
+            "off" => assert_eq!(admin.delete(BASE, Value::Null).await.status, 200),
+            _ => {}
+        }
+        // (a new window of tries)
+        d.s.advance(web::resources::stream_deck::WRONG_WINDOW_MS + 1);
+        let mut got = Vec::new();
+        for path in paths {
+            for r in [d.s.client().get(path).await, d.read(path, "smd_wrong").await] {
+                assert_eq!((r.status, r.code().as_deref()), (401, Some("bad_token")), "{when} {path}");
+                got.push((r.status, r.text()));
+            }
+        }
+        while got.len() <= web::resources::stream_deck::WRONG_FREE as usize {
+            let r = d.read(READ, "smd_wrong").await;
+            got.push((r.status, r.code().unwrap_or_default()));
+        }
+        assert_eq!(got.last().map(|(s, _)| *s), Some(429), "{when}");
+        seen.push(got);
+    }
+    assert_eq!(seen[0], seen[1]);
+    assert_eq!(seen[0], seen[2]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -833,6 +874,56 @@ async fn an_admin_of_some_cars_sees_and_changes_only_a_link_of_their_cars() {
     assert_eq!(r.status, 200, "{}", r.text());
     let r = some.post(BASE, json!({ "cars": ["c1"], "confirm_password": pw })).await;
     assert_eq!(r.status, 201, "{}", r.text());
+}
+
+/// The codes of the notices the account gets.
+async fn notice_codes(c: &mut Client) -> Vec<String> {
+    let r = c.get("/api/v1/notices").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    r.json()["items"].as_array().unwrap().iter().map(|n| n["code"].as_str().unwrap().to_string()).collect()
+}
+
+/// A link goes on working when the admin who made it gets other cars or is removed (a deck is never cut off by
+/// itself), and the admins who may turn it off are told: in the answer of that change, on its page and in a notice,
+/// until a new link is made.
+#[tokio::test]
+async fn a_link_whose_maker_is_gone_works_on_and_is_told() {
+    const GONE: &str = "stream_deck_maker_gone";
+    let d = deck().await;
+    let mut admin = d.s.admin().await;
+    let mut some = d.s.admin_of(&mut admin, &[1]).await;
+    let r = some.post(BASE, json!({ "cars": ["c1"], "confirm_password": "a long enough password here" })).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let token = r.json()["token"].as_str().unwrap().to_string();
+    let v = admin.get(BASE).await.json();
+    assert_eq!((&v["made_by"], &v["maker_gone"]), (&json!("fleet"), &json!(false)), "{v}");
+    assert!(!notice_codes(&mut admin).await.contains(&GONE.to_string()));
+
+    // another car than the link's
+    let all = admin.get("/api/v1/accounts").await.json();
+    let fleet = all["items"].as_array().unwrap().iter().find(|a| a["name"] == "fleet").unwrap().clone();
+    let at = format!("/api/v1/accounts/{}", fleet["id"].as_str().unwrap());
+    let change = json!({ "version": fleet["version"], "cars": ["c2"], "confirm_password": ADMIN_PASSWORD });
+    let r = admin.patch(&at, change).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json()["still_on"][0]["kind"], "stream_deck", "{}", r.text());
+    assert_eq!(admin.get(BASE).await.json()["maker_gone"], true);
+    assert!(notice_codes(&mut admin).await.contains(&GONE.to_string()));
+    assert!(!notice_codes(&mut some).await.contains(&GONE.to_string()), "not theirs to turn off any more");
+    assert_eq!(d.read(READ, &token).await.status, 200, "it goes on working");
+
+    // removed
+    let r = admin.delete(&at, json!({ "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json()["still_on"][0]["kind"], "stream_deck", "{}", r.text());
+    let v = admin.get(BASE).await.json();
+    assert_eq!((&v["made_by"], &v["maker_gone"]), (&json!("fleet"), &json!(true)), "{v}");
+    assert_eq!(d.read(READ, &token).await.status, 200, "it goes on working");
+
+    // a new link of an admin who is there: told no more
+    make(&mut admin, &["c1"]).await;
+    assert_eq!(admin.get(BASE).await.json()["maker_gone"], false);
+    assert!(!notice_codes(&mut admin).await.contains(&GONE.to_string()));
 }
 
 /// 0x321 with the battery inlet at `c` °C (bits 0..10, 0.125 °C, -40).

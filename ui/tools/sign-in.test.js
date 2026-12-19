@@ -1,6 +1,8 @@
 // Signing in, in Chromium on the dev API server (`--signed-out`): the sign-in screen shows its card alone (no
 // section links, car switcher or account menu of the app behind it), and the page that was asked for is opened
-// after signing in at the section its address names (`/help#licences`), also when a session ends on such a page.
+// after signing in at the section its address names (`/help#licences`), also when a session ends on such a page. With
+// online tiles on the page is loaded in full (only a page loaded signed in names the tile server in its policy).
+// A tab that slept while another account signed in to the same browser starts over as that account.
 // Each test names the packs it runs on; `PACKS=a,b` runs only those.
 // Run: node --test ui/tools/sign-in.test.js. Skipped when Playwright is not installed.
 'use strict';
@@ -121,6 +123,96 @@ for (const pack of packs(...ALL)) {
       assert.equal(await address(page), '/help#licences');
       if (HAS_LICENCES.has(pack)) await atLicences(page);
       await page.close();
+    });
+  });
+}
+
+for (const pack of packs('instrument')) {
+  test(`${pack}: signing in loads the page in full while online tiles are on, so that its maps may ask for them`, { skip: SKIP, timeout: 180000 }, async () => {
+    await withPack(pack, async ({ origin, context }) => {
+      for (const mode of ['online', 'offline']) {
+        await context.clearCookies();
+        const page = await context.newPage();
+        await page.route('**/api/v1/maps/config', async (route) => {
+          const headers = { ...route.request().headers() };
+          delete headers['if-none-match'];
+          const res = await route.fetch({ headers });
+          const d = await res.json().catch(() => ({}));
+          if (d.tiles) d.tiles.mode = mode;
+          await route.fulfill({ response: res, json: d });
+        });
+        const policies = [];
+        page.on('response', (r) => { if (r.request().isNavigationRequest()) policies.push(r.headers()['content-security-policy'].includes('tile.openstreetmap.org')); });
+        await page.goto(`${origin}/help`);
+        await ready(page, 'sign-in');
+        assert.deepEqual(policies, [false], 'the sign-in page names no tile server');
+        await signIn(page);
+        await ready(page, 'help');
+        assert.deepEqual(policies, mode === 'online' ? [false, true] : [false], `one more load with online tiles only (${mode})`);
+        await page.close();
+      }
+    });
+  });
+}
+
+// Run in the page before its own scripts: __sleep() ends the live stream without a word, as for a tab put to sleep, and
+// __wake() is the tab shown again.
+function sleeper() {
+  const Real = window.EventSource;
+  let last = null;
+  window.EventSource = class extends Real {
+    constructor(...a) { super(...a); last = this; }
+  };
+  window.__streamOpen = () => last?.readyState === 1;
+  window.__sleep = () => last.close();
+  window.__wake = () => { window.dispatchEvent(new Event('pageshow')); };
+}
+
+for (const pack of packs('instrument')) {
+  test(`${pack}: a tab that slept while another account signed in keeps nothing of the last one`, { skip: SKIP, timeout: 180000 }, async () => {
+    await withPack(pack, async ({ origin, context: shared }) => {
+      // (no service worker: its own requests would not pass the route below)
+      const context = await shared.browser().newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+      await context.route(/^https?:\/\/(?!127\.0\.0\.1)/, (r) => r.abort());
+      await context.addInitScript(sleeper);
+      const page = await context.newPage();
+      const loads = [];
+      page.on('request', (r) => { if (r.isNavigationRequest()) loads.push(new URL(r.url()).pathname); });
+      let me = null; // what /me answers; null: the server's own answer
+      await page.route('**/api/v1/me', (route) => (me ? route.fulfill(me) : route.continue()));
+      const streamOpen = () => page.waitForFunction(() => window.__streamOpen(), null, { timeout: 30000 });
+      const name = () => page.locator('.account-name').first().textContent();
+      await page.goto(`${origin}/help`);
+      await ready(page, 'sign-in');
+      await signIn(page);
+      await ready(page, 'help');
+      await streamOpen();
+      const before = loads.length;
+      assert.equal(await name(), 'admin');
+
+      // the same account, then a server that cannot say: the tab asks who this is, and the page stays as it is
+      for (const answer of [null, { status: 503, contentType: 'application/json', body: '{"error":{"code":"busy","message":"Busy."}}' }]) {
+        me = answer;
+        const asked = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/v1/me', { timeout: 30000 });
+        await page.evaluate(() => { window.__sleep(); window.__wake(); });
+        await (await asked).finished();
+        await streamOpen();
+        assert.equal(loads.length, before, `no load: ${loads.join(', ')}`);
+        assert.equal(await address(page), '/help');
+        assert.equal(await name(), 'admin');
+      }
+      me = null;
+
+      // while it sleeps another tab signs out and the watch account in (the browser's one cookie)
+      await page.evaluate(() => window.__sleep());
+      const headers = { 'X-Sentry-Mate': '1' };
+      assert.equal((await context.request.delete(`${origin}/api/v1/session`, { headers })).status(), 200);
+      const r = await context.request.post(`${origin}/api/v1/session`, { headers, data: { name: 'watch', password: 'sentry-mate-dev' } });
+      assert.equal(r.status(), 200);
+      await page.evaluate(() => window.__wake());
+      await page.waitForFunction(() => document.querySelector('.account-name')?.textContent === 'watch', null, { timeout: 30000 });
+      assert.deepEqual(loads.slice(before), ['/'], 'one full load, at the start page');
+      await context.close();
     });
   });
 }

@@ -6,7 +6,7 @@
 import * as api from '../shared/api.js';
 import * as state from '../shared/state.js';
 import { h, replace } from '../shared/dom.js';
-import { PRESETS, presetLabel, shiftPeriod, dayRange, periodDays, formatDateRange, zoneName, dayKey } from '../shared/time.js';
+import { PRESETS, presetLabel, shiftPeriod, isWholeYear, dayRange, periodDays, formatDateRange, zoneName, dayKey } from '../shared/time.js';
 import { icon } from './icons.js';
 import { placePopover } from './popover.js';
 
@@ -59,8 +59,11 @@ function step(n) {
   if (!p) return;
   const to = p.to_ms ?? p.to;
   const from = p.from_ms ?? p.from;
+  const now = api.now();
+  // a step to the year that now is in is "This year" again, so that the next step back is a whole year too
+  if (isWholeYear(from, to, cur.tz) && from <= now && to > now) { state.setPeriod({ preset: 'year' }, { push: true, was: shown() }); return; }
   // a step that reaches now becomes "until now" again
-  state.setPeriod({ from, to: to != null && to >= api.now() ? null : to }, { push: true, was: shown() });
+  state.setPeriod({ from, to: to != null && to >= now ? null : to }, { push: true, was: shown() });
 }
 
 function toggle() {

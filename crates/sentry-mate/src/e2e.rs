@@ -191,7 +191,7 @@ async fn a_seeded_server_shows_its_made_up_car_on_the_web_port() {
         roots.add(c.clone()).unwrap();
     }
     let tls = Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(roots)
@@ -312,7 +312,7 @@ async fn two_seeded_cars_stay_two_cars_and_their_keys_and_tokens_are_served() {
         roots.add(c.clone()).unwrap();
     }
     let tls = Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(roots)
@@ -586,17 +586,17 @@ impl rustls::client::danger::ServerCertVerifier for AnyCert {
             m,
             c,
             d,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
         )
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider().signature_verification_algorithms.supported_schemes()
+        rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms.supported_schemes()
     }
 }
 
 pub(crate) fn any_cert() -> Arc<rustls::ClientConfig> {
     Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .dangerous()
@@ -770,9 +770,9 @@ pub(crate) async fn set_up(keys: &Path, web_port: u16, password: &str) -> Client
     c
 }
 
-/// `--names` as typed (spaces, a wildcard, a name with a space): only the host names and addresses go into the
-/// certificate, the address as an IP address, and a new certificate made with no host names saved takes those, not
-/// the rest.
+/// `--names` as typed (spaces, a wildcard, a name with a space, one of the home network): only the host names and
+/// addresses strangers may read go into the certificate, the address as an IP address, and a new certificate made
+/// with no host names saved takes those, not the rest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn names_given_at_start_that_are_not_host_names_stay_out_of_the_certificate() {
     const PASSWORD: &str = "correct horse battery staple";
@@ -783,9 +783,9 @@ async fn names_given_at_start_that_are_not_host_names_stay_out_of_the_certificat
     let (_, web_port, server) = start_serving_as(&data, &keys, &["nas.lan", " 192.0.2.5", "bad name", "*.lan"]);
     listening(web_port, &server).await;
     let mut c = set_up(&keys, web_port, PASSWORD).await;
-    let want = json!(["localhost", "nas.lan", "192.0.2.5"]);
+    let want = json!(["localhost", "192.0.2.5"]);
     assert_eq!(c.get("/api/v1/network").await.json()["certificate"]["names"], want);
-    assert_eq!(c.get("/api/v1/settings").await.json()["host_names"], json!(["nas.lan", "192.0.2.5"]));
+    assert_eq!(c.get("/api/v1/settings").await.json()["host_names"], json!(["192.0.2.5"]));
     let r = c.request("POST", "/api/v1/network/certificate", Some(json!({ "password": PASSWORD }))).await;
     assert_eq!(r.status, 200, "{}", r.text());
     assert_eq!(r.json()["names"], want);
@@ -793,7 +793,7 @@ async fn names_given_at_start_that_are_not_host_names_stay_out_of_the_certificat
     let der = first_der(&pem);
     let has = |b: &[u8]| der.windows(b.len()).any(|w| w == b);
     assert!(has(&[0x87, 4, 192, 0, 2, 5]), "the address as an IP address");
-    assert!(!has(b"bad name") && !has(b"*.lan") && !has(b"192.0.2.5"));
+    assert!(!has(b"bad name") && !has(b"*.lan") && !has(b"nas.lan") && !has(b"192.0.2.5"));
     server.abort();
 }
 

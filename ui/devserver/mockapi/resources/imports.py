@@ -68,10 +68,57 @@ MAX_FILES = 500
 
 def _job(req):
     j = req.store.imports.get(req.params["import"])
-    if j is None:
+    if j is not None:
+        _advance(req, j)
+    if j is None or not import_seen(req, j):
         raise not_found("no_such_import", "There is no such import.")
-    _advance(req, j)
     return j
+
+
+def _car(v):
+    """A car id, or None for another word (new, leave_out, needs_car) or none."""
+    return v if isinstance(v, str) and re.fullmatch(r"c\d+", v) else None
+
+
+def _report_cars(j):
+    return (j.get("report") or {}).get("cars") or []
+
+
+def _hidden(req, v):
+    return _car(v) is not None and not req.store.sees(req.account, v)
+
+
+def import_seen(req, j):
+    """Whether the account may know of an import (as the real server): an admin of some cars knows of their own, and
+    of another's only once it names cars they see and no other; any other is one that does not exist."""
+    if req.account["cars"] == "all" or j.get("_by") == req.account["id"]:
+        return True
+    moved = (j.get("moves") or []) + [h for h in req.store.holds.values() if h.get("import") == j["id"]]
+    named = [c["match"] for c in j["cars"]] + [_suggest(req, c) for c in j["cars"] if not c.get("needs_car")]
+    named += [x.get(k) for x in moved for k in ("from_car", "to_car")]
+    named += [c.get(k) for c in _report_cars(j) for k in ("match", "car")]
+    cars = {c for c in named if _car(c)}
+    placed = all(c["match"] not in (None, "new") and (
+        c["match"] != "leave_out" or _suggest(req, c) or not (c["drives"] or c["charges"])) for c in j["cars"])
+    keys = j.get("kind") != KIND_CAN or all(_car(c.get("car")) for c in _report_cars(j))
+    return bool(cars) and placed and keys and not any(_hidden(req, c) for c in cars)
+
+
+def shown(req, j):
+    """The import's view as the account reads it: their own, for an admin of some cars, names no car they do not see."""
+    out = view(j)
+    if req.account["cars"] == "all":
+        return out
+    for k in ("moves", "needs_car"):
+        out[k] = [x for x in out[k] if not _hidden(req, x.get("from_car")) and not _hidden(req, x.get("to_car"))]
+    for c in _report_cars(out):
+        if _hidden(req, c.get("match")):
+            c["match"] = None
+        if _hidden(req, c.get("car")):
+            c.update(car=None, car_name=None, chain=None, chain_gaps=None, chain_forks=None)
+    if out["cars_to_match"] is not None:
+        out["cars_to_match"] += sum(1 for c in j["cars"] if _hidden(req, c["match"]))
+    return out
 
 
 def valid_time_zone(tz):
@@ -369,7 +416,8 @@ def list_imports(req):
     rows = []
     for j in req.store.imports.values():
         _advance(req, j)
-        rows.append(view(j))
+        if import_seen(req, j):
+            rows.append(shown(req, j))
     items, nxt = page(req, rows, key=lambda x: (x.get("started_ms") or 0, x["id"]), reverse=True)
     return {"items": items, "next": nxt}
 
@@ -447,7 +495,8 @@ def _new_job(req, files):
     fs = [dict(f, index=i, uploaded_bytes=0) for i, f in enumerate(files)]
     j = {"id": jid, "name": name, "compression": files[0]["compression"], "kind": None, "status": "uploading",
          "pass": 0, "bytes_read": 0, "bytes_total": total, "uploaded_bytes": 0, "started_ms": req.now,
-         "finished_ms": None, "error": None, "cars": [], "report": None, "_files": fs}
+         "finished_ms": None, "error": None, "cars": [], "report": None, "_files": fs,
+         "_by": req.account["id"]}
     with st.lock:
         st.imports[jid] = j
     st.record(req.account, "import-created", f"import:{jid}", f"Started uploading {name} ({total} bytes).")
@@ -459,7 +508,7 @@ def _new_job(req, files):
 
 
 def get_import(req):
-    return view(_job(req))
+    return shown(req, _job(req))
 
 
 def _sha_header(v):
@@ -596,9 +645,11 @@ def delete_import(req):
 
 
 def _car_row(req, j, c):
+    fits = None if c.get("needs_car") else _suggest(req, c)
     return {"tm_car": c["tm_car"], "name": c["name"], "vin_prefix": c["vin_prefix"], "drives": c["drives"],
-            "charges": c["charges"], "first_ms": c["first_ms"], "last_ms": c["last_ms"], "match": c["match"],
-            "suggested": None if c.get("needs_car") else _suggest(req, c), "needs_car": bool(c.get("needs_car")),
+            "charges": c["charges"], "first_ms": c["first_ms"], "last_ms": c["last_ms"],
+            "match": None if _hidden(req, c["match"]) else c["match"],
+            "suggested": None if _hidden(req, fits) else fits, "needs_car": bool(c.get("needs_car")),
             "rows": c.get("rows"), "odometer_km": c.get("odometer_km")}
 
 
@@ -703,7 +754,7 @@ def start(req):
     settings = _start_body(req, j)
     if j.get("kind") == KIND_TF:
         j["teslafi"] = settings
-    if j.get("kind") != KIND_CAN and any(c["match"] is None for c in j["cars"]):
+    if j.get("kind") != KIND_CAN and any(c["match"] is None or _hidden(req, c["match"]) for c in j["cars"]):
         raise conflict("cars_unmatched", "Match every imported car first (a car, new, or leave out).")
     with st.lock:
         j["status"] = "importing"
@@ -712,7 +763,7 @@ def start(req):
         j["_import_start_ms"] = req.now
         j["_import_done_ms"] = req.now + IMPORT_MS
     st.record(req.account, "import-started", f"import:{j['id']}", f"Started importing {j['name']}.")
-    return view(j)
+    return shown(req, j)
 
 
 HOLD_WORDS = ("new", "ignore", "wait")

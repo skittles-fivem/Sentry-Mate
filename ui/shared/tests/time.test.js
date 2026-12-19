@@ -218,6 +218,29 @@ test('moving a period back and forth keeps whole days across a clock change', ()
   assert.equal(T.shiftPeriod(T.resolvePeriod('all', { now: NOW, tz }), -1, { tz, now: NOW }), null);
 });
 
+test('stepping on from a whole year stays on whole years, also over a leap year', () => {
+  const tz = CHI;
+  const jan1 = (y) => T.dayStart(`${y}-01-01`, tz);
+  // as the period picker does it: only the two ends are kept between two steps
+  const step = (r, n) => {
+    const p = T.shiftPeriod(r, n, { tz, now: NOW });
+    return T.resolvePeriod({ from: p.from_ms, to: p.to_ms }, { now: NOW, tz });
+  };
+  let r = T.resolvePeriod('year', { now: NOW, tz });
+  for (const [n, y] of [[-1, 2025], [-1, 2024], [-1, 2023], [1, 2024], [1, 2025], [1, 2026]]) {
+    r = step(r, n);
+    assert.deepEqual([r.from_ms, r.to_ms], [jan1(y), jan1(y + 1)], String(y));
+  }
+  // 365 days that are no calendar year still move by 365 days
+  const span = T.resolvePeriod({ from: T.dayStart('2025-02-01', tz), to: T.dayStart('2026-02-01', tz) }, { now: NOW, tz });
+  const back = T.shiftPeriod(span, -1, { tz, now: NOW });
+  assert.deepEqual([T.dayKey(back.from_ms, tz), T.dayKey(back.to_ms, tz)], ['2024-02-02', '2025-02-01']);
+
+  assert.equal(T.isWholeYear(jan1(2024), jan1(2025), tz), true);
+  assert.equal(T.isWholeYear(jan1(2026), NOW, tz), false);
+  assert.equal(T.isWholeYear(null, NOW, tz), false);
+});
+
 test('whole-day periods for date inputs', () => {
   const tz = CHI;
   const d = T.dayRange('2026-11-16', '2026-11-01', tz);

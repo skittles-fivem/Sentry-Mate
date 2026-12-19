@@ -555,8 +555,10 @@ def account_changed(req, a, was):
         return
     before = _settings(st)
     after = copy.deepcopy(before)
+    # (an admin made a watch account again keeps nothing from before it was an admin)
+    demoted = was is not None and was[0] == "admin" and a["role"] != "admin"
     for car, c in after["cars"].items():
-        if not st.sees(a, car):
+        if demoted or not st.sees(a, car):
             c["grants"].pop(a["id"], None)
             c["admin_cc"].pop(a["id"], None)
     _save(st, req.account, before, after)

@@ -132,8 +132,6 @@ pub fn off_can(fields: &BTreeMap<String, String>, version: Option<String>, dista
     }
 }
 
-/// Reads one answer (`fields`: its keys and text values) with `tz` for its wall time. `prev_ms`: the poll before,
-/// for the hour the clocks go back.
 /// A TeslaFi local time (`2026-07-04 03:00:00`, the forms its polls use) in the account's zone, as ms since the
 /// epoch (none for a time that is not one, or skipped by a clock change).
 pub fn local_ms(s: &str, tz: chrono_tz::Tz) -> Option<u64> {
@@ -144,10 +142,28 @@ pub fn local_ms(s: &str, tz: chrono_tz::Tz) -> Option<u64> {
     }
 }
 
+/// TeslaFi's id of the poll in an answer.
+pub fn data_id(fields: &BTreeMap<String, String>) -> Option<i64> {
+    Row::Map(fields).text(Col::DataId).and_then(|s| s.parse().ok())
+}
+
+/// Reads one answer (`fields`: its keys and text values) with `tz` for its wall time. `prev_ms`: the poll before,
+/// for the hour the clocks go back.
 pub fn read(fields: &BTreeMap<String, String>, tz: chrono_tz::Tz, prev_ms: Option<u64>) -> Result<FeedPoll, FeedError> {
+    read_at(fields, tz, prev_ms, None)
+}
+
+/// [`read`] for TeslaFi's latest poll, first read at `read_ms`: in the hour the clocks go back, a poll of the second
+/// pass read as it came is dated in the second pass, also when the poll before is from before the first.
+pub fn read_at(
+    fields: &BTreeMap<String, String>,
+    tz: chrono_tz::Tz,
+    prev_ms: Option<u64>,
+    read_ms: Option<u64>,
+) -> Result<FeedPoll, FeedError> {
     let row = Row::Map(fields);
     let local = row.text(Col::Date).as_deref().and_then(poll::parse_local).ok_or(FeedError::NoTime)?;
-    let t_ms = match poll::to_utc(tz, local, prev_ms) {
+    let t_ms = match poll::to_utc_read(tz, local, prev_ms, read_ms) {
         Utc::One(t) | Utc::Repeated(t) => t,
         Utc::Skipped => return Err(FeedError::SkippedTime),
         Utc::Before1970 => return Err(FeedError::NoTime),

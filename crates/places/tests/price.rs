@@ -465,6 +465,21 @@ fn time_of_use_rates_win_their_hours_and_the_session_fee_is_added_once() {
 }
 
 #[test]
+fn the_steps_price_the_hours_of_a_rate_without_a_price_per_kwh() {
+    // Peak 16:00 to 21:00 has a price per minute alone: its kWh are at the steps, across the 1,000 kWh one too
+    let rates = vec![rate("Peak", 0.16, ALL, "16:00", "21:00"), rate("Night", 0.07, ALL, "00:00", "06:00")];
+    let t = tiered(rates, None, steps(1, 0.0), "UTC").with_steps_in(|i| i == 0);
+    let start = utc(2026, 11, 10, 17, 0);
+    let want = vec![("Step 1".to_string(), 10.0, 0.16), ("Step 2".to_string(), 30.0, 0.10)];
+    let c = t.charge_cost_after(&flat(start, start + 2 * HOUR, 60_000, 20.0), &CostOptions::default(), 990.0);
+    assert_eq!(step_kwh(&c), want);
+    assert_eq!(step_kwh(&t.energy_cost(40.0, start, 990.0)), want, "without a curve too");
+    // a rate with its own price keeps its hours
+    let n = t.energy_cost(5.0, utc(2026, 11, 11, 2, 0), 2500.0);
+    assert_eq!(step_kwh(&n), vec![("Night".into(), 5.0, 0.07)]);
+}
+
+#[test]
 fn tiers_are_checked() {
     use places::price::{MAX_TIERS, validate_tiers};
     let with = |f: &dyn Fn(&mut places::Tiers)| {

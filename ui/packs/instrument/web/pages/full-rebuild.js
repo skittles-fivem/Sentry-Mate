@@ -152,12 +152,18 @@ export function fullRebuild(ctx, { car = null, carName = (id) => id, label = nul
   const fromEvent = (s) => (car && s ? { ...s, this_car: S?.this_car ?? false, car_stale: S?.car_stale ?? false } : s);
   let first = null;
   const firstRead = new Promise((res) => { first = res; });
+  // the answer to a press here is newer than what the server read before it and sends after it: a read begun before the
+  // answer is dropped, and for a moment after it an event has the status read again instead of being shown
+  const PRESS_MS = 3000;
+  let presses = 0, pressedAt = -Infinity;
+  const answered = (s) => { presses++; pressedAt = performance.now(); set(s); };
   const live = follow(ctx.api, {
     type: 'job', match: jobOf('full_rebuild'), pick: (d) => d.status,
-    load: () => ctx.api.get(path),
+    load: async () => { const began = presses; const s = await ctx.api.get(path, null, { fresh: presses > 0 }); return began === presses ? s : S; },
     pollMs: (s) => (fr.running(s) ? fr.POLL_MS : fr.IDLE_POLL_MS),
     onValue: (s, how) => {
       if (!ctx.alive()) return;
+      if (how === 'event' && performance.now() - pressedAt < PRESS_MS) { live.refresh(); return; }
       const before = S;
       set(how === 'event' ? fromEvent(s) : s);
       first();
@@ -199,7 +205,7 @@ export function fullRebuild(ctx, { car = null, carName = (id) => id, label = nul
       },
     });
     if (!ctx.alive()) return;
-    if (r) { set(r); flash('Full rebuild started. Pages show the old history until the new one is ready.'); }
+    if (r) { answered(r); flash('Full rebuild started. Pages show the old history until the new one is ready.'); }
     refresh();
   }
 
@@ -209,7 +215,7 @@ export function fullRebuild(ctx, { car = null, carName = (id) => id, label = nul
     if (!ok || !ctx.alive()) return;
     btn.disabled = true;
     try {
-      set(await ctx.api.send('DELETE', 'system/full-rebuild', {}));
+      answered(await ctx.api.send('DELETE', 'system/full-rebuild', {}));
       flash('Full rebuild cancelled. The old history was kept.', { kind: 'info' });
     } catch (e) {
       if (ctx.alive()) flash(e?.code ? fr.errorText(e) : errorWords(e).text, { kind: 'error' });
@@ -221,7 +227,7 @@ export function fullRebuild(ctx, { car = null, carName = (id) => id, label = nul
   async function defer(when) {
     whenBtns.forEach((b) => { b.disabled = true; });
     try {
-      set(fromEvent(await ctx.api.send('PATCH', 'system/full-rebuild', fr.whenBody(when))));
+      answered(fromEvent(await ctx.api.send('PATCH', 'system/full-rebuild', fr.whenBody(when))));
       flash(fr.whenDone(when), { kind: 'info' });
     } catch (e) {
       if (ctx.alive()) flash(e?.code ? fr.errorText(e) : errorWords(e).text, { kind: 'error' });

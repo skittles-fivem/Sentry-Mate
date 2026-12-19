@@ -27,6 +27,7 @@ import { flash } from '../core/flash.js';
 import { isAdmin } from '../core/prefs.js';
 import { rpx } from '../core/display.js';
 import { srcText, srcTitle } from '../core/source.js';
+import { activityCsv } from './timeline.js';
 
 export const id = 'trip';
 export const css = true;
@@ -65,6 +66,20 @@ export async function mount(ctx) {
   let from = ctx.period?.from_ms ?? null;
   // the window ends now at the latest; one that starts after now keeps its own end (an empty trip, as on the other pages)
   const to = from != null && from >= now ? Math.max(ctx.period?.to_ms ?? 0, from + 1) : Math.min(ctx.period?.to_ms ?? now, now);
+
+  // a drive or charge that starts or ends: everything again (only when the window reaches now). Heard from before the
+  // first read: the stream sends a change once, and one that comes while the page loads builds it again once it is ready
+  if (to >= now - 60000) {
+    let t = 0;
+    ctx.events('rows', (ev) => {
+      if (ev.data?.car !== cid && ev.data?.car !== vsId) return;
+      if (!(ev.data.kinds || []).some((k) => k === 'drives' || k === 'charges')) return;
+      if (t) return;   // (words that keep coming, as in a rebuild, never put it off)
+      t = setTimeout(() => { t = 0; if (ctx.alive()) ctx.refresh(); }, 1500);
+    });
+    ctx.onCleanup(() => clearTimeout(t));
+  }
+
   if (from == null) {
     // "all" needs the car's first drive or charge: when neither can be read the page says so (not the last week as if it were all)
     let d0, c0;
@@ -90,7 +105,7 @@ export async function mount(ctx) {
       or('series', ctx.api.get(`cars/${enc(cid)}/series`, { fields: `soc_pct,${wantIdeal ? 'ideal_range_km,range_km' : 'range_km'},elevation_m,lat,lon`, ...win, max_points: 1500 }), null),
       or('activity', collect(ctx.api.list(`cars/${enc(cid)}/activity`, win, { limit: 1000 }), 20000), []),
       or('last3', ctx.api.page(`cars/${enc(cid)}/drives`, { sort: 'start', dir: 'desc' }, { limit: 3 }), { items: [] }),
-      or('saved', ctx.api.page('trips', { car: cid }, { limit: 100 }), { items: [] }),
+      or('saved', ctx.api.list('trips', { car: cid }, { limit: 500 }).all(), []), // every one: an account keeps at most 500
       or('cars', ctx.api.page('cars', { sort: 'name' }, { limit: 100 }), { items: [car], next: null }),
     ]);
     if (vsId) {
@@ -106,7 +121,7 @@ export async function mount(ctx) {
 
   const nDrives = trip.drives?.length ?? 0;
   const nCharges = trip.charges?.length ?? 0;
-  const savedItems = saved.items || [];
+  const savedItems = saved;
   const match = savedItems.find((t) => t.from_ms === from && t.to_ms === (ctx.period?.to_ms ?? null)) || savedItems.find((t) => Math.abs(t.from_ms - from) < 60000 && Math.abs(t.to_ms - to) < 60000);
   const rangeText = formatDateRange(from, Math.max(from, to - 1), tz, { time: true, weekday: true });
   ctx.setTitle(match ? `Trip ${match.name}` : `Trip ${formatDateRange(from, Math.max(from, to - 1), tz, { year: false })}`);
@@ -260,7 +275,7 @@ export async function mount(ctx) {
   /* ---------- activity strip */
   const ACT = Object.fromEntries(Object.entries(STRIP_KINDS).map(([k, v]) => [k, v.label]));
   const stripPanel = panel({ title: 'What the car did', icon: 'timeline', cover: 'trip.chart.states',
-    side: h('span', { class: 'row' }, csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'trip', dayKey(from, tz), 'activity'), actItems.map((a) => ({ ...a, state: ACT[a.kind] || a.kind, minutes: a.end_ms != null ? Math.round((a.end_ms - a.start_ms) / 60000) : null })), [timeColumn('Start', 'start_ms', tz), timeColumn('End', 'end_ms', tz), column('State', 'state'), column('Minutes', 'minutes'), { label: 'Data from', value: (a) => srcText(a) }]) }),
+    side: h('span', { class: 'row' }, csvButton({ onClick: (ev) => activityCsv(ev.currentTarget, cid, win, (items) => downloadCsv(csvFilename(car.name, 'trip', dayKey(from, tz), 'activity'), items.map((a) => ({ ...a, state: ACT[a.kind] || a.kind, minutes: a.end_ms != null ? Math.round((a.end_ms - a.start_ms) / 60000) : null })), [timeColumn('Start', 'start_ms', tz), timeColumn('End', 'end_ms', tz), column('State', 'state'), column('Minutes', 'minutes'), { label: 'Data from', value: (a) => srcText(a) }])) }),
       h('a', { class: 'panel-link', href: state.buildUrl('timeline', { car: cid, period: { from, to: ctx.period?.to_ms ?? null } }) }, 'Timeline', icon('chev-r', 'ico--sm'))) },
     lost.activity ? h('p', { class: 'note warn', role: 'status' }, `What the car did could not be loaded: ${lost.activity.message}`) : activityStrip(actItems, from, to, { tz, now, size: 'lg' }),
     h('p', { class: 'note' }, 'Asleep is hatched blue: the car went quiet. Grey hatching is unknown: no log, a paused recording or a log that failed its check.'));
@@ -378,18 +393,6 @@ export async function mount(ctx) {
   }
   if (!ctx.alive()) return;
   ctx.ready();
-
-  // a drive or charge that starts or ends: everything again (only when the window reaches now)
-  if (to >= now - 60000) {
-    let t = 0;
-    ctx.events('rows', (ev) => {
-      if (ev.data?.car !== cid && ev.data?.car !== vsId) return;
-      if (!(ev.data.kinds || []).some((k) => k === 'drives' || k === 'charges')) return;
-      if (t) return;   // (words that keep coming, as in a rebuild, never put it off)
-      t = setTimeout(() => { t = 0; if (ctx.alive()) ctx.refresh(); }, 1500);
-    });
-    ctx.onCleanup(() => clearTimeout(t));
-  }
 
   /* ---------- the map, after the first paint */
   let m = null, hoverMarker = null;

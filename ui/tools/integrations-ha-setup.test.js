@@ -66,7 +66,8 @@ for (const pack of PACKS) {
       const get = async (u) => (await every.request.get(`${base}/${u}`, { headers: H })).json();
       const put = async (change) => {
         const cur = await get('settings/mqtt');
-        const body = { ...cur, ...change };
+        // (the password: another host or the position is asked for it)
+        const body = { ...cur, ...change, confirm_password: 'sentry-mate-dev' };
         delete body.password; delete body.password_set;
         const r = await every.request.put(`${base}/settings/mqtt`, { headers: H, data: body });
         assert.equal(r.status(), 200, await r.text());

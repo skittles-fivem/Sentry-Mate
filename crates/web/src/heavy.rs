@@ -9,6 +9,10 @@
 //! ([`engine::query::decoding::with_cancel`]), which the decoders look at between logs and every few thousand
 //! lines.
 //!
+//! A download made from logs lasts as long as its client takes to read it, so only some of the turns are for downloads
+//! ([`Heavy::download_turn`]): one is always left for the pages. One whose client takes nothing for [`STALLED`] is
+//! given up ([`send_within`]).
+//!
 //! The lists over the cars (`/cars`, `/fleet/attention`, `/fleet/summary`) decode nothing and take no turn, but are
 //! stopped the same way once their request is gone ([`cancellable`]): their loop over the cars looks at the flag
 //! before each car. So are `/series`, which looks at it before each day it works out, and `/tracks`, before each drive.
@@ -19,6 +23,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::mpsc::Sender;
+use tokio::sync::mpsc::error::SendTimeoutError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Log-decoding queries running at once, at most, for the whole server.
@@ -27,10 +33,14 @@ pub const RUNNING: usize = 3;
 pub const PER_ACCOUNT: usize = 4;
 /// How long a query waits for its turn before `503 busy`.
 pub const WAIT: Duration = Duration::from_secs(20);
+/// How long a download waits for its client to take the next piece before it is given up (a paused one, a dead link).
+pub const STALLED: Duration = Duration::from_secs(300);
 
 pub struct Heavy {
     size: usize,
     running: Arc<Semaphore>,
+    /// The turns downloads may have: one fewer than there are (with one turn only, that one).
+    downloads: Arc<Semaphore>,
     per: Arc<Mutex<HashMap<AccountId, usize>>>,
     wait: Duration,
 }
@@ -62,6 +72,7 @@ impl Drop for Place {
 /// A turn to run: held by the blocking work until it ends.
 pub struct Turn {
     _permit: OwnedSemaphorePermit,
+    _download: Option<OwnedSemaphorePermit>,
     _place: Place,
 }
 
@@ -76,11 +87,27 @@ impl Drop for CancelOnDrop {
 impl Heavy {
     pub fn new(running: usize, wait: Duration) -> Heavy {
         let size = running.max(1);
-        Heavy { size, running: Arc::new(Semaphore::new(size)), per: Arc::default(), wait }
+        Heavy {
+            size,
+            running: Arc::new(Semaphore::new(size)),
+            downloads: Arc::new(Semaphore::new((size - 1).max(1))),
+            per: Arc::default(),
+            wait,
+        }
     }
 
     /// Waits for a turn for `account`: `429` when it has [`PER_ACCOUNT`] running or waiting, `503` after the wait.
     pub async fn turn(&self, account: AccountId) -> ApiResult<Turn> {
+        self.take(account, false).await
+    }
+
+    /// [`Heavy::turn`] for a download, which holds it for as long as its client takes to read it: all the downloads
+    /// together never have every turn.
+    pub async fn download_turn(&self, account: AccountId) -> ApiResult<Turn> {
+        self.take(account, true).await
+    }
+
+    async fn take(&self, account: AccountId, download: bool) -> ApiResult<Turn> {
         let place = {
             let mut per = self.per.lock().unwrap_or_else(|e| e.into_inner());
             let n = per.entry(account).or_default();
@@ -90,8 +117,16 @@ impl Heavy {
             *n += 1;
             Place { per: self.per.clone(), account }
         };
-        match tokio::time::timeout(self.wait, self.running.clone().acquire_owned()).await {
-            Ok(Ok(permit)) => Ok(Turn { _permit: permit, _place: place }),
+        // (a download waits for its own kind first, with no turn held meanwhile)
+        let permits = async {
+            let own = match download {
+                true => Some(self.downloads.clone().acquire_owned().await?),
+                false => None,
+            };
+            Ok::<_, tokio::sync::AcquireError>((own, self.running.clone().acquire_owned().await?))
+        };
+        match tokio::time::timeout(self.wait, permits).await {
+            Ok(Ok((own, permit))) => Ok(Turn { _permit: permit, _download: own, _place: place }),
             _ => Err(ApiError::new(503, "busy", "The server is busy reading logs. Try again in a moment.")
                 .header(http::header::RETRY_AFTER, "5")),
         }
@@ -100,6 +135,25 @@ impl Heavy {
     /// Queries running now (for tests and the status page).
     pub fn running(&self) -> usize {
         self.size.saturating_sub(self.running.available_permits())
+    }
+}
+
+/// How handing a piece of a download to its client went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sent {
+    Yes,
+    /// The client went away.
+    Gone,
+    /// The client is there but took nothing for as long as it may.
+    Stalled,
+}
+
+/// Hands `piece` to a download's body from a blocking thread, waiting at most `within` for room for it.
+pub(crate) fn send_within<T>(tx: &Sender<T>, piece: T, within: Duration) -> Sent {
+    match tokio::runtime::Handle::current().block_on(tx.send_timeout(piece, within)) {
+        Ok(()) => Sent::Yes,
+        Err(SendTimeoutError::Closed(_)) => Sent::Gone,
+        Err(SendTimeoutError::Timeout(_)) => Sent::Stalled,
     }
 }
 
@@ -189,6 +243,28 @@ mod tests {
         }
         assert!(other.await.unwrap().is_ok());
         assert!(h.per.lock().unwrap().is_empty(), "every place given back");
+    }
+
+    /// However many downloads are open (and never end: paused ones), a page's query has a turn at once; a further
+    /// download waits for one of them, then is told the server is busy.
+    #[tokio::test]
+    async fn downloads_never_take_every_turn() {
+        let h = Heavy::new(RUNNING, Duration::from_millis(50));
+        let mut open = Vec::new();
+        for account in 1..RUNNING as u64 {
+            open.push(h.download_turn(account).await.unwrap());
+        }
+        assert_eq!(status(&h.download_turn(50).await), Some(503), "a download took the last turn");
+        let page = h.turn(60).await;
+        assert!(page.is_ok(), "no turn left for a page");
+        drop(page);
+        open.pop();
+        assert!(h.download_turn(50).await.is_ok(), "free again");
+        drop(open);
+        assert_eq!(h.running(), 0);
+        assert!(h.per.lock().unwrap().is_empty(), "every place given back");
+        // with one turn only, a download may still have it
+        assert!(Heavy::new(1, Duration::from_millis(50)).download_turn(1).await.is_ok());
     }
 
     #[test]

@@ -78,6 +78,7 @@ pub fn label_of(path: &str) -> String {
         ["web", "prefs", _] => "web/prefs".into(),
         ["web", "overview.sealed"] => "web/overview".into(),
         ["web", "stream-deck.sealed"] => "web/stream-deck".into(),
+        ["web", "live-streams.sealed"] => "web/live-streams".into(),
         ["web", "packs", "index.sealed"] => "web/ui-packs".into(),
         ["web", "packs", "chosen.sealed"] => "web/ui-pack-chosen".into(),
         ["web", "packs", _] => "web/ui-pack".into(),
@@ -104,6 +105,7 @@ pub enum Strip {
     Tesla,
     TeslaFi,
     TeslaMateLocal,
+    WallConnector,
 }
 
 /// Why a file is left out (the manifest's `left_out`, one line each).
@@ -119,6 +121,7 @@ pub enum Out {
     Uploading,
     Overview,
     StreamDeck,
+    LiveLinks,
     Transient,
     ImportUploads,
     NotOpened,
@@ -158,6 +161,7 @@ impl Out {
                 "the Stream Deck link (its token's check value)",
                 "the new server has its own certificate, which the link pins: an admin makes a new link there",
             ),
+            Out::LiveLinks => ("links to live streams an older version kept", "this version uses none of them"),
             Out::Transient => ("temporary files", "work under way, of no use elsewhere"),
             Out::ImportUploads => (
                 "the TeslaMate backups and other files uploaded to import",
@@ -202,6 +206,9 @@ pub fn rule(path: &str) -> Rule {
         ["db", ..] => Rule::Keep,
         ["web", "overview.sealed"] => Rule::Leave(Out::Overview),
         ["web", "stream-deck.sealed"] => Rule::Leave(Out::StreamDeck),
+        // (which cars show their live stream on the Overview)
+        ["web", "live-streams.sealed"] => Rule::Keep,
+        ["web", "live-links.sealed"] => Rule::Leave(Out::LiveLinks),
         ["web", "imports", _, "spool"] => Rule::Leave(Out::Transient),
         ["web", "imports", _, f] if f.starts_with("backup") => Rule::Leave(Out::ImportUploads),
         ["web", "prefs" | "packs" | "imports", ..] => Rule::Keep,
@@ -209,6 +216,8 @@ pub fn rule(path: &str) -> Rule {
         ["teslafi", "accounts", f] if f.ends_with(".json") => Rule::Strip(Strip::TeslaFi),
         ["teslamate-local", "config.json"] => Rule::Strip(Strip::TeslaMateLocal),
         ["teslamate-local", f] if f.starts_with("catchup.dump") => Rule::Leave(Out::Transient),
+        ["wall-connector", "connectors.json"] => Rule::Strip(Strip::WallConnector),
+        ["wall-connector", "sessions", f] if f.ends_with(".json") => Rule::Keep,
         _ => Rule::Leave(Out::Unknown),
     }
 }
@@ -274,6 +283,13 @@ pub fn strip(which: Strip, path: &str, plain: &[u8]) -> Result<(Vec<u8>, Strippe
             set_if(&mut v, "/config/mqtt/password_set", json!(false), &mut Vec::new(), "");
             set_if(&mut v, "/config/database/password_set", json!(false), &mut Vec::new(), "");
             "the local TeslaMate: its MQTT and database passwords".to_string()
+        }
+        Strip::WallConnector => {
+            for c in v.get_mut("items").and_then(Value::as_array_mut).into_iter().flatten() {
+                set_if(c, "/identity/serial_number", Value::Null, &mut fields, "items[].identity.serial_number");
+            }
+            fields.dedup();
+            "the Wall Connectors: their serial numbers (each is read again from the Wall Connector)".to_string()
         }
     };
     let out = serde_json::to_vec(&v).map_err(|e| Error::Malformed(e.to_string()))?;
@@ -1081,13 +1097,23 @@ fn make(
     }
     mw.finish()?.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     // what the owner adds again after a restore
-    let mut add_again: Vec<String> =
-        stripped.iter().filter(|s| !s.fields.is_empty() || s.path != SETTINGS).map(|s| s.what.clone()).collect();
+    let wall_connectors = format!("{DATA}wall-connector/connectors.json");
+    let mut add_again: Vec<String> = stripped
+        .iter()
+        .filter(|s| !s.fields.is_empty() || s.path != SETTINGS)
+        // (nothing to add: the server reads the serial numbers again by itself)
+        .filter(|s| s.path != wall_connectors)
+        .map(|s| s.what.clone())
+        .collect();
     if left_out.contains_key(&Out::AccountSecrets) {
         add_again.push("the accounts' passwords: the first admin is made at the restore, the others need a new password (Settings, Accounts), and two-step sign-in is set up again".into());
     }
     if left_out.contains_key(&Out::UploadTokens) {
         add_again.push("the CAN Bridge upload tokens: make new ones in Settings, Cars, and put them in the app with the new server's certificate SHA-256".into());
+    }
+    // (counted in `left_out`: `unknown` names the first hundred)
+    if let Some(n) = left_out.get(&Out::Unknown) {
+        add_again.push(format!("what {n} file(s) this version does not know held: `unknown` lists them"));
     }
     add_again.dedup();
     let tags_in_files = stripped.iter().any(|s| s.fields.iter().any(|f| f.ends_with("vin_tag")));
@@ -1111,6 +1137,7 @@ fn make(
         "format_version": FORMAT_VERSION,
         "kind": KIND,
         "app": app,
+        "data_format": crate::DATA_FORMAT,
         "id": hid,
         "made_ms": c.made_ms,
         "made": day_of(c.made_ms),
@@ -1191,7 +1218,23 @@ mod tests {
         assert_eq!(rule("app-logs/k1/2026-12-16.0001.log"), Rule::Keep);
         assert_eq!(label_of("app-logs/k1/2026-12-16.0001.log"), "app-logs/k1/2026-12-16.0001.log");
         assert_eq!(rule("tesla/accounts/ta1.json"), Rule::Strip(Strip::Tesla));
+        assert_eq!(rule("wall-connector/connectors.json"), Rule::Strip(Strip::WallConnector));
+        assert_eq!(rule("wall-connector/sessions/wc1.json"), Rule::Keep);
+        assert_eq!(rule("web/live-streams.sealed"), Rule::Keep);
+        assert_eq!(label_of("web/live-streams.sealed"), "web/live-streams");
+        assert_eq!(rule("web/live-links.sealed"), Rule::Leave(Out::LiveLinks));
         assert_eq!(rule("something-new/x"), Rule::Leave(Out::Unknown));
+    }
+
+    #[test]
+    fn a_wall_connector_goes_without_its_serial_number() {
+        let t = br#"{"items":[{"id":"w1","identity":{"serial_number":"MADEUP1","firmware":"1.2"}},{"id":"w2","identity":{"serial_number":"MADEUP2"}},{"id":"w3"}]}"#;
+        let (out, s) = strip(Strip::WallConnector, "wall-connector/connectors.json", t).unwrap();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert!(!v.to_string().contains("MADEUP"), "{v}");
+        assert_eq!(v["items"][0]["identity"]["firmware"], "1.2");
+        assert_eq!(v["items"][2]["id"], "w3");
+        assert_eq!(s.fields, ["items[].identity.serial_number"]);
     }
 
     #[test]

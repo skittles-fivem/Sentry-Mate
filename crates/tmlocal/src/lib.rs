@@ -19,8 +19,8 @@ pub use store::{Config, DbConfig, LocalCar, Match, MqttConfig, Password, Secret,
 
 use model::{CarId, Sample};
 use serde::Serialize;
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 pub use tesla::{ApiFact, ApiMeta, ErrorInfo, NewCar, SinkError};
@@ -30,10 +30,17 @@ use vault::Vault;
 pub trait Sink: Send + Sync + 'static {
     /// Makes a car for a TeslaMate car the admin chose to add as new.
     fn new_car(&self, car: &NewCar) -> Result<CarId, SinkError>;
+    /// [`Sink::new_car`] for the choice `ask` names ([`tesla::store::new_car_ask`]): asked again with it (the match
+    /// could not be saved, or the server stopped before it was) it gives the car made then, never a second one.
+    fn new_car_for(&self, _ask: &str, car: &NewCar) -> Result<CarId, SinkError> {
+        self.new_car(car)
+    }
+    /// The match to the car made for `ask` is saved, or an admin chooses a new car anew: the next ask makes another.
+    fn new_car_done(&self, _ask: &str) {}
     /// Samples (by time) and what TeslaMate said about the car's state, from MQTT.
     fn points(&self, car: CarId, samples: &[Sample], facts: &[ApiFact]) -> Result<(), SinkError>;
-    /// A catch-up dump (pg_dump-style `COPY ... FROM stdin;` blocks, see [`catchup`]) to store as a TeslaMate
-    /// import, for the matched cars (`(TeslaMate car id, car here)`).
+    /// A catch-up dump (pg_dump-style `COPY ... FROM stdin;` blocks, sealed: [`catchup::open_dump`] reads it) to store
+    /// as a TeslaMate import, for the matched cars (`(TeslaMate car id, car here)`).
     fn catch_up(&self, dump: &std::path::Path, cars: &[(i64, CarId)]) -> Result<catchup::Counts, SinkError>;
     /// What TeslaMate said that a `Sample` has no field for (locked, the software version and update, the scheduled
     /// charge start, ...), from MQTT, at most every [`map::META_EVERY_MS`] per car.
@@ -148,34 +155,58 @@ pub fn normalize(d: &mut Draft) {
     d.database.password_set = false;
 }
 
-struct Side<'a> {
-    name: &'static str,
+/// Where a password goes: the host, the port, whether over TLS, and the certificate pinned there.
+#[derive(Clone, Copy)]
+struct Place<'a> {
     host: &'a str,
     port: u16,
     tls: bool,
     pin: Option<&'a str>,
+}
+
+impl<'a> Place<'a> {
+    fn mqtt(c: &'a MqttConfig) -> Place<'a> {
+        Place { host: &c.host, port: c.port, tls: c.tls, pin: c.pin_sha256.as_deref() }
+    }
+
+    fn database(c: &'a DbConfig) -> Place<'a> {
+        Place { host: &c.host, port: c.port, tls: c.tls, pin: c.pin_sha256.as_deref() }
+    }
+
+    /// Whether a password typed for `self` may go to `other`. The pin counts however it is written (a pin alone decides
+    /// which server is trusted: another one would hand the password to whoever answers with that certificate), and not
+    /// at all without TLS, where it is not used.
+    fn same(&self, other: &Place<'_>) -> bool {
+        let pin = |p: &Place<'_>| p.pin.filter(|_| p.tls).map(|x| tls::parse_pin(x).ok_or_else(|| x.to_string()));
+        self.host == other.host && self.port == other.port && self.tls == other.tls && pin(self) == pin(other)
+    }
+}
+
+struct Side<'a> {
+    name: &'static str,
+    place: Place<'a>,
     allow_unencrypted: bool,
     password: &'a Password,
-    /// The saved host, port and TLS and whether a password is saved.
-    saved: Option<(&'a str, u16, bool, bool)>,
+    /// The saved place, and whether a password is saved for it.
+    saved: Option<(Place<'a>, bool)>,
 }
 
 fn check_side(s: &Side<'_>, out: &mut Vec<Invalid>) {
     let f = |k: &str| format!("{}.{k}", s.name);
-    if !host_ok(s.host) {
+    if !host_ok(s.place.host) {
         out.push(invalid(&f("host"), "A host name or IP address (no scheme, no port), e.g. 192.0.2.10."));
     }
-    if s.port == 0 {
+    if s.place.port == 0 {
         out.push(invalid(&f("port"), "A port from 1 to 65535."));
     }
-    if let Some(p) = s.pin {
+    if let Some(p) = s.place.pin {
         if tls::parse_pin(p).is_none() {
             out.push(invalid(&f("pin_sha256"), "The certificate's SHA-256: 64 hexadecimal digits (colons allowed)."));
-        } else if !s.tls {
+        } else if !s.place.tls {
             out.push(invalid(&f("pin_sha256"), "A pinned certificate needs TLS on."));
         }
     }
-    let saved_pw = s.saved.is_some_and(|(_, _, _, set)| set);
+    let saved_pw = s.saved.is_some_and(|(_, set)| set);
     if let Password::Set(p) = s.password
         && (p.is_empty() || p.expose().len() > 1024 || p.expose().chars().any(char::is_control))
     {
@@ -187,7 +218,7 @@ fn check_side(s: &Side<'_>, out: &mut Vec<Invalid>) {
         Password::Keep => saved_pw,
     };
     check_resend(s, out);
-    if has_pw && !s.tls && !s.allow_unencrypted {
+    if has_pw && !s.place.tls && !s.allow_unencrypted {
         out.push(Invalid {
             field: f("password"),
             code: "plaintext_password",
@@ -198,17 +229,17 @@ fn check_side(s: &Side<'_>, out: &mut Vec<Invalid>) {
     }
 }
 
-/// A saved password that is kept goes only to the host, port and TLS setting it was typed for.
+/// A saved password that is kept goes only to the host, port, TLS setting and pinned certificate it was typed for.
 fn check_resend(s: &Side<'_>, out: &mut Vec<Invalid>) {
     if matches!(s.password, Password::Keep)
-        && let Some((host, port, tls, true)) = s.saved
-        && (host != s.host || port != s.port || tls != s.tls)
+        && let Some((saved, true)) = s.saved
+        && !saved.same(&s.place)
     {
         out.push(Invalid {
             field: format!("{}.password", s.name),
             code: "password_resend",
-            message: "The host, port or TLS changed: type the password again (a saved password goes only to the host \
-                      it was typed for), or send null to remove it."
+            message: "The host, port, TLS or certificate pin changed: type the password again (a saved password goes \
+                      only to the host it was typed for), or send null to remove it."
                 .into(),
         });
     }
@@ -221,13 +252,10 @@ pub fn validate(d: &Draft, saved: Option<&Config>) -> Result<(), Vec<Invalid>> {
     check_side(
         &Side {
             name: "mqtt",
-            host: &m.host,
-            port: m.port,
-            tls: m.tls,
-            pin: m.pin_sha256.as_deref(),
+            place: Place::mqtt(m),
             allow_unencrypted: m.allow_unencrypted,
             password: &d.mqtt_password,
-            saved: saved.map(|c| (c.mqtt.host.as_str(), c.mqtt.port, c.mqtt.tls, c.mqtt.password_set)),
+            saved: saved.map(|c| (Place::mqtt(&c.mqtt), c.mqtt.password_set)),
         },
         &mut out,
     );
@@ -245,13 +273,10 @@ pub fn validate(d: &Draft, saved: Option<&Config>) -> Result<(), Vec<Invalid>> {
     let db_used = db.enabled || matches!(d.db_password, Password::Set(_));
     let side = Side {
         name: "database",
-        host: &db.host,
-        port: db.port,
-        tls: db.tls,
-        pin: db.pin_sha256.as_deref(),
+        place: Place::database(db),
         allow_unencrypted: db.allow_unencrypted,
         password: &d.db_password,
-        saved: saved.map(|c| (c.database.host.as_str(), c.database.port, c.database.tls, c.database.password_set)),
+        saved: saved.map(|c| (Place::database(&c.database), c.database.password_set)),
     };
     if db_used {
         check_side(&side, &mut out);
@@ -654,6 +679,11 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// What names an admin's choice of a new car for TeslaMate's car `teslamate_car` ([`Sink::new_car_for`]).
+fn new_car_ask(added_ms: u64, teslamate_car: &str) -> String {
+    tesla::store::new_car_ask("tm", added_ms, teslamate_car)
+}
+
 fn match_car(m: Option<Match>) -> Option<CarId> {
     match m {
         Some(Match::Car { car }) => Some(car),
@@ -757,16 +787,64 @@ impl<S: Sink> Service<S> {
         out
     }
 
-    /// Starts reading (call inside the server's runtime). Not added, or paused: nothing connects.
+    /// Starts reading (call inside the server's runtime). Not added, or paused: nothing connects. Settings that are
+    /// there but can't be read now are read again until they can.
     pub fn start(&self) {
         // (the whole start under the tasks' lock: a removal, pause or change that lands meanwhile stops what this
         // start adds, or this start reads the settings it left)
         let mut tasks = lock(&self.inner.tasks);
-        self.halt(&mut tasks);
+        self.start_held(&mut tasks);
+    }
+
+    /// [`Service::start`] under the tasks' lock.
+    fn start_held(&self, tasks: &mut Vec<tokio::task::JoinHandle<()>>) {
+        self.halt(tasks);
         if self.inner.retired.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
-        let Some(c) = self.config() else {
+        // (whatever the settings say: an older version left its dumps unsealed, and a paused or removed input never
+        // catches up again)
+        sweep_dumps(&self.inner.store, &*self.inner.sink);
+        match self.saved() {
+            Ok(saved) => self.read_with(saved, tasks),
+            Err(e) => {
+                tracing::warn!(error = %e, "the local TeslaMate settings could not be read, trying again");
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    let mine = self.inner.run.load(std::sync::atomic::Ordering::Acquire);
+                    tasks.push(rt.spawn(self.clone().start_later(mine)));
+                }
+            }
+        }
+    }
+
+    /// The settings and the broker's password (`None`: not added).
+    fn saved(&self) -> Result<Option<(Config, Option<Secret>)>, StoreError> {
+        let Some(c) = self.inner.store.load()? else { return Ok(None) };
+        Ok(Some((c, self.inner.store.mqtt_password()?)))
+    }
+
+    /// Reads the settings again, with the waits of a failed connection, until they can be read, and starts with them.
+    /// Ends when another start or a stop moved the run on from `mine`.
+    async fn start_later(self, mine: u64) {
+        let (mut delay, max) = self.inner.opts.backoff;
+        loop {
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(max);
+            let mut tasks = lock(&self.inner.tasks);
+            if self.inner.run.load(std::sync::atomic::Ordering::Acquire) != mine {
+                return;
+            }
+            if let Ok(saved) = self.saved() {
+                tracing::info!("the local TeslaMate settings can be read again");
+                self.read_with(saved, &mut tasks);
+                return;
+            }
+        }
+    }
+
+    /// Adds the tasks that read with the settings `saved` (none: not added, or paused), under the tasks' lock.
+    fn read_with(&self, saved: Option<(Config, Option<Secret>)>, tasks: &mut Vec<tokio::task::JoinHandle<()>>) {
+        let Some((c, password)) = saved else {
             *lock(&self.inner.status) = Status::default();
             return;
         };
@@ -787,7 +865,6 @@ impl<S: Sink> Service<S> {
             tracing::warn!("local TeslaMate: not started (no runtime)");
             return;
         };
-        let password = self.inner.store.mqtt_password().ok().flatten();
         let broker = mqtt::Broker::new(&c.mqtt, password);
         tracing::info!(broker = %broker.address(), tls = broker.tls, "local TeslaMate: reading its MQTT broker");
         let live = Live {
@@ -906,6 +983,12 @@ impl<S: Sink> Service<S> {
                 taken.push(car);
             }
         }
+        // a new car chosen for a car that was not waiting for one: another than any made for it before
+        for k in c.cars.iter().filter(|k| k.matched != Some(Match::New)) {
+            if matches.iter().any(|(t, m)| t == &k.teslamate_car && *m == Some(Match::New)) {
+                self.inner.sink.new_car_done(&new_car_ask(c.added_ms, &k.teslamate_car));
+            }
+        }
         let (c, ()) = self.inner.store.update(Some(version), |c| {
             for (t, m) in matches {
                 if let Some(k) = c.cars.iter_mut().find(|k| &k.teslamate_car == t) {
@@ -936,15 +1019,22 @@ impl<S: Sink> Service<S> {
 
     /// Stops at once and deletes the sealed file (its passwords). History already stored stays.
     pub fn remove(&self) -> Result<(), ServiceError> {
-        let removed = self.inner.store.remove();
-        if matches!(removed, Err(StoreError::NotFound)) {
-            // (gone already: nothing may keep reading it all the same)
-            self.stop();
-            *lock(&self.inner.status) = Status::default();
+        {
+            // (stopped before the file goes: a catch-up that found it missing would say it failed)
+            let mut tasks = lock(&self.inner.tasks);
+            let (reading, before) = (!tasks.is_empty(), self.status());
+            self.halt(&mut tasks);
+            sweep_dumps(&self.inner.store, &*self.inner.sink);
+            let removed = self.inner.store.remove();
+            match &removed {
+                // (gone, now or already: nothing to say)
+                Ok(()) | Err(StoreError::NotFound) => *lock(&self.inner.status) = Status::default(),
+                // (the file is still there: read on, or paused or stopped as before)
+                Err(_) if reading => self.start_held(&mut tasks),
+                Err(_) => *lock(&self.inner.status) = before,
+            }
+            removed?;
         }
-        removed?;
-        self.stop();
-        *lock(&self.inner.status) = Status::default();
         model::feed::forget(FEED);
         tracing::info!("local TeslaMate removed");
         self.inner.sink.changed(&self.status());
@@ -953,7 +1043,7 @@ impl<S: Sink> Service<S> {
 
     /// Tries a draft (or, with none, the saved settings): connects, subscribes (or lists the database's cars) and
     /// says how it went. Publishes nothing, stores nothing. A draft without a password and with the saved host,
-    /// port and TLS uses the saved password.
+    /// port, TLS and certificate pin uses the saved password.
     pub async fn test(&self, target: Target, draft: Option<Draft>, now_ms: u64) -> Result<TestResult, ServiceError> {
         let saved = self.inner.store.load()?;
         let (cfg, mqtt_pw, db_pw) = match draft {
@@ -980,13 +1070,9 @@ impl<S: Sink> Service<S> {
                     Password::Remove => None,
                     Password::Keep => saved_pw,
                 };
-                let same_m = saved.as_ref().is_some_and(|s| {
-                    (s.mqtt.host.as_str(), s.mqtt.port, s.mqtt.tls) == (d.mqtt.host.as_str(), d.mqtt.port, d.mqtt.tls)
-                });
-                let same_d = saved.as_ref().is_some_and(|s| {
-                    (s.database.host.as_str(), s.database.port, s.database.tls)
-                        == (d.database.host.as_str(), d.database.port, d.database.tls)
-                });
+                let same_m = saved.as_ref().is_some_and(|s| Place::mqtt(&s.mqtt).same(&Place::mqtt(&d.mqtt)));
+                let same_d =
+                    saved.as_ref().is_some_and(|s| Place::database(&s.database).same(&Place::database(&d.database)));
                 let mp = if same_m { self.inner.store.mqtt_password().ok().flatten() } else { None };
                 let dp = if same_d { self.inner.store.db_password().ok().flatten() } else { None };
                 let cfg = Config {
@@ -1124,19 +1210,25 @@ impl<S: Sink> Live<S> {
         if g == self.generation {
             return;
         }
-        self.generation = g;
+        // (settings that can't be read now are read again at the next value or tick: no match made meanwhile is missed)
         if let Ok(c) = self.store.get() {
             self.config = c;
+            self.generation = g;
         }
     }
 
-    fn save(&mut self, change: impl FnOnce(&mut Config)) {
+    /// Changes the saved settings. Whether they were saved.
+    fn save(&mut self, change: impl FnOnce(&mut Config)) -> bool {
         match self.store.update(None, change) {
             Ok((c, ())) => {
                 self.config = c;
                 self.generation = self.store.generation();
+                true
             }
-            Err(e) => tracing::warn!(error = %e, "the local TeslaMate settings could not be saved"),
+            Err(e) => {
+                tracing::warn!(error = %e, "the local TeslaMate settings could not be saved");
+                false
+            }
         }
     }
 
@@ -1149,12 +1241,21 @@ impl<S: Sink> Live<S> {
                 year: None,
                 display_name: c.display_name.clone(),
             };
-            match self.sink.new_car(&new) {
-                Ok(car) => self.save(|cfg| {
-                    if let Some(k) = cfg.cars.iter_mut().find(|k| k.teslamate_car == c.teslamate_car) {
-                        k.matched = Some(Match::Car { car });
+            let ask = new_car_ask(self.config.added_ms, &c.teslamate_car);
+            match self.sink.new_car_for(&ask, &new) {
+                Ok(car) => {
+                    let saved = self.save(|cfg| {
+                        // (not over what an admin chose meanwhile)
+                        let id = &c.teslamate_car;
+                        let waiting = |k: &&mut LocalCar| &k.teslamate_car == id && k.matched == Some(Match::New);
+                        if let Some(k) = cfg.cars.iter_mut().find(waiting) {
+                            k.matched = Some(Match::Car { car });
+                        }
+                    });
+                    if saved {
+                        self.sink.new_car_done(&ask);
                     }
-                }),
+                }
                 Err(e) => tracing::warn!(error = %e, "a car for a TeslaMate car could not be made"),
             }
         }
@@ -1393,6 +1494,58 @@ fn merge_cars(store: &Store, seen: &[catchup::DbCar]) -> bool {
 /// Held while a catch-up's dump is stored (one at a time: stopping a task does not stop the import it waits for).
 static IMPORTING: Mutex<()> = Mutex::new(());
 
+/// The dump files a catch-up of this server is writing or storing now: [`sweep_dumps`] leaves them alone.
+static DUMPS_IN_USE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// A catch-up's dump file, gone with this: also when the task that writes it is stopped half way.
+struct DumpFile<S: Sink> {
+    path: PathBuf,
+    sink: Arc<S>,
+}
+
+impl<S: Sink> DumpFile<S> {
+    fn new(path: PathBuf, sink: Arc<S>) -> DumpFile<S> {
+        lock(&DUMPS_IN_USE).insert(path.clone());
+        DumpFile { path, sink }
+    }
+}
+
+impl<S: Sink> Drop for DumpFile<S> {
+    fn drop(&mut self) {
+        // (deleted under a hold, else left for the next start, which deletes what is left)
+        if let Some(_held) = self.sink.hold() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+        lock(&DUMPS_IN_USE).remove(&self.path);
+    }
+}
+
+/// Whether `name` is a dump file's: `stem`, or `stem`, a dot and a number.
+fn is_dump_name(name: &str, stem: &str) -> bool {
+    name.strip_prefix(stem).is_some_and(|rest| {
+        rest.is_empty()
+            || rest.strip_prefix('.').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// Deletes the dump files nothing uses any more, under a hold of the data folder: what a server that ended during a
+/// catch-up left, and an older version's, which were not sealed. Nothing else in the folder is touched.
+fn sweep_dumps<S: Sink>(store: &Store, sink: &S) {
+    let base = store.dump_path();
+    let (Some(dir), Some(stem)) = (base.parent(), base.file_name().and_then(|f| f.to_str())) else { return };
+    // (no folder: nothing was ever added)
+    let Ok(files) = std::fs::read_dir(dir) else { return };
+    let Some(_held) = sink.hold() else { return };
+    // (held to the end: no catch-up begins a file of one of these names meanwhile)
+    let in_use = lock(&DUMPS_IN_USE);
+    for f in files.flatten() {
+        let left = f.file_name().to_str().is_some_and(|n| is_dump_name(n, stem)) && !in_use.contains(&f.path());
+        if left && let Err(e) = std::fs::remove_file(f.path()) {
+            tracing::warn!(error = %e, "a local TeslaMate catch-up file left behind could not be deleted");
+        }
+    }
+}
+
 /// One catch-up: the database's cars (for the match table), then, for the matched cars, a dump from each car's
 /// mark, stored as a TeslaMate import; the marks move on only once the sink stored it. The dump file is deleted
 /// whatever happened.
@@ -1420,37 +1573,12 @@ async fn sync_once<S: Sink>(
     // its dump, and a new dump on the same path would cut that file under it
     static DUMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = DUMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let base = store.dump_path();
-    // dumps a stopped catch-up left (its task was stopped while it wrote one): no import reads them while none runs
-    if let Ok(_free) = IMPORTING.try_lock()
-        && let Some(_held) = sink.hold()
-        && let (Some(dir), Some(stem)) = (base.parent(), base.file_name().map(|f| f.to_string_lossy().into_owned()))
-        && let Ok(rd) = std::fs::read_dir(dir)
-    {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.strip_prefix(&stem).is_some_and(|r| r.starts_with('.')) {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
-    let tmp = base.with_file_name(format!(
-        "{}.{n}",
-        base.file_name().map_or_else(|| "catchup.dump".into(), |f| f.to_string_lossy().into_owned())
-    ));
-    let r = async {
-        let d = catchup::dump(&cfg, &cursor, &ids, &tmp).await.map_err(|e| db_failure(&e))?;
-        store_dump(store, sink, &tmp, &pairs, &d.cursor).await
-    }
-    .await;
-    // (a dump not stored: deleted under a hold, else left for the next catch-up, which deletes what a stopped one left)
-    if let Some(_held) = sink.hold() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    r
+    let tmp = DumpFile::new(store.dump_path().with_extension(format!("dump.{n}")), sink.clone());
+    let d = catchup::dump(&cfg, &cursor, &ids, &tmp.path, store.vault()).await.map_err(|e| db_failure(&e))?;
+    store_dump(store, sink, tmp, &pairs, &d.cursor).await
 }
 
-/// Stores the dump at `tmp` for `pairs` and moves the cursor on to `dumped` (its cars still matched as they were),
+/// Stores the dump `tmp` for `pairs` and moves the cursor on to `dumped` (its cars still matched as they were),
 /// all under one hold of the data folder ([`Sink::hold`]), taken before the dump is stored and given back once the
 /// cursor is saved: the task may be stopped meanwhile (the settings saved, the inputs stopped), and the store, the
 /// dump file's delete and the cursor's save go on, so the side that stops the writers waits for them. None once that
@@ -1458,7 +1586,7 @@ async fn sync_once<S: Sink>(
 async fn store_dump<S: Sink>(
     store: &Store,
     sink: &Arc<S>,
-    tmp: &std::path::Path,
+    tmp: DumpFile<S>,
     pairs: &[(i64, CarId)],
     dumped: &catchup::Cursor,
 ) -> Result<catchup::Counts, Failure> {
@@ -1468,13 +1596,15 @@ async fn store_dump<S: Sink>(
             message: "the server is stopping: the catch-up is stored at the next one".into(),
         });
     };
-    let (sink2, tmp2, pairs2) = (sink.clone(), tmp.to_path_buf(), pairs.to_vec());
+    let (sink2, pairs2) = (sink.clone(), pairs.to_vec());
     let (held, counts) = tokio::task::spawn_blocking(move || {
         // one import at a time (stopping the task does not stop the import it waits for); the file goes with
         // the import, as the task that waited for it may be gone
         let _one = lock(&IMPORTING);
-        let r = sink2.catch_up(&tmp2, &pairs2);
-        let _ = std::fs::remove_file(&tmp2);
+        let r = sink2.catch_up(&tmp.path, &pairs2);
+        // (under `held`: the side that stops the writers may give no new hold by now)
+        let _ = std::fs::remove_file(&tmp.path);
+        drop(tmp);
         (held, r)
     })
     .await
@@ -1500,6 +1630,12 @@ async fn store_dump<S: Sink>(
             next.ids.insert(*t, ids.clone());
         }
     }
+    // (the geofences go with no car: the dump's are places now, whatever the cars are matched to)
+    if let Some(dumped) = &dumped.geofences {
+        let mut seen = next.geofences.take().unwrap_or_default();
+        seen.extend(dumped);
+        next.geofences = Some(seen);
+    }
     store.set_cursor(&next).map_err(|e| Failure { code: "query_failed", message: e.to_string() })?;
     // (given back once the cursor is saved)
     drop(held);
@@ -1518,6 +1654,9 @@ impl Run {
     }
 }
 
+/// The wait before the catch-up reads its settings again when it could not (ms).
+const SETTINGS_RETRY_MS: u64 = 60_000;
+
 async fn db_loop<S: Sink>(
     store: Store,
     sink: Arc<S>,
@@ -1533,22 +1672,30 @@ async fn db_loop<S: Sink>(
         if !run.current() {
             return;
         }
-        let Ok(c) = store.get() else { return };
-        if c.paused || !c.database.enabled {
-            return;
-        }
-        {
-            let mut st = lock(&status);
-            if !run.current() {
-                return;
+        let (r, every_ms) = match store.get() {
+            Ok(c) if c.paused || !c.database.enabled => return,
+            Ok(c) => {
+                {
+                    let mut st = lock(&status);
+                    if !run.current() {
+                        return;
+                    }
+                    st.database.state = DbState::Syncing;
+                }
+                let r = sync_once(&store, &sink, &status, &c).await;
+                (r, c.database.interval_s.max(60) * 1000)
             }
-            st.database.state = DbState::Syncing;
-        }
-        let r = sync_once(&store, &sink, &status, &c).await;
+            // (a removal moves the run on: settings that can't be read, or are missing, are so only for a moment. A
+            // failed catch-up, tried again soon)
+            Err(e) => {
+                let f = Failure { code: "query_failed", message: format!("reading the settings: {e}") };
+                (Err(f), SETTINGS_RETRY_MS)
+            }
+        };
         let now = mqtt::now_ms();
         let every_ms = match every {
             Some(d) => u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1),
-            None => c.database.interval_s.max(60) * 1000,
+            None => every_ms,
         };
         let next = now.saturating_add(every_ms);
         {
@@ -1581,7 +1728,8 @@ async fn db_loop<S: Sink>(
         }
         let st = lock(&status).clone();
         let now_told = told_of(st.db_problem().as_ref());
-        if now_told != told {
+        // (not once stopped meanwhile: a removal's missing file is no trouble to tell)
+        if now_told != told && run.current() {
             told = now_told;
             sink.changed(&st);
         }
@@ -1701,6 +1849,63 @@ mod tests {
         assert!(validate(&with(db(false, "192.0.2.66", port, true), Password::Keep), Some(&bare)).is_ok());
     }
 
+    /// A kept password goes only to the server with the certificate pinned when it was typed: another pin, a new one or
+    /// none needs it again, for both sides, the database also while it is off. How a pin is written does not matter.
+    #[test]
+    fn a_kept_password_never_follows_another_certificate_pin() {
+        let (a, b) = ("ab".repeat(32), "cd".repeat(32));
+        let mqtt = |pin: Option<&str>| MqttConfig {
+            host: "192.0.2.10".into(),
+            username: Some("reader".into()),
+            password_set: true,
+            tls: true,
+            pin_sha256: pin.map(str::to_string),
+            ..MqttConfig::default()
+        };
+        let database = |enabled: bool, pin: Option<&str>| DbConfig {
+            enabled,
+            host: "192.0.2.10".into(),
+            password_set: true,
+            tls: true,
+            pin_sha256: pin.map(str::to_string),
+            ..DbConfig::default()
+        };
+        let resend = |side: &str| vec![(format!("{side}.password"), "password_resend")];
+        let colons = vec!["AB"; 32].join(":");
+        for enabled in [true, false] {
+            for (was, now, same) in [
+                (Some(a.as_str()), Some(a.as_str()), true),
+                (Some(a.as_str()), Some(colons.as_str()), true),
+                (None, None, true),
+                (Some(a.as_str()), Some(b.as_str()), false),
+                (Some(a.as_str()), None, false),
+                (None, Some(b.as_str()), false),
+            ] {
+                let saved = Config {
+                    version: 1,
+                    added_ms: 0,
+                    paused: false,
+                    mqtt: mqtt(was),
+                    database: database(enabled, was),
+                    cars: Vec::new(),
+                };
+                let why = format!("{enabled}: {was:?} to {now:?}");
+                let m = Draft { mqtt: mqtt(now), database: saved.database.clone(), ..Draft::default() };
+                let d = Draft { mqtt: saved.mqtt.clone(), database: database(enabled, now), ..Draft::default() };
+                for (side, mut draft) in [("mqtt", m), ("database", d)] {
+                    let want = if same { Vec::new() } else { resend(side) };
+                    assert_eq!(codes(validate(&draft, Some(&saved))), want, "{side}: {why}");
+                    // typed again, or removed: fine
+                    for p in [Password::Set(Secret::new("made-up-password")), Password::Remove] {
+                        draft.mqtt_password = p.clone();
+                        draft.db_password = p;
+                        assert!(validate(&draft, Some(&saved)).is_ok(), "{side}: {why}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn hosts_prefixes_pins() {
         for h in ["192.0.2.10", "teslamate.lan", "2001:db8::1", "pi"] {
@@ -1796,24 +2001,82 @@ mod tests {
         };
         svc.store().put(0, cfg, &Password::Keep, &Password::Keep, 1_800_000_000_000).unwrap();
         let tmp = svc.store().dump_path().with_extension("dump.0");
+        let dump = || DumpFile::new(tmp.clone(), sink.clone());
         let mut dumped = catchup::Cursor::default();
         dumped.cars.insert(1, 1_800_000_060_000);
+        dumped.geofences = Some([3, 4].into());
 
         // stopping: nothing stored, the file kept for the next catch-up, the cursor as it was
         sink.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
         std::fs::write(&tmp, b"-- made-up dump\n").unwrap();
-        assert!(store_dump(svc.store(), &sink, &tmp, &[(1, 5)], &dumped).await.is_err());
+        assert!(store_dump(svc.store(), &sink, dump(), &[(1, 5)], &dumped).await.is_err());
         assert!(lock(&sink.stored).is_empty(), "the dump was stored once stopping");
         assert!(tmp.exists(), "the dump file was deleted once stopping");
-        assert_eq!(svc.store().cursor().unwrap().cars.get(&1), None, "the cursor moved once stopping");
+        assert_eq!(svc.store().cursor().unwrap(), catchup::Cursor::default(), "the cursor moved once stopping");
 
         // running: stored and deleted under the hold, the cursor moved, the hold given back
         sink.stopping.store(false, std::sync::atomic::Ordering::SeqCst);
-        store_dump(svc.store(), &sink, &tmp, &[(1, 5)], &dumped).await.unwrap();
+        store_dump(svc.store(), &sink, dump(), &[(1, 5)], &dumped).await.unwrap();
         assert_eq!(*lock(&sink.stored), vec![1], "the dump was stored without a hold");
         assert!(!tmp.exists(), "the dump file is left");
         assert_eq!(svc.store().cursor().unwrap().cars.get(&1), Some(&1_800_000_060_000));
+        assert_eq!(svc.store().cursor().unwrap().geofences, Some([3, 4].into()), "read again at the next catch-up");
         assert_eq!(sink.held.load(std::sync::atomic::Ordering::SeqCst), 0, "the hold was not given back");
+    }
+
+    /// The dump files an older version left unsealed go by themselves at the next start, with nothing added, or paused,
+    /// and with a removal; a file of another name, and one a catch-up uses now, stay.
+    #[tokio::test]
+    async fn dumps_left_behind_go_at_the_next_start_and_with_a_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let sink = Arc::new(Holding::default());
+        let svc = Service::new(&data, Arc::new(v), sink.clone(), Options::default());
+        let folder = data.join("teslamate-local");
+        // nothing was ever added: nothing is made
+        svc.start();
+        assert!(!folder.exists());
+
+        std::fs::create_dir_all(&folder).unwrap();
+        let (left, others) = (["catchup.dump", "catchup.dump.0", "catchup.dump.12"], ["catchup.dump.old", "notes.0"]);
+        let leave = || {
+            for f in left.iter().chain(&others) {
+                std::fs::write(folder.join(f), b"COPY public.positions (made-up)\n").unwrap();
+            }
+        };
+        let there = |fs: &[&str]| fs.iter().filter(|f| folder.join(f).exists()).count();
+        // not added
+        leave();
+        svc.start();
+        assert_eq!((there(&left), there(&others)), (0, 2), "not added");
+        // added and paused, the dump under way kept until it is done with
+        let cfg = Config {
+            version: 0,
+            added_ms: 0,
+            paused: true,
+            mqtt: MqttConfig { host: "192.0.2.10".into(), ..MqttConfig::default() },
+            database: DbConfig::default(),
+            cars: Vec::new(),
+        };
+        svc.store().put(0, cfg, &Password::Keep, &Password::Keep, 1_800_000_000_000).unwrap();
+        leave();
+        let used = DumpFile::new(folder.join("catchup.dump.12"), sink.clone());
+        svc.start();
+        assert!(used.path.exists(), "a dump in use was deleted");
+        assert_eq!((there(&left), there(&others)), (1, 2), "paused");
+        drop(used);
+        assert_eq!(there(&left), 0, "a dump is left once nothing uses it");
+        // removed
+        leave();
+        svc.remove().unwrap();
+        assert_eq!((there(&left), there(&others)), (0, 2), "removed");
+        // a side that stops the writers: nothing is deleted
+        leave();
+        sink.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+        svc.start();
+        assert_eq!(there(&left), 3, "deleted once stopping");
     }
 
     /// A made-up "database" on this machine that counts the connections made to it and closes each at once (every
@@ -1972,6 +2235,221 @@ mod tests {
             ..Draft::default()
         };
         (dir, svc, d, broker, db)
+    }
+
+    /// The settings file that can't be read for a moment (damaged bytes, then missing): the catch-up fails and says so,
+    /// and goes on by itself once the file is back, without a start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_catch_up_goes_on_after_the_settings_could_not_be_read() {
+        /// Waits up to 10 s for a failed catch-up, of reading the settings or of the database.
+        async fn failed(svc: &Service<Holding>, settings: bool) -> bool {
+            for _ in 0..500 {
+                let d = svc.status().database;
+                if d.state == DbState::Error
+                    && d.last_error.is_some_and(|e| e.message.starts_with("reading the settings") == settings)
+                {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            false
+        }
+        let (dir, svc, d, _broker, _db) = counted_service().await;
+        svc.put(0, d, 1_800_000_000_000).unwrap();
+        // (the made-up database refuses every catch-up)
+        assert!(failed(&svc, false).await, "no catch-up was tried");
+        let file = dir.path().join("data").join("teslamate-local").join("config.json");
+        let good = std::fs::read(&file).unwrap();
+        for missing in [false, true] {
+            if missing {
+                std::fs::remove_file(&file).unwrap();
+            } else {
+                std::fs::write(&file, b"made-up damage").unwrap();
+            }
+            assert!(failed(&svc, true).await, "missing: {missing}: nothing said");
+            assert!(svc.status().db_problem().is_some() && svc.status().database.next_sync_ms.is_some());
+            std::fs::write(&file, &good).unwrap();
+            assert!(failed(&svc, false).await, "missing: {missing}: no catch-up was tried again");
+        }
+        svc.stop();
+    }
+
+    /// Settings that can't be read at the moment of the start: they are read again, and the broker and the database are
+    /// read once they can be. A stop meanwhile ends that. With nothing added, nothing is started or written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_that_cannot_read_the_settings_starts_once_it_can() {
+        let (dir, svc, d, broker, db) = counted_service().await;
+        let folder = dir.path().join("data").join("teslamate-local");
+        svc.start();
+        assert!(!svc.running() && !folder.exists(), "nothing was added");
+
+        // (saved, not started)
+        let cfg =
+            Config { version: 0, added_ms: 0, paused: false, mqtt: d.mqtt, database: d.database, cars: Vec::new() };
+        svc.store().put(0, cfg, &Password::Keep, &Password::Keep, 1_800_000_000_000).unwrap();
+        let file = folder.join("config.json");
+        let good = std::fs::read(&file).unwrap();
+        std::fs::write(&file, b"made-up damage").unwrap();
+        svc.start();
+        assert!(svc.running(), "the settings are not read again");
+        svc.stop();
+        assert!(!svc.running(), "still reading the settings once stopped");
+        svc.start();
+        std::fs::write(&file, &good).unwrap();
+        attempts_above(&broker, 0).await;
+        attempts_above(&db, 0).await;
+        svc.stop();
+    }
+
+    /// A removal stops the catch-up before the settings file goes: one that found it missing would say it failed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removal_stops_the_catch_up_before_the_file_goes() {
+        let (_dir, svc, d, _broker, db) = counted_service().await;
+        svc.put(0, d, 1_800_000_000_000).unwrap();
+        attempts_above(&db, 0).await;
+        // (the removal can't delete the file while a change of it is under way)
+        let saved = svc.store().update(None, |_| {
+            let s = svc.clone();
+            let removing = std::thread::spawn(move || s.remove());
+            let stopped = (0..500).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                svc.status().database.state == DbState::Off
+            });
+            (stopped, removing)
+        });
+        let (stopped, removing) = saved.unwrap().1;
+        assert!(stopped, "the catch-up still ran when the file was to go");
+        removing.join().unwrap().unwrap();
+        assert!(!svc.running() && !svc.store().exists());
+    }
+
+    /// A removal that can't delete the settings file leaves the service as it was: reading, or paused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removal_that_fails_leaves_it_reading_or_paused() {
+        let (dir, svc, d, _broker, _db) = counted_service().await;
+        let file = dir.path().join("data").join("teslamate-local").join("config.json");
+        let aside = file.with_extension("aside");
+        let c = svc.put(0, d, 1_800_000_000_000).unwrap();
+        // (a folder in the file's place can't be deleted as a file)
+        let fails = || {
+            std::fs::rename(&file, &aside).unwrap();
+            std::fs::create_dir(&file).unwrap();
+            assert!(matches!(svc.remove(), Err(ServiceError::Store(_))));
+            std::fs::remove_dir(&file).unwrap();
+            std::fs::rename(&aside, &file).unwrap();
+        };
+        fails();
+        assert!(svc.running(), "nothing reads any more");
+        svc.set_paused(c.version, true).unwrap();
+        fails();
+        assert!(!svc.running());
+        assert_eq!((svc.status().mqtt.state, svc.status().database.state), (MqttState::Paused, DbState::Paused));
+    }
+
+    /// A sink that makes cars 1, 2, ... and keeps which was made for which ask.
+    #[derive(Default)]
+    struct Making {
+        made: std::sync::atomic::AtomicU32,
+        asks: Mutex<HashMap<String, CarId>>,
+    }
+
+    impl Sink for Making {
+        fn new_car(&self, _: &NewCar) -> Result<CarId, SinkError> {
+            Ok(self.made.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1)
+        }
+        fn new_car_for(&self, ask: &str, car: &NewCar) -> Result<CarId, SinkError> {
+            if let Some(made) = lock(&self.asks).get(ask) {
+                return Ok(*made);
+            }
+            let made = self.new_car(car)?;
+            lock(&self.asks).insert(ask.to_string(), made);
+            Ok(made)
+        }
+        fn new_car_done(&self, ask: &str) {
+            lock(&self.asks).remove(ask);
+        }
+        fn points(&self, _: CarId, _: &[Sample], _: &[ApiFact]) -> Result<(), SinkError> {
+            Ok(())
+        }
+        fn catch_up(&self, _: &Path, _: &[(i64, CarId)]) -> Result<catchup::Counts, SinkError> {
+            Ok(catchup::Counts::default())
+        }
+    }
+
+    /// A new car whose match can't be saved is made once, and matched once it can be; a new car chosen anew is
+    /// another one, and a choice made meanwhile is kept.
+    #[test]
+    fn a_new_car_whose_match_cannot_be_saved_is_made_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let sink = Arc::new(Making::default());
+        let svc = Service::new(&data, Arc::new(v), sink.clone(), Options::default());
+        let cfg = Config {
+            version: 0,
+            added_ms: 0,
+            paused: false,
+            mqtt: MqttConfig { host: "192.0.2.10".into(), ..MqttConfig::default() },
+            database: DbConfig::default(),
+            cars: vec![LocalCar {
+                teslamate_car: "1".into(),
+                display_name: Some("Made-up".into()),
+                vin_prefix: None,
+                matched: Some(Match::New),
+            }],
+        };
+        let config = svc.store().put(0, cfg, &Password::Keep, &Password::Keep, 1_800_000_000_000).unwrap();
+        let mut live = Live {
+            store: svc.store().clone(),
+            sink: sink.clone(),
+            status: Arc::new(Mutex::new(Status::default())),
+            generation: svc.store().generation(),
+            config,
+            cars: HashMap::new(),
+            sent: HashMap::new(),
+            every_ms: 1_000,
+            fresh_ms: 1_000,
+            quiet_after_ms: QUIET_AFTER_MS,
+            told: None,
+        };
+        let made = || sink.made.load(std::sync::atomic::Ordering::SeqCst);
+        let matched = || svc.store().get().unwrap().cars[0].matched;
+
+        let file = data.join("teslamate-local").join("config.json");
+        let good = std::fs::read(&file).unwrap();
+        std::fs::write(&file, b"made-up damage").unwrap();
+        live.make_new_cars();
+        live.make_new_cars();
+        assert_eq!(made(), 1, "a second, empty car");
+        std::fs::write(&file, &good).unwrap();
+        live.make_new_cars();
+        assert_eq!((made(), matched()), (1, Some(Match::Car { car: 1 })));
+        assert!(lock(&sink.asks).is_empty(), "the match is saved: nothing is asked any more");
+
+        // a new car chosen again, with a car of an earlier choice still noted: another car
+        let ask = new_car_ask(live.config.added_ms, "1");
+        lock(&sink.asks).insert(ask, 1);
+        let choose = |m: Match| {
+            let version = svc.store().get().unwrap().version;
+            svc.set_matches(version, &[("1".to_string(), Some(m))]).unwrap();
+        };
+        choose(Match::New);
+        // (the choice is seen once the settings can be read again)
+        let good = std::fs::read(&file).unwrap();
+        std::fs::write(&file, b"made-up damage").unwrap();
+        live.sync();
+        std::fs::write(&file, &good).unwrap();
+        live.sync();
+        live.make_new_cars();
+        assert_eq!((made(), matched()), (2, Some(Match::Car { car: 2 })));
+
+        // left out by an admin while its new car was made: still left out
+        choose(Match::New);
+        live.sync();
+        choose(Match::LeaveOut);
+        live.make_new_cars();
+        assert_eq!(matched(), Some(Match::LeaveOut));
     }
 
     /// A save (its start) and a removal or a stop at the same moment: whichever lands last, nothing reads once the

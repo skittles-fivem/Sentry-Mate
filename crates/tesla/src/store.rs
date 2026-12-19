@@ -9,12 +9,13 @@
 use crate::auth::Redirect;
 use crate::hosts::Region;
 use crate::secret::{FullVin, Secret};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use model::CarId;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use vault::Vault;
 use zeroize::Zeroizing;
@@ -64,6 +65,12 @@ pub enum Match {
     New,
     /// Not polled, not shown.
     LeaveOut,
+}
+
+/// What names an admin's choice of a new car for a vehicle ([`crate::Sink::new_car_for`]): the account (an id may be
+/// taken again by a later account, so with when it was added) and the vehicle.
+pub fn new_car_ask(account: &str, added_ms: u64, vehicle: &str) -> String {
+    format!("{account}/{added_ms}/{vehicle}")
 }
 
 /// The cars these matches name.
@@ -208,6 +215,38 @@ impl std::fmt::Debug for Credentials {
     }
 }
 
+/// What Tesla gave for a refresh token (which is spent from then on), until it is stored.
+pub(crate) struct Renewed {
+    pub new: Credentials,
+    /// The refresh token that was sent: the new ones are stored only in its place, never over an admin's new sign-in.
+    pub replaced: Secret,
+    /// How long the new access token lasts.
+    pub lifetime_ms: u64,
+}
+
+/// An account's token refresh, shared by its pollers (a settings change starts a new one while the old one's refresh
+/// may still be out).
+#[derive(Default)]
+pub(crate) struct Renewal {
+    /// Held from before the stored refresh token is read until what Tesla gave for it is stored: no refresh token is
+    /// sent twice.
+    pub turn: Arc<tokio::sync::Mutex<()>>,
+    /// New tokens whose save failed: saved by a later try ([`Store::save_unsaved`]). Held through a save.
+    unsaved: Mutex<Option<Renewed>>,
+}
+
+impl Renewal {
+    /// Whether new tokens wait to be saved.
+    pub fn is_unsaved(&self) -> bool {
+        lock(&self.unsaved).is_some()
+    }
+}
+
+/// How a save of renewed tokens went: the account and the tokens now stored, or `None` when the stored refresh token
+/// is no longer the one they replace (an admin signed in meanwhile: the stored ones stay, these are dropped). On an
+/// error they are kept, to be tried again.
+pub(crate) type Saved = Result<Option<(Account, Renewed)>, StoreError>;
+
 #[derive(Serialize, Deserialize)]
 struct TokensFile {
     refresh: Zeroizing<String>,
@@ -262,6 +301,10 @@ fn label(id: &str) -> String {
     format!("{DIR}/{id}.json")
 }
 
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 fn id_ok(id: &str) -> bool {
     id.strip_prefix("ta").is_some_and(|n| !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit()))
 }
@@ -279,6 +322,10 @@ struct Inner {
     /// One writer at a time (the poller and the admin both change accounts).
     lock: Mutex<()>,
     generation: AtomicU64,
+    /// Each account's token refresh, by its id.
+    renewals: Mutex<HashMap<String, Arc<Renewal>>>,
+    /// Tests: how many of the next writes fail, as on a full disk.
+    fail_writes: AtomicU32,
 }
 
 impl Store {
@@ -291,6 +338,8 @@ impl Store {
                 vin_key,
                 lock: Mutex::new(()),
                 generation: AtomicU64::new(0),
+                renewals: Mutex::new(HashMap::new()),
+                fail_writes: AtomicU32::new(0),
             }),
         }
     }
@@ -336,9 +385,75 @@ impl Store {
 
     /// Writes without moving the generation (the poller's pacing: no one else needs to read it again).
     fn write_quiet(&self, f: &AccountFile) -> Result<(), StoreError> {
+        let left = self.inner.fail_writes.load(Ordering::SeqCst);
+        if left > 0 {
+            self.inner.fail_writes.store(left - 1, Ordering::SeqCst);
+            return Err(StoreError::Vault(std::io::Error::other("a made-up full disk").into()));
+        }
         let plain = Zeroizing::new(serde_json::to_vec(f).map_err(|_| StoreError::Damaged)?);
         self.inner.vault.write_file(&self.path(&f.account.id), &label(&f.account.id), &plain)?;
         Ok(())
+    }
+
+    /// Tests: the next `n` writes of an account file fail, as on a full disk.
+    #[doc(hidden)]
+    pub fn fail_writes_for_tests(&self, n: u32) {
+        self.inner.fail_writes.store(n, Ordering::SeqCst);
+    }
+
+    /// The account's token refresh (made at its first poller).
+    pub(crate) fn renewal(&self, id: &str) -> Arc<Renewal> {
+        lock(&self.inner.renewals).entry(id.to_string()).or_default().clone()
+    }
+
+    /// Every account's token refresh.
+    pub(crate) fn renewals(&self) -> Vec<(String, Arc<Renewal>)> {
+        lock(&self.inner.renewals).iter().map(|(id, r)| (id.clone(), r.clone())).collect()
+    }
+
+    /// Stores what Tesla gave for the account's refresh token (see [`Saved`]).
+    pub(crate) fn save_renewed(&self, renewal: &Renewal, id: &str, r: Renewed) -> Saved {
+        let mut unsaved = lock(&renewal.unsaved);
+        self.save_or_keep(&mut unsaved, id, r)
+    }
+
+    /// Tries again to store new tokens whose save failed (`None`: there are none).
+    pub(crate) fn save_unsaved(&self, renewal: &Renewal, id: &str) -> Option<Saved> {
+        let mut unsaved = lock(&renewal.unsaved);
+        let r = unsaved.take()?;
+        Some(self.save_or_keep(&mut unsaved, id, r))
+    }
+
+    fn save_or_keep(&self, unsaved: &mut Option<Renewed>, id: &str, r: Renewed) -> Saved {
+        match self.put_renewed(id, &r) {
+            Ok(Some(a)) => {
+                *unsaved = None;
+                Ok(Some((a, r)))
+            }
+            Ok(None) => {
+                *unsaved = None;
+                tracing::info!(account = %id, "renewed Tesla tokens dropped: signed in again meanwhile");
+                Ok(None)
+            }
+            // (the account was removed: its tokens go with it)
+            Err(StoreError::NotFound) => {
+                *unsaved = None;
+                Err(StoreError::NotFound)
+            }
+            Err(e) => {
+                *unsaved = Some(r);
+                Err(e)
+            }
+        }
+    }
+
+    fn put_renewed(&self, id: &str, r: &Renewed) -> Result<Option<Account>, StoreError> {
+        let _g = lock(&self.inner.lock);
+        if self.read(id)?.tokens.refresh.as_str() != r.replaced.expose() {
+            return Ok(None);
+        }
+        let (a, ()) = self.update_locked(id, None, |_, c| *c = r.new.clone())?;
+        Ok(Some(a))
     }
 
     /// How far the account's invoices are read (default when never read).
@@ -472,6 +587,7 @@ impl Store {
         match std::fs::remove_file(self.path(id)) {
             Ok(()) => {
                 self.inner.generation.fetch_add(1, Ordering::AcqRel);
+                lock(&self.inner.renewals).remove(id);
                 Ok(())
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(StoreError::NotFound),

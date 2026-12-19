@@ -5,6 +5,7 @@
 //! see [`Memory`]); each car has its own lock, so cars upload in parallel; nothing an upload does reads a car's whole
 //! folder or every car's files, and no history file is rewritten whole on an upload.
 
+mod again;
 pub mod api;
 pub mod app_logs;
 mod cache;

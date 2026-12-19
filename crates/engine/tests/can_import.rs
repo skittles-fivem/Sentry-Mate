@@ -635,3 +635,31 @@ fn the_check_says_which_car_a_new_key_goes_to_and_the_import_names_the_token_to_
         assert!(row["car_name"].is_string());
     });
 }
+
+/// Logs stored with their sidecars but never judged (a run or an upload cut off between the two) are judged, and their
+/// car found, by the next run of the same zip. Before, they were only counted as here already.
+#[test]
+fn logs_stored_but_never_judged_are_judged_by_the_next_run() {
+    let rt = rt();
+    rt.block_on(async {
+        let k = Arc::new(kit());
+        let logs = day(b"can import cut off");
+        for l in &logs {
+            for (name, b) in pair(l) {
+                let name = name.rsplit('/').next().unwrap();
+                let (sha, len) = (sha(&b), b.len() as u64);
+                k.store.receive(name, b.into(), 0, len, &sha).await.unwrap();
+            }
+        }
+        assert!(k.engine.judge().record(KEY, &logs[0].name).await.is_none());
+        let (k2, z) = (k.clone(), bundle(&logs, false));
+        let r = blocking(move || run(&k2, z)).await.unwrap();
+        k.engine.idle().await;
+        assert_eq!(r["logs"]["already_here"], 6, "{r:#}");
+        for l in &logs {
+            let rec = k.engine.judge().record(KEY, &l.name).await.unwrap();
+            assert_eq!(rec.status, ingest::judge::Status::Verified, "{}", l.name);
+        }
+        assert!(k.db.car_for_key(KEY).unwrap().is_some(), "the engine was told");
+    });
+}

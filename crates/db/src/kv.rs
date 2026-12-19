@@ -48,7 +48,7 @@ use crate::error::{Error, Result};
 use crate::file::{Ctx, HEADER, Kind, MAGIC, Which, check_header, header, remove_if_exists, sync_dir, with_suffix};
 use crate::plain::{Stamp, stamp};
 use crate::segment::columns::{Reader, put_varint};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -86,6 +86,28 @@ pub struct KvCompacted {
     pub bundles: u64,
     /// Stopped before the end: the next pass carries on.
     pub stopped: bool,
+    /// Damaged files met, each with its name and why: each is left as it is, and so are the records' own files that
+    /// were to go into a damaged bundle.
+    pub damaged: Vec<String>,
+}
+
+impl KvCompacted {
+    /// Notes damage, once a file, for the pass to go past it. Any other error ends the pass.
+    fn left(&mut self, e: Error) -> Result<()> {
+        if !e.is_damage() {
+            return Err(e);
+        }
+        let seen = match &e {
+            Error::Damaged { file, .. } | Error::Version { file, .. } => {
+                self.damaged.iter().any(|d| d.starts_with(&format!("{file} ")))
+            }
+            _ => false,
+        };
+        if !seen {
+            self.damaged.push(e.to_string());
+        }
+        Ok(())
+    }
 }
 
 /// A bundle unpacked: its records by key.
@@ -126,11 +148,15 @@ pub trait KvObserver: Send + Sync {
 /// Called after each write of a key, before its observers are told, the key's write lock held (tests).
 pub type AfterWrite = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
+/// Called in a listing of keys, between the look at which bundles there are and the first one opened (tests).
+pub type WhileListing = Arc<dyn Fn(&Kv) + Send + Sync>;
+
 /// Who is told of the store's writes ([`Kv::observe`]).
 #[derive(Default)]
 struct Watch {
     observers: Vec<std::sync::Weak<dyn KvObserver>>,
     after_write: Option<AfterWrite>,
+    while_listing: Option<WhileListing>,
 }
 
 /// A record's own file, read.
@@ -148,8 +174,8 @@ pub struct Kv {
     stripes: Vec<Mutex<()>>,
     /// The callers' own locks of records ([`Kv::lock_record`]), striped as `stripes`.
     records: Vec<Mutex<()>>,
-    /// Writers share it; a bundle taking records in holds it alone, so no record changes between being read and
-    /// its own file being removed.
+    /// Writers and listings of keys share it; a bundle taking records in holds it alone, so no record changes between
+    /// being read and its own file being removed, and so does the switch to a further split.
     gate: RwLock<()>,
     /// One compaction at a time.
     compacting: Mutex<()>,
@@ -255,6 +281,19 @@ impl Kv {
         self.watch.write().unwrap_or_else(std::sync::PoisonError::into_inner).after_write = hook;
     }
 
+    /// Sets what is called in a listing of keys once it knows which bundles there are, before it opens the first
+    /// (tests: a compaction begun just then).
+    #[doc(hidden)]
+    pub fn while_listing_for_tests(&self, hook: Option<WhileListing>) {
+        self.watch.write().unwrap_or_else(std::sync::PoisonError::into_inner).while_listing = hook;
+    }
+
+    /// Whether a compaction waits to move records, or moves them, now: a listing of keys begun now would wait (tests).
+    #[doc(hidden)]
+    pub fn records_move_for_tests(&self) -> bool {
+        matches!(self.gate.try_read(), Err(std::sync::TryLockError::WouldBlock))
+    }
+
     /// Whether a write of `key` holds the key's write lock now (tests).
     #[doc(hidden)]
     pub fn write_locked_for_tests(&self, ns: &str, key: &str) -> Result<bool> {
@@ -331,7 +370,8 @@ impl Kv {
     }
 
     fn hash(&self, parts: &[&str]) -> Result<String> {
-        let mut m = <Hmac<Sha256> as Mac>::new_from_slice(self.name_key()?).map_err(|_| Error::invalid("hmac key"))?;
+        let mut m =
+            <Hmac<Sha256> as KeyInit>::new_from_slice(self.name_key()?).map_err(|_| Error::invalid("hmac key"))?;
         for p in parts {
             m.update(&(p.len() as u64).to_be_bytes());
             m.update(p.as_bytes());
@@ -653,10 +693,16 @@ impl Kv {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e.into()),
         };
-        // a compaction moves records from their own files into bundles: not while this looks at both
+        // a compaction moves records from their own files into bundles, and from bundles into those of a further split:
+        // not while this looks at them all
         let _shared = self.gate.read().map_err(|_| Error::invalid("kv lock"))?;
         let mut keys: BTreeMap<String, bool> = BTreeMap::new();
-        for f in self.bundle_files(&dir)? {
+        let bundles = self.bundle_files(&dir)?;
+        let hook = self.watch.read().unwrap_or_else(std::sync::PoisonError::into_inner).while_listing.clone();
+        if let Some(h) = hook {
+            h(self);
+        }
+        for f in bundles {
             match self.bundle(&f, ns) {
                 Ok(Some(b)) => keys.extend(b.at.keys().map(|k| (k.clone(), true))),
                 Ok(None) => {}
@@ -750,6 +796,7 @@ impl Kv {
     }
 
     /// Packs every namespace's records into bundles (see the module docs). `stop` is asked between bundles.
+    /// A damaged file is left as it is and told ([`KvCompacted::damaged`]); the pass goes on with the rest.
     pub fn compact(&self, stop: &dyn Fn() -> bool) -> Result<KvCompacted> {
         let _one = self.compacting.lock().map_err(|_| Error::invalid("kv lock"))?;
         let mut out = KvCompacted::default();
@@ -757,7 +804,9 @@ impl Kv {
             if out.stopped {
                 break;
             }
-            self.compact_namespace(&dir, stop, &mut out)?;
+            if let Err(e) = self.compact_namespace(&dir, stop, &mut out) {
+                out.left(e)?;
+            }
         }
         Ok(out)
     }
@@ -824,9 +873,15 @@ impl Kv {
     }
 
     /// Splits a namespace's bundles further, from `old` to `new` hex digits: the new bundles first (each from the
-    /// one old bundle its records are in), then the note of the split, then the old ones go.
+    /// one old bundle its records are in), then the note of the split, then the old ones go. One old bundle that is
+    /// damaged: an error, and the split stays as it is.
     fn resplit(&self, dir: &Path, ns: &str, old: u32, new: u32) -> Result<()> {
         let olds: Vec<PathBuf> = self.bundle_files(dir)?;
+        // (every one read before anything is written: a damaged one would leave new bundles behind for nothing, pass
+        // after pass)
+        for file in &olds {
+            self.read_bundle(file, &self.ctx.label(file), ns)?;
+        }
         for file in &olds {
             let records = self.bundle_records(file, ns)?;
             let mut parts: BTreeMap<String, BTreeMap<String, Zeroizing<Vec<u8>>>> = BTreeMap::new();
@@ -838,6 +893,9 @@ impl Kv {
                 self.write_bundle(&dir.join(name), ns, records)?;
             }
         }
+        // the switch, and the old ones gone, with no listing of the keys under way: it would miss the old bundles it
+        // had yet to open (a read of one key looks again instead)
+        let _alone = self.gate.write().map_err(|_| Error::invalid("kv lock"))?;
         self.write_split(dir, ns, new)?;
         debug_assert!(old < new);
         for file in olds {
@@ -847,6 +905,7 @@ impl Kv {
         Ok(())
     }
 
+    /// Packs a namespace's records. What is damaged stays as it is and is noted in `out`; the rest goes on.
     fn compact_namespace(&self, dir: &Path, stop: &dyn Fn() -> bool, out: &mut KvCompacted) -> Result<()> {
         let split = self.split(dir)?;
         // what a crash left: bundles of another split than the one in use, temporary bundles
@@ -870,16 +929,28 @@ impl Kv {
         // how far to split: what the bundles unpack to (each says so in its first bytes) and the loose records
         let mut total: u64 = loose.iter().map(|(_, len)| *len).sum();
         for f in self.bundle_files(dir)? {
-            if let Some(head) = self.ctx.read_head(&f, 1024)? {
+            let head = match self.ctx.read_head(&f, 1024) {
+                Ok(head) => head,
+                Err(e) => {
+                    out.left(e)?;
+                    continue;
+                }
+            };
+            if let Some(head) = head {
                 let mut r = Reader::new(head.get(HEADER..).unwrap_or_default());
                 if text(&mut r).is_ok() {
                     total += r.varint().unwrap_or(0);
                 }
             }
         }
-        let want = split_for(total).max(split.unwrap_or(0));
+        let mut want = split_for(total).max(split.unwrap_or(0));
         match split {
-            Some(l) if l < want => self.resplit(dir, &ns, l, want)?,
+            Some(l) if l < want => {
+                if let Err(e) = self.resplit(dir, &ns, l, want) {
+                    out.left(e)?;
+                    want = l;
+                }
+            }
             Some(_) => {}
             None => self.write_split(dir, &ns, want)?,
         }
@@ -893,33 +964,52 @@ impl Kv {
                 out.stopped = true;
                 return Ok(());
             }
-            let bundle = dir.join(name);
-            // no record changes from here until its own file is gone
-            let _alone = self.gate.write().map_err(|_| Error::invalid("kv lock"))?;
-            let mut records = self.bundle_records(&bundle, &ns)?;
-            let mut taken = Vec::new();
-            for file in files {
-                // one written or removed since the listing is read as it is now
-                let Some(b) = self.ctx.read(&file)? else { continue };
-                let (n, k, what) = self.parse(&file, &b)?;
-                if n != ns {
-                    return Err(Error::Damaged { file: self.ctx.label(&file), why: "holds another namespace".into() });
-                }
-                match what {
-                    Loose::Value(v) => records.insert(k, Zeroizing::new(v)),
-                    Loose::Deleted => records.remove(&k),
-                };
-                taken.push(file);
+            if let Err(e) = self.take_in(dir, &ns, &dir.join(name), files, out) {
+                out.left(e)?;
             }
-            self.write_bundle(&bundle, &ns, &records)?;
-            self.ctx.crash_point(crate::Crash::BeforeLooseRemoved)?;
-            for file in &taken {
-                remove_if_exists(file)?;
-            }
-            sync_dir(dir);
-            out.records += taken.len() as u64;
-            out.bundles += 1;
         }
+        Ok(())
+    }
+
+    /// Takes records' own files into their bundle. A damaged one stays as it is; a damaged bundle is an error, and
+    /// every file stays.
+    fn take_in(&self, dir: &Path, ns: &str, bundle: &Path, files: Vec<PathBuf>, out: &mut KvCompacted) -> Result<()> {
+        // no record changes from here until its own file is gone
+        let _alone = self.gate.write().map_err(|_| Error::invalid("kv lock"))?;
+        let mut records = self.bundle_records(bundle, ns)?;
+        let mut taken = Vec::new();
+        for file in files {
+            // one written or removed since the listing is read as it is now
+            let read = self.ctx.read(&file).and_then(|b| b.map(|b| self.parse(&file, &b)).transpose());
+            let (n, k, what) = match read {
+                Ok(Some(record)) => record,
+                Ok(None) => continue,
+                Err(e) => {
+                    out.left(e)?;
+                    continue;
+                }
+            };
+            if n != ns {
+                out.left(Error::Damaged { file: self.ctx.label(&file), why: "holds another namespace".into() })?;
+                continue;
+            }
+            match what {
+                Loose::Value(v) => records.insert(k, Zeroizing::new(v)),
+                Loose::Deleted => records.remove(&k),
+            };
+            taken.push(file);
+        }
+        if taken.is_empty() {
+            return Ok(());
+        }
+        self.write_bundle(bundle, ns, &records)?;
+        self.ctx.crash_point(crate::Crash::BeforeLooseRemoved)?;
+        for file in &taken {
+            remove_if_exists(file)?;
+        }
+        sync_dir(dir);
+        out.records += taken.len() as u64;
+        out.bundles += 1;
         Ok(())
     }
 }

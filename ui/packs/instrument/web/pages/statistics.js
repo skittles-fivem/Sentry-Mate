@@ -42,6 +42,9 @@ const CAR_COLORS = ['--live', '--c-charge', '--c-power', '--c-soc', '--c-regen',
 const iso = (ms) => (ms == null ? '' : new Date(ms).toISOString());
 const sum = (xs) => xs.reduce((a, b) => a + (b ?? 0), 0);
 const known = (xs) => xs.filter((x) => x != null);
+// the km of a row's drives whose energy is known: what its net and gross consumption are over (an answer without the
+// field: worked back from the row's own net)
+const kmWithEnergy = (r) => r.distance_with_energy_km ?? (r.net_wh_per_km > 0 ? (r.energy_used_kwh * 1000) / r.net_wh_per_km : 0);
 // a row whose distance is the logged one: drives were logged but no odometer reading of the period was usable
 const byLogged = (r) => r.distance_odometer_km == null && (r.distance_logged_km ?? 0) > 0;
 // where the rated consumption the driving efficiency is over comes from (driving_efficiency_rated_source)
@@ -328,9 +331,9 @@ export async function mount(ctx) {
       render: (r) => priceStack(r.price_per_kwh) || h('span', { class: 'faint' }, '—'), csv: { label: 'Price per kWh (amount and currency)', value: (r) => moneyCsv(r.price_per_kwh) } },
     { key: 'p100', label: `Per 100 ${unitLabel('distance')}`, num: true, cover: 'statistics.col.cost_per_distance', title: 'Priced charging cost over the logged distance',
       render: (r) => perDistStack(r.cost_per_100km) || h('span', { class: 'faint' }, '—'), csv: { label: `Priced cost per 100 ${unitLabel('distance')} (amount and currency)`, value: (r) => perDistCsv(r.cost_per_100km) } },
-    { key: 'net', label: 'Net', num: true, sort: true, value: (r) => r.net_wh_per_km, cover: 'statistics.col.consumption_net', title: 'Net consumption: energy used while driving over the logged distance',
+    { key: 'net', label: 'Net', num: true, sort: true, value: (r) => r.net_wh_per_km, cover: 'statistics.col.consumption_net', title: 'Net consumption: energy used while driving over the distance of drives with energy',
       render: (r) => format(r.net_wh_per_km, 'efficiency'), csv: column('Net consumption', 'net_wh_per_km', 'efficiency') },
-    { key: 'gross', label: 'Gross', num: true, sort: true, value: (r) => r.gross_wh_per_km, cover: 'statistics.col.consumption_gross', title: 'Gross consumption: driving plus parked use, over the logged distance. Exact from the pack’s counters.',
+    { key: 'gross', label: 'Gross', num: true, sort: true, value: (r) => r.gross_wh_per_km, cover: 'statistics.col.consumption_gross', title: 'Gross consumption: driving plus parked use, over the distance of drives with energy. Exact from the pack’s counters.',
       render: (r) => format(r.gross_wh_per_km, 'efficiency'), csv: column('Gross consumption', 'gross_wh_per_km', 'efficiency') },
     { key: 'overhead', label: 'Overhead', num: true, sort: true, value: (r) => r.overhead_pct, cover: 'statistics.col.consumption_overhead', title: 'How much parked use added on top of driving: gross over net, minus one',
       render: (r) => twoLine(r.overhead_pct != null ? pctText(r.overhead_pct, 0) : '—', r.overhead_pct != null ? 'parked on top' : null), csv: { label: 'Overhead (%)', value: (r) => r.overhead_pct } },
@@ -443,8 +446,10 @@ export async function mount(ctx) {
       `${costList.map((x) => curText(x.amount / days, x.currency)).join(', ')} per day`,
     ].filter(Boolean).join(' · ');
     const odoDropped = sum(rows.map((r) => r.completeness?.odometer_dropped));
-    const net = logged > 0.1 ? (used / logged) * 1000 : null;
-    const gross = logged > 0.1 ? ((used + standing) / logged) * 1000 : null;
+    // over the drives with energy alone, as each row's own figures: a drive without any would make them too low
+    const kmE = sum(rows.map(kmWithEnergy));
+    const net = kmE > 0.1 ? (used / kmE) * 1000 : null;
+    const gross = kmE > 0.1 && rows.some((r) => r.energy_standing_kwh != null) ? ((used + standing) / kmE) * 1000 : null;
     let span = 0, rec = 0, unknown = 0, dropped = 0, imported = 0, open = 0;
     for (const r of rows) {
       const s = r.period_end_ms - r.period_start_ms, c = r.completeness || {};
@@ -461,8 +466,8 @@ export async function mount(ctx) {
         metric('Time driving', none ? null : ms, 'duration', { why: 'No data in this period', explain: `over ${formatNumber(drives)} ${drives === 1 ? 'drive' : 'drives'}` }),
         metric('Energy used', none ? null : used + standing, 'energy', { why: 'No data in this period', explain: `${format(used, 'energy')} driving, ${format(standing, 'energy')} parked` }),
         metric('Energy added', none ? null : added, 'energy', { why: 'No data in this period', explain: `into the pack over ${formatNumber(charges)} ${charges === 1 ? 'charge' : 'charges'}${grid ? `; ${format(grid, 'energy')} from the grid (AC)` : ''}` }),
-        metric('Net consumption', net, 'efficiency', { why: 'Not enough distance', explain: 'driving energy over the logged distance' }),
-        metric('Gross consumption', gross, 'efficiency', { why: 'Not enough distance', explain: net && gross ? `with parked use: ${pctText(((gross - net) / net) * 100, 0)} on top of driving` : 'driving and parked energy over the logged distance' }),
+        metric('Net consumption', net, 'efficiency', { why: 'Not enough distance', explain: 'driving energy over the distance of drives with energy' }),
+        metric('Gross consumption', gross, 'efficiency', { why: net != null ? 'Parked use is not known' : 'Not enough distance', explain: net && gross ? `with parked use: ${pctText(((gross - net) / net) * 100, 0)} on top of driving` : 'driving and parked energy over the distance of drives with energy' }),
         metric('Outside while driving', tMs ? tW / tMs : null, 'temperature', { why: 'No drive', explain: 'average, weighted by driving time' }),
         metric('Total cost', costList.length ? moneyStack(costList) : null, null, { why: charges ? 'No charge has a price' : 'No charge', explain: costList.length ? costExplain : 'per currency' }),
         metric('Data recorded', span ? (rec / span) * 100 : null, 'percent', { digits: 1, why: 'No data in this period', explain: [unknown ? `${formatDuration(unknown)} unknown` : 'no unknown time', dropped ? `${formatNumber(dropped)} dropped ${dropped === 1 ? 'stretch' : 'stretches'}` : null, open ? `${formatNumber(open)} still open` : null, imported ? `${formatNumber(imported)} imported rows (estimated energy)` : null].filter(Boolean).join(' · ') }))));

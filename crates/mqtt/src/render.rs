@@ -9,6 +9,7 @@
 use crate::error::Error;
 use crate::settings::{Settings, Units};
 use crate::topics::{Topics, check_prefix};
+use model::off_can::{Kind, max_age_ms};
 use model::{CarId, Charge, ChargeKind, Drive, Gear, Now, Position, SampleExtra, Sourced, State};
 use serde_json::{Map, Value, json};
 
@@ -732,6 +733,38 @@ pub fn field_source(field: Field, now: &Now) -> Option<(model::Origin, u64, bool
         Field::RouteTrafficDelay => of(&o.route_traffic_min),
         _ => None,
     }
+}
+
+/// Which age limit `field`'s value has, for those [`field_source`] gives.
+fn age_kind(field: Field) -> Option<Kind> {
+    Some(match field {
+        Field::Version => Kind::Version,
+        Field::Installing | Field::UpdateAvailable | Field::UpdateVersion | Field::UpdateDownload => Kind::Update,
+        Field::Locked
+        | Field::WindowsOpen
+        | Field::WindowDriverFront
+        | Field::WindowPassengerFront
+        | Field::WindowDriverRear
+        | Field::WindowPassengerRear
+        | Field::SunroofState
+        | Field::SunroofOpen => Kind::Body,
+        Field::ScheduledChargeStart | Field::ScheduledDeparture => Kind::Schedule,
+        Field::RouteDestination | Field::RouteDistance | Field::RouteMinutes | Field::RouteTrafficDelay => Kind::Route,
+        _ => return None,
+    })
+}
+
+/// When the next of `now`'s values turns stale, after `at_ms` (`None`: none will). A stale value is published empty,
+/// but only when its car is published, and an input that stopped answering brings no new Now: the publisher publishes
+/// the car again then.
+pub fn next_stale_ms(now: &Now, at_ms: u64) -> Option<u64> {
+    let turns = |f: Field| {
+        let (_, read_ms, stale) = field_source(f, now)?;
+        // (stale once older than the limit, not at it)
+        let t = read_ms.saturating_add(max_age_ms(age_kind(f)?)).saturating_add(1);
+        (!stale && t > at_ms).then_some(t)
+    };
+    Field::ALL.into_iter().filter_map(turns).min()
 }
 
 /// What the screen shows: `off`, else `sentry` in Sentry mode, else `dog` or `camp` (keep climate), else `on`; `None`
@@ -1697,6 +1730,79 @@ pub(crate) mod tests {
         n.sample.extra.update_installing = Some(true);
         assert_eq!(field_payload(&layout, Field::Installing, &n, None).as_deref(), Some("true"));
         assert_eq!(field_source(Field::Installing, &n), None);
+    }
+
+    /// Each API value turns stale at the moment [`next_stale_ms`] gave beforehand, the soonest first; once another
+    /// input's newer reading stands in, at that one's.
+    #[test]
+    fn the_next_value_to_turn_stale() {
+        use model::off_can::{self, OffCan, Reading, fuse};
+        use model::{Input, SoftwareNow, SourceOrder};
+        let all = OffCan {
+            version: Some("2026.2.3".into()),
+            update_status: Some("available".into()),
+            update_version: Some("2026.4.1".into()),
+            update_download_pct: Some(10.0),
+            locked: Some(true),
+            windows: [Some(false); 4],
+            windows_open: None,
+            sunroof_state: Some("closed".into()),
+            sunroof_pct: Some(0.0),
+            scheduled_charge_start_ms: Some(1_800_000_000_000),
+            scheduled_departure_ms: Some(1_800_000_000_000),
+            route_destination: Some("Somewhere".into()),
+            route_km: Some(10.0),
+            route_min: Some(12.0),
+            route_traffic_min: Some(1.0),
+        };
+        let read: u64 = 1_800_000_000_000;
+        let now_at = |at: u64, readings: &[Reading<'_>]| {
+            let mut n = parked(7);
+            n.off_can = Box::new(fuse(at, readings, &SourceOrder::default()));
+            n.software = n.off_can.version.as_ref().map(|v| SoftwareNow {
+                version: v.value.clone(),
+                origin: Some(v.input.into()),
+                at_ms: v.at_ms,
+                stale: v.stale,
+            });
+            n
+        };
+        let one = [Reading { input: Input::TeslaApi, at_ms: read, values: &all }];
+        let stale = |at: u64| {
+            let n = now_at(at, &one);
+            Field::ALL.into_iter().filter(|f| field_source(*f, &n).is_some_and(|s| s.2)).count()
+        };
+        // every value with a source has an age limit, and no other
+        let n = now_at(read, &one);
+        for f in Field::ALL {
+            assert_eq!(age_kind(f).is_some(), field_source(f, &n).is_some(), "{f:?}");
+        }
+        let mut at = read;
+        for limit in [
+            off_can::ROUTE_MAX_AGE_MS,
+            off_can::BODY_MAX_AGE_MS,
+            off_can::UPDATE_MAX_AGE_MS,
+            off_can::SCHEDULE_MAX_AGE_MS,
+            off_can::VERSION_MAX_AGE_MS,
+        ] {
+            let next = read + limit + 1;
+            assert_eq!(next_stale_ms(&now_at(at, &one), at), Some(next));
+            assert_eq!(stale(next - 1), stale(at), "nothing sooner");
+            assert!(stale(next) > stale(at), "stale then");
+            at = next;
+        }
+        assert_eq!(next_stale_ms(&now_at(at, &one), at), None, "all stale");
+        assert_eq!(next_stale_ms(&parked(7), read), None, "no API value");
+
+        // two inputs: the first one's lock state until it is stale, then the other's, read a minute later
+        let locked = OffCan { locked: Some(true), ..OffCan::default() };
+        let two = [
+            Reading { input: Input::TeslaApi, at_ms: read, values: &locked },
+            Reading { input: Input::TeslafiApi, at_ms: read + 60_000, values: &locked },
+        ];
+        let (now, first) = (read + 60_000, read + off_can::BODY_MAX_AGE_MS + 1);
+        assert_eq!(next_stale_ms(&now_at(now, &two), now), Some(first));
+        assert_eq!(next_stale_ms(&now_at(first, &two), first), Some(first + 60_000));
     }
 
     /// The version is the one the Now page shows (`Now::software`): an update row's when no API input reads one (a

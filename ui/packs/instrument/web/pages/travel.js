@@ -25,7 +25,7 @@ import { icon } from '../core/icons.js';
 import { soldParts, soldToggle } from '../core/carswitch.js';
 import { pageHead, panel, metric, csvButton, tag } from '../core/page.js';
 import { dataTable } from '../core/table.js';
-import { emptyState } from '../core/states.js';
+import { emptyState, errorWords } from '../core/states.js';
 import { date, dateTime, time, dur, tzName, DASH, spotText } from '../core/fmt.js';
 import { createMap, mapFallback, boundsOf, padClear } from '../core/map.js';
 import { placePopover } from '../core/popover.js';
@@ -59,6 +59,19 @@ export async function mount(ctx) {
 
   /* ---------- which cars */
   const chosen = !q.cars || q.cars === 'all' ? 'all' : q.cars.split(',').filter(Boolean);
+
+  /* ---------- live (heard from before the first read: the stream sends a change once, and one that comes while the
+     page loads builds it again once it is ready) */
+  let liveTimer = 0;
+  ctx.events('rows', (ev) => {
+    const d = ev.data || {};
+    if (d.car && chosen !== 'all' && !chosen.includes(d.car)) return;
+    if (d.kinds && !d.kinds.some((k) => k === 'visits' || k === 'drives' || k === 'charges')) return;
+    if (liveTimer) return;   // (words that keep coming, as in a rebuild, never put it off)
+    liveTimer = setTimeout(() => { liveTimer = 0; ctx.refresh(); }, 1500);
+  });
+  ctx.onCleanup(() => clearTimeout(liveTimer));
+
   // every car (the usual case): the lists do not depend on the car list, so they are asked for with it, not after it
   let carsParam = chosen === 'all' ? 'all' : null;
   let batchP = chosen === 'all' ? loadBatch() : null;
@@ -518,17 +531,6 @@ export async function mount(ctx) {
   if (!ctx.alive()) return;
   ctx.ready();
 
-  /* ---------- live */
-  let liveTimer = 0;
-  ctx.events('rows', (ev) => {
-    const d = ev.data || {};
-    if (d.car && !viewCars.includes(d.car)) return;
-    if (d.kinds && !d.kinds.some((k) => k === 'visits' || k === 'drives' || k === 'charges')) return;
-    if (liveTimer) return;   // (words that keep coming, as in a rebuild, never put it off)
-    liveTimer = setTimeout(() => { liveTimer = 0; ctx.refresh(); }, 1500);
-  });
-  ctx.onCleanup(() => clearTimeout(liveTimer));
-
   /* ---------- the map (after ready: it may take a while) */
   let m = null;
   function hoverText(r) {
@@ -573,16 +575,19 @@ export async function mount(ctx) {
   }
   // cities are warm dots; places: saved ones warm, unnamed spots grey
   const markColour = () => (markMode === 'places' ? ['case', ['==', ['get', 'saved'], 1], cssVar('--warm'), cssVar('--text-3')] : cssVar('--warm'));
-  try {
-    const span = { cars: carsParam, from_ms: ctx.params.from_ms, to_ms: ctx.params.to_ms };
-    for (const max of [40000, 200000]) {
-      try { tracks = await ctx.api.get('tracks', { ...span, max_points: max }); break; } catch (e) { if (e.status !== 400) throw e; }
-    }
-  } catch { tracks = null; }
+  // (only a 400 on max_points says there are too many drives for one map; anything else is its own trouble)
+  const tooMany = (e) => e.status === 400 && !!e.fields?.max_points;
+  let tracksErr = null;
+  const span = { cars: carsParam, from_ms: ctx.params.from_ms, to_ms: ctx.params.to_ms };
+  for (const max of [40000, 200000]) {
+    try { tracks = await ctx.api.get('tracks', { ...span, max_points: max }); break; } catch (e) { tracksErr = e; if (!tooMany(e)) break; }
+  }
   if (!ctx.alive()) return;
   const lines = (tracks?.drives || []).filter((d) => d.lat.length > 1).map((d) => ({ type: 'Feature', properties: { car: d.car },
     geometry: { type: 'LineString', coordinates: d.lat.map((la, i) => [d.lon[i], la]) } }));
-  replace(routeRead, tracks ? `${plural(lines.length, 'drive')} · ${formatNumber(tracks.points || 0)} positions` : 'The route could not be loaded: too many drives for one map. Pick a shorter period or fewer cars.');
+  replace(routeRead, tracks ? `${plural(lines.length, 'drive')} · ${formatNumber(tracks.points || 0)} positions`
+    : tooMany(tracksErr) ? 'The route could not be loaded: too many drives for one map. Pick a shorter period or fewer cars.'
+      : `The route could not be loaded. ${errorWords(tracksErr).text}`);
   // each drive's ends, without stray fixes (a jump to another state and back)
   const ends = (tracks?.drives || []).map((d) => { const l = lineOf(d); return dropJumps(l.coords, l.t_ms); }).filter((c) => c.length > 1);
   const pts = [...ends.flatMap((c) => [c[0], c[c.length - 1]]), ...cities.items.filter((r) => r.lat != null).map((r) => [r.lon, r.lat]), ...placesG.items.filter((r) => r.lat != null).map((r) => [r.lon, r.lat])];

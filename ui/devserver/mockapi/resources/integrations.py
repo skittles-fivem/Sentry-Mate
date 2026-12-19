@@ -10,6 +10,7 @@ turns location publishing on. The VIN is never published. Nothing here leaves th
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import re
 import time
 
@@ -91,6 +92,22 @@ def _check_prefix(v):
     return None
 
 
+def _broker_of(m):
+    """Where the MQTT link goes: the host, port, TLS and certificate pin."""
+    return (m["host"] or "").lower(), m["port"], m["tls"], (m["pin_sha256"] or "").strip().replace(":", "").lower()
+
+
+def _hands_on_more(cur, new, cars):
+    """Whether a PUT publishes more than before, or to another broker (the server's hands_on_more): it then needs the
+    password again."""
+    if new["host"] and _broker_of(new) != _broker_of(cur):
+        return True
+    old = cur.get("cars")
+    more_cars = cars is not ... and old is not None and (cars is None or not set(cars) <= set(old))
+    return new["enabled"] and (not cur["enabled"] or more_cars
+                               or (new["publish_location"] and not cur["publish_location"]))
+
+
 def put_mqtt(req):
     _every_car(req)
     st = req.store
@@ -99,7 +116,7 @@ def put_mqtt(req):
     req.version_check(cur["version"])
     bad, rule = {}, {}
     for k in body:
-        if k not in FIELDS + ("version", "cars"):
+        if k not in FIELDS + ("version", "cars", "confirm_password", "code"):
             bad[k] = "Unknown field."
     for k in FIELDS:
         if k not in body and k != "password":
@@ -158,6 +175,8 @@ def put_mqtt(req):
         rule["tls"] = "A password is only ever sent over TLS. Turn TLS on, or remove the password."
     if rule:
         raise invalid(rule)
+    if _hands_on_more(cur, body, cars):
+        tesla.reconfirm(req, body)
     with st.lock:
         for k in FIELDS:
             if k == "password":
@@ -199,7 +218,9 @@ def mqtt_status(req):
                # the publisher's counters and its last error move as any car's values go out (as the server): for an
                # account that sees every car only
                dict.fromkeys(("delivered", "waiting", "dropped", "rediscoveries", "last_rediscover_ms", "last_error",
-                              "last_error_message", "last_error_ms")))}
+                              "last_error_message", "last_error_ms"))),
+            # where the broker is: for those who may read the MQTT settings
+            **({} if req.is_admin and req.account["cars"] == "all" else {"broker": None, "tls": None})}
 
 
 # ------------------------------------------------------------------ preview
@@ -645,10 +666,29 @@ def cert_sha256(st):
     return getattr(st, "cert_sha256", None) or DEV_CERT_SHA256
 
 
+# the names of the home network, as the server's private_name (crates/ingest/src/server.rs)
+HOME_NETS = [ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "0.0.0.0/32",
+    "::1/128", "::/128", "fc00::/7", "fe80::/9")]
+HOME_ENDINGS = ("local", "lan", "home", "internal", "localdomain", "localhost", "intranet", "corp", "private", "arpa")
+
+
+def private_name(n):
+    """Whether a name says something of the home network: a new certificate leaves it out unless asked."""
+    try:
+        ip = ipaddress.ip_address(n)
+    except ValueError:
+        end = n.rpartition(".")[2]
+        return n != "localhost" if "." not in n else end in HOME_ENDINGS or end.isdigit()
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return any(ip in net for net in HOME_NETS)
+
+
 def bridge_address(req):
-    """The address the CAN Bridge sends logs to: the certificate's first name other than localhost, the upload
-    port."""
-    names = [n for n in req.store.cert_names if n != "localhost"] or list(req.store.cert_names) or ["sentry-mate.local"]
+    """The address the CAN Bridge sends logs to: the first of the saved host names, else of the certificate's, other
+    than localhost, and the upload port."""
+    st = req.store
+    names = [n for n in st.server_settings["host_names"] + st.cert_names if n != "localhost"] or list(st.cert_names)
     host = f"[{names[0]}]" if ":" in names[0] else names[0]
     return f"https://{host}:10100/api/can/logs"
 
@@ -659,9 +699,10 @@ def bridge_fields(req, secret):
 
 
 def post_certificate(req):
-    """A new self-signed certificate for localhost and the saved host names (as the real server makes it): the
-    password again (and the two-step code), refused while a move or restore runs, or with the owner's own
-    certificate (`cert_own` on the store). A made-up SHA-256, new each time."""
+    """A new self-signed certificate for localhost and the saved host names, the ones of the home network only with
+    `cert_private_names` (as the real server makes it): the password again (and the two-step code), refused while a
+    move or restore runs, or with the owner's own certificate (`cert_own` on the store). A made-up SHA-256, new each
+    time."""
     from . import car_control
     from .moving import _only, _reauth, _old_phase
     st = req.store
@@ -684,7 +725,9 @@ def post_certificate(req):
     _reauth(req, body)
     with st.lock:
         st.cert_made = getattr(st, "cert_made", 0) + 1
-        names = ["localhost"] + [n for n in st.server_settings["host_names"] if n != "localhost"]
+        ss = st.server_settings
+        names = ["localhost"] + [n for n in ss["host_names"]
+                                 if n != "localhost" and (ss["cert_private_names"] or not private_name(n))]
         st.cert_names = names
         hexd = hashlib.sha256(f"sentry-mate dev certificate {st.cert_made}".encode()).hexdigest().upper()
         st.cert_sha256 = ":".join(hexd[i:i + 2] for i in range(0, 64, 2))

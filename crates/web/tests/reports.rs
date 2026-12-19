@@ -178,6 +178,7 @@ const STAT_KEYS: &[&str] = &[
     "drives",
     "distance_odometer_km",
     "distance_logged_km",
+    "distance_with_energy_km",
     "outside_avg_c",
     "driving_efficiency_pct",
     "energy_used_kwh",

@@ -17,7 +17,8 @@
 //! month from a start day, in the tariff's time zone), counted in time order from the household's own use (if given)
 //! and the earlier charges at the place. A charge that crosses a step pays each part at its own price. A time-of-use
 //! rate still sets the price for its hours (its kWh count toward the steps all the same); the steps price every
-//! other hour, in place of the plan's own price.
+//! other hour, in place of the plan's own price, and the hours of a rate with no price per kWh of its own
+//! ([`Tariff::with_steps_in`]).
 
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike};
 use chrono_tz::Tz;
@@ -201,6 +202,8 @@ struct TouRate {
     days: u8,
     from: u16,
     to: u16,
+    /// With tiered prices its hours are at the steps' price: it has no price per kWh of its own.
+    at_steps: bool,
 }
 
 impl TouRate {
@@ -301,6 +304,7 @@ impl Tariff {
                 to: parse_end_hhmm(&r.to).unwrap_or(0),
                 per_kwh: r.per_kwh,
                 name: r.name,
+                at_steps: false,
             })
             .collect();
         Ok(Tariff {
@@ -317,6 +321,16 @@ impl Tariff {
     pub fn with_tiers(mut self, tiers: &Tiers) -> Result<Tariff, PriceError> {
         self.tiers = Some(validate_tiers(tiers)?);
         Ok(self)
+    }
+
+    /// The tariff with the steps also pricing the hours of the time-of-use rates `rate` names (by their index in the
+    /// plan's rates): those with no price per kWh of their own (a price per minute alone). Without tiered prices it
+    /// changes nothing.
+    pub fn with_steps_in(mut self, rate: impl Fn(usize) -> bool) -> Tariff {
+        for (i, r) in self.rates.iter_mut().enumerate() {
+            r.at_steps = rate(i);
+        }
+        self
     }
 
     pub fn tiers(&self) -> Option<&Tiers> {
@@ -479,7 +493,7 @@ impl Tariff {
             if k <= 0.0 {
                 continue;
             }
-            if rate < other || steps.is_empty() {
+            if steps.is_empty() || self.rates.get(rate).is_some_and(|r| !r.at_steps) {
                 kwh_by_rate[rate] += k;
                 at += k;
                 continue;
@@ -551,7 +565,7 @@ mod tests {
 
     #[test]
     fn rate_masks() {
-        let r = TouRate { name: "n".into(), per_kwh: 0.1, days: 0b1, from: 21 * 60, to: 7 * 60 };
+        let r = TouRate { name: "n".into(), per_kwh: 0.1, days: 0b1, from: 21 * 60, to: 7 * 60, at_steps: false };
         assert!(r.matches(0, 21 * 60)); // Monday 21:00
         assert!(r.matches(1, 6 * 60 + 59)); // Tuesday 06:59 (Monday's night)
         assert!(!r.matches(1, 7 * 60)); // Tuesday 07:00

@@ -270,8 +270,8 @@ Rules:
   every start until it is claimed (the log is the owner's only screen, and a restart would otherwise lose it). It is
   dropped from the file at the claim. (The auth key itself is needed: an HMAC can't be checked with only its key's
   SHA-256; and anyone who can read `code.sealed` holds the data key already.)
-- **Rate limits**: 10 wrong tries from one address (IPv6: its /64) in 10 minutes, then `429 slow_down`. 100 wrong
-  tries in all, and the code stops working (the log says so; make a new one).
+- **Rate limits**: 10 wrong tries from one address (IPv6: its /64) in 10 minutes, then `429 slow_down`. Wrong
+  tries never end a code, or a stranger could use it up; the right code works also from an address that has to wait.
 - The code in the log (`SENTRY_MATE_OFFER_MOVE`): with no shell, the log is the only screen the owner has. That is
   acceptable because the code works once, for 24 hours, and gives the data key only at the end of a whole move, which
   stops the old server and says where the data went. The log line says not to share it.
@@ -281,7 +281,9 @@ Rules:
 The move uses the upload port: the same TLS 1.3 server, the same connection guards (6 anonymous connections per address, 32
 once a request on one succeeded, a request at most 10 minutes). Its paths are under `/api/move/v1/` (`moving::old::router`, merged into the upload API's
 router). With no code made, no move under way and no move done, every one of them answers `404 not_found` like any
-unknown path, and so does a wrong method, so a scan learns nothing. Errors have the upload API's shape: `{ "error":
+unknown path, and so does a wrong method, so a scan learns nothing. From outside the home network that holds
+in every state: without the right code (or the session of a move) a stranger gets the same `404`, whether a code waits,
+a move is under way or the data moved. Errors have the upload API's shape: `{ "error":
 "<words>", "code": "<code>" }`, with more fields where the table says (`at_ms`, `from`, `app`, `expired_ms`,
 `files`, `bytes`). The upload paths of a moved server, and of one switching to an import, answer `503` with the
 gate's reason (`moved`, `moving`) and `Retry-After`: `ping` and `status` too, not only the chunks.
@@ -407,7 +409,12 @@ per car) make each catch-up round small.
    cancelled`. The pause must also still be the one asked about (`409 not_paused`). Then it
    **sets "moved" in memory first** (every writer that gets the gate from now on is refused), writes
    `.move/moved.sealed` (synced: this is the commit point), and **keeps the gate exclusive for as long as it is moved**
-   (only undo lets go). Then it answers with:
+   (only undo lets go). Then it waits until its inputs and the web side's writes stopped (at most 30 s) and **walks
+   its tree once more**: what they wrote after the pause's digest makes it answer `409 digest_mismatch` again, now as
+   a moved server. The new server does another round (the lists of a moved server say `paused: "moved"`, as exact as a
+   pause's) and sends the finish again. So the key goes only to a copy with everything. (That walk's digest is kept
+   for a minute and for the same copy: when it takes longer than the new server waits, the next try finds it.) The
+   answer:
    - `data_key`: the data key sealed with the wrap key (XChaCha20-Poly1305, a random nonce, associated data
      `sentry-mate move v1: data key` | key id | session);
    - `key_id` and `moved_ms`.
@@ -427,8 +434,16 @@ per car) make each catch-up round small.
   end the pause under a finish. The 15 minutes hold whatever is being answered. A fetch answer is sent a megabyte at a
   time, and each piece must be taken within 60 s (`FETCH_STALL`): a new server that stops reading (its disk hangs,
   its container is paused) has the answer stopped, and its end doesn't count as hearing from it, so the pause ends 60
-  s after the last piece it took. When the pause ends, the old server takes uploads again, and the new one catches up
-  and asks again.
+  s after the last piece it took. While the new server works on its own copy in the pause (comparing a list, making
+  its digest: minutes on a slow disk) it asks for a list of one file every 15 s, so the pause stays. When the pause
+  ends, the old server takes uploads again, and the new one catches up and asks again.
+- **A cancel on the new server around the finish.** The new server writes down that it sends a finish before it does
+  (`finish_sent` in its state). From then on its copy may be the only new one, so `move cancel` there asks the old
+  server first: "ended" (or it doesn't know the move any more) removes the copy; `409 finished` (it handed over)
+  keeps it, and so does no answer, unless the owner says `--anyway`. The old server decides from the records under
+  `.move/lock`, so a cancel let in before the commit loses to it. The marker `.moving/cancelling` says `decided` once
+  the copy is to go; a start that finds it empty beside such a state removes only the marker. A state of an older
+  version has no `finish_sent`: the old server is asked all the same.
 - A lost finish answer: the new server asks again and gets the same answer (rebuilt from `moved.sealed` and the
   session, a new nonce), also after a restart of the old server, and also weeks later.
 - **The old server is gone before the finish** (its disk failed, say): the new server holds most of the data and the
@@ -524,7 +539,9 @@ staging folder's state is looked at before anything else, before the vault is op
 2. Each entry at the top of `<staging>/data/` is renamed into the data folder (one file system: instant at any size).
    If the data folder has an entry of that name (a first start's `tls/`, `can/`, `migrated.json`), it is first set
    aside in `<staging>/replaced/`. An entry still in `<staging>/data/` hasn't been brought in, so a later run never
-   sets aside what an earlier one brought in, and no list of what was done needs saving.
+   sets aside what an earlier one brought in. What a first start made that the old server has no entry for (accounts,
+   the database) is set aside as well: which names is decided once, before anything is brought in, and kept in the state
+   (`aside`), as a later run could not tell them from what was brought in.
 3. `<staging>/vault.json` is renamed to `vault.json` the same way (a first start's set aside): the data key wrapped by
    the new key file, and the old server's recovery part as it was. **The old recovery key opens the data here too.**
    (A move writes this file at step 1, from the finish answer.)
@@ -606,8 +623,8 @@ When something is wrong:
 ```text
 move: the move code has a typo: check it against the one the old server showed
 move: nothing answers at 192.0.2.20:10100 (connection refused); trying again in 30 s
-move: there is no move waiting at 192.0.2.20:10100: make a move code there (update it first if it has no
-      `move code` command)
+move: there is no move waiting at 192.0.2.20:10100, or the code is wrong (a server elsewhere doesn't say
+      which): check the code, or make a new one there (update it first if it has no `move code` command)
 move: the old server didn't take this code: check it, or make a new one there
 move: this move code expired at 2026-11-18 14:05: make a new one on the old server, put it in SENTRY_MATE_MOVE_CODE
       and restart this server
@@ -649,7 +666,7 @@ move: done: 192.0.2.30 serves the data since 14:02. This server no longer takes 
 ```text
 export = "SMEX" 0x01 | u32 header length (big endian, at most 64 KiB) | header (JSON) | body (sealed)
 
-header = { "format": 1, "app": "0.4.1", "id": "<32 hex>", "made_ms": 1794924000000, "key_id": "<16 hex>",
+header = { "format": 1, "app": "0.4.1", "data_format": 1, "id": "<32 hex>", "made_ms": 1794924000000, "key_id": "<16 hex>",
            "recovery": { "salt", "kdf": { "m", "t", "p" }, "nonce", "ct" }, "files": 1234567, "bytes": 195833364480,
            "size": 196020000000 }
 
@@ -699,7 +716,9 @@ entry  = varint path length | path | kind (u8: 1 sealed, 2 records, 3 plain) | u
    `.export/<id>/files/`, at the same paths. That is instant and takes no space. It is a true snapshot because the
    server never changes those files in place: it replaces them, and a link keeps the version it points to. **Growing
    files whose records are whole** (the record lengths, walked from the start, end exactly at the file's end) are
-   linked too: only bytes after that length ever change, and the export reads only up to it.
+   linked too: only bytes after that length ever change, and the export reads only up to it. Kind and length are read
+   through the link, not from the name, which the server may have replaced meanwhile; and beside each `x.log` of the
+   database its `x.snap` is looked for again, as the server folds the one into the other while it works.
 3. **Plain files, and growing files with a tail that isn't a whole record**, are copied there instead, as stored,
    tail included, with their times: a plain file could be written over by something else, and a torn tail is cut off
    and written over by the next append. They are small: the certificate, the markers, and the rare journal a crash
@@ -779,7 +798,7 @@ Run with `docker exec <container> /sentry-mate ...` (or `docker compose exec sen
 |---|---|---|
 | `move code [--anywhere] [--replace]` | old | Makes the move code and shows it once, with when it expires. With a move under way it refuses, unless `--replace` (it asks to type `yes`: the move under way ends). |
 | `move status` | either | What the move is doing: the code waiting, who is copying, how far, paused, moved (and when, to where), confirmed; what was skipped. |
-| `move cancel` | either | Old: the code stops working, a move not finished ends, a pause ends; after the move: "finished; use `move undo`". New, before `switching`: the move stops and what was copied is removed (the old server is told). New, from `switching` on: refused, "the move is done; this server holds the data". |
+| `move cancel` | either | Old: the code stops working, a move not finished ends, a pause ends; after the move: "finished; use `move undo`". New, before `switching`: the move stops and what was copied is removed (the old server is told); once the finish was sent only if the old server says it still holds its data, or with `--anyway` (2.5). New, from `switching` on: refused, "the move is done; this server holds the data". |
 | `move undo` | old | After a move: take uploads here again. Asks to type `yes` and warns about the new server. |
 | `move from ADDRESS CODE` | new | Brings the data here. With a server running, the command proves the code (so a typo or a wrong code shows at once), the server does the copy, and the command shows the progress; closing it doesn't stop the move. With no server running (`docker compose run --rm`), it does the whole move and exits; the server tells the old one it serves when it next starts. |
 | `move finish --recovery-key` | new | Last resort when the old server is gone: switches to what was copied, opened with the recovery key. Warns that the last changes may be missing. |
@@ -843,7 +862,7 @@ and maps `moving::Error` and `pull::Problem` to the error codes of `docs/ui-api.
 | `POST /setup/restore` | The header from the first 64 KiB: `ExportFile::from_head`, the same checks as `import::open_file` (`NotAnExport`, `Malformed` -> `not_an_export`; `NewerFormat`, `NewerApp` -> `export_too_new`; a `size` short of the header's -> `export_cut_short`), then the recovery key against the header (`ExportFile::open_key`, Argon2id; `WrongRecoveryKey`, throttled per address), then `import::begin_streamed` (`import::unused_but`: the server is new; the web side's own first-start files, `import::WEB_FIRST_START`, don't count and are set aside at the switch). A half-done import of the same file (`import::resume`, `Resume::Same`) answers `200` with `received`. The open `Import` stays in the web side's `MoveSite`, one at a time. |
 | `PATCH /setup/restore` | `Import::feed` with the chunk's bytes: each sealed chunk is opened and read into the staging folder once it is whole (the rest waits in memory), so nothing is stored twice; the first chunk is checked as it arrives. `received` is `Import::received`; after a restart, the last sealed-chunk boundary saved in the import's state. `Damaged`, `Malformed` -> `failed` with `export_damaged`, `CutShort` -> `export_cut_short`, `NoSpace` -> `no_space`, and the staging is removed. After the last byte the import is `Ready`; the server's loop (`import_ready`) stops the web side, runs `import::switch` and starts again. |
 | `GET /setup/job` (restore) | The open import (`Import::received`, `Progress::files_done`), else `import::staged` (after a restart), else `import::imported_note` (`done`, with `result`). `state`: `uploading`; `checking` once every byte is in (`Ready`); `switching` (`Pending::Switching`); `done`; `failed`. |
-| `DELETE /setup/job` | `pull::cancel` (tells the old server) or `import::cancel`; both refuse from `switching` on (`409 finished`). |
+| `DELETE /setup/job` | `pull::cancel` (tells the old server) or `import::cancel`; both refuse from `switching` on (`409 finished`). A move whose old server may have handed over: `409 not_ready`, and `?anyway=true` (`pull::cancel_anyway`) removes the copy all the same. |
 | `GET /system/move` | `old::status` (the code waiting or claimed, who copies, `sent_bytes` of `bytes`, the last cancel) and `old::moved_info` (`moved`, `switched_ms`). `state`: no code -> `none`; a code not claimed -> `offered` (or `expired` past `expires_ms`); claimed -> `copying`, `paused` while the gate is closed for the last round; `moved` from the moved record until `switched_ms`, then `done`. |
 | `POST /system/move` | `old::make_code(data, vault, anywhere, replace)`; `Error::MoveUnderWay` -> `409 move_under_way`, a moved server -> `409 moved`. The code text goes in the answer only (`Made::code`). |
 | `DELETE /system/move` | `old::cancel`: `Cancelled::Revoked` / `Ended` / `Nothing` -> `cancelled`; `Error::Finished` -> `409 finished`. |
@@ -885,10 +904,10 @@ and the bridge note (with the port note when both ran on one machine).
 | Case | What happens | What the owner sees |
 |---|---|---|
 | A typo in the code | Found by the code's check before anything is sent | "the move code has a typo" |
-| Wrong code | `403 wrong_code`; counted for the rate limit. The new server doesn't try again (that would use up tries) | "the old server didn't take this code" |
+| Wrong code | `403 wrong_code`, from outside the home network `404`; counted for the rate limit. The new server doesn't try again (that would use up tries) | "the old server didn't take this code", from outside "there is no move waiting at ..., or the code is wrong" |
 | Code expired | `410 code_expired` | When it expired, and how to make a new one |
 | Code used by someone else | `409 code_used` with when and from where | That line, and "run `move cancel` on the old server now" |
-| The code tried on the wrong server | That server has no move: `404`; or it has another code: `wrong_code` (and counts it). It learns nothing | "there is no move waiting at ..." or "didn't take this code" |
+| The code tried on the wrong server | That server has no move: `404`; or it has another code: `wrong_code`, from outside its home network `404` (and counts it). It learns nothing | "there is no move waiting at ..., or the code is wrong" or "didn't take this code" |
 | A fake server or someone in between | The proofs don't match across two connections; nothing is sent | "couldn't prove it made this code. Nothing was sent." |
 | New server older than the old | `409 too_old` in the claim; the code stays usable | Which side to update |
 | Network cut | Every request is tried again (1 s, doubling, at most 60 s), forever; nothing is fetched twice | "lost the connection; trying again" |
@@ -905,6 +924,9 @@ and the bridge note (with the port note when both ran on one machine).
 | The new server's connection drops during the finish | The commit still finishes and is held; the new server asks again and gets the same answer | Nothing; it carries on |
 | The new server's disk rounds file times | Refused before the claim (the code still works) | "keeps file times only roughly ... ZFS, ext4, xfs, btrfs" |
 | `move cancel` on the new server after the switch | Refused | "the move is done; this server holds the data" |
+| `move cancel` on the new server once the finish was sent | The old server says whether it handed over: if so, or if it doesn't answer, the copy is kept | "the old server has handed its data over already ...", or that it may have, with `move cancel --anyway` |
+| Something written on the old server between the last check and its stop | Found by the walk after its inputs stopped, before it gives the key | `digest_mismatch`, then another round |
+| The new server checks its copy for more than a minute in the pause | It asks for a list of one file every 15 s meanwhile | Nothing; the pause stays |
 | The old server keeps changing fast | No pause; rounds a minute apart | "changes faster than this copy catches up" |
 | Both servers taking uploads | Can't happen through the move: the old one stops at the pause, the new one starts only after the old one wrote its moved state. Only `move undo` with the new one still running does it | The undo warning |
 | A second server on the same data folder | `.lock` is held: it waits | "another Sentry Mate uses this data folder ...: waiting until it stops" |
@@ -999,6 +1021,9 @@ In one process (two servers on loopback, each with its own folders). Built, `cra
 
 - `move cancel` on the new server: the copy removed from the data and keys folders, the old server told (its move
   ends, it takes uploads as before), the new server unused again.
+- What the old server writes after its commit, until its inputs stopped, comes along; a `move cancel` on the new
+  server in that moment keeps the copy, with the old server there (`Finished`) and out of reach (`MayBeDone`).
+- The pause stays while the new server checks its copy for longer than the old server's 60 s.
 - The old server gone before the finish: `move finish --recovery-key` refuses a wrong key, then switches to what was
   copied; the vault opens with the new key file and with the old recovery key; nothing is sent to the old server.
 

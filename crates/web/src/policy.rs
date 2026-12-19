@@ -1,10 +1,13 @@
 //! Who may use which route, checked in one place for every `/api/v1` route before its handler runs.
 //!
 //! The order: TLS only (`403 https_only`), a request rate per address (`429 throttled`), the CSRF header on every
-//! change (`X-Sentry-Mate: 1`, else `403 csrf`; sign-in and setup too), on a server whose data moved away every
-//! change but those of [`OPEN_WHEN_MOVED`] (`409 moved`), on car control's routes no token in place of the session's
-//! cookie ([`session_only`], `401 session_only`), the session (`401 not_signed_in`), an
-//! account whose required two-step sign-in is not set up yet reaches only its own pages, the role (`403
+//! change (`X-Sentry-Mate: 1`, else `403 csrf`; sign-in and setup too), a look at whether the server's data moved away
+//! for every change but those of [`OPEN_WHEN_MOVED`] (such a change is counted among the web side's writes from before
+//! that look until it is answered, `503 restarting` once the web side stops), on car control's routes no token in
+//! place of the session's cookie ([`session_only`], `401 session_only`), the session (`401 not_signed_in`), those
+//! changes on a server whose data did move away (`409 moved`: told only to who is signed in, so a stranger gets the
+//! answers of any other server; with no account yet, set-up is refused so before the session), an account whose
+//! required two-step sign-in is not set up yet reaches only its own pages, the role (`403
 //! not_allowed`), and every car the request names: the `{car}` of the path, each car of `cars=`, and `car=`
 //! (`404 no_such_car`, the same for a car that doesn't exist and one the account may not see).
 //!
@@ -20,6 +23,9 @@
 //!   choice, an account's own car-control steps) and [`CONTROL_WRITES`] (car commands, whose handler checks what the
 //!   account may do): a route nobody listed is admin-only, so a new route can't forget it.
 //!
+//! A JSON body on a public route is small and quick ([`public_body`]), and a restore's is read only from a browser that
+//! holds the set-up claim: the server keeps a body in memory before its handler can ask who sent it.
+//!
 //! After the handler, a change that succeeded and that the handler did not record in the audit log itself is
 //! recorded as a plain `change` entry (who, from where, "Changed <route words>"): a safety net, every change route
 //! writes its own entry (see `audit_codes`).
@@ -34,7 +40,7 @@ use axum::response::{IntoResponse, Response};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 /// The CSRF header every change carries, with the value `1`.
@@ -156,7 +162,8 @@ pub fn access(method: &Method, pattern: &str) -> Access {
 
 /// The changes a server whose data moved away still takes (route patterns below `/api/v1`, and what is under them):
 /// the move itself (cancel, undo), export files, showing the recovery key and saying it is saved, signing in and out,
-/// and the person's own sessions and preferences. Every other change answers `409 moved`.
+/// and the person's own sessions and preferences. Every other change answers `409 moved` to who is signed in, and to
+/// anyone else what it answers on any server ([`guard`]).
 pub const OPEN_WHEN_MOVED: &[&str] = &[
     "/system/move",
     "/system/exports",
@@ -170,6 +177,12 @@ pub const OPEN_WHEN_MOVED: &[&str] = &[
 fn open_when_moved(pattern: &str) -> bool {
     let p = pattern.strip_prefix("/api/v1").unwrap_or(pattern);
     OPEN_WHEN_MOVED.iter().any(|r| under(p, r))
+}
+
+fn moved_answer() -> Response {
+    let why = "This server's data moved to another server: it takes no changes. Reading still works. To use it again: \
+               Settings, Server, Undo the move.";
+    ApiError::conflict("moved", why).into_response()
 }
 
 fn is_change(m: &Method) -> bool {
@@ -216,7 +229,13 @@ pub fn device(headers: &http::HeaderMap) -> String {
     format!("{browser}{os}")
 }
 
+/// `res`, with the cookie of a session that no longer counts cleared; but not when it sets a new session's (signing in
+/// with an expired cookie): the browser goes by the last one, and would drop the new session.
 fn with_clear_cookie(mut res: Response) -> Response {
+    let ours = |v: &HeaderValue| v.to_str().is_ok_and(|v| v.split('=').next() == Some(accounts::COOKIE));
+    if res.headers().get_all(header::SET_COOKIE).iter().any(ours) {
+        return res;
+    }
     if let Ok(v) = HeaderValue::from_str(&accounts::clear_cookie()) {
         res.headers_mut().append(header::SET_COOKIE, v);
     }
@@ -235,6 +254,23 @@ fn stored_chunk(method: &Method, pattern: &str, res: &Response) -> bool {
     method == Method::PATCH && res.status().is_success() && UPLOAD_CHUNK_ROUTES.contains(&pattern)
 }
 
+/// The start of a restore: its body holds the export file's first 64 KiB.
+const RESTORE_ROUTE: &str = "/api/v1/setup/restore";
+/// A JSON body on a route open without a session, at most. A sign-in needs the most of them: a password of 1,024 bytes
+/// takes 6 KB when every character is written `\uXXXX`.
+pub const PUBLIC_BODY: usize = 16 << 10;
+/// The same for the start of a restore (64 KiB in base64, a recovery key, a name and a password).
+pub const RESTORE_BODY: usize = 128 << 10;
+/// Such a small body arrives within this (or within [`crate::Builder::body_timeout`] when that is shorter).
+pub const PUBLIC_BODY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How large a JSON body, and how long on its way, a route open without a session takes (`within`: what a signed-in
+/// route gives). Such a body is kept in memory before anything is known of who sends it, so many at once must stay
+/// small.
+pub fn public_body(pattern: &str, within: Duration) -> (usize, Duration) {
+    if pattern == RESTORE_ROUTE { (RESTORE_BODY, within) } else { (PUBLIC_BODY, within.min(PUBLIC_BODY_TIMEOUT)) }
+}
+
 /// The guard every `/api/v1` route runs behind (see the module's notes).
 pub async fn guard(State(app): State<AppState>, req: Request, next: Next) -> Response {
     let (mut parts, body) = req.into_parts();
@@ -248,19 +284,32 @@ pub async fn guard(State(app): State<AppState>, req: Request, next: Next) -> Res
     let pattern = parts.extensions.get::<MatchedPath>().map(|m| m.as_str().to_string()).unwrap_or_default();
     let method = parts.method.clone();
     let rule = access(&method, &pattern);
+    if rule == Access::Public {
+        let (limit, within) = public_body(&pattern, app.body_timeout);
+        parts.extensions.insert(crate::ctx::BodyLimit(limit));
+        parts.extensions.insert(crate::ctx::BodyTimeout(within));
+    }
     if is_change(&method) && parts.headers.get(CSRF_HEADER).and_then(|v| v.to_str().ok()) != Some("1") {
         return ApiError::csrf().into_response();
     }
-    if is_change(&method)
-        && !open_when_moved(&pattern)
-        && crate::moving::site(&app).is_ok_and(|s| moving::old::is_moved(&s.data))
-    {
-        return ApiError::conflict(
-            "moved",
-            "This server's data moved to another server: it takes no changes. Reading still works. To use it again: \
-             Settings, Server, Undo the move.",
-        )
-        .into_response();
+    // A change takes its place among the web side's writes before the look at the move, and keeps it until it is
+    // answered: the move's end waits for the writes under way before the new server looks a last time, so a change is
+    // either refused below or still comes along. (Only counted: it waits for nothing, and nothing but a move's end or
+    // a stop waits for it.)
+    let mut moved = false;
+    let _write = if is_change(&method) && !open_when_moved(&pattern) {
+        let place = match app.web_write() {
+            Ok(w) => Some(w),
+            Err(e) => return e.into_response(),
+        };
+        moved = crate::moving::site(&app).is_ok_and(|s| moving::old::is_moved(&s.data));
+        place
+    } else {
+        None
+    };
+    // (with an account, the set-up's own routes refuse every request before they write: `409 setup_done`, as anywhere)
+    if moved && rule == Access::Public && app.accounts.needs_setup() {
+        return moved_answer();
     }
     if session_only(pattern.strip_prefix("/api/v1").unwrap_or(&pattern)) && brings_token(&parts) {
         return ApiError::new(
@@ -270,6 +319,18 @@ pub async fn guard(State(app): State<AppState>, req: Request, next: Next) -> Res
         )
         .into_response();
     }
+    // the start of a restore: the claim before its body is read (the handler asks again; without a move side there is
+    // no claim, and the handler says so)
+    if method == Method::POST && pattern == RESTORE_ROUTE {
+        let headers = parts.headers.clone();
+        let held = app.blocking_writes(move |app| match crate::moving::site(app) {
+            Ok(s) => crate::moving::claimed(app, &s, &headers).map(|_| ()),
+            Err(_) => Ok(()),
+        });
+        if let Err(e) = held.await {
+            return e.into_response();
+        }
+    }
     // the Stream Deck link: its own token, checked by its routes; a session cookie is not read (nor its car checks)
     if token_route(pattern.strip_prefix("/api/v1").unwrap_or(&pattern)) {
         return next.run(Request::from_parts(parts, body)).await;
@@ -278,7 +339,11 @@ pub async fn guard(State(app): State<AppState>, req: Request, next: Next) -> Res
     let mut viewer = None;
     let mut stale_cookie = false;
     if let Some(token) = token {
-        let client = accounts::Client::new(conn.ip, &device(&parts.headers));
+        // (a use of the session is written to its journal, which a server whose data moved away leaves alone. Looked
+        // at from memory there, never on the disk)
+        let weak = app.downgrade();
+        app.accounts.no_last_seen_while(move || weak.upgrade().is_some_and(|app| crate::moving::data_moved(&app)));
+        let client = conn.client(&device(&parts.headers));
         let t = Zeroizing::new(token);
         let t2 = t.clone();
         match app.blocking_writes(move |app| Ok(app.accounts.authenticate(&t2, &client))).await {
@@ -307,6 +372,10 @@ pub async fn guard(State(app): State<AppState>, req: Request, next: Next) -> Res
         }
         return if stale_cookie { with_clear_cookie(res) } else { res };
     };
+    // (after the session: only who is signed in is told that the data moved)
+    if moved {
+        return moved_answer();
+    }
     if v.two_step_setup_only() && !matches!(rule, Access::Public | Access::OwnAccount) {
         return ApiError::new(403, "two_step_setup", "Set up two-step sign-in for your account first.").into_response();
     }
@@ -369,9 +438,14 @@ pub async fn guard(State(app): State<AppState>, req: Request, next: Next) -> Res
     res
 }
 
-/// Headers on every answer: no sniffing, no framing, no referrer (pack files set their own:
-/// [`crate::packs::referrer_policy`]), HSTS, and on API answers no caching, a CSP that
-/// allows nothing, and the server's clock; on every answer the build of the UI packs ([`crate::packs::Packs::build`]).
+/// `GET /robots.txt`: no search engine reads this server.
+pub async fn robots() -> Response {
+    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], "User-agent: *\nDisallow: /\n").into_response()
+}
+
+/// Headers on every answer: no sniffing, no framing, no search engine's list, no referrer (pack files set
+/// their own: [`crate::packs::referrer_policy`]), HSTS, and on API answers no caching, a CSP that allows nothing,
+/// and the server's clock; on every answer the build of the UI packs ([`crate::packs::Packs::build`]).
 pub async fn headers(State(app): State<AppState>, req: Request, next: Next) -> Response {
     let api = req.uri().path().starts_with("/api/");
     let mut res = next.run(req).await;
@@ -386,6 +460,7 @@ pub async fn headers(State(app): State<AppState>, req: Request, next: Next) -> R
     set("x-content-type-options", "nosniff");
     set("x-frame-options", "DENY");
     set("referrer-policy", "no-referrer");
+    set("x-robots-tag", "noindex, nofollow");
     set("strict-transport-security", "max-age=31536000");
     set("cross-origin-opener-policy", "same-origin");
     set("cross-origin-resource-policy", "same-origin");
@@ -556,7 +631,7 @@ mod tests {
             r.check(ip, t).unwrap();
         }
         assert!(r.check(ip, t).is_err());
-        assert!(r.check(ip, t + std::time::Duration::from_secs(2)).is_ok());
+        assert!(r.check(ip, t + Duration::from_secs(2)).is_ok());
         let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
         let b: IpAddr = "2001:db8:1:2::ffff".parse().unwrap();
         for _ in 0..20 {

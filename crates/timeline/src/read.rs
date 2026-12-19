@@ -15,6 +15,7 @@ pub const MAX_LOG_SAMPLES: usize = 3_600;
 /// What one log gives the timeline.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogRead {
+    /// In time order, one per second.
     pub samples: Vec<Sample>,
     pub facts: LogFacts,
     pub vin: Option<VinInfo>,
@@ -62,6 +63,23 @@ pub fn read_log_with(
         firmware.line(line);
     })?;
     let internal_gps = builder.used_internal_gps();
-    let (samples, vin) = builder.finish();
+    let (mut samples, vin) = builder.finish();
+    in_time_order(&mut samples);
     Ok(LogRead { samples, facts: facts.finish(), vin, firmware: firmware.finish(), internal_gps })
+}
+
+/// Puts a log's samples in time order, one per second (the last made of it). They are already, unless frame times
+/// step back over a second (two buses' frames a little out of order, a broken log): what stores them takes no others.
+/// What rides on the last sample made (the newest bricks and thermal readings) then rides on the newest one.
+fn in_time_order(samples: &mut Vec<Sample>) {
+    if samples.is_sorted_by(|a, b| a.t_ms < b.t_ms) {
+        return;
+    }
+    let Some(last) = samples.last_mut() else { return };
+    let (bricks, thermal) = (last.extra.bricks.take(), last.extra.thermal.take());
+    let by: std::collections::BTreeMap<u64, Sample> = samples.drain(..).map(|s| (s.t_ms, s)).collect();
+    samples.extend(by.into_values());
+    if let Some(last) = samples.last_mut() {
+        (last.extra.bricks, last.extra.thermal) = (bricks, thermal);
+    }
 }

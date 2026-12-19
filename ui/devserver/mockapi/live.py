@@ -932,7 +932,7 @@ def synthetic_now(app, car_id, t, meta):
         "ideal_range_km": W(n.get("ideal_range_km"), at),
         "location": {"lat": W(depot[1], at), "lon": W(depot[2], at), "accuracy_m": W(8.0, at),
                      "elevation_m": None, "heading_deg": None, "place": None, "address": None},
-        "charge": {"status": W("charging" if n["state"] == "charging" else "disconnected", at),
+        "charge": {"status": W("charging" if n["state"] == "charging" else None if n["plugged"] else "disconnected", at),
                    "plugged": W(n["plugged"], at), "power_kw": W(n["charge_power_kw"], at)},
         "awake_reasons": [], "drive": None, "bricks": None,
         "software": {"version": None, "version_source": None, "version_since_ms": None, "changed_since_ms": None},

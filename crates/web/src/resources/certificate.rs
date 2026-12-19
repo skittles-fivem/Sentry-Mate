@@ -1,6 +1,9 @@
 //! The server's certificate, as `/network` shows it (`certificate: { names, sha256 }`, `upload_address`), and
 //! `POST /api/v1/network/certificate` (admin): a new self-signed certificate for the saved host names, served on both
-//! ports at once, without a restart.
+//! ports at once, without a restart. Anyone who reaches a port can read the names in it, so the ones of the home
+//! network (a private address, `nas.lan`) are left out unless the settings say otherwise
+//! ([`settings::next_cert_names`]). Nothing this server is paired with checks the names: the CAN Bridge, the Sentry
+//! USB, the Stream Deck and a move pin the certificate or its key. No certificate is ever renewed without being asked.
 //!
 //! The program hands the frame a [`Certificates`] service that makes it (the same generator and the same sealing as
 //! the first start, written crash-safely, swapped into both listeners); without one the route is `503 not_ready`.
@@ -89,11 +92,13 @@ pub fn colon_hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(":")
 }
 
-/// The address the CAN Bridge sends logs to: `https://<first name>:<upload port>/api/can/logs`, the first name in
-/// the certificate other than `localhost` (an IPv6 address in brackets). `None` without the upload port.
+/// The address the CAN Bridge sends logs to: `https://<first name>:<upload port>/api/can/logs`, the first of the
+/// saved host names, else of the certificate's (`names`), other than `localhost` (an IPv6 address in brackets). The
+/// certificate may leave a name of the home network out; the address still has it. `None` without the upload port.
 pub fn upload_address(app: &AppState, names: &[String]) -> Option<String> {
     let port = app.service::<super::mqtt::Network>().ok()?.upload_port;
-    let name = names.iter().find(|n| *n != "localhost").or(names.first())?;
+    let saved = settings::saved_host_names(app);
+    let name = saved.iter().chain(names).find(|n| *n != "localhost").or(names.first())?;
     let host = if name.contains(':') { format!("[{name}]") } else { name.clone() };
     Some(format!("https://{host}:{port}/api/can/logs"))
 }
@@ -149,7 +154,7 @@ async fn renew(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> 
         .blocking(move |app| {
             refuse_if_moving(app)?;
             refuse_if_pinned(app, told)?;
-            let names = settings::load(&e, &settings::cert_names(app))?.host_names;
+            let names = settings::next_cert_names(&settings::keep_host_names(app, &e)?);
             maker.0.renew(&names).map_err(|r| match r {
                 Refused::OwnCertificate => own_certificate(),
                 Refused::Failed(m) => ApiError::server(format!("making a new certificate: {m}")),

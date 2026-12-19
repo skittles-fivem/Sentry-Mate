@@ -149,6 +149,10 @@ impl PlainFile {
             (Some(_), Some(_)) => {}
             _ => return Err(bad("its version can't be read")),
         }
+        let df = m["data_format"].as_u64().unwrap_or(0);
+        if df > u64::from(crate::DATA_FORMAT) {
+            return Err(Error::NewerFormat(u32::try_from(df).unwrap_or(u32::MAX)));
+        }
         let want = m["size"].as_u64().ok_or_else(|| bad("its size"))?;
         if size < want {
             return Err(Error::CutShort { need: want, have: size });
@@ -512,6 +516,7 @@ pub fn begin<'a>(
         started_ms: now_ms(),
         // this server keeps its own certificate: the export has none
         first_start_also: opts.first_start_also.iter().filter(|n| *n != "tls").cloned().collect(),
+        aside: None,
         plain: Some(PlainState { add_again: file.add_again(), ..Default::default() }),
     };
     save_state(&vault, &made, &state)?;
@@ -540,6 +545,10 @@ pub fn resume<'a>(
     let Some((_, state)) = open_state(data, keys)? else { return Ok(Resume::None) };
     if state.plain.is_none() || state.export_id != file.id || state.prefix_sha256 != file.prefix_sha256 {
         return Ok(Resume::Other(state.phase));
+    }
+    // the place saved is a member's end: past the file's first byte, at least the readme was taken
+    if state.plain.as_ref().is_some_and(|p| (p.at == 0) != (p.members_done == 0)) {
+        return Err(Error::Unreadable);
     }
     Ok(Resume::Same(Box::new(PlainImport::new(data, vault, file, state, opts.into()))))
 }
@@ -595,10 +604,6 @@ impl PlainImport<'_> {
         }
         if self.w.given + bytes.len() as u64 > self.w.file.size {
             return Err(Error::Malformed("more bytes than its size".into()));
-        }
-        // the place after a restart is a member's end: a member's first bytes, and the readme's, are read again
-        if self.w.given > 0 && self.w.state.plain.as_ref().is_some_and(|p| p.members_done < 2) {
-            return Err(Error::Unreadable);
         }
         self.w.base = self.w.given;
         let start = self.w.given;

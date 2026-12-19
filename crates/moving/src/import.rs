@@ -2,8 +2,8 @@
 //! checked, and a half-done import is never mistaken for a complete one.
 //!
 //! 1. **The header** ([`open_file`], or [`ExportFile::from_head`] for a file that arrives in pieces, a browser's
-//!    upload): the magic, a known format, an app version no newer than this one, Argon2id settings within bounds,
-//!    and the file's length equal to its `size`.
+//!    upload): the magic, a known format, an app version and a data format no newer than this one's, Argon2id
+//!    settings within bounds, and the file's length equal to its `size`.
 //! 2. **The recovery key** ([`begin`]): it must open the header's recovery part (the data key), and the first and
 //!    last chunks must open with it. Wrong: refused, nothing written. A file in pieces ([`begin_streamed`]) has its
 //!    first and last chunks checked as they arrive ([`Import::feed`]): wrong, and the import is removed.
@@ -293,6 +293,9 @@ fn check_head(head: &[u8], len: u64, app: &str, whole: bool) -> Result<ExportFil
         (Some(_), Some(_)) => {}
         _ => return Err(malformed("its version can't be read")),
     }
+    if header.data_format > crate::DATA_FORMAT {
+        return Err(Error::NewerFormat(header.data_format));
+    }
     let k = header.recovery.kdf();
     if !(8..=4 << 20).contains(&k.m) || !(1..=16).contains(&k.t) || !(1..=16).contains(&k.p) {
         return Err(malformed("recovery settings out of bounds"));
@@ -475,6 +478,10 @@ pub(crate) struct State {
     /// [`Options::first_start_also`] when it began: the switch sets them aside.
     #[serde(default)]
     pub(crate) first_start_also: Vec<String>,
+    /// Those of them the switch sets aside, decided before it brings anything in ([`to_set_aside`]). `None`: not
+    /// decided yet, or a state an older version wrote.
+    #[serde(default)]
+    pub(crate) aside: Option<Vec<String>>,
     /// A plain export's restore ([`crate::plain_import`]): where it is. `None`: a sealed export's.
     #[serde(default)]
     pub(crate) plain: Option<crate::plain_import::PlainState>,
@@ -565,6 +572,13 @@ fn what(path: &str) -> String {
     }
 }
 
+/// Whether a file under a [`WEB_FIRST_START`] name is the owner's all the same.
+fn owners(path: &str) -> bool {
+    let top = path.split('/').next().unwrap_or("");
+    OWNERS_UNDER_FIRST_START.iter().any(|p| path.starts_with(p))
+        || ONLY_FIRST_START.iter().any(|(t, only)| top == *t && path != *only)
+}
+
 /// Whether a server can take data in: nothing of the owner's in `data` (a first start's own files don't count, nor
 /// what the rule of [`crate::tree`] skips), and in `keys` no key file other than one that opens `data`'s vault.
 pub fn unused(data: &Path, keys: &Path) -> Result<(), Error> {
@@ -580,9 +594,7 @@ pub fn unused_but(data: &Path, keys: &Path, also: &[String]) -> Result<(), Error
     let mut skips = Skips::default();
     tree::walk(data, Purpose::Move, &mut skips, |f| -> Result<ControlFlow<()>, Error> {
         let top = f.path.split('/').next().unwrap_or("");
-        let owners = OWNERS_UNDER_FIRST_START.iter().any(|p| f.path.starts_with(p))
-            || ONLY_FIRST_START.iter().any(|(t, only)| top == *t && f.path != *only);
-        if first_start(f.path, f.len) || (also.iter().any(|a| a == top) && !owners) {
+        if first_start(f.path, f.len) || (also.iter().any(|a| a == top) && !owners(f.path)) {
             return Ok(ControlFlow::Continue(()));
         }
         found = Some(f.path.to_string());
@@ -792,6 +804,7 @@ fn stage<'a>(data: &Path, keys: &Path, file: &ExportFile, vault: Vault, opts: Op
         name: file.name.clone(),
         started_ms: now_ms(),
         first_start_also: opts.first_start_also.clone(),
+        aside: None,
         plain: None,
     };
     save_state(&vault, &made, &state)?;
@@ -1360,12 +1373,19 @@ pub fn switch_steps(data: &Path, keys: &Path, steps: u32) -> Result<Switched, Er
         Phase::Reading => return Err(Error::NotReady),
         Phase::Ready => {
             unused_but(data, keys, &st.first_start_also)?;
+            st.aside = Some(to_set_aside(data, keys, STAGING, &st.first_start_also, &v)?);
             st.phase = Phase::Switching;
             save_state(&v, &data.join(STAGING), &st)?;
             step()?;
         }
+        Phase::Switching if st.aside.is_none() => {
+            // begun by an older version
+            st.aside = Some(to_set_aside(data, keys, STAGING, &st.first_start_also, &v)?);
+            save_state(&v, &data.join(STAGING), &st)?;
+        }
         Phase::Switching => {}
     }
+    let aside = st.aside.clone().unwrap_or_default();
     let note = ImportedNote {
         export_id: st.export_id.clone(),
         name: st.name.clone(),
@@ -1379,7 +1399,7 @@ pub fn switch_steps(data: &Path, keys: &Path, steps: u32) -> Result<Switched, Er
         add_again: st.plain.as_ref().map(|p| p.add_again.clone()).unwrap_or_default(),
     };
     let note = serde_json::to_vec(&note).map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
-    let replaced_first_start = bring_all_in(data, keys, STAGING, IMPORTED, &note, &v, &st.first_start_also, &mut step)?;
+    let replaced_first_start = bring_all_in(data, keys, STAGING, IMPORTED, &note, &v, &aside, &mut step)?;
     Ok(Switched {
         export_id: st.export_id,
         made_ms: st.made_ms,
@@ -1390,13 +1410,98 @@ pub fn switch_steps(data: &Path, keys: &Path, steps: u32) -> Result<Switched, Er
     })
 }
 
+/// Which of `also` ([`Options::first_start_also`]) a switch from `<staging_name>/` sets aside: those in the data
+/// folder that the staged data has none of. Sealed with the first start's vault, they would open with nothing once
+/// the imported vault (`v`) is in place. Asked once, before anything is brought in, and kept with the state: later a
+/// name that was brought in looks the same.
+///
+/// An older version kept no such list: a switch it began set aside, when carried on, what it had brought in before.
+/// For one of those, what it set aside so is put back, and only a name whose files open with the first start's own
+/// vault is set aside (none in a plain export's restore, which keeps that vault).
+pub(crate) fn to_set_aside(
+    data: &Path,
+    keys: &Path,
+    staging_name: &str,
+    also: &[String],
+    v: &Vault,
+) -> io::Result<Vec<String>> {
+    let staging = data.join(staging_name);
+    let (staged, replaced) = (staging.join(STAGED), staging.join(REPLACED));
+    let mut names = also.to_vec();
+    names.retain(|n| tree::carried(n, Purpose::Move) && !n.contains('/') && !exists(&staged.join(n)));
+    // the first thing a switch makes
+    if !exists(&replaced) {
+        names.retain(|n| exists(&data.join(n)));
+        return Ok(names);
+    }
+    // a plain export's restore keeps the first start's vault, so the files can't be told apart by what opens them: what
+    // holds something of the owner's was brought in (the server was new), and nothing else has to go aside
+    let plain = !exists(&keys.join(staging_name));
+    for n in &names {
+        if exists(&data.join(n)) {
+            continue;
+        }
+        let brought_in =
+            if plain { any_file(&replaced, n, usize::MAX, |p, _| owners(p)) } else { opens_with(v, &replaced, n) };
+        if brought_in {
+            std::fs::rename(replaced.join(n), data.join(n))?;
+        }
+    }
+    sync_dir(data);
+    if plain {
+        return Ok(Vec::new());
+    }
+    // (with the imported vault in place nothing of the first start's is left beside it)
+    let Some(first) = Vault::open(data, keys).ok().filter(|f| f.key_id() != v.key_id()) else {
+        return Ok(Vec::new());
+    };
+    names.retain(|n| exists(&data.join(n)) && opens_with(&first, data, n));
+    Ok(names)
+}
+
+/// Whether one of the first sealed files of the top-level entry `name` in `root` opens with `v`.
+fn opens_with(v: &Vault, root: &Path, name: &str) -> bool {
+    any_file(root, name, 64, |path, full| {
+        let mut head = [0u8; vault::records::HEADER];
+        let Ok(n) = tree::open_file(full).and_then(|mut f| read_up_to(&mut f, &mut head)) else { return false };
+        let label = crate::plain::label_of(path);
+        match Kind::of(&head[..n]) {
+            Kind::Sealed => matches!(v.read_file(full, &label), Ok(Some(_))),
+            Kind::Records => {
+                v.records_read(full, &label).is_ok_and(|mut r| r.count() > 0 && r.read_all(|_| Ok(())).is_ok())
+            }
+            Kind::Plain => false,
+        }
+    })
+}
+
+/// Whether `is` says yes to one of the first `most` carried files of the top-level entry `name` in `root` (it is
+/// given a file's path and where it is).
+fn any_file(root: &Path, name: &str, most: usize, mut is: impl FnMut(&str, &Path) -> bool) -> bool {
+    let top = root.join(name);
+    if !top.is_dir() {
+        return exists(&top) && is(name, &top);
+    }
+    let (mut looked, mut found) = (0, false);
+    let walked =
+        tree::walk_from(root, Purpose::Move, &mut Skips::default(), Some(name), |f| -> io::Result<ControlFlow<()>> {
+            if looked == most || f.path.split('/').next() != Some(name) {
+                return Ok(ControlFlow::Break(()));
+            }
+            looked += 1;
+            found = is(f.path, f.full);
+            Ok(if found { ControlFlow::Break(()) } else { ControlFlow::Continue(()) })
+        });
+    walked.is_ok() && found
+}
+
 /// Steps 2 to 7 of a switch (`docs/plans/move-server.md`, 3.3), the same for an import and a move: each entry of
 /// `<staging>/data/` renamed into the data folder (a first start's of the same name set aside), then the staged
 /// `vault.json` and key file, the note `.move/<note_name>` written (sealed with the data vault now in place, or
 /// `fallback`, the same data key), a first start's recovery key file removed, and the staging folders removed.
-/// Every step can run again after a crash: an entry still in `<staging>/data/` hasn't been brought in. `aside`: more
-/// top-level names a first start made ([`Options::first_start_also`]), set aside even when nothing replaces them.
-/// Returns whether a first start's vault was set aside.
+/// Every step can run again after a crash: an entry still in `<staging>/data/` hasn't been brought in. `aside`: the
+/// top-level names a first start made that nothing replaces ([`to_set_aside`]), set aside first. Returns whether
+/// a first start's vault was set aside.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bring_all_in(
     data: &Path,
@@ -1411,10 +1516,10 @@ pub(crate) fn bring_all_in(
     let staging = data.join(staging_name);
     let (staged, replaced) = (staging.join(STAGED), staging.join(REPLACED));
     std::fs::create_dir_all(&replaced)?;
-    // sealed with the first start's vault: they would open with nothing once the imported vault is in place
-    for name in aside.iter().filter(|n| tree::carried(n, Purpose::Move) && !n.contains('/')) {
-        if exists(&data.join(name)) && !exists(&staged.join(name)) && !exists(&replaced.join(name)) {
+    for name in aside {
+        if exists(&data.join(name)) && !exists(&replaced.join(name)) {
             std::fs::rename(data.join(name), replaced.join(name))?;
+            step()?;
         }
     }
     let mut names: Vec<String> = Vec::new();
@@ -1497,4 +1602,123 @@ pub fn imported_note(data: &Path, vault: &Vault) -> Option<Imported> {
         kind: n.kind,
         add_again: n.add_again,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::collections::BTreeMap;
+
+    struct Server {
+        _dir: tempfile::TempDir,
+        data: PathBuf,
+        keys: PathBuf,
+    }
+
+    fn empty() -> Server {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&keys).unwrap();
+        Server { _dir: dir, data, keys }
+    }
+
+    /// A server with its own vault and these sealed files; its recovery key.
+    fn started(paths: &[&str]) -> (Server, Vault, String) {
+        let s = empty();
+        let (v, rk) = Vault::create(&s.data, &s.keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+        for p in paths {
+            v.write_file(&s.data.join(p), &crate::plain::label_of(p), p.as_bytes()).unwrap();
+        }
+        (s, v, rk.as_str().to_string())
+    }
+
+    fn carried(data: &Path) -> BTreeMap<String, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        tree::walk(data, Purpose::Export, &mut Skips::default(), |f| -> io::Result<ControlFlow<()>> {
+            out.insert(f.path.to_string(), std::fs::read(f.full)?);
+            Ok(ControlFlow::Continue(()))
+        })
+        .unwrap();
+        out
+    }
+
+    /// An export of a server with these files, read and checked on `new`: ready to switch. What it must bring.
+    fn ready(new: &Server, paths: &[&str]) -> BTreeMap<String, Vec<u8>> {
+        let (old, v, recovery) = started(paths);
+        let gate = gate::Gate::memory();
+        let wait = std::time::Duration::from_secs(5);
+        let snap = crate::Snapshot::make(&old.data, &v, &gate, "0.4.1", wait).unwrap();
+        let file = old.keys.join("x.smexport");
+        snap.write_to(&v, &mut File::create(&file).unwrap()).unwrap();
+        let mut opts = Options::new("0.4.1");
+        opts.min_free = 0;
+        opts.first_start_also = WEB_FIRST_START.iter().map(|n| n.to_string()).collect();
+        let ex = open_file(&file, "0.4.1").unwrap();
+        let mut imp = begin(&new.data, &new.keys, &ex, &recovery, &opts).unwrap();
+        assert_eq!(imp.run(|_| ControlFlow::Continue(())).unwrap(), Outcome::Ready);
+        carried(&old.data)
+    }
+
+    /// The state as a version from before [`State::aside`] left it, its switch begun.
+    fn begun_by_an_older_version(s: &Server) {
+        let (v, mut st) = open_state(&s.data, &s.keys).unwrap().unwrap();
+        st.phase = Phase::Switching;
+        st.aside = None;
+        save_state(&v, &s.data.join(STAGING), &st).unwrap();
+        std::fs::create_dir_all(s.data.join(STAGING).join(REPLACED)).unwrap();
+    }
+
+    const ALL: &[&str] = &["accounts/account-1.sealed", "can/k1/x.json", "db/fleet.snap", "web/overview.sealed"];
+
+    /// A switch an older version began is carried on after the update: what it brought in stays, and what it had set
+    /// aside again by mistake comes back.
+    #[test]
+    fn a_switch_an_older_version_began_keeps_what_it_brought_in() {
+        for steps in 1..20 {
+            let new = empty();
+            let want = ready(&new, ALL);
+            if switch_steps(&new.data, &new.keys, steps).is_ok() || !exists(&new.data.join(STAGING)) {
+                assert!(steps > 5, "{steps}");
+                break;
+            }
+            begun_by_an_older_version(&new);
+            if steps == 3 {
+                // carried on once by that version, and stopped again: what was in place went aside
+                for n in ["accounts", "db"] {
+                    std::fs::rename(new.data.join(n), new.data.join(STAGING).join(REPLACED).join(n)).unwrap();
+                }
+            }
+            switch(&new.data, &new.keys).unwrap();
+            assert!(carried(&new.data) == want, "stopped after {steps} steps");
+            assert!(!exists(&new.data.join(STAGING)));
+        }
+    }
+
+    /// A plain export's restore keeps this server's vault: what an older version had set aside by mistake is told by
+    /// what a first start never makes, and comes back; the first start's own files stay aside.
+    #[test]
+    fn a_plain_restore_an_older_version_set_aside_comes_back() {
+        let (s, v, _) = started(&[]);
+        let (staging, also) = (s.data.join(STAGING), WEB_FIRST_START.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        std::fs::create_dir_all(staging.join(STAGED)).unwrap();
+        for p in ["accounts/account-1.sealed", "db/fleet.snap", "web/overview.sealed"] {
+            v.write_file(&staging.join(REPLACED).join(p), &crate::plain::label_of(p), b"made-up").unwrap();
+        }
+        assert!(to_set_aside(&s.data, &s.keys, STAGING, &also, &v).unwrap().is_empty());
+        let back: Vec<String> = carried(&s.data).into_keys().collect();
+        assert_eq!(back, ["accounts/account-1.sealed", "db/fleet.snap"]);
+        assert!(exists(&staging.join(REPLACED).join("web/overview.sealed")));
+    }
+
+    /// One it began and that brought in nothing yet: the first start's own files still go aside.
+    #[test]
+    fn a_switch_an_older_version_began_still_sets_the_first_starts_files_aside() {
+        let (new, _v, _) = started(&["accounts/setup.sealed", "db/kv/names.key", "web/overview.sealed"]);
+        let want = ready(&new, &["can/k1/x.json", "db/fleet.snap"]);
+        begun_by_an_older_version(&new);
+        switch(&new.data, &new.keys).unwrap();
+        assert!(carried(&new.data) == want, "{:?}", carried(&new.data).keys());
+    }
 }

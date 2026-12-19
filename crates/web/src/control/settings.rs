@@ -15,7 +15,8 @@
 //! - **Who makes it** must still be what the guard found when it is made ([`unchanged`]): a body and a password take
 //!   their time, and an admin may lose the role or a car meanwhile.
 //! - **A grant**, and a car-code slot, goes with the account, and when the account no longer sees the car
-//!   ([`account_changed`]): it does not come back with the car. One an admin has from before counts for nothing.
+//!   ([`account_changed`]): it does not come back with the car. One an admin has from before counts for nothing, and
+//!   goes when the account is made a watch account again: no right comes back that nobody gave.
 //! - Stopping the commands under way when something is turned off is the command service's: it is told of every change
 //!   here, of the pairings and of an account's role or cars ([`super::service::rights_changed`]).
 
@@ -1103,8 +1104,9 @@ pub(crate) fn account_changing(app: &AppState) -> ApiResult<Option<engine::HeldW
 }
 
 /// Right after an account was made or changed (`was`: its role and cars before): what it had on cars it no longer sees
-/// goes, and so do its commands under way that it may not send any more; when an admin came to see cars with control on,
-/// an audit entry each and a notice for the other admins. Never fails the account's change.
+/// goes (on every car once it is no admin any more), and so do its commands under way that it may not send any more;
+/// when an admin came to see cars with control on, an audit entry each and a notice for the other admins. Never fails
+/// the account's change.
 pub(crate) fn account_changed(app: &AppState, v: &Viewer, id: AccountId, was: Option<(Role, CarAccess)>) {
     if !ever_set_up(app) {
         return;
@@ -1122,8 +1124,9 @@ fn follow(app: &AppState, v: &Viewer, id: AccountId, was: Option<&(Role, CarAcce
     let before = load(&e)?;
     let Some(p) = Person::of(app, id) else { return Ok(()) };
     let mut after = before.clone();
+    let demoted = was.is_some_and(|(role, _)| *role == Role::Admin) && p.view.role != Role::Admin;
     for (slug, c) in &mut after.cars {
-        if ids::parse_car(slug).is_some_and(|car| !p.cars.allows(car)) {
+        if demoted || ids::parse_car(slug).is_some_and(|car| !p.cars.allows(car)) {
             c.grants.remove(&p.id);
             c.admin_cc.remove(&p.id);
         }

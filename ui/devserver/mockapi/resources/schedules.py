@@ -561,7 +561,14 @@ def publish(app, pending=()):
             app.events.publish("sched", ev, car=CAR, account_id=a["id"])
 
 
+def _over(s, c):
+    """Whether another scene was set since the command was sent: its timers then change nothing of the new one."""
+    return s.commands.get(c["id"]) is not c
+
+
 def _accept(app, s, c):
+    if _over(s, c):
+        return
     end = c["end"]
     if end.get("status") == "silent":   # no answer at all
         return _after(s, 4, lambda: _final(app, s, c, "unknown", None))
@@ -574,6 +581,8 @@ def _accept(app, s, c):
 
 
 def _final(app, s, c, status, code, msg=None, **more):
+    if _over(s, c):
+        return
     with s.lock:
         c.update(status=status, code=code, msg=msg, at_ms=app.clock.now(), **more)
         if status != "done" or c["verb"] in HEAT:
@@ -583,6 +592,8 @@ def _final(app, s, c, status, code, msg=None, **more):
 
 
 def _run(app, s, c):
+    if _over(s, c):
+        return
     end, now = c["end"], app.clock.now()
     if end.get("status") in ("failed", "expired", "unknown"):
         return _final(app, s, c, end["status"], end.get("code"), end.get("msg"))
@@ -597,6 +608,8 @@ def _run(app, s, c):
             {"removed": [c["item"]]} if c["verb"] == "sched-delete" else {"changed": [c["item"]]}
 
         def apply():
+            if _over(s, c):
+                return
             with s.lock:
                 old, gone = s.item(c["item"]), s._names([c["item"]])
                 if old is not None:

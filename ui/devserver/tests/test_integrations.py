@@ -18,7 +18,7 @@ class Mqtt(ServerCase):
     def put(self, **change):
         cur = self.c.get("/api/v1/settings/mqtt")
         body = {k: v for k, v in cur.items() if k not in ("password", "password_set")}
-        body.update(change)
+        body.update(confirm_password="sentry-mate-dev", **change)
         return self.c.json("PUT", "/api/v1/settings/mqtt", body)
 
     def test_1_read(self):
@@ -166,7 +166,7 @@ class HomeAssistantSetup(ServerCase):
     def put(self, **change):
         cur = self.c.get("/api/v1/settings/mqtt")
         body = {k: v for k, v in cur.items() if k not in ("password", "password_set")}
-        body.update(change)
+        body.update(confirm_password="sentry-mate-dev", **change)
         return self.c.json("PUT", "/api/v1/settings/mqtt", body)
 
     def test_1_entity_ids(self):
@@ -236,7 +236,7 @@ class CarsPublished(ServerCase):
     def put(self, **change):
         cur = self.c.get("/api/v1/settings/mqtt")
         body = {k: v for k, v in cur.items() if k not in ("password", "password_set")}
-        body.update(change)
+        body.update(confirm_password="sentry-mate-dev", **change)
         return self.c.json("PUT", "/api/v1/settings/mqtt", body)
 
     def test_cars(self):
@@ -263,8 +263,9 @@ class CarsPublished(ServerCase):
 
 
 class NewCertificate(ServerCase):
-    """POST /network/certificate: the password again, the saved host names in it, a new SHA-256 in /network,
-    refused while a move code waits and with the owner's own certificate, recorded in the audit log."""
+    """POST /network/certificate: the password again, the saved host names in it (not the home
+    network's, unless asked), a new SHA-256 in /network, refused while a move code waits and with the owner's own
+    certificate, recorded in the audit log."""
 
     def test_new_certificate(self):
         before = self.c.get("/api/v1/network")
@@ -295,6 +296,16 @@ class NewCertificate(ServerCase):
         self.assertEqual(net["upload_address"], made["upload_address"])
         again = self.c.json("POST", path, {"password": "sentry-mate-dev"})
         self.assertNotEqual(again["sha256"], made["sha256"], "a new one each time")
+        # the names of the home network stay out, unless asked; the address of the CAN Bridge keeps its name
+        v = self.c.get("/api/v1/settings")["version"]
+        names = ["nas.lan", "10.0.0.5", "fd00::7", "nas", "car.example.org"]
+        self.c.json("PATCH", "/api/v1/settings", {"version": v, "host_names": names})
+        made = self.c.json("POST", path, {"password": "sentry-mate-dev"})
+        self.assertEqual(made["names"], ["localhost", "car.example.org"])
+        self.assertEqual(made["upload_address"], "https://nas.lan:10100/api/can/logs")
+        self.c.json("PATCH", "/api/v1/settings", {"version": v + 1, "cert_private_names": True})
+        made = self.c.json("POST", path, {"password": "sentry-mate-dev"})
+        self.assertEqual(made["names"], ["localhost", *names])
         audit = self.c.get("/api/v1/audit?limit=5")["items"]
         self.assertEqual((audit[0]["action"], audit[0]["target"]), ("certificate-made", "server:certificate"))
         # a move code waiting: the new server would pin this certificate
@@ -326,6 +337,30 @@ class NewCertificatePairedPi(ServerCase):
         made = self.c.json("POST", path, dict(pw, paired_pis=True))
         self.assertNotEqual(made["tls_pin"], pin)
         self.assertEqual(self.c.get("/api/v1/cars/c1/control/pairing")["broker"]["tls_pin"], made["tls_pin"])
+
+
+class PublishingMore(ServerCase):
+    """Publishing more than before, or to another broker, needs the admin's password again (403 password_needed with
+    nothing saved); publishing less, or a text, needs none."""
+
+    def test_password(self):
+        path = "/api/v1/settings/mqtt"
+
+        def body(**change):
+            return {**{k: v for k, v in self.c.get(path).items() if k not in ("password", "password_set")}, **change}
+
+        less = self.c.json("PUT", path, body(cars=["c1"], no_place_text="nowhere"))
+        for change in ({"publish_location": True}, {"cars": None}, {"cars": ["c1", "c2"]}, {"cars": ["c2"]},
+                       {"host": "broker2.example"}, {"port": 8884}, {"pin_sha256": "ab" * 32},
+                       {"enabled": False, "host": "broker2.example"}):
+            self.c.error("PUT", path, 403, "password_needed", body=body(**change))
+        self.c.error("PUT", path, 403, "wrong_password", body=body(cars=None, confirm_password="not-it"))
+        self.assertEqual(self.c.get(path), less, "nothing saved")
+        more = self.c.json("PUT", path, body(cars=None, publish_location=True, confirm_password="sentry-mate-dev"))
+        self.assertEqual((more["cars"], more["publish_location"]), (None, True))
+        self.assertNotIn("confirm_password", more)
+        self.c.json("PUT", path, body(enabled=False, publish_location=False))
+        self.c.error("PUT", path, 403, "password_needed", body=body(enabled=True))
 
 
 class SomeCarsIntegrations(ServerCase):
@@ -363,7 +398,12 @@ class WatchIntegrations(ServerCase):
         self.c.error("POST", "/api/v1/settings/mqtt/rediscover", 403, "not_allowed")
         self.c.error("GET", "/api/v1/network", 403, "not_allowed")
         self.c.error("POST", "/api/v1/network/certificate", 403, "not_allowed", body={"password": "sentry-mate-dev"})
-        self.assertIn("connected", self.c.get("/api/v1/settings/mqtt/status"))
+        s = self.c.get("/api/v1/settings/mqtt/status")
+        self.assertIn("connected", s)
+        self.assertEqual((s["broker"], s["tls"]), (None, None))
+        s = self.c.get("/api/v1/settings")
+        self.assertEqual((s["host_names"], s["trusted_proxies"], s["outbound"], s["tiles"]["online_url"]),
+                         ([], [], {"proxy": None}, None))
         p = self.c.get("/api/v1/settings/mqtt/preview")
         self.assertEqual(p["car"], "c1")
         self.c.error("GET", "/api/v1/settings/mqtt/preview?car=c2", 404, "no_such_car")
@@ -440,7 +480,7 @@ class OffCanTopics(ServerCase):
         self.assertEqual(t["route_destination"], "", "location publishing is off: cleared")
         cur = self.c.get("/api/v1/settings/mqtt")
         body = {k: v for k, v in cur.items() if k not in ("password", "password_set")}
-        body["publish_location"] = True
+        body.update(publish_location=True, confirm_password="sentry-mate-dev")
         self.c.json("PUT", "/api/v1/settings/mqtt", body)
         self.addCleanup(self._location_off)
         _, t = self.preview("c1")

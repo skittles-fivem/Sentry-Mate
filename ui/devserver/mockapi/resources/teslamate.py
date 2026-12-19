@@ -291,10 +291,13 @@ def _check_one(part, cur, body, keys, fields):
 
 def _rules(part, cur, new, body, saved_set, out):
     """The two password rules (the 422 codes), once the shapes are fine."""
-    if "password" not in body and saved_set and any(new[k] != cur[k] for k in ("host", "port", "tls")):
+    moved = any(new[k] != cur[k] for k in ("host", "port", "tls"))
+    # (another pin is another server; without TLS it is not used)
+    moved = moved or bool(new["tls"]) and (new["pin_sha256"] or None) != (cur["pin_sha256"] or None)
+    if "password" not in body and saved_set and moved:
         out.append(("password_resend", f"{part}.password",
-                    "A saved password goes only to the host it was typed for: type it again for the new host, port "
-                    "or TLS setting, or remove it."))
+                    "A saved password goes only to the host it was typed for: type it again for the new host, port, "
+                    "TLS setting or certificate pin, or remove it."))
         return
     if new["password"] is not None and new["tls"] is False and not new["allow_unencrypted"]:
         out.append(("plaintext_password", f"{part}.password",

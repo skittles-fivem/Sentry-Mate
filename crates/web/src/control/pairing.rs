@@ -515,8 +515,9 @@ fn vin_h_of(app: &AppState, car: CarId, typed: Option<&str>) -> ApiResult<String
     carlink::keys::vin_h(&vin).ok_or_else(bad)
 }
 
-/// `POST /cars/{car}/control/pairing` (B.2 step 1): the command key made if there is none, a broker login for the Pi,
-/// and 30 minutes to finish. An earlier one not finished goes; the car's pairing stays until the new key is pinned.
+/// `POST /cars/{car}/control/pairing` (B.2 step 1): the command key made if there is none, or a new one while no car is
+/// paired or being paired (B.3), a broker login for the Pi, and 30 minutes to finish. An earlier one not finished goes;
+/// the car's pairing stays until the new key is pinned.
 async fn start(
     State(app): State<AppState>,
     Admin(v): Admin,
@@ -539,7 +540,12 @@ async fn start(
         control::unchanged(app, &by)?;
         // (a key made here replaces one that was missing: the cars paired with that one are marked already)
         broker::broker_on(both.broker.as_ref())?;
-        let key = app.control_keys.make_command_key(app.now())?;
+        // (with no car paired no Sentry USB needs the old one: a copy someone took of it is of no use from now on)
+        let key = if both.pairings.cars.is_empty() {
+            app.control_keys.new_command_key(app.now())?
+        } else {
+            app.control_keys.make_command_key(app.now())?
+        };
         let slug = ids::car(car);
         if let Some(old) = both.pairings.cars.entry(slug.clone()).or_default().started.take() {
             both.remove_logins(|l| l.username == old.login);

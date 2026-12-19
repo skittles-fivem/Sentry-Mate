@@ -625,6 +625,12 @@ impl<S: Sink> Service<S> {
                 taken.push(car);
             }
         }
+        // a new car chosen for a car that was not waiting for one: another than any made for it before
+        for c in account.cars.iter().filter(|c| c.matched != Some(Match::New)) {
+            if matches.iter().any(|(v, m)| v == &c.vehicle && *m == Some(Match::New)) {
+                self.inner.sink.new_car_done(&tesla::store::new_car_ask(id, account.added_ms, &c.vehicle));
+            }
+        }
         let (a, ()) = store.update(id, Some(version), None, |a| {
             for (v, m) in matches {
                 if let Some(c) = a.cars.iter_mut().find(|c| &c.vehicle == v) {

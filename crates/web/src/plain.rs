@@ -146,7 +146,8 @@ pub fn answer(head: &[u8]) -> Option<Vec<u8>> {
 fn reply(status: u16, reason: &str, location: Option<&str>, body: &str, head_only: bool) -> Vec<u8> {
     let mut out = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\
-         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
+         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Robots-Tag: noindex, nofollow\r\n\
+         Connection: close\r\n",
         body.len()
     );
     if let Some(l) = location {
@@ -269,7 +270,12 @@ mod tests {
         let t = text("HEAD / HTTP/1.0\r\nHost: 192.0.2.10:10101\r\n\r\n").unwrap();
         assert!(t.starts_with("HTTP/1.1 301 ") && t.ends_with("\r\n\r\n"), "{t}");
         let t = text("GET / HTTP/1.1\r\nhost:192.0.2.10:10101\r\n\r\n").unwrap();
-        for h in ["Connection: close\r\n", "Cache-Control: no-store\r\n", "Content-Length: "] {
+        for h in [
+            "Connection: close\r\n",
+            "Cache-Control: no-store\r\n",
+            "X-Robots-Tag: noindex, nofollow\r\n",
+            "Content-Length: ",
+        ] {
             assert!(t.contains(h), "{t}");
         }
         assert!(!t.to_ascii_lowercase().contains("set-cookie") && !t.to_ascii_lowercase().contains("strict-transport"));

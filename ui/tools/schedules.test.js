@@ -457,11 +457,29 @@ test('the Schedules tab', { skip, timeout: 240000 }, async (t) => {
 
     await t.test('a Start that waits is not sent after a Stop', async () => {
       const { page, says } = await open(desk);
-      await dev({ step_ms: 1200 });
+      // (the change before it stays under way for the whole test, however slow the machine: the Start never has its turn)
+      await dev({ step_ms: 60000 });
       await page.locator('[data-toggle="ch-1765300200"]').evaluate((e) => e.click());
+      // (each press is made once the server has the one before: two sent at once may arrive the other way round)
+      await says(/Saving…|hasn't answered yet/, '[data-item="ch-1765300200"]');
       await page.locator('.sc-heat-btns button:has-text("Start heating")').click();
+      await says(/Start heating: Waiting for the command before it/, '.sc-live');
+      // the server says what became of the Start before it answers the Stop: the answer comes after that news here, and
+      // must not take the note away
+      let letGo = null;
+      const told = new Promise((r) => { letGo = r; });
+      await page.route('**/schedules/commands', async (route) => {
+        const response = await route.fetch();
+        await told;
+        await route.fulfill({ response });
+      });
       await page.locator('.sc-heat-btns button:has-text("Stop")').first().click();
       await says(/Not sent: you pressed Stop after it\./, '.sc-live');
+      letGo();
+      // (the list has the Stop before its answer comes: the answer is in once nothing says "Sending" any more)
+      await page.locator('.sc-live .sc-job', { hasText: /Sending/ }).waitFor({ state: 'detached' });
+      await says(/Stop heating: Waiting for the command before it/, '.sc-live');
+      assert.equal(await page.locator('.sc-live .sc-job', { hasText: /Not sent: you pressed Stop after it\./ }).count(), 1);
       assert.equal(await page.locator('.sc-live button:has-text("Try again")').count(), 0);
       await page.close();
     });

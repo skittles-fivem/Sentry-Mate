@@ -73,11 +73,15 @@ fn the_script_keeps_to_its_rules() {
         // the API: the live stream as it is, answers in memory only
         "if (path === '/api/v1/events' || path.startsWith('/api/v1/events/')) return;",
         "const memory = new Map();",
+        "underway.clear(); // a read begun for the last account answers nobody who asks after this",
         "const MEMORY_ENTRIES = 300;",
         "const MEMORY_BYTES = 4 << 20;",
         "const MEMORY_AGE_MS = 10 * 60 * 1000;",
         "const STALE_OK = 'X-Sentry-Mate-Stale-Ok';",
         "const STALE = 'X-Sentry-Mate-Stale';",
+        // a kept answer tells the server's time now, as a fresh one does
+        "const NOW = 'X-Sentry-Mate-Now-Ms';",
+        "if (e.server !== null) headers[NOW] = String(e.server + age);",
         "if (req.headers.get(STALE_OK) === '1') {",
         // a stale-ok read with nothing kept joins the read under way (one without a tag) instead of a second request
         "const w = underway.get(key);",
@@ -86,7 +90,9 @@ fn the_script_keeps_to_its_rules() {
         "if (/no-store/i.test(res.headers.get('cache-control') || '')) return;",
         // who is signed in
         "if (res.status === 401) {",
-        "const out = req.method === 'DELETE' && path === '/api/v1/session';",
+        // signing out: the browser's own request, so that it acts on the answer's Clear-Site-Data
+        "if (req.method === 'DELETE' && path === '/api/v1/session') {\n      \
+         event.waitUntil(clear({ files: true }));\n      return;\n",
         "path === '/api/v1/me/preferences'",
         "path.startsWith('/api/v1/ui-packs/')",
         "if (type === 'sentry-mate:clear') event.waitUntil(clear({ files: true })",

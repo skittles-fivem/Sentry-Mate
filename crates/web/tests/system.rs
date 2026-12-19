@@ -1413,9 +1413,15 @@ async fn an_admin_repairs_a_damaged_drives_table_and_a_second_ask_waits() {
     assert!(said.iter().any(|e| e.contains("Asked for a repair")), "{said:#?}");
     assert!(said.iter().any(|e| e.contains("Repaired") && e.contains("drives table")), "{said:#?}");
     // one under way: refused
-    assert!(k.engine.repair_begin(k.id));
+    let claim = k.engine.repair_begin(k.id);
+    assert!(claim.is_some() && k.engine.repair_begin(k.id).is_none());
     let r = admin.post(&path, json!({ "table": "drives" })).await;
     assert_eq!((r.status, r.code().as_deref()), (409, Some("repair_running")), "{}", r.text());
+    // one that never started (its request went away) leaves nothing behind: the next ask is taken
+    drop(claim);
+    assert!(!k.engine.repair_running(k.id));
+    let r = admin.post(&path, json!({ "table": "drives" })).await;
+    assert_eq!(r.status, 202, "{}", r.text());
 }
 
 /// A damaged day of the samples decoded from the logs is said too, as something a rebuild mends; after the rebuild

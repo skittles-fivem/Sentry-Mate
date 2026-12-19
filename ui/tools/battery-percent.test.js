@@ -47,6 +47,7 @@ async function open(context, origin, car, where, change) {
   for (const kind of ['now', 'battery']) {
     await page.route((u) => u.pathname === `/api/v1/cars/${car}/${kind}`, async (route) => {
       const res = await route.fetch();
+      if (res.status() === 304) return route.fulfill({ response: res }); // (an unchanged answer, 304, has no body: the page keeps the one it has, this test's)
       const body = await res.json();
       change(body, kind);
       await route.fulfill({ response: res, json: body });
@@ -135,6 +136,7 @@ for (const pack of ['instrument']) {
       await page.route((u) => u.pathname === '/api/v1/cars', async (route) => {
         const res = await route.fetch().catch(() => null);
         if (!res) return; // (the page closed meanwhile)
+        if (res.status() === 304) return route.fulfill({ response: res }).catch(() => {});
         const body = await res.json();
         for (const c of body.items || []) { c.now.soc_pct = 79.8; c.now.usable_soc_pct = c.id === car ? 78.46 : null; }
         await route.fulfill({ response: res, json: body }).catch(() => {});

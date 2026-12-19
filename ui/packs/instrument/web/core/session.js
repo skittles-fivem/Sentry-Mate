@@ -13,6 +13,7 @@ import { loadSession, clearSession, getMe } from './prefs.js';
 
 let known = null;        // null until checked: { needsSetup, signedIn }
 let checking = null;
+let account = null;      // the id of the account this tab's page was drawn for, null when nobody is signed in
 const subs = new Set();
 
 /** f({ needsSetup, signedIn, me }) after the session changed (signed in, signed out). Returns off(). */
@@ -30,6 +31,7 @@ export async function check() {
     const e = await session;
     if (e && e.status !== 401) throw e;
     known = { needsSetup: false, signedIn: !e };
+    account = e ? null : getMe()?.id ?? null;
     return known;
   })().finally(() => { checking = null; });
   const k = await checking;
@@ -88,15 +90,28 @@ export async function refreshMe() {
 export async function signedIn() {
   await loadSession();
   known = { needsSetup: false, signedIn: true };
+  account = getMe()?.id ?? null;
   api.invalidate();
   api.reconnectEvents();
   tell();
+}
+
+/**
+ * Whether another account has signed in to this browser since this tab's page was drawn (another tab signed out and in
+ * again while this one slept): asks the server who this is. Rejects when it cannot say.
+ */
+export async function accountChanged() {
+  const was = account;
+  if (was == null) return false;
+  const id = (await api.get('me', null, { fresh: true, keep: true }))?.id ?? null;
+  return id != null && id !== was && account === was; // (signed out or in again in this tab meanwhile: not that)
 }
 
 /** The session is gone (signed out here, or a 401 from the server). */
 export function signedOut() {
   clearSession();
   api.invalidate();
+  account = null;
   known = { needsSetup: false, signedIn: false };
   tell();
 }

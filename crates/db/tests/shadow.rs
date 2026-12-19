@@ -999,3 +999,28 @@ fn a_switch_that_fails_loses_nothing_stored_since_the_new_folder_cannot_be_moved
         |o, d| matches!(o, Op::Rename(from, to) if to.starts_with(d.join("cars")) && !from.starts_with(d)),
     );
 }
+
+/// A day found damaged in the history a full rebuild replaces: the new history has a day of the same name, which is
+/// not damaged and is not listed as such.
+#[test]
+fn a_damaged_day_is_no_longer_listed_once_the_car_is_switched_to_another_history() {
+    let mut t = test_db(Options::default());
+    let car = car_with_history(&t);
+    let (from, to) = (DAY0 + DAY_MS, DAY0 + 2 * DAY_MS);
+    let day = samples(from + H, 60);
+    t.db.write_points(car, Stream::Smo, from, to, &day).unwrap();
+    let snap = t.data.join(format!("db/cars/{car}/seg/samples.can/2026-11-17.snap"));
+    let mut b = std::fs::read(&snap).unwrap();
+    let last = b.len() - 1;
+    b[last] ^= 1;
+    std::fs::write(&snap, &b).unwrap();
+    t.reopen(Options::default());
+    assert!(t.db.read_points::<Sample>(car, Stream::Smo, from, to).is_err());
+    assert_eq!(t.db.damaged().len(), 1);
+    let shadow = shadow_made(&t, car);
+    shadow.write_points(car, Stream::Smo, from, to, &day).unwrap();
+    t.db.adopt_car(car, &shadow).unwrap();
+    assert!(snap.exists(), "the new history has a file of the same name");
+    assert!(t.db.damaged().is_empty(), "{:?}", t.db.damaged());
+    assert_eq!(t.db.read_points::<Sample>(car, Stream::Smo, from, to).unwrap(), day);
+}

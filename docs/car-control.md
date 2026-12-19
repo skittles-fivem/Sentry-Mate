@@ -127,7 +127,7 @@ Data flow invariants:
 
 ### B.1 Keys and formats
 
-- **SM command key:** Ed25519, generated once per server install on first pairing.
+- **SM command key:** Ed25519, generated on first pairing, and anew when a pairing starts while no car is paired or being paired (B.3).
   - Private key: `<data>/.carlink/command-key`, sealed with the vault data key.
   - Meta: `<data>/.carlink/command-key.json` = `{kid, pub, created_ms}`.
 - **Pi key:** Ed25519, generated on the Pi when control is first set up.
@@ -197,7 +197,7 @@ Preconditions:
 - The global car-control switch may still be off; pairing doesn't turn anything on.
 
 1. **SM: Settings > Car control > *car* > Pair Sentry USB.** This asks for reconfirm (G.4). SM then:
-   - creates the command key if missing;
+   - creates the command key if missing, and a new one when no car is paired or being paired (B.3);
    - creates a carlink broker login: username `carlink-<car>-<8 lowercase hex>` (normative, B.1a "Carlink login name"), password 256 random bits shown once;
    - creates a pairing record `{state:"awaiting_pi_key", login_id, started_ms}`.
 
@@ -229,7 +229,7 @@ The pairing record times out after 30 min in `awaiting_pi_key`, and the login is
 
 ### B.3 Rotation
 
-- **SM key rotation** (Settings > Car control > Rotate command key; reconfirm) is **not built yet** on SM: there is no button, and `POST /car-control/rotate-key` (G.1) does not exist. Until it is, the way to stop the old key from being of use is on the Pi: unpair there or turn "Accept commands" off. Unpairing and pairing again on SM alone keeps the same command key. What follows is how it will work; the Pi side may be built from it:
+- **SM key rotation** (Settings > Car control > Rotate command key; reconfirm) is **not built yet** on SM: there is no button, and `POST /car-control/rotate-key` (G.1) does not exist. Until it is, the way to stop the old key from being of use is on the Pi: unpair there or turn "Accept commands" off. Unpairing **every** car on SM and then pairing again makes a new command key, shown for the Pi as always (B.2); while any car stays paired, the key stays. A Pi trusts the old key until it is unpaired or paired again itself. What follows is how it will work; the Pi side may be built from it:
   - SM makes a new key and sends each verified car a `rotate-key` command, `{new_pub:"smk1:…", new_kid}`. It is signed by the **current** key, tier T2. On a car where the car code is on (B.5: SM's setting or the Pi's switch) it carries `cc` with the acting admin's `admin_cc` slot for that car and a car code typed for that car in the rotate dialog; a car with the car code on and no `admin_cc` slot for that admin is skipped and listed ("No car-code slot"). Only the Pi's switch makes this binding, so a compromised SM cannot rotate in its own key. With the car code off it needs none; a compromised SM could already send every enabled verb with the current key, so nothing is lost.
   - The Pi checks the new key and pins it. `new_pub` equal to the pinned key answers `done`/`already` and changes nothing. Otherwise the order is crash-safe: (1) persist `last_seq` 0 for `new_kid`; (2) pin the new key; (3) forget the old kid's `last_seq`. Only the pinned key is accepted from then on; a redelivery signed with the old key is dropped `wrong_kid`. Kept: the master switch, groups, opening cap, car codes and slots, `idem` records, the id cache and the I.4 counters. Log: a `rotate` entry (`old_kid`, `new_kid`, `id`), then the `cmd` entry, then the final. Its `done` result is signed with the Pi key; the status from then on shows the new `sm_kid`.
   - `rotate-key` needs the Pi's master switch on (I.3 step 16); while it is off the Pi answers `control_off`, which SM treats as not acknowledged: it keeps the old key and shows "Turn on 'Accept commands' on the Pi to finish the rotation, or pair again", and never resends by itself. `rotate-key` carries the acting admin's `u-` actor and an `idem` from the rotate dialog's key (I.3 step 14a).
@@ -834,7 +834,7 @@ The db setting `car_control` holds one JSON document. Changes go through `settin
 
 - `admin_gained`: `[{car, account, at_ms}]`, the admins who came to see a car with its control on (F.1), for the notice the other admins get for 7 days.
 - `admin_cc` holds each admin's car-code slot **for that car** (slots are per Pi, so per car). An admin sets only their own entry.
-- `role` ∈ `driver`, `viewer`. A grant can't be given to an account with `Role::Admin` (422: admins get the admin control role). One it had before it was made an admin is ignored and kept, for when the account is later made WatchOnly.
+- `role` ∈ `driver`, `viewer`. A grant can't be given to an account with `Role::Admin` (422: admins get the admin control role). One it had before it was made an admin is ignored while it is one, and removed on every car, with its `admin_cc`, when the account is made WatchOnly again (audited): an admin has to give it anew.
 - A `deny` entry always wins over `groups` and `allow`. `allow` may never contain an admin-only verb (E.4) or a system verb; such a save is refused 400.
 
 - `auto_off` ∈ `null`, `"takeover"` (C.2), `"needs_repair"` (B.4).

@@ -346,7 +346,33 @@ async fn timeline_states_activity_and_parked_of_a_decoded_day() {
     }
     assert!(segs.iter().any(|s| s["kind"] == json!("driving")) || segs.iter().any(|s| s["kind"] == json!("asleep")));
     let r = admin.get(&format!("/api/v1/cars/{car}/activity?from_ms={from}&to_ms={half}&format=csv")).await;
-    assert_eq!(csv_lines(&r).len(), segs.len() + 1);
+    let full = ok(&mut admin, &format!("/api/v1/cars/{car}/activity?from_ms={from}&to_ms={half}&full=1")).await;
+    assert_eq!(csv_lines(&r).len(), full["items"].as_array().unwrap().len() + 1);
+    // over a long period the strip folds the short drives into what is beside them; full=1 and the CSV have each
+    // drive with its own start and end
+    let all = format!("/api/v1/cars/{car}/activity?from_ms=0");
+    let driving = |v: &Value| -> Vec<(u64, u64)> {
+        let segs = v["items"].as_array().unwrap().iter().filter(|s| s["kind"] == json!("driving"));
+        segs.map(|s| (s["start_ms"].as_u64().unwrap(), s["end_ms"].as_u64().unwrap())).collect()
+    };
+    let mut drives: Vec<(u64, u64)> =
+        only.iter().map(|r| (r["start_ms"].as_u64().unwrap(), r["end_ms"].as_u64().unwrap())).collect();
+    drives.sort_unstable();
+    assert!(drives.len() >= 2, "{drives:?}");
+    let strip = ok(&mut admin, &all).await;
+    assert!(driving(&strip).len() < drives.len(), "the strip of a long period is folded: {strip}");
+    let full = ok(&mut admin, &format!("{all}&full=1")).await;
+    assert_eq!(driving(&full), drives);
+    let r = admin.get(&format!("{all}&format=csv")).await;
+    assert_eq!(csv_lines(&r).iter().filter(|l| l.contains("driving")).count(), drives.len());
+    assert_eq!(code(&mut admin, &format!("{all}&full=some")).await.0, 400);
+    // the whole history asks from 1970: what is too short to draw counts from the first data, so the strip is the one of
+    // a period that starts there
+    let whole = ok(&mut admin, &format!("{all}&to_ms={to}")).await;
+    let first = whole["items"][0]["start_ms"].as_u64().unwrap();
+    let same = ok(&mut admin, &format!("/api/v1/cars/{car}/activity?from_ms={first}&to_ms={to}")).await;
+    assert_eq!(whole["items"], same["items"]);
+    assert!(!driving(&whole).is_empty(), "the drives of a day are long enough to draw: {whole}");
 
     // parked spells: clipped, newest first, with how much the pack lost and how it was measured
     let p = ok(&mut admin, &format!("/api/v1/cars/{car}/parked?{period}&limit=500")).await;

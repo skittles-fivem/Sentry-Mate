@@ -269,6 +269,23 @@ class MoveCancelled(FreshCase):
         self.assertEqual(c.get("/api/v1/setup")["state"], "fresh")
 
 
+class MoveLostAtTheEnd(FreshCase):
+    def test_the_copy_is_kept_until_it_is_given_up_anyway(self):
+        c = _claimed(self.server)
+        c.json("POST", "/api/v1/setup/move-here", {"from": "lost.example", "code": _code()}, expect=201)
+        self.advance(10_000)
+        j = c.get("/api/v1/setup/job")
+        self.assertEqual((j["state"], j["problem"]["code"]), ("waiting", "unreachable"))
+        self.assertEqual(j["progress"]["bytes_done"], j["progress"]["bytes_total"])
+        e, _ = c.error("DELETE", "/api/v1/setup/job", 409, "not_ready")
+        self.assertIn("only new one", e["message"])
+        c.error("DELETE", "/api/v1/setup/job?anyway=false", 409, "not_ready")
+        c.error("DELETE", "/api/v1/setup/job?anyway=maybe", 400, "bad_input")
+        self.assertEqual(c.get("/api/v1/setup/job")["state"], "waiting")
+        self.assertTrue(c.json("DELETE", "/api/v1/setup/job?anyway=true")["deleted"])
+        self.assertEqual(c.get("/api/v1/setup")["state"], "fresh")
+
+
 class MoveGone(FreshCase):
     def test_old_server_gone_finish_with_the_recovery_key(self):
         c = _claimed(self.server)
@@ -530,6 +547,25 @@ class Exports(ServerCase):
         r = c.json("DELETE", f"/api/v1/system/exports/{e['id']}")
         self.assertEqual((r["deleted"], r["cancelled"]), (True, True))
         self.assertEqual(c.get("/api/v1/system/exports")["items"], [])
+
+    def test_an_admin_of_some_cars_is_refused_the_export_the_move_and_the_recovery_key(self):
+        e = self.c.json("POST", "/api/v1/system/exports", {"password": PW}, expect=201)
+        self.advance(5 * SEC)
+        some = self.limited_admin("some-move")
+        at = f"/api/v1/system/exports/{e['id']}"
+        pw = {"password": "made-up-pass-9"}
+        for method, path, body in (
+                ("GET", "/api/v1/system/move", None), ("POST", "/api/v1/system/move", pw),
+                ("DELETE", "/api/v1/system/move", None),
+                ("POST", "/api/v1/system/move/undo", dict(pw, confirm=True)),
+                ("GET", "/api/v1/system/exports", None),
+                ("POST", "/api/v1/system/exports", dict(pw, kind="plain_no_secrets")),
+                ("GET", at, None), ("GET", f"{at}/file", None), ("DELETE", at, None),
+                ("POST", "/api/v1/system/recovery-key/show", pw), ("POST", "/api/v1/system/recovery-key/new", pw),
+                ("POST", "/api/v1/system/recovery-key/saved", None)):
+            some.error(method, path, 403, "not_allowed", body=body)
+        self.assertEqual(self.c.get(at)["state"], "ready")
+        self.c.json("DELETE", at)
 
 
 class SlowExport(ServerCase):

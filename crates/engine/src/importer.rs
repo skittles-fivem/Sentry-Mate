@@ -9,14 +9,17 @@
 //! or month adds only what is new.
 
 use crate::pipeline::merge_points;
+use crate::placing::PlaceExtra;
+use crate::query::imports::{TeslafiFiles, TeslafiSettings};
+use crate::query::places::Price;
 use crate::records::{self, NS};
-use crate::{Engine, Event, Result, now_ms};
+use crate::{Engine, Event, Result, lock, now_ms};
 use db::{StateRow, UpdateRow};
 use import::{AddressRow, Batch, CarReport, ImportState, PlaceRow, SinkError, Target, TmCar};
 use model::{Car, CarId, ChargePoint, Sample, Source};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 const TM_BIT: u64 = 1 << 63;
 
@@ -255,6 +258,27 @@ pub(crate) fn car_zone_of(engine: &Engine, car: CarId) -> Option<String> {
 /// The import state kept for a car.
 pub fn import_state(db: &db::Db, car: CarId) -> Result<Option<ImportState>> {
     records::get(db, NS, &format!("car/{car}/import"))
+}
+
+/// Held while a car's import state is read and written back.
+static STATE_WRITE: Mutex<()> = Mutex::new(());
+
+/// Puts `source`'s own part of `new` (TeslaFi's stretches, else TeslaMate's marks) into the import state stored for
+/// the car now. The other source's part stays as stored: an import holds the state it read at its start, and one of
+/// the other source (a local TeslaMate catch-up beside a TeslaFi file) may have ended meanwhile.
+pub(crate) fn put_import_state(db: &db::Db, car: CarId, source: Source, new: &ImportState) -> Result<()> {
+    let _one = lock(&STATE_WRITE);
+    let mut s = import_state(db, car)?.unwrap_or_default();
+    match source {
+        Source::Teslafi => {
+            s.teslafi.clone_from(&new.teslafi);
+        }
+        _ => {
+            s.version = new.version;
+            s.tables.clone_from(&new.tables);
+        }
+    }
+    records::put(db, NS, &format!("car/{car}/import"), &s)
 }
 
 impl DbSink<'_> {
@@ -612,15 +636,17 @@ impl import::Sink for DbSink<'_> {
         self.go_on()?;
         let db = &self.engine.inner.db;
         let have = db.places().map_err(err)?;
+        let mut finished = false;
         for r in rows {
-            let p = r.place;
-            let same = have.iter().any(|h| {
-                h.name == p.name && places::distance_m(h.lat, h.lon, p.lat, p.lon) < h.radius_m.max(p.radius_m)
-            });
-            if same {
+            // (a price per minute is kept as one typed here is: a plan of no price per kWh, the minutes beside it)
+            let minutes = self.currency.as_deref().and_then(|cur| minutes_price(&r, cur));
+            if let Some(h) = have.iter().find(|h| same_place(h, &r.place)) {
+                if let Some(price) = minutes {
+                    finished |= finish_place(self.engine, h, price).map_err(err)?;
+                }
                 continue;
             }
-            let mut p = p;
+            let mut p = r.place;
             p.radius_m = places::clamp_radius(p.radius_m);
             // TeslaMate keeps no currency: its prices are in the one the import was started with, and without one a
             // price could not be told apart from another currency's, so the place comes without it
@@ -634,36 +660,28 @@ impl import::Sink for DbSink<'_> {
                 (Some(plan), None) if !plan.currency.is_empty() => Some(plan),
                 _ => None,
             };
-            // a price per minute is kept as one typed here is: a plan of no price per kWh, the minutes beside it
-            let mut price = None;
-            let per_minute = match (r.per_minute_price, &self.currency) {
-                (Some(m), Some(cur)) if p.price.is_none() => {
-                    p.price = Some(model::PricePlan {
-                        currency: cur.clone(),
-                        per_kwh: 0.0,
-                        rates: Vec::new(),
-                        session_fee: r.session_fee,
-                    });
-                    price = Some(crate::query::places::Price {
-                        currency: cur.clone(),
-                        per_kwh: None,
-                        per_minute: Some(m),
-                        rates: Vec::new(),
-                        session_fee: r.session_fee,
-                        tiers: None,
-                    });
-                    Some(m)
-                }
-                _ => None,
-            };
+            // (added without its price per minute, its plan stored last: cut off between, it has no price rather than a
+            // price of 0, and the next start finishes it, or the next import of it where nothing is beside it yet,
+            // [`finish_place`])
             let added = db.add_place(p).map_err(err)?;
             // every imported place says when it came, as one made here does
-            let extra =
-                crate::placing::PlaceExtra { per_minute, price, created_ms: Some(now_ms()), ..Default::default() };
+            let extra = PlaceExtra {
+                per_minute: minutes.as_ref().and_then(|m| m.per_minute),
+                price: minutes.clone(),
+                created_ms: Some(now_ms()),
+                ..Default::default()
+            };
             crate::placing::set_extra(db, added.id, Some(&extra)).map_err(err)?;
+            if let Some(m) = minutes {
+                let plan = crate::query::places::plan_of(&m);
+                db.update_place(model::Place { price: Some(plan), ..added }).map_err(err)?;
+            }
             self.places_added += 1;
         }
         self.engine.places_changed();
+        if finished {
+            self.engine.place_costs_soon();
+        }
         Ok(())
     }
 
@@ -675,7 +693,7 @@ impl import::Sink for DbSink<'_> {
     fn car_done(&mut self, report: CarReport, state: Option<ImportState>) -> Result<(), SinkError> {
         if let (Some(car), Some(state)) = (report.car.filter(|c| !self.lots.contains_key(c)), state) {
             let db = &self.engine.inner.db;
-            records::put(db, NS, &format!("car/{car}/import"), &state).map_err(err)?;
+            put_import_state(db, car, self.source, &state).map_err(err)?;
             if self.source == Source::Teslafi && reading_again(db, car).map_err(err)? {
                 db.kv().delete(NS, &again_key(car)).map_err(err)?;
             }
@@ -683,6 +701,117 @@ impl import::Sink for DbSink<'_> {
         self.reports.push(report);
         Ok(())
     }
+}
+
+/// Whether a place here is the one `p` of an import's file: its name, and one's centre in the other's circle.
+fn same_place(here: &model::Place, p: &model::Place) -> bool {
+    here.name == p.name
+        && places::distance_m(here.lat, here.lon, p.lat, p.lon) < here.radius_m.max(places::clamp_radius(p.radius_m))
+}
+
+/// The price of a place that TeslaMate bills by the minute (its row has no price of its own then).
+fn minutes_price(r: &PlaceRow, currency: &str) -> Option<Price> {
+    let per_minute = r.per_minute_price.filter(|_| r.place.price.is_none())?;
+    Some(Price {
+        currency: currency.to_string(),
+        per_kwh: None,
+        per_minute: Some(per_minute),
+        rates: Vec::new(),
+        session_fee: r.session_fee,
+        tiers: None,
+    })
+}
+
+/// Whether the import that brought a place may have been cut off before all of its price was stored. A server before
+/// stored a plan of 0 per kWh first and what is beside it (the price per minute, when it came) after: nothing beside it
+/// then. This one stores the plan last. A place saved or changed on its page has a version, and is never one.
+fn cut_off(p: &model::Place, extra: Option<&PlaceExtra>) -> bool {
+    match extra {
+        None => p.price.as_ref().is_none_or(|x| x.per_kwh == 0.0 && x.rates.is_empty()),
+        Some(x) => x.version == 0 && x.prices.is_empty() && x.price.is_some() && p.price.is_none(),
+    }
+}
+
+/// Gives a place whose import was cut off ([`cut_off`]) its price per minute, and takes off the costs its charges were
+/// given at 0 meanwhile (the caller asks for them to be priced: [`Engine::place_costs_soon`]). Answers whether it was
+/// one. The costs go first, and what is beside its plan is stored after them, so a stop in between leaves it to be
+/// finished again.
+fn finish_place(e: &Engine, here: &model::Place, price: Price) -> crate::Result<bool> {
+    let db = &e.inner.db;
+    let extra = crate::placing::extra(db, here.id)?;
+    if !cut_off(here, extra.as_ref()) {
+        return Ok(false);
+    }
+    for car in crate::rehome::car_ids(e)? {
+        // (those put aside behind a typed cost first: none comes back once its charge was looked at)
+        crate::costs::drop_behind_at(e, car, here.id)?;
+        for ch in crate::pipeline::all_rows::<model::Charge>(db, car, 0, u64::MAX, None)? {
+            records::change_costs(db, car, ch.start_ms, |all| {
+                let its = all.get(&ch.id).is_some_and(|k| k.source == "tariff" && k.place == Some(here.id));
+                its && all.remove(&ch.id).is_some()
+            })?;
+        }
+    }
+    let plan = crate::query::places::plan_of(&price);
+    let extra = extra.unwrap_or_default();
+    let extra = PlaceExtra {
+        per_minute: price.per_minute,
+        created_ms: extra.created_ms.or(Some(now_ms())),
+        price: Some(price),
+        ..extra
+    };
+    crate::placing::set_extra(db, here.id, Some(&extra))?;
+    if here.price.is_none() {
+        db.update_place(model::Place { price: Some(plan), ..here.clone() })?;
+    }
+    e.places_changed();
+    tracing::info!("place {}: its import was cut off before its price per minute was stored; finished now", here.id);
+    Ok(true)
+}
+
+/// The places looked up in the kept uploads already ([`finish_cut_places`]), under this key of `engine`.
+const CUT_LOOKED: &str = "places-cut-looked";
+
+/// Finishes the places whose import was cut off before their price per minute was stored ([`cut_off`]). One with the
+/// price beside it has all it needs; one a server before left at 0 per kWh is looked up in the imports' kept uploads
+/// ([`ReplaySink`] meets it there), once. Nothing is read or written where there is none.
+pub(crate) fn finish_cut_places(e: &Engine) -> crate::Result<()> {
+    let db = &e.inner.db;
+    let looked: Vec<model::PlaceId> = records::get(db, NS, CUT_LOOKED)?.unwrap_or_default();
+    let left = || -> crate::Result<Vec<model::PlaceId>> {
+        let mut out = Vec::new();
+        for p in db.places()? {
+            let at_0 = p.price.is_some() && !looked.contains(&p.id);
+            if at_0 && cut_off(&p, crate::placing::extra(db, p.id)?.as_ref()) {
+                out.push(p.id);
+            }
+        }
+        Ok(out)
+    };
+    for p in db.places()?.into_iter().filter(|p| p.price.is_none()) {
+        if let Some(price) = crate::placing::extra(db, p.id)?.and_then(|x| x.price) {
+            finish_place(e, &p, price)?;
+        }
+    }
+    if left()?.is_empty() {
+        return Ok(());
+    }
+    // (no web side that keeps uploads: nothing to look in)
+    let Ok(Some(uploads)) = e.import_replay() else { return Ok(()) };
+    for car in crate::rehome::car_ids(e)? {
+        e.stop_point()?;
+        if left()?.is_empty() {
+            return Ok(());
+        }
+        if let Err(x) = uploads.drives(e, car) {
+            // (the next start looks again)
+            tracing::warn!("a place's price can't be looked up in the imports' kept uploads: {x:?}");
+            return Ok(());
+        }
+    }
+    let mut looked = looked.clone();
+    looked.extend(left()?);
+    records::put(db, NS, CUT_LOOKED, &looked)
 }
 
 /// Which cars of an import's file go to one car, for reading the file again ([`ReplaySink`]).
@@ -696,8 +825,23 @@ pub struct ReplayPlan {
     pub joins: HashMap<i64, i64>,
 }
 
+impl ReplayPlan {
+    /// The car of the file `tm` goes with (as [`DbSink::root`]).
+    fn root(&self, tm: i64) -> i64 {
+        let mut t = tm;
+        for _ in 0..64 {
+            match self.joins.get(&t) {
+                Some(&j) if j != t => t = j,
+                _ => break,
+            }
+        }
+        t
+    }
+}
+
 /// The sink of an import's file read again to get back the drives of one car: nothing is stored, no car made and
 /// no state kept (a fresh state reads every row), the drives are only collected, with the ids the import gave them.
+/// Only a place whose import was cut off gets the rest of its price ([`finish_place`]).
 pub struct ReplaySink<'a> {
     engine: &'a Engine,
     plan: ReplayPlan,
@@ -716,22 +860,11 @@ impl<'a> ReplaySink<'a> {
         v.sort_by_key(|d| (d.start_ms, d.id));
         v
     }
-
-    fn root(&self, tm: i64) -> i64 {
-        let mut t = tm;
-        for _ in 0..64 {
-            match self.plan.joins.get(&t) {
-                Some(&j) if j != t => t = j,
-                _ => break,
-            }
-        }
-        t
-    }
 }
 
 impl import::Sink for ReplaySink<'_> {
     fn car(&mut self, tm: &TmCar) -> Result<Option<Target>, SinkError> {
-        let mine = self.plan.mine.contains(&self.root(tm.tm_id));
+        let mine = self.plan.mine.contains(&self.plan.root(tm.tm_id));
         Ok(mine.then(|| Target { car: self.plan.car, state: Default::default() }))
     }
 
@@ -767,7 +900,20 @@ impl import::Sink for ReplaySink<'_> {
         car_zone_of(self.engine, car)
     }
 
-    fn places(&mut self, _: Vec<PlaceRow>) -> Result<(), SinkError> {
+    fn places(&mut self, rows: Vec<PlaceRow>) -> Result<(), SinkError> {
+        let have = self.engine.inner.db.places().map_err(err)?;
+        let mut finished = false;
+        for r in rows {
+            // (the currency the import was started with is the one the place was stored with)
+            let here = have.iter().find(|h| same_place(h, &r.place));
+            let Some((h, cur)) = here.and_then(|h| Some((h, &h.price.as_ref()?.currency))) else { continue };
+            if let Some(price) = minutes_price(&r, cur) {
+                finished |= finish_place(self.engine, h, price).map_err(err)?;
+            }
+        }
+        if finished {
+            self.engine.place_costs_soon();
+        }
         Ok(())
     }
 
@@ -776,6 +922,399 @@ impl import::Sink for ReplaySink<'_> {
     }
 
     fn car_done(&mut self, _: CarReport, _: Option<ImportState>) -> Result<(), SinkError> {
+        Ok(())
+    }
+}
+
+/// The pass that remembers lost TeslaFi stretches again, marked done for the server ([`crate::rehome::done_once`]).
+pub const TESLAFI_STRETCHES: &str = "teslafi-stretches-v1";
+
+/// What [`teslafi_remember`] found in an import's files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Remembered {
+    /// Every stretch of the car in them is remembered already.
+    Nothing,
+    /// So many stretches are remembered again.
+    Back(usize),
+    /// The rows the car holds are not the ones the files give read so (in another zone, or some were moved or taken
+    /// away since): nothing was written.
+    Otherwise,
+}
+
+/// Every TeslaFi row of `T` on `car` that overlaps `[a, b]`.
+fn teslafi_rows<T: db::Item>(db: &db::Db, car: CarId, a: u64, b: u64) -> Result<Vec<T>> {
+    let mut out = Vec::new();
+    let mut q = db::Query::between(a, b.saturating_add(1)).oldest_first().limit(db::MAX_PAGE);
+    q.source = Some(Source::Teslafi);
+    loop {
+        let page = db.list::<T>(car, &q)?;
+        out.extend(page.items.into_iter().filter(|r| r.source() == Source::Teslafi));
+        match page.next {
+            Some(n) => q.after = Some(n),
+            None => return Ok(out),
+        }
+    }
+}
+
+/// [`teslafi_rows`] as their id, start and end, by start.
+fn teslafi_spans<T: db::Item>(db: &db::Db, car: CarId, a: u64, b: u64) -> Result<Vec<(u64, u64, u64)>> {
+    let mut v: Vec<_> = teslafi_rows::<T>(db, car, a, b)?.iter().map(|r| (r.id(), r.start_ms(), r.end_ms())).collect();
+    v.sort_unstable_by_key(|r| (r.1, r.2));
+    Ok(v)
+}
+
+/// Whether `car` holds TeslaFi rows starting in `[from_ms, to_ms]` in no stretch its import state remembers: an older
+/// server's TeslaMate import that ran beside the TeslaFi one put back the state it had read before. A car at the most
+/// stretches kept forgets its oldest on purpose: `false`.
+pub fn teslafi_unremembered(e: &Engine, car: CarId, from_ms: u64, to_ms: u64) -> Result<bool> {
+    let db = &e.inner.db;
+    let pieces = import_state(db, car)?.and_then(|s| s.teslafi).unwrap_or_default().pieces;
+    if pieces.len() >= import::teslafi::Options::default().max_pieces {
+        return Ok(false);
+    }
+    let mut known: Vec<(u64, u64)> = pieces.iter().map(|p| (p.first_ms, p.last_ms)).collect();
+    known.sort_unstable();
+    let outside = |rows: Vec<(u64, u64, u64)>| {
+        rows.iter().map(|r| r.1).filter(|t| (from_ms..=to_ms).contains(t)).any(|t| {
+            let k = known.partition_point(|p| p.1 < t);
+            known.get(k).is_none_or(|p| p.0 > t)
+        })
+    };
+    Ok(outside(teslafi_spans::<model::Drive>(db, car, from_ms, to_ms)?)
+        || outside(teslafi_spans::<model::Charge>(db, car, from_ms, to_ms)?)
+        || outside(teslafi_spans::<StateRow>(db, car, from_ms, to_ms)?))
+}
+
+/// How the car holds a row an import's files give ([`held_as`]).
+#[derive(Debug, Clone, Copy)]
+struct HeldAs {
+    /// Under the same id.
+    same: bool,
+    /// All of it: the row, or a longer one it is a part of.
+    whole: bool,
+    /// All or a part of it.
+    part: bool,
+}
+
+/// How `have` (by start) holds the row `id` from `a` to `b`.
+fn held_as(have: &[(u64, u64, u64)], id: u64, a: u64, b: u64) -> HeldAs {
+    let k = have.partition_point(|h| h.1 <= a);
+    let (before, next) = (k.checked_sub(1).and_then(|k| have.get(k)), have.get(k));
+    let same = [before, next].into_iter().flatten().any(|h| h.0 == id);
+    let whole = before.is_some_and(|h| h.2 >= b);
+    HeldAs { same, whole, part: same || whole || next.is_some_and(|h| h.1 < b && h.2 <= b) }
+}
+
+/// The rows of a file to write over what the car holds: those it holds only a part of (joined with a neighbour's now).
+/// The parts they replace that are stored under ids of their own go to `removed`.
+fn joined<T>(
+    rows: Vec<T>,
+    how: &[HeldAs],
+    have: &[(u64, u64, u64)],
+    span: impl Fn(&T) -> (i64, u64, u64),
+    table: import::Table,
+    removed: &mut BTreeSet<(import::Table, i64)>,
+) -> Vec<T> {
+    let mut out = Vec::new();
+    for (r, h) in rows.into_iter().zip(how) {
+        if h.whole || !h.part {
+            continue;
+        }
+        let (own, a, b) = span(&r);
+        let first = have.partition_point(|h| h.1 <= a);
+        for x in have[first..].iter().take_while(|x| x.1 < b).filter(|x| x.2 <= b) {
+            // (the import's own id, in the low bits: [`imported_id_of`])
+            let id = i64::try_from(x.0 & 0xFF_FFFF_FFFF).unwrap_or(0);
+            if id != own {
+                removed.insert((table, id));
+            }
+        }
+        out.push(r);
+    }
+    out
+}
+
+/// The car's TeslaFi states (`held`) once a lost stretch is remembered again, as the rows to write and the ids to take
+/// away. One that runs over other states (the month after the lost one was joined to the month before it: a car asleep
+/// at a month's end was asleep until it was seen again) ends where the first of them begins; what it held after the
+/// last of them goes on from there, or from the first poll of the known stretch it is in (`firsts`, by time). A state
+/// of the files (`file`) the car holds in parts is one row, never over a state of another kind.
+fn states_right(
+    held: Vec<import::StateRow>,
+    file: Vec<import::StateRow>,
+    firsts: &[u64],
+) -> (Vec<import::StateRow>, Vec<i64>) {
+    let mut rows = held.clone();
+    rows.sort_by_key(|r| (r.span.start_ms, r.span.end_ms));
+    let mut k = 0;
+    while k < rows.len() {
+        let (state, end) = (rows[k].span.state, rows[k].span.end_ms);
+        let over = k + 1 + rows[k + 1..].iter().take_while(|r| r.span.start_ms < end).count();
+        if let Some(other) = (k + 1..over).find(|&i| rows[i].span.state != state) {
+            rows[k].span.end_ms = rows[other].span.start_ms;
+            let last = over - 1;
+            let until = rows[last].span.end_ms;
+            if until < end && rows[last].span.state == state {
+                rows[last].span.end_ms = end;
+            } else if let Some(&first) = firsts.iter().find(|f| (until..end).contains(*f)) {
+                let mut rest = rows[k].clone();
+                rest.tm_id = i64::try_from(first / 1000).unwrap_or(0);
+                (rest.span.start_ms, rest.span.end_ms) = (first, end);
+                rows.insert(over, rest);
+            }
+        }
+        k += 1;
+    }
+    for s in file {
+        let k = rows.partition_point(|r| r.span.start_ms <= s.span.start_ms);
+        let at = match k.checked_sub(1) {
+            Some(i) if rows[i].span.end_ms >= s.span.end_ms => continue,
+            Some(i) if rows[i].tm_id == s.tm_id => i,
+            // (a row of the car begins before it and ends in it: not a part of it)
+            Some(i) if rows[i].span.end_ms > s.span.start_ms => continue,
+            _ => {
+                let half = |r: &import::StateRow| r.span.start_ms < s.span.end_ms && r.span.end_ms <= s.span.end_ms;
+                if !rows.get(k).is_some_and(half) {
+                    continue;
+                }
+                let mut whole = s.clone();
+                whole.span.end_ms = whole.span.start_ms;
+                rows.insert(k, whole);
+                k
+            }
+        };
+        if rows[at].span.state != s.span.state {
+            continue;
+        }
+        let mut end = s.span.end_ms;
+        let mut next = at + 1;
+        while next < rows.len() && rows[next].span.start_ms < end {
+            if rows[next].span.state != s.span.state {
+                end = rows[next].span.start_ms;
+                break;
+            }
+            end = end.max(rows[next].span.end_ms);
+            next += 1;
+        }
+        rows[at].span.end_ms = end;
+        rows.drain(at + 1..next);
+    }
+    let now: BTreeSet<i64> = rows.iter().map(|r| r.tm_id).collect();
+    let gone = held.iter().map(|r| r.tm_id).filter(|id| !now.contains(id)).collect();
+    let was: HashMap<i64, &import::StateRow> = held.iter().map(|r| (r.tm_id, r)).collect();
+    rows.retain(|r| was.get(&r.tm_id).is_none_or(|w| w.span != r.span));
+    (rows, gone)
+}
+
+/// Hands rows to the sink a batch at a time.
+fn put_rows<T>(
+    to: &mut DbSink<'_>,
+    car: CarId,
+    rows: Vec<T>,
+    batch: fn(Vec<T>) -> Batch,
+) -> std::result::Result<(), import::Error> {
+    let mut rows = rows.into_iter().peekable();
+    while rows.peek().is_some() {
+        let some: Vec<T> = rows.by_ref().take(2048).collect();
+        import::Sink::batch(to, car, batch(some)).map_err(import::Error::Sink)?;
+    }
+    Ok(())
+}
+
+/// Reads an import's kept files again for one car and puts the stretches its import state lost
+/// ([`teslafi_unremembered`]) back into it, with what that import then missed: a drive, charge or state over a month's
+/// edge joined into one row, the update between two months listed. Nothing is written unless every drive and charge
+/// the files give there is held by the car as the import stored it, so read in the zone they were (`s.time_zone`,
+/// which must be said; `zone_from`: where it came from, kept with the stretches). Rows held already are left as they
+/// are, and the state is written last: cut off, it is done again whole. The caller holds other TeslaFi imports off.
+pub fn teslafi_remember<R: std::io::Read, I: IntoIterator<Item = std::io::Result<(String, R)>>>(
+    e: &Engine,
+    files: TeslafiFiles<R, I>,
+    s: &TeslafiSettings,
+    zone_from: Option<&str>,
+    plan: ReplayPlan,
+) -> std::result::Result<Remembered, import::Error> {
+    let sink_err = |x: crate::Error| import::Error::Sink(err(x));
+    let (db, car) = (&e.inner.db, plan.car);
+    if reading_again(db, car).map_err(sink_err)? {
+        return Err(import::Error::Sink(err("an import of the car that replaces rows was cut off: it goes first")));
+    }
+    let o = import::teslafi::Options {
+        distance: s.distance_unit,
+        temperature: s.temperature_unit,
+        time_zone: s.time_zone.clone(),
+        ..import::teslafi::Options::default()
+    };
+    let mut sink = StretchSink::new(e, plan);
+    match files {
+        TeslafiFiles::One(r) => import::teslafi::import(r, &mut sink, &o)?,
+        TeslafiFiles::Several(f) => import::teslafi::import_files(f, &mut sink, &o)?,
+    };
+    let StretchSink { had, drives, charges, states, mut updates, removed, otherwise, done, .. } = sink;
+    if otherwise {
+        return Ok(Remembered::Otherwise);
+    }
+    let Some((report, mut state)) = done else { return Ok(Remembered::Nothing) };
+    let Some(tf) = state.teslafi.as_mut() else { return Ok(Remembered::Nothing) };
+    let mut back = 0;
+    for p in &mut tf.pieces {
+        if !had.pieces.iter().any(|h| (h.first_ms, h.last_ms) == (p.first_ms, p.last_ms)) {
+            p.zone_from = zone_from.map(String::from);
+            back += 1;
+        }
+    }
+    if back == 0 {
+        return Ok(Remembered::Nothing);
+    }
+    // (over the most stretches kept: the oldest would be forgotten again)
+    if tf.pieces.len() != had.pieces.len() + back {
+        return Ok(Remembered::Otherwise);
+    }
+    let held = e.teslafi_utc_hold_off(car).map_err(sink_err)?;
+    let now = import_state(db, car).map_err(sink_err)?.and_then(|s| s.teslafi).unwrap_or_default();
+    if now != had {
+        return Err(import::Error::Sink(err("the car's import state changed meanwhile")));
+    }
+    let id = |tm: i64| imported_id_of(Source::Teslafi, car, tm);
+    let drive = |r: &import::DriveRow| (r.tm_id, r.drive.start_ms, r.drive.end_ms);
+    let charge = |r: &import::ChargeRow| (r.tm_id, r.charge.start_ms, r.charge.end_ms);
+    let span = |r: &import::StateRow| (r.tm_id, r.span.start_ms, r.span.end_ms);
+    let times = || drives.iter().map(drive).chain(charges.iter().map(charge)).chain(states.iter().map(span));
+    let a = times().map(|r| r.1).min().unwrap_or(0);
+    let b = times().map(|r| r.2).max().unwrap_or(0);
+    let have_drives = teslafi_spans::<model::Drive>(db, car, a, b).map_err(sink_err)?;
+    let have_charges = teslafi_spans::<model::Charge>(db, car, a, b).map_err(sink_err)?;
+    let have_states = teslafi_spans::<StateRow>(db, car, a, b).map_err(sink_err)?;
+    let how = |have: &[(u64, u64, u64)], r: (i64, u64, u64)| held_as(have, id(r.0), r.1, r.2);
+    let d: Vec<HeldAs> = drives.iter().map(|r| how(&have_drives, drive(r))).collect();
+    let c: Vec<HeldAs> = charges.iter().map(|r| how(&have_charges, charge(r))).collect();
+    let st: Vec<HeldAs> = states.iter().map(|r| how(&have_states, span(r))).collect();
+    // (a car that only stood there: its states tell)
+    let all_held =
+        if d.is_empty() && c.is_empty() { st.iter().all(|h| h.part) } else { d.iter().chain(&c).all(|h| h.part) };
+    if !all_held || !d.iter().chain(&c).chain(&st).any(|h| h.same) {
+        return Ok(Remembered::Otherwise);
+    }
+    // an update stored already, or between two stretches with one of the same version stored in between, is no new one
+    let have_updates = teslafi_rows::<UpdateRow>(db, car, 0, u64::MAX).map_err(sink_err)?;
+    updates.retain(|u| {
+        let (a, b) = (u.update.start_ms, u.update.end_ms.unwrap_or(u.update.start_ms));
+        !have_updates.iter().any(|h| {
+            let (x, y) = (h.update.start_ms, h.update.end_ms.unwrap_or(h.update.start_ms));
+            h.id == id(u.tm_id) || (h.update.version == u.update.version && x >= a && y <= b)
+        })
+    });
+    // (the states apart, ends and halves: those the car holds tell what the files alone can't)
+    let far = have_states.iter().map(|r| r.2).max().unwrap_or(b).max(b);
+    let near = have_states.iter().map(|r| r.1).min().unwrap_or(a).min(a);
+    let held_states = teslafi_rows::<StateRow>(db, car, near, far).map_err(sink_err)?;
+    let own = |r: StateRow| {
+        let tm_id = i64::try_from(r.id & 0xFF_FFFF_FFFF).ok().filter(|tm| id(*tm) == r.id)?;
+        Some(import::StateRow { tm_id, offline: r.span.state == model::State::Unknown, span: r.span })
+    };
+    let firsts: Vec<u64> = had.pieces.iter().map(|p| p.first_ms).collect();
+    let (states, gone_states) = states_right(held_states.into_iter().filter_map(own).collect(), states, &firsts);
+    let mut gone: BTreeSet<(import::Table, i64)> =
+        removed.into_iter().filter(|r| r.0 != import::Table::States).collect();
+    gone.extend(gone_states.into_iter().map(|id| (import::Table::States, id)));
+    let drives = joined(drives, &d, &have_drives, drive, import::Table::Drives, &mut gone);
+    let charges = joined(charges, &c, &have_charges, charge, import::Table::ChargingProcesses, &mut gone);
+    let mut to = DbSink::teslafi(e);
+    put_rows(&mut to, car, drives, Batch::Drives)?;
+    put_rows(&mut to, car, charges, Batch::Charges)?;
+    put_rows(&mut to, car, states, Batch::States)?;
+    put_rows(&mut to, car, updates, Batch::Updates)?;
+    // (after the joined rows that hold them: cut off between, nothing is missing)
+    put_rows(&mut to, car, gone.into_iter().collect(), Batch::Removed)?;
+    import::Sink::car_done(&mut to, report, Some(state)).map_err(import::Error::Sink)?;
+    drop(held);
+    to.finish();
+    Ok(Remembered::Back(back))
+}
+
+/// Tests: the car's TeslaFi part of the import state put back to `old` (as an older server's TeslaMate import beside a
+/// TeslaFi one did), and the pass that repairs it not marked done.
+#[doc(hidden)]
+pub fn teslafi_state_lost_for_tests(e: &Engine, car: CarId, old: Option<import::teslafi::State>) -> Result<()> {
+    let db = &e.inner.db;
+    put_import_state(db, car, Source::Teslafi, &ImportState { teslafi: old, ..ImportState::default() })?;
+    db.kv().delete(NS, &format!("rehome/{TESLAFI_STRETCHES}"))?;
+    Ok(())
+}
+
+/// The sink of an import's files read again for what its car's import state lost ([`teslafi_remember`]): it starts
+/// from the state as it is and stores nothing; the rows it gets are the ones outside the stretches remembered.
+struct StretchSink<'a> {
+    engine: &'a Engine,
+    plan: ReplayPlan,
+    /// The TeslaFi part of the car's state the files are read beside.
+    had: import::teslafi::State,
+    drives: Vec<import::DriveRow>,
+    charges: Vec<import::ChargeRow>,
+    states: Vec<import::StateRow>,
+    updates: Vec<import::UpdateRow>,
+    removed: Vec<(import::Table, i64)>,
+    /// The files would replace a stretch remembered (read in another zone or other units).
+    otherwise: bool,
+    done: Option<(CarReport, ImportState)>,
+}
+
+impl<'a> StretchSink<'a> {
+    fn new(engine: &'a Engine, plan: ReplayPlan) -> StretchSink<'a> {
+        StretchSink {
+            engine,
+            plan,
+            had: Default::default(),
+            drives: Vec::new(),
+            charges: Vec::new(),
+            states: Vec::new(),
+            updates: Vec::new(),
+            removed: Vec::new(),
+            otherwise: false,
+            done: None,
+        }
+    }
+}
+
+impl import::Sink for StretchSink<'_> {
+    fn car(&mut self, tm: &TmCar) -> Result<Option<Target>, SinkError> {
+        if !self.plan.mine.contains(&self.plan.root(tm.tm_id)) {
+            return Ok(None);
+        }
+        let state = import_state(&self.engine.inner.db, self.plan.car).map_err(err)?.unwrap_or_default();
+        self.had = state.teslafi.clone().unwrap_or_default();
+        Ok(Some(Target { car: self.plan.car, state }))
+    }
+
+    fn batch(&mut self, _: CarId, batch: Batch) -> Result<(), SinkError> {
+        if self.engine.is_stopping() {
+            return Err(err("the server is stopping"));
+        }
+        match batch {
+            Batch::Drives(rows) => self.drives.extend(rows),
+            Batch::Charges(rows) => self.charges.extend(rows),
+            Batch::States(rows) => self.states.extend(rows),
+            Batch::Updates(rows) => self.updates.extend(rows),
+            Batch::Removed(rows) => self.removed.extend(rows),
+            Batch::Cleared(_) => self.otherwise = true,
+            // (stored by the import whose stretch this is)
+            Batch::Positions(_) | Batch::ChargePoints(_) => {}
+        }
+        Ok(())
+    }
+
+    fn places(&mut self, _: Vec<PlaceRow>) -> Result<(), SinkError> {
+        Ok(())
+    }
+
+    fn addresses(&mut self, _: Vec<AddressRow>) -> Result<(), SinkError> {
+        Ok(())
+    }
+
+    fn car_done(&mut self, report: CarReport, state: Option<ImportState>) -> Result<(), SinkError> {
+        if let (Some(_), Some(state)) = (report.car, state) {
+            self.done = Some((report, state));
+        }
         Ok(())
     }
 }

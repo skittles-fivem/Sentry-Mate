@@ -6,6 +6,7 @@ use base64::Engine;
 use http_body_util::BodyExt;
 use ingest::{Conn, Judge, Store, Tokens, Uploads, router};
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+use p256::elliptic_curve::Generate;
 use p256::pkcs8::EncodePublicKey;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -512,7 +513,7 @@ fn signed(key: &SigningKey, name: &str, log: &[u8], index: u64, prev: (&str, &st
 #[tokio::test]
 async fn the_first_signed_log_pairs_the_car_and_another_key_fails() {
     let t = setup().await;
-    let key = SigningKey::random(&mut rand_core::OsRng);
+    let key = SigningKey::generate();
     let side = signed(&key, LOG, b"log one", 0, ("-", trust::GENESIS_SHA));
     put(&t, LOG, b"log one", 0, b"log one").await;
     assert_eq!(t.up.judge.record("abcdef123456", LOG).await.unwrap().status, ingest::judge::Status::Waiting);
@@ -540,7 +541,7 @@ async fn the_first_signed_log_pairs_the_car_and_another_key_fails() {
 
     // a log signed by some other key is kept, failed, and its key offered
     let log3 = "abcdef123456_20261108T143200Z_3.log.xz";
-    let intruder = SigningKey::random(&mut rand_core::OsRng);
+    let intruder = SigningKey::generate();
     let side3 = signed(&intruder, log3, b"log three", 2, (log2, &hex::encode(Sha256::digest(b"log two"))));
     put(&t, log3, b"log three", 0, b"log three").await;
     put(&t, &format!("{log3}.json"), &side3, 0, &side3).await;
@@ -568,7 +569,7 @@ fn all_files(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
 async fn nothing_reaches_storage_in_the_clear() {
     let t = setup().await;
     let marker = b"CLEARTEXT-MARKER-0x04F-GPS".repeat(50);
-    let key = SigningKey::random(&mut rand_core::OsRng);
+    let key = SigningKey::generate();
     let side = signed(&key, LOG, &marker, 0, ("-", trust::GENESIS_SHA));
     // half a log (an upload in progress), then all of it, then the sidecar
     put(&t, LOG, &marker, 0, &marker[..600]).await;

@@ -10,6 +10,10 @@
 //! engine  car/<id>/day/<day>    DayRec: the logs that start that day (facts, or why their data is not used), cut points
 //! engine  car/<id>/dirty        windows written to but not yet rebuilt (a crash between the two)
 //! engine  car/<id>/rebuild      a rebuild of the car under way
+//! engine  car/<id>/rebuild_asked whole rebuilds of the car asked for and not begun yet: their periods
+//! engine  car/<id>/rebuild_asked_copied of those, the ones the copy a full rebuild works on has the change of
+//! engine  car/<id>/preferred_asked  set since the rebuild a preferred key asks for is noted so ([`crate::jobs`])
+//! engine  car/<id>/cleared_rows the drives and charges that rebuild cleared: made again, they take their ids back
 //! engine  car/<id>/dropped_keys CAN keys taken from the car whose entries are not taken out yet
 //! engine  car/<id>/key_samples  what CAN keys taken from the car leave to do: samples to write again, windows to rebuild
 //! engine  car/<id>/redo/<what>  a narrow rebuild of the car asked for and not done yet ([`Redo`]: its positions read
@@ -282,9 +286,32 @@ impl CarMeta {
         }
     }
 
-    /// When any input's data last came: SMO's newest log or an API's newest reading.
+    /// When any input's data last came: SMO's newest log or an API's newest reading. A time later than now is none
+    /// (as [`CarMeta::arrived_ms`]).
     pub(crate) fn received_ms(&self) -> Option<u64> {
-        model::Input::apis().map(|i| self.api_times(i).1).fold(self.last_arrived_ms, Option::max)
+        let now = crate::now_ms();
+        let known = |t: &u64| !ingest::contacts::ahead(*t, now);
+        let apis = model::Input::apis().filter_map(|i| self.api_times(i).1).filter(known);
+        apis.max().max(self.arrived_ms(now))
+    }
+
+    /// When the newest log worked on arrived, by the clock's `now_ms`: not one noted as later than now (it came while
+    /// the server's clock was ahead), which would keep the car looking live until then.
+    pub fn arrived_ms(&self, now_ms: u64) -> Option<u64> {
+        self.last_arrived_ms.filter(|&t| !ingest::contacts::ahead(t, now_ms))
+    }
+
+    /// Notes that a log arrived at `at_ms`; whether that changed anything. A time kept from while the server's clock
+    /// was ahead gives way to it; one that is itself later than now is not noted.
+    pub(crate) fn note_arrived(&mut self, at_ms: u64) -> bool {
+        let now = crate::now_ms();
+        if ingest::contacts::ahead(at_ms, now) {
+            return false;
+        }
+        let newest = self.arrived_ms(now).max(Some(at_ms));
+        let changed = newest != self.last_arrived_ms;
+        self.last_arrived_ms = newest;
+        changed
     }
 }
 
@@ -315,6 +342,10 @@ pub struct RebuildMark {
     /// did (see `end_clear`), and in a mark from before this was kept.
     #[serde(default)]
     pub cut_from_ms: Option<u64>,
+    /// When the window was cleared (`None`: not yet, or a mark from before this was kept): a repair of the drives
+    /// table that came before it is covered by this rebuild ([`crate::repair::covers`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared_ms: Option<u64>,
 }
 
 /// A CAN key no car claims yet.
@@ -408,9 +439,12 @@ impl TaxUnread {
         }
     }
 }
-/// The charge a tariff cost was worked out from: its end, and its energy (the grid's, else what went into the pack).
+/// The charge a tariff cost was worked out from: its span, and its energy (the grid's, else what went into the pack).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PricedOf {
+    /// Its start (`None` on a cost kept by a server before, which did not note it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ms: Option<u64>,
     pub end_ms: u64,
     pub kwh: Option<f64>,
 }
@@ -1193,6 +1227,122 @@ pub(crate) fn put_rebuild_mark(db: &Db, car: CarId, m: Option<&RebuildMark>) -> 
     let key = format!("car/{car}/rebuild");
     match m {
         Some(m) => put(db, NS, &key, m),
+        None => {
+            db.kv().delete(NS, &key)?;
+            Ok(())
+        }
+    }
+}
+
+/// The whole rebuilds of the car asked for that no job has put its mark for yet ([`RebuildMark`]): their periods. Noted
+/// before the job is listed, and taken away once a mark covers them or the job is cancelled
+/// ([`crate::Engine::rebuild_because`]): a server killed in between asks for them again at its next start.
+pub(crate) fn rebuild_asked(db: &Db, car: CarId) -> Result<Vec<(u64, u64)>> {
+    Ok(get(db, NS, &format!("car/{car}/rebuild_asked"))?.unwrap_or_default())
+}
+
+pub(crate) fn put_rebuild_asked(db: &Db, car: CarId, spans: &[(u64, u64)]) -> Result<()> {
+    let key = format!("car/{car}/rebuild_asked");
+    if spans.is_empty() {
+        db.kv().delete(NS, &key)?;
+        return Ok(());
+    }
+    put(db, NS, &key, &spans)
+}
+
+/// Of the whole rebuilds asked for ([`rebuild_asked`]), those whose change is in the copy the car's full rebuild is
+/// made from: done with its switch ([`crate::Engine::asked_switched`]). One asked for again since is not.
+pub(crate) fn asked_copied(db: &Db, car: CarId) -> Result<Vec<(u64, u64)>> {
+    Ok(get(db, NS, &format!("car/{car}/rebuild_asked_copied"))?.unwrap_or_default())
+}
+
+pub(crate) fn put_asked_copied(db: &Db, car: CarId, spans: &[(u64, u64)]) -> Result<()> {
+    let key = format!("car/{car}/rebuild_asked_copied");
+    if spans.is_empty() {
+        db.kv().delete(NS, &key)?;
+        return Ok(());
+    }
+    put(db, NS, &key, &spans)
+}
+
+/// Whether the car's preferred key was set by a server that notes the rebuild it asks for ([`rebuild_asked`]), or one
+/// set before was looked at since ([`crate::Engine::preferred_key_followed`]).
+pub(crate) fn preferred_asked(db: &Db, car: CarId) -> Result<bool> {
+    Ok(get(db, NS, &format!("car/{car}/preferred_asked"))?.unwrap_or(false))
+}
+
+pub(crate) fn put_preferred_asked(db: &Db, car: CarId) -> Result<()> {
+    put(db, NS, &format!("car/{car}/preferred_asked"), &true)
+}
+
+/// A drive or charge as a rebuild tells it: its id, start and end (ms).
+pub(crate) type RowSpan = (u64, u64, u64);
+
+/// The drives and charges a rebuild in place cleared, noted before they go (`car/<id>/cleared_rows`): the same ones
+/// made again take their ids back once the rebuild is done ([`crate::Engine::give_ids_back`]). An id comes from the
+/// start a row had when it was first made, which a late log or another input may have moved since, so a row made from
+/// nothing can get another; what an owner typed on it (a cost, a purpose) is kept by its id.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ClearedRows {
+    /// The times rebuilt: what starts outside them was never taken out.
+    pub spans: Vec<(u64, u64)>,
+    pub drives: Vec<RowSpan>,
+    pub charges: Vec<RowSpan>,
+}
+
+impl ClearedRows {
+    /// Adds the rows about to go of a rebuild of `span`. One that overlaps a row noted before is that row, made again
+    /// since (a clearing done again after a restart): the row noted first is the one whose id counts.
+    pub(crate) fn add(&mut self, span: (u64, u64), drives: Vec<RowSpan>, charges: Vec<RowSpan>) {
+        if !self.spans.contains(&span) {
+            self.spans.push(span);
+        }
+        for (noted, rows) in [(&mut self.drives, drives), (&mut self.charges, charges)] {
+            let new: Vec<RowSpan> =
+                rows.into_iter().filter(|r| !noted.iter().any(|n| n.0 == r.0 || rows_overlap(n, r))).collect();
+            noted.extend(new);
+        }
+    }
+
+    /// Which of `now`, the car's rows of a kind, are rows of `noted` (`drives` or `charges`) made again under another
+    /// id: the id each has, and the row it was. As a window rebuilt carries ids ([`crate::pipeline::carry_ids`]): a
+    /// row takes the first one it overlaps whose id no row has.
+    pub(crate) fn made_again(&self, noted: &[RowSpan], now: &[RowSpan]) -> Vec<(u64, RowSpan)> {
+        let there: std::collections::HashSet<u64> = now.iter().map(|r| r.0).collect();
+        let ids: std::collections::HashSet<u64> = noted.iter().map(|r| r.0).collect();
+        let mut gone: Vec<RowSpan> = noted.iter().copied().filter(|r| !there.contains(&r.0)).collect();
+        gone.sort_by_key(|r| (r.1, r.0));
+        let rebuilt = |t: u64| self.spans.iter().any(|s| s.0 <= t && t < s.1);
+        let mut made: Vec<RowSpan> = now.iter().copied().filter(|r| !ids.contains(&r.0) && rebuilt(r.1)).collect();
+        made.sort_by_key(|r| (r.1, r.0));
+        let (mut out, mut at) = (Vec::new(), 0);
+        for m in made {
+            // (the rows of a kind never overlap each other: one that ended before this starts is no later one's)
+            while gone.get(at).is_some_and(|g| g.2.max(g.1 + 1) <= m.1) {
+                at += 1;
+            }
+            if let Some(g) = gone.get(at).filter(|g| rows_overlap(g, &m)) {
+                out.push((m.0, *g));
+                at += 1;
+            }
+        }
+        out
+    }
+}
+
+/// Whether two rows overlap (an empty one as its first millisecond).
+fn rows_overlap(a: &RowSpan, b: &RowSpan) -> bool {
+    a.1 < b.2.max(b.1 + 1) && b.1 < a.2.max(a.1 + 1)
+}
+
+pub(crate) fn cleared_rows(db: &Db, car: CarId) -> Result<Option<ClearedRows>> {
+    get(db, NS, &format!("car/{car}/cleared_rows"))
+}
+
+pub(crate) fn put_cleared_rows(db: &Db, car: CarId, rows: Option<&ClearedRows>) -> Result<()> {
+    let key = format!("car/{car}/cleared_rows");
+    match rows {
+        Some(r) => put(db, NS, &key, r),
         None => {
             db.kv().delete(NS, &key)?;
             Ok(())
@@ -2064,6 +2214,26 @@ mod tests {
         ApiSpan { start_ms: a, end_ms: b, state, data, inputs: model::Inputs::NONE }
     }
 
+    /// When the newest log arrived, by a clock that was ahead once: not told while it is later than now, and gone with
+    /// the next log; a log's own wrong time never takes the place of a right one.
+    #[test]
+    fn an_arrival_noted_by_a_clock_that_was_ahead_is_not_told_and_gives_way() {
+        let now = crate::now_ms();
+        let day = DAY_MS;
+        let mut m = CarMeta { last_arrived_ms: Some(now + 3 * day), ..CarMeta::default() };
+        assert_eq!((m.arrived_ms(now), m.received_ms()), (None, None));
+        m.api_received_ms = Some(now - 2 * day);
+        assert_eq!(m.received_ms(), Some(now - 2 * day), "an API's right time is not hidden by it");
+        assert!(!m.note_arrived(now + 2 * day));
+        assert!(m.note_arrived(now - day));
+        assert_eq!((m.last_arrived_ms, m.received_ms()), (Some(now - day), Some(now - day)));
+        assert!(!m.note_arrived(now - 2 * day), "an older log");
+        assert!(!m.note_arrived(now + day));
+        assert_eq!(m.last_arrived_ms, Some(now - day));
+        m.api_received_ms = Some(now + day);
+        assert_eq!(m.received_ms(), Some(now - day));
+    }
+
     /// A mark kept before the earliest start of a cut drive was noted says none: the logs of its period get a window
     /// each, as they did.
     #[test]
@@ -2072,9 +2242,28 @@ mod tests {
         let old = r#"{"from_ms":1,"to_ms":9,"started_ms":3,"cleared":true,"end_clear":false}"#;
         let m: RebuildMark = serde_json::from_str(old).unwrap();
         assert_eq!((m.cleared, m.end_clear, m.cut_from_ms), (true, false, None));
+        assert_eq!(m.cleared_ms, None);
         let new = RebuildMark { cut_from_ms: Some(5), ..m };
         let back: RebuildMark = serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
         assert_eq!(back, new);
+    }
+
+    /// A rebuild's rows take the ids the rows it cleared had, however often it cleared them, and no row from outside
+    /// the time it made again takes one.
+    #[test]
+    fn rows_made_again_take_the_ids_noted_at_the_clearing() {
+        let mut c = ClearedRows::default();
+        c.add((100, 1000), vec![(7, 200, 300), (8, 400, 500)], vec![]);
+        // cleared again after a restart: 21 is 7 made again meanwhile, 9 is new
+        c.add((100, 1000), vec![(21, 190, 250), (8, 400, 500), (9, 600, 700)], vec![(3, 200, 300)]);
+        assert_eq!(c.spans, [(100, 1000)]);
+        assert_eq!(c.drives, [(7, 200, 300), (8, 400, 500), (9, 600, 700)]);
+        assert_eq!(c.charges, [(3, 200, 300)]);
+        // 31 and 32 are 7 split in two (the first takes its id), 8 has its own, 33 and 34 were never cleared
+        let now = [(33, 50, 210), (31, 195, 240), (32, 250, 300), (8, 400, 500), (34, 1200, 1300)];
+        assert_eq!(c.made_again(&c.drives, &now), [(31, (7, 200, 300))]);
+        assert_eq!(c.made_again(&c.drives, &[(8, 400, 500), (35, 450, 650)]), [(35, (9, 600, 700))]);
+        assert!(c.made_again(&c.drives, &[]).is_empty());
     }
 
     #[test]

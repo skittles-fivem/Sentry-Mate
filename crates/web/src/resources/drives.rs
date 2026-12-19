@@ -357,7 +357,8 @@ async fn drive_stats(
 
 /// `/cars/{car}/logbook?from_ms=&to_ms=&format=json|csv|pdf` (also `Accept: text/csv` or `application/pdf`): every
 /// row. With `limit`, `after`, `offset` or `at_ms` (JSON) a page of it instead, and with `purpose=`, `q=`, `gaps=`,
-/// `sort=` and `dir=` only the rows they show, in that order (the CSV too: every row they show, sent as it is written).
+/// `sort=` and `dir=` only the rows they show, in that order (the CSV too: every row they show, sent as it is written,
+/// refused with `422` on `to_ms` when the period holds more drives than a logbook lists, never cut short silently).
 async fn logbook(
     State(app): State<AppState>,
     v: Viewer,
@@ -391,16 +392,17 @@ async fn logbook(
     let filtered = query.purpose.is_some() || query.q.is_some() || query.gaps || query.sort.is_some() || query.desc;
     if format == "csv" {
         let name = format!("logbook-{}", ids::car(car));
-        let rows = run(&app, move |e| {
+        // (with no filter and no order: every row, as the drives came)
+        let (rows, cut) = run(&app, move |e| {
             let e = &e.for_viewer(z.as_deref());
-            let rows = if filtered {
-                q::logbook::logbook_rows(e, car, &per, &query)
-            } else {
-                q::logbook::logbook(e, car, &per).map(|b| b.body.rows)
-            };
-            rows.map_err(failed)
+            q::logbook::logbook_rows(e, car, &per, &query).map_err(failed)
         })
         .await?;
+        if cut {
+            let max = q::logbook::MAX_LOGBOOK_ROWS;
+            let why = format!("The CSV would hold more than {max} drives: choose a shorter period.");
+            return Err(ApiError::invalid("to_ms", &why));
+        }
         return Ok(crate::csv::stream(&name, rows));
     }
     let paged = ["limit", "after", "offset", "at_ms"].iter().any(|k| p.has(k));

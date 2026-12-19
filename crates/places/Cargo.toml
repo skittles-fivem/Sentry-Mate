@@ -23,6 +23,6 @@ thiserror = "2"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
-rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tempfile = "3"

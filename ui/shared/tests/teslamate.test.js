@@ -37,6 +37,11 @@ test('a kept password goes only to its host; the pin, the prefix and the host ar
   const saved = { host: '192.0.2.10', port: 1883, tls: false, password_set: true };
   assert.match(tmCheck('mqtt', mqtt({ host: '192.0.2.11', allow_unencrypted: true }), saved)['mqtt.password'], /type it again/);
   assert.equal(mqtt({ pin_sha256: 'ab'.repeat(32) }).pin_sha256, null); // no pin without TLS
+  // another certificate pin is another server; the same one written with colons or capitals is not
+  const pinned = { host: '192.0.2.10', port: 8883, tls: true, pin_sha256: 'ab'.repeat(32), password_set: true };
+  const withPin = (pin) => tmCheck('mqtt', mqtt({ tls: true, port: 8883, pin_sha256: pin }), pinned);
+  for (const pin of ['cd'.repeat(32), '']) assert.match(withPin(pin)['mqtt.password'], /certificate pin/, pin);
+  for (const pin of ['ab'.repeat(32), Array(32).fill('AB').join(':')]) assert.deepEqual(withPin(pin), {}, pin);
   for (const p of ['tm/+', '#', '$SYS', 'a//b']) assert.ok(tmCheck('mqtt', mqtt({ prefix: p }), null)['mqtt.prefix'], p);
   assert.ok(tmCheck('mqtt', mqtt({ host: 'mqtt://192.0.2.10' }), null)['mqtt.host']);
   const db = tmDraft('database', { enabled: true, host: '', port: '5432', database: 'teslamate', interval_s: '30' });

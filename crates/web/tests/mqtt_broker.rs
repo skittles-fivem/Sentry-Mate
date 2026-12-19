@@ -395,6 +395,92 @@ async fn only_an_admin_who_sees_every_car() {
     assert!(!stored(&e));
 }
 
+/// A login goes on working when the admin who made it is removed (a bridge in a car is never cut off by itself), and
+/// the admins who see every car are told, until it gets a new password. One stored before its maker was kept loads,
+/// signs in, and gets its maker from the audit log, once.
+#[tokio::test]
+async fn a_login_whose_maker_is_gone_works_on_and_is_told() {
+    let (s, e, _car, _dir) = server().await;
+    let mut admin = s.admin().await;
+    turn_on(&mut admin).await;
+    // (the same password as the first admin's, which `add_login` sends)
+    let r = admin
+        .post(
+            "/api/v1/accounts",
+            json!({ "name": "partner", "password": ADMIN_PASSWORD, "role": "admin", "cars": "all",
+                    "confirm_password": ADMIN_PASSWORD }),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let partner_id = r.json()["id"].as_str().unwrap().to_string();
+    let mut partner = s.client();
+    let r = partner.post("/api/v1/session", json!({ "name": "partner", "password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let (login, pw) = add_login(&mut partner, json!({ "name": "CAN Bridge", "access": "bridge" })).await;
+    assert_eq!((&login["made_by"], &login["maker_gone"]), (&json!("partner"), &json!(false)), "{login}");
+
+    // as the versions before stored it
+    let stored_now = || e.db().setting("mqtt_broker").unwrap().unwrap();
+    let mut old = stored_now();
+    for k in ["made_by", "made_by_ms"] {
+        old["logins"][0].as_object_mut().unwrap().remove(k).unwrap();
+    }
+    e.db().set_setting("mqtt_broker", old.clone()).unwrap();
+    let l = admin.get(T).await.json()["logins"][0].clone();
+    assert_eq!((&l["made_by"], &l["maker_gone"]), (&Value::Null, &Value::Null), "{l}");
+    web::resources::mqtt_broker::note_makers(&s.app).unwrap();
+    let noted = stored_now();
+    assert_eq!((&noted["logins"][0]["made_by"], &noted["version"]), (&json!("partner"), &old["version"]));
+    web::resources::mqtt_broker::note_makers(&s.app).unwrap();
+    assert_eq!(stored_now(), noted, "looked for once");
+
+    let r =
+        admin.delete(&format!("/api/v1/accounts/{partner_id}"), json!({ "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let left = json!([{ "kind": "mqtt_login", "id": login["id"], "name": "CAN Bridge", "car": null }]);
+    assert_eq!(r.json()["still_on"], left);
+    let l = admin.get(T).await.json()["logins"][0].clone();
+    assert_eq!((&l["made_by"], &l["maker_gone"]), (&json!("partner"), &json!(true)), "{l}");
+    assert!(admin.get("/api/v1/notices").await.text().contains("mqtt_login_maker_gone"));
+    let mut bridge = Mqtt::open(&s, None).await;
+    assert_eq!(bridge.connect("can-bridge", &pw, "canbridge-1").await, 0, "it goes on working");
+
+    let path = format!("{LOGINS}/{}/password", login["id"].as_str().unwrap());
+    let r = admin.post(&path, json!({ "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json()["login"]["maker_gone"], false, "{}", r.text());
+    assert!(!admin.get("/api/v1/notices").await.text().contains("mqtt_login_maker_gone"));
+}
+
+/// A login whose making is no longer in the audit log: its maker stays not known, and is not looked for again.
+#[tokio::test]
+async fn an_old_login_the_audit_log_does_not_know_has_no_maker() {
+    let (s, e, _car, _dir) = server().await;
+    web::resources::mqtt_broker::note_makers(&s.app).unwrap();
+    assert!(!stored(&e), "nothing is written before the broker is set up");
+    let old = web::resources::mqtt_broker::Stored {
+        version: 2,
+        enabled: true,
+        next_id: 1,
+        logins: vec![web::resources::mqtt_broker::StoredLogin {
+            id: "b1".into(),
+            name: "CAN Bridge".into(),
+            username: "can-bridge".into(),
+            access: "bridge".into(),
+            prefix: Some("canbridge".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    e.db().set_setting("mqtt_broker", serde_json::to_value(&old).unwrap()).unwrap();
+    web::resources::mqtt_broker::note_makers(&s.app).unwrap();
+    assert_eq!(e.db().setting("mqtt_broker").unwrap().unwrap()["logins"][0]["made_by"], "");
+    let mut admin = s.admin().await;
+    let l = admin.get(T).await.json()["logins"][0].clone();
+    assert_eq!((&l["made_by"], &l["maker_gone"]), (&Value::Null, &Value::Null), "{l}");
+    assert!(!admin.get("/api/v1/notices").await.text().contains("mqtt_login_maker_gone"));
+}
+
 // ---------------------------------------------------------------- Sentry Mate's own CAN topics
 
 fn made_up_car(name: &str) -> Car {

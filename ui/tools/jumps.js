@@ -180,7 +180,8 @@ function jumpsInit(arg) {
         const fixed = fixedish || cs.position === 'fixed' || cs.position === 'sticky';
         // in the box's content: from its top, scrolled by st
         const top = r.top - br.top + st;
-        const far = r.bottom < view.top - 2 * view.h || r.top > view.bottom + 2 * view.h; // its children are not looked at
+        // its children are not looked at (far above they are, so that what changed in a block up there can be named)
+        const far = r.bottom < view.top - 12 * view.h || r.top > view.bottom + 2 * view.h;
         // (the box that scrolls and what holds it are not blocks in it: they do not scroll with its content)
         if (!fixed && r.height >= 8 && r.width >= 24 && (win || (b.contains(c) && c !== b))) {
           n++;
@@ -228,6 +229,13 @@ function jumpsInit(arg) {
         }
         return best ? `${best.gone ? best.k.split('>').slice(-3).join(' > ') : sel(best.el)} ${best.how}` : null;
       };
+      const heldBy = (k) => {
+        for (let up = k.lastIndexOf('>'); up > 0; up = k.lastIndexOf('>', up - 1)) {
+          const p = now.get(k.slice(0, up)), q = last.get(k.slice(0, up));
+          if (p && q) return Math.abs(p.h - q.h) <= MOVE_PX;
+        }
+        return false;
+      };
       for (const [k, p] of now) {
         const q = last.get(k);
         if (!q) continue;
@@ -241,10 +249,20 @@ function jumpsInit(arg) {
         // a copy of its skeleton, comes into sight where it is, it does not move there)
         if (Math.abs(dy) > MOVE_PX && (onNow || onThen) && !over && !q.hid && (!p.el.checkVisibility || p.el.checkVisibility({ visibilityProperty: true, opacityProperty: true }))) moved.push([k, p, q, dy]);
         // above the screen and changed its height while the page is scrolled
+        // (not in a block that kept its height: nothing outside that one moved, like a line less in a space kept for two)
         if ((J.phase === 'scroll-down' || J.phase === 'scroll-up' || J.phase === 'again-scroll') && q.vbot <= lastView.top && p.vbot <= view.top
-          && Math.abs(p.h - q.h) > MOVE_PX && J.above.length < 100) {
+          && Math.abs(p.h - q.h) > MOVE_PX && !heldBy(k) && J.above.length < 100) {
           // only the innermost of nested blocks that grew together is worth naming; keep all, the report folds them
-          J.above.push({ phase: J.phase, t: Math.round(t), sel: sel(p.el), dh: Math.round(p.h - q.h) });
+          // (and what came, went or changed in it, smallest blocks last)
+          const inner = [];
+          for (const [ck, c] of now) {
+            if (!ck.startsWith(k + '>')) continue;
+            const was = last.get(ck);
+            if (!was) inner.push(`${sel(c.el)} appeared (${Math.round(c.h)} px)`);
+            else if (Math.abs(c.h - was.h) > MOVE_PX) inner.push(`${sel(c.el)} ${Math.round(was.h)} -> ${Math.round(c.h)} px`);
+          }
+          for (const [ck, c] of last) if (ck.startsWith(k + '>') && !now.has(ck)) inner.push(`${ck.split('>').slice(-3).join(' > ')} went away (${Math.round(c.h)} px)`);
+          J.above.push({ phase: J.phase, t: Math.round(t), sel: sel(p.el), dh: Math.round(p.h - q.h), inner: inner.slice(0, 6) });
         }
       }
       // what can be seen of a block: its own text, background, border or shadow, or a picture or control in it (an
@@ -515,7 +533,7 @@ function describe(r) {
   if (r.error) return [`${head}: error: ${r.error}`];
   L.push(`${head}: jump score ${r.score.toFixed(3)}${r.cls != null ? `, layout shift ${r.cls.toFixed(3)}` : ''} (${Object.entries(r.scoreByPhase || {}).map(([k, v]) => `${k} ${v.toFixed(3)}`).join(', ')})`);
   for (const n of r.notes) L.push(`    note: ${n}`);
-  for (const a of r.above.slice(0, 6)) L.push(`    above the screen while scrolling (${a.phase}): ${a.sel} changed height by ${a.dh} px`);
+  for (const a of r.above.slice(0, 6)) L.push(`    above the screen while scrolling (${a.phase}): ${a.sel} changed height by ${a.dh} px${a.inner?.length ? `: ${a.inner.join('; ')}` : ''}`);
   for (const s of r.selfScroll.slice(0, 4)) L.push(`    scrolled by itself (${s.phase}, ${s.t} ms): ${s.from} -> ${s.to}, page ${s.height} px high${s.cause && s.cause.length ? `; changed: ${s.cause.join('; ')}` : ''}`);
   const moves = r.moves.filter((m) => m.kind === 'move');
   const seen = new Map();

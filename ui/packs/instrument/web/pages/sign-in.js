@@ -7,6 +7,7 @@ import { brandMark, icon } from '../core/icons.js';
 import { field, form } from '../core/form.js';
 import { codeAttrs, codeValue } from '../core/code.js';
 import * as session from '../core/session.js';
+import { getMe } from '../core/prefs.js';
 import { flash } from '../core/flash.js';
 
 export const id = 'sign-in';
@@ -21,6 +22,12 @@ export async function mount(ctx) {
   const done = async () => {
     await session.signedIn();
     flash('Signed in.', { next: true });
+    // a page names the online tile server in its policy only when it was loaded signed in: load it in full then, or its
+    // first map would stay blank until a reload (an account that may only set two-step sign-in up has no maps)
+    if (!getMe()?.two_step_setup_only) {
+      const cfg = await ctx.api.get('maps/config', null, { maxAgeMs: 300000, timeoutMs: 5000 }).catch(() => null);
+      if (cfg?.tiles?.mode === 'online') { location.replace(next); return; }
+    }
     ctx.navigate(next, { replace: true });
   };
   const wait = (err) => (err?.retryAfterMs ? ` Wait ${Math.ceil(err.retryAfterMs / 1000)} s, then try again.` : '');

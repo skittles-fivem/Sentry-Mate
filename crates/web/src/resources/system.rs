@@ -51,7 +51,8 @@ pub const MISSING_SCAN_DELAY: Duration = Duration::from_secs(120);
 
 /// One look for the CAN logs the server should have but no longer does, over every car key with records (see
 /// `ingest::missing`), each key through the data folder's write gate. A key with logs newly found missing gets an
-/// audit entry (`can-logs-missing`) on its car. Returns how many were newly found.
+/// audit entry (`can-logs-missing`) on its car, as does one whose stored logs of a day can't be read (those are not
+/// asked of the car). Logs found stored but never judged are judged. Returns how many were newly found missing.
 pub async fn scan_missing_logs(app: &AppState, gate: &gate::Gate) -> usize {
     let Ok(e) = app.service::<Engine>() else { return 0 };
     let keys = match e.judge().keys().await {
@@ -157,6 +158,17 @@ async fn scan_keys(app: &AppState, gate: &gate::Gate, e: &Arc<Engine>, keys: Vec
                 continue;
             }
         };
+        judge_left(app, gate, e, &key, scan.unjudged).await;
+        if !scan.unreadable.is_empty() {
+            let days = days_said(&scan.unreadable);
+            audit_key(app, &key, "can-logs-missing", move |whose| {
+                format!(
+                    "Could not read the stored CAN logs of {whose} of {days}: the file they are packed in is damaged \
+                     or did not read. The car is not asked for them; put the file back from a backup"
+                )
+            })
+            .await;
+        }
         if scan.new.is_empty() {
             continue;
         }
@@ -172,6 +184,51 @@ async fn scan_keys(app: &AppState, gate: &gate::Gate, e: &Arc<Engine>, keys: Vec
         tracing::info!("missing CAN logs: {found} found missing on the server; the cars are asked to send them again");
     }
     found
+}
+
+/// The first few of `days` in words.
+fn days_said(days: &[String]) -> String {
+    const SAID: usize = 5;
+    let said = days.iter().take(SAID).map(String::as_str).collect::<Vec<_>>().join(", ");
+    match days.len().saturating_sub(SAID) {
+        0 => said,
+        1 => format!("{said} and 1 more day"),
+        n => format!("{said} and {n} more days"),
+    }
+}
+
+/// Judges the stored logs of a car key a look found without a verdict (their judging failed or was cut off when they
+/// came), one at a time through the gate, and tells the engine, behind the cars' live logs. One that can't be judged
+/// now is found again by the next look.
+async fn judge_left(app: &AppState, gate: &gate::Gate, e: &Arc<Engine>, key: &str, names: Vec<String>) {
+    let (mut judged, mut failed) = (0usize, 0usize);
+    for name in names {
+        tokio::task::yield_now().await;
+        let Some(pass) = through_gate(gate).await else { break };
+        let Ok(writer) = app.history_writer() else { break };
+        let (e2, k2) = (e.clone(), key.to_string());
+        let r = held_until_done((pass, writer), async move {
+            let rec = e2.judge().judge_left(&name).await?;
+            if let Some(record) = rec.filter(|r| r.status != ingest::judge::Status::Waiting) {
+                let log = name.strip_suffix(".json").unwrap_or(&name).to_string();
+                (e2.bulk_listener())(&ingest::Judged { key: k2, name: log, record });
+            }
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
+        match r {
+            Some(Ok(())) => judged += 1,
+            // not the name: it holds the car's key, and the server's log is kept in the clear
+            Some(Err(err)) => {
+                failed += 1;
+                tracing::warn!("missing CAN logs: a stored log without a verdict could not be judged: {err}");
+            }
+            None => failed += 1,
+        }
+    }
+    if judged + failed > 0 {
+        tracing::info!("missing CAN logs: {judged} stored logs of a car had no verdict and were judged ({failed} not)");
+    }
 }
 
 /// An audit entry by the server itself on the car a car key belongs to (`summary` is told the car's name, or what the
@@ -216,7 +273,7 @@ pub async fn rejudge_old_logs(app: &AppState, gate: &gate::Gate) -> u64 {
             return 0;
         }
     };
-    let mut verified = 0;
+    let (mut verified, mut again) = (0, false);
     for key in keys {
         tokio::task::yield_now().await;
         let Some(pass) = through_gate(gate).await else { continue };
@@ -236,12 +293,17 @@ pub async fn rejudge_old_logs(app: &AppState, gate: &gate::Gate) -> u64 {
             }
         };
         verified += done.verified;
+        again = true;
         let logs = |n: u64| if n == 1 { "1 CAN log".to_string() } else { format!("{n} CAN logs") };
         let (judged, now) = (logs(done.judged), done.verified);
         audit_key(app, &key, "can-logs-rechecked", move |whose| {
             format!("Checked {judged} of {whose} that had failed their check again, by this version's rules: {now} verified now")
         })
         .await;
+    }
+    // the logs usable now are decoded at once (an unsigned one in use counts as judged, not as verified)
+    if again {
+        e.reconcile(None);
     }
     if verified > 0 {
         tracing::info!("CAN log checks: {verified} logs that had failed their check verify by this version's rules");
@@ -498,27 +560,27 @@ async fn start_repair(
     if e.teslafi_utc_busy(car) || app.service::<super::imports::Imports>().is_ok_and(|im| im.repairing()) {
         return Err(ApiError::conflict("import_running", engine::import_rezone::TESLAFI_UTC_BUSY));
     }
-    // (it writes the db on a thread of its own the stop does not end: it holds a writer, so a stop waits for it, and
-    // none starts once the engine is stopping)
-    let Some(writer) = e.hold_writer() else { return Err(ApiError::stopping()) };
-    // (the repair claims the car before this answers, so a second ask meets it)
-    if !e.repair_begin(car) {
-        return Err(ApiError::conflict("repair_running", "A repair of this car's drives table is under way."));
-    }
-    let name = app.car_name_now(car).await;
-    let e2 = e.clone();
-    drop(tokio::task::spawn_blocking(move || {
-        let _writer = writer;
-        if let Err(err) = e2.repair_drives_table(car) {
-            tracing::warn!("repairing the drives table of car {car}: {err}");
-        }
-    }));
-    v.audit(
-        &app,
-        "table-repaired",
-        Some(&target("car", Some(car), "")),
-        &format!("Asked for a repair of {name}'s drives table."),
-    )
+    // The claim, the audit entry and the start of the work are one step: a request that goes away meanwhile (a closed
+    // page, a timeout) stops none of them in between. The claim goes with the work: the car is free again however that
+    // ends.
+    app.blocking(move |app| {
+        // (it writes the db on a thread of its own the stop does not end: it holds a writer, so a stop waits for it,
+        // and none starts once the engine is stopping)
+        let Some(writer) = e.hold_writer() else { return Err(ApiError::stopping()) };
+        // (the car is claimed before this answers, so a second ask meets it)
+        let Some(claim) = e.repair_begin(car) else {
+            return Err(ApiError::conflict("repair_running", "A repair of this car's drives table is under way."));
+        };
+        let words = format!("Asked for a repair of {}'s drives table.", app.car_name(car));
+        v.record(app, "table-repaired", Some(&target("car", Some(car), "")), &words)?;
+        drop(tokio::task::spawn_blocking(move || {
+            let (_writer, _claim) = (writer, claim);
+            if let Err(err) = e.repair_drives_table(car) {
+                tracing::warn!("repairing the drives table of car {car}: {err}");
+            }
+        }));
+        Ok(())
+    })
     .await?;
     let out = json!({ "car": ids::car(car), "table": "drives", "state": "running" });
     Ok((axum::http::StatusCode::ACCEPTED, Json(out)).into_response())

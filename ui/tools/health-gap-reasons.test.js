@@ -2,6 +2,8 @@
 // API server: each reason a stretch of time is unknown is said as it is. A stored log that could not be decoded
 // (`unreadable`) and a log that names another car's VIN (`other_vin`) are not "the log failed its check" (that is
 // `failed_check`: a signature, hash or chain that did not hold), and no reason is shown as its code.
+// A day whose stored logs the server could not read is named under "Missing on the server", which then does not say
+// every log is here.
 // Run: node --test ui/tools/health-gap-reasons.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -110,6 +112,78 @@ for (const pack of BUILTIN_PACKS) {
         }
       }
       assert.deepEqual([...seen].sort(), Object.keys(WORDS).sort(), 'every reason was looked at');
+      assert.deepEqual(errors, []);
+      await context.close();
+    } finally {
+      await server.stop();
+      await browser.close();
+    }
+  });
+}
+
+for (const pack of BUILTIN_PACKS) {
+  test(`${pack}: Data health names the days whose stored logs could not be read, and does not say every log is here`, { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async () => {
+    const browser = await playwright.chromium.launch();
+    const server = await devServer(pack);
+    try {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      // (the events would bring the dev server's own health in place of the answers made here)
+      await page.route('**/api/v1/events**', (r) => r.abort());
+      let days = [];
+      let gone = 0;
+      await page.route((u) => u.pathname === '/api/v1/cars/c1/health', async (route) => {
+        // (a read cut off by the next page: nothing to answer)
+        const res = await route.fetch().catch(() => null);
+        const hl = await res?.json().catch(() => null);
+        if (!hl) { await route.abort().catch(() => {}); return; }
+        hl.missing_logs.unreadable_days = days;
+        if (gone) Object.assign(hl.missing_logs, { gone, gone_oldest_ms: Date.UTC(2026, 9, 1, 12) });
+        if (days.length) { hl.reasons = [...hl.reasons, 'logs_unreadable']; hl.healthy = false; }
+        await route.fulfill({ response: res, json: hl }).catch(() => {});
+      });
+      const shown = async (car) => {
+        await page.goto(`${server.origin}/cars/${car}/health?preset=all`);
+        await page.waitForFunction(() => document.documentElement.dataset.ready === 'health', null, { timeout: 30000 });
+        await page.waitForSelector('.hl-missing', { state: 'attached', timeout: 20000 });
+        return page.evaluate(() => ({
+          missing: document.querySelector('.hl-missing').textContent,
+          fixes: [...document.querySelectorAll('.hl-fix-head')].map((x) => x.textContent),
+        }));
+      };
+      const TITLE = 'Stored logs cannot be read';
+
+      let s = await shown('c1');
+      assert.match(s.missing, /Every log the server recorded is here/);
+      assert.doesNotMatch(s.missing, /could not be read/);
+      assert.ok(!s.fixes.includes(TITLE), s.fixes.join(', '));
+
+      days = ['2026-10-03'];
+      s = await shown('c1');
+      assert.doesNotMatch(s.missing, /Every log the server recorded is here/);
+      assert.match(s.missing, /Oct 3, 2026 \(UTC\) could not be read.*that day’s file back from a backup/);
+      assert.ok(s.fixes.includes(TITLE), s.fixes.join(', '));
+
+      // many days: the first five by name, the rest counted
+      days = ['01', '02', '03', '04', '05', '06', '07'].map((d) => `2026-10-${d}`);
+      s = await shown('c1');
+      assert.match(s.missing, /Oct 5, 2026 and 2 more days \(UTC\) could not be read/);
+      assert.doesNotMatch(s.missing, /Oct 6, 2026/);
+
+      // only logs the car no longer has either: they are told, and not every log is here
+      days = [];
+      gone = 2;
+      s = await shown('c1');
+      assert.match(s.missing, /no longer has 2 logs the server lost either: lost for good/);
+      assert.doesNotMatch(s.missing, /Every log the server recorded is here|could not be read/);
+
+      // beside logs that are missing (the dev server's c2 has both)
+      s = await shown('c2');
+      assert.match(s.missing, /Asked the car to send them again/);
+      assert.match(s.missing, /\(UTC\) could not be read/);
+      assert.ok(s.fixes.includes(TITLE) && s.fixes.includes('Logs missing on the server'), s.fixes.join(', '));
       assert.deepEqual(errors, []);
       await context.close();
     } finally {

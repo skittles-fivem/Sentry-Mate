@@ -2,6 +2,7 @@
 
 use base64::Engine;
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+use p256::elliptic_curve::Generate;
 use p256::pkcs8::EncodePublicKey;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -19,7 +20,7 @@ struct Bridge {
 impl Bridge {
     fn new(vehicle: &str) -> Bridge {
         Bridge {
-            key: SigningKey::random(&mut rand_core::OsRng),
+            key: SigningKey::generate(),
             vehicle: vehicle.into(),
             index: 0,
             prev: ("-".into(), GENESIS_SHA.into()),

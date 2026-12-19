@@ -26,7 +26,7 @@ import threading
 import time
 
 from ..conventions import Response
-from ..errors import ApiError, bad_input, conflict, invalid, not_found
+from ..errors import ApiError, bad_input, conflict, invalid, not_allowed, not_found
 from ..util import DAY, HOUR, MIN
 
 DEV_RECOVERY_KEY = "SMRK-DEVK-EY00-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000"
@@ -120,11 +120,14 @@ SCENARIOS = {
     "used": "the code was used already: 409 move_code_used",
     "newer": "the old server runs a newer Sentry Mate: 422 move_too_old",
     "away": "the code works from the old server's home network only: 422 move_not_home_network",
-    "nomove": "no move code waits there: 422 move_not_offered",
+    "nomove": "no move code waits there, or the code is wrong: 422 move_not_offered",
     "flaky": "the connection drops at 40 % for 5 s (waiting), then the copy carries on",
     "gone": "the connection drops at 50 % and never comes back (waiting, for good)",
+    "lost": "nothing answers any more once the old server was asked to finish (waiting): giving up needs anyway=true",
     "cancel": "the old server cancels the move at 60 % (stopped: the copy so far is kept)",
 }
+# how far the copy is when these old servers stop answering, or cancel
+STOPS_AT = {"gone": 0.5, "cancel": 0.6, "lost": 1.0}
 
 B32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
@@ -303,6 +306,20 @@ def _peer_after_ms(st):
 
 
 # ------------------------------------------------------------------ re-auth (dangerous actions)
+
+
+EVERY_CAR = "Moving the server, its export files and its recovery key are only for an admin who sees every car."
+
+
+def _every_car(handler):
+    """The handler, for an admin who sees every car only (403 not_allowed for an admin of some cars, before anything
+    else is looked at, as the real server)."""
+    def guarded(req):
+        if req.account["cars"] != "all":
+            raise not_allowed(EVERY_CAR)
+        return handler(req)
+    guarded.own_locks = getattr(handler, "own_locks", False)
+    return guarded
 
 
 def _reauth(req, body):
@@ -972,8 +989,8 @@ def _move_here_log(job, view, now):
             out.append(_line(s0 + drop, "Connected to the old server again: carrying on where it stopped."))
             later = _copy_lines(c0 + 2, min(now, copy_end - 1) - drop, MOVE_FILES)
             out += [_line(x["at_ms"] + drop, x["text"]) for x in later if x["at_ms"] >= s0]
-    elif sc in ("gone", "cancel") and pr is not None:
-        stop_at = c0 + int(NEW_COPY_MS * (0.5 if sc == "gone" else 0.6))
+    elif sc in STOPS_AT and pr is not None:
+        stop_at = c0 + int(NEW_COPY_MS * STOPS_AT[sc])
         out += _copy_lines(c0 + 2, min(now, stop_at - 1), MOVE_FILES)
         word = "Waiting" if pr.get("retry_ms") else "Stopped"
         tail = "; trying again by itself." if word == "Waiting" else "."
@@ -1027,8 +1044,8 @@ def _move_here_view(job, now):
             return out
         if e >= s0 + FLAKY_DROP_MS:
             e -= FLAKY_DROP_MS
-    elif sc in ("gone", "cancel"):
-        stop_at = copy0 + int(NEW_COPY_MS * (0.5 if sc == "gone" else 0.6))
+    elif sc in STOPS_AT:
+        stop_at = copy0 + int(NEW_COPY_MS * STOPS_AT[sc])
     forced = job.get("forced_ms")
     if stop_at is not None and e >= stop_at and forced is None:
         f = (stop_at - copy0) / NEW_COPY_MS
@@ -1037,6 +1054,10 @@ def _move_here_view(job, now):
             out["state"] = "waiting"
             out["problem"] = _job_problem("unreachable", f"nothing answers at {job['from']}; trying again "
                                                          "(it carries on where it stopped)", 30_000)
+        elif sc == "lost":
+            out["state"] = "waiting"
+            out["problem"] = _job_problem("unreachable", f"the old server at {job['from']} was asked to finish the "
+                                                         "move and doesn't answer; trying again", 30_000)
         else:
             out["state"] = "stopped"
             out["problem"] = _job_problem("cancelled", "the move was cancelled on the old server. What was copied "
@@ -1355,8 +1376,8 @@ def post_move_here(req):
                                        "Update this server first, then try again: the code still works."),
         "away": (422, "move_not_home_network", "The old server's move code works from its home network only. Make one "
                                                "there with \"from anywhere\" ticked."),
-        "nomove": (422, "move_not_offered", f"No move code waits at {addr}. Make one there first (Settings, Server, "
-                                            "Move to another server)."),
+        "nomove": (422, "move_not_offered", f"There is no move waiting at {addr}, or the code is wrong (a server "
+                                            "elsewhere doesn't say which): check the code, or make a new one there."),
     }
     if sc in errors:
         status, code, message = errors[sc]
@@ -1441,6 +1462,7 @@ def get_job(req):
 
 def delete_job(req):
     st = req.store
+    anyway = req.bool_param("anyway", False)
     _need_claim(req)
     job = st.setup["job"]
     if job is None:
@@ -1448,6 +1470,10 @@ def delete_job(req):
     v = job_view(job, req.now)
     if v["state"] in ("switching", "done"):
         raise conflict("finished", "It is switching to the data already; it finishes by itself.")
+    if job.get("scenario") == "lost" and v["state"] == "waiting" and not anyway:
+        raise conflict("not_ready", f"the old server at {job['from']} was asked to finish the move and doesn't answer "
+                                    "now: it may have handed its data over already, and then the copy here is the only "
+                                    "new one, so it is kept.")
     with st.lock:
         st.setup["job"] = None
     if job["kind"] == "restore":
@@ -1606,12 +1632,14 @@ def register(router):
     router.add("/api/v1/setup/move-here/finish", POST=post_move_finish, public=("POST",))
     router.add("/api/v1/setup/restore", POST=post_restore, PATCH=patch_restore, public=("POST", "PATCH"))
     router.add("/api/v1/setup/job", GET=get_job, DELETE=delete_job, public=("GET", "DELETE"))
-    router.add("/api/v1/system/move", GET=get_move, POST=post_move, DELETE=delete_move,
-               admin=("GET", "POST", "DELETE"))
-    router.add("/api/v1/system/move/undo", POST=post_undo, admin=("POST",))
-    router.add("/api/v1/system/exports", GET=list_exports, POST=post_export, admin=("GET", "POST"))
-    router.add("/api/v1/system/exports/{export}", GET=get_export, DELETE=delete_export, admin=("GET", "DELETE"))
-    router.add("/api/v1/system/exports/{export}/file", GET=export_file, admin=("GET",))
-    router.add("/api/v1/system/recovery-key/show", POST=post_recovery_show, admin=("POST",))
-    router.add("/api/v1/system/recovery-key/new", POST=post_recovery_new, admin=("POST",))
-    router.add("/api/v1/system/recovery-key/saved", POST=post_recovery_saved, admin=("POST",))
+    router.add("/api/v1/system/move", GET=_every_car(get_move), POST=_every_car(post_move),
+               DELETE=_every_car(delete_move), admin=("GET", "POST", "DELETE"))
+    router.add("/api/v1/system/move/undo", POST=_every_car(post_undo), admin=("POST",))
+    router.add("/api/v1/system/exports", GET=_every_car(list_exports), POST=_every_car(post_export),
+               admin=("GET", "POST"))
+    router.add("/api/v1/system/exports/{export}", GET=_every_car(get_export), DELETE=_every_car(delete_export),
+               admin=("GET", "DELETE"))
+    router.add("/api/v1/system/exports/{export}/file", GET=_every_car(export_file), admin=("GET",))
+    router.add("/api/v1/system/recovery-key/show", POST=_every_car(post_recovery_show), admin=("POST",))
+    router.add("/api/v1/system/recovery-key/new", POST=_every_car(post_recovery_new), admin=("POST",))
+    router.add("/api/v1/system/recovery-key/saved", POST=_every_car(post_recovery_saved), admin=("POST",))

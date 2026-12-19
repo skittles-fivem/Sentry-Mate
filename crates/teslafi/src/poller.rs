@@ -48,6 +48,13 @@ const NOT_READING: &str = "The account is paused, its token was refused, or no c
 pub trait Sink: Send + Sync + 'static {
     /// Makes a car for a TeslaFi car the admin chose to add as new.
     fn new_car(&self, car: &NewCar) -> Result<CarId, SinkError>;
+    /// [`Sink::new_car`] for the choice `ask` names ([`tesla::store::new_car_ask`]): asked again with it (the match
+    /// could not be saved, or the server stopped before it was) it gives the car made then, never a second one.
+    fn new_car_for(&self, _ask: &str, car: &NewCar) -> Result<CarId, SinkError> {
+        self.new_car(car)
+    }
+    /// The match to the car made for `ask` is saved, or an admin chooses a new car anew: the next ask makes another.
+    fn new_car_done(&self, _ask: &str) {}
     /// Samples (by time) and what TeslaFi said about the car's state.
     fn points(&self, car: CarId, samples: &[Sample], facts: &[ApiFact]) -> Result<(), SinkError>;
     /// The values no CAN message carries, as a new poll (TeslaFi's time `at_ms`) gave them; only when it gave some.
@@ -768,16 +775,25 @@ impl<F: Feed, S: Sink> Poller<F, S> {
                 year: c.year,
                 display_name: c.display_name.clone(),
             };
-            match self.sink.new_car(&new) {
+            let ask = tesla::store::new_car_ask(&self.id, self.account.added_ms, &c.vehicle);
+            match self.sink.new_car_for(&ask, &new) {
                 Ok(car) => {
                     let r = self.store.update(&self.id, None, None, |a| {
-                        if let Some(x) = a.cars.iter_mut().find(|x| x.vehicle == c.vehicle) {
+                        // (not over what an admin chose meanwhile)
+                        let waiting = |x: &&mut AccountCar| x.vehicle == c.vehicle && x.matched == Some(Match::New);
+                        if let Some(x) = a.cars.iter_mut().find(waiting) {
                             x.matched = Some(Match::Car { car });
                         }
                     });
-                    if let Ok((a, ())) = r {
-                        self.account = a;
-                        self.generation = self.store.generation();
+                    match r {
+                        Ok((a, ())) => {
+                            self.sink.new_car_done(&ask);
+                            self.account = a;
+                            self.generation = self.store.generation();
+                        }
+                        Err(e) => {
+                            tracing::warn!(account = %self.id, error = %e, "a TeslaFi car's new car could not be saved")
+                        }
                     }
                 }
                 Err(e) => tracing::warn!(account = %self.id, error = %e, "a car for a TeslaFi car could not be made"),
@@ -923,7 +939,15 @@ impl<F: Feed, S: Sink> Poller<F, S> {
             self.pacing.poll_zone = Some(tz.name().to_string());
         }
         let fields = feed::fields_of(raw);
-        let p: FeedPoll = match feed::read(&fields, tz, self.pacing.last_poll_ms) {
+        // in the hour the clocks go back the moment of the read tells the two passes apart: for a poll handed on
+        // already, the moment it first came
+        let id = feed::data_id(&fields);
+        let read_ms = match what {
+            Read::LastGood => None,
+            Read::Latest if id.is_some() && id == self.pacing.last_data_id => self.pacing.last_new_ms,
+            Read::Latest => Some(now_ms),
+        };
+        let p: FeedPoll = match feed::read_at(&fields, tz, self.pacing.last_poll_ms, read_ms) {
             Ok(p) => p,
             Err(e) => {
                 self.last_error = Some(err("bad_answer", e.to_string(), now_ms));

@@ -99,7 +99,8 @@ use vault::Vault;
 pub const PORT: u16 = 10101;
 /// The API version the server speaks (the `api` a UI pack's `ui.json` names).
 pub const API_VERSION: u32 = 1;
-/// Request bodies at most (JSON); a pack upload has its own limit ([`packs::MAX_ZIP_BYTES`]).
+/// Request bodies at most (JSON; less on the routes open without a session, [`policy::public_body`]); a pack upload
+/// has its own limit ([`packs::MAX_ZIP_BYTES`]).
 pub const MAX_BODY: usize = 1 << 20;
 
 /// Which cars exist, for the access check of every car a request names. The engine provides it; until then
@@ -588,8 +589,8 @@ impl AppState {
     }
 }
 
-/// The whole web side: the API under `/api/v1` (behind the guard), `/health`, `/original`, `/sw.js`, `/sw-reset`,
-/// and the UI pack for every other path. Serve it with [`serve`].
+/// The whole web side: the API under `/api/v1` (behind the guard), `/health`, `/robots.txt`, `/original`, `/sw.js`,
+/// `/sw-reset`, and the UI pack for every other path. Serve it with [`serve`].
 pub fn router(app: AppState) -> Router {
     router_with(app, Router::new())
 }
@@ -614,6 +615,7 @@ pub fn router_with(app: AppState, extra: Router<AppState>) -> Router {
     Router::new()
         .merge(api)
         .route("/health", get(|| async { axum::http::StatusCode::OK }))
+        .route("/robots.txt", get(policy::robots))
         .route("/original", get(packs::original_on))
         .route("/original/off", get(packs::original_off))
         .route("/sw.js", get(sw::script))

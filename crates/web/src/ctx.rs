@@ -6,7 +6,8 @@
 //!   others before the handler, this is a second line for handlers that serve both.
 //! - [`CarParam`]: the `{car}` of the path, checked: it exists and the account sees it.
 //! - [`CarsParam`]: `cars=` (and `car=`), checked the same way; `None` means every car the account sees.
-//! - [`JsonBody`]: a request's JSON object, at most [`crate::MAX_BODY`], with typed getters that answer
+//! - [`JsonBody`]: a request's JSON object, at most [`crate::MAX_BODY`] (less without a session: [`BodyLimit`]), with
+//!   typed getters that answer
 //!   `400 bad_input` naming the field. The guard can't see into bodies: a car a body names is read with
 //!   [`JsonBody::car`] or [`JsonBody::cars_checked`], which check it against the account the same way (a hidden
 //!   and an unknown car both `422 invalid` on the field).
@@ -254,7 +255,8 @@ impl<S: Send + Sync> FromRequest<S> for JsonBody {
     type Rejection = ApiError;
     async fn from_request(req: Request, _: &S) -> Result<JsonBody, ApiError> {
         let ct = req.headers().get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
-        let bytes = read_body(req, crate::MAX_BODY).await?;
+        let limit = req.extensions().get::<BodyLimit>().map_or(crate::MAX_BODY, |l| l.0.min(crate::MAX_BODY));
+        let bytes = read_body(req, limit).await?;
         JsonBody::parse(&bytes, ct.as_deref())
     }
 }
@@ -263,6 +265,19 @@ impl<S: Send + Sync> FromRequest<S> for JsonBody {
 /// [`crate::Builder::body_timeout`] on every API request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BodyTimeout(pub std::time::Duration);
+
+/// A smaller limit than [`crate::MAX_BODY`] for a [`JsonBody`]: the guard sets it on the routes anyone may ask without
+/// a session, where a body is read before anything is known of who sends it ([`crate::policy::public_body`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BodyLimit(pub usize);
+
+/// `413 too_large`, its limit in whole MB, or in KB below one.
+fn too_large(limit: usize) -> ApiError {
+    if limit >= 1 << 20 {
+        return ApiError::too_large(limit);
+    }
+    ApiError::new(413, "too_large", format!("The body is larger than {} KB.", limit >> 10))
+}
 
 /// `408 timeout`, and the connection is closed after it (the rest of the body is never read).
 pub fn body_too_slow() -> ApiError {
@@ -282,12 +297,12 @@ pub async fn read_body_within(req: Request, limit: usize, within: std::time::Dur
         let n = len.to_str().ok().and_then(|s| ids::number(s.trim()));
         match n {
             None => return Err(ApiError::bad_input("Content-Length", "Must be a whole number of bytes.")),
-            Some(n) if n > limit as u64 => return Err(ApiError::too_large(limit)),
+            Some(n) if n > limit as u64 => return Err(too_large(limit)),
             Some(_) => {}
         }
     }
     match tokio::time::timeout(within, axum::body::to_bytes(req.into_body(), limit)).await {
-        Ok(r) => r.map_err(|_| ApiError::too_large(limit)),
+        Ok(r) => r.map_err(|_| too_large(limit)),
         Err(_) => Err(body_too_slow()),
     }
 }

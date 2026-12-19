@@ -4,7 +4,8 @@
 //
 // For chart data that has no list resource (lists download from the server: api.csvUrl). toCsv() writes
 // RFC 4180 text: fields with commas, quotes or line breaks are quoted, quotes doubled, lines end in CRLF.
-// Text that a spreadsheet would run as a formula (=, +, -, @ at the start) gets a leading apostrophe;
+// Text that a spreadsheet would run as a formula (=, +, -, @ at the start, or after a semicolon or a line break inside
+// it: where the list separator is a semicolon, a spreadsheet cuts there) gets an apostrophe before it;
 // numbers are written plainly with a dot, never in the locale. Column helpers put the unit in the header
 // ('Distance (mi)') and convert to the person's units; times are written as ISO 8601 in the car's zone.
 
@@ -13,6 +14,8 @@ import { toIsoZoned } from './time.js';
 
 const NEEDS_QUOTES = /[",\r\n]|^\s|\s$/;
 const FORMULA = /^[=+\-@\t\r]/;
+// the same after a semicolon or a line break inside text; the piece runs to the next one
+const INNER_FORMULA = /([;\r\n][ "]*)([=+\-@\t][^;\r\n]*)/g;
 const PLAIN_NUMBER = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 
 /** One CSV field. null, undefined, NaN and Infinity give an empty field. */
@@ -23,6 +26,7 @@ export function csvCell(v) {
   if (v instanceof Date) return Number.isFinite(v.getTime()) ? v.toISOString() : '';
   let s = typeof v === 'object' ? JSON.stringify(v) : String(v);
   if (FORMULA.test(s) && !PLAIN_NUMBER.test(s)) s = "'" + s;
+  s = s.replace(INNER_FORMULA, (all, before, piece) => (PLAIN_NUMBER.test(piece.replace(/ +$/, '')) ? all : `${before}'${piece}`));
   return NEEDS_QUOTES.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 

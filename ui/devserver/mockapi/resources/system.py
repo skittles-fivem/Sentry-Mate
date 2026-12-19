@@ -36,8 +36,27 @@ def get_settings(req):
     out = copy.deepcopy(req.store.server_settings)
     if req.account["cars"] != "all":  # the server's car order lists every car: show only the ones this account sees
         out["car_order"] = [c for c in out["car_order"] if req.store.sees(req.account, c)]
+    if not req.is_admin:  # where the server is reached and what it asks is an admin's to read (as the server)
+        out["host_names"] = []
+        out["trusted_proxies"] = []
+        out["outbound"]["proxy"] = None
+        out["geocode"]["url"] = None
+        out["tiles"]["online_url"] = None
     return out
 
+
+# the settings that send every car's places or requests somewhere or change every car's history
+OF_EVERY_CAR = ("geocode", "tiles", "outbound", "default_time_zone", "import_gap_fill", "full_rebuild")
+OF_EVERY_CAR_WORDS = ("Address lookup, map tiles, the proxy, the default time zone, import gap filling and automatic "
+                      "full rebuilds act on every car: only an admin who sees every car can change them.")
+# who counts as at home for every account, as the two-step rule
+EVERY_ACCOUNT_WORDS = ("The reverse proxies decide for every account whether it signs in from home: only an admin who "
+                       "sees every car can change them.")
+SHUTS_YOU_OUT_WORDS = ("Nothing was saved: with this list, this browser would count as outside your home network, and "
+                       "from there your account needs two-step sign-in, which it does not have. You would be signed "
+                       "out and could not sign in again. Turn on two-step sign-in for your account first, or list only "
+                       "the proxy's own address, never the addresses of your devices at home. If you came through the "
+                       "proxy, it must set X-Forwarded-For.")
 
 UNITS = {"distance": ("km", "mi"), "temperature": ("c", "f"), "pressure": ("bar", "psi")}
 
@@ -48,6 +67,35 @@ def _https_url(v, template=False):
     return not template or all(x in v for x in ("{z}", "{x}", "{y}"))
 
 
+def _proxy_net(text):
+    """An address or a range as the server writes it (accounts::net::Net), or None: not one, or wider than an IPv4 /8 or
+    an IPv6 /7."""
+    addr, slash, bits = text.strip().partition("/")
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return None
+    if "%" in addr or (slash and not re.fullmatch(r"[0-9]{1,3}", bits)):
+        return None
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    least, most = (8, 32) if ip.version == 4 else (7, 128)
+    n = int(bits) if slash else most
+    if not least <= n <= most:
+        return None
+    return str(ip) if n == most else str(ipaddress.ip_network(f"{ip}/{n}", strict=False))
+
+
+def _shut_out(req, nets):
+    """Whether these reverse proxies would shut the acting admin out: the two-step rule asks from outside for what the
+    account lacks, and this browser's own address is listed (the dev server reads no X-Forwarded-For)."""
+    rule = req.store.two_step_policy
+    if req.account.get("two_step") or not (rule["everyone"] or rule["outside"]) or not req.client_ip:
+        return False
+    ip = ipaddress.ip_address(req.client_ip)
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return any(ip in ipaddress.ip_network(n) for n in nets)
+
+
 def patch_settings(req):
     st = req.store
     cur = st.server_settings
@@ -55,7 +103,8 @@ def patch_settings(req):
     req.version_check(cur["version"])
     bad, rule = {}, {}
     known = ("version", "units", "range", "car_order", "geocode", "tiles", "release_check", "outside_links",
-             "outbound", "host_names", "default_time_zone", "import_gap_fill", "full_rebuild")
+             "outbound", "trusted_proxies", "host_names", "cert_private_names", "default_time_zone",
+             "import_gap_fill", "full_rebuild")
     for k in body:
         if k not in known:
             bad[k] = "Unknown field."
@@ -134,6 +183,19 @@ def patch_settings(req):
             rule["car_order"] = "No such car."
         else:
             new["car_order"] = list(dict.fromkeys(v))
+    if "trusted_proxies" in body:
+        v = body["trusted_proxies"]
+        if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+            bad["trusted_proxies"] = "Must be a list of addresses."
+        elif len(v) > 10:
+            rule["trusted_proxies"] = "At most 10 addresses."
+        else:
+            nets = [_proxy_net(x) for x in v]
+            for i, n in enumerate(nets):
+                if n is None:
+                    rule[f"trusted_proxies.{i}"] = ("The proxy's IP address, such as 192.0.2.5, or a range such as "
+                                                    "192.0.2.0/24.")
+            new["trusted_proxies"] = list(dict.fromkeys(n for n in nets if n))
     if "host_names" in body:
         v = body["host_names"]
         if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
@@ -141,7 +203,7 @@ def patch_settings(req):
         elif len(v) > 10:
             rule["host_names"] = "At most 10 host names."
         else:
-            # an empty list: the running certificate's names; IPv6 addresses are kept without brackets
+            # an empty list stays empty; IPv6 addresses are kept without brackets
             out = []
             for i, x in enumerate(v):
                 x = x.strip().lower()
@@ -156,8 +218,12 @@ def patch_settings(req):
                     rule[f"host_names.{i}"] = "A host name such as sentry-mate.local, or an IP address."
                 else:
                     out.append(x)
-            out = list(dict.fromkeys(out))
-            new["host_names"] = out or [n for n in st.cert_names if n != "localhost"]
+            new["host_names"] = list(dict.fromkeys(out))
+    if "cert_private_names" in body:
+        if isinstance(body["cert_private_names"], bool):
+            new["cert_private_names"] = body["cert_private_names"]
+        else:
+            bad["cert_private_names"] = "Must be true or false."
     if "default_time_zone" in body:
         z = body["default_time_zone"]
         if not isinstance(z, str):
@@ -197,6 +263,12 @@ def patch_settings(req):
         rule["tiles.offline_file"] = "A .pmtiles file name in the data folder's maps folder (no folders), or null."
     if rule:
         raise invalid(rule)
+    if req.account["cars"] != "all" and any(cur[k] != new[k] for k in OF_EVERY_CAR):
+        raise not_allowed(OF_EVERY_CAR_WORDS)
+    if req.account["cars"] != "all" and cur["trusted_proxies"] != new["trusted_proxies"]:
+        raise not_allowed(EVERY_ACCOUNT_WORDS)
+    if cur["trusted_proxies"] != new["trusted_proxies"] and _shut_out(req, new["trusted_proxies"]):
+        raise conflict("two_step_first", SHUTS_YOU_OUT_WORDS)
     with st.lock:
         new["version"] = cur["version"] + 1
         st.server_settings = new
@@ -382,12 +454,20 @@ def geocode_status(req):
             "offline_data": {"present": True, "name": g["dataset"], "places": 48_213, "built_ms": req.app.cfg.now_ms
                              - 40 * DAY, "download": geonames_download(req)},
             "cache_size": 1_842, "rounding_m": g["rounding_m"],
-            "online": {"enabled": g["mode"] == "online", "url": g.get("url"), "last_error": None, "retry_ms": None}}
+            "online": {"enabled": g["mode"] == "online", "url": g.get("url") if req.is_admin else None,
+                       "last_error": None, "retry_ms": None}}
+
+
+# where the vault's keys lie: told to an admin who sees every car only (as the server)
+KEY_NOTICES = ("recovery_key_unsaved", "key_file_open", "key_file_with_data")
 
 
 def notices(req):
     items = []
+    every = req.is_admin and req.account["cars"] == "all"
     for n in req.store.notices:
+        if n["code"] in KEY_NOTICES and not every:
+            continue
         n = dict(n)
         if n["code"] == "certificate_expiring":
             if not getattr(req.store, "cert_own", False):
@@ -416,6 +496,11 @@ def notices(req):
         from .fullrebuild import notices as full_notices
         if req.account["cars"] == "all":
             items += full_notices(req)  # (they name the cars of the run: any car)
+        from .stream_deck import notices as deck_notices
+        items += deck_notices(req)
+        if every:
+            from .mqtt_broker import notices as broker_notices
+            items += broker_notices(req)
         from .repair import notices as repair_notices
         items += repair_notices(req)
         from .car_control_settings import notices as control_notices
@@ -590,7 +675,8 @@ def ui_pack_download(req):
 # ------------------------------------------------------------------ per-car health
 
 
-# the car with logs missing on the server (ingest::missing): three still asked of the car, one it no longer has
+# the car with logs missing on the server (ingest::missing): three still asked of the car, one it no longer has,
+# and a day whose stored logs can't be read
 MISSING_CAR = "c2"
 
 
@@ -601,10 +687,10 @@ def missing_logs(req, cid):
     scanned = now - now % DAY + 4 * HOUR - (DAY if now % DAY < 4 * HOUR else 0)
     if cid != MISSING_CAR:
         return {"count": 0, "oldest_ms": None, "found_ms": None, "asked": False, "asked_ms": None, "gone": 0,
-                "gone_oldest_ms": None, "scanned_ms": scanned}
+                "gone_oldest_ms": None, "scanned_ms": scanned, "unreadable_days": []}
     return {"count": 3, "oldest_ms": now - 9 * DAY - 5 * HOUR, "found_ms": scanned - 2 * DAY, "asked": True,
             "asked_ms": scanned - 2 * DAY + 7 * MIN, "gone": 1, "gone_oldest_ms": now - 23 * DAY - 2 * HOUR,
-            "scanned_ms": scanned}
+            "scanned_ms": scanned, "unreadable_days": [date_str(now - 40 * DAY, "UTC")]}
 
 
 def missing_count(req, cid):
@@ -694,6 +780,8 @@ def _car_health(req):
     missing = missing_logs(req, cid)
     if missing["count"]:
         reasons.append("logs_missing")
+    if missing["unreadable_days"]:
+        reasons.append("logs_unreadable")
     disagree = gps_disagreement(req, cid)
     if disagree:
         reasons.append("gps_inputs_disagree")

@@ -750,3 +750,77 @@ fn days_read_while_their_month_is_packed_and_written_never_fail_or_go_missing() 
     });
     assert_eq!(t.db.read_points::<Sample>(car, Source::Live, feb(1), feb(21)).unwrap(), fixed);
 }
+
+/// One damaged day and one damaged table: a pass that keeps what it skipped from step to step leaves both as they are
+/// and packs everything else of the car.
+#[test]
+fn a_pass_goes_past_a_damaged_day_and_a_damaged_table_and_packs_the_rest() {
+    let mut t = test_db(quiet());
+    let car = history(&t);
+    let before = reads(&t.db, car);
+    // a table in a snapshot with a journal after it, and another table's journal
+    t.db.upsert(car, &[drive(car, 1, FEB1, 30, 2.0, Source::Live)]).unwrap();
+    t.db.settle(car, 0).unwrap();
+    t.db.upsert(car, &[drive(car, 2, FEB1 + H, 30, 2.0, Source::Live)]).unwrap();
+    let update = model::Update {
+        car,
+        start_ms: FEB1,
+        end_ms: None,
+        version: "2024.1.1".into(),
+        source: Source::Live,
+        inputs: model::Inputs::NONE,
+    };
+    t.db.upsert(car, &[db::UpdateRow { id: 3, update }]).unwrap();
+    let (sdir, cdir) = (seg(&t, car, "samples.can"), seg(&t, car, "charge.can"));
+    let car_dir = t.data.join("db/cars").join(car.to_string());
+    let files = [sdir.join("2024-02-02.snap"), car_dir.join("drives.snap")];
+    let good = files.each_ref().map(|f| std::fs::read(f).unwrap());
+    let bad = good.clone().map(|mut b| {
+        let last = b.len() - 1;
+        b[last] ^= 0x40;
+        b
+    });
+    for (f, b) in files.iter().zip(&bad) {
+        std::fs::write(f, b).unwrap();
+    }
+    t.reopen(quiet());
+
+    let mut skipped = db::Skipped::default();
+    let mut steps = 0;
+    while t.db.compact_series_past(car, APR10, 2, None, &mut skipped).unwrap().more {
+        steps += 1;
+        assert!(steps < 1000, "the pass never ends");
+    }
+    assert!(!t.db.settle_past(car, APR10, None, &mut skipped).unwrap().more);
+    let named: Vec<&str> = skipped
+        .errors()
+        .iter()
+        .map(|e| match e {
+            Error::Damaged { file, .. } => file.rsplit('/').next().unwrap(),
+            e => panic!("{e}"),
+        })
+        .collect();
+    assert_eq!(named, ["2024-02-02.snap", "drives.snap"]);
+    assert_eq!(t.db.damaged().len(), 2, "told to the owner too");
+    for (f, b) in files.iter().zip(&bad) {
+        assert_eq!(&std::fs::read(f).unwrap(), b, "{} is left as it was", f.display());
+    }
+    // only the damaged day's month keeps its days as files of their own, their journals folded
+    assert_eq!(names(&sdir, ".pack"), ["2024-03.pack"]);
+    assert_eq!(names(&sdir, ".snap").len(), 6);
+    assert!(names(&sdir, ".log").is_empty());
+    assert_eq!(names(&cdir, ""), ["2024-02.pack", "2024-03.pack"]);
+    assert!(car_dir.join("drives.log").exists() && !car_dir.join("updates.log").exists());
+    // a pass that skips nothing still says what it met
+    damaged_in(t.db.compact_series(car, APR10, 1000).unwrap_err(), "samples.can/2024-02-02.snap");
+
+    // put back: the next pass takes the rest in, and nothing reads differently
+    for (f, b) in files.iter().zip(&good) {
+        std::fs::write(f, b).unwrap();
+    }
+    t.reopen(quiet());
+    compact(&t.db, car, APR10);
+    assert_eq!(names(&sdir, ""), ["2024-02.pack", "2024-03.pack"]);
+    assert_eq!(reads(&t.db, car), before);
+    assert_eq!(t.db.count::<model::Drive>(car).unwrap(), 2);
+}

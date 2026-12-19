@@ -12,7 +12,8 @@
 //! only its logs whose positions came from the Screenmate's own GPS frames are decoded again (the rest read the same
 //! whatever the layout); a car's source order changed, its windows are built again from what is stored (the order
 //! only says which input wins when they are joined), nothing decoded again. Each is noted on the car before its job
-//! starts and cleared once done, so a restart in between does it then ([`records::Redo`]).
+//! starts and cleared once done, so a restart in between does it then ([`records::Redo`]). A whole rebuild asked for is
+//! noted on its cars the same way ([`records::rebuild_asked`]) until its job puts the car's mark.
 
 use crate::history::Run;
 use crate::records::{self, Outcome, RebuildMark, Redo};
@@ -20,8 +21,46 @@ use crate::versions::Cause;
 use crate::{Engine, Event, Result, lock, now_ms};
 use model::CarId;
 use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Held from the note of a whole rebuild asked for to its job being listed, and by whoever takes notes away
+/// ([`records::rebuild_asked`]), so a note is never taken for one no job is there for, nor taken away unseen. Lock
+/// order: a car's lock, then this, then the jobs' locks.
+static ASKS: Mutex<()> = Mutex::new(());
+
+/// Whether the period `a` holds all of `b`.
+fn holds_all(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.0 <= b.0 && b.1 <= a.1
+}
+
+/// The days at most that are looked at for whether a car's history follows its preferred CAN key
+/// ([`Engine::follows_another_key`]), the other key's logs decoded in each at most, and the seconds that show it.
+const FOLLOW_DAYS: usize = 16;
+const FOLLOW_LOGS: usize = 8;
+const FOLLOW_SECONDS: usize = 3;
+
+/// The spans of the samples of the day's decoded logs, by their start, with their names: those of the CAN key `key`
+/// (`of_it`), or those of every other.
+fn sample_spans<'a>(rec: &'a records::DayRec, key: &str, of_it: bool) -> Vec<((u64, u64), &'a str)> {
+    let mut out = Vec::new();
+    for (name, e) in &rec.logs {
+        if let Outcome::Decoded { samples_from_ms: Some(a), samples_to_ms: Some(b), .. } = &e.outcome
+            && (e.key == key) == of_it
+        {
+            out.push(((*a, *b), name.as_str()));
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// How long the span shares with the last of `others` (by their start) that begins before it ends.
+fn shared_ms((a, b): (u64, u64), others: &[((u64, u64), &str)]) -> u64 {
+    let before = others.partition_point(|o| o.0.0 < b);
+    others[..before].last().map_or(0, |o| o.0.1.min(b).saturating_sub(o.0.0.max(a)))
+}
 
 /// What to rebuild: a car or every car, over a period (both ends open by default: the whole history).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -161,7 +200,7 @@ pub(crate) struct JobState {
     before: Mutex<Option<(u64, u64)>>,
     /// The cars a whole rebuild put its mark on (done since, or the mark left for the next start): a stop leaves a
     /// mark on the others ([`Engine::rebuild_left_for_next_start`]).
-    marked: Mutex<std::collections::BTreeSet<CarId>>,
+    marked: Mutex<BTreeSet<CarId>>,
 }
 
 /// Where a full rebuild's car under way stands, the logs decoded before a restart counted in
@@ -363,7 +402,7 @@ impl JobState {
             days_final: AtomicU64::new(0),
             before: Mutex::new(None),
             crash_after: AtomicU64::new(0),
-            marked: Mutex::new(std::collections::BTreeSet::new()),
+            marked: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -457,6 +496,9 @@ impl Engine {
     /// Once the engine is stopping none is started (an error): the job writes the data folder by itself, and a stop
     /// waits for the job under way ([`Engine::stop_writers`]), which ends at its next safe step, what it did not do left
     /// marked for the next start ([`Engine::rebuild_left_for_next_start`]).
+    ///
+    /// A whole rebuild is noted on its cars before its job is listed ([`records::rebuild_asked`]), until the job has
+    /// put its mark there: a server killed while it waits asks for it again at its next start ([`Engine::ask_again`]).
     pub fn rebuild_because(&self, scope: Scope, what: What, cause: Cause, settle: bool) -> Result<Job> {
         let handle = self.handle()?;
         let (from_ms, to_ms) =
@@ -484,9 +526,14 @@ impl Engine {
         };
         let settle_until = if settle { now_ms().saturating_add(self.inner.opts.rebuild_settle_ms) } else { 0 };
         let st = {
+            let _asks = lock(&ASKS);
+            if what.whole {
+                self.note_asked(scope.car, (from_ms, to_ms))?;
+            }
             let mut pending = lock(&self.inner.pending_jobs);
             let waiting = pending.get(&scope.car).or_else(|| scope.car.and(pending.get(&None))).cloned();
-            if let Some(st) = waiting {
+            // (never one cancelled that has not noticed yet: it does nothing any more)
+            if let Some(st) = waiting.filter(|st| !st.cancelled()) {
                 st.take_in(from_ms, to_ms, what, cause, settle_until);
                 return Ok(st.view());
             }
@@ -513,6 +560,13 @@ impl Engine {
             // ended by the stop: what it did not do is left marked for the next start (no failure)
             let stopped = r.as_ref().is_err_and(Engine::stopped_here);
             let r = if stopped { e.rebuild_left_for_next_start(&st) } else { r };
+            // (cancelled: what it had not begun is not wanted any more)
+            if !stopped
+                && st.cancelled()
+                && let Err(x) = e.asked_cancelled(&st)
+            {
+                tracing::warn!("a cancelled rebuild is still noted as asked for: {x}");
+            }
             let status = match &r {
                 Ok(()) if stopped => {
                     *lock(&st.error) = Some(crate::STOPPED_HERE.into());
@@ -630,6 +684,231 @@ impl Engine {
         Ok(())
     }
 
+    /// Notes a whole rebuild of `span` as asked for on `car` (`None`: on every car). The caller holds [`ASKS`].
+    fn note_asked(&self, car: Option<CarId>, span: (u64, u64)) -> Result<()> {
+        let db = &self.inner.db;
+        for car in self.rebuild_cars(car)? {
+            if db.car(car)?.is_none() {
+                continue;
+            }
+            // (a full rebuild's copy made before now may lack what this one is for: its switch leaves the note)
+            lock(&self.inner.asked_here).insert(car);
+            if !records::asked_copied(db, car)?.is_empty() {
+                records::put_asked_copied(db, car, &[])?;
+            }
+            let mut asked = records::rebuild_asked(db, car)?;
+            if asked.iter().any(|&a| holds_all(a, span)) {
+                continue;
+            }
+            asked.retain(|&a| !holds_all(span, a));
+            asked.push(span);
+            records::put_rebuild_asked(db, car, &asked)?;
+        }
+        Ok(())
+    }
+
+    /// Notes that the whole history of `car` is to be made again, before the change that asks for it is stored: the
+    /// caller asks for it right after ([`Engine::rebuild_because`]), and the next start does should the server be
+    /// killed in between ([`Engine::ask_again`]). Nothing on an engine not running.
+    pub(crate) fn note_whole_asked(&self, car: CarId) -> Result<()> {
+        if self.handle().is_err() {
+            return Ok(());
+        }
+        let _asks = lock(&ASKS);
+        self.note_asked(Some(car), (0, u64::MAX))
+    }
+
+    /// The car's rebuild mark over `span` is put: the whole rebuilds asked for that it covers are its work now.
+    fn asked_marked(&self, car: CarId, span: (u64, u64)) -> Result<()> {
+        let _asks = lock(&ASKS);
+        let mut asked = records::rebuild_asked(&self.inner.db, car)?;
+        let before = asked.len();
+        asked.retain(|&a| !holds_all(span, a));
+        if asked.len() != before {
+            records::put_rebuild_asked(&self.inner.db, car, &asked)?;
+        }
+        Ok(())
+    }
+
+    /// The job was cancelled: the notes of what it was asked for go from the cars it did not begin, all but those
+    /// another job is there for.
+    fn asked_cancelled(&self, st: &JobState) -> Result<()> {
+        if !lock(&st.what).whole {
+            return Ok(());
+        }
+        let db = &self.inner.db;
+        let span = st.period();
+        let _asks = lock(&ASKS);
+        for car in self.rebuild_cars(st.car)? {
+            if lock(&st.marked).contains(&car) {
+                continue;
+            }
+            let mut asked = records::rebuild_asked(db, car)?;
+            let before = asked.len();
+            asked.retain(|&a| !holds_all(span, a) || self.job_there_for(car, a, false));
+            if asked.len() != before {
+                records::put_rebuild_asked(db, car, &asked)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a whole rebuild of `span` of the car is some job's to do still: one waiting, or under way and not at
+    /// the car yet. One cancelled that has not ended counts with `ending`: the note is its to take away.
+    fn job_there_for(&self, car: CarId, span: (u64, u64), ending: bool) -> bool {
+        lock(&self.inner.jobs).values().any(|j| {
+            (j.car.is_none() || j.car == Some(car))
+                && *lock(&j.status) == JobStatus::Running
+                && (ending || !j.cancelled())
+                && lock(&j.what).whole
+                && holds_all(j.period(), span)
+                && !lock(&j.marked).contains(&car)
+        })
+    }
+
+    /// Asks again for the whole rebuilds of the car that were asked for and that no job is there for: the server was
+    /// killed before their job began, or it failed before it did. After a look at the car ([`Engine::reconcile_car`]).
+    /// Not while a full rebuild comes first ([`Engine::full_comes_first`]): it decodes every log beside the history in
+    /// use, and one in place would empty that for hours to the same end. Its switch takes the notes it settled away
+    /// ([`Engine::asked_switched`]) and asks for a look, as its end without a switch does.
+    pub(crate) fn ask_again(&self, car: CarId) -> Result<()> {
+        if self.is_stopping() || self.handle().is_err() || self.full_comes_first(car) {
+            return Ok(());
+        }
+        let left: Vec<(u64, u64)> = {
+            let _asks = lock(&ASKS);
+            let mut asked = records::rebuild_asked(&self.inner.db, car)?;
+            asked.retain(|&a| !self.job_there_for(car, a, true));
+            asked
+        };
+        for (from_ms, to_ms) in left {
+            let scope = Scope { car: Some(car), from_ms: Some(from_ms), to_ms: Some(to_ms) };
+            let cause = Cause::new("asked_before_stop", "Asked for before the server stopped, and not begun then");
+            self.rebuild_because(scope, What::WHOLE, cause, false)?;
+        }
+        Ok(())
+    }
+
+    /// A full rebuild is about to copy the car: the whole rebuilds asked for whose change is in that copy are noted
+    /// beside it, for its switch ([`Engine::asked_switched`]). Those of a server before this start alone: what one
+    /// asked for since is for may not be stored yet (a note is put before its change).
+    pub(crate) fn asked_copied(&self, car: CarId) -> Result<()> {
+        let db = &self.inner.db;
+        let _asks = lock(&ASKS);
+        let here = lock(&self.inner.asked_here).contains(&car);
+        let asked = if here { Vec::new() } else { records::rebuild_asked(db, car)? };
+        records::put_asked_copied(db, car, &asked)
+    }
+
+    /// The car was switched to the history a full rebuild made of its copy: the whole rebuilds asked for before that
+    /// copy are done with it, all but those asked for again since ([`Engine::note_asked`]).
+    pub(crate) fn asked_switched(&self, car: CarId) -> Result<()> {
+        let db = &self.inner.db;
+        let _asks = lock(&ASKS);
+        let copied = records::asked_copied(db, car)?;
+        if copied.is_empty() {
+            return Ok(());
+        }
+        let mut asked = records::rebuild_asked(db, car)?;
+        asked.retain(|a| !copied.contains(a));
+        records::put_rebuild_asked(db, car, &asked)?;
+        records::put_asked_copied(db, car, &[])
+    }
+
+    /// Whether the car's drives and charges since `since_ms` are all there as far as rebuilds in place go: none of
+    /// that time is under way or about to be, carried on from before a restart too, nor is a repair of the car's drives
+    /// table. A rebuild left to a full rebuild is neither: that one is made beside the history in use.
+    pub fn history_settled(&self, car: CarId, since_ms: u64) -> Result<bool> {
+        let db = &self.inner.db;
+        if self.repair_running(car) || self.repair_report(car)?.is_some_and(|r| r.running() || r.cut_off()) {
+            return Ok(false);
+        }
+        // (the notes before the mark: a job puts its mark before it takes its note away)
+        let asked = records::rebuild_asked(db, car)?;
+        let mut asked = asked.into_iter().filter(|a| a.1 > since_ms);
+        if asked.any(|a| self.job_there_for(car, a, true) || !self.full_comes_first(car)) {
+            return Ok(false);
+        }
+        Ok(records::rebuild_mark(db, car)?.is_none_or(|m| m.to_ms <= since_ms))
+    }
+
+    /// A server before kept a rebuild asked for in memory alone: killed before it began, a preferred key was stored and
+    /// the history never followed it, and nothing tells so. Looked at once for each car with two CAN keys and a
+    /// preferred one set by such a server: its history is made again only where its stored seconds show that they come
+    /// from another key ([`Engine::follows_another_key`]), never where that can't be told.
+    pub(crate) fn preferred_key_followed(&self, car: CarId) -> Result<()> {
+        let db = &self.inner.db;
+        let Some(c) = db.car(car)? else { return Ok(()) };
+        let chosen = c.vehicle_keys.len() > 1 && c.preferred_key.as_ref().is_some_and(|k| c.vehicle_keys.contains(k));
+        if !chosen || self.is_stopping() || self.handle().is_err() || records::preferred_asked(db, car)? {
+            return Ok(());
+        }
+        // (made again with the preferred key soon, or made with another decoding, which no log decoded now can be
+        // compared with: looked at once it is made)
+        if self.full_comes_first(car) || self.version_held(car) {
+            return Ok(());
+        }
+        // (never told by the rebuilds kept: one done for a key chosen before this one says nothing of it)
+        match self.follows_another_key(&c) {
+            Ok(true) => self.note_whole_asked(car)?,
+            Ok(false) => {}
+            Err(e) if self.is_stopping() => return Err(e),
+            Err(e) => {
+                tracing::warn!("car {car}: whether its history follows its preferred CAN key can't be told: {e}");
+                return Ok(());
+            }
+        }
+        // (a log that could not be read as the engine is stopping tells nothing: looked at again at the next start)
+        self.stop_point()?;
+        records::put_preferred_asked(db, car)
+    }
+
+    /// Whether the car's stored seconds show that its history was not made with its preferred CAN key: where a log of
+    /// that key and one of another shared the time, the preferred key's has it ([`Engine::write_samples`]), so seconds
+    /// stored there that are the other log's to the last value, and not the preferred one's, were written before it
+    /// was chosen. Looked for in [`FOLLOW_DAYS`] days at most, from the car's oldest to its newest (the logs that came
+    /// after the choice follow it, whatever the older ones do).
+    fn follows_another_key(&self, c: &model::Car) -> Result<bool> {
+        let Some(preferred) = c.preferred_key.as_deref() else { return Ok(false) };
+        let db = &self.inner.db;
+        // the days two keys shared, each with the preferred key's log that shares the most of one other log's time
+        let mut days: Vec<(u32, String, (u64, u64))> = Vec::new();
+        for d in records::meta(db, c.id)?.days {
+            self.stop_point()?;
+            let rec = records::day(db, c.id, d)?;
+            let others = sample_spans(&rec, preferred, false);
+            if others.is_empty() {
+                continue;
+            }
+            let mine = sample_spans(&rec, preferred, true);
+            if let Some((span, name)) = mine.into_iter().max_by_key(|m| shared_ms(m.0, &others))
+                && shared_ms(span, &others) > 0
+            {
+                days.push((d, name.to_string(), span));
+            }
+        }
+        let Some(last) = days.len().checked_sub(1) else { return Ok(false) };
+        let picked: BTreeSet<usize> = (0..FOLLOW_DAYS).map(|i| i * last / (FOLLOW_DAYS - 1)).collect();
+        for i in picked {
+            self.stop_point()?;
+            let (d, name, (a, b)) = &days[i];
+            let Some(mine) = self.samples_as_stored(c, name) else { continue };
+            let mine: BTreeMap<u64, model::Sample> = mine.into_iter().map(|p| (p.t_ms, p)).collect();
+            let stored = self.smo_points(c.id, *a, *b)?;
+            let rec = records::day(db, c.id, *d)?;
+            let others = sample_spans(&rec, preferred, false);
+            for (_, other) in others.into_iter().filter(|o| o.0.0 < *b && o.0.1 > *a).take(FOLLOW_LOGS) {
+                let Some(theirs) = self.samples_as_stored(c, other) else { continue };
+                let theirs: BTreeMap<u64, model::Sample> = theirs.into_iter().map(|p| (p.t_ms, p)).collect();
+                let only_theirs = |p: &model::Sample| theirs.get(&p.t_ms) == Some(p) && mine.get(&p.t_ms) != Some(p);
+                if stored.iter().filter(|&p| only_theirs(p)).count() >= FOLLOW_SECONDS {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// The cars a rebuild of `car` (`None`: of every car) is of.
     fn rebuild_cars(&self, car: Option<CarId>) -> Result<Vec<CarId>> {
         Ok(match car {
@@ -662,8 +941,10 @@ impl Engine {
         };
         let cut_from_ms = if to_ms == u64::MAX { None } else { self.cut_from(car, to_ms)? };
         let end_clear = to_ms == u64::MAX || cut_from_ms.is_none();
-        let mark = RebuildMark { from_ms, to_ms, started_ms: now_ms(), cleared: false, end_clear, cut_from_ms };
+        let started_ms = now_ms();
+        let mark = RebuildMark { from_ms, to_ms, started_ms, cleared: false, end_clear, cut_from_ms, cleared_ms: None };
         records::put_rebuild_mark(db, car, Some(&mark))?;
+        self.asked_marked(car, (from_ms, to_ms))?;
         Ok(true)
     }
 
@@ -807,8 +1088,19 @@ impl Engine {
                 // the period's end is cleared, should a log worked on meanwhile have made a drive or charge across it)
                 let cut_from_ms = if to_ms == u64::MAX { None } else { self.cut_from(car, to_ms)? };
                 let end_clear = to_ms == u64::MAX || cut_from_ms.is_none();
-                let mark = RebuildMark { from_ms, to_ms, started_ms, cleared: false, end_clear, cut_from_ms };
+                let mark = RebuildMark {
+                    from_ms,
+                    to_ms,
+                    started_ms,
+                    cleared: false,
+                    end_clear,
+                    cut_from_ms,
+                    cleared_ms: None,
+                };
                 records::put_rebuild_mark(db, car, Some(&mark))?;
+                // (from here on the mark is what a restart carries on from; taken away before the clearing, so a
+                // change asked for from now on keeps a note of its own)
+                self.asked_marked(car, (from_ms, to_ms))?;
                 lock(&st.marked).insert(car);
             }
             // (a part at a time, the car let go between them: the whole history's clearing held it for long)
@@ -832,6 +1124,7 @@ impl Engine {
                     mark.cut_from_ms = None;
                 }
                 mark.cleared = true;
+                mark.cleared_ms = Some(now_ms());
                 records::put_rebuild_mark(db, car, Some(&mark))?;
                 (mark.from_ms, mark.to_ms)
             };
@@ -1193,6 +1486,7 @@ impl Engine {
             || !records::dirty(db, car).unwrap_or_default().is_empty()
             || records::redo(db, car, Redo::Positions).unwrap_or(None).is_some()
             || records::redo(db, car, Redo::Inputs).unwrap_or(None).is_some()
+            || !records::rebuild_asked(db, car).unwrap_or_default().is_empty()
             || lock(&self.inner.pending_jobs).keys().any(|k| k.is_none() || *k == Some(car))
     }
 }

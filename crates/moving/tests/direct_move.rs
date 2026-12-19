@@ -358,6 +358,24 @@ async fn wrong_expired_reused_and_too_old_codes_are_refused() {
     let p = blocking(move || pull::begin(&d, &k, &a, &c, &older)).await.unwrap_err();
     assert_eq!(p.code, "too_old", "{p}");
     assert!(moving::old::status(&old.data, &old.vault).unwrap().code.unwrap().claimed.is_none());
+    // one of the same version that says no data format (or a lower one) could not read this one's files: the same
+    let parsed = moving::code::MoveCode::parse(&code).unwrap();
+    let (auth, at) = (*parsed.keys().auth, Address { host: "127.0.0.1".into(), port: o.addr.port() });
+    let (status, said) = blocking(move || {
+        let mut c = Client::any(at);
+        let (_, exporter) = c.seen().unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "v": 1, "claim": hex::encode([5u8; 16]), "app": APP,
+            "proof": hex::encode(moving::proto::client_proof(&auth, &exporter)),
+        }))
+        .unwrap();
+        let r = c.request("POST", "/api/move/v1/claim", &[("Content-Type", "application/json")], &body).unwrap();
+        (r.status, String::from_utf8(r.bytes(1 << 20).unwrap()).unwrap())
+    })
+    .await;
+    assert_eq!(status, 409, "{said}");
+    assert!(said.contains("too_old") && said.contains("newer format"), "{said}");
+    assert!(moving::old::status(&old.data, &old.vault).unwrap().code.unwrap().claimed.is_none());
     // the right code is taken
     let (d, k, a, c) = (data.clone(), keys.clone(), addr.clone(), code.clone());
     blocking(move || pull::begin(&d, &k, &a, &c, &opts())).await.unwrap();
@@ -576,7 +594,7 @@ async fn fake_server(port: u16, hits: Arc<Mutex<usize>>) -> (SocketAddr, tokio::
     let made = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let id = Identity {
         chain: vec![made.cert.der().clone()],
-        key: rustls::pki_types::PrivateKeyDer::Pkcs8(made.key_pair.serialize_der().into()),
+        key: rustls::pki_types::PrivateKeyDer::Pkcs8(made.signing_key.serialize_der().into()),
     };
     let fp = id.fingerprint();
     let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
@@ -969,6 +987,7 @@ async fn a_fetch_the_new_server_stops_reading_does_not_hold_the_pause_for_ever()
                 v: 1,
                 claim: hex::encode([5u8; 16]),
                 app: APP.into(),
+                data_format: moving::DATA_FORMAT,
                 proof: hex::encode(proto::client_proof(&auth, &exporter)),
             };
             let body = serde_json::to_vec(&req).unwrap();
@@ -1106,5 +1125,161 @@ async fn a_move_that_lost_its_session_carries_on_with_a_new_code() {
     moving::old::undo(&old.data, &old.vault).unwrap().unwrap();
     let st = moving::old::status(&old.data, &old.vault).unwrap();
     assert!(st.last_undone_ms.is_some_and(|t| t >= before));
+    o.stop();
+}
+
+/// The switch of a move into a server that never started is stopped once all of the data is in place (here its note
+/// can't be written): carried on, it keeps the accounts, the database and the certificate it had brought in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_switch_cut_off_and_carried_on_keeps_what_it_brought_in() {
+    let old = server();
+    fill(&old).await;
+    const BROUGHT: [&str; 5] =
+        ["accounts/account-1.sealed", "web/overview.sealed", "db/cars/1/drives.log", "migrated.json", "tls/key.sealed"];
+    for p in &BROUGHT[..2] {
+        old.vault.write_file(&old.data.join(p), &moving::plain::label_of(p), b"made-up").unwrap();
+    }
+    let o = run_server(&old.data, old.vault.clone(), 0).await;
+    let (_d, data, keys) = empty();
+    let (d, k, a, c) = (data.clone(), keys.clone(), address(&o), code_of(&old));
+    let mut first = opts();
+    first.first_start_also = moving::import::WEB_FIRST_START.iter().map(|n| n.to_string()).collect();
+    blocking(move || pull::begin(&d, &k, &a, &c, &first)).await.unwrap();
+    // a file where the notes' folder goes
+    let in_the_way = data.join(moving::import::NOTES);
+    std::fs::write(&in_the_way, b"").unwrap();
+    let (d, k) = (data.clone(), keys.clone());
+    blocking(move || pull::run(&d, &k, &opts())).await.unwrap_err();
+    assert!(matches!(pull::pending(&data, &keys), pull::Pending::Moving { phase: pull::Phase::Switching, .. }));
+    std::fs::remove_file(&in_the_way).unwrap();
+    let (d, k) = (data.clone(), keys.clone());
+    blocking(move || pull::run(&d, &k, &opts())).await.unwrap();
+    for p in BROUGHT {
+        assert!(std::fs::read(data.join(p)).ok() == std::fs::read(old.data.join(p)).ok(), "{p}");
+        assert!(data.join(p).exists(), "{p}");
+    }
+    o.stop();
+}
+
+/// Runs the move staged in these folders on a thread of its own, and waits until the old server handed its data over.
+async fn run_until_moved(
+    o: &Running,
+    data: &Path,
+    keys: &Path,
+) -> tokio::task::JoinHandle<Result<pull::Done, pull::Problem>> {
+    let (d, k) = (data.to_path_buf(), keys.to_path_buf());
+    let run = tokio::task::spawn_blocking(move || pull::run(&d, &k, &opts()));
+    let until = Instant::now() + Duration::from_secs(60);
+    while !o.offer.is_moved() {
+        assert!(Instant::now() < until && !run.is_finished(), "the old server never handed over");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    run
+}
+
+/// The old server handed over and its inputs still stop: what they and its pages wrote since the last round comes
+/// along, and a `move cancel` on the new server in that moment keeps the copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_old_server_writes_until_it_stopped_comes_along() {
+    let old = server();
+    fill(&old).await;
+    let write = |text: &[u8]| {
+        let p = old.data.join("web/prefs/1.sealed");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        old.vault.write_file(&p, "web/prefs", text).unwrap();
+    };
+    write(b"before the move");
+    let o = run_server(&old.data, old.vault.clone(), 0).await;
+    o.offer.expect_quiet();
+    let (_d, data, keys) = empty();
+    let (d, k, a, c) = (data.clone(), keys.clone(), address(&o), code_of(&old));
+    blocking(move || pull::begin(&d, &k, &a, &c, &opts())).await.unwrap();
+    let run = run_until_moved(&o, &data, &keys).await;
+    let (d, k) = (data.clone(), keys.clone());
+    let r = blocking(move || pull::cancel(&d, &k)).await;
+    assert!(matches!(r, Err(moving::Error::Finished(_))), "{r:?}");
+    assert!(data.join(pull::STAGING).exists(), "the only new copy is kept");
+    write(b"saved while the inputs stopped");
+    o.offer.quiet("a test's inputs");
+    run.await.unwrap().unwrap();
+    let v = new_vault(&data, &keys);
+    let there = v.read_file(&data.join("web/prefs/1.sealed"), "web/prefs").unwrap().unwrap();
+    assert_eq!(&there[..], b"saved while the inputs stopped");
+    assert_eq!(common::carried(&old.data), common::carried(&data), "every file the same bytes and times");
+    o.stop();
+}
+
+/// The finish was sent, its answer is out and the old server can't be reached: a `move cancel` keeps the copy and
+/// says why; the owner who knows better removes it all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_keeps_the_copy_while_nobody_knows_whether_the_old_server_handed_over() {
+    let old = server();
+    fill(&old).await;
+    let o = run_server(&old.data, old.vault.clone(), 0).await;
+    o.offer.expect_quiet();
+    let (proxy, _, ptask) = cutting_proxy(o.addr, 0).await;
+    let (_d, data, keys) = empty();
+    let (d, k, a, c) = (data.clone(), keys.clone(), format!("127.0.0.1:{}", proxy.port()), code_of(&old));
+    blocking(move || pull::begin(&d, &k, &a, &c, &opts())).await.unwrap();
+    let run = run_until_moved(&o, &data, &keys).await;
+    // no new connection gets through from now on
+    ptask.abort();
+    let _ = ptask.await;
+    let (d, k) = (data.clone(), keys.clone());
+    let r = blocking(move || pull::cancel(&d, &k)).await;
+    assert!(matches!(r, Err(moving::Error::MayBeDone(_))), "{r:?}");
+    assert!(pull::status(&data, &keys).unwrap().is_some(), "the copy is kept");
+    assert!(!run.is_finished(), "and the move still waits for its answer");
+    let (d, k) = (data.clone(), keys.clone());
+    assert!(blocking(move || pull::cancel_anyway(&d, &k)).await.unwrap());
+    assert!(!data.join(pull::STAGING).exists() && !keys.join(pull::STAGING).exists());
+    o.offer.quiet("a test's inputs");
+    assert_eq!(run.await.unwrap().err().unwrap().code, "cancelled_here");
+    assert!(!data.join(pull::STAGING).exists(), "the answer didn't bring it back");
+    o.stop();
+}
+
+/// The new server works on its own copy for longer than the old server keeps a quiet pause: the old server hears from
+/// it meanwhile, so the pause stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_pause_stays_while_the_new_server_checks_its_copy() {
+    let old = server();
+    fill(&old).await;
+    let mut o = run_server(&old.data, old.vault.clone(), 0).await;
+    // the pause's timers run when the test says so
+    o.tasks[1].abort();
+    let _ = (&mut o.tasks[1]).await;
+    let (_d, data, keys) = empty();
+    let (d, k, a, c) = (data.clone(), keys.clone(), address(&o), code_of(&old));
+    blocking(move || pull::begin(&d, &k, &a, &c, &opts())).await.unwrap();
+    let kept = Arc::new(AtomicBool::new(false));
+    let mut op = opts();
+    op.keep_pause = Duration::from_millis(20);
+    let halt = op.stop.clone();
+    let (offer, k2) = (o.offer.clone(), kept.clone());
+    op.before_digest = Some(Box::new(move || {
+        // the check takes "more than a minute"
+        offer.set_pause_heard(moving::old::PAUSE_QUIET + Duration::from_secs(5));
+        let until = Instant::now() + Duration::from_secs(10);
+        while offer.pause_heard().is_some_and(|h| h > moving::old::PAUSE_QUIET) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        offer.tick_now();
+        k2.store(offer.is_paused(), Ordering::Relaxed);
+    }));
+    let (d, k) = (data.clone(), keys.clone());
+    let run = tokio::task::spawn_blocking(move || pull::run(&d, &k, &op));
+    let stop = Instant::now() + Duration::from_secs(60);
+    while !run.is_finished() && !kept.load(Ordering::Relaxed) && Instant::now() < stop {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if !kept.load(Ordering::Relaxed) {
+        // (the run would ask for pauses for ever: ended, so that this fails rather than hangs)
+        halt.store(true, Ordering::Relaxed);
+        let _ = run.await;
+        panic!("the old server ended the pause under the check");
+    }
+    run.await.unwrap().unwrap();
+    assert!(o.offer.is_moved());
     o.stop();
 }

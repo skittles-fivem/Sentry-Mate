@@ -115,6 +115,8 @@ export function invoiceNote(place, now = Date.now()) {
 /** The words for an entry's first day. */
 export const fromWord = (from) => (from ? `From ${from}` : 'From the start');
 
+// the server's own limits (price.rs)
+const MAX = [['per_kwh', 10], ['per_minute', 100]];
 /** Field errors of the typed entries before they are sent (keys as the server names them: prices.N.…). */
 export function checkPrices(list) {
   const e = {};
@@ -126,12 +128,13 @@ export function checkPrices(list) {
     seen.add(x.from ?? '');
     const p = x.price || {};
     if (!/^[A-Z]{3}$/.test(p.currency || '')) e[`${k}.price.currency`] = 'A currency code such as USD.';
-    for (const f of ['per_kwh', 'per_minute']) if (p[f] != null && (!Number.isFinite(p[f]) || p[f] < -10 || p[f] > 100)) e[`${k}.price.${f}`] = 'From −10 to 100.';
+    for (const [f, max] of MAX) if (p[f] != null && (!Number.isFinite(p[f]) || p[f] < 0 || p[f] > max)) e[`${k}.price.${f}`] = `From 0 to ${max}.`;
     if (p.session_fee != null && (!Number.isFinite(p.session_fee) || p.session_fee < 0 || p.session_fee > 1000)) e[`${k}.price.session_fee`] = 'From 0 to 1,000.';
     (p.rates || []).forEach((r, j) => {
       if (!(r.name || '').trim()) e[`${k}.price.rates.${j}.name`] = `Rate ${j + 1} needs a name.`;
       for (const t of ['from', 'to']) if (!HM_RX.test(r[t] || '')) e[`${k}.price.rates.${j}.${t}`] = `Rate ${j + 1}: a time as HH:MM.`;
       if (r.per_kwh == null && r.per_minute == null) e[`${k}.price.rates.${j}.per_kwh`] = `Rate ${j + 1} needs a price.`;
+      for (const [f, max] of MAX) if (r[f] != null && (!Number.isFinite(r[f]) || r[f] < 0 || r[f] > max)) e[`${k}.price.rates.${j}.${f}`] = `Rate ${j + 1}: a price from 0 to ${max}.`;
     });
     if (p.per_kwh == null && p.per_minute == null && p.session_fee == null && !(p.rates || []).length && !hasOtherKind(p)) e[`${k}.price`] = 'Give a price per kWh, per minute, a rate or a session fee.';
   });

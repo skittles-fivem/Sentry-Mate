@@ -103,7 +103,8 @@
 .ss-facts .ss-sha { font-size: max(0.75rem, var(--fs-floor)); }
 /* the one-line rows side by side where they fit; a warning keeps the whole width */
 .ss-upaddr { display: inline-flex; flex-wrap: wrap; align-items: center; gap: round(0.25rem, var(--e)) round(0.5rem, var(--e)); flex: 1 0 100%; min-width: 0; }
-.ss-cert-pin { margin: 0; color: var(--text-2); font-size: max(0.8125rem, var(--fs-floor)); }
+.ss-cert-pin, .ss-cert-told { margin: 0; color: var(--text-2); font-size: max(0.8125rem, var(--fs-floor)); }
+.ss-cert-told { overflow-wrap: anywhere; }
 /* (a grid, so the page's whole-pixel snap rounds its columns: core/snap.js) */
 .ss-status { display: grid; grid-template-columns: minmax(0, 1fr); gap: round(0.25rem, var(--e)) round(0.5rem, var(--e)); }
 .ss-status > .ss-check:not(.ss-check--quiet) { grid-column: 1 / -1; }

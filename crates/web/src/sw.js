@@ -74,6 +74,8 @@ const MEMORY_BYTES = 4 << 20;
 const MEMORY_AGE_MS = 10 * 60 * 1000;
 const STALE_OK = 'X-Sentry-Mate-Stale-Ok';
 const STALE = 'X-Sentry-Mate-Stale';
+// the server's clock on every answer of the API (crates/web/src/policy.rs NOW_HEADER)
+const NOW = 'X-Sentry-Mate-Now-Ms';
 const VERSIONED = /^\/_v\/([^/]+)\//;
 // which build of the interface an answer is from (crates/web/src/packs/mod.rs BUILD_HEADER)
 const BUILD = 'X-Sentry-Mate-Build';
@@ -85,7 +87,7 @@ const UPDATED = 'sentry-mate:updated';
 // the build the server was last seen to run (null: no answer from the network yet since this worker started)
 let serverBuild = null;
 
-// url -> { body: ArrayBuffer, status, type, at }; in the order they were kept (the oldest first)
+// url -> { body: ArrayBuffer, status, type, at, server }, `server` the server's time at `at` (null: not told); in the order they were kept (the oldest first)
 const memory = new Map();
 let memoryBytes = 0;
 // one more on every clear: work started before a clear keeps nothing
@@ -429,11 +431,16 @@ function api(event, req, path, url) {
   if (path === '/api/v1/events' || path.startsWith('/api/v1/events/')) return; // the live stream
   if (req.method !== 'GET') {
     if (!changesWho(path)) return;
-    const out = req.method === 'DELETE' && path === '/api/v1/session';
+    // signing out is the browser's own request, or it would not act on the answer's Clear-Site-Data (its own cache);
+    // what a read sent meanwhile keeps goes with the page's clear message, sent once it is signed out
+    if (req.method === 'DELETE' && path === '/api/v1/session') {
+      event.waitUntil(clear({ files: true }));
+      return;
+    }
     // dropped before (no read started now is kept) and again once the server has answered
-    event.respondWith(clear({ files: out }).then(() => fetch(req)).then(
-      (res) => clear({ files: out }).then(() => res),
-      (err) => clear({ files: out }).then(() => { throw err; })));
+    event.respondWith(clear({ files: false }).then(() => fetch(req)).then(
+      (res) => clear({ files: false }).then(() => res),
+      (err) => clear({ files: false }).then(() => { throw err; })));
     return;
   }
   if ((req.headers.get('accept') || '').includes('text/event-stream')) return;
@@ -494,13 +501,14 @@ async function read(event, req, key, path) {
 }
 
 async function remember(key, res, gen, zgen) {
+  const at = Date.now(), told = res.headers.get(NOW), server = /^\d+$/.test(told || '') ? +told : null;
   const type = res.headers.get('content-type') || '';
   if (!/^application\/([\w.-]+\+)?json/i.test(type)) return;
   if (/no-store/i.test(res.headers.get('cache-control') || '')) return;
   const body = await res.arrayBuffer();
   if (gen !== generation || zgen !== answersGen || body.byteLength > MEMORY_BYTES) return;
   forget(key);
-  memory.set(key, { body, status: res.status, type, at: Date.now() });
+  memory.set(key, { body, status: res.status, type, at, server });
   memoryBytes += body.byteLength;
   const now = Date.now();
   for (const [k, e] of memory) {
@@ -528,7 +536,10 @@ function forget(key) {
 
 function stale(e) {
   const headers = { 'Content-Type': e.type, 'Cache-Control': 'no-store' };
-  headers[STALE] = String(Math.max(0, Date.now() - e.at));
+  const age = Math.max(0, Date.now() - e.at);
+  headers[STALE] = String(age);
+  // the server's time now: a page whose first answers are all kept ones goes by it, not by this computer's clock
+  if (e.server !== null) headers[NOW] = String(e.server + age);
   return new Response(e.body.slice(0), { status: e.status, headers });
 }
 
@@ -538,6 +549,7 @@ async function clear({ files }) {
   generation += 1;
   memory.clear();
   memoryBytes = 0;
+  underway.clear(); // a read begun for the last account answers nobody who asks after this
   try {
     await caches.delete(SHELL);
     if (files) await caches.delete(ASSETS);

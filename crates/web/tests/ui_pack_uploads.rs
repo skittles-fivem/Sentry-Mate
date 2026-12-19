@@ -86,3 +86,67 @@ async fn a_zip_without_ui_json_is_refused_for_that() {
     let r = upload(&mut admin, &stray, &[("X-Sentry-Mate-Password", ADMIN_PASSWORD)]).await;
     assert_eq!(r.json()["error"]["fields"]["zip"], json!("readme.txt: a pack holds only ui.json and the web/ folder."));
 }
+
+const SOME_PW: &str = "a long enough password here";
+
+/// A design runs in everyone's browser, with the rights of whoever opens it: an admin of some cars adds, chooses and
+/// removes none, or the script of one could act for an admin who sees every car.
+#[tokio::test]
+async fn an_admin_of_some_cars_changes_no_design() {
+    let s = TestServer::start(&[1, 2]).await;
+    let mut admin = s.admin().await;
+    let mut some = s.admin_of(&mut admin, &[1]).await;
+    let r = upload(&mut admin, &pack_zip("Earlier"), &[("X-Sentry-Mate-Password", ADMIN_PASSWORD)]).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let before = admin.get("/api/v1/ui-packs").await.json();
+    let mine = json!({ "confirm_password": SOME_PW });
+    let answers = [
+        upload(&mut some, &pack_zip("Mine"), &[("X-Sentry-Mate-Password", SOME_PW)]).await,
+        // the same name: it would take the place of the one there
+        upload(&mut some, &pack_zip("Earlier"), &[("X-Sentry-Mate-Password", SOME_PW)]).await,
+        some.put("/api/v1/ui-packs/chosen", json!({ "pack": "earlier", "confirm_password": SOME_PW })).await,
+        some.delete("/api/v1/ui-packs/earlier", mine.clone()).await,
+        some.delete("/api/v1/ui-packs/chosen", mine).await,
+    ];
+    for (i, r) in answers.iter().enumerate() {
+        assert_eq!((r.status, r.code().as_deref()), (403, Some("not_allowed")), "{i}: {}", r.text());
+    }
+    assert_eq!(admin.get("/api/v1/ui-packs").await.json(), before);
+    // they still see the list, and pick for themselves
+    assert_eq!(some.get("/api/v1/ui-packs").await.status, 200);
+    assert_eq!(some.patch("/api/v1/me/preferences", json!({ "ui_pack": "earlier" })).await.status, 200);
+    // an admin who sees every car: as before
+    let r =
+        admin.put("/api/v1/ui-packs/chosen", json!({ "pack": "earlier", "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = admin.delete("/api/v1/ui-packs/earlier", json!({ "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+}
+
+/// One chosen by an admin of some cars before that was refused stays, and is said until an admin who sees every car
+/// chooses.
+#[tokio::test]
+async fn a_design_an_admin_of_some_cars_chose_before_is_said() {
+    let s = TestServer::start(&[1, 2]).await;
+    let mut admin = s.admin().await;
+    let mut some = s.admin_of(&mut admin, &[1]).await;
+    assert!(web::packs::notices(&s.app).is_empty(), "the built-in design");
+    let old = web::packs::check_zip(&pack_zip("Earlier")).unwrap_or_else(|_| panic!("a good zip"));
+    let sha = old.meta.sha256.clone();
+    assert!(s.app.packs.install(old, 1).is_ok() && s.app.packs.choose("earlier").is_ok());
+    let log = s.app.accounts.audit();
+    log.record(Some("fleet"), None, "ui-pack-chosen", "[ui-pack:earlier] Chose the Earlier design.").unwrap();
+    log.record(Some("owner"), None, "ui-pack-chosen", "[ui-pack:other] Chose the Other design.").unwrap();
+    let said = web::packs::notices(&s.app);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!((said[0].code, said[0].level), ("ui_pack_by_some_cars_admin", "warning"));
+    assert!(said[0].message.contains("fleet") && said[0].message.contains(&sha), "{}", said[0].message);
+    assert_eq!(s.app.packs.chosen(), "earlier", "it is not taken away by itself");
+    // on every page, for an admin who sees every car only
+    assert!(admin.get("/api/v1/notices").await.text().contains(said[0].code));
+    assert!(!some.get("/api/v1/notices").await.text().contains(said[0].code));
+    let r =
+        admin.put("/api/v1/ui-packs/chosen", json!({ "pack": "earlier", "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(web::packs::notices(&s.app).is_empty());
+}

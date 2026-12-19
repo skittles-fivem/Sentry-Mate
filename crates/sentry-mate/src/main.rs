@@ -77,7 +77,7 @@ use std::time::{Duration, Instant};
 use vault::{Kdf, Vault};
 
 /// This version as a move or an export says it (an import refuses an export from a newer one): the crate's alone,
-/// without the image build's part `--version` shows.
+/// without the image build's part `--version` shows. It is raised with `moving::DATA_FORMAT` (see there).
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The web UI's port by default (beside the upload port, 10100; Sentry Six Manager's are 9000 and 10000).
 const WEB_PORT: u16 = web::PORT;
@@ -297,7 +297,12 @@ enum MoveCmd {
     Status,
     /// The old server: the code stops working and a move not finished ends. The new server: the move stops and
     /// what was copied is removed.
-    Cancel,
+    Cancel {
+        /// The new server: also when the old server was asked to finish and no longer answers. It may have handed
+        /// its data over: what was copied here may then be the only copy with the last changes.
+        #[arg(long)]
+        anyway: bool,
+    },
     /// The old server, after a move: take uploads here again (asks to type yes).
     Undo,
     /// A new server (empty data and keys folders): bring the data here from the old server.
@@ -511,7 +516,8 @@ fn needs(cmd: &Cmd) -> Option<(bool, bool)> {
         // there too
         Cmd::Export | Cmd::Move { cmd: MoveCmd::Code { .. } | MoveCmd::Undo } => Some((true, false)),
         // a new server taking data in writes its own key file; a cancel removes the staged one
-        Cmd::Import { .. } | Cmd::Move { cmd: MoveCmd::From { .. } | MoveCmd::Finish { .. } | MoveCmd::Cancel } => {
+        Cmd::Import { .. }
+        | Cmd::Move { cmd: MoveCmd::From { .. } | MoveCmd::Finish { .. } | MoveCmd::Cancel { .. } } => {
             Some((true, true))
         }
         Cmd::Move { cmd: MoveCmd::Status } => Some((false, false)),
@@ -949,6 +955,12 @@ async fn serve(
                                 break Next::Stop;
                             }
                         }
+                        // (a change saved on a page just before: it ends before the new server looks a last time)
+                        let writes = side.web_writes.clone();
+                        let left = writes.ended(WEB_WRITES_MOVE).await;
+                        if left > 0 {
+                            tracing::warn!("move: {left} change(s) from the web pages still being written");
+                        }
                         // the finish waits for this before it answers: the new server starts its inputs after
                         offer.quiet(&stopped);
                         tracing::info!("move: the data moved; stopped here: {stopped}. The web UI here shows it, read only");
@@ -1234,7 +1246,10 @@ impl Side {
         let mut stopped: Vec<String> = Vec::new();
         if let Some(t) = &self.tesla {
             let n = t.accounts().len();
-            t.stop();
+            // (its wait is done before the engine's below begins: nothing else needs this one)
+            if !t.stop_and_settle(wait).await {
+                tracing::warn!("move: a Tesla token refresh was still under way, or its tokens could not be stored");
+            }
             if n > 0 {
                 stopped.push(format!("the Tesla API ({n} account{})", if n == 1 { "" } else { "s" }));
             }
@@ -1364,9 +1379,9 @@ impl Side {
         // request under way had started go on (their blocking part outlives the web port): none starts from now on
         // (`503 restarting`), and a restart or an import's switch waits for those under way ([`web_writes_ended`])
         self.web_writes.close();
-        if let Some(t) = self.tesla.take() {
-            t.stop();
-        }
+        // (beside the rest of the stop: a refresh under way brings the only token Tesla still takes, and waiting for it
+        // here would use up the engine's wait)
+        let tesla = self.tesla.take().map(|t| tokio::spawn(async move { t.stop_and_settle(wait).await }));
         if let Some(t) = self.teslafi.take() {
             t.stop();
         }
@@ -1454,6 +1469,11 @@ impl Side {
             }
             None => 0,
         };
+        if let Some(h) = tesla
+            && !h.await.unwrap_or(false)
+        {
+            tracing::warn!("a Tesla token refresh was still under way at the stop, or its tokens could not be stored");
+        }
         (left, lingering)
     }
 }
@@ -1485,6 +1505,9 @@ async fn web_writes_ended(w: web::WebWrites, ctl: &Control) -> usize {
 /// How long a restart or an import's switch waits for the web side's own writes under way to end
 /// ([`web_writes_ended`]): each is one request's (a sign-in's hashing, an audit entry, an export file's job).
 const WEB_WRITES_STOP: Duration = Duration::from_secs(30);
+
+/// The same once the data moved (short: the web side isn't served meanwhile, and the finish waits).
+const WEB_WRITES_MOVE: Duration = Duration::from_secs(3);
 
 /// The error that ends the process rather than start again in it (or switch to an import) while `left` writes of the
 /// web side still run: the next start would open the same journals beside them, a switch replace the folder under
@@ -2872,14 +2895,19 @@ async fn move_cmd(data: &Path, keys: &Path, port: u16, cmd: MoveCmd) -> Result<E
             println!("\nKeep this server running until its log says `move: done`. Don't share the code.");
         }
         MoveCmd::Status => show_status(data, keys)?,
-        MoveCmd::Cancel => {
+        MoveCmd::Cancel { anyway } => {
             if data.join(moving::pull::STAGING).exists() {
-                match moving::pull::cancel(data, keys) {
+                let give_up = if anyway { moving::pull::cancel_anyway } else { moving::pull::cancel };
+                match give_up(data, keys) {
                     Ok(_) => println!(
                         "The move coming in here was stopped and what was copied removed; the old server was told (it takes uploads as before)."
                     ),
                     Err(moving::Error::Finished(m)) => {
                         eprintln!("{m}: nothing to cancel.");
+                        return Ok(ExitCode::FAILURE);
+                    }
+                    Err(moving::Error::MayBeDone(m)) => {
+                        eprintln!("Not cancelled: {m}.");
                         return Ok(ExitCode::FAILURE);
                     }
                     Err(e) => return Err(e.into()),
@@ -4395,6 +4423,107 @@ mod tests {
         r.unwrap();
     }
 
+    /// An account whose token refresh is out: its poller sent it through the owner's proxy (one here, which never
+    /// answers). The proxy's end of the connection: dropped, the refresh ends.
+    async fn refresh_out(side: &mut Side, data: &Path) -> tokio::net::TcpStream {
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = proxy.local_addr().unwrap().port();
+        let mut opts = tesla::Options::default();
+        opts.proxy = tesla::Proxy::parse(&format!("http://127.0.0.1:{port}"));
+        assert!(opts.proxy.is_some());
+        let sink = engine::TeslaSink::new(side.engine.as_ref().unwrap().engine.clone());
+        let vault = side.app.as_ref().unwrap().vault.clone();
+        let service = web::resources::tesla::TeslaService::new(data, vault, Arc::new(sink), opts);
+        let car = tesla::AccountCar {
+            vehicle: "tv1".into(),
+            tesla_id: "1001".into(),
+            tesla_vehicle_id: None,
+            vin_prefix: None,
+            vin_tag: None,
+            model: None,
+            year: None,
+            display_name: None,
+            matched: Some(tesla::Match::Car { car: 1 }),
+        };
+        let account = tesla::Account {
+            id: String::new(),
+            label: "Family".into(),
+            region: tesla::Region::Global,
+            redirect: tesla::Redirect::default(),
+            added_ms: 0,
+            version: 1,
+            paused: false,
+            location: tesla::Location::default(),
+            state: tesla::AccountState::default(),
+            last_ok_ms: None,
+            last_error: None,
+            cars: vec![car],
+        };
+        let refresh = tesla::Secret::new("made-up-refresh-0");
+        service.store().add(account, &tesla::Credentials { refresh, access: None, access_expires_ms: 0 }).unwrap();
+        service.start();
+        side.tesla = Some(Arc::new(service));
+        let (out, _) = tokio::time::timeout(Duration::from_secs(60), proxy.accept()).await.unwrap().unwrap();
+        out
+    }
+
+    /// A stop with a Tesla token refresh out (its answer holds the only token Tesla still takes) ends once the refresh
+    /// did, and the engine is told to stop meanwhile: waiting for the refresh takes nothing of the engine's wait.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_waits_for_a_tesla_token_refresh_beside_the_engines_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_ctl, d, k) = new_server(dir.path());
+        let net = Net { bind: "127.0.0.1".into(), upload: 0, web: 0 };
+        let gate = gate::Gate::open(&d).unwrap();
+        let claim = web::moving::ClaimKeep::default();
+        let hashing = accounts::Hashing::FAST_FOR_TESTS;
+        let mut inst = start(&d, &k, &gate, &net, &[], &MoveEnv::default(), hashing, &claim).await.unwrap();
+        let engine = inst.side.engine.as_ref().unwrap().engine.clone();
+        writers_idle(&engine).await;
+        let out = refresh_out(&mut inst.side, &d).await;
+        let mut stop = Box::pin(inst.side.stop(Duration::from_secs(60), IMPORTS_STOP));
+        let early = tokio::time::timeout(Duration::from_millis(1500), &mut stop).await;
+        assert!(early.is_err(), "the stop did not wait for the refresh under way");
+        while !engine.is_stopping() {
+            let early = tokio::time::timeout(Duration::from_millis(50), &mut stop).await;
+            assert!(early.is_err(), "the engine was told to stop only once the refresh had ended");
+        }
+        drop(out);
+        let ended = tokio::time::timeout(Duration::from_secs(60), &mut stop).await;
+        assert!(ended.is_ok(), "the stop did not end once the refresh had");
+        drop(stop);
+        inst.housekeeping.abort();
+        inst.ticker.abort();
+    }
+
+    /// A move's stop waits for it too: the old server is told stopped only once what Tesla answered is stored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_moves_stop_waits_for_a_tesla_token_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_ctl, d, k) = new_server(dir.path());
+        let net = Net { bind: "127.0.0.1".into(), upload: 0, web: 0 };
+        let gate = gate::Gate::open(&d).unwrap();
+        let claim = web::moving::ClaimKeep::default();
+        let hashing = accounts::Hashing::FAST_FOR_TESTS;
+        let mut inst = start(&d, &k, &gate, &net, &[], &MoveEnv::default(), hashing, &claim).await.unwrap();
+        writers_idle(&inst.side.engine.as_ref().unwrap().engine).await;
+        let out = refresh_out(&mut inst.side, &d).await;
+        // (the MQTT publisher ends by the moved state, which this server has not)
+        if let Some(h) = inst.side.mqtt.take() {
+            h.abort();
+        }
+        let mut stop = Box::pin(inst.side.stop_for_move(Duration::from_secs(60)));
+        let early = tokio::time::timeout(Duration::from_millis(1500), &mut stop).await;
+        assert!(early.is_err(), "the move's stop did not wait for the refresh under way");
+        drop(out);
+        let ended = tokio::time::timeout(Duration::from_secs(60), &mut stop).await;
+        let (stopped, _, _) = ended.unwrap();
+        assert!(stopped.contains("the Tesla API (1 account)"), "{stopped}");
+        drop(stop);
+        inst.housekeeping.abort();
+        inst.ticker.abort();
+    }
+
     #[test]
     fn commands_that_need_no_folder_dont_check_one() {
         assert_eq!(needs(&Cmd::Health), None);
@@ -4425,6 +4554,6 @@ mod tests {
         let from = MoveCmd::From { address: String::new(), code: String::new() };
         assert_eq!(needs(&Cmd::Move { cmd: from }), Some((true, true)));
         assert_eq!(needs(&Cmd::Move { cmd: MoveCmd::Finish { recovery_key: true } }), Some((true, true)));
-        assert_eq!(needs(&Cmd::Move { cmd: MoveCmd::Cancel }), Some((true, true)));
+        assert_eq!(needs(&Cmd::Move { cmd: MoveCmd::Cancel { anyway: false } }), Some((true, true)));
     }
 }

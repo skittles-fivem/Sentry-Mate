@@ -438,6 +438,31 @@ fn a_charge_split_in_two_rows_shares_its_invoice_by_energy() {
 }
 
 #[test]
+fn a_failed_stops_invoice_stays_with_it_and_not_the_next_stalls_charge() {
+    let rt = rt();
+    let _in = rt.enter();
+    let k = kit();
+    k.engine.start().unwrap();
+    // a stall that failed after three minutes, the next one tried three minutes later; far on, a lone charge
+    let failed = Charge { energy_added_kwh: Some(1.5), ..charge(k.car, 35, T0, T0 + 3 * MIN, ChargeKind::Dc, 45.0) };
+    let next = charge(k.car, 36, T0 + 6 * MIN, T0 + 40 * MIN, ChargeKind::Dc, 45.0);
+    let lone = charge(k.car, 37, T0 + 300 * MIN, T0 + 330 * MIN, ChargeKind::Dc, 45.0);
+    k.db.replace_window::<Charge>(k.car, T0 - 3_600_000, T0 + 86_400_000, &[failed, next, lone]).unwrap();
+    k.engine
+        .invoice_upsert(&[
+            session("tesla-35", Some(k.car), T0, T0 + 3 * MIN, 2.8),
+            session("tesla-36", Some(k.car), T0 + 6 * MIN, T0 + 40 * MIN, 18.0),
+            // (a clock some minutes off: the slack still finds its charge)
+            session("tesla-37", Some(k.car), T0 + 334 * MIN, T0 + 360 * MIN, 9.0),
+        ])
+        .unwrap();
+    for (id, key, total) in [(35, "tesla-35", 2.8), (36, "tesla-36", 18.0), (37, "tesla-37", 9.0)] {
+        assert_eq!(listed_charge(&k, key), (Some(id), false), "{key}");
+        assert_eq!(cost_of(&k, id), Some((total, "USD".into(), "tesla_invoice".into())), "{key}");
+    }
+}
+
+#[test]
 fn a_short_stop_of_no_kind_inside_the_session_is_its_charge() {
     let rt = rt();
     let _in = rt.enter();

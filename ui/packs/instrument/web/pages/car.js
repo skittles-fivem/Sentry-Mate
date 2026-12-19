@@ -20,7 +20,7 @@ import { inMenu } from '../core/control-access.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, panelLink, metric, kv, csvButton, pill } from '../core/page.js';
 import { statePill, stateLabel, ago, agoEl, when, dur, val, batteryNow, TYRES } from '../core/fmt.js';
-import { timelineRow } from './timeline.js';
+import { timelineRow, activityCsv } from './timeline.js';
 import { createMap, carMarker, addRoute, padClear, mapFallback } from '../core/map.js';
 import { SPOT_ZOOM } from '../shared/maptiles.js';
 import { offstage, afterScroll } from '../core/stage.js';
@@ -34,7 +34,7 @@ import { srcMark, srcText, inputsLine } from '../core/source.js';
 import { dataNote } from '../shared/teslafi-data.js';
 import { vehicleInfoPanel } from './vehicle-info.js';
 import { batteryRange, batteryHigh, coldSpell, snowVariant, COLD, COLD_BUCKET_MS, COLD_LOOKBACK_MS, BATTERY_RANGE, SUPERCHARGE_BAND } from './battery-temp.js';
-import { setpointOf, driveUnits, chargePins } from './car-temps-math.js';
+import { setpointOf, driveUnits, chargePins, whileDriving, chargeTarget } from './car-temps-math.js';
 import { wallNowBlock, wallReadMs, wallOld } from './wall-connector-live.js';
 import { bannerWords } from './health-test-words.js';
 import { historyRows, trailDriveId } from './provisional.js';
@@ -108,7 +108,7 @@ function chargeGrid(charging, plugged, items) {
   const list = gone.length > 1 ? `${gone.slice(0, -1).join(', ')} and ${gone[gone.length - 1]}` : gone[0];
   return [shown.length ? h('div', { class: 'charge-grid' }, shown) : null,
     gone.length ? h('p', { class: 'note charge-absent', cover: [...new Set(items.filter((m) => !shown.includes(m)).flatMap((m) => (m.getAttribute('data-cover') || '').split(/\s+/).filter(Boolean)))] },
-      charging ? `Not sent yet: ${list}.` : `The charge's power and progress show while the car charges${plugged ? '' : ' (it is not plugged in)'}.`) : null];
+      charging ? `Not sent yet: ${list}.` : `The charge's power and progress show while the car charges${plugged === false ? ' (it is not plugged in)' : ''}.`) : null];
 }
 
 // merge a `now` event (a delta) into the object we hold: { value, at_ms } pairs come whole
@@ -120,14 +120,13 @@ function merge(into, delta) {
   return into;
 }
 
+const copy = (x) => JSON.parse(JSON.stringify(x));
+
 const at = (x) => (x && typeof x === 'object' && 'at_ms' in x ? x.at_ms : null);
 // where a value came from is not shown beside it (the main view stays clean): its source is the value's hover title,
 // the pill says whether the car's live stream is on, and the Live inputs line names the inputs
 const srcTitle = (pair) => { const x = pair && typeof pair === 'object' ? pair.sources?.[0] : null; return x && x.kind !== 'smo' ? (x.label || x.kind) : null; };
 const withVia = (pair, content) => { const t = srcTitle(pair); return t ? h('span', { class: 'aged', title: t }, content) : content; };
-// how much older than SMO's newest value a value shown only while driving may be (the set speed, the speed limit, the
-// drive units' power), ms: as LIVE_MS of the Stream Deck's stats (crates/web/src/resources/stream_deck/stats.rs)
-const LIVE_MS = 5000;
 // a value with its own age when it is older than the snapshot (a tyre read an hour ago), (its input when pointed at)
 function aged(pair, content, newest) {
   const t = at(pair);
@@ -171,7 +170,7 @@ function gauge(socPct, limit, tone) {
 /* ------------------------------------------------------------------ the page */
 
 // The first reads, made by mount() and warmed ahead by prefetch() (a link to this page under the pointer).
-const nowRead = (ctx) => ctx.api.get(`cars/${encodeURIComponent(ctx.car.id)}/now`);
+const nowRead = (ctx, opts) => ctx.api.get(`cars/${encodeURIComponent(ctx.car.id)}/now`, null, opts);
 // the range series read: the ideal one beside the range the car shows when the viewer chose ideal, so a car that gives
 // no ideal range (a Model 3/Y's CAN) shows the car's own range rather than nothing
 const rangeFields = () => (getUnits().range === 'ideal' ? 'ideal_range_km,range_km' : 'range_km');
@@ -216,6 +215,19 @@ export async function mount(ctx) {
   // GET now and the period's calls start together: the period paints when its answers are in, the live part when
   // /now is in, and grey blocks keep each part's place until then
   let now, settings = null;
+  // the stream may be open already, and it sends a change once: this car's `now` events are taken from here on and kept
+  // (`heard`) until the live part runs (`takeLive`). The first answer may be a warm one from before that, so /now is
+  // asked for now as well (with no warm answer the first read joins this one: one request), and what was heard goes over
+  // its answer (catchUp), in the order it came.
+  let heard = [], freshNow = null, freshDone = false, takeLive = null;
+  const catchUp = (n) => { if (freshNow) merge(n, copy(freshNow)); for (const d of heard) merge(n, copy(d)); return n; };
+  ctx.events('now', (ev) => {
+    if (ev.data?.car !== cid || !ev.data.now) return;
+    if (!takeLive || !freshDone) heard.push(ev.data.now);
+    takeLive?.(ev.data.now);
+  });
+  let onFresh = null; // the live part runs: what the read above brings is drawn
+  nowRead(ctx, { fresh: true }).then((v) => { freshNow = v; }, () => {}).then(() => { freshDone = true; if (ctx.alive()) onFresh?.(); });
   const nowP = nowRead(ctx);
   const settingsP = settingsRead(ctx).catch(() => null);
   nowP.catch(() => {}); // handled below
@@ -306,10 +318,10 @@ export async function mount(ctx) {
     if (statusSaid != null && statusSaid !== lp.spoken) liveSay.textContent = lp.spoken;
     statusSaid = lp.spoken;
     redraw(inputsSlot,
-      h('span', { class: 'now-live', dataset: { state: lp.state }, title: lp.title }, pill(statusWords(lp), { tone: lp.tone }),
+      h('span', { class: 'now-live', dataset: { state: lp.state }, title: lp.title }, pill(h('span', null, statusWords(lp)), { tone: lp.tone }),
         // (the stream sends but this Overview does not show it: where an admin turns it on)
         lp.state === 'hidden' && ctx.admin ? panelLink(`${state.buildUrl('settings-cars', { car: cid })}#live-overview`, 'Show it here', { class: 'panel-link now-live-where', title: 'Settings: Cars, the car\'s Live stream: Show on the Overview' }) : null),
-      ins.length ? inputsLine(ins, ago) : h('span', { class: 'src-inputs' }, h('span', { class: 'src-inputs-label' }, 'Live inputs'), h('span', { class: 'faint' }, 'none: no SMO log, and no API input set up for this car has sent data')),
+      ins.length ? inputsLine(ins, ago, ctx.api.now()) : h('span', { class: 'src-inputs' }, h('span', { class: 'src-inputs-label' }, 'Live inputs'), h('span', { class: 'faint' }, 'none: no SMO log, and no API input set up for this car has sent data')),
       ctx.admin ? panelLink(`${state.buildUrl('settings-cars', { car: cid })}#data-sources`, 'Change order', { class: 'panel-link now-inputs-order', title: 'Which input wins when two cover the same time: Settings: Cars, Data sources' }) : null,
       api ? h('span', { class: 'now-inputs-key' }, 'A value marked ', h('span', { class: 'src-via' }, h('i', { class: 'src-m src-m--tesla_api' }), h('span', null, 'API')), ' came from the Tesla API; the rest from SMO.') : null,
       car.sources?.length ? h('span', { class: 'now-inputs-hist' }, h('span', { class: 'faint' }, 'History: '), srcMark(car)) : null,
@@ -424,7 +436,7 @@ export async function mount(ctx) {
           h('div', { class: 'gauge-caption' }, `${ideal ? 'ideal range' : 'range as the car shows'}${n.stale ? ', last known' : ''}`))),
         h('div', { class: 'gauge-status' }, pills)),
       h('div', { class: 'gauge-stats' },
-        metric('Charge limit', limit == null ? null : withVia(c.limit_pct, quantity(limit, 'percent')), null, { size: 'sm', cover: ['summary.stat.charge_limit', 'nr.dash.charge-limit'], why: val(c.plugged) ? 'Not sent yet' : 'Not plugged in' }),
+        metric('Charge limit', limit == null ? null : withVia(c.limit_pct, quantity(limit, 'percent')), null, { size: 'sm', cover: ['summary.stat.charge_limit', 'nr.dash.charge-limit'], why: val(c.plugged) === false ? 'Not plugged in' : 'Not sent yet' }),
         metric('In the pack', val(n.energy_remaining_kwh), 'energy', { size: 'sm', explain: 'energy remaining' }),
         metric('Full charge', full, 'range', { size: 'sm', explain: 'range at 100 %' })),
       packStats(n),
@@ -449,10 +461,13 @@ export async function mount(ctx) {
       rows.push(['Started', formatTime(n.drive?.start_ms ?? n.since_ms, tz)], ['This drive', `${format(n.drive?.distance_km, 'distance')} · ${dur((n.at_ms || 0) - (n.drive?.start_ms ?? n.since_ms))}`]);
     } else if (n.state === 'charging') {
       rows.push(['Charging since', formatTime(n.since_ms, tz)]);
-      if (c.finish_ms) rows.push([`Reaches ${pct(val(c.limit_pct))}`, `about ${when(c.finish_ms, tz)}`]);
+      // (the time is to the target the figures go to, as the Charging now card: 100 % in a battery health test)
+      const target = chargeTarget(c);
+      if (c.finish_ms) rows.push([target != null ? `Reaches ${pct(target)}` : 'Done', `about ${when(c.finish_ms, tz)}`]);
     } else {
       rows.push(['Here since', when(n.since_ms, tz)]);
-      if (CHARGE_STATUS[val(c.status)]) rows.push(['Charge port', CHARGE_STATUS[val(c.status)]]);
+      const port = CHARGE_STATUS[val(c.status)] || (val(c.plugged) ? 'Plugged in' : null);
+      if (port) rows.push(['Charge port', port]);
     }
     // (a value not known is left out, never a bare dash)
     if (val(loc.accuracy_m) != null) rows.push(['Accuracy', format(val(loc.accuracy_m), 'length')]);
@@ -652,13 +667,10 @@ export async function mount(ctx) {
     // when SMO's newest log came (the Now's own `received_ms` is an API input's reading when that came later)
     const logRcv = (n.inputs || []).find((i) => i?.kind === 'smo')?.received_ms ?? n.received_ms;
     // while driving: the cruise / Autopilot set speed and the speed limit the car knows, beside the speed. These and
-    // the drive units' power show only while driving and only as their own reading from about SMO's newest value
-    // (within LIVE_MS, as the Stream Deck's): the Now keeps the last drive's when the car stops sending them (SNA or
-    // NONE frames, a sleeping chassis bus), which is not now's. They come only from the car's logs, so not against
-    // the Now's newest sample, which an API input moves on every few seconds while the logs come about once a minute
-    const drivingNow = n.state === 'driving' || n.driving;
-    const smoNewest = (n.inputs || []).find((i) => i.kind === 'smo')?.last_ms ?? null;
-    const live = (pair) => (drivingNow && at(pair) != null && smoNewest != null && smoNewest - at(pair) <= LIVE_MS ? val(pair) : null);
+    // the drive units' power show only while driving and only as their own reading from about the newest value of the
+    // car's CAN bus, its logs' or its live stream's (whileDriving): the Now keeps the last drive's when the car stops
+    // sending them (SNA or NONE frames, a sleeping chassis bus), which is not now's
+    const live = whileDriving(n);
     const speedExtra = [[live(n.set_speed_kph), 'set'], [live(n.speed_limit_kph), 'limit']].filter(([x]) => x != null);
     // the 12 V battery's state by its own current (positive charging it), as Sentry Six Manager words it (the Battery
     // panel says the same: pack-now.js)
@@ -895,7 +907,7 @@ export async function mount(ctx) {
     const usualStart = scheduleFor === n.location?.place?.id ? scheduleHint : null;
     const chargePanel = panel({ title: 'Charging now', icon: 'bolt', cover: ['nr.dash.panel.charge-status', 'summary.stat.scheduled_charging'], cls: charging ? 'is-charging' : null,
       side: chg.charge_id ? panelLink(state.buildUrl('charge', { car: cid, charge: chg.charge_id }), 'Open the charge') : panelLink(ctx.link('charges'), 'Charges') },
-    h('p', { class: 'charge-word' }, h('b', null, CHARGE_STATUS[val(chg.status)] || (plugged ? 'Plugged in' : 'Not plugged in')),
+    h('p', { class: 'charge-word' }, h('b', null, CHARGE_STATUS[val(chg.status)] || (plugged ? 'Plugged in' : plugged === false ? 'Not plugged in' : 'Not charging')),
       val(chg.kind) ? h('span', { class: 'tag tag--warm' }, String(val(chg.kind)).toUpperCase()) : null,
       !charging && plugged && usualStart ? h('span', { class: 'faint' }, ` · usually starts at ${usualStart} here`) : null),
     chargeGrid(charging, plugged, [
@@ -903,8 +915,8 @@ export async function mount(ctx) {
       metric('Volts', val(chg.volts_v), 'voltage', { size: 'sm', why: charging ? 'No reading' : 'Not charging', cover: 'overview.stat.ac_voltage', explain: val(chg.kind) === 'dc' ? "the charger's" : null }),
       metric('Amps', val(chg.amps_a), 'current', { size: 'sm', why: charging ? 'No reading' : 'Not charging', cover: 'nr.dash.charging-current', explain: val(chg.phases) ? `${val(chg.phases)} ${val(chg.phases) === 1 ? 'phase' : 'phases'}${val(chg.pilot_a) ? `, station allows ${format(val(chg.pilot_a), 'current')}` : ''}${LIMIT_BY[val(chg.limit_source)] && !['pilot', 'station'].includes(val(chg.limit_source)) ? `; held by ${LIMIT_BY[val(chg.limit_source)]}` : ''}` : null }),
       metric('Added', val(chg.added_kwh) == null ? null : withVia(chg.added_kwh, quantity(val(chg.added_kwh), 'energy')), null, { size: 'sm', cover: 'summary.stat.energy_added', explain: val(chg.added_kwh) != null && charging ? 'since this charge began' : null, why: charging ? 'Not known yet' : 'No charge under way' }),
-      metric('Charge limit', val(chg.limit_pct) == null ? null : withVia(chg.limit_pct, quantity(val(chg.limit_pct), 'percent')), null, { size: 'sm', cover: 'summary.stat.charge_limit', explain: val(chg.limit_pct) != null ? 'set on the car' : null, why: plugged ? 'Not sent yet' : 'Not plugged in' }),
-      metric('Still to add', val(chg.to_full_kwh), 'energy', { size: 'sm', explain: val(chg.to_full_kwh) != null && (chg.target_pct ?? val(chg.limit_pct)) != null ? `to ${pct(chg.target_pct ?? val(chg.limit_pct))}${chg.target_pct === 100 && val(chg.limit_pct) !== 100 ? ' (battery health test)' : ''}${TO_ADD_BY[chg.to_full_kwh_basis] ? `, ${TO_ADD_BY[chg.to_full_kwh_basis]}` : ''}` : null, why: charging ? 'Not known yet' : 'No charge under way' }),
+      metric('Charge limit', val(chg.limit_pct) == null ? null : withVia(chg.limit_pct, quantity(val(chg.limit_pct), 'percent')), null, { size: 'sm', cover: 'summary.stat.charge_limit', explain: val(chg.limit_pct) != null ? 'set on the car' : null, why: plugged === false ? 'Not plugged in' : 'Not sent yet' }),
+      metric('Still to add', val(chg.to_full_kwh), 'energy', { size: 'sm', explain: val(chg.to_full_kwh) != null && chargeTarget(chg) != null ? `to ${pct(chargeTarget(chg))}${chg.target_pct === 100 && val(chg.limit_pct) !== 100 ? ' (battery health test)' : ''}${TO_ADD_BY[chg.to_full_kwh_basis] ? `, ${TO_ADD_BY[chg.to_full_kwh_basis]}` : ''}` : null, why: charging ? 'Not known yet' : 'No charge under way' }),
       metric('Time to full', val(chg.to_full_min) != null ? withVia(chg.to_full_min, quantity(val(chg.to_full_min) * 60000, 'duration')) : null, null, { size: 'sm', cover: ['summary.stat.remaining_time', 'nr.dash.time-to-full'], explain: val(chg.to_full_min) != null ? TO_FULL_BY[chg.to_full_basis] || null : null, why: charging ? 'Not known yet' : 'No charge under way' }),
       metric('Done at', chg.finish_ms ? when(chg.finish_ms, tz) : null, null, { size: 'sm', cover: 'summary.stat.expected_finish', explain: chg.finish_ms ? `${formatDate(chg.finish_ms, tz, { weekday: false })}, ${zoneName(chg.finish_ms, tz)} (the car's time)` : null, why: charging ? 'Not known yet' : 'No charge under way' })]),
     // the Wall Connector's live part only while this car is plugged in or charging (the server says the same)
@@ -1011,7 +1023,7 @@ export async function mount(ctx) {
           h('a', { class: 'panel-link', href: ctx.link('charges'), cover: 'overview.link.charging_stats' }, 'Charges', icon('chev-r', 'ico--sm'))) },
       chgLegend, chgEl, supEl, curveNote),
       panel({ title: 'What the car did', icon: 'timeline', cover: 'overview.chart.states',
-        side: h('span', { class: 'row' }, csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'activity', p.preset), (act.items || []).map((a) => ({ ...a, state: ACTIVITY[a.kind] || a.kind, minutes: a.end_ms != null ? Math.round((a.end_ms - a.start_ms) / 60000) : null })), [timeColumn('Start', 'start_ms', tz), timeColumn('End', 'end_ms', tz), column('State', 'state'), column('Minutes', 'minutes'), { label: 'Data from', value: (a) => srcText(a) }]) }),
+        side: h('span', { class: 'row' }, csvButton({ onClick: (ev) => activityCsv(ev.currentTarget, car.id, { from_ms: from, to_ms: to }, (items) => downloadCsv(csvFilename(car.name, 'activity', p.preset), items.map((a) => ({ ...a, state: ACTIVITY[a.kind] || a.kind, minutes: a.end_ms != null ? Math.round((a.end_ms - a.start_ms) / 60000) : null })), [timeColumn('Start', 'start_ms', tz), timeColumn('End', 'end_ms', tz), column('State', 'state'), column('Minutes', 'minutes'), { label: 'Data from', value: (a) => srcText(a) }])) }),
           h('a', { class: 'panel-link', href: ctx.link('timeline'), cover: 'overview.link.states' }, 'Timeline', icon('chev-r', 'ico--sm'))) },
       activityStrip(act.items || [], from, to, { tz, now: ctx.api.now(), size: 'lg' })));
 
@@ -1248,8 +1260,9 @@ export async function mount(ctx) {
   });
   try {
     [now, settings] = await Promise.all([nowP, settingsP]);
-  } catch (e) { ctx.fail(e); return; }
+  } catch (e) { heard = []; takeLive = () => {}; ctx.fail(e); return; } // (nothing more is kept for a page that failed)
   if (!ctx.alive()) return;
+  now = catchUp(copy(now)); // (a copy: the answer read is shared and kept)
   paintHead(); paintInputs(); paintBanner(); paintHealthTest(); paintGauge(); paintPlace(); paintLive();
   ctx.setTitle('Overview');
   const todayP = paintToday();
@@ -1323,12 +1336,19 @@ export async function mount(ctx) {
       const d = document.documentElement.dataset; d.liveSmoAt = String(newestSmoAt(now)); d.liveDrawn = String(Math.round(t));
     }), Math.max(0, at - performance.now()));
   };
-  ctx.events('now', (ev) => {
-    if (ev.data?.car !== cid || !ev.data.now) return;
+  takeLive = (d) => {
     // (the fields whose values changed, not only their times: each live Now restamps every value the stream carries)
-    const keys = changedKeys(now, ev.data.now);
-    takeNow(() => merge(now, ev.data.now), keys);
-  });
+    const keys = changedKeys(now, d);
+    takeNow(() => merge(now, copy(d)), keys);
+  };
+  // what came while the page was loading: drawn when it changed anything, and once more should the read asked for as
+  // the page opened come only now
+  onFresh = () => {
+    const next = catchUp(copy(now));
+    if (freshDone) { heard = []; freshNow = null; }
+    if (JSON.stringify(next) !== JSON.stringify(now)) takeNow(() => { now = next; });
+  };
+  onFresh();
   // a stream sends, as it opens, each car's newest Now (whole) the server holds, then a `nows` event; after that a
   // car's Now only with its next change. What changed while the stream was down (a server restart, a lost
   // connection) comes so: /now is read once the stream has opened only when the car's `now` was not in what it sent
@@ -1341,7 +1361,7 @@ export async function mount(ctx) {
   follow(ctx.api, {
     type: 'now', match: (d) => d?.car === cid && !!d.now, load: () => ctx.api.get(`cars/${encodeURIComponent(cid)}/now`, null, { fresh: true }), initial: now, pollMs: () => livePollMs(now?.live), settle: 'nows',
     settleRead: () => now.state === 'charging' || !!val(now.charge?.plugged),
-    onValue: (v, how) => { if (how === 'load' && v && ctx.alive()) takeNow(() => merge(now, JSON.parse(JSON.stringify(v)))); },
+    onValue: (v, how) => { if (how === 'load' && v && ctx.alive()) takeNow(() => merge(now, copy(v))); },
   });
   // the Wall Connector's block is in /now only, so nothing on the stream ever changes it: it is read by itself while the
   // car is plugged in or charging and the page is in view (wallReadMs), at once when that begins or the page is looked
@@ -1430,7 +1450,7 @@ export async function mount(ctx) {
     const t = performance.now();
     if (liveOverdue(now.live, ctx.api.now()) && t - overdueRead > 10_000) {
       overdueRead = t;
-      ctx.api.get(`cars/${encodeURIComponent(cid)}/now`, null, { fresh: true }).then((v) => { if (v && ctx.alive() && liveOverdue(now.live, ctx.api.now())) takeNow(() => merge(now, JSON.parse(JSON.stringify(v)))); }).catch(() => {});
+      ctx.api.get(`cars/${encodeURIComponent(cid)}/now`, null, { fresh: true }).then((v) => { if (v && ctx.alive() && liveOverdue(now.live, ctx.api.now())) takeNow(() => merge(now, copy(v))); }).catch(() => {});
     }
   });
   ctx.onCleanup(onUnitsChange(() => { paintGauge(); paintPlace(); paintLive(); drawWindow(); }));

@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! export = "SMEX" 0x01 | u32 header length (big endian, at most 64 KiB) | header (JSON) | body
-//! header = { format, app, id, made_ms, key_id, recovery, files, bytes, size }
+//! header = { format, app, data_format, id, made_ms, key_id, recovery, files, bytes, size }
 //! body   = the plaintext below in sealed chunks (vault::chunks): 64 KiB each, the last one shorter and flagged;
 //!          keys from the data key and the export id, label "sentry-mate export v1 " + hex SHA-256 of everything
 //!          before the body
@@ -30,6 +30,12 @@
 //! linked too (only bytes after that length ever change); plain files, and growing files with a tail that isn't a
 //! whole record, are copied as stored. Then the writes go on and the export is read from the snapshot.
 //!
+//! The database and the accounts write without the gate, so their files may be replaced while the snapshot is taken.
+//! Each file is therefore taken as one version of it: what is linked is looked at through the link, never by what the
+//! name held before. And a journal (`db/.../x.log`) is taken before its snapshot file (`x.snap`), which is looked for
+//! at its place in the walk also when the folder's list had none: a journal folded meanwhile is then in the snapshot
+//! file that took its place, whatever moment that happened.
+//!
 //! # How far it got: a [`Watch`]
 //!
 //! [`Snapshot::make_watched`] reports as it goes, for a page that polls: it first counts what it will carry (outside
@@ -43,7 +49,7 @@
 
 use crate::Error;
 use crate::format::{Entry, put_varint, varint_len};
-use crate::tree::{self, Kind, Purpose, Skips};
+use crate::tree::{self, Kind, Purpose, Skips, walk_cmp};
 use rustix::fs::{FlockOperation, flock};
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -76,6 +82,10 @@ pub struct Header {
     pub format: u32,
     /// The Sentry Mate version that made it.
     pub app: String,
+    /// The [`crate::DATA_FORMAT`] of the files in it (0: a build from before it was said, and then not written
+    /// either, so the header of a snapshot kept from one rebuilds to the byte).
+    #[serde(default, skip_serializing_if = "unsaid")]
+    pub data_format: u32,
     /// The export id (32 hex digits): the body's keys come from it.
     pub id: String,
     pub made_ms: u64,
@@ -88,6 +98,10 @@ pub struct Header {
     pub bytes: u64,
     /// The whole export file's length.
     pub size: u64,
+}
+
+fn unsaid(data_format: &u32) -> bool {
+    *data_format == 0
 }
 
 impl Header {
@@ -651,6 +665,125 @@ pub(crate) struct Collected {
     pub made_ms: u64,
 }
 
+/// Takes files into a snapshot's folder one at a time, in walk order ([`collect`]).
+struct Taker<'a, W: Write> {
+    files_dir: PathBuf,
+    copy_records: bool,
+    watch: &'a Watch,
+    /// Where the entries go.
+    entries: W,
+    last_dir: Option<PathBuf>,
+    enc: Vec<u8>,
+    files: u64,
+    bytes: u64,
+    manifest: u64,
+    unreadable: Skips,
+}
+
+impl<W: Write> Taker<'_, W> {
+    /// Takes the file `full` (`path` under the data folder) and writes its entry. Gone meanwhile: passed over. One this
+    /// server may not open (made by root, say) is skipped and named, like a folder it can't read.
+    fn take(&mut self, path: &str, full: &Path) -> Result<(), Error> {
+        #[cfg(test)]
+        tests::meanwhile(tests::When::Opened, full);
+        let src = match tree::open_file(full) {
+            Ok(x) => x,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                self.unreadable.add(path.to_string(), tree::UNREADABLE);
+                return Ok(());
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let dst = self.files_dir.join(path);
+        if let Some(parent) = dst.parent()
+            && self.last_dir.as_deref() != Some(parent)
+        {
+            std::fs::create_dir_all(parent)?;
+            self.last_dir = Some(parent.to_path_buf());
+        }
+        let (kind, len, mtime_us) = self.link_or_copy(src, full, &dst)?;
+        self.watch.step(1, 0);
+        let e = Entry { path: path.to_string(), kind, len, mtime_us };
+        self.enc.clear();
+        e.encode(&mut self.enc);
+        self.entries.write_all(&self.enc)?;
+        self.files += 1;
+        self.bytes += len;
+        self.manifest += self.enc.len() as u64;
+        Ok(())
+    }
+
+    /// Links `full` (open as `src`) to `dst`, or copies it: what was taken, its length and its time.
+    fn link_or_copy(&self, mut src: File, full: &Path, dst: &Path) -> Result<(Kind, u64, u64), Error> {
+        let mut kind = kind_of(&mut src)?;
+        if self.links(kind) {
+            #[cfg(test)]
+            tests::meanwhile(tests::When::Linked, full);
+            match std::fs::hard_link(full, dst) {
+                Ok(()) => {
+                    // the name may hold another version than the one opened: from here on it is the linked one
+                    src = tree::open_file(dst)?;
+                    kind = kind_of(&mut src)?;
+                    let md = src.metadata()?;
+                    let whole = kind != Kind::Records || vault::records::whole_end(&src)? == Some(md.len());
+                    if self.links(kind) && whole {
+                        self.watch.step(0, md.len());
+                        return Ok((kind, md.len(), tree::mtime_us(&md)));
+                    }
+                    std::fs::remove_file(dst)?;
+                }
+                // removed since it was opened: what was opened is still whole
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::NoHardLinks(e)),
+            }
+        }
+        let mtime_us = tree::mtime_us(&src.metadata()?);
+        src.seek(SeekFrom::Start(0))?;
+        let mut out = create_private(dst)?;
+        Ok((kind, copy_watched(&mut src, &mut out, self.watch)?, mtime_us))
+    }
+
+    /// Whether a file of this kind is linked (a growing one only while its records are whole).
+    fn links(&self, kind: Kind) -> bool {
+        match kind {
+            Kind::Sealed => true,
+            Kind::Records => !self.copy_records,
+            Kind::Plain => false,
+        }
+    }
+
+    /// Takes the snapshot files in `snaps` whose place in the walk comes before `next` (`None`: all of them), and
+    /// forgets `next` itself: the walk takes it.
+    fn take_snaps(&mut self, data: &Path, snaps: &mut Vec<String>, next: Option<&str>) -> Result<(), Error> {
+        if snaps.is_empty() {
+            return Ok(());
+        }
+        snaps.sort_by(|a, b| walk_cmp(a, b));
+        snaps.retain(|s| Some(s.as_str()) != next);
+        let due = next.map_or(snaps.len(), |n| snaps.partition_point(|s| walk_cmp(s, n).is_lt()));
+        for path in snaps.drain(..due) {
+            let full = data.join(&path);
+            if std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_file()) {
+                self.take(&path, &full)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The kind of an open file, by its first bytes.
+fn kind_of(f: &mut File) -> io::Result<Kind> {
+    let mut head = [0u8; vault::records::HEADER];
+    let n = read_up_to(f, &mut head)?;
+    Ok(Kind::of(&head[..n]))
+}
+
+/// The snapshot file a database journal is folded into: `db/x.snap` of `db/x.log`.
+fn snap_of(path: &str) -> Option<String> {
+    path.strip_suffix(".log").filter(|p| p.starts_with("db/")).map(|p| format!("{p}.snap"))
+}
+
 /// Takes the snapshot into `dir`: pauses the writes, runs `under_pause` (what must be read at that moment too), looks
 /// at every carried file once (linked or copied into `dir/files`, its entry into the sealed `dir/entries.sealed`),
 /// then lets the writes go on. `copy_records`: growing files are copied, never linked (a plain export reads them
@@ -668,69 +801,40 @@ pub(crate) fn collect(
     copy_records: bool,
     under_pause: &mut dyn FnMut() -> Result<(), Error>,
 ) -> Result<Collected, Error> {
-    let files_dir = dir.join(FILES);
     let entries_label = format!("{SNAPSHOTS}/{hid}/{ENTRIES}");
     let out = create_private(&dir.join(ENTRIES))?;
-    let mut w = vault.seal_writer(&entries_label, BufWriter::with_capacity(1 << 16, out))?;
-    let (mut files, mut bytes, mut manifest) = (0u64, 0u64, 0u64);
+    let mut taker = Taker {
+        files_dir: dir.join(FILES),
+        copy_records,
+        watch,
+        entries: vault.seal_writer(&entries_label, BufWriter::with_capacity(1 << 16, out))?,
+        last_dir: None,
+        enc: Vec::with_capacity(256),
+        files: 0,
+        bytes: 0,
+        manifest: 0,
+        unreadable: Skips::default(),
+    };
     let mut skips = Skips::default();
     watch.begin(Phase::Waiting, 0, 0);
     let pause = gate.pause(wait)?;
     watch.begin(Phase::Collecting, count_files, count_bytes);
     under_pause()?;
     let made_ms = now_ms();
-    let mut last_dir: Option<PathBuf> = None;
-    let mut enc = Vec::with_capacity(256);
-    let mut unreadable = Skips::default();
+    // the snapshot files of the journals met so far, until the walk is past their place
+    let mut snaps: Vec<String> = Vec::new();
     tree::walk(data, Purpose::Export, &mut skips, |f| -> Result<ControlFlow<()>, Error> {
         watch.check()?;
-        // a file this server may not open (made by root, say) is skipped and named, like a folder it can't read
-        let mut src = match tree::open_file(f.full) {
-            Ok(x) => x,
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                unreadable.add(f.path.to_string(), tree::UNREADABLE);
-                return Ok(ControlFlow::Continue(()));
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ControlFlow::Continue(())),
-            Err(e) => return Err(e.into()),
-        };
-        let dst = files_dir.join(f.path);
-        if let Some(parent) = dst.parent()
-            && last_dir.as_deref() != Some(parent)
-        {
-            std::fs::create_dir_all(parent)?;
-            last_dir = Some(parent.to_path_buf());
-        }
-        let mut head = [0u8; vault::records::HEADER];
-        let n = read_up_to(&mut src, &mut head)?;
-        let kind = Kind::of(&head[..n]);
-        let link = match kind {
-            Kind::Sealed => true,
-            Kind::Records => !copy_records && vault::records::whole_end(&src)? == Some(f.len),
-            Kind::Plain => false,
-        };
-        let len = if link {
-            std::fs::hard_link(f.full, &dst).map_err(Error::NoHardLinks)?;
-            watch.step(0, f.len);
-            f.len
-        } else {
-            src.seek(SeekFrom::Start(0))?;
-            let mut out = create_private(&dst)?;
-            copy_watched(&mut src, &mut out, watch)?
-        };
-        watch.step(1, 0);
-        let e = Entry { path: f.path.to_string(), kind, len, mtime_us: f.mtime_us };
-        enc.clear();
-        e.encode(&mut enc);
-        w.write_all(&enc)?;
-        files += 1;
-        bytes += len;
-        manifest += enc.len() as u64;
+        taker.take_snaps(data, &mut snaps, Some(f.path))?;
+        taker.take(f.path, f.full)?;
+        snaps.extend(snap_of(f.path));
         Ok(ControlFlow::Continue(()))
     })?;
-    skips.merge(unreadable);
+    taker.take_snaps(data, &mut snaps, None)?;
     drop(pause);
-    let out = w.finish()?.into_inner().map_err(|e| e.into_error())?;
+    let Taker { entries, files, bytes, manifest, unreadable, .. } = taker;
+    skips.merge(unreadable);
+    let out = entries.finish()?.into_inner().map_err(|e| e.into_error())?;
     out.sync_all()?;
     Ok(Collected { files, bytes, manifest, skips, made_ms })
 }
@@ -767,6 +871,7 @@ fn take(
     let mut header = Header {
         format: FORMAT,
         app: app.to_string(),
+        data_format: crate::DATA_FORMAT,
         id: hid.to_string(),
         made_ms,
         key_id: recovery.key_id,
@@ -995,5 +1100,145 @@ impl Read for ExportReader<'_> {
             self.skip = 0;
             self.next += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// A moment of [`Taker::take`]: just before the file is opened, or just before it is linked.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum When {
+        Opened,
+        Linked,
+    }
+
+    type Hook = (When, PathBuf, Box<dyn FnOnce() + Send>);
+    /// What the rest of the server does at that moment of a file (once).
+    static HOOKS: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
+
+    pub(super) fn meanwhile(when: When, full: &Path) {
+        let mut hooks = HOOKS.lock().unwrap();
+        let found = hooks.iter().position(|h| h.0 == when && h.1 == full);
+        let hook = found.map(|i| hooks.swap_remove(i));
+        drop(hooks);
+        if let Some((_, _, run)) = hook {
+            run();
+        }
+    }
+
+    struct Server {
+        dir: tempfile::TempDir,
+        data: PathBuf,
+        vault: Arc<Vault>,
+        recovery: String,
+    }
+
+    fn server() -> Server {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, rk) = Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        Server { data, vault: Arc::new(v), recovery: rk.as_str().to_string(), dir }
+    }
+
+    impl Server {
+        fn at(&self, when: When, path: &str, run: impl FnOnce(&Path, &Vault) + Send + 'static) {
+            let (data, v) = (self.data.clone(), self.vault.clone());
+            HOOKS.lock().unwrap().push((when, self.data.join(path), Box::new(move || run(&data, &v))));
+        }
+
+        fn export(&self) -> Snapshot {
+            Snapshot::make(&self.data, &self.vault, &gate::Gate::memory(), "0.4.1", Duration::from_secs(5)).unwrap()
+        }
+
+        /// The export taken now, restored on a new server: its data folder and its vault.
+        fn restored(&self) -> (PathBuf, Vault) {
+            let file = self.dir.path().join("x.smexport");
+            self.export().write_to(&self.vault, &mut File::create(&file).unwrap()).unwrap();
+            let (data, keys) = (self.dir.path().join("new-data"), self.dir.path().join("new-keys"));
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::create_dir_all(&keys).unwrap();
+            let mut opts = crate::Options::new("0.4.1");
+            opts.min_free = 0;
+            let ex = crate::import::open_file(&file, "0.4.1").unwrap();
+            let mut imp = crate::import::begin(&data, &keys, &ex, &self.recovery, &opts).unwrap();
+            assert_eq!(imp.run(|_| ControlFlow::Continue(())).unwrap(), crate::Outcome::Ready);
+            drop(imp);
+            crate::import::switch(&data, &keys).unwrap();
+            let v = Vault::open(&data, &keys).unwrap();
+            (data, v)
+        }
+    }
+
+    fn add(data: &Path, v: &Vault, path: &str, record: &[u8]) {
+        let full = data.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        v.records(&full, path).unwrap().append(record).unwrap();
+    }
+
+    /// The database writes while the snapshot is taken (it takes no gate): a day that has only its journal is folded
+    /// after its folder was listed and before the journal is opened. The day is in the export all the same, also when
+    /// a new journal was begun by then.
+    #[test]
+    fn a_day_folded_while_its_folder_is_looked_at_is_in_the_export() {
+        const DIR: &str = "db/cars/1/seg/samples.can";
+        for begun_again in [false, true] {
+            let s = server();
+            let (log, snap) = (format!("{DIR}/2026-12-18.log"), format!("{DIR}/2026-12-18.snap"));
+            let (pack, next) = (format!("{DIR}/2026-11.pack"), format!("{DIR}/2026-12-19.log"));
+            add(&s.data, &s.vault, &log, b"a point");
+            add(&s.data, &s.vault, &next, b"a point of the next day");
+            s.vault.write_file(&s.data.join(&pack), &pack, b"a month").unwrap();
+            let (l, f) = (log.clone(), snap.clone());
+            s.at(When::Opened, &log, move |data, v| {
+                v.write_file(&data.join(&f), &f, b"the day, folded").unwrap();
+                std::fs::remove_file(data.join(&l)).unwrap();
+                if begun_again {
+                    add(data, v, &l, b"a point after the fold");
+                }
+            });
+            let (data, v) = s.restored();
+            let day = v.read_file(&data.join(&snap), &snap).unwrap();
+            assert_eq!(day.unwrap().as_slice(), b"the day, folded", "begun again: {begun_again}");
+            assert_eq!(data.join(&log).exists(), begun_again);
+            assert!(data.join(&pack).exists() && data.join(&next).exists());
+        }
+    }
+
+    /// A sealed file replaced (or removed) between the look at it and its link: the export holds one whole version.
+    #[test]
+    fn a_file_replaced_just_before_it_is_linked_is_whole_in_the_export() {
+        const PATH: &str = "accounts/policy.sealed";
+        const LABEL: &str = "accounts/policy";
+        let before = vec![1u8; 100_000];
+        for after in [Some(vec![2u8; 200_000]), Some(vec![3u8; 10]), None] {
+            let s = server();
+            s.vault.write_file(&s.data.join(PATH), LABEL, &before).unwrap();
+            let want = after.clone().unwrap_or_else(|| before.clone());
+            s.at(When::Linked, PATH, move |data, v| match after {
+                Some(b) => v.write_file(&data.join(PATH), LABEL, &b).unwrap(),
+                None => std::fs::remove_file(data.join(PATH)).unwrap(),
+            });
+            let (data, v) = s.restored();
+            let got = v.read_file(&data.join(PATH), LABEL).unwrap().unwrap();
+            assert!(*got == want, "{} bytes of {}", got.len(), want.len());
+        }
+    }
+
+    /// The data's format is in the header; a header of a build from before it was said stays as it was made (a
+    /// snapshot kept across the update must rebuild it to the byte).
+    #[test]
+    fn the_header_says_the_datas_format_and_an_older_one_stays_the_same() {
+        let mut h = server().export().header().clone();
+        assert_eq!(h.data_format, crate::DATA_FORMAT);
+        h.data_format = 0;
+        let old = serde_json::to_string(&h).unwrap();
+        assert!(!old.contains("data_format"), "{old}");
+        let again: Header = serde_json::from_str(&old).unwrap();
+        assert_eq!(again.data_format, 0);
+        assert_eq!(serde_json::to_string(&again).unwrap(), old);
     }
 }

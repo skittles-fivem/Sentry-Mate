@@ -50,7 +50,8 @@ def tile_origins(store):
 
 
 def page_csp(store=None):
-    """As the real server's csp(): the pages may load tiles only from the online tile server, named while it is on."""
+    """As the real server's csp(): a page may load tiles only from the online tile server, named while it is on and only
+    on a page loaded signed in (`store` given)."""
     extra = "".join(f" {o}" for o in tile_origins(store)) if store is not None else ""
     return (f"default-src 'self'; img-src 'self' data: blob:{extra}; worker-src 'self' blob:; "
             f"style-src 'self'; script-src 'self'; connect-src 'self'{extra}; font-src 'self'; "
@@ -61,8 +62,9 @@ CSRF_HEADER = "X-Sentry-Mate"
 
 
 def page_referrer_policy(store):
-    """As the real server: pages send their origin (never a path) to the tile server while online tiles are on, since
-    OpenStreetMap's tile policy blocks tile requests without a Referer; otherwise no Referer at all."""
+    """As the real server: pages loaded signed in send their origin (never a path) to the tile server while
+    online tiles are on, since OpenStreetMap's tile policy blocks tile requests without a Referer; otherwise no Referer
+    at all."""
     return "strict-origin" if tile_origins(store) else "no-referrer"
 MAX_BODY = 1 << 20
 # changes a moved server still takes: the move itself, export files, signing in and out
@@ -172,11 +174,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.handle_any("OPTIONS")
 
     # ------------------------------------------------------------ responses
-    def send(self, status, body=b"", content_type=None, headers=None, api=False):
+    def send(self, status, body=b"", content_type=None, headers=None, api=False, tiles=False):
+        """`tiles`: a page loaded signed in, the one answer that names the online tile server."""
         self.send_response(status)
-        self.send_header("Content-Security-Policy", page_csp(self.app.store))
+        self.send_header("Content-Security-Policy", page_csp(self.app.store if tiles else None))
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer" if api else page_referrer_policy(self.app.store))
+        self.send_header("Referrer-Policy", page_referrer_policy(self.app.store) if tiles else "no-referrer")
         self.send_header("X-Sentry-Mate-Build", self.app.build)
         if api:
             # (a tagged JSON answer of a GET says "private, no-cache" itself, see tagged())
@@ -364,13 +367,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             session, cookie = (None, None) if deck else self.session()
             if m != "GET" and self.headers.get(CSRF_HEADER) != "1":
                 raise csrf()
-            if m != "GET" and not path.startswith(MOVED_STILL_OPEN) and \
-                    resources.moving.refuses_changes(app.store, app.clock.now()):
-                raise ApiError(409, "moved", "This server's data moved to another server: it takes no changes. "
-                                             "Reading still works. To use it again: Settings, Server, Undo the move.")
             resources.car_control_settings.refuse_token(path, self.headers, parse_query(query_string))
             if m not in route.public and session is None:
                 raise not_signed_in()
+            # (after the session, as the real guard: a stranger is not told that the data moved)
+            if m != "GET" and not path.startswith(MOVED_STILL_OPEN) and \
+                    (session is not None or app.store.needs_setup) and \
+                    resources.moving.refuses_changes(app.store, app.clock.now()):
+                raise ApiError(409, "moved", "This server's data moved to another server: it takes no changes. "
+                                             "Reading still works. To use it again: Settings, Server, Undo the move.")
             account = session["account"] if session else None
             # a rule for every account that this one has not met yet: all it may do is set two-step sign-in up (the
             # real server's policy: every route but /me*, DELETE /session and the public ones answers 403)
@@ -511,7 +516,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         ext = os.path.splitext(full)[1].lower()
         ctype = TYPES.get(ext) or mimetypes.guess_type(full)[0] or "application/octet-stream"
         headers = {"Set-Cookie": cookie} if cookie else {}
-        return self.send(200, data, ctype, headers)
+        return self.send(200, data, ctype, headers, tiles=s is not None and full.endswith("index.html"))
 
 
 NEVER_SERVED = ("mock-api.js", "mock-api.mjs")  # the packs' made-up stand-in for the API, as the real server's list

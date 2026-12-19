@@ -326,6 +326,53 @@ async fn a_moved_server_reads_but_takes_no_changes() {
     assert!(audit_codes(&k).contains("move-undone"));
 }
 
+/// A change is counted among the web side's writes while its handler has not begun to write yet: the move's end waits
+/// for it, so it is never both let through and left behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_let_through_is_counted_as_a_write_until_it_is_answered() {
+    use axum::extract::State;
+    async fn running(State(app): State<web::AppState>) -> axum::Json<Value> {
+        axum::Json(json!({ "running": app.web_writes.running() }))
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+    std::fs::create_dir_all(&data).unwrap();
+    let site = Arc::new(web::moving::MoveSite::new(data.clone(), keys, env!("CARGO_PKG_VERSION")));
+    let routes = axum::Router::new().route("/api/v1/made-up", axum::routing::get(running).post(running));
+    let s = TestServer::start_full(move |b| b.service(site), routes).await;
+    let mut admin = s.admin().await;
+    assert_eq!(admin.get("/api/v1/made-up").await.json()["running"], 0, "a read is not counted");
+    let r = admin.post("/api/v1/made-up", json!({})).await;
+    assert_eq!((r.status, r.json()["running"].as_u64()), (200, Some(1)), "{}", r.text());
+    assert_eq!(s.app.web_writes.running(), 0, "its place is given back");
+
+    moving::old::mark_moved_for_tests(&data, &s.app.vault, "192.0.2.5:10100", false).unwrap();
+    let r = admin.post("/api/v1/made-up", json!({})).await;
+    assert_eq!((r.status, r.code()), (409, Some("moved".into())), "{}", r.text());
+    assert_eq!(s.app.web_writes.running(), 0, "a refused change keeps no place");
+}
+
+/// A page left open on a server whose data moved away writes nothing: the new server copies the sessions' journal,
+/// and a "last seen" written about once a minute would make the copies differ again and again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_page_on_a_moved_server_leaves_the_sessions_journal_alone() {
+    let k = kit(true).await;
+    let mut admin = k.s.admin().await;
+    let journal = k.s.dir.path().join("data").join("accounts").join("sessions.journal");
+    moving::old::mark_moved_for_tests(&k.data, &k.s.app.vault, "192.0.2.5:10100", false).unwrap();
+    let before = std::fs::read(&journal).unwrap();
+    for _ in 0..4 {
+        k.s.advance(61_000);
+        assert_eq!(admin.get("/api/v1/me").await.status, 200);
+    }
+    assert!(std::fs::read(&journal).unwrap() == before, "a use of the session was written");
+    // undone: written again, with what was gathered meanwhile
+    assert!(moving::old::undo(&k.data, &k.s.app.vault).unwrap().is_some());
+    k.s.advance(61_000);
+    assert_eq!(admin.get("/api/v1/me").await.status, 200);
+    assert!(std::fs::read(&journal).unwrap() != before, "nothing was written after the undo");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_moved_in_server_gives_the_certificate_it_serves() {
     use sha2::Digest as _;

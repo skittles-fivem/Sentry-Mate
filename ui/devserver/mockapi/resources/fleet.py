@@ -861,7 +861,8 @@ def list_tokens(req):
 
 def create_token(req):
     st = req.store
-    tok = {"id": st.new_id("t"), "created_ms": req.now, "revoked": False, "key": None, "last_upload_ms": None}
+    tok = {"id": st.new_id("t"), "created_ms": req.now, "revoked": False, "key": None, "last_upload_ms": None,
+           "made_by": req.account["name"]}
     with st.lock:
         st.tokens.setdefault(req.car, []).append(tok)
     st.record(req.account, "token-created", f"token:{req.car}:{tok['id']}",
@@ -894,6 +895,24 @@ def revoke_token(req):
     return _tok_out(req.store, t, car=req.car)
 
 
+def left_by(req, a):
+    """The upload tokens in the answer of the account `a`: those it made that work on though it may no longer see their
+    car, as far as the one who asks may know of the car."""
+    from .auth import maker_now
+    st = req.store
+    rows = [(c, t) for c, ts in st.tokens.items() for t in ts] + [(None, t) for t in st.new_car_tokens]
+    out = []
+    for car, t in rows:
+        if t["revoked"] or t.get("made_by") != a["name"] or a["created_ms"] > t["created_ms"]:
+            continue
+        m = maker_now(st, a["name"], t["created_ms"])
+        theirs = m is not None and (car is None or st.sees(m, car))
+        if not theirs and (car is None or st.sees(req.account, car)):
+            name = st.car_meta(car)["name"] if car else ""
+            out.append({"kind": "upload_token", "id": t["id"], "name": name, "car": car})
+    return out
+
+
 def list_new_tokens(req):
     rows = [_tok_out(req.store, t, car=None) for t in req.store.new_car_tokens]
     items, nxt = page(req, rows, key=lambda t: (t["created_ms"], t["id"]), reverse=True)
@@ -902,7 +921,8 @@ def list_new_tokens(req):
 
 def create_new_token(req):
     st = req.store
-    tok = {"id": st.new_id("t"), "created_ms": req.now, "revoked": False, "key": None, "last_upload_ms": None}
+    tok = {"id": st.new_id("t"), "created_ms": req.now, "revoked": False, "key": None, "last_upload_ms": None,
+           "made_by": req.account["name"]}
     with st.lock:
         st.new_car_tokens.append(tok)
     st.record(req.account, "token-created", f"token:{tok['id']}", f"Made the upload token {tok['id']} for a new car.")
@@ -941,6 +961,7 @@ def key_out(k):
 def _tok_out(st, t, **extra):
     """A token row; one tied to a key also names its device, as the key rows do."""
     out = dict(t, **extra)
+    out.pop("made_by", None)  # (kept for `still_on` only, as the server)
     k = next((x for x in st.keys if x["key"] == t.get("key")), None) if t.get("key") else None
     out["device"] = k.get("device") if k else None
     out["device_label"] = device_label(k) if k else None

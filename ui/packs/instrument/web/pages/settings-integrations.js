@@ -12,7 +12,8 @@
 // are for admins; anyone may read the
 // status, the preview and the events of the cars they see. Changes: the switches and single fields save
 // at once (PUT settings/mqtt with the whole setting and its version); the connection has a Save button,
-// because host, port, TLS, pin and password are checked together.
+// because host, port, TLS, pin and password are checked together. A change that publishes more, or to another broker,
+// needs the admin's password again: the server says so (403 password_needed), and the page then asks for it.
 //
 // Admins get two tabs: Overview (every connection the server keeps, pages/conn-overview.js; the default) and
 // All settings (?tab=details). A row of the Overview opens that connection's own page in place of the tabs
@@ -40,7 +41,7 @@
 // page of those inputs. (The cars' live stream switches are in each car's CAN Bridge settings, Settings: Cars,
 // #live-stream; the Live feed tab that held them, ?tab=live, and a link to #live-links are sent there.)
 
-import { h, replace } from '../shared/dom.js';
+import { h, replace, builtWith } from '../shared/dom.js';
 import { buildUrl, lastCar, preferredCar, rememberCar, isSold } from '../shared/state.js';
 import { downloadCsv, csvFilename } from '../shared/csv.js';
 import { icon } from '../core/icons.js';
@@ -52,6 +53,7 @@ import { field, form, showApiError } from '../core/form.js';
 import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
 import { confirmDialog } from '../core/dialog.js';
+import { askPassword } from './settings-server-move.js';
 import { dateTime, ago, num } from '../core/fmt.js';
 import { teslaSection } from './tesla-account.js';
 import { teslafiSection } from './teslafi-account.js';
@@ -119,7 +121,7 @@ const VALUES = [
   ['mqtt.display-name', null, 'Car name', null, 'device', 'Typed in Settings: Cars', 'The Home Assistant device name. Topics use the car id, so a rename never moves them.'],
   ['mqtt.state', 'state', 'State', null, 'published', 'The timeline', 'driving, charging, online, asleep or unknown. Unknown (no log, recording paused) is never called asleep.'],
   ['mqtt.since', 'since', 'State since', 'ISO time, UTC', 'published', 'The start of the timeline span', 'Exact to the CAN frame, not to a poll.'],
-  ['mqtt.healthy', 'healthy', 'Logger healthy', 'true / false', 'published', 'The Data health rule', 'False when no log came while the car was awake, the newest log failed its check, or frames were lost in the last hour. See Data health.'],
+  ['mqtt.healthy', 'healthy', 'Logger healthy', 'true / false', 'published', 'The Data health rule', 'False when no log came while the car was awake, the newest log failed its check, logs wait to be checked, are missing or can’t be read, a rebuild is due, or GPS inputs disagree. See Data health.'],
   ['mqtt.version', 'version', 'Software version', null, 'api', 'The version the car reports to the Tesla API / TeslaFi', 'No version text on CAN. A software_changed event also comes when module build ids change.'],
   ['mqtt.update-available', 'update_available', 'Update waiting', 'true / false', 'api', 'The update status the Tesla API / TeslaFi reads', 'Only Tesla’s servers know; not on CAN.'],
   ['mqtt.update-version', 'update_version', 'Waiting update version', null, 'api', 'The waiting update, as the Tesla API / TeslaFi reads it', 'Not sent while none waits; the software_changed event tells you afterwards.'],
@@ -361,35 +363,93 @@ export async function mount(ctx) {
     if ('password' in patch) b.password = patch.password;
     return b;
   };
-  async function save(patch, what) {
-    try {
-      cfg = await ctx.api.put('settings/mqtt', body(patch));
-      // a new password is a new connection: the last test no longer says it works
-      if ('password' in patch) lastTest = null;
-      flash(`${what} saved.`);
-      await refreshAll();
-      return null;
-    } catch (e) {
-      if (e?.name === 'AbortError') return e;
-      if (e.status === 409) {
-        cfg = await ctx.api.get('settings/mqtt');
-        lastTest = null;
-        flash('Someone else changed these settings; this page shows theirs now.', { kind: 'info' });
-        await refreshAll();
+  // the password question was closed: nothing was saved
+  const NOT_SAVED = new Error('Not saved.');
+  // PUT the change. When the server wants the password for it (more is published, or to another broker), it is asked
+  // and the same change sent again with it
+  async function putChange(patch) {
+    const sent = body(patch);
+    try { return await ctx.api.put('settings/mqtt', sent); } catch (e) { if (e.code !== 'password_needed') throw e; }
+    let refused = null;
+    const r = await askPassword(ctx, {
+      title: 'Send the cars’ values to this broker?', submit: 'Save',
+      intro: h('p', { class: 'note' }, 'This publishes more than before, or to another broker, and it goes on after you sign out. Type your password to save it.'),
+      run: async (cred) => {
+        try {
+          return await ctx.api.put('settings/mqtt', { ...sent, confirm_password: cred.password, ...(cred.two_step ? { code: cred.two_step } : {}) });
+        } catch (e) {
+          if (e.code === 'password_needed') e.code = 'wrong_password';
+          if (e.code === 'wrong_code') e.code = 'wrong_two_step';
+          if (['wrong_password', 'wrong_two_step'].includes(e.code) || e.status === 429) throw e;
+          // (not about the password: the question closes, and the setting says it)
+          refused = e;
+          return {};
+        }
+      },
+    });
+    if (refused) throw refused;
+    if (!r) throw NOT_SAVED;
+    return r;
+  }
+  // one at a time, so each save sends the version the one before it got back (two quick changes never clash); the page
+  // is drawn again once the last one waiting is answered, so a change still on its way stays on screen
+  let lastSave = Promise.resolve(), saving = 0;
+  // drawOwed: the settings changed since the page was drawn; drawConnection: what is typed in the connection form gives
+  // way to what is saved now (it was saved); drawForms: all typed text does (someone else changed the settings)
+  let drawOwed = false, drawConnection = false, drawForms = false;
+  function serial(fn) {
+    saving++;
+    const run = lastSave.then(async () => {
+      try { return await fn(); } finally {
+        // (the page left while it is read again: nothing to draw, and the save's own answer stands)
+        try { if (drawOwed && saving === 1 && ctx.alive()) await refreshAll(); } catch (e) { if (e?.name !== 'AbortError') throw e; } finally { saving--; }
+      }
+    });
+    lastSave = run.catch(() => {});
+    return run;
+  }
+  // a save was refused because the settings changed meanwhile: this page shows the newest
+  async function takeTheirs() {
+    cfg = await ctx.api.get('settings/mqtt');
+    lastTest = null;
+    drawOwed = true; drawForms = true;
+    flash('Someone else changed these settings; this page shows theirs now.', { kind: 'info' });
+  }
+  function save(patch, what) {
+    return serial(async () => {
+      try {
+        cfg = await putChange(patch);
+        drawOwed = true;
+        // a new password is a new connection: the last test no longer says it works
+        if ('password' in patch) { lastTest = null; drawConnection = true; }
+        flash(`${what} saved.`);
+        return null;
+      } catch (e) {
+        if (e?.name === 'AbortError' || e === NOT_SAVED) return e;
+        if (e.status === 409) { await takeTheirs(); return e; }
+        flash(`Could not save ${what.toLowerCase()}: ${errText(e)}`, { kind: 'error' });
         return e;
       }
-      flash(`Could not save ${what.toLowerCase()}: ${errText(e)}`, { kind: 'error' });
-      return e;
-    }
+    });
   }
+  // the text fields that save by themselves: what is saved of each
+  const SAVED_TEXT = { no_place: () => cfg.no_place_text, ha_prefix: () => cfg.ha_discovery.prefix, ha_url: () => cfg.ha_discovery.url };
+  // one of them in this part holds text that is not saved (being typed, or refused): the part is not drawn over it
+  const typedIn = (slot) => !!cfg && [...slot.querySelectorAll('input[name]')].some((x) => x.name in SAVED_TEXT && x.value.trim() !== (SAVED_TEXT[x.name]() || '').trim());
   async function refreshAll() {
     [status, net] = await Promise.all([
       ctx.api.get('settings/mqtt/status').catch(() => status),
       admin ? ctx.api.get('network').catch(() => net) : Promise.resolve(net),
     ]);
     await loadPreview();
-    if (!ctx.alive()) return;
-    paintHead(); paintBroker(); paintStatus(); paintCarsPub(); paintTopics(); paintValues(); paintSetup(); paintHa(); paintEntities(); paintNetwork(); paintEventTopic(); paintEvents();
+    // (a change made while these were read: its save draws the page)
+    if (!ctx.alive() || saving > 1) return;
+    const forms = drawForms, conn = forms || drawConnection;
+    drawOwed = false; drawConnection = false; drawForms = false;
+    paintHead(); paintStatus(); paintCarsPub(); paintValues(); paintSetup(); paintEntities(); paintNetwork(); paintEventTopic(); paintEvents();
+    if (conn || !connectionEdited()) paintBroker(); else enabledIn.checked = cfg.enabled;
+    if (forms || !typedIn(topicsSlot)) paintTopics();
+    if (forms || !typedIn(haSlot)) paintHa();
   }
 
   /* ---------- the head */
@@ -398,7 +458,7 @@ export async function mount(ctx) {
     if (!status) { replace(headSlot, pill('Status not known', { lg: true })); return; }
     replace(headSlot,
       !status.enabled ? pill('Publishing off', { lg: true })
-        : status.connected ? pill(`Connected to ${status.broker}`, { tone: 'live', lg: true }) : pill('Not connected', { tone: 'warm', lg: true }));
+        : status.connected ? pill(status.broker ? `Connected to ${status.broker}` : 'Connected', { tone: 'live', lg: true }) : pill('Not connected', { tone: 'warm', lg: true }));
   }
   // the whole sections: for an admin of some cars and a non-admin (an admin who sees every car has each on its
   // connection's page, made when it is opened)
@@ -410,13 +470,19 @@ export async function mount(ctx) {
 
   /* ---------- MQTT broker */
   const brokerSlot = h('div', { class: 'si-broker-form' });
+  // the connection form and the Publishing switch on the page now
+  let connection = null, enabledIn = null;
+  // the form holds something typed and not saved: another save on this page leaves it as it is
+  const connectionEdited = () => !!connection && connection.fields.some(({ input: x }) => (x.type === 'checkbox'
+    ? x.checked !== (builtWith(x, 'checked') ?? false) : x.value !== (builtWith(x, 'value') ?? '')));
   function paintBroker() {
     if (!cfg) {
       replace(brokerSlot, note(icon('lock', 'ico--sm'), ' Only an admin who sees every car can change this, because it publishes every car. The status beside this, the preview and the events below are yours to read.'),
         // the items are still what this page offers, read-only for this account
         h('ul', { class: 'si-list', cover: ['docs.env.mqtt.disable-mqtt', 'docs.env.mqtt.mqtt-host', 'docs.env.mqtt.mqtt-port', 'docs.env.mqtt.mqtt-username', 'docs.env.mqtt.mqtt-password', 'docs.env.mqtt.mqtt-tls', 'docs.env.mqtt.mqtt-tls-accept-invalid-certs', 'docs.env.mqtt.mqtt-ipv6', 'docs.env.mqtt.mqtt-namespace'] },
           h('li', null, 'Publishing: ', h('b', null, status?.enabled ? 'on' : 'off')),
-          h('li', null, 'Broker: ', h('b', null, status?.broker || 'not set'), status?.tls ? ' over TLS' : status?.broker ? ' without TLS' : ''),
+          // (the server tells the broker's address only to who may read these settings)
+          h('li', null, 'Broker: shown to an admin who sees every car'),
           h('li', null, 'Topics start with ', code(ns()))));
       return;
     }
@@ -468,18 +534,23 @@ export async function mount(ctx) {
         if ((v.password || cfg.password_set) && !patch.tls) bad.tls = 'A password is only ever sent over TLS. Keep TLS on, or remove the password.';
         if (/[+#]/.test(patch.namespace) || patch.namespace.startsWith('$') || patch.namespace.split('/').some((p) => !p)) bad.namespace = 'No + or #, not starting with $, and no empty level.';
         if (Object.keys(bad).length) { f.setErrors(bad); return; }
-        try {
-          cfg = await ctx.api.put('settings/mqtt', body(patch));
-        } catch (e) {
-          if (e.status === 409) { cfg = await ctx.api.get('settings/mqtt'); lastTest = null; flash('Someone else changed these settings; this page shows theirs now.', { kind: 'info' }); await refreshAll(); return; }
-          throw e;
-        }
-        // the last test reached the connection before this save, not this one
-        lastTest = null;
-        flash('Connection saved. Test it to see the broker answer.');
-        await refreshAll();
+        await serial(async () => {
+          try {
+            cfg = await putChange(patch);
+          } catch (e) {
+            // (the question closed: what is typed stays, not saved)
+            if (e === NOT_SAVED) return;
+            if (e.status === 409) { await takeTheirs(); return; }
+            throw e;
+          }
+          // the last test reached the connection before this save, not this one
+          lastTest = null;
+          drawOwed = true; drawConnection = true;
+          flash('Connection saved. Test it to see the broker answer.');
+        });
       },
     });
+    connection = f; enabledIn = onSw.input;
     replace(brokerSlot,
       setting('Publishing', 'Off until you turn it on: nothing connects anywhere before that. Off stops every message; the broker keeps what it last got.', onSw.el, 'docs.env.mqtt.disable-mqtt'),
       h('div', { class: 'si-form-wrap' }, f.el, removePw, testOut));
@@ -495,7 +566,7 @@ export async function mount(ctx) {
     replace(statusSlot,
       h('div', { class: 'si-status-top' },
         !s.enabled ? pill('Publishing off', { lg: true }) : s.connected ? pill('Connected', { tone: 'live', lg: true }) : pill('Not connected', { tone: 'warm', lg: true }),
-        h('span', { class: 'faint' }, s.broker ? [s.broker, s.tls ? ' · TLS' : ' · no TLS'] : 'No broker set'),
+        h('span', { class: 'faint' }, s.broker ? [s.broker, s.tls ? ' · TLS' : ' · no TLS'] : cfg ? 'No broker set' : 'Its address is shown to an admin who sees every car'),
         h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: async () => { status = await ctx.api.get('settings/mqtt/status').catch(() => status); if (ctx.alive()) { paintStatus(); paintHead(); paintSetup(); } } }, icon('reset', 'ico--sm'), 'Refresh')),
       // (the counters and the last error move as any car's values go out: the server gives them only to an account
       // that sees every car, null to another)
@@ -575,8 +646,10 @@ export async function mount(ctx) {
     const radio = (id, value, label, checked, onChange) => h('label', { class: 'si-cars-mode', for: id },
       h('input', { type: 'radio', name: 'si-cars-mode', id, value, checked, onchange: onChange }), ' ', label);
     const allMode = radio('si-cars-all', 'all', 'All cars, new ones included', !some, async () => {
+      // (not saved, as when the password question is closed: the ticks made so far stay)
+      const ticks = carsDraft;
       carsDraft = null;
-      if (saved !== null) await save({ cars: null }, 'Cars published');
+      if (saved !== null && await save({ cars: null }, 'Cars published')) carsDraft = ticks;
       if (ctx.alive()) paintCarsPub();
     });
     const someMode = radio('si-cars-some', 'some', 'Only the cars ticked', some, async () => {
@@ -1280,7 +1353,7 @@ export async function mount(ctx) {
       })]);
   }
   const listPanel = pages ? panel({ title: 'Integrations', icon: 'settings', id: 'si-list', cls: 'si-list' },
-    h('p', { class: 'note' }, 'Each connection\'s settings are on its own page, with its state: open one to change it, test it, pause it or remove it. An old one can be removed from here too, with Remove on its row; the history it already stored stays.'), listSlot) : null;
+    h('p', { class: 'note' }, 'Each connection\'s settings are on its own page, with its state: open one to change it, test it, pause it or remove it. The history it already stored stays.'), listSlot) : null;
   // the connections, read again (one read at a time, asked of the server now: never a kept or prefetched answer);
   // when the overview cannot be read, from each kind's own reads
   let connsReading = null;

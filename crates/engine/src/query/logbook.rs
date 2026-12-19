@@ -29,11 +29,19 @@ pub const PURPOSES: [&str; 3] = ["business", "private", "commute"];
 pub const MAX_RULES: usize = 100;
 /// Logbook rows in one answer at most (a longer period is cut, and says so in `truncated`).
 pub const MAX_LOGBOOK_ROWS: usize = 20_000;
+/// [`MAX_LOGBOOK_ROWS`], or fewer in a test ([`max_rows_for_tests`]).
+static MAX_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(MAX_LOGBOOK_ROWS);
 pub const MAX_RELATION: usize = 100;
 pub const MAX_NOTE: usize = 500;
 
 /// One change to these records at a time (a change reads a record, changes it and writes it back).
 static WRITES: Mutex<()> = Mutex::new(());
+
+/// Cuts every logbook of this process at `max` rows from now on. For tests.
+#[doc(hidden)]
+pub fn max_rows_for_tests(max: usize) {
+    MAX_ROWS.store(max, std::sync::atomic::Ordering::Relaxed);
+}
 
 fn writing() -> std::sync::MutexGuard<'static, ()> {
     WRITES.lock().unwrap_or_else(|e| e.into_inner())
@@ -105,6 +113,143 @@ pub(crate) fn put_purposes(db: &db::Db, car: CarId, items: &[(u64, u64, OwnPurpo
     Ok(())
 }
 
+/// A purpose kept where its drive does not find it: the drive id and the month (`YYYY-MM`) it is kept by, and the drive
+/// it belongs to (mostly the same id) and its start.
+pub(crate) type Stray = (u64, String, u64, u64);
+
+/// The purposes of drives whose start moved to another month (id, start before, start now) go there with them.
+pub(crate) fn follow_starts(db: &db::Db, car: CarId, moved: &[(u64, u64, u64)]) -> crate::Result<()> {
+    let strays: Vec<Stray> =
+        moved.iter().map(|m| (m.0, month_of(m.1), m.0, m.2)).filter(|stray| stray.1 != month_of(stray.3)).collect();
+    if strays.is_empty() {
+        return Ok(());
+    }
+    let _w = writing();
+    move_strays(db, car, &strays)
+}
+
+/// The purposes kept by another month than their drive starts in now (a server before left them there when a late log
+/// or a full rebuild moved the start).
+pub(crate) fn strays(db: &db::Db, car: CarId) -> crate::Result<Vec<Stray>> {
+    let live = format!("car/{car}/purposes/");
+    let mut out = Vec::new();
+    for key in db.kv().keys(NS)? {
+        let Some(month) = key.strip_prefix(&live) else { continue };
+        let all: BTreeMap<u64, OwnPurpose> = records::get(db, NS, &key)?.unwrap_or_default();
+        for id in all.into_keys() {
+            if let Some(d) = db.get::<Drive>(car, id)?
+                && month_of(d.start_ms) != month
+            {
+                out.push((id, month.to_string(), id, d.start_ms));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The purposes whose drive is gone and that another drive is now ([`home_of`], up to `near_ms` after the second the id
+/// names): a rebuild of before its ids were kept made the drive again under another id. Those with none stay as they
+/// are (their drive may come back), as do those of a drive that has a purpose itself (given since, or that of another
+/// drive a late log joined with it): the one shown stays. So do those taken off with such a drive's own
+/// ([`take_off_rest`]). Asked only while no rebuild makes the car's drives again.
+pub(crate) fn homeless(db: &db::Db, car: CarId, near_ms: u64) -> crate::Result<Vec<Stray>> {
+    let live = format!("car/{car}/purposes/");
+    let mut out = Vec::new();
+    for key in db.kv().keys(NS)? {
+        let Some(month) = key.strip_prefix(&live) else { continue };
+        let all: BTreeMap<u64, OwnPurpose> = records::get(db, NS, &key)?.unwrap_or_default();
+        for (id, p) in all {
+            if db.get::<Drive>(car, id)?.is_some() {
+                continue;
+            }
+            let Some(d) = home_of(db, car, id, near_ms)? else { continue };
+            let its: BTreeMap<u64, OwnPurpose> =
+                records::get(db, NS, &purposes_key(car, d.start_ms))?.unwrap_or_default();
+            if !its.contains_key(&d.id) && !taken_off(db, car, id, &p)? {
+                out.push((id, month.to_string(), d.id, d.start_ms));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Puts every purpose of [`strays`] by the month its drive starts in. Answers the span the drives start in (`None`:
+/// there was none to move).
+pub(crate) fn mend_months(db: &db::Db, car: CarId) -> crate::Result<Option<(u64, u64)>> {
+    let _w = writing();
+    let strays = strays(db, car)?;
+    move_strays(db, car, &strays)?;
+    Ok(starts_of(&strays))
+}
+
+/// Puts every purpose of [`homeless`] on the drive it belongs to now. Answers as [`mend_months`].
+pub(crate) fn mend_homeless(db: &db::Db, car: CarId, near_ms: u64) -> crate::Result<Option<(u64, u64)>> {
+    let _w = writing();
+    let strays = homeless(db, car, near_ms)?;
+    move_strays(db, car, &strays)?;
+    Ok(starts_of(&strays))
+}
+
+/// The span the drives of `strays` start in.
+fn starts_of(strays: &[Stray]) -> Option<(u64, u64)> {
+    let (from, to) = (strays.iter().map(|s| s.3).min(), strays.iter().map(|s| s.3).max());
+    from.zip(to).map(|(a, b)| (a, b + 1))
+}
+
+/// The drive `id` that starts at `start_ms` is the drive `was` (its id, and its start then) made again, and takes its
+/// id: the purpose of `was` goes to the month it starts in now, and one given to `id` meanwhile to `was`.
+pub(crate) fn take_over(
+    db: &db::Db,
+    car: CarId,
+    (was, was_ms): (u64, u64),
+    id: u64,
+    start_ms: u64,
+) -> crate::Result<()> {
+    let _w = writing();
+    let mut strays: Vec<Stray> = vec![(id, month_of(start_ms), was, start_ms)];
+    if month_of(was_ms) != month_of(start_ms) {
+        strays.insert(0, (was, month_of(was_ms), was, start_ms));
+    }
+    move_strays(db, car, &strays)
+}
+
+/// Moves purposes to the drive they belong to, by the month it starts in (the caller holds [`writing`]); where that
+/// drive has one too, the one given last stays (the other, where it was another drive's, is kept aside, as
+/// [`relink_purposes`] keeps it). The new place is written first: a stop in between leaves both, and this can run
+/// again.
+fn move_strays(db: &db::Db, car: CarId, strays: &[Stray]) -> crate::Result<()> {
+    for (id, month, drive, start) in strays {
+        let (from, to) = (format!("car/{car}/purposes/{month}"), purposes_key(car, *start));
+        let mut old: BTreeMap<u64, OwnPurpose> = records::get(db, NS, &from)?.unwrap_or_default();
+        let Some(p) = old.remove(id) else { continue };
+        let same = from == to;
+        let mut all: BTreeMap<u64, OwnPurpose> =
+            if same { std::mem::take(&mut old) } else { records::get(db, NS, &to)?.unwrap_or_default() };
+        let wins = all.get(drive).is_none_or(|t| t.at_ms < p.at_ms);
+        let other = if wins { all.insert(*drive, p) } else { Some(p) };
+        if id != drive
+            && let Some(other) = other
+        {
+            let key = format!("car/{car}/purposes-unmatched/{month}");
+            let mut aside: BTreeMap<u64, OwnPurpose> = records::get(db, NS, &key)?.unwrap_or_default();
+            aside.insert(*id, other);
+            records::put(db, NS, &key, &aside)?;
+        }
+        if wins || same {
+            records::put(db, NS, &to, &all)?;
+        }
+        if same {
+            // (one record, written above)
+        } else if old.is_empty() {
+            db.kv().delete(NS, &from)?;
+        } else {
+            records::put(db, NS, &from, &old)?;
+        }
+        changed();
+    }
+    Ok(())
+}
+
 /// What [`relink_purposes`] did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Relinked {
@@ -116,16 +261,50 @@ pub(crate) struct Relinked {
 
 /// The drive a purpose given to drive `id` belongs to now, when no drive has that id (the table was written again and
 /// the drive made again from the logs under the id its start gives): a drive of this car made from logs that
-/// overlaps the second the id names, as a start moved by another input keeps its id ([`crate::pipeline::carry_ids`]).
-/// An imported row's id is the import's and never moves: it is the row, or none.
-fn home_of(db: &db::Db, car: CarId, id: u64) -> crate::Result<Option<Drive>> {
+/// overlaps the second the id names, as a start moved by another input keeps its id ([`crate::pipeline::carry_ids`]),
+/// or the first one up to `near_ms` from there on. An imported row's id is the import's and never moves: it is the
+/// row, or none.
+fn home_of(db: &db::Db, car: CarId, id: u64, near_ms: u64) -> crate::Result<Option<Drive>> {
     if crate::importer::is_imported(id) || CarId::try_from(id >> 32).ok() != Some(car) {
         return Ok(None);
     }
     let from = (id & 0xFFFF_FFFF) * 1000;
-    let mut q = db::Query::between(from, from + 1000).oldest_first().limit(10);
+    let mut q = db::Query::between(from, from + near_ms.max(1000)).oldest_first().limit(10);
     q.source = Some(model::Source::Live);
     Ok(db.list::<Drive>(car, &q)?.items.into_iter().next())
+}
+
+fn taken_off_key(car: CarId, drive: u64) -> String {
+    format!("car/{car}/purpose-taken-off/{drive}")
+}
+
+/// Whether the purpose `p` kept under `id`, an id no drive has any more, was taken off with the purpose of the drive it
+/// is part of now ([`take_off_rest`]).
+fn taken_off(db: &db::Db, car: CarId, id: u64, p: &OwnPurpose) -> crate::Result<bool> {
+    Ok(records::get::<u64>(db, NS, &taken_off_key(car, id))?.is_some_and(|at_ms| p.at_ms <= at_ms))
+}
+
+/// The purpose of `d` is taken off (the caller holds [`writing`], and removes it after this): no other that is its own
+/// now may come back in its place ([`homeless`], [`relink_purposes`]). One given to a drive that is part of it now is
+/// marked, and stays under that drive's id for a drive that has it again; one left or kept aside under its own id goes.
+fn take_off_rest(db: &db::Db, car: CarId, d: &Drive, near_ms: u64) -> crate::Result<()> {
+    let own = purposes_key(car, d.start_ms);
+    let (live, aside) = (format!("car/{car}/purposes/"), format!("car/{car}/purposes-unmatched/"));
+    for key in db.kv().keys(NS)?.into_iter().filter(|k| k.starts_with(&live) || k.starts_with(&aside)) {
+        let mut all: BTreeMap<u64, OwnPurpose> = records::get(db, NS, &key)?.unwrap_or_default();
+        for (id, p) in &all {
+            if db.get::<Drive>(car, *id)?.is_none()
+                && home_of(db, car, *id, near_ms)?.is_some_and(|h| h.id == d.id)
+                && !taken_off(db, car, *id, p)?
+            {
+                records::put(db, NS, &taken_off_key(car, *id), &p.at_ms)?;
+            }
+        }
+        if key != own && all.remove(&d.id).is_some() {
+            relink_write(db, &key, &all)?;
+        }
+    }
+    Ok(())
 }
 
 /// How many purposes are kept aside for want of a drive (`car/<id>/purposes-unmatched`).
@@ -140,13 +319,40 @@ pub(crate) fn unmatched_count(db: &db::Db, car: CarId) -> crate::Result<u64> {
 
 /// Puts the purposes whose drive is gone on the drive they belong to now ([`home_of`]); those with none are kept
 /// under `car/<id>/purposes-unmatched/<YYYY-MM>` (the month they were in), never dropped, and put back on a drive
-/// that has their id again, or one that is theirs, whenever this runs. Purposes on a drive that is there stay.
+/// that has their id again, or one that is theirs, whenever this runs. Purposes on a drive that is there stay
+/// on it (by the month it starts in now). One taken off with the purpose of the drive it is part of now stays where
+/// it is ([`take_off_rest`]). Every new place is written before any old one is: a stop in between leaves a purpose in
+/// both, and this can run again.
 pub(crate) fn relink_purposes(db: &db::Db, car: CarId) -> crate::Result<Relinked> {
     let _w = writing();
+    move_strays(db, car, &strays(db, car)?)?;
+    let (out, writes) = relink_writes(db, car)?;
+    for (key, all) in writes {
+        relink_write(db, &key, &all)?;
+    }
+    Ok(out)
+}
+
+/// A record of purposes as [`relink_purposes`] writes it (with none left it goes).
+type RelinkWrite = (String, BTreeMap<u64, OwnPurpose>);
+
+fn relink_write(db: &db::Db, key: &str, all: &BTreeMap<u64, OwnPurpose>) -> crate::Result<()> {
+    if all.is_empty() {
+        db.kv().delete(NS, key)?;
+        return Ok(());
+    }
+    records::put(db, NS, key, all)
+}
+
+/// What [`relink_purposes`] does, and the records it writes for it, in order: first each one that gets a purpose, with
+/// what it holds now too, then each one that loses one. A purpose already where it goes, from a run cut off between
+/// the two, is not a second one.
+fn relink_writes(db: &db::Db, car: CarId) -> crate::Result<(Relinked, Vec<RelinkWrite>)> {
     let (live, aside) = (format!("car/{car}/purposes/"), format!("car/{car}/purposes-unmatched/"));
     let mut out = Relinked::default();
     let keys = db.kv().keys(NS)?;
-    // (the month, in which of the two) → what is there
+    // (the month, in which of the two) → what is there now, and what is to be there
+    let mut now: BTreeMap<(String, bool), BTreeMap<u64, OwnPurpose>> = BTreeMap::new();
     let mut kept: BTreeMap<(String, bool), BTreeMap<u64, OwnPurpose>> = BTreeMap::new();
     let mut changed = std::collections::BTreeSet::new();
     let mut moves: Vec<(u64, u64, OwnPurpose, bool)> = Vec::new();
@@ -157,6 +363,7 @@ pub(crate) fn relink_purposes(db: &db::Db, car: CarId) -> crate::Result<Relinked
             _ => continue,
         };
         let all: BTreeMap<u64, OwnPurpose> = records::get(db, NS, key)?.unwrap_or_default();
+        now.insert((month.clone(), is_aside), all.clone());
         let mut stay = BTreeMap::new();
         for (id, p) in all {
             if db.get::<Drive>(car, id)?.is_some() {
@@ -168,7 +375,13 @@ pub(crate) fn relink_purposes(db: &db::Db, car: CarId) -> crate::Result<Relinked
                 } else {
                     stay.insert(id, p);
                 }
-            } else if let Some(d) = home_of(db, car, id)? {
+            } else if taken_off(db, car, id, &p)? {
+                if is_aside {
+                    kept.entry((month.clone(), true)).or_default().insert(id, p);
+                } else {
+                    stay.insert(id, p);
+                }
+            } else if let Some(d) = home_of(db, car, id, 1000)? {
                 moves.push((d.id, d.start_ms, p, !is_aside));
                 changed.insert((month.clone(), is_aside));
                 out.relinked += u64::from(!is_aside);
@@ -187,6 +400,10 @@ pub(crate) fn relink_purposes(db: &db::Db, car: CarId) -> crate::Result<Relinked
     // a drive takes one purpose: a second one meant for it is kept aside
     let mut put: Vec<(u64, u64, OwnPurpose)> = Vec::new();
     for (id, start, p, counted) in moves {
+        // (put there by a run cut off before it took it from its old place: the same one)
+        if kept.iter().any(|(k, m)| !k.1 && m.get(&id) == Some(&p)) || put.iter().any(|x| x.0 == id && x.2 == p) {
+            continue;
+        }
         let taken = kept.values().any(|m| m.contains_key(&id)) || put.iter().any(|x| x.0 == id);
         if taken {
             kept.entry((month_of(start), true)).or_default().insert(id, p);
@@ -196,25 +413,26 @@ pub(crate) fn relink_purposes(db: &db::Db, car: CarId) -> crate::Result<Relinked
             put.push((id, start, p));
         }
     }
-    for (month, is_aside) in &changed {
-        let key = format!("car/{car}/{}/{month}", if *is_aside { "purposes-unmatched" } else { "purposes" });
-        match kept.get(&(month.clone(), *is_aside)).filter(|m| !m.is_empty()) {
-            Some(m) => records::put(db, NS, &key, m)?,
-            None => {
-                db.kv().delete(NS, &key)?;
-            }
+    for (id, start, p) in put {
+        kept.entry((month_of(start), false)).or_default().insert(id, p);
+        changed.insert((month_of(start), false));
+    }
+    out.unmatched = kept.iter().filter(|(k, _)| k.1).map(|(_, m)| m.len() as u64).sum();
+    let (mut gain, mut lose) = (Vec::new(), Vec::new());
+    for at in changed {
+        let key = format!("car/{car}/{}/{}", if at.1 { "purposes-unmatched" } else { "purposes" }, at.0);
+        let (was, to) = (now.remove(&at).unwrap_or_default(), kept.remove(&at).unwrap_or_default());
+        let mut both = was.clone();
+        both.extend(to.iter().map(|(id, p)| (*id, p.clone())));
+        if both != to {
+            lose.push((key.clone(), to));
+        }
+        if both != was {
+            gain.push((key, both));
         }
     }
-    for (id, start, p) in &put {
-        let key = purposes_key(car, *start);
-        let mut all: BTreeMap<u64, OwnPurpose> = records::get(db, NS, &key)?.unwrap_or_default();
-        all.insert(*id, p.clone());
-        records::put(db, NS, &key, &all)?;
-    }
-    for key in db.kv().keys(NS)?.iter().filter(|k| k.starts_with(&aside)) {
-        out.unmatched += records::get::<BTreeMap<u64, OwnPurpose>>(db, NS, key)?.map_or(0, |m| m.len() as u64);
-    }
-    Ok(out)
+    gain.extend(lose);
+    Ok((out, gain))
 }
 
 /// A purpose rule: drives from `from_place` to `to_place` (null: no place) on `days` get `purpose`.
@@ -385,7 +603,7 @@ pub fn set_purpose(
 }
 
 /// `DELETE /cars/{car}/drives/{drive}/purpose`: the owner's purpose taken off (a rule may give one again). Whether
-/// there was one.
+/// there was one. Where a late log joined the drive of others, the purposes of those do not take its place.
 pub fn clear_purpose(e: &Engine, car: CarId, id: u64) -> QResult<bool> {
     car_of(e, car)?;
     let d = drive_of(e, car, id)?;
@@ -393,6 +611,9 @@ pub fn clear_purpose(e: &Engine, car: CarId, id: u64) -> QResult<bool> {
     let key = purposes_key(car, d.start_ms);
     let mut all: BTreeMap<u64, OwnPurpose> = records::get(e.db(), NS, &key)?.unwrap_or_default();
     let had = all.remove(&d.id).is_some();
+    if had {
+        take_off_rest(e.db(), car, &d, e.inner.opts.params.park_ms)?;
+    }
     if all.is_empty() {
         e.db().kv().delete(NS, &key)?;
     } else {
@@ -587,15 +808,16 @@ fn book(e: &Engine, c: &Car, a: u64, b: u64) -> QResult<std::sync::Arc<Book>> {
     let changes = CHANGES.load(std::sync::atomic::Ordering::Relaxed);
     // (the rows name their ends by the town list too: another list is another book)
     let towns = super::towns::list_key(e);
-    let extra = crate::memo::key(&(a, b, x.live, x.stopped, shown.key(), changes, &c.time_zone, towns));
-    e.memo(c.id, "logbook", crate::memo::On::All, extra, || make_book(e, c, a, b, &x, &shown))
+    let max = MAX_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+    let extra = crate::memo::key(&(a, b, x.live, x.stopped, shown.key(), changes, &c.time_zone, towns, max));
+    e.memo(c.id, "logbook", crate::memo::On::All, extra, || make_book(e, c, (a, b), max, &x, &shown))
 }
 
 fn make_book(
     e: &Engine,
     c: &Car,
-    a: u64,
-    b: u64,
+    (a, b): (u64, u64),
+    max: usize,
     x: &super::drives::Ctx,
     shown: &super::system::Shown,
 ) -> QResult<Book> {
@@ -614,7 +836,7 @@ fn make_book(
         let t = totals.entry(value.clone().unwrap_or_else(|| "none".into())).or_default();
         t.drives += 1;
         t.distance_km += v.distance_km.unwrap_or(0.0);
-        if rows.len() >= MAX_LOGBOOK_ROWS {
+        if rows.len() >= max {
             truncated = true;
             return Ok(true);
         }
@@ -873,13 +1095,14 @@ pub fn logbook_page(e: &Engine, car: CarId, period: &Period, query: &LogQuery) -
     ))
 }
 
-/// Every row a query shows, in its order (the CSV of a filtered table).
-pub fn logbook_rows(e: &Engine, car: CarId, period: &Period, query: &LogQuery) -> QResult<Vec<LogRow>> {
+/// Every row a query shows, in its order (the CSV), and whether the period held more than [`MAX_LOGBOOK_ROWS`] drives:
+/// rows the query would show may then be missing, however few there are.
+pub fn logbook_rows(e: &Engine, car: CarId, period: &Period, query: &LogQuery) -> QResult<(Vec<LogRow>, bool)> {
     let c = car_of(e, car)?;
     checked(query)?;
     let (a, b) = period.bounds()?;
     let bk = book(e, &c, a, b)?;
-    Ok(shown_rows(&bk.rows, query).into_iter().cloned().collect())
+    Ok((shown_rows(&bk.rows, query).into_iter().cloned().collect(), bk.truncated))
 }
 
 /// The logbook as a PDF (a plain table, landscape, times in the car's zone, the continuity warnings and the totals per
@@ -1027,6 +1250,143 @@ mod tests {
         assert!(day_matches("mon-fri", 0) && day_matches("mon-fri", 4) && !day_matches("mon-fri", 5));
         assert!(day_matches("fri-mon", 6) && day_matches("fri-mon", 0) && !day_matches("fri-mon", 2));
         assert!(day_matches("sat,sun", 5) && !day_matches("sat,sun", 1));
+    }
+
+    /// The server stopped after any of the writes that put purposes back on their drives: each purpose is still kept
+    /// somewhere, and run again it ends as a run that was not cut, counted the same until the first old place went.
+    #[test]
+    fn purposes_put_back_are_never_lost_by_a_stop_between_two_writes() {
+        const DAY: u64 = 86_400_000;
+        /// 2026-02-01T00:00:00Z.
+        const FEB: u64 = 1_769_904_000_000;
+        let own = |note: &str, at_ms: u64| OwnPurpose {
+            purpose: "business".into(),
+            relation: None,
+            note: Some(note.into()),
+            at_ms,
+        };
+        let id = |car: CarId, t: u64| (u64::from(car) << 32) | (t / 1000);
+        let drive = |car: CarId, t: u64| Drive {
+            id: id(car, t),
+            car,
+            start_ms: t,
+            end_ms: t + 1_200_000,
+            start: None,
+            end: None,
+            start_place: None,
+            end_place: None,
+            start_address: None,
+            end_address: None,
+            start_odometer_km: None,
+            end_odometer_km: None,
+            distance_km: None,
+            speed_max_kmh: None,
+            power_max_kw: None,
+            power_min_kw: None,
+            energy_used_kwh: None,
+            start_soc: None,
+            end_soc: None,
+            start_range_km: None,
+            end_range_km: None,
+            outside_temp_avg_c: None,
+            inside_temp_avg_c: None,
+            ascent_m: None,
+            descent_m: None,
+            source: model::Source::Live,
+            inputs: Default::default(),
+            rules_version: 1,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let db = db::Db::open(&data, std::sync::Arc::new(v), db::Options::default()).unwrap();
+        // a car as a repair of its drives table leaves it, its drives made again
+        let seed = |name: &str| -> CarId {
+            let car = model::Car {
+                id: 0,
+                name: name.into(),
+                vehicle_keys: Vec::new(),
+                preferred_key: None,
+                vin: None,
+                profile_setting: None,
+                time_zone: "UTC".into(),
+                time_zone_typed: Some(true),
+                efficiency_wh_km: None,
+                created_ms: 1,
+                inputs: Default::default(),
+            };
+            let car = db.create_car(car).unwrap().id;
+            // one made again five minutes earlier, one across the month's begin, one there as it was, one back
+            let (a, b, c, d) = (FEB + DAY, FEB - 600_000, FEB + 2 * DAY, FEB + 3 * DAY);
+            db.upsert(car, &[drive(car, a), drive(car, b), drive(car, c), drive(car, d)]).unwrap();
+            let feb = BTreeMap::from([
+                (id(car, a + 300_000), own("same month", 1)),
+                (id(car, b + 900_000), own("month before", 2)),
+                (id(car, c), own("stays", 3)),
+                (id(car, c + 300_000), own("a second one", 4)),
+                (id(car, FEB + 9 * DAY), own("its drive is gone", 5)),
+            ]);
+            records::put(&db, NS, &format!("car/{car}/purposes/2026-02"), &feb).unwrap();
+            let aside = BTreeMap::from([(id(car, d), own("its drive is back", 6))]);
+            records::put(&db, NS, &format!("car/{car}/purposes-unmatched/2026-02"), &aside).unwrap();
+            car
+        };
+        // every record of the car, its ids without the car's own part
+        let kept = |car: CarId| -> Vec<(String, u64, OwnPurpose)> {
+            let prefix = format!("car/{car}/");
+            let mut out = Vec::new();
+            for key in db.kv().keys(NS).unwrap() {
+                let Some(rest) = key.strip_prefix(&prefix) else { continue };
+                let all: BTreeMap<u64, OwnPurpose> = records::get(&db, NS, &key).unwrap().unwrap_or_default();
+                out.extend(all.into_iter().map(|(id, p)| (rest.to_string(), id & 0xFFFF_FFFF, p)));
+            }
+            out
+        };
+        let whole = seed("whole");
+        let told = relink_purposes(&db, whole).unwrap();
+        assert_eq!(told, Relinked { relinked: 2, unmatched: 2 });
+        let end = kept(whole);
+        assert_eq!(end.len(), 6, "{end:#?}");
+        assert!(end.iter().any(|x| x.0 == "purposes/2026-01" && x.2.note.as_deref() == Some("month before")));
+        assert!(end.iter().any(|x| x.0 == "purposes/2026-02" && x.2.note.as_deref() == Some("its drive is back")));
+        assert_eq!(relink_writes(&db, seed("count")).unwrap().1.len(), 5, "three get one, two lose one");
+        for cut in 1..5 {
+            let car = seed("cut");
+            let (_, writes) = relink_writes(&db, car).unwrap();
+            for (key, all) in writes.iter().take(cut) {
+                relink_write(&db, key, all).unwrap();
+            }
+            let there = kept(car);
+            for at_ms in 1..=6 {
+                assert!(there.iter().any(|x| x.2.at_ms == at_ms), "cut after {cut}: {at_ms} is lost: {there:#?}");
+            }
+            let again = relink_purposes(&db, car).unwrap();
+            if cut <= 3 {
+                assert_eq!(again, told, "cut after {cut}");
+            }
+            assert_eq!(kept(car), end, "cut after {cut}");
+        }
+        // the purpose of the third drive taken off: neither the one kept aside for it comes back, nor one given to a
+        // drive that is part of it now, until that drive is there again
+        let c = drive(whole, FEB + 2 * DAY);
+        let part = drive(whole, c.start_ms + 600_000);
+        let key = purposes_key(whole, FEB);
+        let feb = || records::get::<BTreeMap<u64, OwnPurpose>>(&db, NS, &key).unwrap().unwrap();
+        let mut all = feb();
+        all.insert(part.id, own("of a part", 7));
+        records::put(&db, NS, &key, &all).unwrap();
+        take_off_rest(&db, whole, &c, 900_000).unwrap();
+        all.remove(&c.id);
+        records::put(&db, NS, &key, &all).unwrap();
+        for _ in 0..2 {
+            relink_purposes(&db, whole).unwrap();
+            assert_eq!(mend_homeless(&db, whole, 900_000).unwrap(), None);
+            assert_eq!(feb(), all);
+        }
+        db.upsert(whole, std::slice::from_ref(&part)).unwrap();
+        relink_purposes(&db, whole).unwrap();
+        assert_eq!(feb().get(&part.id), all.get(&part.id));
     }
 
     fn row(seq: u64, start_ms: u64, km: f64, gap: Option<f64>, purpose: Option<&str>, from: &str) -> LogRow {

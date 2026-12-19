@@ -196,7 +196,8 @@ test('a connection\'s own page: status, its settings, its cars, then a closed Ac
       await page.close();
     }
 
-    // the broker (MQTT out): Save asks no password; a Tesla account's and a TeslaFi account's Save do
+    // the broker (MQTT out): Save asks no password for a change that publishes no more, and asks it for another broker;
+    // a Tesla account's and a TeslaFi account's Save ask it always
     {
       const { page, errors: e } = await open(every, `${server.origin}/settings/integrations?conn=mqtt`, '#si-conn #si-broker form');
       const sent = [];
@@ -204,6 +205,8 @@ test('a connection\'s own page: status, its settings, its cars, then a closed Ac
         if (route.request().method() === 'PUT') sent.push(route.request().postDataJSON());
         await route.continue();
       });
+      const host = page.locator('#si-broker input[name="host"]');
+      await host.evaluate((el) => { el.dataset.before = ''; });
       await page.locator('#si-broker input[name="namespace"]').fill('madeup/one');
       await page.locator('#si-broker form button[type="submit"]').click();
       await page.waitForFunction(() => /Connection saved/.test(document.body.textContent || ''), null, { timeout: 15000 });
@@ -211,6 +214,19 @@ test('a connection\'s own page: status, its settings, its cars, then a closed Ac
       assert.equal(sent.length, 1);
       assert.equal(sent[0].namespace, 'madeup/one');
       assert.equal(sent[0].confirm_password, undefined);
+      // another broker: asked, and sent with it; what is typed stays when the question is closed
+      await page.waitForSelector('#si-broker input[name="host"]:not([data-before])', { timeout: 15000 }); // drawn again as saved
+      await host.fill('broker2.example');
+      await page.locator('#si-broker form button[type="submit"]').click();
+      await page.locator('dialog[open] input[type="password"]').waitFor({ timeout: 5000 });
+      await cancelDialog(page);
+      assert.equal(await host.inputValue(), 'broker2.example', 'the typed host stays');
+      await page.locator('#si-broker form button[type="submit"]').click();
+      await page.locator('dialog[open] input[type="password"]').fill('sentry-mate-dev');
+      await page.locator('dialog[open] button[type="submit"]').click();
+      await page.locator('dialog[open]').waitFor({ state: 'detached', timeout: 5000 });
+      assert.equal(sent.at(-1).confirm_password, 'sentry-mate-dev');
+      assert.equal((await (await every.request.get(`${base}/settings/mqtt`, { headers: H })).json()).host, 'broker2.example');
       errors.push(...e);
       await page.close();
     }

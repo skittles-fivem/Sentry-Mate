@@ -59,7 +59,7 @@ for (const pack of BUILTIN_PACKS) {
     const server = await devServer(pack);
     const browser = await playwright.chromium.launch();
     try {
-      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
       const page = await context.newPage();
       const errors = [];
       page.on('pageerror', (e) => errors.push(e.message));
@@ -149,7 +149,7 @@ for (const pack of BUILTIN_PACKS) {
         await page.close();
         return { ...got, errors };
       };
-      const desk = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const desk = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
       // the one under way, shown first: waiting for the engine, 812 logs stored, resumed once
       const now = await look(desk);
       for (const t of ['can-export-atlas-2026-11.zip', 'Waiting for the server', 'Logs stored', '812', 'Last moved on',
@@ -189,7 +189,7 @@ for (const pack of BUILTIN_PACKS) {
       // jobs rewritten in the browser: im6 a TeslaMate backup left `ready` after a restart cut it off, then abandoned 2
       // hours later (it may have stored rows); im7 finishing, with logs still to be taken in; im5 a checked TeslaMate
       // backup whose import filled the disk; im8 a CAN export whose check found it damaged
-      const odd = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const odd = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
       const rewrite = (j) => {
         if (j?.id === 'im6') {
           Object.assign(j, { kind: 'teslamate', name: 'teslamate-backup-left.sql.xz', compression: 'xz', resumes: 0, report: null,
@@ -238,7 +238,7 @@ for (const pack of BUILTIN_PACKS) {
       await odd.close();
       // im5 rewritten as a CAN export checked and left `ready`, then abandoned: a new import holds the slot, so it says
       // to wait for that one, and never that logs were stored (most such exports stored none)
-      const leftCan = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const leftCan = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
       await leftCan.route((u) => /^\/api\/v1\/imports(\/im\d+)?$/.test(u.pathname), async (route) => {
         if (route.request().method() !== 'GET') return route.continue();
         const r = await route.fetch();

@@ -91,8 +91,7 @@ A separate server with its own data, so the owner's real Sentry Mate is not touc
 1. Pull the branch in both repos:
    `git fetch origin claude/youthful-hamilton-t25tx3` then `git checkout claude/youthful-hamilton-t25tx3`.
 2. Make a folder outside the repos, e.g. `C:\sentry-mate-test`, with `data` and `keys` folders in it, and this
-   `docker-compose.yml`. Set the `build` path to the Sentry-Mate checkout, and `SENTRY_MATE_NAMES` to this PC's LAN
-   IP (it goes into the certificate on first start, and so into the links):
+   `docker-compose.yml`. Set the `build` path to the Sentry-Mate checkout:
 
    ```yaml
    services:
@@ -103,7 +102,6 @@ A separate server with its own data, so the owner's real Sentry Mate is not touc
        environment:
          SENTRY_MATE_UPLOAD_PORT: "700"
          SENTRY_MATE_WEB_PORT: "600"
-         SENTRY_MATE_NAMES: "192.0.2.50"
        # (ports under 1024 for the non-root user it runs as)
        sysctls:
          net.ipv4.ip_unprivileged_port_start: "0"
@@ -123,7 +121,8 @@ A separate server with its own data, so the owner's real Sentry Mate is not touc
    - the one-time setup code;
    - the recovery key in `keys\RECOVERY-KEY.txt`. A test server, but keep it until the test is over.
 4. Open `https://<PC IP>:600/` (the browser warns once: compare the SHA-256) and make the first admin with the
-   setup code.
+   setup code. Then Settings → Server and access → **Change names**: save this PC's LAN IP, so that the links have it (a
+   home address is not written into the certificate, which strangers can read).
 5. **A car first.** A car appears when its first log arrives.
    - Make an upload token: Settings → Cars, or
      `docker exec sentry-mate-test /sentry-mate token new --car "Model Y"`.

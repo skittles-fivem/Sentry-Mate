@@ -235,7 +235,15 @@ fn cost_live(e: &Engine, c: &Car, ch: &Charge, live: bool) -> QResult<Option<Cos
         if !live && costs::kept_none(e, c.id, ch.id)? {
             return Ok(None);
         }
-        return Ok(costs::price_now(e, ch, &[], &c.time_zone));
+        // (prices by the hour need the curve, as [`costs::settle`] prices it: without it all of the energy would be at
+        // the rate it began in. One that can't be read is priced so)
+        let places = e.places();
+        let curve = if costs::by_the_hour(&places, ch) && costs::covered(&places, ch, &c.time_zone) {
+            costs::curve_of(e, c.id, ch).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        return Ok(costs::price_now(e, ch, &curve, &c.time_zone));
     }
     Ok(None)
 }

@@ -60,8 +60,9 @@ pub const CODE_VALID_MS: u64 = 24 * 3600 * 1000;
 /// Wrong tries from one address (IPv6: its /64) in [`WRONG_WINDOW`] before it must wait.
 pub const MAX_WRONG_PER_ADDRESS: usize = 10;
 pub const WRONG_WINDOW: Duration = Duration::from_secs(600);
-/// Wrong tries in all before the code stops working.
-pub const MAX_WRONG: u32 = 100;
+/// Wrong tries counted in the code's record at most (the owner sees how many): more write nothing. They never end a
+/// code.
+const MAX_WRONG_KEPT: u32 = 100;
 /// A move whose new server sends nothing for this long ends (while copying; never once moved).
 pub const SESSION_IDLE_MS: u64 = 7 * 24 * 3600 * 1000;
 /// A pause ends when the new server sends nothing for this long, or after [`PAUSE_MOST`] in all.
@@ -313,7 +314,7 @@ pub enum EnvOffer {
 }
 
 /// Keeps a move code ready (`SENTRY_MATE_OFFER_MOVE`): a new one only when there is none, or the one there expired
-/// unclaimed or had too many wrong tries; never while a move is under way or after one.
+/// unclaimed; never while a move is under way or after one.
 pub fn offer_from_env(data: &Path, vault: &Vault, anywhere: bool) -> Result<EnvOffer, Error> {
     let _l = lock_dir(data)?;
     if read::<MovedRecord>(data, vault, MOVED)?.is_some() {
@@ -323,7 +324,7 @@ pub fn offer_from_env(data: &Path, vault: &Vault, anywhere: bool) -> Result<EnvO
         if let Some(cl) = &c.claimed {
             return Ok(EnvOffer::UnderWay { from: cl.from.clone(), at_ms: cl.at_ms });
         }
-        if c.expires_ms > now_ms() && c.wrong < MAX_WRONG {
+        if c.expires_ms > now_ms() {
             return Ok(match c.text {
                 Some(t) => EnvOffer::Waiting(Made {
                     code: Zeroizing::new(t),
@@ -401,6 +402,8 @@ impl From<&MovedRecord> for MovedInfo {
 pub fn undo(data: &Path, vault: &Vault) -> Result<Option<MovedInfo>, Error> {
     let _l = lock_dir(data)?;
     let Some(m) = read::<MovedRecord>(data, vault, MOVED)? else { return Ok(None) };
+    // a stop between the commit and its end left the used code: with the move undone it would let the new server go on
+    crate::import::remove_file(&path(data, CODE))?;
     // kept as a record of what happened (it opens under its old label)
     std::fs::rename(path(data, MOVED), path(data, &format!("undone-{}.sealed", now_ms())))?;
     crate::import::sync_dir(&data.join(DIR));
@@ -613,8 +616,18 @@ impl IntoResponse for Refusal {
     }
 }
 
+/// Whether a claim proves the code whose auth key this is, over this connection.
+fn proven(auth: &[u8; 32], exporter: &[u8; 32], r: &ClaimRequest) -> bool {
+    let proof = hex_n::<32>(&r.proof).unwrap_or([0; 32]);
+    proto::same(&proto::client_proof(auth, exporter), &proof)
+}
+
 fn cancelled_refusal(why: &str, at_ms: u64) -> Refusal {
     Refusal::new(410, "cancelled", format!("The move was cancelled on the old server ({why}).")).with("at_ms", at_ms)
+}
+
+fn finished_refusal() -> Refusal {
+    Refusal::new(409, "finished", "The move finished; it can't be given up now.")
 }
 
 fn not_found() -> Refusal {
@@ -675,6 +688,9 @@ struct Seen {
     logged_tenths: u64,
 }
 
+/// What a digest of the data folder gave: files, bytes, digest.
+type Digested = (u64, u64, String);
+
 /// The old server's side of a move, for the running server: the `/api/move/v1` routes ([`router`]) and the moved
 /// state (the write gate closed and held while moved).
 pub struct Offer {
@@ -685,6 +701,8 @@ pub struct Offer {
     /// The upload port's certificate now (a new one made while the server runs changes it: [`Offer::set_cert_sha256`]).
     cert_sha256: Mutex<String>,
     wrong: Mutex<HashMap<String, VecDeque<Instant>>>,
+    /// When a wrong code from outside was last said in the log ([`Offer::say_outside`]).
+    outside_said: Mutex<Option<Instant>>,
     heads: Mutex<HashMap<(u64, u64), Head>>,
     paused: Mutex<Option<Paused>>,
     /// The pause, the finish and the end of a session, one at a time.
@@ -696,6 +714,9 @@ pub struct Offer {
     /// The running server stops its inputs when the data moved and says so ([`Offer::quiet`]): a finish waits for it.
     expect_quiet: std::sync::atomic::AtomicBool,
     quiet: watch::Sender<bool>,
+    /// The files, bytes and digest once the data moved and everything here stopped, and when they were made
+    /// ([`Offer::digest_after_move`]).
+    last_digest: Mutex<Option<(Instant, Digested)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -725,6 +746,7 @@ impl Offer {
             app: app.to_string(),
             cert_sha256: Mutex::new(cert_sha256.to_string()),
             wrong: Mutex::new(HashMap::new()),
+            outside_said: Mutex::new(None),
             heads: Mutex::new(HashMap::new()),
             paused: Mutex::new(None),
             op: tokio::sync::Mutex::new(()),
@@ -733,6 +755,7 @@ impl Offer {
             seen: Mutex::new(Seen::default()),
             expect_quiet: std::sync::atomic::AtomicBool::new(false),
             quiet: watch::channel(false).0,
+            last_digest: Mutex::new(None),
         });
         if let Some(m) = read::<MovedRecord>(&o.data, &o.vault, MOVED)? {
             o.hold_moved()?;
@@ -846,6 +869,20 @@ impl Offer {
     pub fn tick_now(&self) {
         self.pause_timers();
         self.look_at_disk(true);
+    }
+
+    /// How long ago the new server was heard from in the pause in force (tests).
+    #[doc(hidden)]
+    pub fn pause_heard(&self) -> Option<Duration> {
+        lock(&self.paused).as_ref().map(|p| p.last.elapsed())
+    }
+
+    /// The new server was last heard from `ago` (tests: a long wait, without waiting).
+    #[doc(hidden)]
+    pub fn set_pause_heard(&self, ago: Duration) {
+        if let (Some(p), Some(t)) = (lock(&self.paused).as_mut(), Instant::now().checked_sub(ago)) {
+            p.last = t;
+        }
     }
 
     fn pause_timers(&self) {
@@ -987,40 +1024,34 @@ impl Offer {
         }
     }
 
-    /// The session of a request, and what it belongs to.
+    /// The session of a request, and what it belongs to. Without one: `404 not_found`. With one this server doesn't
+    /// know: `401 bad_session` (the new server then takes a new code). Both whether or not a code waits, a move is
+    /// under way or the data moved, so a stranger can't tell.
     fn authorize(&self, headers: &HeaderMap) -> Result<(Who, [u8; 32]), Refusal> {
         let given = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .and_then(|s| hex_n::<32>(s.trim()));
+        let Some(session) = given else { return Err(not_found()) };
         let moved = read::<MovedRecord>(&self.data, &self.vault, MOVED)?;
         let code = read::<CodeRecord>(&self.data, &self.vault, CODE)?;
-        let Some(session) = given else {
-            if moved.is_none() && code.is_none() {
-                return Err(not_found());
-            }
-            return Err(Refusal::new(401, "bad_session", "No session, or not one of this move."));
-        };
         let sh = proto::session_hash(&session);
         if let Some(m) = moved {
             if proto::same(m.session_sha256.as_bytes(), sh.as_bytes()) {
                 self.heard();
                 return Ok((Who::Moved(Box::new(m)), session));
             }
-        } else if let Some(c) = &code
+        } else if let Some(c) = code
             && c.claimed.as_ref().is_some_and(|cl| proto::same(cl.session_sha256.as_bytes(), sh.as_bytes()))
         {
             self.heard();
-            return Ok((Who::Copying(Box::new(c.clone())), session));
+            return Ok((Who::Copying(Box::new(c)), session));
         }
         if let Some(list) = read::<Vec<CancelledRecord>>(&self.data, &self.vault, CANCELLED)?
             && let Some(c) = list.iter().rev().find(|c| c.session_sha256 == sh)
         {
             return Err(cancelled_refusal(&c.why, c.at_ms));
-        }
-        if !is_moved(&self.data) && code.is_none() {
-            return Err(not_found());
         }
         Err(Refusal::new(401, "bad_session", "No session, or not one of this move."))
     }
@@ -1098,6 +1129,22 @@ impl Offer {
         Ok((d.files, d.bytes, d.hex()))
     }
 
+    /// The digest for the last check of a finish, `copy` being the new server's. Kept for a while: on a slow disk it
+    /// can take longer than the new server waits for an answer, and the next try takes what this one found.
+    fn digest_after_move(&self, copy: &(u64, u64, String)) -> Result<(u64, u64, String), Error> {
+        let mut last = lock(&self.last_digest);
+        if let Some((at, d)) = last.as_ref()
+            && (d == copy || at.elapsed() < Duration::from_secs(60))
+        {
+            return Ok(d.clone());
+        }
+        let d = self.digest()?;
+        if self.is_quiet() {
+            *last = Some((Instant::now(), d.clone()));
+        }
+        Ok(d)
+    }
+
     fn count(&self) -> Result<(u64, u64), Error> {
         let (mut files, mut bytes) = (0u64, 0u64);
         tree::walk(&self.data, Purpose::Move, &mut Skips::default(), |f| -> Result<ControlFlow<()>, Error> {
@@ -1108,56 +1155,73 @@ impl Offer {
         Ok((files, bytes))
     }
 
+    /// A claim whose proof is not the waiting code's. At home the owner is told what is wrong; from outside it is
+    /// `404 not_found` as with no code at all, so a stranger can't tell that one waits. Strangers never end a code
+    /// (its 125 bits can't be guessed): only their address has to wait.
+    fn wrong_code(&self, ip: IpAddr, mut c: CodeRecord) -> Refusal {
+        let (who, home) = (who(ip), home_network(ip));
+        if self.wrong_count(&who) >= MAX_WRONG_PER_ADDRESS {
+            if !home {
+                return not_found();
+            }
+            return Refusal::new(429, "slow_down", "Too many wrong move codes from this address; wait a few minutes.")
+                .retry(WRONG_WINDOW.as_secs());
+        }
+        self.count_wrong(&who);
+        // (a code for the home network takes no try from outside: not one of its wrong tries)
+        if (home || c.anywhere) && c.wrong < MAX_WRONG_KEPT {
+            c.wrong += 1;
+            // (a count that can't be written, as on a full disk, changes no answer: it would tell that a code waits)
+            if let Err(e) = write(&self.data, &self.vault, CODE, &c) {
+                tracing::warn!("move: a wrong try wasn't counted in the code's record: {e}");
+            }
+        }
+        if home || self.say_outside() {
+            tracing::warn!("move: a wrong move code from {}", shown(ip));
+        }
+        if !home {
+            return not_found();
+        }
+        Refusal::new(403, "wrong_code", "The old server didn't take this code: check it, or make a new one there.")
+    }
+
+    /// Whether a wrong code from outside is said in the log now: one a minute, whatever strangers send.
+    fn say_outside(&self) -> bool {
+        let mut said = lock(&self.outside_said);
+        if said.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+            return false;
+        }
+        *said = Some(Instant::now());
+        true
+    }
+
     fn claim_blocking(&self, ip: IpAddr, exporter: [u8; 32], r: &ClaimRequest) -> Result<ClaimAnswer, Refusal> {
         let _l = lock_dir(&self.data)?;
-        let Some(mut c) = read::<CodeRecord>(&self.data, &self.vault, CODE)? else {
-            if is_moved(&self.data) {
+        let home = home_network(ip);
+        // (first: the commit may have left the used code's record behind)
+        if let Some(m) = read::<MovedRecord>(&self.data, &self.vault, MOVED)? {
+            if home || hex_n::<32>(&m.auth).is_some_and(|a| proven(&Zeroizing::new(a), &exporter, r)) {
                 return Err(Refusal::new(409, "code_used", "This server's data moved already."));
             }
             return Err(not_found());
+        }
+        let Some(mut c) = read::<CodeRecord>(&self.data, &self.vault, CODE)? else {
+            return Err(not_found());
         };
-        if !c.anywhere && !home_network(ip) {
+        let auth =
+            Zeroizing::new(hex_n::<32>(&c.auth).ok_or_else(|| Refusal::server("a code record that doesn't read"))?);
+        if !proven(&auth, &exporter, r) {
+            return Err(self.wrong_code(ip, c));
+        }
+        if !c.anywhere && !home {
+            tracing::warn!(
+                "move: {} has the move code, but it works from the home network only: make one with `move code --anywhere` for a new server elsewhere",
+                shown(ip)
+            );
             return Err(Refusal::new(
                 403,
                 "not_home_network",
                 "This move code works from the old server's home network only: make one with `move code --anywhere` for a new server elsewhere.",
-            ));
-        }
-        let who = who(ip);
-        if self.wrong_count(&who) >= MAX_WRONG_PER_ADDRESS {
-            return Err(Refusal::new(
-                429,
-                "slow_down",
-                "Too many wrong move codes from this address; wait a few minutes.",
-            )
-            .retry(WRONG_WINDOW.as_secs()));
-        }
-        if c.wrong >= MAX_WRONG {
-            return Err(Refusal::new(
-                403,
-                "wrong_code",
-                "This move code had too many wrong tries and no longer works: make a new one on the old server.",
-            ));
-        }
-        let auth =
-            Zeroizing::new(hex_n::<32>(&c.auth).ok_or_else(|| Refusal::server("a code record that doesn't read"))?);
-        let proof = hex_n::<32>(&r.proof).unwrap_or([0; 32]);
-        if !proto::same(&proto::client_proof(&auth, &exporter), &proof) {
-            self.count_wrong(&who);
-            c.wrong += 1;
-            write(&self.data, &self.vault, CODE, &c)?;
-            if c.wrong == MAX_WRONG {
-                tracing::warn!(
-                    "move: the move code {} had {MAX_WRONG} wrong tries and no longer works: make a new one",
-                    c.id
-                );
-            } else {
-                tracing::warn!("move: a wrong move code from {}", shown(ip));
-            }
-            return Err(Refusal::new(
-                403,
-                "wrong_code",
-                "The old server didn't take this code: check it, or make a new one there.",
             ));
         }
         // proven. An older new server is refused before the code is used up
@@ -1175,6 +1239,14 @@ impl Offer {
             }
             (Some(_), Some(_)) => {}
             _ => return Err(bad_request("its version")),
+        }
+        if r.data_format < crate::DATA_FORMAT {
+            return Err(Refusal::new(
+                409,
+                "too_old",
+                "The old server keeps its data in a newer format than the new one reads: update the new server first (the code still works).",
+            )
+            .with("app", self.app.clone()));
         }
         let claim = hex_n::<16>(&r.claim).ok_or_else(|| bad_request("its claim"))?;
         let session = proto::session(&auth, &claim);
@@ -1451,9 +1523,31 @@ impl Offer {
             switched_ms: None,
         };
         write(&self.data, &self.vault, MOVED, &m)?;
-        crate::import::remove_file(&path(&self.data, CODE))?;
+        // the data moved from here on: a code record that stays behind is no reason to take uploads again (every
+        // reader looks at the moved record first, and `move undo` removes it)
+        if let Err(e) = crate::import::remove_file(&path(&self.data, CODE)) {
+            tracing::warn!("move: the used move code's record wasn't removed: {e}");
+        }
         crate::import::sync_dir(&self.data.join(DIR));
         Ok(m)
+    }
+
+    /// The new server gives the move up: its session ends and the code is used up. Decided from the records as they
+    /// are now, under the folder lock: a finish that committed since the request was let in wins.
+    fn give_up(&self, session: &[u8; 32]) -> Result<(), Refusal> {
+        let _l = lock_dir(&self.data)?;
+        if read::<MovedRecord>(&self.data, &self.vault, MOVED)?.is_some() {
+            return Err(finished_refusal());
+        }
+        let sh = proto::session_hash(session);
+        let code = read::<CodeRecord>(&self.data, &self.vault, CODE)?;
+        if !code.and_then(|c| c.claimed).is_some_and(|cl| proto::same(cl.session_sha256.as_bytes(), sh.as_bytes())) {
+            // cancelled here, or replaced by a new code, meanwhile
+            return Err(cancelled_refusal("cancelled on the old server", now_ms()));
+        }
+        add_cancelled(&self.data, &self.vault, &sh, "the new server gave it up")?;
+        crate::import::remove_file(&path(&self.data, CODE))?;
+        Ok(())
     }
 
     /// The whole finish, in one step nothing cancels (it runs on a blocking thread, which goes on when the new
@@ -1496,6 +1590,7 @@ impl Offer {
             // never so (a pause always holds the gate); the ticker takes the hold again if this fails
             let _ = self.hold_moved();
         }
+        *lock(&self.last_digest) = None;
         self.moved.send_replace(true);
         tracing::info!(
             "move: moved: the data moved to {} on {}; it is switching now. Keep this server running until this log says done.",
@@ -1548,7 +1643,8 @@ impl Drop for Busy {
 type St = State<Arc<Offer>>;
 
 /// The move's routes (`/api/move/v1/...`), to merge into the upload port's router. With no code made, no move under
-/// way and no move done, every one answers `404 not_found` like any unknown path.
+/// way and no move done, every one answers `404 not_found` like any unknown path. A stranger gets the same answers with
+/// them too.
 pub fn router(offer: Arc<Offer>) -> Router {
     Router::new().route("/api/move/v1/{what}", any(dispatch)).with_state(offer)
 }
@@ -1730,10 +1826,11 @@ async fn fetch(o: Arc<Offer>, req: Request) -> Result<Response, Refusal> {
 }
 
 async fn pause(o: Arc<Offer>, req: Request) -> Result<Response, Refusal> {
-    let (who, session) = auth(&o, &req).await?;
+    let headers = req.headers().clone();
+    let (_, session) = auth(&o, &req).await?;
     let sh = proto::session_hash(&session);
     let _op = o.op.lock().await;
-    let c = match who {
+    let c = match now_is(&o, headers).await? {
         Who::Moved(_) => return json(PauseAnswer { pause: "moved".into(), until_ms: 0 }),
         Who::Copying(c) => c,
     };
@@ -1767,20 +1864,59 @@ async fn pause(o: Arc<Offer>, req: Request) -> Result<Response, Refusal> {
     json(PauseAnswer { pause: id, until_ms: now_ms() + PAUSE_MOST.as_millis() as u64 })
 }
 
+/// Whose a request is, read again once it has its turn ([`Offer::op`]): a finish, a cancel or an undo may have come
+/// while it waited.
+async fn now_is(o: &Arc<Offer>, headers: HeaderMap) -> Result<Who, Refusal> {
+    let o = o.clone();
+    blocking(move || o.authorize(&headers)).await.map(|(who, _)| who)
+}
+
+/// The finish: the new server's copy is checked, this server hands over (the commit), its inputs stop, and the copy is
+/// checked once more against what they and the web side wrote until then. Only a copy with all of that gets the key:
+/// one without it is told `digest_mismatch` and copies the rest from this server, where nothing writes any more.
 async fn finish(o: Arc<Offer>, req: Request) -> Result<Response, Refusal> {
-    let (who, session) = auth(&o, &req).await?;
+    let headers = req.headers().clone();
+    let (_, session) = auth(&o, &req).await?;
     let sh = proto::session_hash(&session);
     let r: FinishRequest = body_json(req, 64 * 1024).await?;
     let _op = o.op.lock().await;
-    let c = match who {
+    let m = match now_is(&o, headers).await? {
         // a lost finish answer: the same again (a new nonce), also weeks later; once this server's inputs stopped
-        Who::Moved(m) => {
-            o.wait_quiet().await;
-            return json(o.finish_answer(&m, &session)?);
-        }
-        Who::Copying(c) => c,
+        Who::Moved(m) => *m,
+        Who::Copying(c) => hand_over(&o, &r, c, &sh, session).await?,
     };
-    let Some((id, busy)) = o.busy(&sh) else {
+    // the new server starts its inputs once it has this answer: this server's stop first
+    o.wait_quiet().await;
+    // what was written after the copy was made (an edit, a reading of a driving car) is not lost with it
+    let (o2, copy) = (o.clone(), (r.files, r.bytes, r.digest));
+    let (same, last) = blocking(move || {
+        let last = o2.digest_after_move(&copy)?;
+        Ok((last == copy, last))
+    })
+    .await?;
+    if !same {
+        tracing::info!("move: this server's last changes came after the new server's copy: it copies them");
+        o.note("This server's last changes came after the new server's copy: it copies them now.");
+        return Err(mismatch_refusal(&last));
+    }
+    json(o.finish_answer(&m, &session)?)
+}
+
+fn mismatch_refusal(here: &(u64, u64, String)) -> Refusal {
+    Refusal::new(409, "digest_mismatch", "The copy differs from this server's files: copy what changed again.")
+        .with("files", here.0)
+        .with("bytes", here.1)
+}
+
+/// Checks the new server's copy against the pause's digest and commits the move.
+async fn hand_over(
+    o: &Arc<Offer>,
+    r: &FinishRequest,
+    c: Box<CodeRecord>,
+    sh: &str,
+    session: [u8; 32],
+) -> Result<MovedRecord, Refusal> {
+    let Some((id, busy)) = o.busy(sh) else {
         return Err(Refusal::new(409, "not_paused", "No pause in force: catch up and ask for one again."));
     };
     if id != r.pause {
@@ -1803,26 +1939,16 @@ async fn finish(o: Arc<Offer>, req: Request) -> Result<Response, Refusal> {
             crate::size(fresh.1)
         );
         o.note("The new server's copy differs from this server's files: it copies what changed again.");
-        return Err(Refusal::new(
-            409,
-            "digest_mismatch",
-            "The copy differs from this server's files: copy what changed again.",
-        )
-        .with("files", fresh.0)
-        .with("bytes", fresh.1));
+        return Err(mismatch_refusal(&fresh));
     }
     // the commit, in one step that goes on if this request is dropped (see `commit_moved`)
-    let o2 = o.clone();
-    let pause_id = r.pause.clone();
-    let m = blocking(move || {
+    let (o2, pause_id) = (o.clone(), r.pause.clone());
+    blocking(move || {
         let m = o2.commit_moved(&pause_id, &c, &session);
         drop(busy);
         m
     })
-    .await?;
-    // the new server starts its inputs once it has this answer: this server's stop first
-    o.wait_quiet().await;
-    json(o.finish_answer(&m, &session)?)
+    .await
 }
 
 async fn switched(o: Arc<Offer>, req: Request) -> Result<Response, Refusal> {
@@ -1879,21 +2005,14 @@ async fn status_route(o: Arc<Offer>, req: Request) -> Result<Response, Refusal> 
 }
 
 async fn end_session(o: Arc<Offer>, req: Request) -> Result<Response, Refusal> {
-    let (who, _) = auth(&o, &req).await?;
+    let (who, session) = auth(&o, &req).await?;
+    // said at once: a finish keeps its turn while this server's inputs stop
+    if matches!(who, Who::Moved(_)) {
+        return Err(finished_refusal());
+    }
     let _op = o.op.lock().await;
-    let Who::Copying(c) = who else {
-        return Err(Refusal::new(409, "finished", "The move finished; it can't be given up now."));
-    };
     let o2 = o.clone();
-    blocking(move || {
-        let _l = lock_dir(&o2.data)?;
-        if let Some(cl) = &c.claimed {
-            add_cancelled(&o2.data, &o2.vault, &cl.session_sha256, "the new server gave it up")?;
-        }
-        crate::import::remove_file(&path(&o2.data, CODE))?;
-        Ok(())
-    })
-    .await?;
+    blocking(move || o2.give_up(&session)).await?;
     o.end_pause("the new server gave the move up");
     o.note("The new server gave the move up: this server takes uploads as before.");
     tracing::info!("move: the new server gave the move up; this server takes uploads as before");
@@ -1997,6 +2116,24 @@ mod tests {
         let now: CodeRecord = read(&data, &v, CODE).unwrap().unwrap();
         assert_eq!(now.id, made.id, "the new code is still there");
         assert!(now.claimed.is_none());
+    }
+
+    /// The new server's `move cancel` was let in before the finish committed: the finish wins, and the new server is
+    /// told so (it keeps its copy). A code record the commit left behind goes with `move undo`.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_new_server_cannot_give_up_a_move_that_just_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, v, o, c, session) = claimed(dir.path());
+        let pause = paused_now(&o, &session, Instant::now());
+        assert!(o.commit_moved(&pause, &c, &session).is_ok());
+        let e = o.give_up(&session).err().unwrap();
+        assert_eq!((e.status.as_u16(), e.code), (409, "finished"));
+        assert!(is_moved(&data));
+        assert!(read::<Vec<CancelledRecord>>(&data, &v, CANCELLED).unwrap().is_none(), "nothing recorded as cancelled");
+        write(&data, &v, CODE, &c).unwrap();
+        assert!(undo(&data, &v).unwrap().is_some());
+        assert!(read::<CodeRecord>(&data, &v, CODE).unwrap().is_none(), "the used code came back with the undo");
     }
 
     #[test]
@@ -2129,5 +2266,114 @@ mod tests {
         for ip in ["8.8.8.8", "2001:db8::1", "::ffff:8.8.8.8", "100.64.0.1"] {
             assert!(!home_network(ip.parse().unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))), "{ip}");
         }
+    }
+
+    /// A claim with the code's auth key (`None`: a made-up proof), as it comes over a connection whose exporter is
+    /// all 9.
+    fn claim_of(auth: Option<&[u8; 32]>) -> ClaimRequest {
+        ClaimRequest {
+            v: 1,
+            claim: hex::encode([1u8; 16]),
+            app: "0.4.1".into(),
+            data_format: crate::DATA_FORMAT,
+            proof: auth.map_or_else(|| "00".repeat(32), |a| hex::encode(proto::client_proof(a, &[9; 32]))),
+        }
+    }
+
+    /// What a claim from `ip` is refused with.
+    #[allow(clippy::unwrap_used)]
+    fn refused_claim(o: &Offer, ip: &str, auth: Option<&[u8; 32]>) -> (u16, &'static str, String) {
+        let e = o.claim_blocking(ip.parse().unwrap(), [9; 32], &claim_of(auth)).err().unwrap();
+        (e.status.as_u16(), e.code, e.message)
+    }
+
+    /// What a request with this `Authorization` is refused with.
+    #[allow(clippy::unwrap_used)]
+    fn refused_session(o: &Offer, auth: Option<&str>) -> (u16, &'static str, String) {
+        let mut h = HeaderMap::new();
+        if let Some(a) = auth {
+            h.insert(header::AUTHORIZATION, HeaderValue::from_str(a).unwrap());
+        }
+        let e = o.authorize(&h).err().unwrap();
+        (e.status.as_u16(), e.code, e.message)
+    }
+
+    #[allow(clippy::unwrap_used)]
+    fn auth_of(code: &str) -> [u8; 32] {
+        *MoveCode::parse(code).unwrap().keys().auth
+    }
+
+    /// A stranger at the upload port can't tell a server with no move from one with a code waiting, a move under way
+    /// or its data moved, also after too many tries. At home a wrong code is still told as one.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_stranger_learns_nothing_of_a_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, v, o, c, session) = claimed(dir.path());
+        let random = format!("Bearer {}", "5a".repeat(32));
+        let same_as_ever = |o: &Offer, what: &str| {
+            for _ in 0..=MAX_WRONG_PER_ADDRESS {
+                let e = refused_claim(o, "203.0.113.9", None);
+                assert_eq!(e, (404, "not_found", "Nothing here.".into()), "{what}");
+            }
+            assert_eq!(refused_session(o, None), (404, "not_found", "Nothing here.".into()), "{what}");
+            assert_eq!(refused_session(o, Some("Bearer x")).0, 404, "{what}");
+            // (a new server whose move this one lost needs this answer to take a new code)
+            let e = refused_session(o, Some(&random));
+            assert_eq!((e.0, e.1), (401, "bad_session"), "{what}");
+            lock(&o.wrong).clear();
+        };
+        same_as_ever(&o, "a move under way");
+        std::fs::remove_file(path(&data, CODE)).unwrap();
+        same_as_ever(&o, "no code");
+        make_code(&data, &v, false, false).unwrap();
+        same_as_ever(&o, "a code for the home network");
+        assert_eq!(read::<CodeRecord>(&data, &v, CODE).unwrap().unwrap().wrong, 0);
+        assert_eq!(refused_claim(&o, "10.1.2.3", None).1, "wrong_code");
+        make_code(&data, &v, true, false).unwrap();
+        same_as_ever(&o, "a code for anywhere");
+        assert_eq!(refused_claim(&o, "10.1.2.3", None).1, "wrong_code");
+        write(&data, &v, CODE, &c).unwrap();
+        o.commit(&c, &session).unwrap();
+        assert!(is_moved(&data));
+        same_as_ever(&o, "moved");
+        assert_eq!(refused_claim(&o, "10.1.2.3", None).1, "code_used");
+        // whoever has the code is told why
+        let auth = hex_n::<32>(&c.auth).unwrap();
+        assert_eq!(refused_claim(&o, "203.0.113.9", Some(&auth)).1, "code_used");
+    }
+
+    /// The right code from outside, when it works at home only: the new server is told so, and the code stays unused.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_right_code_from_outside_is_told_it_works_at_home_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, v, o, _c, _session) = claimed(dir.path());
+        let made = make_code(&data, &v, false, true).unwrap();
+        let auth = auth_of(&made.code);
+        assert_eq!(refused_claim(&o, "203.0.113.9", Some(&auth)).1, "not_home_network");
+        assert!(read::<CodeRecord>(&data, &v, CODE).unwrap().unwrap().claimed.is_none());
+        assert!(o.claim_blocking("10.1.2.3".parse().unwrap(), [9; 32], &claim_of(Some(&auth))).is_ok());
+    }
+
+    /// Strangers can't use a code up, and one an older version counted as used up (100 wrong tries) works again: it
+    /// is offered on the next start, and taken, also from an address that has to wait for its wrong tries.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn wrong_tries_never_end_a_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, v, o, _c, _session) = claimed(dir.path());
+        let made = make_code(&data, &v, true, true).unwrap();
+        let mut c: CodeRecord = read(&data, &v, CODE).unwrap().unwrap();
+        c.wrong = 100;
+        write(&data, &v, CODE, &c).unwrap();
+        for _ in 0..=MAX_WRONG_PER_ADDRESS {
+            assert_eq!(refused_claim(&o, "203.0.113.9", None).0, 404);
+        }
+        assert_eq!(read::<CodeRecord>(&data, &v, CODE).unwrap().unwrap().wrong, 100, "nothing more is written");
+        let offered = offer_from_env(&data, &v, true).unwrap();
+        assert!(matches!(offered, EnvOffer::WaitingUnshown { ref id, .. } if *id == made.id), "the code was replaced");
+        let auth = auth_of(&made.code);
+        assert!(o.claim_blocking("203.0.113.9".parse().unwrap(), [9; 32], &claim_of(Some(&auth))).is_ok());
     }
 }

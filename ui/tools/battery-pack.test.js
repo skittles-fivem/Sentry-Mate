@@ -375,6 +375,7 @@ test('a brick with no reading is an empty tile, never 0 V', { skip, timeout: 180
         await p.route('**/api/v1/events**', (r) => r.abort());
         await p.route('**/api/v1/cars/c1/now', async (route) => {
           const r = await route.fetch();
+          if (r.status() === 304) return route.fulfill({ response: r }); // (an unchanged answer, 304, has no body: the page keeps the one it has, this test's)
           const j = await r.json();
           j.bricks.v[4] = null;
           await route.fulfill({ response: r, json: j });

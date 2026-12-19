@@ -562,6 +562,42 @@ async fn notices_say_what_the_files_say() {
     );
 }
 
+/// Where the vault's keys lie is told to an admin who sees every car alone: not to a watch account, nor to an admin of
+/// some cars.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_admin_who_sees_every_car_is_told_where_the_vaults_keys_lie() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = dir.path().join("RECOVERY-KEY.txt");
+    std::fs::write(&rec, "made up").unwrap();
+    let key = dir.path().join("sentry-mate.key");
+    std::fs::write(&key, "made up").unwrap();
+    // (the key file inside the data folder)
+    let sources = web::resources::notices::Sources {
+        recovery_file: Some(rec),
+        key_file: Some(key),
+        data_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let s = TestServer::start_with(move |b| {
+        b.cars(Arc::new(web::FixedCars([1, 2].into_iter().collect()))).service(Arc::new(sources))
+    })
+    .await;
+    let mut admin = s.admin().await;
+    let all = admin.get("/api/v1/notices").await.text();
+    let mut some = s.admin_of(&mut admin, &[1]).await;
+    let mut watch = s.watch(&mut admin, &[1]).await;
+    for code in ["recovery_key_unsaved", "key_file_with_data"] {
+        assert!(all.contains(code), "{code}: {all}");
+    }
+    for c in [&mut some, &mut watch] {
+        let r = c.get("/api/v1/notices").await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        for said in ["recovery_key", "key_file", "RECOVERY-KEY"] {
+            assert!(!r.text().contains(said), "{said}: {}", r.text());
+        }
+    }
+}
+
 struct EngineCars(db::Db);
 
 impl web::CarDirectory for EngineCars {

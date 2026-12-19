@@ -66,14 +66,14 @@ impl Chunks {
             return Err(Error::Damaged);
         }
         let aad = self.aad(index, last);
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&*self.nonce_key).map_err(|_| Error::Damaged)?;
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&*self.nonce_key).map_err(|_| Error::Damaged)?;
         mac.update(&aad);
         mac.update(plain);
         let full = mac.finalize().into_bytes();
-        let nonce = XNonce::from_slice(&full[..NONCE]);
-        let ct = self.cipher.encrypt(nonce, Payload { msg: plain, aad: &aad }).map_err(|_| Error::Damaged)?;
+        let nonce = XNonce::try_from(&full[..NONCE]).map_err(|_| Error::Damaged)?;
+        let ct = self.cipher.encrypt(&nonce, Payload { msg: plain, aad: &aad }).map_err(|_| Error::Damaged)?;
         let mut out = Vec::with_capacity(NONCE + ct.len());
-        out.extend_from_slice(nonce);
+        out.extend_from_slice(&nonce);
         out.extend_from_slice(&ct);
         Ok(out)
     }
@@ -85,11 +85,9 @@ impl Chunks {
             return Err(Error::Damaged);
         }
         let (nonce, ct) = sealed.split_at(NONCE);
+        let nonce = XNonce::try_from(nonce).map_err(|_| Error::Damaged)?;
         let aad = self.aad(index, last);
-        let plain = self
-            .cipher
-            .decrypt(XNonce::from_slice(nonce), Payload { msg: ct, aad: &aad })
-            .map_err(|_| Error::Damaged)?;
+        let plain = self.cipher.decrypt(&nonce, Payload { msg: ct, aad: &aad }).map_err(|_| Error::Damaged)?;
         Ok(Zeroizing::new(plain))
     }
 }

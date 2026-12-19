@@ -92,9 +92,10 @@ test('clearing tells the worker and drops its caches, not others', async () => {
   await clearServiceWorker({}); // nothing there: no error
 });
 
-test('clearing on sign-out also forgets the pack numbering kept under each car id', async () => {
+test('clearing on sign-out also forgets the cars of the account and the pack numbering kept under each car id', async () => {
   const { g } = page();
-  const store = { 'sentrymate.pack-orient.c1': 'x', 'sentrymate.signed-in': '1', 'sentrymate.pack-orient.c2': 'x', other: 'y' };
+  const store = { 'sentrymate.pack-orient.c1': 'x', 'sentrymate.signed-in': '1', 'sentrymate.pack-orient.c2': 'x', other: 'y',
+    'sentrymate.last-car': '"c1"', 'sentrymate.car-prefs': '{}', 'sentry-mate:control-access': '{}' };
   g.localStorage = { removeItem: (k) => { delete store[k]; }, key: (i) => Object.keys(store)[i] ?? null, get length() { return Object.keys(store).length; } };
   await clearServiceWorker(g);
   assert.deepEqual(Object.keys(store), ['other']);

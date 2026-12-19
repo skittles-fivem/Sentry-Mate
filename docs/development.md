@@ -434,7 +434,7 @@ per address), `--no-chaos`, `--no-restarts`, `--restart-every-mins`, `--chaos-ev
 
 ## Pure Rust
 
-The aim is pure Rust. Today only `ring` (used by rustls and rcgen for TLS) builds C code. Check that nothing else
+The aim is pure Rust. Today only `aws-lc-rs` (used by rustls and rcgen for TLS) and `ring` (named by rumqttc, not used) build C code. Check that nothing else
 does:
 
 ```bash

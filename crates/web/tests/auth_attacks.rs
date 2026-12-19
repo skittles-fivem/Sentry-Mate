@@ -127,3 +127,68 @@ async fn an_admin_with_two_step_sign_in_gives_a_code_for_account_changes() {
     let r = admin.delete(&format!("/api/v1/accounts/{id}/two-step"), off).await;
     assert_eq!((r.status, &r.json()["two_step"]), (200, &json!(false)), "{}", r.text());
 }
+
+#[tokio::test]
+async fn a_flood_of_sign_ins_is_refused_at_once_and_signed_in_people_go_on() {
+    let s = server().await;
+    let mut admin = s.admin().await;
+    // as many sign-ins under way as may be (the test's browsers are at home)
+    let held: Vec<_> = (0..accounts::MAX_SIGN_INS).map(|_| s.app.accounts.sign_in_place(true).unwrap()).collect();
+    let mut c = s.client();
+    let good = json!({ "name": ADMIN, "password": ADMIN_PASSWORD });
+    let r = c.post("/api/v1/session", good.clone()).await;
+    assert_eq!((r.status, r.header("retry-after")), (429, Some("1")), "{}", r.text());
+    assert_eq!(admin.get("/api/v1/me").await.status, 200);
+    drop(held);
+    // every sign-in gives its place back, a wrong one too
+    for i in 0..accounts::MAX_SIGN_INS {
+        let bad = json!({ "name": format!("nobody{i}"), "password": "a wrong guess" });
+        assert_eq!(c.post("/api/v1/session", bad).await.status, 401);
+        assert_eq!(c.post("/api/v1/session", good.clone()).await.status, 200);
+    }
+}
+
+/// A browser whose session ended still sends its cookie when it signs in again: the answer gives the new one only.
+#[tokio::test]
+async fn signing_in_with_an_old_cookie_keeps_the_new_session() {
+    let s = server().await;
+    let mut admin = s.admin().await;
+    let mut other = s.sign_in_admin().await;
+    assert_eq!(admin.delete("/api/v1/me/sessions", json!({})).await.status, 200);
+    let cookies = |r: &web::testkit::Res| {
+        let set = r.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"));
+        set.map(|(_, v)| v.clone()).collect::<Vec<_>>()
+    };
+    // a wrong password: the old cookie goes
+    let mut wrong = other.clone();
+    let r = wrong.post("/api/v1/session", json!({ "name": ADMIN, "password": "a wrong guess" })).await;
+    assert_eq!((r.status, cookies(&r)), (401, vec![accounts::clear_cookie()]));
+    let r = other.post("/api/v1/session", json!({ "name": ADMIN, "password": ADMIN_PASSWORD })).await;
+    let set = cookies(&r);
+    assert_eq!((r.status, set.len()), (200, 1), "{set:?}");
+    assert!(!set[0].contains("Max-Age=0"), "{set:?}");
+    assert_eq!(other.get("/api/v1/me").await.status, 200);
+}
+
+#[tokio::test]
+async fn the_browsers_cache_goes_with_the_session() {
+    let s = server().await;
+    let mut admin = s.admin().await;
+    let cleared = |r: &web::testkit::Res| r.header("clear-site-data").map(str::to_string);
+    let only_cache = Some("\"cache\"".to_string());
+    assert_eq!(cleared(&admin.get("/api/v1/me").await), None, "a page read while signed in keeps it");
+    assert_eq!(cleared(&s.client().get("/api/v1/me").await), None, "there was no session");
+    // a session ended from another browser: its next visit clears what it kept
+    let mut other = s.sign_in_admin().await;
+    assert_eq!(admin.delete("/api/v1/me/sessions", json!({})).await.status, 200);
+    let r = other.get("/api/v1/me").await;
+    assert_eq!((r.status, cleared(&r)), (401, only_cache.clone()));
+    // ending one's own from the list, and signing out
+    let mut own = s.sign_in_admin().await;
+    let list = own.get("/api/v1/me/sessions").await.json();
+    let this = list["items"].as_array().unwrap().iter().find(|x| x["this_one"] == true).unwrap()["id"].clone();
+    let r = own.delete(&format!("/api/v1/me/sessions/{}", this.as_str().unwrap()), json!({})).await;
+    assert_eq!((r.status, cleared(&r)), (200, only_cache.clone()));
+    let r = admin.delete("/api/v1/session", json!({})).await;
+    assert_eq!((r.status, cleared(&r)), (200, only_cache));
+}

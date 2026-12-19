@@ -4,7 +4,7 @@
 // offline map file, address lookup with its rounding and language, and links to other sites. A watch-only
 // account reads them here. Each person's own map colours and map style stay in Settings: Display and units.
 
-import { h, replace } from '../shared/dom.js';
+import { h, replace, keepFocus } from '../shared/dom.js';
 import { buildUrl } from '../shared/state.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel } from '../core/page.js';
@@ -44,7 +44,8 @@ function choice(name, options, current, onPick, { readOnly = false } = {}) {
 }
 
 export async function mount(ctx) {
-  const admin = isAdmin();
+  // (server settings touch every car: the server takes them only from an admin who sees every car)
+  const admin = isAdmin() && ctx.me?.cars === 'all';
   let server = null, geo = null, maps = null;
   try {
     [server, geo, maps] = await Promise.all([
@@ -77,23 +78,54 @@ export async function mount(ctx) {
     return h('p', { class: 'setting-note' }, icon(off ? 'check' : 'info', 'ico--sm'), off ? ' An offline map file is installed: maps need nothing from outside.' : ' No offline map file yet: maps draw routes and places on a plain background, with a note saying so. See Offline map file below.');
   }
 
-  function paint() {
-    const ro = !admin;
-    const patch = async (patchBody, what, fields = []) => {
+  /* ---- saving: one at a time, so each save sends the version the one before it got back (two quick changes never
+     clash). The page is drawn again once no save waits, no press is half done and no field holds text still being
+     typed, so drawing it never swallows a click or a word. */
+  let last = Promise.resolve(), waiting = 0, owed = false, pressed = false, shown = [];
+  const typing = () => shown.some((f) => f.input === document.activeElement && f.input.value !== f.was);
+  function drawOwed() {
+    if (!owed || waiting || pressed || typing() || !ctx.alive()) return;
+    owed = false;
+    const wrong = shown.filter((f) => f.error());
+    keepFocus(body, paint);
+    // a field whose value was refused keeps it, with the reason
+    for (const f of wrong) {
+      const again = shown.find((x) => x.name === f.name);
+      again.input.value = f.input.value;
+      again.setError(f.error());
+    }
+  }
+  // (after the click or the change the event brings)
+  const drawSoon = () => setTimeout(drawOwed, 0);
+  ctx.on(body, 'pointerdown', () => { pressed = true; });
+  for (const t of ['pointerup', 'pointercancel']) ctx.on(globalThis, t, () => { pressed = false; drawSoon(); });
+  ctx.on(body, 'focusout', drawSoon);
+  // change: what to save, or a function that says it from the newest settings when its turn comes. settles: the fields
+  // whose text this save sends or takes the place of; a text refused in another field stays, with its reason
+  function patch(change, what, fields = [], settles = fields) {
+    const sent = fields.map((f) => f.input.value);
+    waiting++;
+    const run = last.then(async () => {
       try {
-        server = await ctx.api.patch('settings', { version: server.version, ...patchBody });
+        server = await ctx.api.patch('settings', { version: server.version, ...(typeof change === 'function' ? change() : change) });
+        owed = true;
         flash(`${what} saved.`);
-        for (const f of fields) f.setError(null);
+        fields.forEach((f, i) => { if (settles.includes(f)) f.was = sent[i]; if (f.input.value === f.was) f.setError(null); });
         [geo, maps] = await Promise.all([ctx.api.get('geocode/status').catch(() => geo), ctx.api.get('maps/config').catch(() => maps)]);
-        if (ctx.alive()) paint();
         return true;
       } catch (e) {
         if (e?.name === 'AbortError') return false;
-        if (e.status === 409) { server = await ctx.api.get('settings').catch(() => server); if (ctx.alive()) paint(); flash('Someone else changed the settings; this page shows theirs now.', { kind: 'info' }); return false; }
+        if (e.status === 409) { server = await ctx.api.get('settings').catch(() => server); owed = true; flash('Someone else changed the settings; this page shows theirs now.', { kind: 'info' }); return false; }
         if (fields.length) showApiError({ fields, setMessage: (t) => t && flash(t, { kind: 'error' }) }, e); else flash(`Could not save: ${e.message}`, { kind: 'error' });
         return false;
       }
-    };
+    }).finally(() => { waiting--; drawOwed(); });
+    last = run.catch(() => {});
+    return run;
+  }
+
+  function paint() {
+    const ro = !admin;
     // a server choice: read-only (buttons disabled) for anyone but an admin
     const sChoice = (name, options, current, onPick) => choice(name, options, current, onPick, { readOnly: ro });
     const g = server.geocode || {}, t = server.tiles || {};
@@ -109,9 +141,9 @@ export async function mount(ctx) {
     const presetMeta = (p) => `${presetHosts(p).join(', ')} · up to zoom ${p.max_zoom}${region(p)}`;
     const presetOpt = (p) => h('span', { class: 'tp-opt' }, h('b', null, p.name), h('span', { class: 'tp-meta' }, presetMeta(p)));
     const tSource = tilePresets.length ? sChoice('Online map', [...tilePresets.map((p) => [p.id, presetOpt(p)]), ['custom', h('span', { class: 'tp-opt' }, h('b', null, 'Custom address'), h('span', { class: 'tp-meta' }, 'Your own tile server, below'))]], presetId, (v) => {
-      if (v !== 'custom') return patch({ tiles: { mode: t.mode, preset: v } }, 'Online map', [tUrl, tAttr]);
+      if (v !== 'custom') return patch(() => ({ tiles: { mode: server.tiles?.mode, preset: v } }), 'Online map', [tUrl, tAttr]);
       if (!tUrl.input.value) { tUrl.input.focus(); return true; }
-      return patch({ tiles: { mode: t.mode, preset: 'custom' } }, 'Online map', [tUrl, tAttr]);
+      return patch(() => ({ tiles: { mode: server.tiles?.mode, preset: 'custom' } }), 'Online map', [tUrl, tAttr]);
     }) : null;
     tSource?.classList.add('seg--stack');
     const tTerms = tilePreset ? h('p', { class: 'setting-note' }, icon('info', 'ico--sm'), ` ${tilePreset.name}: free, no key. Its terms (`, ...breakable(String(tilePreset.terms || '').replace(/^https:\/\//, '')), ') ask for light use and its credit on every map.', tilePreset.region === 'US' ? ' It has pictures of the United States only: elsewhere the map stays blank.' : '') : null;
@@ -124,12 +156,14 @@ export async function mount(ctx) {
       h('div', { class: 'tp-styles', role: 'group', 'aria-label': 'Maps people can switch to' }, tilePresets.map((p) => {
         const idText = `sm-style-${p.id}`;
         const input = h('input', { type: 'checkbox', id: idText, checked: allowed.has(p.id), disabled: ro, onchange: async () => {
-          const next = tilePresets.filter((x) => (x.id === p.id ? input.checked : allowed.has(x.id))).map((x) => x.id);
-          if (!(await patch({ tiles: { styles: next } }, 'Maps people can switch to'))) input.checked = !input.checked;
+          const on = input.checked;
+          const kept = () => server.tiles?.styles || maps?.tiles?.allowed_styles || [];
+          const next = () => tilePresets.filter((x) => (x.id === p.id ? on : kept().includes(x.id))).map((x) => x.id);
+          if (!(await patch(() => ({ tiles: { styles: next() } }), 'Maps people can switch to'))) input.checked = kept().includes(p.id);
         } });
         return h('div', { class: 'switch-row switch-row--inline tp-style' }, h('span', { class: 'switch' }, input, h('i', { 'aria-hidden': 'true' })), h('label', { for: idText }, p.short || p.name));
       })), null, 'map-styles') : null;
-    const tUrl = field({ label: 'Online tile address (https)', name: 'turl', path: 'tiles.online_url', value: t.online_url || '', hint: 'With {z}, {x} and {y} in it.', attrs: { placeholder: 'https://', disabled: ro } });
+    const tUrl = field({ label: 'Online tile address (https)', name: 'turl', path: 'tiles.online_url', value: t.online_url || '', hint: 'With {z}, {x} and {y} in it. Every browser that opens a map gets it, so a key in it is seen by everyone who does.', attrs: { placeholder: 'https://', disabled: ro } });
     // the offline map file: how to make one, which is in use, and (with several) which to use
     const tFiles = offlineFileChoices(maps?.tiles);
     const offlineRow = setting('Offline map file', 'A map of your own area kept on this server: maps then need nothing from outside, and no viewer’s browser asks another site for tiles.',
@@ -145,6 +179,8 @@ export async function mount(ctx) {
       turl: (v) => (v && !/^https:\/\/.+/.test(v) ? 'An https:// address, or empty.' : null),
       gurl: (v) => (v && !/^https:\/\/.+/.test(v) ? 'An https:// address, or empty.' : null),
     };
+    shown = [gUrl, gRound, gLang, tUrl, tAttr];
+    for (const f of shown) f.was = f.input.value;   // the value saved: anything else in it is still being typed
     for (const [f, mk] of [[gUrl, (v) => ({ geocode: { url: v || null } })], [gRound, (v) => ({ geocode: { rounding_m: Math.round(Number(v)) } })], [gLang, (v) => ({ geocode: { language: v.trim() } })], [tUrl, (v) => ({ tiles: { online_url: v || null } })], [tAttr, (v) => ({ tiles: { attribution: v } })]]) {
       f.input.addEventListener('change', () => {
         const bad = local[f.name]?.(f.input.value);
@@ -156,12 +192,12 @@ export async function mount(ctx) {
     replace(body,
       panel({ title: 'Maps', icon: 'globe', side: roSide },
         setting('Map tiles', 'Offline tiles come from Sentry Mate itself. An online map (the OpenStreetMap street map by default) is asked by each viewer’s browser for the map pictures, so it sees the map area and this server’s address (as Referer, which some tile servers such as OpenStreetMap need; never a page or a car); only turn it on if you accept that.',
-          [sChoice('Map tiles', [['offline', 'Offline'], ['online', 'Online source']], t.mode, (v) => patch({ tiles: { mode: v } }, 'Map tiles', [tUrl])), tileStatus(t), tSource, tTerms, tUrl.el, tAttr.el], 'web.shell.map-tiles', 'map-tiles'),
+          [sChoice('Map tiles', [['offline', 'Offline'], ['online', 'Online source']], t.mode, (v) => patch({ tiles: { mode: v } }, 'Map tiles', [tUrl], [])), tileStatus(t), tSource, tTerms, tUrl.el, tAttr.el], 'web.shell.map-tiles', 'map-tiles'),
         tLabels, tStyles, offlineRow),
       h('div', { class: 'settings-col' },
         panel({ title: 'Addresses', icon: 'pin', side: roSide || h('span', { class: 'faint' }, 'Private by default') },
           setting('Address lookup', 'Offline uses the place names bundled with Sentry Mate: nothing leaves the server. Online asks the service you name (for example your own address server or a proxy in front of one), with rounded positions, and keeps a cache.',
-            [sChoice('Address lookup', [['offline', 'Offline'], ['online', 'Online service']], g.mode, (v) => patch({ geocode: { mode: v } }, 'Address lookup', [gUrl])),
+            [sChoice('Address lookup', [['offline', 'Offline'], ['online', 'Online service']], g.mode, (v) => patch({ geocode: { mode: v } }, 'Address lookup', [gUrl], [])),
               geoStatus(), gUrl.el, gRound.el], ['web.settings.general.address-lookup', 'docs.env.tesla-api.nominatim-proxy'], 'address-lookup'),
           setting('Address language', 'Street and place names are written in this language where the data has it; otherwise in the local language.', gLang.el, ['web.settings.general.address-language', 'web.settings.general.address-language-error', 'web.settings.general.address-language-invalid'], 'address-language')),
         panel({ title: 'Outside links', icon: 'share', side: roSide },

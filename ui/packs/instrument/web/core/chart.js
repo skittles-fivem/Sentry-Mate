@@ -11,7 +11,7 @@
 // line breaks where there was no data instead of carrying a value across unknown time.
 
 import { convert, unitLabel, format } from '../shared/units.js';
-import { formatTime, formatDate } from '../shared/time.js';
+import { formatTime, formatDate, formatDateTime } from '../shared/time.js';
 import { cssVar, styleSheet } from '../shared/dom.js';
 import { formatNumber } from '../shared/i18n.js';
 import { rpx, onChange, onTheme, uplotRatio } from './display.js';
@@ -144,16 +144,21 @@ function keepTapReadout(target) {
 export const TIME_INCRS = [60, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 604800, 2592000];
 
 /**
- * An x axis of times in the car's zone: labels '5:30 PM' within a day, dates for longer spans.
+ * An x axis of times in the car's zone: labels '5:30 PM' within a day, dates for longer spans, with the time
+ * ('Dec 3, 6:00 PM') where the grid lines are less than a day apart.
  * opts.show false draws the grid without labels (charts stacked over one that shows them).
  */
 export function timeAxis(tz, { show = true, spanMs = null } = {}) {
   const c = colors();
   const long = spanMs != null && spanMs > 2 * 86400000;
+  const label = (t, incr) => (!long ? formatTime(t * 1000, tz)
+    : (incr < 86400 ? formatDateTime : formatDate)(t * 1000, tz, { weekday: false, year: false }));
+  // room for a label: a date with its time is the widest, and only comes where half a day has the room of a date
+  const space = (u, axis, min, max, px) => rpx(!long ? 84 : (px * 43200) / (max - min) >= rpx(96) ? 120 : 96);
   return {
     stroke: c.axis, font: chartFont(), grid: { stroke: c.grid, width: 1 }, ticks: { show: false },
-    gap: rpx(6), space: rpx(long ? 96 : 84), size: show ? rpx(26) : rpx(2), incrs: TIME_INCRS,
-    values: (u, v) => (show ? v.map((t) => (long ? formatDate(t * 1000, tz, { weekday: false, year: false }) : formatTime(t * 1000, tz))) : v.map(() => '')),
+    gap: rpx(6), space, size: show ? rpx(26) : rpx(2), incrs: TIME_INCRS,
+    values: (u, v, axis, room, incr) => v.map((t) => (show ? label(t, incr) : '')),
   };
 }
 

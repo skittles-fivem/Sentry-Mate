@@ -6,7 +6,7 @@
 // never handed over under another.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createClient, STALE_OK_HEADER, STALE_HEADER } from '../api.js';
+import { createClient, NOW_HEADER, STALE_OK_HEADER, STALE_HEADER } from '../api.js';
 import { linkState, prefetchApi } from '../prefetch.js';
 import { setAccountZone } from '../time.js';
 
@@ -388,4 +388,17 @@ test('an answer kept under one account time zone is never handed over under anot
   } finally {
     setAccountZone(null);
   }
+});
+
+test('a kept answer of the service worker tells the server\'s time only until a fresh one has', async () => {
+  const local = 5_000_000, server = 9_000_000_000;
+  const answers = [{ [NOW_HEADER]: String(server), [STALE_HEADER]: '42000' }, { [NOW_HEADER]: String(server + 20) },
+    { [NOW_HEADER]: String(server - 900), [STALE_HEADER]: '1000' }];
+  const api = createClient({ localNow: () => local, fetch: async () => new Response('{"v":1}', { status: 200, headers: { 'Content-Type': 'application/json', ...answers.shift() } }) });
+  await api.get('a');
+  assert.ok(Math.abs(api.now() - server) <= 1, `the first answer is a kept one: ${api.now()}`);
+  await api.get('b');
+  assert.ok(Math.abs(api.now() - server - 20) <= 1, `a fresh one is more exact: ${api.now()}`);
+  await api.get('c');
+  assert.ok(Math.abs(api.now() - server - 20) <= 1, `a later kept one changes nothing: ${api.now()}`);
 });

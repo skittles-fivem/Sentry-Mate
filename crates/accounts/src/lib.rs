@@ -2,9 +2,9 @@
 //!
 //! - **Accounts** ([`Accounts`]): a name, an argon2id password hash, a role ([`Role::Admin`] or
 //!   [`Role::WatchOnly`]), optionally a set of cars it is limited to (any size, checked in O(1)), and its own choice
-//!   of interface (UI pack). There is always at least one admin. Adding, changing or removing an account, or changing
-//!   a password or role, asks for the acting account's own password again, and its two-step code when that is on
-//!   ([`Confirm`]).
+//!   of interface (UI pack). There is always at least one admin, and one who sees every car. Adding, changing or
+//!   removing an account, or changing a password or role, asks for the acting account's own password again, and its
+//!   two-step code when that is on ([`Confirm`]).
 //! - **First run**: with no account yet, the first admin can only be made with a one-time setup code
 //!   ([`Accounts::start_setup`]): random, written to a file the owner reads (e.g. `/keys/SETUP-CODE.txt`), used once,
 //!   valid for 24 hours. Whoever reaches the page first can't claim the server.
@@ -52,7 +52,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use store::{Cache, Files, Index, Loaded, Secrets, Slot, SlotState, Summary, TotpSetup, TotpState};
 use subtle::ConstantTimeEq;
@@ -84,6 +84,9 @@ pub const MAX_NAME_CHARS: usize = 64;
 /// of the few hash slots, and a right password clears the failure count: so someone who knows a password can't keep
 /// the slots busy and the others out.
 pub const RIGHT_PASSWORDS_PER_MINUTE: u32 = 20;
+/// Sign-ins being checked or waiting for their turn at once, at most (home and outside counted apart). Each holds a
+/// thread while it waits for a hash slot, so a flood of them from many addresses must not take them all.
+pub const MAX_SIGN_INS: usize = 16;
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -349,6 +352,15 @@ impl Drop for CheckingPass<'_> {
     }
 }
 
+/// A place among the sign-ins under way ([`Accounts::sign_in_place`]), given back when dropped.
+pub struct SignInPlace(Arc<AtomicUsize>);
+
+impl Drop for SignInPlace {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 enum CodeUsed {
     Totp,
     Recovery { left: usize },
@@ -374,6 +386,8 @@ pub struct Accounts {
     checking: Checking,
     /// Right passwords per throttle key in the current minute: (minute, count).
     right: Mutex<HashMap<String, (u64, u32)>>,
+    /// Sign-ins under way from home, and from outside.
+    signing_in: [Arc<AtomicUsize>; 2],
 }
 
 fn name_key(name: &str) -> String {
@@ -500,8 +514,9 @@ pub struct RestoredAccounts {
 
 /// After a plain export's restore, in the staged accounts folder `dir` (index, no secrets files): every account gets
 /// a secrets file with no password and no two-step sign-in ("password needed": it can't sign in until an admin sets
-/// a password), and `admin_name` becomes an admin with the password hash `admin_phc` ([`Accounts::hash_new_password`]):
-/// the account of that name if there is one, else a new one. Sealed with `vault`, the new server's own.
+/// a password), and `admin_name` becomes an admin of every car with the password hash `admin_phc`
+/// ([`Accounts::hash_new_password`]): the account of that name if there is one, else a new one. Sealed with `vault`,
+/// the new server's own.
 pub fn restore_without_secrets(
     dir: &Path,
     vault: Arc<Vault>,
@@ -533,7 +548,10 @@ pub fn restore_without_secrets(
         s.two_step = false;
         if s.key == key {
             files.save_secrets(s.id, &blank(admin_phc)?)?;
+            // every car, whatever it was limited to: nobody else can sign in to give it them
+            files.save_cars(s.id, &CarAccess::All)?;
             s.role = Role::Admin;
+            s.cars = None;
             s.password_needed = false;
             admin = Some((s.id, s.name.clone()));
         } else {
@@ -567,6 +585,66 @@ pub fn restore_without_secrets(
     Ok(RestoredAccounts { admin, admin_was_there, others })
 }
 
+/// Servers from before [`Error::LastFullAdmin`] could be left with no admin who sees every car, and then nobody could
+/// give anyone every car again: one admin gets every car back, said in the audit log first. The same where the only
+/// ones who see every car came with a restore without secrets and still need a password: an admin of some cars is not
+/// told of them, so nobody could set it. Only when there are admins and not one who counts sees every car, by their
+/// own files: a crash between an account's cars file and its index line leaves them apart, which is set right here
+/// too. A server with one, and one with no account yet, is left as it is.
+fn keep_a_full_admin(index: &mut Index, files: &Files, vault: &Vault, audit: &Audit) -> Result<()> {
+    let mut admins: Vec<Summary> = index.by_id.values().filter(|s| s.role == Role::Admin).cloned().collect();
+    admins.sort_by_key(|s| s.id);
+    for s in &mut admins {
+        // (one whose file can't be read is not known to be limited: nothing is given then)
+        let cars = files.load_cars(s.id)?.count().map(|n| n as u64);
+        if cars != s.cars {
+            s.cars = cars;
+            index.put(vault, s.clone())?;
+        }
+    }
+    let one_had_all = admins.iter().any(|s| s.cars.is_none());
+    // only those who can sign in count, if there is one
+    if admins.iter().any(|s| !s.password_needed) {
+        admins.retain(|s| !s.password_needed);
+    }
+    if admins.is_empty() || admins.iter().any(|s| s.cars.is_none()) {
+        return Ok(());
+    }
+    if one_had_all {
+        // after such a restore: the admin it made sees every car that those they gave a password see, so most first
+        admins.sort_by_key(|s| std::cmp::Reverse(s.cars));
+    }
+    // who had every car last, as the audit log says, else the first of them
+    let had = last_with_every_car(audit, &admins).unwrap_or_default();
+    let Some(mut s) = admins.iter().find(|s| Some(s.id) == had).or(admins.first()).cloned() else { return Ok(()) };
+    let said = format!("[{}] No admin saw every car any more: {} now sees every car.", account_target(s.id), s.name);
+    audit.record(None, None, "cars-changed", &said)?;
+    files.save_cars(s.id, &CarAccess::All)?;
+    s.cars = None;
+    index.put(vault, s)
+}
+
+/// Which of `admins` was the last to see every car, by the audit log's "Changed which cars ... (was all cars)."
+fn last_with_every_car(audit: &Audit, admins: &[Summary]) -> Result<Option<AccountId>> {
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = audit.list(audit::MAX_PAGE, cursor.as_deref())?;
+        for e in &page.entries {
+            if e.action != "cars-changed" || !e.details.ends_with("(was all cars).") {
+                continue;
+            }
+            let of = |s: &&Summary| e.details.starts_with(&format!("[{}] ", account_target(s.id)));
+            if let Some(s) = admins.iter().find(of) {
+                return Ok(Some(s.id));
+            }
+        }
+        match page.next {
+            Some(next) => cursor = Some(next),
+            None => return Ok(None),
+        }
+    }
+}
+
 impl Accounts {
     /// Opens the accounts kept in `dir` (made when needed). `audit` is the server's audit log, shared with its other
     /// parts. One `Accounts` per folder at a time (share it with an `Arc`).
@@ -574,7 +652,10 @@ impl Accounts {
         let dir = dir.into();
         std::fs::create_dir_all(&dir)?;
         let now = (options.clock)();
-        let index = Index::open(&vault, &dir.join("index.journal"))?;
+        let mut index = Index::open(&vault, &dir.join("index.journal"))?;
+        let files = Files::new(dir.clone(), vault.clone());
+        // (the next start tries again if this can't be read or written)
+        let _ = keep_a_full_admin(&mut index, &files, &vault, &audit);
         let sessions = Sessions::open(vault.clone(), &dir.join("sessions.journal"), now)?;
         let policy = match vault.read_file(&dir.join("policy.sealed"), "accounts/policy")? {
             Some(raw) => serde_json::from_slice(&raw).map_err(error::corrupt)?,
@@ -582,7 +663,7 @@ impl Accounts {
         };
         Ok(Accounts {
             hasher: Hasher::new(options.hashing, options.max_parallel_hashes)?,
-            files: Files::new(dir.clone(), vault.clone()),
+            files,
             dir,
             vault,
             clock: options.clock,
@@ -597,6 +678,7 @@ impl Accounts {
             setup_lock: Mutex::new(()),
             checking: Checking::default(),
             right: Mutex::new(HashMap::new()),
+            signing_in: Default::default(),
         })
     }
 
@@ -634,6 +716,13 @@ impl Accounts {
         vec![format!("ip:{}", net::throttle_key(client.address)), format!("{what}:{name}:{place}")]
     }
 
+    /// The throttle key of what a signed-in person types again for a change (`what`: the password or a code): this
+    /// session's own, never an address's or a name's, so a stranger's wrong sign-ins can't keep the owner from
+    /// changing a password or switching car control off. A browser left open still gets only a few guesses.
+    fn confirm_keys(&self, what: &str, by: &SignedIn) -> Vec<String> {
+        vec![format!("{what}:{}:{}", by.account.id, by.session.id)]
+    }
+
     fn slot(&self, id: AccountId) -> Arc<Slot> {
         lock(&self.cache).get(id)
     }
@@ -643,13 +732,10 @@ impl Accounts {
         let slot = self.slot(id);
         let mut st = lock(&slot.state);
         if matches!(*st, SlotState::Unloaded) {
-            *st = match self.files.load(id)? {
-                Some(l) => {
-                    self.repair_two_step_flag(id, &l);
-                    SlotState::Loaded(l)
-                }
-                None => SlotState::Gone,
-            };
+            // (an id with no files is not kept as gone: it may be the next account's)
+            let Some(l) = self.files.load(id)? else { return Err(Error::NoSuchAccount) };
+            self.repair_two_step_flag(id, &l);
+            *st = SlotState::Loaded(l);
         }
         match &mut *st {
             SlotState::Loaded(l) => f(l),
@@ -837,6 +923,8 @@ impl Accounts {
         let cars = CarAccess::from_list(cars);
         self.files.save_secrets(id, &secrets)?;
         self.files.save_cars(id, &cars)?;
+        // what a request for this id read before both files were there (its cars, as "all of them") is read again
+        lock(&self.cache).forget(id);
         let s = Summary {
             id,
             name: name.to_string(),
@@ -897,6 +985,15 @@ impl Accounts {
             *e = (minute, 0);
         }
         e.1 = e.1.saturating_add(1);
+    }
+
+    /// A place for one sign-in, taken before the blocking thread its [`Accounts::sign_in`] runs on and kept until it
+    /// ends: [`Error::Busy`] at once while [`MAX_SIGN_INS`] are under way. `local`: from the home network, which a
+    /// flood from outside leaves free.
+    pub fn sign_in_place(&self, local: bool) -> Result<SignInPlace> {
+        let place = SignInPlace(self.signing_in[usize::from(!local)].clone());
+        // (one too many is given back as it is dropped)
+        if place.0.fetch_add(1, Ordering::SeqCst) < MAX_SIGN_INS { Ok(place) } else { Err(Error::Busy) }
     }
 
     /// Checks a name and password. Unknown names get exactly the answer a wrong password gets, after the same work.
@@ -1241,18 +1338,20 @@ impl Accounts {
 
     // ---- asking for the password again
 
-    /// Checks the acting account's own password again (throttled like a sign-in): the account, and whether its
-    /// two-step sign-in is on. With `admin`, it must be an admin whose two-step setup isn't pending.
+    /// Checks the acting account's own password again (throttled like a sign-in, by this session's own count:
+    /// [`Self::confirm_keys`]): the account, and whether its two-step sign-in is on. With `admin`, it must be an
+    /// admin whose two-step setup isn't pending.
     fn confirm_own_password(&self, by: &SignedIn, password: &str, admin: bool) -> Result<(Summary, bool)> {
         let s = self.summary(by.account.id).ok_or(Error::NotSignedIn)?;
         if admin && (s.role != Role::Admin || by.two_step_setup_only) {
             return Err(Error::NotAllowed);
         }
-        let keys = self.keys(&s.key, &by.client);
+        let keys = self.confirm_keys("confirm", by);
         self.throttle.check(&keys, self.now())?;
-        // one at a time per account (no limit per minute: an admin's script may make many accounts)
-        let one = self.one_at_a_time(&keys[1])?;
-        let pass = self.hasher.gate.enter()?;
+        // one at a time per account (no limit per minute: an admin's script may make many accounts), apart from the
+        // sign-ins
+        let one = self.one_at_a_time(&format!("confirm:{}", s.id))?;
+        let pass = self.hasher.signed_in.enter()?;
         self.throttle.begin(&keys, self.now())?;
         let (phc, two_step) =
             self.with_account(s.id, |l| Ok((Zeroizing::new(l.secrets.password.clone()), l.secrets.totp.is_some())))?;
@@ -1275,7 +1374,7 @@ impl Accounts {
         let (s, two_step) = self.confirm_own_password(by, confirm.password, admin)?;
         let given = confirm.once.is_some_and(|o| o.0.load(Ordering::SeqCst));
         if two_step && !given {
-            let keys = self.code_keys(&s.key, &by.client);
+            let keys = self.confirm_keys("confirm-code", by);
             self.throttle.begin(&keys, self.now())?;
             let used = match confirm.code {
                 Some(c) => self.use_code(&s, c, self.now())?,
@@ -1314,7 +1413,7 @@ impl Accounts {
         if !self.with_account(s.id, |l| Ok(l.secrets.totp.is_some()))? {
             return Err(Error::TwoStepOff);
         }
-        let keys = self.code_keys(&s.key, &by.client);
+        let keys = self.confirm_keys("confirm-code", by);
         self.throttle.begin(&keys, self.now())?;
         // (six digits are never a recovery code)
         let six = code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit());
@@ -1376,7 +1475,7 @@ impl Accounts {
             return Err(Error::NameTaken);
         }
         let phc = {
-            let _pass = self.hasher.gate.enter()?;
+            let _pass = self.hasher.signed_in.enter()?;
             Zeroizing::new(self.hasher.hash(new.password)?)
         };
         let s = self.insert(&name, &phc, new.role, new.cars)?;
@@ -1385,16 +1484,24 @@ impl Accounts {
         Ok(s.view())
     }
 
-    /// Removes an account and signs it out everywhere (admins; their password again). Never the last admin.
+    /// Whether an account may become `role`, seeing every car or only some: [`Error::LastAdmin`] when that would leave
+    /// no admin, [`Error::LastFullAdmin`] when it would leave none who sees every car. For a request that changes both,
+    /// asked before its first step is saved (each step asks again).
+    pub fn may_become(&self, target: AccountId, role: Role, every_car: bool) -> Result<()> {
+        let idx = self.index();
+        let s = idx.by_id.get(&target).ok_or(Error::NoSuchAccount)?;
+        idx.admins_stay(s, role == Role::Admin, every_car)
+    }
+
+    /// Removes an account and signs it out everywhere (admins; their password again). Never the last admin, nor the
+    /// last who sees every car.
     pub fn remove_account<'a>(&self, by: &SignedIn, confirm: impl Into<Confirm<'a>>, target: AccountId) -> Result<()> {
         let actor = self.confirm_actor(by, confirm.into(), true)?;
         let slot = self.slot(target);
         let mut st = lock(&slot.state);
         let mut idx = self.index_mut();
         let s = idx.by_id.get(&target).cloned().ok_or(Error::NoSuchAccount)?;
-        if s.role == Role::Admin && idx.admins <= 1 {
-            return Err(Error::LastAdmin);
-        }
+        idx.admins_stay(&s, false, false)?;
         idx.remove(&self.vault, target)?;
         drop(idx);
         *st = SlotState::Gone;
@@ -1408,7 +1515,8 @@ impl Accounts {
         Ok(())
     }
 
-    /// Changes an account's role (admins; their password again). Never demotes the last admin.
+    /// Changes an account's role (admins; their password again). Never demotes the last admin, nor the last who sees
+    /// every car.
     pub fn set_role<'a>(
         &self,
         by: &SignedIn,
@@ -1422,9 +1530,7 @@ impl Accounts {
         if s.role == role {
             return Ok(());
         }
-        if s.role == Role::Admin && idx.admins <= 1 {
-            return Err(Error::LastAdmin);
-        }
+        idx.admins_stay(&s, role == Role::Admin, s.cars.is_none())?;
         let details = format!("Changed the role of {} from {} to {}.", s.name, role_name(s.role), role_name(role));
         s.role = role;
         idx.put(&self.vault, s)?;
@@ -1446,7 +1552,7 @@ impl Accounts {
         let s = self.summary(target).ok_or(Error::NoSuchAccount)?;
         check_password(&s.name, new_password)?;
         let phc = {
-            let _pass = self.hasher.gate.enter()?;
+            let _pass = self.hasher.signed_in.enter()?;
             self.hasher.hash(new_password)?
         };
         let now = self.now();
@@ -1472,7 +1578,8 @@ impl Accounts {
         Ok(n)
     }
 
-    /// Limits an account to some cars (`None`: all cars) (admins; their password again).
+    /// Limits an account to some cars (`None`: all cars) (admins; their password again). Never the last admin who sees
+    /// every car.
     pub fn set_cars<'a>(
         &self,
         by: &SignedIn,
@@ -1522,10 +1629,12 @@ impl Accounts {
             let next = f(&l.cars)?;
             let (was, now) = (cars_list_words(&l.cars), cars_list_words(&next));
             let count = next.count().map(|n| n as u64);
-            self.files.save_cars(target, &next)?;
-            l.cars = next;
+            // held from the check to the index line: two such changes at once can't each count on the other's account
             let mut idx = self.index_mut();
             let Some(mut s) = idx.by_id.get(&target).cloned() else { return Err(Error::NoSuchAccount) };
+            idx.admins_stay(&s, s.role == Role::Admin, count.is_none())?;
+            self.files.save_cars(target, &next)?;
+            l.cars = next;
             s.cars = count;
             // which cars, not only how many: the log answers who was given which car
             let details = format!("Changed which cars {} sees: {now} (was {was}).", s.name);
@@ -1591,7 +1700,7 @@ impl Accounts {
         if s.two_step {
             return Err(Error::TwoStepOn);
         }
-        let keys = self.code_keys(&s.key, &by.client);
+        let keys = self.confirm_keys("confirm-code", by);
         self.throttle.begin(&keys, self.now())?;
         let now = self.now();
         let salt = random::<16>()?;
@@ -1701,11 +1810,24 @@ impl Accounts {
         confirm: impl Into<Confirm<'a>>,
         policy: TwoStepPolicy,
     ) -> Result<()> {
+        self.change_two_step_policy(by, confirm, Some(policy.everyone), Some(policy.outside)).map(|_| ())
+    }
+
+    /// As [`Self::set_two_step_policy`], with only the parts given: the others stay as they are at the moment of the
+    /// change, so of two admins who each change one part neither undoes the other's. The rule as it is now.
+    pub fn change_two_step_policy<'a>(
+        &self,
+        by: &SignedIn,
+        confirm: impl Into<Confirm<'a>>,
+        everyone: Option<bool>,
+        outside: Option<bool>,
+    ) -> Result<TwoStepPolicy> {
         let actor = self.confirm_actor(by, confirm.into(), true)?;
+        let mut p = self.policy.write().unwrap_or_else(|e| e.into_inner());
+        let policy = TwoStepPolicy { everyone: everyone.unwrap_or(p.everyone), outside: outside.unwrap_or(p.outside) };
         if !actor.two_step && (policy.everyone || (policy.outside && !by.client.local)) {
             return Err(Error::TwoStepFirst);
         }
-        let mut p = self.policy.write().unwrap_or_else(|e| e.into_inner());
         let plain = serde_json::to_vec(&policy).map_err(error::corrupt)?;
         self.vault.write_file(&self.dir.join("policy.sealed"), "accounts/policy", &plain)?;
         *p = policy;
@@ -1715,7 +1837,8 @@ impl Accounts {
             (false, true) => "Two-step sign-in is now required from outside the home network.",
             (false, false) => "Two-step sign-in is now required of no one.",
         };
-        self.record_on(Some(&actor.name), Some(&by.client), "two-step-policy", "settings:server", details)
+        self.record_on(Some(&actor.name), Some(&by.client), "two-step-policy", "settings:server", details)?;
+        Ok(policy)
     }
 
     // ---- upkeep

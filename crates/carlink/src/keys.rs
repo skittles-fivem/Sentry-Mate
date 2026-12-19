@@ -2,7 +2,7 @@
 //! `idem`.
 
 pub use ed25519_dalek::VerifyingKey;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
 use crate::enc::{b64url, b64url_decode, base32_upper, hex_lower};

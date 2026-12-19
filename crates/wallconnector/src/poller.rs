@@ -13,7 +13,7 @@
 use crate::api::{Lifetime, ParseError, Read, Version, Vitals, Wifi};
 use crate::http::{Http, HttpError};
 use crate::session::{Builder, Session, Step};
-use crate::store::Store;
+use crate::store::{Store, StoreError};
 use crate::temps::Steady;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -82,7 +82,8 @@ pub enum State {
     NoApi,
     /// It could not be reached (no answer, refused, timed out, not found).
     Unreachable,
-    /// It answered something that is not its API's (not JSON, too large, a redirect, an error status).
+    /// It answered something that is not its API's (not JSON, too large, a redirect, an error status), or the server
+    /// could not read its own settings of it (code `storage`).
     Error,
 }
 
@@ -358,10 +359,34 @@ impl Poller {
         st.failing_since_ms.get_or_insert(at);
     }
 
+    /// Its settings could not be read, the `n`th time in a row: the status says so (nothing is asked of the connector
+    /// without them), logged once. The wait before they are read again: as after a failed read, at most
+    /// [`Pace::idle`].
+    fn settings_unread(&self, e: &StoreError, n: u32) -> Duration {
+        if n == 1 {
+            tracing::warn!(connector = %self.id, "wall connector settings not read, trying again: {e}");
+        }
+        let wait = self.pace.after_error(n).min(self.pace.idle);
+        let at = now_ms();
+        let mut st = lock(&self.shared.status);
+        st.state = State::Error;
+        st.last_error = Some(ErrorInfo {
+            code: "storage".to_string(),
+            message: format!("The server could not read its own settings of this Wall Connector: {e}."),
+            at_ms: at,
+        });
+        st.failing_since_ms.get_or_insert(at);
+        st.pace_s = wait.as_secs();
+        st.next_ms = Some(at + wait.as_millis() as u64);
+        wait
+    }
+
     /// Runs until the task is stopped.
     pub async fn run(self) {
         let mut builder: Option<Builder> = None;
         let mut errors: u32 = 0;
+        // failed reads of its settings, in a row
+        let mut unread: u32 = 0;
         let mut last_slow: Option<u64> = None;
         let mut last_wifi: Option<u64> = None;
         let mut last_saved: u64 = 0;
@@ -375,7 +400,23 @@ impl Poller {
             Err(e) => tracing::warn!(connector = %self.id, "wall connector log not mended: {e}"),
         }
         loop {
-            let Ok(c) = self.store.get(&self.id) else { return };
+            // (a removal stops the task itself: settings that can't be read, or are missing, are so only for a moment)
+            let c = match self.store.get(&self.id) {
+                Ok(c) => c,
+                Err(e) => {
+                    unread = unread.saturating_add(1);
+                    let wait = self.settings_unread(&e, unread);
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = self.shared.wake.notified() => {}
+                    }
+                    continue;
+                }
+            };
+            if unread > 0 {
+                unread = 0;
+                tracing::info!(connector = %self.id, "wall connector settings read again");
+            }
             if c.paused {
                 // what comes after a pause is not known to be the same plug-in: the open session ends at its last
                 // reading (one loaded from the store too)

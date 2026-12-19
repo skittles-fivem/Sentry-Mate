@@ -121,7 +121,9 @@ const optsOf = (q) => ({
   prBucket: ['hour', 'day', 'week'].includes(q.pr_bucket) ? q.pr_bucket : 'auto',
   minH: [0, 1, 3, 6, 12, 24].includes(Number(q.min_h)) ? Number(q.min_h) : 0,
 });
-const levelBucket = (opt, from, to) => (opt.clBucket && !(opt.clBucket === 'hour' && to - from > 62 * DAY) ? opt.clBucket : (to - from <= 31 * DAY ? 'hour' : 'day'));
+// (All time asks from 0, the start of the history: how long that is only the answer says, so the server picks the bucket
+// unless days were chosen)
+const levelBucket = (opt, from, to) => (from === 0 ? (opt.clBucket === 'day' ? 'day' : null) : opt.clBucket && !(opt.clBucket === 'hour' && to - from > 62 * DAY) ? opt.clBucket : (to - from <= 31 * DAY ? 'hour' : 'day'));
 const levelRead = (ctx, opt, from, to) => ctx.api.get(`cars/${enc(ctx.car.id)}/battery-level`, { from_ms: from, to_ms: to, bucket: levelBucket(opt, from, to), moving: opt.clMoving ? 'true' : 'false', window: opt.clWindow });
 function projectedParams(ctx, opt, nowMs) {
   const p = ctx.period, params = { ...ctx.params };
@@ -139,7 +141,7 @@ export function prefetch(ctx) {
     ctx.api.get(`${base}/now`).catch(() => null), // the Pack card's read
     ctx.api.get(`${base}/battery/capacity`, { group: opt.capGroup, x: opt.capX, limit: 500 }), // the first page of collect()
     ctx.api.get(`${base}/battery/capacity`, { group: 'month', x: opt.capX, limit: 500 }),
-    p.from_ms != null ? levelRead(ctx, opt, p.from_ms, p.to_ms ?? now) : null,
+    levelRead(ctx, opt, p.from_ms ?? 0, p.to_ms ?? now),
     ctx.api.get(`${base}/projected-range`, projectedParams(ctx, opt, now).params),
     ctx.api.pager(`${base}/parked`, parkedParams(ctx, opt), { limit: 50 }).more(), // the parked table (50 a page)
   ]);
@@ -151,10 +153,12 @@ export async function mount(ctx) {
   const q = ctx.query;
   const now = () => ctx.api.now();
   const opt = optsOf(q);
-  let first = null; // the car's first reading, for the All time period (see firstMs)
 
   // Every call starts at once and each section paints when its own answers are in: until then a panel of its
   // kind with a grey block keeps its place, so the page shows what it has instead of waiting for the slowest call.
+  // (a warm /battery may be from before the page's events are heard: it is asked for now as well, and its battery % and
+  // energy drawn when it brings another answer; with no warm one the first read joins this one: one request)
+  const freshBat = ctx.api.get(`${base}/battery`, null, { fresh: true }).catch(() => null);
   const [batP, effRead, totalsRead, settingsRead, ...bySrc] = firstReads(ctx);
   // the Pack card: its own read of the car's Now (a failure is the card's, not the page's)
   const pack = packCard(ctx, ctx.api.get(`${base}/now`));
@@ -201,8 +205,9 @@ export async function mount(ctx) {
   // "Live" only while the car is watched and its readings are recent: a sold car or old readings are the last known ones
   const nowSide = h('span', { class: 'faint' }, state.isSold(car) ? 'Last known' : 'Live');
   const seen = {}; // what the live events said so far: each names only what changed
-  function paintNow(live = {}) {
-    for (const [k, x] of Object.entries(live)) if (x !== undefined && (x !== null || k === 'usable')) seen[k] = x;
+  let seenOld = null; // whether they said the readings are old (null: they did not say)
+  let nowShown = false; // GET battery is in and drawn
+  function paintNow() {
     // `shown` is the % the car's screen and the app show (what can be used now), else the stored one; the figures worked
     // out with a % go on using the stored one (`soc`)
     const soc = seen.soc ?? bat.soc_pct, usable = 'usable' in seen ? seen.usable : bat.usable_soc_pct, kwh = seen.kwh ?? bat.energy_now_kwh;
@@ -235,27 +240,41 @@ export async function mount(ctx) {
         ['Buffer kept back by the car', format(cap.buffer_kwh, 'energy'), { icon: 'lock', title: 'Energy below 0 % that the car never lets you use' }],
       ]));
   }
+  // heard from before GET battery is in: the stream sends a change once, so what comes while the page loads is kept in
+  // `seen` and drawn over the answer
+  ctx.events('now', (ev) => {
+    if (ev.data?.car !== cid) return;
+    const d = ev.data.now || {};
+    const v = (x) => (x && typeof x === 'object' && 'value' in x ? x.value : undefined);
+    // (a usable % sent as null is gone: the stored one shows)
+    const live = { soc: v(d.soc_pct), usable: d.usable_soc_pct === null ? null : v(d.usable_soc_pct), kwh: v(d.energy_remaining_kwh), limit: v(d.charge?.limit_pct) };
+    for (const [k, x] of Object.entries(live)) if (x !== undefined && (x !== null || k === 'usable')) seen[k] = x;
+    // "Live" by the same rule as the first paint: not sold, not marked stale, readings from the last hour; an event
+    // that tells neither (only the car's inputs changed) leaves the label as it is
+    const asOf = d.at_ms ?? d.received_ms;
+    if (d.stale != null || asOf != null) seenOld = state.isSold(car) || d.stale === true || (asOf != null && now() - asOf > 3600000);
+    if (!nowShown) return;
+    if (seenOld != null) replace(nowSide, seenOld ? 'Last known' : 'Live');
+    if (Object.values(live).some((x) => x !== undefined)) paintNow();
+  });
+  // the time of the readings, and "Live" or "Last known" by it (what the live events said goes first)
+  const paintAsOf = () => {
+    replace(asOfEl, `Pack readings as of ${formatDateTime(bat.as_of_ms, tz, { now: now() })}`);
+    const old = seenOld ?? (state.isSold(car) || (bat.as_of_ms != null && now() - bat.as_of_ms > 3600000));
+    replace(nowSide, old ? 'Last known' : 'Live');
+  };
   const paintTop = async () => {
     await batReady;
     if (!ctx.alive()) return;
     replace(chemEl, bat.chemistry?.value ? `${CHEM[bat.chemistry.value] || bat.chemistry.value} pack${bat.chemistry?.confidence === 'low' ? ' (low confidence)' : ''}` : 'Pack chemistry not known');
-    replace(asOfEl, `Pack readings as of ${formatDateTime(bat.as_of_ms, tz, { now: now() })}`);
-    if (state.isSold(car) || (bat.as_of_ms != null && now() - bat.as_of_ms > 3600000)) replace(nowSide, 'Last known');
+    paintAsOf();
     paintNow();
-    ctx.events('now', (ev) => {
-      if (ev.data?.car !== cid) return;
-      const d = ev.data.now || {};
-      const v = (x) => (x && typeof x === 'object' && 'value' in x ? x.value : undefined);
-      // (a usable % sent as null is gone: the stored one shows)
-      const live = { soc: v(d.soc_pct), usable: d.usable_soc_pct === null ? null : v(d.usable_soc_pct), kwh: v(d.energy_remaining_kwh), limit: v(d.charge?.limit_pct) };
-      // "Live" by the same rule as the first paint: not sold, not marked stale, readings from the last hour; an event
-      // that tells neither (only the car's inputs changed) leaves the label as it is
-      const asOf = d.at_ms ?? d.received_ms;
-      if (d.stale != null || asOf != null) {
-        const old = state.isSold(car) || d.stale === true || (asOf != null && now() - asOf > 3600000);
-        replace(nowSide, old ? 'Last known' : 'Live');
-      }
-      if (Object.values(live).some((x) => x !== undefined)) paintNow(live);
+    nowShown = true;
+    freshBat.then((f) => {
+      if (!f || f === bat || !ctx.alive()) return;
+      bat = { ...bat, soc_pct: f.soc_pct, usable_soc_pct: f.usable_soc_pct, energy_now_kwh: f.energy_now_kwh, band: f.band, as_of_ms: f.as_of_ms };
+      paintAsOf();
+      paintNow();
     });
 
     /* ---------- Capacity and health */
@@ -275,7 +294,7 @@ export async function mount(ctx) {
             h('span', { class: 'cap-ring-sub' }, cap.degradation_pct == null ? 'Lost: not known' : `${formatNumber(cap.degradation_pct, { maximumFractionDigits: 1 })} % lost`))),
         h('div', { class: 'cap-figs' },
           metric('Usable now', cap.usable_kwh, 'energy', { cover: 'bh.capacity.usable_now', explain: cap.usable_kwh == null ? null : cap.basis === 'charges' ? `Per charge: the median of the last charges${readingsWord}, ${CHARGE_BASIS[cap.usable_basis] || 'energy over the % added'}.` : cap.full_pack_kwh != null && cap.buffer_kwh != null ? `From the BMS: full pack ${format(cap.full_pack_kwh, 'energy')} minus the ${format(cap.buffer_kwh, 'energy')} buffer the car keeps back${readingsWord}.` : `From the BMS${readingsWord}.`, why: 'The pack has not reported it' }),
-          metric('Usable when new', cap.new_kwh, 'energy', { cover: 'bh.capacity.usable_new', explain: cap.new_source ? `Source: ${NEW_SOURCE[cap.new_source] || cap.new_source}.` : null, why: 'Not known: type it under Reference values' }),
+          metric('Usable when new', cap.new_usable_kwh ?? cap.new_kwh, 'energy', { cover: 'bh.capacity.usable_new', explain: cap.new_source ? `Source: ${NEW_SOURCE[cap.new_source] || cap.new_source}.` : null, why: 'Not known: type it under Reference values' }),
           metric('Difference', cap.difference_kwh == null ? null : -cap.difference_kwh, 'energy', { cover: 'bh.capacity.difference', sign: true, explain: 'Usable now minus usable when new.', why: 'Needs a “when new” value' }),
           metric('Energy per distance of range', factor, 'efficiency', { cover: 'bh.stat.efficiency', explain: eff?.factor ? `How much energy one ${unitLabel('range')} of ${rangeWord} range stands for, from ${n0(eff.factor.readings)} pack readings. Used to turn energy into range.` : null, why: effErr ? 'Could not be loaded' : 'Not worked out yet' }),
           metric('Brick voltage spread', bat.brick_spread_v == null ? null : h('span', { class: 'q' }, h('span', { class: 'q-v' }, formatNumber(bat.brick_spread_v * 1000, { maximumFractionDigits: 0 })), '\u00a0', h('span', { class: 'q-u' }, 'mV')), null, { explain: 'Highest minus lowest cell group: the pack’s balance. Under 30 mV is well balanced.', why: 'Not reported' }),
@@ -348,6 +367,10 @@ export async function mount(ctx) {
   for (const slot of [capChartSlot, clSlot, prSlot, vdSlot]) slot.append(h('div', { class: 'skel skel--block', 'aria-hidden': 'true' }));
   const sync = `battery-${cid}`;
   const uplot = (paint) => async () => { await uplotP; if (ctx.alive()) await paint(); };
+  // live: a drive, charge or parked spell of the car started or ended (a burst of them, once it has passed): the
+  // capacity, lifetime and parked figures change, so the page is built again off screen and swapped in whole
+  // (heard while it loads too: then it is built again once it is ready)
+  onRows(ctx.api, { car: cid, kinds: ['drives', 'charges', 'states', 'visits'], waitMs: 1500, run: () => { if (ctx.alive()) ctx.refresh(); } });
   // GET battery failing fails the page (as before); the history sections show their own errors
   await Promise.all([
     paintTop(), paintLife(), paintRef(), pack.ready,
@@ -356,9 +379,6 @@ export async function mount(ctx) {
     uplot(paintProjected)().catch((e) => replace(prSlot, errorState(e, { compact: true, home: false, retry: () => paintProjected() }))),
     uplot(paintParked)(),
   ]);
-  // live: a drive, charge or parked spell of the car started or ended (a burst of them, once it has passed): the
-  // capacity, lifetime and parked figures change, so the page is built again off screen and swapped in whole
-  onRows(ctx.api, { car: cid, kinds: ['drives', 'charges', 'states', 'visits'], waitMs: 1500, run: () => { if (ctx.alive()) ctx.refresh(); } });
   // ready once every section has its data: the charts and the parked list are part of the first render
   if (ctx.alive()) ctx.ready();
 
@@ -488,7 +508,7 @@ export async function mount(ctx) {
     const ys3 = all.map((p) => (fit ? fit.a + fit.b * p.x : null));
     await batSettled; // the capacity when new comes with GET battery
     if (!ctx.alive()) return;
-    const newKwh = cap.new_kwh;
+    const newKwh = cap.new_usable_kwh ?? cap.new_kwh;
     const pk = bat.pack || {};
     const readout = h('span', { class: 'val' }, 'Point at a reading; click a per-charge reading to open that charge.');
     const plotEl = h('div', { class: 'chart chart--cap' });
@@ -512,7 +532,7 @@ export async function mount(ctx) {
         slope == null ? 'Not enough readings for a trend yet.'
           : slope >= 0 ? 'The pack is not losing capacity at the moment.'
             : `Trend: ${format(Math.abs(slope) / convert(1, 'distance'), 'energy')} less per ${formatNumber(10000)} ${unitLabel('distance')} driven.`,
-        proj ? ` At this rate the pack reaches the ${pct(proj.warranty_pct)} warranty line (${format(proj.full_pack_kwh_at_warranty, 'energy')}) at about ${format(proj.odometer_km, 'odometer')}, around ${formatDate(proj.t_ms, tz, { weekday: false, month: 'long' })}. A straight line is a rough guide: packs usually lose more early and less later.` : '',
+        proj ? ` At this rate the pack reaches the ${pct(proj.warranty_pct)} warranty line (${format(proj.usable_kwh_at_warranty ?? proj.full_pack_kwh_at_warranty, 'energy')}) at about ${format(proj.odometer_km, 'odometer')}, around ${formatDate(proj.t_ms, tz, { weekday: false, month: 'long' })}. A straight line is a rough guide: packs usually lose more early and less later.` : '',
         h('span', { class: 'cap-method' }, ' Per charge: the energy the charge stored over the % it added, on the same basis as the BMS (usable, pack side): the rated range it added × the car’s own energy per km of range from the BMS. Not the energy added: that also counts what charging loses in the pack and reads a few % high; the grid energy (wall side) is never used.',
           anyAdded ? ' Charges marked “energy added” had no BMS energy readings to work with and read high.' : '',
           ' Per day and the monthly median: the BMS’s own reading (full pack minus the buffer).')));
@@ -575,12 +595,14 @@ export async function mount(ctx) {
 
   /* ---------- charge level */
   async function paintChargeLevel() {
-    const from = period.from_ms ?? (await firstMs());
     const to = period.to_ms ?? now();
+    let d = await levelRead(ctx, opt, period.from_ms ?? 0, to);
+    // the answer names the start it used (All time: the first day with a reading, of any source)
+    const from = period.from_ms || d.from_ms;
     const longSpan = to - from > 62 * DAY;
-    const bucket = levelBucket(opt, from, to);
-    const d = await levelRead(ctx, opt, from, to);
+    if (opt.clBucket === 'hour' && d.bucket !== 'hour' && !longSpan) d = await levelRead(ctx, opt, from, to);
     if (!ctx.alive()) return;
+    const bucket = d.bucket;
     const segB = segment([['hour', 'Hourly'], ['day', 'Daily']], bucket, (v) => { opt.clBucket = v; ctx.setQuery({ cl_bucket: v }); paintChargeLevel(); }, 'Bucket size', { cover: 'cl.control.bucket_width', disabled: longSpan ? ['hour'] : [], why: 'Hourly is for periods up to 62 days.' });
     const mov = h('label', { class: 'check filter-check', cover: 'cl.control.include_moving', title: 'Show or hide the moving average, median and the 7.5 and 92.5 percentile lines' },
       h('input', { type: 'checkbox', checked: opt.clMoving, onchange: (e) => { opt.clMoving = e.currentTarget.checked; ctx.setQuery({ cl_moving: opt.clMoving ? null : '0' }); paintChargeLevel(); } }), h('span', null, 'Moving lines'));
@@ -874,11 +896,6 @@ export async function mount(ctx) {
   }
   // carry the last value through buckets where the car was asleep (never through unknown ones)
   function carry(a, asleep) { let last = null; return (a || []).map((v, i) => { if (v != null) { last = v; return v; } return asleep[i] ? last : (last = null); }); }
-  async function firstMs() {
-    if (first != null) return first;
-    try { const pg = await ctx.api.get(`${base}/battery/capacity`, { group: 'month', limit: 1 }); first = pg.items?.[0]?.t_ms ?? now() - 365 * DAY; } catch { first = now() - 365 * DAY; }
-    return first;
-  }
   function segment(choices, cur, onPick, label, { cover = null, disabled = [], disabledAll = false, why = null } = {}) {
     const el = h('span', { class: 'seg', role: 'group', 'aria-label': label, cover, title: label },
       choices.map(([v, l]) => {

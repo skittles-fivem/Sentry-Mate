@@ -1,7 +1,9 @@
 //! CSV answers (docs/ui-api.md, "CSV"): a UTF-8 byte order mark, a header row, nested fields as dotted columns
 //! (`start.place.name`), lists of plain values joined with `;` (an origin in `sources` as `smo`, `tesla_api` or
-//! `import:teslamate`), null as an empty cell, `Content-Disposition: attachment`. Text starting with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'` so a
-//! spreadsheet shows it instead of running it; numbers are written as they are.
+//! `import:teslamate`), null as an empty cell, `Content-Disposition: attachment`. Text starting with `=`, `+`, `-`,
+//! `@`, a tab or a carriage return gets a leading `'` so a spreadsheet shows it instead of running it, and so does such
+//! a piece after a `;` or a line break inside text (where the list separator is `;`, a spreadsheet cuts there); numbers
+//! are written as they are.
 //!
 //! A CSV answer carries every matching row, not one page: a handler that answers CSV gathers them all first.
 
@@ -44,9 +46,34 @@ fn plain(v: &Value) -> String {
     }
 }
 
+/// Text with a `'` before each formula a spreadsheet would find in it: at its start, and after a `;` or a line break
+/// (spaces and quotes between), unless the piece up to the next one is a plain number (`1;-2`). ui/shared/csv.js has
+/// the same rule.
+fn shown(v: &str) -> String {
+    let mut out = String::with_capacity(v.len() + 1);
+    if v.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        out.push('\'');
+    }
+    for (i, part) in v.split_inclusive([';', '\r', '\n']).enumerate() {
+        let piece = part.trim_start_matches([' ', '"']);
+        let formula = i > 0 && piece.starts_with(['=', '+', '-', '@', '\t']);
+        if formula && !plain_number(piece.trim_end_matches([';', '\r', '\n']).trim_end_matches(' ')) {
+            out.push_str(&part[..part.len() - piece.len()]);
+            out.push('\'');
+            out.push_str(piece);
+        } else {
+            out.push_str(part);
+        }
+    }
+    out
+}
+
+fn plain_number(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E')) && s.parse::<f64>().is_ok()
+}
+
 fn cell(v: &str, numeric: bool) -> String {
-    let safe =
-        if !numeric && v.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{v}") } else { v.to_string() };
+    let safe = if numeric { v.to_string() } else { shown(v) };
     if safe.contains([',', '"', '\n', '\r']) { format!("\"{}\"", safe.replace('"', "\"\"")) } else { safe }
 }
 
@@ -144,12 +171,13 @@ pub fn stream_from(
     name: &str,
     read: impl FnOnce(&mut dyn FnMut(Value) -> bool) -> std::io::Result<()> + Send + 'static,
 ) -> Response {
+    use crate::heavy::{STALLED, Sent, send_within};
     const CHUNK: usize = 256;
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
     tokio::task::spawn_blocking(move || {
         let mut columns: Vec<String> = Vec::new();
         let mut out = String::from("\u{feff}");
-        let (mut i, mut gone) = (0usize, false);
+        let (mut i, mut gone, mut stalled) = (0usize, false, false);
         let done = read(&mut |item: Value| {
             let mut flat = Vec::new();
             flatten("", &item, &mut flat);
@@ -167,15 +195,26 @@ pub fn stream_from(
             out.push_str("\r\n");
             i += 1;
             if i % CHUNK == 0 {
-                gone = tx.blocking_send(Ok(bytes::Bytes::from(std::mem::take(&mut out)))).is_err();
+                let sent = send_within(&tx, Ok(bytes::Bytes::from(std::mem::take(&mut out))), STALLED);
+                stalled = sent == Sent::Stalled;
+                gone = sent != Sent::Yes;
             }
             !gone
         });
-        if gone {
+        if !gone && !out.is_empty() {
+            let sent = send_within(&tx, Ok(bytes::Bytes::from(out)), STALLED);
+            stalled = sent == Sent::Stalled;
+            gone = sent != Sent::Yes;
+        }
+        if stalled {
+            // (no thread waits for a client that stands still; one that reads on finds the file broken off, not whole)
+            tokio::spawn(async move {
+                let _ = tx.send(Err(std::io::Error::other("the download stood still for too long"))).await;
+            });
             return;
         }
-        if !out.is_empty() {
-            let _ = tx.blocking_send(Ok(bytes::Bytes::from(out)));
+        if gone {
+            return;
         }
         if let Err(e) = done {
             tracing::warn!("a CSV download stopped: {e}");
@@ -240,6 +279,32 @@ mod tests {
         assert_eq!(lines[0], "id,kwh,start.place.name,tags,note,start.place");
         assert_eq!(lines[1], "1,-1.5,'=HYPERLINK(1),a;b,,");
         assert_eq!(lines[2], "2,,,,\"a, \"\"b\"\"\",");
+    }
+
+    #[test]
+    fn a_formula_after_a_semicolon_or_a_line_break_is_only_shown() {
+        for (text, out) in [
+            ("x;=1+1;", "x;'=1+1;"),
+            ("x; @a", "x; '@a"),
+            ("x;\t=1", "x;'\t=1"),
+            ("=1;+a;-b", "'=1;'+a;'-b"),
+            ("x\n=1+1;", "\"x\n'=1+1;\""),
+            ("x\r\n=1", "\"x\r\n'=1\""),
+            ("x;\"=1+1;", "\"x;\"\"'=1+1;\""),
+            ("x;-inf", "x;'-inf"),
+            // nothing dangerous: as it was
+            ("1;-2", "1;-2"),
+            ("1; -2.5 ;+3;-1e-5", "1; -2.5 ;+3;-1e-5"),
+            ("a;b; c=d;", "a;b; c=d;"),
+            ("2026-11-16;2026-11-17", "2026-11-16;2026-11-17"),
+            ("", ""),
+        ] {
+            assert_eq!(cell(text, false), out, "{text:?}");
+        }
+        assert_eq!(cell("-1.5", true), "-1.5");
+        // a joined list goes the same way
+        let out = rows(&[json!({ "days": [1, -2], "tags": ["a", "=1+1"] })]);
+        assert_eq!(out, "\u{feff}days,tags\r\n1;-2,a;'=1+1\r\n");
     }
 
     #[test]

@@ -43,7 +43,29 @@ api.on('two_step_setup', async () => {
   askingMe = true;
   try { if (await session.refreshMe()) reload(); } catch { /* the next call asks again */ } finally { askingMe = false; }
 });
-api.on('events', (info) => { if (info?.state === 'signed_out') sessionEnded(); });
+// Another account signed in to this browser in another tab while this one slept: no call here ever answers 401, so each
+// time the live stream comes back the server is asked who this is, beside it (live figures wait for nothing). Another
+// account: nothing of the last one stays, and the app starts over. A failed ask says nothing about the account.
+async function checkAccount() {
+  let changed = false;
+  try { changed = await session.accountChanged(); } catch { return; } // (a 401 goes to sign-in, above)
+  if (!changed) return;
+  session.signedOut();
+  api.clearApiCache();
+  document.body.replaceChildren();
+  // what the last account left unsaved is not asked about: it is not this one's
+  window.addEventListener('beforeunload', (e) => e.stopImmediatePropagation(), { capture: true });
+  location.replace('/');
+}
+let firstStream = true; // the page has just asked who this is
+api.on('events', (info) => {
+  if (info?.state === 'signed_out') sessionEnded();
+  else if (info?.state === 'reconnecting') firstStream = false;
+  else if (info?.state === 'open') {
+    if (firstStream) firstStream = false;
+    else checkAccount();
+  }
+});
 
 // charts and maps below the fold are built when they come near (shared/lazy.js, off by default for now): their boxes
 // keep their height from the start, and the jump check (ui/tools/jumps.js) passes with it on

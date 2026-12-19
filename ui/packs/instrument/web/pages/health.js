@@ -25,7 +25,7 @@ import { teslaCarStatus, lastErrorText, teslaAccountHref } from './tesla-account
 import { h, replace, cover } from '../shared/dom.js';
 import { format, convert } from '../shared/units.js';
 import { column, downloadCsv, csvFilename } from '../shared/csv.js';
-import { formatDateTime, formatDuration, formatDayKey, dayStart, HOUR, shownZone } from '../shared/time.js';
+import { formatDateTime, formatDuration, formatDayKey, dayRange, HOUR, shownZone } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, metric, figures, pill, tag, kv, csvButton, panelLink } from '../core/page.js';
@@ -68,6 +68,8 @@ const iso = (ms) => (ms == null ? '' : new Date(ms).toISOString());
 const bytes = (v) => format(v, 'bytes');
 // the held cars and the pieces of work listed under "Work now", each; only their cars are looked up by name
 const WORK_SHOWN = 5;
+// the days with unreadable logs named under "Missing on the server"; the rest are counted
+const UNREADABLE_SHOWN = 5;
 // the period for resources that fall back to a short window without from_ms (health 30 days, signals 1 hour):
 // All time sends from_ms 0, so their figures cover the same window as the gaps list
 const fullPeriod = (params) => ({ ...params, from_ms: params?.from_ms ?? 0 });
@@ -107,6 +109,11 @@ const REASONS = {
   logs_missing: {
     title: 'Logs missing on the server',
     text: 'The server lost some logs it had recorded and asked the car to send them again. They come in by themselves when the CAN Bridge has them; see Missing on the server below.',
+    fix: null, page: null,
+  },
+  logs_unreadable: {
+    title: 'Stored logs cannot be read',
+    text: 'The file that holds a day’s logs on the server is damaged or did not read. The car is not asked for those logs. Put the file back from a backup; Missing on the server below names the days, and the server’s next look clears this.',
     fix: null, page: null,
   },
   rebuild_pending: {
@@ -476,15 +483,23 @@ async function mountCar(ctx) {
   }
 
   // logs the server recorded but no longer has: how many, since when, whether the car was asked again, and the
-  // ones the car no longer has either (lost for good: unknown time on the timeline). Always shown.
+  // ones the car no longer has either (lost for good: unknown time on the timeline), and the days whose stored logs
+  // could not be read (not counted: whether one is missing can't be told). Always shown.
   function missingBlock(m) {
-    const n = m.count || 0, gone = m.gone || 0;
+    const n = m.count || 0, gone = m.gone || 0, days = m.unreadable_days || [];
     const checked = m.scanned_ms != null ? `Last checked ${when(ctx, m.scanned_ms)}. The server looks at start-up and once a day.` : 'Not checked yet. The server looks at start-up and once a day.';
     const head = h('h3', { class: 'hl-sub' }, 'Missing on the server');
+    // (the days are UTC, as the files are named; the first few, as the audit log says them)
+    const more = days.length - UNREADABLE_SHOWN;
+    const unreadable = days.length ? h('p', { class: 'note hl-missing-line warn' }, icon('warn', 'ico--sm'),
+      h('span', null, `The stored logs of ${days.slice(0, UNREADABLE_SHOWN).map((d) => formatDayKey(d, { weekday: false })).join('; ')}${more > 0 ? ` and ${formatNumber(more)} more ${more === 1 ? 'day' : 'days'}` : ''} (UTC) could not be read. Put ${days.length === 1 ? 'that day’s file' : 'those days’ files'} back from a backup.`)) : null;
+    const lost = gone ? h('p', { class: 'note hl-missing-line warn' }, icon('warn', 'ico--sm'),
+      h('span', null, `The car no longer has ${formatNumber(gone)} ${n ? 'of these' : `${gone === 1 ? 'log' : 'logs'} the server lost`} either: lost for good, shown as unknown time. Oldest ${when(ctx, m.gone_oldest_ms)}.`)) : null;
     if (!n) {
       return h('div', { class: 'hl-missing' },
-        head, kv([kvRow('Missing logs', 'None', 'logs')]),
-        h('p', { class: 'note hl-missing-line' }, icon('check', 'ico--sm'), h('span', null, 'Every log the server recorded is here.')),
+        head, kv([kvRow('Missing logs', gone ? 'None still asked for' : 'None', 'logs')]),
+        lost,
+        unreadable || lost ? unreadable : h('p', { class: 'note hl-missing-line' }, icon('check', 'ico--sm'), h('span', null, 'Every log the server recorded is here.')),
         h('p', { class: 'note' }, checked));
     }
     return h('div', { class: 'hl-missing' },
@@ -497,8 +512,8 @@ async function mountCar(ctx) {
       m.asked
         ? h('p', { class: 'note hl-missing-line' }, icon('upload', 'ico--sm'), h('span', null, `Asked the car to send them again${m.asked_ms != null ? ` (${when(ctx, m.asked_ms)})` : ''}. They come in by themselves.`))
         : h('p', { class: 'note hl-missing-line' }, icon('clock', 'ico--sm'), h('span', null, 'The car is asked to send them again the next time it connects.')),
-      gone ? h('p', { class: 'note hl-missing-line warn' }, icon('warn', 'ico--sm'),
-        h('span', null, `The car no longer has ${formatNumber(gone)} of these either: lost for good, shown as unknown time. Oldest ${when(ctx, m.gone_oldest_ms)}.`)) : null,
+      lost,
+      unreadable,
       h('p', { class: 'note' }, checked));
   }
 
@@ -620,7 +635,7 @@ async function mountCar(ctx) {
       title: 'By day', icon: 'calendar', path: `${base}/storage`, params: {}, limit: 40, cls: 'hl-days', box: 'Storage by day', autoMore: true, csvName: 'storage by day', csv: { all: true },
       note: 'Newest first, only days with data. The days are the car’s own days.',
       columns: [
-        { key: 'date', label: 'Day', render: (r) => h('a', { class: 'main', href: state.buildUrl('timeline', { car: cid, period: { from: dayStart(r.date, tz), to: dayStart(r.date, tz) + 24 * HOUR } }), title: 'Open this day on the timeline' }, formatDayKey(r.date)), csv: { label: 'Day', value: (r) => r.date } },
+        { key: 'date', label: 'Day', render: (r) => h('a', { class: 'main', href: state.buildUrl('timeline', { car: cid, period: dayRange(r.date, r.date, tz) }), title: 'Open this day on the timeline' }, formatDayKey(r.date)), csv: { label: 'Day', value: (r) => r.date } },
         { key: 'series', label: 'What', render: (r) => labels[r.series] || r.series, csv: { label: 'What', value: (r) => labels[r.series] || r.series } },
         { key: 'source', label: 'Data from', render: (r) => srcMark(r, { short: true }) || DASH, csv: { label: 'Data from', value: (r) => srcText(r) } },
         { key: 'bytes', label: 'On disk', num: true, render: (r) => bytes(r.bytes), csv: { label: 'On disk (bytes)', value: (r) => r.bytes } },

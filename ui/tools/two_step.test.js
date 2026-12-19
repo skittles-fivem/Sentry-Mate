@@ -149,7 +149,7 @@ test('instrument: two-step sign-in is turned on from the page, and an admin sets
     assert.equal((await resp).status(), 200);
     await closed();
     await page.waitForFunction(() => document.querySelector('input[name=rule-everyone]')?.checked === true, null, { timeout: 5000 });
-    assert.deepEqual(sent.filter((s) => s.path === '/api/v1/two-step-policy').at(-1).body, { everyone: true, outside: false, confirm_password: OWN, code: DEV_CODE });
+    assert.deepEqual(sent.filter((s) => s.path === '/api/v1/two-step-policy').at(-1).body, { everyone: true, confirm_password: OWN, code: DEV_CODE }, 'only the switch that was changed is sent');
     // turned on for everyone, a person cannot turn their own off
     await panel.locator('button', { hasText: /^\s*Turn off\s*$/ }).click();
     await dlg.waitFor({ timeout: 5000 });
@@ -178,6 +178,10 @@ test('instrument: two-step sign-in is turned on from the page, and an admin sets
     // the rule is saved on the server
     const rule = await page.evaluate(async () => (await fetch('/api/v1/two-step-policy')).json());
     assert.deepEqual(rule, { everyone: true, outside: true });
+    // another admin turns the rule for outside off; this page, still showing it on, changes the other one only
+    const other = await page.evaluate(async ([pw, code]) => (await fetch('/api/v1/two-step-policy', { method: 'PUT', headers: { 'X-Sentry-Mate': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ outside: false, confirm_password: pw, code }) })).status, [OWN, DEV_CODE]);
+    assert.equal(other, 200);
     // with the rule for every account off again, a person can turn their own off
     await everyone.uncheck({ noWaitAfter: true });
     await dlg.waitFor({ timeout: 5000 });
@@ -187,6 +191,9 @@ test('instrument: two-step sign-in is turned on from the page, and an admin sets
     await dlg.locator('button[type=submit]').click();
     await resp;
     await closed();
+    assert.deepEqual(await page.evaluate(async () => (await fetch('/api/v1/two-step-policy')).json()), { everyone: false, outside: false }, 'what the other admin set stays');
+    // and the page shows it (the switches are drawn again from the answer right after the dialog has closed)
+    await page.waitForFunction(() => document.querySelector('input[name=rule-outside]')?.checked === false && document.querySelector('input[name=rule-everyone]')?.checked === false, null, { timeout: 5000 });
     await panel.locator('button', { hasText: /^\s*Turn off\s*$/ }).click();
     await dlg.waitFor({ timeout: 5000 });
     await dlg.locator('[name=password]').fill(OWN);

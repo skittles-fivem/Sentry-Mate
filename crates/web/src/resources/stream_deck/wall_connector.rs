@@ -21,7 +21,7 @@
 //! attribution names one): it is off the link for as long as that session is open. Nothing in an answer names a
 //! car, a serial number, the connector's address or its place.
 
-use super::{Budget, CACHE_MS, Link, STALE_S, admit, cars_of, made_by_every_car_admin, stats::number, token_of};
+use super::{Budget, Link, STALE_S, admit, cars_of, made_by_every_car_admin, stats::number, still_kept, token_of};
 use crate::resources::wall_connector::WallConnectorService;
 use crate::{ApiError, ApiResult, AppState, Conn, Params};
 use axum::extract::{Path, State};
@@ -133,8 +133,8 @@ fn item(c: &Connector, st: &Status, now_ms: u64) -> Value {
     })
 }
 
-/// The link's connectors as answers (from the last [`CACHE_MS`] when nothing that decides who is on the link, or
-/// which session is open, has changed since). Blocking.
+/// The link's connectors as answers (from the last [`super::CACHE_MS`] when nothing that decides who is on the link,
+/// or which session is open, has changed since). Blocking.
 fn items(app: &AppState, link: &Link, mine: &[CarId]) -> ApiResult<Vec<Value>> {
     let Ok(svc) = app.service::<WallConnectorService>() else { return Ok(Vec::new()) };
     let engine = app.service::<Engine>().ok();
@@ -155,7 +155,7 @@ fn items(app: &AppState, link: &Link, mine: &[CarId]) -> ApiResult<Vec<Value>> {
             .join(",")
     );
     if let Some((at, v)) = app.deck.mem().cache.get(&key)
-        && app.now().saturating_sub(*at) <= CACHE_MS
+        && still_kept(*at, app.now())
     {
         return Ok(v.as_array().cloned().unwrap_or_default());
     }
@@ -174,7 +174,7 @@ fn items(app: &AppState, link: &Link, mine: &[CarId]) -> ApiResult<Vec<Value>> {
     let at = app.now();
     let mut m = app.deck.mem();
     if m.cache.len() >= 64 {
-        m.cache.retain(|_, (t, _)| at.saturating_sub(*t) <= CACHE_MS);
+        m.cache.retain(|_, (t, _)| still_kept(*t, at));
     }
     m.cache.insert(key, (at, Value::Array(out.clone())));
     Ok(out)

@@ -89,9 +89,9 @@ def tls_pin(sha256):
     return ":".join(spki[i:i + 2] for i in range(0, 64, 2))
 
 
-def _pi_url(b):
-    """The first name of the certificate another machine can dial, as the server picks it."""
-    for n in b["hosts"]:
+def _pi_url(req, b):
+    """The first saved host name, else name of the certificate, another machine can dial, as the server picks it."""
+    for n in req.store.server_settings["host_names"] + b["hosts"]:
         if n != "localhost" and not n.endswith(".localhost") and "*" not in n and n != "::1" and not n.startswith("127."):
             return f"mqtts://[{n}]:{b['port']}" if ":" in n else f"mqtts://{n}:{b['port']}"
     return None
@@ -149,7 +149,7 @@ def view(req, car):
         "login": _login(req, d["login"]) if d else None,
         "started": {"login": _login(req, s["login"]), "started_ms": s["started_ms"],
                     "expires_ms": s["started_ms"] + STARTED_MS} if s else None,
-        "broker": {"enabled": b["enabled"], "url": _pi_url(b), "tls_pin": tls_pin(b["certificate"]["sha256"])},
+        "broker": {"enabled": b["enabled"], "url": _pi_url(req, b), "tls_pin": tls_pin(b["certificate"]["sha256"])},
     }
 
 

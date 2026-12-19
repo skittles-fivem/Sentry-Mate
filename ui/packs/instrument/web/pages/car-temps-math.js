@@ -18,6 +18,33 @@ export function setpointOf(pair) {
   return v <= 15 ? { text: 'LO' } : v >= 28 ? { text: 'HI' } : { value: v };
 }
 
+/** How much older than the newest value of the car's CAN bus a value shown only while driving may be (the set speed, the
+ * speed limit, the drive units' power), ms: as LIVE_MS of the Stream Deck's stats
+ * (crates/web/src/resources/stream_deck/stats.rs). */
+export const LIVE_MS = 5000;
+
+/**
+ * The rule for a figure shown only while driving: `(pair) => its value`, or null while the car does not drive or the
+ * car stopped sending it (the Now keeps the last one, which is not now's). Measured against the newest value of the
+ * car's CAN bus, its logs' (`inputs` kind `smo`) or its live stream's (`smo_live`), whichever is newer: with the stream
+ * on, a set speed of the last log is old though the logs have nothing newer yet. Not against the Now's newest sample,
+ * which an API input moves on every few seconds while the logs come about once a minute.
+ */
+export function whileDriving(n) {
+  const driving = n?.state === 'driving' || !!n?.driving;
+  const ends = (n?.inputs || []).filter((i) => i?.kind === 'smo' || i?.kind === 'smo_live').map((i) => i.last_ms).filter(Number.isFinite);
+  const newest = ends.length ? Math.max(...ends) : null;
+  return (pair) => (driving && newest != null && pair?.at_ms != null && newest - pair.at_ms <= LIVE_MS ? val(pair) : null);
+}
+
+/**
+ * The % the charge's figures (still to add, time to full, done at) are worked out to: the server's `target_pct` (100 in
+ * a battery health test's charge, or past the limit), else the limit set on the car; null when neither is known.
+ */
+export function chargeTarget(charge) {
+  return charge?.target_pct ?? num(charge?.limit_pct);
+}
+
 /**
  * The drive units the car sent a stator temperature of, the front one first: `[{ key, label, pair, stator, magnet,
  * inverter, kw }]`, `pair` the stator's `{ value, at_ms }` (the row's age goes by it), `magnet` and `inverter` numbers

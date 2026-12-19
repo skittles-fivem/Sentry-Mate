@@ -7,8 +7,12 @@
 //! is at most [`MAX_WINDOW_MS`] long; the logs read are the key's logs that start in it or up to [`LOOKBACK_MS`]
 //! before it (a log runs on past its start), in order, and every log of the key is read, whatever its check result
 //! (a diagnosis wants what the bridge sent, and each log's result is named in a comment line). At most
-//! [`decoding::MAX_DECODED_BYTES`] of log lines are read in all; the run stops early when the request is dropped
-//! ([`decoding::with_cancel`]) or the sink says so.
+//! [`decoding::MAX_DECODED_BYTES`] of the window's own lines are read in all (and as much again of the lines around
+//! it); the run stops early when the request is dropped ([`decoding::with_cancel`]) or the sink says so.
+//!
+//! What is not whole says so: a log that could not be read to its end (or is not here) has a `# log ... could not be
+//! read` line, and a window cut at the limit ends with a `# truncated: ...` line that names the time it stops at. The
+//! CSV has these lines at its end.
 
 use super::{QResult, QueryError, car_of, decoding};
 use crate::{Engine, records};
@@ -35,6 +39,20 @@ pub struct Written {
     pub frames: u64,
     pub unknown_frames: u64,
     pub rows: u64,
+    /// Logs that could not be read to their end, or are not here.
+    pub unreadable: u64,
+    /// When the window was cut at the limit: the time (ms) it stops at.
+    pub truncated_ms: Option<u64>,
+}
+
+/// What [`write`] is asked for.
+struct Window<'a> {
+    key: &'a str,
+    a: u64,
+    b: u64,
+    how: As,
+    /// Bytes of the window's lines read at most, and of the lines around it.
+    budget: u64,
 }
 
 /// The names of a key's logs that may hold frames of `[a, b)`, oldest first, with their check result.
@@ -102,7 +120,19 @@ pub fn write(
     let c = car_of(e, car)?;
     let profile = dbc::Profile::from_name(c.profile().dbc_name());
     let names = logs_of(e, car, key, a, b)?;
-    let read = |n: &str| e.store().read_here(n).map_err(|x| crate::Error::Store(x.to_string()));
+    let read = |n: &str| e.store().read_here(n).map_err(|x| QueryError::Engine(crate::Error::Store(x.to_string())));
+    write_logs(&Window { key, a, b, how, budget: decoding::MAX_DECODED_BYTES }, profile, names, read, sink)
+}
+
+/// [`write`], over the logs `names` (with their check results) as `read` gives them.
+fn write_logs<B: std::ops::Deref<Target = Vec<u8>>>(
+    win: &Window<'_>,
+    profile: dbc::Profile,
+    names: Vec<(String, &'static str)>,
+    read: impl Fn(&str) -> QResult<Option<B>>,
+    sink: &mut dyn FnMut(&[u8]) -> bool,
+) -> QResult<Written> {
+    let Window { key, a, b, how, budget } = *win;
     let mut w = Written::default();
     let mut line = String::new();
     let emit = |s: &str, sink: &mut dyn FnMut(&[u8]) -> bool| sink(s.as_bytes());
@@ -117,33 +147,69 @@ pub fn write(
     if !emit(&head, sink) {
         return Ok(w);
     }
-    let budget = decoding::MAX_DECODED_BYTES;
-    let mut used = 0u64;
+    // bytes read of the window's lines, and of the others (a log that began before it, or runs on past it)
+    let (mut used, mut around) = (0u64, 0u64);
+    // the notes on logs not read whole, for the end of the CSV
+    let mut notes = String::new();
     // the last value of each signal written, so a row is written only when it changes
     let mut last: std::collections::HashMap<&'static str, f64> = std::collections::HashMap::new();
     let (a_us, b_us) = (a.saturating_mul(1000), b.saturating_mul(1000));
+    // the time of the last frame read
+    let mut at_us = a_us;
     for (name, result) in names {
         if decoding::cancelled() {
             return Err(decoding::stopped());
         }
-        let Some(bytes) = read(&name)? else { continue };
-        let side: serde_json::Value =
-            read(&format!("{name}.json"))?.and_then(|x| serde_json::from_slice(&x).ok()).unwrap_or_default();
+        // (its sidecar names its buses, which only the decoding needs)
+        let side = match how {
+            As::Raw => Ok(None),
+            As::Signals => read(&format!("{name}.json")),
+        };
+        // a file that does not read costs its own log only: the ones after it still follow
+        let got = match (read(&name), side) {
+            (Ok(Some(bytes)), Ok(side)) => Ok((bytes, side)),
+            (Ok(None), _) => Err("its file is not here"),
+            _ => Err("its file is damaged or did not read"),
+        };
+        let (bytes, side) = match got {
+            Ok(x) => x,
+            Err(why) => {
+                w.unreadable += 1;
+                let note = format!("# log {name} ({result}) could not be read: {why}\n");
+                match how {
+                    As::Raw if !emit(&note, sink) => return Ok(w),
+                    As::Raw => {}
+                    As::Signals => notes.push_str(&note),
+                }
+                continue;
+            }
+        };
+        let side: serde_json::Value = side.and_then(|x| serde_json::from_slice(&x).ok()).unwrap_or_default();
         let mut decoder = dbc::Decoder::new(profile, &side);
         let mut started = false;
         let mut stop = false;
-        let left = budget.saturating_sub(used);
-        if left == 0 {
-            break;
-        }
-        // the read stops (unpacking no further) once the download is gone
-        let r = decoding::read_while(&bytes, left, |l| {
+        let mut full = false;
+        // the read stops (unpacking no further) once the download is gone, or the limit is reached
+        let ended = decoding::read_to_end(&bytes, |l| {
             if stop {
                 return false;
             }
-            let logfmt::Line::Frame(fr) = logfmt::Line::parse(l) else { return true };
+            let size = l.len() as u64 + 1;
+            let logfmt::Line::Frame(fr) = logfmt::Line::parse(l) else {
+                around += size;
+                full = around > budget;
+                return !full;
+            };
+            at_us = fr.time_us;
             if fr.time_us < a_us || fr.time_us >= b_us {
-                return true;
+                around += size;
+                full = around > budget;
+                return !full;
+            }
+            used += size;
+            if used > budget {
+                full = true;
+                return false;
             }
             if !started {
                 started = true;
@@ -199,24 +265,140 @@ pub fn write(
             }
             !stop
         })?;
-        used += r;
         if stop {
             return Ok(w);
         }
+        if full {
+            w.truncated_ms = Some((at_us / 1000).clamp(a, b));
+            break;
+        }
+        if let decoding::Ended::Short(why) = ended {
+            w.unreadable += 1;
+            let further = if started { " further" } else { "" };
+            let note = format!("# log {name} ({result}) could not be read{further}: {why}\n");
+            match how {
+                As::Raw if !emit(&note, sink) => return Ok(w),
+                As::Raw => {}
+                As::Signals => notes.push_str(&note),
+            }
+        }
     }
-    if how == As::Raw {
-        let end = format!(
-            "# end: {} logs, {} frames, {} with an id the DBC does not know\n",
-            w.logs, w.frames, w.unknown_frames
-        );
-        sink(end.as_bytes());
+    if !notes.is_empty() && !emit(&notes, sink) {
+        return Ok(w);
     }
+    let (logs, frames, unknown) = (w.logs, w.frames, w.unknown_frames);
+    let counts = format!("{logs} logs, {frames} frames, {unknown} with an id the DBC does not know\n");
+    let end = match (w.truncated_ms.map(utc), how) {
+        (Some(at), _) => format!("# truncated: the file stops at {at}, choose a shorter window; {counts}"),
+        (None, As::Raw) => format!("# end: {counts}"),
+        (None, As::Signals) => return Ok(w),
+    };
+    emit(&end, sink);
     Ok(w)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::utc;
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::collections::HashMap;
+
+    /// 2026-11-08T00:58:18Z.
+    const T: u64 = 1_794_099_498_000;
+
+    /// A log of `n` frames, one a second from `from`, with an id no DBC knows, and one of DI_speed (0x257) beside
+    /// each whose value changes.
+    fn log(from: u64, n: u64) -> Vec<u8> {
+        let mut text = String::new();
+        for i in 0..n {
+            let s = from / 1000 + i;
+            text += &format!("({s}.000000) can0 7FE#00\n({s}.500000) can0 257#00{:02X}400000000000\n", i % 200);
+        }
+        let mut xz = Vec::new();
+        lzma_rs::xz_compress(&mut std::io::BufReader::new(text.as_bytes()), &mut xz).unwrap();
+        xz
+    }
+
+    /// What a window over `logs` (in this order; `None`: not in the store; one named "broken" fails to read) writes.
+    fn written(logs: &[(&str, Option<Vec<u8>>)], a: u64, b: u64, how: As, budget: u64) -> (Written, String) {
+        let names = logs.iter().map(|(n, _)| (n.to_string(), "verified")).collect();
+        let held: HashMap<&str, &Option<Vec<u8>>> = logs.iter().map(|(n, x)| (*n, x)).collect();
+        let read = |n: &str| match n {
+            "broken" => Err(QueryError::Engine(crate::Error::Store("it did not read".into()))),
+            _ => Ok(held.get(n).and_then(|x| (*x).clone()).map(Box::new)),
+        };
+        let mut out = Vec::new();
+        let win = Window { key: "key-1", a, b, how, budget };
+        let w = write_logs(&win, dbc::Profile::Tesla3Y, names, read, &mut |l| {
+            out.extend_from_slice(l);
+            true
+        });
+        (w.unwrap(), String::from_utf8(out).unwrap())
+    }
+
+    /// A window cut at the limit says where it stops, as candump text and as signals, and never ends as a whole one.
+    #[test]
+    fn a_window_past_the_limit_says_where_it_stops() {
+        let logs = [("one", Some(log(T, 60))), ("two", Some(log(T + 60_000, 60)))];
+        let b = T + 120_000;
+        let (w, whole) = written(&logs, T, b, As::Raw, u64::MAX);
+        assert_eq!((w.logs, w.frames, w.unreadable, w.truncated_ms), (2, 240, 0, None));
+        assert!(whole.ends_with("# end: 2 logs, 240 frames, 120 with an id the DBC does not know\n"), "{whole}");
+        // the limit right at the last line is no cut
+        let bytes: u64 =
+            whole.lines().filter(|l| l.starts_with('(')).map(|l| l.trim_end_matches(" UNKNOWN").len() as u64 + 1).sum();
+        assert_eq!(written(&logs, T, b, As::Raw, bytes), (w, whole));
+        // one byte less: the last frame is missing, and said
+        let (w, text) = written(&logs, T, b, As::Raw, bytes - 1);
+        assert_eq!((w.frames, w.truncated_ms), (239, Some(T + 119_500)));
+        let last = text.lines().last().unwrap();
+        assert!(last.starts_with("# truncated:") && last.contains(&utc(T + 119_500)), "{last}");
+        assert!(!text.contains("# end:"), "{text}");
+        // the limit in the first log: the second is not read, and the file says so
+        for how in [As::Raw, As::Signals] {
+            let (w, text) = written(&logs, T, b, how, 500);
+            assert!(w.logs == 1 && w.truncated_ms.is_some_and(|t| t < T + 60_000), "{w:?}");
+            assert!(text.lines().last().unwrap().starts_with("# truncated:"), "{text}");
+        }
+        // the lines of the hour before the window are not counted as the window's
+        let before = [("early", Some(log(T, 62)))];
+        let (w, text) = written(&before, T + 60_000, b, As::Raw, bytes / 2);
+        assert_eq!((w.frames, w.truncated_ms), (4, None), "{text}");
+    }
+
+    /// A log damaged part way, one that is not here and one whose file fails to read are named; the logs after them
+    /// still follow.
+    #[test]
+    fn a_log_not_read_whole_is_named_and_the_next_one_follows() {
+        let mut cut = log(T + 60_000, 60);
+        cut.truncate(cut.len() / 2);
+        let logs = [
+            ("one", Some(log(T, 60))),
+            ("cut", Some(cut)),
+            ("gone", None),
+            ("broken", None),
+            ("last", Some(log(T + 120_000, 60))),
+        ];
+        let b = T + 180_000;
+        let (w, text) = written(&logs, T, b, As::Raw, u64::MAX);
+        assert_eq!((w.unreadable, w.truncated_ms), (3, None), "{text}");
+        assert!(text.contains("# log cut (verified) could not be read"), "{text}");
+        assert!(text.contains("# log gone (verified) could not be read"), "{text}");
+        assert!(text.contains("# log broken (verified) could not be read"), "{text}");
+        assert!(text.contains(&format!("({}.500000) can0 257", (T + 179_000) / 1000)), "{text}");
+        assert!(text.lines().last().unwrap().starts_with("# end:"), "{text}");
+        // the CSV has the same lines at its end
+        let (w, text) = written(&logs, T, b, As::Signals, u64::MAX);
+        assert!(w.rows > 0, "{text}");
+        let notes: Vec<&str> = text.lines().skip_while(|l| !l.starts_with('#')).collect();
+        assert_eq!(notes.len(), 3, "{text}");
+        for (note, name) in notes.iter().zip(["cut", "gone", "broken"]) {
+            assert!(note.starts_with(&format!("# log {name} ")), "{notes:?}");
+        }
+        // one with nothing missing has none
+        let (_, text) = written(&logs[..1], T, b, As::Signals, u64::MAX);
+        assert!(!text.contains('#'), "{text}");
+    }
 
     #[test]
     fn utc_times() {

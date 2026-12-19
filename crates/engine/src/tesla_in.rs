@@ -29,6 +29,7 @@ use crate::records;
 use crate::{Engine, Event, Result, Work, lock, now_ms};
 use db::UpdateRow;
 use model::{Car, CarId, Gear, Input, Inputs, Sample, Source, Stream, Update, VinInfo};
+use std::collections::BTreeMap;
 use timeline::{ApiSpan, ApiState};
 
 /// API samples this close are one stretch the car was seen awake in (ms): polled every minute while parked.
@@ -36,6 +37,10 @@ const SEEN_JOIN_MS: u64 = 150_000;
 
 /// SMO's newest log came this recently: SMO is live for the car (ms).
 pub const SMO_LIVE_MS: u64 = 5 * 60_000;
+
+/// Where the new cars asked for and not matched yet are kept ([`Engine::api_new_car_asked`]): each ask with the moment
+/// its car was made.
+const NEW_CARS_KEY: &str = "source/new_cars";
 
 /// How far before a read of the local TeslaMate's samples the newest battery % stored is looked for
 /// ([`Engine::teslamate_points`]): a % carried after a longer quiet than this is judged within the read alone.
@@ -160,9 +165,24 @@ fn unmatched(engine: &Engine, car: CarId) {
     }
 }
 
+/// The match of a new car is saved: its note goes (an error is only logged: an admin's next choice drops it).
+fn new_car_done(engine: &Engine, ask: &str) {
+    if let Err(e) = engine.api_new_car_done(ask) {
+        tracing::warn!(error = %e, "the note of a new car could not be dropped");
+    }
+}
+
 impl tesla::Sink for TeslaSink {
     fn new_car(&self, car: &tesla::NewCar) -> std::result::Result<CarId, tesla::SinkError> {
         self.engine.api_new_car(car).map_err(|e| tesla::SinkError(e.to_string()))
+    }
+
+    fn new_car_for(&self, ask: &str, car: &tesla::NewCar) -> std::result::Result<CarId, tesla::SinkError> {
+        self.engine.api_new_car_asked(ask, car, Input::TeslaApi).map_err(|e| tesla::SinkError(e.to_string()))
+    }
+
+    fn new_car_done(&self, ask: &str) {
+        new_car_done(&self.engine, ask);
     }
 
     fn car_for_vin(&self, vin: &tesla::FullVin) -> Option<CarId> {
@@ -362,6 +382,14 @@ impl teslafi::Sink for TeslafiSink {
         self.engine.api_new_car_for(car, Input::TeslafiApi).map_err(|e| tesla::SinkError(e.to_string()))
     }
 
+    fn new_car_for(&self, ask: &str, car: &tesla::NewCar) -> std::result::Result<CarId, tesla::SinkError> {
+        self.engine.api_new_car_asked(ask, car, Input::TeslafiApi).map_err(|e| tesla::SinkError(e.to_string()))
+    }
+
+    fn new_car_done(&self, ask: &str) {
+        new_car_done(&self.engine, ask);
+    }
+
     fn car_for_vin(&self, vin: &tesla::FullVin) -> Option<CarId> {
         car_for_vin(&self.engine, vin)
     }
@@ -438,6 +466,14 @@ impl tmlocal::Sink for TeslamateLocalSink {
 
     fn new_car(&self, car: &tesla::NewCar) -> std::result::Result<CarId, tesla::SinkError> {
         self.engine.api_new_car_for(car, Input::TeslamateLocal).map_err(|e| tesla::SinkError(e.to_string()))
+    }
+
+    fn new_car_for(&self, ask: &str, car: &tesla::NewCar) -> std::result::Result<CarId, tesla::SinkError> {
+        self.engine.api_new_car_asked(ask, car, Input::TeslamateLocal).map_err(|e| tesla::SinkError(e.to_string()))
+    }
+
+    fn new_car_done(&self, ask: &str) {
+        new_car_done(&self.engine, ask);
     }
 
     fn points(
@@ -743,10 +779,11 @@ impl Engine {
 
     /// Whether SMO sends live data for the car (its newest log came in the last few minutes).
     pub fn smo_live(&self, car: CarId) -> bool {
+        let now = now_ms();
         records::meta(&self.inner.db, car)
             .ok()
-            .and_then(|m| m.last_arrived_ms)
-            .is_some_and(|t| now_ms().saturating_sub(t) <= SMO_LIVE_MS)
+            .and_then(|m| m.arrived_ms(now))
+            .is_some_and(|t| now.saturating_sub(t) <= SMO_LIVE_MS)
     }
 
     /// The car a Tesla vehicle with this VIN prefix most likely is: the one car with that prefix, if exactly one has
@@ -867,6 +904,46 @@ impl Engine {
         // one under way, [`Engine::hold_writer`])
         let Some(_writer) = self.writer() else { return Err(crate::Error::Other(crate::STOPPED_HERE.into())) };
         let _one = lock(&self.inner.claim);
+        self.make_api_car(new, input, now_ms())
+    }
+
+    /// [`Self::api_new_car_for`] for the choice `ask` names (an account's vehicle an admin chose a new car for): asked
+    /// again with it, until [`Self::api_new_car_done`], it gives the car made then while there is one. The moment the
+    /// car is made (no other car's) is written down before it is, so a stop at any point between the car and its match
+    /// being saved never makes a second, empty car.
+    pub fn api_new_car_asked(&self, ask: &str, new: &tesla::NewCar, input: Input) -> Result<CarId> {
+        let Some(_writer) = self.writer() else { return Err(crate::Error::Other(crate::STOPPED_HERE.into())) };
+        let _one = lock(&self.inner.claim);
+        let db = &self.inner.db;
+        let mut asks: BTreeMap<String, u64> = records::get(db, records::NS, NEW_CARS_KEY)?.unwrap_or_default();
+        let cars = crate::rehome::all_cars(db)?;
+        if let Some(made) = asks.get(ask).and_then(|t| cars.iter().find(|c| c.created_ms == *t)) {
+            return Ok(made.id);
+        }
+        let mut created_ms = now_ms();
+        while cars.iter().any(|c| c.created_ms == created_ms) || asks.values().any(|t| *t == created_ms) {
+            created_ms += 1;
+        }
+        asks.insert(ask.to_string(), created_ms);
+        records::put(db, records::NS, NEW_CARS_KEY, &asks)?;
+        self.make_api_car(new, input, created_ms)
+    }
+
+    /// The match to the car made for `ask` is saved, or an admin chooses a new car anew: the next ask makes another
+    /// ([`Self::api_new_car_asked`]).
+    pub fn api_new_car_done(&self, ask: &str) -> Result<()> {
+        let Some(_writer) = self.writer() else { return Err(crate::Error::Other(crate::STOPPED_HERE.into())) };
+        let _one = lock(&self.inner.claim);
+        let db = &self.inner.db;
+        let mut asks: BTreeMap<String, u64> = records::get(db, records::NS, NEW_CARS_KEY)?.unwrap_or_default();
+        if asks.remove(ask).is_some() {
+            records::put(db, records::NS, NEW_CARS_KEY, &asks)?;
+        }
+        Ok(())
+    }
+
+    /// The body of [`Self::api_new_car_for`]: the caller holds a writer and the claim lock.
+    fn make_api_car(&self, new: &tesla::NewCar, input: Input, created_ms: u64) -> Result<CarId> {
         let vin = new.vin_prefix.as_ref().filter(|p| !p.is_empty()).map(|p| VinInfo {
             vin_prefix: p.clone(),
             model: new.model,
@@ -891,7 +968,7 @@ impl Engine {
             time_zone: self.inner.default_zone(),
             time_zone_typed: Some(false),
             efficiency_wh_km: None,
-            created_ms: now_ms(),
+            created_ms,
             inputs: Inputs::from(input),
         })?;
         self.emit(Event::Fleet { car: car.id, change: "added", name: Some(name) });
@@ -1457,6 +1534,44 @@ mod api_order_tests {
         assert!(lock(&e.inner.api_told).is_empty(), "nothing left waiting");
         // a work item with nothing left to store does nothing
         e.work_api_data(car).unwrap();
+    }
+
+    /// A poller that could not save the match (or a server stopped before it) asks again: the car made then. The next
+    /// choice of a new car, or another vehicle, makes another.
+    #[test]
+    fn a_new_car_asked_for_again_is_the_one_made_before_until_its_match_is_saved() {
+        use tesla::Sink as _;
+        let (_dir, e, _) = kit();
+        let sink = TeslaSink::new(e.clone());
+        let new = tesla::NewCar { vin_prefix: None, model: None, year: None, display_name: Some("Made-up".into()) };
+        let car = sink.new_car_for("ta1/5/tv1", &new).unwrap();
+        assert_eq!(sink.new_car_for("ta1/5/tv1", &new).unwrap(), car);
+        let other = sink.new_car_for("ta1/5/tv2", &new).unwrap();
+        assert_ne!(other, car);
+        assert_eq!(sink.new_car_for("ta1/5/tv1", &new).unwrap(), car);
+        sink.new_car_done("ta1/5/tv1");
+        let again = sink.new_car_for("ta1/5/tv1", &new).unwrap();
+        assert!(![car, other].contains(&again));
+        assert_eq!(sink.new_car_for("ta1/5/tv2", &new).unwrap(), other);
+        // written down, then stopped before the car was made: it is made now
+        let asks = BTreeMap::from([("ta2/5/tv1".to_string(), 1_u64)]);
+        records::put(&e.inner.db, records::NS, NEW_CARS_KEY, &asks).unwrap();
+        let made = sink.new_car_for("ta2/5/tv1", &new).unwrap();
+        assert!(![car, other, again].contains(&made));
+        assert_eq!(e.inner.db.car_ids().unwrap().len(), 5);
+    }
+
+    /// The same for the local TeslaMate's cars.
+    #[test]
+    fn a_new_car_of_the_local_teslamate_is_made_once_until_its_match_is_saved() {
+        use tmlocal::Sink as _;
+        let (_dir, e, _) = kit();
+        let sink = TeslamateLocalSink::new(e);
+        let new = tesla::NewCar { vin_prefix: None, model: None, year: None, display_name: Some("Made-up".into()) };
+        let car = sink.new_car_for("tm/5/1", &new).unwrap();
+        assert_eq!(sink.new_car_for("tm/5/1", &new).unwrap(), car);
+        sink.new_car_done("tm/5/1");
+        assert_ne!(sink.new_car_for("tm/5/1", &new).unwrap(), car);
     }
 
     fn new_car(e: &Engine, name: &str) -> CarId {

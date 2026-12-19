@@ -1474,12 +1474,7 @@ impl Live {
         }
     }
 
-    /// When the car's newest data arrived as the fast path saw it, of any input (`None`: none seen yet).
-    pub(crate) fn arrived_ms(&self, car: CarId) -> Option<u64> {
-        lock(&self.arrived).iter().filter(|((c, _), _)| *c == car).map(|(_, t)| *t).max()
-    }
-
-    /// When the car's newest data of `input` arrived as the fast path saw it.
+    /// When the car's newest data of `input` arrived as the fast path saw it (`None`: none seen yet).
     pub(crate) fn arrived_of(&self, car: CarId, input: Input) -> Option<u64> {
         lock(&self.arrived).get(&(car, input)).copied()
     }

@@ -10,18 +10,20 @@
 //!   left out of the block, as the import expects); never `private.*` nor any `tokens` table;
 //! - per car asked for, its history since that car's [`Cursor`] mark less [`MARGIN_MS`] (all of it the first time):
 //!   positions since then, drives, charges, states and updates still open or started or ended since then, the points
-//!   of those charges, and the positions and addresses those drives and charges point at; plus the geofences and the
-//!   car settings (a few rows, no secrets);
+//!   of those charges, and the positions and addresses those drives and charges point at; plus the geofences no
+//!   catch-up brought in yet ([`Cursor::geofences`]) and the car settings (a few rows, no secrets);
 //! - of a car's VIN only its first 11 characters (the serial is never sent by the database: the file holds zeros
-//!   there, which the import drops anyway).
+//!   there, so its whole VIN is made up: whoever stores the file must not take it for the car's).
 //!
 //! Every table is read in one `REPEATABLE READ READ ONLY` transaction, so the blocks agree with each other. The
 //! database's own clock (`now()` at the transaction's start) becomes the next mark, so the two clocks needn't agree.
+//! The file is sealed with the vault as it is written (it says where the cars were and where home is) and is read
+//! with [`open_dump`].
 //! Keep the returned [`Cursor`] only once the dump was stored ([`crate::Sink::catch_up`] returned `Ok`).
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::io::{self, Write};
 use std::path::Path;
@@ -31,6 +33,10 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tesla::Secret;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use vault::{OpenReader, SealWriter, Vault};
+
+/// What every catch-up file is sealed as, whatever its name on the disk.
+pub const DUMP_LABEL: &str = "teslamate-local/catchup.dump";
 
 /// What one catch-up stored.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
@@ -173,6 +179,14 @@ pub struct Cursor {
     /// before they were kept) is read by date alone until its next dump sets them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ids: BTreeMap<i64, BTreeMap<String, i64>>,
+    /// The ids of the geofences catch-ups brought in (or passed over, see below). Each is read once: from then on its
+    /// place is the owner's, so one renamed, moved or deleted here never comes back. `None`: not kept yet. Then a
+    /// connection with no mark of a car is new and all its geofences are read; one with a mark was caught up by a
+    /// version that read every geofence each time, so they are all here already, or were taken away by the owner, and
+    /// the next catch-up notes their ids without reading one. Kept when the database's address is changed, as the
+    /// other marks are; gone when the local TeslaMate is removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geofences: Option<BTreeSet<i64>>,
 }
 
 /// The per-car tables whose rows are also read by id (`id > ` the cursor's mark), not by date alone.
@@ -221,9 +235,16 @@ pub async fn test(cfg: &DbConfig) -> Result<Vec<DbCar>, CatchupError> {
         .collect())
 }
 
-/// Writes the catch-up of `cars` (TeslaMate car ids) to `out` (made or replaced, owner-only), as [`crate::Sink::catch_up`]
-/// takes it. The returned cursor has every car of `cars` at the database's time; the others as they were.
-pub async fn dump(cfg: &DbConfig, cursor: &Cursor, cars: &[i64], out: &Path) -> Result<Dumped, CatchupError> {
+/// Writes the catch-up of `cars` (TeslaMate car ids) to `out` (made or replaced, owner-only, sealed with `vault`), as
+/// [`crate::Sink::catch_up`] takes it. The returned cursor has every car of `cars` at the database's time; the others
+/// as they were.
+pub async fn dump(
+    cfg: &DbConfig,
+    cursor: &Cursor,
+    cars: &[i64],
+    out: &Path,
+    vault: &Vault,
+) -> Result<Dumped, CatchupError> {
     cfg.check()?;
     let client = connect(cfg).await?;
     client
@@ -254,8 +275,14 @@ pub async fn dump(cfg: &DbConfig, cursor: &Cursor, cars: &[i64], out: &Path) -> 
             max_ids.entry(car).or_default().insert(table.to_string(), max.unwrap_or(0));
         }
     }
-    let file = create_private(out)?;
-    let mut w = DumpWriter::new(io::BufWriter::new(file))?;
+    // (and the geofences there are, each brought in by this dump or before it; none when their table can't be read, so
+    // that they come in once it can)
+    let mut geofences = cursor.geofences.clone().unwrap_or_default();
+    if plan.iter().any(|s| s.table == "geofences") {
+        let rows = client.query("SELECT id::bigint FROM public.geofences", &[]).await.map_err(classify)?;
+        geofences.extend(rows.iter().map(|r| r.get::<_, i64>(0)));
+    }
+    let mut w = DumpWriter::new(seal_dump(vault, out)?)?;
     for step in &plan {
         w.begin(step.table, &step.columns)?;
         let stream = client.copy_out(step.sql.as_str()).await.map_err(classify)?;
@@ -266,9 +293,10 @@ pub async fn dump(cfg: &DbConfig, cursor: &Cursor, cars: &[i64], out: &Path) -> 
         w.end()?;
     }
     let (rows, bytes) = (w.rows, w.bytes);
-    w.finish()?.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+    w.finish()?.finish()?.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     let _ = client.batch_execute("ROLLBACK").await;
     let mut next = cursor.clone();
+    next.geofences = Some(geofences);
     for &c in cars {
         next.cars.insert(c, now);
         // a table with no row for the car is at 0: any row it gets later is read
@@ -281,6 +309,18 @@ pub async fn dump(cfg: &DbConfig, cursor: &Cursor, cars: &[i64], out: &Path) -> 
         next.ids.insert(c, ids);
     }
     Ok(Dumped { cursor: next, rows, bytes })
+}
+
+/// A new catch-up file at `out` that seals what is written to it (call `finish`).
+fn seal_dump(vault: &Vault, out: &Path) -> io::Result<SealWriter<io::BufWriter<std::fs::File>>> {
+    vault.seal_writer(DUMP_LABEL, io::BufWriter::new(create_private(out)?)).map_err(io::Error::other)
+}
+
+/// Reads the catch-up file at `path` that [`dump`] wrote. One that is not sealed (an older version's) is refused.
+pub fn open_dump(vault: &Vault, path: &Path) -> io::Result<OpenReader<std::fs::File>> {
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    vault.open_reader(DUMP_LABEL, file, len).map_err(io::Error::other)
 }
 
 fn create_private(out: &Path) -> io::Result<std::fs::File> {
@@ -532,7 +572,15 @@ pub fn plan(cols: &Columns, cursor: &Cursor, cars: &[i64]) -> Result<Vec<Step>, 
                 Some(r) => format!("id IN ({r})"),
                 None => continue,
             },
-            "car_settings" | "geofences" => "TRUE".into(),
+            "car_settings" => "TRUE".into(),
+            // (each once: see `Cursor::geofences`)
+            "geofences" => match &cursor.geofences {
+                Some(seen) if !seen.is_empty() => {
+                    format!("id NOT IN ({})", seen.iter().map(i64::to_string).collect::<Vec<_>>().join(", "))
+                }
+                None if !cursor.cars.is_empty() => "FALSE".into(),
+                _ => "TRUE".into(),
+            },
             "cars" => {
                 if cars.is_empty() {
                     "FALSE".into()
@@ -792,7 +840,7 @@ pub fn normalize_pin(pin: &str) -> Option<[u8; 32]> {
 }
 
 fn client_config(pin: Option<[u8; 32]>) -> Result<Arc<rustls::ClientConfig>, CatchupError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|e| CatchupError::TlsFailed(e.to_string()))?;
@@ -1251,6 +1299,7 @@ mod tests {
         let cursor = Cursor {
             cars: BTreeMap::from([(1, 1_709_280_000_000), (2, 1_709_280_000_000)]),
             ids: BTreeMap::from([(1, ids(900, 40))]),
+            ..Cursor::default()
         };
         let plan = plan(&cols, &cursor, &[1, 2, 3]).unwrap();
         let sql = |t: &str| plan.iter().find(|s| s.table == t).unwrap().sql.clone();
@@ -1296,6 +1345,45 @@ mod tests {
         assert_eq!(CatchupError::Io(io::Error::other("disk")).code(), "query_failed");
     }
 
+    fn test_vault(dir: &Path) -> Vault {
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        Vault::create(&data, &dir.join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap().0
+    }
+
+    fn read_dump(vault: &Vault, path: &Path) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        io::Read::read_to_end(&mut open_dump(vault, path)?, &mut out)?;
+        Ok(out)
+    }
+
+    /// The catch-up file on the disk is sealed: nothing of its rows can be read without the vault's key, and a plain
+    /// one (an older version's) is not taken.
+    #[test]
+    fn the_file_on_the_disk_is_sealed() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = test_vault(dir.path());
+        let path = dir.path().join("catchup.dump.0");
+        let mut w = DumpWriter::new(seal_dump(&vault, &path).unwrap()).unwrap();
+        w.begin("geofences", &["id", "name", "latitude", "longitude"]).unwrap();
+        w.row(&[Some("1"), Some("Made-up Home"), Some("12.3"), Some("-45.6")]).unwrap();
+        w.end().unwrap();
+        w.finish().unwrap().finish().unwrap().into_inner().unwrap();
+
+        let disk = std::fs::read(&path).unwrap();
+        assert!(vault::is_sealed(&disk));
+        let seen = String::from_utf8_lossy(&disk).into_owned();
+        for plain in ["COPY", "Made-up Home", "12.3"] {
+            assert!(!seen.contains(plain), "{plain} is readable on the disk");
+        }
+        let text = String::from_utf8(read_dump(&vault, &path).unwrap()).unwrap();
+        assert!(text.contains("COPY public.geofences") && text.contains("1\tMade-up Home\t12.3\t-45.6\n"), "{text}");
+        assert!(text.ends_with(CLOSING_LINE), "{text}");
+
+        std::fs::write(&path, text).unwrap();
+        assert!(open_dump(&vault, &path).is_err(), "a plain file was taken");
+    }
+
     /// Against a real Postgres holding the fixture's rows, when `TMLOCAL_TEST_PG=host:port` names one (user
     /// `trustme` without password, `teslamate` with `TMLOCAL_TEST_PG_PASSWORD` over TLS whose certificate's SHA-256 is
     /// `TMLOCAL_TEST_PG_PIN`; database `teslamate`). Skipped otherwise.
@@ -1311,10 +1399,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tmlocal-live-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("catch-up.sql");
-        let first = dump(&base, &Cursor::default(), &[1, 2], &out).await.unwrap();
+        let keys = tempfile::tempdir().unwrap();
+        let vault = test_vault(keys.path());
+        let first = dump(&base, &Cursor::default(), &[1, 2], &out, &vault).await.unwrap();
         assert!(first.cursor.cars[&1] > 1_700_000_000_000 && first.rows > 20);
-        let file = std::fs::read(&out).unwrap();
+        let file = read_dump(&vault, &out).unwrap();
         let text = std::fs::read_to_string(fixture("teslamate-4.4.0.sql")).unwrap();
+        // the geofences are read once: the next dump has none of them, nor has one from a cursor without their ids
+        let fences = |file: &[u8]| blocks(std::str::from_utf8(file).unwrap())["geofences"].1.len();
+        assert!(fences(&file) > 0);
+        assert_eq!(first.cursor.geofences.as_ref().map(BTreeSet::len), Some(fences(&file)));
+        for cursor in [first.cursor.clone(), Cursor { geofences: None, ..first.cursor.clone() }] {
+            let next = dump(&base, &cursor, &[1, 2], &out, &vault).await.unwrap();
+            assert_eq!(fences(&read_dump(&vault, &out).unwrap()), 0);
+            assert_eq!(next.cursor.geofences, first.cursor.geofences);
+        }
         let ours = import_bytes(&file, &[1, 2]);
         let backup = import_bytes(text.as_bytes(), &[1, 2]);
         assert_eq!(
@@ -1327,9 +1426,9 @@ mod tests {
         // car 1 caught up to 2024-03-02 06:00 (its open drive started at 07:00): only what came after, plus what
         // its rows point at
         let cursor = Cursor { cars: BTreeMap::from([(1, 1_709_359_200_000)]), ..Cursor::default() };
-        let later = dump(&base, &cursor, &[1], &out).await.unwrap();
+        let later = dump(&base, &cursor, &[1], &out, &vault).await.unwrap();
         assert!(later.rows < first.rows, "{} {}", later.rows, first.rows);
-        let file = std::fs::read(&out).unwrap();
+        let file = read_dump(&vault, &out).unwrap();
         let k = import_bytes(&file, &[1]);
         assert_eq!(k.drives.get(&10), None, "its drive is still open");
         assert!(k.positions[&10].iter().all(|id| backup.positions[&10].contains(id)));
@@ -1350,7 +1449,7 @@ mod tests {
         if let Ok(pin) = std::env::var("TMLOCAL_TEST_PG_PIN") {
             let tls = DbConfig { tls: true, pin_sha256: Some(pin), ..tm.clone() };
             assert_eq!(test(&tls).await.unwrap().len(), 2);
-            dump(&tls, &Cursor::default(), &[2], &out).await.unwrap();
+            dump(&tls, &Cursor::default(), &[2], &out, &vault).await.unwrap();
             let bad = DbConfig { pin_sha256: Some("00".repeat(32)), ..tls.clone() };
             assert_eq!(test(&bad).await.unwrap_err().code(), "pin_mismatch");
             let public = DbConfig { pin_sha256: None, ..tls.clone() };
@@ -1373,15 +1472,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tmlocal-late-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("catch-up.sql");
+        let keys = tempfile::tempdir().unwrap();
+        let vault = test_vault(keys.path());
         let ids_of = |table: &str| -> Vec<String> {
-            let text = std::fs::read_to_string(&out).unwrap();
+            let text = String::from_utf8(read_dump(&vault, &out).unwrap()).unwrap();
             let b = blocks(&text);
             let (cols, rows) = &b[table];
             let at = cols.iter().position(|c| c == "id").unwrap();
             rows.iter().map(|r| r[at].clone().unwrap()).collect()
         };
 
-        let first = dump(&base, &Cursor::default(), &[1], &out).await.unwrap();
+        let first = dump(&base, &Cursor::default(), &[1], &out, &vault).await.unwrap();
         assert!(first.cursor.ids[&1]["positions"] > 0 && first.cursor.ids[&1]["drives"] > 0, "{:?}", first.cursor);
         // the same dump with the marks of a cursor stored before ids were kept
         let old = Cursor { ids: BTreeMap::new(), ..first.cursor.clone() };
@@ -1402,17 +1503,17 @@ mod tests {
         writer.batch_execute(undo).await.unwrap();
         writer.batch_execute(late).await.unwrap();
         let result = async {
-            dump(&base, &old, &[1], &out).await.unwrap();
+            dump(&base, &old, &[1], &out, &vault).await.unwrap();
             for t in ["positions", "drives", "charging_processes", "states", "updates", "charges"] {
                 assert!(!ids_of(t).contains(&"9001".to_string()), "date alone misses the late {t} row");
             }
-            let next = dump(&base, &first.cursor, &[1], &out).await.unwrap();
+            let next = dump(&base, &first.cursor, &[1], &out, &vault).await.unwrap();
             for t in ["positions", "drives", "charging_processes", "states", "updates", "charges"] {
                 assert!(ids_of(t).contains(&"9001".to_string()), "the late {t} row is read");
             }
             assert_eq!(next.cursor.ids[&1]["positions"], 9001, "the new marks");
             // nothing new since: the late rows are not read again
-            dump(&base, &next.cursor, &[1], &out).await.unwrap();
+            dump(&base, &next.cursor, &[1], &out, &vault).await.unwrap();
             assert!(!ids_of("positions").contains(&"9001".to_string()));
             assert!(!ids_of("drives").contains(&"9001".to_string()));
         }

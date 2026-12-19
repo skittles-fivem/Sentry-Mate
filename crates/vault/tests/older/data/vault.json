@@ -1,0 +1,18 @@
+{
+  "v": 1,
+  "key_id": "004e6da29596e6f8",
+  "key_file": {
+    "nonce": "kZROU62YiMuVxxu5AzUrItnk0BDqvzwf",
+    "ct": "8khm9PbJR1vC3cCJKDX9mH4pEBkfpjt/KuaoC88kO7iypnxfG2PMwuMf294mllyL"
+  },
+  "recovery": {
+    "salt": "ykQ0yMBHyOR7+CRVotZV+Q==",
+    "kdf": {
+      "m": 64,
+      "t": 1,
+      "p": 1
+    },
+    "nonce": "+ryKn+ZX/tB6LSS2iTx2uZ/8zJDLhfl+",
+    "ct": "wH5JslRlOq2LkgkwPuKirOOvW4LYftXaQCoaX4/vUJu7l42eRX2jC8ul16VMpGSy"
+  }
+}

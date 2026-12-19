@@ -45,6 +45,9 @@ const LOCK: &str = "lock";
 const FORCED: &str = "forced";
 /// Put there by `move cancel` before it waits for the lock: the copy stops at its next step.
 const CANCELLING: &str = "cancelling";
+/// What [`CANCELLING`] holds once it is sure the copy goes (the old server ended the move, or the owner said so): a
+/// start then removes the copy. Empty: the cancel was still asking.
+const DECIDED: &[u8] = b"decided";
 /// Held (flock, shared) by [`run`] for as long as it runs, from before it reads the state: `move finish
 /// --recovery-key` sees a copy under way, and [`begin`] gives a move a new code only while no run holds it.
 const RUNNING: &str = "running";
@@ -57,6 +60,8 @@ const PARTS: &str = "part";
 /// The note a move leaves on the new server (`.move/moved-in.sealed`).
 pub const MOVED_IN: &str = "moved-in.sealed";
 const STATE_MAGIC: &[u8; 5] = b"SMMS\x01";
+/// The pause id an old server names once its data moved (nothing writes there).
+const MOVED_PAUSE: &str = "moved";
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -235,9 +240,17 @@ struct State {
     /// The pause was had: the last round and the finish run.
     #[serde(default)]
     finishing: bool,
+    /// A finish was sent (saved before it goes out) and the old server hasn't shown since that it still holds the
+    /// move: it may have handed the data over, its answer lost. The copy is then not given up on a guess ([`cancel`]).
+    #[serde(default)]
+    finish_sent: bool,
     /// Top-level names a first start wrote that don't count as the owner's ([`Options::first_start_also`]).
     #[serde(default)]
     first_start_also: Vec<String>,
+    /// Those of them the switch sets aside, decided before it brings anything in ([`crate::import::to_set_aside`]).
+    /// `None`: not decided yet, or a state an older version wrote.
+    #[serde(default)]
+    aside: Option<Vec<String>>,
     /// The move's log for the owner ([`crate::log`]): carried into the moved-in note at the switch.
     #[serde(default)]
     log: Vec<crate::log::Line>,
@@ -274,7 +287,7 @@ fn seal_state(key: &[u8; 32], st: &State) -> Result<Vec<u8>, Error> {
     let mut nonce = [0u8; 24];
     getrandom::fill(&mut nonce).map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
     let ct = state_cipher(key)
-        .encrypt(XNonce::from_slice(&nonce), Payload { msg: &plain, aad: STATE_AAD })
+        .encrypt(&XNonce::from(nonce), Payload { msg: &plain, aad: STATE_AAD })
         .map_err(|_| Error::Io(io::Error::other("sealing the move's state failed")))?;
     let mut out = STATE_MAGIC.to_vec();
     out.extend_from_slice(&nonce);
@@ -289,7 +302,7 @@ fn open_state(key: &[u8; 32], b: &[u8]) -> Option<State> {
     }
     let plain = Zeroizing::new(
         state_cipher(key)
-            .decrypt(XNonce::from_slice(&rest[..24]), Payload { msg: &rest[24..], aad: STATE_AAD })
+            .decrypt(&XNonce::try_from(&rest[..24]).ok()?, Payload { msg: &rest[24..], aad: STATE_AAD })
             .ok()?,
     );
     serde_json::from_slice(&plain).ok()
@@ -424,9 +437,13 @@ pub fn status(data: &Path, keys: &Path) -> Result<Option<Status>, Error> {
 
 /// Removes what a crash left of a staging folder being made or removed. Run on start, before anything else.
 pub fn tidy(data: &Path, keys: &Path) {
-    if data.join(STAGING).join(CANCELLING).exists() {
-        // a `move cancel` stopped part way
-        let _ = discard(data, keys);
+    let mark = data.join(STAGING).join(CANCELLING);
+    if mark.exists() {
+        // a `move cancel` stopped part way: carried on, but never for a copy that may be the only new one (the cancel
+        // had not been told yet that the old server didn't hand over)
+        let decided = std::fs::read(&mark).is_ok_and(|b| b == DECIDED);
+        let keep = load(data, keys).ok().flatten().is_some_and(|(_, st)| may_be_done(&st));
+        let _ = if keep && !decided { crate::import::remove_file(&mark) } else { discard(data, keys) };
     }
     let _ = crate::import::remove_all(&data.join(BEING_MADE));
     let _ = crate::import::remove_all(&keys.join(BEING_MADE));
@@ -462,6 +479,12 @@ pub struct Options {
     /// Top-level names in the data folder that count as a first start's too, not the owner's (a move begun from the
     /// web pages: [`crate::import::WEB_FIRST_START`]); set aside at the switch. Kept in the move's state by [`begin`].
     pub first_start_also: Vec<String>,
+    /// While this server works on its own copy under the old server's pause, the old server hears from it this often
+    /// (it ends a pause after [`crate::old::PAUSE_QUIET`] of nothing).
+    pub keep_pause: Duration,
+    /// Called before the copy's digest is made under the pause (tests: a slow disk).
+    #[doc(hidden)]
+    pub before_digest: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// The problem code of a run told to stop before the switch ([`Options::stop_before_switch`]).
@@ -482,6 +505,8 @@ impl Options {
             timeout: Duration::from_secs(120),
             stop_before_switch: false,
             first_start_also: Vec::new(),
+            keep_pause: Duration::from_secs(15),
+            before_digest: None,
         }
     }
 }
@@ -852,7 +877,9 @@ fn stage(
         installed: false,
         job_id: new_job_id(),
         finishing: false,
+        finish_sent: false,
         first_start_also: also.to_vec(),
+        aside: None,
         log,
     };
     write_in(&made, STATE, &seal_state(&key, &st)?)?;
@@ -900,9 +927,78 @@ fn open_lock(data: &Path) -> Result<File, Problem> {
         .map_err(|_| Problem::cancelled_here())
 }
 
+/// Whether the old server may have handed its data over to the copy in this state (so it is the only new one): it is
+/// switching, or its finish was sent and the answer isn't known. (`finishing` alone: a state an older version left in
+/// the middle of its last round, which didn't write down that it sent one.)
+fn may_be_done(st: &State) -> bool {
+    st.phase == Phase::Switching || ((st.finish_sent || st.finishing) && st.claimed.is_some() && !st.cancelled)
+}
+
+/// What the old server says of ending the move ([`end_on_old`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    /// It ended, or the old server doesn't know this move any more: it keeps its data and takes uploads as before.
+    Yes,
+    /// The old server has handed its data over.
+    Moved,
+    /// No clear answer.
+    Unknown,
+}
+
+/// Tells the old server that the move is given up here, waiting at most `wait` for each answer.
+fn end_on_old(st: &State, wait: Duration) -> Ended {
+    let (Some(c), false) = (&st.claimed, st.cancelled) else { return Ended::Yes };
+    let Ok(mut client) = Client::pinned(st.address.clone(), &c.cert_sha256) else { return Ended::Unknown };
+    client.set_timeout(wait);
+    let bearer = format!("Bearer {}", c.session);
+    let mut ask = |method: &str, what: &str| -> Option<(u16, String, serde_json::Value)> {
+        let r = client.request(method, &format!("{}/{what}", proto::BASE), &[("Authorization", &bearer)], b"").ok()?;
+        let status = r.status;
+        let (code, body) = r.error().ok()?;
+        Some((status, code, body))
+    };
+    match ask("DELETE", "session") {
+        // an older old server said so too when its finish had just handed the data over: asked once more
+        Some((200, _, _)) => match ask("GET", "status") {
+            Some((200, _, b)) if matches!(b["state"].as_str(), Some("moved" | "done")) => Ended::Moved,
+            Some((200 | 401 | 404 | 410, _, _)) => Ended::Yes,
+            _ if may_be_done(st) => Ended::Unknown,
+            _ => Ended::Yes,
+        },
+        Some((409, code, _)) if code == "finished" => Ended::Moved,
+        // cancelled there, or its move state is gone (`move undo` too)
+        Some((401 | 404 | 410, _, _)) => Ended::Yes,
+        _ => Ended::Unknown,
+    }
+}
+
+/// `.moving/lock` held alone: no file of the copy is being written, no finish answer is being saved. `None`: the copy
+/// is gone already (the running server removes it too once its run saw [`CANCELLING`]).
+fn lock_alone(staging: &Path) -> io::Result<Option<File>> {
+    let f = match std::fs::OpenOptions::new().read(true).write(true).open(staging.join(LOCK)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    flock(&f, FlockOperation::LockExclusive)?;
+    Ok(Some(f))
+}
+
 /// `move cancel` on the new server: the move stops and what was copied is removed; the old server is told (so its
-/// uploads go on and its code is used up). Refused once switching. Returns whether there was a move.
+/// uploads go on and its code is used up). Refused once switching, and from the moment the finish was sent unless the
+/// old server says it still holds its data: the copy here may be the only new one ([`Error::MayBeDone`] when the old
+/// server doesn't answer, [`cancel_anyway`] then). Returns whether there was a move.
 pub fn cancel(data: &Path, keys: &Path) -> Result<bool, Error> {
+    give_up(data, keys, false)
+}
+
+/// [`cancel`], also when the old server doesn't say whether it handed its data over (it is gone, or out of reach):
+/// for an owner who was told so. If it did, `move undo` there makes it take uploads again.
+pub fn cancel_anyway(data: &Path, keys: &Path) -> Result<bool, Error> {
+    give_up(data, keys, true)
+}
+
+fn give_up(data: &Path, keys: &Path, anyway: bool) -> Result<bool, Error> {
     let loaded = match load(data, keys) {
         Ok(l) => l,
         Err(_) => {
@@ -912,24 +1008,70 @@ pub fn cancel(data: &Path, keys: &Path) -> Result<bool, Error> {
             return Ok(had);
         }
     };
-    let Some((_, st)) = loaded else {
+    let Some((_, mut st)) = loaded else {
         discard(data, keys)?;
         return Ok(false);
     };
-    if st.phase == Phase::Switching {
-        return Err(Error::Finished("the move is done; this server holds the data".into()));
-    }
-    // the copy sees this at its next step and lets go of the lock
-    std::fs::File::create(data.join(STAGING).join(CANCELLING))?;
-    let lockf = std::fs::OpenOptions::new().read(true).write(true).open(data.join(STAGING).join(LOCK))?;
-    flock(&lockf, FlockOperation::LockExclusive).map_err(io::Error::from)?;
-    if let (Some(c), false) = (&st.claimed, st.cancelled) {
-        // best effort: the old server ends the move and takes uploads as before
-        if let Ok(mut client) = Client::pinned(st.address.clone(), &c.cert_sha256) {
-            client.set_timeout(Duration::from_secs(10));
-            let bearer = format!("Bearer {}", c.session);
-            let _ = client.request("DELETE", &format!("{}/session", proto::BASE), &[("Authorization", &bearer)], b"");
+    let staging = data.join(STAGING);
+    let mark = staging.join(CANCELLING);
+    let switching = || Error::Finished("the move is done; this server holds the data".into());
+    let handed_over = || {
+        Error::Finished(
+            "the old server has handed its data over already: the move finishes by itself, and the copy here is kept (to take uploads on the old server again: `move undo` there, then give the move up here)"
+                .into(),
+        )
+    };
+    if !may_be_done(&st) {
+        // the copy sees this at its next step and lets go of the lock: no finish goes out from then on
+        std::fs::write(&mark, b"")?;
+        let held = lock_alone(&staging)?;
+        st = match load(data, keys) {
+            Ok(Some((_, now))) => now,
+            Ok(None) => {
+                // the running server removed the copy already: the old server is told all the same
+                end_on_old(&st, Duration::from_secs(10));
+                discard(data, keys)?;
+                return Ok(true);
+            }
+            Err(e) => {
+                crate::import::remove_file(&mark)?;
+                return Err(e);
+            }
+        };
+        if !may_be_done(&st) {
+            // best effort: the old server ends the move and takes uploads as before
+            if end_on_old(&st, Duration::from_secs(10)) == Ended::Moved {
+                crate::import::remove_file(&mark)?;
+                return Err(handed_over());
+            }
+            discard(data, keys)?;
+            return Ok(true);
         }
+        // the finish went out just before: the copy stays while the old server is asked
+        crate::import::remove_file(&mark)?;
+        drop(held);
+    }
+    if st.phase == Phase::Switching {
+        return Err(switching());
+    }
+    // (an old server in the middle of the finish answers once its inputs stopped)
+    match end_on_old(&st, crate::old::QUIET_MOST + Duration::from_secs(15)) {
+        Ended::Moved => return Err(handed_over()),
+        Ended::Unknown if !anyway => {
+            return Err(Error::MayBeDone(format!(
+                "the old server at {} was asked to finish the move and doesn't answer now: it may have handed its data over already, and then the copy here is the only new one, so it is kept. Try again once the old server answers; if it is gone for good, finish with the recovery key, or give the copy up with `move cancel --anyway` (an old server that did hand over then needs `move undo` to take uploads again)",
+                st.address
+            )));
+        }
+        _ => {}
+    }
+    std::fs::write(&mark, DECIDED)?;
+    let _held = lock_alone(&staging)?;
+    if let Ok(Some((_, now))) = load(data, keys)
+        && now.phase == Phase::Switching
+    {
+        crate::import::remove_file(&mark)?;
+        return Err(switching());
     }
     discard(data, keys)?;
     Ok(true)
@@ -1054,6 +1196,8 @@ struct Task {
 struct Round {
     files: u64,
     bytes: u64,
+    /// The bytes of the files it left for a whole fetch in the next round.
+    again: u64,
 }
 
 struct Pull<'a> {
@@ -1282,7 +1426,7 @@ impl<'a> Pull<'a> {
             (404, _) => Problem::new(
                 "no_move",
                 format!(
-                    "there is no move waiting at {addr}: make a move code there (update it first if it has no `move code` command)"
+                    "there is no move waiting at {addr}, or the code is wrong (a server elsewhere doesn't say which): check the code, or make a new one there (update it first if it has no `move code` command)"
                 ),
                 false,
             ),
@@ -1311,6 +1455,12 @@ impl<'a> Pull<'a> {
                     "this move code expired on {}: make a new one on the old server, put it in SENTRY_MATE_MOVE_CODE and restart this server",
                     at("expired_ms")
                 ),
+                false,
+            ),
+            // builds of one version: told apart by the format of their data
+            (409, "too_old") if r.body["app"].as_str() == Some(self.opts.app.as_str()) => Problem::new(
+                "too_old",
+                "the old server keeps its data in a newer format than this one reads: update this server first, then start it again (the code still works)",
                 false,
             ),
             (409, "too_old") => Problem::new(
@@ -1399,6 +1549,7 @@ impl<'a> Pull<'a> {
             v: 1,
             claim: hex::encode(claim),
             app: self.opts.app.clone(),
+            data_format: crate::DATA_FORMAT,
             proof: hex::encode(proto::client_proof(&auth, &exporter)),
         };
         let body = serde_json::to_vec(&req).unwrap_or_default();
@@ -1504,6 +1655,8 @@ impl<'a> Pull<'a> {
             });
             st.phase = Phase::Copying;
             st.problem = None;
+            // a server that takes a claim has not handed its data over
+            st.finish_sent = false;
             st.progress = Progress {
                 round: 0,
                 files_done: so_far.0.min(a.files),
@@ -1546,7 +1699,7 @@ impl<'a> Pull<'a> {
                     tracing::warn!("move: {}; trying again in {} s", p.message, w.as_secs().max(1));
                     self.set_problem(p);
                     self.sleep(w)?;
-                    wait *= 2;
+                    wait = (wait * 2).min(self.opts.retry_most.max(Duration::from_millis(10)));
                 }
             }
         }
@@ -1568,6 +1721,8 @@ impl<'a> Pull<'a> {
         let staging = self.staging();
         Vault::open(&staging, &self.keys.join(STAGING))
             .map_err(|e| Problem::new("forced", format!("the staged vault doesn't open ({e})"), false))?;
+        // under the copy's lock: a `move cancel` sees the switch, or has removed the copy
+        let _held = self.hold_copy()?;
         {
             let mut st = lock(&self.st);
             let (files, bytes) = self.copy_size();
@@ -1622,7 +1777,8 @@ impl<'a> Pull<'a> {
                     minutes(first_copy_started.elapsed())
                 );
             }
-            let small = r.bytes <= self.opts.small_bytes && r.files <= self.opts.small_files;
+            // (a file left for a whole fetch is work still to do: a big one is fetched before the pause, not in it)
+            let small = r.bytes + r.again <= self.opts.small_bytes && r.files <= self.opts.small_files;
             if small {
                 match self.finish_with_pause(&mut conns)? {
                     true => return Ok(()),
@@ -1738,7 +1894,12 @@ impl<'a> Pull<'a> {
             self.sleep(Duration::from_secs(10).min(self.opts.between_rounds))?;
             return Ok(false);
         };
-        lock(&self.st).finishing = true;
+        {
+            let mut st = lock(&self.st);
+            st.finishing = true;
+            // the old server says itself whether an earlier finish, its answer lost, went through
+            st.finish_sent = pause.pause == MOVED_PAUSE;
+        }
         self.note("Last-round pause: uploads wait on the old server while the last changes are copied.");
         self.save()?;
         let started = Instant::now();
@@ -1751,9 +1912,14 @@ impl<'a> Pull<'a> {
                 }
                 Err(p) => return Err(p),
             };
-            let (files, bytes, digest) = self.local_digest().map_err(Problem::io)?;
+            let (files, bytes, digest) =
+                self.keeping_pause(&mut conns[0], || self.local_digest()).map_err(Problem::io)?;
             let req = FinishRequest { pause: pause.pause.clone(), files, bytes, digest };
             let body = serde_json::to_vec(&req).unwrap_or_default();
+            // written down before it goes out: from then on the copy may be the only new one (`cancel`)
+            if !std::mem::replace(&mut lock(&self.st).finish_sent, true) {
+                self.save()?;
+            }
             let answer: Result<FinishAnswer, Refused> = self.call(&mut conns[0], |c| {
                 let r = c.request(
                     "POST",
@@ -1824,6 +1990,8 @@ impl<'a> Pull<'a> {
         Vault::unwrap_key(&wrap, &a.data_key, &proto::data_key_purpose(&a.key_id, &session), &part.key_id).map_err(
             |_| Problem::new("not_proven", "the data key from the old server doesn't open with this move code", false),
         )?;
+        // under the copy's lock: a `move cancel` sees the switch, or has removed the copy
+        let _held = self.hold_copy()?;
         {
             let mut st = lock(&self.st);
             st.finish = Some(FinishRec {
@@ -1882,6 +2050,16 @@ impl<'a> Pull<'a> {
             lock(&self.st).installed = true;
             self.save()?;
         }
+        let aside = match st.aside.clone() {
+            Some(a) => a,
+            None => {
+                let a = crate::import::to_set_aside(&self.data, &self.keys, STAGING, &st.first_start_also, &v)
+                    .map_err(Problem::io)?;
+                lock(&self.st).aside = Some(a.clone());
+                self.save()?;
+                a
+            }
+        };
         let same_machine = st.address.is_this_machine();
         let (files, bytes) = (f.files, f.bytes);
         let note = MovedInNote {
@@ -1905,17 +2083,9 @@ impl<'a> Pull<'a> {
             },
         };
         let note = Zeroizing::new(serde_json::to_vec(&note).map_err(|e| Problem::new("disk", e.to_string(), false))?);
-        let replaced = crate::import::bring_all_in(
-            &self.data,
-            &self.keys,
-            STAGING,
-            MOVED_IN,
-            &note,
-            &v,
-            &st.first_start_also,
-            &mut || Ok(()),
-        )
-        .map_err(Problem::from)?;
+        let replaced =
+            crate::import::bring_all_in(&self.data, &self.keys, STAGING, MOVED_IN, &note, &v, &aside, &mut || Ok(()))
+                .map_err(Problem::from)?;
         Ok(Done {
             from: st.address.to_string(),
             cert_sha256: c.cert_sha256,
@@ -1929,8 +2099,43 @@ impl<'a> Pull<'a> {
         })
     }
 
+    /// `.moving/lock` held with the writes of the copy: a `move cancel` waits for it. Gone: the move was cancelled.
+    fn hold_copy(&self) -> Result<File, Problem> {
+        let f = open_lock(&self.data)?;
+        flock(&f, FlockOperation::LockShared).map_err(|e| Problem::io(e.into()))?;
+        if !self.staging().join(LOCK).exists() {
+            return Err(Problem::cancelled_here());
+        }
+        Ok(f)
+    }
+
+    /// Runs `work` on this server's own copy while the old server, under its pause, keeps hearing from this one over
+    /// `c`: a list of one file every [`Options::keep_pause`], which every version counts as hearing from it and which
+    /// never begins a pause. A pause that ended all the same shows in the next request.
+    fn keeping_pause<T>(&self, c: &mut Client, work: impl FnOnce() -> T) -> T {
+        let (bearer, every) = (self.bearer(), self.opts.keep_pause);
+        let path = format!("{}/list?limit=1", proto::BASE);
+        let (working, ended) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                while ended.recv_timeout(every) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                    let r = c.request("GET", &path, &[("Authorization", &bearer)], b"").and_then(|r| r.bytes(1 << 20));
+                    if r.is_err() {
+                        c.drop_connection();
+                    }
+                }
+            });
+            let out = work();
+            drop(working);
+            out
+        })
+    }
+
     /// The copy's digest, as the old server makes it.
     fn local_digest(&self) -> io::Result<(u64, u64, String)> {
+        if let Some(f) = &self.opts.before_digest {
+            f();
+        }
         let mut d = proto::Digest::default();
         tree::walk(&self.copy_dir(), Purpose::Move, &mut Skips::default(), |f| -> io::Result<ControlFlow<()>> {
             let (kind, id) = local_head(f.full)?;
@@ -1964,7 +2169,8 @@ impl<'a> Pull<'a> {
                 let b = r.bytes(64 << 20)?;
                 parse_list(&b, after.as_deref()).map_err(|e| Fail::Net(NetError::Protocol(e)))
             })?;
-            if paused.is_some() && end.paused.as_deref() != paused {
+            // (a server that handed its data over says "moved": nothing writes there, as in a pause)
+            if paused.is_some() && end.paused.as_deref() != paused && end.paused.as_deref() != Some(MOVED_PAUSE) {
                 return Err(Problem::new("pause_ended", "the pause ended", true));
             }
             // records come whole as stored whenever the old server says nothing writes
@@ -1979,11 +2185,19 @@ impl<'a> Pull<'a> {
                 st.skipped_count += end.skipped_count;
             }
             let upto = if end.next.is_some() { lines.last().map(|l| l.p.clone()) } else { None };
-            let locals = self.locals(after.as_deref(), upto.as_deref()).map_err(Problem::io)?;
-            let tasks = self.merge(&lines, &locals, whole).map_err(Problem::io)?;
+            let compare = || -> io::Result<Vec<Task>> {
+                self.merge(&lines, &self.locals(after.as_deref(), upto.as_deref())?, whole)
+            };
+            let tasks = match paused {
+                // (every file's head is read then: minutes on a slow disk)
+                Some(_) => self.keeping_pause(&mut conns[0], compare),
+                None => compare(),
+            }
+            .map_err(Problem::io)?;
             let r = self.fetch_all(conns, tasks, whole)?;
             total.files += r.files;
             total.bytes += r.bytes;
+            total.again += r.again;
             self.save()?;
             match end.next {
                 Some(n) => after = Some(n),
@@ -2144,6 +2358,7 @@ impl<'a> Pull<'a> {
                                 let mut t = lock(total);
                                 t.files += r.files;
                                 t.bytes += r.bytes;
+                                t.again += r.again;
                             }
                             Err(p) => {
                                 let mut f = lock(failed);
@@ -2275,6 +2490,7 @@ impl<'a> Pull<'a> {
                 let _ = std::fs::remove_file(self.staging().join(PARTS).join(part.n.to_string()));
             }
             st.refetch.insert(t.p.clone());
+            done.again += t.len;
             return Ok(None);
         }
         match &t.what {
@@ -2322,6 +2538,7 @@ impl<'a> Pull<'a> {
                     let mut st = lock(&self.st);
                     st.parts.remove(&t.p);
                     st.refetch.insert(t.p.clone());
+                    done.again += t.len;
                     return Ok(None);
                 }
                 let file = std::fs::OpenOptions::new().write(true).open(&part_path)?;
@@ -2357,6 +2574,7 @@ impl<'a> Pull<'a> {
                     // asked again after a cut connection, once it had arrived: nothing more to do
                     if have != t.len {
                         lock(&self.st).refetch.insert(t.p.clone());
+                        done.again += t.len;
                     }
                     return Ok(None);
                 }
@@ -2364,16 +2582,18 @@ impl<'a> Pull<'a> {
                 copy_exact(r, &mut file, f.count)?;
                 let mut end = f.from + f.count;
                 if !paused {
-                    // whole records only while writes go on (a piece may end inside one: it is fetched again)
+                    // whole records only while writes go on (a piece may end inside one: the next one begins with it)
                     let whole = vault::records::whole_end_from(&file, f.from)?.unwrap_or(f.from);
                     if whole < end {
                         file.set_len(whole)?;
                         end = whole;
                     }
-                    if end < w.to && f.count == w.to - w.from {
-                        // bytes the old server listed as whole records aren't: fetched whole again
+                    if end < w.to && f.count == w.to - w.from && (w.to == t.len || end == f.from) {
+                        // bytes the old server listed as whole records aren't (the last ones must end one, and a whole
+                        // piece holds one at least): fetched whole again
                         file.set_len(f.from)?;
                         lock(&self.st).refetch.insert(t.p.clone());
+                        done.again += t.len;
                         return Ok(None);
                     }
                 }
@@ -2538,6 +2758,124 @@ mod tests {
         let p = times_problem();
         assert_eq!(p.code, "disk_times");
         assert!(!p.retry && p.message.contains("ZFS"), "{}", p.message);
+    }
+
+    /// An old server that doesn't answer for an hour and more: the wait between two tries stays at its most however
+    /// many there were (it once doubled for ever, and overflowed at the 64th).
+    #[test]
+    fn a_claim_is_tried_for_as_long_as_the_old_server_does_not_answer() {
+        const TRIES: usize = 70;
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&keys).unwrap();
+        // it takes each connection and drops it, and after the last one the move is told to stop
+        let old = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = Address::parse(&old.local_addr().unwrap().to_string()).unwrap();
+        let mut opts = Options::new("0.4.1");
+        opts.retry_most = Duration::from_millis(1);
+        let stop = opts.stop.clone();
+        std::thread::spawn(move || {
+            for _ in 0..TRIES {
+                drop(old.accept().unwrap());
+            }
+            stop.store(true, AtOrd::Relaxed);
+        });
+        let code = crate::code::MoveCode::random().unwrap();
+        stage(&data, &keys, &address, &code.keys(), &[7u8; 16], &[]).unwrap();
+        let pull = Pull::open(&data, &keys, &opts).unwrap();
+        assert_eq!(pull.claim_with_retries().unwrap_err().code, "stopped");
+    }
+
+    /// A move staged here, as `begin` leaves it before the claim.
+    fn staged(dir: &Path) -> (PathBuf, PathBuf) {
+        let (data, keys) = (dir.join("data"), dir.join("keys"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&keys).unwrap();
+        let code = crate::code::MoveCode::random().unwrap();
+        stage(&data, &keys, &Address::parse("127.0.0.1").unwrap(), &code.keys(), &[7u8; 16], &[]).unwrap();
+        (data, keys)
+    }
+
+    /// What a `move cancel` stopped part way left is removed on the next start, but a copy the old server may have
+    /// handed its data over to only when the cancel was sure of it.
+    #[test]
+    fn a_start_never_removes_a_copy_that_may_be_the_only_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = staged(dir.path());
+        let mark = data.join(STAGING).join(CANCELLING);
+        let opts = Options::new("test");
+        let pull = Pull::open(&data, &keys, &opts).unwrap();
+        lock(&pull.st).phase = Phase::Switching;
+        pull.save().unwrap();
+        std::fs::write(&mark, b"").unwrap();
+        tidy(&data, &keys);
+        assert!(load(&data, &keys).unwrap().is_some(), "the copy is kept");
+        assert!(!mark.exists(), "and the move goes on");
+        std::fs::write(&mark, DECIDED).unwrap();
+        tidy(&data, &keys);
+        assert!(!data.join(STAGING).exists());
+        // a copy under way: the old server still has everything
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = staged(dir.path());
+        std::fs::write(data.join(STAGING).join(CANCELLING), b"").unwrap();
+        tidy(&data, &keys);
+        assert!(!data.join(STAGING).exists());
+    }
+
+    /// A records file that grew by more than one piece while writes go on: each piece ends inside a record, and the
+    /// next one begins with it. Only what was added is fetched, never the whole file again.
+    #[test]
+    fn a_file_that_grew_by_more_than_a_piece_is_not_fetched_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = staged(dir.path());
+        let old = dir.path().join("old");
+        std::fs::create_dir_all(&old).unwrap();
+        let (v, _) = Vault::create(&old, &dir.path().join("old-keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let there = old.join("grows.log");
+        let mut records = v.records(&there, "grows").unwrap();
+        records.append(b"what the first round copied").unwrap();
+        let opts = Options::new("test");
+        let pull = Pull::open(&data, &keys, &opts).unwrap();
+        let here = pull.copy_dir().join("grows.log");
+        std::fs::create_dir_all(pull.copy_dir()).unwrap();
+        std::fs::copy(&there, &here).unwrap();
+        let had = std::fs::metadata(&here).unwrap().len();
+        let more = vec![5u8; 700_000];
+        while std::fs::metadata(&there).unwrap().len() < had + proto::PIECE + 3_000_000 {
+            records.append(&more).unwrap();
+        }
+        let whole = std::fs::read(&there).unwrap();
+        let mt = 1_700_000_000_000_000;
+        let line = Line {
+            p: "grows.log".into(),
+            k: "r".into(),
+            len: whole.len() as u64,
+            mt,
+            id: local_head(&there).unwrap().1.map(hex::encode),
+        };
+        let local = Local { path: line.p.clone(), len: had, mt: mt - 1 };
+        let mut left = pull.task(&line, Some(&local), false).unwrap();
+        let (mut done, mut sent) = (Round::default(), 0);
+        while let Some(t) = left {
+            assert!(matches!(t.what, What::Append { .. }));
+            let w = pull.want(&t);
+            let f = Frame {
+                p: t.p.clone(),
+                from: w.from,
+                count: w.to - w.from,
+                len_now: line.len,
+                mt,
+                read_at: mt + 60_000_000,
+                flags: 0,
+            };
+            sent += f.count;
+            let mut body = &whole[w.from as usize..w.to as usize];
+            left = pull.apply(&mut body, &t, &w, &f, false, &mut done).ok().unwrap();
+        }
+        assert!(std::fs::read(&here).unwrap() == whole, "the copy is the same");
+        assert!(lock(&pull.st).refetch.is_empty() && done.again == 0, "left for a whole fetch");
+        assert!(sent < line.len + 1_000_000, "fetched {sent} of {}", line.len);
     }
 
     /// The fetch threads save the state at once: every save works, and the state still opens after.

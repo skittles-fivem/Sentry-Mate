@@ -15,7 +15,7 @@
 //! hashed: hashing happens outside every lock). A slot in use is never dropped from the cache, so there is never
 //! more than one lock per account.
 
-use crate::error::{Result, corrupt};
+use crate::error::{Error, Result, corrupt};
 use crate::journal::Journal;
 use crate::role::{CarAccess, Role};
 use crate::{AccountId, AccountView};
@@ -103,6 +103,23 @@ impl Index {
 
     pub(crate) fn find(&self, key: &str) -> Option<&Summary> {
         self.by_key.get(key).and_then(|id| self.by_id.get(id))
+    }
+
+    /// Refuses a change of `s` (as it is now) that would leave no admin, or none who sees every car: whether it stays
+    /// an admin and sees every car after it (neither: it is removed). One whose password is still needed can't sign
+    /// in, so it is not counted as the one who stays. Asked under the same index lock the change is then made under.
+    pub(crate) fn admins_stay(&self, s: &Summary, admin: bool, every_car: bool) -> Result<()> {
+        if s.role == Role::Admin && !admin && self.admins <= 1 {
+            return Err(Error::LastAdmin);
+        }
+        let full = |x: &Summary| x.role == Role::Admin && x.cars.is_none();
+        if full(s)
+            && !(admin && every_car)
+            && !self.by_id.values().any(|x| x.id != s.id && full(x) && !x.password_needed)
+        {
+            return Err(Error::LastFullAdmin);
+        }
+        Ok(())
     }
 
     fn compact_if_due(&mut self, vault: &Vault) -> Result<()> {
@@ -228,11 +245,14 @@ impl Files {
             return Ok(None);
         };
         let secrets: Secrets = serde_json::from_slice(&raw).map_err(corrupt)?;
-        let cars = match self.vault.read_file(&self.cars_path(id), &format!("accounts/{id}/cars"))? {
+        Ok(Some(Loaded { secrets, cars: self.load_cars(id)? }))
+    }
+
+    pub(crate) fn load_cars(&self, id: AccountId) -> Result<CarAccess> {
+        Ok(match self.vault.read_file(&self.cars_path(id), &format!("accounts/{id}/cars"))? {
             None => CarAccess::All,
             Some(raw) => CarAccess::from_list(Some(serde_json::from_slice::<Vec<CarId>>(&raw).map_err(corrupt)?)),
-        };
-        Ok(Some(Loaded { secrets, cars }))
+        })
     }
 
     pub(crate) fn save_secrets(&self, id: AccountId, s: &Secrets) -> Result<()> {

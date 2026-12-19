@@ -318,3 +318,43 @@ fn after_a_replacement_the_builds_pack_is_not_the_new_ones() {
     let cap = battery(&k.engine, k.car).unwrap().body.capacity;
     assert_eq!(cap["new_source"], json!("imported_charges"), "{cap}");
 }
+
+/// A build whose table row has only its full pack (2021-2024 Model Y Long Range / Performance, Shanghai): the usable
+/// readings are compared with that full pack less the buffer, and the warranty line is where the health figure (full
+/// pack over full pack) reaches the threshold.
+#[test]
+fn a_build_with_only_a_full_pack_is_compared_on_the_basis_of_the_readings() {
+    let k = kit_vin("LRWYGCEK0PC");
+    let new = 76.8;
+    let cap = battery(&k.engine, k.car).unwrap().body.capacity;
+    assert_eq!((&cap["new_kwh"], &cap["new_source"]), (&json!(new), &json!("vehicle_info")), "{cap}");
+    assert_eq!((&cap["new_basis"], &cap["new_usable_kwh"]), (&json!("full_pack"), &json!(73.7)), "{cap}");
+    let health = cap["health_pct"].as_f64().unwrap();
+    assert!((health - FULL / new * 100.0).abs() < 0.2, "{cap}");
+
+    let paging = Paging { limit: Some(500), after: None };
+    let got = capacity(&k.engine, k.car, &Period::new(None, None), Some("charge"), None, &paging).unwrap().body;
+    let p = &got.trend["projection"];
+    // 70 % of the full pack, and that less the buffer on the chart of usable readings
+    assert_eq!(p["full_pack_kwh_at_warranty"], json!(53.76), "{p}");
+    assert_eq!(p["usable_kwh_at_warranty"], json!(50.66), "{p}");
+    // the line through the readings is there at the odometer named
+    let pts: Vec<(f64, f64)> =
+        got.items.iter().filter_map(|rd| Some((rd.odometer_km?, rd.usable_kwh? + BUF))).collect();
+    assert_eq!(pts.len(), 41);
+    let n = pts.len() as f64;
+    let (mx, my) = (pts.iter().map(|p| p.0).sum::<f64>() / n, pts.iter().map(|p| p.1).sum::<f64>() / n);
+    let slope = pts.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum::<f64>()
+        / pts.iter().map(|p| (p.0 - mx) * (p.0 - mx)).sum::<f64>();
+    let full_there = my + slope * (p["odometer_km"].as_f64().unwrap() - mx);
+    assert!((full_there / new * 100.0 - 70.0).abs() < 0.05, "{full_there}: {p}");
+
+    // a build that names its usable kWh has one basis all through
+    let k = kit_vin(LONG_RANGE);
+    let cap = battery(&k.engine, k.car).unwrap().body.capacity;
+    assert_eq!((&cap["new_basis"], &cap["new_usable_kwh"]), (&json!("usable"), &cap["new_kwh"]), "{cap}");
+    let got = capacity(&k.engine, k.car, &Period::new(None, None), Some("charge"), None, &paging).unwrap().body;
+    let p = &got.trend["projection"];
+    assert!(p["usable_kwh_at_warranty"].is_number(), "{p}");
+    assert_eq!(p["full_pack_kwh_at_warranty"], p["usable_kwh_at_warranty"], "{p}");
+}

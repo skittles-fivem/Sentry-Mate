@@ -20,7 +20,9 @@
 //! ([`AccountStatus::rate_limited_until_ms`]). Requests go one at a time per account, and the day's count
 //! (`polls_today`, from midnight UTC) is kept only to be shown. The access token is refreshed when under 30 min (or
 //! a quarter of a short token's life) are left, and once on a 401; a refused refresh stops the account until an
-//! admin signs in again. The new refresh token is stored before the new access token is used. The back-off, Tesla's
+//! admin signs in again. The new refresh token is stored before the new access token is used; when it can't be stored
+//! (a full disk) it is kept and the save tried again, with nothing asked of Tesla before, and a refresh under way when
+//! the poller is replaced (a settings change) still stores what Tesla answers. The back-off, Tesla's
 //! wait, a closed endpoint and the day's count are saved with the account, so a restart or a settings change does not
 //! start asking again early.
 //!
@@ -33,7 +35,8 @@ use crate::auth::AuthError;
 use crate::convert::{self, ApiMeta, Reading};
 use crate::pull::{Phase, PullDesk, PullOutcome, PullState, WAKE_LOOK_FIRST_MS, WAKE_LOOK_MAX_MS, WAKE_WAIT_MS};
 use crate::store::{
-    Account, AccountCar, AccountState, Credentials, Elsewhere, ErrorInfo, Location, Match, Pacing, Store, StoreError,
+    Account, AccountCar, AccountState, Credentials, Elsewhere, ErrorInfo, Location, Match, Pacing, Renewal, Renewed,
+    Store, StoreError,
 };
 use crate::stream::{StreamHandle, Streamer};
 use model::{CarId, Sample};
@@ -47,6 +50,9 @@ pub const MAX_WAIT_MS: u64 = 24 * 3_600_000;
 /// them; what is due waits for its interval.
 const NEXT_MS: u64 = 1;
 
+/// The error code of an account whose new tokens could not be stored.
+const STORE_FAILED: &str = "store_failed";
+
 /// What a pull is told, in plain words ([`crate::pull`]).
 const PAUSED: &str = "The account is paused or needs a new sign-in: its cars are not read.";
 const NOT_MATCHED: &str = "This car of the account is not matched to a car here: it is not read.";
@@ -58,6 +64,13 @@ const WAKING: &str = "The wake-up was sent, but the car is not online yet: it is
 pub trait Sink: Send + Sync + 'static {
     /// Makes a car for a vehicle the admin chose to add as new.
     fn new_car(&self, car: &NewCar) -> Result<CarId, SinkError>;
+    /// [`Sink::new_car`] for the choice `ask` names ([`crate::store::new_car_ask`]): asked again with it (the match
+    /// could not be saved, or the server stopped before it was) it gives the car made then, never a second one.
+    fn new_car_for(&self, _ask: &str, car: &NewCar) -> Result<CarId, SinkError> {
+        self.new_car(car)
+    }
+    /// The match to the car made for `ask` is saved, or an admin chooses a new car anew: the next ask makes another.
+    fn new_car_done(&self, _ask: &str) {}
     /// Samples (by time) and what the API said about the car's state over spans.
     fn points(&self, car: CarId, samples: &[Sample], facts: &[ApiFact]) -> Result<(), SinkError>;
     /// Values beside the samples (version, settings, charger), each time they change.
@@ -381,13 +394,15 @@ fn err(code: &str, message: impl Into<String>, at_ms: u64) -> ErrorInfo {
 pub struct Poller<T: Tesla, S: Sink, St: Streamer> {
     id: String,
     store: Store,
-    tesla: T,
+    tesla: Arc<T>,
     sink: Arc<S>,
     streamer: St,
     cadence: Cadence,
     account: Account,
     creds: Credentials,
     generation: u64,
+    /// The account's token refresh, shared with the poller before this one.
+    renewal: Arc<Renewal>,
     cars: Vec<CarPoll>,
     list_next_ms: u64,
     backoff_until_ms: u64,
@@ -441,8 +456,9 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         let old_cap = account.last_error.as_ref().is_some_and(|e| e.code == "daily_cap");
         let mut p = Poller {
             id: id.to_string(),
+            renewal: store.renewal(id),
             store,
-            tesla,
+            tesla: Arc::new(tesla),
             sink,
             streamer,
             cadence,
@@ -597,24 +613,29 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         }
     }
 
+    /// The account's state after a request to Tesla: `Ok` is a read that worked.
     fn set_state(&mut self, state: AccountState, error: Option<ErrorInfo>, now_ms: u64) {
         let changed = self.account.state != state || self.last_error != error;
-        self.last_error = error.clone();
+        self.last_error = error;
         if state == AccountState::Ok {
             self.last_ok_ms = Some(now_ms);
         }
         let write_ok = state == AccountState::Ok && now_ms >= self.last_ok_written_ms + 3_600_000;
-        if !changed && !write_ok {
-            return;
+        if (changed || write_ok) && self.write_state(state, changed) {
+            self.last_ok_written_ms = now_ms;
         }
-        let last_ok = self.last_ok_ms;
+    }
+
+    /// Stores the account's state, with the last error and the last read that worked as they are here, and tells of it
+    /// when it `changed`. `false`: it could not be saved.
+    fn write_state(&mut self, state: AccountState, changed: bool) -> bool {
+        let (error, last_ok) = (self.last_error.clone(), self.last_ok_ms);
         match self.store.update(&self.id, None, |a, _| {
             a.state = state;
             a.last_error = error;
             a.last_ok_ms = last_ok;
         }) {
             Ok((a, ())) => {
-                self.last_ok_written_ms = now_ms;
                 // The generation is left behind on purpose: an admin's change (a new match, a new token) made while
                 // a request was out is read again, and the cars rebuilt, by the next tick's sync.
                 self.account = a;
@@ -622,8 +643,12 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
                     tracing::info!(account = %self.id, state = ?state, "tesla account state");
                     self.sink.account_changed(&self.account);
                 }
+                true
             }
-            Err(e) => tracing::warn!(account = %self.id, error = %e, "the Tesla account could not be saved"),
+            Err(e) => {
+                tracing::warn!(account = %self.id, error = %e, "the Tesla account could not be saved");
+                false
+            }
         }
     }
 
@@ -722,17 +747,26 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
                 year: c.year,
                 display_name: c.display_name.clone(),
             };
-            match self.sink.new_car(&new) {
+            let ask = crate::store::new_car_ask(&self.id, self.account.added_ms, &c.vehicle);
+            match self.sink.new_car_for(&ask, &new) {
                 Ok(car) => {
                     let r = self.store.update(&self.id, None, |a, _| {
-                        if let Some(x) = a.cars.iter_mut().find(|x| x.vehicle == c.vehicle) {
+                        // (not over what an admin chose meanwhile)
+                        let waiting = |x: &&mut AccountCar| x.vehicle == c.vehicle && x.matched == Some(Match::New);
+                        if let Some(x) = a.cars.iter_mut().find(waiting) {
                             x.matched = Some(Match::Car { car });
                         }
                     });
-                    if let Ok((a, ())) = r {
-                        self.account = a;
-                        self.generation = self.store.generation();
-                        self.rebuild_cars();
+                    match r {
+                        Ok((a, ())) => {
+                            self.sink.new_car_done(&ask);
+                            self.account = a;
+                            self.generation = self.store.generation();
+                            self.rebuild_cars();
+                        }
+                        Err(e) => {
+                            tracing::warn!(account = %self.id, error = %e, "a vehicle's new car could not be saved")
+                        }
                     }
                 }
                 Err(e) => tracing::warn!(account = %self.id, error = %e, "a car for a Tesla vehicle could not be made"),
@@ -820,6 +854,7 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         if !self.sync() {
             return None;
         }
+        self.save_unsaved(now_ms);
         if now_ms / 86_400_000 != self.day {
             self.day = now_ms / 86_400_000;
             self.polls_today = 0;
@@ -848,7 +883,9 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
             self.pulls.finish_all(|_, wake| PullOutcome { wake, ..o.clone() });
             return soonest(self.backoff_until_ms);
         }
-        if self.cars.iter().all(|c| c.car.is_none()) {
+        // an account whose adding was cut off before its vehicles were read: they are read now
+        let adding = self.adding();
+        if !adding && self.cars.iter().all(|c| c.car.is_none()) {
             // Nothing matched yet: nothing to poll.
             let o = PullOutcome::new(PullState::Failed, now_ms, false).said("not_reading", NOT_MATCHED);
             self.pulls.finish_all(|_, wake| PullOutcome { wake, ..o.clone() });
@@ -859,7 +896,6 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
             || self.creds.access.is_none()
             || self.creds.access_expires_ms <= now_ms.saturating_add(self.token_margin_ms());
         if need_token {
-            self.count(now_ms);
             return match self.refresh(now_ms).await {
                 Ok(()) => Some(now_ms + NEXT_MS),
                 Err(t) => soonest(t),
@@ -873,7 +909,7 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
             };
         }
         if self.list_next_ms <= now_ms
-            && self.cars.iter().any(|c| c.data_due().is_none() || c.mode == Mode::LettingSleep)
+            && (adding || self.cars.iter().any(|c| c.data_due().is_none() || c.mode == Mode::LettingSleep))
         {
             self.count(now_ms);
             return match self.list(now_ms).await {
@@ -1105,8 +1141,101 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         model::feed::push(&format!("tesla:{}", self.id), e);
     }
 
+    /// The new tokens of a refresh, now stored, in use.
+    fn renewed(&mut self, account: Account, r: Renewed) {
+        // Generation left behind: the next sync reads again what an admin changed meanwhile.
+        self.account = account;
+        self.creds = r.new;
+        self.token_lifetime_ms = Some(r.lifetime_ms);
+        self.force_refresh = false;
+        self.backoff_step = 0;
+    }
+
+    /// New tokens could not be stored: they are kept ([`Renewal`]) and the save is tried again soon.
+    fn not_saved(&mut self, e: &StoreError, now_ms: u64) -> u64 {
+        // (said once, not at each try)
+        if self.last_error.as_ref().is_none_or(|e| e.code != STORE_FAILED) {
+            tracing::error!(account = %self.id, error = %e, "new Tesla tokens could not be stored; trying again");
+            self.set_state(
+                AccountState::Error,
+                Some(err(STORE_FAILED, "the new tokens could not be stored", now_ms)),
+                now_ms,
+            );
+        }
+        self.back_off(now_ms, Some(self.cadence.backoff_first_ms))
+    }
+
+    /// Stores new tokens whose save failed, also while the account is paused. While it fails the account waits: the
+    /// refresh token stored is spent, and is never sent again.
+    fn save_unsaved(&mut self, now_ms: u64) {
+        match self.store.save_unsaved(&self.renewal, &self.id) {
+            Some(Ok(Some((a, r)))) => {
+                tracing::info!(account = %self.id, "the new Tesla tokens are stored now");
+                self.renewed(a, r);
+                if self.last_error.as_ref().is_some_and(|e| e.code == STORE_FAILED) {
+                    self.backoff_until_ms = 0;
+                    self.last_error = None;
+                    // (no read of Tesla: the time of the last one stays, and an account whose vehicles were never read
+                    // still has its adding to end)
+                    let state = if self.adding() { AccountState::Checking } else { AccountState::Ok };
+                    self.write_state(state, true);
+                    // (the next read that works is stored at once, not within the hour)
+                    self.last_ok_written_ms = 0;
+                }
+            }
+            Some(Err(e)) => {
+                self.not_saved(&e, now_ms);
+            }
+            // none, or an admin signed in again meanwhile (the stored tokens are used)
+            Some(Ok(None)) | None => {}
+        }
+    }
+
     async fn refresh(&mut self, now_ms: u64) -> Result<(), u64> {
-        let answer = self.tesla.refresh(&self.creds.refresh).await;
+        // One refresh of the account at a time. The poller this one replaced may have one out still: what it got is
+        // stored once this has its turn, and the token it sent is spent.
+        let turn = self.renewal.turn.clone().lock_owned().await;
+        if self.renewal.is_unsaved() {
+            // the next tick stores them first
+            return Ok(());
+        }
+        match self.store.credentials(&self.id) {
+            Ok(c) if c.refresh != self.creds.refresh || c.access != self.creds.access => {
+                self.creds = c;
+                self.force_refresh = false;
+                return Ok(());
+            }
+            Ok(_) => {}
+            // (what Tesla gave could not be stored either: nothing is sent)
+            Err(e) => {
+                self.note_error(err("account_unreadable", e.to_string(), now_ms));
+                return Err(self.back_off(now_ms, None));
+            }
+        }
+        self.count(now_ms);
+        // Asked and stored in a task of its own: this poller may be stopped at any await (a settings change), and the
+        // refresh token is spent once Tesla has the request.
+        let (tesla, store, renewal) = (self.tesla.clone(), self.store.clone(), self.renewal.clone());
+        let (id, sent) = (self.id.clone(), self.creds.refresh.clone());
+        let task = tokio::spawn(async move {
+            let _turn = turn;
+            let t = tesla.refresh(&sent).await?;
+            let lifetime_ms = t.expires_in_s.saturating_mul(1000);
+            let new = Credentials {
+                refresh: t.refresh.unwrap_or_else(|| sent.clone()),
+                access: Some(t.access),
+                access_expires_ms: now_ms.saturating_add(lifetime_ms),
+            };
+            // Stored before it is used: the old refresh token is spent now.
+            Ok::<_, AuthError>(store.save_renewed(&renewal, &id, Renewed { new, replaced: sent, lifetime_ms }))
+        });
+        let answer = match task.await {
+            Ok(a) => a,
+            Err(_) => {
+                self.note_error(err("refresh_cut_off", "the token refresh was cut off", now_ms));
+                return Err(self.back_off(now_ms, None));
+            }
+        };
         let entry = model::feed::Entry::new(now_ms, "token_refresh");
         self.feed(match &answer {
             Ok(_) => entry.status(Some(200)),
@@ -1122,36 +1251,17 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
             }
         });
         match answer {
-            Ok(t) => {
-                let new = Credentials {
-                    refresh: t.refresh.unwrap_or_else(|| self.creds.refresh.clone()),
-                    access: Some(t.access),
-                    access_expires_ms: now_ms.saturating_add(t.expires_in_s.saturating_mul(1000)),
-                };
-                // Stored before it is used: the old refresh token is spent now.
-                let saved = self.store.update(&self.id, None, |_, c| *c = new.clone());
-                match saved {
-                    Ok((a, ())) => {
-                        // Generation left behind: the next sync reads again what an admin changed meanwhile.
-                        self.account = a;
-                        self.creds = new;
-                        self.token_lifetime_ms = Some(t.expires_in_s.saturating_mul(1000));
-                        self.force_refresh = false;
-                        self.backoff_step = 0;
-                        Ok(())
-                    }
-                    Err(e) => {
-                        tracing::error!(account = %self.id, error = %e, "new Tesla tokens could not be stored");
-                        self.set_state(
-                            AccountState::Error,
-                            Some(err("store_failed", "the new tokens could not be stored", now_ms)),
-                            now_ms,
-                        );
-                        Err(self.back_off(now_ms, None))
-                    }
-                }
+            Ok(Ok(Some((a, r)))) => {
+                self.renewed(a, r);
+                Ok(())
             }
+            // an admin signed in again meanwhile: the next tick uses the stored tokens
+            Ok(Ok(None)) => Ok(()),
+            Ok(Err(e)) => Err(self.not_saved(&e, now_ms)),
             Err(AuthError::Refused) => {
+                if self.store.credentials(&self.id).is_ok_and(|c| c.refresh != self.creds.refresh) {
+                    return Ok(());
+                }
                 self.set_state(
                     AccountState::SignInNeeded,
                     Some(err("sign_in_needed", "Tesla refused the refresh token; sign in again", now_ms)),
@@ -1215,6 +1325,52 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         }
     }
 
+    /// Whether the account was stored but its adding never ended: its vehicles were never read (the server stopped, or
+    /// an older server dropped the work when the browser went away meanwhile).
+    fn adding(&self) -> bool {
+        self.account.cars.is_empty() && self.account.last_ok_ms.is_none()
+    }
+
+    /// Ends the adding of an account ([`Poller::adding`]) with its vehicles, `list`, as the adding itself does. When
+    /// every one of them is on another account here that works (the admin signed in again), this one is removed:
+    /// `Ok(false)`.
+    fn end_adding(&mut self, list: &[Vehicle], now_ms: u64) -> Result<bool, StoreError> {
+        let tags: Vec<Option<String>> = list.iter().map(|v| v.vin.as_ref().map(|x| self.store.vin_tag(x))).collect();
+        let fresh = fresh_matches(&[], list, self.sink.as_ref());
+        // (the vehicles and the state in one write, the others read under its lock: of two such accounts of the same
+        // vehicles one stays)
+        let (account, auto) = self.store.update_with_others(&self.id, None, |a, _, others| {
+            let elsewhere_ok = |t: &Option<String>| {
+                let mut there = others.iter().filter(|o| o.state == AccountState::Ok).flat_map(|o| &o.cars);
+                t.is_some() && there.any(|c| c.vin_tag == *t)
+            };
+            if !tags.is_empty() && tags.iter().all(elsewhere_ok) {
+                return None;
+            }
+            merge_vehicles(&mut a.cars, list, &tags);
+            a.state = AccountState::Ok;
+            a.last_ok_ms = Some(now_ms);
+            a.last_error = None;
+            Some(auto_match_new(&mut a.cars, &fresh, &mut elsewhere(others)))
+        })?;
+        let Some(auto) = auto else {
+            self.store.remove(&self.id)?;
+            model::feed::forget(&format!("tesla:{}", self.id));
+            tracing::info!(account = %self.id, "a Tesla account half added was removed: its cars are on another");
+            return Ok(false);
+        };
+        tracing::info!(account = %self.id, cars = account.cars.len(), "the adding of a Tesla account was ended");
+        self.account = account;
+        self.last_ok_ms = Some(now_ms);
+        self.last_error = None;
+        self.rebuild_cars();
+        self.sink.account_changed(&self.account);
+        for c in self.account.cars.iter().filter(|c| auto.contains(&c.vehicle)) {
+            self.sink.auto_matched(&self.account, c);
+        }
+        Ok(true)
+    }
+
     async fn list(&mut self, now_ms: u64) -> Result<(), u64> {
         let Some(access) = self.creds.access.clone() else { return Err(now_ms + NEXT_MS) };
         let answer = self.tesla.products(&access).await;
@@ -1235,6 +1391,17 @@ impl<T: Tesla, S: Sink, St: Streamer> Poller<T, S, St> {
         );
         self.unauthorized_once = false;
         self.backoff_step = 0;
+        if self.adding() {
+            match self.end_adding(&list, now_ms) {
+                Ok(true) => {}
+                // (gone: the next tick ends)
+                Ok(false) => return Err(now_ms + NEXT_MS),
+                Err(e) => {
+                    self.note_error(err("account_unreadable", e.to_string(), now_ms));
+                    return Err(self.back_off(now_ms, None));
+                }
+            }
+        }
         self.list_next_ms = now_ms + self.cadence.list_ms;
         self.set_state(AccountState::Ok, None, now_ms);
         for v in &list {

@@ -2,19 +2,23 @@
 // drives, charges, parked spells (asleep, awake and unknown time apart), gaps (with their reason) and
 // software updates. Newest first, paged by cursor. Filters: kinds, a place, and a text that only hides
 // rows (it never changes their figures). Every row links to its detail, to Trip for its exact span, and
-// to the place editor for the places it shows.
+// to the place editor for the places it shows. The strip's answer folds short spans into their neighbour
+// (GET /activity); its CSV asks for every one (full=1). Live: "rows" events that reach the period build the
+// page again, with as many entries as were loaded.
 
 import * as state from '../shared/state.js';
 import { h, replace, cover } from '../shared/dom.js';
 import { format } from '../shared/units.js';
-import { formatTime, formatDate, formatDuration, dayKey } from '../shared/time.js';
+import { formatTime, formatDate, formatDuration, dayKey, periodMoves } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { downloadCsv, timeColumn, csvFilename } from '../shared/csv.js';
+import { get as apiGet } from '../shared/api.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, csvButton } from '../core/page.js';
 import { activityStrip, KINDS as STRIP_KINDS } from '../core/strip.js';
 import { openCarSwitcher } from '../core/carswitch.js';
 import { emptyState, errorWords } from '../core/states.js';
+import { flash } from '../core/flash.js';
 import { when, ago, statePill, spotText, dateTime } from '../core/fmt.js';
 import { srcText, srcTitle, isImported, hasKind } from '../core/source.js';
 
@@ -113,7 +117,11 @@ export function timelineRow(r, { car, tz, compact = false }) {
   } else {
     title = [h('span', null, 'Software update'), r.version ? h('span', { class: 'tl-place' }, ` · ${r.version}`) : null];
   }
-  if (r.soc_end_pct != null && r.kind !== 'gap' && r.kind !== 'update' && r.kind !== 'health_test') bits.push(`${format(r.soc_end_pct - (r.soc_delta_pct || 0), 'percent')} → ${format(r.soc_end_pct, 'percent')}`);
+  if (r.soc_end_pct != null && r.kind !== 'gap' && r.kind !== 'update' && r.kind !== 'health_test') {
+    // (a parked row cut by a gap may have no battery % at its start: its end alone, never the end shown as both)
+    bits.push(r.kind === 'parked' && r.soc_delta_pct == null ? `${format(r.soc_end_pct, 'percent')} at the end`
+      : `${format(r.soc_end_pct - (r.soc_delta_pct || 0), 'percent')} → ${format(r.soc_end_pct, 'percent')}`);
+  }
   if (!compact) {
     if (r.range_end_km != null && r.kind !== 'gap') bits.push(`range ${format(r.range_end_km, 'range')}${r.range_delta_km != null && r.kind !== 'charge' ? ` (${sign(r.range_delta_km, 'range')})` : ''}`);
     if (r.outside_avg_c != null) bits.push(`${format(r.outside_avg_c, 'temperature')} outside`);
@@ -137,6 +145,27 @@ export function timelineRow(r, { car, tz, compact = false }) {
     detailHref ? h('a', { class: 'row-chev', href: detailHref, 'aria-label': `Open the ${k.word.toLowerCase()}` }, icon('chev-r')) : h('span', { class: 'row-chev' }));
 }
 
+/**
+ * A CSV of what the car did (Car overview, Timeline and Trip): asks for every span of the period as it is, not the
+ * strip's answer, whose short drives, charges and stops are folded into the state beside them, and hands them to
+ * `save`. A read of its own, not the page's: a page left or built again meanwhile does not stop the download.
+ */
+export async function activityCsv(button, carId, period, save) {
+  if (button.getAttribute('aria-busy') === 'true') return;
+  button.setAttribute('aria-busy', 'true');
+  try {
+    const act = await apiGet(`cars/${encodeURIComponent(carId)}/activity`, { ...period, full: 1 });
+    save(act.items || []);
+  } catch (e) {
+    flash(`The CSV could not be made. ${errorWords(e).text}`, { kind: 'error' });
+  } finally { button.removeAttribute('aria-busy'); }
+}
+
+const PAGE = 50; // entries a press of "Show older entries" adds
+// The entries loaded on a page about to be built again for live data ({ key, count }): the next mount of the same
+// list takes it and loads as many, so the reader keeps the list and the place in it.
+let keep = null;
+
 export async function mount(ctx) {
   const { car, tz, period } = ctx;
   const cid = car.id;
@@ -145,6 +174,9 @@ export async function mount(ctx) {
   const kinds = new Set((q.kinds || Object.keys(KIND).join(',')).split(',').filter((x) => KIND[x]));
   let placeId = q.place || '';
   let text = q.q || '';
+  const listKey = () => JSON.stringify([cid, ctx.state.period ?? null, [...kinds].sort(), placeId, text]);
+  const kept = keep?.key === listKey() ? keep : null;
+  keep = null;
 
   const root = h('div', { class: 'timeline-page', cover: ['shots.states', 'shots.timeline'] });
   replace(ctx.view, root);
@@ -196,6 +228,20 @@ export async function mount(ctx) {
     nowExplain.textContent = [since ? `since ${when(since, tz)}` : null, live.stale ? 'last known; no upload for over an hour' : null,
       st === 'unknown' ? 'no recent log, so the state is not known (not the same as asleep)' : null].filter(Boolean).join(' · ');
   }
+  // heard from before the load on (the stream sends a change once). `car` may have been read a moment before that, so
+  // /now is read as well, with what was heard meanwhile over its answer (drawn when it is in: the page does not wait)
+  const heard = {};
+  ctx.events('now', (ev) => {
+    if (ev.data?.car !== cid || !ev.data.now) return;
+    Object.assign(heard, ev.data.now);
+    Object.assign(live, ev.data.now);
+    paintNow();
+  });
+  ctx.api.get(`cars/${encodeURIComponent(cid)}/now`, null, { fresh: true }).then((n) => {
+    if (!ctx.alive()) return;
+    Object.assign(live, n, heard);
+    paintNow();
+  }, () => {});
   const summaryWait = waitPanel('States', 'park', 'tl-summary');
   const paintSummary = async () => {
     const states = await statesP;
@@ -220,12 +266,12 @@ export async function mount(ctx) {
     const act = await actP;
     if (!ctx.alive()) return;
     const stripFrom = from ?? (act.items?.[0]?.start_ms ?? to - 86400000);
-    const stripCsv = csvButton({ onClick: () => downloadCsv(csvFilename(car.name, 'activity', period.label), act.items || [], [
+    const stripCsv = csvButton({ onClick: (ev) => activityCsv(ev.currentTarget, cid, { from_ms: from ?? 0, to_ms: to }, (items) => downloadCsv(csvFilename(car.name, 'activity', period.label), items, [
       { label: 'State', value: (s) => (STRIP_KINDS[s.kind] || STRIP_KINDS.unknown).label },
       timeColumn('Start', 'start_ms', tz), timeColumn('End', 'end_ms', tz),
       { label: 'Duration (min)', value: (s) => (s.end_ms != null ? Math.round((s.end_ms - s.start_ms) / 60000) : null) },
       { label: 'Data from', value: (s) => srcText(s) },
-    ]) });
+    ])) });
     const strip = panel({ title: 'What the car did', icon: 'timeline', cls: 'tl-panel', side: [stripCsv], cover: ['states.chart.states', 'states.chart.legend'] },
       activityStrip(act.items || [], stripFrom, to, { tz, now: ctx.api.now(), size: 'lg', kinds: ['driving', 'charging', 'online', 'online_vehicle_bus_only', 'asleep', 'updating', 'unknown'] }),
       from == null && act.items?.length ? h('p', { class: 'note' }, `The whole history, from the first data on ${formatDate(stripFrom, tz, { year: true })}.`) : null);
@@ -237,16 +283,22 @@ export async function mount(ctx) {
   const count = h('span', { class: 'tbl-count' });
   const csvSlot = h('span');
   const more = h('button', { class: 'btn btn--sm', type: 'button' }, icon('chev-d', 'ico--sm'), 'Show older entries');
-  const foot = h('div', { class: 'list-foot', hidden: true }, more);
+  const footErr = h('span', { class: 'note warn', role: 'alert', hidden: true });
+  const foot = h('div', { class: 'list-foot row', hidden: true }, footErr, more);
   const params = () => ({ from_ms: from, to_ms: to, kinds: [...kinds].join(','), place: placeId || null, q: text || null });
   let pager = null, gen = 0, shown = 0, lastDay = null;
+  let asked = 0; // entries asked for and not answered yet (a page left meanwhile cancels the read: they stay asked for)
 
   const dayHead = (ms) => h('div', { class: 'day-head', role: 'presentation' }, h('h3', null, formatDate(ms, tz, { weekday: 'long', year: true })));
+  // the next page of entries; true when it was added
   async function loadMore(my) {
     more.disabled = true;
+    footErr.hidden = true;
+    asked = PAGE;
     try {
       const items = await pager.more();
-      if (my !== gen || !ctx.alive()) return;
+      if (my !== gen || !ctx.alive()) return false;
+      asked = 0;
       if (!shown) list.replaceChildren();
       for (const r of items) {
         const dk = dayKey(r.start_ms, tz);
@@ -262,27 +314,42 @@ export async function mount(ctx) {
         replace(list, emptyState({ icon: 'timeline', title: 'Nothing to show', text: text ? `No entry in this period contains "${text}".` : placeId ? 'Nothing happened at this place in the period.'
           : kinds.size < KIND_COUNT ? `No ${kindWords} in this period. Turn more kinds on above, or pick a longer period.` : 'Nothing in this period. Pick a longer one.' }));
       }
+      return true;
     } catch (e) {
-      if (my !== gen || e.name === 'AbortError') return;
+      if (my !== gen || e.name === 'AbortError') return false;
+      asked = 0;
       if (e.status === 400 && e.fields?.place && placeId) {
+        foot.hidden = true;
+        count.textContent = '';
         // a link to a place that no longer exists: say so and offer to drop that filter
         replace(list, emptyState({ icon: 'pin', warn: true, title: 'This place no longer exists', text: 'The link filters by a place that was removed or never existed, so nothing can be shown for it.',
           action: h('button', { class: 'btn btn--sm', type: 'button', onclick: () => { placeId = ''; placeSel.querySelector('[data-from-link]')?.remove(); placeSel.value = ''; reload(); } }, 'Show every place') }));
-        return;
+        return false;
       }
       const w = errorWords(e);
-      replace(list, h('div', { class: 'empty', role: 'alert' }, h('h3', null, w.title), h('p', null, w.text)));
+      if (shown) {
+        // the entries on screen stay: the pager kept its place, so the button asks for the same page again
+        footErr.textContent = `Older entries could not be loaded. ${w.text}`;
+        footErr.hidden = false;
+        return false;
+      }
+      foot.hidden = true;
+      count.textContent = '';
+      replace(list, h('div', { class: 'empty', role: 'alert' }, h('h3', null, w.title), h('p', null, w.text),
+        h('button', { class: 'btn', type: 'button', onclick: () => reload() }, icon('reset'), 'Try again')));
+      return false;
     } finally { more.disabled = false; }
   }
   more.addEventListener('click', () => loadMore(gen));
-  async function reload() {
+  // the list from its newest entry, with at least want() entries when there are as many
+  async function reload(want = () => 0) {
     const my = ++gen;
     shown = 0; lastDay = null;
     ctx.setQuery({ kinds: kinds.size === KIND_COUNT ? null : [...kinds].join(','), place: placeId || null, q: text || null });
-    pager = ctx.api.pager(`cars/${encodeURIComponent(cid)}/timeline`, params(), { limit: 50 });
+    pager = ctx.api.pager(`cars/${encodeURIComponent(cid)}/timeline`, params(), { limit: PAGE });
     replace(csvSlot, csvButton({ href: ctx.api.csvUrl(`cars/${encodeURIComponent(cid)}/timeline`, params()), filename: csvFilename(car.name, 'timeline', period.label) }));
     list.replaceChildren(...Array.from({ length: 4 }, () => h('div', { class: 'tl-item tl-skel', 'aria-hidden': 'true' }, h('span', { class: 'skel skel--text' }), h('span'), h('span', { class: 'skel skel--text' }))));
-    await loadMore(my);
+    while (await loadMore(my) && !pager.done && shown < want()) { /* one page after the other, as the reader loaded them */ }
   }
 
   const help = h('details', { class: 'panel panel-pad tl-help' },
@@ -326,15 +393,30 @@ export async function mount(ctx) {
     overlapNote(), list, foot),
     help);
 
+  // the page is about to be built again: the next one loads as many entries (the page asked for just now too)
+  // (the key is the one when the page is built: a filter may change while the refresh waits its turn)
+  const mine = { get key() { return listKey(); }, count: () => shown + asked };
+  const keepEntries = () => { keep = mine; };
+  ctx.onCleanup(() => { if (keep === mine) keep = null; });
+  ctx.onDay(keepEntries);
+  // rows that changed outside the period leave the page alone. A period that ends now takes every later change, and an
+  // entry that goes on past the period's end (the last parked spell) ends with a change after it.
+  const reaches = ({ from_ms: a, to_ms: b }) => {
+    if (from != null && b != null && b <= from) return false;
+    return a == null || a < to || periodMoves(ctx.state.period) || (pager?.items || []).some((r) => r.end_ms == null || r.end_ms >= a);
+  };
+  // (heard from before the load on: rows that change while many entries load build the page again once it is ready)
+  let rt = 0;
+  ctx.events('rows', (ev) => {
+    if (ev.data?.car !== cid || rt || !reaches(ev.data)) return;
+    rt = setTimeout(() => { rt = 0; if (ctx.alive()) { keepEntries(); ctx.refresh(); } }, 2000);
+  });
+  ctx.onCleanup(() => clearTimeout(rt));
+
   // GET states or activity failing fails the page (as before)
   try {
-    await Promise.all([paintSummary(), paintStrip(), paintOverlaps(), reload()]);
+    await Promise.all([paintSummary(), paintStrip(), paintOverlaps(), reload(kept?.count)]);
   } catch (e) { ctx.fail(e); return; }
   if (!ctx.alive()) return;
   ctx.ready();
-
-  ctx.events('now', (ev) => { if (ev.data?.car !== cid || !ev.data.now) return; Object.assign(live, ev.data.now); paintNow(); });
-  let rt = 0;
-  ctx.events('rows', (ev) => { if (ev.data?.car !== cid || rt) return; rt = setTimeout(() => { rt = 0; if (ctx.alive()) ctx.refresh(); }, 2000); });
-  ctx.onCleanup(() => clearTimeout(rt));
 }

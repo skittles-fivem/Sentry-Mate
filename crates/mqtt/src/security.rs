@@ -33,7 +33,7 @@ pub fn fingerprint(cert_der: &[u8]) -> String {
 }
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// The client's TLS settings: pinned when `pin` is set, else webpki roots and the host name.

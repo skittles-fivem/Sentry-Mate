@@ -49,6 +49,24 @@ test('text a spreadsheet would run as a formula gets an apostrophe; numbers in t
   assert.equal(C.csvCell('1e-5'), '1e-5');
 });
 
+test('a formula after a semicolon or a line break inside text gets an apostrophe too; number lists do not', () => {
+  for (const [text, out] of [
+    ['x;=1+1;', "x;'=1+1;"],
+    ['x; @a', "x; '@a"],
+    ['x;\t=1', "x;'\t=1"],
+    ['=1;+a;-b', "'=1;'+a;'-b"],
+    ['x\n=1+1;', '"x\n\'=1+1;"'],
+    ['x\r\n=1', '"x\r\n\'=1"'],
+    ['x;"=1+1;', '"x;""\'=1+1;"'],
+    ['x;-inf', "x;'-inf"],
+    // nothing dangerous: as it was
+    ['1;-2', '1;-2'],
+    ['1; -2.5 ;+3;-1e-5', '1; -2.5 ;+3;-1e-5'],
+    ['a;b; c=d;', 'a;b; c=d;'],
+    ['2026-11-16;2026-11-17', '2026-11-16;2026-11-17'],
+  ]) assert.equal(C.csvCell(text), out, JSON.stringify(text));
+});
+
 test('rows to CSV: header, CRLF, BOM, objects or arrays', () => {
   const rows = [{ name: 'Home, garage', kwh: 12.5 }, { name: 'Work "B"', kwh: null }];
   assert.equal(C.toCsv(rows), 'name,kwh\r\n"Home, garage",12.5\r\n"Work ""B""",\r\n');

@@ -80,6 +80,19 @@ function checkRow(tone, head, text, action = null) {
 
 const mono = (t) => h('code', { class: 'mono ss-code' }, t);
 
+/** Whether a name in the certificate tells a stranger something of the home network: the server's own rule
+ * (private_name in crates/ingest/src/server.rs), which leaves such names out of the certificates it makes. */
+function homeName(name) {
+  const n = String(name).trim().toLowerCase().replace(/^\[(.*)\]$/, '$1').replace(/^::ffff:(?=[\d.]+$)/, '');
+  if (n.includes(':')) return n === '::' || n === '::1' || /^f([cd]|e[89a-f])[0-9a-f]{2}:/.test(n);
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(n)) {
+    const [a, b] = n.split('.').map(Number);
+    return n === '0.0.0.0' || a === 10 || a === 127 || (a === 172 && b >= 16 && b < 32) || (a === 192 && b === 168) || (a === 169 && b === 254) || (a === 100 && b >= 64 && b < 128);
+  }
+  if (!n.includes('.')) return n !== 'localhost';
+  return /\.(local|lan|home|internal|localdomain|localhost|intranet|corp|private|arpa|\d+)$/.test(n);
+}
+
 // a SHA-256 in colon hex, in groups of four pairs that never break inside, so it wraps cleanly on a phone
 const shaGroups = (sha) => h('code', { class: 'mono ss-value ss-sha', 'aria-label': `SHA-256 ${sha}` },
   (String(sha).match(/([0-9A-Fa-f]{2}:?){1,4}/g) || [String(sha)]).map((g) => h('span', { class: 'ss-sha-group' }, g)));
@@ -165,16 +178,26 @@ export async function mount(ctx) {
   function paintHosting() {
     const saved = (S.settings.host_names || []).map((n) => n.toLowerCase());
     const names = certNames || saved;
-    const named = names.includes(here.host);
-    const savedOnly = !named && saved.includes(here.host);
+    // (the browser writes an IPv6 address in brackets, the certificate and the saved names without)
+    const asName = here.host.replace(/^\[(.*)\]$/, '$1');
+    const named = names.includes(asName);
+    const savedOnly = !named && saved.includes(asName);
+    // a name of the home network stays out of the certificates the server makes, unless an admin asked for it
+    const leftOut = !named && !certOwn() && homeName(here.host) && !S.settings.cert_private_names;
     const rows = [];
     rows.push(here.https
       ? checkRow('ok', 'HTTPS', 'This page came over an encrypted connection, so the password you sign in with never travels in plain text.')
       : checkRow('warn', 'Plain HTTP', `This page came over plain HTTP. Sentry Mate itself answers only HTTPS (TLS 1.3); plain HTTP means something else serves it${isLocal ? ' (on this machine: a development server)' : ', such as a proxy'}. Never type a password on a plain HTTP page that reaches over a network.`));
-    rows.push(named
+    // (an account that is no admin is told neither the certificate's names nor the saved ones)
+    rows.push(!names.length
+      ? checkRow('info', `Host name ${here.host}`, 'An admin sees which names the certificate in use holds.')
+      : named
       ? checkRow('ok', `Host name ${here.host}`, certNames
         ? 'This name is in the certificate the server uses now, so the browser trusts the address without a warning (once it trusts the certificate).'
         : 'This name is on the server\'s list of names for its certificate, so the browser trusts the address without a warning (once it trusts the certificate). An admin sees whether the certificate in use already has it.')
+      : leftOut
+        ? checkRow('info', `Host name ${here.host} is left out of the certificate`,
+          'It is a name or address of your home network, and anyone who can reach this server can read its certificate. The browser asks you to accept the certificate once, as it would with the name in it. Only a browser told to trust the certificate itself needs the name: an admin can put it in with Change names.')
       : savedOnly
         ? (certOwn()
           ? checkRow('info', `Host name ${here.host} is saved, not yet in the certificate`,
@@ -208,13 +231,13 @@ export async function mount(ctx) {
   const saveNames = h('button', { class: 'btn btn--primary btn--sm', type: 'button', disabled: true, onclick: once(() => putNames(draft)) }, 'Save host names');
   function paintNames() {
     const changed = JSON.stringify(draft) !== JSON.stringify(S.settings.host_names || []);
-    saveNames.disabled = !admin || !changed || !draft.length;
+    saveNames.disabled = !admin || !changed;
     replace(namesBox,
-      h('ul', { class: 'ss-name-list', 'aria-label': 'Names for the certificate' }, draft.map((n, i) => h('li', { class: 'ss-name' },
+      h('ul', { class: 'ss-name-list', 'aria-label': 'Names of this server' }, draft.map((n, i) => h('li', { class: 'ss-name' },
         h('span', { class: 'mono' }, n),
         n.toLowerCase() === here.host ? tag('this address', 'live') : null,
-        admin ? h('button', { class: 'btn btn--ghost btn--icon btn--sm', type: 'button', 'aria-label': `Remove ${n}`, disabled: draft.length <= 1,
-          title: draft.length <= 1 ? 'The certificate needs at least one name' : null,
+        homeName(n) && !S.settings.cert_private_names ? tag('not in the certificate') : null,
+        admin ? h('button', { class: 'btn btn--ghost btn--icon btn--sm', type: 'button', 'aria-label': `Remove ${n}`,
           onclick: () => { if (savingNames) return; draft = draft.filter((_, j) => j !== i); paintNames(); } }, icon('x', 'ico--sm')) : null))),
       admin ? h('div', { class: 'row ss-name-add' }, nameInput,
         h('button', { class: 'btn btn--sm', type: 'button', onclick: () => addDraft() }, icon('plus', 'ico--sm'), 'Add')) : null,
@@ -243,7 +266,7 @@ export async function mount(ctx) {
     const removed = base.filter((n) => !draft.includes(n));
     const out = onto.filter((n) => !removed.includes(n));
     added.forEach((n) => { if (!out.includes(n)) out.push(n); });
-    return out.length ? out.slice(0, 10) : [...onto];
+    return out.slice(0, 10);
   }
   // list: the whole list to save. fromDraft: the list is the draft (a save of the panel); otherwise the
   // draft keeps its unsaved edits on top of the saved list.
@@ -260,7 +283,7 @@ export async function mount(ctx) {
     try {
       S.settings = await ctx.api.patch('settings', { version: S.settings.version, host_names: list });
       draft = fromDraft ? [...S.settings.host_names] : mergeDraft(before, S.settings.host_names);
-      flash('Host names saved. They go into the next certificate the server makes; the one in use keeps its names until then.');
+      flash('Host names saved. The public ones go into the next certificate the server makes; the one in use keeps its names until then.');
       paintNames(); paintHosting();
     } catch (e) {
       if (e.status === 409) {
@@ -292,19 +315,24 @@ export async function mount(ctx) {
     keyUnsaved = r === 'unsaved';
     paintKey();
   } }, label);
-  // the recovery key: no shell needed to save, show again or replace it
+  // the recovery key: no shell needed to save, show again or replace it (an admin who sees every car: it opens every
+  // car's history, and the server answers 403 to another)
+  const keyAdmin = admin && ctx.me?.cars === 'all';
   function keyRow() {
+    // (only an admin who sees every car is told whether the key is still on the server: no notice says nothing here)
+    if (!keyAdmin) {
+      return checkRow('info', 'Recovery key', 'An admin who sees every car sees here whether it is saved away from the server, and can show it again or make a new one.');
+    }
     if (keyUnsaved) {
       return checkRow('warn', 'The recovery key is not marked as saved yet',
         h('span', null, 'Until you say it is saved, the server keeps a copy of it in its keys folder. ',
-          admin ? 'Show it again (your password first), keep it in a password manager or on paper away from the server, then tick "I have saved it": the server deletes its copy.'
-            : 'An admin can show it again here and mark it as saved.'),
-        admin ? h('div', { class: 'row ss-keyacts' }, keyBtn('Show the key again', showRecoveryKey, 'primary'), keyBtn('I have saved it already', markKeySaved), keyBtn('Make a new recovery key', newRecoveryKey, 'ghost')) : null);
+          'Show it again (your password first), keep it in a password manager or on paper away from the server, then tick "I have saved it": the server deletes its copy.'),
+        h('div', { class: 'row ss-keyacts' }, keyBtn('Show the key again', showRecoveryKey, 'primary'), keyBtn('I have saved it already', markKeySaved), keyBtn('Make a new recovery key', newRecoveryKey, 'ghost')));
     }
     return checkRow('ok', 'Recovery key saved',
       h('span', null, 'Saved away from the server; the server keeps no copy. ',
-        admin ? 'Lost it, or someone saw it? Make a new one: the old one stops working at once, and export files and backups made before still need the old one.' : 'If it is lost, an admin can make a new one here.'),
-      admin ? keyBtn('Make a new recovery key', newRecoveryKey) : null);
+        'Lost it, or someone saw it? Make a new one: the old one stops working at once, and export files and backups made before still need the old one.'),
+      keyBtn('Make a new recovery key', newRecoveryKey));
   }
   let keyEl = null;
   function paintKey() { const n = keyRow(); if (keyEl) keyEl.replaceWith(n); keyEl = n; }
@@ -329,7 +357,7 @@ export async function mount(ctx) {
         h('dd', null, v, copyValue(c.sha256, v))));
     }
     if (c?.names?.length) {
-      rows.push(h('div', { class: 'ss-fact', cover: 'docs.env.web.virtual-host' }, h('dt', null, 'Names'),
+      rows.push(h('div', { class: 'ss-fact', cover: 'docs.env.web.virtual-host' }, h('dt', null, 'Names', tip('Anyone who can reach this server can read these names in its certificate, without signing in.', 'the names in the certificate')),
         h('dd', null, h('ul', { class: 'ss-cert-names' }, c.names.map((n) => h('li', null, h('code', { class: 'mono ss-value' }, n)))),
           admin ? h('button', { class: 'btn btn--ghost btn--sm ss-names-btn', type: 'button', onclick: () => changeNames() }, icon('settings', 'ico--sm'), 'Change names') : null)));
     }
@@ -337,9 +365,15 @@ export async function mount(ctx) {
       rows.push(h('div', { class: 'ss-fact' }, h('dt', null, 'Upload to', tip('The address the CAN Bridge app uploads its logs to: enter it in its upload settings.', 'the CAN Bridge upload address')),
         h('dd', null, uploadTo())));
     }
+    const told = (c?.names || []).filter(homeName);
+    const toldNames = told.map((n, i) => [i ? ', ' : '', mono(n)]);
     replace(certBox,
       rows.length ? h('dl', { class: 'ss-facts' }, rows) : h('p', { class: 'note' }, 'The server did not say which certificate it runs with.'),
       c?.sha256 ? h('p', { class: 'ss-cert-pin' }, 'The CAN Bridge pins this SHA-256, so the names in the certificate need not match the host name it uploads to.') : null,
+      told.length ? h('p', { class: 'ss-cert-told' }, icon('info', 'ico--sm'), ' Strangers who can reach this server can read these names of your home network in its certificate: ', toldNames, '. ',
+        certOwn() ? 'To take them out, use a certificate without them.'
+          : S.settings.cert_private_names ? 'They are in it because Change names says so.'
+            : 'A new certificate leaves them out, but then each CAN Bridge needs the new SHA-256, each paired Sentry USB the new pin, the Stream Deck a new link, and browsers ask again.') : null,
       certOwn()
         ? h('p', { class: 'ss-cert-own' }, 'This is your own certificate (the ', mono('cert.pem'), ' in ', mono('data/tls'), '), so the server never replaces it. To change it, put the new ', mono('cert.pem'), ' and ', mono('key.pem'), ' there and start the container again. For a certificate the server makes instead, delete ', mono('data/tls/cert.pem'), ' and start it again.')
         : null);
@@ -348,10 +382,12 @@ export async function mount(ctx) {
     else if (!certSide.firstChild) certSide.append(h('button', { class: 'btn btn--sm', type: 'button', onclick: () => makeCertificate() }, icon('reset', 'ico--sm'), 'Make a new certificate'));
   }
   paintCert();
-  // the names the next certificate is made for: localhost and the saved host names (what the server does)
-  const nextNames = () => ['localhost', ...(S.settings.host_names || []).filter((n) => n.toLowerCase() !== 'localhost')];
+  // the names the next certificate is made for: localhost and the saved host names, without the ones of the home
+  // network unless an admin asked for them (what the server does)
+  const stays = (n) => homeName(n) && !S.settings.cert_private_names;
+  const nextNames = () => ['localhost', ...(S.settings.host_names || []).filter((n) => n.toLowerCase() !== 'localhost' && !stays(n))];
   async function makeCertificate() {
-    const names = nextNames();
+    const names = nextNames(), out0 = (S.settings.host_names || []).filter(stays);
     // a paired Sentry USB pins the certificate: the server says so first, and goes on once it was read
     let told = false;
     const out = await askPassword(ctx, {
@@ -359,9 +395,10 @@ export async function mount(ctx) {
       intro: h('div', { class: 'ss-newcert' },
         h('p', null, 'The server makes a new certificate and uses it at once on both ports, without a restart. Before you go on:'),
         h('ul', { class: 'ss-newcert-list' },
-          h('li', null, h('b', null, 'The SHA-256 changes. '), 'The CAN Bridge app\'s uploads are refused until you enter the new SHA-256 in its upload settings.'),
+          h('li', null, h('b', null, 'The SHA-256 changes. '), 'The CAN Bridge app\'s uploads are refused until you enter the new SHA-256 in its upload settings. A paired Sentry USB needs the new pin, and a Stream Deck a new link.'),
           h('li', null, h('b', null, 'Browsers ask again '), 'to accept the new certificate, on every device that opens these pages.'),
-          h('li', null, h('b', null, 'The names in it: '), h('span', { class: 'ss-newcert-names' }, names.map((n, i) => [i ? ', ' : '', h('code', { class: 'mono' }, n)])), '. Change them first with Change names, if one is missing.'))),
+          h('li', null, h('b', null, 'The names in it: '), h('span', { class: 'ss-newcert-names' }, names.map((n, i) => [i ? ', ' : '', h('code', { class: 'mono' }, n)])), '. Change them first with Change names, if one is missing.'),
+          out0.length ? h('li', null, h('b', null, 'Left out: '), h('span', { class: 'ss-newcert-names' }, out0.map((n, i) => [i ? ', ' : '', h('code', { class: 'mono' }, n)])), ', so strangers can\'t read them. The addresses shown to you still use them.') : null)),
       submit: 'Make a new certificate', danger: true,
       run: (cred) => ctx.api.post('network/certificate', told ? { ...cred, paired_pis: true } : cred).catch((e) => {
         if (e.code === 'paired_pis') { told = true; e.message += ' To go on, press Make a new certificate again.'; }
@@ -485,8 +522,30 @@ export async function mount(ctx) {
     };
   }
 
+  const LAST_FULL_ADMIN = 'This is the last admin who sees every car. Give another admin all cars first.';
+
+  // what an account gave out that works on without it (`still_on` in the answer of its change or removal): said once,
+  // with where to turn each off
+  function sayStillOn(name, list) {
+    if (!list?.length) return;
+    const at = {
+      stream_deck: ['The Stream Deck link', 'settings-integrations', 'Settings: Integrations'],
+      mqtt_login: ['MQTT broker login', 'settings-integrations', 'Settings: Integrations'],
+      upload_token: ['Upload token for', 'settings-cars', 'Settings: Cars'],
+    };
+    openDialog({
+      title: `Still working: what ${name} made`,
+      body: [h('p', null, `These keep working without ${name}, so that nothing in a car or at home stops by itself. Whoever has one can still use it: turn off or make again what ${name} should no longer have.`),
+        h('ul', null, list.filter((x) => at[x.kind]).map((x) => {
+          const [what, page, label] = at[x.kind];
+          return h('li', null, x.kind === 'stream_deck' ? what : `${what} ${x.name || 'a new car'}`, ': ', h('a', { class: 'link', href: state.buildUrl(page), onclick: (e) => e.target.closest('dialog')?.close() }, label));
+        }))],
+    });
+  }
+
   function editAccount(a) {
     const isNew = !a;
+    let left = null;
     const name = field({ label: 'Name', name: 'name', value: a?.name || '', required: true, hint: 'What they type to sign in. 1 to 64 characters.', attrs: { maxlength: 64, autocomplete: 'off' } });
     const password = field({ label: isNew ? 'Password' : 'New password', name: 'password', type: 'password', required: isNew,
       hint: isNew ? 'Tell it to them in person or over a channel you trust.' : 'Leave empty to keep the current password.',
@@ -539,7 +598,7 @@ export async function mount(ctx) {
             await ctx.api.post('accounts', body);
             flash(`${body.name} can sign in now, as ${ROLE[body.role].toLowerCase()}.`);
           } else {
-            await ctx.api.patch(`accounts/${enc(a.id)}`, { version: a.version, ...body });
+            left = (await ctx.api.patch(`accounts/${enc(a.id)}`, { version: a.version, ...body }))?.still_on;
             flash(`${body.name} saved.`);
           }
         } catch (e) {
@@ -550,12 +609,14 @@ export async function mount(ctx) {
           }
           if (e.code === 'name_taken') { name.setError('That name is taken.'); return; }
           if (e.code === 'last_admin') { role.setError('This is the last admin. Make another account an admin first.'); return; }
+          if (e.code === 'last_full_admin') { (v.role === 'admin' ? cars : role).setError(LAST_FULL_ADMIN); return; }
           if (e.code === 'wrong_password' || e.code === 'password_needed') { own.setError(v.confirm_password ? 'That is not your password. Type the one you sign in with.' : 'Type your password to go on.'); own.input.focus(); own.input.select(); return; }
           if (e.code === 'wrong_two_step' || e.code === 'wrong_code') { code.el.hidden = false; code.setError(v.code ? 'That code is not right. Type the one your authenticator app shows now.' : 'Your account has two-step sign-in: type the code from your authenticator app as well.'); code.input.focus(); return; }
           throw e;
         }
         f.el.closest('dialog')?.close();
         await refreshAccounts();
+        if (ctx.alive()) sayStillOn(a?.name, left);
       },
     });
     openDialog({ title: isNew ? 'Add an account' : `Edit ${a.name}`, body: f.el, actions: [], wide: true });
@@ -563,17 +624,18 @@ export async function mount(ctx) {
   }
 
   async function removeAccount(a) {
+    let left = null;
     const ok = await askPassword(ctx, {
       title: `Remove ${a.name}?`,
       intro: h('p', null, `${a.name} can no longer sign in, and every session of theirs ends now. Their changes stay in the audit log.`),
       submit: 'Remove account', danger: true,
       run: async (cred) => {
         try {
-          await ctx.api.send('DELETE', `accounts/${enc(a.id)}`, { confirm_password: cred.password, ...(cred.two_step ? { code: cred.two_step } : {}) });
+          left = (await ctx.api.send('DELETE', `accounts/${enc(a.id)}`, { confirm_password: cred.password, ...(cred.two_step ? { code: cred.two_step } : {}) }))?.still_on;
         } catch (e) {
           if (e.code === 'wrong_password' || e.code === 'wrong_two_step' || e.status === 429) throw e;
           if (e.code === 'wrong_code') { e.code = 'wrong_two_step'; throw e; }
-          flash(e.code === 'last_admin' ? 'This is the last admin. Make another account an admin first.' : `Could not remove ${a.name}: ${errText(e)}`, { kind: 'error' });
+          flash(e.code === 'last_admin' ? 'This is the last admin. Make another account an admin first.' : e.code === 'last_full_admin' ? LAST_FULL_ADMIN : `Could not remove ${a.name}: ${errText(e)}`, { kind: 'error' });
           return false;
         }
         return true;
@@ -582,6 +644,7 @@ export async function mount(ctx) {
     if (!ok || !ctx.alive()) return;
     flash(`${a.name} was removed.`);
     await refreshAccounts();
+    if (ctx.alive()) sayStillOn(a.name, left);
   }
 
 
@@ -657,7 +720,6 @@ export async function mount(ctx) {
   async function saveRule(key, box) {
     const want = box.checked;
     // the switch is drawn again from what the server has when the dialog closes: back as it was if cancelled
-    const next = { everyone: !!S.policy?.everyone, outside: !!S.policy?.outside, [key]: want };
     const risky = key === 'everyone' && want && !me.two_step;
     const out = await askPassword(ctx, {
       title: want ? 'Require two-step sign-in?' : 'Stop requiring two-step sign-in?',
@@ -669,7 +731,8 @@ export async function mount(ctx) {
       submit: 'Save the rule',
       run: async (cred) => {
         try {
-          return await ctx.api.put('two-step-policy', { ...next, confirm_password: cred.password, ...(cred.two_step ? { code: cred.two_step } : {}) });
+          // only the switch that was changed: the other may have been set elsewhere since this page was opened
+          return await ctx.api.put('two-step-policy', { [key]: want, confirm_password: cred.password, ...(cred.two_step ? { code: cred.two_step } : {}) });
         } catch (e) {
           if (e.code === 'wrong_code') e.code = 'wrong_two_step';
           throw e;
@@ -701,8 +764,10 @@ export async function mount(ctx) {
     if (own?.classList) own.classList.add('ss-row');
     const rule = admin && S.policy ? setting(['Where it is required', !me.two_step ? tip('Your own account has no two-step sign-in yet: if you turn on "Require it for every account", you must set it up next.', 'requiring it') : null], null,
       h('div', { class: 'ss-rule' },
-        h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'rule-everyone', checked: !!S.policy.everyone, onchange: (e) => saveRule('everyone', e.target) }), h('span', null, 'Require it for every account')),
-        h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'rule-outside', checked: !!S.policy.outside, onchange: (e) => saveRule('outside', e.target) }), h('span', null, 'Require it from outside the home network')))) : null;
+        h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'rule-everyone', checked: !!S.policy.everyone, disabled: !keyAdmin, onchange: (e) => saveRule('everyone', e.target) }), h('span', null, 'Require it for every account')),
+        h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'rule-outside', checked: !!S.policy.outside, disabled: !keyAdmin, onchange: (e) => saveRule('outside', e.target) }), h('span', null, 'Require it from outside the home network')),
+        // (the rule is every account's: the server answers 403 to an admin of some cars)
+        keyAdmin ? null : h('p', { class: 'note' }, 'Only an admin who sees every car can change this, because it is for every account.'))) : null;
     replace(tsBody, own, rule);
   }
   paintTwoStep();
@@ -1059,8 +1124,9 @@ export async function mount(ctx) {
   }
   if (storagePanel) { paintGroups(); paintStorage(); }
 
-  /* ---------------------------------------------------------------- moving to another server (admin) */
-  const move = admin ? movePanel(ctx, { tz, zone: zoneText }) : null;
+  /* ---------------------------------------------------------------- moving to another server (an admin who sees every car) */
+  // (a move code or an export file takes every car's history: the server answers 403 to an admin of some cars)
+  const move = everyCar ? movePanel(ctx, { tz, zone: zoneText }) : null;
 
   /* ---------------------------------------------------------------- the full rebuild (an admin who sees every car) */
   // (a rebuild of every car, and starting, putting off, pausing or cancelling the run, are every car's: an admin of
@@ -1111,11 +1177,32 @@ export async function mount(ctx) {
     draft = [...(S.settings.host_names || [])];
     nameInput.value = ''; nameErr.hidden = true;
     paintNames();
+    const homeInput = h('input', { type: 'checkbox', name: 'cert-private-names', checked: !!S.settings.cert_private_names, onchange: async () => {
+      const want = homeInput.checked;
+      // (one save at a time, with the names': a second one would send a stale version)
+      if (savingNames) { homeInput.checked = !want; return; }
+      savingNames = true; homeInput.disabled = true; nameErr.hidden = true;
+      const before = [...(S.settings.host_names || [])];
+      try {
+        S.settings = await ctx.api.patch('settings', { version: S.settings.version, cert_private_names: want });
+        flash(want ? 'The next certificate holds your home network names too.' : 'The next certificate leaves your home network names out.');
+      } catch (e) {
+        if (e.status === 409) {
+          S.settings = await ctx.api.get('settings').catch(() => S.settings);
+          draft = mergeDraft(before, S.settings.host_names || []);
+          flash('Someone else changed the server settings meanwhile; this page shows theirs now. Try again.', { kind: 'info' });
+        } else { replace(nameErr, icon('warn'), errText(e)); nameErr.hidden = false; }
+      } finally { savingNames = false; homeInput.disabled = false; }
+      if (!ctx.alive()) return;
+      homeInput.checked = !!S.settings.cert_private_names;
+      paintNames(); paintCert(); paintHosting();
+    } });
     const go = await openDialog({
       title: 'Names for the certificate', wide: true,
       body: h('div', { class: 'ss-names-dlg' },
-        h('p', null, 'The names (or addresses) people and devices use to reach this server. The server puts them in the certificate it makes, so browsers accept those names. A saved change goes into the next certificate it makes.'),
+        h('p', null, 'The names (or addresses) people and devices use to reach this server. The server puts the public ones in the next certificate it makes. Anyone who can reach the server can read the names in its certificate, so the ones of your home network stay out of it.'),
         namesBox,
+        admin && !certOwn() ? h('label', { class: 'check' }, homeInput, h('span', null, 'Put home network names in the certificate too, for every stranger to read. Only a browser told to trust the certificate itself needs them.')) : null,
         certOwn() ? h('p', { class: 'note' }, 'The server runs with your own certificate, so these names go only into a certificate it makes, not into yours. To have browsers accept another name, get a certificate that names it, put its ', mono('cert.pem'), ' and ', mono('key.pem'), ' in ', mono('data/tls'), ' and start the container again.') : null),
       actions: certOwn() ? [{ label: 'Close', value: null }]
         : [{ label: 'Close', value: null }, { label: 'Make a new certificate', value: 'cert', kind: 'primary' }],
@@ -1193,12 +1280,51 @@ export async function mount(ctx) {
   paintUpdates();
   const updatesPanel = panel({ title: 'Server updates', icon: 'upload', pad: true, id: 'updates' }, relRow, updBox);
 
+  /* ---------------------------------------------------------------- reverse proxies (an admin; PATCH /settings trusted_proxies) */
+  const proxyBox = h('div', { class: 'ss-proxies' });
+  function paintProxies() {
+    const list = S.settings.trusted_proxies;
+    // (a server from before the setting doesn't answer it)
+    if (!admin || !Array.isArray(list)) { proxyBox.replaceChildren(); return; }
+    replace(proxyBox, setting(['Reverse proxies', tip('Only for a server behind a reverse proxy (nginx, Caddy, Traefik): the address each visitor comes from is then taken from the proxy\'s X-Forwarded-For header. Without it all visitors through the proxy share one address, so a stranger\'s wrong passwords make everybody wait. Leave it empty otherwise.', 'reverse proxies')],
+      list.length ? list.join(', ') : 'None',
+      h('button', { class: 'btn btn--sm', type: 'button', onclick: changeProxies }, 'Change')));
+  }
+  function changeProxies() {
+    const f = field({ label: 'Addresses of your reverse proxies', name: 'trusted_proxies', value: S.settings.trusted_proxies.join(', '),
+      hint: 'As this server sees them, for example 192.0.2.5 or 192.0.2.0/24; more than one with a comma between. Empty: none.',
+      attrs: { autocomplete: 'off', spellcheck: 'false' } });
+    const done = openDialog({
+      title: 'Reverse proxies', wide: true,
+      body: [h('p', null, 'The server believes what these addresses say about who is asking. List only a proxy of your own that sets X-Forwarded-For, and let nobody reach this server from the same address without passing it: such a visitor could claim to be at home.'),
+        h('p', null, 'From a listed address, a request that names no visitor counts as coming from outside your home network. So never enter the range your own devices at home are in.'), f.el],
+      actions: [{ label: 'Cancel', value: null }, { label: 'Save', value: true, kind: 'primary', onClick: async () => {
+        const list = f.value().split(/[\s,]+/).filter(Boolean);
+        try {
+          S.settings = await ctx.api.patch('settings', { version: S.settings.version, trusted_proxies: list });
+        } catch (e) {
+          // (another 409 says itself what to do: a list that would shut this admin out, a server whose data moved)
+          if (e.code === 'stale_version') {
+            S.settings = await ctx.api.get('settings').catch(() => S.settings);
+            f.setError('Someone else changed the server settings meanwhile. Check the list and save again.');
+          } else f.setError(errText(e));
+          return false;
+        }
+        if (ctx.alive()) { paintProxies(); flash('Reverse proxies saved. They count from now on.'); }
+        return true;
+      } }],
+    });
+    f.input.focus({ preventScroll: true });
+    return done;
+  }
+
   /* ---------------------------------------------------------------- the page */
   paintHosting();
+  paintProxies();
   paintNames();
   const hostPanel = panel({ title: 'How this server is reached', icon: 'globe', pad: true, cls: 'ss-host', cover: 'web.shell.hosting' },
     h('p', { class: 'ss-addr' }, 'This page: ', h('span', { class: 'mono' }, `${loc.protocol}//${loc.host}/`)),
-    hostingBox);
+    hostingBox, proxyBox);
   // Your sessions and the audit log side by side in one panel (one above the other on a phone), each scrolling in
   // its own box of fixed height
   const duo = panel({ title: admin ? 'Sessions and audit log' : 'Your sessions', icon: 'monitor', pad: true, id: admin ? 'audit' : null, cls: ['ss-duo', !admin && 'ss-duo--one'], cover: 'web.shell.access-model', side: youLine },
@@ -1211,7 +1337,7 @@ export async function mount(ctx) {
       accountsTable ? [goneNote, accountsTable.el] : null,
       duo,
       // open, each of its own (none folded)
-      admin ? h('div', { class: 'ss-low' }, storagePanel, fullPanel, move?.el) : null));
+      everyCar ? h('div', { class: 'ss-low' }, storagePanel, fullPanel, move?.el) : null));
   // the move's logs keep to their newest line (drawn before they were on the page)
   const toNewest = () => { for (const l of ctx.view.querySelectorAll('.mlog-list')) l.scrollTop = l.scrollHeight; };
   requestAnimationFrame(() => { if (ctx.alive()) toNewest(); });

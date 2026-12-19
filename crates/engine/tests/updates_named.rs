@@ -815,6 +815,63 @@ fn versions_typed_one_record_per_update_are_gathered_on_the_first_read() {
     });
 }
 
+/// A car's record of its typed versions that an older version gathered from a listing that missed some: the first
+/// read adds those back from the updates' own records, once, and a version forgotten later stays forgotten. While
+/// an update's own record can't be read, the names the car's record has are still shown.
+#[test]
+fn typed_versions_missing_from_the_cars_record_come_back_by_themselves() {
+    rt().block_on(async {
+        const NS: &str = "update-version";
+        let k = kit();
+        let car = car(&k, 29).await;
+        let old = teslamate_row(car, 4, T0, T0 + 9 * MIN, "2026.40.2");
+        let new = teslamate_row(car, 5, at(0, 29), at(0, 38), "2026.44.25");
+        k.db.upsert::<db::UpdateRow>(car, &[old.clone(), new.clone()]).unwrap();
+        k.engine.idle().await;
+        let kv = k.db.kv();
+        let (all_key, mark) = (format!("{car}/updates"), format!("{car}/updates-checked"));
+        let typed = |v: &str| serde_json::json!({ "version": v, "at_ms": T0 });
+        let put = |key: &str, v: &serde_json::Value| kv.put(NS, key, &serde_json::to_vec(v).unwrap()).unwrap();
+        let kept = || -> Vec<u64> {
+            let all: std::collections::BTreeMap<u64, serde_json::Value> =
+                serde_json::from_slice(&kv.get(NS, &all_key).unwrap().expect("the car's record")).unwrap();
+            all.into_keys().collect()
+        };
+        let names = || -> Vec<(Option<String>, Option<&'static str>)> {
+            updates(&k.engine, car).items.iter().map(|r| (r.version.clone(), r.version_source)).collect()
+        };
+        let owner = |v: &str| (Some(v.to_string()), Some("owner"));
+
+        // as an older version left them: both typed, the car's record with the newer one only, and no mark; the
+        // older one's own record can't be read yet
+        put(&format!("{car}/{}", new.id), &typed("2026.44.25.1"));
+        kv.put(NS, &format!("{car}/{}", old.id), b"{").unwrap();
+        put(&all_key, &serde_json::json!({ new.id.to_string(): typed("2026.44.25.1") }));
+        kv.delete(NS, &mark).unwrap();
+        let first = names();
+        assert_eq!(first[0], owner("2026.44.25.1"));
+        assert_ne!(first[1].1, Some("owner"));
+        assert!(kv.get(NS, &mark).unwrap().is_none(), "not whole yet");
+
+        // it reads: both are shown, and the car's record has both
+        put(&format!("{car}/{}", old.id), &typed("2026.40.3"));
+        assert_eq!(names(), [owner("2026.44.25.1"), owner("2026.40.3")]);
+        assert_eq!(kept(), [old.id, new.id]);
+        assert!(kv.get(NS, &mark).unwrap().is_some());
+        // a mark that doesn't read hides nothing, and is made again
+        kv.put(NS, &mark, b"{").unwrap();
+        assert_eq!(names(), [owner("2026.44.25.1"), owner("2026.40.3")]);
+        assert_eq!(kv.get(NS, &mark).unwrap().unwrap(), b"true");
+
+        // forgotten: gone from the record, and it does not come back
+        tokio::task::block_in_place(|| query::software::set_version(&k.engine, car, old.id, None)).unwrap();
+        let after = names();
+        assert_eq!(after[0], owner("2026.44.25.1"));
+        assert_ne!(after[1].1, Some("owner"));
+        assert_eq!(kept(), [new.id]);
+    });
+}
+
 /// A car the CAN logs found `LOGS / 2` or so installs of, one log every two hours, each fingerprint new.
 fn many_installs(k: &Kit, car: u32) {
     const LOGS: u64 = 200;

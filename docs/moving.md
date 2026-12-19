@@ -35,7 +35,8 @@ the server only: the set-up code, passwords, move codes and recovery keys never 
 
 ### On the old server: make a move code
 
-1. Sign in as an admin. Open **Settings → Server and access → Move to another server**.
+1. Sign in as an admin who sees every car (an admin of some cars can neither move nor export the server, nor touch its
+   recovery key). Open **Settings → Server and access → Move to another server**.
 2. Press **Make a move code** and type your password again. The code shows in large letters, with **Copy** and the
    time it stops working: it works once, for 24 hours, and only from your home network unless you tick **from
    anywhere**. It is shown this once; if you lose it, make a new one (the old one stops working).
@@ -121,6 +122,8 @@ TeslaMate or the MQTT broker, or to send logs as a CAN Bridge. Keep it like a ph
   server, which makes them again (the manifest's `stripped` says "VIN tags are re-made on the new server");
 - of car control: the pairings with their keys, each Sentry USB's own log, its link and its schedule list (the new
   server pairs again, and the Sentry USB sends them again). The history of the commands is carried;
+- the Wall Connectors' serial numbers (the new server reads them again from the Wall Connectors);
+- the Stream Deck link (it pins the old server's certificate: make a new one);
 - CAN logs still being uploaded (the bridge sends them again), the connections overview's counters, temporary files;
 - any file this version does not know (never carried on a guess: it is named in `unknown`), any file of a kept folder
   that is in one of the server's own sealed or packed formats but not one this export opens (carried, it would be the
@@ -130,7 +133,8 @@ TeslaMate or the MQTT broker, or to send logs as a CAN Bridge. Keep it like a ph
 pinned keys' fingerprints, the whole history database (cars, drives, charges, states, the time series, places,
 fleet), the settings with their secret fields blank, the key/value store (logbook purposes and notes, rules, the
 engine's records), the integrations' settings with their tokens blank (the Tesla and TeslaFi accounts, their cars and
-matches, the local TeslaMate's hosts and user names), the accounts (names, roles, which cars each sees, preferences),
+matches, the local TeslaMate's hosts and user names), the Wall Connectors with their charging sessions, which cars'
+live streams are on, the accounts (names, roles, which cars each sees, preferences),
 the UI packs, the imports' jobs and reports (not their uploads, above), and the audit log.
 
 **What is in the file.** Any tar program opens it (`tar -xf`, Windows' `tar.exe`, 7-Zip):
@@ -198,6 +202,7 @@ The same as the pages, for a server you reach with a shell.
 
 - The new server runs the **same version of Sentry Mate as the old one, or a newer one**. If it is older, the move
   says so and nothing is used up: update it and start it again.
+  (Builds before 0.1.1 all said 0.1.0, so two of those can't be told apart: update both.)
 - The new server has **empty `data` and `keys` folders**. A server that was only started once, with nothing uploaded
   to it, is fine too.
 - The new server's data folder is on a disk that **keeps exact file times**. ZFS (TrueNAS), ext4, xfs and btrfs do.
@@ -328,12 +333,14 @@ thing it records).
 where the old one left it: a wait still running is waited out (no request is sent before it ends), the day's count
 goes on, an import cut by the move is `ready` to run again (running it again replaces what it stored, never doubles
 it), and the local TeslaMate catches up from its mark. Nothing that reached the old server's data before the switch
-is fetched or published twice, and nothing is lost: what an input fetched in the moment between the last check and
-the stop was not carried, so the new server fetches it again from the mark that was. Its move log says
-`Inputs started here: ...`.
+is fetched or published twice, and nothing is lost: what an input fetched, or somebody saved on a page, up to the
+stop is copied before the switch (below). Its move log says `Inputs started here: ...`.
 
-**During the pause** the inputs still run on the old server. A change one of them writes then makes the copy differ;
-the new server copies what changed again (the log says so), and after five tries it lets the pause end and asks again.
+**During the pause** the inputs and the pages still run on the old server. A change one of them writes then makes the
+copy differ; the new server copies what changed again (the log says so), and after five tries it catches up and asks
+again. Once everything on the old server stopped, it looks at the copy a last time: what was written since the check
+before is copied too, and only then does the new server get the key and switch. Both servers need to be up until the
+new one's log says `move: finished`.
 
 **One exception**: `move finish --recovery-key` (the old server gone for good) switches without the old server, so it
 stops nothing there. Never start that old server again with its inputs or the CAN Bridge pointed at it.
@@ -377,6 +384,7 @@ The new server never gives up on its own, and it tries again where that can help
 | Either server restarted | Nothing. The move carries on. |
 | `the move code has a typo` | Check the code against the one the old server showed. Fix the line, restart the new app. |
 | `didn't take this code` | Copy the code again from the old server's log (it shows the same code on every start until it is used). Fix the line, restart the new app. |
+| `there is no move waiting at ..., or the code is wrong` | Check the address, then the code. An old server reached from outside its home network doesn't say which of the two it is (a stranger there must not learn that a code waits); its own log says `a wrong move code from ...` when the code was wrong. With ten wrong tries from one address, a wrong code gets no other answer for ten minutes; the right one always works. |
 | `this move code expired` | Restart the old app (with `SENTRY_MATE_OFFER_MOVE` still there, it makes a new code), or run `move code` there. Put the new code in `SENTRY_MATE_MOVE_CODE`, restart the new app. |
 | `this move code was used already` | If that wasn't your new server, run `move cancel` on the old server now. To move again: `move code --replace` on the old server, then the new code in the line. |
 | `the old server runs a newer Sentry Mate` | Update the new server, start it again. The code still works. |
@@ -387,6 +395,8 @@ The new server never gives up on its own, and it tries again where that can help
 | The old server's log says `the pause ended ...; uploads go on` | Nothing. The new server catches up and tries the last step again. |
 | The old server is gone for good (its disk died) | On the new server: `docker exec -it sentry-mate /sentry-mate move finish --recovery-key`. It asks for the recovery key and switches to what was copied. The last changes may be missing. Never start the old server again with the bridge pointed at it. |
 | You want to give up | On the new server: `move cancel` (the copy is removed and the old server is told). On the old server: `move cancel` (the code stops working). |
+| `move cancel` on the new server says the old server handed its data over already | The copy is the new data: let the move finish. To go back instead: `move undo` on the old server, then `move cancel` on the new one. |
+| `move cancel` on the new server says the old server may have handed its data over | It was asked to finish and doesn't answer now, so the copy is kept. Start the old server, or wait, and try again. Gone for good: `move finish --recovery-key`. To remove the copy all the same: `move cancel --anyway`, and if the old server then says its data moved, `move undo` there. |
 
 Files the old server can't read (a folder like `lost+found`, a file copied in by root) are left out and named in both
 logs: `... were skipped on the old server (not carried)`. Fix their owner on the old server if you need them, and the

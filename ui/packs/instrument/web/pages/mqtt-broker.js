@@ -254,7 +254,8 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
         h('button', { class: 'btn btn--sm', type: 'button', onclick: () => addLogin(), disabled: rows.length >= (b.limits?.logins ?? 16) || undefined }, icon('plus', 'ico--sm'), 'Add login')),
       rows.length ? h('ul', { class: 'mb-login-list' }, rows.map((l) => h('li', { class: 'mb-login', dataset: { login: l.id } },
         h('div', { class: 'mb-login-name' }, h('b', null, l.name), ' ', code(l.username), ' ', l.connected ? pill(mbClientsText(l.connected), { tone: 'live' }) : faint('not connected')),
-        h('div', { class: 'faint' }, mbAccessText(l, l.car ? carName(l.car) : null), ` · added ${at(l.created_ms)}`),
+        h('div', { class: 'faint' }, mbAccessText(l, l.car ? carName(l.car) : null), ` · added ${at(l.created_ms)}`, l.made_by ? ` · made by ${l.made_by}` : ''),
+        l.maker_gone ? h('div', { class: 'warn' }, `${l.made_by} is no longer an admin who sees every car. The login still works: give it a new password if you use it, or remove it.`) : null,
         // (car control's own login: made and removed where the Sentry USB is paired)
         mbManaged(l) ? h('div', { class: 'faint mb-login-managed' }, icon('lock', 'ico--sm'), ' Made by ', h('a', { class: 'link', href: buildUrl('settings-car-control', { query: { car: l.car } }) }, 'Car control')) : h('div', { class: 'mb-login-actions' },
           h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => resetLogin(l) }, icon('reset', 'ico--sm'), 'New password'),

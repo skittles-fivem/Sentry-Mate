@@ -1,7 +1,8 @@
 // Settings: Integrations, "Cars published", in Chromium on the dev API server (Instrument; the others are archived):
 // an admin who sees every car chooses every car (new ones included) or the cars ticked, the list saves with its
 // button and comes back as saved, the note says a car added later is not published until ticked, and "All cars"
-// saves null again. An admin of some cars gets no such panel (the setting chooses for cars they do not see).
+// saves null again, once the password is typed (more cars are published; closing the question leaves the list). An
+// admin of some cars gets no such panel (the setting chooses for cars they do not see).
 // Run: node --test ui/tools/integrations-cars-published.test.js. `PACKS=a,b` runs only those. Skipped when Playwright
 // is not installed.
 'use strict';
@@ -101,8 +102,20 @@ for (const pack of PACKS) {
         assert.deepEqual((await ticked(page)).sort(), ['c1', 'c2']);
         await page.click('#si-cars-cancel');
         assert.deepEqual(await ticked(page), ['c1'], `${pack}: Cancel goes back to the saved list`);
-        // every car again: saved at once, the list goes
+        // every car again publishes more: the password is asked. Cancel saves nothing and the list stays
         await page.click('#si-cars-all');
+        await page.locator('dialog[open] input[type="password"]').waitFor({ timeout: 5000 });
+        await page.locator('dialog[open] button:has-text("Cancel")').click();
+        await page.waitForFunction(() => !document.querySelector('dialog[open]') && document.querySelector('#si-cars-some')?.checked);
+        assert.deepEqual(await ticked(page), ['c1'], `${pack}: the list stays`);
+        assert.deepEqual((await get('settings/mqtt')).cars, ['c1'], `${pack}: nothing saved`);
+        // a wrong password is said in the question; with the right one it is saved, and the list goes
+        await page.click('#si-cars-all');
+        await page.locator('dialog[open] input[type="password"]').fill('not-the-password');
+        await page.locator('dialog[open] button[type="submit"]').click();
+        await page.locator('dialog[open] .form-error', { hasText: 'not your password' }).waitFor({ timeout: 5000 });
+        await page.locator('dialog[open] input[type="password"]').fill('sentry-mate-dev');
+        await page.locator('dialog[open] button[type="submit"]').click();
         await waitCars(null);
         await page.waitForFunction(() => !document.querySelector('#si-cars .si-cars-list'));
         assert.deepEqual(errors, []);

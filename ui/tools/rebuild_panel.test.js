@@ -57,6 +57,13 @@ async function withPage(extra, fn, viewport = { width: 1440, height: 900 }) {
   const server = await devServer(extra);
   try {
     const context = await browser.newContext({ viewport });
+    // (the page's live stream, for a test that sends it an event of its own)
+    await context.addInitScript(() => {
+      const Real = window.EventSource;
+      window.EventSource = class extends Real {
+        constructor(...a) { super(...a); window.__stream = this; }
+      };
+    });
     const page = await context.newPage();
     const errors = [];
     page.on('pageerror', (e) => errors.push(e.message));
@@ -97,11 +104,28 @@ test('a paused full rebuild is one state in the Rebuild row, the panel and the b
     await page.waitForFunction((s) => document.querySelector('[data-keep="rebuild-row"]')?.textContent === `Running: ${s}`, step);
     assert.equal(await rowText(page), `Running: ${step}`);
     assert.ok(!/Paused/.test(await line(page, 'state')));
-    // Pause again: the row follows the panel
-    await page.locator('#full-rebuild .fr-acts button', { hasText: 'Pause' }).click();
-    await page.waitForFunction(() => /^Full rebuild paused/.test(document.querySelector('[data-keep="rebuild-row"]')?.textContent || ''));
-    assert.match(await line(page, 'state'), /^Paused/);
-    assert.equal(await line(page, 'phase'), '');
+    // (the buttons are off until the answer to Start now is in: a press before that does nothing)
+    await page.locator('#full-rebuild .fr-acts button:enabled:visible', { hasText: 'Pause' }).waitFor();
+    // Pause again: the row and the panel change together (both read at one moment), and an event the server had read
+    // before the Pause and sent after it does not bring back the state before
+    const [paused, after] = await page.evaluate(async () => {
+      const text = (sel) => document.querySelector(sel)?.textContent || '';
+      const shown = () => ({ row: text('[data-keep="rebuild-row"]'), state: text('#full-rebuild .fr-line[data-key="state"] dd'), phase: text('#full-rebuild .fr-line[data-key="phase"] dd') });
+      const status = await (await fetch('/api/v1/system/full-rebuild')).json();
+      [...document.querySelectorAll('#full-rebuild .fr-acts button')].find((b) => b.textContent.trim() === 'Pause').click();
+      let first = shown();
+      while (!/paused/i.test(first.row + first.state)) {
+        await new Promise((r) => { requestAnimationFrame(r); });
+        first = shown();
+      }
+      window.__stream.dispatchEvent(new MessageEvent('job', { data: JSON.stringify({ kind: 'full_rebuild', id: '', status }) }));
+      return [first, shown()];
+    });
+    for (const x of [paused, after]) {
+      assert.match(x.row, /^Full rebuild paused/);
+      assert.match(x.state, /^Paused/);
+      assert.equal(x.phase, '');
+    }
   });
 });
 

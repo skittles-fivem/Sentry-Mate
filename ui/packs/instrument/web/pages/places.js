@@ -226,6 +226,16 @@ async function mountList(ctx, q) {
 
   // a side read that failed is said (the banner below, the suggestions' own line), never shown as "none"
   let carsErr = null, suggErr = null;
+  // the cars whose rows changed. Heard from before the first read: the stream sends a change once, and one that comes
+  // while the page loads is read once it is ready
+  let liveT = 0, loaded = false, heard = false;
+  const changed = new Set();
+  ctx.events('rows', (ev) => { if (ev?.data?.car) changed.add(ev.data.car); heard = true; soon(); });
+  function soon() {
+    if (!loaded || !heard || liveT) return;   // (words that keep coming, as in a rebuild, never put it off)
+    liveT = setTimeout(() => { liveT = 0; heard = false; readChanged(); }, 1000);
+  }
+  ctx.onCleanup(() => clearTimeout(liveT));
   const [cars, sugg] = await Promise.all([
     ctx.api.list('cars', { sort: 'name' }, { max: 500 }).all().catch((e) => { carsErr = e; return []; }),
     ctx.api.get('places/suggestions', { limit: 8 }).catch((e) => { suggErr = e; return null; }),
@@ -460,10 +470,7 @@ async function mountList(ctx, q) {
     byCar = r.by; carsFailed = r.failed;
     paintFailed();
   }
-  let liveT = 0;
-  const changed = new Set();
-  ctx.events('rows', (ev) => { if (ev?.data?.car) changed.add(ev.data.car); if (liveT) return; liveT = setTimeout(async () => {   // (words that keep coming, as in a rebuild, never put it off)
-    liveT = 0;
+  async function readChanged() {
     const again = [...changed];
     changed.clear();
     await refreshCounts(again);
@@ -471,13 +478,14 @@ async function mountList(ctx, q) {
     table.reload(params());
     const s = await ctx.api.get('places/suggestions', { limit: 8 }).catch(() => null);
     if (s && ctx.alive()) { suggErr = null; suggTable.setRows(s.items || []); }
-  }, 1000); });
-  ctx.onCleanup(() => clearTimeout(liveT));
+  }
 
   await table.ready;
   if (!ctx.alive()) return;
   ctx.ready();
   loadMap();
+  loaded = true;
+  soon();
 }
 
 // what opens the editor carries the editor's items
@@ -588,7 +596,14 @@ async function mountEditor(ctx, q) {
     rates: (cur?.price?.rates || []).map((r) => ({ ...r })),
     tiers: TI.copyTiers(cur?.price?.tiers) || TI.newTiers(cur?.price?.per_kwh ?? null),
   };
-  d.mode = cur?.price?.tiers ? 'tiers' : d.per_minute != null && d.per_kwh != null ? 'both' : d.per_minute != null || (d.rates.length && d.rates.every((r) => r.per_minute != null && r.per_kwh == null)) ? 'minute' : 'kwh';
+  // how it is priced: by what the standard price and the rates hold together, so no price it has is hidden (a hidden
+  // one would be left out of what is saved)
+  const holds = (k) => [d, ...d.rates].some((x) => x[k] != null);
+  d.mode = cur?.price?.tiers ? 'tiers' : holds('per_minute') ? (holds('per_kwh') ? 'both' : 'minute') : 'kwh';
+  // (tiered prices with a price per minute come through the API alone: they keep their field)
+  const tiersByMinute = d.mode === 'tiers' && holds('per_minute');
+  const byKwh = () => d.mode === 'kwh' || d.mode === 'both';
+  const byMinute = () => d.mode === 'minute' || d.mode === 'both' || (d.mode === 'tiers' && tiersByMinute);
   d.radiusTyped = null;   // the radius in the person's units as typed; null when it came from the map or the server
   let lastR = d.radius_m; // the last valid radius, drawn while the field holds one that is not
   const others = placesAll.filter((p) => p.id !== cur?.id);
@@ -638,7 +653,7 @@ async function mountEditor(ctx, q) {
   try { zones = Intl.supportedValuesOf('timeZone'); } catch { zones = []; }
   if (d.time_zone && !zones.includes(d.time_zone)) zones = [d.time_zone, ...zones];
   const fZone = field({ label: 'Time zone', name: 'time_zone', type: 'select', value: d.time_zone,
-    options: [...(isNew ? [['', 'Automatic: the nearest saved place’s zone']] : []), ...zones.map((z) => [z, z.replace(/_/g, ' ')])],
+    options: [...(isNew ? [['', 'Automatic: the nearest saved place’s zone']] : d.time_zone ? [] : [['', 'Automatic: the car’s own zone']]), ...zones.map((z) => [z, z.replace(/_/g, ' ')])],
     hint: 'Time-of-use rates follow the clock of this zone, daylight saving included.' });
   if (lock) fZone.input.disabled = true;
   const addrLine = h('p', { class: 'pl-addr' }, icon('pin', 'ico--sm'), h('span', null, cur?.address?.short || 'Address of the centre: looking it up…'));
@@ -719,15 +734,15 @@ async function mountEditor(ctx, q) {
     const st = d.tiers.steps;
     tiersBox.querySelectorAll('.pl-tier-words').forEach((el, i) => { const { from, to } = TI.stepRange(st, i); el.textContent = TI.stepLabel(from, to); });
   }
-  const zoneWord = () => d.time_zone || 'the place’s own time zone';
+  const zoneWord = () => d.time_zone || (isNew ? 'the place’s own time zone' : 'the car’s own time zone');
   const ratesHint = h('p', { class: 'form-hint' });
   const costRule = h('div', { class: 'pl-rule', cover: 'web.geofences.form.auto-cost' });
   const negNote = h('p', { class: 'pl-hint-line', cover: 'web.geofences.form.negative-price' }, icon('info', 'ico--sm'),
-    h('span', null, 'A price below zero is allowed: some tariffs pay you to charge at times of surplus. A cost then comes out negative, or below the session fee. The session fee itself cannot be below zero.'));
+    h('span', null, 'Prices run from 0 to 10 per kWh and 0 to 100 per minute, the session fee from 0 to 1,000. A price below zero, as some tariffs have at times of surplus, is not taken.'));
   const priceBody = h('div', { class: 'pl-price-body' });
 
   function paintRates() {
-    const showK = d.mode !== 'minute', showM = d.mode !== 'kwh' && d.mode !== 'tiers';
+    const showK = d.mode !== 'minute', showM = byMinute();
     ratesHint.textContent = `Rates follow the clock in ${zoneWord()}, so daylight saving needs no change. Outside every rate ${d.mode === 'tiers' ? 'the steps apply; a rate’s kWh still count toward the steps' : 'the standard price above applies'}. A rate whose start is later than its end runs past midnight. Where rates overlap, the first in this list wins. A blank price in a rate uses the standard one.`;
     replace(ratesBox, d.rates.map((r, i) => {
       const inp = (key, attrs, label) => {
@@ -759,7 +774,7 @@ async function mountEditor(ctx, q) {
     const part = [];
     if (d.mode === 'tiers') part.push('each step’s kWh × its price');
     else if (d.mode !== 'minute') part.push(`kWh × ${d.per_kwh != null ? priceEnergy(d.per_kwh, c) : 'price per kWh'}`);
-    if (d.mode !== 'kwh' && d.mode !== 'tiers') part.push(`minutes × ${d.per_minute != null ? priceTime(d.per_minute, c) : 'price per minute'}`);
+    if (byMinute()) part.push(`minutes × ${d.per_minute != null ? priceTime(d.per_minute, c) : 'price per minute'}`);
     part.push(d.session_fee != null ? `${formatMoney(d.session_fee, c)} fee` : 'session fee');
     replace(costRule, h('h3', null, 'How a charge here is costed'),
       h('p', { class: 'pl-formula' }, part.join('  +  ')),
@@ -779,8 +794,8 @@ async function mountEditor(ctx, q) {
   function paintPrice() {
     tiersWrap.hidden = d.mode !== 'tiers';
     if (d.mode === 'tiers') paintTiers();
-    fPerKwh.el.hidden = d.mode === 'minute' || d.mode === 'tiers';
-    fPerMin.el.hidden = d.mode === 'kwh' || d.mode === 'tiers';
+    fPerKwh.el.hidden = !byKwh();
+    fPerMin.el.hidden = !byMinute();
     priceBody.hidden = !d.priced;
     paintRates();
     paintRule();
@@ -936,14 +951,15 @@ async function mountEditor(ctx, q) {
     if (!d.priced) return null;
     return {
       currency: d.currency,
-      per_kwh: d.mode === 'minute' || d.mode === 'tiers' ? null : d.per_kwh,
-      per_minute: d.mode === 'kwh' || d.mode === 'tiers' ? null : d.per_minute,
+      per_kwh: byKwh() ? d.per_kwh : null,
+      per_minute: byMinute() ? d.per_minute : null,
       tiers: d.mode === 'tiers' ? TI.tiersBody(d.tiers) : null,
       session_fee: d.session_fee,
       rates: d.rates.map((r) => ({ name: (r.name || '').trim(), days: r.days || 'all', from: r.from || '00:00', to: r.to || '24:00',
-        per_kwh: d.mode === 'minute' ? null : r.per_kwh ?? null, per_minute: d.mode === 'kwh' || d.mode === 'tiers' ? null : r.per_minute ?? null })),
+        per_kwh: d.mode === 'minute' ? null : r.per_kwh ?? null, per_minute: byMinute() ? r.per_minute ?? null : null })),
     };
   }
+  const openedPrice = JSON.stringify(priceBody2());
   function draftBody() {
     // only the metres sent are rounded; the field and the map keep what was typed
     const b = { name: d.name.trim(), kind: d.kind, lat: d.lat, lon: d.lon, radius_m: Math.round(d.radius_m), price: priceBody2() };
@@ -960,7 +976,7 @@ async function mountEditor(ctx, q) {
     if (!Number.isFinite(d.lon) || Math.abs(d.lon) > 180) e.lon = 'A longitude from −180 to 180.';
     if (!Number.isFinite(d.radius_m) || d.radius_m < R_MIN || d.radius_m > R_MAX) e.radius_m = `From ${format(R_MIN, 'length')} to ${format(R_MAX, 'length')}.`;
     if (d.priced) {
-      const k = d.mode !== 'minute' && d.mode !== 'tiers' ? d.per_kwh : null, mm = d.mode !== 'kwh' && d.mode !== 'tiers' ? d.per_minute : null;
+      const k = byKwh() ? d.per_kwh : null, mm = byMinute() ? d.per_minute : null;
       if (d.mode === 'tiers') Object.assign(e, TI.tierErrors(d.tiers));
       // (the server's own limits: a price per kWh from 0 to 10, per minute from 0 to 100)
       for (const [key, v, max] of [['price.per_kwh', k, 10], ['price.per_minute', mm, 100]]) if (v != null && (!Number.isFinite(v) || v < 0 || v > max)) e[key] = `From 0 to ${max}.`;
@@ -968,6 +984,7 @@ async function mountEditor(ctx, q) {
       if (d.mode !== 'tiers' && k == null && mm == null && d.session_fee == null && !d.rates.length) e.price = d.mode === 'minute' ? 'Type a price per minute, a rate or a session fee, or choose “Free or not tracked”.' : 'Type a price per kWh, a rate or a session fee, or choose “Free or not tracked”.';
       d.rates.forEach((r, i) => {
         if (!(r.name || '').trim()) e[`price.rates.${i}.name`] = `Rate ${i + 1} needs a name.`;
+        for (const [key, v, max] of [['per_kwh', d.mode !== 'minute' ? r.per_kwh : null, 10], ['per_minute', byMinute() ? r.per_minute : null, 100]]) if (v != null && (!Number.isFinite(v) || v < 0 || v > max)) e[`price.rates.${i}.${key}`] = `Rate ${i + 1}: a price from 0 to ${max}.`;
         for (const t of ['from', 'to']) if (!HM_RX.test(r[t] || '')) e[`price.rates.${i}.${t}`] = `Rate ${i + 1}: a time as HH:MM (24:00 ends the day).`;
         if (HM_RX.test(r.from || '') && r.from === r.to) e[`price.rates.${i}.to`] = `Rate ${i + 1}: the end must differ from the start.`;
       });
@@ -1036,8 +1053,8 @@ async function mountEditor(ctx, q) {
     const out = {};
     for (const k of ['name', 'kind', 'lat', 'lon', 'radius_m']) if (b[k] !== cur[k]) out[k] = b[k];
     if (d.time_zone && d.time_zone !== cur.time_zone) out.time_zone = d.time_zone;
-    const norm = (p) => (p ? JSON.stringify({ c: p.currency, k: p.per_kwh ?? null, m: p.per_minute ?? null, f: p.session_fee ?? null, r: (p.rates || []).map((r) => [r.name, r.days, r.from, r.to, r.per_kwh ?? null, r.per_minute ?? null]), t: p.tiers ? TI.tiersBody(p.tiers) : null }) : 'null');
-    if (norm(b.price) !== norm(cur.price)) out.price = b.price;
+    // the price goes only when it is not as the editor opened with it: a change of name sends no price
+    if (JSON.stringify(b.price) !== openedPrice) out.price = b.price;
     return out;
   }
   async function save() {

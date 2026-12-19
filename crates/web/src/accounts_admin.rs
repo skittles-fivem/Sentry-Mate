@@ -17,7 +17,12 @@
 //! `X-Sentry-Mate-Code` header; used up, one per request): without it or wrong `401 wrong_code`. Account
 //! names can't be changed (remove the account and add it again). Two-step sign-in is required for everyone or from
 //! outside the home network ([`/two-step-policy`]), not per account: `two_step_required: true` on one account is
-//! `422`.
+//! `422`. That rule is for every account, so only an admin who sees every car changes it.
+//!
+//! What an admin gave out works without their account (the Stream Deck link, a login of the built-in MQTT broker, an
+//! upload token), and goes on working when the account is removed, demoted or given other cars: a deck or a CAN Bridge
+//! of the household is never cut off by itself. The answer of such a PATCH or DELETE lists them in `still_on`
+//! (`still_on()` here), and a notice names such a link or login until it is turned off or made again.
 
 use crate::auth::{parse_role, role_str};
 use crate::control::settings as control;
@@ -25,7 +30,7 @@ use crate::ctx::{Admin, JsonBody, Viewer, cars_json, split_details};
 use crate::error::{ApiError, ApiResult, Fields};
 use crate::events::Event;
 use crate::{AppState, Params, ids};
-use accounts::{AccountId, AccountView, CarAccess, CodeOnce, Confirm, NewAccount, TwoStepPolicy};
+use accounts::{AccountId, AccountView, CarAccess, CodeOnce, Confirm, NewAccount};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -143,8 +148,8 @@ pub(crate) fn account_seen(v: &Viewer, cars: &CarAccess) -> bool {
 
 /// Account `id` for `v` ([`account_seen`]): `404 no_such_account` as for one that does not exist.
 pub(crate) fn seen_account(app: &AppState, v: &Viewer, id: AccountId) -> ApiResult<()> {
-    let cars = app.accounts.car_access(id).map_err(|_| ApiError::not_found("no_such_account"))?;
-    if app.accounts.account(id).is_some() && account_seen(v, &cars) {
+    // (asked first: an id that is no account reads no file)
+    if app.accounts.account(id).is_some() && app.accounts.car_access(id).is_ok_and(|cars| account_seen(v, &cars)) {
         Ok(())
     } else {
         Err(ApiError::not_found("no_such_account"))
@@ -301,6 +306,46 @@ async fn create(
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
 
+/// The account `name` while it is the one that made something at `made_ms` (a later one of the same name is another's)
+/// and is an admin now; `None` when it is gone, another's or no longer an admin.
+pub(crate) fn maker_now(app: &AppState, name: &str, made_ms: u64) -> Option<AccountView> {
+    app.accounts.account_named(name).filter(|a| a.role == accounts::Role::Admin && a.created_ms <= made_ms)
+}
+
+/// What the account `a` (as it is now, or was when it was removed) gave out that still works though they may no longer
+/// read it themselves, as `v` may know of it: `[{ kind, id, name, car }]`, kind `stream_deck`, `mqtt_login` or
+/// `upload_token`. Not what an earlier account of the same name made. Blocking.
+fn still_on(app: &AppState, v: &Viewer, a: &AccountView) -> Vec<Value> {
+    let mut out: Vec<Value> = crate::resources::stream_deck::left_by(app, v, a).into_iter().collect();
+    if v.sees_every_car() {
+        out.extend(crate::resources::mqtt_broker::left_by(app, a));
+    }
+    out.extend(tokens_left_by(app, v, a));
+    out
+}
+
+/// The upload tokens of [`still_on`]: those in use whose maker is recorded. Blocking, on a thread of the server's
+/// runtime.
+fn tokens_left_by(app: &AppState, v: &Viewer, a: &AccountView) -> Vec<Value> {
+    let Ok(e) = app.service::<engine::Engine>() else { return Vec::new() };
+    let Some(tokens) = e.tokens() else { return Vec::new() };
+    let list = tokio::runtime::Handle::current().block_on(tokens.list());
+    let mut out = Vec::new();
+    for t in list.into_iter().filter(|t| !t.revoked && t.created_ms >= a.created_ms) {
+        if t.made_by.as_deref() != Some(a.name.as_str()) {
+            continue;
+        }
+        let car = engine::query::keys::car_of_token(&e, &t).ok().flatten();
+        let theirs = maker_now(app, &a.name, t.created_ms).is_some_and(|a| {
+            a.cars.is_none() || car.is_none_or(|c| app.accounts.car_access(a.id).is_ok_and(|cars| cars.allows(c)))
+        });
+        if !theirs && car.is_none_or(|c| v.sees(c)) {
+            out.push(json!({ "kind": "upload_token", "id": t.id, "name": t.car, "car": car.map(ids::car) }));
+        }
+    }
+    out
+}
+
 /// Held while an account change is compared with its version and made.
 static PATCHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -364,18 +409,11 @@ async fn patch(
         let once = CodeOnce::default();
         let confirm = Confirm::in_request(&confirm, code.as_deref(), &once);
         // what would be refused is refused before the first step: the steps are saved one by one
-        if role.is_some_and(|r| r != a.role)
-            && a.role == accounts::Role::Admin
-            && app.accounts.list(None, usize::MAX).iter().filter(|x| x.role == accounts::Role::Admin).count() <= 1
-        {
-            return Err(accounts::Error::LastAdmin.into());
-        }
-        // another account's password first: it is the step that can still fail (the hashing is busy), and then
-        // nothing else has changed. One's own last: each step checks the acting password again, and after a new
-        // own password the one typed would no longer be it.
+        let every_car = cars.as_ref().map_or(now_cars == CarAccess::All, Option::is_none);
+        app.accounts.may_become(id, role.unwrap_or(a.role), every_car)?;
         let own = id == v2.id();
         let password_changed = std::cell::Cell::new(false);
-        let set_password = |app: &AppState| -> ApiResult<()> {
+        let set_password = || -> ApiResult<()> {
             if let Some(p) = &password {
                 app.accounts.set_password(v2.signed_in(), confirm, id, p).map_err(|e| match e {
                     accounts::Error::WeakPassword(why) => ApiError::invalid("password", why),
@@ -385,21 +423,36 @@ async fn patch(
             }
             Ok(())
         };
-        let steps = || -> ApiResult<()> {
-            if !own {
-                set_password(app)?;
-            }
+        let set_role = || -> ApiResult<()> {
             if let Some(r) = role
                 && r != a.role
             {
                 app.accounts.set_role(v2.signed_in(), confirm, id, r)?;
             }
-            if let Some(c) = cars
+            Ok(())
+        };
+        let set_cars = || -> ApiResult<()> {
+            if let Some(c) = &cars
                 && CarAccess::from_list(c.clone()) != now_cars
             {
-                app.accounts.set_cars(v2.signed_in(), confirm, id, c)?;
+                app.accounts.set_cars(v2.signed_in(), confirm, id, c.clone())?;
             }
-            if own { set_password(app) } else { Ok(()) }
+            Ok(())
+        };
+        // another account's password first: it is the step that can still fail (the hashing is busy), and then
+        // nothing else has changed. One's own last: each step checks the acting password again, and after a new
+        // own password the one typed would no longer be it. One's own role after the cars, which only an admin may
+        // change.
+        let steps = || -> ApiResult<()> {
+            if own {
+                set_cars()?;
+                set_role()?;
+                set_password()
+            } else {
+                set_password()?;
+                set_role()?;
+                set_cars()
+            }
         };
         let done = steps();
         // what was saved is told here and at once, also when a later step failed, and whether or not the browser
@@ -417,7 +470,12 @@ async fn patch(
             control::account_changed(app, &v2, id, Some((a.role, now_cars)));
         }
         done?;
-        Ok(Json(account_json(app, &now, &cars)))
+        let mut out = account_json(app, &now, &cars);
+        let left = if changed { still_on(app, &v2, &now) } else { Vec::new() };
+        if !left.is_empty() {
+            out["still_on"] = Value::Array(left);
+        }
+        Ok(Json(out))
     })
     .await
 }
@@ -439,15 +497,22 @@ async fn remove(
     let code = confirm_code(Some(&body), &headers)?;
     v.mark_audited();
     let v2 = v.clone();
-    app.blocking_writes(move |app| {
-        let _writer = control::account_changing(app)?;
-        app.accounts.remove_account(v2.signed_in(), Confirm::new(&confirm, code.as_deref()), id)?;
-        app.events.publish(Event::SessionsEnded { account: id });
-        control::account_removed(app, &v2, id);
-        app.prefs.remove(id)
-    })
-    .await?;
-    Ok(Json(json!({ "deleted": true, "id": ids::account(id) })))
+    let left = app
+        .blocking_writes(move |app| {
+            let _writer = control::account_changing(app)?;
+            let was = app.accounts.account(id);
+            app.accounts.remove_account(v2.signed_in(), Confirm::new(&confirm, code.as_deref()), id)?;
+            app.events.publish(Event::SessionsEnded { account: id });
+            control::account_removed(app, &v2, id);
+            app.prefs.remove(id)?;
+            Ok(was.map(|a| still_on(app, &v2, &a)).unwrap_or_default())
+        })
+        .await?;
+    let mut out = json!({ "deleted": true, "id": ids::account(id) });
+    if !left.is_empty() {
+        out["still_on"] = Value::Array(left);
+    }
+    Ok(Json(out))
 }
 
 async fn two_step_off(
@@ -484,6 +549,10 @@ async fn get_policy(State(app): State<AppState>, Admin(_): Admin) -> Json<Value>
     Json(json!({ "everyone": p.everyone, "outside": p.outside }))
 }
 
+/// Why an admin of some cars may not change the two-step rule: it decides how every account signs in, also those that
+/// see cars they do not.
+const RULE_OF_ALL: &str = "The two-step rule is for every account: only an admin who sees every car can change it.";
+
 async fn put_policy(
     State(app): State<AppState>,
     Admin(v): Admin,
@@ -491,19 +560,18 @@ async fn put_policy(
     body: JsonBody,
 ) -> ApiResult<Json<Value>> {
     body.only(&["everyone", "outside", "confirm_password", "code"])?;
-    let now = app.accounts.two_step_policy();
-    let policy = TwoStepPolicy {
-        everyone: body.bool("everyone")?.unwrap_or(now.everyone),
-        outside: body.bool("outside")?.unwrap_or(now.outside),
-    };
+    v.every_car(RULE_OF_ALL)?;
+    let (everyone, outside) = (body.bool("everyone")?, body.bool("outside")?);
     let confirm = confirm_password(Some(&body), &headers)?;
     let code = confirm_code(Some(&body), &headers)?;
     v.mark_audited();
     let v2 = v.clone();
-    app.blocking_writes(move |app| {
-        Ok(app.accounts.set_two_step_policy(v2.signed_in(), Confirm::new(&confirm, code.as_deref()), policy)?)
-    })
-    .await?;
+    let policy = app
+        .blocking_writes(move |app| {
+            let confirm = Confirm::new(&confirm, code.as_deref());
+            Ok(app.accounts.change_two_step_policy(v2.signed_in(), confirm, everyone, outside)?)
+        })
+        .await?;
     // every open stream checks at once whether the new rule still lets its account in
     app.events.publish(Event::PolicyChanged);
     Ok(Json(json!({ "everyone": policy.everyone, "outside": policy.outside })))

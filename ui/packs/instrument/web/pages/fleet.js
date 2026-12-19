@@ -4,6 +4,7 @@
 // cars come first in "Your order" (preferences pinned_cars).
 
 import { shownZone } from '../shared/time.js';
+import { invalidate } from '../shared/api.js';
 import * as state from '../shared/state.js';
 import { h, replace, setVars } from '../shared/dom.js';
 import { format } from '../shared/units.js';
@@ -20,6 +21,12 @@ import { srcMark } from '../core/source.js';
 export const id = 'fleet';
 export const css = true;
 export const title = () => 'All cars';
+
+// the list and the counts follow the cars at most this often
+const REFRESH_MS = 10000;
+// an answer just checked is taken again for this long (shared/api.js WARM_MS); when this page was last left
+const KEPT_MS = 10000;
+let leftAt = -Infinity;
 
 const SORTS = [['custom', 'Your order'], ['last_activity', 'Last activity'], ['name', 'Name'], ['soc', 'Battery']];
 const TYRE = { fl: 'Front left', fr: 'Front right', rl: 'Rear left', rr: 'Rear right' };
@@ -239,10 +246,9 @@ export async function mount(ctx) {
   }
 
   // namesFresh: after a 'fleet' event (car added, removed or renamed) the names are asked again, not cached
-  // first: the page's first load, which reuses the frame's fleet/summary of this same moment
-  async function loadTop(namesFresh = false, first = false) {
+  async function loadTop(namesFresh = false) {
     const [s, at, setup] = await Promise.all([
-      ctx.api.get('fleet/summary', null, first ? { maxAgeMs: 5000 } : undefined),
+      ctx.api.get('fleet/summary'),
       // a failed read is said in the panel, never shown as fewer cars that need a look
       ctx.api.page('fleet/attention', {}, { limit: 8 }).catch((e) => ({ items: [], next: null, failed: e })),
       isAdmin() ? ctx.api.get('setup/status').catch(() => null) : Promise.resolve(null),
@@ -304,26 +310,39 @@ export async function mount(ctx) {
       isAdmin() && !causes.length ? h('a', { class: 'btn', href: state.buildUrl('settings-cars') }, icon('settings'), 'Settings: Cars') : null));
   }
 
-  try {
-    await Promise.all([loadTop(false, true), table.ready]);
-  } catch (e) { ctx.fail(e); return; }
-  ctx.ready();
-
   // live: counts and attention follow the cars; the list reloads while only its first page is open
   // a 'fleet' event (car added, removed or renamed) runs within 300 ms even when a 'now' refresh waits
+  // (heard from before the first load on: the stream sends a change once. A refresh waits for that load to be in)
   let pending = 0, fleetSeen = false;
-  ctx.events(['fleet', 'now'], (ev) => {
-    const isFleet = ev.type === 'fleet';
-    if (pending && !(isFleet && !fleetSeen)) return;
-    if (isFleet) { fleetSeen = true; clearTimeout(pending); }
+  const refreshIn = (ms) => {
     pending = setTimeout(async () => {
+      try { await loaded; } catch { return; }
       pending = 0;
       const fleet = fleetSeen; fleetSeen = false;
+      // (an answer checked a moment ago may be from before the change: asked again)
+      invalidate('fleet/');
+      invalidate('cars?');
       try { await loadTop(fleet); } catch { /* the next event tries again */ }
       if (!ctx.alive()) return;
       // quiet: the rows stay on screen until the new first page is in (no grey blink every 10 s)
       if (fleet || table.rows().length <= 50) table.reload(params(), { quiet: true });
-    }, isFleet ? 300 : 10000);
+    }, ms);
+  };
+  ctx.events(['fleet', 'now'], (ev) => {
+    const isFleet = ev.type === 'fleet';
+    if (pending && !(isFleet && !fleetSeen)) return;
+    if (isFleet) { fleetSeen = true; clearTimeout(pending); }
+    refreshIn(isFleet ? 300 : REFRESH_MS);
   });
+  // opened again moments after it was left: its first answers may be the ones from then, and what changed in between
+  // was sent while nobody listened here
+  if (performance.now() - leftAt < KEPT_MS) refreshIn(REFRESH_MS);
   ctx.onCleanup(() => clearTimeout(pending));
+  // (as its requests are cancelled: a live refresh cleans the old page up only once the new one is on screen, and the new
+  // one has to know that a change the old one heard, and had not read yet, may be missing in what it reads)
+  ctx.api.signal.addEventListener('abort', () => { leftAt = performance.now(); }, { once: true });
+
+  const loaded = Promise.all([loadTop(), table.ready]);
+  try { await loaded; } catch (e) { ctx.fail(e); return; }
+  ctx.ready();
 }

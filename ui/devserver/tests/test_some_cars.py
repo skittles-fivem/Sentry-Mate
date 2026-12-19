@@ -156,6 +156,44 @@ class SomeCars(ServerCase):
         for k in ("delivered", "waiting", "dropped", "last_error", "last_error_message", "last_error_ms"):
             self.assertIsNone(mine[k], k)
         self.assertEqual((mine["enabled"], mine["connected"]), (every["enabled"], every["connected"]))
+        # where the broker is: for an admin who sees every car
+        self.assertIsNotNone(every["broker"])
+        self.assertEqual((mine["broker"], mine["tls"]), (None, None))
+
+    def test_5c_key_notices_and_the_two_step_rule(self):
+        """Where the vault's keys lie and the two-step rule of every account are an admin's who sees every car."""
+        codes = lambda c: {n["code"] for n in c.get("/api/v1/notices")["items"]}  # noqa: E731
+        self.assertIn("recovery_key_unsaved", codes(self.c))
+        self.assertNotIn("recovery_key_unsaved", codes(self.a))
+        rule = self.c.get("/api/v1/two-step-policy")
+        self.assertEqual(self.a.get("/api/v1/two-step-policy"), rule)
+        self.a.error("PUT", "/api/v1/two-step-policy", 403, "not_allowed",
+                     body={"outside": True, "confirm_password": "made-up-pass-9"})
+        self.assertEqual(self.c.get("/api/v1/two-step-policy"), rule)
+
+    def test_5d_places(self):
+        """The places their car has used and those they made; another is as one that does not exist."""
+        ids = lambda c: {p["id"] for p in self.walk_of(c, "/api/v1/places")}  # noqa: E731
+        every, mine = ids(self.c), ids(self.a)
+        self.assertTrue(mine)
+        self.assertLess(mine, every)
+        hidden = sorted(every - mine)[0]
+        for m, body in (("GET", None), ("PATCH", {"version": 99, "name": "X"}), ("DELETE", None)):
+            self.a.error(m, f"/api/v1/places/{hidden}", 404, "no_such_place", body=body)
+        own = self.a.json("POST", "/api/v1/places", {"name": "New spot", "kind": "other", "lat": 1.0, "lon": 1.0,
+                                                     "radius_m": 200}, expect=201)
+        self.assertIn(own["id"], ids(self.a))
+        self.a.json("PATCH", f"/api/v1/places/{own['id']}", {"version": own["version"], "name": "Newer spot"})
+        self.a.json("DELETE", f"/api/v1/places/{own['id']}")
+
+    def walk_of(self, c, path):
+        items, nxt = [], None
+        while True:
+            d = c.get(path + (f"?after={nxt}" if nxt else ""))
+            items += d["items"]
+            nxt = d["next"]
+            if not nxt:
+                return items
 
     def test_6_wall_connector_report(self):
         every = self.c.get(REP)
@@ -712,6 +750,44 @@ class SomeCarsStreamDeck(ServerCase):
         finally:
             if self.c.get(self.BASE)["enabled"]:
                 self.c.json("DELETE", self.BASE, {})
+
+    def test_2_a_link_whose_maker_is_gone(self):
+        """It works on, and the admins are told: in the answer of the removal, on its page and in a notice."""
+        a = self.limited_admin("deck-maker")
+        a.json("POST", self.BASE, {"cars": ["c1"], "confirm_password": self.PW}, expect=201)
+        try:
+            v = self.c.get(self.BASE)
+            self.assertEqual((v["made_by"], v["maker_gone"]), ("deck-maker", False))
+            acc = next(x for x in self.c.get("/api/v1/accounts")["items"] if x["name"] == "deck-maker")
+            gone = self.c.json("DELETE", f"/api/v1/accounts/{acc['id']}", {"confirm_password": "sentry-mate-dev"})
+            self.assertEqual([x["kind"] for x in gone["still_on"]], ["stream_deck"])
+            v = self.c.get(self.BASE)
+            self.assertEqual((v["enabled"], v["made_by"], v["maker_gone"]), (True, "deck-maker", True))
+            self.assertIn("stream_deck_maker_gone", [n["code"] for n in self.c.get("/api/v1/notices")["items"]])
+        finally:
+            self.c.json("DELETE", self.BASE, {})
+        self.assertNotIn("stream_deck_maker_gone", [n["code"] for n in self.c.get("/api/v1/notices")["items"]])
+
+    def test_3_an_upload_token_whose_maker_is_gone(self):
+        """Told in the answer that ends what its maker may see; not to a later account of the same name, nor once it is
+        revoked. The token's row never names its maker."""
+        pw = {"confirm_password": "sentry-mate-dev"}
+        a = self.limited_admin("token-maker")
+        t = a.json("POST", "/api/v1/cars/c1/upload-tokens", {}, expect=201)
+        gone = a.json("POST", "/api/v1/cars/c1/upload-tokens", {}, expect=201)
+        a.json("DELETE", f"/api/v1/cars/c1/upload-tokens/{gone['id']}")
+        self.assertNotIn("made_by", t)
+        find = lambda: next(x for x in self.c.get("/api/v1/accounts")["items"] if x["name"] == "token-maker")
+        acc = find()
+        now = self.c.json("PATCH", f"/api/v1/accounts/{acc['id']}", dict(pw, version=acc["version"], cars=["c2"]))
+        left = [{"kind": "upload_token", "id": t["id"], "name": self.c.get("/api/v1/cars/c1")["name"], "car": "c1"}]
+        self.assertEqual(now["still_on"], left)
+        self.assertEqual(self.c.json("DELETE", f"/api/v1/accounts/{acc['id']}", pw)["still_on"], left)
+        self.limited_admin("token-maker")
+        st = self.server.app.store
+        next(x for x in st.accounts.values() if x["name"] == "token-maker")["created_ms"] += 1
+        self.assertNotIn("still_on", self.c.json("DELETE", f"/api/v1/accounts/{find()['id']}", pw))
+
 
 class SomeCarsPaused(ServerCase):
     """A full rebuild paused or put off by the admin who sees every car, read by an admin of some cars (a server of its

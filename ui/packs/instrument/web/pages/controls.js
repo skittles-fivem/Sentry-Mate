@@ -65,6 +65,15 @@ export async function mount(ctx) {
     text: admin ? 'This server has no controls for it.' : ended ? 'Your permission for this car was taken away or has ended. Ask an admin if you still need it.' : 'You have no permission for this car now. It was never given, was taken away, or has ended. Ask an admin if you need it.',
   })));
 
+  // The stream sends a change once, and it may be open already: what it says of this car is kept from before the first read on, and
+  // taken once the page stands (below, "keeping it right"). gap: some of it may have gone unheard, the stream was not open all the time
+  const early = [];
+  let opened = false, gap = false;
+  let hear = (type, d) => { early.push({ type, d, at_ms: now() }); };
+  let streamSaid = (s) => { if (s.state === 'open') opened = true; else gap = true; };
+  const stopHearing = ctx.api.events((ev) => { if (ctx.alive() && ev.data?.car === car.id) hear(ev.type, ev.data); },
+    { types: ['now', 'command', 'carlink'], onStatus: (s) => streamSaid(s) });
+
   // (the histories are no reason to show no buttons: one that could not be read says so in its own panel)
   let raw, history, log = null, live = null;
   try {
@@ -74,9 +83,11 @@ export async function mount(ctx) {
     ]);
     [log, live] = await Promise.all([
       raw.role === 'viewer' ? null : ctx.api.get(`${base}/control/pi-log`, { limit: PAGE }, { fresh: true }).catch(() => null),
-      ctx.api.get(`${base}/now`).catch(() => null),
+      // (asked now: one read ahead for the Overview may say a lock that is no longer so)
+      ctx.api.get(`${base}/now`, null, { fresh: true }).catch(() => null),
     ]);
   } catch (e) {
+    stopHearing();
     if (!ctx.alive() || e?.name === 'AbortError') return;
     if (e.status !== 404) throw e;
     noPermission();
@@ -807,32 +818,40 @@ export async function mount(ctx) {
     } else if (d.confirm || d.relock_failed) readSoon(400, true);
     paint(); paintHistory();
   }
-  let opened = false;
-  ctx.api.events((ev) => { if (ctx.alive() && ev.type === 'command' && ev.data?.car === car.id && ev.data.id) moved(ev.data); }, { types: ['command'],
-    // the events of a gap never come: the lists say what they said
-    onStatus: (s) => {
-      if (!ctx.alive() || gone) return;
-      if (s.state === 'reconnecting' && opened) { reread(); return; }   // (it may be this server that is gone)
-      if (s.state !== 'open') return;
-      if (opened) { reread(); rereadLists(); }
-      opened = true;
-    } });
+  /** The link to the Sentry USB, as a `carlink` event said it at `at_ms`. */
+  function linked(d, at_ms) {
+    heardFrom();
+    C = cc.withLink(C, d, at_ms);
+    paint(); paintSafe();
+  }
+  // from here on an event is taken as it comes (the link's by follow() below), after those that came while the page loaded
+  hear = (type, d) => {
+    if (type === 'command' && d.id) moved(d);
+    else if (type === 'now' && d.now) { live = cc.mergeNow(live || {}, d.now); paint(); }
+  };
+  for (const { type, d, at_ms } of early) { if (type === 'carlink') linked(d, at_ms); else hear(type, d); }
+  // the events of a gap never come: the lists say what they said
+  streamSaid = (s) => {
+    if (!ctx.alive() || gone) return;
+    if (s.state === 'reconnecting' && opened) { reread(); return; }   // (it may be this server that is gone)
+    if (s.state !== 'open') return;
+    if (opened) reread();   // (the first time follow() reads it)
+    rereadLists();
+    opened = true;
+  };
+  // (a `carlink` event says less than /control does)
+  if ((gap && opened) || early.some((x) => x.type === 'carlink')) reread();
+  if (gap && opened) rereadLists();
+  early.length = 0;
 
   follow(ctx.api, {
     type: 'carlink', match: (d) => d?.car === car.id, load: () => ctx.api.get(`${base}/control`, null, { fresh: true }), initial: raw, pollMs: 10000, onError: (e) => { if (ctx.alive() && !gone) { notHeard(e); paint(); } },
     onValue: (d, how) => {
       if (gone) return;
       if (how !== 'event') { takeControl(d); return; }
-      heardFrom();
-      C = cc.withLink(C, d, now());
-      paint(); paintSafe();
+      linked(d, now());
       readSoon(Math.max(300, LINK_MS - (Date.now() - readAt)));
     },
-  });
-  ctx.events('now', (ev) => {
-    if (ev.data?.car !== car.id || !ev.data.now) return;
-    live = cc.mergeNow(live || {}, ev.data.now);
-    paint();
   });
 
   ctx.every(1000, () => {

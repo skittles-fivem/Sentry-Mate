@@ -55,8 +55,8 @@ GET answers TeslamateLocal:
 
 - **PUT** `{ version, mqtt: {...}, database: {...}, confirm_password, code? }` adds (version 0 / not added: 201) or
   replaces the settings. `password`: a string sets it, `null` removes it, left out keeps it, but a kept password
-  goes only to the host it was typed for: changing `host`, `port` or `tls` while a password is saved and not sending
-  `password` again is `422` on `mqtt.password` / `database.password` (`password_resend`).
+  goes only to the host it was typed for: changing `host`, `port`, `tls` or `pin_sha256` while a password is saved and
+  not sending `password` again is `422` on `mqtt.password` / `database.password` (`password_resend`), for a test too.
 - **Plain text rule (422 `plaintext_password`, field `mqtt.password` / `database.password`):** a password (new or kept)
   with `tls: false` needs `allow_unencrypted: true`. Without a password, plain TCP is allowed. `pin_sha256` (64 hex,
   colons allowed) needs `tls`. `prefix`: no `+`, `#`, leading `$`, empty level. `host`: a host name or IP, no scheme.
@@ -117,6 +117,6 @@ TeslaMate".
   to type a version (docs/ui-api.md, `/updates`). `windows_open`, `doors_open` (one flag), the sunroof and `active_route_*` are
   left out (no field yet); `map::target` is the per-topic table.
 - The DB timer (`database.enabled`, not paused) runs at start and every `interval_s`: `catchup::test` (merges the
-  `cars` table into the car list), then for matched cars `catchup::dump` to `<data>/teslamate-local/catchup.dump`,
+  `cars` table into the car list), then for matched cars `catchup::dump` to a sealed `<data>/teslamate-local/catchup.dump.<n>`,
   `Sink::catch_up` on `spawn_blocking`, and the cursor (sealed in the settings file) is saved only if that returned
   Ok; the dump is deleted either way. The database Test uses `catchup::test`.

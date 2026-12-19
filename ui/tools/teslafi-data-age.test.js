@@ -51,6 +51,7 @@ async function note(context, origin, nowMs, { last, came, state, shown }) {
   await page.route((u) => u.pathname === '/api/v1/events', (route) => route.abort());
   await page.route((u) => u.pathname === '/api/v1/cars/c3/now', async (route) => {
     const res = await route.fetch();
+    if (res.status() === 304) return route.fulfill({ response: res }); // (an unchanged answer, 304, has no body: the page keeps the one it has, this test's)
     const body = await res.json();
     if (state) body.state = state;
     body.inputs = (body.inputs || []).filter((i) => i.kind !== 'teslafi_api');

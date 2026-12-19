@@ -134,12 +134,32 @@ pub struct RepairReport {
     /// Purposes already kept aside before this repair (not counted as lost by it).
     #[serde(default)]
     pub unmatched_before: u64,
+    /// Its rebuild did not end, and is not asked for again by itself: it failed or was cancelled, or (a report a server
+    /// before ended as the server had stopped) it was asked for once more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub given_up: bool,
 }
+
+/// The note of a report whose rebuild did not end. A server before ended every report so whose rebuild the server's end
+/// had cut off before it began ([`Engine::repair_carry_on`]): never worded otherwise.
+const NOT_ENDED: &str =
+    "the rebuild that follows a repair did not end (it failed, was cancelled, or the server stopped)";
+/// What [`Lost::what`] says of rows made from the logs that are not back.
+const LOST_LIVE: &str = "drives made from logs";
 
 impl RepairReport {
     /// The rebuild and the putting back are not done yet.
     pub fn running(&self) -> bool {
         self.finished_ms.is_none()
+    }
+
+    /// One a server before ended because the server had stopped, its rows made from the logs not back: taken up again
+    /// by the next look at the car ([`Engine::repair_carry_on`]).
+    pub(crate) fn cut_off(&self) -> bool {
+        !self.running()
+            && !self.given_up
+            && self.notes.iter().any(|n| n == NOT_ENDED)
+            && self.lost.iter().any(|l| l.what == LOST_LIVE)
     }
 }
 
@@ -193,7 +213,7 @@ impl Engine {
 
     /// The way to read the imports' kept uploads, waited for while a web side is expected and not there yet (the
     /// server starting) and the engine is not stopping; `Ok(None)`: no web side is expected (the imports are none).
-    fn import_replay(&self) -> std::result::Result<Option<Arc<dyn ImportReplay>>, Unavailable> {
+    pub(crate) fn import_replay(&self) -> std::result::Result<Option<Arc<dyn ImportReplay>>, Unavailable> {
         loop {
             if let Some(r) = lock(&self.inner.replay).clone() {
                 return Ok(Some(r));
@@ -219,7 +239,7 @@ impl Engine {
     }
 
     /// The cars whose repair ended and has no audit entry yet (the first call looks at every car's report). A report
-    /// still running whose rebuild is not (a failed job, a full rebuild cancelled, a restart) is ended first.
+    /// still running whose rebuild is not is ended first, or its rebuild asked for ([`Engine::settle_repair`]).
     pub fn repairs_to_audit(&self) -> Vec<(CarId, RepairReport)> {
         let mut todo = lock(&self.inner.repair_audit);
         if !todo.scanned {
@@ -246,27 +266,31 @@ impl Engine {
             .collect()
     }
 
-    /// Ends the car's repair report when it is running but nothing is left that would end it: no repair under way,
-    /// no rebuild of the car waiting, running or marked, no full rebuild with the car still to do (or the car's last
-    /// rebuild failed or was cancelled). The purposes are put back on what drives there are, and the report says it
-    /// ended so. A full rebuild of other cars alone is not waited for: when it ends is theirs.
+    /// Looks after the car's repair report when it is running but nothing is left that would end it: no repair under
+    /// way, no rebuild of the car waiting, running or marked, no full rebuild with the car still to do (or the car's
+    /// last rebuild failed or was cancelled). Where the rebuild it waits for was tried, the purposes are put back on
+    /// what drives there are, and the report says it ended so. Where it never was (the server was killed before it
+    /// began, or it was a full rebuild's that ended without the car), it is asked for: the report is noted before the
+    /// table is written again, so the rows made from the logs are never left out for good. A full rebuild of other cars
+    /// alone is not waited for: when it ends is theirs.
     pub fn settle_repair(&self, car: CarId) -> Result<()> {
         let Some(r) = self.repair_report(car)?.filter(RepairReport::running) else { return Ok(()) };
         if self.repair_running(car) || self.full_rebuild_running_for(&|c| c == car) {
             return Ok(());
         }
-        let (waiting, failed) = {
+        let from_ms = r.rebuild_from_ms.unwrap_or(0);
+        let (waiting, failed, tried) = {
             let waiting = lock(&self.inner.pending_jobs).contains_key(&Some(car));
-            let mut running = false;
-            let mut last: Option<(u64, crate::JobStatus)> = None;
-            for v in self.jobs().into_iter().filter(|j| j.car == Some(car) || j.car.is_none()) {
-                if v.status == crate::JobStatus::Running {
-                    running = true;
-                } else if v.started_ms >= r.started_ms && last.is_none_or(|l| v.id > l.0) {
-                    last = Some((v.id, v.status));
-                }
-            }
-            (waiting || running, last.is_some_and(|l| l.1 != crate::JobStatus::Done))
+            // (newest first)
+            let mut jobs: Vec<crate::Job> = self.jobs();
+            jobs.retain(|j| j.car == Some(car) || j.car.is_none());
+            let running = jobs.iter().any(|j| j.status == crate::JobStatus::Running);
+            // (those since the repair)
+            jobs.retain(|j| j.started_ms >= r.started_ms);
+            let failed = jobs.first().is_some_and(|j| j.status != crate::JobStatus::Done);
+            let whole = crate::jobs::What::WHOLE.word();
+            let tried = jobs.iter().find(|j| j.kind == whole && j.from_ms <= from_ms && j.to_ms == u64::MAX);
+            (waiting || running, failed, tried.map(|j| j.status))
         };
         if waiting {
             return Ok(());
@@ -275,10 +299,55 @@ impl Engine {
         if marked && !failed {
             return Ok(());
         }
-        self.finish_repair(
-            car,
-            Some("the rebuild that follows a repair did not end (it failed, was cancelled, or the server stopped)"),
+        if self.is_stopping() {
+            return Ok(());
+        }
+        match tried {
+            Some(crate::JobStatus::Done) => self.finish_repair(car, None),
+            Some(_) => self.finish_repair(car, Some(NOT_ENDED)),
+            // (an engine not started asks for it once it is)
+            None if self.handle().is_err() => Ok(()),
+            None => self.rebuild_repaired(car, &r),
+        }
+    }
+
+    /// Carries on with the car's repair at a look at the car ([`Engine::settle_repair`]). A report a server before ended
+    /// because the server had stopped, its rows made from the logs not back, is taken up again first, once.
+    pub(crate) fn repair_carry_on(&self, car: CarId) -> Result<()> {
+        if let Some(mut r) = self.repair_report(car)?
+            && r.cut_off()
+        {
+            r.given_up = true;
+            r.finished_ms = None;
+            r.audited = false;
+            r.notes.retain(|n| n != NOT_ENDED);
+            r.lost.retain(|l| l.what != LOST_LIVE && !l.what.starts_with("purposes"));
+            records::put(&self.inner.db, NS, &report_key(car), &r)?;
+            // (made again since, by a rebuild someone asked for)
+            if self.live_drives(car)? >= r.live_expected {
+                return self.finish_repair(car, None);
+            }
+        }
+        self.settle_repair(car)
+    }
+
+    /// Asks for the rebuild that follows the car's repair `r`: what is made from the logs from where the loss begins.
+    fn rebuild_repaired(&self, car: CarId, r: &RepairReport) -> Result<()> {
+        self.rebuild_because(
+            crate::Scope { car: Some(car), from_ms: r.rebuild_from_ms, to_ms: None },
+            crate::jobs::What::WHOLE,
+            Cause::new(
+                "table_repaired",
+                "The car's drives table was damaged and repaired: what is made from the logs is made again",
+            ),
+            false,
         )
+        .map(drop)
+    }
+
+    /// How many drives made from logs the car has.
+    fn live_drives(&self, car: CarId) -> Result<u64> {
+        Ok(crate::pipeline::all_rows::<Drive>(&self.inner.db, car, 0, u64::MAX, Some(Source::Live))?.len() as u64)
     }
 
     /// Notes that the audit entry of the car's repair (`started_ms`) is written.
@@ -292,10 +361,12 @@ impl Engine {
         Ok(())
     }
 
-    /// Claims the car for a repair about to be started with [`Engine::repair_table`] (which releases it when it
-    /// returns). `false`: one is under way already.
-    pub fn repair_begin(&self, car: CarId) -> bool {
-        lock(&self.inner.repairing).insert(car)
+    /// Claims the car for a repair about to be started with [`Engine::repair_table`], until the claim is dropped: by
+    /// the work that repairs, once it ends, or by whatever gave up before it started. `None`: one is under way already.
+    pub fn repair_begin(&self, car: CarId) -> Option<RepairClaim> {
+        // (made only once the car is this caller's: a claim dropped frees the car)
+        let mine = lock(&self.inner.repairing).insert(car);
+        mine.then(|| RepairClaim { engine: self.clone(), car })
     }
 
     /// [`Engine::repair_table`] of the drives table.
@@ -311,43 +382,33 @@ impl Engine {
         if table != Table::Drives {
             return Err(crate::Error::Other("only the drives table is repaired".into()));
         }
-        lock(&self.inner.repairing).insert(car);
-        let r = (|| {
-            // (it writes the db by itself, on a thread the engine's stop does not end: none starts once the engine is
-            // stopping, and a stop waits for one under way, which ends before it moves anything, the table as it was:
-            // the repair is asked for again once the server runs)
-            let Some(_writer) = self.writer() else { return Err(crate::Error::Other(crate::STOPPED_HERE.into())) };
-            let l = self.car_lock(car);
-            let held = lock(&l);
-            // (not while the car's TeslaFi rows are being dated again: its kept uploads would be read again at the
-            // times an older server read them, beside the rows moved. The car is claimed above, before this looks,
-            // as the pass stores its job before it looks for a claim: never both)
-            if self.teslafi_utc_pending(car) {
-                return Err(crate::Error::Other(crate::import_rezone::TESLAFI_UTC_BUSY.into()));
-            }
-            let by = self.held_by(car, "the repair of its drives table");
-            let done = self.repair_drives_locked(car)?;
-            drop(by);
-            drop(held);
-            if let Some(r) = &done {
-                self.rebuild_because(
-                    crate::Scope { car: Some(car), from_ms: r.rebuild_from_ms, to_ms: None },
-                    crate::jobs::What::WHOLE,
-                    Cause::new(
-                        "table_repaired",
-                        "The car's drives table was damaged and repaired: what is made from the logs is made again",
-                    ),
-                    false,
-                )?;
-            }
-            Ok(done)
-        })();
-        lock(&self.inner.repairing).remove(&car);
-        r
+        // (claimed here unless the caller holds the claim already, which then frees the car)
+        let _claim = self.repair_begin(car);
+        // (it writes the db by itself, on a thread the engine's stop does not end: none starts once the engine is
+        // stopping, and a stop waits for one under way, which ends before it moves anything, the table as it was:
+        // the repair is asked for again once the server runs)
+        let Some(_writer) = self.writer() else { return Err(crate::Error::Other(crate::STOPPED_HERE.into())) };
+        let l = self.car_lock(car);
+        let held = lock(&l);
+        // (not while the car's TeslaFi rows are being dated again: its kept uploads would be read again at the
+        // times an older server read them, beside the rows moved. The car is claimed above, before this looks,
+        // as the pass stores its job before it looks for a claim: never both)
+        if self.teslafi_utc_pending(car) {
+            return Err(crate::Error::Other(crate::import_rezone::TESLAFI_UTC_BUSY.into()));
+        }
+        let by = self.held_by(car, "the repair of its drives table");
+        let done = self.repair_drives_locked(car)?;
+        drop(by);
+        drop(held);
+        if let Some(r) = &done {
+            // (a server killed before it begins asks for it at its next start, from the report: [`Engine::settle_repair`])
+            self.rebuild_repaired(car, r)?;
+        }
+        Ok(done)
     }
 
-    /// [`Engine::repair_drives_table`] without the rebuild (the report stays running until [`Engine::settle_repair`]
-    /// or a rebuild ends it). For tests.
+    /// [`Engine::repair_drives_table`] without the rebuild, as a server killed before it was asked for leaves it (the
+    /// report stays running until a rebuild ends it, which [`Engine::settle_repair`] asks for). For tests.
     #[doc(hidden)]
     pub fn repair_drives_table_without_rebuild(&self, car: CarId) -> Result<Option<RepairReport>> {
         let l = self.car_lock(car);
@@ -617,17 +678,18 @@ impl Engine {
     pub(crate) fn finish_repair(&self, car: CarId, note: Option<&str>) -> Result<()> {
         let db = &self.inner.db;
         let Some(mut r) = self.repair_report(car)?.filter(RepairReport::running) else { return Ok(()) };
-        let live = crate::pipeline::all_rows::<Drive>(db, car, 0, u64::MAX, Some(Source::Live))?.len() as u64;
+        let live = self.live_drives(car)?;
         let moved = logbook::relink_purposes(db, car)?;
         r.relinked += moved.relinked;
         r.unmatched = moved.unmatched;
         r.rebuilt = Some(live.saturating_sub(r.live_salvaged));
         if let Some(n) = note {
             r.notes.push(n.to_string());
+            r.given_up = true;
         }
         if live < r.live_expected {
             r.lost.push(Lost {
-                what: "drives made from logs".into(),
+                what: LOST_LIVE.into(),
                 source: "can".into(),
                 from_ms: r.rebuild_from_ms,
                 to_ms: None,
@@ -654,6 +716,20 @@ impl Engine {
 pub(crate) struct AuditList {
     scanned: bool,
     cars: std::collections::BTreeSet<CarId>,
+}
+
+/// A car claimed for a repair of its drives table ([`Engine::repair_begin`]), free again once this is dropped, however
+/// the work that holds it ends.
+#[must_use]
+pub struct RepairClaim {
+    engine: Engine,
+    car: CarId,
+}
+
+impl Drop for RepairClaim {
+    fn drop(&mut self) {
+        lock(&self.engine.inner.repairing).remove(&self.car);
+    }
 }
 
 #[cfg(test)]

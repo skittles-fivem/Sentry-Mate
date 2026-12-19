@@ -602,14 +602,39 @@ async fn a_session_an_admin_gave_to_a_car_outside_the_link_takes_its_connector_o
     w.stop();
 }
 
+/// The server's clock set back (it started hours ahead): an answer kept from before is not shown until the clock gets
+/// there again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clock_set_back_does_not_freeze_the_readings() {
+    let w = world().await;
+    let mut admin = w.s.admin().await;
+    let token = w.link(&mut admin, &["c1"]).await;
+    let right = w.s.app.now();
+    w.s.advance(3 * 3_600_000);
+    let path = format!("{WC}/wc1");
+    let before = w.read(&path, &token).await.json()["at_ms"].as_u64().unwrap();
+    w.s.clock_ms.store(right, std::sync::atomic::Ordering::Relaxed);
+    // the connector is read again, its session still the same one
+    for _ in 0..200 {
+        if w.svc.status("wc1").vitals_ms.is_some_and(|t| t > before) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(w.svc.status("wc1").vitals_ms.unwrap() > before, "the fake was read again");
+    let after = w.read(&path, &token).await.json()["at_ms"].as_u64().unwrap();
+    assert!(after > before, "still the answer from before the clock was set back: {after}");
+    w.stop();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_token_opens_the_deck_routes_only_with_the_links_own_limits() {
     let w = world().await;
     let mut admin = w.s.admin().await;
 
-    // without a link, a wrong or no token: as the car routes answer
+    // without a link: as a wrong token, as the car routes answer
     let r = w.read(WC, "smd_anything").await;
-    assert_eq!((r.status, r.code().as_deref()), (404, Some("no_link")));
+    assert_eq!((r.status, r.code().as_deref()), (401, Some("bad_token")));
     let token = w.link(&mut admin, &["c1"]).await;
     let r = w.read(WC, "smd_wrong").await;
     assert_eq!((r.status, r.code().as_deref()), (401, Some("bad_token")));

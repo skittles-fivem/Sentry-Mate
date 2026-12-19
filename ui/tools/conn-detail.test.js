@@ -3,6 +3,7 @@
 // that came while the list was paused wait behind "N new · show" and go on top, once each, when it goes on; and a link
 // to one CAN key's logs (Data health) reads that key's logs from the first read on, its CSV too; a key the car does
 // not have reads as every key; an admin of some cars has no connection's live view, only their car's CAN Bridge view.
+// A new log of a CAN Bridge is on its list at the first word of it, also one that came while the list was loading.
 // Run: node --test ui/tools/conn-detail.test.js. `PACKS=a,b` runs only those. Skipped when Playwright is not installed.
 'use strict';
 
@@ -189,6 +190,95 @@ for (const pack of PACKS) {
         assert.deepEqual([...errors, ...own.errors], []);
         await own.page.close();
         await some.close();
+      }
+    } finally {
+      await server.stop();
+      await browser.close();
+    }
+  });
+}
+
+// Before the page's own scripts: a stream that opens at once and sends what window.__send is given.
+function fakeStream() {
+  const open = new Set();
+  window.EventSource = class extends EventTarget {
+    constructor(url) {
+      super();
+      this.url = String(url);
+      this.readyState = 0;
+      setTimeout(() => {
+        if (this.readyState === 2) return;
+        this.readyState = 1;
+        open.add(this);
+        this.dispatchEvent(new Event('open'));
+      }, 0);
+    }
+    close() { this.readyState = 2; open.delete(this); }
+  };
+  window.__send = (type, data) => {
+    for (const es of open) es.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(data) }));
+    return open.size;
+  };
+}
+
+const NEW_LOG = 987654; // its number: the top row says #987,654 or #987654
+for (const pack of PACKS) {
+  test(`${pack}: a new log is listed at the first word of it, also while the list loads`, { skip: !playwright && 'Playwright is not installed', timeout: 120000 }, async () => {
+    const browser = await playwright.chromium.launch();
+    const server = await devServer(pack);
+    try {
+      const overview = await (await browser.newContext()).request.get(`${server.origin}/api/v1/integrations/overview`).then((r) => r.json());
+      for (const when of ['listed', 'loading', 'nothing new']) {
+        const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+        await context.addInitScript(fakeStream);
+        const page = await context.newPage();
+        const errors = [];
+        page.on('pageerror', (e) => errors.push(e.message));
+        let more = false, release, listAsked;
+        const held = when === 'loading' ? new Promise((r) => { release = r; }) : null;
+        const asked = new Promise((r) => { listAsked = r; });
+        const change = async (route, f) => {
+          const { 'if-none-match': _, ...headers } = route.request().headers(); // (whole each time, never a 304)
+          const res = await route.fetch({ headers });
+          const body = await res.json();
+          if (more) f(body);
+          const { etag: __, ...out } = res.headers();
+          return () => route.fulfill({ status: 200, headers: out, json: body }).catch(() => {}); // (the page may have left it)
+        };
+        await page.route((u) => u.pathname === '/api/v1/cars/c1/logs' && !u.searchParams.has('after'), async (route) => {
+          const go = await change(route, (b) => b.items.unshift({ ...b.items[0], name: b.items[0].name.replace(/_\d+\.log\.xz$/, `_${NEW_LOG}.log.xz`) }));
+          listAsked();
+          await held;
+          await go();
+        });
+        await page.route((u) => u.pathname === '/api/v1/cars/c1/logs/totals', async (route) => (await change(route, (b) => { b.count += 1; }))());
+        await page.goto(`${server.origin}/settings/integrations?conn=smo:c1`);
+        await asked;
+        if (!held) await page.waitForSelector('.cd-logs tr[data-vl-row]', { timeout: 30000 });
+        const before = held ? null : await seqs(page);
+        // the stream's first word of the connection
+        const word = structuredClone(overview);
+        const row = word.connections.find((c) => c.id === 'smo:c1');
+        if (when !== 'nothing new') { more = true; row.newest_log_ms += 60000; row.day.count += 1; }
+        // (the totals are read again after the list: the last thing the page does when no row is new)
+        const again = when !== 'nothing new' ? null : page.waitForResponse((r) => new URL(r.url()).pathname === '/api/v1/cars/c1/logs/totals', { timeout: 20000 });
+        assert.equal(await page.evaluate((d) => window.__send('connections', d), word), 1, 'the one stream');
+        release?.();
+        if (when === 'nothing new') {
+          await (await again).finished();
+          await page.evaluate(() => new Promise((r) => { requestAnimationFrame(() => requestAnimationFrame(r)); }));
+          assert.deepEqual(await seqs(page), before, `${pack}: no row twice`);
+        } else {
+          await page.waitForFunction((n) => document.querySelector('.cd-table tr[data-vl-row="0"]')?.textContent.replace(/,/g, '').includes(`#${n}`), NEW_LOG, { timeout: 20000 });
+          const now = await seqs(page);
+          assert.equal(now.filter((n) => n === NEW_LOG).length, 1, `${pack}: once: ${now}`);
+          assert.equal(new Set(now).size, now.length, `${pack}: no row twice: ${now}`);
+          const count = await page.evaluate(() => fetch('/api/v1/cars/c1/logs/totals', { headers: { 'X-Sentry-Mate': '1' } }).then((r) => r.json()).then((t) => t.count));
+          const shown = await page.locator('.cd-lede-n').innerText();
+          assert.equal(Number(/^([\d,]+) logs/.exec(shown)[1].replace(/,/g, '')), count, `${pack}: the count goes along: ${shown}`);
+        }
+        assert.deepEqual(errors, []);
+        await context.close();
       }
     } finally {
       await server.stop();

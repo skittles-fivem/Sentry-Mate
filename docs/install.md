@@ -42,7 +42,9 @@ Every command is in [commands.md](commands.md). The bridge app in detail is in
   `ghcr.io/skittles-fivem/sentry-mate`, and you only download the compose
   file. Internet is needed to pull the image and its updates. While it runs,
   Sentry Mate makes no outgoing connections unless an admin turns one on
-  (MQTT, a Tesla account, a move: [security](security.md#security)).
+  (MQTT, a Tesla account, a move), but for one: it downloads a public list
+  of towns from GeoNames once it has a car
+  ([security](security.md#security)).
   Home Assistant through MQTT is set up from the web pages:
   [home-assistant.md](home-assistant.md).
   Building the image yourself is
@@ -259,7 +261,8 @@ On TrueNAS SCALE 24.10 or newer, install it as a custom app with
    SHA-256 <64 hex digits>`. Once you are signed in as the admin, the web
    pages show it too, with a *Copy* button: *Settings → Server and access →
    Certificate, recovery key and backups*. A new certificate (for example
-   after you add a host name) is made there too, with *Make a new
+   after you add a public host name; ones of your home network are
+   [left out](security.md#security)) is made there too, with *Make a new
    certificate*; then enter its SHA-256 in the CAN Bridge again.
 
 4. **Recovery key.** In *System → Shell*, with your keys dataset's path
@@ -502,7 +505,7 @@ unencrypted (local network only)**, which is off by default; tick it only when
 both machines are on your own local network. Without a password, plain TCP
 needs no tick. Passwords are sealed on the server and never shown again; a
 saved password is only sent to the host it was typed for, so changing the
-host, port or TLS asks for it again. To pin a self-signed certificate, turn
+host, port, TLS or the pinned certificate asks for it again. To pin a self-signed certificate, turn
 TLS on and paste its SHA-256.
 
 To stop for a while, pause it; to stop for good, remove it (its sealed
@@ -968,9 +971,11 @@ app, change the line marked `CHANGE` to the new path, and *Save*. Check
 | 10100/tcp | CAN Bridge uploads, HTTPS, TLS 1.3 only | Published: the Screenmate connects to it. |
 | 10101/tcp | The web UI, HTTPS, TLS 1.3 only, the same certificate (a plain `http://` address is sent on to `https://`) | Published: open it in a browser. |
 
-- Outgoing: none unless you turn one on. With a Tesla account, HTTPS (443)
-  to Tesla's hosts ([Add a Tesla account](#add-a-tesla-account)); with
-  MQTT, the broker's port.
+- Outgoing: HTTPS (443) to `download.geonames.org`, for the list of towns
+  that names your charges and stops (once, when the server has a car); no
+  other unless you turn one on. With a Tesla account, also to Tesla's
+  hosts ([Add a Tesla account](#add-a-tesla-account)); with MQTT, the
+  broker's port.
 - Sentry Six Manager uses 9000 and 10000, so both run on one server
   ([Running next to TeslaMate and Sentry Six Manager](cars-and-bridge.md#running-next-to-teslamate-and-sentry-six-manager)).
 - Another app already on 10101 or 10100: change only the left number (for example
@@ -993,6 +998,69 @@ app, change the line marked `CHANGE` to the new path, and *Save*. Check
   the home network: the "two-step sign-in from outside" rule then doesn't hold
   for visitors over IPv6. Keep 10101 closed to IPv6 from the internet, or turn
   IPv6 on for the compose network ([security](security.md#security)).
+
+### Behind a reverse proxy
+
+To open the web UI from the internet, a VPN into your home network is the
+safest way. For a public address with a reverse proxy (nginx, Caddy, Traefik):
+
+1. Turn on two-step sign-in for every account, then the rule that asks for it
+   (**Settings → Server and access**).
+2. Give Sentry Mate a name of its own (`cars.example.org`), not a path, and
+   pass it on to `https://` port 10101 (TLS 1.3 only). Let the proxy set
+   `X-Forwarded-For`. For nginx:
+
+   ```nginx
+   location / {
+       proxy_pass https://192.0.2.20:10101;
+       proxy_ssl_protocols TLSv1.3;
+       proxy_http_version 1.1;
+       proxy_set_header Host $host;
+       proxy_set_header X-Forwarded-For $remote_addr;
+       proxy_buffering off;          # the live values are a stream
+       proxy_read_timeout 1h;
+       client_max_body_size 64m;
+   }
+   ```
+
+3. Open the web UI through the proxy and sign in. **Your sessions** on
+   **Settings → Server and access** shows the proxy's address: enter it under
+   **Reverse proxies** on that page. A new visit through the proxy then shows
+   your own address. Enter only the proxy, never the range your devices at home
+   are in: a listed address that names no visitor counts as outside. A list that
+   would shut you out (the rule is on and your own account has no two-step
+   sign-in) is not saved, and the page says why.
+4. Let the internet reach only the proxy. Don't forward 10101 on the router.
+   If the proxy runs on the same host, publish the port to the host alone
+   (`"127.0.0.1:10101:10101"`); the proxy then shows as Docker's gateway
+   (172.x.0.1), and listing that is safe only because nobody else can come
+   through it. If the proxy runs in Docker too, put both in one network and
+   list the proxy's own address.
+
+Until the proxy is listed, all its visitors count as one address: wrong
+passwords of a stranger make everybody wait who comes through it. If you can't
+sign in through the proxy, open the server's own address at home. What the
+server believes of a proxy, and when: [security](security.md#security). The CAN
+Bridge doesn't need the proxy: it uploads to 10100 and pins the certificate.
+
+A list can still shut out others than the one who saves it. If it has devices
+at home in it and you can't sign in from them (the right password is called
+wrong), sign in at home from a device whose address is not in the list, or
+through the proxy when it sets `X-Forwarded-For`, and correct the list. With
+neither, empty it as an admin who sees every car, from a computer
+at home: name a home address yourself, as a listed address may. Put your name
+and password in a file `me.json` (`{"name":"...","password":"..."}`), then:
+
+```sh
+S=https://192.0.2.20:10101
+H='X-Forwarded-For: 127.0.0.1'; J='Content-Type: application/json'; X='X-Sentry-Mate: 1'
+curl -k -c c.txt -H "$H" -H "$J" -H "$X" -d @me.json $S/api/v1/session
+curl -k -b c.txt -H "$H" $S/api/v1/settings   # look for "version" at the end
+curl -k -b c.txt -H "$H" -H "$J" -H "$X" -X PATCH -d '{"version":7,"trusted_proxies":[]}' $S/api/v1/settings
+rm me.json c.txt
+```
+
+with the version you read in place of 7.
 
 ## Settings
 

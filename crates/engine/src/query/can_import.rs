@@ -13,7 +13,8 @@
 //! only a log signed and unchanged since (by the paired key, or the first signed log of a new key) is stored. A log
 //! that is unsigned, has no sidecar beside it, was changed, is signed for another car key or by another key is
 //! refused and counted with why; it is never stored. A log already here (the same name and SHA-256) is counted, not
-//! stored again; a different file under a name already here is refused. A sidecar for a log here without one is
+//! stored again (one stored but never judged, as a stop between the two leaves it, is judged now); a different file
+//! under a name already here is refused. A sidecar for a log here without one is
 //! checked the same way before it is stored (one signed by another key is refused and counted). Stopping part way
 //! loses nothing: a run started again skips what is here and finishes a log left part way from where it stopped.
 //! The check counts as the run would: a log twice in the zip once, and the key's chain with the logs here.
@@ -663,6 +664,12 @@ impl<R: Read> Walk<'_, '_, R> {
                 }
                 return Ok(());
             }
+            // stored but never judged (a run or an upload cut off between the two): judged now
+            if self.pass.store && self.unjudged(&key, &name, &log.sha)? {
+                self.wait_for_engine()?;
+                let _pass = self.enter()?;
+                self.judge(&key, &name)?;
+            }
             self.count_already(&key);
             return Ok(());
         }
@@ -725,6 +732,21 @@ impl<R: Read> Walk<'_, '_, R> {
             k.imported += 1;
         }
         Ok(())
+    }
+
+    /// Whether a log here already (its SHA-256 `sha`) has no verdict, or one that is not of it and its sidecar as
+    /// they are stored.
+    fn unjudged(&self, key: &str, name: &str, sha: &str) -> Result<bool, CanImportError> {
+        let (e, side_name) = (self.e, format!("{name}.json"));
+        let Some(rec) = e.judge().record_here(key, name) else { return Ok(true) };
+        if !rec.judged_with(false, sha) {
+            return Ok(true);
+        }
+        if !e.store().exists(&side_name) {
+            return Ok(false);
+        }
+        let (side_sha, _) = e.store().hash_here(&side_name).map_err(|x| CanImportError::Store(x.message))?;
+        Ok(!rec.judged_with(true, &side_sha))
     }
 
     fn count_already(&mut self, key: &str) {
@@ -837,14 +859,20 @@ impl<R: Read> Walk<'_, '_, R> {
         name: &str,
         side: Vec<u8>,
     ) -> Result<Option<ingest::judge::Record>, CanImportError> {
-        let (e, rt) = (self.e, rt(self.e)?);
+        let e = self.e;
         let side_name = format!("{name}.json");
         if !e.store().exists(&side_name) {
             let sha = hex::encode(Sha256::digest(&side));
             let n = side.len() as u64;
             e.store().receive_here(&side_name, &side, 0, n, &sha).map_err(|x| CanImportError::Store(x.message))?;
         }
-        let rec = rt.block_on(e.judge().arrived(&side_name))?;
+        self.judge(key, name)
+    }
+
+    /// Judges a stored log with its sidecar and tells the engine.
+    fn judge(&mut self, key: &str, name: &str) -> Result<Option<ingest::judge::Record>, CanImportError> {
+        let (e, rt) = (self.e, rt(self.e)?);
+        let rec = rt.block_on(e.judge().judge_left(&format!("{name}.json")))?;
         if let Some(r) = &rec
             && r.status != Status::Waiting
         {

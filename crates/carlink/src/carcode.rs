@@ -1,6 +1,6 @@
 //! Car codes (B.5): the Pi-held TOTP second factor, and the D.2 rules for when `cc` is checked.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 
 /// TOTP parameters (B.5): RFC 6238, HMAC-SHA-1, 6 digits, 30 s steps, ±1 step.

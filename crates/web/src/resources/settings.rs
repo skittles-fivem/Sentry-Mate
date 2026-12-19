@@ -2,12 +2,18 @@
 //!
 //! The server's defaults (units, range, car order) that everyone's preferences start from, where addresses and map
 //! tiles come from, the release check (off by default; [`super::release`]),
-//! links to other sites, the proxy for what the server fetches itself, and the host names the next certificate is
-//! made for (an empty list: the running certificate's names). Kept in the history's database (sealed with the vault)
-//! under the `server` setting; until a first change, every value is its default.
+//! links to other sites, the proxy for what the server fetches itself, and the host names this server is reached by
+//! (until some are saved, or none: the running certificate's names). The addresses the server writes for other devices
+//! use them, and the next certificate is made for them, but for the ones of the home network, which go in only with
+//! `cert_private_names` (anyone who reaches a port can read the certificate). Kept in the history's database (sealed
+//! with the vault) under the `server` setting; until a first change, every value is its default.
+//! `trusted_proxies` are the owner's reverse proxies in front of the web port ([`crate::server`]).
+//! A list by which the admin saving it would no longer count as at home, when the two-step rule would then shut them
+//! out, is refused (`409 two_step_first`).
 //!
 //! The frame follows the settings at once: [`apply`] sets the preference defaults ([`AppState::set_defaults`],
-//! which pushes a `prefs` event to every open stream when they change) and the tile origins of the packs' CSP
+//! which pushes a `prefs` event to every open stream when they change), the reverse proxies (every open stream ends
+//! when they change, and the pages open theirs again) and the tile origins of the packs' CSP
 //! ([`AppState::set_tiles`]), at start ([`init`]) and after every change. A change of units also goes to the MQTT
 //! settings, so MQTT publishes (and `/cars/{car}/events` shows) values in the server's units.
 //!
@@ -18,10 +24,11 @@
 
 use crate::ctx::target;
 use crate::units::{self, Defaults, Units};
-use crate::{ApiError, ApiResult, AppState, Fields, JsonBody, Viewer, ids};
+use crate::{ApiError, ApiResult, AppState, Conn, Event, Fields, JsonBody, Viewer, ids};
 use axum::extract::State;
+use axum::http::HeaderMap;
 use axum::routing::get;
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use engine::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -38,6 +45,7 @@ pub const GEOCODE_MODES: &[&str] = &["offline", "online"];
 pub const TILE_MODES: &[&str] = &["offline", "online"];
 pub const DATASETS: &[&str] = &["cities1000", "cities500"];
 pub const MAX_HOST_NAMES: usize = 10;
+pub const MAX_TRUSTED_PROXIES: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -260,8 +268,16 @@ pub struct ServerSettings {
     pub release_check: ReleaseCheck,
     pub outside_links: OutsideLinks,
     pub outbound: Outbound,
-    /// The names the next certificate is made for (the one running now keeps its own: `/network`).
+    /// The owner's reverse proxies in front of the web port (addresses and ranges, [`accounts::net::Net`]): the address
+    /// they name in `X-Forwarded-For` is who asks ([`crate::server`]). Empty: no such header is believed.
+    pub trusted_proxies: Vec<String>,
+    /// The names this server is reached by: the next certificate is made for them ([`next_cert_names`]; the one
+    /// running now keeps its own: `/network`).
     pub host_names: Vec<String>,
+    /// An admin saved an empty `host_names`: it stays empty, not the running certificate's names. (Not answered.)
+    pub no_host_names: bool,
+    /// The next certificate holds the names of the home network too, for every stranger to read.
+    pub cert_private_names: bool,
     /// The IANA time zone a new car starts in (Settings: Cars changes each car's own). None until it is set, at
     /// first-run setup from the admin's browser or here: then new cars start in the container's `TZ`, else UTC.
     pub default_time_zone: Option<String>,
@@ -281,7 +297,10 @@ impl Default for ServerSettings {
             release_check: ReleaseCheck::default(),
             outside_links: OutsideLinks::default(),
             outbound: Outbound::default(),
+            trusted_proxies: Vec::new(),
             host_names: Vec::new(),
+            no_host_names: false,
+            cert_private_names: false,
             default_time_zone: None,
             import_gap_fill: ImportGapFill::default(),
             full_rebuild: FullRebuild::default(),
@@ -352,17 +371,49 @@ pub fn load(e: &Engine, cert_names: &[String]) -> ApiResult<ServerSettings> {
         None => Ok(ServerSettings { host_names: default_host_names(cert_names), ..ServerSettings::default() }),
     }
     .map(|mut s| {
-        // none saved: the default names
-        if s.host_names.is_empty() {
+        // none saved: the default names (an empty list that was saved stays empty)
+        if s.host_names.is_empty() && !s.no_host_names {
             s.host_names = default_host_names(cert_names);
         }
         s
     })
 }
 
-/// The names the next certificate is made for when none are saved: those of the running one, but `localhost`, and
-/// only the ones that are host names or addresses ([`cert_host_name`], as a saved name must be: the running one's
-/// may come from `SENTRY_MATE_NAMES` as written, spaces and all), each once.
+/// The host names an admin saved, or were kept for them ([`keep_host_names`]): empty when none are.
+pub fn saved_host_names(app: &AppState) -> Vec<String> {
+    let saved = app.service::<Engine>().ok().and_then(|e| e.db().setting(KEY).ok().flatten());
+    saved.and_then(|v| serde_json::from_value::<ServerSettings>(v).ok()).map(|s| s.host_names).unwrap_or_default()
+}
+
+/// Before a new certificate takes the running one's place: the host names only the running one holds are saved, so
+/// the addresses made from them stay as they are when the new one leaves them out. Nothing else changes (nor the
+/// version: the names are the ones `GET` answered already).
+pub fn keep_host_names(app: &AppState, e: &Engine) -> ApiResult<ServerSettings> {
+    let _one = CHANGES.lock().unwrap_or_else(|p| p.into_inner());
+    let s = load(e, &cert_names(app))?;
+    // (settings that can't be read are never written over by themselves)
+    let readable = match e.db().setting(KEY) {
+        Ok(Some(v)) => serde_json::from_value::<ServerSettings>(v).is_ok(),
+        Ok(None) => true,
+        Err(_) => false,
+    };
+    if readable && s.host_names != saved_host_names(app) {
+        let value = serde_json::to_value(&s)?;
+        e.db().set_setting(KEY, value).map_err(|err| ApiError::server(format!("saving the server settings: {err}")))?;
+    }
+    Ok(s)
+}
+
+/// The names the next certificate is made for, beside `localhost`: the host names but for the ones of the home
+/// network ([`ingest::server::private_name`]), unless an admin asked for those too.
+pub fn next_cert_names(s: &ServerSettings) -> Vec<String> {
+    let goes_in = |n: &&String| s.cert_private_names || !ingest::server::private_name(n);
+    s.host_names.iter().filter(goes_in).cloned().collect()
+}
+
+/// The host names when none are saved: those of the running certificate, but `localhost`, and only the ones that are
+/// host names or addresses ([`cert_host_name`], as a saved name must be: the running one's may come from
+/// `SENTRY_MATE_NAMES` as written, spaces and all), each once.
 fn default_host_names(cert_names: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for n in cert_names.iter().filter_map(|n| cert_host_name(n)) {
@@ -384,14 +435,22 @@ fn cert_host_name(n: &str) -> Option<String> {
     is_host_name(&n).then_some(n)
 }
 
+/// The saved `trusted_proxies`, read.
+fn proxy_nets(s: &ServerSettings) -> Vec<accounts::net::Net> {
+    s.trusted_proxies.iter().filter_map(|p| accounts::net::Net::parse(p)).collect()
+}
+
 /// Makes the frame follow `s`: the preference defaults (pushing `prefs` events only when they changed), the tile
-/// origins, the proxy, and the release check's switch.
+/// origins, the reverse proxies (ending the open streams when they changed), the proxy, and the release check's switch.
 pub fn apply(app: &AppState, s: &ServerSettings) {
     let d = s.defaults();
     if app.defaults() != d {
         app.set_defaults(d);
     }
     app.set_tiles(s.tile_origins());
+    if crate::server::set_trusted_proxies(proxy_nets(s)) {
+        app.events.publish(Event::PolicyChanged);
+    }
     if let Some(z) = s.default_time_zone.as_deref()
         && let Ok(e) = app.service::<Engine>()
     {
@@ -448,7 +507,9 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// The settings as one account sees them: `car_order` lists only the cars it sees, and `default_time_zone` is the
-/// zone new cars start in now (the container's `TZ`, else UTC, until one is saved).
+/// zone new cars start in now (the container's `TZ`, else UTC, until one is saved). An account that is no admin is not
+/// told where the server is reached and what it asks (its host names, the proxy, the address service and the typed tile
+/// address, which may hold a key): those read as not set. Only the answer is: the saved settings stay as they are.
 fn view(app: &AppState, v: &Viewer, s: &ServerSettings) -> Value {
     let mut out = serde_json::to_value(s).unwrap_or_else(|_| json!({}));
     if s.default_time_zone.is_none()
@@ -463,6 +524,17 @@ fn view(app: &AppState, v: &Viewer, s: &ServerSettings) -> Value {
         .map(|c| Value::from(c.as_str()))
         .collect();
     out["car_order"] = Value::Array(order);
+    // (only how an empty `host_names` is kept)
+    if let Some(o) = out.as_object_mut() {
+        o.remove("no_host_names");
+    }
+    if !v.is_admin() {
+        out["host_names"] = json!([]);
+        out["trusted_proxies"] = json!([]);
+        out["outbound"]["proxy"] = Value::Null;
+        out["geocode"]["url"] = Value::Null;
+        out["tiles"]["online_url"] = Value::Null;
+    }
     out
 }
 
@@ -472,7 +544,47 @@ async fn read(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value>> 
     Ok(Json(view(&app, &v, &s)))
 }
 
-async fn change(State(app): State<AppState>, v: Viewer, body: JsonBody) -> ApiResult<Json<Value>> {
+/// Why an admin of some cars may not change [`of_every_car`].
+const EVERY_CAR: &str = "Address lookup, map tiles, the proxy, the default time zone, import gap filling and automatic \
+     full rebuilds act on every car: only an admin who sees every car can change them.";
+
+/// The settings that send every car's places to an address of the admin's choice (the address lookup's, the tiles'),
+/// every car's requests to Tesla and TeslaFi through a host of their choice (the proxy, which sees when each is made
+/// and can cut them), or change every car's history (their addresses, their times, what an import fills, their
+/// rebuild).
+fn of_every_car(s: &ServerSettings) -> (&Geocode, &Tiles, &Outbound, &Option<String>, &ImportGapFill, &FullRebuild) {
+    (&s.geocode, &s.tiles, &s.outbound, &s.default_time_zone, &s.import_gap_fill, &s.full_rebuild)
+}
+
+/// Why an admin of some cars may not change `trusted_proxies`: it decides who counts as at home for every account, as
+/// the two-step rule does.
+const EVERY_ACCOUNT: &str = "The reverse proxies decide for every account whether it signs in from home: only an admin \
+     who sees every car can change them.";
+
+/// Why a list of reverse proxies that would shut out the admin saving it is refused.
+const SHUTS_YOU_OUT: &str = "Nothing was saved: with this list, this browser would count as outside your home network, \
+     and from there your account needs two-step sign-in, which it does not have. You would be signed out and could not \
+     sign in again. Turn on two-step sign-in for your account first, or list only the proxy's own address, never the \
+     addresses of your devices at home. If you came through the proxy, it must set X-Forwarded-For.";
+
+/// `409 two_step_first` when the two-step rule would shut `v` out by the reverse proxies of `new`, as turning the rule
+/// itself on is refused then (`accounts::Accounts::change_two_step_policy`).
+fn not_shut_out(app: &AppState, v: &Viewer, conn: &Conn, headers: &HeaderMap, new: &ServerSettings) -> ApiResult<()> {
+    let rule = app.accounts.two_step_policy();
+    let asked_outside = rule.everyone || rule.outside;
+    if asked_outside && !v.signed_in().account.two_step && !conn.at_home_with(headers, &proxy_nets(new)) {
+        return Err(ApiError::conflict("two_step_first", SHUTS_YOU_OUT));
+    }
+    Ok(())
+}
+
+async fn change(
+    State(app): State<AppState>,
+    v: Viewer,
+    Extension(conn): Extension<Conn>,
+    headers: HeaderMap,
+    body: JsonBody,
+) -> ApiResult<Json<Value>> {
     let e = app.service::<Engine>()?;
     let who = v.clone();
     let (before, after, zone_moved) = app
@@ -483,6 +595,13 @@ async fn change(State(app): State<AppState>, v: Viewer, body: JsonBody) -> ApiRe
                 return Err(ApiError::stale_version(cur.version));
             }
             let mut new = patched(app, &who, &cur, &body)?;
+            if of_every_car(&cur) != of_every_car(&new) {
+                who.every_car(EVERY_CAR)?;
+            }
+            if cur.trusted_proxies != new.trusted_proxies {
+                who.every_car(EVERY_ACCOUNT)?;
+                not_shut_out(app, &who, &conn, &headers, &new)?;
+            }
             new.version = cur.version + 1;
             let value = serde_json::to_value(&new)?;
             e.db()
@@ -509,7 +628,9 @@ async fn change(State(app): State<AppState>, v: Viewer, body: JsonBody) -> ApiRe
         ("release check", before.release_check == after.release_check),
         ("links to other sites", before.outside_links == after.outside_links),
         ("proxy", before.outbound == after.outbound),
+        ("trusted reverse proxies", before.trusted_proxies == after.trusted_proxies),
         ("host names", before.host_names == after.host_names),
+        ("home network names in the certificate", before.cert_private_names == after.cert_private_names),
         ("default time zone", before.default_time_zone == after.default_time_zone),
         ("import gap filling", before.import_gap_fill == after.import_gap_fill),
         ("automatic full rebuilds", before.full_rebuild == after.full_rebuild),
@@ -690,7 +811,9 @@ fn patched(app: &AppState, v: &Viewer, cur: &ServerSettings, body: &JsonBody) ->
         "release_check",
         "outside_links",
         "outbound",
+        "trusted_proxies",
         "host_names",
+        "cert_private_names",
         "default_time_zone",
         "import_gap_fill",
         "full_rebuild",
@@ -849,6 +972,28 @@ fn patched(app: &AppState, v: &Viewer, cur: &ServerSettings, body: &JsonBody) ->
     {
         new.outbound.proxy = p.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     }
+    if let Some(p) = body.get("trusted_proxies") {
+        match p.as_array().and_then(|a| a.iter().map(Value::as_str).collect::<Option<Vec<_>>>()) {
+            None => bad.add("trusted_proxies", "Must be a list of addresses."),
+            Some(list) if list.len() > MAX_TRUSTED_PROXIES => {
+                rule.add("trusted_proxies", &format!("At most {MAX_TRUSTED_PROXIES} addresses."));
+            }
+            Some(list) => {
+                let mut out: Vec<String> = Vec::new();
+                for (i, text) in list.iter().enumerate() {
+                    match accounts::net::Net::parse(text).map(|n| n.to_string()) {
+                        None => rule.add(
+                            &format!("trusted_proxies.{i}"),
+                            "The proxy's IP address, such as 192.0.2.5, or a range such as 192.0.2.0/24.",
+                        ),
+                        Some(n) if !out.contains(&n) => out.push(n),
+                        Some(_) => {}
+                    }
+                }
+                new.trusted_proxies = out;
+            }
+        }
+    }
     if let Some(h) = body.get("host_names") {
         match h.as_array().and_then(|a| a.iter().map(|x| x.as_str().map(str::to_string)).collect::<Option<Vec<_>>>()) {
             None => bad.add("host_names", "Must be a list of host names."),
@@ -856,7 +1001,6 @@ fn patched(app: &AppState, v: &Viewer, cur: &ServerSettings, body: &JsonBody) ->
                 rule.add("host_names", &format!("At most {MAX_HOST_NAMES} host names."));
             }
             Some(list) => {
-                // an empty list: the default names (those of the running certificate)
                 let mut out: Vec<String> = Vec::new();
                 for (i, n) in list.iter().enumerate() {
                     match cert_host_name(n) {
@@ -868,9 +1012,15 @@ fn patched(app: &AppState, v: &Viewer, cur: &ServerSettings, body: &JsonBody) ->
                         Some(_) => {}
                     }
                 }
-                new.host_names = if out.is_empty() { default_host_names(&cert_names(app)) } else { out };
+                new.no_host_names = out.is_empty();
+                new.host_names = out;
             }
         }
+    }
+    match body.get("cert_private_names") {
+        None => {}
+        Some(Value::Bool(b)) => new.cert_private_names = *b,
+        Some(_) => bad.add("cert_private_names", "Must be true or false."),
     }
     match body.get("default_time_zone") {
         None => {}

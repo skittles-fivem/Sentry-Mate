@@ -6,7 +6,8 @@
 //! ([`Gate`]): a burst of sign-ins could otherwise use gigabytes of memory.
 
 use crate::error::{Error, Result};
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::{Algorithm, Argon2, Params, Version};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
@@ -219,6 +220,9 @@ pub(crate) struct Hasher {
     /// password for one that does.
     dummy: String,
     pub(crate) gate: Gate,
+    /// One more hash beside those of `gate`, for people signed in already (their own password asked again, a new one
+    /// set): however many strangers sign in at once, they never wait behind them.
+    pub(crate) signed_in: Gate,
 }
 
 impl Hasher {
@@ -226,8 +230,14 @@ impl Hasher {
         let params = Params::new(settings.m_kib, settings.t, settings.p, None)
             .map_err(|_| Error::BadInput("Those password hashing settings are not valid."))?;
         let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-        let mut h =
-            Hasher { argon, settings, dummy: String::new(), gate: Gate::new(max_parallel, Duration::from_secs(10)) };
+        let wait = Duration::from_secs(10);
+        let mut h = Hasher {
+            argon,
+            settings,
+            dummy: String::new(),
+            gate: Gate::new(max_parallel, wait),
+            signed_in: Gate::new(1, wait),
+        };
         let mut random = Zeroizing::new([0u8; 24]);
         getrandom::fill(&mut *random).map_err(|e| Error::Io(std::io::Error::other(e)))?;
         h.dummy = h.hash(&hex::encode(*random))?;
@@ -238,12 +248,23 @@ impl Hasher {
     pub(crate) fn hash(&self, password: &str) -> Result<String> {
         let mut salt = [0u8; 16];
         getrandom::fill(&mut salt).map_err(|e| Error::Io(std::io::Error::other(e)))?;
-        let salt = SaltString::encode_b64(&salt).map_err(|e| Error::Corrupt(e.to_string()))?;
-        let h = self.argon.hash_password(password.as_bytes(), &salt).map_err(|e| Error::Corrupt(e.to_string()))?;
+        let h: PasswordHash = self
+            .argon
+            .hash_password_with_salt(password.as_bytes(), &salt)
+            .map_err(|e| Error::Corrupt(e.to_string()))?;
         Ok(h.to_string())
     }
 
-    /// Whether the password matches the hash (with the hash's own settings, so older hashes keep working).
+    fn matches(&self, h: &PasswordHash, password: &str) -> bool {
+        // (one with no salt or no hash in it would be refused without any work)
+        #[cfg(test)]
+        tests::RUNS.with(|n| n.set(n.get() + u32::from(h.salt.is_some() && h.hash.is_some())));
+        self.argon.verify_password(password.as_bytes(), h).is_ok()
+    }
+
+    /// Whether the password matches the hash (with the hash's own settings, so older hashes keep working). A hash
+    /// that can't be read (none yet, for an account restored without its password) takes as long as any other, so
+    /// the time says nothing about which accounts exist.
     pub(crate) fn verify(&self, phc: &str, password: &str) -> bool {
         if password.len() > MAX_PASSWORD_BYTES {
             // still spend the time, so a long password says nothing either
@@ -251,14 +272,14 @@ impl Hasher {
             return false;
         }
         match PasswordHash::new(phc) {
-            Ok(h) => self.argon.verify_password(password.as_bytes(), &h).is_ok(),
-            Err(_) => false,
+            Ok(h) if h.salt.is_some() && h.hash.is_some() => self.matches(&h, password),
+            _ => self.verify_dummy(password),
         }
     }
 
     /// The same work as checking a real hash; always false.
     pub(crate) fn verify_dummy(&self, password: &str) -> bool {
-        let _ = PasswordHash::new(&self.dummy).map(|h| self.argon.verify_password(password.as_bytes(), &h));
+        let _ = PasswordHash::new(&self.dummy).map(|h| self.matches(&h, password));
         false
     }
 
@@ -270,5 +291,42 @@ impl Hasher {
             || get("m") != Some(self.settings.m_kib)
             || get("t") != Some(self.settings.t)
             || get("p") != Some(self.settings.p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Hashes checked on this thread.
+        pub(super) static RUNS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// The reference vector of the argon2 command line: a hash another version or program stored still signs in.
+    #[test]
+    fn a_stored_hash_of_an_older_version_still_matches() {
+        let stored = "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc";
+        let h = Hasher::new(Hashing::FAST_FOR_TESTS, 1).unwrap();
+        assert!(h.verify(stored, "password"));
+        assert!(!h.verify(stored, "passwore"));
+        assert!(h.outdated(stored), "made again with today's settings");
+    }
+
+    #[test]
+    fn every_wrong_password_costs_one_hash_also_for_an_account_without_one() {
+        let h = Hasher::new(Hashing::FAST_FOR_TESTS, 1).unwrap();
+        let kept = h.hash("the right passphrase").unwrap();
+        let runs = |f: &dyn Fn() -> bool| {
+            RUNS.with(|n| n.set(0));
+            (f(), RUNS.with(Cell::get))
+        };
+        assert_eq!(runs(&|| h.verify(&kept, "the right passphrase")), (true, 1));
+        assert_eq!(runs(&|| h.verify(&kept, "a wrong one")), (false, 1));
+        assert_eq!(runs(&|| h.verify_dummy("a wrong one")), (false, 1), "an unknown name");
+        assert_eq!(runs(&|| h.verify("", "a wrong one")), (false, 1), "restored, no password yet");
+        assert_eq!(runs(&|| h.verify("$argon2id$damaged", "a wrong one")), (false, 1), "a damaged hash");
     }
 }

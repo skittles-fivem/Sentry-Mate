@@ -452,6 +452,14 @@ impl Engine {
         }
         out.log_files = packed.files as u64;
         out.stopped = packed.stopped;
+        // a damaged file is left as it is and counted, with its name, and the pass goes on past it: it would end every
+        // pass at the same place otherwise, and nothing after it would ever be packed
+        let failed = std::cell::Cell::new(packed.failed as u64);
+        let left = |why: String| {
+            tracing::warn!("compaction: {why} (left as it was)");
+            failed.set(failed.get() + 1);
+            self.unit_failed(failed.get(), Some(why));
+        };
         // the time series and tables, car by car
         let cars = crate::query::all_cars(self).map_err(|e| crate::Error::Store(e.to_string()))?;
         let cars_dir = data.as_deref().map(|d| d.join("db").join("cars"));
@@ -459,7 +467,11 @@ impl Engine {
             self.step_counting("series");
             let mut total = 0;
             for &car in &cars {
-                total += self.db().series_pending(car, before_ms)? as u64;
+                total += match self.db().series_pending(car, before_ms) {
+                    // (what damage keeps from being counted is said when the pass gets to the car)
+                    Err(e) if e.is_damage() => 0,
+                    n => n? as u64,
+                };
             }
             self.progress("series", 0, total, 0);
             let mut saved = 0u64;
@@ -467,13 +479,29 @@ impl Engine {
                 let dir = cars_dir.as_ref().map(|d| d.join(car.to_string()));
                 let car_before = dir.as_deref().map_or(0, tree_disk);
                 out.before_bytes += car_before;
+                // the damaged files met in this car's folder: each left as it is, the rest of the car packed
+                let mut skipped = db::Skipped::default();
+                let mut told = 0usize;
+                let mut tell = |skipped: &db::Skipped| {
+                    for e in &skipped.errors()[told..] {
+                        left(e.to_string());
+                    }
+                    told = skipped.errors().len();
+                };
                 loop {
-                    let done = self.db().compact_series_for(car, before_ms, DAYS_A_TURN, Some(series_turn()));
+                    let turn = Some(series_turn());
+                    let done = self.db().compact_series_past(car, before_ms, DAYS_A_TURN, turn, &mut skipped);
                     self.give_way(car);
+                    tell(&skipped);
                     let done = match done {
                         Ok(d) => d,
                         // a car removed meanwhile
                         Err(db::Error::NoSuchCar(_)) => break,
+                        // what the whole car needs is damaged (its meta): the next car
+                        Err(e) if e.is_damage() => {
+                            left(e.to_string());
+                            break;
+                        }
                         Err(e) => return Err(e.into()),
                     };
                     out.days += (done.days_folded + done.days_packed + done.days_recoded) as u64;
@@ -487,11 +515,16 @@ impl Engine {
                         // its days are done: the tables' journals folded into their snapshots (and days written
                         // meanwhile, an import into old days: a turn at a time, as the days above)
                         loop {
-                            let settled = self.db().settle_for(car, before_ms, Some(settle_turn()));
+                            let settled = self.db().settle_past(car, before_ms, Some(settle_turn()), &mut skipped);
                             self.give_way(car);
+                            tell(&skipped);
                             match settled {
                                 Ok(s) if s.more => {}
                                 Ok(_) | Err(db::Error::NoSuchCar(_)) => break,
+                                Err(e) if e.is_damage() => {
+                                    left(e.to_string());
+                                    break;
+                                }
                                 Err(e) => return Err(e.into()),
                             }
                             if turns.next() {
@@ -518,6 +551,9 @@ impl Engine {
             let kv_before = kv_dir.as_deref().map_or(0, tree_disk);
             out.before_bytes += kv_before;
             let kv = self.db().kv().compact(&|| turns.next())?;
+            for why in kv.damaged {
+                left(why);
+            }
             let kv_after = kv_dir.as_deref().map_or(0, tree_disk);
             out.after_bytes += kv_after;
             out.records = kv.records;
@@ -1269,6 +1305,112 @@ mod tests {
         assert_eq!(c.status, Status::Failed);
         assert_eq!(c.error.as_deref(), Some("web/imports/im1/backup.pack: block 3 doesn't open"));
         assert_eq!(c.last_saved_bytes, Some(0));
+    }
+
+    /// The files under `dir` with this ending, in order.
+    fn files_of(dir: &Path, ending: &str) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for f in std::fs::read_dir(dir).unwrap() {
+            let path = f.unwrap().path();
+            if path.is_dir() {
+                out.extend(files_of(&path, ending));
+            } else if path.to_string_lossy().ends_with(ending) {
+                out.push(path);
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// One damaged file ends no pass: a day of the first car's import, then its month's pack, then a record. Each time
+    /// it is left as it was and named, and the other car, the other records and the registered step are packed.
+    #[test]
+    fn a_damaged_file_keeps_nothing_after_it_from_being_packed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, keys) = (dir.path().join("data"), dir.path().join("keys"));
+        let theirs = data.join("web").join("imports");
+        std::fs::create_dir_all(&theirs).unwrap();
+        let (v, _) = vault::Vault::create(&data, &keys, vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let mut e = open(&data, &v);
+        let cars = [1, 2].map(|n| {
+            let car = model::Car {
+                id: 0,
+                name: format!("Made-up Car {n}"),
+                vehicle_keys: Vec::new(),
+                preferred_key: None,
+                vin: None,
+                profile_setting: None,
+                time_zone: "UTC".into(),
+                time_zone_typed: Some(true),
+                efficiency_wh_km: None,
+                created_ms: 0,
+                inputs: Default::default(),
+            };
+            e.db().create_car(car).unwrap().id
+        });
+        // whole days of an import, in months long over
+        let day0 = (now_ms() / DAY - 100) * DAY;
+        let day = |e: &Engine, car: CarId, d: u64| {
+            let start = day0 + d * DAY;
+            let pts: Vec<Sample> = (0..60u64)
+                .map(|i| Sample { t_ms: start + i * 60_000, soc: Some((i + d) as f64), ..Sample::default() })
+                .collect();
+            e.db().write_points(car, Source::Teslamate, start, start + DAY, &pts).unwrap();
+        };
+        let seg = cars.map(|car| data.join("db").join("cars").join(car.to_string()).join("seg"));
+        let kv = data.join("db").join("kv");
+        day(&e, cars[0], 0);
+        day(&e, cars[1], 0);
+        for (round, ending) in [".snap", ".pack", ".kv"].into_iter().enumerate() {
+            let bad = match ending {
+                ".kv" => {
+                    let had = files_of(&kv, ".kv");
+                    e.db().kv().put("odd", "one", b"a record").unwrap();
+                    files_of(&kv, ".kv").into_iter().find(|f| !had.contains(f)).unwrap()
+                }
+                _ => files_of(&seg[0], ending).remove(0),
+            };
+            // what comes after it: a day of the other car, a record beside it and one elsewhere, an upload
+            day(&e, cars[1], round as u64 + 1);
+            e.db().kv().put("odd", "two", &[round as u8; 50]).unwrap();
+            e.db().kv().put("engine", "another", &[round as u8; 50]).unwrap();
+            std::fs::write(theirs.join("f0"), vec![0u8; 100_000]).unwrap();
+            drop(e);
+            let good = std::fs::read(&bad).unwrap();
+            let mut spoilt = good.clone();
+            let last = spoilt.len() - 1;
+            spoilt[last] ^= 1;
+            std::fs::write(&bad, &spoilt).unwrap();
+            e = open(&data, &v);
+            e.compact_step(Arc::new(Halves { dir: theirs.clone(), bad: false }));
+
+            let done = e.compact_and_keep(false).expect("the pass goes to its end");
+            assert!(!done.stopped && done.days > 0 && done.records > 0, "{ending}: {done:?}");
+            assert_eq!(done.others, 1, "{ending}: the registered step");
+            assert!(files_of(&seg[1], ".snap").is_empty(), "{ending}: the other car's days are packed");
+            // (the note of the pass itself is written after it)
+            let left = 1 + u64::from(ending == ".kv");
+            assert_eq!(e.db().kv().pending().unwrap(), left, "{ending}: the other records are packed");
+            assert_eq!(std::fs::read(&bad).unwrap(), spoilt, "{ending}: left as it was");
+            let c = e.compaction();
+            assert_eq!((c.status, c.unit_errors), (Status::Idle, 1), "{ending}: {c:?}");
+            let name = bad.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(c.last_unit_error.as_ref().is_some_and(|w| w.contains(&name)), "{name}: {c:?}");
+
+            // put back: the next pass packs it
+            std::fs::write(&bad, &good).unwrap();
+            drop(e);
+            e = open(&data, &v);
+            let done = e.compact(&|| false, false).unwrap();
+            assert!(done.days + done.records > 0, "{ending}: {done:?}");
+            assert!(files_of(&seg[0], ".snap").is_empty() && files_of(&kv, ".kv").is_empty(), "{ending}");
+        }
+        for (car, days) in [(cars[0], 1), (cars[1], 4)] {
+            let pts = e.db().read_points::<Sample>(car, Source::Teslamate, 0, u64::MAX).unwrap();
+            assert_eq!(pts.len(), days * 60);
+        }
+        assert_eq!(e.db().kv().get("odd", "one").unwrap().as_deref(), Some(&b"a record"[..]));
     }
 
     /// A step of another part of the server that parks in its first unit until let go, then asks for its next turn

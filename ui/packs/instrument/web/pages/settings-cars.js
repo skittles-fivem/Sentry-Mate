@@ -11,7 +11,7 @@
 // (PATCH with the object's version) and a short note confirms it. The index also holds the time zone a new car
 // starts in (#default-tz: the server's default_time_zone).
 
-import { h, replace, keepFocus, setTitle as docTitle } from '../shared/dom.js';
+import { h, replace, keepFocus, builtWith, setTitle as docTitle } from '../shared/dom.js';
 import * as state from '../shared/state.js';
 import { invalidate } from '../shared/api.js';
 import { isValidZone, dayKey, zoneSourceText } from '../shared/time.js';
@@ -52,6 +52,9 @@ function field(opts) {
   fieldsNow.set(f.path, f);
   return f;
 }
+// the field on the page now in the place of `f`: the page may have been drawn again since `f` was sent, and the server's
+// words belong on the one that is seen
+const seen = (f) => fieldsNow.get(f.path) || f;
 const SOURCE = { can: ['From SMO', 'live'], vin: ['From VIN', 'plain'], owner: ['Typed', 'warm'], teslamate: ['From TeslaMate', 'plain'], tesla_api: ['From the Tesla API', 'plain'] };
 const CHEM = { auto: 'Automatic', lfp: 'LFP (iron phosphate)', nca_nmc: 'NCA / NMC (nickel)' };
 const CONFIG_ROWS = [
@@ -216,7 +219,7 @@ function defaultZonePanel(ctx, admin) {
   function paint() {
     if (!server) { replace(el, el.firstChild, h('p', { class: 'note' }, 'The server settings could not be read.')); return; }
     const z = server.default_time_zone || 'UTC';
-    const f = field({ label: 'Time zone for new cars', name: 'sc-default-tz', path: 'default_time_zone', value: z, hint: 'A zone name such as America/Chicago. Type to search the list.', attrs: { list: 'sc-default-zones', disabled: !admin, autocomplete: 'off', spellcheck: 'false' } });
+    const f = field({ label: 'Time zone for new cars', name: 'sc-default-tz', path: 'default_time_zone', value: z, hint: 'A zone name such as America/Chicago. Type to search the list.', attrs: { list: 'sc-default-zones', disabled: !(admin && ctx.me?.cars === 'all'), autocomplete: 'off', spellcheck: 'false' } });
     f.input.addEventListener('change', () => {
       const v = f.input.value.trim();
       if (!isValidZone(v)) { f.setError('Not a time zone this browser knows: pick one from the list, such as America/Chicago.'); return; }
@@ -356,29 +359,69 @@ async function mountCar(ctx) {
   // repaint once the last waiting save of an object is answered, so a repaint never drops a change still on its way
   const settle = (kind) => { if (inFlight[kind] <= 1) paintAll(); };
 
+  /* Text typed and not saved (a price waiting for its Save button, a value that was refused) stays when the page is
+     drawn again after another save. `answered`: the text of the fields a save was answered for since the last drawing;
+     those show what is saved. */
+  const answered = new Map();
+  // the fields `body` saves, with their text now (path 'config.x' is the body's config: { x })
+  const sending = (body) => [...fieldsNow].filter(([path]) => {
+    const [a, b] = path.split('.');
+    return a in body && (a !== 'config' || b in body.config);
+  }).map(([path, f]) => [path, f.input.value]);
+  const answer = (sent) => { for (const [path, text] of sent) answered.set(path, text); };
+  const onPage = (f) => Object.values(slots).some((x) => x.contains(f.input));
+  const unsaved = (path, f) => onPage(f) && !f.input.disabled && f.input.value !== (builtWith(f.input, 'value') ?? '') && answered.get(path) !== f.input.value;
+  function typedText() {
+    const kept = [];
+    for (const [path, f] of fieldsNow) {
+      const error = f.error();
+      if (unsaved(path, f)) kept.push({ path, text: f.input.value, error });
+      else if (error && onPage(f)) kept.push({ path, text: null, error }); // (refused, and back to what is saved)
+    }
+    answered.clear();
+    return kept;
+  }
+  function putText(kept) {
+    for (const { path, text, error } of kept) {
+      const f = fieldsNow.get(path);
+      if (!f || f.input.disabled) continue;
+      if (text !== null) f.input.value = text;
+      f.setError(error);
+    }
+  }
+  // a word half typed or a press half done: the drawing waits until it is over, so it swallows neither
+  let pressed = false, drawOwed = false;
+  const busy = () => pressed || [...fieldsNow].some(([path, f]) => f.input === document.activeElement && unsaved(path, f));
+  const drawSoon = () => setTimeout(() => { if (drawOwed) paintAll(); }, 0);
+
   function patchCar(body, what, f = null) {
+    const sent = sending(body);
     return serial('car', async () => {
       try {
-        S.car = await ctx.api.patch(`cars/${enc(cid)}`, { version: S.car.version, ...body });
+        S.car = await ctx.api.patch(`cars/${enc(cid)}`, { version: S.car.version, ...body }).finally(() => answer(sent));
         invalidate('cars');
         if (ctx.car) Object.assign(ctx.car, { name: S.car.name, time_zone: S.car.time_zone, time_zone_source: S.car.time_zone_source });
         carChanged(S.car);
-        f?.setError(null);
+        if (f) seen(f).setError(null);
         flash(`${what} saved.`);
         settle('car');
       } catch (e) {
         if (e.status === 409) { await refresh(); flash('Someone else changed this car; the page shows their change now. Try again.', { kind: 'info' }); return; }
         failed('car', () => {
-          if (f && e.fields) showApiError({ fields: [f], setMessage: (t) => t && flash(t, { kind: 'error' }) }, e);
+          if (f && e.fields) showApiError({ fields: [seen(f)], setMessage: (t) => t && flash(t, { kind: 'error' }) }, e);
           else flash(`Could not save ${what.toLowerCase()}: ${errText(e)}`, { kind: 'error' });
         });
       }
     });
   }
-  function patchSettings(body, what, onFields = null) {
+  // onAnswer: runs once the server answered, before the page is drawn again
+  function patchSettings(body, what, onFields = null, onAnswer = null) {
+    const sent = sending(body);
     return serial('settings', async () => {
       try {
-        S.settings = await ctx.api.patch(`cars/${enc(cid)}/settings`, { version: S.settings.version, ...body });
+        S.settings = await ctx.api.patch(`cars/${enc(cid)}/settings`, { version: S.settings.version, ...body }).finally(() => { answer(sent); onAnswer?.(); });
+        // (the reason of an earlier try, refused while this one waited, goes with the save)
+        for (const [path, text] of sent) { const f = fieldsNow.get(path); if (f?.input.value === text) f.setError(null); }
         flash(`${what} saved.`);
         settle('settings');
         return true;
@@ -400,9 +443,18 @@ async function mountCar(ctx) {
 
   /* ---- slots, painted again after each change */
   const slots = { car: h('div'), look: h('div'), uploads: h('div', { class: 'settings-stack' }), tz: h('div'), battery: h('div'), refs: h('div'), charging: h('div'), sources: h('div') };
+  for (const x of Object.values(slots)) {
+    ctx.on(x, 'pointerdown', (e) => { pressed = e.button === 0; });
+    ctx.on(x, 'focusout', drawSoon);
+  }
+  // (after the click the press brings)
+  for (const t of ['pointerup', 'pointercancel']) ctx.on(window, t, () => { pressed = false; drawSoon(); });
 
   function paintAll() {
     if (!ctx.alive()) return;
+    drawOwed = busy();
+    if (drawOwed) return;
+    const kept = typedText();
     fieldsNow = new Map();
     // the keyboard focus stays where it was (a field tabbed out of, a button) when its panel is drawn again
     const root = slots.car.parentElement?.parentElement || ctx.view;
@@ -411,6 +463,7 @@ async function mountCar(ctx) {
     const slot = sig && Object.values(slots).find((x) => x.contains(was));
     keepFocus(root, () => {
       paintHead(); paintCar(); paintLook(); paintUploads(); paintSources(); paintTz(); paintBattery(); paintRefs(); paintCharging();
+      putText(kept);
       // the same control by its name or its words (a panel that gained or lost a line moved it); if it is gone, the
       // first control of its panel
       if (sig && !was.isConnected && (!document.activeElement || document.activeElement === document.body)) {
@@ -433,6 +486,7 @@ async function mountCar(ctx) {
     if (inFlight[kind] > 1 || keep()) return;
     const carry = [...said()].filter(([p, t]) => before.get(p) !== t);
     paintAll();
+    if (drawOwed) return; // (the words stay on the fields until then, and go with them: typedText)
     for (const [p, t] of carry) fieldsNow.get(p)?.setError(t);
     const first = carry.map(([p]) => fieldsNow.get(p)).find((f) => f && !f.input.disabled);
     first?.input.focus();
@@ -497,11 +551,12 @@ async function mountCar(ctx) {
   function soldControl(c) {
     const state_ = h('p', { class: ['sc-sold-state', c.sold && 'is-sold'] }, icon(c.sold ? 'flag' : 'car', 'ico--sm'), ' ', c.sold ? h('b', null, soldText(c)) : 'Not sold. The car shows everywhere.');
     if (ro) return state_;
-    const today = new Date().toISOString().slice(0, 10);
-    const day = field({ label: c.sold ? 'Sold date' : 'Sold date (optional)', name: 'sc-sold-date', type: 'date', path: 'sold_date', value: c.sold_date || '', hint: c.sold ? 'Change it, or clear it if not known.' : 'Leave empty if not known.', attrs: { max: today } });
+    // today where the car is, worked out again at each save (the page may stay open past midnight)
+    const today = () => dayKey(ctx.api.now(), tz());
+    const day = field({ label: c.sold ? 'Sold date' : 'Sold date (optional)', name: 'sc-sold-date', type: 'date', path: 'sold_date', value: c.sold_date || '', hint: c.sold ? 'Change it, or clear it if not known.' : 'Leave empty if not known.', attrs: { max: today() } });
     // the picker stops at today; a date typed past it is said under the field and not sent
     const late = () => {
-      if (!day.input.value || day.input.value <= today) return false;
+      if (!day.input.value || day.input.value <= today()) return false;
       day.setError('A day up to today: a car is not sold on a day still to come.');
       day.input.focus();
       return true;
@@ -952,7 +1007,7 @@ async function mountCar(ctx) {
         f.setError(null);
         const v = n == null ? null : kind ? Math.round(toMetric(n, kind) * 10) / 10 : n;
         // the server's limits are in km and Wh/km: a range error is said again in the field's own unit
-        patchSettings({ [k]: v }, label, (errs) => { const t = errs[k] || Object.values(errs)[0]; f.setError(/between|at least|at most|range/i.test(t) ? say : t); });
+        patchSettings({ [k]: v }, label, (errs) => { const t = errs[k] || Object.values(errs)[0]; seen(f).setError(/between|at least|at most|range/i.test(t) ? say : t); });
       });
       return f;
     });
@@ -960,9 +1015,9 @@ async function mountCar(ctx) {
     const detected = !s.pack_replaced_date && pk?.source === 'detected' && pk.replaced_ms != null ? dayKey(pk.replaced_ms, tz()) : null;
     const swap = field({ label: 'Pack replaced on', name: 'sc-pack-date', type: 'date', path: 'pack_replaced_date', value: s.pack_replaced_date || '',
       hint: `${detected ? `Detected from the pack's readings: ${detected}. ` : ''}The day a new pack went in: from then on the battery figures cover the new pack. Leave empty if it was never replaced.`, attrs: { disabled: ro, placeholder: detected || undefined } });
-    swap.input.addEventListener('change', () => patchSettings({ pack_replaced_date: swap.input.value || null }, 'Pack replaced on', (errs) => swap.setError(errs.pack_replaced_date || Object.values(errs)[0])));
+    swap.input.addEventListener('change', () => patchSettings({ pack_replaced_date: swap.input.value || null }, 'Pack replaced on', (errs) => seen(swap).setError(errs.pack_replaced_date || Object.values(errs)[0])));
     const sw = field({ label: 'Software version, typed', name: 'sc-sw', path: 'software_version_typed', value: s.software_version_typed || '', hint: 'Used only while no connected source (local TeslaMate, TeslaFi, the Tesla API or an import) has named the newest update, and only when it is newer than the last version a source named, such as 2026.38.4. Leave empty to use what the sources report.', attrs: { disabled: ro, autocomplete: 'off' } });
-    sw.input.addEventListener('change', () => patchSettings({ software_version_typed: sw.input.value.trim() || null }, 'Software version', (errs) => sw.setError(errs.software_version_typed || Object.values(errs)[0])));
+    sw.input.addEventListener('change', () => patchSettings({ software_version_typed: sw.input.value.trim() || null }, 'Software version', (errs) => seen(sw).setError(errs.software_version_typed || Object.values(errs)[0])));
     replace(slots.refs, panel({ title: 'Reference values', icon: 'gauge', side: h('span', { class: 'faint' }, 'Optional; empty means worked out') },
       setting('Battery and range', 'Battery health compares today\'s capacity and range with these. Without them Sentry Mate uses the earliest readings it has, and says so on the Battery page.', [fields[0].el, fields[1].el, fields[2].el, swap.el, fields[4].el]),
       setting('Consumption and software', 'The consumption factor turns range into energy on Efficiency. A typed software version is marked as typed on Software.', [fields[3].el, sw.el]),
@@ -996,10 +1051,13 @@ async function mountCar(ctx) {
   }
 
   /* ---- Free Supercharging as dated ranges */
+  // the ranges as edited and not saved (a new one, two that share a day), and the server's words on them when it
+  // refused them: kept when the page is drawn again (null: as saved)
+  let rangesDraft = null, rangesErrs = null;
   function paintCharging() {
     const c = car();
     const access = c.config?.supercharging_access;
-    let ranges = (S.settings.free_supercharging || []).map((r) => ({ ...r }));
+    let ranges = (rangesDraft || S.settings.free_supercharging || []).map((r) => ({ ...r }));
     const list = h('div', { class: 'sc-ranges' });
     const msg = h('p', { class: 'form-error', role: 'alert', hidden: true });
 
@@ -1036,24 +1094,37 @@ async function mountCar(ctx) {
       return null;
     }
 
-    async function save(rows, what) {
+    // says what is wrong with the rows, if anything is
+    function wrong(rows) {
       clearErrs();
       const bad = problems(rows);
-      if (bad) {
-        for (const [i, which, text] of bad.fields) showErr(i, which, text);
-        if (bad.overlap) { msg.hidden = false; replace(msg, icon('warn'), bad.overlap); }
-        return;
+      if (!bad) return false;
+      for (const [i, which, text] of bad.fields) showErr(i, which, text);
+      if (bad.overlap) { msg.hidden = false; replace(msg, icon('warn'), bad.overlap); }
+      return true;
+    }
+    function showErrs(errs) {
+      for (const [path, text] of Object.entries(errs)) {
+        const m = /^free_supercharging\.(\d+)\.(from_date|to_date)$/.exec(path);
+        if (m && list.querySelector(`[data-err="${m[1]}-${m[2]}"]`)) showErr(m[1], m[2], ownWords(m[2], String(text)));
+        else { msg.hidden = false; replace(msg, icon('warn'), /from_date|to_date/.test(String(text)) ? 'A range could not be saved: check that each has a first day, and that its last day is not before it.' : String(text)); }
       }
+    }
+
+    async function save(rows, what) {
+      rangesDraft = rows; rangesErrs = null;
+      if (wrong(rows)) return;
       const clean = rows.filter((r) => r.from_date).map((r) => ({ from_date: r.from_date, to_date: r.to_date || null }));
       await patchSettings({ free_supercharging: clean }, what, (errs) => {
+        // (edited again since it was sent: the newer ranges stay, with their own save or reason)
+        if (rangesDraft) return KEEP;
+        rangesDraft = rows; rangesErrs = errs;
+        // (the page was drawn again since: these rows are no longer on it)
+        if (!list.isConnected) { paintAll(); return KEEP; }
         paintRows(rows);
-        for (const [path, text] of Object.entries(errs)) {
-          const m = /^free_supercharging\.(\d+)\.(from_date|to_date)$/.exec(path);
-          if (m && list.querySelector(`[data-err="${m[1]}-${m[2]}"]`)) showErr(m[1], m[2], ownWords(m[2], String(text)));
-          else { msg.hidden = false; replace(msg, icon('warn'), /from_date|to_date/.test(String(text)) ? 'A range could not be saved: check that each has a first day, and that its last day is not before it.' : String(text)); }
-        }
+        showErrs(errs);
         return KEEP;
-      });
+      }, () => { if (rangesDraft === rows) rangesDraft = null; });
     }
 
     // the line beside a range: how long it is, or what is wrong with it
@@ -1085,11 +1156,13 @@ async function mountCar(ctx) {
             const next = ranges.filter((_, j) => j !== i);
             const had = ranges[i]?.from_date;
             paintRows(next);
-            if (had) save(next, 'Free Supercharging');
+            rangesDraft = next; rangesErrs = null;
+            if (had) save(next, 'Free Supercharging'); else wrong(next);
           } }, icon('x', 'ico--sm'), 'Remove'));
       }) : h('p', { class: 'faint' }, 'No free ranges: every Supercharger session keeps the price it was billed or priced at.'));
     }
     paintRows(ranges);
+    if (rangesDraft && !wrong(ranges) && rangesErrs) showErrs(rangesErrs);
 
     const hint = access?.value != null
       ? h('p', { class: 'sc-hint' }, icon('info', 'ico--sm'), ' The car reports Supercharging access: ', h('b', null, String(access.value)), SOURCE[access.source] ? [' ', tag(...SOURCE[access.source])] : null,
@@ -1098,7 +1171,7 @@ async function mountCar(ctx) {
 
     replace(slots.charging, panel({ title: 'Charging', icon: 'bolt', cover: 'web.settings.car.free-supercharging' },
       setting('Free Supercharging', 'Tesla Supercharger sessions of this car that start on a free day cost nothing; sessions before or after keep their own cost, so a range never rewrites the rest of the history. Days are the car\'s days, in its time zone.',
-        [hint, list, msg, ro ? null : h('button', { class: 'btn btn--sm', type: 'button', onclick: () => paintRows([...ranges, { from_date: null, to_date: null }]) }, icon('plus', 'ico--sm'), 'Add a free range')]),
+        [hint, list, msg, ro ? null : h('button', { class: 'btn btn--sm', type: 'button', onclick: () => { rangesDraft = [...ranges, { from_date: null, to_date: null }]; paintRows(rangesDraft); } }, icon('plus', 'ico--sm'), 'Add a free range')]),
       priceSetting()));
   }
 
@@ -1111,8 +1184,8 @@ async function mountCar(ctx) {
     const cur = field({ label: 'Currency', name: 'sc-dp-currency', path: 'default_price_per_kwh.currency', value: p?.currency || S.currency || '',
       attrs: { maxlength: '3', autocomplete: 'off', spellcheck: 'false', placeholder: 'USD', disabled: ro } });
     const onErrs = (errs) => {
-      val.setError(errs['default_price_per_kwh.value'] || null);
-      cur.setError(errs['default_price_per_kwh.currency'] || errs.default_price_per_kwh || null);
+      seen(val).setError(errs['default_price_per_kwh.value'] || null);
+      seen(cur).setError(errs['default_price_per_kwh.currency'] || errs.default_price_per_kwh || null);
     };
     const save = () => {
       const raw = val.input.value.trim(), n = Number(raw), c = cur.input.value.trim().toUpperCase();

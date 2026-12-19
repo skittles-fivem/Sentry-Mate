@@ -200,6 +200,18 @@ fn recovery_codes_work_once_each() {
     env.acc.confirm(&owner, OWNER_PASSWORD, Some(&fresh[1])).unwrap();
 }
 
+/// Two admins with the page open each change one part: neither puts the other's back.
+#[test]
+fn one_part_of_the_two_step_rule_is_changed_without_the_other() {
+    let env = Env::new();
+    let (_, owner) = env.owner();
+    let p = env.acc.change_two_step_policy(&owner, OWNER_PASSWORD, None, Some(true)).unwrap();
+    assert_eq!(p, TwoStepPolicy { everyone: false, outside: true });
+    let p = env.acc.change_two_step_policy(&owner, OWNER_PASSWORD, Some(false), None).unwrap();
+    assert_eq!(p, TwoStepPolicy { everyone: false, outside: true });
+    assert_eq!(env.acc.two_step_policy(), p);
+}
+
 #[test]
 fn two_step_can_be_required_from_outside_the_home_network() {
     let env = Env::new();

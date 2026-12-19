@@ -2,7 +2,8 @@
 
 use ingest::server::{Identity, serve_tls};
 use ingest::{Judge, Store, Tokens, Uploads, router};
-use rustls::pki_types::ServerName;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -14,7 +15,7 @@ async fn client(
 ) -> std::io::Result<String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(id.chain[0].clone()).unwrap();
-    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_protocol_versions(versions)
         .unwrap()
         .with_root_certificates(roots)
@@ -113,17 +114,17 @@ impl rustls::client::danger::ServerCertVerifier for AnyCert {
             m,
             c,
             d,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
         )
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider().signature_verification_algorithms.supported_schemes()
+        rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms.supported_schemes()
     }
 }
 
 async fn served_sha(addr: std::net::SocketAddr) -> String {
     use sha2::Digest as _;
-    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .dangerous()
@@ -166,7 +167,7 @@ async fn a_new_certificate_is_served_without_a_restart() {
     let mut before = {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(id.chain[0].clone()).unwrap();
-        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(roots)
@@ -200,7 +201,7 @@ async fn a_new_certificate_is_served_without_a_restart() {
     left.sort();
     assert_eq!(left, ["cert.pem", "key.sealed"]);
     let pem = std::fs::read_to_string(tls.join("cert.pem")).unwrap();
-    let der = rustls_pemfile::certs(&mut pem.as_bytes()).next().unwrap().unwrap();
+    let der = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
     for n in ["localhost", "new.example"] {
         assert!(der.windows(n.len()).any(|w| w == n.as_bytes()), "{n} in the certificate");
     }
@@ -221,6 +222,61 @@ async fn a_new_certificate_is_served_without_a_restart() {
     let live = LiveCert::new(&id, &tls, v.clone()).unwrap();
     assert!(matches!(live.renew(&names), Err(RenewError::OwnCertificate)));
     assert_eq!(Identity::load_or_create(&tls, &[], &v).unwrap().fingerprint(), id.fingerprint(), "left alone");
+}
+
+/// A certificate made from now on says nothing of the home network and has no common name to find these servers by.
+/// One an older version made is kept as it is (what pins its SHA-256 goes on working), still counts as made here, and
+/// the owner's own never does, whatever its name.
+#[test]
+fn a_certificate_made_here_tells_strangers_nothing_of_the_home_network() {
+    use ingest::server::LiveCert;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    let (v, _) =
+        vault::Vault::create(&dir.path().join("data"), &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+    let v = Arc::new(v);
+    let has = |id: &Identity, b: &[u8]| id.chain[0].windows(b.len()).any(|w| w == b);
+    let given = ["nas.lan", "NAS", "fd00::7", "nas.local", "car.example.org", "192.0.2.5"];
+    let mut given: Vec<String> = given.iter().map(|n| n.to_string()).collect();
+    given.push(std::net::Ipv4Addr::new(10, 0, 0, 7).to_string());
+
+    let id = Identity::load_or_create(&dir.path().join("new"), &given, &v).unwrap();
+    assert!(has(&id, b"localhost") && has(&id, b"car.example.org") && has(&id, &[0x87, 4, 192, 0, 2, 5]));
+    assert!(!has(&id, b"nas.") && !has(&id, b"\x82\x03nas"));
+    assert!(!has(&id, &[0x87, 4, 10, 0, 0, 7]) && !has(&id, &[0x87, 16, 0xfd, 0]));
+    assert!(!has(&id, b"rcgen"), "no common name to find these servers by");
+    // (the devices that pin the key know P-256 ones: how the SubjectPublicKeyInfo of such a key starts)
+    let p256 =
+        b"\x30\x59\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\x03\x42\x00\x04";
+    assert!(has(&id, p256), "a P-256 key");
+    assert!(id.made_here());
+
+    // one from an older version, with a name of the home network: as it was after a start, and it can be renewed
+    let old = dir.path().join("old");
+    std::fs::create_dir_all(&old).unwrap();
+    let made = rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "nas.lan".to_string()]).unwrap();
+    std::fs::write(old.join("cert.pem"), made.cert.pem()).unwrap();
+    std::fs::write(old.join("key.pem"), made.signing_key.serialize_pem()).unwrap();
+    let id = Identity::load_or_create(&old, &given, &v).unwrap();
+    assert_eq!(id.chain[0], *made.cert.der(), "kept as it is");
+    assert!(id.made_here() && has(&id, b"nas.lan"));
+    let live = LiveCert::new(&id, &old, v.clone()).unwrap();
+    live.renew(&["car.example.org".to_string()]).unwrap();
+    let id = Identity::load_or_create(&old, &[], &v).unwrap();
+    assert!(id.made_here() && !has(&id, b"nas.lan") && !has(&id, b"rcgen"));
+    // (and again: a certificate of this version is known as its own too)
+    live.renew(&[]).unwrap();
+
+    // the owner's own, by the same common name
+    let own = dir.path().join("own");
+    std::fs::create_dir_all(&own).unwrap();
+    let mut p = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    p.distinguished_name = rcgen::DistinguishedName::new();
+    p.distinguished_name.push(rcgen::DnType::CommonName, "localhost");
+    let kp = rcgen::KeyPair::generate().unwrap();
+    std::fs::write(own.join("cert.pem"), p.self_signed(&kp).unwrap().pem()).unwrap();
+    std::fs::write(own.join("key.pem"), kp.serialize_pem()).unwrap();
+    assert!(!Identity::load_or_create(&own, &[], &v).unwrap().made_here(), "the owner's own");
 }
 
 /// A power cut during the swap never leaves the folder without a pair that matches: a start finishes a swap whose

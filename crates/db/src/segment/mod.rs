@@ -764,13 +764,107 @@ const FOLD_PLAIN_MAX: u64 = 1 << 20;
 
 /// The two kinds of series, for the passes over every series of a car.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Series {
+pub(crate) enum Series {
     Samples,
     Charge,
 }
 
 /// A series of a car: its kind, its stream (as its place in [`Stream::ALL`]).
-type SeriesOf = (Series, usize);
+pub(crate) type SeriesOf = (Series, usize);
+
+/// What a pass of compaction found damaged in a car's folder and goes past: each such file is left exactly as it is,
+/// and the rest of the car is still folded and packed. Kept by the caller from one step of the pass to the next, so
+/// a damaged file is met once a pass; the next pass starts a new one and tries them again.
+#[derive(Debug, Default)]
+pub struct Skipped {
+    days: BTreeSet<(SeriesOf, u64)>,
+    months: BTreeSet<(SeriesOf, Month)>,
+    /// The car's tables, as [`crate::Db::settle_past`] numbers them.
+    tables: [bool; 4],
+    /// Once a day is skipped: every day before this was looked at by this pass. (The car's own note of it stays at
+    /// the first day skipped, and a step that began there each time would never get past many settled days.)
+    looked_before_ms: u64,
+    errors: Vec<Error>,
+}
+
+impl Skipped {
+    /// The damage met so far, one for each file.
+    pub fn errors(&self) -> &[Error] {
+        &self.errors
+    }
+
+    /// The first damage met, if any.
+    pub(crate) fn first(self) -> Option<Error> {
+        self.errors.into_iter().next()
+    }
+
+    fn note(&mut self, e: Error) {
+        fn file(e: &Error) -> Option<&str> {
+            match e {
+                Error::Damaged { file, .. } | Error::Version { file, .. } => Some(file),
+                _ => None,
+            }
+        }
+        if file(&e).is_none() || self.errors.iter().all(|old| file(old) != file(&e)) {
+            self.errors.push(e);
+        }
+    }
+
+    /// What the work on a day came to; `None` when it met damage, and the day is skipped from now on.
+    fn day<T>(&mut self, series: SeriesOf, day: u64, did: Result<T>) -> Result<Option<T>> {
+        match did {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.is_damage() => {
+                self.days.insert((series, day));
+                self.note(e);
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// What the work on a month's pack came to; `None` when it met damage, and the month is skipped from now on.
+    pub(crate) fn month<T>(&mut self, series: SeriesOf, month: Month, did: Result<T>) -> Result<Option<T>> {
+        match did {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.is_damage() => {
+                self.months.insert((series, month));
+                self.note(e);
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn has_table(&self, table: usize) -> bool {
+        self.tables[table]
+    }
+
+    /// A table found damaged: skipped from now on.
+    pub(crate) fn skip_table(&mut self, table: usize, e: Error) {
+        self.tables[table] = true;
+        self.note(e);
+    }
+
+    /// Whether a month's days are not to be packed: it was skipped, or one of its days was.
+    fn keeps_loose(&self, series: SeriesOf, month: Month) -> bool {
+        self.months.contains(&(series, month))
+            || self.days.iter().any(|(s, day)| *s == series && Month::of(*day) == month)
+    }
+
+    /// A step looked at the days from `from` (at or after `known_cold_before`) up to `upto`: before when every day is
+    /// now known cold. Never past a day skipped, which the next pass looks at again.
+    fn looked(&mut self, known_cold_before: u64, from: u64, upto: u64) -> u64 {
+        let reached = from.max(upto);
+        let Some(first) = self.days.iter().map(|d| d.1).min() else { return reached };
+        self.looked_before_ms = reached;
+        if from > known_cold_before {
+            // (the days before `from` were not looked at by this step, and one may have been written since)
+            return known_cold_before;
+        }
+        known_cold_before.max(reached.min(first * DAY_MS))
+    }
+}
 
 fn every_series() -> impl Iterator<Item = (SeriesOf, Stream)> {
     Stream::ALL.into_iter().enumerate().flat_map(|(i, s)| [((Series::Samples, i), s), ((Series::Charge, i), s)])
@@ -823,8 +917,11 @@ pub(crate) struct Compacted {
     pub known_cold_before: u64,
     /// A month's days to pack together, taken from its pack and not yet compressed or written (then `more`): the
     /// caller compresses them with the car's lock let go and writes them under it again ([`Group`]).
-    pub group: Option<Group>,
+    pub group: Option<GroupOf>,
 }
+
+/// A month's days to pack together and the series and month they are of.
+pub(crate) type GroupOf = (SeriesOf, Month, Group);
 
 /// A month's days to pack together ([`pack::Grouping`]), of either series.
 pub(crate) enum Group {
@@ -852,6 +949,15 @@ impl Group {
     }
 }
 
+/// How much a step of [`compact`] does at most.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Turn {
+    pub max_days: usize,
+    /// Whether it also packs the months.
+    pub packing: bool,
+    pub deadline: Option<Instant>,
+}
+
 /// One pass over every series of a car, at most about `max_days` of work (and, when `packing`, about a second or two
 /// of it: [`FOLD_PLAIN_MAX`], [`pack::recode_month`]), oldest first: settles the days that ended
 /// before `before` (see [`todo`]), then, when `packing` and with all of them settled, packs the months that ended
@@ -860,24 +966,27 @@ impl Group {
 /// then together with their neighbours, which it only takes from the pack ([`pack::plan_group`]) and hands back to
 /// be compressed with the lock let go ([`Compacted::group`]). Under the car's lock. Once `deadline` has passed it
 /// stops after the day, month's pack or month's days written again it is on, if it has done something (a month
-/// packed is one piece of work, and may go past it).
+/// packed is one piece of work, and may go past it). A day or a month that meets a damaged file is left as it is,
+/// noted in `skipped`, and the rest goes on.
 pub(crate) fn compact(
     ctx: &Ctx,
     car_dir: &Path,
     known_cold_before: u64,
     before: u64,
-    max_days: usize,
-    packing: bool,
-    deadline: Option<Instant>,
+    turn: Turn,
+    skipped: &mut Skipped,
 ) -> Result<Compacted> {
     let mut out = Compacted { folded: 0, packed: 0, recoded: 0, more: false, known_cold_before, group: None };
+    let Turn { max_days, packing, deadline } = turn;
     // a step always gets somewhere
     let max_days = max_days.max(1);
     let late = || deadline.is_some_and(|d| Instant::now() >= d);
+    let from = known_cold_before.max(skipped.looked_before_ms);
     let mut fold: Vec<(u64, SeriesOf, Stream)> = Vec::new();
     for (series, stream) in every_series() {
-        let t = todo(&dir_of(car_dir, series.0, stream), known_cold_before, before)?;
-        fold.extend(t.fold.into_iter().map(|d| (d, series, stream)));
+        let t = todo(&dir_of(car_dir, series.0, stream), from, before)?;
+        let days = t.fold.into_iter().filter(|d| !skipped.days.contains(&(series, *d)));
+        fold.extend(days.map(|d| (d, series, stream)));
     }
     fold.sort_unstable_by_key(|f| (f.0, f.1));
     // looking at a snapshot's head is little work next to folding a day, but not none
@@ -887,32 +996,37 @@ pub(crate) fn compact(
         let long = (packing && folded_bytes >= FOLD_PLAIN_MAX) || (out.folded > 0 && late());
         if out.folded >= max_days || looked >= max_days.saturating_mul(64) || long {
             out.more = true;
-            out.known_cold_before = known_cold_before.max(day * DAY_MS);
+            out.known_cold_before = skipped.looked(known_cold_before, from, day * DAY_MS);
             return Ok(out);
         }
         let dir = dir_of(car_dir, series.0, stream);
         let did = match series.0 {
-            Series::Samples => settle_day::<Sample>(ctx, &dir, day)?,
-            Series::Charge => settle_day::<ChargePoint>(ctx, &dir, day)?,
+            Series::Samples => settle_day::<Sample>(ctx, &dir, day),
+            Series::Charge => settle_day::<ChargePoint>(ctx, &dir, day),
         };
+        let did = skipped.day(series, day, did)?.flatten();
         out.folded += usize::from(did.is_some());
         folded_bytes += did.unwrap_or(0);
     }
-    out.known_cold_before = known_cold_before.max(before);
+    out.known_cold_before = skipped.looked(known_cold_before, from, before);
     if !packing {
         return Ok(out);
     }
     for (series, stream) in every_series() {
         let dir = dir_of(car_dir, series.0, stream);
-        for (month, _) in todo(&dir, out.known_cold_before, before)?.pack {
+        for (month, _) in todo(&dir, before, before)?.pack {
+            if skipped.keeps_loose(series, month) {
+                continue;
+            }
             if out.folded + out.packed >= max_days || (out.folded + out.packed > 0 && late()) {
                 out.more = true;
                 return Ok(out);
             }
-            out.packed += match series.0 {
-                Series::Samples => pack::pack_month::<Sample>(ctx, &dir, month)?,
-                Series::Charge => pack::pack_month::<ChargePoint>(ctx, &dir, month)?,
+            let did = match series.0 {
+                Series::Samples => pack::pack_month::<Sample>(ctx, &dir, month),
+                Series::Charge => pack::pack_month::<ChargePoint>(ctx, &dir, month),
             };
+            out.packed += skipped.month(series, month, did)?.unwrap_or(0);
         }
     }
     if !ctx.opts.small_columns {
@@ -922,7 +1036,9 @@ pub(crate) fn compact(
     for (series, stream) in every_series() {
         let dir = dir_of(car_dir, series.0, stream);
         for month in listing(&dir)?.packs {
-            if pack::stale(ctx, &dir, month)? == 0 {
+            if skipped.months.contains(&(series, month))
+                || skipped.month(series, month, pack::stale(ctx, &dir, month))?.unwrap_or(0) == 0
+            {
                 continue;
             }
             let done = out.folded + out.packed + out.recoded;
@@ -935,21 +1051,23 @@ pub(crate) fn compact(
             // compressed hard, which the caller does with the lock let go
             let alone = !grouping || pack::below(ctx, &dir, month, LEVEL_SMALL)? > 0;
             if !alone {
-                out.group = match series.0 {
-                    Series::Samples => pack::plan_group::<Sample>(ctx, &dir, month)?.map(Group::Samples),
-                    Series::Charge => pack::plan_group::<ChargePoint>(ctx, &dir, month)?.map(Group::Charge),
+                let group = match series.0 {
+                    Series::Samples => pack::plan_group::<Sample>(ctx, &dir, month).map(|g| g.map(Group::Samples)),
+                    Series::Charge => pack::plan_group::<ChargePoint>(ctx, &dir, month).map(|g| g.map(Group::Charge)),
                 };
-                if out.group.is_some() {
+                if let Some(group) = skipped.month(series, month, group)?.flatten() {
+                    out.group = Some((series, month, group));
                     out.more = true;
                     return Ok(out);
                 }
                 continue;
             }
             let left = max_days - done;
-            let (recoded, mut more) = match series.0 {
-                Series::Samples => pack::recode_month::<Sample>(ctx, &dir, month, left, grouping, deadline)?,
-                Series::Charge => pack::recode_month::<ChargePoint>(ctx, &dir, month, left, grouping, deadline)?,
+            let did = match series.0 {
+                Series::Samples => pack::recode_month::<Sample>(ctx, &dir, month, left, grouping, deadline),
+                Series::Charge => pack::recode_month::<ChargePoint>(ctx, &dir, month, left, grouping, deadline),
             };
+            let Some((recoded, mut more)) = skipped.month(series, month, did)? else { continue };
             more |= grouping;
             out.recoded += recoded;
             if more {
@@ -979,7 +1097,11 @@ pub(crate) fn pending(ctx: &Ctx, car_dir: &Path, known_cold_before: u64, before:
         n += t.fold.len() + packable - both;
         if ctx.opts.small_columns {
             for month in l.packs {
-                n += pack::stale(ctx, &dir, month)?;
+                // (a pack that does not read: the pass goes past it)
+                n += match pack::stale(ctx, &dir, month) {
+                    Err(e) if e.is_damage() => 0,
+                    stale => stale?,
+                };
             }
         }
     }

@@ -52,8 +52,8 @@ use model::{CarId, Now};
 use queue::{NowItem, Pending, Queue};
 use rumqttc::{LastWill, MqttOptions, QoS, TlsConfiguration, Transport};
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
@@ -71,7 +71,7 @@ const MAX_PACKET: usize = 256 * 1024;
 /// subscription for an hour ([`worker::BIG_PAUSE`]), so a big retained message there can't keep the link down.
 pub(crate) const MAX_INCOMING: usize = 1024;
 
-/// How long [`Mqtt::stop`] waits to say `offline` before closing anyway.
+/// How long [`Mqtt::stop`] waits for the broker to acknowledge what it was sent (`offline` last) before closing.
 const STOP_WAIT: Duration = Duration::from_secs(5);
 
 /// A running publisher. Dropping it closes the connection at once (the broker then sends the last will).
@@ -79,7 +79,7 @@ pub struct Mqtt {
     shared: Arc<Shared>,
     cars: Option<BTreeSet<CarId>>,
     stop: watch::Sender<bool>,
-    task: Option<JoinHandle<()>>,
+    task: Mutex<Option<JoinHandle<()>>>,
     describe: String,
 }
 
@@ -161,11 +161,12 @@ impl Mqtt {
             reconnect_max: Duration::from_millis(l.reconnect_max_ms),
             birth_gap: Duration::from_secs(u64::from(l.rediscover_gap_s)),
             birth_jitter: Duration::from_millis(l.rediscover_jitter_ms),
+            stop_wait: STOP_WAIT,
             describe: describe.clone(),
         };
         let (stop, stop_rx) = watch::channel(false);
         let task = runtime.spawn(worker::run(shared.clone(), cfg, stop_rx));
-        Ok(Some(Mqtt { shared, cars: settings.cars.clone(), stop, task: Some(task), describe }))
+        Ok(Some(Mqtt { shared, cars: settings.cars.clone(), stop, task: Mutex::new(Some(task)), describe }))
     }
 
     fn includes(&self, car: CarId) -> bool {
@@ -253,21 +254,24 @@ impl Mqtt {
         }
     }
 
-    /// Says `offline` and disconnects cleanly (waiting at most a few seconds), then stops.
-    pub async fn stop(mut self) {
+    /// Says `offline`, waits until the broker has acknowledged everything it was sent (at most a few seconds) and
+    /// disconnects cleanly, then stops. Gives back the events that did not go out, oldest first: those still waiting,
+    /// and those handed to a connection whose broker never acknowledged them. Give them to the next publisher.
+    pub async fn stop(&self) -> Vec<Event> {
         let _ = self.stop.send(true);
-        if let Some(task) = self.task.take() {
-            let abort = task.abort_handle();
-            if tokio::time::timeout(STOP_WAIT, task).await.is_err() {
-                abort.abort();
-            }
+        let task = self.task.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(task) = task {
+            // (it ends by itself in time, dead link or not, and puts back what was not acknowledged: aborting it
+            // would lose that)
+            let _ = task.await;
         }
+        self.shared.queue().take_events()
     }
 }
 
 impl Drop for Mqtt {
     fn drop(&mut self) {
-        if let Some(task) = &self.task {
+        if let Some(task) = self.task.get_mut().unwrap_or_else(PoisonError::into_inner) {
             task.abort();
         }
     }

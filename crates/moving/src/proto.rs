@@ -11,7 +11,7 @@
 //! server proof.
 
 use crate::tree::{Kind, Skipped};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest as _, Sha256};
 
 pub use ingest::api::EXPORTER_LABEL;
@@ -95,6 +95,9 @@ pub struct ClaimRequest {
     pub claim: String,
     /// The new server's Sentry Mate version.
     pub app: String,
+    /// The new server's [`crate::DATA_FORMAT`] (0: a build from before it was said).
+    #[serde(default)]
+    pub data_format: u32,
     /// [`client_proof`] (hex).
     pub proof: String,
 }

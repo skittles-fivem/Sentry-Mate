@@ -47,6 +47,7 @@ async function batteryText(context, origin, car, change, wanted) {
   if (change) {
     await page.route((u) => u.pathname === `/api/v1/cars/${car}/battery`, async (route) => {
       const res = await route.fetch();
+      if (res.status() === 304) return route.fulfill({ response: res }); // (an unchanged answer, 304, has no body: the page keeps the one it has, this test's)
       const body = await res.json();
       change(body);
       await route.fulfill({ response: res, json: body });

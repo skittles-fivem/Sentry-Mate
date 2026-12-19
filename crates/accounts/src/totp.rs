@@ -8,7 +8,7 @@
 //! Recovery codes: 10 random codes of 80 bits each, shown once when two-step sign-in is turned on, kept only as salted
 //! SHA-256 hashes (80 random bits can't be guessed from a hash, so a slow hash isn't needed), each usable once.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 

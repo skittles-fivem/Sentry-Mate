@@ -14,7 +14,7 @@
 //! null, and grouping by them puts those stops under one unknown key (`-`).
 
 use super::drives::{Best, each, page_of};
-use super::reports::{LONGEST_DRIVE_MS, drive_from, overlapping, still_unknown};
+use super::reports::{LONGEST_DRIVE_MS, drive_from, still_unknown, unknown_spans};
 use super::system::Shown;
 use super::towns::Town;
 use super::workers::Ended;
@@ -24,7 +24,7 @@ use super::{
 use crate::Engine;
 use crate::tz;
 use db::StateRow;
-use model::{Car, CarId, Charge, Drive, State};
+use model::{Car, CarId, Charge, Drive};
 use serde::Serialize;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -327,17 +327,8 @@ impl<'a> Stops<'a> {
         })?;
         v.charges = charges;
         v.charge_starts = starts;
-        let still = self.still;
         let mut unknown = 0;
-        overlapping::<StateRow>(self.e, self.c.id, x, y, None, false, |s| {
-            if s.span.state == State::Unknown && still != Some(s.span.start_ms) {
-                unknown += s.span.end_ms.min(y).saturating_sub(s.span.start_ms.max(x));
-            }
-            Ok(true)
-        })?;
-        if let Some(t) = still {
-            unknown += y.saturating_sub(t.max(x));
-        }
+        unknown_spans(self.e, self.c.id, (x, y), &self.shown, self.still, |from, to| unknown += to - from)?;
         v.unknown_ms = unknown;
         Ok(())
     }
@@ -512,12 +503,13 @@ fn group_key(level: Level, v: &Visit) -> String {
     }
 }
 
-/// The local dates a stop covers (up to now), at most 400.
-fn days_of(v: &Visit, now: u64) -> Vec<chrono::NaiveDate> {
+/// The local dates a stop covers within `[a, b)` and up to now, at most 400 (a stop counts in a period by its arrival,
+/// and its days only as far as the period goes, as its time does: [`dwell`]).
+fn days_of(v: &Visit, a: u64, b: u64, now: u64) -> Vec<chrono::NaiveDate> {
     let z = tz::zone(&v.time_zone);
-    let a = v.arrived_ms;
-    let b = v.end_or(now).max(a + 1);
-    let (d0, d1) = (tz::date(a, z), tz::date(b - 1, z));
+    let x = v.arrived_ms.max(a);
+    let y = v.end_or(now).min(b).max(x + 1);
+    let (d0, d1) = (tz::date(x, z), tz::date(y - 1, z));
     let mut out = Vec::new();
     let mut d = d0;
     while d <= d1 && out.len() < 400 {
@@ -645,7 +637,7 @@ pub fn visit_groups(
             acc.lat += v.lat;
             acc.lon += v.lon;
             acc.places.insert(v.place.as_ref().map_or_else(|| pos_key(v.lat, v.lon), |p| p.id.clone()));
-            for d in days_of(&v, now) {
+            for d in days_of(&v, f.a, f.b, now) {
                 acc.days.insert((v.car.0, d));
             }
             acc.g.dwell_ms += dwell(&v, f.a, f.b, now);
@@ -793,7 +785,7 @@ pub fn visits_summary(e: &Engine, cars: &[CarId], q: &VisitsQuery) -> QResult<Vi
             if let Some(cc) = &ad.country_code {
                 countries.insert(cc.clone());
             }
-            for d in days_of(&v, now) {
+            for d in days_of(&v, f.a, f.b, now) {
                 days.insert((car, d));
             }
             if first.is_none_or(|x| v.arrived_ms < x.0) {
@@ -884,7 +876,7 @@ fn day_key(d: chrono::NaiveDate, car: CarId) -> (f64, String) {
 
 /// `/visits/days`: each car's local days with stops that pass the filters (a city's days, mostly), newest first:
 /// when it was there, its drives in and out that day, the charges that started that day, and the places. Each car's
-/// stops are read newest first until the page is full.
+/// stops are read newest first until the page is full. A stop that goes on past the period is listed up to its end.
 pub fn visit_days(e: &Engine, cars: &[CarId], q: &VisitsQuery, paging: &Paging) -> QResult<VisitDays> {
     let f = Filter::new(q)?;
     let limit = paging.limit()?;
@@ -903,13 +895,15 @@ pub fn visit_days(e: &Engine, cars: &[CarId], q: &VisitsQuery, paging: &Paging) 
                 return Ok(true);
             }
             st.fill(&mut v)?;
-            let ds = days_of(&v, now);
+            let ds = days_of(&v, f.a, f.b, now);
             for d in &ds {
                 if !past(&day_key(*d, car)) {
                     continue;
                 }
                 let a = tz::start_of(*d, z);
                 let b = d.succ_opt().map_or(a + DAY, |n| tz::start_of(n, z));
+                // (the period's end may fall inside the day)
+                let b = b.min(f.b);
                 let (x, y) = (a.max(v.arrived_ms), b.min(v.end_or(now)));
                 if y <= x {
                     continue;

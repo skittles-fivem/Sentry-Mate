@@ -408,3 +408,26 @@ fn a_reader_without_the_gate_reads_settled_days_and_skips_changing_ones() {
     assert_eq!(r.day_points::<Sample>(car, model::Stream::Teslamate, busy, 0, u64::MAX, 1), db::DayRead::Read(now));
     assert!(r.car_folder_exists(car));
 }
+
+/// A damaged day set aside by a rebuild and written again at once, nobody having asked for the list of damaged files
+/// in between: the day's new file is not listed.
+#[test]
+fn a_damaged_day_set_aside_and_written_again_is_no_longer_listed() {
+    let mut t = test_db(Options::default());
+    let car = t.db.create_car(new_car("Model Y", &[])).unwrap().id;
+    let pts = samples(DAY0 + 3_600_000, 60);
+    t.db.write_points(car, Source::Live, DAY0, DAY0 + DAY_MS, &pts).unwrap();
+    let snap = t.data.join(format!("db/cars/{car}/seg/samples.can/2026-11-16.snap"));
+    let mut b = std::fs::read(&snap).unwrap();
+    let last = b.len() - 1;
+    b[last] ^= 1;
+    std::fs::write(&snap, &b).unwrap();
+    t.reopen(Options::default());
+    let err = t.db.read_points::<Sample>(car, Source::Live, DAY0, DAY0 + DAY_MS).unwrap_err();
+    assert_eq!(t.db.damaged().len(), 1);
+    assert_eq!(t.db.set_aside_damaged_can_series(car, &err).unwrap(), Some((DAY0, DAY0 + DAY_MS)));
+    t.db.write_points(car, Source::Live, DAY0, DAY0 + DAY_MS, &pts).unwrap();
+    assert!(snap.exists(), "the day is there again under the same name");
+    assert!(t.db.damaged().is_empty(), "{:?}", t.db.damaged());
+    assert_eq!(t.db.read_points::<Sample>(car, Source::Live, DAY0, DAY0 + DAY_MS).unwrap(), pts);
+}

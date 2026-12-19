@@ -659,42 +659,58 @@ fn live_shown(
     Some(word(&live))
 }
 
+/// The share (0 to 1) of session `s`'s energy that went to the charge `id` of `charges`, the charges the session gave:
+/// by their energy into the pack, each counted for the part of its time in the session (a charge may go on over two
+/// sessions), or by the time they share with it when the energy of one is not known.
+pub(super) fn share_of(s: &Session, charges: &[model::Charge], id: u64) -> f64 {
+    let in_session = |c: &model::Charge| s.overlap_ms(c.start_ms, c.end_ms).max(1) as f64;
+    let pack = |c: &model::Charge| c.energy_added_kwh.filter(|k| *k > 0.0);
+    let by_pack = charges.iter().all(|c| pack(c).is_some());
+    let weight = |c: &model::Charge| match pack(c) {
+        Some(k) if by_pack => k * in_session(c) / c.end_ms.saturating_sub(c.start_ms).max(1) as f64,
+        _ => in_session(c),
+    };
+    let all: f64 = charges.iter().map(weight).sum();
+    charges.iter().find(|c| c.id == id).map_or(0.0, |c| weight(c) / all)
+}
+
 /// A charge's energy from the wall, for its detail: `{ connector, name, energy_kwh, efficiency, losses_kwh, cost,
 /// currency, ... source }`, or `null` when no connector session is this charge's. The sessions are those
 /// [`super::wall_connector_report::attributed`] gives this charge (the report's own): never a DC charge's, never
-/// one at another place than the connector's, never a session said or found to be another car's.
+/// one at another place than the connector's, never a session said or found to be another car's. A session that gave
+/// several charges (a car asleep in the middle has its charge in parts) gives this one its share ([`share_of`]).
 pub fn wall_of_charge(app: &AppState, e: &Engine, ch: &model::Charge) -> Value {
     let Ok(s) = svc(app) else { return Value::Null };
     if ch.kind == Some(model::ChargeKind::Dc) {
         return Value::Null;
     }
     let rows = super::wall_connector_report::attributed(e, &s, None, ch.start_ms, ch.end_ms, app.now());
-    let mut by: std::collections::BTreeMap<String, (Connector, Vec<&Session>)> = std::collections::BTreeMap::new();
+    // each connector's sessions of this charge, and the energy they gave it
+    let mut by: std::collections::BTreeMap<String, (Connector, Vec<&Session>, f64)> = std::collections::BTreeMap::new();
     for a in rows.iter().filter(|a| a.car == Some(ch.car) && a.charges.iter().any(|x| x.id == ch.id)) {
-        by.entry(a.connector.id.clone()).or_insert_with(|| (a.connector.clone(), Vec::new())).1.push(&a.session);
+        let of = by.entry(a.connector.id.clone()).or_insert_with(|| (a.connector.clone(), Vec::new(), 0.0));
+        of.1.push(&a.session);
+        of.2 += a.session.energy_kwh().unwrap_or(0.0) * share_of(&a.session, &a.charges, ch.id);
     }
     let best = by
         .values()
-        .max_by_key(|(_, ss)| ss.iter().map(|x| x.overlap_ms(ch.start_ms, ch.end_ms)).sum::<u64>())
-        .and_then(|(c, ss)| wallconnector::WallEnergy::of(c, ss, ch.start_ms, ch.end_ms));
-    let Some(w) = best else { return Value::Null };
+        .max_by_key(|(_, ss, _)| ss.iter().map(|x| x.overlap_ms(ch.start_ms, ch.end_ms)).sum::<u64>())
+        .and_then(|(c, ss, kwh)| Some((wallconnector::WallEnergy::of(c, ss, ch.start_ms, ch.end_ms)?, *kwh)));
+    let Some((mut w, kwh)) = best else { return Value::Null };
+    w.energy_kwh = kwh;
     let round = |x: f64, places: i32| (x * 10f64.powi(places)).round() / 10f64.powi(places);
     let efficiency = w.efficiency(ch.energy_added_kwh);
     let losses = efficiency.and(ch.energy_added_kwh).map(|a| round((w.energy_kwh - a).max(0.0), 3));
     let efficiency = efficiency.map(|e| round(e, 4));
-    // the place's price over the wall's kWh (as a charge with that grid energy would cost)
-    let mut priced = ch.clone();
-    priced.energy_used_kwh = Some(w.energy_kwh);
-    priced.energy_spans = None;
-    let tz = e.db().car(ch.car).ok().flatten().map(|c| c.time_zone).unwrap_or_else(|| "UTC".into());
-    let cost = engine::costs::price_now(e, &priced, &[], &tz).filter(|c| c.source != "free_supercharging");
+    // the place's price over the wall's kWh, as the report gives it to this charge's sessions there
+    let cost = super::wall_connector_report::cost_within(e, ch, &rows, |a| a.connector.id == w.connector);
     let mut v = word(&w);
     if let Value::Object(m) = &mut v {
         m.insert("sessions".into(), json!(w.sessions.iter().map(u64::to_string).collect::<Vec<_>>()));
         m.insert("efficiency".into(), json!(efficiency));
         m.insert("losses_kwh".into(), json!(losses));
-        m.insert("cost".into(), json!(cost.as_ref().map(|c| c.amount)));
-        m.insert("currency".into(), json!(cost.as_ref().map(|c| c.currency.clone())));
+        m.insert("cost".into(), json!(cost.as_ref().map(|c| c.0)));
+        m.insert("currency".into(), json!(cost.as_ref().map(|c| c.1.clone())));
     }
     v
 }

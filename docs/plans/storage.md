@@ -367,8 +367,8 @@ the upload; a discard during a pack; TeslaFi's several files).
 - **The odometer of imported positions** was most of an import's series. The small columns now pack it whatever
   shape it has but one (digits with no pattern at all); see "The import's number depends on its odometer" above.
   What a real backup holds is still not known.
-- **The catch-up's temporary dump** (`teslamate-local/catchup.dump`) is plain text on the disk while a catch-up
-  runs, then removed. Writing it through the vault would take a few lines; not done here.
+- **The catch-up's temporary dump** (`teslamate-local/catchup.dump.<n>`) is on the disk only while a catch-up runs,
+  sealed with the vault.
 - **The ledger of check results** (`trust-*.records`, about 700 bytes a log: 3.6 MB here) is the judge's
   append-only record; not touched.
 - **Kept day parts** (1.6 MB after bundling) can be worked out again, but the pages' first calls on a long history

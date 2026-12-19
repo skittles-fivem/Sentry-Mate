@@ -1,10 +1,12 @@
 //! Places: `/places[/{place}]`, `/places/preview`, `/places/{place}/reprice`, `/places/suggestions`, `/places/at`, `/maps/config`, `/geocode/status`.
 //!
-//! Over the engine's [`engine::query::places`]. Reads are for every account, over the cars it sees: an admin sees
-//! every place, a watch account only the places its cars have used (another is `404 no_such_place`, and `422` on
-//! `place` or `id` in a preview, as if there were none). The guard has checked `car=`. Create, change, delete and
-//! reprice are an admin's (the guard keeps them so), recorded in the audit log; the preview may be used by anyone and
-//! changes nothing. A change answers the place (or `{ deleted, id }`) with its `effect`, the preview's counts. Field
+//! Over the engine's [`engine::query::places`]. Reads are for every account, over the cars it sees: an admin who sees
+//! every car sees every place, a watch account only the places its cars have used, an admin of some cars those and the
+//! places they made themselves (another is `404 no_such_place`, and `422` on `place` or `id` in a preview, as if there
+//! were none: a place is where somebody lives or works). The guard has checked `car=`. Create, change, delete and
+//! reprice are an admin's (the guard keeps them so) and of a place they see, recorded in the audit log; the preview may
+//! be used by anyone and changes nothing. A change answers the place (or `{ deleted, id }`) with its `effect`, the
+//! preview's counts. Field
 //! types are `400 bad_input`, rules (`radius_m` 10 to 5000, a known time zone, a price that has something in it, ...)
 //! `422 invalid`, both by field; a stale `version` is `409 stale_version`.
 //!
@@ -48,11 +50,11 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/geocode/status", get(geocode_status))
 }
 
-/// Who asks: the cars the account sees, and whether it sees every place.
+/// Who asks: the cars the account sees, whether it sees every place, and an admin's own account (the places they made).
 pub(super) fn asker(e: &Engine, v: &Viewer) -> q::QResult<Asker> {
     let access = v.cars().clone();
     let cars: Vec<CarId> = q::all_cars(e)?.into_iter().filter(|c| access.allows(*c)).collect();
-    Ok(Asker { cars, every_place: v.is_admin() })
+    Ok(Asker { cars, every_place: v.is_admin() && v.sees_every_car(), by: v.is_admin().then(|| v.id()) })
 }
 
 /// The `{place}` of the path (an id that cannot be one is no such place).
@@ -776,11 +778,13 @@ async fn map_tile_inner(
     Ok(res)
 }
 
-async fn geocode_status(State(app): State<AppState>, _v: Viewer) -> ApiResult<Json<Value>> {
+async fn geocode_status(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value>> {
     let st = saved_settings(&app).await?;
     let g = &st.geocode;
     let online = g.mode == "online";
     let present = offline_addresses(&app, &g.dataset);
+    // (the service's address may hold a key: for admins only, as in `/settings`)
+    let url = if online && v.is_admin() { g.url.clone() } else { None };
     // no address lookup runs in this server yet: nothing is cached and no online lookup has failed
     Ok(Json(json!({
         "mode": g.mode,
@@ -792,7 +796,7 @@ async fn geocode_status(State(app): State<AppState>, _v: Viewer) -> ApiResult<Js
         "cache_size": 0,
         "rounding_m": g.rounding_m,
         "online": {
-            "enabled": online, "url": if online { g.url.clone() } else { None }, "last_error": null, "retry_ms": null,
+            "enabled": online, "url": url, "last_error": null, "retry_ms": null,
         },
     })))
 }

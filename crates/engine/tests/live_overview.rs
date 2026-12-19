@@ -525,6 +525,52 @@ fn the_overviews_since_starts_again_when_the_stream_comes_again_after_a_gap() {
     });
 }
 
+/// The stored Now says parked all along (the logs are late) and only the stream saw a drive, or a charge: once it ends
+/// the car is parked since then, not since before it. A car the stream found parked, at its start or after a gap the
+/// car may have driven in, keeps the stored since.
+#[test]
+fn the_overviews_parked_since_is_the_end_of_a_drive_only_the_stream_saw() {
+    rt().block_on(async {
+        let k = kit();
+        let cars = ["XP7YGCEK0RL", "XP7YGCEK0RM", "XP7YGCEK0RN"].map(|vin| api_car(&k, vin));
+        k.engine.idle().await;
+        k.engine.set_live_now_cars(cars);
+        let t0 = now_ms() - 60_000;
+        for car in cars {
+            let at_ms = t0 - 10 * 3_600_000;
+            let sample = model::Sample { t_ms: at_ms, gear: Some(model::Gear::P), ..Default::default() };
+            let now = model::Now { car, at_ms, state: Some(model::State::Online), sample, ..Default::default() };
+            k.db.set_now(now).unwrap();
+            assert!(k.engine.live_can_open(car).is_some());
+        }
+        let stored = |car: CarId| {
+            let n = engine::query::now::now_view(&k.engine, car, engine::query::vehicle::BuildRead::Kept).unwrap();
+            assert_eq!(n.state, "parked");
+            n.since_ms
+        };
+        // (gear 4 D, 1 P; charge status 3 charging, 4 complete)
+        let shown = |car: CarId, t: u64, gear: f64, status: f64| {
+            let frames = [live_frame(t, &[("DI_gear", gear)]), live_frame(t, &[("BMS_uiChargeStatus", status)])];
+            assert!(k.engine.live_can_frames(car, &frames));
+            let n = engine::query::now::shown_view(&k.engine, car).unwrap();
+            assert_eq!(n.live.map(|l| l.state), Some("live"));
+            (n.state, n.since_ms)
+        };
+        let [drove, stood, charged] = cars;
+        assert_eq!(shown(drove, t0, 4.0, 4.0), ("driving", Some(t0)));
+        assert_eq!(shown(drove, t0 + 5_000, 4.0, 4.0), ("driving", Some(t0)));
+        assert_eq!(shown(drove, t0 + 10_000, 1.0, 4.0), ("parked", Some(t0 + 10_000)));
+        assert_eq!(shown(drove, t0 + 15_000, 1.0, 4.0), ("parked", Some(t0 + 10_000)), "not the newest frame's time");
+        // driving again, then a gap longer than the fresh window, then in P: when it stopped is not known
+        assert_eq!(shown(drove, t0 + 20_000, 4.0, 4.0), ("driving", Some(t0 + 20_000)));
+        assert_eq!(shown(drove, t0 + 40_000, 1.0, 4.0), ("parked", stored(drove)), "after a gap");
+        assert_eq!(shown(stood, t0, 1.0, 4.0), ("parked", stored(stood)));
+        assert_eq!(shown(stood, t0 + 5_000, 1.0, 4.0), ("parked", stored(stood)), "parked as the stream began");
+        assert_eq!(shown(charged, t0, 1.0, 3.0), ("charging", Some(t0)));
+        assert_eq!(shown(charged, t0 + 5_000, 1.0, 4.0), ("parked", Some(t0 + 5_000)), "a charge that ended");
+    });
+}
+
 /// The live feed reads what the car does by the one rule (`live::drives`): CAN frames in P at 1.6 km/h with an
 /// 11.6 kW charge show the car charging on the Overview, with that power and the energy still to add, since the frames
 /// began to say so; P at 1.6 km/h with no charge going on is parked, never driving.

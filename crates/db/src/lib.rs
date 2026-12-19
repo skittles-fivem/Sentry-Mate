@@ -119,11 +119,11 @@ pub use codec::Level;
 pub use error::{Error, Result};
 pub use file::{FORMAT_VERSION, allocated};
 pub use fleet::{FleetCursor, FleetEntry, FleetPage, FleetQuery, Summary};
-pub use kv::{AfterWrite, BUNDLE_TARGET, Kv, KvCompacted, KvObserver, KvUsage, MAX_VALUE, Wrote};
+pub use kv::{AfterWrite, BUNDLE_TARGET, Kv, KvCompacted, KvObserver, KvUsage, MAX_VALUE, WhileListing, Wrote};
 pub use readonly::{DayRead, Reader, TRIES as READ_TRIES};
 pub use rows::{Cursor, Item, MAX_PAGE, Order, Page, Query, StateRow, Table, Tally, Totals, UpdateRow};
 pub use salvage::{JournalPart, Salvage, SnapshotPart};
-pub use segment::{DAY_MS, DayInfo, END_MS, Fields, Point, keeping_days, soc_basis_of};
+pub use segment::{DAY_MS, DayInfo, END_MS, Fields, Point, Skipped, keeping_days, soc_basis_of};
 pub use shadow::{AdoptPrep, AdoptProgress, SETTLED_COPY_FILES, ShadowReport};
 
 use cars::{CarData, OpenCars};
@@ -771,9 +771,9 @@ impl Db {
     /// A keyed hash of `text` for `purpose` (hex), with a key made from the vault's (the same after a restart or a
     /// move): to tell values apart without keeping them, such as two cars' whole VINs.
     pub fn keyed_tag(&self, purpose: &[u8], text: &str) -> String {
-        use hmac::{Hmac, Mac};
+        use hmac::{Hmac, KeyInit, Mac};
         let key = self.inner.ctx.vault.derive_key(purpose);
-        let Ok(mut m) = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&*key) else { return String::new() };
+        let Ok(mut m) = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(&*key) else { return String::new() };
         m.update(text.as_bytes());
         m.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
     }
@@ -1298,6 +1298,12 @@ impl Db {
         }
     }
 
+    /// Forgets every file of a car found damaged (another folder took its folder's place).
+    fn forget_car_damage(&self, car: CarId) {
+        let Ok(mut d) = self.inner.damaged.lock() else { return };
+        d.retain(|_, f| f.car != car);
+    }
+
     /// Takes a car's summary to count `part` as what `table` holds now (and its last activity to include `last`).
     fn mend_summary(&self, car: CarId, table: Table, part: &Tally, last: Option<u64>) -> Result<()> {
         self.inner.fleet.write(&self.inner.ctx, u64::from(car), |f| {
@@ -1334,16 +1340,18 @@ impl Db {
     pub fn set_aside_damaged_can_series(&self, car: CarId, err: &Error) -> Result<Option<(u64, u64)>> {
         let Error::Damaged { file, .. } = err else { return Ok(None) };
         let Some((series, name, span)) = can_series_file(car, file) else { return Ok(None) };
-        self.with_car(car, |_, _, dir| {
+        self.with_car(car, |db, _, dir| {
             let folder = dir.join("seg").join(series);
             let (f, aside) = (folder.join(name), folder.join(format!("{name}.damaged")));
-            if !f.exists() {
-                return Ok(None);
+            let there = f.exists();
+            if there {
+                file::remove_if_exists(&aside)?;
+                vault::disk::rename(&f, &aside)?;
+                file::sync_dir(&folder);
             }
-            file::remove_if_exists(&aside)?;
-            vault::disk::rename(&f, &aside)?;
-            file::sync_dir(&folder);
-            Ok(Some(span))
+            // (now, not at the next look at the list: the day is soon written again under the same name)
+            db.forget_damage(&[f.as_path()]);
+            Ok(there.then_some(span))
         })
     }
 
@@ -1489,31 +1497,70 @@ impl Db {
     /// [`Db::settle`] that ends its step once it has held the car for `turn`, after the day or table it is on, if it
     /// has done something; then with `more`.
     pub fn settle_for(&self, car: CarId, before_ms: u64, turn: Option<std::time::Duration>) -> Result<Settled> {
+        let mut skipped = Skipped::default();
+        let out = self.settle_past(car, before_ms, turn, &mut skipped)?;
+        skipped.first().map_or(Ok(out), Err)
+    }
+
+    /// [`Db::settle_for`] that goes past a damaged day or table, which stays as it is and is noted in `skipped` (kept
+    /// by the caller for the whole pass over the car).
+    pub fn settle_past(
+        &self,
+        car: CarId,
+        before_ms: u64,
+        turn: Option<std::time::Duration>,
+        skipped: &mut Skipped,
+    ) -> Result<Settled> {
         let what = || format!("{COMPACTION_HOLD} (its days and tables settled)");
+        let had = skipped.errors().len();
         self.with_car_as(car, what, |db, data, dir| {
             // (the time counted from when the step has the car)
             let deadline = turn.map(|t| std::time::Instant::now() + t);
             let late = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
-            let (days, _) = db.compact_days(data, dir, before_ms, usize::MAX, false, deadline)?;
+            let turn = segment::Turn { max_days: usize::MAX, packing: false, deadline };
+            let days = db.compact_days(data, dir, before_ms, turn, skipped);
+            db.note_skipped(car, skipped, had);
+            let (days, _) = days?;
             let mut out = Settled { days: days.days_folded, tables: 0, more: days.more };
             if out.more {
                 return Ok(out);
             }
             // each table folded is one piece of work
             for table in 0..4 {
+                if skipped.has_table(table) {
+                    continue;
+                }
                 if out.days + out.tables > 0 && late() {
                     out.more = true;
                     break;
                 }
-                out.tables += match table {
-                    0 => db.fold_table::<model::Drive>(data, car, dir)?,
-                    1 => db.fold_table::<model::Charge>(data, car, dir)?,
-                    2 => db.fold_table::<StateRow>(data, car, dir)?,
-                    _ => db.fold_table::<UpdateRow>(data, car, dir)?,
+                let folded = match table {
+                    0 => db.fold_table::<model::Drive>(data, car, dir),
+                    1 => db.fold_table::<model::Charge>(data, car, dir),
+                    2 => db.fold_table::<StateRow>(data, car, dir),
+                    _ => db.fold_table::<UpdateRow>(data, car, dir),
                 };
+                match folded {
+                    Ok(n) => out.tables += n,
+                    Err(e) if e.is_damage() => {
+                        // (as after any use that failed: the next one reads the disk)
+                        data.unload();
+                        db.note_damage(car, &e);
+                        skipped.skip_table(table, e);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             Ok(out)
         })
+    }
+
+    /// Keeps the damage a step of compaction went past, after the first `had` met before it, for [`Db::damaged`]: under
+    /// the car's lock, so a file set aside meanwhile is not listed again after it was forgotten.
+    fn note_skipped(&self, car: CarId, skipped: &Skipped, had: usize) {
+        for e in &skipped.errors()[had..] {
+            self.note_damage(car, e);
+        }
     }
 
     /// A pass over a car's time series, under its lock (see [`segment::compact`]); notes how far its days are
@@ -1523,17 +1570,16 @@ impl Db {
         data: &mut CarData,
         dir: &Path,
         before_ms: u64,
-        max_days: usize,
-        packing: bool,
-        deadline: Option<std::time::Instant>,
-    ) -> Result<(SeriesCompacted, Option<segment::Group>)> {
+        turn: segment::Turn,
+        skipped: &mut Skipped,
+    ) -> Result<(SeriesCompacted, Option<segment::GroupOf>)> {
         let ctx = &self.inner.ctx;
         let before = before_ms / DAY_MS * DAY_MS;
         // (a folder that got the small form later: its days are looked at once more)
         let small = ctx.opts.small_columns;
         let meta = data.meta(ctx, dir)?;
         let known = if small { meta.small_before_ms } else { meta.settled_before_ms };
-        let mut c = segment::compact(ctx, dir, known, before, max_days, packing, deadline)?;
+        let mut c = segment::compact(ctx, dir, known, before, turn, skipped)?;
         if c.known_cold_before != known {
             let meta = data.meta(ctx, dir)?;
             meta.settled_before_ms = meta.settled_before_ms.max(c.known_cold_before);
@@ -1571,17 +1617,39 @@ impl Db {
         max_days: usize,
         turn: Option<std::time::Duration>,
     ) -> Result<SeriesCompacted> {
+        let mut skipped = Skipped::default();
+        let out = self.compact_series_past(car, before_ms, max_days, turn, &mut skipped)?;
+        skipped.first().map_or(Ok(out), Err)
+    }
+
+    /// [`Db::compact_series_for`] that goes past a damaged file: the day or the month's pack it is of stays as it is
+    /// and is noted in `skipped` (kept by the caller for the whole pass over the car), the rest of the car is packed.
+    pub fn compact_series_past(
+        &self,
+        car: CarId,
+        before_ms: u64,
+        max_days: usize,
+        turn: Option<std::time::Duration>,
+        skipped: &mut Skipped,
+    ) -> Result<SeriesCompacted> {
         let what = || format!("{COMPACTION_HOLD} (at most {max_days} days of its series)");
+        let had = skipped.errors().len();
         let (mut out, group) = self.with_car_as(car, what, |db, data, dir| {
             // (the time counted from when the step has the car)
             let deadline = turn.map(|t| std::time::Instant::now() + t);
-            db.compact_days(data, dir, before_ms, max_days, true, deadline)
+            let turn = segment::Turn { max_days, packing: true, deadline };
+            let step = db.compact_days(data, dir, before_ms, turn, skipped);
+            db.note_skipped(car, skipped, had);
+            step
         })?;
-        if let Some(mut group) = group {
+        if let Some((series, month, mut group)) = group {
             // the car's other uses go on meanwhile; a pack written meanwhile is taken again by the next step
-            group.compress(&self.inner.ctx)?;
             let what = || format!("{COMPACTION_HOLD} (a month's days packed together written)");
-            out.days_recoded += self.with_car_as(car, what, |db, _, _| group.write(&db.inner.ctx))?;
+            let written = match group.compress(&self.inner.ctx) {
+                Ok(()) => self.with_car_as(car, what, |db, _, _| group.write(&db.inner.ctx)),
+                Err(e) => Err(e),
+            };
+            out.days_recoded += skipped.month(series, month, written)?.unwrap_or(0);
         }
         Ok(out)
     }

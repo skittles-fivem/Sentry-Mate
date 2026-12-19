@@ -3,9 +3,9 @@
 //!
 //! | Route | Who | What |
 //! |---|---|---|
-//! | `POST /system/recovery-key/show` | admin, password again | the key in the file once more (`409 recovery_key_saved` when it is gone) |
-//! | `POST /system/recovery-key/new` | admin, password again | a new key (the old one stops working), shown this once and put in the file |
-//! | `POST /system/recovery-key/saved` | admin | "I have saved it": the file is removed |
+//! | `POST /system/recovery-key/show` | admin of every car, password again | the key in the file once more (`409 recovery_key_saved` when it is gone) |
+//! | `POST /system/recovery-key/new` | admin of every car, password again | a new key (the old one stops working), shown this once and put in the file |
+//! | `POST /system/recovery-key/saved` | admin of every car | "I have saved it": the file is removed |
 //!
 //! These three answers and `POST /setup/fresh` are the only ones that carry a recovery key. The `recovery_key_unsaved`
 //! notice follows the file by itself ([`crate::resources::notices`]).
@@ -14,7 +14,7 @@
 //! works and the file still holds it ([`moving::import::new_recovery_key`]).
 
 use crate::error::{ApiError, ApiResult};
-use crate::moving::{MoveSite, confirm, moving_error, site};
+use crate::moving::{EVERY_CAR, MoveSite, confirm, moving_error, site};
 use crate::{Admin, AppState, JsonBody};
 use axum::extract::State;
 use axum::http::{StatusCode, header};
@@ -33,6 +33,7 @@ pub fn routes() -> Router<AppState> {
 
 /// `POST /system/recovery-key/show` `{ password, two_step? }` -> `{ recovery_key }`.
 async fn show(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> ApiResult<Json<Value>> {
+    v.every_car(EVERY_CAR)?;
     body.only(&["password", "two_step"])?;
     confirm(&app, &v, &body).await?;
     let s = site(&app)?;
@@ -73,6 +74,7 @@ impl Drop for Making<'_> {
 
 /// `POST /system/recovery-key/new` `{ password, two_step? }` -> `{ recovery_key, made_ms }` (201).
 async fn new_key(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> ApiResult<Response> {
+    v.every_car(EVERY_CAR)?;
     body.only(&["password", "two_step"])?;
     confirm(&app, &v, &body).await?;
     let s = site(&app)?;
@@ -102,6 +104,7 @@ async fn new_key(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -
 
 /// `POST /system/recovery-key/saved` (no body, or `{}`) -> `{ saved: true }`: the file is removed (none is fine).
 async fn saved(State(app): State<AppState>, Admin(v): Admin, body: JsonBody) -> ApiResult<Json<Value>> {
+    v.every_car(EVERY_CAR)?;
     body.only(&[])?;
     let s = site(&app)?;
     app.blocking_writes(move |_| match std::fs::remove_file(s.recovery_file()) {

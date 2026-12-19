@@ -13,7 +13,7 @@
 //! and reveal no credential). Every change writes its own audit entry. No answer, audit entry or log line holds a
 //! password: the [`tmlocal`] crate keeps them sealed and its `Config` says only `password_set`. The crate's rules
 //! ([`tmlocal::validate`]) answer `422 plaintext_password` (a password over plain TCP without "Allow unencrypted")
-//! and `422 password_resend` (a kept password and a new host, port or TLS).
+//! and `422 password_resend` (a kept password and a new host, port, TLS setting or certificate pin).
 //!
 //! Nothing connects anywhere until an admin adds it: the service starts no task without its settings file.
 //!

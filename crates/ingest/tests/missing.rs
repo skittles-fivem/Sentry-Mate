@@ -262,3 +262,44 @@ async fn the_list_outlives_a_restart_and_the_car_can_say_it_no_longer_has_one() 
     let s = scan(&t).await;
     assert_eq!((s.wanted, s.gone), (1, 1));
 }
+
+/// A day pack that can't be read may hold its logs, and the store takes nothing over it: its logs are not missing and
+/// not asked for, its day is told once. Once the pack itself is gone they are.
+#[tokio::test]
+async fn the_logs_of_a_pack_that_cannot_be_read_are_not_asked_for() {
+    const DAY: &str = "2026-11-21";
+    let t = setup().await;
+    for i in 0..3 {
+        send(&t, i).await;
+    }
+    // log 1 is really gone, and asked for
+    delete(&t, &name(1));
+    assert_eq!(scan(&t).await.new, vec![name(1)]);
+    let found_ms = t.up.judge.missing(KEY).await.unwrap().logs[&name(1)].found_ms;
+    t.up.store.pack_day(KEY, DAY).unwrap();
+    let pack = data(&t.dir).join("can").join(KEY).join("packs").join(format!("{DAY}.pack"));
+    let mut bytes = std::fs::read(&pack).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x10;
+    std::fs::write(&pack, &bytes).unwrap();
+
+    let t = restart(t).await;
+    let s = scan(&t).await;
+    assert!(s.new.is_empty(), "{s:?}");
+    assert_eq!((s.wanted, s.gone), (0, 0));
+    assert_eq!(s.unreadable, vec![DAY.to_string()]);
+    assert!(wanted(&t).await.is_empty(), "the store would refuse every one of them");
+    let m = t.up.judge.missing(KEY).await.unwrap();
+    assert_eq!(m.unreadable_days, vec![DAY.to_string()]);
+    assert_eq!(m.logs.keys().cloned().collect::<Vec<_>>(), vec![name(1)], "what was listed stays");
+    assert!(scan(&t).await.unreadable.is_empty(), "told once");
+
+    std::fs::remove_file(&pack).unwrap();
+    let s = scan(&t).await;
+    let all: Vec<String> = (0..3).flat_map(|i| [name(i), format!("{}.json", name(i))]).collect();
+    assert_eq!(s.new, all);
+    assert_eq!(wanted(&t).await, all);
+    let m = t.up.judge.missing(KEY).await.unwrap();
+    assert!(m.unreadable_days.is_empty());
+    assert_eq!(m.logs[&name(1)].found_ms, found_ms);
+}

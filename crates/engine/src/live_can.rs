@@ -87,7 +87,7 @@ pub struct LiveCanNow {
     pub frames: u64,
     /// Which live values the stream has carried since it last came again after a pause
     /// ([`crate::query::now::live_seen`]): one it no longer gives is shown as none, not as an older value
-    /// ([`crate::query::now::with_live`]).
+    /// ([`crate::query::now::with_live`]). Its highest bit: the stream itself saw the change `doing_since_ms` tells.
     pub seen: u128,
     /// The last gear and charging-or-not the stream gave, however long ago (what the car does is judged by them when
     /// the newest values have none, as the Now keeps its last value).
@@ -436,12 +436,16 @@ impl Engine {
         let c = lock(&car_live);
         let sample = c.now.clone()?;
         let age_ms = crate::now_ms().saturating_sub(c.arrived_ms);
+        // (what the first frames say the car does is no change the stream saw: each message comes at least once a
+        // second, so within RESUME_GAP_MS of them the gear or the charge's word may only just have come)
+        let from_us = c.began_us.saturating_add(RESUME_GAP_MS.saturating_mul(1000));
+        let changed = c.doing.is_some_and(|(_, since)| since.saturating_mul(1000) >= from_us);
         (age_ms <= IDLE_MS).then_some(LiveCanNow {
             sample,
             arrived_ms: c.arrived_ms,
             age_ms,
             frames: c.frames,
-            seen: c.seen,
+            seen: if changed { c.seen | crate::query::now::SEEN_DOING_CHANGED } else { c.seen },
             gear_held: c.gear_held,
             charging_held: c.charging_held,
             time_to_full_since_ms: c.time_to_full.map(|(_, since)| since),

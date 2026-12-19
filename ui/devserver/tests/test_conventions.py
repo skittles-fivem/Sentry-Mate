@@ -9,8 +9,10 @@ import unittest
 
 from .helpers import NOW, PACK, ServerCase
 
+# a page loaded signed in, and every other answer
 CSP_START = ("default-src 'self'; img-src 'self' data: blob: https://tile.openstreetmap.org "
              "https://server.arcgisonline.com")
+CSP_PLAIN = "default-src 'self'; img-src 'self' data: blob:; "
 
 
 class Paging(ServerCase):
@@ -253,11 +255,18 @@ class StaticAndHeaders(ServerCase):
     def test_security_headers(self):
         for path in ("/", "/api/v1/me", "/api/v1/nothing", "/boot.js"):
             st, hd, _ = self.c.request("GET", path)
-            self.assertTrue(hd["content-security-policy"].startswith(CSP_START), path)
+            page = path == "/"
+            self.assertTrue(hd["content-security-policy"].startswith(CSP_START if page else CSP_PLAIN), path)
             self.assertIn("frame-ancestors 'none'", hd["content-security-policy"])
             self.assertEqual(hd["x-content-type-options"], "nosniff")
             # pages: their origin only, while the dataset's online tiles are on (test_system checks both modes)
-            self.assertEqual(hd["referrer-policy"], "no-referrer" if path.startswith("/api/") else "strict-origin")
+            self.assertEqual(hd["referrer-policy"], "strict-origin" if page else "no-referrer")
+        # the sign-in page tells a stranger nothing of the tile server
+        out = self.server.client()
+        out.cookie = "sentry-mate=out"
+        st, hd, _ = out.request("GET", "/sign-in")
+        self.assertEqual((st, hd["referrer-policy"]), (200, "no-referrer"))
+        self.assertTrue(hd["content-security-policy"].startswith(CSP_PLAIN))
         st, hd, _ = self.c.request("GET", "/api/v1/me")
         self.assertEqual(hd["cache-control"], "no-store")
         # the virtual clock, for the pages' "now" (api.js reads it)

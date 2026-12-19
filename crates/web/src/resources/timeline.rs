@@ -1,7 +1,8 @@
 //! Timeline and states: `/cars/{car}/timeline`, `/cars/{car}/states`, `/cars/{car}/activity`.
 //!
 //! Over the engine's [`engine::query::timeline`]: drives, charges, parked stretches, gaps and updates newest first;
-//! the car's state spans with the period's shares; the strip's segments clipped to the period (short ones folded, so a long period stays a bounded answer).
+//! the car's state spans with the period's shares; the strip's segments clipped to the period (short ones folded, so a
+//! long period stays a bounded answer; every one of them as it is with `full=1` and as CSV).
 
 use super::now::{answer, list_answer, period, text};
 use crate::{ApiResult, AppState, CarParam, Params};
@@ -37,6 +38,15 @@ async fn states(State(app): State<AppState>, CarParam(car): CarParam, p: Params)
 
 async fn activity(State(app): State<AppState>, CarParam(car): CarParam, p: Params) -> ApiResult<Response> {
     let per = period(&p)?;
+    // (folding gives a short drive's time to the state beside it: right for a strip of pixels, wrong in a file)
+    let full = p.bool("full")?.unwrap_or(false) || p.wants_csv()?;
     super::travel::load_towns(&app).await;
-    answer(&app, &p, "activity", move |e| q::timeline::activity_strip(e, car, &per, q::timeline::STRIP_SEGMENTS)).await
+    answer(&app, &p, "activity", move |e| {
+        if full {
+            q::timeline::activity(e, car, &per)
+        } else {
+            q::timeline::activity_strip(e, car, &per, q::timeline::STRIP_SEGMENTS)
+        }
+    })
+    .await
 }

@@ -14,7 +14,7 @@
 //   estimated(row)         true when the row's energy is an estimate (Tesla API data alone: energy_basis estimated)
 //   SOURCE_FILTER          the options of a source filter: every source, SMO, Tesla API, TeslaFi, imported (each site)
 
-import { h } from '../shared/dom.js';
+import { h, steady } from '../shared/dom.js';
 
 export const SOURCE_FILTER = [['', 'Every source'], ['smo', 'SMO'], ['tesla_api', 'Tesla API'], ['teslafi_api', 'TeslaFi (live)'], ['teslamate_local', 'Local TeslaMate (live)'], ['import', 'Imported'], ['import:teslamate', 'Imported from TeslaMate'], ['import:teslafi', 'Imported from TeslaFi']];
 // the old filter words still work on the server: read them from an old address as the new ones
@@ -95,14 +95,21 @@ export function srcTitle(row) {
 /** "estimated" words for an energy figure of a Tesla-only row, else null. */
 export const estNote = (row) => (estimated(row) ? 'Estimated: Tesla API power readings, summed' : null);
 
-/** The live inputs line of a car (/now inputs): "Live inputs: SMO 1 min ago · Tesla API 2 min ago". ago(ms) words a time. */
-export function inputsLine(inputs, ago) {
+/** The live inputs line of a car (/now inputs): "Live inputs: SMO 1 min ago · Tesla API 2 min ago". ago(ms) words a time, now_ms
+ * the moment it counts from: each age under an hour stands in a box as wide as any age under an hour, so the line does
+ * not wrap anew as it counts. */
+export function inputsLine(inputs, ago, now_ms = Date.now()) {
   const list = (inputs || []).filter(Boolean);
   if (!list.length) return null;
+  const HOUR = 3600000, young = [59000, HOUR - 60000].map((x) => ago(now_ms - x));
+  const age = (ms) => {
+    const el = h('span', { class: 'src-age' }, ago(ms));
+    return now_ms - ms < HOUR ? steady(el, [ago(ms), ...young]) : el;
+  };
   return h('span', { class: 'src-inputs' },
     h('span', { class: 'src-inputs-label' }, list.length > 1 ? 'Live inputs' : 'Live input'),
     list.map((i) => h('span', { class: 'src', dataset: { kinds: i.kind }, title: i.label || null },
       h('span', { class: 'src-marks', 'aria-hidden': 'true' }, h('i', { class: `src-m src-m--${i.kind}` })),
       h('span', { class: 'src-text' }, SHORT[i.kind] || i.label || i.kind),
-      i.last_ms != null ? h('span', { class: 'src-age' }, ago(i.last_ms)) : h('span', { class: 'src-age' }, 'nothing yet'))));
+      i.last_ms != null ? age(i.last_ms) : h('span', { class: 'src-age' }, 'nothing yet'))));
 }

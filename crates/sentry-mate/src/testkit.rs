@@ -6,6 +6,7 @@ use base64::Engine;
 use ingest::judge::Record;
 use ingest::{Judge, Store};
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+use p256::elliptic_curve::Generate;
 use p256::pkcs8::EncodePublicKey;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -148,7 +149,7 @@ pub fn genesis() -> (String, String) {
 }
 
 pub fn new_key() -> SigningKey {
-    SigningKey::random(&mut rand_core::OsRng)
+    SigningKey::generate()
 }
 
 pub fn text(b: &[u8]) -> String {

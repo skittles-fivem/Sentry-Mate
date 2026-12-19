@@ -506,6 +506,25 @@ pub(crate) enum Utc {
     Before1970,
 }
 
+/// How close to the moment it was read a live poll of the repeated hour is dated for its second pass to be taken
+/// (TeslaFi polls an awake car about every minute).
+const READ_SOON_MS: u64 = 10 * 60_000;
+
+/// [`to_utc`] for a live poll, read from TeslaFi at `read_ms`: in the hour the clocks go back the later reading is also
+/// taken when it is close to that moment. Never only because it is nearer: an old poll of the first pass read hours
+/// later (after an outage) stays in the first. A wall time that is the poll before's (`prev_ms`) is that poll again.
+pub(crate) fn to_utc_read(tz: chrono_tz::Tz, local: NaiveDateTime, prev_ms: Option<u64>, read_ms: Option<u64>) -> Utc {
+    let utc = to_utc(tz, local, prev_ms);
+    if let (Utc::Repeated(t), Some(read)) = (&utc, read_ms)
+        && prev_ms != Some(*t)
+        && let Utc::Repeated(later) = to_utc(tz, local, Some(*t + 1))
+        && later.abs_diff(read) <= READ_SOON_MS
+    {
+        return Utc::Repeated(later);
+    }
+    utc
+}
+
 pub(crate) fn to_utc(tz: chrono_tz::Tz, local: NaiveDateTime, prev_ms: Option<u64>) -> Utc {
     let ms = |d: chrono::DateTime<chrono_tz::Tz>| u64::try_from(d.timestamp_millis()).ok().filter(|t| *t > 0);
     match tz.from_local_datetime(&local) {

@@ -20,7 +20,15 @@
   first start, its private key sealed in the vault; the app pins it by SHA-256. An admin can make a new one from the
   web pages (Settings → Server and access, with the password again and the two-step code): it is written beside the
   old one and renamed into place, so a power cut never leaves none, and it is never made over the owner's own
-  certificate or while a move is under way. Each CAN Bridge then needs the new SHA-256.
+  certificate or while a move is under way. Each CAN Bridge then needs the new SHA-256, each paired Sentry USB the new
+  pin, and the Stream Deck a new link.
+- Anyone who can reach a port can read the certificate, without signing in. One the server makes names `localhost` and
+  the public host names only: names and addresses of the home network (a private or link-local address, a name without
+  a dot or under `.local`, `.lan`, `.home`, `.internal` and the like) are left out, unless an admin turns on *Put home
+  network names in the certificate too* under *Change names*. A certificate made by an older version may still hold
+  them. It is never replaced by itself, as devices pin it: *Settings → Server and access* shows the names strangers
+  can read in it, and *Make a new certificate* leaves them out. Browsers warn about a self-signed certificate with or
+  without the name; only one told to trust the certificate itself needs the name in it.
 - The web port speaks TLS 1.3 too, and answers a plain `http://` request (a browser given a bare address) only with
   a redirect to `https://` or a fixed `400` page, told apart by the connection's first byte and never passed to the
   app: no page, file, cookie or API answer is ever sent in the clear, and `/api/...` and every method but `GET` and
@@ -29,6 +37,15 @@
   (otherwise `/`), so nothing sent is written back as it came. Line and headers within 5 s and 8 KiB, or closed with
   nothing sent; the connection takes a slot per address like any other. The upload port has no such answer: the
   CAN Bridge never uses plain HTTP, so a plain connection there gets only a TLS alert and is closed.
+- **What a stranger sees on the web port** is the sign-in page's files, whether the server is set up, and nothing
+  else: every other address of the API answers `401` without a session, and a test asks every route the source has and
+  fails on one that is open and not on its written list. `GET /robots.txt` asks search engines to stay away, and every
+  HTTPS answer of the app says `X-Robots-Tag: noindex, nofollow`. What is sent without a session is kept small in
+  memory: a JSON body of 16 KB at most, within 10 s (a restore's start 128 KB, read only from the browser that typed
+  the set-up code).
+- **A design (UI pack) runs in everyone's browser**, the sign-in page included, so only an admin who sees every car
+  can add one, choose it for everyone or remove it. If an admin of some cars chose the one in use before this was so,
+  it stays, as the owner may have wanted it.
 - The upload port can't be filled without a token: connections are counted per address (an IPv6 /64 is one), the
   TLS handshake and the headers must come within 10 s each, and a connection that has not shown a valid token is
   closed, oldest first, to make room for a new one, so the CAN Bridge's uploads still get in.
@@ -44,7 +61,13 @@
   values the server has not worked out ahead in time) take turns: at most 3 run at once for the whole server and 4 run or wait per account (`503 busy`, `429 throttled` beyond), a request
   that goes away stops its decoding, and one answer decodes at most 2 GiB of log lines. A watch account can't keep
   every core busy, or starve uploads and the engine.
-- Tokens are write-only: they can upload and ask which uploads arrived, nothing else. They are stored only as their
+- Tokens are write-only: they can upload, ask which uploads arrived and, while the car's live stream is switched on
+  (off until an admin turns it on), send its live CAN frames; nothing stored can be read back with one, and no command
+  sent. Live frames are not signed, as a paired car's logs are: whoever has the car's token could send made-up ones
+  while the switch is on. They are never stored as logs, but the Overview, the Stream Deck and the MQTT broker's CAN
+  topics show them, and car control reads them: a made-up gear can make the server refuse a command that needs Park,
+  and a made-up state can show a command as confirmed that did not happen. They can't get a command sent (the Sentry
+  USB checks Park itself). If a token may have leaked, revoke it and make a new one. Tokens are stored only as their
   SHA-256 and tied to one car key on the first upload. That first upload never takes a car key in use already
   (another token is tied to it, or its logs are here), unless the token was made for that key's car (on the car's
   page, or `token new --key`): car keys are in every log name, so they are not secret, and a token handed out for one
@@ -62,10 +85,13 @@
   listed and answers `404 no_such_wall_connector` like one that does not exist,
   as does one whose open session an admin gave to a car outside the link); an answer holds no car, serial number,
   address or place. Making it asks for the admin's password again (and the two-step code) and is audited, as are a new link
-  (the old one stops at once), turning it off and downloading the plugin. The token is 32 random bytes, shown once;
+  (the old one stops at once), turning it off and downloading the plugin. It goes on working when the admin who made
+  it is removed or may no longer see its cars, so that a deck never stops by itself: the admins who may turn it off
+  get a notice. The token is 32 random bytes, shown once;
   the server keeps only its SHA-256 (sealed in `web/stream-deck.sealed`) and compares in constant time. The right
   token may ask 240 times a minute; wrong tokens are counted per address (20 in 10 minutes, then `429`) and never
-  slow the right one down. Like every route it answers only over TLS. The link carries `pin=cert:<SHA-256>` of the
+  slow the right one down. With no link on, every token is answered as a wrong one, so a stranger can't tell whether
+  there is a link. Like every route it answers only over TLS. The link carries `pin=cert:<SHA-256>` of the
   server's certificate: the plugin checks each connection's certificate against it before it sends the token (in
   the `Authorization` header), and refuses a plain `http://` link unless it is `127.0.0.1` or `::1`. A plain export
   leaves the link out: the new server has its own certificate, so an admin makes a new link there.
@@ -85,6 +111,11 @@
   key through Argon2id at 1 GiB. Keys are wiped from memory when no longer needed and core dumps are off. This
   protects a stolen or copied disk or backup; it can't protect a server taken over while it runs. File and folder
   names, sizes and times are not sealed (see [Privacy](#privacy)).
+- **After a takeover**, or when the data folder was copied together with its key file, the key that signs car commands
+  may be known to someone else. Change the passwords, unpair every car (Settings → Car control) and each Sentry USB on
+  its own page, make a new certificate (Settings → Server and access), then pair the cars again. The first pairing
+  that starts while no car is paired or being paired makes a new command key; with one car still paired (or a pairing
+  not finished, which can be cancelled), the old key stays in use.
 - Pure Rust where it matters (`unsafe` forbidden in this code, the xz reader included); files from the network are
   read with fixed limits. The image is one static binary on `scratch`.
 - **How the image is built.** The workflow that builds and publishes it (`.github/workflows/image.yml`, the only
@@ -100,16 +131,24 @@
   at both (the key file would be in the data's backups), and a folder it can't write to (most often root's).
 - **A new vault is never made over an existing key file.** An empty or wrong data folder next to a key file stops it
   instead, so the key file that opens your data is never replaced.
-- Nothing leaves the server unless an admin turns it on. These are all the outgoing connections the server makes,
-  and the switch for each (Settings → Integrations lists them, `GET /api/v1/network`):
+- Nothing leaves the server unless an admin turns it on, but for one download with nothing about you in it: the
+  list of towns. These are all the outgoing connections the server makes, and the switch for each (Settings →
+  Integrations lists them, `GET /api/v1/network`):
+  - **The list of towns** (GeoNames), the one connection the server makes by itself; no setting turns it off yet. From
+    `download.geonames.org` over HTTPS, once the server has an admin and a car, while the list chosen in Settings →
+    Maps and addresses is not in the data folder (so after another one is chosen too); a failed try is made again
+    later. Charges, drives and stops are then named by the nearest town on the server itself. No place, car or account
+    is sent: GeoNames sees the server's address (or the proxy's) and the name of the program. A server nobody set up,
+    or whose data moved away, doesn't ask. To have none of it, block that host in the firewall: places with no
+    address then show their coordinates.
   - **MQTT**: to the broker an admin who sees every car sets up, while MQTT is on (setting it up for Home Assistant:
     [home-assistant.md](home-assistant.md)). It publishes every car, or only the
     cars that admin ticks in "Cars published" (a car added later then stays off it until ticked; a car taken off is
     cleared from the broker and from Home Assistant, at once or, while publishing is off, when it is turned on again
     on the same broker, unless the server restarts in between; a clearing that fails is tried again every 5 minutes
     while publishing, until a restart). Because it chooses for every car, an admin of some cars may not
-    read, change or test its settings. They still see where the broker is (host, port and TLS, in its status, the
-    network list and the audit log), not its login.
+    read, change or test its settings. They still see where the broker is (host, port and TLS, in the
+    network list and the audit log), not its login; a watch account does not.
     With Home Assistant discovery on, it subscribes to exactly `<discovery_prefix>/status` (QoS 0, no wildcard) and
     acts only on `online` there, sent now (not a retained copy), by sending its own discovery and values again, at
     most once per `limits.rediscover_gap_s` (60 s) after a random wait of up to 5 s. It never takes commands: nothing
@@ -129,9 +168,10 @@
     [The local TeslaMate input](#the-local-teslamate-input).
   - **Wall Connector**: to each Tesla Wall Connector an admin adds (`wall_connector`), at the address typed, which must
     be on the local network; plain HTTP, four `GET`s only. See [The Wall Connector input](#the-wall-connector-input).
+  - **The release check**: to GitHub's API only, once an admin turns it on. See [The release check](#the-release-check).
   - **A move**: a new server, during a move you started, connects to the old server's upload port, and nowhere else.
 
-  With none of these turned on, Sentry Mate makes no outgoing connection at all.
+  With none of these turned on, the list of towns is the only thing Sentry Mate connects out for.
 - The viewers' browsers load nothing from outside either. Map tiles are offline until an admin picks online tiles in
   Settings; until then the pages' Content-Security-Policy names no outside host and every map draws the track on a
   plain background. Online tiles send each viewer's browser to that one tile server, which then sees the viewer's
@@ -143,7 +183,10 @@
   connection itself, so a fake server or someone in between learns nothing from it. The data key travels last,
   wrapped with a key from the code, inside TLS 1.3. The key file never leaves its folder: the new server writes a
   key file of its own, and the recovery key stays the same. Treat the code like a password until it is used, and
-  run `move cancel` on the old server if someone else may have used it.
+  run `move cancel` on the old server if someone else may have used it. From outside the home network the upload port
+  doesn't tell whether a code waits, a move is under way or the data moved: without the right code or the move's own
+  session, the answers are the same as on a server with no move (the old server's log notes a wrong code). Wrong
+  tries make an address wait, and never end the code. The web UI says that the data moved only to who is signed in.
 - **An export file never holds the key file.** It opens only with the recovery key (Argon2id at 1 GiB), so a
   copied export file is useless without it. It still holds everything, sealed as stored: keep it private, and delete
   it once the new server runs. The web side's export waits sealed in `data/.export/` until it is removed or
@@ -165,9 +208,17 @@
 - **Signing in to the web UI.** Passwords are argon2id hashes; failed tries wait longer each time, per address and
   per account (home and outside counted apart); right passwords too are limited (20 sign-ins a minute per account,
   one check at a time per account), so a loop of sign-ins can't keep the few password checks busy for everyone else.
+  At most 16 sign-ins from outside (and 16 from home) are checked or wait at once, so a flood from many addresses
+  can't stall the server; one too many is told to try again. A password or code typed again by someone signed in is
+  counted for that session alone and has a check of its own: wrong sign-ins for the owner's name, or that flood, never
+  keep the owner from changing the password or switching car control off from a browser that is signed in. (They can
+  still make a new sign-in from outside wait; at home it doesn't.)
   A password change signs out every other session, even a sign-in that was still being checked with the old
   password at that moment. With the "two-step from outside" rule, a right password of an account without two-step
   sign-in gets, from outside, the answer a wrong one gets, so the internet can't learn that a guess was right.
+- **Signing out** also clears what the browser kept of earlier answers (`Clear-Site-Data: "cache"`), and so does the
+  first visit after a session ended in another way, so the next person at a shared computer can't read the car data
+  back. A browser that never opens the server again keeps it: clear its cache, or use a private window there.
 - **Passwords are the person's choice.** The server refuses only an empty password and one over 1,024 bytes, for
   every account, the first admin included: no length rule, nothing about the account name. The pages check a new
   password first (shorter than 12 characters, close to the account name, one of the most common, repeating itself)
@@ -177,17 +228,34 @@
   "two-step from outside" rule) puts a code from an app after the password.
 - **Changes ask again.** Every account and two-step change (a new account, a role, a password, a car list, turning
   someone's two-step sign-in off, new recovery codes, the two-step rule), and each server change that can lock a
-  device out or hand data on (a move code, an export file, the recovery key, a new certificate), asks for the acting
+  device out or hand data on (a move code, an export file, the recovery key, a new certificate, MQTT publishing more
+  than before or to another broker), asks for the acting
   account's password and, when it has two-step sign-in on, a code from the app or a recovery code: a browser left
   open plus a known password isn't enough. When the rule changes, open live streams of accounts it cuts off end at once.
+  A change of the reverse proxies (below) asks for no password, but one that would shut out the admin making it, because
+  the rule then asks them for two-step sign-in they don't have, is refused.
 - **What counts as the home network** is decided from the connection's address: loopback, the private ranges and
   link-local. Behind Docker's published ports that address is only right for IPv4: a connection to the host's
   **IPv6** address on a network without IPv6 (the compose file's default) is passed on by Docker's proxy from the
   bridge's gateway (for example `172.18.0.1`), so every IPv6 visitor from the internet looks like the home network,
   the "two-step from outside" rule doesn't hold for them, and their failed tries share one address. If the host has a
   public IPv6 address, don't open the ports to it in the firewall, or turn IPv6 on for the compose network
-  (`enable_ipv6: true` with an IPv6 subnet) so the real address arrives. The same goes for a reverse proxy on the
-  same host: it is the address the server sees.
+  (`enable_ipv6: true` with an IPv6 subnet) so the real address arrives.
+- **Behind a reverse proxy** the server sees only the proxy's address. Name the proxy in Settings → Server and access
+  (Reverse proxies; [how to](install.md#behind-a-reverse-proxy)): then the last address in its `X-Forwarded-For`
+  that is not itself a listed proxy is who asks, for the home-network rule, the waits after wrong passwords, the request
+  limits, the audit log and the list of sessions. What a visitor wrote into the header stands further left and is never
+  used. A listed proxy that names nobody counts as outside. A change of the list counts at once: every open live stream
+  ends, and the page opens its next one under the new list. From every other address the header is never believed, with
+  one exception that only takes trust away: a request from the home network counts as outside when the last address in
+  any of `X-Forwarded-For`, `X-Real-IP` and `Forwarded` is not a home-network address. (Any one is enough: a proxy that
+  sets one of them may pass the others on as the visitor wrote them.) So the "two-step from
+  outside" rule holds behind most proxies before anything is set; an account without two-step sign-in then signs in at
+  home by the server's own address. What stays until the proxy is named: all its visitors share one address, so a
+  stranger's wrong passwords make everybody who comes through the proxy wait. A proxy that adds no such header can't be
+  told from a device at home, and one behind another proxy on the home network names only that one: list both.
+  List only a proxy that sets the header, and let nobody reach the server from a listed address without passing the
+  proxy (Docker's gateway stands for every visitor Docker passes on): they could say they are at home.
 - Sealing the key file to the host's TPM is optional, later.
 
 ## Map tiles
@@ -207,16 +275,19 @@ picked is kept.
   to", OpenStreetMap and Satellite by default); each person's pick is remembered for them (`map_style`). Every host
   of the chosen source and of each allowed one is listed in Settings → Integrations → Network ("Every connection",
   the Outbound "Map pictures" row) and allowed in the pages' Content-Security-Policy (`img-src` and `connect-src`),
-  and no other.
+  and no other. Only the page a signed-in person is sent names them: the sign-in page and every other file name none,
+  so a stranger can't read the address of your own tile server there.
 - **The browser asks the tile server itself**, as these sources' terms expect. OpenStreetMap's
   [tile usage policy](https://operations.osmfoundation.org/policies/tiles/) asks browsers to send a valid `Referer`
   and blocks tile requests without one ("403 Access blocked"), and it advises against putting a caching proxy in
-  front of its servers. So while online tiles are on, the pack pages say `Referrer-Policy: strict-origin`: the tile
+  front of its servers. So while online tiles are on, a signed-in person's pages say
+  `Referrer-Policy: strict-origin`: the tile
   server gets the page's origin (`https://sentry.example:10101`), never a path, a car, a drive or a query. API
   answers still say `no-referrer`, and with online tiles off every page does. The Content-Security-Policy lets the
   pages reach only those tile servers, and links to other sites carry `noreferrer`.
 - **A page keeps the policy it was loaded with.** After an admin turns online tiles on or picks another source, a
-  page that was already open still blocks the new tile server. Its maps notice the first blocked tile and load the
+  page that was already open still blocks the new tile server, and so does one opened before signing in.
+  Its maps notice the first blocked tile and load the
   page once more to get the new policy (not again for the same server within two minutes).
 - **What the tile server sees**: the viewer's address, the server's origin and the tiles asked for (the area the
   map shows). Nothing else leaves; the server itself downloads no tiles.
@@ -389,10 +460,11 @@ and optionally its PostgreSQL database to catch up on what MQTT missed.
   (`plaintext_password`) unless the admin ticks "Allow unencrypted (local network only)". Without a password, plain
   TCP is allowed. With TLS, the server is trusted by the public web roots and its name, or by the SHA-256 pin of its
   certificate (for a self-signed one). A kept password goes only to the host it was typed for: changing the host,
-  port or TLS needs the password again (`password_resend`).
+  port, TLS or the pinned certificate needs the password again (`password_resend`), for a connection test too.
 - **The passwords are sealed in the vault** (`teslamate-local/config.json` in the data folder). No page, API answer
-  (it says only `password_set`), audit entry, error or log line shows them. A catch-up's dump is written next to it
-  while it is stored and deleted right after.
+  (it says only `password_set`), audit entry, error or log line shows them. A catch-up's dump (positions, addresses,
+  places) is sealed too: it is written next to the settings while it is stored and deleted right after. One that a
+  stopped server left, or an older version (which did not seal it), is deleted at the next start.
 - **Admins only.** Every page and call about it is for admins (reads included), and every change writes an audit
   entry. Adding, replacing, pausing or removing its settings (which hold the passwords) asks for the admin's password
   again (and the two-step code when it is on); a connection test and matching TeslaMate's cars take the admin's
@@ -458,7 +530,9 @@ For a CAN Bridge app and a Sentry USB with no broker of their own, the server ca
   only its SHA-256 is kept (sealed by the database like every setting). Checking it takes the same time for an unknown
   user. A wrong password is answered after 1 s, and more than 10 failed sign-ins a minute from one address (an IPv6
   /64) are refused unchecked. A new password or a removed login disconnects its clients at once, a sign-in checked just
-  before included (the login is checked again where the connection is added), and so does turning it off.
+  before included (the login is checked again where the connection is added), and so does turning it off. A login goes
+  on working when the admin who made it is removed or no longer sees every car, so that nothing in a car stops by
+  itself: the admins who see every car get a notice until it has a new password or is removed.
 - **Each login only its topics.** A `bridge` login (the CAN Bridge app) publishes and reads under its own prefix
   only; a `read` login (Sentry USB) reads its prefixes only and publishes nothing. Nobody subscribes to everything
   (`#`), to `$SYS`, or to a filter starting with a wildcard. Sentry Mate's own topics (`sentrymate/...`) only it
@@ -541,8 +615,10 @@ keeps it safe:
   token, password, hash or key is in it in any form (as it is, hex, base64).
 - **The audit log is carried.** Its entries never hold a password, token or code (they say what was done, by whom and
   from which address); the same test checks the file for every secret, the audit's text included.
-- **Who can make it.** Admins only, with their password and two-step code again, over HTTPS only (the pages and the
-  API are on the HTTPS port alone), as the encrypted export. A watch account can make neither kind. One file at a
+- **Who can make it.** Only an admin who sees every car, with their password and two-step code again, over HTTPS only
+  (the pages and the API are on the HTTPS port alone), as the encrypted export. A watch account or an admin of some
+  cars can make neither kind, nor list, download or remove one (an admin whose cars are limited while a file is kept
+  can no longer reach it); the move code and the recovery key are kept from them the same way. One file at a
   time, kept a day after it was made or last downloaded, a week at most, and the audit log records `export-made` with
   the kind and each download.
 - **It is still private.** It holds the cars' history and places in the clear. `README.txt` inside says so.
@@ -559,7 +635,8 @@ keeps it safe:
   ([Logs](commands.md#logs)).
 - Contents are sealed, names are not. A copied disk shows each car key, and each log's UTC start time (it is in the
   log's name), so it shows when each car was recording.
-- The certificate (`tls/cert.pem`) is in the clear. It is public anyway.
+- The certificate (`tls/cert.pem`) is in the clear. It is public anyway: anyone who can reach a port can read it, with
+  the names in it ([Security](#security)).
 - At the default log level (`info`) the server writes no log line per upload. With `RUST_LOG=debug`, the TLS
   library logs a few lines per connection (no names or addresses).
 
@@ -570,7 +647,7 @@ Every log is kept as uploaded, whatever its check says. Each gets one of these r
 | Result | When |
 |---|---|
 | verified | Signed by the key the car key is paired with. The first signed log pairs it. A key trusted before keeps the logs that came while it was trusted. |
-| unsigned | Not signed, and the car key isn't paired yet. |
+| unsigned | Not signed, and the car key isn't paired yet, or it was used before the pairing and the same file came back. |
 | could not sign | Not signed, from a paired car key, and the bridge said why it couldn't sign. Not used unless the owner says so ([below](#pairing-and-the-owners-word)). |
 | failed | A bad signature or sidecar, a changed file, not signed although the car key is paired, or signed by another key. Only the one that failed for being unsigned can be used on the owner's word. |
 | waiting | The sidecar hasn't come. After 10 minutes the log is judged without it. |

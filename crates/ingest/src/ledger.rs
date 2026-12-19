@@ -34,7 +34,7 @@
 //! crash at any moment leaves either the old generation or the new one in force, never a mix.
 
 use crate::judge::{Book, Former, Pin, Record, Status};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::ops::ControlFlow;
@@ -137,6 +137,11 @@ pub(crate) struct Head {
     /// The journal could not be read to its end: what could be read is folded into a new generation before anything
     /// is added (records after a damaged one would never be read).
     pub damaged: bool,
+    /// The last name in this generation's records file (`None`: not known, a head written before it was kept): a name
+    /// after it is in the journal or nowhere, so a new log's is looked for without reading that file.
+    pub last: Option<String>,
+    /// Which repair of records an older version left wrong was done ([`crate::again::REPAIRED`]).
+    pub repaired: u32,
     /// This process made sure the key's waiting marker is there.
     pub marked: bool,
     /// The files as this head was read or last written (`None`: not known, read the head again).
@@ -155,6 +160,8 @@ impl Head {
             overrides: BTreeSet::new(),
             journal_len: 0,
             damaged: false,
+            last: None,
+            repaired: 0,
             marked: false,
             stamp: None,
         }
@@ -195,6 +202,10 @@ struct HeadFile {
     waiting: BTreeMap<String, u64>,
     #[serde(default)]
     overrides: BTreeSet<String>,
+    #[serde(default)]
+    last: Option<String>,
+    #[serde(default)]
+    repaired: u32,
 }
 
 /// One key's trust files.
@@ -406,6 +417,8 @@ impl Ledger {
                     former: f.former,
                     waiting: f.waiting,
                     overrides: f.overrides,
+                    last: f.last,
+                    repaired: f.repaired,
                     ..Head::new()
                 }
             }
@@ -436,6 +449,7 @@ impl Ledger {
             pin: book.pin.clone(),
             new_key: book.new_key.clone(),
             former: book.former.clone(),
+            last: book.logs.keys().next_back().cloned(),
             ..Head::new()
         };
         for (name, r) in &book.logs {
@@ -468,6 +482,8 @@ impl Ledger {
             former: head.former.clone(),
             waiting: head.waiting.clone(),
             overrides: head.overrides.clone(),
+            last: head.last.clone(),
+            repaired: head.repaired,
         };
         let bytes = serde_json::to_vec(&f).map_err(other)?;
         let (path, label) = self.head_file();
@@ -475,7 +491,7 @@ impl Ledger {
     }
 
     /// The journal's changes, in order. `true` with them: it could not be read to its end (what came before is kept).
-    fn read_journal(&self, generation: u64) -> io::Result<(Vec<Change>, bool)> {
+    pub(crate) fn read_journal(&self, generation: u64) -> io::Result<(Vec<Change>, bool)> {
         let (path, label) = self.journal_file(generation);
         if !path.exists() {
             return Ok((Vec::new(), false));
@@ -605,7 +621,9 @@ impl Ledger {
         }
         let next = head.generation + 1;
         let (rp, rl) = self.records_file(next);
+        let mut last = newer.keys().next_back().cloned();
         write_sealed(&self.vault, &rp, &rl, |w| {
+            let mut last_old = None;
             let mut pending = newer.iter().peekable();
             self.read_lines(head.generation, |line| {
                 let name = name_of(line)?;
@@ -619,19 +637,23 @@ impl Ledger {
                     w.write_all(line)?;
                 }
                 w.write_all(b"\n")?;
+                last_old = Some(name);
                 Ok(ControlFlow::Continue(()))
             })?;
             for (n, r) in pending {
                 w.write_all(&line_of(n, r)?)?;
                 w.write_all(b"\n")?;
             }
+            last = last.take().max(last_old);
             Ok(())
         })?;
         let old = head.generation;
         let mut next_head = head.clone();
         next_head.generation = next;
+        next_head.last = last;
         self.write_head(&next_head)?; // the commit
         head.generation = next;
+        head.last = next_head.last;
         head.journal_len = 0;
         head.damaged = false;
         self.remove_journal(old)?;
@@ -724,17 +746,47 @@ impl Ledger {
         if newest.is_some() {
             return Ok(newest);
         }
-        let mut found = None;
+        Ok(self.lookup_folded(head, &BTreeSet::from([name.to_string()]))?.remove(name))
+    }
+
+    /// [`Ledger::lookup`] of many logs: the records of those that have one, with one read of the journal and at most
+    /// one of the records file.
+    pub(crate) fn lookup_many(&self, head: &Head, names: &BTreeSet<String>) -> io::Result<HashMap<String, Record>> {
+        let mut found: HashMap<String, Record> = HashMap::new();
+        if names.is_empty() {
+            return Ok(found);
+        }
+        let changes = self.journal_as_read(head.generation)?;
+        // (the newest first: it is the one kept)
+        for c in changes.iter().rev() {
+            if let Change::Log { name, record } = c
+                && names.contains(name)
+                && !found.contains_key(name)
+            {
+                found.insert(name.clone(), record.clone());
+            }
+        }
+        let left: BTreeSet<String> = names.iter().filter(|n| !found.contains_key(*n)).cloned().collect();
+        found.extend(self.lookup_folded(head, &left)?);
+        Ok(found)
+    }
+
+    /// The records of `names` in the generation's records file alone, as they were before its journal: read up to the
+    /// last one's place in name order, and not at all when every name is after the file's last.
+    pub(crate) fn lookup_folded(&self, head: &Head, names: &BTreeSet<String>) -> io::Result<HashMap<String, Record>> {
+        let mut found = HashMap::new();
+        let mut left = names.iter().filter(|n| head.last.as_ref().is_none_or(|last| *n <= last)).peekable();
+        if left.peek().is_none() {
+            return Ok(found);
+        }
         self.read_lines(head.generation, |line| {
             let n = name_of(line)?;
-            Ok(match n.as_str().cmp(name) {
-                std::cmp::Ordering::Less => ControlFlow::Continue(()),
-                std::cmp::Ordering::Equal => {
-                    found = Some(serde_json::from_slice::<(String, Record)>(line).map_err(other)?.1);
-                    ControlFlow::Break(())
-                }
-                std::cmp::Ordering::Greater => ControlFlow::Break(()),
-            })
+            while left.next_if(|want| **want < n).is_some() {}
+            if left.next_if(|want| **want == n).is_some() {
+                let (name, record) = serde_json::from_slice::<(String, Record)>(line).map_err(other)?;
+                found.insert(name, record);
+            }
+            Ok(if left.peek().is_none() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) })
         })?;
         Ok(found)
     }
@@ -766,6 +818,7 @@ mod tests {
             length: None,
             sidecar_sha256: None,
             unsigned: None,
+            before: None,
         }
     }
 
@@ -824,6 +877,15 @@ mod tests {
         assert_eq!(files, ["trust-3.records", "trust.head"], "the generations before are gone");
         assert_eq!(l.lookup(&h, &name(10)).unwrap().unwrap().arrived_ms, 10);
         assert!(l.lookup(&h, "k1_20991108T000000Z_1.log.xz").unwrap().is_none());
+        // many at once, some in no file, the same from a head read again
+        let newest = got.last().unwrap().0.clone();
+        for h in [&h, &reread] {
+            assert_eq!(h.last.as_ref(), Some(&newest));
+            let names = [name(10), name(60), newest.clone(), name(200), "k1_2".to_string()].into_iter().collect();
+            let found = l.lookup_many(h, &names).unwrap();
+            assert_eq!(found.len(), 3, "{:?}", found.keys());
+            assert_eq!(found[&name(10)].arrived_ms, 10);
+        }
     }
 
     /// A lookup's journal comes from memory only while its file is the one that was read: every change added

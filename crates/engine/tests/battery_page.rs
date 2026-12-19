@@ -457,3 +457,42 @@ fn whether_a_car_gives_ideal_range_comes_from_its_readings_not_from_its_ideal_fa
         assert_eq!(f["has_ideal_range"], true, "{f}");
     });
 }
+
+#[test]
+fn the_charge_level_of_all_time_starts_at_the_first_imported_day() {
+    rt().block_on(async {
+        let k = kit();
+        let e = &k.engine;
+        let write = |source: Source, day: u64, soc: f64| {
+            let samples: Vec<model::Sample> = (0..30u64)
+                .map(|i| model::Sample { t_ms: day + 10 * H + i * 10_000, soc: Some(soc), ..model::Sample::default() })
+                .collect();
+            k.db.write_points(k.car, source, day, day + DAY, &samples).unwrap();
+        };
+        let level = |from: Option<u64>, to: u64| {
+            let period = Period::new(from, Some(to));
+            let q = query::battery::LevelQuery { period, ..Default::default() };
+            query::battery::battery_level(e, k.car, &q, DAY0 + 20 * DAY).unwrap().body
+        };
+        let now = DAY0 + 20 * DAY;
+        // a car with no reading: one empty answer, not days from 1970
+        let none = level(Some(0), now);
+        assert!(none.buckets.len() <= 2 && none.buckets.iter().all(|b| b.soc_pct.is_none()), "{:?}", none.buckets);
+
+        // an import alone, three years back
+        let first = DAY0 - 1_000 * DAY;
+        write(Source::Teslamate, first, 90.0);
+        let all = level(Some(0), now);
+        assert_eq!((all.from_ms, all.bucket), (first, "day"));
+        assert_eq!(all.buckets[0].soc_pct, Some(90.0));
+        // and the car's own logs since
+        write(Source::Live, DAY0 + 10 * DAY, 10.0);
+        let all = level(Some(0), now);
+        assert_eq!(all.from_ms, first);
+        assert_eq!(all.stats["mean"], 50.0, "both count: {}", all.stats);
+        assert_eq!((all.share_above_80_pct, all.share_below_20_pct), (Some(50.0), Some(50.0)));
+        // a period that ends before the first reading is empty; without from_ms it is still the last 30 days
+        assert_eq!(level(Some(0), first - DAY).stats["mean"], serde_json::Value::Null);
+        assert_eq!(level(None, now).from_ms, now - 30 * DAY);
+    });
+}

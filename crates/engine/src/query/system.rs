@@ -1274,6 +1274,9 @@ pub struct MissingLogs {
     pub gone_oldest_ms: Option<u64>,
     /// When the server last looked (null before its first look).
     pub scanned_ms: Option<u64>,
+    /// The UTC days (`YYYY-MM-DD`, oldest first) whose packed logs the server could not read then: not counted above
+    /// and not asked of the car, as the pack may hold them.
+    pub unreadable_days: Vec<String>,
 }
 
 fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
@@ -1284,7 +1287,8 @@ fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 impl MissingLogs {
-    fn add(&mut self, c: &ingest::missing::Counts) {
+    fn add(&mut self, book: ingest::missing::Missing) {
+        let c = book.counts();
         self.count += c.wanted;
         self.gone += c.gone;
         self.oldest_ms = earliest(self.oldest_ms, c.oldest_ms);
@@ -1293,6 +1297,10 @@ impl MissingLogs {
         self.asked_ms = earliest(self.asked_ms, c.asked_ms);
         self.asked = self.asked_ms.is_some();
         self.scanned_ms = self.scanned_ms.max(c.scanned_ms);
+        // (two keys of a car may each have a pack of the same day)
+        self.unreadable_days.extend(book.unreadable_days);
+        self.unreadable_days.sort_unstable();
+        self.unreadable_days.dedup();
     }
 }
 
@@ -1302,7 +1310,7 @@ pub fn missing_logs(e: &Engine, car: CarId) -> QResult<MissingLogs> {
     let mut m = MissingLogs::default();
     for key in &c.vehicle_keys {
         if let Ok(book) = e.judge().missing_here(key) {
-            m.add(&book.counts());
+            m.add(book);
         }
     }
     Ok(m)
@@ -1361,13 +1369,14 @@ fn verdict(e: &Engine, c: &model::Car, meta: &records::CarMeta, now: u64) -> QRe
     let mut waiting = 0u64;
     let mut last_upload: Option<u64> = None;
     // the engine's own figure lags while it works through a backlog, but never says a log came later than it did
-    let mut newest_log: Option<u64> = meta.last_arrived_ms;
+    // (nothing says a time later than now: the server's clock was ahead when it was noted)
+    let mut newest_log: Option<u64> = meta.arrived_ms(now);
     let mut missing = MissingLogs::default();
     let mut names = e.key_names()?;
     let contacts = e.contacts();
     for key in &c.vehicle_keys {
         if let Ok(book) = e.judge().missing_here(key) {
-            missing.add(&book.counts());
+            missing.add(book);
         }
         let name = names.remove(key);
         let s = e.judge().summary_here(key);
@@ -1379,7 +1388,11 @@ fn verdict(e: &Engine, c: &model::Car, meta: &records::CarMeta, now: u64) -> QRe
         let log = match (contact, contacts.and_then(|x| x.newest_log(key))) {
             (_, Some(t)) => Some(t),
             (Some(_), None) => None,
-            (None, None) => e.judge().last_arrived_here(key).map_err(|x| QueryError::Engine(crate::Error::Io(x)))?,
+            (None, None) => e
+                .judge()
+                .last_arrived_here(key)
+                .map_err(|x| QueryError::Engine(crate::Error::Io(x)))?
+                .filter(|&t| !ingest::contacts::ahead(t, now)),
         };
         let lu = contact.max(log);
         last_upload = last_upload.max(lu);
@@ -1418,6 +1431,10 @@ fn verdict(e: &Engine, c: &model::Car, meta: &records::CarMeta, now: u64) -> QRe
     if missing.count > 0 {
         reasons.push("logs_missing");
     }
+    // stored logs it can't read: only the owner can put their day's pack back
+    if !missing.unreadable_days.is_empty() {
+        reasons.push("logs_unreadable");
+    }
     // an input's GPS out of step with the others' in the last 30 days of the car's history
     let recent = meta.newest_ms.unwrap_or(now).saturating_sub(30 * 86_400_000);
     if e.gps_disagreement(car).is_some_and(|g| g.to_ms >= recent) {
@@ -1427,7 +1444,8 @@ fn verdict(e: &Engine, c: &model::Car, meta: &records::CarMeta, now: u64) -> QRe
 }
 
 /// Whether the car's data is healthy by the Data health rule (`healthy` of `/cars/{car}/health`): uploads within a
-/// day, the newest judged log trusted, no logs waiting for trust and no rebuild pending.
+/// day, the newest judged log trusted, no logs waiting for trust, none missing or unreadable on the server, no rebuild
+/// pending and no input's GPS out of step with the others'.
 pub fn healthy(e: &Engine, car: CarId) -> QResult<bool> {
     let c = car_of(e, car)?;
     let meta = records::meta(e.db(), car)?;

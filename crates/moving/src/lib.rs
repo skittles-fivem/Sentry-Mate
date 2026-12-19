@@ -43,3 +43,10 @@ pub use export::{Header, Phase, Seen, Snapshot, Watch};
 pub use format::{Entry, size};
 pub use import::{ExportFile, Import, Options, Opts, Outcome, Pending, Progress, Resume, Staged, Switched};
 pub use plain::PlainSnapshot;
+
+/// The number of the formats the data folder's files are written in, said in an export's header and in a move's claim:
+/// data written with a higher number than a server's own is refused there before anything is used up. Raise it, and the
+/// workspace's version with it, with every change that makes a build write files an older one can't read: builds from
+/// before this number was said (0.1.0) compare the version alone. Two builds of one version (a local build has no
+/// build number) are told apart by this number. 0: a build that didn't say it.
+pub const DATA_FORMAT: u32 = 1;

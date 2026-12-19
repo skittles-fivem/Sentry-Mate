@@ -6,6 +6,7 @@
 //! change asks for what, who may make it, and what is kept. Made-up cars, VINs and keys only.
 
 use bytes::{Bytes, BytesMut};
+use carlink::envelope::{self, Kind};
 use carlink::keys::Side;
 use engine::Engine;
 use model::{Car, CarId, VinInfo};
@@ -337,6 +338,14 @@ async fn a_whole_pairing() {
     std::fs::copy(tls.join("cert.pem"), &k.cert).unwrap();
     assert_eq!(admin.get(&url).await.json()["broker"]["url"], "mqtts://nas.example:8443");
     std::fs::write(&k.cert, &pem).unwrap();
+    // a saved host name the certificate leaves out (one of the home network): the addresses still have it
+    let version = admin.get("/api/v1/settings").await.json()["version"].clone();
+    let r = admin.patch("/api/v1/settings", json!({ "version": version, "host_names": ["nas.lan"] })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(admin.get(&url).await.json()["broker"]["url"], "mqtts://nas.lan:8443");
+    let b = admin.get(BROKER).await.json();
+    assert_eq!(b["paste"]["sentry_usb"]["url"], "mqtts://nas.lan:8443");
+    assert!(!b["hosts"].to_string().contains("nas.lan"), "the certificate's names only: {b}");
     let der = {
         use base64::Engine as _;
         let b: String = pem.lines().skip(1).take_while(|l| !l.starts_with("-----")).collect();
@@ -554,6 +563,41 @@ async fn unpairing_asks_for_the_password_alone_and_the_rest_for_a_code_too() {
     assert!(k.s.app.control_keys.seq(&c).is_err() && !k.carlink().join(format!("seq-{c}")).exists());
     assert_eq!(admin.get(&url).await.json()["state"], "unpaired");
     assert_eq!(k.codes(&mut admin).await.last().unwrap(), "car-link-removed");
+}
+
+/// Someone may have a copy of the server's keys: unpairing every car and pairing again makes the copied key useless.
+#[tokio::test]
+async fn pairing_after_every_car_was_unpaired_makes_a_new_command_key() {
+    let (k, mut admin) = Kit::on().await;
+    let (url, other) = (k.url(), path(k.blue));
+    let key = || k.s.app.control_keys.command_key().unwrap();
+    pair(&mut admin, &url, 1).await;
+    pair(&mut admin, &other, 2).await;
+    let (copied, actor) = (key(), k.s.app.control_keys.actor(1).unwrap());
+    // while a car is paired the key stays: its Sentry USB trusts that one
+    ok(admin.delete(&url, pw()).await);
+    pair(&mut admin, &url, 1).await;
+    assert_eq!(key().kid(), copied.kid());
+    assert_eq!(admin.get(&other).await.json()["state"], "pinned");
+    // the last one unpaired: the next pairing has a new key
+    ok(admin.delete(&url, pw()).await);
+    ok(admin.delete(&other, pw()).await);
+    let (v, _) = start(&mut admin, &url).await;
+    let new = key();
+    assert_ne!(new.kid(), copied.kid());
+    assert_eq!(v["sentry_mate"]["key"], json!(new.text()), "the one to give the Sentry USB");
+    let public = carlink::keys::check_public(new.public()).unwrap();
+    let opens = |by: &web::control::keys::CommandKey| {
+        let sealed = by.seal(Kind::Req, br#"{"v":1}"#);
+        envelope::open(Kind::Req, &sealed, &new.kid(), &public).is_ok()
+    };
+    assert!(opens(&new) && !opens(&copied), "what the copied key signs is refused");
+    // started again, finished, and the other car after it: all with that one
+    pair(&mut admin, &url, 1).await;
+    pair(&mut admin, &other, 2).await;
+    assert_eq!(key().kid(), new.kid());
+    assert_eq!(admin.get(&url).await.json()["state"], "pinned");
+    assert_eq!(k.s.app.control_keys.actor(1).unwrap(), actor, "the accounts keep their names in the history");
 }
 
 #[tokio::test]
@@ -1246,14 +1290,31 @@ async fn what_an_account_had_goes_with_it() {
     let change = fresh(&mut admin, &one, json!({ "cars": [c.clone()] })).await;
     ok(admin.patch(&one, change).await);
     assert_eq!(ok(watch.get(OWN).await)["cars"], json!([]));
-    // given again, and made an admin: what it had counts for nothing, and is there again when it is a driver again
+    // given again: a change that leaves it the car leaves the grant too
+    ok(put_now(&mut admin, &rights(&id), grant.clone()).await);
+    let change = fresh(&mut admin, &one, json!({ "cars": [c.clone(), format!("c{}", k.blue)] })).await;
+    ok(admin.patch(&one, change).await);
+    assert_eq!(ok(watch.get(OWN).await)["cars"][0]["role"], json!("driver"));
+    // made an admin, with a car-code slot of its own: what it had counts for nothing
+    let change = fresh(&mut admin, &one, json!({ "role": "admin" })).await;
+    ok(admin.patch(&one, change).await);
+    assert_eq!(ok(watch.get(OWN).await)["cars"][0]["role"], json!("admin"));
+    let mut slot = fresh(&mut watch, &rights(&id), json!({ "admin_cc": { c.clone(): "cc-1a2b3c4d" } })).await;
+    slot["confirm_password"] = json!(web::testkit::WATCH_PASSWORD);
+    ok(watch.put(&rights(&id), slot).await);
+    // a watch account again: nothing of it comes back, and that is said
+    let change = fresh(&mut admin, &one, json!({ "role": "watch" })).await;
+    ok(admin.patch(&one, change).await);
+    assert_eq!(ok(watch.get(OWN).await)["cars"], json!([]));
+    let of_car = k.control()["cars"][&c].clone();
+    assert_eq!((&of_car["grants"], &of_car["admin_cc"]), (&json!({}), &json!({})));
+    let said = k.control_audit(&mut admin).await;
+    let last = said.last().unwrap();
+    assert!(last.code == "car-control-grant-changed" && last.target == format!("account:{id}"), "{said:?}");
+    assert!(last.summary.ends_with("from driver (groups: comfort) to nothing."), "{last:?}");
+    // a driver again once an admin says so, and then the account is removed
     ok(put_now(&mut admin, &rights(&id), grant).await);
-    for (role, is) in [("admin", "admin"), ("watch", "driver")] {
-        let change = fresh(&mut admin, &one, json!({ "role": role })).await;
-        ok(admin.patch(&one, change).await);
-        assert_eq!(ok(watch.get(OWN).await)["cars"][0]["role"], json!(is));
-    }
-    // and then the account is removed
+    assert_eq!(ok(watch.get(OWN).await)["cars"][0]["role"], json!("driver"));
     ok(admin.delete(&one, pw()).await);
     let kept = k.control();
     assert!(kept["cars"][&c]["grants"] == json!({}) && kept.get("steps").is_none(), "{kept}");

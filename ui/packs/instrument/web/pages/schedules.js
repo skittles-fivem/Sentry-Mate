@@ -191,6 +191,7 @@ export async function mount(ctx) {
     const { verb, type, item: i = null, args = {}, base = d.ver, name: n, from, only } = what;
     const j = { verb, type, item: i, name: n, args, from, only, base, here: true, status: 'sending', sent_ms: api.now() };
     const key = `l${++locals}`, before = new Set([...(d.pending || []).map((p) => p.id), ...jobs.keys(), ...gone]);
+    const over = new Set([...jobs.values()].filter(M.replaced));   // (said before this press)
     jobs.set(key, j);
     paint();
     const body = M.isHeat(verb) ? {} : verb === 'sched-delete' ? { base_version: base, item: i }
@@ -204,8 +205,9 @@ export async function mount(ctx) {
       throw e;
     } finally { jobs.delete(key); if (!r) paint(); }
     Object.assign(j, { id: r.id, status: r.status, waiting: r.waiting === true, deadline_ms: r.exec_deadline_ms, sent_ms: r.earlier_ms ?? api.now(), earlier_ms: r.earlier_ms, either: r.either });
-    // one sent before it may have replaced what this row last said
-    for (const o of [...jobs.values()]) if ((i ? o.item === i : M.isHeat(verb) && M.isHeat(o.verb)) && (M.isFailed(o) || o.outcome || (M.isHeat(verb) && o.status === 'done'))) drop(o);
+    // one sent before it may have replaced what this row last said (not the news that this press took the place of one
+    // that waited: it can come before this answer)
+    for (const o of [...jobs.values()]) if ((i ? o.item === i : M.isHeat(verb) && M.isHeat(o.verb)) && !(M.replaced(o) && !over.has(o)) && (M.isFailed(o) || o.outcome || (M.isHeat(verb) && o.status === 'done'))) drop(o);
     gone.delete(r.id);
     jobs.set(r.id, j);
     // nothing was sent for this press: what became of the one before it is in the list, or in its own row

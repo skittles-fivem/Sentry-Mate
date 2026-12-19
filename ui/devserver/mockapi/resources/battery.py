@@ -151,7 +151,8 @@ def get_battery(req):
         return {"car": req.car, "time_zone": tz, "as_of_ms": n.get("at_ms"),
                 "capacity": {k: None for k in ("full_pack_kwh", "buffer_kwh", "usable_kwh", "basis", "usable_basis",
                                                "spread_kwh", "readings",
-                                               "new_kwh", "new_source", "difference_kwh", "degradation_pct",
+                                               "new_kwh", "new_source", "new_basis", "new_usable_kwh",
+                                               "difference_kwh", "degradation_pct",
                                                "health_pct", "warranty_pct")},
                 "range": {k: None for k in ("full_now_km", "full_now_from_energy_km", "full_new_km", "new_source",
                                             "lost_km")},
@@ -201,7 +202,8 @@ def get_battery(req):
             "full_pack_kwh": r(full, 2), "buffer_kwh": car.buffer_kwh, "usable_kwh": r(full - car.buffer_kwh, 2),
             "basis": "pack", "usable_basis": "buffer",
             "spread_kwh": r(max(recent) - min(recent), 2), "readings": 30 * 24 * 12,
-            "new_kwh": r(new_kwh, 2), "new_source": new_src, "difference_kwh": r(diff, 2),
+            "new_kwh": r(new_kwh, 2), "new_source": new_src, "new_basis": "usable", "new_usable_kwh": r(new_kwh, 2),
+            "difference_kwh": r(diff, 2),
             "degradation_pct": r(deg, 1), "health_pct": r(100 - deg, 1),
             "warranty_pct": s.get("warranty_threshold_pct", 70),
         },
@@ -314,7 +316,8 @@ def _trend(req, h, rows):
         at_km = mx + (target - my) / slope
         last_km = max(os_)
         t_at = max(ts) + (at_km - last_km) / km_per_ms if km_per_ms > 0 else None
-        proj = {"warranty_pct": warranty, "full_pack_kwh_at_warranty": r(target, 2), "odometer_km": r(at_km, 0),
+        proj = {"warranty_pct": warranty, "full_pack_kwh_at_warranty": r(target, 2),
+                "usable_kwh_at_warranty": r(target - h.car.buffer_kwh, 2), "odometer_km": r(at_km, 0),
                 "t_ms": int(t_at) if t_at is not None and t_at < 4_102_444_800_000 else None, "method": "linear"}
     return {"slope_kwh_per_10000_km": r(slope * 10_000, 3), "projection": proj}
 
@@ -330,6 +333,8 @@ def get_battery_level(req):
     h = req.history()
     tz = req.day_tz()
     end = min(b, req.now)
+    if a == 0:  # the start of the history, whatever the source
+        a = min(h.first_ms, end) if h is not None and h.first_ms is not None else end
     span = max(1, end - a)
     if bucket_name is None:
         bucket_name = "hour" if span <= 31 * DAY else "day"

@@ -42,10 +42,13 @@ async function run(body) {
   const server = await devServer([]);
   try {
     const open = async (url, id, { live = true } = {}) => {
-      const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+      const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
       const errors = [], asked = [];
       page.on('pageerror', (e) => errors.push(e.message));
       page.on('request', (r) => { const u = new URL(r.url()); if (u.pathname.startsWith('/api/v1/')) asked.push({ path: u.pathname.slice(8), q: Object.fromEntries(u.searchParams) }); });
+      // (what the page reads while the two clocks are moved waits: an answer told between them would move its clock twice)
+      let held = null;
+      await page.route(/\/api\/v1\/(?!events)/, async (route) => { await held; await route.fallback(); });
       if (!live) await page.route(/\/api\/v1\/events/, (route) => route.abort());
       await page.addInitScript(() => {
         window.__skew = 0;
@@ -56,6 +59,9 @@ async function run(body) {
       await page.goto(`${server.origin}${url}`);
       await page.waitForFunction((x) => document.documentElement.dataset.ready === x, id, { timeout: 30000 });
       const pass = async (ms, on = null) => {
+        let go;
+        held = new Promise((r) => { go = r; });
+        await page.waitForTimeout(300); // (what was asked before is answered)
         for (let left = ms; left > 0; left -= 24 * HOUR) { // (a day at a time at most)
           const res = await page.request.post(`${server.origin}/__dev/advance-clock`, { data: { ms: Math.min(left, 24 * HOUR) } });
           assert.ok(res.ok(), 'the server\'s clock moves');
@@ -66,6 +72,8 @@ async function run(body) {
           window.__skew += x;
           if (sel) document.querySelector(sel).dispatchEvent(new PointerEvent('pointermove', { bubbles: true }));
         }, [ms, on]);
+        held = null;
+        go();
       };
       const until = async (f, what, ms = 20_000) => {
         for (const end = Date.now() + ms; Date.now() < end;) { const r = await f(); if (r) return r; await page.waitForTimeout(200); }
@@ -101,11 +109,15 @@ test('the Overview\'s last 24 hours move on while the page is open, with no relo
     await pass(24 * HOUR);
     await until(async () => (await days(page)) !== wasDays, 'the top bar names the new days');
     await until(() => series(asked).length, 'the charts are read again');
-    // not more often than the step: nothing is read in the next 12 s
-    await page.waitForTimeout(2000);
-    asked.length = 0;
-    await page.waitForTimeout(12_000);
-    assert.equal(series(asked).length, 0, 'no read before the next step');
+    // not more often than the step: once the day's new rows are in (the server tells of them a little later, and they
+    // are read then), nothing is read for 12 s
+    let quiet = false;
+    for (let i = 0; i < 4 && !quiet; i++) {
+      asked.length = 0;
+      await page.waitForTimeout(12_000);
+      quiet = !series(asked).length;
+    }
+    assert.ok(quiet, 'the charts are read again and again before the next step');
     assert.deepEqual(errors, []);
   });
 });

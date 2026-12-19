@@ -50,6 +50,9 @@ pub enum Error {
     NotAllowed,
     #[error("There must be one admin left: make another account admin first.")]
     LastAdmin,
+    /// An admin of some cars can give nobody every car, so with no admin of every car left nobody could again.
+    #[error("There must be one admin left who sees every car: give another admin all cars first.")]
+    LastFullAdmin,
     #[error("{0}")]
     WeakPassword(&'static str),
     #[error("{0}")]
@@ -94,6 +97,7 @@ impl Error {
             Error::Csrf => "csrf",
             Error::NotAllowed => "not_allowed",
             Error::LastAdmin => "last_admin",
+            Error::LastFullAdmin => "last_full_admin",
             Error::WeakPassword(_) => "weak_password",
             Error::BadInput(_) => "bad_input",
             Error::NameTaken => "name_taken",
@@ -113,7 +117,7 @@ impl Error {
             Error::TwoStepRequired | Error::WrongPassword | Error::Csrf | Error::NotAllowed => 403,
             Error::WrongSetupCode => 403,
             Error::TwoStepFirst | Error::TwoStepOn | Error::TwoStepOff | Error::TwoStepKept => 409,
-            Error::LastAdmin | Error::NameTaken | Error::SetupDone => 409,
+            Error::LastAdmin | Error::LastFullAdmin | Error::NameTaken | Error::SetupDone => 409,
             Error::TwoStepSetupExpired | Error::WeakPassword(_) | Error::BadInput(_) => 400,
             Error::NoSuchAccount => 404,
             Error::SetupCodeExpired => 410,

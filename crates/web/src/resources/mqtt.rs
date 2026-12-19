@@ -9,15 +9,18 @@
 //! - **The rules** are the mqtt crate's, SMO's (`MqttSecurity.kt`): TLS unless the owner turns it off (`tls: false`
 //!   is the owner allowing plain MQTT), a pin only with TLS, and never a password without TLS. A PUT that breaks one
 //!   is `422 invalid` on the field to change.
+//! - **Handing on more asks again**: a PUT that publishes more than before, or to another broker ([`hands_on_more`]),
+//!   needs the admin's own password (and two-step code), as the publishing goes on after the session that set it up.
+//!   Any other change, and what is saved already, needs none.
 //! - **Publishing** ([`spawn`], started by `serve`): while MQTT is on, one connection publishes every car's newest
 //!   values as the engine records them (and once for every car at start), and each drive and charge starting and
 //!   ending on the event topic, once, as the engine records it ([`engine::query::published`]: those of the last
 //!   [`RECENT_MS`], so a late upload still gives its events, a restart or a rebuild of old days none again). A saved
-//!   change restarts it with the new settings; when that turns Home Assistant discovery off or changes a prefix, what
-//!   the old layout left on the broker (discovery configs, retained values) is cleared first ([`mqtt::cleanup`]), and
-//!   so is each car taken out of the set that publishes (`cars`: its values and its Home Assistant device, never the
-//!   status topic the other cars share). The engine reports no car going away yet (no car can be deleted), so nothing
-//!   is cleared for one. Its counters answer
+//!   change restarts it with the new settings, and the events that did not go out yet go with them; when that turns
+//!   Home Assistant discovery off or changes a prefix, what the old layout left on the broker (discovery configs,
+//!   retained values) is cleared first ([`mqtt::cleanup`]), and so is each car taken out of the set that publishes
+//!   (`cars`: its values and its Home Assistant device, never the status topic the other cars share). The engine
+//!   reports no car going away yet (no car can be deleted), so nothing is cleared for one. Its counters answer
 //!   `/status`: `last_error` is always a code (`connection_refused`, `auth_failed`, `tls_failed`, `pin_mismatch`,
 //!   `timeout`, `invalid_settings`, `no_host`), `last_error_message` the words.
 //! - **The test** connects with the saved settings, publishes one message on `<prefix>/test` and disconnects; it
@@ -30,6 +33,7 @@ use crate::ctx::target;
 use crate::units::{self, Units};
 use crate::{ApiError, ApiResult, AppState, Fields, JsonBody, Params, Viewer, ids};
 use axum::extract::State;
+use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use engine::Engine;
@@ -57,6 +61,9 @@ const SENT_PER_CAR: usize = 2 * engine::query::published::MAX_EVENTS;
 /// A car published with values its store could not give (long work held it: what reads of it gave before, or
 /// nothing) is published again this long after, until the store gives them.
 const AGAIN: Duration = Duration::from_secs(1);
+/// How long until a car published before is tried again when reading it failed: its next Now may be hours off (parked,
+/// its input not answering), and a value gone stale would stay on the broker until then.
+const READ_FAILED_AGAIN: Duration = Duration::from_secs(60);
 
 /// The MQTT setting as stored: the crate's settings, and what only the pages use.
 #[derive(Clone, Serialize, Deserialize)]
@@ -125,10 +132,11 @@ impl Publisher {
         let Some(m) = self.running() else { return };
         let s = m.stats();
         let mut l = self.log();
-        if s.delivered != l.delivered {
-            l.delivered = s.delivered;
+        // (fewer: another publisher, counting from 0 again, which is no use of the connection)
+        if s.delivered > l.delivered {
             l.last_used_ms = Some(now_ms);
         }
+        l.delivered = s.delivered;
         if s.last_error != l.seen_error {
             if let Some(e) = &s.last_error {
                 l.last_error = Some(s.last_error_code.unwrap_or("connection_refused").to_string());
@@ -383,6 +391,22 @@ fn same_broker(saved: &mqtt::Settings, host: &str, port: u16, tls: bool, pin: Op
         && norm(saved.cert_sha256.as_deref()) == norm(pin)
 }
 
+/// Whether `new` hands on more than `old`, or to another place: publishing turned on, another broker (host, port, TLS
+/// or pin; also while publishing is off, as the test connects to the saved one), the position or a car added. Such a
+/// change outlives the session that makes it, so it needs the password again.
+fn hands_on_more(old: &mqtt::Settings, new: &mqtt::Settings) -> bool {
+    let (host, port, tls) = broker_parts(new);
+    if !host.is_empty() && !same_broker(old, &host, port, tls, new.cert_sha256.as_deref()) {
+        return true;
+    }
+    let more_cars = match (&old.cars, &new.cars) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(old), Some(new)) => !new.is_subset(old),
+    };
+    new.enabled && (!old.enabled || more_cars || (new.publish_location && !old.publish_location))
+}
+
 /// The cars a PUT's `cars` names: absent keeps the saved choice (a client from before it), null is every car (new
 /// ones included), a list those alone. `400` on `cars` for anything else, or a car the server does not have (`all`).
 fn cars_of_body(body: &JsonBody, all: &[CarId], bad: &mut Fields) -> Option<Option<std::collections::BTreeSet<CarId>>> {
@@ -419,7 +443,7 @@ fn cars_of_body(body: &JsonBody, all: &[CarId], bad: &mut Fields) -> Option<Opti
 /// The new setting a PUT gives, every rule checked (`all`: the server's cars, for `cars`).
 fn replaced(cur: &Stored, body: &JsonBody, all: &[CarId]) -> ApiResult<Stored> {
     let mut known: Vec<&str> = FIELDS.to_vec();
-    known.push("version");
+    known.extend(["version", "confirm_password", "code"]);
     body.only(&known)?;
     let mut bad = Fields::new();
     let enabled = req_bool(body, "enabled", &mut bad);
@@ -571,19 +595,37 @@ fn replaced(cur: &Stored, body: &JsonBody, all: &[CarId]) -> ApiResult<Stored> {
     Ok(Stored { settings, ha_url, no_place_text, version: cur.version })
 }
 
-async fn replace(State(app): State<AppState>, v: Viewer, body: JsonBody) -> ApiResult<Json<Value>> {
+/// The saved setting and the one a PUT makes of it, its version and every rule checked.
+fn change_of(e: &Engine, body: &JsonBody) -> ApiResult<(Stored, Stored)> {
+    let cur = load(e)?;
+    if body.version()? != cur.version {
+        return Err(ApiError::stale_version(cur.version));
+    }
+    // (the cars the publisher goes through: `cars` may name these alone)
+    let all = engine::query::all_cars(e).map_err(super::now::failed)?;
+    let new = replaced(&cur, body, &all)?;
+    Ok((cur, new))
+}
+
+async fn replace(State(app): State<AppState>, v: Viewer, headers: HeaderMap, body: JsonBody) -> ApiResult<Json<Value>> {
     v.every_car(EVERY_CAR)?;
     let e = app.service::<Engine>()?;
+    // the rules first (no password asked for a setting that can't be saved)
+    let (e2, body2) = (e.clone(), body.clone());
+    let more = app
+        .blocking(move |_| {
+            let (cur, new) = change_of(&e2, &body2)?;
+            Ok(hands_on_more(&cur.settings, &new.settings))
+        })
+        .await?;
+    if more {
+        super::mqtt_broker::reconfirm(&app, &v, &body, &headers).await?;
+    }
     let s = app
         .blocking(move |app| {
             let _one = CHANGES.lock().unwrap_or_else(|p| p.into_inner());
-            let cur = load(&e)?;
-            if body.version()? != cur.version {
-                return Err(ApiError::stale_version(cur.version));
-            }
-            // (the cars the publisher goes through: `cars` may name these alone)
-            let all = engine::query::all_cars(&e).map_err(super::now::failed)?;
-            let mut new = replaced(&cur, &body, &all)?;
+            // (the version again: the setting is still the one compared above)
+            let (cur, mut new) = change_of(&e, &body)?;
             // values go out in the server's units
             let units = server::load(&e, &[])?.units;
             new.settings.units = mqtt_units(units);
@@ -612,6 +654,7 @@ async fn replace(State(app): State<AppState>, v: Viewer, body: JsonBody) -> ApiR
 
 /// `GET /settings/mqtt/status` (anyone signed in). The publisher's counters and its last error move as any car's
 /// values go out: for an account that sees every car only (null for another, as the network's MQTT `last_used_ms`).
+/// Where the broker is (`broker`, `tls`) is for those who may read the MQTT settings: an admin who sees every car.
 async fn status(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value>> {
     let e = app.service::<Engine>()?;
     let s = app.blocking(move |_| load(&e)).await?;
@@ -647,6 +690,11 @@ async fn status(State(app): State<AppState>, v: Viewer) -> ApiResult<Json<Value>
             "last_error_message",
             "last_error_ms",
         ] {
+            out[k] = Value::Null;
+        }
+    }
+    if !(v.is_admin() && v.sees_every_car()) {
+        for k in ["broker", "tls"] {
             out[k] = Value::Null;
         }
     }
@@ -1036,34 +1084,48 @@ fn from_store_kept(now: &mut model::Now, reads: HeldReads, last: Option<&FromSto
     }
 }
 
+/// How a car's publish went ([`publish_car`]).
+struct Published {
+    /// The store was held: the car is to be published again a moment later.
+    again: bool,
+    /// What was published from the store.
+    from_store: FromStore,
+    /// When the next of the values published turns stale ([`mqtt::render::next_stale_ms`]).
+    stale_ms: Option<u64>,
+}
+
 /// Publishes one car's newest values (read off the async threads, never waiting long for its store:
-/// [`car_now_live`]; what the store held could not give as `last` had it, [`from_store_kept`]); whether they are to
-/// be published again a moment later (the store was held), and what was published from the store.
+/// [`car_now_live`]; what the store held could not give as `last` had it, [`from_store_kept`]). `None`: nothing was
+/// published (no such car, nothing of it yet, or a read that failed).
 async fn publish_car(
     e: &Engine,
     m: &Arc<mqtt::Mqtt>,
     car: CarId,
     no_place: &Arc<str>,
     last: Option<FromStore>,
-) -> (bool, Option<FromStore>) {
+) -> Option<Published> {
     let (e, m, no_place) = (e.clone(), m.clone(), no_place.clone());
-    let r = tokio::task::spawn_blocking(move || -> ApiResult<(bool, Option<FromStore>)> {
+    let r = tokio::task::spawn_blocking(move || -> ApiResult<Option<Published>> {
+        // (before the read, which judges on the same clock what is stale: a value that turns stale between the two
+        // only has the car published once more)
+        let at_ms = engine::now_ms();
         let (now, reads) = car_now_live(&e, car)?;
-        let kept = reads.kept;
-        let (Some(mut now), Some(info)) = (now, car_info(&e, car)?) else { return Ok((false, None)) };
+        let again = reads.kept;
+        let (Some(mut now), Some(info)) = (now, car_info(&e, car)?) else { return Ok(None) };
         let from_store = from_store_kept(&mut now, reads, last.as_ref());
+        let stale_ms = mqtt::render::next_stale_ms(&now, at_ms);
         let place = place_name(&e, &now, &no_place);
         m.publish_now(&info, &model::Now { car, ..now }, place.as_deref());
-        Ok((kept, Some(from_store)))
+        Ok(Some(Published { again, from_store, stale_ms }))
     })
     .await;
     match r {
         Ok(Ok(r)) => r,
         Ok(Err(err)) => {
             tracing::debug!("MQTT: car {car} not published: {}", err.message);
-            (false, None)
+            None
         }
-        Err(_) => (false, None),
+        Err(_) => None,
     }
 }
 
@@ -1072,6 +1134,10 @@ async fn publish_car(
 #[derive(Default)]
 struct Due {
     at: std::collections::BTreeMap<CarId, tokio::time::Instant>,
+    /// When a value of the car's last publish turns stale (ms since 1970): the car is published again then, so the
+    /// value is cleared also when its input stopped answering and no Now comes. Apart from `at`, where the sooner of
+    /// two times stands: a newer reading moves this one later.
+    stale_ms: std::collections::BTreeMap<CarId, u64>,
     from_store: std::collections::HashMap<CarId, FromStore>,
 }
 
@@ -1082,37 +1148,58 @@ impl Due {
         *t = (*t).min(at);
     }
 
-    /// When the next car is due (far off while none is).
-    fn next(&self) -> tokio::time::Instant {
-        self.at.values().min().copied().unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3_600))
+    /// `car` was published: what is kept of it for the next time.
+    fn published(&mut self, car: CarId, p: Published) {
+        self.from_store.insert(car, p.from_store);
+        match p.stale_ms {
+            Some(t) => self.stale_ms.insert(car, t),
+            None => self.stale_ms.remove(&car),
+        };
+        if p.again {
+            self.add(car, tokio::time::Instant::now() + AGAIN);
+        }
     }
 
-    /// The cars due by now, taken off.
-    fn take_due(&mut self) -> Vec<CarId> {
+    fn is_empty(&self) -> bool {
+        self.at.is_empty() && self.stale_ms.is_empty()
+    }
+
+    /// When the next car is due, it being `now_ms` (an hour off at most; the publisher asks again at every event and
+    /// every [`TICK`], so a clock set right is followed).
+    fn next(&self, now_ms: u64) -> tokio::time::Instant {
+        const FAR_MS: u64 = 3_600_000;
+        let wait_ms = self.stale_ms.values().min().map_or(FAR_MS, |t| t.saturating_sub(now_ms).min(FAR_MS));
+        let stale = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+        self.at.values().min().map_or(stale, |at| stale.min(*at))
+    }
+
+    /// The cars due by now (`now_ms`), taken off.
+    fn take_due(&mut self, now_ms: u64) -> std::collections::BTreeSet<CarId> {
         let now = tokio::time::Instant::now();
-        let due: Vec<CarId> = self.at.iter().filter(|(_, t)| **t <= now).map(|(c, _)| *c).collect();
-        for c in &due {
-            self.at.remove(c);
-        }
+        let mut due: std::collections::BTreeSet<CarId> =
+            self.at.iter().filter(|(_, t)| **t <= now).map(|(c, _)| *c).collect();
+        due.extend(self.stale_ms.iter().filter(|(_, t)| **t <= now_ms).map(|(c, _)| *c));
+        self.at.retain(|c, _| !due.contains(c));
+        self.stale_ms.retain(|_, t| *t > now_ms);
         due
     }
 
     /// A car gone: nothing of it kept.
     fn forget(&mut self, car: CarId) {
         self.at.remove(&car);
+        self.stale_ms.remove(&car);
         self.from_store.remove(&car);
     }
 }
 
-/// Publishes `car`, again a moment later should its store have been held.
+/// Publishes `car`, again a moment later should its store have been held, and once a value of it turns stale.
 async fn publish_car_due(e: &Engine, m: &Arc<mqtt::Mqtt>, car: CarId, no_place: &Arc<str>, due: &mut Due) {
     let last = due.from_store.get(&car).cloned();
-    let (again, from_store) = publish_car(e, m, car, no_place, last).await;
-    if let Some(f) = from_store {
-        due.from_store.insert(car, f);
-    }
-    if again {
-        due.add(car, tokio::time::Instant::now() + AGAIN);
+    let before = last.is_some();
+    match publish_car(e, m, car, no_place, last).await {
+        Some(p) => due.published(car, p),
+        None if before => due.add(car, tokio::time::Instant::now() + READ_FAILED_AGAIN),
+        None => {}
     }
 }
 
@@ -1143,8 +1230,9 @@ impl SentEvents {
     }
 }
 
-/// A car's drive and charge events of the last [`RECENT_MS`], oldest first (read off the async threads).
-async fn recent_events(e: &Engine, car: CarId, now_ms: u64) -> Vec<engine::query::published::Published> {
+/// A car's drive and charge events of the last [`RECENT_MS`], oldest first (read off the async threads). `None`: they
+/// could not be read.
+async fn recent_events(e: &Engine, car: CarId, now_ms: u64) -> Option<Vec<engine::query::published::Published>> {
     let e = e.clone();
     let from = now_ms.saturating_sub(RECENT_MS);
     let r = tokio::task::spawn_blocking(move || {
@@ -1152,32 +1240,104 @@ async fn recent_events(e: &Engine, car: CarId, now_ms: u64) -> Vec<engine::query
     })
     .await;
     match r {
-        Ok(Ok(v)) => v,
+        Ok(Ok(v)) => Some(v),
         Ok(Err(err)) => {
             tracing::debug!("MQTT: the events of car {car} not read: {err}");
-            Vec::new()
+            None
         }
-        Err(_) => Vec::new(),
+        Err(_) => None,
     }
 }
 
-/// Publishes the car's events not sent yet; with `quiet`, only notes them as sent (at start: those of the last
-/// [`RECENT_MS`] were sent before, or are no news any more).
-async fn publish_events(e: &Engine, m: &mqtt::Mqtt, car: CarId, sent: &mut SentEvents, now_ms: u64, quiet: bool) {
-    for p in recent_events(e, car, now_ms).await {
-        if sent.has(car, &p.key) {
-            continue;
-        }
-        if !quiet {
-            m.publish_event(p.event);
-        }
-        sent.add(car, p.key);
+/// Notes the car's events before `before_ms` as sent without sending them (those of the last [`RECENT_MS`]). Whether
+/// that is all of them: not while they can't be read, nor while a rebuild in place or a repair of the car goes on,
+/// which still puts drives back ([`publish_events`] leaves the old ones out meanwhile).
+async fn note_events(e: &Engine, car: CarId, sent: &mut SentEvents, now_ms: u64, before_ms: u64) -> bool {
+    if !settled(e, car, now_ms).await {
+        return false;
     }
+    let Some(events) = recent_events(e, car, now_ms).await else { return false };
+    for p in events {
+        if p.at_ms < before_ms && !sent.has(car, &p.key) {
+            sent.add(car, p.key);
+        }
+    }
+    // (looked at again: one may have begun since, the events read being what it left there)
+    settled(e, car, now_ms).await
 }
 
-async fn cars_of(e: &Engine) -> Vec<CarId> {
+/// Whether the car's recent drives and charges are all there: no repair of its drives table is under way, nor a
+/// rebuild in place of that time, under way or to come, one a restart cut off too (one that can't be told is).
+async fn settled(e: &Engine, car: CarId, now_ms: u64) -> bool {
     let e = e.clone();
-    tokio::task::spawn_blocking(move || engine::query::all_cars(&e).unwrap_or_default()).await.unwrap_or_default()
+    let since_ms = now_ms.saturating_sub(RECENT_MS);
+    tokio::task::spawn_blocking(move || e.history_settled(car, since_ms).unwrap_or(false)).await.unwrap_or(false)
+}
+
+/// The cars whose events from before publishing began (the server started, or MQTT was turned on) are not all noted as
+/// sent yet: sent before, or no news any more, they must not go out once they can be read.
+#[derive(Default)]
+struct Unnoted {
+    /// When publishing began.
+    since_ms: u64,
+    /// `None`: the list of cars could not be read, so it may be any car.
+    cars: Option<std::collections::BTreeSet<CarId>>,
+}
+
+impl Unnoted {
+    /// No event of `car` before this goes out (0: every one not sent yet does).
+    fn before(&self, car: CarId) -> u64 {
+        if self.cars.as_ref().is_none_or(|c| c.contains(&car)) { self.since_ms } else { 0 }
+    }
+
+    /// Notes the events before `before_ms` of the cars left, and lets go of each car that is done.
+    async fn note(&mut self, e: &Engine, sent: &mut SentEvents, now_ms: u64, before_ms: u64) {
+        let cars = match self.cars.take() {
+            Some(cars) => cars,
+            None => match cars_of(e).await {
+                Some(cars) => cars.into_iter().collect(),
+                None => return,
+            },
+        };
+        let mut left = std::collections::BTreeSet::new();
+        for car in cars {
+            if !note_events(e, car, sent, now_ms, before_ms).await {
+                left.insert(car);
+            }
+        }
+        self.cars = Some(left);
+    }
+}
+
+/// Publishes the events not sent yet of the cars in `dirty`, but for the old ones of a car in `unnoted`; a car whose
+/// events could not be read stays in it.
+async fn publish_events(
+    e: &Engine,
+    m: &mqtt::Mqtt,
+    dirty: &mut std::collections::BTreeSet<CarId>,
+    sent: &mut SentEvents,
+    unnoted: &Unnoted,
+    now_ms: u64,
+) {
+    for car in std::mem::take(dirty) {
+        let Some(events) = recent_events(e, car, now_ms).await else {
+            dirty.insert(car);
+            continue;
+        };
+        let before_ms = unnoted.before(car);
+        for p in events {
+            if p.at_ms >= before_ms && !sent.has(car, &p.key) {
+                m.publish_event(p.event);
+                sent.add(car, p.key);
+            }
+        }
+    }
+}
+
+/// Every car; `None`: the list could not be read.
+async fn cars_of(e: &Engine) -> Option<Vec<CarId>> {
+    let e = e.clone();
+    tokio::task::spawn_blocking(move || engine::query::all_cars(&e).ok()).await.ok().flatten()
 }
 
 /// Whether a saved change from `old` to `new` may leave anything on the broker to clear (else the cars are not even
@@ -1260,7 +1420,7 @@ async fn clean_up(app: &AppState, e: &Engine, p: &Publisher, old: &mqtt::Setting
     if !may_leave_any(old, new) {
         return true;
     }
-    let cars = cars_of(e).await;
+    let cars = cars_of(e).await.unwrap_or_default();
     let msgs = match mqtt::cleanup::after_change(old, new, &cars) {
         Ok(m) => m,
         Err(err) => {
@@ -1292,7 +1452,7 @@ pub async fn clear_owned(e: &Engine, settings: &mqtt::Settings) -> Result<usize,
     if !settings.enabled {
         return Ok(0);
     }
-    let cars = cars_of(e).await;
+    let cars = cars_of(e).await.unwrap_or_default();
     let what = mqtt::cleanup::Leftovers { values: true, discovery: settings.discovery };
     let msgs = mqtt::cleanup::messages(settings, &cars, what).map_err(|err| err.to_string())?;
     mqtt::cleanup::clear(settings, msgs).await.map_err(|(_, why)| why)
@@ -1328,6 +1488,17 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
         let mut rx = e.subscribe();
         let mut published = LastPublished::default();
         let mut owed = Owed::default();
+        // kept from one publisher to the next, so a saved change loses no event
+        let mut sent = SentEvents::default();
+        // (and what must not go out for being from before the first of them)
+        let mut unnoted = Unnoted::default();
+        // cars whose drives or charges changed, published once the engine has worked through what it was given
+        // (a late upload goes log by log: only its final rows go out)
+        let mut dirty: std::collections::BTreeSet<CarId> = std::collections::BTreeSet::new();
+        let mut dirty_since = std::time::Instant::now();
+        // whether a publisher ran until the change that starts this one, and the events that did not go out
+        let mut was_on = false;
+        let mut unsent: Vec<mqtt::Event> = Vec::new();
         loop {
             let e2 = e.clone();
             let loaded = tokio::task::spawn_blocking(move || -> ApiResult<Stored> {
@@ -1357,21 +1528,28 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
                 }
             };
             *p.live.lock().unwrap_or_else(|x| x.into_inner()) = running.as_ref().map_or_else(Weak::new, Arc::downgrade);
-            let mut sent = SentEvents::default();
-            // cars whose drives or charges changed, published once the engine has worked through what it was given
-            // (a late upload goes log by log: only its final rows go out)
-            let mut dirty: std::collections::BTreeSet<CarId> = std::collections::BTreeSet::new();
-            let mut dirty_since = std::time::Instant::now();
             // cars whose stored Now changed (or that changed in the fleet), published in turn: each once however many
-            // of its Nows came while others were published
+            // of its Nows came while others were published, and again once an API value of it turns stale
             let mut due = Due::default();
             if let Some(m) = &running {
                 published.ran(&stored.settings);
                 tracing::info!("MQTT publishing to {}", m.stats().broker);
                 publish_all(&e, m, &no_place, &mut due).await;
-                let now = app.now();
-                for car in cars_of(&e).await {
-                    publish_events(&e, m, car, &mut sent, now, true).await;
+                if was_on {
+                    for event in std::mem::take(&mut unsent) {
+                        m.publish_event(event);
+                    }
+                    // (and what came while the one before stopped and this one started)
+                    if dirty.is_empty() {
+                        dirty_since = std::time::Instant::now();
+                    }
+                    dirty.extend(cars_of(&e).await.unwrap_or_default());
+                } else {
+                    sent = SentEvents::default();
+                    dirty.clear();
+                    let now = app.now();
+                    unnoted = Unnoted { since_ms: now, cars: None };
+                    unnoted.note(&e, &mut sent, now, u64::MAX).await;
                 }
             }
             let mut tick = tokio::time::interval(TICK);
@@ -1394,19 +1572,20 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
                         if running.is_some() && owed.due(std::time::Instant::now()) {
                             settle(&app, &e, &p, &mut owed, &stored.settings).await;
                         }
+                        if running.is_some() {
+                            let since_ms = unnoted.since_ms;
+                            unnoted.note(&e, &mut sent, app.now(), since_ms).await;
+                        }
                         if let Some(m) = &running
                             && !dirty.is_empty()
                             && (e.queued() == 0 || dirty_since.elapsed() >= EVENTS_WAIT)
                         {
-                            let now = app.now();
-                            for car in std::mem::take(&mut dirty) {
-                                publish_events(&e, m, car, &mut sent, now, false).await;
-                            }
+                            publish_events(&e, m, &mut dirty, &mut sent, &unnoted, app.now()).await;
                         }
                     }
-                    () = tokio::time::sleep_until(due.next()), if running.is_some() && !due.at.is_empty() => {
+                    () = tokio::time::sleep_until(due.next(engine::now_ms())), if running.is_some() && !due.is_empty() => {
                         if let Some(m) = &running {
-                            for car in due.take_due() {
+                            for car in due.take_due(engine::now_ms()) {
                                 publish_car_due(&e, m, car, &no_place, &mut due).await;
                             }
                         }
@@ -1430,10 +1609,7 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
                                 }
                                 dirty.insert(car);
                                 if e.queued() == 0 {
-                                    let now = app.now();
-                                    for car in std::mem::take(&mut dirty) {
-                                        publish_events(&e, m, car, &mut sent, now, false).await;
-                                    }
+                                    publish_events(&e, m, &mut dirty, &mut sent, &unnoted, app.now()).await;
                                 }
                             }
                             // (the engine sends no `removed` yet: no car can be deleted)
@@ -1448,21 +1624,23 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
                                 if dirty.is_empty() {
                                     dirty_since = std::time::Instant::now();
                                 }
-                                dirty.extend(cars_of(&e).await);
+                                dirty.extend(cars_of(&e).await.unwrap_or_default());
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                         }
                     }
                 }
             }
+            // (what was delivered since the last look counts as a use; the next publisher counts from 0 again)
+            p.observe(app.now());
             *p.live.lock().unwrap_or_else(|x| x.into_inner()) = Weak::new();
-            let was_on = running.is_some();
-            if let Some(m) = running {
-                match Arc::try_unwrap(m) {
-                    Ok(m) => m.stop().await,
-                    Err(m) => drop(m),
-                }
-            }
+            p.log().delivered = 0;
+            was_on = running.is_some();
+            // (none kept through a time with publishing off)
+            unsent = match running {
+                Some(m) => m.stop().await,
+                None => Vec::new(),
+            };
             if gone {
                 if was_on {
                     match clear_owned(&e, &stored.settings).await {
@@ -1482,6 +1660,55 @@ pub fn spawn(app: AppState) -> tokio::task::JoinHandle<()> {
 
 #[cfg(test)]
 mod tests {
+    /// What needs the password again: more cars, the position, publishing turned on, another broker; never less, the
+    /// same, or a text, prefix or discovery change.
+    #[test]
+    fn only_handing_on_more_or_elsewhere_needs_the_password() {
+        use super::hands_on_more;
+        let base = mqtt::Settings {
+            enabled: true,
+            broker: "mqtts://broker.example.org:8883".into(),
+            cars: Some([1, 2].into()),
+            ..mqtt::Settings::default()
+        };
+        let with = |f: &dyn Fn(&mut mqtt::Settings)| {
+            let mut s = base.clone();
+            f(&mut s);
+            s
+        };
+        let off = with(&|s| s.enabled = false);
+        let more: [(&str, mqtt::Settings); 7] = [
+            ("host", with(&|s| s.broker = "mqtts://other.example.org:8883".into())),
+            ("port", with(&|s| s.broker = "mqtts://broker.example.org:8884".into())),
+            ("TLS", with(&|s| s.broker = "mqtt://broker.example.org:8883".into())),
+            ("pin", with(&|s| s.cert_sha256 = Some("ab".repeat(32)))),
+            ("location", with(&|s| s.publish_location = true)),
+            ("a car", with(&|s| s.cars = Some([2, 3].into()))),
+            ("every car", with(&|s| s.cars = None)),
+        ];
+        for (i, (what, new)) in more.iter().enumerate() {
+            assert!(hands_on_more(&base, new), "{what}");
+            // while off: only where it goes
+            let new = mqtt::Settings { enabled: false, ..new.clone() };
+            assert_eq!(hands_on_more(&off, &new), i < 4, "{what}, off");
+        }
+        assert!(hands_on_more(&off, &base), "turned on");
+        for (what, new) in [
+            ("nothing", base.clone()),
+            ("off", off.clone()),
+            ("a car less", with(&|s| s.cars = Some([1].into()))),
+            ("no car", with(&|s| s.cars = Some([].into()))),
+            ("the prefix", with(&|s| s.prefix = "other".into())),
+            ("discovery", with(&|s| s.discovery = !s.discovery)),
+            ("the host in capitals", with(&|s| s.broker = "mqtts://BROKER.example.org:8883".into())),
+        ] {
+            assert!(!hands_on_more(&base, &new), "{what}");
+        }
+        assert!(!hands_on_more(&with(&|s| s.publish_location = true), &base), "the position off");
+        let gone = with(&|s| (s.enabled, s.broker) = (false, String::new()));
+        assert!(!hands_on_more(&base, &gone), "no broker any more");
+    }
+
     use super::*;
 
     /// A car taken out of the set is cleared, whether the save that drops it runs with publishing on or while it is
@@ -1566,6 +1793,38 @@ mod tests {
         }
         assert_eq!(owed.from.len(), MAX_OWED);
         assert_eq!(owed.from[0].prefix, "p0", "the oldest went first");
+    }
+
+    /// A car is published again once a value of it turns stale, though no Now comes (its input stopped answering); a
+    /// newer reading moves that later, and a car gone has none.
+    #[test]
+    fn a_car_is_due_again_when_a_value_turns_stale() {
+        let published = |stale_ms: Option<u64>| Published { again: false, from_store: FromStore::default(), stale_ms };
+        let t0: u64 = 1_800_000_000_000;
+        let mut due = Due::default();
+        assert!(due.is_empty());
+        due.published(1, published(Some(t0 + 60_000)));
+        due.published(2, published(None));
+        assert!(!due.is_empty());
+        assert!(due.next(t0) > tokio::time::Instant::now() + Duration::from_secs(30), "not before it is stale");
+        assert!(due.take_due(t0 + 59_999).is_empty());
+        // a newer reading: the old time no longer counts
+        due.published(1, published(Some(t0 + 120_000)));
+        assert!(due.take_due(t0 + 60_000).is_empty(), "moved later");
+        assert!(due.next(t0 + 120_000) <= tokio::time::Instant::now(), "due");
+        assert!(due.take_due(t0 + 120_000).into_iter().eq([1]));
+        assert!(due.is_empty(), "once");
+        // a Now due meanwhile publishes the car; the stale value stays noted until that publish went through
+        due.published(1, published(Some(t0 + 120_000)));
+        due.add(1, tokio::time::Instant::now());
+        assert!(due.take_due(t0).into_iter().eq([1]));
+        assert!(!due.is_empty());
+        // published with nothing left to turn stale, and a car gone: nothing due
+        due.published(1, published(None));
+        assert!(due.is_empty());
+        due.published(2, published(Some(t0)));
+        due.forget(2);
+        assert!(due.is_empty() && due.take_due(t0).is_empty());
     }
 
     /// While long work holds a car's store, what its history gives (the range estimate, since when its state holds)

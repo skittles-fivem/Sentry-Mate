@@ -89,8 +89,9 @@ def view(req, p, counts=None):
 
 
 def _visible(req, p, counts):
-    """Admins see every place; a watch account only the places its cars have used."""
-    if req.is_admin:
+    """An admin who sees every car sees every place; another account only the places its cars have used, and an admin
+    of some cars those they made themselves too (as the server)."""
+    if req.is_admin and (req.account["cars"] == "all" or p.get("made_by") == req.account["id"]):
         return True
     c = counts.get(p["id"])
     return bool(c and (c["drives"] or c["charges"] or c["visits"]))
@@ -142,7 +143,7 @@ def _place(req):
     p = placing.place_obj(req.app, req.params["place"])
     if p is None:
         raise not_found("no_such_place", "There is no such place.")
-    if not req.is_admin and not _visible(req, p, place_counts(req)):
+    if not _visible(req, p, place_counts(req)):
         raise not_found("no_such_place", "There is no such place.")
     return p
 
@@ -195,12 +196,12 @@ def check_price(price, bad, rule):
         bad["price.currency"] = "Required: a currency code such as USD."
     elif cur not in CURRENCIES:
         rule["price.currency"] = "A currency code such as USD, CAD or EUR."
-    for k in ("per_kwh", "per_minute"):  # negative prices are allowed (some tariffs pay you)
+    for k, top in (("per_kwh", 10), ("per_minute", 100)):  # the real server's limits
         v = price.get(k)
         if v is not None and not _num(v):
             bad[f"price.{k}"] = "Must be a number or null."
-        elif v is not None and not -10 <= v <= 100:
-            rule[f"price.{k}"] = "Must be between -10 and 100."
+        elif v is not None and not 0 <= v <= top:
+            rule[f"price.{k}"] = f"Must be between 0 and {top}."
     fee = price.get("session_fee")
     if fee is not None and not _num(fee):
         bad["price.session_fee"] = "Must be a number or null."
@@ -222,10 +223,12 @@ def check_price(price, bad, rule):
                 bad[f"{p}.{k}"] = "Unknown field."
         if not isinstance(rt.get("name"), str) or not 1 <= len(rt.get("name", "").strip()) <= 40:
             rule[f"{p}.name"] = "1 to 40 characters."
-        for k in ("per_kwh", "per_minute"):
+        for k, top in (("per_kwh", 10), ("per_minute", 100)):
             v = rt.get(k)
             if v is not None and not _num(v):
                 bad[f"{p}.{k}"] = "Must be a number or null."
+            elif v is not None and not 0 <= v <= top:
+                rule[f"{p}.{k}"] = f"Must be between 0 and {top}."
         if not _days_ok(rt.get("days", "all")):
             rule[f"{p}.days"] = "Days such as mon-fri, sat,sun or all."
         for k in ("from", "to"):
@@ -544,6 +547,7 @@ def create_place(req):
     p["id"] = st.new_id("p")
     p["version"] = 1
     p["created_ms"] = req.now
+    p["made_by"] = req.account["id"]
     summary = _apply(req, "create", p["id"], p)
     st.record(req.account, "place-created", f"place:{p['id']}",
               f"Added the place {p['name']} ({_count(summary['drives_named'], 'drive')} and "
@@ -599,7 +603,7 @@ def preview(req):
             raise bad_input({k: "Must be a place id."})
     counts = place_counts(req)
 
-    def seen(p):  # a watch account previews only places its cars have used, like the list
+    def seen(p):  # an account previews only the places it sees, like the list
         return p if p is not None and _visible(req, p, counts) else None
 
     if body.get("delete") is True:

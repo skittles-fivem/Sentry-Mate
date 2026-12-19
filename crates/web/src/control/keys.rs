@@ -9,7 +9,8 @@
 //!
 //! - A dot folder at the top of the data folder is never carried by an export, a move or a plain export
 //!   (`moving::tree`): a copy of the data can't send commands, and `seq` never goes back with a restored copy.
-//! - Nothing is here before the first pairing ([`KeyStore::make_command_key`]).
+//! - Nothing is here before the first pairing ([`KeyStore::make_command_key`]). A pairing that starts while no car is
+//!   paired gets a new command key ([`KeyStore::new_command_key`]).
 //! - Every file is written whole or not at all and synced ([`vault::write_private`]), readable by its owner only. The
 //!   private key and the secret are never logged or answered.
 
@@ -149,16 +150,29 @@ impl KeyStore {
         self.read(KEY, KEY_LABEL).map(CommandKey::new)
     }
 
-    /// The command key and the actor secret, made when they are missing or don't open (a pairing starts). The caller
-    /// holds the settings' lock.
-    pub fn make_command_key(&self, now_ms: u64) -> Result<CommandKey, KeyError> {
+    /// The actor secret, made when it is missing or doesn't open.
+    fn make_actor_secret(&self) -> Result<(), KeyError> {
         if let Err(KeyError::Missing | KeyError::Damaged) = self.read(ACTOR, ACTOR_LABEL) {
             self.write_sealed(ACTOR, ACTOR_LABEL, &*random()?)?;
         }
+        Ok(())
+    }
+
+    /// The command key and the actor secret, made when they are missing or don't open (a pairing starts). The caller
+    /// holds the settings' lock.
+    pub fn make_command_key(&self, now_ms: u64) -> Result<CommandKey, KeyError> {
+        self.make_actor_secret()?;
         match self.command_key() {
-            Err(KeyError::Missing | KeyError::Damaged) => {}
-            other => return other,
+            Err(KeyError::Missing | KeyError::Damaged) => self.new_command_key(now_ms),
+            other => other,
         }
+    }
+
+    /// A new command key in the place of the one there is: only while no car is paired, as a car paired with the old
+    /// one would need a repair. The actor secret stays, so the accounts keep their names in envelopes. The caller holds
+    /// the settings' lock.
+    pub fn new_command_key(&self, now_ms: u64) -> Result<CommandKey, KeyError> {
+        self.make_actor_secret()?;
         let seed = random()?;
         self.write_sealed(KEY, KEY_LABEL, &seed)?;
         let key = CommandKey::new(seed);

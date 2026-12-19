@@ -157,10 +157,25 @@ async fn can_logs_are_filtered_added_up_and_downloaded_and_feeds_hide_positions(
     // a window: every frame between two times, unknown ids marked; or the signals as CSV
     let (a, b) = (first.start_ms, first.start_ms + 120_000);
     let w = format!("/api/v1/cars/{car}/logs/window?key={key}&from_ms={a}&to_ms={b}");
+    // every turn downloads may have is taken (paused ones, say): one more waits, a page's query does not
+    let mut open = Vec::new();
+    for i in 1..web::heavy::RUNNING as u64 {
+        open.push(s.app.heavy.download_turn(u64::MAX - i).await.unwrap());
+    }
+    let soon = std::time::Duration::from_millis(300);
+    for path in [format!("{path}?as=candump"), w.clone()] {
+        assert!(tokio::time::timeout(soon, admin.clone().get(&path)).await.is_err(), "{path} took the last turn");
+    }
+    assert!(s.app.heavy.turn(u64::MAX).await.is_ok());
+    drop(open);
     let r = admin.get(&w).await;
     assert_eq!(r.status, 200, "{}", r.text());
     let text = r.text();
     assert!(text.starts_with("# Sentry Mate"), "{}", &text[..100.min(text.len())]);
+    // (the log cut short is named)
+    let cut =
+        |t: &str| t.lines().any(|l| l.starts_with(&format!("# log {cut_name} ")) && l.contains("could not be read"));
+    assert!(cut(&text), "{cut_name}: {}", text.lines().last().unwrap_or(""));
     let frames: Vec<&str> = text.lines().filter(|l| l.starts_with('(')).collect();
     assert!(!frames.is_empty());
     for f in &frames {
@@ -171,6 +186,7 @@ async fn can_logs_are_filtered_added_up_and_downloaded_and_feeds_hide_positions(
     assert_eq!(r.status, 200);
     assert!(r.text().starts_with("timestamp_utc,t_ms,signal,message,value,unit,value_name\n"));
     assert!(r.text().lines().count() > 2);
+    assert!(cut(&r.text()), "{cut_name}: {}", r.text().lines().last().unwrap_or(""));
     let r =
         admin.get(&format!("/api/v1/cars/{car}/logs/window?key={key}&from_ms={a}&to_ms={}", a + 7 * 3_600_000)).await;
     assert_eq!(r.status, 422, "{}", r.text());

@@ -402,7 +402,7 @@ a flag, except `SENTRY_MATE_TAG`, which goes in a `.env` file. The compose and T
 | `SENTRY_MATE_UPLOAD_PORT` | `--upload-port` | `10100` | The upload port. Also the port `token new` prints and `health` checks. Change the port mapping with it. For only another host port, leave it and change the left number of the port mapping. |
 | `SENTRY_MATE_WEB_PORT` | `--web-port` | `10101` | The web UI's port (HTTPS). `health` checks it too. Change the port mapping with it; for only another host port, leave it and change the left number of the port mapping. |
 | `SENTRY_MATE_BIND` | `--bind` (`serve`) | `0.0.0.0` | The address both ports listen on. `health` connects to 127.0.0.1, so in Docker keep the default: another address makes the container unhealthy. |
-| `SENTRY_MATE_NAMES` | `--names` (`serve`) | none | Names or addresses for the certificate, comma separated (the OPTIONAL lines in the compose and TrueNAS files). Used only when the certificate is made. Spaces around a name are dropped; what is not a host name or an IP address (a name with a space, a wildcard such as `*.lan`) is left out, with a warning in the log. The bridge pins the SHA-256 and does not check names, so it can stay off. |
+| `SENTRY_MATE_NAMES` | `--names` (`serve`) | none | Names or addresses for the certificate, comma separated (the OPTIONAL lines in the compose and TrueNAS files). Used only when the certificate is made. Spaces around a name are dropped; what is not a host name or an IP address (a name with a space, a wildcard such as `*.lan`) is left out, with a warning in the log. Names of the home network (a private address, `nas.lan`, `nas`) are left out too, with a warning: strangers can read the certificate. They go in only with a new certificate after ticking it under *Change names* (see [Changing the certificate](#changing-the-certificate)). The bridge pins the SHA-256 and does not check names, so it can stay off. |
 | `SENTRY_MATE_MOVE_FROM` | `--move-from` (`serve`) | none | A new server: the old server's address, as the CAN Bridge uses it (`192.0.2.20`, `nas.local:10100`). With `SENTRY_MATE_MOVE_CODE`, it brings the data in as it starts. Ignored once the move is done. See [moving.md](moving.md). |
 | `SENTRY_MATE_MOVE_CODE` | `--move-code` (`serve`) | none | A new server: the move code the old server showed. Not shown in `--help`. |
 | `SENTRY_MATE_OFFER_MOVE` | `--offer-move` (`serve`) | none | The old server: `yes` keeps a move code ready and prints it in its log (home network only); `anywhere` the same for a new server anywhere. For TrueNAS, with no shell. |
@@ -513,7 +513,9 @@ The keys folder:
 **From the web pages (no shell, no restart):** *Settings → Server and access → Certificate, recovery key and
 backups* shows the certificate's SHA-256, the names in it and the CAN Bridge upload address, each with *Copy*.
 *Make a new certificate* makes a new self-signed one for the names saved with *Change names* beside *Names in it*
-(and `localhost`), after your password (and the two-step code when you have it on). Both ports serve it at once,
+(and `localhost`), after your password (and the two-step code when you have it on). Names of the home network (a
+private address, `nas.lan`) are left out, since anyone who reaches a port can read the certificate, unless you tick
+that they go in under *Change names*; the CAN Bridge upload address keeps them either way. Both ports serve it at once,
 and it is kept across restarts. Then put the new SHA-256 in each CAN Bridge's upload settings: until then it refuses
 the server. Browsers ask again to accept the certificate. It is refused while a move code waits or a move or
 restore runs, and when the server runs with your own certificate (below), which it never replaces.
@@ -527,7 +529,8 @@ docker compose stop
 
 - Your own certificate: put `cert.pem` and `key.pem` in `data/tls/`, readable by the user it runs as. On the next
   start the key is sealed into `key.sealed`, and `key.pem` is overwritten and removed.
-- A new self-signed one: delete `data/tls/cert.pem`. The next start makes a new one with `SENTRY_MATE_NAMES`.
+- A new self-signed one: delete `data/tls/cert.pem`. The next start makes a new one with `SENTRY_MATE_NAMES`,
+  without the names of the home network.
 
 ```bash
 docker compose start

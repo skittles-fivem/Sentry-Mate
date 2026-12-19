@@ -4,8 +4,11 @@
 //! account that sees a car they do not, nor every car: no way to see more than they do), and the server's storage
 //! (every car's: for an admin who sees every car only). Made-up names and cars only.
 
+use engine::Engine;
+use model::CarId;
 use serde_json::{Value, json};
-use web::testkit::{ADMIN_PASSWORD, TestServer, WATCH, WATCH_PASSWORD};
+use std::sync::Arc;
+use web::testkit::{ADMIN_PASSWORD, Client, TestServer, WATCH, WATCH_PASSWORD};
 
 const PW: &str = "a long enough password here";
 
@@ -413,4 +416,164 @@ async fn the_audit_log_names_no_account_an_admin_of_some_cars_is_not_told_of() {
     }
     // their own account's entries are there
     assert!(items.iter().any(|i| i["target"] == json!(format!("account:{fleet}"))), "{items:?}");
+}
+
+/// The two-step rule is for every account, so an admin of some cars reads it and changes nothing of it, weaker or
+/// stronger, and is told so before their password is looked at.
+#[tokio::test]
+async fn an_admin_of_some_cars_does_not_change_the_two_step_rule() {
+    const RULE: &str = "/api/v1/two-step-policy";
+    let s = TestServer::start(&[1, 2]).await;
+    let mut admin = s.admin().await;
+    let mut some = s.admin_of(&mut admin, &[1]).await;
+    let r = admin.put(RULE, json!({ "outside": true, "confirm_password": ADMIN_PASSWORD })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let rule = admin.get(RULE).await.json();
+    assert_eq!(rule["outside"], true, "{rule}");
+    for body in [
+        json!({ "outside": false, "confirm_password": PW }),
+        json!({ "everyone": true, "confirm_password": PW }),
+        json!({ "everyone": true }),
+    ] {
+        let r = some.put(RULE, body.clone()).await;
+        assert_eq!((r.status, r.code().as_deref()), (403, Some("not_allowed")), "{body}: {}", r.text());
+    }
+    assert_eq!(admin.get(RULE).await.json(), rule);
+    assert_eq!(some.get(RULE).await.json()["outside"], true);
+}
+
+fn made_up_car(e: &Engine, name: &str) -> CarId {
+    let car = model::Car {
+        id: 0,
+        name: name.into(),
+        vehicle_keys: Vec::new(),
+        preferred_key: None,
+        vin: None,
+        profile_setting: None,
+        time_zone: "UTC".into(),
+        time_zone_typed: None,
+        efficiency_wh_km: None,
+        created_ms: 1_790_000_000_000,
+        inputs: Default::default(),
+    };
+    e.db().create_car(car).unwrap().id
+}
+
+/// A charge of the car at this point: what makes a place there one of the car's.
+fn charged_at(e: &Engine, car: CarId, lat: f64, lon: f64) {
+    let start_ms = 1_790_000_000_000;
+    let position = model::Position { t_ms: start_ms, lat, lon, ..model::Position::default() };
+    let charge = model::Charge {
+        id: start_ms,
+        car,
+        start_ms,
+        end_ms: start_ms + 3_600_000,
+        position: Some(position),
+        place: None,
+        address: None,
+        kind: Some(model::ChargeKind::Ac),
+        charger_phases_max: None,
+        charger_voltage_max_v: None,
+        energy_added_kwh: Some(15.0),
+        energy_used_kwh: None,
+        energy_spans: None,
+        start_soc: Some(40.0),
+        end_soc: Some(60.0),
+        start_range_km: None,
+        end_range_km: None,
+        power_max_kw: None,
+        outside_temp_avg_c: None,
+        battery_temp_avg_c: None,
+        cost: None,
+        source: model::Source::Live,
+        inputs: model::Inputs::NONE,
+        rules_version: 1,
+    };
+    e.db().upsert(car, &[charge]).unwrap();
+}
+
+async fn new_place(c: &mut Client, name: &str, lat: f64, lon: f64) -> String {
+    let r = c
+        .post("/api/v1/places", json!({ "name": name, "kind": "other", "lat": lat, "lon": lon, "radius_m": 200 }))
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    r.json()["id"].as_str().unwrap().to_string()
+}
+
+/// The places of an admin of some cars: those their cars have used and those they made themselves. Another is as one
+/// that does not exist on every route (a stale version says no more), while an admin who sees every car sees and
+/// changes every place. Points in the open sea.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_of_some_cars_sees_and_changes_the_places_of_their_cars_and_their_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+    let v = Arc::new(v);
+    let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+    let engine = Engine::new(db, ingest::Store::new(data.join("can"), v), engine::Options::default());
+    let (one, two) = (made_up_car(&engine, "Car 1"), made_up_car(&engine, "Car 2"));
+    charged_at(&engine, one, 1.0, 1.0);
+    charged_at(&engine, two, 2.0, 2.0);
+    let e2 = engine.clone();
+    let s = TestServer::start_with(move |b| {
+        b.cars(Arc::new(web::FixedCars([one, two].into_iter().collect()))).service(Arc::new(e2))
+    })
+    .await;
+    let mut admin = s.admin().await;
+    let mut some = s.admin_of(&mut admin, &[one]).await;
+    let mut watch = s.watch(&mut admin, &[one]).await;
+    let shared = new_place(&mut admin, "Shared spot", 1.0, 1.0).await;
+    let hidden = new_place(&mut admin, "Hidden spot", 2.0, 2.0).await;
+
+    for c in [&mut some, &mut watch] {
+        let r = c.get("/api/v1/places").await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert!(r.text().contains("Shared spot") && !r.text().contains("Hidden spot"), "{}", r.text());
+        let r = c.get("/api/v1/places?format=csv").await;
+        assert!(r.text().contains("Shared spot") && !r.text().contains("Hidden spot"), "{}", r.text());
+        let r = c.get("/api/v1/places/at?lat=2.0&lon=2.0").await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert!(!r.text().contains("Hidden spot"), "{}", r.text());
+    }
+    let p = format!("/api/v1/places/{hidden}");
+    for (what, r) in [
+        ("read", some.get(&p).await),
+        ("change", some.patch(&p, json!({ "version": 1, "name": "Theirs" })).await),
+        ("change, stale", some.patch(&p, json!({ "version": 9, "name": "Theirs" })).await),
+        ("delete", some.delete(&p, Value::Null).await),
+        ("delete, stale", some.delete(&format!("{p}?version=9"), Value::Null).await),
+        ("reprice", some.post(&format!("{p}/reprice"), json!({ "dry_run": true })).await),
+    ] {
+        assert_eq!((r.status, r.code().as_deref()), (404, Some("no_such_place")), "{what}: {}", r.text());
+    }
+    for body in [json!({ "place": hidden, "delete": true }), json!({ "id": hidden, "radius_m": 300 })] {
+        let r = some.post("/api/v1/places/preview", body.clone()).await;
+        assert_eq!(r.status, 422, "{body}: {}", r.text());
+    }
+    // nothing of it changed
+    let r = admin.get(&p).await;
+    assert_eq!((r.json()["name"].clone(), r.json()["version"].clone()), (json!("Hidden spot"), json!(1)));
+
+    // a place of their car, though another admin made it
+    let p = format!("/api/v1/places/{shared}");
+    let r = some.patch(&p, json!({ "version": 1, "name": "Our spot" })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    // their own, though no car has been there yet; not another account's
+    let own = new_place(&mut some, "New spot", 3.0, 3.0).await;
+    let p = format!("/api/v1/places/{own}");
+    assert!(some.get("/api/v1/places").await.text().contains("New spot"));
+    assert_eq!(watch.get(&p).await.status, 404);
+    let r = some.patch(&p, json!({ "version": 1, "radius_m": 250 })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    // every place for an admin who sees every car
+    let all = admin.get("/api/v1/places").await.text();
+    for name in ["Our spot", "Hidden spot", "New spot"] {
+        assert!(all.contains(name), "{name}: {all}");
+    }
+    let r = some.delete(&p, Value::Null).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(some.get(&p).await.status, 404);
+    let r = admin.delete(&format!("/api/v1/places/{hidden}"), Value::Null).await;
+    assert_eq!(r.status, 200, "{}", r.text());
 }

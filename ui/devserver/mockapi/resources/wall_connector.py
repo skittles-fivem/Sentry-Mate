@@ -923,12 +923,12 @@ def report(req):
         k = after(k)
     cons = []
     from .places import _visible as places_visible, place_counts  # (here: places imports charges, which imports this)
-    counts = None if req.is_admin else place_counts(req)
+    counts = place_counts(req)
 
     def place_of(wc):
-        # a connector's place only where the places allow it (a watch account: a place its cars have used)
+        # a connector's place only where the places allow it (as /places lists them for the account)
         p = place_obj(app, wc["place"]) if wc["place"] else None
-        if p is None or not (req.is_admin or places_visible(req, p, counts)):
+        if p is None or not places_visible(req, p, counts):
             return None
         return {"id": wc["place"], "name": p["name"]}
     for wc in shown:

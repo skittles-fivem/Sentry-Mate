@@ -1055,3 +1055,150 @@ async fn a_month_an_older_server_read_as_utc_is_corrected_at_the_start_once() {
     assert_eq!(drive_starts(&mut admin, &car).await, after);
     assert_eq!(corrected(&admin.get("/api/v1/audit?limit=50").await.json()).len(), 1);
 }
+
+/// March (a short drive on the 31st, then one over the month's end) and April, with another software version from
+/// April on.
+fn march_and_april() -> (String, String) {
+    let mut g = tf::Gen::new(tf::VIN1);
+    let at = |t: &str| tf::local(&format!("2023-{t}:00"));
+    g.poll(at("03-31 20:00"), tf::Doing::Parked);
+    for m in 10..20 {
+        g.poll(at(&format!("03-31 20:{m}")), tf::Doing::Drive(30.0));
+    }
+    for h in 21..24 {
+        g.poll(at(&format!("03-31 {h}:00")), tf::Doing::Parked);
+    }
+    for m in 50..60 {
+        g.poll(at(&format!("03-31 23:{m}")), tf::Doing::Drive(30.0));
+    }
+    let march = g.take_csv();
+    g.version = "2023.6.9 9f3e2d1b".into();
+    for m in 0..10 {
+        g.poll(at(&format!("04-01 00:{m:02}")), tf::Doing::Drive(30.0));
+    }
+    g.poll(at("04-01 00:15"), tf::Doing::Parked);
+    (march, g.take_csv())
+}
+
+async fn import_month(admin: &mut Client, name: &str, csv: &str) {
+    let id = upload(admin, name, csv.as_bytes()).await;
+    wait_for(admin, &id, "ready").await;
+    let r = admin.post(&format!("/api/v1/imports/{id}/start"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    wait_for(admin, &id, "done").await;
+}
+
+/// The car's drives, states and updates, and how many TeslaFi stretches it remembers.
+fn kept(k: &Kit) -> (Vec<model::Drive>, Vec<db::StateRow>, Vec<db::UpdateRow>, usize) {
+    let (db, q) = (k.engine.db(), db::Query::default().oldest_first());
+    let state = engine::importer::import_state(db, k.car).unwrap().unwrap();
+    (
+        db.list(k.car, &q).unwrap().items,
+        db.list(k.car, &q).unwrap().items,
+        db.list(k.car, &q).unwrap().items,
+        state.teslafi.map_or(0, |t| t.pieces.len()),
+    )
+}
+
+/// A month an older server forgot (a TeslaMate import beside it wrote back the import state from before it) is
+/// remembered again at the start by itself: the drive over the month's end is one, the update between the months is
+/// listed, and nothing is stored twice, however often it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_month_an_older_server_forgot_is_remembered_again_at_the_start() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let (march, april) = march_and_april();
+    import_month(&mut admin, "TeslaFi32023.csv", &march).await;
+    let after_march = engine::importer::import_state(k.engine.db(), k.car).unwrap().unwrap().teslafi;
+    assert_eq!(after_march.map(|t| t.pieces.len()), Some(1));
+    engine::importer::teslafi_state_lost_for_tests(&k.engine, k.car, None).unwrap();
+    import_month(&mut admin, "TeslaFi42023.csv", &april).await;
+    let (halves, _, updates, months) = kept(&k);
+    assert_eq!((halves.len(), updates.len(), months), (3, 0, 1), "the drive over the month's end is in two");
+
+    web::resources::imports::spawn_rehome(&k.s.app).await.unwrap();
+    let now = kept(&k);
+    let (drives, states, updates, months) = &now;
+    assert_eq!((drives.len(), updates.len(), *months), (2, 1, 2), "{drives:?}");
+    assert_eq!((drives[1].start_ms, drives[1].end_ms), (halves[1].start_ms, halves[2].end_ms), "not one whole drive");
+    assert!(states.windows(2).all(|w| w[0].span.end_ms <= w[1].span.start_ms), "states over each other: {states:?}");
+    assert!(engine::rehome::done_once(k.engine.db(), engine::importer::TESLAFI_STRETCHES).unwrap());
+    assert!(!k.imports.repairing());
+
+    // looked for again (a restart before it was noted done): nothing more
+    k.engine.db().kv().delete("engine", &format!("rehome/{}", engine::importer::TESLAFI_STRETCHES)).unwrap();
+    web::resources::imports::spawn_rehome(&k.s.app).await.unwrap();
+    assert_eq!(kept(&k), now);
+    // and the month imported again brings nothing
+    import_month(&mut admin, "TeslaFi32023.csv", &march).await;
+    assert_eq!(kept(&k), now);
+}
+
+/// A forgotten month some rows of which were taken away since is left as it is: its files would bring them back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forgotten_month_with_rows_taken_away_is_left_as_it_is() {
+    let k = kit().await;
+    let mut admin = k.s.admin().await;
+    let (march, _) = march_and_april();
+    import_month(&mut admin, "TeslaFi32023.csv", &march).await;
+    let (drives, ..) = kept(&k);
+    assert_eq!(drives.len(), 2);
+    k.engine.db().delete::<model::Drive>(k.car, &[drives[0].id]).unwrap();
+    engine::importer::teslafi_state_lost_for_tests(&k.engine, k.car, None).unwrap();
+    let before = kept(&k);
+    web::resources::imports::spawn_rehome(&k.s.app).await.unwrap();
+    assert_eq!(kept(&k), before);
+    assert!(engine::rehome::done_once(k.engine.db(), engine::importer::TESLAFI_STRETCHES).unwrap());
+}
+
+/// Three days at two months' ends: the car asleep at the end of each, awake in the morning. `asleep`: the last file
+/// begins with the car still asleep.
+fn three_files(asleep: bool) -> [String; 3] {
+    let mut g = tf::Gen::new(tf::VIN1);
+    let at = |t: &str| tf::local(&format!("2023-{t}:00"));
+    let day = |g: &mut tf::Gen, d: &str, still: bool| {
+        if still {
+            g.poll(at(&format!("{d} 00:00")), tf::Doing::Asleep);
+        }
+        g.poll(at(&format!("{d} 08:00")), tf::Doing::Parked);
+        for m in 10..20 {
+            g.poll(at(&format!("{d} 08:{m}")), tf::Doing::Drive(30.0));
+        }
+        g.poll(at(&format!("{d} 08:30")), tf::Doing::Parked);
+        for h in 22..24 {
+            g.poll(at(&format!("{d} {h}:00")), tf::Doing::Asleep);
+        }
+        g.take_csv()
+    };
+    [day(&mut g, "03-31", false), day(&mut g, "04-30", false), day(&mut g, "05-01", asleep)]
+}
+
+/// The month after a forgotten one, imported meanwhile, let the sleep at the end of the month before it run over the
+/// whole forgotten month: once that is remembered again, the car holds what the three imported in order give, no
+/// state of the forgotten month taken away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sleep_that_ran_over_a_forgotten_month_ends_where_that_month_begins() {
+    for asleep in [true, false] {
+        let files = three_files(asleep);
+        let names = ["TeslaFi32023.csv", "TeslaFi42023.csv", "TeslaFi52023.csv"];
+        let right = kit().await;
+        let mut admin = right.s.admin().await;
+        for (name, csv) in names.iter().zip(&files) {
+            import_month(&mut admin, name, csv).await;
+        }
+        let want = kept(&right);
+        let over = |s: &[db::StateRow]| s.windows(2).any(|w| w[0].span.end_ms > w[1].span.start_ms);
+        assert!(!over(&want.1), "{:?}", want.1);
+
+        let k = kit().await;
+        let mut admin = k.s.admin().await;
+        import_month(&mut admin, names[0], &files[0]).await;
+        let march = engine::importer::import_state(k.engine.db(), k.car).unwrap().unwrap().teslafi;
+        import_month(&mut admin, names[1], &files[1]).await;
+        engine::importer::teslafi_state_lost_for_tests(&k.engine, k.car, march).unwrap();
+        import_month(&mut admin, names[2], &files[2]).await;
+        assert!(over(&kept(&k).1), "the sleep at the end of March does not run over April");
+        web::resources::imports::spawn_rehome(&k.s.app).await.unwrap();
+        assert_eq!(kept(&k), want, "asleep at the start of May: {asleep}");
+    }
+}

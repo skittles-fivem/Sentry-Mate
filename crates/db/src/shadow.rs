@@ -868,7 +868,9 @@ impl Db {
         if data.removed || !self.inner.fleet.read()?.contains(car) {
             return Err(Error::NoSuchCar(car));
         }
+        // (nothing reads a table of the car until its lock is let go: the uses waiting for it read the new folder)
         data.unload();
+        slot.set_weight(0);
         m.streams(ctx, &real, &new, true, &copied).map_err(not_on_disk)?;
         // (every file is synced already, the folders too but for an error nobody was told: told here)
         shadow.sync_folders()?;
@@ -895,6 +897,8 @@ impl Db {
         disk::rename(swap.new, swap.real).map_err(|e| not_on_disk(e.into()))?;
         swap.left = true;
         drop(swap);
+        // (what was found damaged was the folder before: a file of the new one is listed again once it is read)
+        self.forget_car_damage(car);
         ctx.plain.forget_under(&real);
         disk::sync_dir(&self.inner.dir.join("cars"))?;
         drop_note(&self.inner.dir)?;
@@ -906,9 +910,9 @@ impl Db {
         })?;
         sdata.removed = true;
         drop(sdata);
+        // (the car keeps its slot, and so its one lock: the uses waiting for it and those to come take the same)
         drop(data);
         shadow.inner.cars.forget(car);
-        self.inner.cars.forget(car);
         self.inner.versions.bump(car, true, true);
         disk::remove_tree(&old)?;
         Ok(())
@@ -928,6 +932,7 @@ impl Db {
             let slot = self.inner.cars.get(n.car);
             let mut data = slot.lock();
             data.unload();
+            slot.set_weight(0);
             finish_adopt(&self.inner.ctx, &self.inner.dir)?
         };
         // (also when the note stays: the folder may be another)
@@ -945,9 +950,11 @@ impl Db {
             let slot = self.inner.cars.get(car);
             let mut data = slot.lock();
             data.unload();
+            // (the car keeps its slot: a use waiting for it goes on under the same lock as those after it)
+            slot.set_weight(0);
             self.inner.ctx.plain.forget_under(&self.car_dir(car));
+            self.forget_car_damage(car);
         }
-        self.inner.cars.forget(car);
         self.inner.versions.bump(car, true, true);
         if self.car(car)?.is_some() && self.car_folder_exists(car) {
             for t in [crate::Table::Drives, crate::Table::Charges, crate::Table::States, crate::Table::Updates] {

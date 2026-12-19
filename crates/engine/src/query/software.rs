@@ -30,9 +30,10 @@ use db::UpdateRow;
 use model::{Car, CarId, Charge, Drive};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 /// Where typed versions are kept: `<car>/<update id>` → [`Typed`], and all of a car's together under
-/// `<car>/updates` ([`typed_all`]: one read names every update of the car).
+/// `<car>/updates` ([`typed_all`]: one read names every update of the car), with `<car>/updates-checked` beside it.
 const NS: &str = "update-version";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -50,36 +51,64 @@ fn typed_all_key(car: CarId) -> String {
     format!("{car}/updates")
 }
 
+/// The key of the mark that a car's record of them all has every update's own record (`true`).
+fn typed_checked_key(car: CarId) -> String {
+    format!("{car}/updates-checked")
+}
+
 /// The versions typed on a car's updates, by update id.
 pub(crate) type TypedAll = std::collections::HashMap<u64, Typed>;
 
-/// Every version typed on a car's updates, in one read (the car's record of them all; [`typed_all_held`] gathers it
-/// once from each update's own record where an older version kept only those).
+/// Every version typed on a car's updates (the car's record of them all; [`typed_all_held`] makes it once where an
+/// older version kept none, or may have left some out).
 fn typed_all(e: &Engine, car: CarId) -> QResult<TypedAll> {
-    let key = typed_all_key(car);
-    if let Some(m) = crate::records::get::<std::collections::BTreeMap<u64, Typed>>(e.db(), NS, &key)? {
+    if let Some(m) = typed_checked(e, car)? {
         return Ok(m.into_iter().collect());
     }
-    let _held = e.db().kv().lock_record(NS, &key)?;
+    let _held = e.db().kv().lock_record(NS, &typed_all_key(car))?;
     Ok(typed_all_held(e, car)?.into_iter().collect())
 }
 
-/// [`typed_all`] with the lock of the car's record of them all held: that record, else (kept before it was) each
-/// update's own record gathered once (the namespace's keys listed) and written as that record.
-fn typed_all_held(e: &Engine, car: CarId) -> QResult<std::collections::BTreeMap<u64, Typed>> {
-    let key = typed_all_key(car);
-    if let Some(m) = crate::records::get(e.db(), NS, &key)? {
+/// The car's record of them all, once it is known to have every update's own ([`typed_checked_key`]).
+fn typed_checked(e: &Engine, car: CarId) -> QResult<Option<BTreeMap<u64, Typed>>> {
+    // (the mark first: it is written after the record, so the record read after it is the whole one; a mark that can't
+    // be read is as none, so it never keeps the names from being shown)
+    if crate::records::get::<bool>(e.db(), NS, &typed_checked_key(car)).ok().flatten() != Some(true) {
+        return Ok(None);
+    }
+    Ok(crate::records::get(e.db(), NS, &typed_all_key(car))?)
+}
+
+/// [`typed_all`] with the lock of the car's record of them all held: that record, else one made whole
+/// ([`typed_gathered`]).
+fn typed_all_held(e: &Engine, car: CarId) -> QResult<BTreeMap<u64, Typed>> {
+    if let Some(m) = typed_checked(e, car)? {
         return Ok(m);
     }
+    let stored: Option<BTreeMap<u64, Typed>> = crate::records::get(e.db(), NS, &typed_all_key(car))?;
+    match typed_gathered(e, car, stored.clone().unwrap_or_default()) {
+        Ok(m) => Ok(m),
+        // a damaged file, say: what the record has is still shown, and the next read tries again
+        Err(err) => stored.ok_or(err),
+    }
+}
+
+/// The car's record of them all (`m`: what is stored of it) with each update's own record it lacks (the namespace's
+/// keys listed), written and marked as whole. An older version kept only the updates' own records, or gathered them
+/// from a listing that could miss some. A forgotten version has no record of its own, so none comes back.
+fn typed_gathered(e: &Engine, car: CarId, mut m: BTreeMap<u64, Typed>) -> QResult<BTreeMap<u64, Typed>> {
     let prefix = format!("{car}/");
-    let mut m = std::collections::BTreeMap::new();
     for k in e.db().kv().keys(NS)? {
         let Some(id) = k.strip_prefix(&prefix).and_then(|rest| rest.parse::<u64>().ok()) else { continue };
+        if m.contains_key(&id) {
+            continue;
+        }
         if let Some(t) = crate::records::get::<Typed>(e.db(), NS, &k)? {
             m.insert(id, t);
         }
     }
-    crate::records::put(e.db(), NS, &key, &m)?;
+    crate::records::put(e.db(), NS, &typed_all_key(car), &m)?;
+    crate::records::put(e.db(), NS, &typed_checked_key(car), &true)?;
     Ok(m)
 }
 

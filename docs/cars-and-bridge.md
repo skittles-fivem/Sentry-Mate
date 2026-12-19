@@ -88,8 +88,8 @@ Then press **Apply & restart** at the top of the app. The app saves the fields o
 
 - `token new` prints the port inside the container (10100 unless `SENTRY_MATE_UPLOAD_PORT` is set). If you map
   another host port (for example `"10200:10100"`), use the host port.
-- The certificate names only `localhost` unless `SENTRY_MATE_NAMES` was set when it was made, but the app pins the
-  SHA-256 and does not check names.
+- The certificate names only `localhost` unless `SENTRY_MATE_NAMES` was set when it was made (and never a name of the
+  home network by itself), but the app pins the SHA-256 and does not check names.
 - No Sentry Six Manager? Sentry Mate speaks the same upload API, so the app's first section, **Sentry Six Manager
   (CAN log upload)**, should work the same way. This is not tested yet.
 - The bridge's messages say "Sentry Manager" in both sections.
@@ -240,6 +240,13 @@ once known), and a complete one also its `check`:
   version with newer rules: only failed ones (verified logs are left as they are), all of a car key at once, without
   anything being sent again. A log that verifies now is decoded and its time stops being unknown time; the audit log
   gets a `can-logs-rechecked` entry on the car saying how many were checked and how many verify now.
+- **A log sent again is the log it was.** When the server lost a log's file and the very same file (its SHA-256) comes
+  back, it is judged by when it first came: a log of a signing key trusted before stays `verified`, an unsigned one
+  from before its car was paired stays used, and so does one an admin chose to use. Another file under its name is
+  judged as a new log. Earlier builds judged the same file as new too, and refused it. Those logs are judged again by
+  themselves, once, a couple of minutes after the start of a version that has this: the ones whose older check records
+  still show what they were, and the logs of a key trusted before that a verified log of that key names as the one
+  before it. An unsigned log with no such record left stays with those an admin can choose to use.
 - **Unsigned logs of a paired car** (made by an app from before it signed logs, sent after the first signed one, or
   that the bridge could not sign) are `failed` with `check_reason: unsigned`, and their data is not used. Data
   health lists each with why it is unsigned (no sidecar, made before the app signed logs, the app said it is not
@@ -263,8 +270,10 @@ once known), and a complete one also its `check`:
   clears when that log's new copy verifies. The same bytes again answer as before (`201`, `complete`).
 - **A log that is stored but could not be judged** (the car's trust files could not be locked or written, say a full
   disk) is answered `500 server_error`, not `201`, so the app sends it again (the CAN Bridge app treats any answer it does not know, a `500` included, as "will retry" and sends the log on its next pass). The same bytes again are stored already,
-  and a stored log (or sidecar) with no verdict is judged then. A `201` always means the log has a verdict or is
-  waiting for its sidecar.
+  and a stored log (or sidecar) with no verdict, or with one that is not of these bytes (the bad copy's, or the log's
+  from before its sidecar came), is judged then. A `201` always means the log has a verdict or is waiting for its
+  sidecar. What is never sent again (the server was killed between storing a log and judging it) is found and judged
+  by the scan below, a couple of minutes after the start, and by a CAN import that brings the same log.
 - A `verified` or `pending` log is never overwritten: a different file under its name is `409 exists_different`,
   as before.
 - **How many at once:** `GET /api/can/logs/ping` says `maxParallel` (16): the uploads to send at once. A car's
@@ -274,9 +283,14 @@ once known), and a complete one also its `check`:
   it. A scan, a couple of minutes after the start (in the background) and then once a day, compares those with what
   is on disk, per car key: a log (or sidecar) with a record whose file is gone, and a chain gap, where a verified
   log names a previous log the server has neither a record nor a file of while older logs of that signing key are
-  here (a chain received from its middle is no gap). It reads no log, only a stat per file. What it finds is kept
+  here (a chain received from its middle is no gap). It reads no log (but a failed one sent again whose bad copy is
+  still kept), only a stat per file and the list of each day's pack. What it finds is kept
   sealed in `data/can/<car key>/missing.json` with when it was found (a restart keeps it), and the audit log gets a
   `can-logs-missing` entry on the car.
+- **A day pack that can't be read** (`data/can/<car key>/packs/<day>.pack` is damaged) does not make its logs missing:
+  the server stores nothing over a damaged pack, so the car is not asked for them, and names listed before are not
+  asked for while it is so. The audit log says so once, with the day: put that file back from a backup. Once the pack
+  reads again, or is deleted, the next scan goes on as usual.
 - **`wanted` in the ping.** `GET /api/can/logs/ping` answers `"wanted": [names...]` for the car its token is tied
   to: the logs and sidecars the server is missing, oldest first, at most 500 (empty when none, or for a token not
   tied to a car yet). The app sends those it still holds again, as any upload. A name leaves the list once it has
@@ -287,7 +301,7 @@ once known), and a complete one also its `check`:
   before). A name the app asks about again in a status call is asked for again. The app's side is in
   [can-bridge-wanted.md](can-bridge-wanted.md).
 - **Data health** shows a "Missing on the server" card (how many, the oldest, that the car was asked to send them
-  again, and those the car no longer has either), `logs_missing` among the reasons while any are asked for, and the
+  again, and those the car no longer has either), `logs_missing` among the reasons while any are asked for, `logs_unreadable` and the days while a day pack can't be read, and the
   connections overview's CAN Bridge row counts them.
 - **Limits** (see [Ports and limits](commands.md#ports-and-limits)): 32 connections per car's address, 6
   anonymous ones from an address that is not a car's, 512 in all of which 192 anonymous. Over a limit the answer is

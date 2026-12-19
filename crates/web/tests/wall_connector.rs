@@ -614,6 +614,7 @@ async fn an_account_that_sees_some_cars_learns_nothing_of_another_cars_sessions_
     // narrow windows around the second car's session (its start, its end) and up to now
     let theirs = day + 3_600_000;
     let windows = [
+        (day - 120_000, theirs + 1_800_000),
         (theirs - 60_000, theirs + 1_800_000),
         (theirs + 3_600_000, theirs + 2 * 3_600_000 + 60_000),
         (now - 3_600_000, now),
@@ -1072,9 +1073,12 @@ async fn a_sessions_car_is_picked_without_an_admin() {
     let rep = admin.get(&q).await.json();
     let six = rep["items"].as_array().unwrap().iter().find(|i| i["start_ms"] == day + 16 * H).unwrap().clone();
     assert_eq!(six["pack_kwh"], 13.0, "{six}");
-    for part in [day + 16 * H, day + 17 * H + 20 * 60_000] {
-        let r = admin.get(&format!("/api/v1/cars/{b}/charges/{part}")).await.json();
-        assert!(r["wall_connector"]["energy_kwh"].as_f64().is_some_and(|x| x > 0.0), "{part}: {r}");
+    // (each its share of the wall's 21 kWh, by its energy into the pack, and the same efficiency)
+    for (part, pack) in [(day + 16 * H, 7.0), (day + 17 * H + 20 * 60_000, 6.0)] {
+        let wall = admin.get(&format!("/api/v1/cars/{b}/charges/{part}")).await.json()["wall_connector"].clone();
+        let kwh = wall["energy_kwh"].as_f64().unwrap();
+        assert!((kwh - 21.0 * pack / 13.0).abs() < 1e-6, "{part}: {wall}");
+        assert_eq!(wall["efficiency"], 0.619, "{part}: {wall}");
     }
 
     // the connector's place unset: the cars' charges still tell (session 8's charge is then a candidate too)
@@ -1441,7 +1445,7 @@ async fn a_sessions_car_needs_alike_figures_and_a_charge_is_one_sessions() {
     ];
     assert_eq!(got, want);
     // a window that leaves out the first session: the second gets what it gets in a wider one
-    let narrow = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day + 6 * H + 1, day + 7 * H);
+    let narrow = format!("/api/v1/wall-connector-report?from_ms={}&to_ms={}", day + 6 * H, day + 7 * H);
     assert_eq!(picks(&mut admin, &narrow).await, want[2..].to_vec());
 }
 

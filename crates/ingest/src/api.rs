@@ -687,11 +687,11 @@ async fn write_chunk(
             || up.judge.replaceable(log_name, up.store.uploading(vehicle_key).await).await);
     let r = up.store.receive_replacing(name, body, offset, length, sha, replace).await?;
     // a file that is here already but was never judged (the judging failed when it came: the sender was told so and
-    // sends it again) is judged now
-    let unjudged = r.complete && r.already && {
-        let record = up.judge.record(vehicle_key, log_name).await;
-        record.is_none() || (log_name != name && record.is_some_and(|rec| rec.status == Status::Waiting))
-    };
+    // sends it again) is judged now: there is no verdict, or it is of the file before this one (a failed copy this
+    // one took the place of, a log judged before its sidecar came)
+    let unjudged = r.complete
+        && r.already
+        && up.judge.record(vehicle_key, log_name).await.is_none_or(|rec| !rec.judged_with(log_name != name, sha));
     if r.complete && (!r.already || unjudged) {
         if log_name == name && !r.already {
             up.tokens.contacts().log_arrived(vehicle_key);
@@ -699,7 +699,7 @@ async fn write_chunk(
         }
         match up.judge.arrived(name).await {
             // the copy sent again verified: the bad one is no longer kept
-            Ok(Some(rec)) if r.replaced && rec.status == Status::Verified => {
+            Ok(Some(rec)) if (r.replaced || unjudged) && rec.status == Status::Verified => {
                 if up.store.drop_quarantined(log_name).await > 0 {
                     tracing::info!("CAN upload: a log sent again verified; its bad copy was dropped");
                 }

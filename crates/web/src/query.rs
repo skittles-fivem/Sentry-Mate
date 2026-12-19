@@ -14,7 +14,7 @@ use crate::{AppState, ids};
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use base64::Engine;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
 pub const DEFAULT_LIMIT: usize = 50;

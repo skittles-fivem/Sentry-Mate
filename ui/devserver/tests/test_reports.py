@@ -36,6 +36,13 @@ class Statistics(ServerCase):
         self.assertEqual(len(c2), 1)
         self.assertEqual(c2[0]["label"], "All")
 
+    def test_consumption_is_over_the_drives_with_energy(self):
+        for x in self.walk("/api/v1/cars/c1/statistics?period=month", limit=100):
+            km = x["distance_with_energy_km"]
+            self.assertLessEqual(km, x["distance_logged_km"] + 0.001)
+            if km > 100:  # (the rounded figures say little over a few km)
+                self.assertAlmostEqual(x["net_wh_per_km"], x["energy_used_kwh"] / km * 1000, delta=0.06)
+
     def test_estimated_and_total_costs(self):
         def per(lst):
             return {x["currency"]: x["amount"] for x in lst}
@@ -165,6 +172,16 @@ class Travel(ServerCase):
         self.assertTrue(all(x["country_code"] == "US" for x in reg))
         pl = self.c.get("/api/v1/visits/places?sort=dwell&limit=3")["items"]
         self.assertEqual(pl[0]["place"]["name"], "Home")
+
+    def test_days_stop_at_the_periods_end(self):
+        a, b = NOW - 40 * DAY, NOW - 20 * DAY
+        per = f"from_ms={a}&to_ms={b}"
+        open_at_end = [x for x in self.walk(f"/api/v1/visits?{per}", limit=100) if (x["left_ms"] or NOW) > b]
+        self.assertTrue(open_at_end)  # a car is parked somewhere at the period's end
+        for x in self.walk(f"/api/v1/visits/days?{per}", limit=100):
+            self.assertLessEqual(x["last_ms"], b, x)
+        for x in self.walk(f"/api/v1/visits/cities?{per}", limit=100):
+            self.assertLessEqual(x["days"], 21 * len(x["cars"]), x)
 
     def test_tracks(self):
         d = self.c.get(f"/api/v1/tracks?cars=c1&from_ms={NOW - 2 * DAY}&max_points=400")

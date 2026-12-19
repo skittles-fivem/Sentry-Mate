@@ -657,7 +657,9 @@ pub struct Move {
 }
 
 /// Moves the rows of `source` that start in `spans` (inclusive) from `from` to `to`, what the owner entered on them
-/// with them. The rows are stored at their new place before they are taken off the old one.
+/// with them. The rows are stored at their new place before they are taken off the old one. The cars they go from and to
+/// are noted as to be made again first: the caller asks for it once all is moved, and the next start does should the
+/// server be killed before ([`Engine::note_whole_asked`]).
 pub fn move_rows(e: &Engine, from: CarId, to: &Dest, source: Source, spans: &[(u64, u64)]) -> Result<Option<Move>> {
     let db = e.db();
     let b = collect(db, from, source, spans)?;
@@ -665,6 +667,10 @@ pub fn move_rows(e: &Engine, from: CarId, to: &Dest, source: Source, spans: &[(u
         return Ok(None);
     }
     let moved = Moved::of(&b);
+    e.note_whole_asked(from)?;
+    if let Dest::Car(c) = to {
+        e.note_whole_asked(*c)?;
+    }
     let (to_car, lot) = match to {
         Dest::Car(c) => {
             attach(db, *c, &b)?;
@@ -691,7 +697,8 @@ pub fn move_rows(e: &Engine, from: CarId, to: &Dest, source: Source, spans: &[(u
     Ok(Some(Move { from_car: Some(from), to_car, held: lot, moved, at_ms: now_ms() }))
 }
 
-/// Puts a held lot's rows on `car` (the lot is then `assigned`, its parts gone to the car).
+/// Puts a held lot's rows on `car` (the lot is then `assigned`, its parts gone to the car). The car is noted as to be
+/// made again first, as [`move_rows`] notes it.
 pub fn assign(e: &Engine, id: &str, car: CarId) -> Result<Move> {
     let db = e.db();
     if db.car(car)?.is_none() {
@@ -705,6 +712,7 @@ pub fn assign(e: &Engine, id: &str, car: CarId) -> Result<Move> {
     if h.status == "assigned" {
         return Err(crate::Error::Damaged(format!("held lot {id} went to a car already")));
     }
+    e.note_whole_asked(car)?;
     let mut moved = Moved::default();
     let mut all = Bundle::new(h.source);
     for n in 0..h.parts {

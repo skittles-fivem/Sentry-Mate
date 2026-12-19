@@ -6,8 +6,9 @@
 //!   (a page read twice, the daily check, a restart in the middle of a backfill) is one session; `invoices/pdf/<key>`
 //!   holds an invoice's PDF, one per invoice id. A rebuild of a car's history never touches them.
 //! - **Matched when read**, never stored with the charge: a session goes, in each source of rows (live, TeslaMate,
-//!   TeslaFi), to the car's DC charge that overlaps it in time the most (within [`TIME_SLACK_MS`] at each end), within
-//!   [`NEAR_M`] of where the session was when both positions are known. So whichever row of the visit the lists show
+//!   TeslaFi), to the car's DC charge that overlaps it in time the most (one that meets it only within
+//!   [`TIME_SLACK_MS`] at each end comes after any that truly overlaps it), within [`NEAR_M`] of where the session
+//!   was when both positions are known. So whichever row of the visit the lists show
 //!   (the live one, or the import's where it is shown instead) has the invoice. A charge split in two rows of one
 //!   source (each mostly inside the session) shares the session, its total spread by the energy each part added
 //!   ([`Part::share`]), so the parts add up to the invoice. A row no input said the kind of is DC enough when it lies
@@ -813,8 +814,8 @@ fn could_be(s: &Session, ch: &Charge, places: &crate::placing::Places) -> bool {
 /// Energy added below this (kWh) is none: a part of a split charge that added no more drew none of the session.
 const NO_ENERGY_KWH: f64 = 0.01;
 
-/// The rows of one source a session goes to, with the share of it each has: the one it overlaps most (a live charge
-/// before an imported one of the same overlap, the earlier of two); a charge split in two rows that each lie mostly
+/// The rows of one source a session goes to, with the share of it each has: the one it overlaps most (by the time
+/// they truly share, then within the slack; else the earlier); a charge split in two rows that each lie mostly
 /// inside the session has it spread over them by the energy each added (else by their time inside it), leaving out a
 /// row known to have added none.
 fn rows_of<'a>(s: &Session, rows: &[&'a Charge]) -> Vec<(&'a Charge, f64)> {
@@ -844,9 +845,14 @@ fn rows_of<'a>(s: &Session, rows: &[&'a Charge]) -> Vec<(&'a Charge, f64)> {
             }
         }
     }
+    // the time they truly share first: the slack decides only between rows that share the same (none, mostly), or the
+    // next charge a few minutes on would take the session of a stop shorter than the slack
     rows.iter()
-        .map(|ch| (overlap(ch.start_ms, ch.end_ms, s.start_ms, s.end_ms), *ch))
-        .filter(|(v, _)| *v > 0)
+        .map(|ch| {
+            let shared = inside(ch.start_ms, ch.end_ms.max(ch.start_ms + 1), s0, s1);
+            ((shared, overlap(ch.start_ms, ch.end_ms, s.start_ms, s.end_ms)), *ch)
+        })
+        .filter(|((_, near), _)| *near > 0)
         .max_by_key(|(v, ch)| (*v, std::cmp::Reverse(ch.start_ms)))
         .map(|(_, ch)| vec![(ch, 1.0)])
         .unwrap_or_default()

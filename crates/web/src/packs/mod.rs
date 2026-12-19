@@ -4,11 +4,12 @@
 //!   designs (Horizon, Manager, Console, Logbook, Pebble) are archived in `ui/archived`, not built in; a choice of
 //!   one saved before (a person's `ui_pack`, the one for everyone) names no pack here, so the default is served.
 //!   [`DEFAULT_PACK`] (`instrument`) is the one served until an admin chooses another (uploaded) one for everyone.
-//! - **Uploaded** (admins, their password and two-step code again): a `.zip` with `ui.json` and `web/` (one folder
-//!   around them is fine), checked before anything is kept ([`check_zip`]): at most 50 MB and 2,000 files, no
-//!   absolute paths, no `..`, no links, safe names only, web file types only, a `web/index.html`, and a `ui.json`
-//!   with `name`, `version` and `api`. Kept sealed with the vault. Its files take the place of the default built-in
-//!   pack's files with the same path, so a pack can change one stylesheet or the whole interface.
+//! - **Uploaded** (admins who see every car, since a design runs in everyone's browser; their password and two-step
+//!   code again): a `.zip` with `ui.json` and `web/` (one folder around them is fine), checked before anything is kept
+//!   ([`check_zip`]): at most 50 MB and 2,000 files, no absolute paths, no `..`, no links, safe names only,
+//!   web file types only, a `web/index.html`, and a `ui.json` with `name`, `version` and `api`. Kept sealed with
+//!   the vault. Its files take the place of the default built-in pack's files with the same path, so a pack can change
+//!   one stylesheet or the whole interface.
 //! - **Which one a browser gets**: the person's own choice (`ui_pack` in their preferences), else the one chosen for
 //!   everyone, else [`DEFAULT_PACK`]. `/original` shows the default built-in pack in that browser whatever was
 //!   chosen (a broken pack can't lock anyone out), until `/original/off`. A pack made for another API version
@@ -33,9 +34,9 @@
 //! | Route | Who | |
 //! |---|---|---|
 //! | `GET /ui-packs` | everyone | `{ items: [pack], chosen, default }` |
-//! | `POST /ui-packs` | admin | the zip as the body; password in `X-Sentry-Mate-Password` (UTF-8) or `X-Sentry-Mate-Password-Encoded` (percent-encoded), two-step code in `X-Sentry-Mate-Code` -> 201 pack |
-//! | `PUT /ui-packs/chosen` | admin | `{ pack, confirm_password, code }`: the pack for everyone |
-//! | `DELETE /ui-packs/{pack}` | admin | `{ confirm_password, code }`: an uploaded pack |
+//! | `POST /ui-packs` | admin of every car | the zip as the body; password in `X-Sentry-Mate-Password` (UTF-8) or `X-Sentry-Mate-Password-Encoded` (percent-encoded), two-step code in `X-Sentry-Mate-Code` -> 201 pack |
+//! | `PUT /ui-packs/chosen` | admin of every car | `{ pack, confirm_password, code }`: the pack for everyone |
+//! | `DELETE /ui-packs/{pack}` | admin of every car | `{ confirm_password, code }`: an uploaded pack |
 //! | `GET /ui-packs/{pack}/download` | everyone | the pack as a zip, to start one's own from |
 //!
 //! A pack is `{ id, name, description, author, version, api, api_supported, builtin, sha256, files, bytes,
@@ -49,6 +50,7 @@ pub mod zip;
 use crate::accounts_admin::{confirm_code, confirm_password};
 use crate::ctx::{Admin, JsonBody, Viewer};
 use crate::error::{ApiError, ApiResult, Fields};
+use crate::resources::notices::Notice;
 use crate::{AppState, Conn};
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -121,7 +123,7 @@ pub fn valid_origin(o: &str) -> bool {
         && port.is_none_or(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// The Content-Security-Policy of every pack file.
+/// The Content-Security-Policy of every pack file (`tiles`: for a signed-in page only, [`serve_file`]).
 pub fn csp(tiles: &[String]) -> String {
     let extra: String = tiles.iter().filter(|t| valid_origin(t)).map(|t| format!(" {t}")).collect();
     format!(
@@ -455,8 +457,20 @@ pub struct Packs {
     /// A lock per pack being loaded: one load, shared by every request that waits for it.
     loading: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     loads: std::sync::atomic::AtomicU64,
+    /// Who put the design for everyone there, as [`notices`] read it last.
+    put_by: Mutex<Option<PutBy>>,
     /// Which build of the built-in packs this server runs ([`Packs::build`]).
     build: String,
+}
+
+/// The newest audit entry that added or chose an uploaded design.
+#[derive(Clone)]
+struct PutBy {
+    /// The design it was asked for, and the SHA-256 of its zip.
+    id: String,
+    sha256: String,
+    /// The account of the entry and when, when there is one.
+    entry: Option<(String, u64)>,
 }
 
 /// The header every answer carries with [`Packs::build`].
@@ -573,6 +587,7 @@ impl Packs {
             cache: Mutex::new(Vec::new()),
             loading: Mutex::new(HashMap::new()),
             loads: std::sync::atomic::AtomicU64::new(0),
+            put_by: Mutex::new(None),
             build,
         };
         if !packs.usable(&packs.chosen()) {
@@ -694,6 +709,11 @@ impl Packs {
     /// Applies the cache's limits again (after a pack in it grew: its zip was built).
     pub fn retrim(&self) {
         trim(&mut self.cache.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    /// After an audit entry about a design: [`notices`] reads the log again.
+    fn forget_put_by(&self) {
+        *self.put_by.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Times an uploaded pack was read from disk (for tests).
@@ -1027,6 +1047,71 @@ async fn list(State(app): State<AppState>, _v: Viewer, q: crate::Params) -> ApiR
     crate::csv::answer(&q, "ui-packs", answer)
 }
 
+/// The newest audit entry that added or chose the design `m` (read from the log once, then kept until the next one).
+fn put_by(app: &AppState, m: &Meta) -> ApiResult<Option<(String, u64)>> {
+    // (held while the log is read: an entry written meanwhile is forgotten after it, never before)
+    let mut kept = app.packs.put_by.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = kept.as_ref().filter(|p| p.id == m.id && p.sha256 == m.sha256) {
+        return Ok(p.entry.clone());
+    }
+    let want = format!("ui-pack:{}", m.id);
+    let mut cursor: Option<String> = None;
+    let entry = loop {
+        let page = app.accounts.audit().list(accounts::audit::MAX_PAGE, cursor.as_deref())?;
+        let found = page.entries.into_iter().find(|e| {
+            matches!(e.action.as_str(), "ui-pack-installed" | "ui-pack-chosen")
+                && crate::ctx::split_details(&e.details).0.as_deref() == Some(want.as_str())
+        });
+        if let Some(e) = found {
+            break e.account.map(|a| (a, e.t_ms));
+        }
+        match page.next {
+            Some(c) => cursor = Some(c),
+            None => break None,
+        }
+    };
+    *kept = Some(PutBy { id: m.id.clone(), sha256: m.sha256.clone(), entry: entry.clone() });
+    Ok(entry)
+}
+
+/// The notice for admins who see every car (`ui_pack_by_some_cars_admin`): the design everyone gets is an uploaded one
+/// that an admin of only some cars added or chose last. They no longer can ([`EVERY_CAR`]), but one from before stays
+/// chosen, since the owner may have wanted it: an admin who sees every car chooses it again, or removes it, and the
+/// notice goes. It may read the audit log: call it off the async threads.
+pub fn notices(app: &AppState) -> Vec<Notice> {
+    let Some(m) = app.packs.meta(&app.packs.chosen()).filter(|m| !m.builtin) else { return Vec::new() };
+    let (who, at_ms) = match put_by(app, &m) {
+        Ok(Some(p)) => p,
+        Ok(None) => return Vec::new(),
+        Err(e) => {
+            tracing::warn!("web: who chose the design {} can't be read from the audit log: {}", m.id, e.message);
+            return Vec::new();
+        }
+    };
+    // (an account that was removed or renamed since says nothing of what it saw)
+    let some_cars = app
+        .accounts
+        .account_named(&who)
+        .and_then(|a| app.accounts.car_access(a.id).ok())
+        .is_some_and(|cars| !matches!(cars, accounts::CarAccess::All));
+    if !some_cars {
+        return Vec::new();
+    }
+    vec![Notice {
+        code: "ui_pack_by_some_cars_admin",
+        level: "warning",
+        message: format!(
+            "The design everyone gets, {}, was put there by {who}, who sees only some cars. A design runs in \
+             everyone's browser: if you did not want it, remove it; if you did, choose it again. Its zip's \
+             SHA-256 is {}.",
+            m.name, m.sha256
+        ),
+        since_ms: Some(at_ms),
+        fix_link: None,
+        detail: Some(json!({ "pack": m.id, "name": m.name, "sha256": m.sha256, "account": who })),
+    }]
+}
+
 /// Asks the admin's password (and two-step code) again, off the async threads.
 async fn reconfirm(app: &AppState, v: &Viewer, body: Option<&JsonBody>, headers: &HeaderMap) -> ApiResult<()> {
     let password = confirm_password(body, headers)?;
@@ -1035,7 +1120,12 @@ async fn reconfirm(app: &AppState, v: &Viewer, body: Option<&JsonBody>, headers:
     app.blocking_writes(move |app| Ok(app.accounts.confirm(v2.signed_in(), &password, code.as_deref())?)).await
 }
 
+/// Said to an admin of some cars who adds, chooses or removes a design.
+const EVERY_CAR: &str =
+    "A design runs in everyone's browser: only an admin who sees every car can add, choose or remove one.";
+
 async fn upload(State(app): State<AppState>, Admin(v): Admin, req: Request) -> ApiResult<Response> {
+    v.every_car(EVERY_CAR)?;
     let headers = req.headers().clone();
     reconfirm(&app, &v, None, &headers).await?;
     let zip_bytes = crate::ctx::read_body_within(req, MAX_ZIP_BYTES, UPLOAD_TIMEOUT).await?;
@@ -1048,6 +1138,7 @@ async fn upload(State(app): State<AppState>, Admin(v): Admin, req: Request) -> A
         .await?;
     let summary = format!("Added the {} design, version {} (zip SHA-256 {}).", meta.name, meta.version, meta.sha256);
     v.audit(&app, "ui-pack-installed", Some(&format!("ui-pack:{}", meta.id)), &summary).await?;
+    app.packs.forget_put_by();
     Ok((StatusCode::CREATED, Json(meta.json(&app.packs.chosen()))).into_response())
 }
 
@@ -1057,6 +1148,7 @@ async fn choose(
     headers: HeaderMap,
     body: JsonBody,
 ) -> ApiResult<Response> {
+    v.every_car(EVERY_CAR)?;
     body.only(&["pack", "confirm_password", "code"])?;
     let id = body.req_str("pack")?.to_string();
     match app.packs.meta(&id) {
@@ -1070,6 +1162,7 @@ async fn choose(
     let (name, sha) = app.packs.meta(&id).map(|m| (m.name, m.sha256)).unwrap_or_else(|| (id.clone(), String::new()));
     let summary = format!("Chose the {name} design for everyone (SHA-256 {sha}).");
     v.audit(&app, "ui-pack-chosen", Some(&format!("ui-pack:{id}")), &summary).await?;
+    app.packs.forget_put_by();
     let chosen = app.packs.chosen();
     let items: Vec<Value> = app.packs.list().iter().map(|m| m.json(&chosen)).collect();
     let mut res = Json(json!({ "items": items, "next": null, "chosen": chosen, "default": app.packs.default_id() }))
@@ -1085,6 +1178,7 @@ async fn remove(
     headers: HeaderMap,
     body: JsonBody,
 ) -> ApiResult<Json<Value>> {
+    v.every_car(EVERY_CAR)?;
     body.only(&["confirm_password", "code"])?;
     if !app.packs.exists(&id) {
         return Err(ApiError::not_found("no_such_pack"));
@@ -1192,30 +1286,28 @@ pub async fn fallback(State(app): State<AppState>, req: Request) -> Response {
     if token.is_none() {
         let ready = if original { Some(app.packs.default_pack()) } else { app.packs.cached(&pick_id(&app, None)) };
         if let Some(pack) = ready {
-            return serve_file(&app, &pack, &path, &headers);
+            return serve_file(&app, &pack, &path, &headers, false);
         }
     }
     let slot = req.extensions().get::<crate::server::ConnSlot>().cloned();
-    let (ip, device) = (conn.map(|c| c.ip), crate::policy::device(&headers));
+    let client = conn.map(|c| c.client(&crate::policy::device(&headers)));
     // signing in and loading an uploaded pack both read files: off the async threads
-    let pack = app
+    let (pack, signed) = app
         .blocking_writes(move |app| {
-            let own = match (token, ip) {
-                (Some(token), Some(ip)) => {
-                    let client = accounts::Client::new(ip, &device);
-                    let signed = app.accounts.authenticate(&token, &client).ok();
-                    if let (Some(_), Some(slot)) = (&signed, &slot) {
-                        slot.signed_in();
-                    }
-                    signed.and_then(|s| s.account.ui_pack)
-                }
+            let signed = match (token, client) {
+                (Some(token), Some(client)) => app.accounts.authenticate(&token, &client).ok(),
                 _ => None,
             };
-            Ok(pick(app, original, own.as_deref()))
+            if let (Some(_), Some(slot)) = (&signed, &slot) {
+                slot.signed_in();
+            }
+            let in_session = signed.is_some();
+            let own = signed.and_then(|s| s.account.ui_pack);
+            Ok((pick(app, original, own.as_deref()), in_session))
         })
         .await
-        .unwrap_or_else(|_| app.packs.default_pack());
-    serve_file(&app, &pack, &path, &headers)
+        .unwrap_or_else(|_| (app.packs.default_pack(), false));
+    serve_file(&app, &pack, &path, &headers, signed)
 }
 
 /// How long a file under `/_v/<version>/` is kept: its address changes whenever any file of the pack does.
@@ -1227,7 +1319,11 @@ pub const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 /// file of that path, never `404`: a tab open across an update keeps loading (and its next page loads in full once
 /// it sees [`BUILD_HEADER`] change). A file is sent in brotli or gzip when the
 /// request accepts it and a compressed copy is smaller.
-pub fn serve_file(app: &AppState, pack: &Loaded, path: &str, headers: &HeaderMap) -> Response {
+///
+/// Only the page (`index.html`) of a request with a valid session (`signed`) names the online tile servers in its CSP:
+/// one may be the owner's own, which is not for a stranger to read. The page's policy is the one its maps load tiles
+/// under, so no other file needs them (and those under `/_v/` are kept by shared caches, the same for everyone).
+pub fn serve_file(app: &AppState, pack: &Loaded, path: &str, headers: &HeaderMap, signed: bool) -> Response {
     let decoded = match percent_encoding::percent_decode_str(path).decode_utf8() {
         Ok(p) => p.into_owned(),
         Err(_) => return plain(StatusCode::NOT_FOUND, "Not found"),
@@ -1265,6 +1361,15 @@ pub fn serve_file(app: &AppState, pack: &Loaded, path: &str, headers: &HeaderMap
     } else {
         format!("\"{}-{}", pack.meta.id, file.etag.trim_start_matches('"'))
     };
+    let tiles = if signed && page { app.tiles() } else { Vec::new() };
+    let policy = csp(&tiles);
+    // a page with other tile servers in its policy is another page: a browser that holds the one from before the
+    // sign-in is sent this one, never a `304`
+    let etag = if tiles.is_empty() {
+        etag
+    } else {
+        format!("{}-{}\"", etag.trim_end_matches('"'), hex::encode(&Sha256::digest(policy.as_bytes())[..6]))
+    };
     let (encoding, body) = file.encoded(Encoding::accepted(headers));
     // each encoding is its own representation, with its own tag
     let etag = match encoding.name() {
@@ -1296,18 +1401,18 @@ pub fn serve_file(app: &AppState, pack: &Loaded, path: &str, headers: &HeaderMap
     if let Some(v) = vary {
         h.insert(header::VARY, HeaderValue::from_static(v));
     }
-    let tiles = app.tiles();
-    if let Ok(v) = HeaderValue::from_str(&csp(&tiles)) {
+    if let Ok(v) = HeaderValue::from_str(&policy) {
         h.insert(header::CONTENT_SECURITY_POLICY, v);
     }
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static(referrer_policy(&tiles)));
     res
 }
 
-/// The Referrer-Policy of every pack file. `no-referrer` while no outside tile server is on. With online tiles, the
-/// pages send their origin (`https://sentry.example:8443`, never a path, a car or a query) and nothing more:
-/// OpenStreetMap's tile usage policy expects browsers to send a valid Referer and blocks tile requests without one
-/// ("403 Access blocked"). The CSP allows no other outside origin, and links to other sites carry `noreferrer`.
+/// The Referrer-Policy of every pack file. `no-referrer` while no outside tile server is on. With online tiles, a
+/// signed-in person's pages send their origin (`https://sentry.example:8443`, never a path, a car or a query) and
+/// nothing more: OpenStreetMap's tile usage policy expects browsers to send a valid Referer and blocks tile
+/// requests without one ("403 Access blocked"). The CSP allows no other outside origin, and links to other sites carry
+/// `noreferrer`.
 pub fn referrer_policy(tiles: &[String]) -> &'static str {
     if tiles.iter().any(|t| valid_origin(t)) { "strict-origin" } else { "no-referrer" }
 }

@@ -19,7 +19,7 @@ use crate::Engine;
 use crate::tz::{self, Period as P};
 use chrono_tz::Tz;
 use db::StateRow;
-use model::{Car, CarId, Charge, Drive, Source, State};
+use model::{Car, CarId, Charge, Drive, Inputs, Source, State};
 use serde::Serialize;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -191,6 +191,83 @@ pub(crate) fn still_unknown(e: &Engine, car: CarId) -> QResult<Option<u64>> {
     Ok(newest.items.first().filter(|s| s.span.state == State::Unknown).map(|s| s.span.start_ms))
 }
 
+/// A state row going on while [`unknown_spans`] goes through the time.
+struct Going {
+    end_ms: u64,
+    /// The car's own inputs', not an import's.
+    live: bool,
+    /// Whether it says what the car was doing (not unknown).
+    known: bool,
+}
+
+/// The time gone through for [`unknown_spans`].
+struct UnknownWalk<'a, F: FnMut(u64, u64)> {
+    shown: &'a Shown,
+    /// Up to where the time was gone through.
+    at: u64,
+    going: Vec<Going>,
+    f: F,
+}
+
+impl<F: FnMut(u64, u64)> UnknownWalk<'_, F> {
+    /// Goes on to `t`, giving `f` each stretch on the way that is unknown.
+    fn run_to(&mut self, t: u64) {
+        while self.at < t {
+            let at = self.at;
+            self.going.retain(|g| g.end_ms > at);
+            let Some(end) = self.going.iter().map(|g| g.end_ms).min() else { break };
+            let end = end.min(t);
+            if self.going.iter().any(|g| !g.known) {
+                // where the owner chose the import, its states alone count
+                let live_counts = self.shown.keep(Source::Live, Inputs::NONE, at);
+                let mut counted = self.going.iter().filter(|g| live_counts || !g.live).peekable();
+                if counted.peek().is_some() && counted.all(|g| !g.known) {
+                    (self.f)(at, end);
+                }
+            }
+            self.at = end;
+        }
+        self.at = self.at.max(t);
+    }
+
+    fn add(&mut self, start_ms: u64, row: Going) {
+        self.run_to(start_ms);
+        self.going.push(row);
+    }
+}
+
+/// Calls `f` with the stretches of `[a, b)` whose state is unknown, oldest first and apart: each moment once, however
+/// many sources say so, and none that another source knows (an import's `offline` while the car's own log has it
+/// asleep, or the other way round). Where the owner chose the import over the live side (`shown`), the import alone
+/// is asked. When the car's data stopped (`still`, see [`still_unknown`]), the time from then on is unknown too. The
+/// rows stream past a page at a time.
+pub(crate) fn unknown_spans(
+    e: &Engine,
+    car: CarId,
+    (a, b): (u64, u64),
+    shown: &Shown,
+    still: Option<u64>,
+    f: impl FnMut(u64, u64),
+) -> QResult<()> {
+    let mut walk = UnknownWalk { shown, at: a, going: Vec::new(), f };
+    let mut tail = still.map(|t| t.max(a)).filter(|t| *t < b);
+    overlapping::<StateRow>(e, car, a, b, None, false, |s| {
+        let s = s.span;
+        if let Some(t) = tail.filter(|t| *t <= s.start_ms) {
+            walk.add(t, Going { end_ms: b, live: true, known: false });
+            tail = None;
+        }
+        let live = s.source == Source::Live;
+        walk.add(s.start_ms, Going { end_ms: s.end_ms.min(b), live, known: s.state != State::Unknown });
+        Ok(true)
+    })?;
+    if let Some(t) = tail {
+        walk.add(t, Going { end_ms: b, live: true, known: false });
+    }
+    walk.run_to(b);
+    Ok(())
+}
+
 // ---------------------------------------------------------------- /statistics
 
 /// What a statistics row says about its period's completeness.
@@ -231,6 +308,8 @@ pub struct StatRow {
     /// so the stretch is not counted in it and the km before its first kept reading are not lost.
     pub distance_odometer_km: Option<f64>,
     pub distance_logged_km: f64,
+    /// The km of the logged drives whose energy is known: what `net_wh_per_km` and `gross_wh_per_km` are over.
+    pub distance_with_energy_km: f64,
     pub outside_avg_c: Option<f64>,
     /// The rated consumption over the net one, in %: null without drives with energy, or without a rated figure.
     pub driving_efficiency_pct: Option<f64>,
@@ -391,28 +470,14 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
     })?;
     // unknown time, cut at the periods' edges (no data since the newest state: unknown up to now)
     let still = still_unknown(e, car)?;
-    let now = crate::now_ms();
-    overlapping::<StateRow>(e, car, wa, wb, None, false, |s| {
-        if s.span.state == State::Unknown && still != Some(s.span.start_ms) {
-            let (mut x, y) = (s.span.start_ms.max(wa), s.span.end_ms.min(wb));
-            while x < y {
-                let Some(i) = slot_of(slots, x) else { break };
-                let to = y.min(slots[i].end);
-                acc[i].unknown_ms += to - x;
-                x = to;
-            }
-        }
-        Ok(true)
-    })?;
-    if let Some(t) = still {
-        let (mut x, y) = (t.max(wa), wb.min(now));
+    unknown_spans(e, car, (wa, wb.min(crate::now_ms())), &shown, still, |mut x, y| {
         while x < y {
             let Some(i) = slot_of(slots, x) else { break };
             let to = y.min(slots[i].end);
             acc[i].unknown_ms += to - x;
             x = to;
         }
-    }
+    })?;
     // logs that lost frames, one day's records at a time (a log is kept under the day it starts; a day either side
     // covers what spills over)
     let meta = crate::records::meta(e.db(), car)?;
@@ -486,6 +551,7 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
             drives: g.drives,
             distance_odometer_km: r(o0.zip(o1).map(|(a, b)| (b - a).max(0.0)), 3),
             distance_logged_km: r(Some(g.km), 3).unwrap_or(0.0),
+            distance_with_energy_km: r(Some(g.km_e), 3).unwrap_or(0.0),
             outside_avg_c: r((g.temp_ms > 0).then(|| g.temp_w / g.temp_ms as f64), 1),
             driving_efficiency_pct: r(rated.zip(net).map(|(rated, n)| rated / n * 100.0), 1),
             driving_efficiency_rated_wh_per_km: r(rated, 1),

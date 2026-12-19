@@ -1304,6 +1304,9 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
     };
     // the same basis as the value when new: its full pack where the early readings named no buffer, else usable
     let now_basis = if new_is_full { pack_full.or(full) } else { usable };
+    // the value when new on the basis of the usable readings: a full pack less the buffer (with no buffer known the
+    // readings are full packs too, and it is the value itself)
+    let new_usable = new_kwh.map(|n| if new_is_full { n - buffer.unwrap_or(0.0) } else { n });
     let diff = new_kwh.zip(now_basis).map(|(n, u)| n - u);
     // a pack is never healthier than new: a reading above the value when new (a typed value too low, or one from
     // early readings below a noisy reading now) is no loss, and a note says so
@@ -1405,6 +1408,8 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
                 },
                 "spread_kwh": r(spread, 2), "readings": has_history.then_some(readings),
                 "new_kwh": r(new_kwh, 2), "new_source": new_source,
+                "new_basis": new_kwh.map(|_| if new_is_full { "full_pack" } else { "usable" }),
+                "new_usable_kwh": r(new_usable, 2),
                 "difference_kwh": r(diff, 2), "degradation_pct": r(degradation, 1),
                 "health_pct": r(degradation.map(|d| 100.0 - d), 1),
                 "warranty_pct": s.warranty_threshold_pct,
@@ -1486,7 +1491,10 @@ impl Trend {
         self.t1 = self.t1.max(t);
     }
 
-    fn value(&self, new_kwh: Option<f64>, warranty_pct: f64) -> Value {
+    /// `over` is how much the value when new holds above the basis of the readings: the buffer, where it is a full pack
+    /// and the readings are usable kWh; else 0. The threshold is taken on the value when new (as the health figure is),
+    /// and the line meets it on the readings' basis.
+    fn value(&self, new_kwh: Option<f64>, over: f64, warranty_pct: f64) -> Value {
         let none = json!({ "slope_kwh_per_10000_km": null, "projection": null });
         if self.n < 3.0 || self.hi - self.lo < 500.0 {
             return none;
@@ -1499,13 +1507,15 @@ impl Trend {
         }
         let slope = sxy / sxx;
         let projection = new_kwh.filter(|_| slope < -1e-9).map(|nk| {
-            let target = nk * warranty_pct / 100.0;
+            let at_warranty = nk * warranty_pct / 100.0;
+            let target = at_warranty - over;
             let at_km = mx + (target - my) / slope;
             let km_per_ms = (self.hi - self.lo) / (self.t1.saturating_sub(self.t0).max(1)) as f64;
             let t_at =
                 (km_per_ms > 0.0).then(|| self.t1 as f64 + (at_km - self.hi) / km_per_ms).filter(|t| *t < 4.1e12);
             json!({
-                "warranty_pct": warranty_pct, "full_pack_kwh_at_warranty": r(Some(target), 2),
+                "warranty_pct": warranty_pct, "full_pack_kwh_at_warranty": r(Some(at_warranty), 2),
+                "usable_kwh_at_warranty": r(Some(target), 2),
                 "odometer_km": r(Some(at_km), 0), "t_ms": t_at.map(|t| t as u64), "method": "linear",
             })
         });
@@ -1519,7 +1529,7 @@ fn trend(pts: &[(f64, f64, u64)], new_kwh: Option<f64>, warranty_pct: f64) -> Va
     for p in pts {
         t.add(p.0, p.1, p.2);
     }
-    t.value(new_kwh, warranty_pct)
+    t.value(new_kwh, 0.0, warranty_pct)
 }
 
 /// The smallest `cap` rows after the cursor, in key order, whatever order they come in (bounded: nothing past `cap` is
@@ -1583,7 +1593,9 @@ pub fn capacity(
     let buffer = recent_packs_newest_buffer(e, &c)?;
     let pc = PerCharge { rated: rated_kwh(e, car, &s)?, per_km: stored_per_km(e, &c, buffer)? };
     let rated = pc.rated;
-    let (new_kwh, _, _) = new_capacity(e, &c, &s, start, swap, &shown, pc)?;
+    let (new_kwh, _, new_is_full) = new_capacity(e, &c, &s, start, swap, &shown, pc)?;
+    // (a full pack when new against usable readings; with no buffer known the readings are full packs too)
+    let over = if new_is_full { buffer.unwrap_or(0.0) } else { 0.0 };
     let sig = format!("capacity|{car}|{}|{group}|{by_odo}|{}", period.sig(), e.zone_sig());
     let after = super::read_after(paging, &sig)?;
     let key_of = |rd: &Reading| -> (f64, String) {
@@ -1631,7 +1643,7 @@ pub fn capacity(
             let mut rest: Vec<Reading> = page.rows.into_iter().map(|(_, rd)| rd).collect();
             let more = rest.len() > limit;
             rest.truncate(limit);
-            (rest, more, tr.value(new_kwh, s.warranty_threshold_pct))
+            (rest, more, tr.value(new_kwh, over, s.warranty_threshold_pct))
         }
         _ => {
             let days = record_days(e, car, a, b)?;
@@ -1646,7 +1658,7 @@ pub fn capacity(
                     tr.add(o, u, rd.t_ms);
                 }
             }
-            let trend_v = tr.value(new_kwh, s.warranty_threshold_pct);
+            let trend_v = tr.value(new_kwh, over, s.warranty_threshold_pct);
             let tz = e.day_zone(&c);
             if group == "day" {
                 // one per local day: the last reading of the day. Days are read in time order from the cursor's
@@ -1896,11 +1908,13 @@ fn sleep_spans(e: &Engine, car: CarId, a: u64, b: u64, min_ms: u64) -> QResult<(
     Ok((out, cut))
 }
 
-/// `/cars/{car}/battery-level` (default the last 30 days).
+/// `/cars/{car}/battery-level` (default the last 30 days; `from_ms` 0 is the start of the history, whatever the
+/// source: the first day with a reading).
 pub fn battery_level(e: &Engine, car: CarId, q: &LevelQuery, now_ms: u64) -> QResult<Scoped<Level>> {
     let c = car_of(e, car)?;
     let (a, b) = q.period.window(30 * DAY, now_ms)?;
     let end = b.min(now_ms).max(a);
+    let a = if q.period.from_ms == Some(0) { first_sample_ms(e, car)?.unwrap_or(end).min(end) } else { a };
     let span = end.saturating_sub(a).max(1);
     let bucket: &'static str = match q.bucket.as_deref() {
         None | Some("") => {

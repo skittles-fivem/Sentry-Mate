@@ -151,6 +151,49 @@ for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
 }
 
 for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
+  test(`${pack}: the last day a car can be marked as sold on is today where the car is, not today in UTC`, { skip: SKIP, timeout: 120000 }, async () => {
+    // 21:00 UTC on 16 November: the 17th already in Sydney
+    await withPack(pack, ['--now-ms', String(Date.UTC(2026, 10, 16, 21))], async ({ origin, context }) => {
+      const headers = { 'X-Sentry-Mate': '1' };
+      // the car in that zone, its page open, and the sold dates the page sends
+      const inZone = async (car, time_zone) => {
+        const { version } = await (await context.request.get(`${origin}/api/v1/cars/${car}`)).json();
+        const set = await context.request.patch(`${origin}/api/v1/cars/${car}`, { headers, data: { version, time_zone } });
+        assert.equal(set.status(), 200, await set.text());
+        const { page, errors } = await openPage(context, `${origin}/settings/cars/${car}`, 'settings-cars');
+        const sent = [];
+        page.on('request', (r) => { if (r.method() === 'PATCH' && /\/api\/v1\/cars\//.test(r.url())) sent.push(JSON.parse(r.postData()).sold_date); });
+        const sell = async (day) => {
+          await page.fill('main input[name="sc-sold-date"]', day);
+          await page.getByRole('button', { name: 'Mark as sold' }).click();
+        };
+        const last = await page.locator('main input[name="sc-sold-date"]').getAttribute('max');
+        return { page, errors, sent, sell, last };
+      };
+      const sydney = await inZone('c2', 'Australia/Sydney');
+      assert.equal(sydney.last, '2026-11-17');
+      await sydney.sell('2026-11-17');
+      await sydney.page.waitForFunction(() => /Sold on/.test(document.querySelector('main').innerText), null, { timeout: 10000 });
+      assert.deepEqual(sydney.sent, ['2026-11-17']);
+      assert.deepEqual(sydney.errors, []);
+
+      // 02:00 UTC on the 17th: still the 16th in Los Angeles
+      const moved = await context.request.post(`${origin}/__dev/advance-clock`, { data: { ms: 5 * 3600000 } });
+      assert.equal(moved.status(), 200, await moved.text());
+      const west = await inZone('c1', 'America/Los_Angeles');
+      assert.equal(west.last, '2026-11-16');
+      await west.sell('2026-11-17');
+      await west.page.locator('main .form-error', { hasText: 'A day up to today' }).waitFor({ timeout: 5000 });
+      assert.deepEqual(west.sent, [], 'tomorrow is not sent');
+      await west.sell('2026-11-16');
+      await west.page.waitForFunction(() => /Sold on/.test(document.querySelector('main').innerText), null, { timeout: 10000 });
+      assert.deepEqual(west.sent, ['2026-11-16']);
+      assert.deepEqual(west.errors, []);
+    });
+  });
+}
+
+for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
   test(`${pack}: a period still to come gives Trip and Efficiency their empty pages, and the period picker takes no day before 1970`, { skip: SKIP, timeout: 240000 }, async () => {
     await withPack(pack, [], async ({ origin, context }) => {
       const now = Date.parse((await context.request.get(`${origin}/api/v1/me`)).headers().date);   // the dev server's clock

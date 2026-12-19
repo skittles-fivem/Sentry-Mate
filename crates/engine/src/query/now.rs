@@ -84,7 +84,8 @@ pub struct Location {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ChargeNow {
-    /// `disconnected`, `charging`, `complete`, `stopped` ... (null when the car does not say).
+    /// `disconnected`, `charging`, `complete`, `stopped` ... (null when no input says more than that the car does not
+    /// charge: `plugged` then tells what is known).
     pub status: Option<V<&'static str>>,
     pub plugged: Option<V<bool>>,
     pub kind: Option<V<&'static str>>,
@@ -744,11 +745,70 @@ pub(crate) fn state_changes_at(n: Option<&Now>, spans: &[model::StateSpan], now_
     at.into_iter().filter(|&t| t > now_ms).find(|&t| state_word_with_at(n, spans, t) != word)
 }
 
-/// [`state_changes_at`] of the car now, from its stored Now and newest spans.
+/// The marks of age turn at most this long (ms) after their time, each car's at a second of the minute of its own: a
+/// car whose data comes every second does not time a send anew for each, and cars whose data stopped together are not
+/// all sent in one moment.
+const MARK_STEP_MS: u64 = 60_000;
+
+/// When one of the marks of age of the car's Now next turns with no new data (after `now_ms`): its data becomes
+/// `stale` ([`STALE_MS`] after the newest arrived), or a value no CAN message carries passes its age limit
+/// ([`model::off_can::max_age_ms`]), within [`MARK_STEP_MS`] after that. `None`: none does.
+fn marks_change_at(received_ms: Option<u64>, o: &model::OffCanNow, car: CarId, now_ms: u64) -> Option<u64> {
+    use model::off_can::{Kind, max_age_ms};
+    fn end<T>(x: &Option<model::Sourced<T>>, kind: Kind) -> Option<u64> {
+        x.as_ref().map(|s| s.at_ms.saturating_add(max_age_ms(kind)))
+    }
+    let own = u64::from(car) % 60 * 1000;
+    [
+        received_ms.map(|t| t.saturating_add(STALE_MS)),
+        end(&o.version, Kind::Version),
+        end(&o.update_available, Kind::Update),
+        end(&o.update_version, Kind::Update),
+        end(&o.update_download_pct, Kind::Update),
+        end(&o.update_installing, Kind::Update),
+        end(&o.locked, Kind::Body),
+        end(&o.windows_open, Kind::Body),
+        end(&o.sunroof_state, Kind::Body),
+        end(&o.sunroof_pct, Kind::Body),
+        end(&o.scheduled_charge_start_ms, Kind::Schedule),
+        end(&o.scheduled_departure_ms, Kind::Schedule),
+        end(&o.route_destination, Kind::Route),
+        end(&o.route_km, Kind::Route),
+        end(&o.route_min, Kind::Route),
+        end(&o.route_traffic_min, Kind::Route),
+    ]
+    .into_iter()
+    .chain(o.windows.iter().map(|w| end(w, Kind::Body)))
+    .flatten()
+    .map(|end| {
+        // (old only once past its end)
+        let t = end.saturating_add(1);
+        t.saturating_add((own + MARK_STEP_MS - t % MARK_STEP_MS) % MARK_STEP_MS)
+    })
+    .filter(|&t| t > now_ms)
+    .min()
+}
+
+/// When the car's Now next says something else with no new data: its state word
+/// ([`state_changes_at`]) or one of its marks of age ([`marks_change_at`]). A page left open, and one whose stream
+/// opens again, are sent the Now made then: a car that went silent mid-drive is not shown driving for good.
 pub(crate) fn state_changes(e: &Engine, car: CarId) -> Option<u64> {
+    let now = now_ms();
+    [word_changes(e, car, now), marks_change(e, car, now).ok().flatten()].into_iter().flatten().min()
+}
+
+/// [`state_changes_at`] of the car, from its stored Now and newest spans.
+fn word_changes(e: &Engine, car: CarId, now_ms: u64) -> Option<u64> {
     let n = e.db().entry(car).ok()??.summary.now;
     let spans = newest_spans(e, car).ok()?;
-    state_changes_at(n.as_ref(), &spans, now_ms())
+    state_changes_at(n.as_ref(), &spans, now_ms)
+}
+
+/// [`marks_change_at`] of the car, from what [`now_view`] works its marks out from.
+fn marks_change(e: &Engine, car: CarId, now_ms: u64) -> QResult<Option<u64>> {
+    let c = car_of(e, car)?;
+    let meta = records::meta(e.db(), car)?;
+    Ok(marks_change_at(received_of(e, &c, &meta), &off_can_now(e, car, now_ms)?, car, now_ms))
 }
 
 /// The car's newest 8 state spans, as the Now reads them ([`Engine::live_read`]: on its way to the live stream or a
@@ -789,6 +849,19 @@ pub(crate) fn plugged_now(s: &Sample, driving: bool, t: &dyn Fn(&str) -> u64, at
 /// The charge status word of the car (`disconnected`, `no_power`, ...), or `None` for a word the API does not name.
 fn charge_status_word(w: &str) -> Option<&'static str> {
     ["disconnected", "no_power", "about_to_charge", "charging", "complete", "stopped"].into_iter().find(|k| *k == w)
+}
+
+/// The Tesla API's own word of the charge (`Complete`, `Stopped`, ...) as the charge status word, or `None` for one
+/// with no word here.
+fn api_charge_word(w: &str) -> Option<&'static str> {
+    Some(match w {
+        "Disconnected" => "disconnected",
+        "NoPower" => "no_power",
+        "Starting" | "Charging" => "charging",
+        "Complete" => "complete",
+        "Stopped" => "stopped",
+        _ => return None,
+    })
 }
 
 /// Which limit sets the AC current: `pilot`, `cable` or `car`.
@@ -1453,15 +1526,21 @@ fn sentry_event_guess(
 /// on, which a long rebuild of the car can hold back. Read from memory only (no question to the judge: this is worked
 /// out for every Now sent).
 pub(crate) fn received_of(e: &Engine, c: &model::Car, meta: &records::CarMeta) -> Option<u64> {
-    smo_received_of(e, c, meta).max(meta.received_ms()).max(e.inner.live.arrived_ms(c.id))
+    let now = now_ms();
+    // (each input on its own: one noted while the server's clock was ahead hides no other)
+    let apis = model::Input::apis().filter_map(|i| e.inner.live.arrived_of(c.id, i));
+    let apis = apis.filter(|&t| !ingest::contacts::ahead(t, now)).max();
+    smo_received_of(e, c, meta).max(meta.received_ms()).max(apis)
 }
 
 /// When the car's newest SMO log arrived, by this server's clock: the records' newest log, the fast path's or the
 /// upload server's contacts. The Now's own `received_ms` is also an API input's newest reading; this is the logs'
 /// alone, so the Overview can tell whether the logs still come and how far behind they are without the car's clock.
 pub(crate) fn smo_received_of(e: &Engine, c: &model::Car, meta: &records::CarMeta) -> Option<u64> {
+    let now = now_ms();
     let uploaded = e.contacts().and_then(|x| c.vehicle_keys.iter().filter_map(|k| x.newest_log(k)).max());
-    meta.last_arrived_ms.max(e.inner.live.arrived_of(c.id, model::Input::Smo)).max(uploaded)
+    let live = e.inner.live.arrived_of(c.id, model::Input::Smo).filter(|&t| !ingest::contacts::ahead(t, now));
+    meta.arrived_ms(now).max(live).max(uploaded)
 }
 
 /// When a value of the Now was recorded: its own time in `times` (field name -> ms). A value with no time of its own
@@ -1716,12 +1795,26 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
     } else {
         (None, None, None, None, charge_eta::Eta::default())
     };
+    // the Tesla API's own word of the charge while its reading is current, unless the Now's charging says otherwise
+    let api_word = m.and_then(|m| m.charging_state.as_deref()).and_then(api_charge_word);
+    let api_word = api_word.filter(|w| match *w {
+        "charging" => s.charging != Some(false),
+        "disconnected" => !charging_now,
+        _ => true,
+    });
+    let api_charge = v(api_word, api_at);
     let plugged = v(s.extra.plugged_in, t("extra.plugged_in"))
-        .or_else(|| plugged_now(&s, driving, &tm, at).map(|p| V { value: p, at_ms: at, origin: origin("charging") }));
+        .or_else(|| plugged_now(&s, driving, &tm, at).map(|p| V { value: p, at_ms: at, origin: origin("charging") }))
+        .or_else(|| api_charge.map(|w| V { value: w.value != "disconnected", at_ms: w.at_ms, origin: w.origin }));
+    let unplugged = plugged.as_ref().is_some_and(|p| !p.value);
+    // (not charging alone is no word: a car plugged in and waiting for its start, or done, does not charge either)
+    let status = v(charge_status, t("extra.charge_status"))
+        .or_else(|| v(charging.then_some("charging"), t("charging")))
+        .or_else(|| api_charge.filter(|w| (w.value == "disconnected") == unplugged))
+        .or_else(|| v((s.charging == Some(false) && unplugged).then_some("disconnected"), t("charging")));
     let line = on_line(charging_now, plugged.as_ref().map(|p| p.value));
     let charge = ChargeNow {
-        status: v(s.extra.charge_status.as_deref().and_then(charge_status_word), t("extra.charge_status"))
-            .or_else(|| v(s.charging.map(|c| if c { "charging" } else { "disconnected" }), t("charging"))),
+        status,
         plugged,
         kind: v(s.charge_kind.map(kind_word), t("charge_kind")),
         power_kw: vf(s.charge_power_kw.filter(|_| line), 1, t("charge_power_kw")),
@@ -1821,7 +1914,9 @@ pub fn now_view(e: &Engine, car: CarId, read: super::vehicle::BuildRead) -> QRes
             }
             for i in model::Input::apis().filter(|i| set_up.is_none_or(|s| s.contains(*i))) {
                 let (last, received) = meta.api_times(i);
-                let received = received.max(e.inner.live.arrived_of(car, i));
+                // (not one noted while the server's clock was ahead)
+                let heard = [received, e.inner.live.arrived_of(car, i)].into_iter().flatten();
+                let received = heard.filter(|&t| !ingest::contacts::ahead(t, now)).max();
                 // (data the fast path saw first counts from the Now's values of that input)
                 let last =
                     last.max(times.iter().filter(|(f, _)| from.get(f.as_str()) == Some(&i)).map(|(_, t)| *t).max());
@@ -2088,15 +2183,24 @@ const FLAGS_BIT: usize = WORDS_BIT + LIVE_WORDS.len();
 const TEXTS_BIT: usize = FLAGS_BIT + LIVE_FLAGS.len();
 /// The four tyres' pressures, then their temperatures.
 const TYRES_BIT: usize = TEXTS_BIT + LIVE_TEXTS.len();
-const _: () = assert!(TYRES_BIT + 8 <= 128);
+const _: () = assert!(TYRES_BIT + 8 <= 127);
 
-/// The charge status word a live sample gives: the BMS's own word, else charging or not.
+/// Beside the values' bits in [`crate::live_can::LiveCanNow`]'s `seen`: the stream itself carried the change to what
+/// the car does now (it came well after the stream's first frames), so its `doing_since_ms` is when the car stopped,
+/// say, and not only since when the stream has said so.
+pub(crate) const SEEN_DOING_CHANGED: u128 = 1 << 127;
+
+/// The charge status word a live sample gives: the BMS's own word, else charging, or unplugged when it does not charge
+/// and says the cable is out or (the cable not said) that the car drives. Not charging alone is no word, as in
+/// [`now_view`].
 fn live_status(s: &Sample) -> Option<&'static str> {
-    s.extra
-        .charge_status
-        .as_deref()
-        .and_then(charge_status_word)
-        .or_else(|| s.charging.map(|c| if c { "charging" } else { "disconnected" }))
+    let word = s.extra.charge_status.as_deref().and_then(charge_status_word);
+    word.or_else(|| match (s.charging, s.extra.plugged_in) {
+        (Some(true), _) => Some("charging"),
+        (Some(false), Some(false)) => Some("disconnected"),
+        (Some(false), None) if crate::live::drives(s.gear, s.speed_kmh, s.charging) => Some("disconnected"),
+        _ => None,
+    })
 }
 
 /// A live sample's tyre pressures (kPa) and temperatures (°C), in its order ([`model::SampleExtra::tires_mapped`]).
@@ -2152,6 +2256,14 @@ fn put_live<T>(held: &mut Option<V<T>>, x: Option<T>, t: u64, origin: model::Ori
             true
         }
         None => false,
+    }
+}
+
+/// Takes a Now's value away that the newest frame (at `t`) says is no more, unless it is newer than that frame or the
+/// stream's own at it.
+fn drop_older<T>(held: &mut Option<V<T>>, t: u64, smo: model::Origin) {
+    if held.as_ref().is_some_and(|h| h.at_ms < t || (h.at_ms == t && h.origin != smo)) {
+        *held = None;
     }
 }
 
@@ -2306,6 +2418,23 @@ pub fn with_live_as(
     let gear = live.gear.or(view.gear_held);
     let charging = live.charging.or(view.charging_held);
     let doing = live_doing(live, view.gear_held, view.charging_held);
+    // the stream says the car does not charge: the last log's charge is over, its power and what it ran on with it
+    // (cleared as the stored Now's are). The volts and amps stay while the cable is in: the car still runs from it
+    if charging == Some(false) {
+        drop_older(&mut n.charge.power_kw, t, smo);
+        drop_older(&mut n.charge.kind, t, smo);
+        drop_older(&mut n.charge.phases, t, smo);
+        drop_older(&mut n.charge.pilot_a, t, smo);
+        drop_older(&mut n.charge.limit_source, t, smo);
+        // (and the last log's word of it: the stream may have none of its own)
+        if n.charge.status.is_some_and(|w| w.value == "charging") {
+            drop_older(&mut n.charge.status, t, smo);
+        }
+    }
+    // the cable is in: an older "unplugged" is no more
+    if live.extra.plugged_in == Some(true) && n.charge.status.is_some_and(|w| w.value == "disconnected") {
+        drop_older(&mut n.charge.status, t, smo);
+    }
     let was = n.state;
     let state = if doing == 1 {
         "driving"
@@ -2323,6 +2452,15 @@ pub fn with_live_as(
         n.state = state;
         // (on the Overview, from when the stream's values changed to it: the stored Now catches up only with a log)
         n.since_ms = if blank { Some(t) } else { Some(view.doing_since_ms.filter(|s| *s <= t).unwrap_or(t)) };
+    } else if !blank && state == "parked" && doing == 0 && seen & SEEN_DOING_CHANGED != 0 {
+        // a drive or charge the stream alone saw so far (its logs still to come) ended: parked since then, not since
+        // before it. Not once the logs reach that moment: the history's own word then
+        let smo_kind = model::Origin::Smo.kind();
+        let logs = n.inputs.iter().find(|i| i.input.kind == smo_kind).and_then(|i| i.last_ms);
+        let known = n.since_ms.max(logs);
+        if let Some(s) = view.doing_since_ms.filter(|s| *s <= t && known.is_none_or(|k| *s > k)) {
+            n.since_ms = Some(s);
+        }
     }
     n.driving = state == "driving";
     // the drive's distance from the live odometer
@@ -2839,6 +2977,50 @@ mod tests {
         assert_eq!(state_changes_at(Some(&d), &[], d.at_ms + 1000), None);
         assert_eq!(state_changes_at(None, &[], 0), None);
     }
+
+    /// The marks of age turn within a minute after their time, the earliest first, then none is left.
+    #[test]
+    fn the_marks_of_age_turn_once_their_time_is_past() {
+        let t = 1_800_000_000_000;
+        let none = model::OffCanNow::default();
+        let due = marks_change_at(Some(t), &none, 7, t).unwrap();
+        assert!(due > t + STALE_MS && due <= t + STALE_MS + MARK_STEP_MS, "{due}");
+        assert_eq!(marks_change_at(Some(t + 1), &none, 7, t), Some(due), "one time for data that comes every second");
+        assert_eq!(marks_change_at(Some(t), &none, 8, t), Some(due + 1000), "each car at a second of its own");
+        assert_eq!(marks_change_at(Some(t), &none, 7, due), None, "stale: nothing more turns");
+        assert_eq!(marks_change_at(None, &none, 7, t), None);
+        // a route read with it is old after 10 minutes, the lock state after an hour
+        let read = |value: bool| model::Sourced { value, at_ms: t, input: model::Input::TeslafiApi, stale: false };
+        let route = model::Sourced { value: 12.0, at_ms: t, input: model::Input::TeslafiApi, stale: false };
+        let o = model::OffCanNow { locked: Some(read(false)), route_km: Some(route), ..model::OffCanNow::default() };
+        let first = marks_change_at(None, &o, 7, t).unwrap();
+        assert!(first > t + 600_000 && first <= t + 600_000 + MARK_STEP_MS, "{first}");
+        assert_eq!(marks_change_at(None, &o, 7, first), Some(due), "then the lock state");
+        assert_eq!(marks_change_at(None, &o, 7, due), None);
+    }
+
+    /// A car that drives and goes silent is sent once more when its data turns stale, though its state word stays: the
+    /// Now made from then on is stale, and nothing more is timed.
+    #[test]
+    fn a_car_gone_silent_mid_drive_is_sent_again_when_its_data_turns_stale() {
+        let (_dir, e, car) = crate::live_can::tests::kit();
+        let t = now_ms();
+        let mut n = now(State::Online, Some(Gear::D), Some(100.0));
+        (n.car, n.at_ms, n.sample.t_ms, n.driving) = (car, t - 30 * 60_000, t - 30 * 60_000, true);
+        e.db().set_now(n).unwrap();
+        let view = |received: u64| {
+            let meta = records::CarMeta { last_arrived_ms: Some(received), ..Default::default() };
+            records::put_meta(e.db(), car, &meta).unwrap();
+            let v = now_view(&e, car, crate::query::vehicle::BuildRead::Kept).unwrap();
+            assert_eq!(v.state, "driving");
+            (v.stale, state_changes(&e, car))
+        };
+        let received = t - 30 * 60_000;
+        let (stale, due) = view(received);
+        assert!(!stale);
+        assert!(due.is_some_and(|d| d > received + STALE_MS && d <= received + STALE_MS + MARK_STEP_MS), "{due:?}");
+        assert_eq!(view(t - STALE_MS - 2 * MARK_STEP_MS), (true, None));
+    }
 }
 
 #[cfg(test)]
@@ -3054,4 +3236,91 @@ mod live_values_tests {
         assert_eq!(n.charge.volts_v.map(|v| (v.value, v.origin)), Some((231.0, Origin::SmoLive)));
         assert_eq!(n.charge.amps_a.map(|v| v.value), Some(16.0));
     }
+
+    /// The charge reached its limit with the cable still in: the last log's charging power, and what it ran on, do not
+    /// stand beside "complete"; the line's volts do, and a value newer than the stream's, and the stream's own.
+    #[test]
+    fn a_charge_done_with_the_cable_in_has_no_power_left_of_the_last_log() {
+        let (_d, base) = stored();
+        let mut b = base.clone();
+        let smo = Origin::Smo;
+        b.state = "charging";
+        b.charge.volts_v = Some(V { value: 230.0, at_ms: T - 60_000, origin: smo });
+        b.charge.power_kw = Some(V { value: 7.2, at_ms: T - 60_000, origin: smo });
+        b.charge.kind = Some(V { value: "ac", at_ms: T - 60_000, origin: smo });
+        b.charge.phases = Some(V { value: 3.0, at_ms: T - 60_000, origin: smo });
+        b.charge.limit_source = Some(V { value: "car", at_ms: T - 60_000, origin: smo });
+        let mut done = Sample { t_ms: T, gear: Some(Gear::P), charging: Some(false), ..Sample::default() };
+        done.extra.plugged_in = Some(true);
+        done.extra.charge_status = Some("complete".into());
+        done.extra.charge_current_limit_a = Some(32.0);
+        for mode in [LiveMode::Overview, LiveMode::Deck] {
+            let mut n = b.clone();
+            with_live_as(&mut n, &live(done.clone()), None, T + 1_000, mode);
+            assert_eq!((n.state, n.charge.status.map(|s| s.value)), ("parked", Some("complete")), "{mode:?}");
+            assert_eq!((n.charge.power_kw, n.charge.kind, n.charge.phases), (None, None, None), "{mode:?}");
+            assert_eq!(n.charge.limit_source, None, "{mode:?}");
+            assert_eq!(n.charge.pilot_a.map(|v| v.value), Some(32.0), "{mode:?}: the stream's own");
+            assert_eq!(n.charge.volts_v.map(|v| v.value), Some(230.0), "{mode:?}");
+        }
+        b.charge.power_kw = Some(V { value: 7.2, at_ms: T + 1, origin: Origin::TeslaApi });
+        with_live_as(&mut b, &live(done), None, T + 1_000, LiveMode::Overview);
+        assert_eq!(b.charge.power_kw.map(|v| v.value), Some(7.2), "newer than the stream");
+    }
+
+    /// A stream that says only that the car does not charge: never "disconnected" while the cable is in or not known to
+    /// be out, and no older word the stream says is no more ("charging", "disconnected") is left either.
+    #[test]
+    fn a_stream_not_charging_is_unplugged_only_when_it_says_the_cable_is_out() {
+        let (_d, base) = stored();
+        let sample = |plugged: Option<bool>| {
+            let mut s = Sample { t_ms: T, gear: Some(Gear::P), charging: Some(false), ..Sample::default() };
+            s.extra.plugged_in = plugged;
+            s
+        };
+        for mode in [LiveMode::Overview, LiveMode::Deck] {
+            let status = |was: &'static str, s: Sample| {
+                let mut n = base.clone();
+                n.charge.status = Some(V { value: was, at_ms: T - 60_000, origin: Origin::Smo });
+                with_live_as(&mut n, &live(s), None, T + 1_000, mode);
+                n.charge.status.map(|w| w.value)
+            };
+            assert_eq!(status("charging", sample(Some(true))), None, "{mode:?}");
+            assert_eq!(status("charging", sample(None)), None, "{mode:?}");
+            assert_eq!(status("disconnected", sample(Some(true))), None, "{mode:?}");
+            assert_eq!(status("complete", sample(Some(true))), Some("complete"), "{mode:?}");
+            assert_eq!(status("complete", sample(Some(false))), Some("disconnected"), "{mode:?}");
+            let drives = Sample { gear: Some(Gear::D), ..sample(None) };
+            assert_eq!(status("complete", drives), Some("disconnected"), "{mode:?}");
+        }
+    }
+
+    /// A drive only the stream saw ended: parked since then, until the logs reach that moment (the history's own word
+    /// then); parked as the stream began is no news.
+    #[test]
+    fn parked_since_the_end_of_a_drive_only_the_stream_saw() {
+        let (_d, base) = stored();
+        let mut b = base.clone();
+        b.state = "parked";
+        b.since_ms = Some(T - 10 * 3_600_000);
+        let input = |last: u64| InputNow { input: Origin::Smo.into(), last_ms: Some(last), received_ms: None };
+        b.inputs = vec![input(T - 9 * 3_600_000)];
+        let mut view = live(Sample { t_ms: T, gear: Some(Gear::P), ..Sample::default() });
+        view.doing_since_ms = Some(T - 5_000);
+        let since = |b: &NowView, view: &LiveCanNow| {
+            let mut n = b.clone();
+            with_live_as(&mut n, view, None, T + 1_000, LiveMode::Overview);
+            assert_eq!(n.state, "parked");
+            n.since_ms
+        };
+        assert_eq!(since(&b, &view), b.since_ms, "the stream began with the car parked");
+        view.seen |= SEEN_DOING_CHANGED;
+        assert_eq!(since(&b, &view), Some(T - 5_000));
+        b.inputs = vec![input(T - 4_000)];
+        assert_eq!(since(&b, &view), b.since_ms, "the logs know of the stop");
+    }
 }
+
+#[cfg(test)]
+#[path = "now_charge_tests.rs"]
+mod charge_tests;

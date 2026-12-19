@@ -123,7 +123,7 @@ fn blues() -> Vec<Value> {
         error,
         line(RUN_A, 3, T0 + 2 * MIN, "warn", "net", "=1+1"),
         line(RUN_B, 1, T0 + 800 * MIN, "info", "app", "started"),
-        line(RUN_B, 2, T0 + 801 * MIN, "error", "net", "later"),
+        line(RUN_B, 2, T0 + 801 * MIN, "error", "net", "later;=1+1;"),
     ]
 }
 
@@ -280,6 +280,8 @@ async fn lines_are_listed_filtered_and_summed_up() {
     let error = "180,\"{\"\"note\"\":\"\"Café\"\"}\",,error,<script>alert(1)</script> Frames lost,";
     assert!(rows[4].starts_with(error), "{csv}");
     assert!(rows[3].contains(",'=1+1,"), "{csv}");
+    // (also after a semicolon, where a spreadsheet with that list separator cuts)
+    assert!(rows[1].contains(",later;'=1+1;,"), "{csv}");
     let csv = admin.get(&format!("{C1}?format=csv&level=warn")).await.text();
     assert_eq!(csv.trim_end().split("\r\n").count(), 2, "{csv}");
     assert_eq!(audited(&mut admin, "app-log-downloaded").await.len(), 2, "each CSV is a download too");
@@ -346,7 +348,19 @@ async fn the_download_is_every_line_oldest_first_and_audited() {
     assert_eq!((r.status, r.code().as_deref()), (429, Some("throttled")), "{}", r.text());
     drop(held);
     waiting.await.unwrap();
+
+    // every turn downloads may have is taken (paused ones, say): one more waits, a page's query does not
+    let mut open = Vec::new();
+    for i in 1..web::heavy::RUNNING as u64 {
+        open.push(p.s.app.heavy.download_turn(u64::MAX - i).await.unwrap());
+    }
+    for path in [file.clone(), format!("{C1}?format=csv")] {
+        let early = tokio::time::timeout(Duration::from_millis(300), admin.clone().get(&path)).await;
+        assert!(early.is_err(), "{path} took the last turn");
+    }
+    assert!(p.s.app.heavy.turn(u64::MAX).await.is_ok());
     assert_eq!(audited(&mut admin, "app-log-downloaded").await.len(), 2);
+    drop(open);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
