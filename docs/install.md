@@ -1049,18 +1049,30 @@ wrong), sign in at home from a device whose address is not in the list, or
 through the proxy when it sets `X-Forwarded-For`, and correct the list. With
 neither, empty it as an admin who sees every car, from a computer
 at home: name a home address yourself, as a listed address may. Put your name
-and password in a file `me.json` (`{"name":"...","password":"..."}`), then:
+and password in a file `me.json` (`{"name":"...","password":"..."}`) and the
+change in a file `list.json`
+(`{"version":7,"trusted_proxies":[],"confirm_password":"..."}`), then:
 
 ```sh
 S=https://192.0.2.20:10101
 H='X-Forwarded-For: 127.0.0.1'; J='Content-Type: application/json'; X='X-Sentry-Mate: 1'
 curl -k -c c.txt -H "$H" -H "$J" -H "$X" -d @me.json $S/api/v1/session
 curl -k -b c.txt -H "$H" $S/api/v1/settings   # look for "version" at the end
-curl -k -b c.txt -H "$H" -H "$J" -H "$X" -X PATCH -d '{"version":7,"trusted_proxies":[]}' $S/api/v1/settings
-rm me.json c.txt
+curl -k -b c.txt -H "$H" -H "$J" -H "$X" -X PATCH -d @list.json $S/api/v1/settings
+rm me.json list.json c.txt
 ```
 
-with the version you read in place of 7.
+with the version you read in place of 7 in `list.json`.
+
+With two-step sign-in on, the first answer holds a `pending` value and you are
+not signed in yet. Send it back with a code from your app before you go on:
+
+```sh
+curl -k -b c.txt -c c.txt -H "$H" -H "$J" -H "$X" -d '{"pending":"...","code":"..."}' $S/api/v1/session/two-step
+```
+
+and add `"code":"..."` to `list.json`: the next code your app shows (each works
+once), or a recovery code.
 
 ## Settings
 

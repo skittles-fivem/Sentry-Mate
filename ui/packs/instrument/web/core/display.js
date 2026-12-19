@@ -153,7 +153,9 @@ export function applyTheme(choice, { save = true } = {}) {
   if (save) store(ui.THEME_KEY, themeChoice);
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute('content', eff === 'light' ? '#F4F7FB' : '#070B15');
-  if (before !== eff || save) for (const f of [...themeSubs]) { try { f(getTheme()); } catch (e) { console.error(e); } }
+  // (only when the colours changed: the preferences come again with every change of any of them, as the car opened last,
+  // on this device or another, and each chart drawn again for nothing lost the pointer's values)
+  if (before !== eff) for (const f of [...themeSubs]) { try { f(getTheme()); } catch (e) { console.error(e); } }
   return eff;
 }
 

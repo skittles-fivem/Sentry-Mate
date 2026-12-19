@@ -158,6 +158,8 @@ test('a TeslaFi import of several files lists what each gave, and one wrong file
     assert.match(await why.innerText(), /one of them is not a TeslaFi export[\s\S]*notes\.csv/);
     assert.doesNotMatch(await why.innerText(), /No TeslaFi data is in this upload/);
     // the same end of an upload of one file (rewritten on its way to the page): nothing of TeslaFi's is in it
+    // (no live updates: they bring the dev server's own values over the ones put in here)
+    await page.route('**/api/v1/events*', (route) => route.abort());
     await page.route(/\/api\/v1\/imports(\/[^/?]+)?(\?|$)/, async (route) => {
       if (route.request().method() !== 'GET') return route.continue();
       const headers = { ...route.request().headers() };
@@ -168,7 +170,8 @@ test('a TeslaFi import of several files lists what each gave, and one wrong file
       await route.fulfill({ response: r, json: body });
     });
     await openImport(page, origin, `?import=${bad}`);
-    assert.match(await why.innerText(), /No TeslaFi data is in this upload/);
+    // (a page opened before may be shown first from its kept answers, then from the new ones)
+    await why.filter({ hasText: 'No TeslaFi data is in this upload' }).waitFor({ timeout: 10000 });
     assert.doesNotMatch(await why.innerText(), /one of them is not a TeslaFi export/);
   });
 });

@@ -106,7 +106,15 @@ async fn a_visitor_through_a_proxy_is_told_from_one_at_home() {
     let version = r.json()["version"].clone();
     let told = read_until(&mut live, "event: prefs", 10_000).await;
     assert!(told.contains("event: prefs"), "{told}");
-    let good = json!({ "version": version, "trusted_proxies": [" 127.0.0.1/32", "127.0.0.1"] });
+    let mut good = json!({ "version": version, "trusted_proxies": [" 127.0.0.1/32", "127.0.0.1"] });
+    // it decides who is at home: the session alone does not change it, nor does a wrong password
+    let r = ask(&mut admin, "PATCH", path, good.clone(), &[HOME]).await;
+    assert_eq!((r.status, r.code().as_deref()), (403, Some("password_needed")), "{}", r.text());
+    good["confirm_password"] = json!("a wrong guess");
+    let r = ask(&mut admin, "PATCH", path, good.clone(), &[HOME]).await;
+    assert_eq!((r.status, r.code().as_deref()), (403, Some("wrong_password")), "{}", r.text());
+    assert_eq!(ask(&mut admin, "GET", path, Value::Null, &[HOME]).await.json()["trusted_proxies"], json!([]));
+    good["confirm_password"] = json!(ADMIN_PASSWORD);
     let r = ask(&mut admin, "PATCH", path, good, &[HOME]).await;
     assert_eq!((r.status, &r.json()["trusted_proxies"]), (200, &json!(["127.0.0.1"])), "{}", r.text());
     // it counted as at home by the old list, so it ends at once (the body's last chunk)

@@ -296,12 +296,13 @@ async fn last_known(State(app): State<AppState>, v: Viewer, CarParam(car): CarPa
 
 /// How many more commands may go to the car now, and when the next may while none may: null where nothing is held back.
 /// Only a Sentry USB of an older version has a limit that nobody set.
-fn limits_view(app: &AppState, st: &St, car: CarId, role: &Role) -> Value {
+/// `typed`: the account's risky commands ask for a password or a code here, which wrong ones can block.
+fn limits_view(app: &AppState, st: &St, car: CarId, role: &Role, typed: bool) -> Value {
     let room = st.room(app, car);
     json!({
         "car_left": room.map(|(left, _)| left),
         "car_next_ms": room.filter(|(left, _)| *left == 0).map(|(_, next)| next),
-        "steps_locked_until_ms": st.failures.locked(role.account, app.now()),
+        "steps_locked_until_ms": st.failures.locked(role.account, app.now()).filter(|_| typed),
     })
 }
 
@@ -311,7 +312,6 @@ fn control_view(app: &AppState, st: &mut St, car: CarId, role: &Role) -> ApiResu
     let s = settings::load(&e)?;
     let state = pairing::load(&e)?.cars.remove(&slug).and_then(|p| p.paired).map(|p| p.state);
     st.link(app, car)?;
-    let limits = limits_view(app, st, car, role);
     let online = st.online(app, car);
     let broker = broker::load(&e)?.is_some_and(|b| b.enabled) && app.service::<BrokerService>().is_ok();
     // (who unlocked the car is told that it may still be unlocked, as every admin is)
@@ -400,8 +400,10 @@ fn control_view(app: &AppState, st: &mut St, car: CarId, role: &Role) -> ApiResu
 
     let p = Person::of(app, role.account).ok_or_else(ApiError::not_signed_in)?;
     let pi_asks = status.is_some_and(|s| s.bool("car_code_required"));
-    let asked = perm::risky_steps(&s, p.who(car), &slug, pi_asks);
+    let outside = s.outside_password && !role.viewer.client().local;
+    let asked = perm::risky_steps(&s, p.who(car), &slug, pi_asks, outside);
     let least = perm::minimum(&s, p.who(car), &slug);
+    let limits = limits_view(app, st, car, role, asked.password || asked.code);
     let set = [("password", least.password), ("code", least.code), ("car_code", asked.car_code)];
     // (only somebody who may send a risky command is asked for anything)
     let verbs = if role.word == "viewer" { Vec::new() } else { verbs(app, st, car, role)? };
@@ -415,6 +417,7 @@ fn control_view(app: &AppState, st: &mut St, car: CarId, role: &Role) -> ApiResu
         "steps": {
             "password": asked.password, "code": asked.code, "car_code": asked.car_code && role.word != "viewer",
             "car_code_slot": asked.slot.is_some(),
+            "outside_password": s.outside_password, "outside": outside,
             "set_by_admin": set.iter().filter(|(_, on)| *on).map(|(k, _)| *k).collect::<Vec<_>>(),
         },
         "reachability": {

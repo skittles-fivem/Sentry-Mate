@@ -46,12 +46,14 @@ def _vin_h(vin):
 def _cars(req):
     """Car id -> {paired, started}, what waited too long dropped."""
     st = req.store
-    if not hasattr(st, "car_pairings"):
-        st.car_pairings = {}
-        if req.app.cfg.carlink_login:
-            l = next(x for x in mqtt_broker._t(req).mqtt_broker["logins"] if x.get("kind") == "carlink")
-            st.car_pairings["c1"] = {"started": None, "paired": _pin(l["username"], PI_KEY, _vin_h("7SAYGDEE0SF000001"),
-                                                                     l["created_ms"])}
+    with st.lock:
+        if not hasattr(st, "car_pairings"):
+            made = {}
+            if req.app.cfg.carlink_login:
+                l = next(x for x in mqtt_broker._t(req).mqtt_broker["logins"] if x.get("kind") == "carlink")
+                made["c1"] = {"started": None, "paired": _pin(l["username"], PI_KEY, _vin_h("7SAYGDEE0SF000001"),
+                                                              l["created_ms"])}
+            st.car_pairings = made
     for car, p in list(st.car_pairings.items()):
         s = p["started"]
         if s and req.now >= s["started_ms"] + STARTED_MS:

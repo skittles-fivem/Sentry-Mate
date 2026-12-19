@@ -229,11 +229,11 @@
 - **Changes ask again.** Every account and two-step change (a new account, a role, a password, a car list, turning
   someone's two-step sign-in off, new recovery codes, the two-step rule), and each server change that can lock a
   device out or hand data on (a move code, an export file, the recovery key, a new certificate, MQTT publishing more
-  than before or to another broker), asks for the acting
+  than before or to another broker, the reverse proxies below), asks for the acting
   account's password and, when it has two-step sign-in on, a code from the app or a recovery code: a browser left
   open plus a known password isn't enough. When the rule changes, open live streams of accounts it cuts off end at once.
-  A change of the reverse proxies (below) asks for no password, but one that would shut out the admin making it, because
-  the rule then asks them for two-step sign-in they don't have, is refused.
+  A change of the reverse proxies that would shut out the admin making it, because the rule then asks them for two-step
+  sign-in they don't have, is refused.
 - **What counts as the home network** is decided from the connection's address: loopback, the private ranges and
   link-local. Behind Docker's published ports that address is only right for IPv4: a connection to the host's
   **IPv6** address on a network without IPv6 (the compose file's default) is passed on by Docker's proxy from the
@@ -256,6 +256,10 @@
   told from a device at home, and one behind another proxy on the home network names only that one: list both.
   List only a proxy that sets the header, and let nobody reach the server from a listed address without passing the
   proxy (Docker's gateway stands for every visitor Docker passes on): they could say they are at home.
+- **Opening the car from outside:** a car command that opens the car, or turns Sentry off, asks for the account's password
+  when it does not come from the home network, so a stolen sign-in alone does not open it. On by default; Settings → Car
+  control turns it off. It rests on the same question as above: behind a proxy that can't be told from a device at home,
+  set the password as each car's minimum there instead.
 - Sealing the key file to the host's TPM is optional, later.
 
 ## Map tiles

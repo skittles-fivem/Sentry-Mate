@@ -42,6 +42,7 @@ SCENARIOS = {
     "already": "every command finds the car as it should be",
     "unconfirmed": "the car takes commands, and no CAN frame shows them",
     "steps": "risky commands ask for the password, a 2FA code and the car code (123456)",
+    "outside": "the browser is not on the home network: risky commands ask for the password",
     "pi-car-code": "the Sentry USB asks for a car code this server does not know of yet",
     "off": "control is off for the car on this server",
     "main-off": "control is off for every car on this server",
@@ -209,7 +210,7 @@ def _scenario(app, name):
         grant.update(groups=["comfort"], allow=[], t2=False, cc_slot=None)
     if name != "no-permission":
         c["grants"]["a2"] = grant
-    s = {"enabled": name != "main-off", "steps": {}, "cars": {"c1": c}, "admin_gained": []}
+    s = {"enabled": name != "main-off", "outside_password": True, "steps": {}, "cars": {"c1": c}, "admin_gained": []}
     if name == "steps":
         c.update(car_code=True, min={"password": True, "code": False})
         s["steps"] = {a: {"password": True, "code": True} for a in ("a1", "a2")}
@@ -438,6 +439,8 @@ def _steps(req, car):
     asked = rules._asked(rules._settings(req.store), req.account, car)
     if car == "c1" and x["scenario"] == "pi-car-code" and x["told"]:
         asked["car_code"] = True
+    asked["outside"] = x["scenario"] == "outside" and rules._settings(req.store)["outside_password"]
+    asked["password"] = asked["password"] or asked["outside"]
     return asked
 
 
@@ -577,10 +580,11 @@ def control(req):
     return {
         "car": car, "role": role, "verbs": [] if role == "viewer" else _verbs(req, car),
         "steps": {**{k: asked[k] for k in ("password", "code", "car_code")}, "car_code_slot": asked["slot"],
+                  "outside_password": s["outside_password"], "outside": asked["outside"],
                   "set_by_admin": [k for k in ("password", "code", "car_code") if asked[k] and least.get(k, True)]},
         "reachability": {"control": word, **link},
         "car_state": values,
-        "limits": _limits(live, req, now),
+        "limits": _limits(live, req, now, asked["password"] or asked["code"]),
         "driver_right": None if live["scenario"] is None else live["scenario"] == "right-hand",
         "pi": {"version": "2.4.1" if heard else None, "allow": _allow(live) if heard else [], "clock_synced": link["clock_synced"],
                "car_code_required": live["scenario"] == "steps" or live["told"] if heard else None, "relock_s": 60,
@@ -590,13 +594,13 @@ def control(req):
     }
 
 
-def _limits(x, req, now):
+def _limits(x, req, now, typed):
     left, at = None, None
     if x["scenario"] == "older-usb":
         x["used"] = [t for t in x["used"] if now - t < LIMIT_MS]
         left = max(0, LIMIT - len(x["used"]))
         at = None if left else x["used"][-LIMIT] + LIMIT_MS
-    return {"car_left": left, "car_next_ms": at, "steps_locked_until_ms": _locked(x, req.account["id"], now)}
+    return {"car_left": left, "car_next_ms": at, "steps_locked_until_ms": _locked(x, req.account["id"], now) if typed else None}
 
 
 def _locked(x, account, now):
@@ -832,7 +836,7 @@ def _take(x, req, verb, args):
     """One went; 429 when the limit of an older Sentry USB is used up."""
     if (verb, args.get("action")) in FIRST:
         return
-    at = _limits(x, req, req.now)["car_next_ms"]
+    at = _limits(x, req, req.now, False)["car_next_ms"]
     if at is not None:
         raise ApiError(429, "rate_limited", "Too many commands in a short time.",
                        extra={"retry_after_s": max(1, -(-(at - req.now) // 1000))})
@@ -891,7 +895,7 @@ def _step_checks(req, car, x, body):
     """The steps the car and the account ask for; gives the car code when one is asked for."""
     asked, me, given = _steps(req, car), req.account, body.get("confirm") or {}
     fails, until = x["fails"].setdefault(me["id"], []), _locked(x, me["id"], req.now)
-    if until:
+    if until and (asked["password"] or asked["code"]):
         raise ApiError(403, "t2_locked", "Too many wrong passwords or codes: risky commands are blocked for your account "
                                          "for an hour.", extra={"until_ms": until})
     if asked["code"] and not me.get("two_step"):

@@ -433,7 +433,7 @@ export async function mount(ctx) {
     const digits = { inputmode: 'numeric', spellcheck: 'false' };   // (spaces and dashes may stand in it, as the app shows it)
     const six = (v) => String(v ?? '').replace(/[\s-]/g, '');
     const step = {
-      password: field({ label: 'Your password', name: 'password', type: 'password', hint: `The one you sign in to Sentry Mate with.${by('password')}`, attrs: { autocomplete: 'current-password' } }),
+      password: field({ label: 'Your password', name: 'password', type: 'password', hint: `The one you sign in to Sentry Mate with.${by('password') || (C.steps.outside ? ' It is asked for because you are not on your home network.' : '')}`, attrs: { autocomplete: 'current-password' } }),
       code: field({ label: 'Your 2FA code', name: 'code', type: 'text', hint: `6 digits from your authenticator app.${by('code')}`, attrs: { ...digits, autocomplete: 'one-time-code' } }),
       car_code: field({ label: 'Car code', name: 'car_code', type: 'text', hint: `6 digits from the app you set up with the Sentry USB in this car.${by('car_code')}`, attrs: { ...digits, autocomplete: 'off' } }),
     };

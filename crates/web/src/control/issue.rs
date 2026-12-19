@@ -291,13 +291,18 @@ fn allowed(app: &AppState, st: &mut St, ask: &Ask, w: &Wanted) -> ApiResult<perm
         }
     }
     let status = st.links.get(&car).and_then(|l| l.status.as_ref());
-    Ok(perm::steps(&s, who, &slug, w.verb, &w.args, status.is_some_and(|s| s.bool("car_code_required"))))
+    let pi_asks = status.is_some_and(|s| s.bool("car_code_required"));
+    let outside = matches!(&ask.by, By::Person(v) if !v.client().local);
+    Ok(perm::steps(&s, who, &slug, w.verb, &w.args, pi_asks, outside))
 }
 
 /// Step 6 without checking what was typed: what is missing, or can't be given. The car code to send along.
 fn steps_given(app: &AppState, st: &St, ask: &Ask, w: &Wanted, asked: &perm::Asked) -> ApiResult<Option<Cc>> {
     let account = ask.by.account();
-    if let Some(until) = st.failures.locked(account, app.now()) {
+    // (only where a password or a code is asked for at all: wrong ones typed from outside must not keep the owner out at
+    // home, where the command needs neither)
+    let typed = asked.password || asked.code;
+    if let Some(until) = st.failures.locked(account, app.now()).filter(|_| typed) {
         let said = "Too many wrong passwords or codes: risky commands are blocked for your account for an hour.";
         return Err(refused("t2_locked", said).with("until_ms", until));
     }

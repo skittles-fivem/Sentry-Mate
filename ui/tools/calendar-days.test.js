@@ -8,6 +8,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('path');
+const { atServerTime } = require('./page-clock');
 const { spawn } = require('child_process');
 
 const UI_DIR = path.dirname(__dirname);
@@ -41,6 +42,7 @@ test('years, days and bars keep to the calendar', { skip: !playwright && 'Playwr
   const browser = await playwright.chromium.launch();
   try {
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'en-US', timezoneId: 'America/Chicago' });
+    await atServerTime(context, server.origin);
 
     await t.test('the arrows step through whole years and back to this year', async () => {
       const page = await context.newPage();
@@ -69,10 +71,11 @@ test('years, days and bars keep to the calendar', { skip: !playwright && 'Playwr
         page.on('pageerror', (e) => errors.push(e.message));
         const answer = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/v1/wall-connector-report' && r.ok());
         await page.goto(`${server.origin}/reports/wall-connector?group=${group}`);
-        const rep = await (await answer).json();
+        const got = await answer, rep = await got.json();
         await ready(page, 'wall-connector-report');
         assert.equal(rep.time_zone, 'UTC', 'the report is in the server\'s zone, the page in a car\'s west of it');
         const n = rep.buckets.length;
+        assert.ok(n > 0, `no bar in the answer to ${got.url()}: ${rep.from_ms} to ${rep.to_ms}`);
         const key = rep.buckets[n - 1].key;
         const day = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC', weekday: 'short', month: 'short', day: 'numeric' }).format(Date.parse(key));
         for (const [i, what] of [[0, 'energy'], [1, 'peak power'], [2, 'temperatures']]) {

@@ -27,7 +27,7 @@
 import { h, replace } from '../shared/dom.js';
 import { buildUrl } from '../shared/state.js';
 import {
-  CC_SETTINGS, CC_FLAGS, CC_RISK, CC_RISK_THEIRS, CC_CODE_WARNING, CC_TRUST, CC_LIMITS, CC_KILL, ccPiOn, ccPiCant, ccPiProblems, ccPiNow, ccTurnOnPi, ccTurnOnRisk, ccCarPath, ccGroup, ccOnControls, ccVerb,
+  CC_SETTINGS, CC_FLAGS, CC_RISK, CC_RISK_THEIRS, CC_RISK_OUTSIDE, CC_CODE_WARNING, CC_TRUST, CC_LIMITS, CC_KILL, ccPiOn, ccPiCant, ccPiProblems, ccPiNow, ccTurnOnPi, ccTurnOnRisk, ccCarPath, ccGroup, ccOnControls, ccVerb,
   ccFlagOf, ccFlagGroup, ccPairing, ccPaired, ccControl, ccSetup, ccSteps, ccCarPatch, ccChanged, ccCarAdds, ccCarWords, ccCarNeeds, ccMerge, ccGrantWords, ccMayUse,
 } from '../shared/carcontrol.js';
 import { ageText, equipmentOf } from '../shared/carcommands.js';
@@ -143,11 +143,23 @@ export async function mount(ctx) {
       : { title: 'Turn car control on?', submit: 'Turn on', intro: 'Commands can then go to the cars whose own control is on, from the people you allow. Each car keeps its own switch.', run: (cred) => ctx.api.put(CC_SETTINGS, { version: set.version, enabled: true, ...cred }) }),
     on ? 'Car control is off for every car.' : 'Car control is on.');
     const can = on || set.can_turn_on;
+    const away = set.outside_password;
+    const outside = riskBox({ label: 'Ask for the password away from home', risk: CC_RISK_OUTSIDE, checked: away, disabled: away && !set.can_turn_on, name: 'outside-password',
+      extra: away && !set.can_turn_on ? note('Only an admin who sees every car can turn this off.') : null,
+      onchange: async (to) => {
+        const done = await sent(await askControl(ctx, {
+          title: to ? 'Ask for the password away from home?' : 'Stop asking for the password away from home?', submit: to ? 'Turn on' : 'Turn off', less: to, danger: !to,
+          intro: `${to ? CC_RISK_OUTSIDE.on : CC_RISK_OUTSIDE.off} This counts for every car and everyone.`,
+          run: (cred) => ctx.api.put(CC_SETTINGS, { version: set.version, outside_password: to, ...cred }),
+        }), to ? 'Away from home, commands that open the car now ask for the password.' : 'Away from home, commands that open the car no longer ask for the password.');
+        if (!done && ctx.alive()) paintAll();   // (the box goes back to what is set)
+      } });
     replace(allBox, panel({ title: 'Every car', icon: 'lock', cls: 'cc-all' },
       h('div', { class: 'cc-switch' },
         h('p', { class: 'cc-state' }, pill(on ? 'On' : 'Off', { tone: on ? 'live' : 'plain' }), ' ', on ? 'Commands can go to the cars that are on below.' : 'No command is sent to any car.'),
         h('button', { class: ['btn', !on && set.cars.some((c) => c.enabled) && 'btn--primary', on && 'btn--danger'], type: 'button', disabled: !can, onclick: turn }, on ? 'Turn off for every car' : 'Turn car control on')),
-      can ? (on || anyPaired() ? null : note('You can turn this on now, or after a car is paired. Alone it sends nothing.')) : note('Only an admin who sees every car can turn it on. You can turn your own cars on below; they wait for this switch.')));
+      can ? (on || anyPaired() ? null : note('You can turn this on now, or after a car is paired. Alone it sends nothing.')) : note('Only an admin who sees every car can turn it on. You can turn your own cars on below; they wait for this switch.'),
+      on || anyPaired() ? outside.el : null));
   }
 
   /* ---------------------------------------------------------------- the cars */

@@ -43,6 +43,8 @@ async function bars(context, origin, counts, errorsAt = []) {
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
+  // (no live updates: they bring the dev server's own values over the ones put in here)
+  await page.route('**/api/v1/events*', (route) => route.abort());
   await page.route((u) => u.pathname === '/api/v1/integrations/overview', async (route) => {
     // the page reads it more than once (the Overview and the All settings list): ask in full each time, never "not
     // modified" with an empty body
@@ -72,7 +74,8 @@ for (const pack of PACKS) {
     const browser = await playwright.chromium.launch();
     const server = await devServer(pack);
     try {
-      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      // (no service worker: the next page of the context would be drawn first from the answer it kept of the one before)
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
       // 21 hours of a few hundred, one lump, two hours with nothing
       const counts = Array.from({ length: 24 }, (_, i) => 200 + 10 * i);
       counts[3] = 31000;
@@ -118,7 +121,8 @@ for (const pack of PACKS) {
     const browser = await playwright.chromium.launch();
     const server = await devServer(pack);
     try {
-      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      // (no service worker: the next page of the context would be drawn first from the answer it kept of the one before)
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
       // a car that drove 3 hours (60 logs each) and then sent its stored backlog in one hour: 4 hours with any, so the
       // 90th percentile alone would be the lump itself
       const counts = Array.from({ length: 24 }, () => 0);

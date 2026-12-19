@@ -169,6 +169,34 @@ test('the Controls tab', { skip: SKIP, timeout: 180000 }, async (t) => {
       assert.equal(sent.length, 0);
     });
 
+    await t.test('away from home the password is asked for, with why', async () => {
+      await open('outside');
+      await button('unlock', 'Unlock').click();
+      await dialog.waitFor();
+      assert.equal(await dialog.locator('input:visible').count(), 1);
+      assert.match(await dialog.innerText(), /not on your home network/);
+      await dialog.locator('[name="password"]').fill('sentry-mate-dev');
+      await yes();
+      await said('unlock', 'reported');
+      assert.deepEqual(sent.map((b) => [b.verb, b.confirm]), [['unlock', { password: 'sentry-mate-dev' }]]);
+      // the phone left home with the page open: the server asks, and the field comes in the same question
+      await open('ok');
+      await ready();
+      await button('unlock', 'Unlock').click();
+      await dialog.waitFor();
+      let asked = false;
+      const ask = async (route) => {
+        if (asked || route.request().method() !== 'POST') { await route.continue(); return; }
+        asked = true;
+        await route.fulfill({ status: 403, contentType: 'application/json', body: JSON.stringify({ error: { code: 'step_needed', message: 'This command asks for more before it is sent.', needs: ['password'] } }) });
+      };
+      await page.route('**/cars/c1/commands', ask);
+      await yes();
+      await dialog.locator('[name="password"]').waitFor();
+      await page.unroute('**/cars/c1/commands', ask);
+      await page.keyboard.press('Escape');
+    });
+
     await t.test('the words of the car are text', async () => {
       await open('refused');
       await button('climate', 'On').click();

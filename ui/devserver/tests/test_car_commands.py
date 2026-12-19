@@ -371,13 +371,29 @@ class Commands(Case):
     def test_the_steps_of_a_risky_command(self):
         self.scenario("steps")
         d = self.c.get(B + "/control")["steps"]
-        self.assertEqual(d, {"password": True, "code": True, "car_code": True, "car_code_slot": True, "set_by_admin": ["password", "car_code"]})
+        self.assertEqual(d, {"password": True, "code": True, "car_code": True, "car_code_slot": True,
+                             "outside_password": True, "outside": False, "set_by_admin": ["password", "car_code"]})
         self.assertEqual(self.refused(403, "step_needed", "unlock")["needs"], ["password", "code", "car_code"])
         self.refused(403, "step_failed", "unlock", confirm={"password": "wrong", "code": "111111"}, car_code="123456")
         right = {"password": "sentry-mate-dev", "code": "111111"}
         self.assertEqual(self.end(self.post("unlock", confirm=right, car_code="654321")["id"])["code"], "car_code_wrong")
         self.assertEqual(self.end(self.post("unlock", confirm=right, car_code="123456")["id"])["status"], "done")
         self.post("climate-on")  # a command that is not risky never asks
+
+    def test_the_password_away_from_home(self):
+        at, pw = "/api/v1/settings/car-control", {"confirm_password": "sentry-mate-dev"}
+        self.scenario("outside")
+        d = self.c.get(B + "/control")["steps"]
+        self.assertEqual((d["password"], d["outside"], d["set_by_admin"]), (True, True, []))
+        self.assertEqual(self.refused(403, "step_needed", "unlock")["needs"], ["password"])
+        self.post("unlock", confirm={"password": "sentry-mate-dev"})
+        self.post("climate-on")
+        s = self.c.get(at)
+        self.assertTrue(s["outside_password"])
+        s = self.c.json("PUT", at, {"version": s["version"], "outside_password": False, **pw})
+        self.assertFalse(s["outside_password"])
+        self.assertEqual(self.c.get(B + "/control")["steps"]["password"], False)
+        self.c.json("PUT", at, {"version": s["version"], "outside_password": True, **pw})
 
     def test_a_code_the_sentry_usb_asks_for(self):
         self.scenario("pi-car-code")

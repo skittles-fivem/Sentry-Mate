@@ -109,7 +109,9 @@ class Settings(ServerCase):
         before = copy.deepcopy(self.server.app.store.server_settings)
         self.assertEqual((before["trusted_proxies"], before["cert_private_names"]), ([], False))
         try:
-            s = change(trusted_proxies=[" 192.0.2.5 ", "192.0.2.77/24", "2001:DB8::1/64", "192.0.2.5/32"])
+            self.assertEqual(c.error("PATCH", "/api/v1/settings", 403, "password_needed", body={
+                "version": before["version"], "trusted_proxies": ["192.0.2.5"]})[0]["code"], "password_needed")
+            s = change(confirm_password="sentry-mate-dev", trusted_proxies=[" 192.0.2.5 ", "192.0.2.77/24", "2001:DB8::1/64", "192.0.2.5/32"])
             self.assertEqual(s["trusted_proxies"], ["192.0.2.5", "192.0.2.0/24", "2001:db8::/64"])
             e = change(422, trusted_proxies=["192.0.2.5", "0.0.0.0/0", "nas.lan", "192.0.2.0/255.255.255.0"])
             self.assertEqual(set(e["fields"]), {"trusted_proxies.1", "trusted_proxies.2", "trusted_proxies.3"})

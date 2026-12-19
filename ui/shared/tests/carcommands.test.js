@@ -412,6 +412,8 @@ test('refusals and steps in plain words', () => {
   const on = cc.stepsText(read({ top: { steps: { password: true, code: false, car_code: true } } }));
   assert.match(on.line, /your password and the car code/);
   assert.equal(on.risks.length, 1);
+  const home = cc.stepsText(read({ top: { steps: { password: false, outside_password: true, outside: false } } }));
+  assert.match(home.risks[0], /on your home network.*Away from home it is always asked/);
   // nobody opens the car with an account that can't: no risk is told, and nothing to ask more for
   const driver = (tier) => cc.stepsText(read({ top: { role: 'driver', verbs: [{ verb: 'climate-on', tier: 0, group: 'comfort' }, { verb: 'unlock', tier, group: 'access' }] } }));
   assert.deepEqual(driver(1), { line: 'Your account can’t send commands that open the car.', risks: [], none: true });

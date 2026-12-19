@@ -37,8 +37,11 @@ LIMITS = {"clients": 32, "logins": MAX_LOGINS, "sessions_per_login": 4, "subscri
 
 def _t(req):
     st = req.store
-    if not hasattr(st, "mqtt_broker"):
-        st.mqtt_broker = _with_carlink(req) if req.app.cfg.carlink_login else None
+    # (made once: of two first requests at the same time the second would put another login in the place of the one the
+    # car's pairing was made with)
+    with st.lock:
+        if not hasattr(st, "mqtt_broker"):
+            st.mqtt_broker = _with_carlink(req) if req.app.cfg.carlink_login else None
     return st
 
 

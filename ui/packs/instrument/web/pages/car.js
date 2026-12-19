@@ -716,7 +716,8 @@ export async function mount(ctx) {
         // each drive unit: its stator, and its rotor magnet and inverter where the car sends them; its power while driving
         ...units.map((u) => [u.label, aged(u.pair, h('span', { class: 'kv-pieces' }, h('span', null, format(u.stator, 'temperature', { digits: 0 })),
           [['magnet', u.magnet], ['inverter', u.inverter]].filter(([, x]) => x != null).flatMap(([w, x]) => [h('span', { class: 'faint kv-sep' }, ' · '), h('span', { class: 'faint' }, `${w} ${format(x, 'temperature', { digits: 0 })}`)]),
-          u.kw != null ? [h('span', { class: 'faint kv-sep' }, ' · '), h('span', { class: 'faint' }, format(u.kw, 'power'))] : null), newest),
+          u.kw != null ? [h('span', { class: 'faint kv-sep' }, ' · '), // (as wide as a strong pull or regen: the line never wraps anew, on a phone, as the sign comes and goes)
+            steady(h('span', { class: 'faint' }, format(u.kw, 'power')), [format(u.kw, 'power'), format(-1.5, 'power'), format(-288, 'power')])] : null), newest),
         { title: 'The motor’s stator, rotor magnet and inverter, as the car sends them' }]),
         pt == null ? null : ['Coolant', aged(n.powertrain_inlet_c, format(pt, 'temperature'), newest), { title: 'The coolant at the drive unit’s inlet' }],
         // the charge port's pins: sent while the car charges or its port door is open

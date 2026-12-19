@@ -60,7 +60,7 @@ def _car():
 
 def _settings(st):
     if not hasattr(st, "car_control"):
-        st.car_control = {"enabled": False, "steps": {}, "cars": {}, "admin_gained": []}
+        st.car_control = {"enabled": False, "outside_password": True, "steps": {}, "cars": {}, "admin_gained": []}
     return st.car_control
 
 
@@ -146,7 +146,7 @@ def _more(b, a):
 
 def _asks_code(before, after):
     """Whether a change allows anything that was not, or protects less: only then a two-step code is asked for too."""
-    if after["enabled"] and not before["enabled"]:
+    if after["enabled"] and not before["enabled"] or before["outside_password"] and not after["outside_password"]:
         return True
     if any(_lower(s, after["steps"].get(a) or _steps()) for a, s in before["steps"].items()):
         return True
@@ -208,6 +208,9 @@ def _audit(st, account, b, a):
     if b["enabled"] != a["enabled"]:
         st.record(account, "car-control-switched", "settings:car_control",
                   f"Turned car control {'on' if a['enabled'] else 'off'} for every car.")
+    if b["outside_password"] != a["outside_password"]:
+        st.record(account, "car-control-switched", "settings:car_control", "Risky car commands from outside the home network "
+                  f"{'now ask' if a['outside_password'] else 'no longer ask'} for the password, on every car.")
     for i in sorted(set(b["steps"]) | set(a["steps"])):
         x, y = b["steps"].get(i) or _steps(), a["steps"].get(i) or _steps()
         if x != y:
@@ -302,7 +305,7 @@ def _asked_version(body, current):
 
 
 def _settings_version(s, cars):
-    return _version([s["enabled"], [[c, {k: v for k, v in _of(s, c).items() if k not in ("grants", "admin_cc")}]
+    return _version([s["enabled"], s["outside_password"], [[c, {k: v for k, v in _of(s, c).items() if k not in ("grants", "admin_cc")}]
                                     for c in cars]])
 
 
@@ -335,14 +338,16 @@ def view(req):
                          pairing=pairing[car], who=who, login_ok=car_control.login_ok(req, car),
                          pi=car_commands.own_switches(req.app, car) if pairing[car] in PAIRED else None, others=any(_role(req, s, a, car) for a in hidden)))
     return {"version": _settings_version(s, seen), "enabled": s["enabled"], "can_turn_on": req.account["cars"] == "all",
+            "outside_password": s["outside_password"],
             "broker_on": car_control.broker_on(req), "groups": CATALOG, "cars": cars}
 
 
 def put(req):
     body = req.json()
-    _only(body, ("version", "enabled", "cars", "confirm_password", "code"))
-    if "enabled" in body and not isinstance(body["enabled"], bool):
-        raise bad_input({"enabled": "Must be true or false."})
+    _only(body, ("version", "enabled", "outside_password", "cars", "confirm_password", "code"))
+    for k in ("enabled", "outside_password"):
+        if k in body and not isinstance(body[k], bool):
+            raise bad_input({k: "Must be true or false."})
     given = _named_cars(req, body, "cars")
     for car, p in given.items():
         at = f"cars.{car}"
@@ -361,7 +366,10 @@ def put(req):
         _asked_version(body, _settings_version(s, _cars_seen(req)))
         if body.get("enabled") and not s["enabled"] and req.account["cars"] != "all":
             raise not_allowed("Only an admin who sees every car can turn car control on.")
+        if body.get("outside_password") is False and s["outside_password"] and req.account["cars"] != "all":
+            raise not_allowed("Only an admin who sees every car can turn this off.")
         s["enabled"] = body.get("enabled", s["enabled"])
+        s["outside_password"] = body.get("outside_password", s["outside_password"])
         for car, p in given.items():
             c = s["cars"].setdefault(car, _car())
             if p.get("enabled") and not c["enabled"] or "auto_off" in p and c["auto_off"]:
@@ -417,7 +425,8 @@ def own(req):
     cars = [{"car": c, "role": _role(req, s, me, c), "risky": _risky(s, me, c), "min": _minimum(s, me, c), "car_code": _of(s, c)["car_code"],
              "sched": sched_level(req, s, me, c), "paired": c in s["cars"] or _pairing(req, c) in PAIRED + ("needs_repair",)}
             for c in _cars_seen(req) if _role(req, s, me, c)]
-    return {"steps": s["steps"].get(me["id"]) or _steps(), "two_step": bool(me.get("two_step")), "cars": cars}
+    return {"steps": s["steps"].get(me["id"]) or _steps(), "two_step": bool(me.get("two_step")),
+            "outside_password": s["outside_password"], "cars": cars}
 
 
 def put_own(req):

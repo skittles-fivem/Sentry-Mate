@@ -15,7 +15,7 @@ Ground rules:
 3. **Who:** admins plus chosen users. Permissions are per user, per car, and per group or verb (F).
 4. **Placement:** a dedicated Controls tab, plus a dedicated Schedules tab for the car's and the Pi's schedules and the battery warm-up (S). Nothing goes on Overview.
 5. **Off by default everywhere:** global, per car, per user, and on the Pi.
-6. **No password and no 2FA by default for car commands.** Being signed in with the permission is enough. T0 runs on one click; T1 and T2 show a confirm dialog naming the car and the action. A password, a 2FA code (per user) and a Pi-checked car code (per car) are opt-in steps for risky (T2) commands; fleet admins may set a minimum (E.1, F.3, G.2). Account and security settings still need the password (G.4).
+6. **No password and no 2FA by default for car commands.** Being signed in with the permission is enough. T0 runs on one click; T1 and T2 show a confirm dialog naming the car and the action. A password, a 2FA code (per user) and a Pi-checked car code (per car) are opt-in steps for risky (T2) commands; fleet admins may set a minimum (E.1, F.3, G.2). The one exception: a T2 command that does not come from the home network asks for the password, until an admin who sees every car turns that off (`outside_password`, F.3). Account and security settings still need the password (G.4).
 
 Words used:
 - **SM**: the Sentry Mate server.
@@ -289,9 +289,10 @@ Slots:
 
 The pairing page and the docs show the whole statement. The account's Car commands settings, the Car control page and the Controls tab footer show the matching line next to each opt-in (F.4, H.2).
 
-"By default, car commands need no password and no 2FA code. Anyone signed in with a permission can run a command with one click (T0) or one confirm (T1, T2). That includes unlocking and opening the car.
+"On the home network, car commands need no password and no 2FA code by default. Anyone signed in with a permission can run a command with one click (T0) or one confirm (T1, T2). That includes unlocking and opening the car.
 
-- **Ask for my password** (per user) is off: anyone with your signed-in session (an unlocked browser or phone, a stolen session cookie) can open the car. On: they also need your password.
+- **Password away from home** (every car and everyone) is on: a command that opens the car, or turns Sentry off, asks for the password when it does not come from the home network. Off: it asks for no more than at home.
+- **Ask for my password** (per user) is off: on the home network, anyone with your signed-in session (an unlocked browser or phone, a stolen session cookie) can open the car. On: they also need your password.
 - **Ask for my 2FA code** (per user) is off: anyone with your session (and your password, if it is asked for) can open the car. On: they also need your authenticator.
 - **Car code** (per car, the switch on the Pi) is off: this server, or anyone who takes it over, can send every command enabled for the car, including unlock, as if it held a car key; the steps above are checked by this server only and do not stop that. On: risky (T2) commands, which include every command that opens the car, also need a code that only the Pi checks, so a hacked server cannot open the car. It can still send the T0 and T1 commands that are enabled.
 - An admin may require more for the users and cars they manage; you can add more, never less.
@@ -870,11 +871,12 @@ may(account, car, verb, args) =
 car_group_on(car, basic) = car.groups minus {schedules} is not empty
 car_group_on(car, x)     = x in car.groups
 
-steps(account, car, verb, args, pi_car_code) =      // only asked when may() is true; G.2 step 6
+steps(account, car, verb, args, pi_car_code, outside) =      // only asked when may() is true; G.2 step 6
   if tier(verb, args) < 2: {}                        // T0/T1: never a step
   g    = (account.role == Admin) ? null : car.grants[account]
   me   = settings.steps[account]                     // absent = both false
   password = me.password || car.min.password || (g != null && g.min.password)
+             || (outside && settings.outside_password)    // outside: not from the home network
   code     = me.code     || car.min.code     || (g != null && g.min.code)
   car_code = car.car_code || pi_car_code             // pi_car_code = car_code_required of the latest verified status
   slot     = (account.role == Admin) ? car.admin_cc[account] : g.cc_slot
@@ -897,7 +899,8 @@ may_view_sched(account, car) =                      // the Schedules tab and GET
   - `password`: the request carries the account password and it is correct.
   - `code`: the account has 2FA set up (else `403 two_step_needed`: "Your settings ask for a 2FA code, but this account has no authenticator set up"), and the request carries a valid, unused TOTP code (G.4).
   - `car_code`: `slot` is set (else `403 no_car_code_slot`), and the request carries a 6-digit car code, which SM forwards in `cc` for the Pi to check.
-  - With all three `false` (the default), a T2 command needs only the confirm dialog.
+  - With all three `false` (the default on the home network), a T2 command needs only the confirm dialog.
+  - `outside_password` (one switch for the whole server, on by default, also in settings saved before it existed): `password` is true for every account, admins included, when the request does not come from the home network (the same question the "two-step from outside" rule asks; docs/security.md, "What counts as the home network"). It never asks for a 2FA code, so an account without one is not locked out. Turning it off needs an admin who sees every car and the full reconfirm (G.4); turning it on the password alone.
 - The `cc.slot` SM puts in the envelope is the `slot` from `steps()`, never a value from the request body.
 - `tier(verb, args)` and `group(verb, args)` come from the registry; `tonneau`, `sunroof` and `climate-keeper` depend on their args (`sunroof close` is comfort/T0, `vent`/`open` access/T2).
 - A viewer grant (`g.role == viewer`) never passes `may()` for any verb.
@@ -929,7 +932,7 @@ may_view_sched(account, car) =                      // the Schedules tab and GET
   - A read-only "Who can do what" matrix (accounts × groups, plus each account's effective T2 steps) per car.
 - **Audit codes** (group `car-control`, "Car control", item `car` unless noted; entries written before the group existed are under it too, since the group comes from the code). Each stores verb, args (redacted), tier, id, result and the actor account; never a password, code or PIN.
   - `car-control-changed`: the car's switch, groups, flags, `car.min`, `car.car_code`, an admin's own `admin_cc` slot.
-  - `car-control-switched`: item `settings`; the global switch.
+  - `car-control-switched`: item `settings`; the global switch, and `outside_password`.
   - `car-control-steps-changed`: item `account`; an account changed its own steps (before/after).
   - `car-control-admin-gained`: item `account`; an admin's car set gained a car with control enabled (F.1).
   - `car-schedule-changed` (J.10).
@@ -990,7 +993,7 @@ Policy changes:
 4. On `…/schedules/commands` only: `may_view_sched` (else `404 no_such_car`, F.3). Then, on both routes, `may()` (403 `not_allowed`, with a reason: `control_off` | `car_off` | `unpaired` | `group_not_granted` | `admin_only` | `t2_not_granted` | `expired_grant`).
 5. The minute of an older Pi (G.3: 429 `rate_limited`, `retry_after_s`), and the early gates of step 7 once, so that a command that can't go never uses up a 2FA code. Step 7 looks at them again before it sends.
 6. **Steps, T2 only** (T0 and T1 skip this step; they never need more than being signed in with the permission). Compute `steps()` (F.3) with the latest verified status's `car_code_required`. Then, in this order:
-   - the T2 lock (G.4): `403 t2_locked`;
+   - the T2 lock (G.4), when `password` or `code` is on: `403 t2_locked`;
    - `code` on and the account has no 2FA: `403 two_step_needed`; `car_code` on and no slot: `403 no_car_code_slot`;
    - any step that is on but missing from the body: `403 step_needed` with `needs:["password","code","car_code"]` (the ones on). Nothing is checked or counted; the UI shows the fields and resends with a new Idempotency-Key;
    - `password` on: the account password is checked (in `app.blocking`); `code` on: `code` must be 6 digits (recovery codes refused) and a valid, unused TOTP step; `car_code` on: `car_code` must be a JSON string matching `^[0-9]{6}$` (ASCII digits only; else 400 `bad_args`; SM cannot check it, the Pi does). A wrong password or code gives `403 step_failed` (which step is not said), audit `car-command-step-failed`, and a count against G.4.
@@ -1025,11 +1028,11 @@ Still there, and no limit of what a person may do in an hour:
 
 ### G.4 Step checks and settings reconfirm
 
-**Car commands** never ask for reconfirm. Their only extra checks are the T2 steps (F.3, G.2 step 6), all off by default:
+**Car commands** never ask for reconfirm. Their only extra checks are the T2 steps (F.3, G.2 step 6), all off by default on the home network (away from it the password is asked for: `outside_password`, F.3):
 - When the 2FA code is asked for, TOTP steps are single-use (`accounts::totp` already refuses a reused step), so two T2 commands in one 30 s step need two different codes (an automatic retry with the same Idempotency-Key gets the stored 202 at G.2 step 2 and checks nothing). Recovery codes are not accepted for car commands.
 - Failures (wrong password or wrong 2FA code):
   - The existing `accounts::throttle` per address and per account applies.
-  - In addition, 5 failed T2 step checks for one account within 1 h block T2 commands for that account for 1 h (`403 t2_locked`), with audit and an admin notice. `403 step_failed` says how many tries are `left`, and `until_ms` when this one locked the account.
+  - In addition, 5 failed T2 step checks for one account within 1 h block T2 commands for that account for 1 h (`403 t2_locked`), with audit and an admin notice. It counts only where a password or a code is asked for: wrong ones typed away from home stop nothing at home. `403 step_failed` says how many tries are `left`, and `until_ms` when this one locked the account.
 - Car-code failures are counted and locked out on the Pi (B.5), not here.
 
 **Account and security settings** always need the account password, never just a session. Two levels:

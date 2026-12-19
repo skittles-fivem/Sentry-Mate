@@ -36,7 +36,7 @@ CAN_IMPORT = ("none", "running")
 ALLOCATOR = ("glibc", "other")
 # --control: what the paired Sentry USB of car c1 does (resources/car_commands.py SCENARIOS)
 CONTROL = ("ok", "asleep", "offline", "never-heard", "ble-down", "driving", "refused", "unknown", "silent", "restarted",
-           "timeout", "already", "unconfirmed", "steps", "pi-car-code", "off", "pi-off", "takeover", "takeover-off",
+           "timeout", "already", "unconfirmed", "steps", "outside", "pi-car-code", "off", "pi-off", "takeover", "takeover-off",
            "bad-signature", "clock", "skew", "server-clock", "late", "unpaired", "needs-repair", "few", "viewer", "no-permission", "comfort-only",
            "main-off", "no-groups", "not-verified", "broker-off", "no-login", "pi-no-groups", "relock-failed", "charging",
            "open-door", "no-2fa", "no-car-code", "right-hand", "taken-away", "ble-off", "ble-no-answer", "ble-repair",

@@ -998,6 +998,7 @@ async fn car_control_takes_no_token_and_no_watch_account() {
     // an admin of other cars: this one is not there
     let v = ok(other.get(SETTINGS).await);
     assert_eq!((v["cars"].as_array().unwrap().len(), &v["can_turn_on"]), (1, &json!(false)));
+    assert_eq!(v["outside_password"], json!(true));
     assert!(!v.to_string().contains(&format!("\"{c}\"")), "{v}");
     is(&other.post(&off, json!({ "confirm_password": OTHER_PASSWORD })).await, 404, "no_such_car");
     let mut body = json!({ "version": v["version"], "confirm_password": OTHER_PASSWORD });
@@ -1224,7 +1225,7 @@ async fn a_drivers_grant() {
     let own = ok(watch.put(OWN, mine(json!({ "password": true }))).await);
     assert_eq!(own["steps"], json!({ "password": true, "code": false }));
     let s = settings::load(&k.engine).unwrap();
-    let asked = perm::risky_steps(&s, perm::Who { id: &id, admin: false, sees: true }, &c, false);
+    let asked = perm::risky_steps(&s, perm::Who { id: &id, admin: false, sees: true }, &c, false, false);
     assert!(asked.password && asked.code && asked.slot.as_deref() == Some("cc-1a2b3c4d"), "{asked:?}");
 
     // it ends by itself, and stays to be given again

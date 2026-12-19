@@ -9,7 +9,8 @@
 //! with the vault) under the `server` setting; until a first change, every value is its default.
 //! `trusted_proxies` are the owner's reverse proxies in front of the web port ([`crate::server`]).
 //! A list by which the admin saving it would no longer count as at home, when the two-step rule would then shut them
-//! out, is refused (`409 two_step_first`).
+//! out, is refused (`409 two_step_first`). It decides who is at home, where less is asked (two-step sign-in, the
+//! password before a car is unlocked), so a change of it asks for the admin's password (and two-step code).
 //!
 //! The frame follows the settings at once: [`apply`] sets the preference defaults ([`AppState::set_defaults`],
 //! which pushes a `prefs` event to every open stream when they change), the reverse proxies (every open stream ends
@@ -578,6 +579,29 @@ fn not_shut_out(app: &AppState, v: &Viewer, conn: &Conn, headers: &HeaderMap, ne
     Ok(())
 }
 
+/// `cur` with the body's changes, when it is still the version they were made on and `v` may make them.
+fn changed(
+    app: &AppState,
+    v: &Viewer,
+    cur: &ServerSettings,
+    body: &JsonBody,
+    conn: &Conn,
+    headers: &HeaderMap,
+) -> ApiResult<ServerSettings> {
+    if body.version()? != cur.version {
+        return Err(ApiError::stale_version(cur.version));
+    }
+    let new = patched(app, v, cur, body)?;
+    if of_every_car(cur) != of_every_car(&new) {
+        v.every_car(EVERY_CAR)?;
+    }
+    if cur.trusted_proxies != new.trusted_proxies {
+        v.every_car(EVERY_ACCOUNT)?;
+        not_shut_out(app, v, conn, headers, &new)?;
+    }
+    Ok(new)
+}
+
 async fn change(
     State(app): State<AppState>,
     v: Viewer,
@@ -586,22 +610,25 @@ async fn change(
     body: JsonBody,
 ) -> ApiResult<Json<Value>> {
     let e = app.service::<Engine>()?;
+    // what is wrong with it first (no password is asked for a setting that can't be saved)
+    let (e2, who, conn2, headers2, body2) = (e.clone(), v.clone(), conn, headers.clone(), body.clone());
+    let proxies = app
+        .blocking(move |app| {
+            let cur = load(&e2, &cert_names(app))?;
+            let new = changed(app, &who, &cur, &body2, &conn2, &headers2)?;
+            Ok(cur.trusted_proxies != new.trusted_proxies)
+        })
+        .await?;
+    if proxies {
+        super::mqtt_broker::reconfirm(&app, &v, &body, &headers).await?;
+    }
     let who = v.clone();
     let (before, after, zone_moved) = app
         .blocking(move |app| {
             let _one = CHANGES.lock().unwrap_or_else(|p| p.into_inner());
             let cur = load(&e, &cert_names(app))?;
-            if body.version()? != cur.version {
-                return Err(ApiError::stale_version(cur.version));
-            }
-            let mut new = patched(app, &who, &cur, &body)?;
-            if of_every_car(&cur) != of_every_car(&new) {
-                who.every_car(EVERY_CAR)?;
-            }
-            if cur.trusted_proxies != new.trusted_proxies {
-                who.every_car(EVERY_ACCOUNT)?;
-                not_shut_out(app, &who, &conn, &headers, &new)?;
-            }
+            // (the version again: the settings are still the ones compared above)
+            let mut new = changed(app, &who, &cur, &body, &conn, &headers)?;
             new.version = cur.version + 1;
             let value = serde_json::to_value(&new)?;
             e.db()
@@ -817,6 +844,8 @@ fn patched(app: &AppState, v: &Viewer, cur: &ServerSettings, body: &JsonBody) ->
         "default_time_zone",
         "import_gap_fill",
         "full_rebuild",
+        "confirm_password",
+        "code",
     ];
     for k in body.0.keys() {
         if !known.contains(&k.as_str()) {

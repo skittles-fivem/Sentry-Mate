@@ -78,7 +78,7 @@ def start(app):
     c["grants"]["a2"] = {"role": "viewer", "groups": [], "allow": [], "deny": [], "sched": "view", "t2": False,
                          "cc_slot": None, "min": {"password": False, "code": False}, "expires_ms": None, "by": "a1",
                          "at_ms": st.clock.now()}
-    st.car_control = {"enabled": True, "steps": {}, "cars": {CAR: c}, "admin_gained": []}
+    st.car_control = {"enabled": True, "outside_password": True, "steps": {}, "cars": {CAR: c}, "admin_gained": []}
 
 
 # ------------------------------------------------------------------ the made-up list

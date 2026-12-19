@@ -92,6 +92,43 @@ for (const pack of BUILTIN_PACKS) {
         assert.match(says, /The car code is off for this car/);
         await page.locator('dialog[open]').getByRole('button', { name: 'Cancel' }).click();
       });
+      await t.test('the password away from home: on, off with the password, and back when it is left', async () => {
+        const box = page.locator('input[name="outside-password"]'), dialog = page.locator('dialog[open]');
+        await open(page, server, 'car-control', '?car=c1');
+        assert.equal(await box.isChecked(), true);
+        await box.click();
+        await dialog.getByRole('button', { name: 'Cancel' }).click();
+        await page.waitForFunction(() => document.querySelector('input[name="outside-password"]').checked);
+        for (const [name, on] of [['Turn off', false], ['Turn on', true]]) {
+          await box.click();
+          await dialog.locator('[name="password"]').fill(PASSWORD);
+          await dialog.getByRole('button', { name, exact: true }).click();
+          await dialog.waitFor({ state: 'detached' });
+          await page.waitForFunction((x) => document.querySelector('input[name="outside-password"]').checked === x, on);
+          const set = await page.evaluate(async () => (await (await fetch('/api/v1/settings/car-control')).json()).outside_password);
+          assert.equal(set, on);
+        }
+      });
+      await t.test('the reverse proxies are saved with the password', async () => {
+        const dialog = page.locator('dialog[open]'), list = async () => page.evaluate(async () => (await (await fetch('/api/v1/settings')).json()).trusted_proxies);
+        await open(page, server, 'server');
+        const change = async (text, password) => {
+          await page.locator('.ss-proxies .btn').click();
+          await dialog.locator('[name="trusted_proxies"]').fill(text);
+          await dialog.locator('[name="password"]').fill(password);
+          await dialog.getByRole('button', { name: 'Save', exact: true }).click();
+        };
+        await change('192.0.2.5', 'not it');
+        await dialog.getByText('That is not your password').waitFor();
+        assert.deepEqual(await list(), []);
+        await dialog.locator('[name="password"]').fill(PASSWORD);
+        await dialog.getByRole('button', { name: 'Save', exact: true }).click();
+        await dialog.waitFor({ state: 'detached' });
+        assert.deepEqual(await list(), ['192.0.2.5']);
+        await change('', PASSWORD);
+        await dialog.waitFor({ state: 'detached' });
+        assert.deepEqual(await list(), []);
+      });
       await t.test('the set-up from the broker to the pairing, on one page', async () => {
         const list = page.locator('.cc-setup'), next = () => list.locator('[aria-current="step"]').getAttribute('data-step');
         await open(page, fresh, 'car-control', '?car=c1');

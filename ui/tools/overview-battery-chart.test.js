@@ -12,6 +12,7 @@ const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
+const { atServerTime } = require('./page-clock');
 const { spawn } = require('child_process');
 
 const UI_DIR = path.dirname(__dirname);
@@ -81,6 +82,7 @@ const spikes = (body) => {
 for (const [name, viewport] of SIZES) {
   test(`Overview battery chart (${name}): no Usable; battery voltage and current with values under the battery and range`, { skip: SKIP, timeout: 120000 }, async () => {
     const context = await browser.newContext({ viewport, locale: 'en-US', timezoneId: 'America/Los_Angeles', isMobile: name === 'phone', hasTouch: name === 'phone', acceptDownloads: true, serviceWorkers: 'block' });
+    await atServerTime(context, server.origin);
     const page = await context.newPage();
     const faults = [];
     page.on('pageerror', (e) => faults.push(e.message));
@@ -160,8 +162,48 @@ for (const [name, viewport] of SIZES) {
   });
 }
 
+test('Overview battery chart: preferences that come again leave the chart as it is, and another theme draws it again', { skip: SKIP, timeout: 120000 }, async () => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'en-US', timezoneId: 'America/Los_Angeles', serviceWorkers: 'block' });
+  await atServerTime(context, server.origin);
+  const page = await context.newPage();
+  const faults = [];
+  page.on('pageerror', (e) => faults.push(e.message));
+  // counts the `prefs` events the page has dealt with
+  await page.addInitScript(() => {
+    window.__prefs = 0;
+    const add = EventSource.prototype.addEventListener;
+    EventSource.prototype.addEventListener = function (type, f, o) {
+      return add.call(this, type, type === 'prefs' ? (ev) => { f(ev); window.__prefs++; } : f, o);
+    };
+  });
+  // another device of the same account changes a preference
+  const change = async (patch) => {
+    const n = await page.evaluate(() => window.__prefs);
+    const r = await page.request.patch(`${server.origin}/api/v1/me/preferences`, { headers: { 'X-Sentry-Mate': '1' }, data: patch });
+    assert.equal(r.status(), 200, await r.text());
+    await page.waitForFunction((x) => window.__prefs > x, n, { timeout: 15000 });
+  };
+  const same = () => page.evaluate(() => window.__drawn === document.querySelector('.chart--pack .u-over'));
+  try {
+    await page.goto(`${server.origin}/cars/c1`);
+    await page.waitForFunction(() => document.documentElement.dataset.ready === 'car', null, { timeout: 30000 });
+    const pack = page.locator('.chart--pack');
+    await pack.scrollIntoViewIfNeeded();
+    await pack.locator('canvas').first().waitFor({ timeout: 15000 });
+    await page.evaluate(() => { window.__drawn = document.querySelector('.chart--pack .u-over'); });
+    await change({ last_car: 'c2' });
+    assert.equal(await same(), true, 'another car opened elsewhere: the chart on screen stays');
+    const theme = await page.evaluate(() => document.documentElement.dataset.theme);
+    await change({ theme: theme === 'light' ? 'dark' : 'light' });
+    assert.equal(await same(), false, 'another theme: drawn again in its colours');
+    await pack.locator('canvas').first().waitFor({ timeout: 15000 });
+    assert.deepEqual(faults, []);
+  } finally { await context.close(); }
+});
+
 test('Overview battery chart: buckets of 1 s (a period of 720 s or less) have no .min or .max, and the CSV\'s lowest and highest are the mean', { skip: SKIP, timeout: 120000 }, async () => {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'en-US', timezoneId: 'America/Los_Angeles', acceptDownloads: true, serviceWorkers: 'block' });
+  await atServerTime(context, server.origin);
   const page = await context.newPage();
   const faults = [];
   page.on('pageerror', (e) => faults.push(e.message));
@@ -201,6 +243,7 @@ test('Overview battery chart: buckets of 1 s (a period of 720 s or less) have no
 
 test('Overview battery chart: no pack readings in the period (Tesla API only) leaves the plot and chips out and says why', { skip: SKIP, timeout: 120000 }, async () => {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'en-US', timezoneId: 'America/Los_Angeles', serviceWorkers: 'block' });
+  await atServerTime(context, server.origin);
   const page = await context.newPage();
   const faults = [];
   page.on('pageerror', (e) => faults.push(e.message));

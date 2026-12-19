@@ -174,6 +174,38 @@ async function overview(browser, server, { batteryC, pre = false, dc = false, co
 
 const battery = (card) => card.locator('.temp-row', { has: card.page().locator('.temp-label', { hasText: /^Battery$/ }) });
 
+test('the Temperatures card: a motor\'s row keeps its height as its power turns to regen, on desktop and phone', { skip: !playwright && 'Playwright is not installed', timeout: 120000 }, async () => {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer();
+  try {
+    for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }, { width: 360, height: 780 }]) {
+      const heights = [];
+      for (const kw of [9, -1.5, 32, -64, 188]) {
+        const context = await browser.newContext({ viewport, isMobile: viewport.width < 600, hasTouch: viewport.width < 600, serviceWorkers: 'block' });
+        const page = await context.newPage();
+        await page.route(/\/api\/v1\/events/, (route) => route.abort());
+        await page.route(/\/api\/v1\/cars\/c1\/now(\?|$)/, async (route) => {
+          const res = await route.fetch();
+          const n = await res.json();
+          for (const [side, c] of [['front', 48], ['rear', 60]]) {
+            const pair = (value) => ({ ...n.speed_kph, value });
+            Object.assign(n, { [`${side}_motor_c`]: pair(c), [`${side}_magnet_c`]: pair(c - 8), [`${side}_inverter_c`]: pair(c - 25), [`${side}_motor_kw`]: pair(kw) });
+          }
+          await route.fulfill({ response: res, json: n });
+        });
+        await page.goto(`${server.origin}/cars/c1`);
+        await page.waitForFunction(() => document.documentElement.dataset.ready === 'car', null, { timeout: 30000 });
+        const rows = page.locator('.temp-parts .kv-row', { hasText: /motor/ });
+        assert.equal(await rows.count(), 2);
+        assert.match(await rows.first().innerText(), new RegExp(`${kw < 0 ? '[-−]' : '· *'}\\s*${Math.abs(kw)}(\\.0)?\\s*kW`), 'its power is shown while driving');
+        heights.push(await rows.evaluateAll((els) => els.map((e) => Math.round(e.getBoundingClientRect().height)).join('+')));
+        await context.close();
+      }
+      assert.equal(new Set(heights).size, 1, `${viewport.width} px wide, power in and out: ${heights.join(', ')}`);
+    }
+  } finally { await browser.close(); await server.stop(); }
+});
+
 test('the Temperatures card: a warmed pack, a too-hot one and the three snowflakes', { skip: !playwright && 'Playwright is not installed', timeout: 240000 }, async () => {
   const { hash32 } = await import(MODULE);
   const browser = await playwright.chromium.launch();

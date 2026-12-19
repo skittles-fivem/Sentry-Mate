@@ -802,6 +802,7 @@ export async function mount(ctx) {
     const coded = mine.filter((x) => x.car_code);
     replace(carCmdBox,
       h('p', { class: 'note' }, 'Before your own risky commands, such as unlock, Sentry Mate always asks you to confirm. It can ask for more. This counts for you, on every car.'),
+      c.outside_password ? h('p', { class: 'note' }, 'Away from your home network they always ask for your password.') : null,
       h('div', { class: 'cc-groups' }, step('password', 'Ask for my password'), two || c.steps.code ? step('code', 'Ask for my 2FA code') : null),
       two ? null : c.steps.code
         ? h('p', { class: 'warn cc-line' }, icon('warn', 'ico--sm'), needsTwo.length ? `Your risky commands are refused until you set up two-step sign-in: you ask for a 2FA code, and so does an admin on ${names(needsTwo)}.` : 'Your risky commands are refused until you set up two-step sign-in, or turn this off.')
@@ -818,7 +819,7 @@ export async function mount(ctx) {
       run: (cred) => ctx.api.put(CC_OWN, { steps: { [key]: on }, ...cred }),
     });
     if (!ctx.alive()) return;
-    if (r && !r.failed) { S.carCommands = r; flash(on ? `Your risky commands now ask for ${what}.` : `Your risky commands no longer ask for ${what}.`); }
+    if (r && !r.failed) { S.carCommands = r; flash(on ? `Your risky commands now ask for ${what}.` : `Your risky commands no longer ask for ${what}${key === 'password' && r.outside_password ? ' on your home network' : ''}.`); }
     if (r?.failed) flash(ccWords(r.failed), { kind: 'error' });
     paintCarCommands();
   }
@@ -1294,28 +1295,26 @@ export async function mount(ctx) {
     const f = field({ label: 'Addresses of your reverse proxies', name: 'trusted_proxies', value: S.settings.trusted_proxies.join(', '),
       hint: 'As this server sees them, for example 192.0.2.5 or 192.0.2.0/24; more than one with a comma between. Empty: none.',
       attrs: { autocomplete: 'off', spellcheck: 'false' } });
-    const done = openDialog({
-      title: 'Reverse proxies', wide: true,
-      body: [h('p', null, 'The server believes what these addresses say about who is asking. List only a proxy of your own that sets X-Forwarded-For, and let nobody reach this server from the same address without passing it: such a visitor could claim to be at home.'),
-        h('p', null, 'From a listed address, a request that names no visitor counts as coming from outside your home network. So never enter the range your own devices at home are in.'), f.el],
-      actions: [{ label: 'Cancel', value: null }, { label: 'Save', value: true, kind: 'primary', onClick: async () => {
+    return askControl(ctx, {
+      title: 'Reverse proxies', submit: 'Save', extra: [f],
+      intro: [h('p', null, 'The server believes what these addresses say about who is asking. List only a proxy of your own that sets X-Forwarded-For, and let nobody reach this server from the same address without passing it: such a visitor could claim to be at home.'),
+        h('p', null, 'From a listed address, a request that names no visitor counts as coming from outside your home network. So never enter the range your own devices at home are in.')],
+      run: async (cred) => {
         const list = f.value().split(/[\s,]+/).filter(Boolean);
-        try {
-          S.settings = await ctx.api.patch('settings', { version: S.settings.version, trusted_proxies: list });
-        } catch (e) {
-          // (another 409 says itself what to do: a list that would shut this admin out, a server whose data moved)
-          if (e.code === 'stale_version') {
-            S.settings = await ctx.api.get('settings').catch(() => S.settings);
-            f.setError('Someone else changed the server settings meanwhile. Check the list and save again.');
-          } else f.setError(errText(e));
-          return false;
-        }
+        S.settings = await ctx.api.patch('settings', { version: S.settings.version, trusted_proxies: list, ...cred });
         if (ctx.alive()) { paintProxies(); flash('Reverse proxies saved. They count from now on.'); }
+      },
+      // (a 409 but for this one says itself what to do: a list that would shut this admin out, a server whose data moved)
+      fail: (e) => {
+        // (the page was left while it was saved: the dialog goes with it)
+        if (e?.name === 'AbortError' || !ctx.alive()) return false;
+        if (e.code === 'stale_version') {
+          ctx.api.get('settings').then((s) => { S.settings = s; }, () => {});
+          f.setError('Someone else changed the server settings meanwhile. Check the list and save again.');
+        } else f.setError(errText(e));
         return true;
-      } }],
+      },
     });
-    f.input.focus({ preventScroll: true });
-    return done;
   }
 
   /* ---------------------------------------------------------------- the page */

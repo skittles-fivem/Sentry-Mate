@@ -65,7 +65,9 @@ function cards() {
   const temps = {};
   for (const row of tp ? tp.querySelectorAll('.temp-row') : []) temps[norm(row.querySelector('.temp-label').textContent)] = norm(row.querySelector('.temp-val').textContent);
   const parts = {};
-  for (const row of tp ? tp.querySelectorAll('.temp-parts .kv-row') : []) parts[norm(row.querySelector('dt').textContent)] = norm(row.querySelector('dd').textContent);
+  // (as read on screen: without the unseen copies that keep a value's width)
+  const seen = (el) => { const c = el.cloneNode(true); for (const x of c.querySelectorAll('.steady-size')) x.remove(); return norm(c.textContent); };
+  for (const row of tp ? tp.querySelectorAll('.temp-parts .kv-row') : []) parts[norm(row.querySelector('dt').textContent)] = seen(row.querySelector('dd'));
   // the Tyres card: each tyre's name → its pressure, temperature and note, and the wheels marked low on the drawing
   const yp = panelOf('Tyres');
   const tyres = {};

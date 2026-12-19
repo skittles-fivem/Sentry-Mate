@@ -273,8 +273,62 @@ async fn with_nothing_set_a_command_asks_for_nothing_more() {
     }
     let v = ok(admin.get(&k.url("/control")).await);
     let none = json!({ "password": false, "code": false, "car_code": false, "car_code_slot": false,
-                       "set_by_admin": [] });
+                       "set_by_admin": [], "outside_password": true, "outside": false });
     assert_eq!(v["steps"], none);
+}
+
+/// Away from home a risky command asks for the password, whoever sends it, until an admin turns that off.
+#[tokio::test]
+async fn away_from_home_a_risky_command_asks_for_the_password() {
+    let (k, mut admin, _link) = Kit::ready().await;
+    let (mut a, _) = driver(&k, &mut admin, "driver-a").await;
+    // (a proxy that passes a visitor from the internet on: that makes a request one from outside, as its address does)
+    let from = async |c: &mut Client, body: Value| {
+        let (key, body) = (new_key(), body.to_string());
+        let h = [("content-type", "application/json"), ("idempotency-key", &*key), ("x-forwarded-for", "203.0.113.9")];
+        c.request("POST", &k.url("/commands"), Some(body.as_bytes()), &h).await
+    };
+    let steps = async |c: &mut Client| {
+        let r = c.request("GET", &k.url("/control"), None, &[("x-forwarded-for", "203.0.113.9")]).await;
+        ok(r)["steps"].clone()
+    };
+    let unlock = || json!({ "verb": "unlock" });
+    let before = count(&k).await;
+    for c in [&mut admin, &mut a] {
+        let s = steps(c).await;
+        assert_eq!((&s["password"], &s["outside"], &s["code"]), (&json!(true), &json!(true), &json!(false)));
+        assert_eq!(s["set_by_admin"], json!([]));
+        assert_eq!(needs(&from(c, unlock()).await), json!(["password"]));
+        let wrong = json!({ "verb": "unlock", "confirm": { "password": "not the password at all" } });
+        is(&from(c, wrong).await, 403, "step_failed");
+        assert_eq!(count(&k).await, before, "nothing was sent");
+    }
+    let right = json!({ "verb": "unlock", "confirm": { "password": PASSWORD } });
+    let r = from(&mut a, right).await;
+    assert_eq!(r.status, 202, "{}", r.text());
+    k.until(&mut a, r.json()["id"].as_str().unwrap(), "done").await;
+    // what opens nothing asks for nothing, and at home neither does an unlock
+    let r = from(&mut a, json!({ "verb": "lock" })).await;
+    assert_eq!(r.status, 202, "{}", r.text());
+    k.until(&mut a, r.json()["id"].as_str().unwrap(), "done").await;
+    let id = k.sent(&mut a, "unlock", json!({})).await;
+    k.until(&mut a, &id, "done").await;
+    // wrong ones typed from outside stop it there for an hour, and never at home, where none is asked for
+    for _ in 0..4 {
+        let wrong = json!({ "verb": "unlock", "confirm": { "password": "not the password at all" } });
+        is(&from(&mut a, wrong).await, 403, "step_failed");
+    }
+    is(&from(&mut a, unlock()).await, 403, "t2_locked");
+    let v = ok(a.get(&k.url("/control")).await);
+    assert_eq!(v["limits"]["steps_locked_until_ms"], Value::Null);
+    let id = k.sent(&mut a, "unlock", json!({})).await;
+    k.until(&mut a, &id, "done").await;
+    // turned off: as at home
+    k.settings(&mut admin, json!({ "outside_password": false })).await;
+    assert_eq!(steps(&mut a).await["password"], json!(false));
+    let r = from(&mut a, unlock()).await;
+    assert_eq!(r.status, 202, "{}", r.text());
+    k.until(&mut a, r.json()["id"].as_str().unwrap(), "done").await;
 }
 
 /// Two-step sign-in turned on for an account; each call gives a code not used yet.

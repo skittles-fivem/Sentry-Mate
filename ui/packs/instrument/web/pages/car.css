@@ -323,3 +323,4 @@
    pieces, never inside one */
 .kv dd:has(.kv-pieces) { white-space: normal; min-width: 0; max-width: 100%; }
 .kv-pieces > span:not(.kv-sep) { white-space: nowrap; }
+.kv-pieces > .steady { justify-items: end; }

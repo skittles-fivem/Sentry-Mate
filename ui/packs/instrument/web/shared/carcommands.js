@@ -294,7 +294,7 @@ export function readControl(d, nowMs) {
     limits: { car: left(most.car_left, most.car_next_ms) },
     locked_until_ms: num(most.steps_locked_until_ms),
     driver_right: typeof d?.driver_right === 'boolean' ? d.driver_right : null,
-    steps: { password: !!steps.password, code: !!steps.code, car_code: !!steps.car_code, slot: steps.car_code_slot !== false, by_admin: Array.isArray(steps.set_by_admin) ? steps.set_by_admin : [] },
+    steps: { password: !!steps.password, code: !!steps.code, car_code: !!steps.car_code, slot: steps.car_code_slot !== false, by_admin: Array.isArray(steps.set_by_admin) ? steps.set_by_admin : [], outside: steps.outside === true, outside_password: steps.outside_password === true },
     heard_ms: heard,
     online: r.online !== false && heard != null,
     ble: r.ble ?? null,
@@ -1234,7 +1234,8 @@ export function stepsText(c) {
   const on = [c.steps.password && 'your password', c.steps.code && 'your 2FA code', c.steps.car_code && 'the car code'].filter(Boolean);
   const list = listed(on);
   const risks = [];
-  if (!c.steps.password) risks.push('Password not asked: anyone at a browser or phone where you are signed in, or with a stolen sign-in, can open the car.');
+  if (!c.steps.password) risks.push(c.steps.outside_password ? 'Password not asked on your home network: anyone there at a browser or phone where you are signed in can open the car. Away from home it is always asked.'
+    : 'Password not asked: anyone at a browser or phone where you are signed in, or with a stolen sign-in, can open the car.');
   if (!c.steps.code) risks.push('2FA code not asked: anyone with your sign-in (and your password, if it is asked for) can open the car.');
   if (!c.steps.car_code) risks.push('Car code not asked: this server, or anyone who takes it over, can send every command that is on for the car, unlock included.');
   return { line: on.length ? `Commands that open the car, or turn Sentry off, ask for a confirmation and ${list}.` : 'Commands that open the car, or turn Sentry off, ask for a confirmation only.', risks, none: false };

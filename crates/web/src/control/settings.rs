@@ -342,7 +342,7 @@ fn settings_version(s: &Control, cars: &[CarId]) -> ApiResult<u64> {
             (slug, car)
         })
         .collect();
-    version_of(&(s.enabled, shown))
+    version_of(&(s.enabled, s.outside_password, shown))
 }
 
 /// The groups that can be turned on, with their verbs (`tier`: the highest the verb can have).
@@ -370,8 +370,9 @@ fn grant_json(app: &AppState, v: &Viewer, g: &Grant) -> Value {
     })
 }
 
+/// What the account is asked for at home ([`Control::outside_password`] is told once, for every car).
 fn asked_json(s: &Control, who: Who<'_>, slug: &str) -> Value {
-    let a = perm::risky_steps(s, who, slug, false);
+    let a = perm::risky_steps(s, who, slug, false, false);
     json!({ "password": a.password, "code": a.code, "car_code": a.car_code, "slot": a.slot.is_some() })
 }
 
@@ -440,6 +441,7 @@ fn view(app: &AppState, v: &Viewer) -> ApiResult<Json<Value>> {
     }
     Ok(Json(json!({
         "version": settings_version(&s, &seen)?, "enabled": s.enabled, "can_turn_on": v.sees_every_car(),
+        "outside_password": s.outside_password,
         "broker_on": broker.is_some_and(|b| b.enabled) && app.service::<broker::BrokerService>().is_ok(),
         "groups": catalog(), "cars": cars,
     })))
@@ -536,17 +538,18 @@ impl CarPatch {
     }
 }
 
-/// `PUT /settings/car-control`: `{ version, enabled?, cars?: { c1: {...} }, confirm_password, code? }`, only what is
-/// to change.
+/// `PUT /settings/car-control`: `{ version, enabled?, outside_password?, cars?: { c1: {...} }, confirm_password, code? }`,
+/// only what is to change.
 async fn change_settings(
     State(app): State<AppState>,
     Admin(v): Admin,
     headers: HeaderMap,
     body: JsonBody,
 ) -> ApiResult<Json<Value>> {
-    body.only(&["version", "enabled", "cars", "confirm_password", "code"])?;
+    body.only(&["version", "enabled", "outside_password", "cars", "confirm_password", "code"])?;
     let version = body.version()?;
     let enabled = body.bool("enabled")?;
+    let outside = body.bool("outside_password")?;
     let patches: Vec<(String, CarPatch)> = cars_of(&app, &v, &body, "cars")?
         .into_iter()
         .map(|(c, p)| Ok((ids::car(c), CarPatch::read(format!("cars.{}", ids::car(c)), p)?)))
@@ -561,7 +564,12 @@ async fn change_settings(
             // (it turns cars this admin may not see back on)
             v2.every_car("Only an admin who sees every car can turn car control on.")?;
         }
+        if outside == Some(false) && s.outside_password {
+            // (it counts for the cars this admin may not see too)
+            v2.every_car("Only an admin who sees every car can turn this off.")?;
+        }
         s.enabled = enabled.unwrap_or(s.enabled);
+        s.outside_password = outside.unwrap_or(s.outside_password);
         let pairings = pairing::load(&*app.service::<Engine>()?)?;
         for (slug, p) in &patches {
             p.on(s.cars.entry(slug.clone()).or_default(), pairings.cars.get(slug))?;
@@ -644,7 +652,9 @@ fn own_view(app: &AppState, v: &Viewer) -> ApiResult<Json<Value>> {
         })
         .collect();
     let own = s.steps.get(&me.id).copied().unwrap_or_default();
-    Ok(Json(json!({ "steps": own, "two_step": me.view.two_step, "cars": cars })))
+    Ok(Json(json!({
+        "steps": own, "two_step": me.view.two_step, "outside_password": s.outside_password, "cars": cars,
+    })))
 }
 
 /// `GET /account/car-control`: what the account asks of itself, and what an admin asks of it on each car it controls.
@@ -960,6 +970,11 @@ fn entries(app: &AppState, c: &Changed) -> Vec<(&'static str, String, String)> {
     let mut out = Vec::new();
     if b.enabled != a.enabled {
         let said = format!("Turned car control {} for every car.", if a.enabled { "on" } else { "off" });
+        out.push(("car-control-switched", target("settings", None, KEY), said));
+    }
+    if b.outside_password != a.outside_password {
+        let now = if a.outside_password { "now ask" } else { "no longer ask" };
+        let said = format!("Risky car commands from outside the home network {now} for the password, on every car.");
         out.push(("car-control-switched", target("settings", None, KEY), said));
     }
     let account = |id: &str| {

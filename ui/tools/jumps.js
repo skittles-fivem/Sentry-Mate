@@ -41,6 +41,7 @@
 'use strict';
 
 const path = require('path');
+const { atServerTime } = require('./page-clock');
 const http = require('http');
 const { startServer, killChildren, TILE_HOSTS, BLANK_TILE, ROUTES } = require('./check');
 
@@ -230,9 +231,13 @@ function jumpsInit(arg) {
         return best ? `${best.gone ? best.k.split('>').slice(-3).join(' > ') : sel(best.el)} ${best.how}` : null;
       };
       const heldBy = (k) => {
+        let nearest = true;
         for (let up = k.lastIndexOf('>'); up > 0; up = k.lastIndexOf('>', up - 1)) {
           const p = now.get(k.slice(0, up)), q = last.get(k.slice(0, up));
-          if (p && q) return Math.abs(p.h - q.h) <= MOVE_PX;
+          if (!p || !q) continue;
+          // (one further out holds it too when all of it is above the screen: the pill in a space kept for two lines)
+          if (Math.abs(p.h - q.h) <= MOVE_PX && (nearest || (q.vbot <= lastView.top && p.vbot <= view.top))) return true;
+          nearest = false;
         }
         return false;
       };
@@ -401,6 +406,7 @@ async function visit(browser, server, pack, pageId, url, devName, o) {
       if (u && u.protocol === 'https:' && TILE_HOSTS.has(u.host)) return route.fulfill({ status: 200, contentType: 'image/png', headers: { 'access-control-allow-origin': '*' }, body: BLANK_TILE }).catch(() => {});
       return route.abort('blockedbyclient').catch(() => {});
     });
+    await atServerTime(context, server.origin);
     await context.addInitScript(jumpsInit, { anchorOff: dev.engine === 'webkit' });
     const page = await context.newPage();
     const errors = [];

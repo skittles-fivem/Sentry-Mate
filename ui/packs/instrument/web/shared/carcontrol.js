@@ -10,6 +10,7 @@
 //   CC_FLAGS                the switches of a car beside its groups: { key: [name, what it does, [verbs]] }
 //   CC_RISK                 what each step that is off leaves open, and what it stops when on ({ password, code, car_code })
 //   CC_RISK_THEIRS          the same, asked by an admin of another person or of everyone on a car
+//   CC_RISK_OUTSIDE         the same of the password away from home ({ on, off })
 //   CC_TRUST                the whole trust statement, as paragraphs
 //   CC_LIMITS               what Sentry Mate's roles do not separate
 //   CC_KEYS, CC_KILL        where the keys are on the car's own screen; how to cut the Sentry USB off there
@@ -105,13 +106,18 @@ const FLAG_OF = Object.fromEntries(Object.entries(CC_FLAGS).flatMap(([k, f]) => 
 export const ccFlagOf = (verb) => FLAG_OF[verb] || null;
 
 export const CC_RISK = Object.freeze({
-  password: { off: 'Off: anyone at a browser or phone where you are signed in, or with a stolen sign-in, can open the car.', on: 'On: they also need your password.' },
+  password: { off: 'Off: anyone at a browser or phone where you are signed in, or with a stolen sign-in, can open the car. Away from home it is asked for all the same, unless an admin turned that off.', on: 'On: they also need your password.' },
   code: { off: 'Off: anyone with your sign-in (and your password, if it is asked for) can open the car.', on: 'On: they also need your authenticator app.' },
   car_code: { off: 'Off: this server, or anyone who takes it over, can send every command that is on for the car, unlock included.', on: 'On: risky commands also need a code from an authenticator app that the Sentry USB checks itself.' },
 });
+/** The password away from home, for every car and everyone: one switch, on until an admin turns it off. */
+export const CC_RISK_OUTSIDE = Object.freeze({
+  off: 'Off: away from home, anyone at a browser or phone where you are signed in, or with a stolen sign-in, can open the car, unless that car or person asks for the password every time.',
+  on: 'On: a command that opens the car, or turns Sentry off, asks for the password when it does not come from your home network.',
+});
 /** The same steps when an admin asks them of one other person, and of everyone on a car. */
 export const CC_RISK_THEIRS = Object.freeze({
-  password: { off: 'Off: anyone at a browser or phone where they are signed in, or with their stolen sign-in, can open the car, unless they ask more of themselves.', on: 'On: whoever it is also needs their password.' },
+  password: { off: 'Off: anyone at a browser or phone where they are signed in, or with their stolen sign-in, can open the car, unless they ask more of themselves. Away from home it is asked for all the same, unless an admin turned that off.', on: 'On: whoever it is also needs their password.' },
   code: { off: 'Off: anyone with their sign-in (and their password, if it is asked for) can open the car, unless they ask more of themselves.', on: 'On: whoever it is also needs their authenticator app.' },
 });
 /** The Sentry USB's own page, as it names things (its Pairing card has no "Broker": that is behind a button). */
@@ -125,8 +131,9 @@ export const CC_CODE_WARNING = 'Only the switch on the Sentry USB protects again
 export const CC_KEYS = KEYS_PLACE;
 
 export const CC_TRUST = Object.freeze([
-  ['', 'By default, car commands need no password and no 2FA code. Anyone signed in with a permission can send a command with one click, or with one confirm for the ones that need care. That includes unlocking and opening the car.'],
-  ['Ask for my password', 'Each person’s own choice, off at first. Off: anyone with your signed-in session (an unlocked browser or phone, a stolen session cookie) can open the car. On: they also need your password.'],
+  ['', 'On your home network, car commands need no password and no 2FA code by default. Anyone signed in with a permission can send a command with one click, or with one confirm for the ones that need care. That includes unlocking and opening the car.'],
+  ['Password away from home', 'For every car and everyone, on at first. On: a command that opens the car, or turns Sentry off, asks for the password when it does not come from your home network. Off: it asks for no more than at home.'],
+  ['Ask for my password', 'Each person’s own choice, off at first. Off: on your home network, anyone with your signed-in session (an unlocked browser or phone, a stolen session cookie) can open the car. On: they also need your password.'],
   ['Ask for my 2FA code', 'Each person’s own choice, off at first. Off: anyone with your session (and your password, if it is asked for) can open the car. On: they also need your authenticator.'],
   ['Car code', 'For each car, the switch on the Sentry USB, off at first. Off: this server, or anyone who takes it over, can send every command that is on for the car, unlock included, as if it held a car key; the steps above are checked by this server alone and do not stop that. On: risky commands, which include everything that opens the car, also need a code that only the Sentry USB checks, so a hacked server cannot open the car. It can still send the other commands that are on.'],
   ['', 'An admin may ask for more from the people and cars they manage; you can add more, never less.'],

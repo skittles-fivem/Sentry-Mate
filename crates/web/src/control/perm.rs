@@ -11,7 +11,8 @@
 //!   protection, else the two-step code too (G.4).
 //! - [`Grant::check`], [`Car::check`]: what may be saved.
 //!
-//! Every field is off or empty until an admin says otherwise, so a document of an older version reads as it was.
+//! Every field is off or empty until an admin says otherwise, so a document of an older version reads as it was. The one
+//! exception takes nothing away at home: [`Control::outside_password`] is on until an admin turns it off.
 
 use carlink::registry::{self, Group, Name, VERBS, Verb};
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,9 @@ pub struct Control {
     pub v: u32,
     /// The switch for every car.
     pub enabled: bool,
+    /// A risky command that comes from outside the home network asks for the account's password, whoever sends it and
+    /// to whichever car. On by itself, also in a document from before there was a choice.
+    pub outside_password: bool,
     /// Account id (`a2`) -> the steps it asks of itself, on every car.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub steps: BTreeMap<String, Steps>,
@@ -41,7 +45,14 @@ pub struct Control {
 
 impl Default for Control {
     fn default() -> Control {
-        Control { v: V, enabled: false, steps: BTreeMap::new(), cars: BTreeMap::new(), admin_gained: Vec::new() }
+        Control {
+            v: V,
+            enabled: false,
+            outside_password: true,
+            steps: BTreeMap::new(),
+            cars: BTreeMap::new(),
+            admin_gained: Vec::new(),
+        }
     }
 }
 
@@ -356,19 +367,32 @@ pub fn minimum(s: &Control, who: Who<'_>, car: &str) -> Steps {
 }
 
 /// What a risky (T2) command of `who` on `car` asks for. `pi_car_code`: the Pi's own switch, from its last verified
-/// status.
-pub fn risky_steps(s: &Control, who: Who<'_>, car: &str, pi_car_code: bool) -> Asked {
+/// status. `outside`: the request does not come from the home network.
+pub fn risky_steps(s: &Control, who: Who<'_>, car: &str, pi_car_code: bool, outside: bool) -> Asked {
     let c = s.cars.get(car);
     let asked = s.steps.get(who.id).copied().unwrap_or_default().or(minimum(s, who, car));
     let slot = c.and_then(|c| {
         if who.admin { c.admin_cc.get(who.id).cloned() } else { c.grants.get(who.id).and_then(|g| g.cc_slot.clone()) }
     });
-    Asked { password: asked.password, code: asked.code, car_code: pi_car_code || c.is_some_and(|c| c.car_code), slot }
+    Asked {
+        password: asked.password || (outside && s.outside_password),
+        code: asked.code,
+        car_code: pi_car_code || c.is_some_and(|c| c.car_code),
+        slot,
+    }
 }
 
 /// [`risky_steps`] for a risky command, nothing for any other. Only asked once [`may`] said yes.
-pub fn steps(s: &Control, who: Who<'_>, car: &str, verb: &Verb, args: &Map<String, Value>, pi_car_code: bool) -> Asked {
-    if registry::tier(verb, args) < 2 { Asked::default() } else { risky_steps(s, who, car, pi_car_code) }
+pub fn steps(
+    s: &Control,
+    who: Who<'_>,
+    car: &str,
+    verb: &Verb,
+    args: &Map<String, Value>,
+    pi_car_code: bool,
+    outside: bool,
+) -> Asked {
+    if registry::tier(verb, args) < 2 { Asked::default() } else { risky_steps(s, who, car, pi_car_code, outside) }
 }
 
 /// The Schedules tab: also while commands are off by themselves or the pairing is not verified (the tab then shows what
@@ -413,7 +437,8 @@ pub fn level(before: &Control, after: &Control) -> Level {
     let slugs: BTreeSet<&String> = before.cars.keys().chain(after.cars.keys()).collect();
     let cars =
         slugs.into_iter().any(|c| adds(before.cars.get(c).unwrap_or(&no_car), after.cars.get(c).unwrap_or(&no_car)));
-    if (after.enabled && !before.enabled) || own_steps || cars { Level::Full } else { Level::Password }
+    let outside = before.outside_password && !after.outside_password;
+    if (after.enabled && !before.enabled) || outside || own_steps || cars { Level::Full } else { Level::Password }
 }
 
 fn adds(b: &Car, a: &Car) -> bool {
@@ -651,17 +676,32 @@ mod tests {
             let mut s = all_on(driver(&["access"]));
             change(&mut s);
             for (who, want) in [(ADMIN, admin), (DRIVER, drv)] {
-                let a = steps(&s, who, "c1", unlock, &Map::new(), *pi);
+                let a = steps(&s, who, "c1", unlock, &Map::new(), *pi, false);
                 assert_eq!((a.password, a.code, a.car_code), *want, "{what}: {}", who.id);
                 // never for a T0 or T1 command
                 for verb in ["climate-on", "honk", "trunk-close"] {
-                    let a = steps(&s, who, "c1", registry::row(verb).unwrap(), &Map::new(), *pi);
+                    let a = steps(&s, who, "c1", registry::row(verb).unwrap(), &Map::new(), *pi, true);
                     assert_eq!(a, Asked::default(), "{what}: {verb}");
                 }
             }
         }
+        // away from home: the password of everyone, admins too, beside what else is asked, until the switch is off
+        let mut s = all_on(driver(&["access"]));
+        assert!(serde_json::from_value::<Control>(json!({ "enabled": true })).unwrap().outside_password);
+        for who in [ADMIN, DRIVER] {
+            let asked = |s: &Control, outside| {
+                let a = steps(s, who, "c1", unlock, &Map::new(), true, outside);
+                (a.password, a.code, a.car_code)
+            };
+            assert_eq!((asked(&s, true), asked(&s, false)), ((true, false, true), (false, false, true)));
+            s.outside_password = false;
+            assert_eq!(asked(&s, true), (false, false, true));
+            s.cars.get_mut("c1").unwrap().min = PW;
+            assert_eq!(asked(&s, true), (true, false, true), "the car's own minimum stays");
+            s = all_on(driver(&["access"]));
+        }
         let mut s = all_on(Grant { cc_slot: Some("cc-00000002".into()), ..driver(&["access"]) });
-        let slot = |s: &Control, who| steps(s, who, "c1", unlock, &Map::new(), true).slot;
+        let slot = |s: &Control, who| steps(s, who, "c1", unlock, &Map::new(), true, false).slot;
         assert_eq!((slot(&s, ADMIN), slot(&s, DRIVER).as_deref()), (None, Some("cc-00000002")));
         s.cars.get_mut("c1").unwrap().admin_cc.insert("a1".into(), "cc-00000001".into());
         assert_eq!(slot(&s, ADMIN).as_deref(), Some("cc-00000001"));
@@ -760,6 +800,7 @@ mod tests {
         let lower: &[(&str, Change)] = &[
             ("one's own steps", |s| s.steps.clear()),
             ("one of them", |s| s.steps.get_mut("a2").unwrap().code = false),
+            ("the password away from home", |s| s.outside_password = false),
             ("the car's password", |s| car(s).min.password = false),
             ("the car's code", |s| car(s).min.code = false),
             ("the car code", |s| car(s).car_code = false),

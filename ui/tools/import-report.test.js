@@ -207,9 +207,14 @@ for (const pack of BUILTIN_PACKS) {
         }
         return j;
       };
+      // (no live updates: they bring the dev server's own values over the ones put in here)
+      await odd.route('**/api/v1/events*', (route) => route.abort());
       await odd.route((u) => /^\/api\/v1\/imports(\/im\d+)?$/.test(u.pathname), async (route) => {
         if (route.request().method() !== 'GET') return route.continue();
-        const r = await route.fetch();
+        // (always the whole answer: a page opened before has its tag, and a 304 has no body to rewrite)
+        const headers = { ...route.request().headers() };
+        delete headers['if-none-match'];
+        const r = await route.fetch({ headers });
         const body = await r.json();
         if (Array.isArray(body.items)) body.items.forEach(rewrite); else rewrite(body);
         await route.fulfill({ response: r, json: body });
@@ -239,9 +244,13 @@ for (const pack of BUILTIN_PACKS) {
       // im5 rewritten as a CAN export checked and left `ready`, then abandoned: a new import holds the slot, so it says
       // to wait for that one, and never that logs were stored (most such exports stored none)
       const leftCan = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+      // (no live updates: they bring the dev server's own values over the ones put in here)
+      await leftCan.route('**/api/v1/events*', (route) => route.abort());
       await leftCan.route((u) => /^\/api\/v1\/imports(\/im\d+)?$/.test(u.pathname), async (route) => {
         if (route.request().method() !== 'GET') return route.continue();
-        const r = await route.fetch();
+        const headers = { ...route.request().headers() };
+        delete headers['if-none-match']; // (always the whole answer, as above)
+        const r = await route.fetch({ headers });
         const body = await r.json();
         const one = (j) => { if (j?.id === 'im5') Object.assign(j, { status: 'failed', resumes: 0, checked_ms: j.checked_ms || j.created_ms || 1764500000000,
           error: { code: 'abandoned', message: 'Left unfinished for 2 hours; a new import took its place.' } }); };

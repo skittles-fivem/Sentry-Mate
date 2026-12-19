@@ -104,7 +104,7 @@ def patch_settings(req):
     bad, rule = {}, {}
     known = ("version", "units", "range", "car_order", "geocode", "tiles", "release_check", "outside_links",
              "outbound", "trusted_proxies", "host_names", "cert_private_names", "default_time_zone",
-             "import_gap_fill", "full_rebuild")
+             "import_gap_fill", "full_rebuild", "confirm_password", "code")
     for k in body:
         if k not in known:
             bad[k] = "Unknown field."
@@ -269,12 +269,15 @@ def patch_settings(req):
         raise not_allowed(EVERY_ACCOUNT_WORDS)
     if cur["trusted_proxies"] != new["trusted_proxies"] and _shut_out(req, new["trusted_proxies"]):
         raise conflict("two_step_first", SHUTS_YOU_OUT_WORDS)
+    if cur["trusted_proxies"] != new["trusted_proxies"]:
+        from .tesla import reconfirm
+        reconfirm(req, body)
     with st.lock:
         new["version"] = cur["version"] + 1
         st.server_settings = new
         accounts = list(st.accounts.values())
     st.record(req.account, "settings-changed", "settings:server",
-              "Changed the server settings: " + ", ".join(sorted(k for k in body if k != "version")) + ".")
+              "Changed the server settings: " + ", ".join(sorted(k for k in body if k not in ("version", "confirm_password", "code"))) + ".")
     if any(cur[k] != new[k] for k in ("units", "range", "car_order")):
         # preferences default from these: everyone's (merged) preferences may have changed
         for a in accounts:
