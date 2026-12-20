@@ -163,6 +163,9 @@ pub struct Bundle {
     /// Charge id, the cost it kept before the owner typed one (comes back if the typed one is taken off).
     #[serde(default)]
     pub costs_before: Vec<(u64, CostEntry)>,
+    /// The kinds of charger set on the charges.
+    #[serde(default)]
+    pub charger_types: Vec<crate::charger_types::Set>,
 }
 
 impl Bundle {
@@ -179,6 +182,7 @@ impl Bundle {
             costs: Vec::new(),
             purposes: Vec::new(),
             costs_before: Vec::new(),
+            charger_types: Vec::new(),
         }
     }
 
@@ -292,6 +296,7 @@ pub fn collect(db: &Db, car: CarId, source: Source, spans: &[(u64, u64)]) -> Res
     }
     let drives: Vec<(u64, u64)> = b.drives.iter().map(|d| (d.id, d.start_ms)).collect();
     b.purposes = logbook::read_purposes(db, car, &drives)?;
+    b.charger_types = crate::charger_types::on(db, car, b.source, &b.charges)?;
     b.samples.sort_by_key(|p| p.t_ms);
     b.samples.dedup_by_key(|p| p.t_ms);
     b.points.sort_by_key(|p| p.t_ms);
@@ -314,6 +319,7 @@ pub(crate) fn refresh_owned(db: &Db, car: CarId, b: &mut Bundle) -> Result<()> {
     }
     let drives: Vec<(u64, u64)> = b.drives.iter().map(|d| (d.id, d.start_ms)).collect();
     b.purposes = logbook::read_purposes(db, car, &drives)?;
+    b.charger_types = crate::charger_types::on(db, car, b.source, &b.charges)?;
     Ok(())
 }
 
@@ -335,6 +341,7 @@ pub(crate) fn detach(db: &Db, car: CarId, b: &Bundle) -> Result<()> {
     }
     let drives: Vec<(u64, u64)> = b.purposes.iter().map(|(id, s, _)| (*id, *s)).collect();
     logbook::take_purposes(db, car, &drives)?;
+    crate::charger_types::take(db, car, &b.charger_types)?;
     Ok(())
 }
 
@@ -401,6 +408,7 @@ pub(crate) fn attach(db: &Db, car: CarId, b: &Bundle) -> Result<()> {
     let purposes: Vec<(u64, u64, OwnPurpose)> =
         b.purposes.iter().map(|(did, s, p)| (id(*did), *s, p.clone())).collect();
     logbook::put_purposes(db, car, &purposes)?;
+    crate::charger_types::add(db, car, &b.charger_types)?;
     Ok(())
 }
 

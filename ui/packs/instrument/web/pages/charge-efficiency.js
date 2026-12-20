@@ -10,9 +10,11 @@
 const BASIS = {
   imported: { word: 'imported', explain: 'over the energy used its import kept (the car’s own reading at the inlet, not the charger’s grid side)', title: 'Energy into the pack over the energy used its import kept (the car’s own reading at the inlet; the fast charger’s grid side is not known)' },
   billed: { word: 'billed', explain: 'billed by the invoice', title: 'Energy into the pack over the kWh the Supercharger invoice billed' },
+  estimated: { word: 'estimated', explain: 'over the energy worked out from the charging power the car reported (not the charger’s grid side)', title: 'Energy into the pack over the energy worked out from the charging power the car reported each minute (the fast charger’s grid side is not known)' },
+  typed: { word: 'entered', explain: 'over the kWh billed, as entered with the cost', title: 'Energy into the pack over the kWh the charger billed, as entered with the cost' },
 };
 const PLAIN = 'Energy into the pack over energy from the grid';
-export const DC_UNKNOWN = 'From grid not known (a fast charger’s grid side is not measured, and no invoice billed it by the kWh), so the efficiency is unknown.';
+export const DC_UNKNOWN = 'From grid not known (a fast charger’s grid side is not measured, and no invoice or entered cost gives the kWh billed), so the efficiency is unknown.';
 const ADDED_UNKNOWN = 'Energy added not known for this charge, so the efficiency is unknown.';
 const NOT_COMPARED = 'Energy added and from grid cannot be compared for this charge, so the efficiency is unknown.';
 
@@ -53,12 +55,14 @@ export function effWords(c) {
  * invoice, so the card never calls billed or imported kWh measured. `sess(k)` says "k sessions", `num(k)` a count.
  */
 export function gridSummary(t, n, sess, num = String) {
-  const known = t.energy_grid_known ?? 0, invoiced = t.energy_grid_invoiced ?? 0, imported = t.energy_grid_imported ?? 0;
-  const measured = Math.max(0, known - invoiced - imported);
+  const known = t.energy_grid_known ?? 0, invoiced = t.energy_grid_invoiced ?? 0, imported = t.energy_grid_imported ?? 0, typed = t.energy_grid_typed ?? 0, worked = t.energy_grid_estimated ?? 0;
+  const measured = Math.max(0, known - invoiced - imported - typed - worked);
   const parts = [
     measured ? `${num(measured)} measured` : null,
     imported ? `${num(imported)} DC as imported (the car’s inlet reading)` : null,
     invoiced ? `${num(invoiced)} billed by Supercharger invoices` : null,
+    typed ? `${num(typed)} billed, as entered` : null,
+    worked ? `${num(worked)} DC estimated from the charging power` : null,
   ].filter(Boolean);
   return `${sess(known)} of ${num(n)}${parts.length ? `: ${parts.join(', ')}` : ''}`;
 }

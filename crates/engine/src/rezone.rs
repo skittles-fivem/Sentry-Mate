@@ -149,6 +149,9 @@ struct SmallKept {
     /// `(id, start_ms, end_ms)` of the rows made from the input alone, before the moment.
     drives: Vec<(u64, u64, u64)>,
     charges: Vec<(u64, u64, u64)>,
+    /// The kinds of charger set on those charges.
+    #[serde(default)]
+    charger_types: Vec<crate::charger_types::Set>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -829,6 +832,11 @@ impl Engine {
                 .collect(),
         );
         let last_ms = meta.api_times(input).0;
+        let mut rows = Vec::new();
+        for (id, _, _) in &charges {
+            rows.extend(db.get::<Charge>(car, *id)?);
+        }
+        let charger_types = crate::charger_types::on(db, car, Source::Live, &rows)?;
         Ok(Job {
             from: from.to_string(),
             to: to.to_string(),
@@ -845,6 +853,7 @@ impl Engine {
                 last_ms,
                 drives,
                 charges,
+                charger_types,
             },
             small_done: false,
             landed: BTreeSet::new(),
@@ -1069,6 +1078,10 @@ impl Engine {
                 self.rezone_wrote()?;
                 job.done.drives += 1;
             }
+        }
+        if !small.charger_types.is_empty() {
+            crate::charger_types::redate(db, car, &small.charger_types, map)?;
+            self.rezone_wrote()?;
         }
         for (id, s, e) in &small.charges {
             let (ns, ne) = (map(*s), map(*e).max(map(*s)));

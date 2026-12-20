@@ -44,6 +44,7 @@
 
 mod ahead;
 pub mod car_picture;
+pub mod charger_types;
 pub mod compact;
 pub mod costs;
 mod digest;

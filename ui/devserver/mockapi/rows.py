@@ -159,8 +159,9 @@ def provisional_charge(row):
     """A charge under way as the server lists it before the history has its row (flags.provisional)."""
     out = _provisional(row)
     out["has_gaps"] = False
-    for k in ("place", "position", "fast_charger", "cost", "price_per_kwh", "kind", "plugged_ms"):
+    for k in ("place", "position", "fast_charger", "cost", "price_per_kwh", "kind", "plugged_ms", "charger_type"):
         out[k] = None
+    out["charger_type_set"] = False
     out["address"] = {k: None for k in ("short", "locality", "region", "country_code")}
     return out
 
@@ -279,6 +280,9 @@ def charge_cost(app, car_id, c, f, now, pricing=None):
     if over:
         basis = over.get("energy_basis") or ("grid" if grid is not None else "pack")
         kwh = grid if basis == "grid" and grid is not None else added
+        paid = over.get("kwh_billed")
+        if paid is not None:  # the kWh the charger billed, entered with the cost: the price is over them
+            basis, kwh = "billed" if over["mode"] == "per_kwh" else "billed_total", paid
         mode = over["mode"]
         if mode == "total":
             amount = over["amount"]
@@ -398,8 +402,9 @@ def dc_compared(kind, added, grid):
     return (added, grid) if DC_EFF_MIN <= added / grid <= DC_EFF_MAX else None
 
 
-def _billed_efficiency(row):
-    """A fast charge's efficiency over the kWh its invoices billed, labelled `billed`; a note when they do not fit.
+def _billed_efficiency(row, basis="billed"):
+    """A charge's efficiency over the kWh billed, labelled `billed` (by its invoices) or `typed` (entered with its
+    cost); a note when they do not fit.
     Whatever kind it is listed as (as the server): only a DC charge or one of no told kind is matched to an invoice."""
     if row["efficiency_pct"] is not None:
         return
@@ -408,10 +413,35 @@ def _billed_efficiency(row):
     if pair:
         row["losses_kwh"] = r(grid - added, 3)
         row["efficiency_pct"] = r(added / grid * 100, 1)
-        row["efficiency_basis"] = "billed"
+        row["efficiency_basis"] = basis
     elif added and grid and added > 0 and grid > 0 and row["efficiency_note"] is None:
         row["efficiency_note"] = (f"Energy added and from grid do not fit ({added / grid * 100:.0f} %), "
                                   "so no efficiency is shown.")
+
+
+CHARGER_TYPES = ("supercharger", "service_center", "destination", "home", "work", "other")
+
+
+def charger_type(app, c, place, address):
+    """(type, set) of a charge's charger: as set on it, else told from its invoice, its place and its name (as the
+    server)."""
+    own = app.store.charger_types.get(c.id)
+    if own:
+        return own, True
+    from .resources import invoices
+    names = [n.lower() for n in ((place or {}).get("name"), address) if n]
+    kind = (place or {}).get("kind")
+    if invoices.for_charge(app, c.id):
+        return "supercharger", False
+    if kind in ("home", "work"):
+        return kind, False
+    if kind == "service":
+        return "service_center", False
+    if c.ckind != "ac" and any("supercharger" in n for n in names):
+        return "supercharger", False
+    if any(w in n for n in names for w in ("service center", "service centre", "tesla service")):
+        return "service_center", False
+    return "other", False
 
 
 def charge_row(app, h, c, now, with_breakdown=False):
@@ -465,14 +495,26 @@ def charge_row(app, h, c, now, with_breakdown=False):
         "flags": {"in_progress": live, "gap_ms": int(f["gap_ms"]), "provisional": False},
     }
     gapfill.fill_row(app, h, c, row, lambda t: charge_row(app, h, t, now))
-    if row["energy_grid_kwh"] is None and not live:
+    row["charger_type"], row["charger_type_set"] = charger_type(app, c, row["place"], row["address"]["short"])
+    paid = (app.store.costs.get(c.id) or {}).get("kwh_billed")
+    if paid is not None and not live and (dc or row["energy_grid_kwh"] is None):
+        # the kWh billed, entered with the cost: over an import's energy used, never over an AC charge's measured one
+        row.update(energy_grid_kwh=paid, energy_grid_source="typed", losses_kwh=None, efficiency_pct=None,
+                   efficiency_basis=None, efficiency_note=None)
+        _billed_efficiency(row, "typed")
+    elif not live and (row["energy_grid_kwh"] is None or dc):
         # a fast charge's grid side is not measured: the kWh its Supercharger invoices billed by the kWh, worked
-        # out when read; a DC charge's efficiency is then over the billed kWh when the two fit (as the server)
+        # out when read; a DC charge's efficiency is then over the billed kWh when the two fit (as the server). They go
+        # over an import's energy used too, unless only that one fits the energy added
         from .resources import invoices
         billed = invoices.billed_grid_kwh(app, c.id)
-        if billed is not None:
-            row["energy_grid_kwh"], row["energy_grid_source"] = billed, "invoice"
+        if billed is not None and (row["efficiency_pct"] is None
+                                   or dc_compared("dc", row["energy_added_kwh"], billed)):
+            row.update(energy_grid_kwh=billed, energy_grid_source="invoice", losses_kwh=None, efficiency_pct=None,
+                       efficiency_basis=None, efficiency_note=None)
             _billed_efficiency(row)
+        elif row["energy_grid_kwh"] is not None and row["energy_grid_source"] is None:
+            row["energy_grid_source"] = "imported"
     elif row["energy_grid_kwh"] is not None and row["energy_grid_source"] is None:
         row["energy_grid_source"] = "imported" if dc else "measured"
     if with_breakdown:

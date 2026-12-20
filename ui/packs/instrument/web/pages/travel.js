@@ -298,7 +298,7 @@ export async function mount(ctx) {
   group('Driving and charging', [
     metric('Distance', s.distance_km, 'distance', { explain: 'Drives that started in the period', cover: 'visited.stat.distance' }),
     metric('Energy added', s.energy_added_kwh, 'energy', { explain: 'Into the battery, measured at the pack', cover: 'visited.stat.energy_added' }),
-    metric('Energy drawn', s.energy_grid_kwh, 'energy', { explain: s.efficiency?.charges_counted ? `From the charger, over ${plural(s.efficiency.charges_counted, 'charge')} that measured it` : 'No charge measured the charger side', cover: 'visited.stat.energy_drawn' }),
+    metric('Energy drawn', s.energy_grid_kwh, 'energy', { explain: s.energy_grid_kwh ? 'Measured on AC; billed, imported or estimated on fast charging' : 'No charge has its charger side known', cover: 'visited.stat.energy_drawn' }),
     metric('Charging efficiency', s.efficiency?.value ?? null, 'percent', { digits: 1, explain: 'Energy added ÷ energy drawn, over the charges that measured both', why: 'no charge measured both sides', cover: 'visited.stat.charging_efficiency' }),
     metric('Charging cost', moneyEl, null, { explain: `Per currency, never added across currencies${s.charges_without_cost ? `; ${plural(s.charges_without_cost, 'charge')} without a price` : ''}`, why: 'no charge with a price', cover: 'visited.stat.charging_cost' }),
   ]),

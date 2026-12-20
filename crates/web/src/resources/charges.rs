@@ -27,6 +27,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/cars/{car}/charges", get(list_car))
         .route("/api/v1/cars/{car}/charges/{charge}", get(detail))
         .route("/api/v1/cars/{car}/charges/{charge}/curve", get(curve))
+        .route("/api/v1/cars/{car}/charges/{charge}/charger-type", axum::routing::put(put_charger_type))
         .route("/api/v1/cars/{car}/charges/{charge}/cost", axum::routing::put(put_cost).delete(delete_cost))
         .route("/api/v1/charging-stats", get(stats_all))
         .route("/api/v1/cars/{car}/charging-stats", get(stats_car))
@@ -154,8 +155,10 @@ fn currency_ok(s: &str) -> bool {
     CURRENCIES.binary_search(&s).is_ok()
 }
 
-/// `PUT .../cost` `{ mode, amount, currency, energy_basis }`: a cost typed on the charge, kept across rebuilds and
+/// `PUT .../cost` `{ mode, amount, currency, energy_basis, kwh_billed }`: a cost typed on the charge, kept across rebuilds and
 /// never repriced. `energy_basis` (a per-kWh amount's energy) defaults to the grid's where the charge measured it.
+/// `kwh_billed` (left out or null: not known) is what the charger billed: a per-kWh amount is then over it, so
+/// `energy_basis` is left out with it.
 async fn put_cost(
     State(app): State<AppState>,
     v: Viewer,
@@ -165,9 +168,10 @@ async fn put_cost(
 ) -> ApiResult<Json<Value>> {
     let id = charge_id(&path)?;
     super::imports::row_times_busy(&app, car, id)?;
-    body.only(&["mode", "amount", "currency", "energy_basis"])?;
+    body.only(&["mode", "amount", "currency", "energy_basis", "kwh_billed"])?;
     let (mode, amount, currency) = (body.str("mode")?, body.f64("amount")?, body.str("currency")?);
     let basis = body.str("energy_basis")?;
+    let kwh_billed = body.f64("kwh_billed")?;
     let mut bad = Fields::new();
     for (k, missing) in [("mode", mode.is_none()), ("amount", amount.is_none()), ("currency", currency.is_none())] {
         if missing {
@@ -193,26 +197,66 @@ async fn put_cost(
     }
     if basis.is_some_and(|b| b != "grid" && b != "pack") {
         rule.add("energy_basis", "Must be grid or pack.");
+    } else if basis.is_some() && kwh_billed.is_some() {
+        rule.add("energy_basis", "Leave this out with kwh_billed: a price per kWh is then over the kWh billed.");
+    }
+    // (kept to the Wh, as it is answered)
+    let kwh_billed = kwh_billed.map(|k| (k * 1000.0).round() / 1000.0);
+    if kwh_billed.is_some_and(|k| !(0.001..=1000.0).contains(&k)) {
+        rule.add("kwh_billed", "Must be above 0 and at most 1000.");
     }
     rule.invalid()?;
     let Some(m) = m else { return Err(ApiError::invalid("mode", "Must be total, per_kwh or per_minute.")) };
     // entered rates come back as entered, to 5 decimals
     let amount = (amount * 100_000.0).round() / 100_000.0;
     let (currency, basis) = (currency.to_string(), basis.map(str::to_string));
-    let summary = format!("Entered a cost for a charge: {amount} {currency} ({mode}).");
+    let billed = kwh_billed.map(|k| format!(", {k} kWh billed")).unwrap_or_default();
+    let summary = format!("Entered a cost for a charge: {amount} {currency} ({mode}{billed}).");
     super::travel::load_towns(&app).await;
     let value = run(&app, move |e| {
-        let ch = q::charges::charge(e, car, id)?;
-        let grid = match basis.as_deref() {
-            Some(b) => b == "grid",
-            None => matches!(ch.charge.energy_grid_source, Some("measured" | "imported")),
-        };
-        costs::set_manual(e, car, id, m, amount, &currency, grid)?;
+        // (the grid's where the charge keeps one, whatever figure it shows: an invoice's, or one typed before)
+        let grid = basis.as_deref() != Some("pack");
+        costs::set_manual_billed(e, car, id, m, amount, &currency, grid, kwh_billed)?;
         q::charges::charge(e, car, id)
     })
     .await?;
     let summary = summary.replace("for a charge:", &format!("for a charge of {}:", app.car_name_now(car).await));
     v.audit(&app, "charge-cost-entered", Some(&target("charge", Some(car), &id.to_string())), &summary).await?;
+    Ok(Json(value))
+}
+
+/// `PUT .../charger-type` `{ type }`: the kind of charger the charge was at, kept across rebuilds; null: told by itself
+/// again.
+async fn put_charger_type(
+    State(app): State<AppState>,
+    v: Viewer,
+    CarParam(car): CarParam,
+    Path(path): Path<HashMap<String, String>>,
+    body: JsonBody,
+) -> ApiResult<Json<Value>> {
+    let id = charge_id(&path)?;
+    super::imports::row_times_busy(&app, car, id)?;
+    body.only(&["type"])?;
+    let kind = body.str("type")?.map(str::to_string);
+    if kind.as_deref().is_some_and(|k| !engine::charger_types::KINDS.contains(&k)) {
+        return Err(ApiError::invalid(
+            "type",
+            "Must be supercharger, service_center, destination, home, work, other or null.",
+        ));
+    }
+    super::travel::load_towns(&app).await;
+    let said = kind.clone();
+    let value = run(&app, move |e| {
+        engine::charger_types::set(e, car, id, kind.as_deref())?;
+        q::charges::charge(e, car, id)
+    })
+    .await?;
+    let name = app.car_name_now(car).await;
+    let summary = match said {
+        Some(k) => format!("Set the kind of charger of a charge of {name}: {}.", k.replace('_', " ")),
+        None => format!("Took off the kind of charger set on a charge of {name}; it is told by itself again."),
+    };
+    v.audit(&app, "charger-type-set", Some(&target("charge", Some(car), &id.to_string())), &summary).await?;
     Ok(Json(value))
 }
 

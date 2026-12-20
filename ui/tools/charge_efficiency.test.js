@@ -28,6 +28,15 @@ test('a DC charge with both energies shows its efficiency and what it is over', 
   assert.equal(effBasis(billed).explain, 'billed by the invoice');
 });
 
+test('kWh billed as entered with the cost are said to be entered, never an invoice or measured', async () => {
+  const { effWords, effBasis, gridSummary } = await load();
+  const typed = { kind: 'dc', energy_added_kwh: 36, energy_grid_kwh: 40, energy_grid_source: 'typed', efficiency_pct: 90, efficiency_basis: 'typed', losses_kwh: 4 };
+  assert.equal(effWords(typed).word, 'entered');
+  assert.doesNotMatch(effWords(typed).title, /invoice/);
+  assert.match(effBasis(typed).explain, /as entered/);
+  assert.equal(gridSummary({ energy_grid_known: 3, energy_grid_typed: 1 }, 5, (k) => `${k} sessions`), '3 sessions of 5: 2 measured, 1 billed, as entered');
+});
+
 test('an AC charge shows its efficiency with no label', async () => {
   const { effWords, effBasis } = await load();
   const ac = { kind: 'ac', efficiency_pct: 90.9, efficiency_basis: 'car', losses_kwh: 2 };

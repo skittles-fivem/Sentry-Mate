@@ -202,6 +202,86 @@ fn a_rate_typed_per_minute_follows_the_charge_and_a_total_stays() {
 }
 
 #[test]
+fn the_kwh_billed_typed_with_a_cost_give_the_efficiency() {
+    let k = kit();
+    let typed = |id: u64, mode: Mode, amount: f64, kwh: Option<f64>| {
+        costs::set_manual_billed(&k.engine, k.car, id, mode, amount, "EUR", false, kwh)
+    };
+    // (grid energy, where it came from, efficiency %)
+    let grid = |ch: &Charge| {
+        let v = shown(&k, ch);
+        let source = v["energy_grid_source"].as_str().map(str::to_string);
+        (v["energy_grid_kwh"].as_f64(), source, v["efficiency_pct"].as_f64())
+    };
+    let by_hand = || Some("typed".to_string());
+    let ch = charge(&k, 60, ChargeKind::Dc, Some(36.0), None, true);
+    put(&k, &ch);
+    assert_eq!(grid(&ch), (None, None, None));
+    assert_eq!(typed(ch.id, Mode::Total, 12.0, Some(40.0)).unwrap().amount, 12.0);
+    assert_eq!(grid(&ch), (Some(40.0), by_hand(), Some(90.0)));
+    let v = shown(&k, &ch);
+    assert_eq!(v["losses_kwh"], 4.0);
+    assert_eq!(v["price_per_kwh"]["value"], 0.3);
+    assert_eq!(v["price_per_kwh"]["basis"], "billed_total");
+    // a rate comes back as it was typed
+    typed(ch.id, Mode::PerKwh, 0.12346, Some(40.0)).unwrap();
+    assert_eq!(shown(&k, &ch)["price_per_kwh"]["value"], 0.12346);
+    // a rate per kWh is over them, also once the charge is settled again
+    assert_eq!(typed(ch.id, Mode::PerKwh, 0.5, Some(40.0)).unwrap().amount, 20.0);
+    let kept = costs::settle(&k.engine, k.car, &ch, &[], "UTC", true).unwrap().unwrap();
+    assert_eq!((kept.amount, kept.billed.map(|b| b.kwh)), (20.0, Some(40.0)));
+    assert_eq!(shown(&k, &ch)["cost_breakdown"]["parts"][0]["kwh"], 40.0);
+    // fewer than went into the pack do not fit: shown, with the reason instead of an efficiency
+    typed(ch.id, Mode::Total, 12.0, Some(30.0)).unwrap();
+    assert_eq!(grid(&ch), (Some(30.0), by_hand(), None));
+    assert!(shown(&k, &ch)["efficiency_note"].as_str().unwrap().contains("120 %"));
+    // anything but a number above 0 is refused, and what was kept stays
+    for bad in [0.0, -1.0, f64::NAN] {
+        assert!(typed(ch.id, Mode::Total, 12.0, Some(bad)).is_err());
+    }
+    assert_eq!(grid(&ch).0, Some(30.0));
+    // typed again without them, or taken off: not known again
+    typed(ch.id, Mode::Total, 12.0, None).unwrap();
+    assert_eq!(grid(&ch), (None, None, None));
+    typed(ch.id, Mode::Total, 12.0, Some(40.0)).unwrap();
+    costs::clear_manual(&k.engine, k.car, ch.id).unwrap();
+    assert_eq!(grid(&ch), (None, None, None));
+    // an import's energy used on a fast charge gives way, an AC charge's measured one never
+    let fast = charge(&k, 60, ChargeKind::Dc, Some(36.0), Some(36.5), true);
+    put(&k, &fast);
+    typed(fast.id, Mode::Total, 12.0, Some(40.0)).unwrap();
+    assert_eq!(grid(&fast), (Some(40.0), by_hand(), Some(90.0)));
+    let ac = charge(&k, 600, ChargeKind::Ac, Some(36.0), Some(39.0), true);
+    put(&k, &ac);
+    typed(ac.id, Mode::Total, 12.0, Some(40.0)).unwrap();
+    assert_eq!(grid(&ac), (Some(39.0), Some("measured".to_string()), Some(92.3)));
+}
+
+#[test]
+fn a_teslafi_fast_charge_with_no_invoice_gets_its_efficiency_from_its_charging_power() {
+    let k = kit();
+    let said = |source: Source, minutes: u64, added: f64, every: u64, kw: f64| {
+        let ch = Charge { source, ..charge(&k, minutes, ChargeKind::Dc, Some(added), None, false) };
+        // (the same charge stored again each time: its points replaced)
+        k.db.replace_window::<Charge>(k.car, T0, T0 + 48 * H, std::slice::from_ref(&ch)).unwrap();
+        k.db.write_points(k.car, source, ch.start_ms, ch.end_ms + 1, &curve(&ch, every, kw)).unwrap();
+        let v = shown(&k, &ch);
+        let source = v["energy_grid_source"].as_str().map(str::to_string);
+        (v["energy_grid_kwh"].as_f64(), source, v["efficiency_pct"].as_f64())
+    };
+    // 30 min at 76 kW: 38 kWh at the inlet, 36 of them into the pack
+    let estimated = Some("estimated".to_string());
+    assert_eq!(said(Source::Teslafi, 30, 36.0, MIN, 76.0), (Some(38.0), estimated, Some(94.7)));
+    // too short, too few readings, or a sum that does not fit what the car counted: not known
+    let none = (None, None, None);
+    assert_eq!(said(Source::Teslafi, 8, 9.0, MIN, 76.0), none);
+    assert_eq!(said(Source::Teslafi, 30, 36.0, 5 * MIN, 76.0), none);
+    assert_eq!(said(Source::Teslafi, 30, 36.0, MIN, 60.0), none);
+    // a charge logged here: its energy added can be the same power added up
+    assert_eq!(said(Source::Live, 30, 36.0, MIN, 76.0), none);
+}
+
+#[test]
 fn a_rate_per_kwh_on_a_charge_without_energy_is_refused() {
     let k = kit();
     let ch = charge(&k, 180, ChargeKind::Dc, None, None, false);

@@ -911,10 +911,13 @@ fn typed_kwh(ch: &Charge, grid_basis: bool) -> Option<f64> {
 
 /// A typed cost as it is for the charge now: a rate per kWh or per minute is over the charge's energy or minutes as
 /// they are (typed while the charge was going on, or before a late log made it longer, it follows the charge); a
-/// total stays as typed. A rate per kWh on a charge that has lost its energy keeps the amount it had.
+/// total stays as typed. A rate per kWh on a charge that has lost its energy keeps the amount it had, and one typed
+/// with the kWh billed is over those, whatever the charge becomes.
 pub(crate) fn typed_now(mut k: CostEntry, ch: &Charge) -> CostEntry {
     let (Some(rate), true) = (k.entered, k.source == "manual") else { return k };
+    let billed = k.billed.map(|b| b.kwh);
     let amount = match k.mode.as_deref() {
+        Some("per_kwh") if billed.is_some() => billed.map(|kwh| rate * kwh),
         Some("per_kwh") => typed_kwh(ch, k.energy_basis.as_deref() == Some("grid")).map(|kwh| rate * kwh),
         Some("per_minute") => Some(rate * ch.end_ms.saturating_sub(ch.start_ms) as f64 / 60_000.0),
         _ => None,
@@ -971,10 +974,30 @@ pub fn set_manual(
     currency: &str,
     grid_basis: bool,
 ) -> Result<CostEntry, QueryError> {
+    set_manual_billed(e, car, charge, mode, amount, currency, grid_basis, None)
+}
+
+/// [`set_manual`] with the kWh the charger billed, as the receipt says (`None`: not known). A rate per kWh is then
+/// over them, and a charge whose grid side the car did not measure shows them as its energy from the grid, with the
+/// efficiency over them ([`crate::query::charges`]). Kept with the cost, and taken off with it.
+#[allow(clippy::too_many_arguments)]
+pub fn set_manual_billed(
+    e: &Engine,
+    car: CarId,
+    charge: u64,
+    mode: Mode,
+    amount: f64,
+    currency: &str,
+    grid_basis: bool,
+    kwh_billed: Option<f64>,
+) -> Result<CostEntry, QueryError> {
     let db = &e.inner.db;
     let ch: Charge = db.get(car, charge)?.ok_or(QueryError::NotFound("no_such_charge"))?;
     if !amount.is_finite() || amount < 0.0 {
         return Err(QueryError::invalid("amount", "a cost is a number of 0 or more"));
+    }
+    if kwh_billed.is_some_and(|k| !k.is_finite() || k <= 0.0) {
+        return Err(QueryError::invalid("kwh_billed", "the kWh billed are a number above 0"));
     }
     let grid_basis = grid_basis && ch.energy_used_kwh.is_some();
     let minutes = ch.end_ms.saturating_sub(ch.start_ms) as f64 / 60_000.0;
@@ -983,7 +1006,7 @@ pub fn set_manual(
         // (with no energy there is nothing to multiply: a cost of 0.00 would be kept as if it were typed)
         Mode::PerKwh => {
             amount
-                * typed_kwh(&ch, grid_basis).ok_or_else(|| {
+                * kwh_billed.or_else(|| typed_kwh(&ch, grid_basis)).ok_or_else(|| {
                     QueryError::invalid("mode", "This charge has no energy to price per kWh. Enter the total.")
                 })?
         }
@@ -995,7 +1018,14 @@ pub fn set_manual(
         source: "manual".into(),
         mode: Some(mode.word().into()),
         entered: Some(amount),
-        energy_basis: Some(if grid_basis { "grid" } else { "pack" }.into()),
+        energy_basis: Some(
+            match kwh_billed {
+                Some(_) => "billed",
+                None if grid_basis => "grid",
+                None => "pack",
+            }
+            .into(),
+        ),
         place: None,
         parts: Vec::new(),
         session_fee: None,
@@ -1003,7 +1033,14 @@ pub fn set_manual(
         at_ms: now_ms(),
         cycle: None,
         of: None,
-        billed: None,
+        billed: kwh_billed.map(|kwh| records::Billed {
+            kwh,
+            rate: (mode == Mode::PerKwh).then_some(amount),
+            with_tax: false,
+            rate_before_tax: None,
+            tax: None,
+            tax_unread: None,
+        }),
     };
     if let Some(before) = records::cost(db, car, charge, ch.start_ms)?.filter(|k| k.source != "manual") {
         put_replaced(e, car, charge, Some(&before))?;

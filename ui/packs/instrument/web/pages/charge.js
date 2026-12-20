@@ -13,7 +13,7 @@ import { formatTime, formatDate, formatDuration, zoneName, dayRange, dayKey, DAY
 import { formatNumber } from '../shared/i18n.js';
 import { downloadCsv, csvFilename, column, timeColumn } from '../shared/csv.js';
 import { icon } from '../core/icons.js';
-import { spotText } from '../core/fmt.js';
+import { spotText, costText, chargerLocation, CHARGER_TYPES } from '../core/fmt.js';
 import { pageHead, panel, metric, tag, csvButton, kv } from '../core/page.js';
 import { dataTable } from '../core/table.js';
 import { field, form } from '../core/form.js';
@@ -50,7 +50,7 @@ const KIND_WORDS = { ac: 'AC charge', dc: 'Fast charge (DC)' };
 const FIELDS = ['power_kw', 'ac_line_kw', 'soc_pct', 'usable_soc_pct', 'range_km', 'battery_c', 'outside_c', 'heater_kw',
   'ac_volts_v', 'ac_amps_a', 'pilot_a', 'phases', 'limit_source', 'dc_volts_v', 'dc_amps_a', 'volts_v', 'amps_a'];
 
-const placeLabel = (c) => c.place?.name || c.address?.short || spotText(c) || 'Unnamed spot';
+const placeLabel = (c) => chargerLocation(c.place?.name || c.address?.short) || spotText(c) || 'Unnamed spot';
 const placeHref = (c) => (c.place?.id ? state.buildUrl('places', { query: { place: c.place.id } })
   : c.position?.lat != null ? state.buildUrl('places', { query: { lat: c.position.lat.toFixed(5), lon: c.position.lon.toFixed(5), new: 1 } }) : null);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -156,14 +156,20 @@ export async function mount(ctx) {
   /* ---------- the figures */
   const why = live ? 'Still charging' : imported || apiAlone ? notIn : 'Not recorded';
   // kept only (AC's energy drawn, a DC charge's imported energy used, the cost editor's grid basis); billed kWh is
-  // shown on its own, whatever kind the charge is listed as (the server matches invoices to fast charges only)
-  const invoiced = c.energy_grid_source === 'invoice' ? c.energy_grid_kwh : null;
-  const gridKwh = invoiced == null ? c.energy_grid_kwh : null;
+  // shown on its own, whatever kind the charge is listed as (the server matches invoices to fast charges only), and
+  // so are the kWh billed as entered with the cost
+  const entered = c.energy_grid_source === 'typed';
+  const invoiced = entered || c.energy_grid_source === 'invoice' ? c.energy_grid_kwh : null;
+  const BILLED = entered ? 'billed, as entered with the cost' : 'billed, from the Supercharger invoice';
+  // worked out from the charging power TeslaFi's polls gave (no invoice, nothing entered)
+  const worked = c.energy_grid_source === 'estimated' ? c.energy_grid_kwh : null;
+  const gridKwh = invoiced == null && worked == null ? c.energy_grid_kwh : null;
   // a DC charge's kept grid energy is its import's energy used: the car's own reading at the inlet, as TeslaMate works
   // it out, never the fast charger's grid side
   const IMPORTED_USED = 'as imported: the car’s own reading at the inlet, not the charger’s grid side';
-  const drawn = invoiced != null ? metric('From the grid', invoiced, 'energy', { cover: 'cd.stat.energy_used', explain: c.dc_inlet_kwh != null ? `billed, from the Supercharger invoice; ${format(c.dc_inlet_kwh, 'energy')} at the inlet` : 'billed, from the Supercharger invoice' })
+  const drawn = invoiced != null ? metric('From the grid', invoiced, 'energy', { cover: 'cd.stat.energy_used', explain: c.dc_inlet_kwh != null ? `${BILLED}; ${format(c.dc_inlet_kwh, 'energy')} at the inlet` : BILLED })
     : ac ? metric('Energy drawn', gridKwh, 'energy', { cover: 'cd.stat.energy_used', explain: est ? estWord : 'from the supply, AC line volts × amps', why: imported || apiAlone ? notIn : why })
+    : worked != null ? metric('Energy used', worked, 'energy', { cover: 'cd.stat.energy_used', explain: 'estimated from the charging power the car reported; not the charger’s grid side' })
     : dc && gridKwh != null ? metric('Energy used', gridKwh, 'energy', { cover: 'cd.stat.energy_used', explain: IMPORTED_USED })
     : dc ? metric('Delivered by the charger', c.dc_inlet_kwh, 'energy', { cover: 'cd.stat.energy_used', explain: c.fast_charger?.billed_kwh != null ? `at the inlet; the charger billed ${format(c.fast_charger.billed_kwh, 'energy')}` : "at the inlet (the charger's volts × amps); the grid side is not sent", why })
       : metric('Energy drawn', null, 'energy', { cover: 'cd.stat.energy_used', why: 'Unknown whether AC or DC' });
@@ -197,6 +203,7 @@ export async function mount(ctx) {
       h('dt', null, 'Odometer'), h('dd', null, format(c.odometer_km, 'odometer')),
       c.fast_charger ? [h('dt', null, 'Charger'), h('dd', null, [c.fast_charger.brand, c.fast_charger.type === 'supercharger' ? 'Supercharger' : c.fast_charger.type, c.fast_charger.class].filter(Boolean).join(' '))] : null,
       c.flags?.gap_ms ? [h('dt', null, 'Missing'), h('dd', { class: 'warn' }, `${formatDuration(c.flags.gap_ms)} without data`)] : null,
+      c.charger_type ? [h('dt', null, 'Kind of charger'), h('dd', null, chargerPick(ctx, c, base))] : null,
       [h('dt', null, 'Data from'), h('dd', null, srcMark(c, { estimated: true }))]));
 
   /* ---------- where */
@@ -205,14 +212,14 @@ export async function mount(ctx) {
   const placeCard = h('div', { class: 'glass-card place-card charge-place', cover: ['cd.stat.location', 'web.charge-cost.location'] },
     h('span', { class: 'eyebrow' }, c.place?.kind ? `${c.place.kind[0].toUpperCase()}${c.place.kind.slice(1)}` : 'Not a saved place'),
     h('b', null, pHref ? h('a', { href: pHref }, placeLabel(c)) : placeLabel(c)),
-    c.address?.short && c.place ? h('span', null, c.address.short) : null,
+    c.address?.short && c.place && chargerLocation(c.address.short) !== placeLabel(c) ? h('span', null, chargerLocation(c.address.short)) : null,
     h('span', { class: 'faint' }, c.position?.accuracy_m != null ? `GPS within ${format(c.position.accuracy_m, 'length')}` : c.position?.lat != null ? spotText(c) : 'No GPS fix'),
     pHref ? h('a', { class: 'panel-link', href: pHref }, c.place ? 'Edit this place' : 'Save as a place', icon('chev-r', 'ico--sm')) : null,
     ctx.admin && (c.place?.id || c.position?.lat != null) ? h('button', { class: 'btn btn--sm set-price', type: 'button',
       title: c.place?.id ? `Set the price at ${placeLabel(c)}` : 'Save this spot as a place, then set its price',
       onclick: async () => {
         try {
-          const saved = await setPrice({ client: ctx.api, placeId: c.place?.id || null, spot: c.place?.id ? null : { name: placeLabel(c), lat: c.position.lat, lon: c.position.lon }, cls: PRICE_CLS });
+          const saved = await setPrice({ client: ctx.api, placeId: c.place?.id || null, spot: c.place?.id ? null : { name: c.address?.short || placeLabel(c), lat: c.position.lat, lon: c.position.lon }, cls: PRICE_CLS });
           if (saved) { flash(`Prices at ${saved.name} saved.`, { next: true }); ctx.reload(); }
         } catch (e) { flash(`Could not set the price: ${e.message}`, { kind: 'error' }); }
       },
@@ -270,14 +277,14 @@ export async function mount(ctx) {
   const manualMin = (bd.parts || [])[0]?.minutes ?? (t1 - t0) / 60000;
   const manualBasis = manual?.energy_basis || c.price_per_kwh?.basis || (gridKwh != null ? 'grid' : 'pack');
   const manualKwh = (bd.parts || [])[0]?.kwh ?? (manualBasis === 'grid' && gridKwh != null ? gridKwh : c.energy_added_kwh);
-  const basisWords = (b) => (b === 'grid' ? 'energy drawn' : 'energy added to the pack');
+  const basisWords = (b) => (b === 'billed' ? 'energy billed' : b === 'grid' ? 'energy drawn' : 'energy added to the pack');
   const manualWhy = !isManual ? null
     : manual.mode === 'per_minute' ? ` · ${rateText(manual.amount, 'price_time', cost.currency)} × ${formatNumber(manualMin, { maximumFractionDigits: 1 })} min`
       : manual.mode === 'per_kwh' ? ` · ${rateText(manual.amount, 'price_energy', cost.currency)} × ${format(manualKwh, 'energy')} (${basisWords(manualBasis)})`
-        : ' · one amount, as entered';
+        : !manual.amount ? ' · entered as free' : manual.kwh_billed != null ? ` · one amount for ${format(manual.kwh_billed, 'energy')} billed, as entered` : ' · one amount, as entered';
   const costHead = h('div', { class: 'cost-now', cover: ['cd.stat.cost', 'web.charge-cost.current-cost'] },
     h('span', { class: 'metric-label' }, 'Cost'),
-    h('span', { class: 'cost-amount' }, cost ? formatMoney(cost.amount, cost.currency) : 'No cost yet'),
+    h('span', { class: 'cost-amount' }, cost ? costText(c) : 'No cost yet'),
     h('span', { class: 'explain' }, cost ? [COST_SOURCE[cost.source] || cost.source,
       isManual ? manualWhy : c.price_per_kwh?.value != null ? ` · ${format(c.price_per_kwh.value, 'price_energy', { currency: cost.currency })} ${PRICE_BASIS[c.price_per_kwh.basis] || PRICE_BASIS.pack}` : '',
       !isManual ? taxText(cost) : '']
@@ -318,11 +325,11 @@ export async function mount(ctx) {
     ['When', h('span', { cover: 'web.charge-cost.dates' }, `${formatDate(t0, tz, { weekday: false })} ${formatTime(t0, tz)} – ${live ? 'now' : formatTime(t1, tz)} ${zone}`, otherZone ? h('span', { class: 'faint block' }, otherZone) : null)],
     ['Charging time', h('span', { cover: 'web.charge-cost.duration' }, formatDuration(c.charging_ms), h('span', { class: 'faint block' }, 'pauses under 3 min count as one charge'))],
     ['Energy', h('span', { cover: 'web.charge-cost.energy' }, `${format(c.energy_added_kwh, 'energy')} into the pack`,
-      h('span', { class: 'faint block' }, ac && gridKwh != null ? `${format(gridKwh, 'energy')} drawn${c.losses_kwh != null ? `, ${format(c.losses_kwh, 'energy')} lost` : ''}` : invoiced != null ? `${format(invoiced, 'energy')} billed by the Supercharger invoice (not measured)${c.losses_kwh != null ? `, ${format(c.losses_kwh, 'energy')} lost` : ''}` : dc && gridKwh != null ? `${format(gridKwh, 'energy')} used as imported (the car’s inlet reading, not the charger’s grid side)${c.losses_kwh != null ? `, ${format(c.losses_kwh, 'energy')} lost` : ''}` : dc ? `${format(c.dc_inlet_kwh, 'energy')} delivered; grid energy unknown` : 'energy drawn unknown'))],
+      h('span', { class: 'faint block' }, ac && gridKwh != null ? `${format(gridKwh, 'energy')} drawn${c.losses_kwh != null ? `, ${format(c.losses_kwh, 'energy')} lost` : ''}` : invoiced != null ? `${format(invoiced, 'energy')} billed${entered ? ', as entered' : ' by the Supercharger invoice'} (not measured)${c.losses_kwh != null ? `, ${format(c.losses_kwh, 'energy')} lost` : ''}` : worked != null ? `${format(worked, 'energy')} used, estimated from the charging power${c.losses_kwh != null ? `, ${format(c.losses_kwh, 'energy')} lost` : ''}` : dc && gridKwh != null ? `${format(gridKwh, 'energy')} used as imported (the car’s inlet reading, not the charger’s grid side)${c.losses_kwh != null ? `, ${format(c.losses_kwh, 'energy')} lost` : ''}` : dc ? `${format(c.dc_inlet_kwh, 'energy')} delivered; grid energy unknown` : 'energy drawn unknown'))],
     ['Place', price ? `${placeLabel(c)}: ${[price.per_kwh != null ? format(price.per_kwh, 'price_energy', { currency: price.currency }) : null, price.tiers?.steps?.length ? TI.tiersSummary(price.tiers, price.currency) : null, price.per_minute != null ? format(price.per_minute, 'price_time', { currency: price.currency }) : null, (price.rates || []).length ? `${price.rates.length} time rates` : null, price.session_fee ? `${formatMoney(price.session_fee, price.currency)} per session` : null].filter(Boolean).join(', ') || 'priced'}` : placeErr ? `${placeLabel(c)}: the price could not be loaded` : `${placeLabel(c)}: no price`],
   ]);
 
-  const editor = costEditor(ctx, { c, base, manual, cur, gridKwh, dc });
+  const editor = costEditor(ctx, { c, base, manual, cur, gridKwh: c.energy_grid_kept_kwh ?? gridKwh, dc });
 
   replace(ctx.view, h('div', { class: 'charge-page', cover: ['shots.charge-details', 'cd.context.session'] },
     pageHead({
@@ -357,6 +364,13 @@ export async function mount(ctx) {
     ctx.ready();
     // ?edit=cost (the cost cell of the charges list): go straight to the cost editor
     // (on the next frame: the router puts a new page at the top once mount returns)
+    if (ctx.query?.edit === 'charger') {
+      requestAnimationFrame(() => {
+        const el = ctx.alive() ? ctx.view.querySelector('.charger-pick') : null;
+        el?.scrollIntoView({ block: 'center' });
+        el?.focus({ preventScroll: true });
+      });
+    }
     if (ctx.query?.edit === 'cost') {
       requestAnimationFrame(() => {
         if (!ctx.alive()) return;
@@ -596,6 +610,21 @@ export async function mount(ctx) {
   mountPlot(curveHost, curveMake, data, ctx);
 }
 
+/* the kind of charger: told by itself, or chosen here by an admin (saved at once) */
+function chargerPick(ctx, c, base) {
+  const now = CHARGER_TYPES[c.charger_type];
+  if (!ctx.admin) return `${now}${c.charger_type_set ? ' (set by hand)' : ''}`;
+  const pick = h('select', { class: 'select charger-pick', 'aria-label': 'Kind of charger', name: 'charger_type', onchange: async () => {
+    pick.disabled = true;
+    try {
+      await ctx.api.put(`${base}/charger-type`, { type: pick.value || null });
+      flash('Kind of charger saved.', { next: true });
+      ctx.reload();
+    } catch (e) { pick.disabled = false; pick.value = c.charger_type_set ? c.charger_type : ''; flash(`Could not save the kind of charger: ${e.message}`, { kind: 'error' }); }
+  } }, [['', c.charger_type_set ? 'Automatic' : `Automatic: ${now}`], ...Object.entries(CHARGER_TYPES)].map(([v, l]) => h('option', { value: v, selected: v === (c.charger_type_set ? c.charger_type : '') }, l)));
+  return pick;
+}
+
 /* the words after a price per kWh, by its basis: the invoice's own rate, or worked out from the cost */
 const PRICE_BASIS = {
   billed: 'per kWh billed (the invoice’s rate)',
@@ -637,14 +666,17 @@ function invoiceFacts(c) {
     list.length && !pdfs.length && list.some((i) => i.source === 'tesla') ? h('p', { class: 'note' }, 'The invoice (PDF) is not downloaded yet.') : null);
 }
 
-/* ---------- the cost editor: a total, a price per kWh or per minute, the currency and the energy basis */
+/* ---------- the cost editor: a total, a price per kWh or per minute, the currency, the energy basis and
+   the kWh the charger billed (a charge whose grid side the car did not measure gets its efficiency from them) */
 function costEditor(ctx, { c, base, manual, cur, gridKwh, dc }) {
   const can = !!ctx.admin;
   const minutes = (c.charging_ms || 0) / 60000;
-  const startMode = manual?.mode && manual.mode !== 'tariff' ? manual.mode : 'total';
-  const startAmount = manual ? manual.amount : c.cost ? c.cost.amount : null;
+  // (free is kept as a total of 0)
+  const free = !!manual && manual.mode === 'total' && manual.amount === 0;
+  const startMode = free ? 'free' : manual?.mode && manual.mode !== 'tariff' ? manual.mode : 'total';
+  const startAmount = free ? null : manual ? manual.amount : c.cost ? c.cost.amount : null;
   const mode = field({ label: 'The amount is', name: 'mode', type: 'select', value: startMode, path: 'mode',
-    options: [['total', 'The total for this charge'], ['per_kwh', 'A price per kWh'], ['per_minute', 'A price per minute of charging']] });
+    options: [['total', 'The total for this charge'], ['per_kwh', 'A price per kWh'], ['per_minute', 'A price per minute of charging'], ['free', 'Free: this charge cost nothing']] });
   const amount = field({ label: 'Amount', name: 'amount', type: 'number', value: startAmount ?? '', required: true, path: 'amount',
     hint: 'Rates may have up to 5 decimals (0.34500); only the total shown is rounded. Below zero is refused: enter a credit as 0 and note it.',
     attrs: { min: '0', max: '100000', step: startMode === 'total' ? '0.01' : '0.00001', inputmode: 'decimal' } });
@@ -654,20 +686,29 @@ function costEditor(ctx, { c, base, manual, cur, gridKwh, dc }) {
     value: manual?.energy_basis || (gridKwh != null ? 'grid' : 'pack'),
     options: [...(gridKwh != null ? [['grid', `Energy drawn from the supply (${format(gridKwh, 'energy')})`]] : []), ['pack', `Energy added to the pack (${format(c.energy_added_kwh, 'energy')})`]],
     hint: dc ? 'On a fast charge the grid energy is unknown, so a price per kWh is over the energy added to the pack.' : null });
+  // (a grid energy the car measured stays: the box is there only to change or clear what was entered)
+  const billed = field({ label: 'kWh the charger billed (optional)', name: 'kwh_billed', type: 'number', value: manual?.kwh_billed ?? '', path: 'kwh_billed',
+    hint: 'From the receipt or the charger’s app. With it this charge shows its efficiency, and a price per kWh is over it.',
+    attrs: { min: '0.001', max: '1000', step: '0.001', inputmode: 'decimal' } });
+  billed.el.hidden = c.energy_grid_source === 'measured' && manual?.kwh_billed == null;
   const preview = h('p', { class: 'cost-preview', 'aria-live': 'polite' });
   const sync = () => {
     const m = mode.value();
+    const nothing = m === 'free';
+    amount.el.hidden = nothing; amount.input.disabled = nothing; currency.el.hidden = nothing;
     amount.input.step = m === 'total' ? '0.01' : '0.00001';
-    basis.el.hidden = m !== 'per_kwh';
+    const paid = billed.value();
+    basis.el.hidden = m !== 'per_kwh' || paid != null;
     const a = amount.value();
-    const kwh = basis.value() === 'grid' && gridKwh != null ? gridKwh : c.energy_added_kwh;
+    const kwh = paid != null ? paid : basis.value() === 'grid' && gridKwh != null ? gridKwh : c.energy_added_kwh;
+    if (nothing) { replace(preview, 'This charge cost nothing: it shows as Free.'); return; }
     const total = a == null || !Number.isFinite(a) ? null : m === 'total' ? a : m === 'per_kwh' ? a * (kwh || 0) : a * minutes;
     replace(preview, total == null ? 'Type an amount to see the total.'
       : m === 'total' ? `${formatMoney(total, currency.value())} for the whole charge${kwh ? ` (${format(total / kwh, 'price_energy', { currency: currency.value() })})` : ''}.`
         : m === 'per_kwh' ? `${format(kwh, 'energy')} × ${format(a, 'price_energy', { currency: currency.value(), digits: 5 })} = ${formatMoney(total, currency.value())}.`
           : `${formatNumber(minutes, { maximumFractionDigits: 1 })} min × ${format(a, 'price_time', { currency: currency.value(), digits: 5 })} = ${formatMoney(total, currency.value())}.`);
   };
-  for (const f of [mode, amount, currency, basis]) { f.input.addEventListener('input', sync); f.input.addEventListener('change', sync); }
+  for (const f of [mode, amount, currency, billed, basis]) { f.input.addEventListener('input', sync); f.input.addEventListener('change', sync); }
   const removeBtn = h('button', { class: 'btn btn--danger btn--sm', type: 'button', hidden: !manual, onclick: async () => {
     removeBtn.disabled = true;
     try {
@@ -677,12 +718,13 @@ function costEditor(ctx, { c, base, manual, cur, gridKwh, dc }) {
     } catch (err) { f.setMessage(err?.message || 'The cost could not be removed. Try again.'); removeBtn.disabled = false; }
   } }, icon('reset', 'ico--sm'), 'Remove the entered cost');
   const f = form({
-    fields: [mode, amount, currency, basis], submit: manual ? 'Save the new cost' : 'Save this cost', cls: 'cost-form',
+    fields: [mode, amount, currency, billed, basis], submit: manual ? 'Save the new cost' : 'Save this cost', cls: 'cost-form',
     extra: preview,
     secondary: removeBtn,
     async onSubmit(v) {
-      const body = { mode: v.mode, amount: v.amount, currency: v.currency };
-      if (v.mode === 'per_kwh') body.energy_basis = v.energy_basis;
+      const body = v.mode === 'free' ? { mode: 'total', amount: 0, currency: v.currency } : { mode: v.mode, amount: v.amount, currency: v.currency };
+      if (v.kwh_billed != null) body.kwh_billed = v.kwh_billed;
+      else if (v.mode === 'per_kwh') body.energy_basis = v.energy_basis;
       await ctx.api.put(`${base}/cost`, body);
       flash('Cost saved. It stays with this charge when charges are rebuilt.', { next: true });
       ctx.reload();

@@ -11,7 +11,7 @@ from ..dataset.segments import CURVE_FIELDS
 from ..errors import bad_input, invalid, not_found
 from .. import placing
 from ..placing import piece_pid
-from ..rows import charge_row, in_progress, place_obj, provisional_charge, provisional_split
+from ..rows import CHARGER_TYPES, charge_row, in_progress, place_obj, provisional_charge, provisional_split
 from ..util import DAY, MIN, local_dt, median, r
 from . import invoices, wall_connector
 
@@ -120,6 +120,9 @@ def totals(rows):
         "energy_grid_known": len(grid_known),
         "energy_grid_invoiced": sum(1 for x in grid_known if x.get("energy_grid_source") == "invoice"),
         "energy_grid_imported": sum(1 for x in grid_known if x.get("energy_grid_source") == "imported"),
+        "energy_grid_typed": sum(1 for x in grid_known if x.get("energy_grid_source") == "typed"),
+        # (the server works these out for TeslaFi's fast charges from the charging power; none here)
+        "energy_grid_estimated": sum(1 for x in grid_known if x.get("energy_grid_source") == "estimated"),
         "dc_inlet_kwh": r(sum(x["dc_inlet_kwh"] or 0 for x in rows), 3),
         "cost_by_currency": [{"currency": k, "amount": round(v, 2)} for k, v in sorted(by_cur.items())],
         "unpriced": sum(1 for x in rows if x["cost"] is None),
@@ -171,6 +174,8 @@ def get_charge(req):
         gaps.append({"start_ms": c.cut_ms, "end_ms": None, "kind": "unknown"})
     row["gaps"] = gaps
     row["manual_cost"] = req.store.costs.get(c.id)
+    kept = c.figures(req.now if in_progress(c, req.now) else None)["grid"]
+    row["energy_grid_kept_kwh"] = r(kept, 3)
     row["invoices"] = invoices.refs(req.app, c.id, row["manual_cost"] is not None)
     row["wall_connector"] = wall_connector.wall_of_charge(req.app, req.car, c, row, req.now)
     return row
@@ -202,13 +207,16 @@ def put_cost(req):
     body = req.json()
     bad, rule = {}, {}
     for k in body:
-        if k not in ("mode", "amount", "currency", "energy_basis"):
+        if k not in ("mode", "amount", "currency", "energy_basis", "kwh_billed"):
             bad[k] = "Unknown field."
     for k in ("mode", "amount", "currency"):
         if k not in body:
             bad[k] = "Required."
     if "amount" in body and (isinstance(body["amount"], bool) or not isinstance(body["amount"], (int, float))):
         bad["amount"] = "Must be a number."
+    paid = body.get("kwh_billed")
+    if paid is not None and (isinstance(paid, bool) or not isinstance(paid, (int, float))):
+        bad["kwh_billed"] = "Must be a number."
     if bad:
         raise bad_input(bad)
     if body["mode"] not in ("total", "per_kwh", "per_minute"):
@@ -219,7 +227,12 @@ def put_cost(req):
         rule["currency"] = "A currency code such as USD, CAD or EUR."
     if body.get("energy_basis") not in (None, "grid", "pack"):
         rule["energy_basis"] = "Must be grid or pack."
-    if not rule and body["mode"] == "per_kwh":
+    elif body.get("energy_basis") and paid is not None:
+        rule["energy_basis"] = "Leave this out with kwh_billed: a price per kWh is then over the kWh billed."
+    paid = None if paid is None else round(paid, 3)
+    if paid is not None and not 0.001 <= paid <= 1000:
+        rule["kwh_billed"] = "Must be above 0 and at most 1000."
+    if not rule and body["mode"] == "per_kwh" and paid is None:
         # a rate per kWh is over the charge's energy (the grid's with that basis, else the pack's): with none there
         # is nothing to multiply, and a cost of 0.00 would be kept as if it were entered
         now = get_charge(req)
@@ -231,9 +244,32 @@ def put_cost(req):
     st = req.store
     with st.lock:
         st.costs[c.id] = {"mode": body["mode"], "amount": float(body["amount"]), "currency": body["currency"],
-                          "energy_basis": body.get("energy_basis")}
+                          "energy_basis": "billed" if paid is not None else body.get("energy_basis"),
+                          "kwh_billed": paid}
     st.record(req.account, "charge-cost-entered", f"charge:{req.car}:{c.id}",
               f"Entered a cost for a charge of {st.car_meta(req.car)['name']}: {body['amount']} {body['currency']} ({body['mode']}).", car=req.car)
+    return get_charge(req)
+
+
+def put_charger_type(req):
+    h, c = _charge(req)
+    body = req.json()
+    if any(k != "type" for k in body):
+        raise bad_input({k: "Unknown field." for k in body if k != "type"})
+    kind = body.get("type")
+    if kind is not None and not isinstance(kind, str):
+        raise bad_input({"type": "Must be text."})
+    if kind is not None and kind not in CHARGER_TYPES:
+        raise invalid({"type": "Must be supercharger, service_center, destination, home, work, other or null."})
+    st = req.store
+    with st.lock:
+        st.charger_types.pop(c.id, None)
+        if kind:
+            st.charger_types[c.id] = kind
+    name = st.car_meta(req.car)["name"]
+    st.record(req.account, "charger-type-set", f"charge:{req.car}:{c.id}",
+              f"Set the kind of charger of a charge of {name}: {kind.replace('_', ' ')}." if kind else
+              f"Took off the kind of charger set on a charge of {name}; it is told by itself again.", car=req.car)
     return get_charge(req)
 
 
@@ -343,7 +379,7 @@ def charging_stats(req):
         "cars": car_ids, "count": len(rows), "energy_added_kwh": t["energy_added_kwh"], "by_kind": by_kind,
         "cost_by_currency": t["cost_by_currency"],
         "price_per_kwh": {"all": ppk(rows), "ac": ppk([x for x in rows if x["kind"] == "ac"]),
-                          "dc": ppk([x for x in rows if x["kind"] == "dc"]), "basis": "the energy billed (Supercharger invoices), else grid energy where measured (AC), else the energy into the pack",
+                          "dc": ppk([x for x in rows if x["kind"] == "dc"]), "basis": "the energy billed (Supercharger invoices, or as entered), else grid energy where measured (AC), else the energy into the pack",
                           "priced": sum(1 for x in rows if x["cost"])},
         "supercharger_cost": [{"currency": k, "amount": round(v, 2)} for k, v in sorted(sc.items())],
         "cost_per_100km": {"value": [{"currency": c["currency"], "amount": round(c["amount"] / dist * 100, 2)}
@@ -458,6 +494,7 @@ def register(router):
     router.add("/api/v1/cars/{car}/charges", GET=list_car)
     router.add("/api/v1/cars/{car}/charges/{charge}", GET=get_charge)
     router.add("/api/v1/cars/{car}/charges/{charge}/curve", GET=get_curve)
+    router.add("/api/v1/cars/{car}/charges/{charge}/charger-type", PUT=put_charger_type, admin=("PUT",))
     router.add("/api/v1/cars/{car}/charges/{charge}/cost", PUT=put_cost, DELETE=delete_cost, admin=("PUT", "DELETE"))
     router.add("/api/v1/charging-stats", GET=charging_stats)
     router.add("/api/v1/cars/{car}/charging-stats", GET=charging_stats)

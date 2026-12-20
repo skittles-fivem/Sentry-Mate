@@ -452,7 +452,8 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
                     let basis = if p.basis.starts_with("billed") {
                         p.kwh
                     } else if p.basis == "grid" {
-                        v.energy_grid_kwh
+                        // (the energy the cost is over: the grid energy shown may be an invoice's or typed)
+                        p.kwh.or(v.energy_grid_kwh)
                     } else {
                         v.dc_inlet_kwh.or(v.energy_added_kwh)
                     };

@@ -3,7 +3,7 @@
 
 import * as api from '../shared/api.js';
 import { h, quantity } from '../shared/dom.js';
-import { format, parts, formatMoneyList, unitLabel } from '../shared/units.js';
+import { format, parts, formatMoney, formatMoneyList, unitLabel } from '../shared/units.js';
 import { formatNumber } from '../shared/i18n.js';
 import {
   formatTime, formatDate, formatDateTime, formatWhen, formatRelative, formatDuration, zoneName, shownZone,
@@ -24,6 +24,12 @@ export const unit = (kind) => unitLabel(kind);
 export const num = (v, digits = 0) => (v == null || Number.isNaN(v) ? DASH : formatNumber(v, { minimumFractionDigits: digits, maximumFractionDigits: digits }));
 /** Money per currency, never added across currencies: money([{ currency, amount }]) -> '$12.40 + CA$3.10'. */
 export const money = (list) => (Array.isArray(list) && list.length ? formatMoneyList(list) : DASH);
+/**
+ * A charge's cost as text: its amount, "Free" for one that cost nothing, a dash without one. A place's price comes to 0
+ * on a charge of next to nothing too (rounded to a cent): that is no free one.
+ */
+export const costText = (c) => (!c?.cost ? DASH
+  : c.cost.amount === 0 && (c.cost.source !== 'tariff' || c.energy_added_kwh >= 1) ? 'Free' : formatMoney(c.cost.amount, c.cost.currency));
 /** The value of a live { value, at_ms } pair, or the plain value. */
 export const val = (x) => (x && typeof x === 'object' && 'value' in x ? x.value : x ?? null);
 /**
@@ -113,6 +119,22 @@ export function placeName(p) {
   if (typeof p === 'string') return p;
   return p.place?.name || p.label || (typeof p.address === 'string' ? p.address : p.address?.short) || null;
 }
+/**
+ * The location a charger's name holds, without the words for the charger (its type has a tag of its own):
+ * 'Tesla Supercharger, Testville, XA' -> 'Testville, XA', 'Testville Supercharger' -> 'Testville'. A name of nothing else stays.
+ */
+export function chargerLocation(name) {
+  const m = /^(.*?)(?:\btesla\s+)?\bsupercharger\b(.*)$/i.exec(name || '');
+  if (!m) return name ?? null;
+  const before = m[1].replace(/^tesla\b/i, '').replace(/^[\s,:–-]+|[\s,:–(-]+$/g, '');
+  const bare = m[2].replace(/^[\s,:–)-]+|[\s,:–-]+$/g, '');
+  const after = /^\(.*\)$/.test(bare) ? bare.slice(1, -1).trim() : bare;
+  // ('Testville Supercharger, Testville, XA' names the town twice)
+  if (!before || after.toLowerCase().includes(before.toLowerCase())) return after || before || name;
+  return after ? `${before}${/^\s*[,:–-]/.test(m[2]) ? ', ' : ' '}${after}` : before;
+}
+/** The kinds of charger, as the tags say them (the server's `charger_type`). */
+export const CHARGER_TYPES = Object.freeze({ supercharger: 'Supercharger', service_center: 'Service center', destination: 'Destination', home: 'Home', work: 'Work', other: 'Other' });
 /** Where a point is when it has no place and no address (address lookup is off): its position, '0.3000, 0.2180'. */
 export function spotText(p) {
   if (!p || typeof p !== 'object') return null;

@@ -289,6 +289,7 @@ def seed(ds, now):
         (5 * DAY - HOUR, "admin", "purpose-rule-removed", "car:c1", "c1", "Removed a purpose rule of Comet."),
         (4 * DAY, "admin", "charge-cost-entered", f"charge:c1:{ch1}", "c1", "Entered a cost for a charge of Comet: 12.40 USD."),
         (4 * DAY - HOUR, "admin", "charge-cost-removed", f"charge:c3:{ch3}", "c3", "Removed the entered cost of a charge of Atlas; the place price applies."),
+        (4 * DAY - 2 * HOUR, "admin", "charger-type-set", f"charge:c1:{ch1}", "c1", "Set the kind of charger of a charge of Comet: destination."),
         (3 * DAY + 2 * HOUR, "watch", "sign-in-failed", None, None, "Wrong password for watch."),
         (3 * DAY + HOUR, "watch", "sign-in", "session:s7a01", None, "Signed in."),
         (3 * DAY, "watch", "preferences-changed", "account:a2", None, "Changed: text size, units."),

@@ -83,6 +83,7 @@ const BY_GROUP = {
     'can-logs-unsigned-stopped': 'Stopped using unsigned CAN logs',
     'charge-cost-entered': 'Entered a charge cost',
     'charge-cost-removed': 'Removed a charge cost',
+    'charger-type-set': 'Set a charge’s kind of charger',
     'drive-purpose-set': 'Set a drive’s purpose',
     'drive-purpose-removed': 'Removed a drive’s purpose',
     'purpose-rule-created': 'Added a purpose rule',

@@ -6,7 +6,7 @@ from .helpers import NOW, ServerCase
 
 CHARGE = {"id", "car", "start_ms", "end_ms", "charging_ms", "plugged_ms", "kind", "fast_charger", "place", "address",
           "position", "odometer_km", "energy_added_kwh", "energy_grid_kwh", "energy_grid_source", "dc_inlet_kwh", "losses_kwh",
-          "efficiency_pct", "efficiency_basis", "efficiency_note", "cost", "price_per_kwh", "start_soc_pct", "end_soc_pct", "start_range_km", "end_range_km",
+          "charger_type", "charger_type_set", "efficiency_pct", "efficiency_basis", "efficiency_note", "cost", "price_per_kwh", "start_soc_pct", "end_soc_pct", "start_range_km", "end_range_km",
           "range_added_km", "range_per_hour_km", "power_max_kw", "power_avg_kw", "outside_avg_c", "battery_avg_c",
           "source", "has_gaps"}
 
@@ -20,7 +20,8 @@ class Charges(ServerCase):
             self.assertTrue(CHARGE <= set(x), CHARGE - set(x))
         t = d["totals"]
         self.assertEqual(set(t), {"count", "energy_added_kwh", "energy_grid_kwh", "energy_grid_known",
-                                  "energy_grid_invoiced", "energy_grid_imported", "dc_inlet_kwh", "cost_by_currency",
+                                  "energy_grid_invoiced", "energy_grid_imported", "energy_grid_typed", "energy_grid_estimated",
+                                  "dc_inlet_kwh", "cost_by_currency",
                                   "unpriced", "avg_duration_ms"})
         self.assertGreater(t["count"], 500)
         currencies = {c["currency"] for c in t["cost_by_currency"]}
@@ -117,6 +118,46 @@ class Charges(ServerCase):
         back = self.c.json("DELETE", f"/api/v1/cars/c1/charges/{x['id']}/cost")
         # back to the Tesla invoice matched to the charge, else the place price
         self.assertEqual(back["cost"]["source"], "tesla_invoice" if d["invoices"] else "tariff")
+
+    def test_the_kind_of_charger(self):
+        rows = self.c.get("/api/v1/cars/c1/charges?limit=500")["items"]
+        self.assertTrue({"home", "supercharger"} <= {x["charger_type"] for x in rows})
+        self.assertFalse(any(x["charger_type_set"] for x in rows))
+        x = next(i for i in rows if i["end_ms"] and i["charger_type"] == "supercharger")
+        path = f"/api/v1/cars/c1/charges/{x['id']}/charger-type"
+        up = self.c.json("PUT", path, {"type": "service_center"})
+        self.assertEqual((up["charger_type"], up["charger_type_set"]), ("service_center", True))
+        self.c.error("PUT", path, 422, "invalid", body={"type": "moon"})
+        up = self.c.json("PUT", path, {"type": None})
+        self.assertEqual((up["charger_type"], up["charger_type_set"]), ("supercharger", False))
+
+    def test_the_kwh_billed_entered_with_a_cost(self):
+        rows = self.c.get("/api/v1/cars/c1/charges?kind=dc&limit=500")["items"]
+        # a typed figure goes before an invoice's or an import's, which comes back without it
+        x = next(i for i in rows if i["end_ms"] and i["energy_added_kwh"])
+        path = f"/api/v1/cars/c1/charges/{x['id']}"
+        paid = round(x["energy_added_kwh"] / 0.9, 3)
+        up = self.c.json("PUT", path + "/cost", {"mode": "total", "amount": 12.5, "currency": "USD", "kwh_billed": paid})
+        self.assertEqual((up["energy_grid_kwh"], up["energy_grid_source"], up["efficiency_basis"]), (paid, "typed", "typed"))
+        self.assertAlmostEqual(up["efficiency_pct"], 90.0, delta=0.1)
+        self.assertEqual(up["price_per_kwh"], {"value": round(12.5 / paid, 4), "basis": "billed_total"})
+        self.assertEqual(up["manual_cost"]["kwh_billed"], paid)
+        self.assertEqual(self.c.get("/api/v1/cars/c1/charges?kind=dc&limit=500")["totals"]["energy_grid_typed"], 1)
+        # every page that divides a cost by its kWh takes it
+        self.assertTrue(self.c.get("/api/v1/cars/c1/charging-stats")["price_per_kwh"])
+        self.assertTrue(self.c.get("/api/v1/charging-stats/places")["items"])
+        self.assertTrue(self.c.get("/api/v1/cars/c1/statistics?period=all"))
+        up = self.c.json("PUT", path + "/cost", {"mode": "per_kwh", "amount": 0.5, "currency": "USD", "kwh_billed": paid})
+        self.assertEqual(up["cost"]["amount"], round(0.5 * paid, 2))
+        self.assertEqual(up["price_per_kwh"], {"value": 0.5, "basis": "billed"})
+        for bad, field in (({"kwh_billed": 0}, "kwh_billed"), ({"kwh_billed": 1001}, "kwh_billed"),
+                           ({"kwh_billed": paid, "energy_basis": "pack"}, "energy_basis")):
+            e, _ = self.c.error("PUT", path + "/cost", 422, "invalid",
+                                body={"mode": "per_kwh", "amount": 0.5, "currency": "USD", **bad})
+            self.assertEqual(list(e["fields"]), [field])
+        back = self.c.json("DELETE", path + "/cost")
+        for k in ("energy_grid_kwh", "energy_grid_source", "efficiency_pct", "efficiency_basis"):
+            self.assertEqual(back[k], x[k], k)
 
     def test_a_rate_per_kwh_needs_an_energy(self):
         from unittest import mock

@@ -375,6 +375,7 @@ class Contract(ServerCase):
              lambda: (self.fill("/api/v1/trips/{trip}", trip=ctx["trip"]), None, None)),
             ("PUT", "/api/v1/cars/{car}/charges/{charge}/cost",
              lambda: (None, {"mode": "total", "amount": 5.5, "currency": "USD"}, None)),
+            ("PUT", "/api/v1/cars/{car}/charges/{charge}/charger-type", lambda: (None, {"type": "destination"}, None)),
             ("DELETE", "/api/v1/cars/{car}/charges/{charge}/cost", lambda: (None, None, None)),
             ("PATCH", "/api/v1/cars/{car}/updates/{update}", lambda: (None, {"version": "2026.2.6"}, None)),
             ("PUT", "/api/v1/cars/{car}/battery/health-tests/{test}", lambda: (None, {"service_health_pct": 91.5}, None)),

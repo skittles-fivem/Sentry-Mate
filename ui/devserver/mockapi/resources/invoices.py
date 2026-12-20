@@ -279,7 +279,11 @@ def refs(app, charge_id, manual):
 
 
 def billed_kwh(app, charge_id):
-    """The kWh a charge's invoices billed (None without)."""
+    """The kWh billed of a charge whose price is over them: as entered with its cost, else its invoices' (None
+    without)."""
+    paid = (app.store.costs.get(charge_id) or {}).get("kwh_billed")
+    if paid is not None:
+        return paid
     kwh = [s["kwh_billed"] for s in for_charge(app, charge_id) if s["kwh_billed"]]
     return sum(kwh) if kwh else None
 

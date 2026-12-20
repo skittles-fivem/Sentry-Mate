@@ -208,6 +208,8 @@ async fn charges_lists_detail_curve_cost_and_stats_of_decoded_days() {
         "energy_grid_known",
         "energy_grid_invoiced",
         "energy_grid_imported",
+        "energy_grid_typed",
+        "energy_grid_estimated",
         "dc_inlet_kwh",
         "cost_by_currency",
     ] {
@@ -381,7 +383,7 @@ async fn charges_lists_detail_curve_cost_and_stats_of_decoded_days() {
     assert_eq!(d2["cost_breakdown"]["parts"][0]["per_kwh"], 0.12346);
     assert_eq!(
         d2["manual_cost"],
-        json!({ "mode": "per_kwh", "amount": 0.12346, "currency": "NOK", "energy_basis": "pack" })
+        json!({ "mode": "per_kwh", "amount": 0.12346, "currency": "NOK", "energy_basis": "pack", "kwh_billed": null })
     );
     let kwh = d2["energy_added_kwh"].as_f64().unwrap();
     assert!((d2["cost"]["amount"].as_f64().unwrap() - (0.12346 * kwh * 100.0).round() / 100.0).abs() < 1e-9, "{d2}");
@@ -400,10 +402,58 @@ async fn charges_lists_detail_curve_cost_and_stats_of_decoded_days() {
         (json!({ "mode": "total", "amount": -1, "currency": "EUR" }), 422),
         (json!({ "mode": "total", "amount": 1, "currency": "euro" }), 422),
         (json!({ "mode": "total", "amount": 1, "currency": "EUR", "energy_basis": "wall" }), 422),
+        (json!({ "mode": "total", "amount": 1, "currency": "EUR", "kwh_billed": "9" }), 400),
+        (json!({ "mode": "total", "amount": 1, "currency": "EUR", "kwh_billed": 0 }), 422),
+        (json!({ "mode": "total", "amount": 1, "currency": "EUR", "kwh_billed": 1000.1 }), 422),
+        (json!({ "mode": "per_kwh", "amount": 1, "currency": "EUR", "kwh_billed": 9, "energy_basis": "pack" }), 422),
     ] {
         let r = admin.put(&cost, bad.clone()).await;
         assert_eq!(r.status, st, "{bad}: {}", r.text());
     }
+
+    // the kind of charger: told by itself, or as an admin sets it
+    let one = format!("/api/v1/cars/{a}/charges/{id}");
+    let kind = format!("{one}/charger-type");
+    let told = admin.get(&one).await.json();
+    assert!(told["charger_type"].is_string(), "{told}");
+    assert_eq!(told["charger_type_set"], false);
+    let r = admin.put(&kind, json!({ "type": "destination" })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!((&r.json()["charger_type"], &r.json()["charger_type_set"]), (&json!("destination"), &json!(true)));
+    for (bad, st) in [(json!({ "type": "moon" }), 422), (json!({ "type": 1 }), 400), (json!({ "kind": "home" }), 400)] {
+        assert_eq!(admin.put(&kind, bad.clone()).await.status, st, "{bad}");
+    }
+    let r = admin.put(&kind, json!({ "type": null })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json()["charger_type"], told["charger_type"]);
+    assert_eq!(r.json()["charger_type_set"], false);
+
+    // with the kWh the charger billed: the price per kWh is over them; the grid energy the car measured on AC stays
+    let r = admin.put(&cost, json!({ "mode": "per_kwh", "amount": 0.5, "currency": "EUR", "kwh_billed": 20 })).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let over = r.json();
+    assert_eq!(over["cost"]["amount"], 10.0);
+    assert_eq!(over["price_per_kwh"], json!({ "value": 0.5, "basis": "billed" }));
+    assert_eq!(over["manual_cost"]["kwh_billed"], 20.0);
+    assert_eq!(over["manual_cost"]["energy_basis"], "billed");
+    for f in ["energy_grid_kwh", "energy_grid_source", "efficiency_pct"] {
+        assert_eq!(over[f], d2[f], "{f}");
+    }
+    // a fast charge: its grid energy and efficiency are over them, gone again with the cost
+    let fast = dc["items"].as_array().unwrap().iter().find(|c| c["energy_grid_kwh"].is_null()).expect("a fast charge");
+    let (fast_id, added) = (fast["id"].as_str().unwrap(), fast["energy_added_kwh"].as_f64().unwrap());
+    let billed = (added / 0.9 * 1000.0).round() / 1000.0;
+    let fast_cost = format!("/api/v1/cars/{a}/charges/{fast_id}/cost");
+    let r = admin
+        .put(&fast_cost, json!({ "mode": "total", "amount": 12.5, "currency": "EUR", "kwh_billed": billed }))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let f = r.json();
+    assert_eq!(f["energy_grid_kwh"].as_f64(), Some(billed), "{f}");
+    assert_eq!((f["energy_grid_source"].as_str(), f["efficiency_basis"].as_str()), (Some("typed"), Some("typed")));
+    assert!((f["efficiency_pct"].as_f64().unwrap() - 90.0).abs() < 0.11, "{f}");
+    let f = admin.delete(&fast_cost, json!({})).await.json();
+    assert!(f["energy_grid_kwh"].is_null() && f["efficiency_pct"].is_null(), "{f}");
     assert_eq!(admin.put(&format!("/api/v1/cars/{a}/charges/9/cost"), body.clone()).await.status, 404);
     let r = admin.delete(&cost, json!({})).await;
     assert_eq!(r.status, 200, "{}", r.text());
@@ -412,6 +462,7 @@ async fn charges_lists_detail_curve_cost_and_stats_of_decoded_days() {
     assert!(back["manual_cost"].is_null());
     let audit = ok(&mut admin, "/api/v1/audit?limit=50").await;
     assert!(audit.to_string().contains("charge-cost-entered"), "{audit}");
+    assert!(audit.to_string().contains("charger-type-set"), "{audit}");
 
     // the stats: tallies of every charge in the period
     let st = ok(&mut admin, &format!("/api/v1/cars/{a}/charging-stats")).await;

@@ -25,7 +25,7 @@ import { createMap, mapFallback, boundsOf } from '../core/map.js';
 import { field } from '../core/form.js';
 import { openDialog, confirmDialog } from '../core/dialog.js';
 import { flash } from '../core/flash.js';
-import { openPriceEditor, pricesOf, priceOnDay, priceLine, fromWord, dayIn, sourceWord, invoiceNote } from '../shared/prices.js';
+import { openPriceEditor, pricesOf, priceOnDay, priceLine, fromWord, dayIn, sourceWord, invoiceNote, isFree } from '../shared/prices.js';
 
 const PRICE_CLS = { btn: 'btn', primary: 'btn--primary', ghost: 'btn--ghost', input: 'input', select: 'select' };
 import { rpx } from '../core/display.js';
@@ -159,6 +159,7 @@ function daysLabel(days) {
 /** One line for a place's price: '$0.31/kWh · 2 time-of-use rates · $1.00 a session', or null. */
 function priceParts(price) {
   if (!price) return [];
+  if (isFree(price)) return ['Free'];
   const c = price.currency;
   const out = [];
   if (price.per_kwh != null) out.push(priceEnergy(price.per_kwh, c));
@@ -590,7 +591,8 @@ async function mountEditor(ctx, q) {
   const d = {
     name: cur?.name ?? (typeof q.name === 'string' ? q.name.slice(0, 64) : ''), kind: cur?.kind ?? (q.kind && KIND_LABEL[q.kind] ? q.kind : 'other'),
     lat: start.lat, lon: start.lon, radius_m: start.radius_m, time_zone: cur?.time_zone ?? '',
-    priced: !!cur?.price,
+    // (free is kept as a price of 0 per kWh: charges here get a cost of nothing; not tracked is no price)
+    priced: !!cur?.price, free: isFree(cur?.price),
     currency: cur?.price?.currency || usedCurrency,
     per_kwh: cur?.price?.per_kwh ?? null, per_minute: cur?.price?.per_minute ?? null, session_fee: cur?.price?.session_fee ?? null,
     rates: (cur?.price?.rates || []).map((r) => ({ ...r })),
@@ -672,9 +674,9 @@ async function mountEditor(ctx, q) {
   if (lock) for (const x of priceFields) x.input.disabled = true;
 
   const pricedSeg = h('span', { class: 'seg', role: 'group', 'aria-label': 'Does charging here cost money' },
-    [[false, 'Free or not tracked'], [true, 'Charging here has a price']].map(([v, l]) => h('button', {
-      class: 'seg-btn', type: 'button', 'aria-pressed': String(d.priced === v), disabled: lock,
-      onclick: () => { d.priced = v; for (const b of pricedSeg.children) b.setAttribute('aria-pressed', String(b.textContent === l)); paintPrice(); changed(); },
+    [['none', 'Not tracked'], ['free', 'Free'], ['paid', 'Charging here has a price']].map(([v, l]) => h('button', {
+      class: 'seg-btn', type: 'button', 'aria-pressed': String(v === (!d.priced ? 'none' : d.free ? 'free' : 'paid')), title: v === 'free' ? 'Charges here cost nothing and show as Free, also past ones without a cost' : null, disabled: lock,
+      onclick: () => { d.priced = v !== 'none'; d.free = v === 'free'; for (const b of pricedSeg.children) b.setAttribute('aria-pressed', String(b.textContent === l)); paintPrice(); changed(); },
     }, l)));
   const modeSeg = h('span', { class: 'seg', role: 'group', 'aria-label': 'Priced by', cover: 'web.geofences.form.billing-type' },
     [['kwh', 'Energy (per kWh)'], ['minute', 'Time (per minute)'], ['both', 'Both'], ['tiers', 'Tiered (per kWh steps)']].map(([v, l]) => h('button', {
@@ -796,7 +798,7 @@ async function mountEditor(ctx, q) {
     if (d.mode === 'tiers') paintTiers();
     fPerKwh.el.hidden = !byKwh();
     fPerMin.el.hidden = !byMinute();
-    priceBody.hidden = !d.priced;
+    priceBody.hidden = !d.priced || d.free;
     paintRates();
     paintRule();
   }
@@ -949,6 +951,7 @@ async function mountEditor(ctx, q) {
   /* ---------- reading and checking the draft */
   function priceBody2() {
     if (!d.priced) return null;
+    if (d.free) return { currency: d.currency, per_kwh: 0, per_minute: null, tiers: null, session_fee: null, rates: [] };
     return {
       currency: d.currency,
       per_kwh: byKwh() ? d.per_kwh : null,
@@ -975,13 +978,13 @@ async function mountEditor(ctx, q) {
     if (!Number.isFinite(d.lat) || Math.abs(d.lat) > 90) e.lat = 'A latitude from −90 to 90.';
     if (!Number.isFinite(d.lon) || Math.abs(d.lon) > 180) e.lon = 'A longitude from −180 to 180.';
     if (!Number.isFinite(d.radius_m) || d.radius_m < R_MIN || d.radius_m > R_MAX) e.radius_m = `From ${format(R_MIN, 'length')} to ${format(R_MAX, 'length')}.`;
-    if (d.priced) {
+    if (d.priced && !d.free) {
       const k = byKwh() ? d.per_kwh : null, mm = byMinute() ? d.per_minute : null;
       if (d.mode === 'tiers') Object.assign(e, TI.tierErrors(d.tiers));
       // (the server's own limits: a price per kWh from 0 to 10, per minute from 0 to 100)
       for (const [key, v, max] of [['price.per_kwh', k, 10], ['price.per_minute', mm, 100]]) if (v != null && (!Number.isFinite(v) || v < 0 || v > max)) e[key] = `From 0 to ${max}.`;
       if (d.session_fee != null && (!Number.isFinite(d.session_fee) || d.session_fee < 0 || d.session_fee > 1000)) e['price.session_fee'] = 'From 0 to 1,000; a fee cannot be below zero.';
-      if (d.mode !== 'tiers' && k == null && mm == null && d.session_fee == null && !d.rates.length) e.price = d.mode === 'minute' ? 'Type a price per minute, a rate or a session fee, or choose “Free or not tracked”.' : 'Type a price per kWh, a rate or a session fee, or choose “Free or not tracked”.';
+      if (d.mode !== 'tiers' && k == null && mm == null && d.session_fee == null && !d.rates.length) e.price = d.mode === 'minute' ? 'Type a price per minute, a rate or a session fee, or choose “Not tracked”.' : 'Type a price per kWh, a rate or a session fee, or choose “Not tracked”.';
       d.rates.forEach((r, i) => {
         if (!(r.name || '').trim()) e[`price.rates.${i}.name`] = `Rate ${i + 1} needs a name.`;
         for (const [key, v, max] of [['per_kwh', d.mode !== 'minute' ? r.per_kwh : null, 10], ['per_minute', byMinute() ? r.per_minute : null, 100]]) if (v != null && (!Number.isFinite(v) || v < 0 || v > max)) e[`price.rates.${i}.${key}`] = `Rate ${i + 1}: a price from 0 to ${max}.`;

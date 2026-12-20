@@ -17,7 +17,7 @@ import { format, formatMoney, formatMoneyList, unitLabel } from '../shared/units
 import { formatTime, formatDate, formatDuration, buckets, bucketKey, shownZone } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
-import { spotText } from '../core/fmt.js';
+import { spotText, costText, chargerLocation, CHARGER_TYPES } from '../core/fmt.js';
 import { pageHead, panel, metric, csvButton } from '../core/page.js';
 import { dataTable } from '../core/table.js';
 import { emptyState } from '../core/states.js';
@@ -48,10 +48,16 @@ const invoiceGrid = (c) => h('span', { class: 'cell-text cell-num', title: INVOI
 // a DC charge's kept grid energy: its import's energy used (TeslaMate's, from the car's own charger power at the inlet)
 const IMPORTED_GRID = 'Energy used as its import kept it: the car’s own reading at the inlet, not the fast charger’s grid side';
 const importedGrid = (c) => h('span', { class: 'cell-text cell-num', title: IMPORTED_GRID }, h('span', { class: 'main' }, format(c.energy_grid_kwh, 'energy')), h('span', { class: 'sub' }, 'imported'));
-const gridValue = (c) => (c.energy_grid_source === 'invoice' ? invoiceGrid(c) : c.energy_grid_source === 'imported' ? importedGrid(c) : null);
+// the kWh billed, entered with the charge's cost
+const ENTERED_GRID = 'Billed kWh, as entered with the cost (the car did not measure the grid side)';
+// a TeslaFi fast charge with no invoice: worked out from the charging power the car reported
+const WORKED_GRID = 'Estimated from the charging power the car reported each minute; not the fast charger’s grid side';
+const workedGrid = (c) => h('span', { class: 'cell-text cell-num', title: WORKED_GRID }, h('span', { class: 'main' }, format(c.energy_grid_kwh, 'energy')), h('span', { class: 'sub' }, 'estimated'));
+const enteredGrid = (c) => h('span', { class: 'cell-text cell-num', title: ENTERED_GRID }, h('span', { class: 'main' }, format(c.energy_grid_kwh, 'energy')), h('span', { class: 'sub' }, 'entered'));
+const gridValue = (c) => (c.energy_grid_source === 'invoice' ? invoiceGrid(c) : c.energy_grid_source === 'typed' ? enteredGrid(c) : c.energy_grid_source === 'estimated' ? workedGrid(c) : c.energy_grid_source === 'imported' ? importedGrid(c) : null);
 const KIND_HELP = {
   ac: 'AC: the car’s own charger turned mains power into DC. The grid energy is measured, so losses and efficiency are known.',
-  dc: 'DC: a fast charger fed the pack directly. The car does not see its grid side: efficiency is added ÷ the energy used its import kept or the kWh its invoice billed, when both are known.',
+  dc: 'DC: a fast charger fed the pack directly. The car does not see its grid side: efficiency is added ÷ the energy used its import kept or the kWh billed (its invoice’s, or entered with the cost), when both are known.',
   unknown: 'Unknown: the charge port did not say AC or DC for this session (often imported history). It is never counted as DC.',
 };
 const COST_SOURCE = { tariff: 'place price', manual: 'typed by hand', free_supercharging: 'free Supercharging', teslamate: 'imported', tesla_invoice: 'Tesla invoice', teslafi: 'from TeslaFi' };
@@ -68,7 +74,7 @@ const keepTap = (el) => {
 };
 const iso = (ms) => (ms == null ? '' : new Date(ms).toISOString());
 const pct = (v) => format(v, 'percent');
-const placeLabel = (c) => c?.place?.name || c?.label || c?.address?.short || spotText(c) || '—';
+const placeLabel = (c) => chargerLocation(c?.place?.name || c?.label || c?.address?.short) || spotText(c) || '—';
 const placeHref = (c) => (c?.place?.id ? state.buildUrl('places', { query: { place: c.place.id } })
   : c?.position?.lat != null ? state.buildUrl('places', { query: { lat: c.position.lat.toFixed(5), lon: c.position.lon.toFixed(5), new: 1 } }) : null);
 // several currencies, one per line (never added together)
@@ -340,20 +346,31 @@ export async function mount(ctx) {
     // a charge under way the history has no row of yet: no cost to show or set yet
     if (c.flags?.provisional) return h('span', { class: 'faint', title: 'Under way: its cost is worked out once the car’s logs are worked on' }, '—');
     const edit = state.buildUrl('charge', { car: c.car, charge: c.id, query: { edit: 'cost' } });
-    const txt = c.cost ? formatMoney(c.cost.amount, c.cost.currency) : '—';
+    const txt = costText(c);
     // the hover title names where the cost came from (Place price, From Tesla invoice, ...)
     const from = c.cost ? costSourceLabel(c.cost.source) : '';
     const why = c.cost ? from || `Cost: ${COST_SOURCE[c.cost.source] || c.cost.source}` : c.place ? 'No price: the place has no price' : 'No price: not a saved place';
-    const ppk = c.cost && c.price_per_kwh?.value != null
+    const ppk = c.cost?.amount && c.price_per_kwh?.value != null
       ? `${format({ amount: c.price_per_kwh.value, currency: c.cost.currency }, 'price_energy')}` : '';
     const BASIS = { grid: ', per kWh of grid energy', billed: ', the invoice’s rate per kWh billed', billed_with_tax: ', the invoice’s rate per kWh billed, tax included', billed_total: ', worked out: the invoice total over the kWh billed', pack: ', per kWh added' };
-    const basis = c.price_per_kwh?.value != null ? BASIS[c.price_per_kwh.basis] || BASIS.pack : '';
+    // (an entered cost is over the kWh billed as entered with it, never an invoice's)
+    const basis = c.price_per_kwh?.value == null ? '' : c.cost?.source === 'manual' && c.price_per_kwh.basis.startsWith('billed') ? ', per kWh billed, as entered' : BASIS[c.price_per_kwh.basis] || BASIS.pack;
     // an invoice's cost with its tax, or before tax (its PDF not read)
     const tax = c.cost?.tax != null ? '; tax included' : c.cost?.tax_note ? `; before tax (${taxNoteWords(c.cost.tax_note)})` : '';
     return h('span', { class: 'cell-text cell-num', title: why + basis + tax, cover: 'inv.charges.cost-source' },
       isAdmin() ? h('a', { class: ['main', 'cost-link', !c.cost && 'is-missing'], href: edit, title: c.cost ? `${from ? `${from}. ` : ''}Change the cost of this charge` : 'Set a cost for this charge', 'aria-label': c.cost ? `${txt}, change the cost` : 'No price, set a cost' }, txt, icon('settings', 'ico--sm cost-pen'))
         : h('span', { class: ['main', !c.cost && 'faint'] }, txt),
       ppk ? h('span', { class: 'sub' }, ppk) : null);
+  };
+  // the kind of charger, as a tag; an admin's opens the charge's page where it is changed
+  const chargerTag = (c) => {
+    const word = CHARGER_TYPES[c.charger_type];
+    if (!word) return h('span', { class: 'faint' }, '—');
+    const cls = ['charger-tag', `charger-tag--${c.charger_type}`];
+    const how = c.charger_type_set ? 'set by hand' : 'worked out automatically';
+    return isAdmin() && !c.flags?.provisional
+      ? h('a', { class: cls, href: state.buildUrl('charge', { car: c.car, charge: c.id, query: { edit: 'charger' } }), title: `${word} (${how}). Change it`, 'aria-label': `${word}, change the kind of charger` }, word)
+      : h('span', { class: cls, title: how }, word);
   };
   const effCell = (c) => {
     // a DC charge's says what it is over: the energy used its import kept, or the kWh its invoice billed
@@ -375,11 +392,14 @@ export async function mount(ctx) {
       h('span', { class: 'sub start-sub' }, c.end_ms ? `to ${formatTime(c.end_ms, shownZone(c.time_zone || tz))}` : h('span', { class: 'tag tag--live' }, 'charging now'),
         c.has_gaps ? h('span', { class: 'flag-ico', title: `Data missing for ${formatDuration(c.flags?.gap_ms || 0)} inside this charge` }, icon('warn', 'ico--sm')) : null)),
       csv: (c) => iso(c.start_ms) },
+    { key: 'charger', label: 'Charger', cls: 'col-charger', title: 'The kind of charger: from the invoice, the saved place or the name, or as set on the charge’s page', render: (c) => chargerTag(c), csv: (c) => CHARGER_TYPES[c.charger_type] || '' },
     { key: 'place', label: 'Place', cls: 'col-place', cover: ['charges.table.location', 'charges.link.geofence'], render: (c) => {
       const href = placeHref(c);
       return h('span', { class: 'cell-text' },
         href ? h('a', { class: 'main place-link', href, title: c.place ? `Edit the place ${c.place.name}` : `${placeLabel(c)}: save this spot as a place` }, placeLabel(c)) : h('span', { class: 'main' }, placeLabel(c)),
-        c.place && c.address?.short ? h('span', { class: 'sub' }, c.address.short) : null);
+        c.place && c.address?.short && chargerLocation(c.address.short) !== placeLabel(c) ? h('span', { class: 'sub' }, chargerLocation(c.address.short)) : null,
+        // a narrow table has no Charger column: the tag goes under the place
+        h('span', { class: 'sub place-charger' }, chargerTag(c)));
     }, csv: (c) => placeLabel(c) },
     { key: 'kind', label: 'Type', cls: 'col-kind', cover: 'charges.table.type', title: 'From the charge port’s own signal, else inferred from the charge’s power, place or phases (marked inferred, why in the pill’s title); a fast charger’s name in the pill’s title', render: kindCell, csv: kindWord },
     { key: 'duration', label: 'Charging', num: true, sort: 'duration', cover: 'charges.table.duration', title: 'Time charging; the time plugged in in each value’s title', render: (c) => h('span', { class: 'cell-text cell-num', title: c.plugged_ms != null ? `Plugged in ${formatDuration(c.plugged_ms)}` : null },
@@ -392,10 +412,10 @@ export async function mount(ctx) {
       // a narrow table has no Battery column: the levels take the range's line
       h('span', { class: 'sub added-soc' }, `${pct(c.start_soc_pct)} → ${pct(c.end_soc_pct)}`)),
       csv: column('Energy added', 'energy_added_kwh', 'energy') },
-    { key: 'grid', label: 'From grid', num: true, cover: 'charges.table.energy_used', title: 'AC: measured at the car’s charger input. DC: the kWh its Supercharger invoice billed, or the energy used its import kept (marked so), else what the charger delivered at the inlet.', render: (c) => (gridValue(c) || (c.energy_grid_kwh != null ? format(c.energy_grid_kwh, 'energy')
+    { key: 'grid', label: 'From grid', num: true, cover: 'charges.table.energy_used', title: 'AC: measured at the car’s charger input. DC: the kWh its Supercharger invoice billed or entered with its cost, or the energy used its import kept (marked so), else what the charger delivered at the inlet.', render: (c) => (gridValue(c) || (c.energy_grid_kwh != null ? format(c.energy_grid_kwh, 'energy')
       : c.dc_inlet_kwh != null ? h('span', { class: 'cell-text cell-num', title: 'Not measured: a fast charger’s grid side is unknown. This is what the charger delivered at the car’s inlet.' }, h('span', { class: 'main faint' }, format(c.dc_inlet_kwh, 'energy')), h('span', { class: 'sub' }, 'at the inlet')) : h('span', { class: 'faint' }, '—'))),
       csv: column('Energy from grid', 'energy_grid_kwh', 'energy') },
-    { key: 'eff', label: 'Efficiency', cover: 'charges.table.efficiency', title: 'Energy into the pack over energy from the grid. DC: added ÷ the energy used its import kept or the kWh its invoice billed, when both are known', render: effCell, csv: (c) => c.efficiency_pct },
+    { key: 'eff', label: 'Efficiency', cover: 'charges.table.efficiency', title: 'Energy into the pack over energy from the grid. DC: added ÷ the energy used its import kept or the kWh billed, when both are known', render: effCell, csv: (c) => c.efficiency_pct },
     { key: 'cost', label: 'Cost', num: true, sort: 'cost', cover: ['charges.table.cost', 'charges.link.set_cost', 'charges.table.cost_per_kwh'], title: 'The cost, then its price per kWh: of the grid energy (AC) or of the energy added (DC)', render: costCell, csv: (c) => (c.cost ? `${c.cost.amount} ${c.cost.currency}` : '') },
     { key: 'power', label: 'Power', num: true, cls: 'col-power', sort: 'power_max', cover: 'charges.table.avg_power', title: 'Average while charging (waiting time left out); the peak in each value’s title', render: (c) => h('span', { class: 'nowrap', title: [c.power_avg_kw == null ? c.power_avg_note : null, c.power_max_kw != null ? `Peak ${format(c.power_max_kw, 'power')}` : null].filter(Boolean).join('. ') || null }, format(c.power_avg_kw, 'power')),
       csv: column('Average power', 'power_avg_kw', 'power') },
@@ -410,7 +430,7 @@ export async function mount(ctx) {
     title: 'Charging sessions', icon: 'bolt', path: listPath, params: listParams(), limit: 25, columns, sort: { key: 'start', dir: 'desc' }, csvName: 'charges', cls: 'charges-table',
     cover: 'charges.table', noteCover: 'charges.text.list_help',
     note: 'The totals above count exactly the listed charges. Open a row for its curve, cost and where its data came from.',
-    noteMore: 'Narrow the list with the period, cars, places, AC or DC, text, a lowest cost and a shortest charging time. Charging time leaves out time plugged in but not charging, so average power is not diluted. Energy added is measured at the pack (estimated for a charge with Tesla API data alone, or imported); hover a row to see where its data came from. DC efficiency is added ÷ the energy used its import kept (the car’s own inlet reading, marked “imported”) or the kWh its Supercharger invoice billed (marked “billed”), when both are known. The CSV says where each grid figure came from (energy_grid_source: measured, imported or invoice) and what each efficiency is over (efficiency_basis: car, imported or billed). The CSV has every figure, also the temperatures and the odometer.',
+    noteMore: 'Narrow the list with the period, cars, places, AC or DC, text, a lowest cost and a shortest charging time. Charging time leaves out time plugged in but not charging, so average power is not diluted. Energy added is measured at the pack (estimated for a charge with Tesla API data alone, or imported); hover a row to see where its data came from. DC efficiency is added ÷ the energy used its import kept (the car’s own inlet reading, marked “imported”) or the kWh its Supercharger invoice billed (marked “billed”) or entered with its cost (marked “entered”), when both are known; a TeslaFi fast charge with none of these has it over the charging power the car reported (marked “estimated”). The CSV says where each grid figure came from (energy_grid_source: measured, imported, invoice, typed or estimated) and what each efficiency is over (efficiency_basis: car, imported, billed, typed or estimated). The CSV has every figure, also the temperatures and the odometer.',
     rowTitle: srcTitle,
     rowHref: (c) => (c.flags?.provisional ? null : state.buildUrl('charge', { car: c.car, charge: c.id })),
     onPage: (pg) => { if (pg.totals) paintSummary(pg.totals); },
@@ -521,9 +541,9 @@ export async function mount(ctx) {
         metric('Energy added', s.count ? s.energy_added_kwh : null, 'energy', { cover: 'cs.stat.energy_added', why: 'No charge', explain: 'into the pack' }),
         metric('Total cost', moneyStack(s.cost_by_currency), null, { cover: 'cs.stat.total_cost', why: 'No charge has a price', explain: 'per currency, never added across' }),
         metric('Supercharger cost', moneyStack(s.supercharger_cost), null, { cover: 'cs.stat.supercharger_cost', why: 'No priced Supercharger session', explain: 'charges priced by a Supercharger invoice' }),
-        metric('Price per kWh', priceStack(ppk.all), null, { cover: 'cs.stat.cost_per_kwh', why: 'No priced charge', explain: 'all priced sessions: cost over the kWh billed (Supercharger invoices), the grid energy (AC) or the energy added' }),
-        metric('AC price per kWh', priceStack(ppk.ac), null, { cover: 'cs.stat.cost_per_kwh_ac', why: 'No priced AC charge', explain: 'cost over the grid energy, measured' }),
-        metric('DC price per kWh', priceStack(ppk.dc), null, { cover: 'cs.stat.cost_per_kwh_dc', why: 'No priced DC charge', explain: 'cost over the kWh billed (Supercharger invoices), else the energy added' }),
+        metric('Price per kWh', priceStack(ppk.all), null, { cover: 'cs.stat.cost_per_kwh', why: 'No priced charge', explain: 'all priced sessions: cost over the kWh billed (by an invoice, or as entered), the grid energy (AC) or the energy added' }),
+        metric('AC price per kWh', priceStack(ppk.ac), null, { cover: 'cs.stat.cost_per_kwh_ac', why: 'No priced AC charge', explain: 'cost over the kWh billed as entered, else the grid energy, measured' }),
+        metric('DC price per kWh', priceStack(ppk.dc), null, { cover: 'cs.stat.cost_per_kwh_dc', why: 'No priced DC charge', explain: 'cost over the kWh billed (by an invoice, or as entered), else the energy added' }),
         metric(`Cost per 100 ${unitLabel('distance')}`, stack((c100.value || []).map((x) => [format({ amount: x.amount, currency: x.currency }, 'money_per_distance'), x.currency])), null, { cover: 'cs.stat.cost_per_100', why: c100.distance_km ? 'No charge has a price' : 'No driving in the period',
           explain: `${c100.method || 'charging cost over distance driven'}${c100.distance_km != null ? ` (${format(c100.distance_km, 'distance')})` : ''}` })),
       h('p', { class: 'note' }, 'Unpriced charges are left out of the prices, not counted as free. Prices come from each place’s tariff, a cost typed on the charge, or imported history; a free Supercharging period counts as zero.'));

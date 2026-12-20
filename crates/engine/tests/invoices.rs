@@ -914,12 +914,14 @@ fn a_fast_charge_with_no_grid_energy_gets_the_kwh_its_invoice_billed() {
     let at = |i: u64, id: u64| charge(k.car, id, T0 + i * h, T0 + i * h + 30 * MIN, ChargeKind::Dc, 45.0);
     let measured = Charge { energy_used_kwh: Some(30.0), ..at(1, 162) };
     // a short stop no input said the kind of (too little power to tell it is DC), inside a Supercharger session
+    // one whose invoice billed less than it added (not its whole visit), with an import's energy used that fits
+    let short = Charge { energy_used_kwh: Some(32.0), ..at(5, 166) };
     let no_kind = Charge { kind: None, energy_added_kwh: Some(3.0), power_max_kw: Some(7.0), ..at(4, 165) };
     k.db.replace_window::<Charge>(
         k.car,
         T0 - h,
         T0 + 86_400_000,
-        &[at(0, 161), measured, at(2, 163), at(3, 164), no_kind],
+        &[at(0, 161), measured, at(2, 163), at(3, 164), no_kind, short],
     )
     .unwrap();
     let billed = |i: u64, key: &str, kwh: f64| Session {
@@ -939,14 +941,17 @@ fn a_fast_charge_with_no_grid_energy_gets_the_kwh_its_invoice_billed() {
             billed(1, "tesla-162", 31.0),
             per_minute("tesla-163", k.car, T0 + 2 * h, T0 + 2 * h + 30 * MIN),
             billed(4, "tesla-165", 3.5),
+            billed(5, "tesla-166", 20.0),
         ])
         .unwrap();
     // not measured: the kWh the invoice billed, labelled so, and the efficiency over it (30 of 32.4 kWh)
     assert_eq!(grid_of(&k, 161), (json!(32.4), json!("invoice"), json!(92.6)));
-    // kept (an import's energy used, on a DC charge): kept, labelled as imported, and compared as such
-    assert_eq!(grid_of(&k, 162), (json!(30.0), json!("imported"), json!(100.0)));
+    // an import's energy used (the car's inlet reading) gives way to what the invoice billed, so the two kinds of
+    // charge read alike; it stays where only it fits the energy added
+    assert_eq!(grid_of(&k, 162), (json!(31.0), json!("invoice"), json!(96.8)));
+    assert_eq!(grid_of(&k, 166), (json!(32.0), json!("imported"), json!(93.8)));
     let basis = |id: u64| j(&query::charges::charge(&k.engine, k.car, id).unwrap().charge)["efficiency_basis"].clone();
-    assert_eq!((basis(161), basis(162)), (json!("billed"), json!("imported")));
+    assert_eq!((basis(161), basis(162), basis(166)), (json!("billed"), json!("billed"), json!("imported")));
     // no known kind but matched to the invoice: the billed kWh and the efficiency over it, as a DC charge's (never
     // billed kWh beside an efficiency said to be unknown)
     assert_eq!(grid_of(&k, 165), (json!(3.5), json!("invoice"), json!(85.7)));
@@ -954,7 +959,7 @@ fn a_fast_charge_with_no_grid_energy_gets_the_kwh_its_invoice_billed() {
     // billed by the minute, or no invoice: unknown
     assert_eq!(grid_of(&k, 163), (json!(null), json!(null), json!(null)));
     assert_eq!(grid_of(&k, 164), (json!(null), json!(null), json!(null)));
-    // the list's rows and totals: three known, two of them from an invoice and one a DC charge's imported value
+    // the list's rows and totals: four known, three of them from an invoice and one a DC charge's imported value
     let page =
         j(&query::charges::car_charges(&k.engine, k.car, &Default::default(), &query::Paging::default()).unwrap());
     let row = page["items"].as_array().unwrap().iter().find(|r| r["id"] == json!("161")).cloned().unwrap();
@@ -962,10 +967,10 @@ fn a_fast_charge_with_no_grid_energy_gets_the_kwh_its_invoice_billed() {
     let t = &page["totals"];
     assert_eq!(
         (t["energy_grid_known"].clone(), t["energy_grid_invoiced"].clone(), t["energy_grid_imported"].clone()),
-        (json!(3), json!(2), json!(1)),
+        (json!(4), json!(3), json!(1)),
         "{t}"
     );
-    assert_eq!(t["energy_grid_kwh"], json!(65.9), "{t}");
+    assert_eq!(t["energy_grid_kwh"], json!(98.9), "{t}");
 }
 
 #[test]

@@ -120,6 +120,7 @@ class Store:
         self.keys = []
         self.purposes = {}  # drive id -> {purpose, relation, note, at_ms}
         self.rules = {}  # car id -> [rules]
+        self.charger_types = {}  # charge id -> the kind of charger set on it
         self.costs = {}  # charge id -> {mode, amount, currency, energy_basis}
         self.trips = {}
         from .placing import seed_places

@@ -69,6 +69,7 @@ export function invoiceShadowed(list, entry) {
  *  place's own form; this editor keeps them as they are). */
 export function priceLine(price) {
   if (!price) return 'No price';
+  if (isFree(price)) return 'Free';
   const c = price.currency;
   const out = [];
   if (price.per_kwh != null) out.push(format(price.per_kwh, 'price_energy', { currency: c }));
@@ -80,6 +81,10 @@ export function priceLine(price) {
   if (price.session_fee != null) out.push(`${formatMoney(price.session_fee, c)} a session`);
   return out.join(' · ') || c || 'No price';
 }
+
+/** Whether a price charges nothing: 0 per kWh, with no fee, price per minute, rate or step that costs. */
+export const isFree = (price) => !!price && price.per_kwh === 0 && !price.per_minute && !price.session_fee && !price.tiers
+  && (price.rates || []).every((r) => !r.per_kwh && !r.per_minute);
 
 /** Who set a price in force, in words: 'from invoice' for one worked out from Supercharger invoices (`source` or
  *  `price_source` "invoice"), '' for a typed one or none. */

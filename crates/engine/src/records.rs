@@ -18,6 +18,7 @@
 //! engine  car/<id>/key_samples  what CAN keys taken from the car leave to do: samples to write again, windows to rebuild
 //! engine  car/<id>/redo/<what>  a narrow rebuild of the car asked for and not done yet ([`Redo`]: its positions read
 //!                               again, its inputs joined again)
+//! engine  car/<id>/charger-types  the kinds of charger an admin set on charges, by the charge's time
 //! engine  car/<id>/costs/<mon>  the costs of the charges that start that month (UTC), kept across rebuilds
 //! engine  keys/waiting          CAN keys no car claims yet
 //! engine  tokens/cars           upload tokens made on a car's page, and that car
@@ -366,7 +367,8 @@ pub struct CostEntry {
     pub currency: String,
     /// `tariff` (the place's price when the charge ended), `manual` (typed in), `free_supercharging`, `teslamate`.
     pub source: String,
-    /// For a manual cost: `total`, `per_kwh` or `per_minute`, the amount as entered, and the energy it is over.
+    /// For a manual cost: `total`, `per_kwh` or `per_minute`, the amount as entered, and the energy it is over
+    /// (`grid`, `pack` or `billed`: the kWh typed with it).
     pub mode: Option<String>,
     pub entered: Option<f64>,
     pub energy_basis: Option<String>,
@@ -385,7 +387,8 @@ pub struct CostEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub of: Option<PricedOf>,
     /// A Supercharger invoice's cost (worked out whenever it is read, never kept): the energy billed and the rate it
-    /// was billed at ([`crate::invoices::cost_of`]).
+    /// was billed at ([`crate::invoices::cost_of`]). A typed cost's (kept with it): the kWh the charger billed, where
+    /// they were typed, and the rate where it was typed per kWh ([`crate::costs::set_manual_billed`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub billed: Option<Billed>,
 }
