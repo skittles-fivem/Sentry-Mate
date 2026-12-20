@@ -2,7 +2,8 @@
 // thermal-refrigerant.js), each in a panel with the same readings as a plain list under it: with the car's own names and
 // the age of an old one, what a screen reader reads, folded on a computer (from the eye alone) and open on a phone. A drawing has a wide
 // layout and an upright one; the width of its panel picks it.
-// ?screen=coolant|refrigerant|both is the open one; the pressure unit (psi or bar) is the person's own for this page
+// ?screen=coolant|refrigerant|both is the open one; without it, the one picked last on this device (a phone may want one
+// where a computer has room for both). The pressure unit (psi or bar) is the person's own for this page
 // (preference `thermal_pressure`), temperatures follow their units.
 // Under them the motors' oil and the car's fluid bottles (thermal-fluids.js).
 // API: GET cars/{car}/thermal: the newest readings, each with its time or null, and whether the car's live view is live;
@@ -28,6 +29,9 @@ export const id = 'thermal';
 export const css = true;
 
 const pathOf = (cid) => `cars/${encodeURIComponent(cid)}/thermal`;
+const SCREEN_KEY = 'sentry-mate:thermal-screen';
+const keptScreen = () => { try { return localStorage.getItem(SCREEN_KEY); } catch { return null; } };
+const keepScreen = (s) => { try { localStorage.setItem(SCREEN_KEY, s); } catch { /* storage blocked: the address has it */ } };
 const SCREEN_NAMES = [['coolant', 'Coolant'], ['refrigerant', 'Refrigerant'], ['both', 'Both']];
 const UNIT_NAMES = [['psi', 'psi'], ['bar', 'bar']];
 // looked at again, the page keeps what it last showed this long for a new answer before it says "Not live"
@@ -113,7 +117,7 @@ export async function mount(ctx) {
   try { first = await read(); } catch (e) { ctx.fail(e); return null; }
   if (!ctx.alive()) return null;
 
-  let screen = screenOf(ctx.query), unit = pressureUnit(ctx.prefs);
+  let screen = screenOf(ctx.query, keptScreen()), unit = pressureUnit(ctx.prefs);
   let feed = { body: first, elapsed: () => 0 };
   const reading = () => readingsOf(feed.body, feed.elapsed());
 
@@ -153,7 +157,7 @@ export async function mount(ctx) {
     setUnit(u);
     savePrefs({ thermal_pressure: u }).catch((e) => { if (ctx.alive()) { setUnit(u); flash(`Could not save the pressure unit: ${e.message}`, { kind: 'error' }); } });
   });
-  const screenPick = choice('Screen', SCREEN_NAMES, (s) => { if (s !== screen) { show(s); ctx.setQuery({ screen: s === 'coolant' ? null : s }); } });
+  const screenPick = choice('Screen', SCREEN_NAMES, (s) => { keepScreen(s); if (s !== screen) { show(s); ctx.setQuery({ screen: s }); } });
   let said = null;
   function paintStatus(r) {
     const state = r.live ? 'live' : asleep ? 'asleep' : feed.body.live?.state === 'hidden' ? 'hidden' : 'still';
@@ -249,5 +253,5 @@ export async function mount(ctx) {
   ctx.every(1000, () => { if (wasLive && !document.hidden && performance.now() - seenAt > SEEN_MS && !reading().live) draw(); });
   ctx.onCleanup(onUnitsChange(draw));
   ctx.onCleanup(onPrefs((p) => { const u = pressureUnit(p); if (u !== unit) setUnit(u); }));
-  return { onQuery(query) { const s = screenOf(query); if (s !== screen) show(s); } };
+  return { onQuery(query) { const s = screenOf(query, keptScreen()); if (s !== screen) show(s); } };
 }

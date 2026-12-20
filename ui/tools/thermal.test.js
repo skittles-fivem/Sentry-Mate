@@ -84,6 +84,41 @@ test('it opens from the menu and from the Temperatures card, and the screen is i
   assert.equal(new Set(ids).size, ids.length);
 }));
 
+test('the screen picked last on this device opens the next time, for every car', OPTS, () => withPage([], LAPTOP, async ({ page, origin, context }) => {
+  const shown = () => page.locator('.th-panel:visible').evaluateAll((l) => l.map((e) => e.dataset.screen));
+  const pick = (name) => page.getByRole('button', { name, exact: true }).click();
+  await open(page, `${origin}/cars/c1/thermal`);
+  assert.deepEqual(await shown(), ['coolant']);
+  await pick('Both');
+  // from the menu, as it is opened every day: no screen in the address
+  await page.locator('a.nav-link[data-page="car"]').click();
+  await page.waitForFunction(() => document.documentElement.dataset.ready === 'car');
+  await page.locator('a.nav-link[data-page="thermal"]').click();
+  await page.waitForFunction(() => document.documentElement.dataset.ready === 'thermal');
+  assert.deepEqual(await shown(), ['coolant', 'refrigerant']);
+  assert.equal(await page.getByRole('button', { name: 'Both', exact: true }).getAttribute('aria-pressed'), 'true');
+  await open(page, `${origin}/cars/c2/thermal`);
+  assert.deepEqual(await shown(), ['coolant', 'refrigerant'], 'another car');
+  // an address that names a screen opens it, and what was picked stays
+  await open(page, `${origin}/cars/c1/thermal?screen=refrigerant`);
+  assert.deepEqual(await shown(), ['refrigerant']);
+  await open(page, `${origin}/cars/c1/thermal`);
+  assert.deepEqual(await shown(), ['coolant', 'refrigerant']);
+  // back to the coolant: kept as well
+  await pick('Coolant');
+  await open(page, `${origin}/cars/c1/thermal`);
+  assert.deepEqual(await shown(), ['coolant']);
+  // something else in its place is no screen
+  await page.evaluate(() => localStorage.setItem('sentry-mate:thermal-screen', 'nonsense'));
+  await open(page, `${origin}/cars/c1/thermal`);
+  assert.deepEqual(await shown(), ['coolant']);
+  // another device has its own
+  const other = await context.browser().newContext(LAPTOP), p2 = await other.newPage();
+  await open(p2, `${origin}/cars/c1/thermal`);
+  assert.equal(await p2.locator('.th-panel:visible').count(), 1);
+  await other.close();
+}));
+
 test('psi at first, bar remembered with the account; temperatures in the person\'s unit', OPTS, () => withPage([], LAPTOP, async ({ page, context, origin }) => {
   await open(page, `${origin}/cars/c1/thermal?screen=refrigerant`);
   assert.equal(await read(page, 'discharge_kpa'), '217.6 psi');

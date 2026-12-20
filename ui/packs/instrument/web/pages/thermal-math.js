@@ -173,6 +173,6 @@ export function valveWords(pct) {
 }
 /** The page's pressure unit from the person's preference: psi unless they chose bar. */
 export const pressureUnit = (prefs) => (prefs?.thermal_pressure === 'bar' ? 'bar' : 'psi');
-/** The screens the page can show, and the one an address asks for. */
+/** The screens the page can show, and the one to open: the address's, else the one kept on this device, else the coolant. */
 export const SCREENS = Object.freeze(['coolant', 'refrigerant', 'both']);
-export const screenOf = (query) => (SCREENS.includes(query?.screen) ? query.screen : 'coolant');
+export const screenOf = (query, kept = null) => [query?.screen, kept].find((s) => SCREENS.includes(s)) ?? 'coolant';
