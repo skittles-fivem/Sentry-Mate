@@ -27,12 +27,15 @@ SETUP_ONLY = {("POST", "/api/v1/setup"), ("POST", "/api/v1/setup/claim"), ("POST
               ("POST", "/api/v1/setup/move-here"), ("POST", "/api/v1/setup/move-here/finish"),
               ("POST", "/api/v1/setup/restore"), ("PATCH", "/api/v1/setup/restore"), ("GET", "/api/v1/setup/job"),
               ("DELETE", "/api/v1/setup/job")}
+# the Sentry USB's own upload, signed with the key of its pairing: no page calls it, and the dev server has no Sentry USB
+PI_ONLY = {("POST", "/api/v1/sentry-usb/logs")}
 DEV_KEY = "SMRK-DEVK-EY00-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000"
 VIN_RX = re.compile(r"[A-HJ-NPR-Z0-9]{17}")
 # answers that are files, not JSON
 PDF_OR_ZIP = {"/api/v1/cars/{car}/charges/{charge}/invoices/{invoice}/pdf": "application/pdf",
               "/api/v1/integrations/invoices/{invoice}/pdf": "application/pdf",
               "/api/v1/integrations/invoices/zip": "application/zip",
+              "/api/v1/cars/{car}/pi-logs/zip": "application/zip",
               "/api/v1/ui-packs/{pack}/download": "application/zip"}
 
 
@@ -161,7 +164,7 @@ class Contract(ServerCase):
         router = self.server.app.router
         missing = []
         for (m, pattern) in sorted(doc):
-            if pattern == "/health":
+            if pattern == "/health" or (m, pattern) in PI_ONLY:
                 continue
             route, _ = router.match(self.fill(pattern))
             if route is None or m not in route.handlers:
@@ -181,11 +184,15 @@ class Contract(ServerCase):
         "/api/v1/places/at": "?lat=37.7508&lon=-122.433",
         "/api/v1/cars/{car}/battery-level": "?from_ms=%d" % (NOW - 10 * DAY),
         "/api/v1/cars/{car}/drives/{drive}/track": "?extensions=speed,soc",
+        "/api/v1/cars/{car}/pi-logs/lines": "?name=archiveloop.log",
+        "/api/v1/cars/{car}/pi-logs/state": "?name=wifi-health-latest.txt",
+        "/api/v1/cars/{car}/pi-logs/file": "?name=archiveloop.log",
     }
     # files, not JSON: the content type each answers with
     FILES = {"/api/v1/cars/{car}/logs/files/{name}": "application/x-xz",
              "/api/v1/cars/{car}/logs/window": "text/plain; charset=utf-8",
-             "/api/v1/cars/{car}/app-logs/file": "application/x-ndjson"}
+             "/api/v1/cars/{car}/app-logs/file": "application/x-ndjson",
+             "/api/v1/cars/{car}/pi-logs/file": "text/plain; charset=utf-8"}
     GET_IDS = {"/api/v1/cars/{car}/overlaps": {"car": "c3"}, "/api/v1/cars/{car}/health": {"car": "c3"},
                # the car with a picture (the seeded one; c1 has none until its write recipe below makes one)
                "/api/v1/cars/{car}/picture": {"car": "c2"},
@@ -404,6 +411,7 @@ class Contract(ServerCase):
             ("DELETE", "/api/v1/cars/{car}/logs/use-unsigned",
              lambda: (None, {"all": True, "confirm_password": "sentry-mate-dev"}, None)),
             ("DELETE", "/api/v1/cars/{car}/app-logs", lambda: (None, None, None)),
+            ("DELETE", "/api/v1/cars/{car}/pi-logs", lambda: (None, None, None)),
             ("PUT", "/api/v1/cars/{car}/gps-layout",
              lambda: (None, {"layout": "lat 0|28@1- (1e-6,0); lon 28|28@1- (1e-6,16.777216)"}, None)),
             ("POST", "/api/v1/cars/{car}/repair", lambda: (None, {"table": "drives"}, None)),
@@ -530,6 +538,8 @@ class Contract(ServerCase):
             ("POST", "/api/v1/cars/{car}/control/acknowledge", lambda: (None, {}, None)),
             ("POST", "/api/v1/cars/{car}/commands", self.command),
             ("POST", "/api/v1/cars/{car}/schedules/commands", self.schedule_command),
+            # (its Sentry USB is heard, since the command before)
+            ("POST", "/api/v1/cars/{car}/pi-logs/ask", lambda: (None, {}, None)),
             ("POST", "/api/v1/cars/{car}/control/off", lambda: (None, {"confirm_password": "sentry-mate-dev"}, None)),
             ("POST", "/api/v1/car-control/off", lambda: (None, {"confirm_password": "sentry-mate-dev"}, None)),
             ("DELETE", "/api/v1/cars/{car}/control/pairing",
@@ -616,7 +626,7 @@ class Contract(ServerCase):
         recipes, new = self.recipes()
         have = {(m, p) for m, p, _ in recipes}
         # the set-up calls work only before set-up: SetupContract below covers them on a server of its own
-        lacking = sorted(writes - have - SETUP_ONLY)
+        lacking = sorted(writes - have - SETUP_ONLY - PI_ONLY)
         self.assertEqual(lacking, [], "documented writes without a recipe in test_contract.py")
         self.clients = {"own": self.server.client(), "own2": self.server.client()}
         problems = []

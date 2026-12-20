@@ -91,6 +91,7 @@ async fn who_may_send_and_how() {
             "cancel",
             "ping",
             "log-sync",
+            "log-push-now",
             "sched-add",
             "warmup-test-start",
             "charge-schedule-add",

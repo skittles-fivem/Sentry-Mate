@@ -159,7 +159,7 @@ const NAMES = {
   'valet-reset-pin': 'Remove the valet PIN', 'pin-to-drive-reset': 'Remove the PIN to drive', 'sw-update-schedule': 'Install the software update', 'sw-update-cancel': 'Cancel the software update',
   'set-vehicle-name': 'Rename', 'key-add': 'Add a car key', 'key-remove': 'Remove a car key', 'key-temporary': 'Add a car key for a time',
   'sched-add': 'Add a schedule', 'sched-edit': 'Change a schedule', 'sched-delete': 'Delete a schedule', 'warmup-set': 'Change automatic warm-up', 'warmup-test-start': 'Start heating the battery', 'warmup-test-stop': 'Stop heating the battery',
-  ping: 'Check the link', cancel: 'Cancel commands', 'log-sync': 'Read the Sentry USB’s log', 'rotate-key': 'Change the command key',
+  ping: 'Check the link', cancel: 'Cancel commands', 'log-sync': 'Read the Sentry USB’s log', 'log-push-now': 'Get the Sentry USB’s logs', 'rotate-key': 'Change the command key',
 };
 const ON_OFF = {
   'defrost-max': 'defrost', 'battery-precondition': 'battery preconditioning', 'steering-heater': 'steering wheel heating', 'bioweapon-mode': 'Bioweapon Defense Mode',

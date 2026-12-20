@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn every_command_and_every_code_has_its_words() {
-        for v in VERBS.iter().filter(|v| !v.internal && v.name != "log-sync") {
+        for v in VERBS.iter().filter(|v| !v.internal && !["log-sync", "log-push-now"].contains(&v.name)) {
             let known = of(NAMES, v.name).or(of(ON_OFF, v.name)).is_some() || ["tonneau", "sunroof"].contains(&v.name);
             assert!(known, "{}", v.name);
         }

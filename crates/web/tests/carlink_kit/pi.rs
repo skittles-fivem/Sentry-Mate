@@ -181,6 +181,11 @@ impl World {
         (self.clock.load(Ordering::Relaxed) as i64 + self.clock_off_ms) as u64
     }
 
+    /// The kid of the command key it was paired with.
+    pub fn sm_kid(&self) -> String {
+        self.sm.as_ref().unwrap().0.clone()
+    }
+
     /// An envelope of the Pi's.
     pub fn seal(&self, kind: Kind, v: &Value) -> Bytes {
         Bytes::from(envelope::seal(kind, &envelope::signing_key(&self.seed), v.to_string().as_bytes()))
@@ -415,7 +420,7 @@ impl World {
         (a.accepted, a.pi_only) = (Some(accepted.clone()), pi_only);
         let mut out = vec![(Kind::Res, accepted)];
         match req["verb"].as_str().unwrap() {
-            "ping" => out.extend(self.end(req, "done", "ok", "", Default::default(), None)),
+            "ping" | "log-push-now" => out.extend(self.end(req, "done", "ok", "", Default::default(), None)),
             "cancel" => {
                 // (the commands it names end first, G.5)
                 let named = |id: &str| {

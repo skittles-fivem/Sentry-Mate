@@ -469,7 +469,13 @@ test('the Overview switch: under the Live stream switch, disabled until the stre
     await page.waitForFunction(() => document.querySelector('#ll-overview-c1')?.checked === true, null, { timeout: 10000 });
     o = await ov();
     assert.match(o.note, /up to four times a second/, JSON.stringify(o));
-    const got = await (await context.request.get(`${base}/integrations/live-links`, { headers: H })).json();
+    // (the switch shows the click at once, and the server has it a moment later)
+    let got;
+    for (let i = 0; i < 50; i += 1) {
+      got = await (await context.request.get(`${base}/integrations/live-links`, { headers: H })).json();
+      if (got.streams.find((x) => x.car.id === 'c1').overview) break;
+      await page.waitForTimeout(100);
+    }
     assert.equal(got.streams.find((x) => x.car.id === 'c1').overview, true, JSON.stringify(got));
     if (SHOTS) {
       // (the note that confirmed the change closed first: the panel alone)

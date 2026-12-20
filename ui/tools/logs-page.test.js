@@ -1,7 +1,9 @@
 // The Logs page (/cars/{car}/logs), in Chromium on the dev API server: it is in the menu beside Signals, shows the newest
-// lines of the SMO app's log, the CAN logs and the audit log, each button opens the whole log, a new app line comes in by
-// itself, a log that can't be read says so while the others show, a watch account has neither the menu entry nor the
-// page, and a phone scrolls only up and down. Run: node --test ui/tools/logs-page.test.js. Skipped without Playwright.
+// lines of the SMO app's log, the CAN logs and the audit log and the newest files of the Sentry USB, each button opens the
+// whole log, a new app line and a new file of the Sentry USB come in by themselves, "Get the logs now" asks a Sentry USB
+// that is connected, a car with none says so and leads to Car control, a log that can't be read says so while the others
+// show, a watch account has neither the menu entry nor the page, and a phone scrolls only up and down.
+// Run: node --test ui/tools/logs-page.test.js. Skipped without Playwright.
 'use strict';
 
 const { test } = require('node:test');
@@ -42,7 +44,7 @@ async function withPage(args, options, f) {
   } finally { await browser.close(); await server.stop(); }
 }
 const ready = (page, id) => page.waitForFunction((x) => document.documentElement.dataset.ready === x, id, { timeout: 30000 });
-const open = async (page, origin) => { await page.goto(`${origin}/cars/c1/logs`); await ready(page, 'logs'); };
+const open = async (page, origin, car = 'c1') => { await page.goto(`${origin}/cars/${car}/logs`); await ready(page, 'logs'); };
 
 test('from the menu to the logs, and from each to the whole of it', OPTS, async () => {
   await withPage([], DESKTOP, async ({ page, context, origin }) => {
@@ -50,16 +52,34 @@ test('from the menu to the logs, and from each to the whole of it', OPTS, async 
     await ready(page, 'car');
     await page.locator('.nav-group a[data-page="logs"], .nav-group a[href$="/cars/c1/logs"]').first().click();
     await ready(page, 'logs');
-    for (const k of ['app', 'can', 'audit']) assert.ok(await page.locator(`.lg-log--${k} .lg-row`).count() > 0, `${k}: its newest lines`);
+    for (const k of ['app', 'can', 'usb', 'audit']) assert.ok(await page.locator(`.lg-log--${k} .lg-row`).count() > 0, `${k}: its newest lines`);
     // a new line of the app comes in by itself
     assert.equal((await context.request.post(`${origin}/__dev/app-log`, { data: { car: 'c1', msg: 'A made-up new line' } })).status(), 200);
     await page.locator('.lg-log--app .lg-row', { hasText: 'A made-up new line' }).waitFor({ timeout: 20000 });
-    for (const [k, id, sel] of [['app', 'settings-app-log', '.al-list'], ['can', 'settings-integrations', '.cd-logs'], ['audit', 'settings-server', '.ss-audit']]) {
+    // and a new file of the Sentry USB, with word that more is to come
+    assert.equal((await context.request.post(`${origin}/__dev/pi-log`, { data: { car: 'c1', name: 'shutdown.log', text: 'A made-up new line', more: true } })).status(), 200);
+    await page.locator('.lg-log--usb .lg-row', { hasText: 'shutdown.log' }).waitFor({ timeout: 20000 });
+    assert.match(await page.locator('.lg-log--usb .lg-sum').textContent(), /^Last received .*Waiting to send more$/);
+    for (const [k, id, sel] of [['app', 'settings-app-log', '.al-list'], ['can', 'settings-integrations', '.cd-logs'], ['usb', 'pi-logs', '.pl-lines .pl-row'], ['audit', 'settings-server', '.ss-audit']]) {
       await open(page, origin);
       await page.locator(`.lg-log--${k} .lg-foot a.btn--primary`).click();
       await ready(page, id);
       await page.locator(sel).first().waitFor({ timeout: 20000 });
     }
+  });
+});
+
+test('the Sentry USB: asked for its logs when it is connected, and a car without one', OPTS, async () => {
+  await withPage(['--control', 'ok'], DESKTOP, async ({ page, origin }) => {
+    await open(page, origin);
+    await page.click('.lg-log--usb button:has-text("Get the logs now")');
+    await page.waitForSelector('.flash-note:has-text("Asked")');
+    assert.equal(await page.locator('.lg-log--usb a:has-text("Commands sent to the car")').getAttribute('href'), '/cars/c1/controls');
+    await open(page, origin, 'c2');
+    const usb = page.locator('.lg-log--usb');
+    assert.match(await usb.locator('.lg-sum').textContent(), /^No Sentry USB is paired with this car/);
+    assert.match(await usb.locator('.lg-sum a').getAttribute('href'), /^\/settings\/car-control/);
+    assert.equal(await usb.locator('button:has-text("Get the logs now")').isVisible(), false);
   });
 });
 

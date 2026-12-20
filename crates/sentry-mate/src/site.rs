@@ -340,8 +340,9 @@ impl web::resources::certificate::CertificateMaker for Renewer {
 
 /// The web side's state: accounts and their audit log in the data folder, the web's own files in `web/`, the setup
 /// code beside the key file, the ports the server listens on (for `/network`), the move's side of the upload port
-/// (`offer`: whether its uploads are paused), the cars' SMO app logs (the uploads' own instance), and the MQTT publisher's side (for [`web::resources::mqtt::spawn`]). The server settings are applied at once (the preference defaults, the tile
-/// origins).
+/// (`offer`: whether its uploads are paused), the cars' SMO app logs (the uploads' own instance) and their
+/// Sentry USBs' logs, and the MQTT publisher's side (for [`web::resources::mqtt::spawn`]). The server settings are
+/// applied at once (the preference defaults, the tile origins).
 #[allow(clippy::too_many_arguments)]
 pub fn web_state(
     data: &Path,
@@ -353,7 +354,7 @@ pub fn web_state(
     claim: web::moving::ClaimKeep,
     offer: Option<Arc<moving::old::Offer>>,
     certificates: Option<Arc<dyn web::resources::certificate::CertificateMaker>>,
-    app_logs: Option<Arc<ingest::AppLogs>>,
+    logs: Option<(Arc<ingest::AppLogs>, Arc<ingest::pi_logs::PiLogs>)>,
 ) -> Result<web::AppState, Fail> {
     let audit = Arc::new(accounts::Audit::open(data.join("audit"), v.clone(), accounts::system_clock())?);
     let options = accounts::Options { hashing, ..accounts::Options::default() };
@@ -430,8 +431,8 @@ pub fn web_state(
         Some(c) => app.service(Arc::new(web::resources::certificate::Certificates(c))),
         None => app,
     };
-    let app = match app_logs {
-        Some(l) => app.service(l),
+    let app = match logs {
+        Some((app_logs, pi_logs)) => app.service(app_logs).service(pi_logs),
         None => app,
     };
     let app = match offer {

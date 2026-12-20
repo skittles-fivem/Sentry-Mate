@@ -169,9 +169,9 @@ pub fn edit_seen(app: &AppState, car: CarId, id: &str, state: Option<&str>) -> A
     })
 }
 
-/// Sends a command no person sends by its name, outside the history: `actor` is `sys` (`ping`, `cancel`, `log-sync`)
-/// or an admin's ([`super::keys::KeyStore::actor`], `rotate-key`), `car_code` the slot and code for a car that asks for
-/// one. Its id; `None` when the Pi is not there to take it. From blocking work.
+/// Sends a command no person sends by its name, outside the history: `actor` is `sys` (`ping`, `cancel`, `log-sync`,
+/// `log-push-now`) or an admin's ([`super::keys::KeyStore::actor`], `rotate-key`), `car_code` the slot and code for a
+/// car that asks for one. Its id; `None` when the Pi is not there to take it. From blocking work.
 pub fn system(
     app: &AppState,
     car: CarId,
@@ -182,6 +182,28 @@ pub fn system(
 ) -> ApiResult<Option<String>> {
     let cc = car_code.map(|(slot, code)| Cc { slot, code });
     app.control.with(app, |st| st.system(app, car, verb, args, actor, cc))
+}
+
+/// Whether a car's Pi is there to be asked something ([`pi_now`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PiNow {
+    /// Its key is pinned, and the pairing needs no repair.
+    pub paired: bool,
+    /// It is connected, and said so lately.
+    pub online: bool,
+    /// Its last status lists the verb.
+    pub knows: bool,
+}
+
+/// The car's Pi now, and whether its software knows `verb`. From blocking work.
+pub fn pi_now(app: &AppState, car: CarId, verb: &str) -> ApiResult<PiNow> {
+    app.control.with(app, |st| {
+        let paired = st.link(app, car)?.is_some();
+        let status = st.links.get(&car).and_then(|l| l.status.as_ref());
+        let verbs = status.and_then(|s| s.v.get("verbs")).and_then(Value::as_array);
+        let knows = verbs.is_some_and(|a| a.iter().any(|x| x == verb));
+        Ok(PiNow { paired, online: paired && st.online(app, car), knows })
+    })
 }
 
 /// Waits at most `wait` for the end of a command: its row as it is then.

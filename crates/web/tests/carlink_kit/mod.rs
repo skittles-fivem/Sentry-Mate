@@ -6,11 +6,13 @@
 pub mod pi;
 pub mod scheds;
 
+#[allow(unused_imports)] // (not every test file uses each of them)
 pub use pi::{Acts, Link, World};
 
 use carlink::keys::{self, Side};
 use carlink::registry::Group;
 use engine::Engine;
+use ingest::pi_logs::PiLogs;
 use model::{Car, CarId, VinInfo};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -39,11 +41,17 @@ pub struct Kit {
     /// The Pi's broker login.
     pub login: (String, String),
     pub pi: Arc<Mutex<World>>,
+    pub pi_logs: Arc<PiLogs>,
+    /// What a test changes of the server from its next start on.
+    pub tune: Tune,
     cert: PathBuf,
     /// The broker's task, with car control in it: it holds the server, so it ends only with a restart.
     broker: Option<tokio::task::JoinHandle<()>>,
     _dir: tempfile::TempDir,
 }
+
+/// The last hand on a server being built ([`Kit::tune`]).
+pub type Tune = Arc<dyn Fn(web::Builder) -> web::Builder + Send + Sync>;
 
 fn made_up_car(name: &str) -> Car {
     Car {
@@ -67,15 +75,24 @@ fn made_up_car(name: &str) -> Car {
     }
 }
 
-fn build(e: &Engine, cars: [CarId; 2], cert: &Path) -> impl FnOnce(web::Builder) -> web::Builder + use<> {
-    let (e, cert) = (e.clone(), cert.to_path_buf());
+fn build(
+    e: &Engine,
+    cars: [CarId; 2],
+    cert: &Path,
+    logs: &Arc<PiLogs>,
+    tune: &Tune,
+) -> impl FnOnce(web::Builder) -> web::Builder + use<> {
+    let (e, cert, logs, tune) = (e.clone(), cert.to_path_buf(), logs.clone(), tune.clone());
     move |b| {
-        b.cars(Arc::new(web::FixedCars(cars.into_iter().collect())))
+        let b = b
+            .cars(Arc::new(web::FixedCars(cars.into_iter().collect())))
             .service(Arc::new(e))
             .service(Arc::new(BrokerService::new()))
             .service(Arc::new(web::resources::mqtt::Network { web_port: 8443, upload_port: 8444 }))
             .service(Arc::new(Sources { certificate: Some(cert), ..Sources::default() }))
             .requests_per_minute(1_000_000)
+            .service(logs);
+        tune(b)
     }
 }
 
@@ -142,12 +159,16 @@ impl Kit {
         let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
         let car = db.create_car(made_up_car("Red Car")).unwrap().id;
         let blue = db.create_car(made_up_car("Blue Car")).unwrap().id;
+        let limits = ingest::pi_logs::Limits { free_space: |_| u64::MAX, ..Default::default() };
+        let pi_logs = PiLogs::with_limits(&data, v.clone(), gate::Gate::memory(), limits);
+        let tune: Tune = Arc::new(|b: web::Builder| b);
         let engine = Engine::new(db, ingest::Store::new(data.join("can"), v), engine::Options::default());
         let cert = dir.path().join("cert.pem");
-        let s = TestServer::start_with(build(&engine, [car, blue], &cert)).await;
+        let s = TestServer::start_with(build(&engine, [car, blue], &cert, &pi_logs, &tune)).await;
         std::fs::copy(s.dir.path().join("data/tls/cert.pem"), &cert).unwrap();
         let pi = Arc::new(Mutex::new(World::new(&format!("c{car}"), s.clock_ms.clone())));
-        let mut k = Kit { s, engine, car, blue, login: Default::default(), pi, cert, broker: None, _dir: dir };
+        let login = Default::default();
+        let mut k = Kit { s, engine, car, blue, login, pi, pi_logs, tune, cert, broker: None, _dir: dir };
         let mut admin = k.s.admin().await;
         let on = json!({ "version": 0, "enabled": true, "confirm_password": ADMIN_PASSWORD });
         ok(admin.put(BROKER, on).await);
@@ -297,7 +318,7 @@ impl Kit {
             old.abort();
             let _ = old.await;
         }
-        let f = build(&self.engine, [self.car, self.blue], &self.cert);
+        let f = build(&self.engine, [self.car, self.blue], &self.cert, &self.pi_logs, &self.tune);
         let Some(between) = between else {
             self.s.restart_between(f, axum::Router::new(), |_, _| {}).await;
             self.spawn().await;
@@ -319,6 +340,11 @@ impl Kit {
             })
             .await;
         self.spawn().await;
+    }
+
+    /// The data folder of the cars' records.
+    pub fn data(&self) -> PathBuf {
+        self._dir.path().join("data")
     }
 
     pub fn slug(&self) -> String {

@@ -66,7 +66,8 @@ pub enum Origin {
     Person,
     /// Sentry Mate's own scheduler (J.10).
     Schedule,
-    /// Sentry Mate itself (`ping`, `cancel`, `log-sync`) or an admin's change of the keys: never in the history.
+    /// Sentry Mate itself (`ping`, `cancel`, `log-sync`, `log-push-now`) or an admin's change of the keys: never in the
+    /// history.
     System,
 }
 

@@ -186,6 +186,8 @@ pub struct Inner {
     pub control: control::service::Service,
     /// What the schedules of the cars and their Pis keep in memory ([`control::sched`]).
     pub control_sched: control::sched::Scheds,
+    /// The uploads of the cars' Sentry USBs being taken now, and each one's rate ([`resources::pi_logs`]).
+    pub pi_uploads: resources::pi_logs::Taking,
     /// The web side's own writes to the data folder under way ([`writes`]): a stop of the web side waits for them.
     pub web_writes: WebWrites,
     services: HashMap<std::any::TypeId, Arc<dyn Any + Send + Sync>>,
@@ -375,6 +377,7 @@ impl Builder {
             control_keys,
             control,
             control_sched: control::sched::Scheds::default(),
+            pi_uploads: resources::pi_logs::Taking::default(),
             web_writes: self.web_writes,
             services: self.services,
         })))

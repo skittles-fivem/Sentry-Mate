@@ -1,4 +1,5 @@
-//! The normative test vectors of `docs/car-control.md` B.1a, in `crates/carlink/vectors/`.
+//! The normative test vectors of `docs/car-control.md` B.1a and of `docs/sentry-usb-logs.md`, in
+//! `crates/carlink/vectors/`.
 //!
 //! Each file is built here: every case's `in`, and its `out` computed by `common::run` (this crate). Where the
 //! spec states the answer, the case also carries a hand-written expectation that the computed `out` must meet, so
@@ -15,7 +16,7 @@ mod common;
 
 use carlink::enc::{self, b64url};
 use carlink::envelope::{self, Kind};
-use carlink::{keys, registry};
+use carlink::{keys, pilogs, registry};
 use common::*;
 use ed25519_dalek::Signer;
 use serde_json::{Value, json};
@@ -26,6 +27,8 @@ const CONTRACT: &str = "docs/car-control.md v1.3 2026-12-11";
 
 struct File {
     name: &'static str,
+    /// The document it belongs to.
+    contract: &'static str,
     sections: &'static str,
     about: &'static str,
     fixtures: Value,
@@ -34,7 +37,7 @@ struct File {
 
 impl File {
     fn new(name: &'static str, sections: &'static str, about: &'static str) -> File {
-        File { name, sections, about, fixtures: json!({}), cases: Vec::new() }
+        File { name, contract: CONTRACT, sections, about, fixtures: json!({}), cases: Vec::new() }
     }
 
     /// One case. `expect`: keys the computed `out` must have with these values (`null`: no expectation).
@@ -50,7 +53,7 @@ impl File {
     }
 
     fn text(&self) -> String {
-        let v = json!({"file": self.name, "contract": CONTRACT, "sections": self.sections, "about": self.about,
+        let v = json!({"file": self.name, "contract": self.contract, "sections": self.sections, "about": self.about,
                        "fixtures": self.fixtures, "cases": self.cases});
         let mut t = serde_json::to_string_pretty(&v).unwrap();
         t.push('\n');
@@ -1860,6 +1863,7 @@ fn registry_file() -> File {
     for (n, e) in [(0, bad("from_n")), (1, ok()), (9007199254740991i64, ok())] {
         a(&format!("log-sync from_n {n}"), "log-sync", json!({"from_n": n}), e);
     }
+    a("log-push-now with an arg", "log-push-now", json!({"from_n": 1}), bad("from_n"));
     a(
         "rotate-key with a kid that does not match",
         "rotate-key",
@@ -2345,6 +2349,7 @@ fn park_file() -> File {
     p("ping: exempt", "ping", json!({}), failed.clone(), failed.clone(), "exempt");
     p("cancel: exempt", "cancel", json!({"all": true}), none.clone(), none.clone(), "exempt");
     p("log-sync: exempt", "log-sync", json!({"from_n": 1}), none.clone(), none.clone(), "exempt");
+    p("log-push-now: exempt", "log-push-now", json!({}), none.clone(), none.clone(), "exempt");
     p("rotate-key: exempt", "rotate-key", base_args("rotate-key"), none.clone(), none.clone(), "exempt");
     p(
         "warmup-set while driving: exempt (Pi-only)",
@@ -3744,7 +3749,7 @@ fn checks_file() -> File {
         n.clone(),
         expired,
     );
-    // I.3 step 16: ping, cancel and log-sync pass the master switch; rotate-key does not
+    // I.3 step 16: ping, cancel, log-sync and log-push-now pass the master switch; rotate-key does not
     let sys = |verb: &str, args: Value| {
         text(&req_payload(&[
             ("verb", json!(verb)),
@@ -3772,6 +3777,12 @@ fn checks_file() -> File {
         n.clone(),
         accept(0),
     );
+    let push = sys("log-push-now", json!({}));
+    c("log-push-now with the master switch off", push.clone(), None, off.clone(), n.clone(), accept(0));
+    let busy = json!({"executor_busy": true});
+    c("log-push-now while the executor is busy", push.clone(), None, n.clone(), busy, accept(0));
+    let unsynced = json!({"clock_synced": false});
+    c("log-push-now with the clock not synced", push, None, unsynced, n.clone(), refused("clock_unsynced"));
     c("rotate-key with the master switch off", rot2.clone(), None, off.clone(), n.clone(), refused("control_off"));
     // I.3 step 14a: the actor fits the verb
     c(
@@ -3788,6 +3799,12 @@ fn checks_file() -> File {
         ("exec_deadline_ms", json!(1765390025000u64)),
     ]));
     c("ping with a u- actor and an idem", ping_u, None, n.clone(), n.clone(), refused("bad_args"));
+    let push_u = text(&req_payload(&[
+        ("verb", json!("log-push-now")),
+        ("args", json!({})),
+        ("exec_deadline_ms", json!(1765390025000u64)),
+    ]));
+    c("log-push-now with a u- actor and an idem", push_u, None, n.clone(), n.clone(), refused("bad_args"));
     c(
         "unlock (T2) with a sched- actor",
         unlock(&[("actor", json!("sched-12"))]),
@@ -3814,7 +3831,12 @@ fn checks_file() -> File {
     c("rotate-key with a sched- actor", rot_sys, None, n.clone(), n.clone(), refused("bad_args"));
     // I.4: a limit the owner set refuses no lock, no stop and nothing the server sends by itself
     let none = json!({"caps_ok": false});
-    for (verb, args) in [("cancel", json!({"all": true})), ("ping", json!({})), ("log-sync", base_args("log-sync"))] {
+    for (verb, args) in [
+        ("cancel", json!({"all": true})),
+        ("ping", json!({})),
+        ("log-sync", base_args("log-sync")),
+        ("log-push-now", json!({})),
+    ] {
         c(&format!("{verb} with the limits reached"), sys(verb, args), None, n.clone(), none.clone(), accept(0));
     }
     for (verb, args, tier, t) in [
@@ -3860,6 +3882,577 @@ fn checks_file() -> File {
     f
 }
 
+/// Two files of a made-up Pi and their gzip streams. The streams are written down, not packed here: another version
+/// of a compressor may give other bytes for the same text.
+const PI_LOG: &str = "2026-12-19T18:29:04-06:00 Archiving 3 clips\n\
+    2026-12-19T18:29:31-06:00 Wi-Fi \"Example Net\" dropped (192.0.2.17)\n\
+    2026-12-19T18:30:02-06:00 Archive done\n";
+const PI_LOG_GZ: &str = "1f8b080000000000020333323032d33534d235b40c31b4b032b2b43230d13530b3323050702c4acec82ccbcc4b57305648\
+    cec92c28e63242576b6c08551b9ea9eb96a9a0e45a91985b9093aae0975aa2a49052945f50909aa2a0616869a467a067a46768ae896684b18\
+    19581118a75a90a29f979a95c00cb3e236c96000000";
+const PI_STATE: &str = r#"{"ok":true,"used_pct":41,"checked":"2026-12-19T18:30:00-06:00"}"#;
+const PI_STATE_GZ: &str = "1f8b0800000000000203ab56cacf56b22a292a4dd5512a2d4e4d892f482e51b23231d4514ace484dce4e4d51b2523232\
+    3032d33534d235b40c31b4b03236b03230d0353003924ab5004a7e05d83f000000";
+
+/// What the parts of the `files_answers` cases are made of: over and over, counted from the start of the generation.
+const PI_FILL: &str = "2026-12-19T18:29:04-06:00 one more line\n";
+
+/// The CRC-32 a gzip stream ends with.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for b in bytes {
+        c ^= u32::from(*b);
+        for _ in 0..8 {
+            c = if c & 1 == 1 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+/// A written-down gzip stream is the one of `text`: it ends with the text's CRC-32 and length.
+fn gz_of(text: &str, hex: &str) -> usize {
+    let gz = enc::hex_decode(hex).unwrap();
+    assert!(gz.starts_with(&[0x1f, 0x8b, 8]) && gz.len() > 18);
+    let mut end = crc32(text.as_bytes()).to_le_bytes().to_vec();
+    end.extend_from_slice(&(text.len() as u32).to_le_bytes());
+    assert!(gz.ends_with(&end), "not the stream of {text:?}");
+    gz.len()
+}
+
+fn log_part(extra: &[(&str, Value)]) -> Value {
+    let mut p = json!({"name": "archiveloop.log", "kind": "log", "gen": 3, "boot": "0f".repeat(16), "from": 0,
+        "to": PI_LOG.len(), "sha256": sha256_hex(PI_LOG.as_bytes()), "packed": gz_of(PI_LOG, PI_LOG_GZ)});
+    for (k, x) in extra {
+        p = with(&p, k, x.clone());
+    }
+    p
+}
+
+fn state_part(extra: &[(&str, Value)]) -> Value {
+    let mut p = json!({"name": "storage_health.json", "kind": "state", "gen": 12, "boot": "0f".repeat(16), "from": 0,
+        "to": PI_STATE.len(), "sha256": sha256_hex(PI_STATE.as_bytes()), "packed": gz_of(PI_STATE, PI_STATE_GZ)});
+    for (k, x) in extra {
+        p = with(&p, k, x.clone());
+    }
+    p
+}
+
+/// The payload of an upload of both files. A `null` in `extra` takes the key out.
+fn files_payload(extra: &[(&str, Value)]) -> Value {
+    let mut v = json!({"v": 1, "car": "c1", "sm_kid": kid_of("sm"), "n": 42, "at_ms": 1_797_726_610_000u64,
+        "synced": true, "boot": "0f".repeat(16), "tz_min": -360, "more": false,
+        "files": [log_part(&[]), state_part(&[])]});
+    for (k, x) in extra {
+        v = with(&v, k, x.clone());
+    }
+    v
+}
+
+fn pi_logs_file() -> File {
+    let mut f = File::new(
+        "pi-logs.json",
+        "docs/sentry-usb-logs.md 2 to 5",
+        "The uploads of the Sentry USB's logs. files_seal: the signed bytes and the envelope line of a payload \
+         (t is files). files_kid: the kid of an envelope line before anything is verified, null when the line is no \
+         envelope of this type. files_open: what Sentry Mate makes of an envelope line, with the pinned key and the \
+         car and sm_kid of each pairing that has it: ok, or the code of the HTTP answer (bad_upload, not_paired, \
+         too_large); detail is informative. files_payload: the same for a payload, sealed with the Pi's key and \
+         opened with it. files_name: the rule of a file's name. files_body: a whole request body: the envelope, a \
+         line feed, the packed parts. files_answers: what a Sentry Mate that has had nothing from this Pi key answers \
+         to uploads one after the other. The bytes of a part are fixtures.fill over and over, from byte from up to \
+         byte to; bad says that its sha256 is not that of its bytes.",
+    );
+    f.contract = pilogs::CONTRACT;
+    f.fixtures = json!({"keys": keys_fixture(), "unpacked": [PI_LOG, PI_STATE], "packed": [PI_LOG_GZ, PI_STATE_GZ],
+                        "fill": PI_FILL});
+
+    // the envelope
+    let payload = text(&files_payload(&[]));
+    f.case("seal", "files_seal", json!({"signer": "pi", "payload": {"text": payload}}), Value::Null);
+    let pi = key("pi");
+    let line = pilogs::seal(&pi, payload.as_bytes());
+    let o = envelope::read_outer(&line).ok().unwrap();
+    let line = String::from_utf8(line).unwrap();
+    let detail = |d: &str| json!({"result": "bad_upload", "detail": d});
+    let retyped = |kind: Kind| {
+        let sig = b64url(&envelope::sign(kind, &pi, payload.as_bytes()));
+        String::from_utf8(envelope::outer("files", &o.kid, &o.p, &sig)).unwrap()
+    };
+    let outer = |t: &str, kid: &str, p: &str, sig: &str| String::from_utf8(envelope::outer(t, kid, p, sig)).unwrap();
+    let mut flipped = enc::b64url_decode(&o.sig).unwrap();
+    flipped[40] ^= 1;
+    let forged = key("sm2").sign(&pilogs::signed_message(payload.as_bytes())).to_bytes();
+    let at_cap = format!("{{{}{}", " ".repeat(pilogs::MAX_ENVELOPE - line.len()), &line[1..]);
+    assert_eq!(at_cap.len(), pilogs::MAX_ENVELOPE);
+    let status = String::from_utf8(envelope::seal(Kind::Status, &pi, text(&status_payload(&[])).as_bytes())).unwrap();
+    let sealed = |p: &[u8]| String::from_utf8(pilogs::seal(&pi, p)).unwrap();
+    let edited = payload.replacen("\"n\":42", "\"n\":43", 1);
+    assert_ne!(edited, payload);
+    let other_car = |k: &str, v: Value| sealed(text(&files_payload(&[("car", json!("c2")), (k, v)])).as_bytes());
+    let huge = log_part(&[("to", json!(pilogs::MAX_PART + 1))]);
+    let lines: Vec<(&str, String, Value)> = vec![
+        ("a good one", line.clone(), ok()),
+        ("with spaces inside, at the size cap (65536 bytes)", at_cap.clone(), ok()),
+        ("one byte over the size cap", format!("{{ {}", &at_cap[1..]), detail("too_long")),
+        (
+            "its keys in another order",
+            format!(r#"{{"sig":"{}","p":"{}","kid":"{}","t":"files","v":1}}"#, o.sig, o.p, o.kid),
+            ok(),
+        ),
+        ("a line feed inside", format!("{{\n{}", &line[1..]), detail("line_feed")),
+        ("not JSON", "archiveloop".into(), detail("json")),
+        ("an empty line", String::new(), detail("json")),
+        ("an extra outer key", format!(r#"{{"x":1,{}"#, &line[1..]), detail("keys")),
+        ("a duplicate outer key", format!(r#"{{"v":1,{}"#, &line[1..]), detail("json")),
+        ("no sig", format!(r#"{{"v":1,"t":"files","kid":"{}","p":"{}"}}"#, o.kid, o.p), detail("keys")),
+        ("outer v 2", line.replacen("\"v\":1", "\"v\":2", 1), detail("v")),
+        ("a kid that is a number", line.replacen(&format!("\"{}\"", o.kid), "7", 1), detail("type")),
+        ("a status of the Pi", status, detail("t")),
+        ("an upper-case kid", outer("files", &o.kid.to_uppercase(), &o.p, &o.sig), detail("kid")),
+        ("p with padding", outer("files", &o.kid, &format!("{}=", o.p), &o.sig), detail("p")),
+        ("sig of 63 bytes", outer("files", &o.kid, &o.p, &b64url(&flipped[..63])), detail("sig")),
+        ("another kid", outer("files", &kid_of("sm2"), &o.p, &o.sig), res("not_paired")),
+        (
+            "signed by another key, with its own kid",
+            String::from_utf8(pilogs::seal(&key("sm2"), payload.as_bytes())).unwrap(),
+            res("not_paired"),
+        ),
+        ("another key under the Pi's kid", outer("files", &o.kid, &o.p, &b64url(&forged)), res("not_paired")),
+        ("one bit of the signature flipped", outer("files", &o.kid, &o.p, &b64url(&flipped)), res("not_paired")),
+        ("the payload changed", outer("files", &o.kid, &b64url(edited.as_bytes()), &o.sig), res("not_paired")),
+        ("signed as a status", retyped(Kind::Status), res("not_paired")),
+        ("signed as a log", retyped(Kind::Log), res("not_paired")),
+        (
+            "a bad payload with a bad signature: the signature answers",
+            outer("files", &o.kid, &b64url(b"{}"), &o.sig),
+            res("not_paired"),
+        ),
+        ("for another car", sealed(text(&files_payload(&[("car", json!("c2"))])).as_bytes()), res("not_paired")),
+        (
+            "for another Sentry Mate",
+            sealed(text(&files_payload(&[("sm_kid", json!(kid_of("sm2")))])).as_bytes()),
+            res("not_paired"),
+        ),
+        ("a bad payload for another car: the payload answers", other_car("n", json!(0)), detail("n")),
+        ("a size for another car: the size answers", other_car("files", json!([huge])), res("too_large")),
+        ("a payload with a BOM", sealed(format!("\u{feff}{payload}").as_bytes()), detail("bom")),
+        ("a payload that is not UTF-8", sealed(b"{\"v\":1,\"x\":\"\xff\"}"), detail("bad_utf8")),
+    ];
+    for (name, line, want) in lines {
+        let pairings = json!([{"car": "c1", "sm_kid": kid_of("sm")}]);
+        let input = json!({"pinned": "pi", "pairings": pairings, "envelope": {"text": line}});
+        f.case(&format!("open: {name}"), "files_open", input, want);
+        if ["a good one", "not JSON", "a status of the Pi", "another kid", "an upper-case kid"].contains(&name) {
+            f.case(&format!("the kid of: {name}"), "files_kid", json!({"envelope": {"text": line}}), Value::Null);
+        }
+    }
+
+    // one Pi key pinned for two cars, paired with different keys of Sentry Mate
+    for (car, sm, want) in [("c1", "sm", ok()), ("c2", "sm2", ok()), ("c2", "sm", res("not_paired"))] {
+        let up = files_payload(&[("car", json!(car)), ("sm_kid", json!(kid_of(sm)))]);
+        let pairings = json!([{"car": "c1", "sm_kid": kid_of("sm")}, {"car": "c2", "sm_kid": kid_of("sm2")}]);
+        let line = sealed(text(&up).as_bytes());
+        let input = json!({"pinned": "pi", "pairings": pairings, "envelope": {"text": line}});
+        f.case(&format!("open: a Pi of two cars, for {car} with the kid of {sm}"), "files_open", input, want);
+    }
+
+    // the payload
+    let p = |f: &mut File, name: &str, v: &Value, want: Value| {
+        f.case(&format!("payload: {name}"), "files_payload", json!({"payload": text(v)}), want);
+    };
+    let max = carlink::json::MAX_INT;
+    for (k, good, bad) in [
+        ("v", vec![], vec![json!(0), json!(2), json!("1")]),
+        ("car", vec![json!("c12")], vec![json!(""), json!("c0"), json!("C1"), json!("../c1"), json!(1)]),
+        ("sm_kid", vec![], vec![json!("0011"), json!("00112233445566AA"), json!(7)]),
+        ("n", vec![json!(1), json!(max)], vec![json!(0), json!(-1), json!("42")]),
+        ("at_ms", vec![json!(0)], vec![json!(-1), json!("now")]),
+        ("synced", vec![json!(false)], vec![json!(1)]),
+        (
+            "boot",
+            vec![],
+            vec![json!("0f"), json!("0F".repeat(16)), json!("0f0f0f0f-0f0f-0f0f-0f0f-0f0f0f0f0f0f"), json!(1)],
+        ),
+        ("tz_min", vec![json!(-1440), json!(0), json!(1440)], vec![json!(-1441), json!(1441), json!("-0600")]),
+        ("more", vec![json!(true)], vec![json!("no")]),
+        ("files", vec![], vec![json!([]), json!({}), json!([1])]),
+    ] {
+        for v in good {
+            p(&mut f, &format!("{k} {v}"), &files_payload(&[(k, v)]), ok());
+        }
+        for v in bad {
+            p(&mut f, &format!("{k} {v}"), &files_payload(&[(k, v)]), detail(k));
+        }
+        p(&mut f, &format!("no {k}"), &files_payload(&[(k, Value::Null)]), detail(k));
+    }
+    p(&mut f, "an unknown key is ignored", &files_payload(&[("later", json!({"a": 1}))]), ok());
+    let raw = |f: &mut File, name: &str, t: String, want: Value| {
+        f.case(&format!("payload: {name}"), "files_payload", json!({"payload": t}), want);
+    };
+    let null_synced = payload.replacen("\"synced\":true", "\"synced\":null", 1);
+    raw(&mut f, "a field that is null is missing", null_synced, detail("synced"));
+    raw(&mut f, "a key twice", format!(r#"{{"v":1,{}"#, &payload[1..]), detail("duplicate_key"));
+    raw(&mut f, "n 42.0", payload.replacen("\"n\":42", "\"n\":42.0", 1), detail("bad_number"));
+    raw(&mut f, "a list at the top", "[]".into(), detail("not_object"));
+
+    // its parts
+    let one = |part: Value| files_payload(&[("files", json!([part]))]);
+    for (k, good, bad) in [
+        ("name", vec![json!("a"), json!("later-file.txt")], vec![json!("../etc"), json!("A.log"), json!(1)]),
+        ("kind", vec![], vec![json!("Log"), json!("text"), json!(1)]),
+        ("gen", vec![json!(1), json!(max)], vec![json!(0), json!(-1), json!("3")]),
+        ("boot", vec![json!("ab".repeat(16))], vec![json!(""), json!("AB".repeat(16)), json!(0)]),
+        ("from", vec![json!(149)], vec![json!(-1), json!("0")]),
+        ("to", vec![json!(1)], vec![json!(0), json!(-1), json!("150")]),
+        ("lost", vec![json!(true), json!(false)], vec![json!(1), json!("true")]),
+        ("sha256", vec![], vec![json!("ab"), json!("AB".repeat(32)), json!("")]),
+        ("packed", vec![json!(1)], vec![json!(0), json!(-1), json!("127")]),
+    ] {
+        for v in good {
+            p(&mut f, &format!("part: {k} {v}"), &one(log_part(&[(k, v)])), ok());
+        }
+        let d = format!("files.{k}");
+        for v in bad {
+            p(&mut f, &format!("part: {k} {v}"), &one(log_part(&[(k, v)])), detail(&d));
+        }
+        let want = if ["boot", "lost"].contains(&k) { ok() } else { detail(&d) };
+        p(&mut f, &format!("part: no {k}"), &one(log_part(&[(k, Value::Null)])), want);
+    }
+    let boot = format!("\"{}\"", "cd".repeat(16));
+    let unknown_boot = text(&one(log_part(&[("boot", json!("cd".repeat(16)))]))).replacen(&boot, "null", 1);
+    raw(&mut f, "part: boot null (the Pi can't tell)", unknown_boot, ok());
+    p(&mut f, "part: from = to", &one(log_part(&[("from", json!(150))])), detail("files.to"));
+    p(&mut f, "part: an unknown key is ignored", &one(log_part(&[("later", json!(1))])), ok());
+    p(&mut f, "part: a state file from 1", &one(state_part(&[("from", json!(1))])), detail("files.from"));
+    p(&mut f, "part: a state file with lost", &one(state_part(&[("lost", json!(true))])), detail("files.lost"));
+    p(&mut f, "part: a state file with lost false", &one(state_part(&[("lost", json!(false))])), ok());
+    let files = |parts: Value| files_payload(&[("files", parts)]);
+    let twice = files(json!([state_part(&[]), log_part(&[]), state_part(&[])]));
+    p(&mut f, "a version of a state file twice", &twice, detail("files.gen"));
+    let versions = files(json!([state_part(&[]), state_part(&[("gen", json!(13))])]));
+    p(&mut f, "two versions of a state file", &versions, ok());
+
+    // sizes
+    let of = |n: usize, to: usize| {
+        let part = |i: usize| log_part(&[("from", json!(i * to)), ("to", json!((i + 1) * to))]);
+        files_payload(&[("files", json!((0..n).map(part).collect::<Vec<_>>()))])
+    };
+    p(&mut f, "64 parts", &of(pilogs::MAX_PARTS, 1), ok());
+    p(&mut f, "65 parts", &of(pilogs::MAX_PARTS + 1, 1), detail("files"));
+    p(&mut f, "a part of 1 MiB", &of(1, pilogs::MAX_PART), ok());
+    p(&mut f, "a part of 1 MiB and a byte", &of(1, pilogs::MAX_PART + 1), res("too_large"));
+    p(&mut f, "16 MiB in all", &of(16, pilogs::MAX_PART), ok());
+    let mut more = of(16, pilogs::MAX_PART);
+    more["files"].as_array_mut().unwrap().push(state_part(&[("to", json!(1))]));
+    p(&mut f, "16 MiB and a byte in all", &more, res("too_large"));
+    let big = state_part(&[("to", json!(pilogs::MAX_PART + 1))]);
+    p(&mut f, "a state file of 1 MiB and a byte", &one(big), res("too_large"));
+    p(&mut f, "2 MB packed", &one(log_part(&[("packed", json!(2_000_000))])), ok());
+    p(&mut f, "2 MiB packed, and the envelope", &one(log_part(&[("packed", json!(2_097_152))])), res("too_large"));
+
+    // names
+    let (long, longer) = ("a".repeat(64), "a".repeat(65));
+    for (name, good) in [
+        ("archiveloop.log", true),
+        ("sentryusb-ble_1.json", true),
+        ("0", true),
+        (long.as_str(), true),
+        ("a.", true),
+        (longer.as_str(), false),
+        ("", false),
+        (".hidden", false),
+        ("-a", false),
+        ("_a", false),
+        ("Kernel.log", false),
+        ("a..b", false),
+        ("a/b", false),
+        ("a\\b", false),
+        ("a b", false),
+        ("a\n", false),
+        ("caf\u{e9}.log", false),
+    ] {
+        f.case(&format!("name {name:?}"), "files_name", json!({"text": name}), json!({"ok": good}));
+    }
+
+    // a whole request
+    f.case(
+        "the body of an upload of two files",
+        "files_body",
+        json!({"signer": "pi", "payload": {"text": payload}, "packed": [PI_LOG_GZ, PI_STATE_GZ]}),
+        json!({"body_len": line_len(&payload) + 1 + gz_of(PI_LOG, PI_LOG_GZ) + gz_of(PI_STATE, PI_STATE_GZ)}),
+    );
+    pi_logs_answers(&mut f);
+    f
+}
+
+fn line_len(payload: &str) -> usize {
+    pilogs::seal(&key("pi"), payload.as_bytes()).len()
+}
+
+/// Sections 3 to 5: the answers to uploads one after the other. Only uploads that a real store can be given as well,
+/// and that are answered `200` or `409`: what the list alone decides is in the cases above.
+fn pi_logs_answers(f: &mut File) {
+    let part = |gen_no: u64, from: u64, to: u64| json!({"name": "kernel.log", "kind": "log", "gen": gen_no, "from": from, "to": to});
+    let lost = |p: Value| with(&p, "lost", json!(true));
+    let bad = |p: Value| with(&p, "bad", json!(true));
+    let named = |p: Value, name: &str| with(&p, "name", json!(name));
+    let journal = |p: Value| named(p, "journal.log");
+    let health = |p: Value| named(p, "storage_health.json");
+    let state = |gen_no: u64, to: u64| health(with(&part(gen_no, 0, to), "kind", json!("state")));
+    let up = |n: u64, files: Vec<Value>| json!({"n": n, "files": files});
+    let said = |n: u64, files: Vec<Value>| json!({"status": 200, "n": n, "files": files});
+    let ans = |gen_no: u64, confirmed: u64, code: &str| json!({"name": "kernel.log", "gen": gen_no, "confirmed": confirmed, "code": code});
+    let old = |n: u64, gens: Value| json!({"status": 409, "code": "old_upload", "last_n": n, "gens": gens});
+    let old_gen = |gen_no: u64, newest: u64| with(&ans(gen_no, 0, "old_gen"), "newest_gen", json!(newest));
+    let first = || up(1, vec![part(1, 0, 100)]);
+    let first_ok = || said(1, vec![ans(1, 100, "ok")]);
+    // each generation from one to another, ten bytes long
+    let gens = |from: u64, to: u64| (from..=to).map(|g| part(g, 0, 10)).collect::<Vec<_>>();
+    let gens_ok = |from: u64, to: u64| (from..=to).map(|g| ans(g, 10, "ok")).collect::<Vec<_>>();
+    let mut case = |name: &str, uploads: Vec<Value>, answers: Vec<Value>| {
+        assert_eq!(uploads.len(), answers.len(), "{name}");
+        f.case(&format!("answers: {name}"), "files_answers", json!({"uploads": uploads}), json!({"answers": answers}));
+    };
+
+    // how far a generation is confirmed
+    case("the first bytes", vec![first()], vec![first_ok()]);
+    case(
+        "the next bytes",
+        vec![first(), up(2, vec![part(1, 100, 250)])],
+        vec![first_ok(), said(2, vec![ans(1, 250, "ok")])],
+    );
+    case(
+        "two parts of one generation: both tell the mark after the whole upload",
+        vec![up(1, vec![part(1, 0, 100), part(1, 100, 250)])],
+        vec![said(1, vec![ans(1, 250, "ok"), ans(1, 250, "ok")])],
+    );
+    case(
+        "the same again in a new upload: duplicate",
+        vec![first(), up(2, vec![part(1, 0, 100)])],
+        vec![first_ok(), said(2, vec![ans(1, 100, "duplicate")])],
+    );
+    case(
+        "fewer bytes than are held: duplicate, the mark stays",
+        vec![first(), up(2, vec![part(1, 20, 60)])],
+        vec![first_ok(), said(2, vec![ans(1, 100, "duplicate")])],
+    );
+    case(
+        "an overlap: only the new bytes are stored",
+        vec![first(), up(2, vec![part(1, 40, 160)])],
+        vec![first_ok(), said(2, vec![ans(1, 160, "ok")])],
+    );
+    case(
+        "a gap: nothing is stored",
+        vec![first(), up(2, vec![part(1, 101, 200)]), up(3, vec![part(1, 100, 200)])],
+        vec![first_ok(), said(2, vec![ans(1, 100, "gap")]), said(3, vec![ans(1, 200, "ok")])],
+    );
+    case(
+        "a gap at the start of a generation",
+        vec![up(1, vec![part(4, 10, 20)])],
+        vec![said(1, vec![ans(4, 0, "gap")])],
+    );
+    case(
+        "files have marks of their own",
+        vec![up(1, vec![part(1, 0, 100), journal(part(1, 100, 200))])],
+        vec![said(1, vec![ans(1, 100, "ok"), journal(ans(1, 0, "gap"))])],
+    );
+
+    // lost
+    case(
+        "lost closes the hole before it: confirmed is its end",
+        vec![first(), up(2, vec![lost(part(1, 300, 400))]), up(3, vec![part(1, 400, 410)])],
+        vec![first_ok(), said(2, vec![ans(1, 400, "ok")]), said(3, vec![ans(1, 410, "ok")])],
+    );
+    case(
+        "what was in the hole comes after all: duplicate",
+        vec![first(), up(2, vec![lost(part(1, 300, 400))]), up(3, vec![part(1, 100, 300)])],
+        vec![first_ok(), said(2, vec![ans(1, 400, "ok")]), said(3, vec![ans(1, 400, "duplicate")])],
+    );
+    case(
+        "a gap, then the same bytes with lost",
+        vec![first(), up(2, vec![part(1, 300, 400)]), up(3, vec![lost(part(1, 300, 400))])],
+        vec![first_ok(), said(2, vec![ans(1, 100, "gap")]), said(3, vec![ans(1, 400, "ok")])],
+    );
+    case(
+        "lost between two parts of one upload",
+        vec![up(1, vec![part(1, 0, 100), lost(part(1, 300, 400)), part(1, 400, 450)])],
+        vec![said(1, vec![ans(1, 450, "ok"), ans(1, 450, "ok"), ans(1, 450, "ok")])],
+    );
+    case(
+        "lost at the start of a generation",
+        vec![up(1, vec![lost(part(1, 4096, 5000))])],
+        vec![said(1, vec![ans(1, 5000, "ok")])],
+    );
+    case(
+        "lost, but held already: duplicate",
+        vec![first(), up(2, vec![lost(part(1, 50, 90)), lost(part(1, 0, 100))])],
+        vec![first_ok(), said(2, vec![ans(1, 100, "duplicate"), ans(1, 100, "duplicate")])],
+    );
+    case(
+        "lost right at the mark, then below it: as without",
+        vec![first(), up(2, vec![lost(part(1, 100, 150))]), up(3, vec![lost(part(1, 0, 170))])],
+        vec![first_ok(), said(2, vec![ans(1, 150, "ok")]), said(3, vec![ans(1, 170, "ok")])],
+    );
+    case(
+        "lost with from 0: the end of the generation before is gone, and its mark stays",
+        vec![first(), up(2, vec![lost(part(2, 0, 50))]), up(3, vec![part(1, 0, 100)])],
+        vec![first_ok(), said(2, vec![ans(2, 50, "ok")]), said(3, vec![ans(1, 100, "duplicate")])],
+    );
+    case(
+        "lost, but a bad part: the mark stays",
+        vec![first(), up(2, vec![bad(lost(part(1, 300, 400)))])],
+        vec![first_ok(), said(2, vec![ans(1, 100, "bad_part")])],
+    );
+
+    // bad parts
+    case(
+        "a bad part, and the same bytes again",
+        vec![up(1, vec![bad(part(1, 0, 100))]), up(2, vec![part(1, 0, 100)])],
+        vec![said(1, vec![ans(1, 0, "bad_part")]), said(2, vec![ans(1, 100, "ok")])],
+    );
+    case(
+        "a bad part, and the one behind it has a gap",
+        vec![up(1, vec![bad(part(1, 0, 100)), part(1, 100, 200)])],
+        vec![said(1, vec![ans(1, 0, "bad_part"), ans(1, 0, "gap")])],
+    );
+    case(
+        "a bad part, and the other files are still dealt with",
+        vec![up(1, vec![bad(part(1, 0, 100)), journal(part(1, 0, 100)), state(1, 60)])],
+        vec![said(1, vec![ans(1, 0, "bad_part"), journal(ans(1, 100, "ok")), health(ans(1, 60, "ok"))])],
+    );
+    case(
+        "a part bad three times, then the next one with lost",
+        vec![
+            up(1, vec![bad(part(1, 0, 100))]),
+            up(2, vec![bad(part(1, 0, 100))]),
+            up(3, vec![bad(part(1, 0, 100))]),
+            up(4, vec![lost(part(1, 100, 200))]),
+        ],
+        vec![
+            said(1, vec![ans(1, 0, "bad_part")]),
+            said(2, vec![ans(1, 0, "bad_part")]),
+            said(3, vec![ans(1, 0, "bad_part")]),
+            said(4, vec![ans(1, 200, "ok")]),
+        ],
+    );
+
+    // generations
+    case(
+        "a newer generation while the one before is not complete",
+        vec![first(), up(2, vec![part(2, 0, 10)]), up(3, vec![part(1, 100, 120)])],
+        vec![first_ok(), said(2, vec![ans(2, 10, "ok")]), said(3, vec![ans(1, 120, "ok")])],
+    );
+    case(
+        "generations left out",
+        vec![first(), up(2, vec![part(5, 0, 10)]), up(3, vec![part(1, 100, 120)])],
+        vec![first_ok(), said(2, vec![ans(5, 10, "ok")]), said(3, vec![ans(1, 120, "ok")])],
+    );
+    case(
+        "a lower generation never seen: old_gen, with lost too",
+        vec![up(1, vec![part(5, 0, 10)]), up(2, vec![part(4, 0, 10), lost(part(3, 5, 10))])],
+        vec![said(1, vec![ans(5, 10, "ok")]), said(2, vec![old_gen(4, 5), old_gen(3, 5)])],
+    );
+    case(
+        "a lower generation never seen, between two that are known: old_gen",
+        vec![up(1, vec![part(3, 0, 10), part(5, 0, 10)]), up(2, vec![part(4, 0, 10), part(3, 10, 20)])],
+        vec![said(1, vec![ans(3, 10, "ok"), ans(5, 10, "ok")]), said(2, vec![old_gen(4, 5), ans(3, 20, "ok")])],
+    );
+    case(
+        "old_gen, then the same files with numbers above the newest",
+        vec![
+            up(1, vec![part(5, 0, 10)]),
+            up(2, vec![part(1, 0, 30), part(2, 0, 20)]),
+            up(3, vec![part(6, 0, 30), part(7, 0, 20)]),
+        ],
+        vec![
+            said(1, vec![ans(5, 10, "ok")]),
+            said(2, vec![old_gen(1, 5), old_gen(2, 5)]),
+            said(3, vec![ans(6, 30, "ok"), ans(7, 20, "ok")]),
+        ],
+    );
+    case(
+        "the marks of the newest 32 generations are kept",
+        vec![up(1, gens(1, 32)), up(2, gens(33, 33)), up(3, vec![part(1, 10, 20), part(2, 10, 20)])],
+        vec![said(1, gens_ok(1, 32)), said(2, gens_ok(33, 33)), said(3, vec![old_gen(1, 33), ans(2, 20, "ok")])],
+    );
+    case(
+        "33 generations in one upload: each is confirmed, the first is forgotten after it",
+        vec![up(1, gens(1, 33)), up(2, gens(1, 2))],
+        vec![said(1, gens_ok(1, 33)), said(2, vec![old_gen(1, 33), ans(2, 10, "duplicate")])],
+    );
+
+    // state files, and the kind of a name
+    case(
+        "versions of a state file, one left out, one twice, one too old",
+        vec![
+            up(1, vec![state(7, 63)]),
+            up(2, vec![state(9, 60)]),
+            up(3, vec![state(9, 60)]),
+            up(4, vec![state(8, 61)]),
+        ],
+        vec![
+            said(1, vec![health(ans(7, 63, "ok"))]),
+            said(2, vec![health(ans(9, 60, "ok"))]),
+            said(3, vec![health(ans(9, 60, "duplicate"))]),
+            said(4, vec![health(old_gen(8, 9))]),
+        ],
+    );
+    case(
+        "a state file's part under the name of a log: bad_part",
+        vec![first(), up(2, vec![named(state(2, 60), "kernel.log")]), up(3, vec![part(2, 0, 10)])],
+        vec![first_ok(), said(2, vec![ans(2, 0, "bad_part")]), said(3, vec![ans(2, 10, "ok")])],
+    );
+    case(
+        "a log's part under the name of a state file: bad_part, in the same upload too",
+        vec![up(1, vec![state(1, 60), health(part(2, 0, 10))]), up(2, vec![health(part(1, 60, 70))])],
+        vec![
+            said(1, vec![health(ans(1, 60, "ok")), health(ans(2, 0, "bad_part"))]),
+            said(2, vec![health(ans(1, 60, "bad_part"))]),
+        ],
+    );
+    case(
+        "what was not stored gives a name no kind",
+        vec![up(1, vec![bad(state(1, 60))]), up(2, vec![health(part(1, 5, 60))]), up(3, vec![state(1, 60)])],
+        vec![
+            said(1, vec![health(ans(1, 0, "bad_part"))]),
+            said(2, vec![health(ans(1, 0, "gap"))]),
+            said(3, vec![health(ans(1, 60, "ok"))]),
+        ],
+    );
+
+    // the number of an upload
+    case(
+        "the same number again: old_upload, nothing is stored",
+        vec![up(7, vec![part(1, 0, 100)]), up(7, vec![part(1, 100, 200)]), up(8, vec![part(1, 100, 150)])],
+        vec![said(7, vec![ans(1, 100, "ok")]), old(7, json!({"kernel.log": 1})), said(8, vec![ans(1, 150, "ok")])],
+    );
+    case(
+        "a lower number, and numbers with holes",
+        vec![up(7, vec![part(1, 0, 100)]), up(3, vec![part(1, 0, 100)]), up(40, vec![part(1, 100, 101)])],
+        vec![said(7, vec![ans(1, 100, "ok")]), old(7, json!({"kernel.log": 1})), said(40, vec![ans(1, 101, "ok")])],
+    );
+    case(
+        "a 200 uses the number up, also when nothing was stored; gens names no file of which nothing was",
+        vec![up(5, vec![bad(part(1, 0, 100)), journal(part(2, 5, 10))]), up(5, vec![part(1, 0, 100)])],
+        vec![said(5, vec![ans(1, 0, "bad_part"), journal(ans(2, 0, "gap"))]), old(5, json!({}))],
+    );
+    case(
+        "a Pi that lost its marks: n 1, then generations above the newest there were",
+        vec![
+            up(41, vec![part(3, 0, 100), part(4, 0, 50), journal(part(2, 0, 80)), state(12, 60)]),
+            up(1, vec![part(1, 0, 70)]),
+            up(42, vec![part(5, 0, 70), journal(part(3, 0, 90)), state(13, 61)]),
+            up(42, vec![part(5, 70, 80)]),
+        ],
+        vec![
+            said(41, vec![ans(3, 100, "ok"), ans(4, 50, "ok"), journal(ans(2, 80, "ok")), health(ans(12, 60, "ok"))]),
+            old(41, json!({"journal.log": 2, "kernel.log": 4, "storage_health.json": 12})),
+            said(42, vec![ans(5, 70, "ok"), journal(ans(3, 90, "ok")), health(ans(13, 61, "ok"))]),
+            old(42, json!({"journal.log": 3, "kernel.log": 5, "storage_health.json": 13})),
+        ],
+    );
+}
+
 fn all_files() -> Vec<File> {
     vec![
         fp_file(),
@@ -3872,6 +4465,7 @@ fn all_files() -> Vec<File> {
         sched_file(),
         log_file(),
         checks_file(),
+        pi_logs_file(),
     ]
 }
 

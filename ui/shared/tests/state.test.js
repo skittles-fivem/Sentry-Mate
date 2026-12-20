@@ -30,7 +30,9 @@ test('every page id builds a URL that parses back to the same page and ids', () 
   assert.ok(S.PAGE_IDS.includes('settings-app-log') && S.CAR_PAGES.includes('settings-app-log'));
   assert.ok(S.PAGE_IDS.includes('thermal') && S.CAR_PAGES.includes('thermal'));
   assert.ok(S.PAGE_IDS.includes('logs') && S.CAR_PAGES.includes('logs'));
-  assert.equal(S.PAGE_IDS.length, 33, '31 pages plus sign-in and set-up');
+  assert.ok(S.PAGE_IDS.includes('pi-logs') && S.CAR_PAGES.includes('pi-logs'));
+  assert.equal(S.parseUrl('/cars/c1/logs/sentry-usb?file=archiveloop.log').query.file, 'archiveloop.log');
+  assert.equal(S.PAGE_IDS.length, 34, '32 pages plus sign-in and set-up');
 });
 
 test('old addresses of moved sections lead to where they are now', () => {

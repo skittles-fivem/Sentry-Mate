@@ -591,7 +591,17 @@ mod tests {
             assert_eq!(may(&s, who, "c1", false, "lock", &Map::new(), NOW).err(), Some(Unpaired));
             assert_eq!(may(&s, who, "c2", true, "lock", &Map::new(), NOW).err(), Some(CarOff));
             // the server's own verbs, the Pi's internal ones, and names that are none
-            for verb in ["ping", "cancel", "log-sync", "rotate-key", "charge-schedule-add", "summon", "boombox", ""] {
+            for verb in [
+                "ping",
+                "cancel",
+                "log-sync",
+                "log-push-now",
+                "rotate-key",
+                "charge-schedule-add",
+                "summon",
+                "boombox",
+                "",
+            ] {
                 assert_eq!(ask(&s, who, verb, json!({})), Err(UnknownVerb), "{verb}");
             }
         }

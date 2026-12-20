@@ -10,6 +10,7 @@
 //   storage      the /system/storage body plus `compaction` (admins)
 //   feed         { seqs: { connection: seq } }: each connection's newest item of what came in (admins)
 //   app_log      { car }: lines of the car's SMO app log were stored or deleted (admins)
+//   pi_log       { car }: logs of the car's Sentry USB were stored or deleted (admins)
 //   rows         { car, kinds, from_ms, to_ms }: lists, totals and statistics of the car changed
 //
 // follow() keeps one figure up to date: it reads the status endpoint once at the start and once after every

@@ -586,6 +586,8 @@ pub static VERBS: &[Verb] = &[
         .args(&[opt("ids", K::Ulids), opt("all", K::True)])
         .check(cancel_rule),
     v("log-sync", G::System, 0, W::NotApplicable, 25, "P1").ev("reply").args(&[req("from_n", K::Int(1, MAX_INT))]),
+    // (docs/sentry-usb-logs.md, section 6: "send every log you have now, with a new report")
+    v("log-push-now", G::System, 0, W::NotApplicable, 25, "P2").ev("reply"),
     v("rotate-key", G::System, 2, W::NotApplicable, 60, "P1")
         .ev("reply")
         .args(&[req("new_pub", K::SmkText), req("new_kid", K::Kid)])

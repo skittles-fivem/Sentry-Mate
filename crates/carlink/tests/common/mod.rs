@@ -8,6 +8,7 @@ use carlink::enc;
 use carlink::envelope::{self, Kind};
 use carlink::keys::{self, Side};
 use carlink::park::{self, Bcs, Drive, Read};
+use carlink::pilogs::{self, Marks, PartHead, Refused, Verdict};
 use carlink::registry::{self, Group, Name};
 use carlink::sched::{self, Mirror};
 use carlink::{json, log, msg};
@@ -307,6 +308,29 @@ fn group_list(v: &Value) -> Vec<Group> {
     v.as_array().unwrap().iter().map(|g| Group::from_allow_name(g.as_str().unwrap()).unwrap()).collect()
 }
 
+/// Why a list of files is refused, as the HTTP answer's code (`detail` names the first bad thing).
+fn files_refused(e: Refused) -> Value {
+    match e {
+        Refused::NotPaired => json!({"result": "not_paired"}),
+        Refused::Bad(pilogs::TOO_LARGE) => json!({"result": "too_large"}),
+        Refused::Bad(what) => json!({"result": "bad_upload", "detail": what}),
+    }
+}
+
+/// A part of a `files_answers` case: `lost` and `bad` are left out when false. (Its bytes, made of `fixtures.fill`,
+/// don't matter here.)
+fn part_head(p: &Value) -> PartHead {
+    PartHead {
+        name: s(p, "name").to_string(),
+        kind: serde_json::from_value(p["kind"].clone()).unwrap(),
+        gen_no: u(p, "gen"),
+        from: u(p, "from"),
+        to: u(p, "to"),
+        lost: p["lost"] == true,
+        bad: p["bad"] == true,
+    }
+}
+
 /// Computes a case's `out` from its op and `in`.
 pub fn run(op: &str, x: &Value) -> Value {
     match op {
@@ -595,6 +619,71 @@ pub fn run(op: &str, x: &Value) -> Value {
             };
             out["persist_seq"] = json!(persists);
             out
+        }
+        // pi-logs.json
+        "files_name" => json!({"ok": pilogs::valid_name(s(x, "text"))}),
+        "files_seal" => {
+            let payload = bytes_of(&x["payload"]);
+            let line = pilogs::seal(&key(s(x, "signer")), &payload);
+            json!({"message_hex": enc::hex_lower(&pilogs::signed_message(&payload)),
+                   "envelope": String::from_utf8(line.clone()).unwrap(), "envelope_len": line.len()})
+        }
+        "files_kid" => json!({"kid": pilogs::kid_of(&bytes_of(&x["envelope"]))}),
+        "files_open" => {
+            let pinned = s(x, "pinned");
+            match pilogs::open(&bytes_of(&x["envelope"]), &kid_of(pinned), &key(pinned).verifying_key()) {
+                Ok(up) => {
+                    let pairings = x["pairings"].as_array().unwrap();
+                    if pairings.iter().any(|p| up.is_for(s(p, "car"), s(p, "sm_kid"))) {
+                        json!({"result": "ok", "upload": up})
+                    } else {
+                        json!({"result": "not_paired"})
+                    }
+                }
+                Err(e) => files_refused(e),
+            }
+        }
+        "files_payload" => {
+            let k = key("pi");
+            let line = pilogs::seal(&k, s(x, "payload").as_bytes());
+            match pilogs::open(&line, &kid_of("pi"), &k.verifying_key()) {
+                Ok(_) => json!({"result": "ok"}),
+                Err(e) => files_refused(e),
+            }
+        }
+        "files_body" => {
+            let mut body = pilogs::seal(&key(s(x, "signer")), &bytes_of(&x["payload"]));
+            body.push(b'\n');
+            for part in x["packed"].as_array().unwrap() {
+                body.extend(enc::hex_decode(part.as_str().unwrap()).unwrap());
+            }
+            json!({"body_hex": enc::hex_lower(&body), "body_len": body.len(), "body_sha256": sha256_hex(&body)})
+        }
+        "files_answers" => {
+            let mut marks = Marks::default();
+            let answers: Vec<Value> = x["uploads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|up| {
+                    let n = u(up, "n");
+                    if let Err(old) = marks.begin(n) {
+                        return json!({"status": 409, "code": "old_upload", "last_n": old.last_n, "gens": old.gens});
+                    }
+                    let heads: Vec<PartHead> = up["files"].as_array().unwrap().iter().map(part_head).collect();
+                    let took: Vec<Verdict> = heads.iter().map(|h| marks.take(h)).collect();
+                    let answer = |(h, v): (&PartHead, &Verdict)| {
+                        let confirmed = marks.confirmed(&h.name, h.gen_no);
+                        let mut a = json!({"name": h.name, "gen": h.gen_no, "confirmed": confirmed, "code": v.code()});
+                        if let Verdict::OldGen { newest } = v {
+                            a["newest_gen"] = json!(newest);
+                        }
+                        a
+                    };
+                    json!({"status": 200, "n": n, "files": heads.iter().zip(&took).map(answer).collect::<Vec<_>>()})
+                })
+                .collect();
+            json!({"answers": answers})
         }
         _ => panic!("unknown op {op}"),
     }

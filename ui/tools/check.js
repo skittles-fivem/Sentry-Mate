@@ -88,6 +88,7 @@ const ROUTES = {
   timeline: ['/cars/{car}/timeline'],
   'signals-chart': ['/cars/{car}/signals-chart'],
   logs: ['/cars/{car}/logs'],
+  'pi-logs': ['/cars/{car}/logs/sentry-usb', '/cars/{car}/logs/sentry-usb?file=archiveloop.log', '/cars/{car}/logs/sentry-usb?file=wifi-health-latest.txt'],
   schedules: ['/cars/{car}/schedules'],
   drives: ['/cars/{car}/drives'],
   drive: ['/cars/{car}/drives/{drive}'],

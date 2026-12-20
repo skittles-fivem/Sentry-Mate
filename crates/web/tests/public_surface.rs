@@ -42,6 +42,8 @@ const PUBLIC: &[(&str, &str)] = &[
     ("GET", "/api/v1/deck/wall-connector"),
     ("GET", "/api/v1/deck/wall-connector/{connector}"),
     ("GET", "/api/v1/deck/wall-connector/{connector}/{stat}"),
+    // the logs of a car's Sentry USB: signed by the key that was paired
+    ("POST", "/api/v1/sentry-usb/logs"),
 ];
 
 /// A made-up tile server of the owner's.

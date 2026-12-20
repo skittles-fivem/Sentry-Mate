@@ -156,7 +156,7 @@ async fn download(
 }
 
 /// A refusal of the data folder's write gate (a copy of the data is being taken, or it moved away) as this API's.
-fn refused(e: ingest::ApiError) -> ApiError {
+pub(super) fn refused(e: ingest::ApiError) -> ApiError {
     let out = ApiError::new(e.status.as_u16(), e.code, e.message);
     match e.retry_after {
         Some(s) => out.header(http::header::RETRY_AFTER, &s.to_string()),

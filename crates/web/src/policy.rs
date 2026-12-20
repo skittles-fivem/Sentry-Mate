@@ -13,7 +13,8 @@
 //!
 //! The rules ([`access`]):
 //!
-//! - **Public**: `GET`/`POST /setup` (and the setup's move and restore), `POST /session`, `POST /session/two-step`.
+//! - **Public**: `GET`/`POST /setup` (and the setup's move and restore), `POST /session`, `POST /session/two-step`. And
+//!   `POST /sentry-usb/logs`, which the Sentry USB in a car signs ([`crate::resources::pi_logs`]).
 //! - **Own account** (open even before a required two-step sign-in is set up): `/me` and everything under it,
 //!   `DELETE /session`.
 //! - **Reading** is for every signed-in account, except [`ADMIN_READS`] (accounts, the audit log, upload tokens,
@@ -74,6 +75,7 @@ pub const ADMIN_READS: &[&str] = &[
     "/logs",
     "/cars/{car}/logs",
     "/cars/{car}/app-logs",
+    "/cars/{car}/pi-logs",
     "/integrations",
     "/cars/{car}/control/pairing",
 ];
@@ -143,7 +145,8 @@ pub fn access(method: &Method, pattern: &str) -> Access {
         || under(p, "/setup/restore")
         || matches!(p, "/setup/claim" | "/setup/fresh" | "/setup/job")
         || under(p, "/setup/move-here")
-        || token_route(p);
+        || token_route(p)
+        || (method == Method::POST && pattern == PI_LOGS_ROUTE);
     if public {
         return Access::Public;
     }
@@ -250,6 +253,13 @@ fn with_clear_cookie(mut res: Response) -> Response {
 /// request, still counts.
 pub const UPLOAD_CHUNK_ROUTES: [&str; 2] = ["/api/v1/imports/{import}", "/api/v1/setup/restore"];
 
+/// The logs a car's Sentry USB sends: open without a session, as the upload is signed by the key that was paired. The
+/// route reads its own body, with limits of its own ([`crate::resources::pi_logs`]; [`public_body`]'s are for JSON), and
+/// no session: a browser's cookie gives it nothing more. A long time without a network leaves it many uploads to send,
+/// so one that was taken gives back the request it took from its address's rate, as a chunk does: each Pi has a rate of
+/// its own there.
+pub const PI_LOGS_ROUTE: &str = "/api/v1/sentry-usb/logs";
+
 fn stored_chunk(method: &Method, pattern: &str, res: &Response) -> bool {
     method == Method::PATCH && res.status().is_success() && UPLOAD_CHUNK_ROUTES.contains(&pattern)
 }
@@ -292,12 +302,15 @@ pub async fn guard(State(app): State<AppState>, req: Request, next: Next) -> Res
     if is_change(&method) && parts.headers.get(CSRF_HEADER).and_then(|v| v.to_str().ok()) != Some("1") {
         return ApiError::csrf().into_response();
     }
+    // (the Sentry USB's logs take their place, and look at the move, once the upload is read and known to be the Pi's: a
+    // stranger's slow body must not hold up a stop)
+    let pi_logs = method == Method::POST && pattern == PI_LOGS_ROUTE;
     // A change takes its place among the web side's writes before the look at the move, and keeps it until it is
     // answered: the move's end waits for the writes under way before the new server looks a last time, so a change is
     // either refused below or still comes along. (Only counted: it waits for nothing, and nothing but a move's end or
     // a stop waits for it.)
     let mut moved = false;
-    let _write = if is_change(&method) && !open_when_moved(&pattern) {
+    let _write = if is_change(&method) && !open_when_moved(&pattern) && !pi_logs {
         let place = match app.web_write() {
             Ok(w) => Some(w),
             Err(e) => return e.into_response(),
@@ -330,6 +343,13 @@ pub async fn guard(State(app): State<AppState>, req: Request, next: Next) -> Res
         if let Err(e) = held.await {
             return e.into_response();
         }
+    }
+    if pi_logs {
+        let res = next.run(Request::from_parts(parts, body)).await;
+        if res.status().is_success() {
+            app.rate.give_back(conn.ip);
+        }
+        return res;
     }
     // the Stream Deck link: its own token, checked by its routes; a session cookie is not read (nor its car checks)
     if token_route(pattern.strip_prefix("/api/v1").unwrap_or(&pattern)) {
@@ -560,10 +580,18 @@ mod tests {
         assert_eq!(access(&g, "/api/v1/cars/{car}/drives"), Signed);
         assert_eq!(access(&g, "/api/v1/accounts/{account}"), Admin);
         // (a rule covers whole path parts: the CAN logs' does not cover the SMO app's)
-        for p in ["/app-logs", "/app-logs/summary", "/app-logs/file", "/logs"] {
+        for p in
+            ["/app-logs", "/app-logs/summary", "/app-logs/file", "/logs", "/pi-logs", "/pi-logs/lines", "/pi-logs/zip"]
+        {
             assert_eq!(access(&g, &format!("/api/v1/cars/{{car}}{p}")), Admin, "{p}");
         }
         assert_eq!(access(&Method::DELETE, "/api/v1/cars/{car}/app-logs"), Admin);
+        assert_eq!(access(&Method::DELETE, "/api/v1/cars/{car}/pi-logs"), Admin);
+        assert_eq!(access(&post, "/api/v1/cars/{car}/pi-logs/ask"), Admin);
+        // what a Sentry USB sends is signed; no other method of it, and nothing under it, is open
+        assert_eq!(access(&post, PI_LOGS_ROUTE), Public);
+        assert_eq!(access(&g, PI_LOGS_ROUTE), Signed);
+        assert_eq!(access(&post, "/api/v1/sentry-usb/logs/more"), Admin);
         assert_eq!(access(&g, "/api/v1/settings/mqtt"), Admin);
         assert_eq!(access(&g, "/api/v1/settings/mqtt/status"), Signed);
         assert_eq!(access(&g, "/api/v1/cars/{car}/upload-tokens/{token}"), Admin);

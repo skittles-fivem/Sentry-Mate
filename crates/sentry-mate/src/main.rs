@@ -2276,11 +2276,13 @@ async fn start(
         );
     }
     let confirm = spawn_confirm(data, v.clone());
+    // the logs the cars' Sentry USBs send to the web port
+    let pi_logs = ingest::pi_logs::PiLogs::new(data, v.clone(), gate.clone());
 
     // logs whose sidecar never came are judged without it (only cars with logs waiting are looked at); unfinished
     // uploads are dropped after two days (only the cars' `uploading/` folders are looked in), and the SMO app logs'
-    // lines after 30. Each through the gate.
-    let housekeeping = up.clone();
+    // lines after 30, the Sentry USBs' after 90. Each through the gate.
+    let (housekeeping, old_pi_logs) = (up.clone(), pi_logs.clone());
     let moved_now = offer.is_moved();
     let housekeeping = tokio::spawn(async move {
         if moved_now {
@@ -2306,6 +2308,11 @@ async fn start(
                 if let Ok(Err(e)) = cleaned {
                     tracing::warn!("the SMO app logs' old lines: {e}");
                 }
+                let logs = old_pi_logs.clone();
+                let cleaned = tokio::task::spawn_blocking(move || logs.clean(ingest::store::now_ms())).await;
+                if let Ok(Err(e)) = cleaned {
+                    tracing::warn!("the Sentry USBs' old logs: {e}");
+                }
             }
             n += 1;
         }
@@ -2320,7 +2327,8 @@ async fn start(
     }
     let renewer = Arc::new(site::Renewer { live, offer: Some(offer.clone()), gate: gate.clone() });
     let side =
-        start_web(data, keys, &v, engine, renewer, net, hashing, claim.clone(), offer.clone(), gate, &up).await?;
+        start_web(data, keys, &v, engine, renewer, net, hashing, claim.clone(), offer.clone(), gate, &up, pi_logs)
+            .await?;
     let offer = Arc::new(OfferAndUploads { offer, uploads: up });
     Ok(Instance { server, housekeeping, offer, ticker, confirm, side })
 }
@@ -2339,15 +2347,16 @@ async fn start_web(
     offer: Arc<moving::old::Offer>,
     gate: &gate::Gate,
     uploads: &Arc<Uploads>,
+    pi_logs: Arc<ingest::pi_logs::PiLogs>,
 ) -> Result<Side, Box<dyn std::error::Error>> {
     let moved = offer.is_moved();
     let (d, k, v2, e2) = (data.to_path_buf(), keys.to_path_buf(), v.clone(), engine.engine.clone());
     let ports = web::resources::mqtt::Network { web_port: net.web, upload_port: net.upload };
     let live = renewer.live.clone();
     let certs: Arc<dyn web::resources::certificate::CertificateMaker> = renewer;
-    let app_logs = uploads.app_logs.clone();
+    let logs = (uploads.app_logs.clone(), pi_logs);
     let app = tokio::task::spawn_blocking(move || {
-        site::web_state(&d, &k, v2, &e2, hashing, Some(ports), claim, Some(offer), Some(certs), Some(app_logs))
+        site::web_state(&d, &k, v2, &e2, hashing, Some(ports), claim, Some(offer), Some(certs), Some(logs))
     })
     .await?
     .map_err(|e| e as Box<dyn std::error::Error>)?;

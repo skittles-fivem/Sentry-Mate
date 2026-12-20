@@ -118,6 +118,15 @@ runs, a freeze of 13 hours, a crash with its stack trace, a message that holds H
 them tells the open pages (`app_log`). Nothing comes in by itself: `POST /__dev/app-log` `{ car, msg, level?, tag? }` (the
 dev server only, no sign-in) adds a line, as if the app had sent it. `ui/devserver/tests/test_app_logs.py`.
 
+`/cars/{car}/pi-logs` (admins only; `mockapi/resources/pi_logs.py`): made-up logs of the Sentry USB of `c1` (two starts of
+it, missing lines, a whole file that never came, a clock that was not set, a line that holds HTML, a small file
+in three versions), none for the other cars.
+"Get the logs now" needs a paired Sentry USB: start with `--control ok` (`offline`: it is not connected; `older-usb`:
+it can't be asked), and it brings a new report at once. Deleting the logs tells the open pages (`pi_log`). Nothing else comes
+in by itself: `POST /__dev/pi-log` `{ car, text, name?, kind?, more? }` (the dev server only, no sign-in) adds a line to a
+log, or a version of a file with `kind: "state"`. The Sentry USB's own upload, `POST /sentry-usb/logs`, is not answered here.
+`ui/devserver/tests/test_pi_logs.py`.
+
 `POST /integrations/overview/{connection}/clear` starts a connection's counters again from the virtual "now" (its hours
 before count nothing; the problems stay) and is audited, as on the real server (`ui/tools/connections-clear.test.js`).
 

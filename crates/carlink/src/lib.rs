@@ -11,6 +11,7 @@
 //!   and the D.8 hash chain.
 //! - [`registry`]: the E.3 verb table as data, with `tier()`, `group()`, `wake()` and the args validator.
 //! - [`park`]: the E.2 Park gate. [`carcode`]: car codes (B.5). [`checks`]: the Pi's I.3 check order.
+//! - [`pilogs`]: the uploads of the Sentry USB's logs (`docs/sentry-usb-logs.md`), which the pairing's keys sign too.
 //!
 //! The test vectors in `vectors/` are normative for both sides (see `vectors/README.md`); `cargo test -p carlink`
 //! checks this crate against them, and `cargo test -p carlink -- --ignored regenerate` writes them again.
@@ -24,6 +25,7 @@ pub mod keys;
 pub mod log;
 pub mod msg;
 pub mod park;
+pub mod pilogs;
 pub mod registry;
 pub mod sched;
 

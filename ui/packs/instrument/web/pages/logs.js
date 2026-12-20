@@ -1,8 +1,9 @@
 // Every log of a car in one place (/cars/{car}/logs), admins only: the SMO app's own, the CAN logs its CAN Bridge sent,
-// the Sentry USB's (commands), and the audit log (who changed what). Each has its newest lines here and a button to the
-// whole log, which stays where it always was. A log that can't be read says so in its own panel; the others show.
+// the Sentry USB's, and the audit log (who changed what). Each has its newest lines here (the Sentry USB its newest files)
+// and a button to the whole log, which has a page of its own. A log that can't be read says so in its own panel; the others show.
 //
-// Everything in an app's line was written out of this server's hands: it is put in as text only (see settings-app-log).
+// Everything in an app's line or a Sentry USB's file name was written out of this server's hands: it is put in as text
+// only (see settings-app-log).
 
 import { h, replace, replaceChanged } from '../shared/dom.js';
 import * as state from '../shared/state.js';
@@ -14,7 +15,10 @@ import { pageHead, panel, tag } from '../core/page.js';
 import { emptyState, statePanel, errorWords } from '../core/states.js';
 import { inMenu } from '../core/control-access.js';
 import { pageInfo } from '../core/pages.js';
+import { flash } from '../core/flash.js';
+import { once } from '../core/form.js';
 import { dateTime, agoEl, tzName } from '../core/fmt.js';
+import { fileTitle, hasWords, askRefused, readOverview } from './pi-log-files.js';
 
 export const id = 'logs';
 export const css = true;
@@ -42,15 +46,14 @@ export async function mount(ctx) {
     h('span', { class: 'lg-text' }, h('span', { class: 'lg-main' }, main), sub ? h('span', { class: 'lg-sub' }, sub) : null));
 
   /** A log's panel: what it is, how much there is, its newest lines, and the way to all of it. */
-  function log({ key, title, ic, about, href, open, extra = null, read }) {
+  function log({ key, title, ic, about, href, open, extra = null, read, what = 'the newest' }) {
     const sum = h('p', { class: 'lg-sum' });
-    const list = h('ol', { class: 'lg-list', 'aria-label': `${title}: the newest` });
+    const list = h('ol', { class: 'lg-list', 'aria-label': `${title}: ${what}` });
     const el = panel({ title, icon: ic, cls: ['lg-log', `lg-log--${key}`] },
-      h('p', { class: 'note lg-about' }, about), read ? [sum, list] : null,
+      h('p', { class: 'note lg-about' }, about), sum, list,
       h('div', { class: 'lg-foot' }, h('a', { class: 'btn btn--primary', href }, icon(ic, 'ico--sm'), open), extra));
     let had = false;
     const load = async (opts) => {
-      if (!read) return;
       try {
         const r = await read(opts);
         if (!ctx.alive()) return;
@@ -95,10 +98,31 @@ export async function mount(ctx) {
       };
     },
   });
-  const usb = inMenu(pageInfo('controls'), cid) ? log({
-    key: 'usb', title: 'Sentry USB log', ic: 'steer', about: 'The commands sent to the car and what became of them, and the Sentry USB’s own signed log of them.',
-    href: state.buildUrl('controls', { car: cid }), open: 'Open Controls',
-  }) : null;
+  const askBtn = h('button', { class: 'btn', type: 'button', hidden: true, onclick: once(async () => {
+    try {
+      await ctx.api.post(`${base}/pi-logs/ask`, {});
+      flash('Asked. The new lines come in here by themselves.');
+    } catch (e) {
+      if (e?.name !== 'AbortError') flash(askRefused(e) || `Could not ask: ${errorWords(e).text}`, { kind: 'error' });
+    }
+  }) }, icon('reset', 'ico--sm'), 'Get the logs now');
+  const usb = log({
+    key: 'usb', title: 'Sentry USB logs', ic: 'logs', what: 'the files with the newest lines',
+    about: 'What the Sentry USB in the car writes down: saving the footage, its Bluetooth, its Wi-Fi and its restarts.',
+    href: state.buildUrl('pi-logs', { car: cid }), open: 'Open the Sentry USB logs',
+    // (the commands sent to the car are no log of the Sentry USB: they stay in Controls)
+    extra: [askBtn, inMenu(pageInfo('controls'), cid) ? h('a', { class: 'btn', href: state.buildUrl('controls', { car: cid }) }, icon('steer', 'ico--sm'), 'Commands sent to the car') : null],
+    read: async (opts) => {
+      const o = await readOverview(ctx.api, cid, opts);
+      askBtn.hidden = !o.can_ask;
+      return {
+        sum: o.files.length ? [h('span', null, 'Last received ', agoEl(o.last_received_ms, tz)), o.more ? tag('Waiting to send more', 'warm') : null]
+          : o.paired ? 'Nothing has come yet. The Sentry USB sends its logs from a newer build on.'
+            : h('span', null, o.repair ? 'Nothing has come yet. The Sentry USB must be paired with this car again; its logs come in all the same. ' : 'No Sentry USB is paired with this car. ', h('a', { class: 'link', href: state.buildUrl('settings-car-control', { query: { car: cid } }) }, 'Controls: Car control')),
+        lines: o.files.slice(0, NEWEST).map((f) => line(f.last_ms, null, fileTitle(f.name), [hasWords(f.name) ? `${f.name}, ` : null, format(f.bytes, 'bytes')])),
+      };
+    },
+  });
   const audit = log({
     key: 'audit', title: 'Audit log', ic: 'book', about: 'Who signed in and who changed what, on the whole server.',
     href: `${state.buildUrl('settings-server')}#audit`, open: 'Open the audit log',
@@ -111,7 +135,7 @@ export async function mount(ctx) {
     },
   });
 
-  const logs = [app, can, usb, audit].filter(Boolean);
+  const logs = [app, can, usb, audit];
   await Promise.all(logs.map((l) => l.load()));
   if (!ctx.alive()) return;
   replace(ctx.view,
@@ -124,6 +148,8 @@ export async function mount(ctx) {
     load: () => ctx.api.get(`${base}/app-logs/summary`, null, fresh), overtaken: (read) => read,
     onValue: () => app.load(fresh),
   });
-  ctx.every(AGAIN_MS, () => { can.load(fresh); audit.load(fresh); });
+  // (while the live stream is down, the reads below bring it)
+  follow(ctx.api, { type: 'pi_log', match: carOf(cid), onValue: () => usb.load(fresh) });
+  ctx.every(AGAIN_MS, () => { can.load(fresh); usb.load(fresh); audit.load(fresh); });
   ctx.ready();
 }

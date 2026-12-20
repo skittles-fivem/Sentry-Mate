@@ -43,6 +43,15 @@
   HTTPS answer of the app says `X-Robots-Tag: noindex, nofollow`. What is sent without a session is kept small in
   memory: a JSON body of 16 KB at most, within 10 s (a restore's start 128 KB, read only from the browser that typed
   the set-up code).
+- **The Sentry USB's logs come in without a session** (`POST /api/v1/sentry-usb/logs`, `docs/sentry-usb-logs.md`),
+  signed by the key of the Pi that was paired with the car. Of a body that is not, only the signed line in front is
+  read (64 KiB at most, within 10 s): nothing of it is stored, unpacked or logged, and whatever was wrong (the key, the
+  signature, the car, the server it is for) the answer is the same. Which car an upload is for is in what is signed. It
+  is taken as long as the car has a pinned key, also while car control is off or the pairing needs a repair: it can only
+  add to the logs of that car, and removing the pairing ends it. The uploads are numbered, so a recorded one can't be
+  sent again, taken one at a time and 600 in 10 minutes, at most 2 MiB each, and never unpacked to more than the signed
+  list says. The logs are kept sealed, 90 days or 500 MB a car, and can hold Wi-Fi names and addresses of the home
+  network: only admins who see the car read them, and downloads and deletes are in the audit log.
 - **A design (UI pack) runs in everyone's browser**, the sign-in page included, so only an admin who sees every car
   can add one, choose it for everyone or remove it. If an admin of some cars chose the one in use before this was so,
   it stays, as the owner may have wanted it.

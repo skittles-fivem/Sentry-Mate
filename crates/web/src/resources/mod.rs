@@ -27,6 +27,7 @@ pub mod notices;
 pub mod now;
 pub mod overview;
 pub mod parked;
+pub mod pi_logs;
 pub mod places;
 pub mod release;
 pub mod settings;
@@ -60,6 +61,7 @@ pub fn routes() -> Router<AppState> {
         .merge(places::routes())
         .merge(logs::routes())
         .merge(app_logs::routes())
+        .merge(pi_logs::routes())
         .merge(settings::routes())
         .merge(mqtt::routes())
         .merge(mqtt_broker::routes())

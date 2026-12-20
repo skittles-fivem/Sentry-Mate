@@ -120,8 +120,9 @@ pub fn group_allowed(allow: &[Group], g: Group) -> bool {
     }
 }
 
-/// System verbs that pass the master switch (I.3 step 16, I.7): none touches the car or changes trust.
-pub const SWITCH_EXEMPT: [&str; 3] = ["ping", "cancel", "log-sync"];
+/// System verbs that pass the master switch (I.3 step 16, I.7) and are never busy: none touches the car or changes
+/// trust.
+pub const SWITCH_EXEMPT: [&str; 4] = ["ping", "cancel", "log-sync", "log-push-now"];
 
 /// Whether a limit the owner set on the Pi may refuse it, and counts it (I.4): not a lock, what stops something, or what
 /// the server sends by itself.
@@ -129,9 +130,9 @@ pub fn limited(verb: &Verb, args: &Map<String, Value>) -> bool {
     !SWITCH_EXEMPT.contains(&verb.name) && !registry::first(verb.name, args)
 }
 
-/// I.3 step 14a, the actor binding: `ping`, `cancel` and `log-sync` need `sys`, and `sys` is refused with every
-/// other verb; `rotate-key` needs a `u-` actor (the acting admin); a `sched-` actor is refused with a system verb,
-/// an S verb, or a tier-2 command (J.10).
+/// I.3 step 14a, the actor binding: `ping`, `cancel`, `log-sync` and `log-push-now` need `sys`, and `sys` is refused
+/// with every other verb; `rotate-key` needs a `u-` actor (the acting admin); a `sched-` actor is refused with a
+/// system verb, an S verb, or a tier-2 command (J.10).
 pub fn actor_fits(verb: &Verb, tier: u8, actor: &str) -> bool {
     if SWITCH_EXEMPT.contains(&verb.name) {
         return actor == "sys";
@@ -266,11 +267,7 @@ pub fn check_req<L: Lookups>(pi: &Pi, l: &mut L, bytes: &[u8]) -> Outcome {
         return Outcome::refuse(&format!("duplicate_of:{earlier}"));
     }
     let pi_only = registry::pi_only(verb, args);
-    let busy = if pi_only {
-        l.store_queue_full()
-    } else {
-        !matches!(verb.name, "cancel" | "ping" | "log-sync") && l.executor_busy()
-    };
+    let busy = if pi_only { l.store_queue_full() } else { !SWITCH_EXEMPT.contains(&verb.name) && l.executor_busy() };
     if busy {
         return Outcome::refuse("busy");
     }
