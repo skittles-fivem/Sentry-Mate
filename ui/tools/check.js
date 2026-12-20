@@ -87,6 +87,7 @@ const ROUTES = {
   controls: ['/cars/{car}/controls'],
   timeline: ['/cars/{car}/timeline'],
   'signals-chart': ['/cars/{car}/signals-chart'],
+  logs: ['/cars/{car}/logs'],
   schedules: ['/cars/{car}/schedules'],
   drives: ['/cars/{car}/drives'],
   drive: ['/cars/{car}/drives/{drive}'],

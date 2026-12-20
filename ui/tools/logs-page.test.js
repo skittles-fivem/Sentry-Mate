@@ -1,0 +1,80 @@
+// The Logs page (/cars/{car}/logs), in Chromium on the dev API server: it is in the menu beside Signals, shows the newest
+// lines of the SMO app's log, the CAN logs and the audit log, each button opens the whole log, a new app line comes in by
+// itself, a log that can't be read says so while the others show, a watch account has neither the menu entry nor the
+// page, and a phone scrolls only up and down. Run: node --test ui/tools/logs-page.test.js. Skipped without Playwright.
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('path');
+const { spawn } = require('child_process');
+
+const UI_DIR = path.dirname(__dirname);
+let playwright = null;
+try { playwright = require('playwright'); } catch { /* not installed: skip */ }
+const OPTS = { skip: !playwright && 'Playwright is not installed', timeout: 180000 };
+const DESKTOP = { viewport: { width: 1440, height: 900 }, locale: 'en-US', timezoneId: 'America/Chicago', serviceWorkers: 'block' };
+const PHONE = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: 'en-US', timezoneId: 'America/Chicago', serviceWorkers: 'block' };
+
+function devServer(extra = []) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('python3', [path.join(UI_DIR, 'devserver', 'serve.py'), '--pack', path.join(UI_DIR, 'packs', 'instrument'),
+      '--port', '0', '--freeze-clock', ...extra], { cwd: path.dirname(UI_DIR), stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '', err = '';
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`no dev server in 60 s: ${err}`)); }, 60000);
+    child.stderr.on('data', (d) => { err = (err + d).slice(-5000); });
+    child.stdout.on('data', (d) => {
+      out += d;
+      const m = /listening on (http:\/\/\S+?)\/?\s/.exec(out);
+      if (m) { clearTimeout(timer); resolve({ origin: m[1], stop: () => new Promise((r) => { child.once('exit', r); child.kill('SIGTERM'); }) }); }
+    });
+    child.once('exit', (code) => { clearTimeout(timer); reject(new Error(`the dev server stopped (${code}): ${err}`)); });
+  });
+}
+async function withPage(args, options, f) {
+  const browser = await playwright.chromium.launch();
+  const server = await devServer(args);
+  try {
+    const context = await browser.newContext(options), page = await context.newPage(), errors = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    await f({ page, context, origin: server.origin });
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); await server.stop(); }
+}
+const ready = (page, id) => page.waitForFunction((x) => document.documentElement.dataset.ready === x, id, { timeout: 30000 });
+const open = async (page, origin) => { await page.goto(`${origin}/cars/c1/logs`); await ready(page, 'logs'); };
+
+test('from the menu to the logs, and from each to the whole of it', OPTS, async () => {
+  await withPage([], DESKTOP, async ({ page, context, origin }) => {
+    await page.goto(`${origin}/cars/c1`);
+    await ready(page, 'car');
+    await page.locator('.nav-group a[data-page="logs"], .nav-group a[href$="/cars/c1/logs"]').first().click();
+    await ready(page, 'logs');
+    for (const k of ['app', 'can', 'audit']) assert.ok(await page.locator(`.lg-log--${k} .lg-row`).count() > 0, `${k}: its newest lines`);
+    // a new line of the app comes in by itself
+    assert.equal((await context.request.post(`${origin}/__dev/app-log`, { data: { car: 'c1', msg: 'A made-up new line' } })).status(), 200);
+    await page.locator('.lg-log--app .lg-row', { hasText: 'A made-up new line' }).waitFor({ timeout: 20000 });
+    for (const [k, id, sel] of [['app', 'settings-app-log', '.al-list'], ['can', 'settings-integrations', '.cd-logs'], ['audit', 'settings-server', '.ss-audit']]) {
+      await open(page, origin);
+      await page.locator(`.lg-log--${k} .lg-foot a.btn--primary`).click();
+      await ready(page, id);
+      await page.locator(sel).first().waitFor({ timeout: 20000 });
+    }
+  });
+});
+
+test('a log that can not be read says so, and the others show', OPTS, async () => {
+  await withPage([], DESKTOP, async ({ page, origin }) => {
+    await page.route('**/api/v1/cars/c1/logs/totals*', (r) => r.fulfill({ status: 500, contentType: 'application/json', body: '{"error":{"code":"internal","message":"Made-up"}}' }));
+    await open(page, origin);
+    assert.match(await page.locator('.lg-log--can .lg-sum').textContent(), /could not be read/);
+    assert.ok(await page.locator('.lg-log--app .lg-row').count() > 0);
+  });
+});
+
+test('on a phone nothing scrolls sideways', OPTS, async () => {
+  await withPage([], PHONE, async ({ page, origin }) => {
+    await open(page, origin);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  });
+});

@@ -1,0 +1,19 @@
+/* Every log of a car in one place (logs.js) */
+.lg { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--gap); align-items: stretch; }
+.lg-log { display: flex; flex-direction: column; min-width: 0; }
+.lg-about { margin: 0; }
+.lg-sum { display: flex; flex-wrap: wrap; align-items: center; gap: round(0.375rem, var(--e)) round(0.75rem, var(--e)); margin: round(0.75rem, var(--e)) 0; color: var(--text-2); font-size: max(0.8125rem, var(--fs-floor)); }
+.lg .tag--danger { color: var(--danger-ink); background: var(--danger-soft); }
+.lg-list { margin: 0 0 round(1rem, var(--e)); padding: 0; list-style: none; border-top: 1px solid var(--line); }
+.lg-row { display: grid; grid-template-columns: round(8.5rem, var(--e)) auto minmax(0, 1fr); align-items: start; column-gap: round(0.75rem, var(--e)); padding: round(0.5rem, var(--e)) 0; border-bottom: 1px solid var(--line); font-size: max(0.8125rem, var(--fs-floor)); }
+.lg-time { color: var(--text-2); font-variant-numeric: tabular-nums; }
+.lg-mark { display: flex; align-items: center; height: 1lh; }
+.lg-text { grid-column: 3; min-width: 0; display: flex; flex-direction: column; }
+.lg-row > .lg-time + .lg-text { grid-column: 2 / -1; }
+/* (an app's text: whatever turns the writing direction in it ends with its cell) */
+.lg-main, .lg-sub { unicode-bidi: isolate; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lg-sub { color: var(--text-3); font-size: max(0.75rem, var(--fs-floor)); }
+.lg-foot { display: flex; flex-wrap: wrap; gap: round(0.5rem, var(--e)); margin-top: auto; padding-top: round(0.75rem, var(--e)); }
+@container page (max-width: 64rem) { .lg { grid-template-columns: minmax(0, 1fr); } }
+:root[data-phone] .lg-row { grid-template-columns: auto minmax(0, 1fr); row-gap: round(0.25rem, var(--e)); }
+:root[data-phone] .lg-row > .lg-text { grid-column: 1 / -1; }

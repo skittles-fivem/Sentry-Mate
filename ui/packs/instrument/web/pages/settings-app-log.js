@@ -37,7 +37,7 @@ const isAbort = (e) => e?.name === 'AbortError';
 
 export async function mount(ctx) {
   const cid = ctx.car.id, tz = ctx.tz;
-  const back = { href: state.buildUrl('settings-cars', { car: cid }), label: 'Car settings' };
+  const back = { href: state.buildUrl('logs', { car: cid }), label: 'Logs' };
   if (!ctx.admin) {
     replace(ctx.view, pageHead({ eyebrow: ctx.car.name, title: ctx.info.title, purpose: ctx.info.purpose, back }),
       statePanel(emptyState({ icon: 'lock', title: 'For admins', text: 'Only an admin can see the SMO app’s log.' })));

@@ -45,6 +45,17 @@ function setCollapsed(set) { try { localStorage.setItem(NAV_KEY, JSON.stringify(
 
 /* ------------------------------------------------------------------ sidebar */
 
+// Whether the account is no admin, as far as is known: until the session is read it is what this browser saw last (an
+// admin's at first), so that the admins' entries are in the menu from the first paint and push nothing down later.
+// It only decides what the menu lists: the server answers for everything behind it.
+const WATCH_KEY = 'sentry-mate:menu-watch';
+function noAdmin() {
+  if (!getMe()) { try { return localStorage.getItem(WATCH_KEY) === '1'; } catch { return false; } }
+  const no = !isAdmin();
+  try { if (no) localStorage.setItem(WATCH_KEY, '1'); else localStorage.removeItem(WATCH_KEY); } catch { /* no storage */ }
+  return no;
+}
+
 function buildSidebar() {
   const shut = collapsed();
   const navLinks = new Map();
@@ -55,7 +66,7 @@ function buildSidebar() {
         p.id === 'fleet' ? h('span', { class: 'nav-count', id: 'nav-fleet-count' }) : null);
       if (p.id === 'places') cover(a, 'shell.nav.geofences', 'web.shell.geofences-nav');
       if (p.id === 'settings-cars') cover(a, 'shell.nav.settings', 'web.shell.settings-nav');
-      a.hidden = !!(p.needs || p.admin); // (shown once the car and the session are known, see showAllowed())
+      a.hidden = !!p.needs || (!!p.admin && noAdmin()); // (a `needs` entry is shown once the car is known, see showAllowed())
       navLinks.set(p.id, a);
       return a;
     }));
@@ -479,7 +490,7 @@ function showAllowed() {
   for (const links of [els.navLinks, els.tabs]) {
     for (const [id, a] of links || []) {
       const p = pageInfo(id);
-      if (p?.needs || p?.admin) a.hidden = (p.admin && !isAdmin()) || !inMenu(p, shown.car?.id ?? null);
+      if (p?.needs || p?.admin) a.hidden = (p.admin && noAdmin()) || !inMenu(p, shown.car?.id ?? null);
     }
   }
   menuToPage();
