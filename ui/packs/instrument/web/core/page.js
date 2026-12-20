@@ -25,6 +25,10 @@ export function pageHead({ eyebrow = null, title, titleExtra = null, sub = null,
     actions ? h('div', { class: 'page-actions' }, actions) : null);
 }
 
+/** The tabs of pages that belong together, under their heads: pageTabs('Controls', [{ label, href, on }]). */
+export const pageTabs = (label, tabs) => h('nav', { class: 'seg page-tabs', 'aria-label': label },
+  tabs.map((t) => h('a', { class: 'seg-btn', href: t.href, 'aria-current': t.on ? 'page' : null }, t.label)));
+
 /**
  * A panel (frosted card) with an optional head: panel({ title: 'Battery', icon: 'battery', side: link,
  * cover: 'bh.soc.current', pad: true }, ...children). side: elements at the right of the head.

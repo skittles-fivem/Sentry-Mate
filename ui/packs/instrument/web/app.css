@@ -505,7 +505,10 @@ ul { margin: 0; padding: 0; list-style: none; }
   background: transparent; color: var(--text-2); font-size: max(0.78125rem, var(--fs-floor)); font-weight: 500; white-space: nowrap;
 }
 .seg-btn:hover { color: var(--text); }
-.seg-btn[aria-pressed="true"] { background: var(--glass-3); color: var(--text); box-shadow: inset 0 1px 0 var(--hi), 0 0 0 1px var(--line-2); }
+.page-tabs { display: flex; width: fit-content; max-width: 100%; align-self: flex-start; margin-bottom: var(--gap); }
+.page-tabs .seg-btn { text-decoration: none; }
+.im > .page-tabs { margin-bottom: 0; }
+.seg-btn:is([aria-pressed="true"], [aria-current="page"]) { background: var(--glass-3); color: var(--text); box-shadow: inset 0 1px 0 var(--hi), 0 0 0 1px var(--line-2); }
 .seg-btn .dot { width: round(0.4375rem, var(--e)); height: round(0.4375rem, var(--e)); border-radius: 50%; background: var(--dot); }
 .seg-btn .count { color: var(--text-3); font-size: max(0.75rem, var(--fs-floor)); }
 .seg-btn[aria-pressed="true"] .count { color: var(--text-2); }

@@ -28,7 +28,7 @@ import { column, downloadCsv, csvFilename } from '../shared/csv.js';
 import { formatDateTime, formatDuration, formatDayKey, dayRange, HOUR, shownZone } from '../shared/time.js';
 import { formatNumber } from '../shared/i18n.js';
 import { icon } from '../core/icons.js';
-import { pageHead, panel, metric, figures, pill, tag, kv, csvButton, panelLink } from '../core/page.js';
+import { pageHead, pageTabs, panel, metric, figures, pill, tag, kv, csvButton, panelLink } from '../core/page.js';
 import { dataTable, windowTable } from '../core/table.js';
 import { scrollBox } from '../shared/scrollbox.js';
 import { emptyState, errorWords } from '../core/states.js';
@@ -205,6 +205,8 @@ export async function mount(ctx) {
 
 const kvRow = (label, value, ic, opts = {}) => [label, value, { icon: ic, ...opts }];
 const when = (ctx, ms) => (ms == null ? DASH : formatDateTime(ms, ctx.tz, { now: ctx.api.now() }));
+/** Data health and Import are two tabs (an admin's: nobody else can import). */
+const healthTabs = (ctx, here) => (ctx.admin ? pageTabs('Data', [{ label: 'Data health', href: here, on: true }, { label: 'Import', href: state.buildUrl('import') }]) : null);
 const timelineAt = (car, from, to) => state.buildUrl('timeline', { car, period: { from: from - HOUR, to: to + HOUR } });
 
 function reloadButton(onclick, coverId = null) {
@@ -792,7 +794,7 @@ async function mountCar(ctx) {
   /* ---------- page */
   replace(ctx.view, root);
   const connCard = overviewCard(ctx, admin);
-  root.append(head, connCard.el, healthPanel, gapsTable.el,
+  root.append(...[head, healthTabs(ctx, state.buildUrl('health', { car: cid }))].filter(Boolean), connCard.el, healthPanel, gapsTable.el,
     h('div', { class: 'hl-two' }, totalsPanel, countsSlot),
     storageSlot, sigTable.el, plotPanel);
 
@@ -1156,7 +1158,7 @@ async function mountSystem(ctx) {
 
   replace(ctx.view, root);
   const connCard = overviewCard(ctx, admin);
-  root.append(head, connCard.el, storePanel, carTable.el, srvPanel, errTable.el,
+  root.append(...[head, healthTabs(ctx, state.buildUrl('health'))].filter(Boolean), connCard.el, storePanel, carTable.el, srvPanel, errTable.el,
     h('p', { class: 'note hl-signals-note', cover: ['nr.dash.state-table', 'nr.dash.state-table.parameter', 'nr.dash.state-table.value', 'nr.dash.state-table.sort-scroll'] },
       icon('signals', 'ico--sm'), ' Every decoded signal of a car, with its value and a chart over time, is on that car’s data health page: open a car above.'));
 

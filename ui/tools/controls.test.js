@@ -126,10 +126,10 @@ test('the Controls tab', { skip: SKIP, timeout: 180000 }, async (t) => {
       await page.getByRole('link', { name: 'Open Car control' }).click();
       await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-car-control');
       assert.match(page.url(), /\/settings\/car-control\?car=c1$/);
-      // a car that nobody set up for control has neither
+      // a car that nobody set up for control has no Schedules, and Controls only for the admin who can set it up there
       await page.goto(`${server.origin}/cars/c2`);
       await page.waitForFunction(() => document.documentElement.dataset.ready === 'car');
-      assert.deepEqual((await menu(page)).filter((x) => /controls|schedules/.test(x)), []);
+      assert.deepEqual((await menu(page)).filter((x) => /controls|schedules/.test(x)), ['/cars/c2/controls']);
       // nor has an account that may not see the schedules, where an admin has both
       const watch = await devServer('--role', 'watch');
       try {

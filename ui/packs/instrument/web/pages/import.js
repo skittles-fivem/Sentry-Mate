@@ -27,7 +27,7 @@ import { format } from '../shared/units.js';
 import { icon } from '../core/icons.js';
 import { tip } from '../core/tip.js';
 import { soldParts, soldOptions } from '../core/carswitch.js';
-import { pageHead, panel, metric, figures, kv, tag, pill, note, csvButton } from '../core/page.js';
+import { pageHead, pageTabs, panel, metric, figures, kv, tag, pill, note, csvButton } from '../core/page.js';
 import { dataTable } from '../core/table.js';
 import { emptyState, errorWords } from '../core/states.js';
 import { flash } from '../core/flash.js';
@@ -261,11 +261,11 @@ const pct = (a, b) => (b > 0 ? Math.max(0, Math.min(100, (a / b) * 100)) : 0);
 
 export async function mount(ctx) {
   const tz = ctx.tz;
-  ctx.setCrumbs([{ label: 'All cars', href: '/' }, { label: 'Settings', href: buildUrl('settings-server') }, { label: 'Import' }]);
+  ctx.setCrumbs([{ label: 'All cars', href: '/' }, { label: 'Data health', href: ctx.link('health') }, { label: 'Import' }]);
 
   const trail = h('nav', { class: 'im-trail', 'aria-label': 'Where this page is', cover: 'web.import.breadcrumb' },
     h('a', { href: '/' }, 'All cars'), icon('chev-r', 'ico--sm'),
-    h('a', { href: buildUrl('settings-server') }, 'Settings'), icon('chev-r', 'ico--sm'),
+    h('a', { href: ctx.link('health') }, 'Data health'), icon('chev-r', 'ico--sm'),
     h('span', { 'aria-current': 'page' }, 'Import'));
   const head = pageHead({
     eyebrow: trail, title: 'Import history',
@@ -1644,7 +1644,8 @@ export async function mount(ctx) {
   if (!ctx.alive()) return;
   lastRead = ctx.api.now();
 
-  replace(ctx.view, h('div', { class: 'im' }, head,
+  const tabs = pageTabs('Data', [{ label: 'Data health', href: ctx.link('health') }, { label: 'Import', href: buildUrl('import'), on: true }]);
+  replace(ctx.view, h('div', { class: 'im' }, head, tabs,
     h('div', { class: 'im-top' },
       h('div', { class: 'im-col' }, uploadPanel, historyTable.el),
       h('div', { class: 'im-col' }, progressPanel)),

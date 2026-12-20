@@ -66,7 +66,7 @@ function buildSidebar() {
         p.id === 'fleet' ? h('span', { class: 'nav-count', id: 'nav-fleet-count' }) : null);
       if (p.id === 'places') cover(a, 'shell.nav.geofences', 'web.shell.geofences-nav');
       if (p.id === 'settings-cars') cover(a, 'shell.nav.settings', 'web.shell.settings-nav');
-      a.hidden = !!p.needs || (!!p.admin && noAdmin()); // (a `needs` entry is shown once the car is known, see showAllowed())
+      a.hidden = (!!p.needs && !inMenu(p, null, { admin: !noAdmin() })) || (!!p.admin && noAdmin()); // (once the car is known: showAllowed())
       navLinks.set(p.id, a);
       return a;
     }));
@@ -490,7 +490,8 @@ function showAllowed() {
   for (const links of [els.navLinks, els.tabs]) {
     for (const [id, a] of links || []) {
       const p = pageInfo(id);
-      if (p?.needs || p?.admin) a.hidden = (p.admin && noAdmin()) || !inMenu(p, shown.car?.id ?? null);
+      // (a phone's few tabs: Controls only where the car has commands; the menu behind the last tab lists it for an admin)
+      if (p?.needs || p?.admin) a.hidden = (p.admin && noAdmin()) || !inMenu(p, shown.car?.id ?? null, { admin: links === els.navLinks && !noAdmin() });
     }
   }
   menuToPage();

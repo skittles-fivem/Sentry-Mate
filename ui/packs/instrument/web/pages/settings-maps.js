@@ -7,7 +7,7 @@
 import { h, replace, keepFocus } from '../shared/dom.js';
 import { buildUrl } from '../shared/state.js';
 import { icon } from '../core/icons.js';
-import { pageHead, panel } from '../core/page.js';
+import { pageHead, pageTabs, panel } from '../core/page.js';
 import { field, showApiError } from '../core/form.js';
 import { isAdmin } from '../core/prefs.js';
 import { flash } from '../core/flash.js';
@@ -210,6 +210,7 @@ export async function mount(ctx) {
 
   replace(ctx.view,
     pageHead({ title: ctx.info.title, purpose: ctx.info.purpose }),
+    pageTabs('Display and maps', [{ label: 'Display and units', href: buildUrl('settings-display') }, { label: 'Maps and addresses', href: buildUrl('settings-maps'), on: true }]),
     h('div', { class: 'settings-stack' },
       h('p', { class: 'note saving-note' }, icon(admin ? 'check' : 'lock', 'ico--sm'),
         admin ? ' For everyone on this server. Every change is saved at once; a short note confirms it.' : ' Set by an admin for everyone; shown here to read.',

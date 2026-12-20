@@ -261,7 +261,7 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
           h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => resetLogin(l) }, icon('reset', 'ico--sm'), 'New password'),
           h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: () => removeLogin(l) }, icon('x', 'ico--sm'), 'Remove')))))
         : note('No login yet. Add one for Sentry USB (read only, under sentrymate; or under one car\'s prefix, to keep it to that car).'),
-      note('For car control you add no login here: pairing a Sentry USB makes its own. ', h('a', { class: 'link', href: buildUrl('settings-car-control') }, 'Settings: Car control')));
+      note('For car control you add no login here: pairing a Sentry USB makes its own. ', h('a', { class: 'link', href: buildUrl('settings-car-control') }, 'Controls: Car control')));
   }
 
   function pastePanel() {
@@ -278,7 +278,7 @@ export function brokerSection(ctx, { cars = [], add = false, onAdded = null, onG
           pasteRow('Topic prefix', p.can_bridge?.prefix || MB_DEFAULT.bridge),
           pasteRow('User name', p.can_bridge?.username ?? null, p.can_bridge?.username ? null : 'Add a login with publish and read access first')),
         h('h4', { class: 'mb-h4' }, 'Sentry USB: battery temperatures from this broker'),
-        note('Not for car control: that has its own user name and its own certificate pin, shown where you pair the Sentry USB. ', h('a', { class: 'link', href: buildUrl('settings-car-control') }, 'Settings: Car control')),
+        note('Not for car control: that has its own user name and its own certificate pin, shown where you pair the Sentry USB. ', h('a', { class: 'link', href: buildUrl('settings-car-control') }, 'Controls: Car control')),
         h('div', { class: 'mb-paste' },
           pasteRow('Broker', rhUrl('mqtts', at), at ? null : none),
           pasteRow('Topic prefix', p.sentry_usb?.prefix || 'sentrymate/<car>', mbUsbPrefixHint(p.sentry_usb)),

@@ -1,5 +1,5 @@
 // The address of this server to enter on another device (core/address.js), on the places that give one: the Sentry
-// USB's broker on Settings: Car control (of a car paired before, too), the built-in broker's settings to paste, a new
+// USB's broker on Controls: Car control (of a car paired before, too), the built-in broker's settings to paste, a new
 // upload token, Upload to on Settings: Server, the Stream Deck link and the end of a move. Opened straight at the
 // server: the address it was opened at, never the certificate's first name (it can be an old one). Through a proxy (one
 // that says so, or not), over a VPN, on the server itself, or for the upload port of a server whose web port is mapped:

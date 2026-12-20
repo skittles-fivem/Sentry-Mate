@@ -20,7 +20,7 @@ own user name, its own pin and its own place on the Sentry USB:
 
 | | Battery temperatures (this page) | Car control |
 |---|---|---|
-| In Sentry Mate | Settings: Integrations, the broker's page | Settings: Car control, the car, **Pairing** |
+| In Sentry Mate | Settings: Integrations, the broker's page | Controls: Car control, the car, **Pairing** |
 | On the Sentry USB | Sentry Mate MQTT | Settings › Sentry Mate control › Pairing |
 | User name and password | a **Read only** login you add | made by the pairing; you add no login |
 | Pin | the certificate's SHA-256, as `AA:BB:...` | the pin shown at the pairing, another value |

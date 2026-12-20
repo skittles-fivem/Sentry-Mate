@@ -1,6 +1,6 @@
 // Car control's pages in every built-in pack, in Chromium on the dev API server (--carlink-login: car c1 is paired):
 //   - before an admin paired a car or set car control up: no "Car commands" panel and no "Car control" button on Settings: Server and
-//     access; "Car control" is in the settings list for an admin, and for a watch-only account it is not, and the page
+//     access; "Car control" is a tab of Controls for an admin, and for a watch-only account it is not, and the page
 //     itself says it is for admins;
 //   - "Car commands" offers no 2FA code to an account without two-step sign-in, and once that step is on anyway it is
 //     there to be turned off, with what it stops;
@@ -82,7 +82,17 @@ for (const pack of BUILTIN_PACKS) {
         await open(page, fresh, 'server');
         assert.equal(await page.locator('#car-commands').count(), 0);
         assert.equal(await page.getByRole('button', { name: /^Car control/ }).count(), 0);
-        assert.ok(await page.locator('a.nav-link[href$="/settings/car-control"]:not([hidden])').count() > 0, 'in the settings list');
+        // it is a tab of Controls, which an admin has for a car that is not paired too
+        assert.equal(await page.locator('a.nav-link[href$="/settings/car-control"]').count(), 0, 'no entry of its own');
+        await page.goto(`${fresh.origin}/cars/c1`);
+        await page.waitForFunction(() => document.documentElement.dataset.ready === 'car');
+        await page.locator('a.nav-link[data-page="controls"]:visible').click();
+        await page.waitForFunction(() => document.documentElement.dataset.ready === 'controls');
+        await page.locator('.page-tabs a', { hasText: 'Car control' }).click();
+        await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-car-control');
+        assert.equal(await page.locator('a.nav-link[data-page="controls"]').getAttribute('aria-current'), 'page');
+        await page.locator('.page-tabs a', { hasText: 'Commands' }).click();
+        await page.waitForFunction(() => document.documentElement.dataset.ready === 'controls');
       });
       await t.test('the question that turns a car on', async () => {
         await open(page, server, 'car-control', '?car=c1');
@@ -285,7 +295,7 @@ for (const pack of BUILTIN_PACKS) {
         const dialog = page.locator('dialog[open]');
         await page.goto(`${server.origin}/settings/car-control`);
         await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-car-control');
-        await page.locator('a.nav-link[href$="/settings/server"]:visible').first().click();
+        await page.locator('a.nav-link[href$="/settings/server"]').first().evaluate((a) => a.click()); // (its group is folded here)
         await page.waitForFunction(() => document.documentElement.dataset.ready === 'settings-server');
         let asked;
         const came = new Promise((r) => { asked = r; });
@@ -345,7 +355,10 @@ for (const pack of BUILTIN_PACKS) {
       await t.test('a watch-only account', async () => {
         const p = await browser.newPage({ viewport: { width: 1280, height: 900 } });
         await open(p, watch, 'server');
-        assert.equal(await p.locator('a.nav-link[href$="/settings/car-control"]:not([hidden])').count(), 0);
+        await p.goto(`${watch.origin}/cars/c1/controls`);
+        await p.waitForFunction(() => document.documentElement.dataset.ready === 'controls');
+        assert.equal(await p.locator('.page-tabs').count(), 0, 'Car control is no tab of theirs');
+        await open(p, watch, 'server');
         assert.equal(await p.locator('#car-commands').count(), 0);
         await open(p, watch, 'car-control');
         assert.match(await p.locator('main').innerText(), /Only an admin can see and change car control/);

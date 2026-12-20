@@ -161,12 +161,12 @@ test('the Schedules tab', { skip, timeout: 240000 }, async (t) => {
     await t.test('what is off says why, to a press too', async () => {
       const { page, sent, says } = await open(desk);
       await dev({ verbs_off: ['sched-add', 'sched-delete'] });
-      await says(/Turned off for this car in Settings › Car control: adding schedules, deleting schedules\./, '.sc-banner');
+      await says(/Turned off for this car in Controls › Car control: adding schedules, deleting schedules\./, '.sc-banner');
       const add = page.locator('.sc-charge button:has-text("Add")');
       await page.waitForFunction(() => document.querySelector('.sc-charge .panel-head button, .sc-charge button')?.getAttribute('aria-disabled') === 'true');
       await add.evaluate((e) => e.click());   // (Playwright itself would wait for it to be on)
       await page.locator('.flash-note', { hasText: /An admin turned this off for this car/ }).waitFor();
-      assert.equal(await add.evaluate((e) => document.getElementById(e.getAttribute('aria-describedby')).textContent), 'An admin turned this off for this car (Settings › Car control).');
+      assert.equal(await add.evaluate((e) => document.getElementById(e.getAttribute('aria-describedby')).textContent), 'An admin turned this off for this car (Controls › Car control).');
       assert.equal(await page.locator('[data-item="ch-1765300000"] button:has-text("Edit")').getAttribute('aria-disabled'), null);
       await dev({ verbs_off: ['sched-add', 'sched-edit', 'sched-delete', 'warmup-set'] });
       await says(/An admin turned off changing schedules for this car/, '.sc-banner');

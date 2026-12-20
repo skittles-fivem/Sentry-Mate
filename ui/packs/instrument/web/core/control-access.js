@@ -3,8 +3,9 @@
 // GET /account/car-control says it for every car at once: the cars the account has a role on, and for each what it may
 // do with the schedules. An admin has a role ('admin') on every car it sees.
 //
-//   inMenu(page, car)             whether a page (an entry of PAGES) is in the menu while `car` (an id, or null: none
-//                                 yet) is the selected one
+//   inMenu(page, car, { admin })  whether a page (an entry of PAGES) is in the menu while `car` (an id, or null: none
+//                                 yet) is the selected one. An admin has Controls for every car: its second tab,
+//                                 Car control, is where a car is paired and set up
 //   schedLevel(car)               'none' | 'view' | 'edit', as last heard
 //   refreshAccess({ fresh })      asks again (an answer of the last minute will do, unless fresh); resolves whether
 //                                 anything changed
@@ -16,8 +17,7 @@ import * as api from '../shared/api.js';
 
 const KEY = 'sentry-mate:control-access', FRESH_MS = 60_000;
 const NEEDS = {
-  // every car in the answer is one the account has a role on; an admin has one on every car, and one that nobody ever
-  // set up for control has nothing to show (it starts in Settings › Car control)
+  // every car in the answer is one the account has a role on; one that nobody ever set up has no commands to show
   control: (c) => c.paired !== false,
   // (an admin finds it while the car's Schedules group is off too: the page says where to turn that on)
   schedules: (c) => c.paired !== false && (c.role === 'admin' || c.sched === 'view' || c.sched === 'edit'),
@@ -29,9 +29,9 @@ function kept() {
   try { const v = JSON.parse(localStorage.getItem(KEY)); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; } catch { return {}; }
 }
 
-export function inMenu(page, car = null) {
+export function inMenu(page, car = null, { admin = false } = {}) {
   const fits = NEEDS[page?.needs];
-  if (!fits) return true;
+  if (!fits || (admin && page.needs === 'control')) return true;
   return car == null ? Object.values(cars).some(fits) : Object.hasOwn(cars, String(car)) && fits(cars[car]);
 }
 

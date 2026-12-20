@@ -1,4 +1,4 @@
-/* Settings: Car control (pages/settings-car-control.js, car-control-pairing.js). The dialog of one account's access is
+/* Controls: Car control (pages/settings-car-control.js, car-control-pairing.js). The dialog of one account's access is
    also on Settings: Server and access: its look (.cc-access and what is in it) is in app.css. */
 .cc-one { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
 .cc-one > div:empty { display: none; }

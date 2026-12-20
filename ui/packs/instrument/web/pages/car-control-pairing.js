@@ -1,4 +1,4 @@
-// Settings: Car control, one car's pairing with the Sentry USB in it (docs/ui-api.md, "Car control: Pairing a Sentry
+// Controls: Car control, one car's pairing with the Sentry USB in it (docs/ui-api.md, "Car control: Pairing a Sentry
 // USB"). The owner carries two keys between the two by hand and compares their fingerprints; nothing that pairs them
 // goes over the broker.
 //

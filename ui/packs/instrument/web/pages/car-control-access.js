@@ -1,5 +1,5 @@
 // Car control: the dialog that says what one account may do (the "Car control" of an account on Settings: Server and
-// access, and "Change" in Settings: Car control's list of who can do what), and the password dialog every change of car
+// access, and "Change" in Controls: Car control's list of who can do what), and the password dialog every change of car
 // control goes through.
 //
 // A watch-only account gets a grant per car: its role (none, viewer, driver), the groups and single commands, the
@@ -270,7 +270,7 @@ export async function accessDialog(ctx, { account, carName, car = null }) {
     title, wide: true, cls: 'cc-dialog',
     body: h('div', { class: 'cc-access' },
       a.own ? h('p', null, 'Admin: you can use every command that is on for your cars. Only your car-code slots are set here, and only by you.')
-        : h('p', null, `What ${a.name} may do with each car. Only what is also on for the car works (`, h('a', { class: 'link', href: buildUrl('settings-car-control', { query: { car: open } }), onclick: (e) => e.target.closest('dialog')?.close() }, 'Settings: Car control'), ').'),
+        : h('p', null, `What ${a.name} may do with each car. Only what is also on for the car works (`, h('a', { class: 'link', href: buildUrl('settings-car-control', { query: { car: open } }), onclick: (e) => e.target.closest('dialog')?.close() }, 'Controls: Car control'), ').'),
       forms.map((f) => (one ? h('section', null, h('h3', { class: 'cc-car-name' }, carName(f.car)), f.el)
         : h('details', { class: 'cc-car', open: f.car === open }, h('summary', null, h('b', null, carName(f.car)), f.said), f.el))),
       message),

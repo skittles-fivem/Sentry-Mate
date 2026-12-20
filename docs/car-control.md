@@ -196,7 +196,7 @@ Preconditions:
 - The SM account is an admin.
 - The global car-control switch may still be off; pairing doesn't turn anything on.
 
-1. **SM: Settings > Car control > *car* > Pair Sentry USB.** This asks for reconfirm (G.4). SM then:
+1. **SM: Controls > Car control > *car* > Pair Sentry USB.** This asks for reconfirm (G.4). SM then:
    - creates the command key if missing, and a new one when no car is paired or being paired (B.3);
    - creates a carlink broker login: username `carlink-<car>-<8 lowercase hex>` (normative, B.1a "Carlink login name"), password 256 random bits shown once;
    - creates a pairing record `{state:"awaiting_pi_key", login_id, started_ms}`.
@@ -229,7 +229,7 @@ The pairing record times out after 30 min in `awaiting_pi_key`, and the login is
 
 ### B.3 Rotation
 
-- **SM key rotation** (Settings > Car control > Rotate command key; reconfirm) is **not built yet** on SM: there is no button, and `POST /car-control/rotate-key` (G.1) does not exist. Until it is, the way to stop the old key from being of use is on the Pi: unpair there or turn "Accept commands" off. Unpairing **every** car on SM and then pairing again makes a new command key, shown for the Pi as always (B.2); while any car stays paired, the key stays. A Pi trusts the old key until it is unpaired or paired again itself. What follows is how it will work; the Pi side may be built from it:
+- **SM key rotation** (Controls > Car control > Rotate command key; reconfirm) is **not built yet** on SM: there is no button, and `POST /car-control/rotate-key` (G.1) does not exist. Until it is, the way to stop the old key from being of use is on the Pi: unpair there or turn "Accept commands" off. Unpairing **every** car on SM and then pairing again makes a new command key, shown for the Pi as always (B.2); while any car stays paired, the key stays. A Pi trusts the old key until it is unpaired or paired again itself. What follows is how it will work; the Pi side may be built from it:
   - SM makes a new key and sends each verified car a `rotate-key` command, `{new_pub:"smk1:…", new_kid}`. It is signed by the **current** key, tier T2. On a car where the car code is on (B.5: SM's setting or the Pi's switch) it carries `cc` with the acting admin's `admin_cc` slot for that car and a car code typed for that car in the rotate dialog; a car with the car code on and no `admin_cc` slot for that admin is skipped and listed ("No car-code slot"). Only the Pi's switch makes this binding, so a compromised SM cannot rotate in its own key. With the car code off it needs none; a compromised SM could already send every enabled verb with the current key, so nothing is lost.
   - The Pi checks the new key and pins it. `new_pub` equal to the pinned key answers `done`/`already` and changes nothing. Otherwise the order is crash-safe: (1) persist `last_seq` 0 for `new_kid`; (2) pin the new key; (3) forget the old kid's `last_seq`. Only the pinned key is accepted from then on; a redelivery signed with the old key is dropped `wrong_kid`. Kept: the master switch, groups, opening cap, car codes and slots, `idem` records, the id cache and the I.4 counters. Log: a `rotate` entry (`old_kid`, `new_kid`, `id`), then the `cmd` entry, then the final. Its `done` result is signed with the Pi key; the status from then on shows the new `sm_kid`.
   - `rotate-key` needs the Pi's master switch on (I.3 step 16); while it is off the Pi answers `control_off`, which SM treats as not acknowledged: it keeps the old key and shows "Turn on 'Accept commands' on the Pi to finish the rotation, or pair again", and never resends by itself. `rotate-key` carries the acting admin's `u-` actor and an `idem` from the rotate dialog's key (I.3 step 14a).
@@ -261,7 +261,7 @@ The pairing record times out after 30 min in `awaiting_pi_key`, and the login is
 Car codes are **off by default**. There are two switches; either one makes SM ask for a car code on that car's T2 commands, but only the Pi's switch protects against a compromised SM:
 
 - **The Pi's switch** (authoritative): Pi local UI > Car codes > "Require a car code for risky commands", default off. It can be changed only on the Pi's local UI (Pi local admin login); SM can neither turn it on nor off. While it is on, the Pi refuses every T2 envelope without a valid `cc` (`car_code_needed`, D.2). The Pi reports it in its signed status as `car_code_required` (D.7). Turning it on needs at least one slot.
-- **SM's car setting** `car.car_code` (Settings > Car control > *car* > "Require the car code"), default off. SM then asks every user for the car code on that car's T2 commands and sends it in `cc`; the Pi verifies any `cc` it receives. This is a server-side policy only (a compromised SM could skip it), and the page says so: "Only the switch on the Pi protects against a hacked server." When SM's setting is on and the Pi's switch is off, the page shows that warning in amber.
+- **SM's car setting** `car.car_code` (Controls > Car control > *car* > "Require the car code"), default off. SM then asks every user for the car code on that car's T2 commands and sends it in `cc`; the Pi verifies any `cc` it receives. This is a server-side policy only (a compromised SM could skip it), and the page says so: "Only the switch on the Pi protects against a hacked server." When SM's setting is on and the Pi's switch is off, the page shows that warning in amber.
 - **Car code on** for a car (used by F.3 and G.2) = `car.car_code` **or** the latest verified status has `car_code_required:true`.
 
 Slots:
@@ -923,7 +923,7 @@ may_view_sched(account, car) =                      // the Schedules tab and GET
   - A "Driver basics" button pre-fills comfort, charging, alerts, `lock` and `sentry-on`. Nothing is granted until Save.
 - **Password (G.4):** every save asks for at least the password. A save that only removes rights, sets the role to none, or raises a minimum asks for the password only; it applies at once and a removal cancels that account's in-flight commands for the car. A save that adds a right or lowers a minimum asks for the full reconfirm.
 - **Settings > Account > Car commands** (every account with a control role, for itself; `GET/PUT /account/car-control`): "Ask for my password for risky car commands" and "Ask for my 2FA code for risky car commands" (offered only when the account has 2FA). Next to each, its B.6 line. A minimum an admin set shows as ticked and locked ("Required by an admin"). Turning a step on asks for the password; turning one off asks for the full reconfirm.
-- **Settings > Car control** (new page `settings-car-control.js`, admin only):
+- **Controls > Car control** (new page `settings-car-control.js`, admin only):
   - The global switch. Any admin may turn it off; only an admin who sees every car may turn it on (it covers every car).
   - Per car: switch, enabled groups (including "Schedules and battery warm-up", off by default), verbs off, remote start, key management, temporary keys.
   - Per car, the Pi's own switches from its latest **verified** status, with its age: "Accept commands" on or off, and beside each group, remote start (which has no switch of its own on the Pi: it goes with `access`, when the Pi's `verbs` has `remote-start`) and the car code whether the Pi has it on. A warning is shown only where something is on in SM and refused by the Pi, or the Pi asks for a car code and has no slot. While no status came since the server started, the page says that nothing is known yet.
@@ -1091,7 +1091,7 @@ Still there, and no limit of what a person may do in an hour:
 | Control | `On` / `Off on this server` / `Off on the Pi` / `Off: link replaced (takeover)` / `Re-pair needed` | settings + status |
 
 **Banners, in priority order** (each disables the buttons named):
-- **Unpaired or needs re-pair:** all buttons. "Pair the Sentry USB in this car: Settings › Car control."
+- **Unpaired or needs re-pair:** all buttons. "Pair the Sentry USB in this car: Controls › Car control."
 - **Control off** (server or Pi): all buttons. It names which side. Admins get a link.
 - **Pi offline:** all buttons. "The Sentry USB in the car is offline (last heard N ago). It needs power from the car and internet (phone hotspot or LTE)."
 - **BLE not connected:** all except Wake. "The Pi has no Bluetooth link to the car right now."
@@ -1592,7 +1592,7 @@ Each step ships with its tests, the `docs/ui-api.md` text, devserver mock entrie
 4. **J.4 Settings and permissions (M):**
    - The `car_control` setting (including `steps`, `car.min`, `grant.min`, `car.car_code`), `perm::may`, `perm::steps`, `CONTROL_WRITES` in policy, the `session_only` refusal.
    - `PUT /accounts/{id}/car-control`, `GET/PUT /settings/car-control`, `GET/PUT /account/car-control`, kill routes, with the two G.4 reconfirm levels.
-   - Grant and steps audit codes. The Users UI Car control section, Settings > Account > Car commands, and the Settings > Car control page (switches, groups, steps and car code, pairing, matrix), each with its B.6 risk lines. (As built: "Changes in v1.3.1", item 10, and "Changes in v1.3.2", item 7.)
+   - Grant and steps audit codes. The Users UI Car control section, Settings > Account > Car commands, and the Controls > Car control page (switches, groups, steps and car code, pairing, matrix), each with its B.6 risk lines. (As built: "Changes in v1.3.1", item 10, and "Changes in v1.3.2", item 7.)
 5. **J.5 Command service core (L):**
    - `POST`/`GET` commands, G.2 order, idempotency store, G.3 limits, the T2 steps (G.2 step 6, G.4: password, single-use 2FA code with recovery-code refusal, car code forwarding, the T2 lock), own-commands-only visibility (F.1).
    - Early gates (Pi fresh, clock, CAN gear < 5 s, busy, pending_unknown).
@@ -1608,7 +1608,7 @@ Each step ships with its tests, the `docs/ui-api.md` text, devserver mock entrie
 8. **J.8 P2 verbs (S):** registry entries are already in J.1, so this enables them in the UI: lock, unlock (placed apart), frunk/trunk, seat/wheel heat, seat cooler, auto seat, climate keeper, cabin overheat, windows vent/close, honk/flash. Ships when the Pi version supporting them is out; SM hides verbs missing from the Pi status `verbs`.
 9. **J.9 P3/P4 verbs (M):** auto-secure, doors, tonneau, sunroof, homelink, media/volume, bioweapon, cop-temp, batch removes, guest mode, low power, speed limit, valet, PIN to drive, software, rename, remote start (car flag), key management (car flags). Also SM key rotation (B.3), not built yet.
 10. **J.10 Scheduled commands (S):**
-    - Settings > Car control > Schedules: (car, verb, args, days, time, timezone). They are created by an admin, or by a driver for verbs granted to them.
+    - Controls > Car control > Schedules: (car, verb, args, days, time, timezone). They are created by an admin, or by a driver for verbs granted to them.
     - T0 and T1 verbs only; for a T1 verb the confirmation is given once, at save. T2 verbs, S verbs and system verbs can never be scheduled.
     - At fire time: `may()` is re-checked for the creator, `actor = sched-<id>`, and the normal limits apply. A Pi that is offline gives `pi_offline` and no retry. The Park gate applies as for any verb.
     - The scheduled envelope's `idem` uses Idempotency-Key = `sched-<id>-<scheduled fire time in epoch ms>`, so a scheduler restart cannot fire one slot twice.
@@ -1920,7 +1920,7 @@ Prose only: what Sentry Mate built in J.2 (broker), J.3 (pairing) and J.4 (setti
 7. **Certificate renewal (G.1):** 409 `paired_pis` until confirmed, `tls_pin` in the answer. *Pi: no change: its broker settings take a new pin.*
 8. **Start-up hold (B.4):** no carlink login signs in while the key check can't finish. *Pi: no change: a refused connection is tried again after 1 to 60 s.*
 9. **Settings and rights (F.2, F.4, G.1, G.4):** control can be turned on only for a paired car, and for every car only by an admin who sees them all; a first pairing starts with the car's control off; no grant for an admin account; GET on `/accounts/{id}/car-control`; `session_only` on every car-control route; `changed_meanwhile`; a missing or wrong 2FA code on a settings change is 401 `wrong_code`, as elsewhere in Sentry Mate; the audit code `car-control-switched`; a grant is removed as soon as its account loses the car; an admin of some cars is told only that other accounts use a car, never who (F.1); `wake` is implied only by a verb the account may really use (its tier allowed by the grant's `t2`). *Pi: not concerned.*
-10. **Pages (J.4, H):** Settings > Car control (`/settings/car-control`, admins only), "Car control" beside each account on Settings > Server and access (shown once car control is set up), and "Car commands" on the same page for each driver, and each admin once car control is set up: Sentry Mate has no separate Account page. The limits of G.3 have no setting and neither has a new command key (G.1): the pages show neither. The Pi's own switches and car-code slots (F.4) are shown since v1.3.2 (its item 7). The command service (J.5) asks the Pi for its signed answer, so a pairing goes from `pinned` to `verified` by itself once the Pi connects, and the pages say so. *Pi: not concerned.*
+10. **Pages (J.4, H):** Controls > Car control (`/settings/car-control`, admins only), "Car control" beside each account on Settings > Server and access (shown once car control is set up), and "Car commands" on the same page for each driver, and each admin once car control is set up: Sentry Mate has no separate Account page. The limits of G.3 have no setting and neither has a new command key (G.1): the pages show neither. The Pi's own switches and car-code slots (F.4) are shown since v1.3.2 (its item 7). The command service (J.5) asks the Pi for its signed answer, so a pairing goes from `pinned` to `verified` by itself once the Pi connects, and the pages say so. *Pi: not concerned.*
 
 ## Changes in v1.3.2 (2026-12-11)
 
@@ -1937,7 +1937,7 @@ Prose only: the answers to the Pi team's questions Q115 to Q121 (`docs/car-contr
    - A start that is being sent counts as heating on record: a Stop takes the hold, waits for the start to return, then sends the off.
    - Going back to a Pi build from before Q116 with an unsynced hold saved is not covered: such a build may read it as another window or as none (Q121).
 6. **A bad signature refuses new commands on the server too (G.2 step 7, G.6, H.2):** 409 `bad_signature` until an admin acknowledges it; before, only the buttons were off. The `carlink` event says `bad_signature_ms`. *Pi: not concerned: cancels, its relock and everything it sends work as before.*
-7. **The Pi's own switches (F.4)** are on Settings > Car control beside Sentry Mate's, from its signed status. *Pi: no change: the status already says them.*
+7. **The Pi's own switches (F.4)** are on Controls > Car control beside Sentry Mate's, from its signed status. *Pi: no change: the status already says them.*
 
 ## Changes in v1.3.3 (2026-12-14)
 

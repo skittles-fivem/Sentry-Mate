@@ -339,9 +339,9 @@ const CONTROL_OFF = {
 /** The commands that change something, and what each one is called in a sentence. */
 const EDITS = Object.freeze({ 'sched-add': 'adding schedules', 'sched-edit': 'changing schedules', 'sched-delete': 'deleting schedules', 'warmup-set': 'the battery warm-up settings' });
 const LACK = {
-  verb_off: ['Turned off for this car in Settings › Car control', 'An admin turned this off for this car (Settings › Car control).'],
+  verb_off: ['Turned off for this car in Controls › Car control', 'An admin turned this off for this car (Controls › Car control).'],
   not_supported: ['This Sentry USB can\'t do this yet (update it)', 'This Sentry USB can\'t do this yet. Update it.'],
-  other: ['Turned off for this car in Settings › Car control, or the Sentry USB needs an update', 'An admin turned this off for this car (Settings › Car control), or the Sentry USB needs an update.'],
+  other: ['Turned off for this car in Controls › Car control, or the Sentry USB needs an update', 'An admin turned this off for this car (Controls › Car control), or the Sentry USB needs an update.'],
 };
 const lackOf = (reason) => (Object.hasOwn(LACK, reason ?? '') ? reason : 'other');
 /** Why an account that may change the schedules can't send this one command, as a sentence, or null. (d.why_not: the server's reasons) */
@@ -356,8 +356,8 @@ export function lacking(d) {
 function noneText(d) {
   const why = new Set(Object.keys(EDITS).map((v) => lackOf(d.why_not?.[v])));
   if (why.size === 1 && why.has('not_supported')) return 'This Sentry USB can\'t change schedules yet. Update it.';
-  if (why.size === 1 && why.has('verb_off')) return 'An admin turned off changing schedules for this car. It can be turned on again in Settings › Car control.';
-  return 'Changing schedules is turned off for this car in Settings › Car control, or the Sentry USB needs an update.';
+  if (why.size === 1 && why.has('verb_off')) return 'An admin turned off changing schedules for this car. It can be turned on again in Controls › Car control.';
+  return 'Changing schedules is turned off for this car in Controls › Car control, or the Sentry USB needs an update.';
 }
 
 /**
@@ -379,7 +379,7 @@ export function blocks(d, c = {}) {
   } else if (told('broker_off')) {
     all = { code: 'broker_off', title: 'The built-in broker is off', text: 'Sentry Mate reaches the Sentry USB through it. An admin can turn it on in Settings › Integrations.' };
   } else if (told('no_login')) {
-    all = { code: 'no_login', title: 'The Sentry USB can\'t sign in', text: 'Its login here is gone. An admin must pair it again in Settings › Car control.' };
+    all = { code: 'no_login', title: 'The Sentry USB can\'t sign in', text: 'Its login here is gone. An admin must pair it again in Controls › Car control.' };
   } else if (told('not_verified')) {
     all = { code: 'not_verified', title: 'Waiting for the Sentry USB\'s first answer', text: NOT_VERIFIED };
   } else if (pi.online === false) {

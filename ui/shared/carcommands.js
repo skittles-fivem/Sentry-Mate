@@ -612,7 +612,7 @@ export const isFresh = (c, nowMs) => c.online && c.heard_ms != null && nowMs - c
 const PI_KEY = 'If that switch is on there already, its Bluetooth key is missing or is for another car: the same page says which.';
 /** ... and where it says which of the two it is (its words -> ours). */
 const KEY_WHY = [
-  [/different car/i, 'The Bluetooth key on the Sentry USB is for another car. Set up the key for this car there, then pair it again in Settings › Car control.'],
+  [/different car/i, 'The Bluetooth key on the Sentry USB is for another car. Set up the key for this car there, then pair it again in Controls › Car control.'],
   [/no BLE car key/i, 'The Sentry USB has no Bluetooth key for this car. Set one up on the Sentry USB.'],
 ];
 /** Why the Sentry USB takes no command although its switch may be on, from its own words, or null. */
@@ -654,11 +654,11 @@ export function banners(c, values, nowMs, { admin = false, formatTime = null, lo
   // (heard nothing: the page knows no more of the Sentry USB than of the car)
   if (lost_ms != null) add({ code: 'server_lost', title: 'Sentry Mate can’t be reached', text: `This page shows what was known${at(lost_ms) || ' before'}. It goes on by itself when the connection is back.`, blocks: 'all' });
   if (c.control === 'unpaired' || given.has('unpaired')) {
-    add({ code: 'unpaired', title: 'No Sentry USB is paired with this car', text: admin ? 'Commands go through a Sentry USB in the car. Pair it with Sentry Mate first.' : 'Commands go through a Sentry USB in the car. An admin can pair it: Settings › Car control.', blocks: 'all', links: admin ? [{ to: 'car-control', label: 'Pair the Sentry USB', primary: true }] : [] });
+    add({ code: 'unpaired', title: 'No Sentry USB is paired with this car', text: admin ? 'Commands go through a Sentry USB in the car. Pair it with Sentry Mate first.' : 'Commands go through a Sentry USB in the car. An admin can pair it: Controls › Car control.', blocks: 'all', links: admin ? [{ to: 'car-control', label: 'Pair the Sentry USB', primary: true }] : [] });
     return out;
   }
   if (c.control === 'needs_repair' || given.has('needs_repair')) {
-    add({ code: 'needs_repair', title: 'The Sentry USB must be paired again', text: `This server was restored or moved, and its old pairing no longer works. ${admin ? 'Pair it again in Car control.' : 'An admin can pair it again: Settings › Car control.'}`, blocks: 'all', links: admin ? [{ to: 'car-control', label: 'Pair it again', primary: true }] : [] });
+    add({ code: 'needs_repair', title: 'The Sentry USB must be paired again', text: `This server was restored or moved, and its old pairing no longer works. ${admin ? 'Pair it again in Car control.' : 'An admin can pair it again: Controls › Car control.'}`, blocks: 'all', links: admin ? [{ to: 'car-control', label: 'Pair it again', primary: true }] : [] });
     return out;
   }
   if (given.has('bad_signature')) {
@@ -693,8 +693,8 @@ export function banners(c, values, nowMs, { admin = false, formatTime = null, lo
   }
   if (!c.server_clock_ok || given.has('server_clock')) add({ code: 'server_clock', title: 'This server’s clock is not set', text: 'Commands are refused until the server’s own clock is right.', blocks: 'all' });
   const mine = c.verbs.some((v) => v.verb !== 'wake');
-  if (given.has('no_groups') || (admin && c.control === 'on' && !mine && !c.off_groups.length && !out.some((x) => x.blocks === 'all'))) add({ code: 'no_groups', title: 'No commands are turned on for this car yet', text: admin ? 'Choose what may be sent to it.' : 'An admin can turn them on: Settings › Car control.', blocks: 'all', links: admin ? [{ to: 'car-control', label: 'Choose what may be sent', primary: true }] : [] });
-  else if (c.role === 'driver' && !mine && c.control === 'on' && !c.off_groups.length && !out.some((x) => x.blocks === 'all')) add({ code: 'nothing_allowed', title: 'You may not send a command to this car now', text: 'An admin can change that: Settings › Car control.' });
+  if (given.has('no_groups') || (admin && c.control === 'on' && !mine && !c.off_groups.length && !out.some((x) => x.blocks === 'all'))) add({ code: 'no_groups', title: 'No commands are turned on for this car yet', text: admin ? 'Choose what may be sent to it.' : 'An admin can turn them on: Controls › Car control.', blocks: 'all', links: admin ? [{ to: 'car-control', label: 'Choose what may be sent', primary: true }] : [] });
+  else if (c.role === 'driver' && !mine && c.control === 'on' && !c.off_groups.length && !out.some((x) => x.blocks === 'all')) add({ code: 'nothing_allowed', title: 'You may not send a command to this car now', text: 'An admin can change that: Controls › Car control.' });
   const strange = given.get('not_in_history');
   if (strange) {
     const n = strange.ids?.length ?? 1;
@@ -1067,7 +1067,7 @@ const REFUSED = {
   busy: 'Too many commands are waiting already. Try again when they are done.',
   pending_unknown: 'The last try got no answer and may still have happened. Look at the car’s state, then try again in 2 minutes.',
   two_step_needed: 'This asks for a 2FA code, and your account has no authenticator app yet. Set it up in Settings › Server and access.',
-  no_car_code_slot: 'This car asks for a car code, and your account has none. An admin can add one: Settings › Car control.',
+  no_car_code_slot: 'This car asks for a car code, and your account has none. An admin can add one: Controls › Car control.',
   step_failed: 'The password or the code was wrong. Nothing was sent.',
   no_such_car: 'Your account can no longer control this car.',
   session_only: 'Car control works only with your own sign-in, and this request came with another one (an Authorization header). A reverse proxy that asks for a password of its own adds that: let it leave Sentry Mate out, or open Sentry Mate without it.',

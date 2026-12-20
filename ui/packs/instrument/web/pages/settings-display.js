@@ -12,7 +12,7 @@ import { buildUrl, movedUrl, navigate } from '../shared/state.js';
 import { soldParts, soldOptions } from '../core/carswitch.js';
 import { packChoices, packLabel } from '../shared/packs.js';
 import { icon } from '../core/icons.js';
-import { pageHead, panel } from '../core/page.js';
+import { pageHead, pageTabs, panel } from '../core/page.js';
 import { getPrefs, savePrefs, isAdmin, onPrefs } from '../core/prefs.js';
 import { getInterface, onInterface } from '../core/display.js';
 import { sizePicker, followSwitch, sizeNote, devicePicker, deviceNote, themeButtons } from '../core/account.js';
@@ -257,6 +257,7 @@ export async function mount(ctx) {
 
   replace(ctx.view,
     pageHead({ title: ctx.info.title, purpose: ctx.info.purpose }),
+    pageTabs('Display and maps', [{ label: 'Display and units', href: '/settings/display', on: true }, { label: 'Maps and addresses', href: '/settings/maps' }]),
     h('div', { class: 'settings-stack' },
       h('p', { class: 'note saving-note', cover: 'web.settings.general.autosave' }, icon('check', 'ico--sm'), ' Every change here is saved at once; there is no Save button. A short note confirms it, and your choices follow you to every browser you sign in on.'),
       h('div', { class: 'settings-pair' }, units, look), serverPanel));

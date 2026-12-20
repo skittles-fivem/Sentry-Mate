@@ -1,4 +1,4 @@
-// Settings: Car control (/settings/car-control, ?car=c1), admins only: which cars can be sent commands through their
+// Controls: Car control (/settings/car-control, ?car=c1), admins only: which cars can be sent commands through their
 // Sentry USB, which commands, what is asked first and who may send them (docs/car-control.md B, F and G). Everything is
 // off until an admin turns it on, and looking at this page keeps nothing.
 //
@@ -32,7 +32,7 @@ import {
 } from '../shared/carcontrol.js';
 import { ageText, equipmentOf } from '../shared/carcommands.js';
 import { icon } from '../core/icons.js';
-import { pageHead, panel, note, pill, kv } from '../core/page.js';
+import { pageHead, pageTabs, panel, note, pill, kv } from '../core/page.js';
 import { emptyState, statePanel } from '../core/states.js';
 import { dataTable } from '../core/table.js';
 import { flash } from '../core/flash.js';
@@ -109,6 +109,8 @@ export async function mount(ctx) {
   let car = firstCar();
   const anyPaired = () => set.cars.some(ccPaired);
   const controlsUrl = (c) => buildUrl('controls', { car: c });
+  // the other half of Controls, for the car that is open here
+  const tabs = car ? pageTabs('Controls', [{ label: 'Commands', href: controlsUrl(car) }, { label: 'Car control', href: buildUrl('settings-car-control'), on: true }]) : null;
 
   const allBox = h('div'), carsBox = h('div'), carBox = h('div', { class: 'cc-one' });
   const stack = h('div', { class: 'settings-stack cc' });
@@ -205,6 +207,7 @@ export async function mount(ctx) {
   const pairBox = h('div', { class: 'cc-anchor' });
   const piBox = h('div', { class: 'cc-pi' });
   function paintCar() {
+    if (car) tabs?.firstChild.setAttribute('href', controlsUrl(car));
     pairing = null;
     if (!car) { replace(carBox, statePanel(emptyState({ icon: 'car', title: 'No cars yet', text: 'A car shows here once it is known to Sentry Mate.' }))); return; }
     const mine = car;
@@ -461,7 +464,7 @@ export async function mount(ctx) {
   await show(car);
   if (!ctx.alive()) return undefined;
   arrange();
-  replace(ctx.view, head(), stack);
+  replace(ctx.view, head(), tabs, stack);
   ctx.every(REFRESH_MS, async () => { await pairing?.refresh(); if (ctx.alive()) await refreshPi(); });
   ctx.ready();
   return { onQuery: async (q) => {
@@ -471,6 +474,6 @@ export async function mount(ctx) {
     document.getElementById('cc-car')?.scrollIntoView({ block: 'start' });
   }, unmount: () => {
     const left = [...drafts.keys()].map(carName);
-    if (left.length) flash(`Not saved yet: your changes for ${left.join(', ')}. They wait for you on Settings: Car control until this window is closed.`, { kind: 'info' });
+    if (left.length) flash(`Not saved yet: your changes for ${left.join(', ')}. They wait for you on Controls: Car control until this window is closed.`, { kind: 'info' });
   } };
 }

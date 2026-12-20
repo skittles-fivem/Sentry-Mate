@@ -21,7 +21,7 @@ import * as state from '../shared/state.js';
 import * as cc from '../shared/carcommands.js';
 import { inMenu, refreshAccess } from '../core/control-access.js';
 import { icon } from '../core/icons.js';
-import { pageHead, panel, panelLink, tag, note } from '../core/page.js';
+import { pageHead, pageTabs, panel, panelLink, tag, note } from '../core/page.js';
 import { emptyState, statePanel } from '../core/states.js';
 import { closeLeft, openDialog } from '../core/dialog.js';
 import { field, form, showApiError } from '../core/form.js';
@@ -58,7 +58,8 @@ export async function mount(ctx) {
   const settingsHref = `/settings/car-control?car=${enc(car.id)}`;
   const stepsHref = '/settings/server#car-commands';
   const HREFS = { 'car-control': settingsHref, audit: '/settings/server#audit', broker: state.buildUrl('settings-integrations', { query: { add: 'mqtt_broker' } }) };
-  const head = (purpose = null) => pageHead({ eyebrow: car.name, title: 'Controls', cls: 'ct-head', ...(purpose == null ? {} : { purpose }) });
+  const head = (purpose = null) => [pageHead({ eyebrow: car.name, title: 'Controls', cls: 'ct-head', ...(purpose == null ? {} : { purpose }) }),
+    admin ? pageTabs('Controls', [{ label: 'Commands', href: state.buildUrl('controls', { car: car.id }), on: true }, { label: 'Car control', href: settingsHref }]) : null];
   /** Instead of the page for an account without a permission for the car. ended: it had one while the page was open. */
   const noPermission = (ended = false) => replace(ctx.view, head(), statePanel(emptyState({
     icon: 'lock', title: 'You can’t control this car',
@@ -402,7 +403,7 @@ export async function mount(ctx) {
     }
     if (opening) return;
     if (action.tier >= 2 && C.steps.car_code && !C.steps.slot) {
-      notSetUp(action, admin ? 'The Sentry USB asks for a car code, and you have none yet. Make one for yourself under People in Car control, then press the button again.' : 'The Sentry USB asks for a car code, and you have none yet. Ask an admin to give you one: Settings › Car control.', admin ? settingsHref : null, 'Open Car control');
+      notSetUp(action, admin ? 'The Sentry USB asks for a car code, and you have none yet. Make one for yourself under People in Car control, then press the button again.' : 'The Sentry USB asks for a car code, and you have none yet. Ask an admin to give you one: Controls › Car control.', admin ? settingsHref : null, 'Open Car control');
       return;
     }
     ask(row, action);

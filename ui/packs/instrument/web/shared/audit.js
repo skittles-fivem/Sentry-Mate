@@ -266,7 +266,7 @@ const SETTINGS_ITEMS = {
 };
 
 /** Where an entry about car control leads: what was sent to Controls, a schedule to Schedules (where the reader has that
- * page), the rest to the car on Settings: Car control. null: an entry about something else. */
+ * page), the rest to the car on Controls: Car control. null: an entry about something else. */
 function controlRoute(action, car, hasPage) {
   const kind = /^car-(command|sched|control|link)-/.exec(String(action || ''))?.[1];
   if (!kind) return null;

@@ -14,9 +14,11 @@
 //   movesPeriod  true: the page moves a period that ends now on by itself while it is open (the Overview)
 //   period    the default period preset when the URL and the tab have none; null: the page has no period
 //   needs     'control' or 'schedules': in the menu only while the account has a control role on the selected car, or may
-//             see its schedules; an admin finds both for every car set up for control (core/control-access.js)
+//             see its schedules; an admin finds Schedules for every car set up for control, and Controls for
+//             every car, as that is where one is set up (core/control-access.js)
 //   admin     true: for admins only, so it is not in anyone else's menu (its module says so to who opens its address)
 //   parent    the list a detail page belongs to (breadcrumb)
+//   tab       true: a tab of its parent (pageTabs in core/page.js), not in the menu itself; the finder finds it by its words
 //   sections  what the page will hold (shown on pages not built yet)
 
 export const GROUPS = Object.freeze([
@@ -158,12 +160,12 @@ export const PAGES = Object.freeze([
     purpose: "Read the cars from a Tesla account as a second input, and send their live values to other systems, if the owner wants to.",
     words: 'tesla account owner api sign in refresh token mqtt home assistant node-red api events automation broker built-in mqtt broker can bridge login sentry usb teslafi teslamate stream deck wall connector',
     sections: ['Tesla account', 'MQTT broker', 'MQTT topics and rules', 'MQTT published values', 'Home Assistant discovery', 'Home Assistant entities', 'Events for automations', 'API access', 'Network use', 'Works with'] },
-  { id: 'settings-maps', title: 'Settings: Maps and addresses', nav: 'Maps and addresses', group: 'setup', icon: 'globe', car: null, period: null,
+  { id: 'settings-maps', title: 'Settings: Maps and addresses', nav: 'Maps and addresses', group: null, parent: 'settings-display', tab: true, icon: 'globe', car: null, period: null,
     desc: 'Map tiles, the offline map and address lookup, for everyone.',
     purpose: 'Where maps and addresses come from, for everyone on this server.',
     words: 'map tiles satellite offline map file pmtiles online tile server credit attribution place names roads overlay styles address lookup geocoding nominatim rounding address language outside links release notes',
     sections: ['Map tiles', 'Place names and roads', 'Maps people can switch to', 'Offline map file', 'Address lookup', 'Address language', 'Outside links'] },
-  { id: 'settings-car-control', title: 'Settings: Car control', nav: 'Car control', group: 'setup', icon: 'lock', car: null, period: null, admin: true,
+  { id: 'settings-car-control', title: 'Car control', group: null, icon: 'lock', car: null, period: null, parent: 'controls', tab: true, admin: true,
     desc: 'Pair a car’s Sentry USB, and say which commands are on and who may send them.',
     purpose: 'Which cars can be sent commands through their Sentry USB, which commands, who may send them, and what is asked first. Everything is off until you turn it on.',
     words: 'control commands lock unlock climate remote start pair pairing sentry usb pi key fingerprint car code password who may permissions driver viewer controls schedules set up grant access slot broker bluetooth',
@@ -173,7 +175,7 @@ export const PAGES = Object.freeze([
     purpose: 'Who can sign in, what they may see, how the server is reached, and its updates.',
     words: 'accounts users password sign in certificate https sessions audit release check new version update 2fa two-step two step two-factor authenticator code recovery log who did car control',
     sections: ['Access and hosting', 'Server updates'] },
-  { id: 'import', title: 'Import', group: 'setup', icon: 'upload', car: null, period: null,
+  { id: 'import', title: 'Import', group: null, parent: 'health', tab: true, icon: 'upload', car: null, period: null,
     desc: 'Bring in TeslaMate history.',
     purpose: 'Bring in TeslaMate history.',
     words: 'teslamate backup history upload',
@@ -183,7 +185,8 @@ export const PAGES = Object.freeze([
     purpose: 'Is the data complete and trustworthy, and how much room does it take.',
     words: 'storage disk logs trust gaps signals system server health',
     sections: ['Per-car health', 'Per-car totals', 'Storage', 'Server health', 'API errors', 'Signals'] },
-  { id: 'help', title: 'Help and about', nav: 'Help', group: 'setup', icon: 'question', car: null, period: null,
+  // (not in the menu: the footer leads to it, for the licences and credits)
+  { id: 'help', title: 'Help and about', group: null, icon: 'question', car: null, period: null,
     desc: 'Version, licences and short answers.',
     purpose: 'Version, licences, data credits and short answers to common questions.',
     words: 'about version licence license credits faq questions',
@@ -200,5 +203,7 @@ export const PAGES = Object.freeze([
 const BY_ID = new Map(PAGES.map((p) => [p.id, p]));
 /** The registry entry of a page id (or undefined). */
 export const pageInfo = (id) => BY_ID.get(id);
+/** The pages that are tabs of a menu group's pages. */
+export const tabsIn = (group, { admin = true } = {}) => PAGES.filter((p) => p.tab && pageInfo(p.parent)?.group === group && (admin || !p.admin));
 /** The pages of a menu group, in order; with admin false, without the admins' own. */
 export const pagesIn = (group, { admin = true } = {}) => PAGES.filter((p) => p.group === group && (admin || !p.admin));

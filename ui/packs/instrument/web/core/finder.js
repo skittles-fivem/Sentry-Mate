@@ -5,7 +5,7 @@
 
 import * as state from '../shared/state.js';
 import { h, replace } from '../shared/dom.js';
-import { GROUPS, pagesIn } from './pages.js';
+import { GROUPS, pagesIn, tabsIn } from './pages.js';
 import { inMenu } from './control-access.js';
 import { icon } from './icons.js';
 import { carLink } from './carswitch.js';
@@ -39,14 +39,15 @@ function score(p, q) {
 }
 
 // a group's pages that this account has in the menu while `car` is the selected one
-const shown = (group, car) => pagesIn(group, { admin: isAdmin() }).filter((p) => inMenu(p, car));
+const shown = (group, car) => pagesIn(group, { admin: isAdmin() }).filter((p) => inMenu(p, car, { admin: isAdmin() }));
 
 function render() {
   const q = norm(input.value.trim());
   const here = state.current().page, car = state.current().car || state.lastCar() || null;
   items = [];
   const groups = GROUPS.map((g) => {
-    const pages = shown(g.id, car).map((p) => ({ p, s: score(p, q) })).filter((x) => x.s > 0);
+    // (a page that is a tab of another is not listed, and what is typed finds it)
+    const pages = [...shown(g.id, car), ...(q ? tabsIn(g.id, { admin: isAdmin() }) : [])].map((p) => ({ p, s: score(p, q) })).filter((x) => x.s > 0);
     if (q) pages.sort((a, b) => b.s - a.s);
     if (!pages.length) return null;
     return h('div', { class: 'menu-group', role: 'group', 'aria-label': g.title },

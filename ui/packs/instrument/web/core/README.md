@@ -148,7 +148,7 @@ so only when `nearNow(el)` (`shared/lazy.js`) says it is near; ready never waits
 
 ### `core/copy.js`: values for another app
 
-`pasteRow(label, value, hint)` is a row of a `.mb-paste` list: the label, the value in code and Copy; with no value it says "not known yet". `copyBtn(value, label, what)` is the button alone. Settings: Integrations (the built-in MQTT broker) and Settings: Car control (pairing a Sentry USB) use them.
+`pasteRow(label, value, hint)` is a row of a `.mb-paste` list: the label, the value in code and Copy; with no value it says "not known yet". `copyBtn(value, label, what)` is the button alone. Settings: Integrations (the built-in MQTT broker) and Controls: Car control (pairing a Sentry USB) use them.
 
 ### `core/address.js`: this server's address for another device
 
@@ -287,7 +287,7 @@ bar (`core/notices.js`) and the footer; `core/finder.js` is the full menu with t
 Interface size, Follow screen size and theme controls; `core/prefs.js` the account and preferences
 (`getMe`, `isAdmin`, `getPrefs`, `savePrefs(patch)`, `onPrefs`); `core/control-access.js` keeps a page with
 `needs` (Controls, Schedules) out of the menu and the finder for a car where the account may not use it, as one with `admin`
-(Settings: Car control) is out of them for anyone but an admin. Pages do not touch the frame except through `ctx`.
+(Logs) is out of them for anyone but an admin. An admin has Controls for every car: its tab Car control is where one is paired. Pages do not touch the frame except through `ctx`.
 
 ## Design tokens and classes
 
