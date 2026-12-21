@@ -2380,11 +2380,14 @@ pub fn with_live(n: &mut NowView, view: &crate::live_can::LiveCanNow, history: O
 
 /// What a live view's values say the car does: 1 driving ([`crate::live::drives`]: in D, R or N; with no gear, moving
 /// while not charging), 2 charging, 0 neither (`gear`, `charging`: the last the stream gave, when the newest values
-/// have none). A car in P, or charging with no gear out of P, is not driving by a speed of a km/h or two.
+/// have none). A car in P, or charging with no gear out of P, is not driving by a speed of a km/h or two; nor is one
+/// whose stream carries the pack's volts and no gear by any speed: the drive unit, which sends the gear all the time
+/// it is on, is asleep (a car just unplugged, whose GPS wanders).
 pub(crate) fn live_doing(live: &Sample, gear: Option<Gear>, charging: Option<bool>) -> u8 {
     let gear = live.gear.or(gear);
     let charging = live.charging.or(charging);
-    if crate::live::drives(gear, live.speed_kmh, charging) {
+    let speed = live.speed_kmh.filter(|_| gear.is_some() || live.battery_voltage_v.is_none());
+    if crate::live::drives(gear, speed, charging) {
         1
     } else if charging == Some(true) {
         2
@@ -3343,6 +3346,30 @@ mod live_values_tests {
         let (before, inputs) = (n.pack_v, n.inputs.clone());
         shown_over(&mut n, &view, None, T + 65_500, 10_000, 250);
         assert_eq!((got(n.pack_v), &n.inputs), (got(before), &inputs));
+    }
+
+    /// Just unplugged and in P, the drive unit asleep: the stream gives no gear, and the GPS of the parked car reads
+    /// 2 mph (now and then more). It is parked, not driving; a car whose gear is out of P drives.
+    #[test]
+    fn a_stream_without_a_gear_does_not_drive_a_parked_car_by_its_gps() {
+        let (_d, mut base) = stored();
+        (base.state, base.driving) = ("charging", false);
+        base.gear = Some(V { value: "P", at_ms: T - 60_000, origin: Origin::Smo });
+        for kmh in [3.2, 9.0] {
+            let s = Sample {
+                t_ms: T,
+                speed_kmh: Some(kmh),
+                charging: Some(false),
+                battery_voltage_v: Some(396.9),
+                ..Sample::default()
+            };
+            let mut n = base.clone();
+            shown_over(&mut n, &live(s.clone()), None, T + 200, 10_000, 250);
+            assert_eq!((n.state, n.driving), ("parked", false), "{kmh} km/h");
+            let mut n = base.clone();
+            shown_over(&mut n, &live(Sample { gear: Some(Gear::D), ..s }), None, T + 200, 10_000, 250);
+            assert_eq!((n.state, n.driving), ("driving", true));
+        }
     }
 
     /// The places [`MOMENT_AT`] and [`CLIMATE_AT`] name are the values they say.

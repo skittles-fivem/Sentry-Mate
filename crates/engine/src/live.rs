@@ -1279,14 +1279,15 @@ pub(crate) struct Activity {
     pub(crate) inputs: model::Inputs,
 }
 
-/// Whether the car drives by its gear, speed and charging: in D, R or N; with no gear known, moving (over 1 km/h)
+/// Whether the car drives by its gear, speed and charging: in D, R or N; with no gear known, clearly moving
+/// (over [`crate::pipeline::MOVING_KMH`]: the GPS of a parked car reads a km/h or two, at times three)
 /// while not charging. A car in P, or charging (plugged in) with no gear out of P, stands still whatever speed it
 /// shows: a speed of a km/h or two then is an input's last reading carried with a new time, or noise.
 pub(crate) fn drives(gear: Option<model::Gear>, speed_kmh: Option<f64>, charging: Option<bool>) -> bool {
     match gear {
         Some(model::Gear::D | model::Gear::R | model::Gear::N) => true,
         Some(model::Gear::P) => false,
-        None => charging != Some(true) && speed_kmh.is_some_and(|v| v.abs() > 1.0),
+        None => charging != Some(true) && speed_kmh.is_some_and(|v| v.abs() > crate::pipeline::MOVING_KMH),
     }
 }
 
@@ -2761,15 +2762,16 @@ mod tests {
         assert!(!drives(Some(P), Some(1.6), Some(true)));
         assert!(!drives(None, Some(1.6), Some(true)));
         // no gear, no charge: the speed tells
-        assert!(drives(None, Some(1.6), None));
+        assert!(drives(None, Some(6.0), None));
         assert!(drives(None, Some(30.0), Some(false)));
-        assert!(!drives(None, Some(0.5), None));
+        assert!(!drives(None, Some(3.2), None), "a parked car's GPS says 2 mph");
         assert!(!drives(None, None, None));
         // a second's doing the same way: charging, not driving
         let s = |gear, speed_kmh, charging| Sample { gear, speed_kmh, charging, ..Sample::default() };
         assert_eq!(doing_of(&s(Some(P), Some(1.6), Some(true)), None, None), Some(Some(Doing::Charging)));
         assert_eq!(doing_of(&s(None, Some(1.6), Some(true)), None, None), Some(Some(Doing::Charging)));
-        assert_eq!(doing_of(&s(None, Some(1.6), None), None, None), Some(Some(Doing::Driving)));
+        assert_eq!(doing_of(&s(None, Some(1.6), None), None, None), Some(None));
+        assert_eq!(doing_of(&s(None, Some(30.0), None), None, None), Some(Some(Doing::Driving)));
         assert_eq!(doing_of(&s(Some(D), None, Some(true)), None, None), Some(Some(Doing::Driving)));
         // a speed alone, of a car whose Now says charging or P: the car's
         assert_eq!(doing_of(&s(None, Some(1.6), None), None, Some(true)), Some(Some(Doing::Charging)));

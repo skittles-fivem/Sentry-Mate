@@ -275,6 +275,9 @@ test('the Temperatures card: a warmed pack, a too-hot one and the three snowflak
       }
     }
     // a failing history read: tried once in its 15 minutes, though live readings keep coming
+    // (not over the end of a quarter hour: the next one is read again, rightly)
+    const left = 900000 - (Date.now() % 900000);
+    if (left < 20000) await new Promise((r) => setTimeout(r, left + 500));
     let open;
     let o = await overview(browser, server, { batteryC: 5, seriesFails: true, live: { values: [5, 4.5, 4], gate: new Promise((r) => { open = r; }) } });
     await battery(o.card).locator('.temp-snow').waitFor({ timeout: 15000 });

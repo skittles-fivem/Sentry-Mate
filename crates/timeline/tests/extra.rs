@@ -583,6 +583,7 @@ fn the_drive_units_power_standing_in_d_and_with_only_a_gps_speed() {
     assert_eq!(sent_at(&s[&2], "rear_motor_kw"), Some(common::T0 + 2_500), "sent, saying no reading");
     assert_eq!(kw(6), (Some(1.5), Some(0.0)), "standing in D, with the pack");
     assert_eq!(kw(12), (None, None), "no gear, a GPS 1.05 km/h: not moving");
+    assert_eq!((s[&12].speed_kmh, s[&20].speed_kmh), (Some(0.0), Some(30.0)), "standing, the GPS's wander is no speed");
     assert_eq!(kw(20), (Some(12.0), Some(1.5)), "no gear, a GPS 30 km/h: moving");
 }
 

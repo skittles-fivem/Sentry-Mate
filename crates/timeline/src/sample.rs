@@ -553,7 +553,7 @@ impl SampleBuilder {
             lon,
             gps_accuracy_m,
             elevation_m: num(Field::Elevation),
-            speed_kmh: num(Field::Speed),
+            speed_kmh: self.speed(end_us),
             gear: num(Field::Gear).and_then(gear_of),
             odometer_km: num(Field::Odometer),
             soc,
@@ -580,6 +580,16 @@ impl SampleBuilder {
         };
         drop_false_zeros(&mut out);
         out
+    }
+
+    /// The car's speed, km/h. The GPS's, where the drive unit sends none, wanders by a km/h or two standing still: up to
+    /// [`MOTOR_GPS_MOVING_KMH`] it is 0 unless the gear is out of P.
+    fn speed(&self, end_us: u64) -> Option<f64> {
+        let (v, _, i) = self.best_cand(Field::Speed, end_us)?;
+        let gps = self.table.by_series.get("UI_gpsVehicleSpeed").is_some_and(|g| g.contains(&i));
+        let gear = self.best(Field::Gear, end_us).and_then(|(g, _)| gear_of(g));
+        let can_roll = gear.is_some_and(|g| g != model::Gear::P);
+        Some(if gps && !can_roll && !motor_moving((v, true)) { 0.0 } else { v })
     }
 
     /// The less frequent values. Codes are kept in the slots; the few words are made here.
