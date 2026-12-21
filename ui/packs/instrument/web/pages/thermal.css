@@ -27,7 +27,7 @@
 .th-svg [data-tone="hot"] { --tone: var(--danger); --tone-ink: var(--danger-ink); }
 .th-svg [data-tone="liquid"] { --tone: var(--warm); --tone-ink: var(--warm-ink); }
 .th-svg [data-tone="cold"] { --tone: var(--snow); --tone-ink: var(--power-ink); }
-.th-svg [data-tone="coolant"] { --tone: var(--live); --tone-ink: var(--live-ink); }
+.th-svg :is([data-tone="coolant"], [data-tone="air"]) { --tone: var(--live); --tone-ink: var(--live-ink); }
 .th-svg [data-tone="coolant2"] { --tone: var(--c-soc); --tone-ink: var(--soc-ink); }
 
 .th-pipe, .th-flow { fill: none; stroke-linejoin: round; }
@@ -43,6 +43,14 @@
 .th-stop { fill: var(--card); stroke: var(--tone); stroke-width: 2; }
 .th-card rect { fill: var(--card); stroke: var(--line-2); }
 .th-card[data-lit] rect { stroke: color-mix(in srgb, var(--tone) 62%, var(--ground)); stroke-width: 1.5; }
+
+/* the cabin's air: a way it goes has the colour, the bold name and the arrows */
+.th-way path { fill: none; stroke: var(--text-3); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.th-way :is(.th-name, .th-state) { fill: var(--text-3); }
+.th-way[data-state="lit"] path { stroke: var(--tone); }
+.th-way[data-state="lit"] .th-shape { fill: color-mix(in srgb, var(--tone) 24%, var(--card)); }
+.th-way[data-state="lit"] .th-name { fill: var(--text); font-weight: 600; }
+.th-card .th-tag rect { fill: color-mix(in srgb, var(--tone) 16%, var(--card)); stroke: var(--tone); }
 
 .th-valve circle { fill: var(--card); stroke: var(--tone); stroke-width: 2.5; }
 .th-valve .th-open { fill: var(--tone); }
@@ -64,6 +72,7 @@
 .th-cap { font-size: 13px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; fill: var(--text-2); }
 .th-num { font-size: 19px; font-weight: 600; font-family: var(--font-display); font-variant-numeric: tabular-nums; }
 .th-num .th-unit { font-size: 13px; font-weight: 500; font-family: var(--font); fill: var(--text-2); }
+.th-tag .th-state { fill: var(--tone-ink); font-weight: 600; }
 .th-num[data-none], .th-small[data-none] { fill: var(--text-3); }
 .th-svg[data-layout="tall"] :is(.th-name, .th-small, .th-state, .th-strong, .th-fluid, .th-num .th-unit) { font-size: 14px; }
 .th-svg[data-layout="tall"] .th-num { font-size: 17.5px; }

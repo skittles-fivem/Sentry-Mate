@@ -47,6 +47,10 @@
     "front_oil_flow_lpm": "number",
     "coolant_ok": "switch",
     "brake_fluid_ok": "switch",
-    "washer_fluid_ok": "switch"
+    "washer_fluid_ok": "switch",
+    "climate_on": "switch",
+    "cabin_air": "word",
+    "cabin_fan_level": "number",
+    "defrost": "word"
   }
 }

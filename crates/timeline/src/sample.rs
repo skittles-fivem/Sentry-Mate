@@ -137,6 +137,9 @@ pub struct SampleBuilder {
     /// When the GPS heading last read anything but raw 0 or 1 ([`model::heading_near_north`], µs): a raw 0 or 1 is
     /// the car's heading only while it does ([`HEADING_TRUST_MS`]).
     heading_seen: Option<u64>,
+    /// Since when (µs) both turn signals blink: a moment of it is the car's answer to locking, not the hazard lights
+    /// ([`HAZARD_MIN_US`]).
+    both_turns: Option<u64>,
 }
 
 impl SampleBuilder {
@@ -158,6 +161,7 @@ impl SampleBuilder {
             bricks: model::PackBricks::default(),
             thermal: (profile == dbc::Profile::Tesla3Y).then(Box::default),
             heading_seen: None,
+            both_turns: None,
         }
     }
 
@@ -266,8 +270,9 @@ impl SampleBuilder {
         let Some(wanted) = self.table.by_message.get(&msg.id) else { return };
         let bytes = frame.payload();
         let mux_value = msg.mux_value(bytes);
+        let no_speed = frame.id == GPS_SPEED_MESSAGE && !is_gps_speed(bytes);
         for w in wanted {
-            if only_internal && !w.internal {
+            if (only_internal && !w.internal) || (no_speed && msg.signals[w.signal].name == GPS_SPEED) {
                 continue;
             }
             if let Some(value) = msg.signals[w.signal].value_in(bytes, mux_value) {
@@ -384,6 +389,11 @@ impl SampleBuilder {
         }
         self.slots[i] = read.map(|v| (v, t));
         self.no_reading[i] = read.is_none().then_some(t);
+        let turns = [Field::TurnLeft, Field::TurnRight].map(|f| &self.table.fields[f as usize]);
+        if turns.iter().any(|c| c.contains(&i)) {
+            let on = |c: &Vec<usize>| c.iter().any(|&k| self.slots[k].is_some_and(|(v, _)| v >= 0.5));
+            self.both_turns = turns.iter().all(|c| on(c)).then(|| self.both_turns.unwrap_or(t));
+        }
     }
 
     /// When the [`model::CAN_READINGS`] were last sent within their hold before `end_us` (ms, by name): for a field
@@ -583,13 +593,15 @@ impl SampleBuilder {
     }
 
     /// The car's speed, km/h. The GPS's, where the drive unit sends none, wanders by a km/h or two standing still: up to
-    /// [`MOTOR_GPS_MOVING_KMH`] it is 0 unless the gear is out of P.
+    /// [`MOTOR_GPS_MOVING_KMH`] it is 0 unless the gear is out of P, and in P always.
     fn speed(&self, end_us: u64) -> Option<f64> {
         let (v, _, i) = self.best_cand(Field::Speed, end_us)?;
-        let gps = self.table.by_series.get("UI_gpsVehicleSpeed").is_some_and(|g| g.contains(&i));
-        let gear = self.best(Field::Gear, end_us).and_then(|(g, _)| gear_of(g));
-        let can_roll = gear.is_some_and(|g| g != model::Gear::P);
-        Some(if gps && !can_roll && !motor_moving((v, true)) { 0.0 } else { v })
+        let gps = self.table.by_series.get(GPS_SPEED).is_some_and(|g| g.contains(&i));
+        let stands = match self.best(Field::Gear, end_us).and_then(|(g, _)| gear_of(g)) {
+            Some(gear) => gear == model::Gear::P,
+            None => !motor_moving((v, true)),
+        };
+        Some(if gps && stands { 0.0 } else { v })
     }
 
     /// The less frequent values. Codes are kept in the slots; the few words are made here.
@@ -601,6 +613,7 @@ impl SampleBuilder {
         let word = |f: Field, words: &[&str]| num(f).and_then(|c| words.get(c as usize)).map(|w| w.to_string());
 
         let hvac = num(Field::Hvac);
+        let lock_flash = self.both_turns.is_some_and(|t| end_us.saturating_sub(t) < HAZARD_MIN_US);
         let (rec_front, rec_rear) = (num(Field::TireRecFront), num(Field::TireRecRear));
         let preconditioning_battery = match (flag(Field::PrecondBattery), flag(Field::BatteryHeating)) {
             (None, None) => None,
@@ -644,7 +657,7 @@ impl SampleBuilder {
         // the drive units' power only while the car can drive: parked, they send figures that are not the motors'
         // power ([`motor_power_reads`]); and only as far as the pack's power goes with it ([`motor_power_fits`]).
         // Their time stays: sent, saying no reading, which clears what a Now holds
-        let gps_speed = self.table.by_series.get("UI_gpsVehicleSpeed");
+        let gps_speed = self.table.by_series.get(GPS_SPEED);
         let speed: MotorSpeed =
             self.best_cand(Field::Speed, end_us).map(|(v, _, i)| (v, gps_speed.is_some_and(|g| g.contains(&i))));
         let drive_units = motor_power_reads(num(Field::Gear).and_then(gear_of), speed, charging)
@@ -675,8 +688,8 @@ impl SampleBuilder {
             tow_mode: flag(Field::TowMode),
             trailer: word(Field::Trailer, &TRAILER),
             lights_on: flag(Field::TailLights),
-            turn_left: flag(Field::TurnLeft),
-            turn_right: flag(Field::TurnRight),
+            turn_left: flag(Field::TurnLeft).map(|on| on && !lock_flash),
+            turn_right: flag(Field::TurnRight).map(|on| on && !lock_flash),
             battery_inlet_c: reading("battery_inlet_c"),
             powertrain_inlet_c: reading("powertrain_inlet_c"),
             rear_motor_kw: motor("rear_motor_kw"),
@@ -930,6 +943,22 @@ pub(crate) const HEADING_TRUST_MS: u64 = 600_000;
 
 /// A drive unit speed (`DI_vehicleSpeed`) above this (km/h) is the car moving, for the drive units' power.
 const MOTOR_MOVING_KMH: f64 = 1.0;
+
+/// The chassis bus's message with the GPS speed, and the signal.
+const GPS_SPEED_MESSAGE: u32 = 0x3D9;
+const GPS_SPEED: &str = "UI_gpsVehicleSpeed";
+
+/// Whether a 0x3D9 is the message the DBC set describes, with the GPS speed in bytes 3 and 4. On newer software the car
+/// sends two signed figures of 28 and 29 bits there: a few units standing still, so bytes 5 and 6 are both 0x00 or both
+/// 0xFF (every one over weeks of one Model Y's logs, parked and driving), and bytes 3 and 4 read as any speed up to 255
+/// km/h. The described message has the speed limit's offset in byte 5, 0 km/h of it 0x1E.
+fn is_gps_speed(bytes: &[u8]) -> bool {
+    !matches!(bytes, [_, _, _, _, _, 0x00, 0x00, ..] | [_, _, _, _, _, 0xFF, 0xFF, ..])
+}
+
+/// Both turn signals blinking for less than this (µs) are the car's flash as it locks or unlocks (0.2 to 1.2 s), not the
+/// hazard lights: a stream that stops in the middle of one would leave them on.
+const HAZARD_MIN_US: u64 = 2_000_000;
 
 /// A GPS speed (`UI_gpsVehicleSpeed`) above this (km/h) is the car moving, for the drive units' power: the GPS reads a
 /// km/h or so standing still.

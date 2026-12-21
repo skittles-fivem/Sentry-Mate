@@ -38,7 +38,7 @@ class Thermal(ServerCase):
         v = b["values"]
         self.assertEqual((v["octovalve_deg"]["value"], v["heat_pump_mode"]["value"]), (95, "cabin_heat"))
         self.assertGreater(v["discharge_kpa"]["value"], v["suction_kpa"]["value"])
-        self.assertEqual(len(v), 43)
+        self.assertEqual(len(v), 47)
         self.assertTrue(all(v.values()), v)
         self.assertTrue(v["rear_oil_sure"]["value"] and v["front_oil_sure"]["value"] and v["washer_fluid_ok"]["value"])
         self.assertIs(v["compressor_on"]["value"], True)
@@ -60,6 +60,13 @@ class Thermal(ServerCase):
         self.assertEqual([k for k in THERMAL_KEYS if k.startswith("front_oil") and v[k]], [])
         self.assertIs(v["rear_oil_sure"]["value"], False)
         self.assertEqual([v[k]["value"] for k in ("coolant_ok", "brake_fluid_ok", "washer_fluid_ok")], [True, True, False])
+
+    def test_the_cabins_air(self):
+        keys = ("climate_on", "cabin_air", "cabin_fan_level", "defrost")
+        of = lambda car: [self.read(car)["values"][k] for k in keys]
+        self.assertEqual([w["value"] for w in of("c1")], [True, "vents_floor", 4, "off"])
+        self.assertEqual([w["value"] for w in of("c2")], [False, "none", 0, "off"], "the climate is off")
+        self.assertEqual(of("c3"), [None] * 4)
 
     def test_the_cells_of_a_lithium_12_v_battery(self):
         n = self.c.get("/api/v1/cars/c1/now")

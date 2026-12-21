@@ -61,6 +61,8 @@ test('the lights, the brake and the turn signals show under the status, lit and 
     const old = await look({ lights: true, turn_left: false, turn_right: true, parking_brake: true }, false, 29 * 60000);
     assert.match(old.words, /^Lights on · Right turn signal on · (29|3[01]) min ago$/);
     assert.ok(old.blinks.every((b) => !b));
+    const some = await look({ turn_left: true, turn_right: true }, false, 5 * 60000);
+    assert.match(some.words, /^Hazard lights on · [567] min ago$/, 'five minutes old: its age is said');
     // a car that sent none of them has no row
     assert.equal((await look({ lights: null, turn_left: null, turn_right: null, parking_brake: null })).lamps, null);
   } finally { await browser.close(); child.kill('SIGTERM'); }

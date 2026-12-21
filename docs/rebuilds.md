@@ -389,6 +389,15 @@ gets the temperatures and the batteries, the last readings of the stored logs af
 `the_tyre_sensors_decode_from_0x219_pages_0_to_3`, `an_older_log_still_gives_the_tyre_sensor_batteries`,
 `the_switch_keeps_a_newer_now_and_puts_the_rebuilt_tyre_batteries_in_it`.
 
+<a id="rules-13"></a>
+### rules-13: no speed for a parked Model 3 or Y from another message's figures
+
+The drive unit sends the car's speed while it is awake. While it sleeps, in a parked car, the speed was read from the
+GPS speed in 0x3D9. Newer software sends two other signed figures in that message (all of them in one Model Y's logs,
+parked and driving), so parked seconds got speeds of 0 to 255 km/h the car never had. The message is now read as the GPS speed only when it is laid out as one (the speed limit's offset beside it), and gives a
+car in P no speed. Both turn signals for under two seconds, the flash as the car locks, are no longer the hazard lights.
+Drives and charges go by the gear and the charger and stay. Proof: `the_other_layout_of_0x3d9_is_no_gps_speed`.
+
 <a id="trust-2"></a>
 ### trust-2: a chain break fails only the log that breaks it
 

@@ -592,10 +592,9 @@ ul { margin: 0; padding: 0; list-style: none; }
 .pill--live { --dot: var(--live); }
 .pill--danger { --dot: var(--danger); }
 .pill .ico { width: round(0.875rem, var(--e)); height: round(0.875rem, var(--e)); }
-/* a car in service mode: on and off once a second (still with reduced motion, by the rule for every animation) */
-.pill--service { --dot: var(--danger); font-weight: 600; background: color-mix(in oklab, var(--dot) 26%, transparent); border-color: var(--dot); animation: service-blink 1.2s steps(1) infinite; }
+/* a car in service mode */
+.pill--service { --dot: var(--danger); font-weight: 600; background: color-mix(in oklab, var(--dot) 26%, transparent); border-color: var(--dot); }
 .pill-age { font-weight: 500; }
-@keyframes service-blink { 0%, 100% { opacity: 1; } 60% { opacity: 0.35; } }
 
 .tag { display: inline-flex; align-items: center; white-space: nowrap; gap: round(0.3125rem, var(--e)); height: max(round(1.25rem, var(--e)), round(calc(1.4 * var(--fs-floor)), 1px)); /* the text floor still fits at a small Interface size */ padding: 0 round(0.4375rem, var(--e)); border-radius: round(0.375rem, var(--e)); font-size: max(0.6875rem, var(--fs-floor)); font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
 .tag--warm { color: var(--warm-ink); background: var(--warm-soft); }

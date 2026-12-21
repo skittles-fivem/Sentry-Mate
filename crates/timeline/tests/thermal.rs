@@ -68,6 +68,9 @@ fn every_reading_is_read_from_its_place_and_page() {
         (3.5, 0x2C1, &bytes(1, &[(46, 4, 10)])),
         (3.6, 0x395, &bytes(0x09, &[(16, 8, 50), (24, 8, 70)])),
         (3.7, 0x396, &bytes(0x01, &[(16, 8, 20), (24, 8, 52)])),
+        // (the page is the low three bits)
+        (3.8, 0x243, &bytes(0x58, &[(41, 3, 6), (44, 4, 7), (51, 3, 1)])),
+        (3.9, 0x2F3, &bytes(0x0D, &[(24, 2, 2)])[..5]),
     ]);
     let want = [
         ("powertrain_pump_rpm", 3000.0),
@@ -114,6 +117,10 @@ fn every_reading_is_read_from_its_place_and_page() {
         ("coolant_ok", 1.0),
         ("brake_fluid_ok", 2.0),
         ("washer_fluid_ok", 1.0),
+        ("climate_on", 1.0),
+        ("cabin_air", 6.0),
+        ("cabin_fan_level", 7.0),
+        ("defrost", 2.0),
     ];
     for (name, v) in want {
         let got = value(&t, name).unwrap_or_else(|| panic!("{name} is not there"));
@@ -180,6 +187,10 @@ fn filler_and_values_no_sensor_has_are_no_reading_and_clear_the_one_before() {
         ("lcc_solenoid", 0x2BF, bytes(1, &[(40, 2, 1)]), bytes(1, &[(40, 2, 3)])),
         // (a mode whose meaning is not known)
         ("heat_pump_mode", 0x2C1, bytes(1, &[(46, 4, 3)]), bytes(1, &[(46, 4, 7)])),
+        // (11 is only ever asked for, never the fan's level)
+        ("cabin_fan_level", 0x243, bytes(0, &[(44, 4, 10), (51, 3, 1)]), bytes(0, &[(44, 4, 11), (51, 3, 1)])),
+        ("climate_on", 0x243, bytes(0, &[(16, 14, 8191), (51, 3, 0)]), bytes(0, &[])),
+        ("defrost", 0x2F3, bytes(0, &[(24, 2, 1)]), bytes(0, &[(24, 2, 3)])),
     ] {
         assert!(value(&read(&[(1.0, id, &good)]), name).is_some(), "{name}");
         let t = read(&[(1.0, id, &good), (2.0, id, &bad)]);
@@ -200,6 +211,70 @@ fn another_page_a_short_frame_or_another_bus_says_nothing() {
     for bus in [1, 3] {
         assert_eq!(read_on(bus, &[(1.0, 0x2C1, &good)]), None, "can{bus}");
     }
+}
+
+/// The climate's three readings (on, direction, fan level) after `frames` of 0x243.
+fn climate(frames: &[[u8; 8]]) -> [Option<f64>; 3] {
+    let frames: Vec<(f64, u32, &[u8])> =
+        frames.iter().enumerate().map(|(i, b)| (1.0 + i as f64, 0x243, &b[..])).collect();
+    let t = read(&frames);
+    ["climate_on", "cabin_air", "cabin_fan_level"].map(|n| value(&t, n))
+}
+
+#[test]
+fn the_cabins_air_goes_eight_ways_and_nowhere_while_the_climate_is_off() {
+    let words = [
+        "none",
+        "floor",
+        "vents",
+        "vents_floor",
+        "windshield",
+        "windshield_floor",
+        "windshield_vents",
+        "windshield_vents_floor",
+    ];
+    let timeline::thermal::ThermalKind::Word(named) = timeline::thermal::thermal_kind("cabin_air") else {
+        panic!("a word");
+    };
+    let page = |way: u64, fan: u64, power: u64| bytes(0, &[(16, 14, 8191), (41, 3, way), (44, 4, fan), (51, 3, power)]);
+    for (way, word) in (0u32..).zip(words) {
+        let raw = f64::from(way);
+        assert!(named.contains(&(way, word)), "{word}");
+        for power in 1..=4 {
+            assert_eq!(climate(&[page(way.into(), 3, power)]), [Some(f64::from(power as u32)), Some(raw), Some(3.0)]);
+        }
+        // off: what the frame still says of before is not said, whatever it is
+        assert_eq!(climate(&[page(way.into(), 10, 0)]), [Some(0.0); 3], "{word}");
+        assert_eq!(climate(&[page(way.into(), 10, 1), page(way.into(), 10, 0)]), [Some(0.0); 3], "{word}");
+    }
+    assert_eq!(climate(&[page(2, 11, 0)]), [Some(0.0); 3]);
+}
+
+/// The DBC's base file has the page in two bits, where page 4 looks like page 0.
+#[test]
+fn page_4_of_the_climate_is_not_read_as_page_0() {
+    let on = bytes(0, &[(41, 3, 2), (44, 4, 5), (51, 3, 1)]);
+    let was = [Some(1.0), Some(2.0), Some(5.0)];
+    for page in 1..=7 {
+        let other = bytes(page, &[(41, 3, 4), (44, 4, 10), (51, 3, 2)]);
+        assert_eq!(climate(&[other]), [None; 3], "page {page}");
+        assert_eq!(climate(&[on, other]), was, "page {page}");
+    }
+    // nor a frame that ends before the climate's power
+    assert_eq!(read(&[(1.0, 0x243, &on[..6])]).get("cabin_air"), None);
+}
+
+#[test]
+fn defog_and_defrost_are_told_apart_and_a_third_word_is_none() {
+    let of = |asked: u64| {
+        let t = read(&[(1.0, 0x2F3, &bytes(0x0D, &[(8, 5, 13), (24, 2, asked)])[..5])]);
+        value(&t, "defrost")
+    };
+    assert_eq!([0, 1, 2, 3].map(of), [Some(0.0), Some(1.0), Some(2.0), None]);
+    let timeline::thermal::ThermalKind::Word(named) = timeline::thermal::thermal_kind("defrost") else {
+        panic!("a word");
+    };
+    assert_eq!(named, [(0, "off"), (1, "defog"), (2, "defrost")]);
 }
 
 #[test]
@@ -241,10 +316,10 @@ fn the_bridge_is_asked_for_every_message_of_them_within_its_limit() {
     let ids = timeline::live_message_ids(dbc::Profile::Tesla3Y);
     assert_eq!(ids.len(), 66);
     assert!(ids.len() <= timeline::MAX_LIVE_MESSAGES && ids.windows(2).all(|w| w[0].0 < w[1].0));
-    for id in [0x261, 0x2BF, 0x2C1, 0x2E1, 0x315, 0x332, 0x376, 0x381, 0x677, 0x73A] {
+    for id in [0x243, 0x261, 0x2BF, 0x2C1, 0x2E1, 0x315, 0x332, 0x376, 0x381, 0x677, 0x73A] {
         assert!(ids.contains(&(id, true)), "{id:x} has pages: {ids:x?}");
     }
-    for id in [0x241, 0x2A1, 0x2A4, 0x321, 0x353, 0x395, 0x396, 0x3FC] {
+    for id in [0x241, 0x2A1, 0x2A4, 0x2F3, 0x321, 0x353, 0x395, 0x396, 0x3FC] {
         assert!(ids.contains(&(id, false)), "{id:x} has none: {ids:x?}");
     }
     assert_eq!(ids.iter().filter(|(_, p)| *p).count(), 17, "{ids:x?}");

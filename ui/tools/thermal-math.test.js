@@ -100,6 +100,21 @@ test('one line says what the car is doing, only when the compressor and the valv
   assert.deepEqual([on(true).comp, on(false).comp, on(false).speed.refrigerant, on(true).speed.refrigerant], [true, false, 0, 145], 'whether it runs is a reading of its own');
 });
 
+test('the cabin\'s air: the ways it goes, nowhere while the climate is off, a dash for what is not known', async () => {
+  const m = await load('pages/thermal-math.js'), of = (v) => m.readingsOf(body(v)).cabin;
+  const says = (v) => { const c = of(v); return [m.cabinAirWords(c), m.cabinFanWords(c), m.defrostWords(c)]; };
+  const on = (cabin_air, cabin_fan_level = 7, defrost = 'off') => ({ climate_on: true, cabin_air, cabin_fan_level, defrost });
+  assert.deepEqual(['none', 'floor', 'vents', 'vents_floor', 'windshield', 'windshield_floor', 'windshield_vents', 'windshield_vents_floor'].map((w) => says(on(w))[0]),
+    ['Not blowing', 'Floor', 'Vents', 'Vents and floor', 'Windshield', 'Windshield and floor', 'Windshield and vents', 'Windshield, vents and floor']);
+  assert.deepEqual(says(on('windshield', 10, 'defrost')), ['Windshield', '10 of 10', 'Defrost on']);
+  assert.deepEqual(says(on('windshield_floor', 0, 'defog')), ['Not blowing', '0 of 10', 'Defog on'], 'a fan that stands');
+  // off: what the car still says of before is not said
+  assert.deepEqual([says({ ...on('floor', 10, 'defrost'), climate_on: false }), of({ ...on('floor', 10), climate_on: false }).to], [['Off', 'Off', 'Off'], []]);
+  assert.deepEqual(says({ ...on('floor', 10), climate_on: null }), ['—', '—', 'Off'], 'not known to be on: it may be a word of before');
+  assert.deepEqual([says(on(null, null, null)), says(on('seats'))[0], says(on('vents', 5, 'constructor'))[2]], [['—', '—', '—'], '—', '—'], 'a word without a name here');
+  assert.deepEqual([{}, { defrost: 'defrost' }, { climate_on: false }, on(null, null)].map((v) => of(v).there), [false, false, true, true]);
+});
+
 test('every way the octovalve stands runs each length of pipe at most once', async () => {
   const m = await load('pages/thermal-math.js');
   assert.deepEqual(Object.keys(m.LOOPS).map((l) => m.loopParts(l).map(([p]) => p)), [['PCB'], ['PRCB'], ['PR', 'BC'], ['PB', 'CR']]);
@@ -139,7 +154,7 @@ test('the page asks for the readings the server names, and shows every one of th
   const dir = path.join(WEB, 'pages'), used = new Set();
   for (const f of fs.readdirSync(dir).filter((x) => /^thermal.*\.js$/.test(x))) {
     const text = fs.readFileSync(path.join(dir, f), 'utf8');
-    for (const [, name] of text.matchAll(/'([a-z]+(?:_[a-z]+)*_(?:c|rpm|lpm|kpa|pct|deg|ok|on|mode|solenoid))'/g)) used.add(name);
+    for (const [, name] of text.matchAll(/'([a-z]+(?:_[a-z]+)*_(?:c|rpm|lpm|kpa|pct|deg|ok|on|mode|solenoid|air|level)|defrost)'/g)) used.add(name);
     // (the oil's, one name for each motor)
     for (const [, rest] of text.matchAll(/`\$\{m(?:\.key)?\}(_oil_[a-z_]+)`/g)) for (const m of ['front', 'rear']) used.add(m + rest);
   }

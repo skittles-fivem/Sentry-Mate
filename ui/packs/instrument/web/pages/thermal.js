@@ -5,6 +5,7 @@
 // ?screen=coolant|refrigerant|both is the open one; without it, the one picked last on this device (a phone may want one
 // where a computer has room for both). The pressure unit (psi or bar) is the person's own for this page
 // (preference `thermal_pressure`), temperatures follow their units.
+// The refrigerant's has the cabin's air in it: where it blows, the fan and defrost (thermal-cabin.js).
 // Under them the motors' oil and the car's fluid bottles (thermal-fluids.js).
 // API: GET cars/{car}/thermal: the newest readings, each with its time or null, and whether the car's live view is live;
 // then what changes is pushed while the page is in view (thermal-feed.js).
@@ -23,7 +24,7 @@ import { createDrawing, drawingSvg } from './thermal-draw.js';
 import { thermalFeed } from './thermal-feed.js';
 import { dash, fluidsPanel, oilPanel } from './thermal-fluids.js';
 import { drawRefrigerant, refrigerantScale, refrigerantSize } from './thermal-refrigerant.js';
-import { OLDER_MS, bottleWords, flowRate, heatPerDegree, joined, octovalveWords, pressure, pressureUnit, readingsOf, rpm, screenOf, temperature, valveWords } from './thermal-math.js';
+import { OLDER_MS, bottleWords, cabinAirWords, cabinFanWords, defrostWords, flowRate, heatPerDegree, joined, octovalveWords, pressure, pressureUnit, readingsOf, rpm, screenOf, temperature, valveWords } from './thermal-math.js';
 
 export const id = 'thermal';
 export const css = true;
@@ -57,6 +58,8 @@ const refrigerantRows = (unit) => {
     ['Liquid pressure', 'liquid_kpa', press], ['Liquid temperature', 'liquid_c', temp],
     ['Left cabin condenser valve', 'cabin_left_pct', valveWords, 'CCL'], ['Right cabin condenser valve', 'cabin_right_pct', valveWords, 'CCR'], ['Liquid-cooled condenser valve', 'lcc_pct', valveWords, 'LCC'], ['Condenser on/off valve', 'lcc_solenoid', (v, r) => (r.open.sol == null ? DASH : r.open.sol ? 'Open' : 'Closed'), 'LCC Solenoid'],
     ['Recirculation valve', 'recirc_pct', valveWords, 'Recirc'], ['Chiller valve', 'chiller_pct', valveWords], ['Evaporator valve', 'evaporator_pct', valveWords],
+    ['Climate', 'climate_on', (v, r) => (r.cabin.on == null ? DASH : r.cabin.on ? 'On' : 'Off')], ['Cabin air', 'cabin_air', (v, r) => cabinAirWords(r.cabin)],
+    ['Cabin fan', 'cabin_fan_level', (v, r) => cabinFanWords(r.cabin)], ['Defrost', 'defrost', (v, r) => defrostWords(r.cabin)],
   ];
 };
 

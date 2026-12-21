@@ -82,7 +82,8 @@ tab open across it loads its next page in full (`ui/tools/server-update.test.js`
 
 `GET /cars/{car}/thermal?watch=1` has the car's thermal readings pushed to the session's event streams for 30 s, as
 `thermal` events with only what changed (`mockapi/thermal_feed.py`). Car c1 has a lithium 12 V battery (`lv_cells` in its
-Now); car c2 has one motor whose oil temperature is not sure yet and is low on washer fluid.
+Now), and while it is live its cabin air goes another way every 10 s; car c2 has its climate off and one motor whose oil
+temperature is not sure yet, and is low on washer fluid.
 
 `POST /__dev/thermal` `{ car, values?, live?, drop?, forget? }` (the dev server only, no sign-in) says what a car's thermal
 readings are from now on: `values` `{ fan_rpm: 1500, dcdc_c: null, outside_c: { value: 4, age_ms: 120000, live: false } }`

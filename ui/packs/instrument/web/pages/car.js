@@ -159,8 +159,10 @@ function telltales(n) {
   ].filter(Boolean);
   if (!lamps.length) return null;
   const words = n.state === 'driving' ? [] : [on(f.lights) && 'Lights on', both ? 'Hazard lights on' : on(f.turn_left) ? 'Left turn signal on' : on(f.turn_right) ? 'Right turn signal on' : null].filter(Boolean);
-  const seen = Math.max(...[f.lights, f.turn_left, f.turn_right, f.parking_brake].map((p) => at(p) ?? 0));
-  const old = n.at_ms != null && n.at_ms - seen > 10 * 60000;
+  // what the words say is as old as the oldest light they name
+  const named = words.length ? [f.lights, f.turn_left, f.turn_right].filter(on) : [];
+  const seen = named.length ? Math.min(...named.map((p) => at(p) ?? 0)) : Math.max(...[f.lights, f.turn_left, f.turn_right, f.parking_brake].map((p) => at(p) ?? 0));
+  const old = n.at_ms != null && n.at_ms - seen > 2 * 60000;
   return h('div', { class: ['telltales', old && 'is-old'] }, h('div', { class: 'telltale-row' }, lamps),
     words.length || old ? h('span', { class: 'telltale-words' }, words.length ? h('b', null, words.join(' · ')) : null, old ? `${words.length ? ' · ' : ''}${ago(seen)}` : null) : null);
 }

@@ -54,7 +54,9 @@ use serde::{Deserialize, Serialize};
 /// 12: a Model 3/Y's tyre pressures (0x219 page 5) are always the wheels', front left to rear right (they were put on
 /// other wheels where three bits of the tyre sensors' battery voltage, read as their wheels, happened to name all four);
 /// the sensors' wheels, temperatures and batteries are read where the car sends them (pages 0-3).
-pub const RULES_VERSION: u32 = 12;
+/// 13: a Model 3/Y's GPS speed (0x3D9) is read only from the message the DBC set describes, not from the other figures
+/// newer software sends in it, and gives no speed to a car in P; both turn signals for under 2 s are no hazard lights.
+pub const RULES_VERSION: u32 = 13;
 
 /// A drive's id: the car in the high 32 bits, its start (s since 1970) in the low ones. The same drive rebuilt keeps
 /// its id, and no two cars share one. (As a JSON number it is exact while car ids stay under 2^21; past that the API

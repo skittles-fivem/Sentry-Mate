@@ -849,7 +849,7 @@ pub struct SampleExtra {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lights_on: Option<bool>,
     /// The left and the right turn signal blinking (0x3F5 `VCFRONT_indicatorLeftRequest`, `...RightRequest`); both:
-    /// the hazard lights.
+    /// the hazard lights (the flash as the car locks or unlocks, under 2 s of both, is neither).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_left: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

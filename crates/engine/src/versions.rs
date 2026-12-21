@@ -160,6 +160,13 @@ pub const BUMPS: &[Bump] = &[
         proof_file: "crates/timeline/tests/extra.rs",
     },
     Bump {
+        part: Part::Rules,
+        version: 13,
+        what: "a parked Model 3 or Y no longer has a speed it never had: the message its GPS speed was read from holds other figures on newer software",
+        proof: "the_other_layout_of_0x3d9_is_no_gps_speed",
+        proof_file: "crates/timeline/tests/extra.rs",
+    },
+    Bump {
         part: Part::Trust,
         version: 2,
         what: "a break in a log chain fails only the log that breaks it",

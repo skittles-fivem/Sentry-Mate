@@ -573,7 +573,11 @@ THERMAL_KEYS = ("powertrain_pump_rpm", "battery_pump_rpm", "powertrain_flow_lpm"
                 "liquid_kpa", "suction_c", "discharge_c", "liquid_c", "compressor_on", "compressor_rpm", "chiller_pct", "recirc_pct",
                 "lcc_pct", "cabin_left_pct", "cabin_right_pct", "evaporator_pct", "octovalve_deg", "heat_pump_mode",
                 "fan_rpm", "radiator_w_per_c", "autopilot_c", "lcc_solenoid", "coolant_ok", "brake_fluid_ok", "washer_fluid_ok",
-                "rear_oil_c", "rear_oil_sure", "rear_oil_flow_lpm", "front_oil_c", "front_oil_sure", "front_oil_flow_lpm")
+                "rear_oil_c", "rear_oil_sure", "rear_oil_flow_lpm", "front_oil_c", "front_oil_sure", "front_oil_flow_lpm",
+                "climate_on", "cabin_air", "cabin_fan_level", "defrost")
+# where c1's cabin air blows, one after the other every 10 s of its live stream: direction, fan level, defrost
+CABIN_AIR = (("vents_floor", 4, "off"), ("vents", 6, "off"), ("windshield_floor", 7, "defog"), ("windshield", 10, "defrost"),
+             ("windshield_vents", 8, "defrost"))
 
 
 def thermal_object(app, car_id, t):
@@ -581,7 +585,8 @@ def thermal_object(app, car_id, t):
     modern cars warm the cabin from the battery's coolant (c2, charging, the battery from outside air). The readings the Now has too
     are the Now's own, so the pages agree. A car with no CAN Bridge, a legacy Model S/X and the scenes `asleep` (the
     last readings are hours behind the car's newest CAN data) and `never-seen` have none but those. While c1's live
-    stream runs (`--live-now live`) the pumps and the compressor move a little each second. c2 has one motor, woke a
+    stream runs (`--live-now live`) the pumps and the compressor move a little each second and the cabin's air goes
+    another way every 10 s (CABIN_AIR). c2 has its climate off, one motor, woke a
     moment ago (its oil temperature is not sure yet) and is low on washer fluid. Each reading says whether the car's live
     stream gives it (`live`); `live.asleep` names the one whose computer sleeps. What `/__dev/thermal` set
     (thermal_feed.dev) goes over all this."""
@@ -606,6 +611,9 @@ def thermal_object(app, car_id, t):
         step = (t // 1000) % 5 if lv and lv["state"] == "live" else 0
         warm = out["powertrain_inlet_c"]["value"]
         charging = n.get("state") == "charging"
+        air, level, defrost = CABIN_AIR[(t // 10_000) % len(CABIN_AIR) if lv and lv["state"] == "live" else 0]
+        if charging:  # (the climate is off: nothing blows)
+            air, level, defrost = "none", 0, "off"
         for k, v in {
             "powertrain_pump_rpm": 3600 + 30 * step, "battery_pump_rpm": 3750 + 30 * step,
             "powertrain_flow_lpm": round(9.0 + 0.1 * step, 1), "battery_flow_lpm": round(9.2 + 0.1 * step, 1),
@@ -619,6 +627,7 @@ def thermal_object(app, car_id, t):
             "brake_fluid_ok": True, "washer_fluid_ok": car_id != "c2",
             "rear_oil_c": 14 if car_id == "c2" else 39, "rear_oil_sure": car_id != "c2",
             "rear_oil_flow_lpm": round(1.2 + 0.06 * step, 2),
+            "climate_on": not charging, "cabin_air": air, "cabin_fan_level": level, "defrost": defrost,
         }.items():
             put(k, v, at)
         if car_id != "c2":

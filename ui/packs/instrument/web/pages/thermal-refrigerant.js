@@ -4,8 +4,12 @@
 //
 // Every way through is one pipe from one part to the next, and the ways that share a stretch lie on each other there
 // with their fluid in step, so a stretch moves as soon as one of them does and no dash is cut where two ways meet.
+// Between the evaporator and the cabin's condensers, the parts that cool and warm it, is the cabin's air
+// (thermal-cabin.js); the upright drawing has no room there and is that much longer at its end.
 // A valve whose reading is missing is grey and nothing runs through it; with no word from the compressor all is grey.
 
+import { setAttr } from '../shared/live.js';
+import { CABIN_HEIGHT, drawCabin } from './thermal-cabin.js';
 import { pressure, rpm, temperature } from './thermal-math.js';
 
 const R = 16, MID = 'middle';
@@ -62,7 +66,8 @@ export function drawRefrigerant(kit, { tall, pressureUnit }) {
   });
 }
 
-function drawWide({ run, tap, fluid, exchanger, card, text, words, value, wheel, top }) {
+function drawWide(kit) {
+  const { run, tap, fluid, exchanger, card, text, words, value, wheel, top } = kit;
   const left = 32, right = 1128, hot = 752, cold = 408, mid = 252, low = 540, meet = 580; // the upright pipes, the compressor's line, the liquid's line and its reading
   const sinks = { ccl: 96, ccr: 206, lcc: 330, sol: 416 }, outs = [[['ccl'], 96], [['ccr'], 206], [['lcc', 'sol'], 373]], sources = { evap: 104, chill: 374 }, leaves = [686, mid, 0], enters = [479, mid, 0];
   run([[582, mid], [hot - R, mid]], 'hot', (r) => running(r) && !any(...HOT, 'recirc')(r), { arrows: [leaves] });
@@ -83,6 +88,8 @@ function drawWide({ run, tap, fluid, exchanger, card, text, words, value, wheel,
   for (const k in sources) tap(84, sources[k], 0, k, 'liquid', 84, sources[k] + 32);
   tap(meet, 440, 180, 'recirc', 'hot', meet, 490, MID, 'Recirculation');
 
+  drawCabin(kit, 432, 14, 296);
+
   const g = card(500, 170, 164, 164, { car: CAR.comp, lit: running });
   wheel(g, 582, 208, 22, 'compressor_rpm'); text(g, 582, 262, 'Compressor', 'th-strong', MID); words(g, 582, 283, compressor, 'th-state', MID); value(g, 582, 313, (r) => rpm(r.num('compressor_rpm')), 'th-num', MID);
   fluid('Cold gas', 'cold', 'suction_kpa', 'suction_c', CAR.suction, [456, mid - 64, MID], [456, mid - 40, MID], [456, mid - 17, MID]);
@@ -90,7 +97,8 @@ function drawWide({ run, tap, fluid, exchanger, card, text, words, value, wheel,
   fluid('Liquid', 'liquid', 'liquid_kpa', 'liquid_c', CAR.liquid, [meet - 46, low - 16, 'end'], [meet, low - 16, MID], [meet + 46, low - 16, 'start']);
 }
 
-function drawTall({ run, tap, fluid, exchanger, card, text, words, value }) {
+function drawTall(kit) {
+  const { run, tap, fluid, exchanger, card, text, words, value, top, paint } = kit;
   const side = 16, right = 336, x = 170, up = 352, down = 500, meet = 426; // the hot and cold pipe, the liquid's, the compressor's, where it turns, the liquid's reading
   const sinks = { ccl: 46, ccr: 126, lcc: 204, sol: 262 }, outs = [[['ccl'], 46], [['ccr'], 126], [['lcc', 'sol'], 233]], sources = { evap: 600, chill: 688 };
   const leaves = [100, up, 180], enters = [100, down, 0];
@@ -115,4 +123,7 @@ function drawTall({ run, tap, fluid, exchanger, card, text, words, value }) {
   exchanger(50, 572, 188, 56, 'Cabin evaporator', 'cold', 'Cools the cabin air', ['evap']);
   exchanger(50, 660, 188, 56, 'Chiller', 'cold', 'Cools the coolant', ['chill']);
   for (const k in sources) tap(282, sources[k], 180, k, 'liquid', 282, sources[k] + 31);
+
+  const [width, height] = SIZE.tall, cabin = drawCabin(kit, 12, height + 10, 326);
+  paint(() => setAttr(top.ownerSVGElement, 'viewBox', `0 0 ${width} ${cabin() ? height + 10 + CABIN_HEIGHT + 4 : height}`));
 }

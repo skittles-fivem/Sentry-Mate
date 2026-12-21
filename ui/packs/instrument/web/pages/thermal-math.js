@@ -59,6 +59,7 @@ export function isLive(body, elapsedMs = 0) {
  *   sleeps(name)  the server says that the reading's part sleeps while the rest of the car sends (the Autopilot computer on its own bus)
  *   newest     the time of the newest reading (null: none at all)   live   speed { coolant, powertrain, battery, refrigerant }
  *   says       what the car is doing, in one line (null: not known)
+ *   cabin      the cabin's air: see cabinOf
  *   spin(name) how fast a wheel with this reading turns (degrees a second; 0 unless it is current)
  */
 export function readingsOf(body, elapsedMs = 0) {
@@ -79,6 +80,7 @@ export function readingsOf(body, elapsedMs = 0) {
   for (const [v, k] of Object.entries(VALVES)) open[v] = is(k) ?? valveOpen(num(k));
   const pump = now('powertrain_pump_rpm'), battery = now('battery_pump_rpm');
   const mode = values.heat_pump_mode?.value;
+  const word = (k) => (typeof values[k]?.value === 'string' ? values[k].value : null);
   const stands = (...k) => k.every((x) => num(x) === 0);
   return {
     num, is, at, now, live, newest, open,
@@ -88,6 +90,7 @@ export function readingsOf(body, elapsedMs = 0) {
     comp,
     mode: modeWords(mode),
     says: saying(comp, mode, open),
+    cabin: cabinOf(is('climate_on'), word('cabin_air'), num('cabin_fan_level'), word('defrost')),
     speed: {
       // (the loop the powertrain's pump drives, in series both: the battery's pump alone moves it too; and the loop
       // that only the battery's pump drives)
@@ -100,6 +103,32 @@ export function readingsOf(body, elapsedMs = 0) {
     spin: (k) => (now(k) || 0) * WHEEL_PER_RPM,
   };
 }
+
+/** The ways the cabin's air can go, from the top down. */
+const CABIN = ['windshield', 'vents', 'floor'];
+const DEFROST = Object.freeze({ off: 'Off', defog: 'Defog on', defrost: 'Defrost on' });
+
+/**
+ * The cabin's air: { there: the car says something of it, on: the climate is on (null: not known), to: the ways it blows
+ * now ([]: none, null: not known), fan: its level or null, asked: off, defog, defrost or null }. With the climate off
+ * nothing blows, whatever else is said: the car goes on sending where its air went before.
+ */
+export function cabinOf(on, way, fan, asked) {
+  const there = on != null || way != null || fan != null, known = Object.hasOwn(DEFROST, asked ?? '') ? asked : null;
+  if (on === false) return { there, on, to: [], fan: 0, asked: known && 'off' };
+  const ways = way === 'none' ? [] : way?.split('_');
+  const to = on == null || !ways?.every((w) => CABIN.includes(w)) ? null : fan === 0 ? [] : CABIN.filter((w) => ways.includes(w));
+  return { there, on, to, fan: on == null ? null : fan, asked: known };
+}
+/** Where the cabin's air goes, in words. */
+export function cabinAirWords({ on, to }) {
+  if (to == null) return DASH;
+  if (!to.length) return on === false ? 'Off' : 'Not blowing';
+  const s = to.length > 1 ? `${to.slice(0, -1).join(', ')} and ${to.at(-1)}` : to[0];
+  return s[0].toUpperCase() + s.slice(1);
+}
+export const cabinFanWords = ({ on, fan }) => (on === false ? 'Off' : fan == null ? DASH : `${whole(fan)} of 10`);
+export const defrostWords = ({ asked }) => DEFROST[asked] ?? DASH;
 
 /** The heat pump's modes the server names -> in words, and what each one warms. */
 const MODES = Object.freeze({

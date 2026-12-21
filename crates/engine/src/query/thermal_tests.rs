@@ -176,6 +176,42 @@ fn a_live_reading_not_repeated_is_gone_though_a_log_still_has_it() {
     assert_eq!(at(&e), Some(t + 11_000), "and sends it again");
 }
 
+/// Where the cabin's air blows, in the API's words: from the live stream, gone once its message stops, and nowhere
+/// while the climate is off, whatever the car still says of before.
+#[test]
+fn the_cabins_air_is_live_and_nowhere_while_the_climate_is_off() {
+    let (_dir, e, car) = kit();
+    let t = now_ms() - 60_000;
+    e.set_live_now_cars([car]);
+    let asked = e.live_can_open(car).unwrap();
+    assert!(asked.contains(&(0x243, true)) && asked.contains(&(0x2F3, false)));
+    let air = |t: u64, way: u64, fan: u64, power: u64| {
+        frame(t, 0x243, bytes(0, &[(16, 8_191), (41, way), (44, fan), (51, power)]))
+    };
+    let defog = |t: u64, asked: u64| {
+        let mut f = frame(t, 0x2F3, bytes(13, &[(24, asked)]));
+        f.len = 5;
+        f
+    };
+    let says = |e: &Engine| {
+        let v = json(&thermal_view(e, car).unwrap());
+        ["climate_on", "cabin_air", "cabin_fan_level", "defrost"].map(|n| v["values"][n]["value"].clone())
+    };
+    assert!(e.live_can_frames(car, &[air(t, 6, 7, 1), defog(t, 2)]));
+    assert_eq!(says(&e), [json!(true), json!("windshield_vents"), json!(7.0), json!("defrost")]);
+    assert!(e.live_can_frames(car, &[air(t + 1_000, 1, 10, 0), defog(t + 1_000, 0)]));
+    assert_eq!(says(&e), [json!(false), json!("none"), json!(0.0), json!("off")]);
+    // a page that is not the first says nothing
+    assert!(e.live_can_frames(car, &[frame(t + 2_000, 0x243, bytes(4, &[(41, 4), (44, 9), (51, 1)]))]));
+    assert_eq!(says(&e)[1], json!("none"));
+    assert!(e.live_can_frames(car, &[air(t + 3_000, 2, 11, 1), defog(t + 3_000, 3)]));
+    assert_eq!(says(&e), [json!(true), json!("vents"), Value::Null, Value::Null]);
+    for s in 4..=14 {
+        assert!(e.live_can_frames(car, &[compressor(t + s * 1_000, 100)]));
+        assert_eq!(says(&e)[1].is_null(), s > 13, "{s} s");
+    }
+}
+
 /// The chassis bus's reading through the live stream, held longer: the car sends it more seldom.
 #[test]
 fn the_autopilot_computers_live_temperature_is_held_over_its_longer_gaps() {

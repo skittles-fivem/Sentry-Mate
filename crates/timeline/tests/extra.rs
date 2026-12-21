@@ -399,6 +399,7 @@ fn the_lights_and_turn_signals_from_the_raw_bytes_of_0x3e2_and_0x3f5() {
     assert_eq!(got(3), (Some(true), Some(true), Some(false)));
     assert_eq!(got(4), (Some(true), Some(true), Some(false)), "on through the blink");
     assert_eq!(got(5), (Some(true), Some(false), Some(true)));
+    assert_eq!((got(6).1, got(6).2), (Some(false), Some(false)), "a moment of both: the flash as the car locks");
     assert_eq!((got(8).1, got(8).2), (Some(true), Some(true)), "the hazard lights");
 }
 
@@ -566,7 +567,7 @@ fn the_drive_units_power_standing_in_d_and_with_only_a_gps_speed() {
             b.send(t, 0, 0x257, &[("DI_vehicleSpeed", 0.0)]);
         } else {
             let gps = if s < 16 { 1.054_687_5 } else { 30.0 };
-            b.send(t, 1, 0x3D9, &[("UI_gpsVehicleSpeed", gps)]);
+            b.send(t, 1, 0x3D9, &[("UI_gpsVehicleSpeed", gps), ("UI_userSpeedOffset", 0.0)]);
         }
         let (rear, front) = match s {
             0..=3 => (-382.5, 0.5),
@@ -585,6 +586,32 @@ fn the_drive_units_power_standing_in_d_and_with_only_a_gps_speed() {
     assert_eq!(kw(12), (None, None), "no gear, a GPS 1.05 km/h: not moving");
     assert_eq!((s[&12].speed_kmh, s[&20].speed_kmh), (Some(0.0), Some(30.0)), "standing, the GPS's wander is no speed");
     assert_eq!(kw(20), (Some(12.0), Some(1.5)), "no gear, a GPS 30 km/h: moving");
+}
+
+/// Newer software sends other figures in 0x3D9 (made-up ones here): read as the GPS speed they would be 255, 177 and 3
+/// km/h of a car that stands. The message as the DBC set has it still gives its speed, but never to a car in P.
+#[test]
+fn the_other_layout_of_0x3d9_is_no_gps_speed() {
+    let mut b = Bench::new();
+    for s in 0..24u32 {
+        let t = f64::from(s) + 0.5;
+        b.send(t, 0, 0x132, &[("BattVoltage132", 350.0), ("SmoothBattCurrent132", 1.0)]);
+        match s {
+            0..=3 => raw(&mut b, t, 1, 0x3D9, [0xF4, 0xFF, 0xFF, 0xBF, 0xFF, 0xFF, 0xFF, 0x01]),
+            4..=7 => raw(&mut b, t, 1, 0x3D9, [0x02, 0x00, 0x00, 0x20, 0xB1, 0xFF, 0xFF, 0x01]),
+            8..=11 => raw(&mut b, t, 1, 0x3D9, [0x05, 0x00, 0x00, 0x30, 0x03, 0x00, 0x00, 0x00]),
+            _ => {
+                b.send(t, 1, 0x3D9, &[("UI_gpsVehicleSpeed", 30.0), ("UI_userSpeedOffset", 0.0)]);
+                if s >= 18 {
+                    b.send(t, 0, 0x118, &[("DI_gear", 1.0)]);
+                }
+            }
+        }
+    }
+    let s = b.finish();
+    let kmh = |k: u64| s[&k].speed_kmh;
+    assert_eq!([kmh(2), kmh(6), kmh(10)], [None; 3], "no speed in it");
+    assert_eq!((kmh(15), kmh(20)), (Some(30.0), Some(0.0)), "the GPS's own, and in P none");
 }
 
 /// Standing still, a real figure is read whether the pack gives more (the heating, while the motors hold the car) or

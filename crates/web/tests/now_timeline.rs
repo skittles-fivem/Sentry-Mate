@@ -708,7 +708,7 @@ async fn thermal_carries_the_newest_readings_of_the_uploaded_logs() {
     assert_eq!(v["values"]["compressor_on"], json!({ "value": false, "at_ms": last(1) + 1, "live": false }), "{v}");
     assert_eq!(v["values"]["compressor_rpm"]["value"], json!(0.0), "{v}");
     assert!(v["at_ms"].as_u64().unwrap() >= last(1) / 1000 * 1000, "{v}");
-    assert_eq!(v["values"].as_object().unwrap().len(), 43, "every reading is named: {v}");
+    assert_eq!(v["values"].as_object().unwrap().len(), 47, "every reading is named: {v}");
     assert!(v["values"]["octovalve_deg"].is_null() && v["values"]["fan_rpm"].is_null(), "{v}");
     assert!(v.as_object().unwrap().get("seq").is_some_and(Value::is_null), "nobody watches: {v}");
     let w = ok(&mut admin, &format!("/api/v1/cars/{}/thermal?watch=1", k.car)).await;

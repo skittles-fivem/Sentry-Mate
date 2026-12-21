@@ -57,6 +57,10 @@ pub const THERMAL_NAMES: &[&str] = &[
     "coolant_ok",
     "brake_fluid_ok",
     "washer_fluid_ok",
+    "climate_on",
+    "cabin_air",
+    "cabin_fan_level",
+    "defrost",
 ];
 
 /// How long a reading of the live stream is the car's current one after it was last sent (ms): longer than the longest
@@ -99,6 +103,9 @@ struct Layout {
     /// Cut down to a whole number of these (0: as it is), as the car's screen shows it.
     step: f64,
     kind: ThermalKind,
+    /// `(start, len)` of the frame's own word for whether the part is on: while it is 0 the reading's bits still say
+    /// what they said last, and it is read as raw 0.
+    power: Option<(u32, u32)>,
     /// A raw value the car sends in the first frames after a wake before it has measured: believed only once it is
     /// repeated ([`WAKE_FRAMES`]).
     wake_raw: Option<i64>,
@@ -135,6 +142,7 @@ const fn at(name: &'static str, id: u32, page: (u8, u8), start: u32, len: u32, s
         max: f64::MAX,
         step: 0.0,
         kind: ThermalKind::Number,
+        power: None,
         wake_raw: None,
         agree: 1,
         hold_ms: THERMAL_HOLD_MS,
@@ -164,6 +172,9 @@ impl Layout {
     const fn kind(self, kind: ThermalKind) -> Layout {
         Layout { kind, ..self }
     }
+    const fn power(self, start: u32, len: u32) -> Layout {
+        Layout { power: Some((start, len)), ..self }
+    }
     const fn wake(self, raw: i64) -> Layout {
         Layout { wake_raw: Some(raw), ..self }
     }
@@ -180,6 +191,24 @@ impl Layout {
 /// The heat pump's modes whose meaning is known.
 const HEAT_PUMP_MODES: &[(u32, &str)] =
     &[(0, "off"), (1, "battery_heat"), (2, "cabin_heat"), (3, "cabin_battery_heat"), (10, "cabin_heat_from_coolant")];
+
+/// Where the cabin's air blows.
+const CABIN_AIR: &[(u32, &str)] = &[
+    (0, "none"),
+    (1, "floor"),
+    (2, "vents"),
+    (3, "vents_floor"),
+    (4, "windshield"),
+    (5, "windshield_floor"),
+    (6, "windshield_vents"),
+    (7, "windshield_vents_floor"),
+];
+
+/// What the screen asks of the climate for clear glass (3 has no known meaning).
+const DEFROST: &[(u32, &str)] = &[(0, "off"), (1, "defog"), (2, "defrost")];
+
+/// The cabin's climate: what it does now, on page 0.
+const CLIMATE: u32 = 0x243;
 
 /// The oil pumps of the rear and the front drive unit.
 const REAR_OIL: u32 = 0x395;
@@ -243,6 +272,11 @@ const LAYOUTS: &[Layout] = &[
     at("coolant_ok", 0x321, NO_PAGE, 21, 1, 1.0).switch(1, 0).fluid(),
     at("brake_fluid_ok", 0x321, NO_PAGE, 22, 2, 1.0).switch(2, 1).fluid(),
     at("washer_fluid_ok", 0x321, NO_PAGE, 32, 2, 1.0).switch(2, 1).fluid(),
+    // (off, the frame still has the direction and the fan's level of before: nothing blows then)
+    at("climate_on", CLIMATE, (0x07, 0), 51, 3, 1.0).kind(ThermalKind::Flag),
+    at("cabin_air", CLIMATE, (0x07, 0), 41, 3, 1.0).kind(ThermalKind::Word(CABIN_AIR)).power(51, 3),
+    at("cabin_fan_level", CLIMATE, (0x07, 0), 44, 4, 1.0).max(10.0).power(51, 3),
+    at("defrost", 0x2F3, NO_PAGE, 24, 2, 1.0).kind(ThermalKind::Word(DEFROST)),
 ];
 
 /// The messages of [`LAYOUTS`] and of the 12 V battery's cells ([`crate::lv_cells`]), by id: a frame of
@@ -283,24 +317,34 @@ pub fn thermal_kind(name: &str) -> ThermalKind {
     LAYOUTS.iter().find(|l| l.name == name).map_or(ThermalKind::Number, |l| l.kind)
 }
 
+/// The `len` bits from `start` of a frame that has them.
+fn bits(data: &[u8], start: u32, len: u32) -> i64 {
+    (0..len).fold(0i64, |v, i| {
+        let bit = start + i;
+        v | i64::from(data[(bit / 8) as usize] >> (bit % 8) & 1) << i
+    })
+}
+
 impl Layout {
     /// The raw bits; `None` when the frame is of another page or ends before them.
     fn raw(&self, data: &[u8]) -> Option<i64> {
         let first = *data.first()?;
-        if first & self.page.0 != self.page.1 || (self.start + self.len) as usize > data.len() * 8 {
+        let end = self.power.map_or(0, |(start, len)| start + len).max(self.start + self.len);
+        if first & self.page.0 != self.page.1 || end as usize > data.len() * 8 {
             return None;
         }
-        let raw = (0..self.len).fold(0i64, |v, i| {
-            let bit = self.start + i;
-            v | i64::from(data[(bit / 8) as usize] >> (bit % 8) & 1) << i
-        });
+        if self.power.is_some_and(|(start, len)| bits(data, start, len) == 0) {
+            return Some(0);
+        }
+        let raw = bits(data, self.start, self.len);
         Some(if self.signed && raw >> (self.len - 1) & 1 == 1 { raw - (1 << self.len) } else { raw })
     }
 
     /// The reading of a raw value: `None` where the car has none (filler, or a value the reading can not have).
     fn read(&self, raw: i64, filler: bool, blank: bool) -> Option<f64> {
-        // (a frame of nothing but zeros says nothing of a switch that is off at 0)
-        if blank && matches!(self.kind, ThermalKind::Switch(_, 0)) {
+        // (a frame of nothing but zeros says nothing of a switch that is off at 0, nor of the climate: its cabin would
+        // be at -40 °C)
+        if blank && (matches!(self.kind, ThermalKind::Switch(_, 0)) || self.id == CLIMATE) {
             return None;
         }
         let number = matches!(self.kind, ThermalKind::Number | ThermalKind::Flag);
@@ -472,6 +516,7 @@ mod tests {
             assert!(THERMAL_NAMES.contains(&l.name), "{}", l.name);
             assert!(!LAYOUTS[..i].iter().any(|o| o.name == l.name), "{} twice", l.name);
             assert!(l.start + l.len <= 64 && l.page.1 & !l.page.0 == 0, "{}", l.name);
+            assert!(l.power.is_none_or(|(start, len)| start + len <= 64), "{}", l.name);
             assert!(has_thermal(l.id));
         }
         assert_eq!(LAYOUTS.len(), THERMAL_NAMES.len(), "every reading has its place");

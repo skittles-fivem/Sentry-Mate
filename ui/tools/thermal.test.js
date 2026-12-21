@@ -398,6 +398,72 @@ test('the order the coolant and the refrigerant take: one arrow on each length o
   });
 });
 
+test('the cabin\'s air: the ways it goes are lit, on a computer and a phone, with the fan, defrost and defog; in words in the list too', OPTS, async () => {
+  for (const view of [LAPTOP, PHONE]) await withPage(['--live-now', 'live'], view, async ({ page, origin }) => {
+    const set = (values) => sends(page, origin, { values });
+    /** The box: how each way is shown, whether it has its arrows and a dash, and the words beside them. */
+    const look = () => page.evaluate(() => {
+      const box = document.querySelector('.th-panel[data-screen="refrigerant"] .th-card[data-tone="air"]'), seen = (e) => !e.closest('[display="none"]');
+      const ways = [...box.querySelectorAll('.th-way')].map((w) => `${w.dataset.way} ${w.dataset.state}${seen(w.querySelector('.th-air')) ? ' air' : ''}${seen(w.querySelector('.th-state')) ? ' —' : ''}`);
+      return { shown: seen(box), ways, words: [...box.querySelectorAll('text')].filter((t) => seen(t) && t.textContent && !t.closest('.th-way')).map((t) => t.textContent) };
+    });
+    const list = async () => Promise.all(['climate_on', 'cabin_air', 'cabin_fan_level', 'defrost'].map((k) => read(page, k)));
+    await set({ climate_on: true, cabin_air: 'vents_floor', cabin_fan_level: 7, defrost: 'off' });
+    await open(page, `${origin}/cars/c1/thermal?screen=refrigerant`);
+    assert.deepEqual(await look(), { shown: true, ways: ['windshield dim', 'vents lit air', 'floor lit air'], words: ['Cabin air', 'Fan 7 of 10'] });
+    assert.deepEqual(await list(), ['On', 'Vents and floor', '7 of 10', 'Off']);
+    const height = () => page.locator('.th-panel[data-screen="refrigerant"] .th-svg').evaluate((e) => e.getBoundingClientRect().height), before = await height();
+    // it fits its place: in the drawing, over no other part, its words in it and not on each other
+    const fits = () => page.evaluate(() => {
+      const svg = document.querySelector('.th-panel[data-screen="refrigerant"] .th-svg'), box = svg.querySelector('.th-card[data-tone="air"]'), b = (e) => { const r = e.getBoundingClientRect(); return { l: r.left, r: r.right, t: r.top, b: r.bottom, s: e.textContent }; };
+      const over = (p, q, by) => p.l < q.r - by && p.r > q.l + by && p.t < q.b - by && p.b > q.t + by, seen = (e) => !e.closest('[display="none"]');
+      const c = b(box.querySelector('rect')), s = b(svg), mine = [...box.querySelectorAll('text')].filter((e) => seen(e) && e.textContent), out = [];
+      if (c.l < s.l || c.r > s.r || c.t < s.t || c.b > s.b) out.push('out of the drawing');
+      for (const e of [...svg.querySelectorAll('.th-card > rect, .th-valve circle, text, .th-heads .th-arrow')]) if (!box.contains(e) && seen(e) && over(c, b(e), 1)) out.push(`over ${e.textContent || e.className.baseVal}`);
+      const l = mine.map(b);
+      for (const [i, p] of l.entries()) { if (p.l < c.l || p.r > c.r || p.b > c.b + 2) out.push(`${p.s} out of it`); for (const q of l.slice(i + 1)) if (over(p, q, 3)) out.push(`${p.s} over ${q.s}`); }
+      if (document.documentElement.scrollWidth > document.documentElement.clientWidth) out.push('sideways');
+      return out;
+    });
+    await set({ cabin_air: 'windshield_vents_floor', cabin_fan_level: 10, defrost: 'defrost' });
+    await shows(page, 'defrost', 'Defrost on');
+    assert.deepEqual(await look(), { shown: true, ways: ['windshield lit air', 'vents lit air', 'floor lit air'], words: ['Cabin air', 'Defrost on', 'Fan 10 of 10'] });
+    assert.deepEqual(await fits(), []);
+    await set({ cabin_air: 'windshield_floor', cabin_fan_level: 8, defrost: 'defog' });
+    await shows(page, 'defrost', 'Defog on');
+    assert.deepEqual(await look(), { shown: true, ways: ['windshield lit air', 'vents dim', 'floor lit air'], words: ['Cabin air', 'Defog on', 'Fan 8 of 10'] });
+    assert.equal(await read(page, 'cabin_air'), 'Windshield and floor');
+    // off, with what was said before still there
+    await set({ climate_on: false, cabin_air: 'floor', cabin_fan_level: 10, defrost: 'defrost' });
+    await shows(page, 'climate_on', 'Off');
+    assert.deepEqual(await look(), { shown: true, ways: ['windshield dim', 'vents dim', 'floor dim'], words: ['Cabin air', 'Climate off'] });
+    assert.deepEqual(await list(), ['Off', 'Off', 'Off', 'Off']);
+    // no longer sent: dashes in the same place
+    await set({ climate_on: null, cabin_air: null, cabin_fan_level: null, defrost: null });
+    await shows(page, 'climate_on', '—No reading');
+    assert.deepEqual(await look(), { shown: true, ways: ['windshield unknown —', 'vents unknown —', 'floor unknown —'], words: ['Cabin air', 'Fan —'] });
+    assert.deepEqual(await fits(), []);
+    assert.equal(await height(), before, 'the drawing keeps its size');
+    // a page opened on a car that says nothing of it, or on an older server: no box, and no room left for one
+    const bare = async () => { await open(page, `${origin}/cars/c1/thermal?screen=refrigerant`); return { ...await look(), tall: await page.locator('.th-panel[data-screen="refrigerant"] .th-svg').evaluate((e) => e.viewBox.baseVal.height) }; };
+    const none = await bare();
+    assert.deepEqual([none.shown, none.tall], [false, view === PHONE ? 730 : 566]);
+    await answers(page, (v) => { for (const k of ['climate_on', 'cabin_air', 'cabin_fan_level', 'defrost']) delete v[k]; });
+    assert.equal((await bare()).shown, false);
+  });
+});
+
+test('the cabin\'s air of a log keeps its last word, with the age in the list; a car with its climate off says so', OPTS, () => withPage(['--live-now', 'live'], LAPTOP, async ({ page, origin }) => {
+  const old = (value) => ({ value, age_ms: 120_000, live: false });
+  await sends(page, origin, { values: { climate_on: old(true), cabin_air: old('vents'), cabin_fan_level: old(3), defrost: old('off') } });
+  await open(page, `${origin}/cars/c1/thermal?screen=refrigerant`);
+  const row = await page.locator('[data-reading="cabin_air"]').evaluate((e) => [e.textContent, e.nextElementSibling.textContent]);
+  assert.equal(row[0], 'Vents');
+  assert.match(row[1], /2\smin/);
+  await open(page, `${origin}/cars/c2/thermal?screen=refrigerant`);
+  assert.ok((await drawn(page, 'refrigerant')).includes('Climate off'));
+}));
+
 test('long readings with their decimals fit: no words over each other or out of their card', OPTS, async () => {
   for (const view of [LAPTOP, PHONE]) await withPage(['--live-now', 'live'], view, async ({ page, context, origin }) => {
     await prefs(context, origin, { units: { temperature: 'f' } });
