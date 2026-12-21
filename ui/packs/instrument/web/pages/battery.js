@@ -30,6 +30,7 @@ import { flash } from '../core/flash.js';
 import { rpx } from '../core/display.js';
 import { srcMark, srcText, srcShort } from '../core/source.js';
 import { onRows } from '../shared/live.js';
+import { prefetchApi } from '../shared/prefetch.js';
 import { packCard } from './battery-pack.js';
 const CL_IDLE = 'Point at the chart for the values at a time.';
 const LIFE_KINDS = ['smo', 'tesla_api', 'teslafi_api', 'teslamate_local', 'import'];
@@ -134,16 +135,22 @@ function projectedParams(ctx, opt, nowMs) {
   return { params, hourTooFine };
 }
 const parkedParams = (ctx, opt) => ({ ...ctx.params, ...(opt.minH ? { min_hours: opt.minH } : {}) });
-export function prefetch(ctx) {
+// The history sections' first reads, as they make them once the chart library is in.
+function historyReads(ctx) {
   const base = `cars/${enc(ctx.car.id)}`, opt = optsOf(ctx.query), p = ctx.period, now = ctx.api.now();
-  return Promise.all([
-    ...firstReads(ctx), Promise.resolve().then(loadUPlot).catch(() => null),
-    ctx.api.get(`${base}/now`).catch(() => null), // the Pack card's read
+  return [
     ctx.api.get(`${base}/battery/capacity`, { group: opt.capGroup, x: opt.capX, limit: 500 }), // the first page of collect()
     ctx.api.get(`${base}/battery/capacity`, { group: 'month', x: opt.capX, limit: 500 }),
     levelRead(ctx, opt, p.from_ms ?? 0, p.to_ms ?? now),
     ctx.api.get(`${base}/projected-range`, projectedParams(ctx, opt, now).params),
     ctx.api.pager(`${base}/parked`, parkedParams(ctx, opt), { limit: 50 }).more(), // the parked table (50 a page)
+  ];
+}
+export function prefetch(ctx) {
+  return Promise.all([
+    ...firstReads(ctx), Promise.resolve().then(loadUPlot).catch(() => null),
+    ctx.api.get(`cars/${enc(ctx.car.id)}/now`).catch(() => null), // the Pack card's read
+    ...historyReads(ctx),
   ]);
 }
 
@@ -169,6 +176,9 @@ export async function mount(ctx) {
   const settingsP = settingsRead.catch(() => null);
   // which inputs gave drives or charges at all: /totals names the inputs the filter takes, not the ones that gave rows
   const bySrcP = Promise.all(bySrc.map((p) => p.catch(() => null)));
+  // (the first chart of this visit: the history sections wait for the library before they ask for their data, so that is
+  // asked for beside it here; they join these reads or take them warm. Not readsAhead: /battery is asked for now, above)
+  if (!window.uPlot) Promise.all(historyReads({ ...ctx, api: prefetchApi(ctx.api, { signal: ctx.api.signal, priority: 'auto' }) })).catch(() => {});
   const uplotP = loadUPlot().catch(() => null);
   // filled when GET battery (and efficiency) is in; the sections below read them then
   let bat = {}, totals = null, settings = null, eff = null, lifeKinds = [], cap = {}, life = {}, fr = {}, toIdeal = null, rangeWord = 'the car’s', rng = {};

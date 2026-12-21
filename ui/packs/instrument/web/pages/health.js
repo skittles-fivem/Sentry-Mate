@@ -830,7 +830,10 @@ async function mountCar(ctx) {
   const healthReady = new Promise((res, rej) => { firstHealth = { res, rej }; });
   healthLive = follow(ctx.api, {
     type: 'health', match: carOf(cid), pick: (d) => d.health, load: readHealth,
-    onValue: (v, how) => { if (!ctx.alive()) return; onHealth(v, how); firstHealth.res(); },
+    // (an event before the first read is in is not drawn: its period figures are the last 30 days', not the page's. One
+    // that came in while a read was under way is the newer word on everything but those figures)
+    onValue: (v, how) => { if (!ctx.alive() || (how === 'event' && !lastHl)) return; onHealth(v, how); firstHealth.res(); },
+    overtaken: (read, ev) => ({ ...ev, ...Object.fromEntries(PERIOD_KEYS.map((k) => [k, read[k]])) }),
     onError: (e) => firstHealth.rej(e),
     pollMs: (hl) => (hl?.rebuild_pending ? 3000 : FALLBACK_POLL_MS),
   });

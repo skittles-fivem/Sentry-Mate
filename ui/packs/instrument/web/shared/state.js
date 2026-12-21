@@ -256,7 +256,8 @@ export const tabPeriod = () => normalizePeriod(readStore('sessionStorage', KEY_P
 const KEY_CAR_PREFS = 'sentrymate.car-prefs';
 let carMem = null; // { main_car, last_car, pinned_cars, car_order } from the server, once known
 let saveTimer = null, pendingCar = null;
-const memory = { delayMs: 1500, save: (id) => api.patch('me/preferences', { last_car: id }) };
+// (which car was opened last changes no other answer: what is kept or under way stays good)
+const memory = { delayMs: 1500, save: (id) => api.patch('me/preferences', { last_car: id }, { only: 'me/preferences' }) };
 
 /**
  * Tell this module the person's preferences (the /me/preferences object, on load and on every `prefs`

@@ -92,7 +92,8 @@ export function warmModules(loaders, { timeoutMs = 3000, afterMs = 2000 } = {}) 
 /**
  * A page's own style sheet (<link data-page-css="id">). Once loaded it stays in the document: on (media all)
  * while its page is shown, off (media "not all") otherwise, so coming back needs no request and applies at
- * once. on: false loads it off (a page warmed ahead). Resolves once it has loaded (or failed).
+ * once. on: false loads it off (a page warmed ahead). Resolves once it has loaded (or failed: it is then asked for
+ * again the next time).
  */
 export function pageSheet(id, href, { on = true } = {}) {
   const d = globalThis.document;
@@ -104,7 +105,8 @@ export function pageSheet(id, href, { on = true } = {}) {
     l.dataset.pageCss = id;
     const done = () => { l.dataset.loaded = ''; };
     l.addEventListener('load', done, { once: true });
-    l.addEventListener('error', done, { once: true });
+    // (one that failed does not stay: the page asks for it again when it is opened)
+    l.addEventListener('error', () => { done(); l.remove(); }, { once: true });
     l.href = href;
     d.head.append(l);
   } else if (on) l.media = 'all';

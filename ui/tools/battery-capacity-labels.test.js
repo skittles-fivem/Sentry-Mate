@@ -43,7 +43,10 @@ async function pageText(context, origin, car, { battery, capacity }) {
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
   const change = (url, f) => page.route((u) => u.pathname === url, async (route) => {
-    const res = await route.fetch();
+    // (without the kept answer's tag: a read made again would come back 304, with no body to change)
+    const headers = { ...route.request().headers() };
+    delete headers['if-none-match'];
+    const res = await route.fetch({ headers });
     const body = await res.json();
     if (f) f(body, new URL(route.request().url()).searchParams);
     await route.fulfill({ response: res, json: body });
@@ -70,7 +73,6 @@ for (const pack of BUILTIN_PACKS) {
 
       // the owner's shape: logged late, "when new" from the earliest imported charges; one per-charge reading of
       // an imported charge, the rest SMO's own
-      let marked = false;
       const text = await pageText(context, server.origin, car, {
         battery: (b) => {
           Object.assign(b.capacity, { new_source: 'imported_charges' });
@@ -79,7 +81,8 @@ for (const pack of BUILTIN_PACKS) {
         capacity: (c, q) => {
           if (q.get('group') !== 'charge') return;
           for (const it of c.items) Object.assign(it, { source: 'can' });
-          if (c.items[0] && !marked) { Object.assign(c.items[0], { source: 'teslamate', usable_basis: 'energy_added' }); marked = true; }
+          // (one on the first page of the list, the same one however often it is read)
+          if (c.items[0] && !q.get('after')) Object.assign(c.items[0], { source: 'teslamate', usable_basis: 'energy_added' });
         },
       });
       assert.match(text, /From the BMS: full pack/, 'usable now names the BMS');

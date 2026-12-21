@@ -65,9 +65,13 @@ import { MB_BASE } from '../shared/mqttbroker.js';
 import { connectionsOverview, STATUS as CONN_STATUS, reasonText } from './conn-overview.js';
 import { connectionView } from './conn-detail.js';
 import { WC_BASE } from '../shared/wallconnector.js';
+import { DECK_BASE } from '../shared/streamdeck.js';
 
 export const id = 'settings-integrations';
 export const css = true;
+// mount asks for the first reads, then the preview, then the connections again and the Stream Deck link: the router
+// sends prefetch()'s reads as it mounts, and the last step takes them warm
+export const readsAhead = true;
 
 const enc = encodeURIComponent;
 const DAY = 86_400_000;
@@ -287,7 +291,7 @@ const firstReads = (ctx) => [
   seesEveryCar(ctx) ? ctx.api.get('integrations/overview') : Promise.resolve(null),
 ];
 const preferredRead = (ctx) => ctx.api.page('cars', { sort: 'custom', limit: 100 }, { maxAgeMs: 30000 });
-export function prefetch(ctx) { return Promise.all([...firstReads(ctx), preferredRead(ctx)]); }
+export function prefetch(ctx) { return Promise.all([...firstReads(ctx), preferredRead(ctx), ctx.admin ? ctx.api.get(DECK_BASE) : null]); }
 
 export async function mount(ctx) {
   const admin = ctx.admin;
@@ -567,7 +571,7 @@ export async function mount(ctx) {
       h('div', { class: 'si-status-top' },
         !s.enabled ? pill('Publishing off', { lg: true }) : s.connected ? pill('Connected', { tone: 'live', lg: true }) : pill('Not connected', { tone: 'warm', lg: true }),
         h('span', { class: 'faint' }, s.broker ? [s.broker, s.tls ? ' · TLS' : ' · no TLS'] : cfg ? 'No broker set' : 'Its address is shown to an admin who sees every car'),
-        h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: async () => { status = await ctx.api.get('settings/mqtt/status').catch(() => status); if (ctx.alive()) { paintStatus(); paintHead(); paintSetup(); } } }, icon('reset', 'ico--sm'), 'Refresh')),
+        h('button', { class: 'btn btn--sm btn--ghost', type: 'button', onclick: async () => { status = await ctx.api.get('settings/mqtt/status', null, { fresh: true }).catch(() => status); if (ctx.alive()) { paintStatus(); paintHead(); paintSetup(); } } }, icon('reset', 'ico--sm'), 'Refresh')),
       // (the counters and the last error move as any car's values go out: the server gives them only to an account
       // that sees every car, null to another)
       s.delivered == null ? note(icon('lock', 'ico--sm'), ' What was delivered, waits or was dropped, and the last error, are shown to an account that sees every car.') : [
@@ -1636,7 +1640,8 @@ export async function mount(ctx) {
   paintHead(); paintBroker(); paintStatus(); paintCarsPub(); paintTopics(); paintValues(); paintSetup(); paintHa(); paintEntities();
   eventsPanel.append(...eventsBody());
   paintEvents(); paintNetwork();
-  await Promise.all([valuesTable?.ready, eventsTable?.ready, logWanted ? paintLog() : null, tesla?.load(), teslafi?.load(), teslamate?.load(), deck.load(), wallConnector?.load(), overview?.load(), conn?.view.load()].filter(Boolean));
+  // (the events table is on MQTT publishing's own page for an admin who sees every car: the tabs do not wait for it)
+  await Promise.all([valuesTable?.ready, pages && !conn ? null : eventsTable?.ready, logWanted ? paintLog() : null, tesla?.load(), teslafi?.load(), teslamate?.load(), deck.load(), wallConnector?.load(), overview?.load(), conn?.view.load()].filter(Boolean));
   if (!ctx.alive()) return;
   overview?.start();
   ctx.ready();

@@ -119,6 +119,7 @@ test('instrument: the Timeline\'s dots and line share one middle at every Interf
         });
         await page.addInitScript((n) => { try { localStorage.setItem('sentrymate.device-size', JSON.stringify(n)); } catch { /* opaque origin */ } }, size);
         await page.goto(origin + route);
+        await page.waitForFunction(() => document.documentElement.dataset.ready, null, { timeout: 30000 }); // (drawn, not still being put together)
         await page.locator(`${within} .tl-rail i`).first().waitFor({ state: 'attached', timeout: 30000 });
         await page.evaluate(() => document.fonts.ready);
         await page.evaluate((within) => { if (within === '.tl-rows') document.querySelector(`${within} .tl-item`).scrollIntoView({ block: 'center', behavior: 'instant' }); }, within);

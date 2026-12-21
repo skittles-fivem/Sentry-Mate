@@ -39,6 +39,10 @@
 //   the run waits until the view is ready and the network (CDP, excluding /api/v1/events) has had no request in
 //   flight for --quiet ms (500 by default). All counts (bytes, requests, duplicates, long tasks) are taken over
 //   the load up to that settle point.
+// view_ready_ms is (a) alone. page_ms is the later of (a) and the last answer to anything asked for before (a): what the
+// page itself waited for. ttu_ms also counts what is loaded in the background afterwards (the other sections' modules
+// from 2 s on), so it says how long the line is busy, not when a person can use the page; after_ready is how many
+// resources of the page (not the service worker's own requests) that was. Compare runs on all of them.
 'use strict';
 const { chromium } = require('playwright');
 const fs = require('fs');
@@ -194,8 +198,10 @@ async function load(page, cdp, url) {
     const res = performance.getEntriesByType('resource').filter((e) => !/\/api\/v1\/events(\?|$)/.test(new URL(e.name).pathname));
     const nav = performance.getEntriesByType('navigation')[0];
     const lastRes = Math.max(nav ? nav.responseEnd : 0, ...res.map((e) => e.responseEnd));
+    const own = p.readyAt == null ? res : res.filter((e) => e.startTime <= p.readyAt);
+    const lastOwn = Math.max(nav ? nav.responseEnd : 0, ...own.map((e) => e.responseEnd));
     const rowsIn = document.querySelectorAll('[data-vl-row], tbody tr:not(.vl-gap):not(.tbl-skel), .lb-row').length;
-    return { listAt: listReq ? listReq.startTime : null, rowsAt: p.rowsAt ?? null, rowsIn, nodes: document.getElementsByTagName('*').length, fcp: fcp ? fcp.startTime : null, readyAt: p.readyAt, ready: p.ready, blocker: p.blocker, lastRes, lt: p.lt,
+    return { listAt: listReq ? listReq.startTime : null, rowsAt: p.rowsAt ?? null, rowsIn, nodes: document.getElementsByTagName('*').length, fcp: fcp ? fcp.startTime : null, readyAt: p.readyAt, ready: p.ready, blocker: p.blocker, lastRes, lastOwn, afterReady: res.length - own.length, lt: p.lt,
       dcl: nav ? nav.domContentLoadedEventEnd : null, load: nav ? nav.loadEventEnd : null, finalPath: location.pathname };
   }, listName).catch((e) => ({ error: String(e) }));
   const list = [...reqs.values()];
@@ -233,6 +239,7 @@ async function load(page, cdp, url) {
     rows_ms: m.rowsAt != null ? Math.round(m.rowsAt) : null,
     list_ms: m.rowsAt != null && m.listAt != null ? Math.round(m.rowsAt - m.listAt) : null, dom_rows: m.rowsIn ?? null, dom_nodes: m.nodes ?? null,
     ttu_ms: ttu,
+    page_ms: m.readyAt != null ? Math.round(Math.max(m.readyAt, m.lastOwn || 0)) : null, after_ready: m.afterReady ?? null,
     dcl_ms: m.dcl != null ? Math.round(m.dcl) : null,
     long_tasks: m.lt ? m.lt.count : null, long_tasks_ms: m.lt ? Math.round(m.lt.total) : null, long_task_max_ms: m.lt ? Math.round(m.lt.max) : null,
     dup_api_gets: dups.reduce((s, d) => s + d.n - 1, 0), dup_api_list: dups, memory_api_gets: api.filter((r) => r.memory).length,
@@ -384,6 +391,8 @@ async function main() {
       const unthrottle = swNet ? await throttleWorkers(dport, NET) : null;
       await ctx.addCookies(cookies);
       await ctx.addInitScript(INIT);
+      // a browser that was signed in at its last page, its cache emptied since (shared/prefetch.js SIGNED_IN_KEY)
+      if (args['signed-in']) await ctx.addInitScript(() => { try { localStorage.setItem('sentrymate.signed-in', '1'); } catch { /* opaque page */ } });
       const page = ctx.pages()[0] || await ctx.newPage();
       const cdp = await ctx.newCDPSession(page);
       await cdp.send('Network.enable');
@@ -398,7 +407,7 @@ async function main() {
         if (args.scroll) r.scroll = await scrollRun(page);
         const row = { pack, pack_served: got, page: pg, phase, ...r };
         results.runs.push(row);
-        console.log(`${pack.padEnd(10)} ${pg.padEnd(8)} ${phase} rows=${r.rows_ms}ms list=${r.list_ms}ms dom_rows=${r.dom_rows} nodes=${r.dom_nodes}${r.scroll ? ` fps=${r.scroll.fps} slow=${r.scroll.slow_frames} p95=${r.scroll.p95_ms}ms` : ''} ttu=${r.ttu_ms}ms fcp=${r.fcp_ms}ms ${(r.bytes / 1024).toFixed(1)}KiB req=${r.requests_static}+${r.requests_api}api dup=${r.dup_api_gets} lt=${r.long_tasks}/${r.long_tasks_ms}ms ${JSON.stringify(r.protocols)}${r.timed_out ? ' TIMEOUT ' + r.blocker : ''}`);
+        console.log(`${pack.padEnd(10)} ${pg.padEnd(8)} ${phase} rows=${r.rows_ms}ms list=${r.list_ms}ms dom_rows=${r.dom_rows} nodes=${r.dom_nodes}${r.scroll ? ` fps=${r.scroll.fps} slow=${r.scroll.slow_frames} p95=${r.scroll.p95_ms}ms` : ''} ttu=${r.ttu_ms}ms ready=${r.view_ready_ms}ms page=${r.page_ms}ms after_ready=${r.after_ready} fcp=${r.fcp_ms}ms ${(r.bytes / 1024).toFixed(1)}KiB req=${r.requests_static}+${r.requests_api}api dup=${r.dup_api_gets} lt=${r.long_tasks}/${r.long_tasks_ms}ms ${JSON.stringify(r.protocols)}${r.timed_out ? ' TIMEOUT ' + r.blocker : ''}`);
       }
       if (args.nav && pg === PAGES[0]) {
         for (const to of PAGES.slice(1)) {
@@ -430,10 +439,10 @@ function table(res) {
     : c.laptop ? `Laptop 1440x900 @1x, CPU x${c.cpu_throttling_rate}, ${c.network_throttled ? `network latency ${c.network.latency} ms` : 'no network throttling'}.\n`
     : `Phone 390x844 @3x, CPU x${c.cpu_throttling_rate}, network latency ${c.network.latency} ms, down ${c.network.downloadThroughput} B/s, up ${c.network.uploadThroughput} B/s.\n`;
   s += `TTU = ${c.ttu}. Warm = ${c.warm}.\n\n`;
-  s += '| pack | page | phase | TTU ms | FCP ms | rows ms | list ms | dom rows | nodes | fps | slow frames | KiB | static req | api req | 304 | dup GETs | long tasks (n / ms) | proto |\n';
-  s += '|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n';
+  s += '| pack | page | phase | TTU ms | view ready ms | page ms | FCP ms | rows ms | list ms | dom rows | nodes | fps | slow frames | KiB | static req | api req | 304 | dup GETs | long tasks (n / ms) | proto |\n';
+  s += '|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n';
   for (const r of res.runs) {
-    s += `| ${r.pack} | ${r.page} | ${r.phase} | ${r.timed_out ? 'timeout' : r.ttu_ms} | ${r.fcp_ms ?? '-'} | ${r.rows_ms ?? '-'} | ${r.list_ms ?? '-'} | ${r.dom_rows ?? '-'} | ${r.dom_nodes ?? '-'} | ${r.scroll?.fps ?? '-'} | ${r.scroll?.slow_frames ?? '-'} | ${(r.bytes / 1024).toFixed(1)} | ${r.requests_static} | ${r.requests_api} | ${r.not_modified} | ${r.dup_api_gets} | ${r.long_tasks} / ${r.long_tasks_ms} | ${Object.keys(r.protocols).join(',')} |\n`;
+    s += `| ${r.pack} | ${r.page} | ${r.phase} | ${r.timed_out ? 'timeout' : r.ttu_ms} | ${r.view_ready_ms ?? '-'} | ${r.page_ms ?? '-'} | ${r.fcp_ms ?? '-'} | ${r.rows_ms ?? '-'} | ${r.list_ms ?? '-'} | ${r.dom_rows ?? '-'} | ${r.dom_nodes ?? '-'} | ${r.scroll?.fps ?? '-'} | ${r.scroll?.slow_frames ?? '-'} | ${(r.bytes / 1024).toFixed(1)} | ${r.requests_static} | ${r.requests_api} | ${r.not_modified} | ${r.dup_api_gets} | ${r.long_tasks} / ${r.long_tasks_ms} | ${Object.keys(r.protocols).join(',')} |\n`;
   }
   // per pack means
   s += '\n| pack | phase | mean TTU ms | mean KiB | mean requests | total dup GETs |\n|---|---|---:|---:|---:|---:|\n';

@@ -771,22 +771,30 @@ export function createClient(options = {}) {
    * Change something: send('PATCH', 'me/preferences', { theme: 'dark' }). Adds the CSRF header and a JSON
    * body (a Blob, ArrayBuffer or FormData body is sent as it is). Resolves to the JSON answer or null.
    * Every kept answer is asked again afterwards (a change may change any read); signing out forgets them.
-   * opts: signal, headers, timeoutMs, params.
+   * opts: signal, headers, timeoutMs, params, only (the one path whose answer the change alters, 'me/preferences' say:
+   * every other kept answer, and every other read under way, stays good).
    */
   async function send(method, path, body, opts = {}) {
     const m = String(method).toUpperCase();
     if (m === 'GET') return get(path, opts.params, opts);
     // a GET started before this change must not answer a caller who asks after it
-    inflight.clear();
-    dropEarly();
-    writes++;
-    markAllDirty();
+    const only = opts.only ? url(opts.only) : null;
+    const outdate = () => {
+      if (!only) { markAllDirty(); return; }
+      const hit = (key) => key.slice(4).split(/[ ?]/, 1)[0] === only; // ('GET ' + address + ' ' + ...)
+      for (const [k, e] of mem) if (hit(k)) { e.dirty = true; e.warmAt = 0; }
+      // (one under way answers those who wait for it and is not kept)
+      for (const [k, e] of [...inflight]) if (hit(k)) { e.superseded = true; inflight.delete(k); }
+    };
+    if (only) delete early[only];
+    else { inflight.clear(); dropEarly(); writes++; }
+    outdate();
     try {
       const r = await exchange(m, path, { params: opts.params, body, headers: opts.headers, signal: opts.signal, accept: opts.accept || 'json', timeoutMs: opts.timeoutMs ?? readTimeoutMs * 2 });
       if (m === 'DELETE' && url(path, opts.params) === url('session')) clearCache();
       return r;
     } finally {
-      markAllDirty();
+      outdate();
     }
   }
 

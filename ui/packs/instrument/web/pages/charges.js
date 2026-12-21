@@ -133,7 +133,8 @@ const curveRead = (ctx, cid, f, span) => ctx.api.get(`cars/${enc(cid)}/charging-
 const DC_COUNTS_AT_ONCE = 4;
 // one car's charges, or, once the fleet is in, those of the address's cars (none there: nothing is asked)
 export async function prefetch(ctx) {
-  const reads = [placesRead(ctx), fleetRead(ctx)];
+  // (the chart library too: the places tables and the fast-charging curve wait for the chart drawn before them)
+  const reads = [placesRead(ctx), fleetRead(ctx), Promise.resolve().then(loadUPlot).catch(() => null)];
   const cid = ctx.car ? ctx.car.id : null;
   let carsParam = null;
   if (!cid) {

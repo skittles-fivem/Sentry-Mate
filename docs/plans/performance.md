@@ -403,6 +403,58 @@ cold 8895 → 8810, phone nav 829 → 828. The harness does not see 1, 4 and 6 (
 no more: its `nav` rows hover a link first and open each page once. For 1 it needs a load on one build and the next on
 another in the same profile, for 3, 4 and 6 a second visit to each page, Back and a change of period.
 
+#### Round 2: the first visit, and what the figures count (2026-12-21)
+
+Measured in one run on GitHub against the build before both rounds (means over 11 pages in ms, 10 for `nav`; warm loads
+with the pause below). Three faults the page tests found were mended after the run and are not in it: they change what
+is drawn, not what is loaded.
+
+| | before | round 1 | round 2 |
+|---|---|---|---|
+| slow phone, first visit, view ready | 3876 | 3798 | 3280 (-15%) |
+| slow phone, again, ready to use | 1097 | 972 | 929 (-15%) |
+| slow phone, to another page, ready to use | 756 | 752 | 643 (-15%) |
+| computer, first visit, ready to use | 392 | 378 | 360 |
+| computer, again | 222 | 220 | 220 |
+| computer, to another page | 90 | 81 | 78 |
+
+The gains written with each change below are the estimates made from the code before that.
+
+**What the figures said.** A cold `ttu_ms` of 8.5 to 10.5 s is not the wait for the page: it counts everything loaded
+after it (the main sections' modules, from 2 s after ready). The view itself was ready at about 4.4 s. A warm load that
+starts before the cold one has settled gets that work instead: that is most of Battery's 5.7 s. `ttu_ms` stays as it
+was; `measure.js` now also gives `page_ms` (view ready, and everything asked for before it is in) beside
+`view_ready_ms`, and how many files came after. Compare rounds on `view_ready_ms`, which older runs have too. With
+`--warm-pause 6000` a warm load starts once the cold one has settled, as for a person who comes back; with `--signed-in`
+a cold load is a returning browser's with an empty cache. A warm row with the pause is not comparable with one without:
+measure the old build again beside the new one.
+
+1. **A page's module and style sheet are asked for side by side, and beside its car.** They came one after another: the
+   session, the car, the module, the sheet. On the first page they now leave as soon as the router starts, also in a
+   browser with no note that it was signed in (files only, no read: a signed-out one may fetch up to about 35 KB it does
+   not need yet), and before the four fonts loaded from script. 0.3 to 0.5 s of a first visit, about 0.15 s with the note,
+   0.15 to 0.3 s on Back, Forward or another page nothing had warmed. The sheet stays off until the page is mounted. One that failed is asked for
+   again when the page is mounted, so a page opened while the server was away is not left without its style. The
+   check for a new build comes first as before, and once more when the car's answer is the first to name one.
+2. **The main sections' style sheets load on idle with their modules** (about 20 KB in all): one request less in front of
+   the first visit to each.
+3. **Battery's history is asked for beside the chart library, not after it**, where nothing had loaded it yet: 0.15 to
+   0.25 s of a first visit. Nothing changes once the library is in.
+4. **Charges loads the chart library with its first reads**: 0.15 to 0.3 s of a first visit, nothing on a warm load.
+5. **Settings: Integrations has one step less**: the Stream Deck link is read with the first reads, the Overview takes the
+   connections just read, and an admin who sees every car no longer waits for the events table, which is on MQTT
+   publishing's own page. 0.15 to 0.2 s, cold, warm and nav.
+
+Left alone:
+- **The table code in the core files** (`router.js` needs only `forgetSorts` of it): out of them, first paint gains about
+  50 ms, but a page with a table whose other parts are all in the core would fetch it after its own module, a round trip
+  more.
+- **Naming the page's files in the server's first answer** (`Link: rel=modulepreload`): 0.2 to 0.4 s more, but the files
+  would share the line with `app.css`, which holds the first paint. Worth trying once 1 is measured.
+- **The worker's second download of the files on a first visit.** Chromium keeps no file of a server whose certificate it
+  does not trust in its disk cache, which would explain it; to be confirmed.
+- **The four fonts loaded from script** (155 KB): later or in parts, text would re-flow once drawn.
+
 # Plan: page speed with a long history
 
 Status (2026-11-23): done. On the owner-sized made-up history every page's calls answer within the target warm and

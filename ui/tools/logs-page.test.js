@@ -1,9 +1,10 @@
 // The Logs page (/cars/{car}/logs), in Chromium on the dev API server: it is in the menu beside Signals, shows the newest
 // lines of the SMO app's log, the CAN logs and the audit log and the newest files of the Sentry USB, each button opens the
 // whole log, a new app line and a new file of the Sentry USB come in by themselves, "Get the logs now" asks a Sentry USB
-// that is connected, a car with none says so and leads to Car control, a log that can't be read says so while the others
-// show, how good the SMO app's connection is stands on top of its log, a watch account has neither the menu entry nor the
-// page, and a phone scrolls only up and down.
+// that is connected, a car with none says so and leads to Car control, the way to the commands sent to the car is there
+// however late the answer that allows it comes, a log that can't be read says so while the others show, how good the
+// SMO app's connection is stands on top of its log, a watch account has neither the menu entry nor the page, and a
+// phone scrolls only up and down.
 // Run: node --test ui/tools/logs-page.test.js. Skipped without Playwright.
 'use strict';
 
@@ -81,6 +82,20 @@ test('the Sentry USB: asked for its logs when it is connected, and a car without
     assert.match(await usb.locator('.lg-sum').textContent(), /^No Sentry USB is paired with this car/);
     assert.match(await usb.locator('.lg-sum a').getAttribute('href'), /^\/settings\/car-control/);
     assert.equal(await usb.locator('button:has-text("Get the logs now")').isVisible(), false);
+  });
+});
+
+test('the commands sent to the car: there on a browser’s first page too, however late the access answer comes', OPTS, async () => {
+  await withPage(['--control', 'ok'], DESKTOP, async ({ page, origin }) => {
+    let letGo;
+    const gate = new Promise((r) => { letGo = r; });
+    await page.route('**/api/v1/account/car-control', async (route) => { await gate; await route.continue(); });
+    const read = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/v1/audit', { timeout: 30000 });
+    await page.goto(`${origin}/cars/c1/logs`, { waitUntil: 'commit' });
+    await read; // (the page is built, and its own reads are made)
+    letGo();
+    await ready(page, 'logs');
+    assert.equal(await page.locator('.lg-log--usb a:has-text("Commands sent to the car")').isVisible(), true);
   });
 });
 

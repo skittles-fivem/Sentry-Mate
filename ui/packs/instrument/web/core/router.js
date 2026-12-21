@@ -7,8 +7,9 @@
 //   2. loads the car for car pages (GET /cars/{car}); an unknown or hidden car shows "not found";
 //   3. works out the period in the car's time zone (the URL's, else the tab's, else the page's default);
 //   4. imports pages/<id>.js (and links pages/<id>.css while the page is mounted, if it says css = true) with
-//      shared/build.js's loadPage: after a server update the tab loads the address in full instead, and a
-//      file that fails is tried once more that way before the page says page_failed (a live refresh takes the module
+//      shared/build.js's loadPage, both asked for beside the car of step 2 (the first page's as soon as the router
+//      starts): after a server update the tab loads the address in full instead, and a file that fails is tried
+//      once more that way before the page says page_failed (a live refresh takes the module
 //      the tab has: the page on screen is never reloaded, a form in it may be half filled);
 //   5. calls mount(ctx). The page draws into ctx.view and calls ctx.ready() after its first render with
 //      data, or ctx.fail(err) when it cannot load. See core/README.md for ctx.
@@ -22,7 +23,7 @@
 
 import * as api from '../shared/api.js';
 import * as state from '../shared/state.js';
-import { loadPage, reloadPage, isPageFailed, firstPageDrawn } from '../shared/build.js';
+import { loadPage, reloadPage, isPageFailed, firstPageDrawn, buildChanged } from '../shared/build.js';
 import { scrolling, afterScroll, SCROLL_REST_MS } from './stage.js';
 import { h, replace, holdScroll, dropHold, builtWith, ready as markReady, failed as markFailed, unready, setTitle as docTitle, on } from '../shared/dom.js';
 import { resolvePeriod, periodParams, periodMoves, shownZone, dayKey } from '../shared/time.js';
@@ -48,6 +49,13 @@ const MAIN = ['car', 'drives', 'drive', 'charges', 'battery', 'statistics', 'tim
 // is swapped in at once, and the jump check, ui/tools/jumps.js, passes with them)
 const takesStale = (id) => !BARE.has(id) && !/^(settings-|import$)/.test(id);
 const pageModule = (id) => import(`../pages/${id}.js`);
+const pageSheetHref = (id) => new URL(`../pages/${id}.css`, import.meta.url).href;
+// a page's module, with its style sheet asked for beside it, not after it (every page has one; it stays off until the
+// page is mounted, see pageCss())
+function pageFiles(id) {
+  pageSheet(id, pageSheetHref(id), { on: false });
+  return pageModule(id);
+}
 const left = new Map();  // address -> where the window was scrolled on that page, for Back / Forward
 let popped = false;      // the address change under way is Back / Forward
 // (the #section too: /help and /help#qa are two places of one page, and Back from the one to the other must find its own)
@@ -149,9 +157,12 @@ export function startRouter() {
   state.startRouting();
   watchLinks(warm);
   // the first page's module, car and first reads load while the session is checked, not after it (a signed-out
-  // browser's reads come back 401 and are forgotten; the sign-in page shows as it would)
+  // browser's reads come back 401 and are forgotten; the sign-in page shows as it would). A browser with no note that it
+  // was signed in reads nothing, but its page's files are asked for all the same: they are the same for everyone
   const first = state.current();
-  if (first && signedInHint()) warm(first).catch(() => {});
+  if (!first) return;
+  if (signedInHint()) warm(first).catch(() => {});
+  else if (pageInfo(first.page) && !BARE.has(first.page)) pageFiles(first.page).catch(() => {}); // (mount() says what fails)
 }
 
 // A link to s may be followed: load its page's module and style sheet, its car, and the first reads the page
@@ -160,7 +171,7 @@ async function warm(s) {
   const id = s.page;
   const info = pageInfo(id);
   if (!info || BARE.has(id) || getMe()?.two_step_setup_only) return; // (behind the wall nothing is read ahead)
-  const modP = pageModule(id);
+  const modP = pageFiles(id);
   // a file that fails while the car is still being read is not an error nobody handles: whoever warms waits for
   // modP below and takes its failure there (and the page itself loads the file again, see mount())
   modP.catch(() => {});
@@ -174,7 +185,6 @@ async function warm(s) {
   const tz = shownZone(car?.time_zone || fallbackZone); // the account's own zone when it chose one
   const period = periodOf(s, info, tz, { warming: true });
   const mod = await modP;
-  if (mod.css) pageSheet(id, new URL(`../pages/${id}.css`, import.meta.url).href, { on: false });
   if (typeof mod.prefetch !== 'function') return;
   await mod.prefetch({
     id, info, state: s, query: s.query, car, carId: s.car, tz, period, params: period ? periodParams(period) : {},
@@ -411,7 +421,7 @@ function counted(sc, tracker = null) {
 
 // pages/<id>.css: on while the page is mounted, off (kept) once it is left, see pageSheet(); resolves when it has
 // loaded (no unstyled flash)
-function pageCss(id) { return pageSheet(id, new URL(`../pages/${id}.css`, import.meta.url).href); }
+function pageCss(id) { return pageSheet(id, pageSheetHref(id)); }
 const dropCss = pageSheetsOff;
 
 // wall: the account may only set two-step sign-in up (core/session.js gate): its page is shown at every address
@@ -531,6 +541,18 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
   if (noticesIn) noticesIn.then(() => { if (alive() && !frame.view().hasChildNodes()) { replace(frame.view(), loadingPage(info.loading ?? 3)); toTop(); } });
   else if (!keepScroll || firstMount) { replace(view, loadingPage(info.loading ?? 3)); toTop(); }
 
+  // the page module and its style sheet, asked for beside the car, not after it: a page opened without a link that
+  // warmed it (the first one, Back, Forward) waits one round trip less. What fails is said below, once the car is in
+  let asked = false;
+  const load = () => {
+    asked = true;
+    // (a page left meanwhile: its file that failed must not load its address over the page opened since)
+    return pageFiles(id).catch((e) => { if (alive()) throw e; return new Promise(() => {}); });
+  };
+  const builtBefore = !buildChanged();
+  const files = live ? null : loadPage(load);
+  files?.catch(() => {});
+
   // the car of a car page
   let car = null;
   if (s.car) {
@@ -569,17 +591,15 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
 
   frame.update({ s, info, car, period, tz });
 
-  // the page module and its style sheet
   let mod;
   try {
-    const load = async () => {
-      const m = await pageModule(id);
-      if (m.css) await pageCss(id);
-      return m;
-    };
     // (a live refresh after a server update: the tab has this module already, and loading the address in full would
     // lose what is typed, open or scrolled to; the next page loads in full)
-    mod = await (live ? load() : loadPage(load));
+    // (a new build was first named after the files were asked for, by the car's answer say: asked again, so the address
+    // is loaded in full; files not asked for yet do that by themselves)
+    mod = await (live ? load() : asked && builtBefore && buildChanged() ? loadPage(load) : files);
+    if (!alive()) return;
+    if (mod.css) await pageCss(id);
   } catch (err) {
     if (!alive()) return;
     console.error(err);
@@ -615,7 +635,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
       if (!alive()) return;
       tracker?.close();
       if (!BARE.has(id)) signedInHint(true);
-      if (!warmedMain) { warmedMain = true; warmModules(MAIN.map((m) => () => pageModule(m))); }
+      if (!warmedMain) { warmedMain = true; warmModules(MAIN.map((m) => () => pageFiles(m))); }
       firstReadyDone();
       shownOnce = true;
       askedRefresh();

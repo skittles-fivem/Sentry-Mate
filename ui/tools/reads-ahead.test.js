@@ -1,14 +1,20 @@
 // A page opened without a link that warmed it (Back, Forward, another period: here the history API) sends its first
 // reads side by side, in Chromium on the dev API server: with the list of cars (Statistics, Charges) or of places
 // (Drives) held back, the reads that depend on nothing in it are asked for all the same, and once everything is in no
-// address was asked for twice. A browser that was signed in at its last page also has its session's reads under way
+// address was asked for twice. Battery's history is asked for while the chart library is held back (until the car opened
+// last was saved: that outdates none of it), and Settings:
+// Integrations' Stream Deck link with its first reads. A page's module and style sheet are asked for while its car is
+// held back (Back, Forward) or, on the first page of a browser with no note that it was signed in, while the session
+// is; Charges asks for the chart library as it mounts. A browser that was signed in at its last page also has its session's reads under way
 // from boot.js, each sent once.
 // Run: node --test ui/tools/reads-ahead.test.js. Skipped when Playwright is not installed.
 'use strict';
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('fs');
 const path = require('path');
+const { pathToFileURL } = require('url');
 const { spawn } = require('child_process');
 
 const UI_DIR = path.dirname(__dirname);
@@ -39,20 +45,36 @@ function devServer() {
 const readyAs = (page, id) => page.waitForFunction((want) => document.documentElement.dataset.ready === want, id, { timeout: 30000 });
 const twice = (urls) => urls.filter((u, i) => urls.indexOf(u) !== i);
 
-// [the address, its page, the read held back, the paths asked for meanwhile]
+// [the address, its page, the read held back, the paths asked for meanwhile, whether to hold it until last_car was saved]
 const PAGES = [
   ['/cars/c1/statistics', 'statistics', (u) => u.pathname === '/api/v1/cars' && u.searchParams.get('sort') === 'name',
     ['cars/c1/statistics', 'cars/c1/mileage', 'cars/c1/drives']],
   ['/cars/c1/charges', 'charges', (u) => u.pathname === '/api/v1/cars' && u.searchParams.get('sort') === 'name',
     ['cars/c1/charges', 'cars/c1/charging-stats', 'charging-stats/places', 'cars/c1/charging-stats/dc-curve']],
   ['/cars/c1/drives', 'drives', (u) => u.pathname === '/api/v1/places', ['cars/c1/drives', 'cars/c1/drive-stats']],
+  // (a car no page before opened: opening it saves it as last_car, 1.5 s later)
+  ['/cars/c2/battery', 'battery', (u) => u.pathname.endsWith('/uPlot.iife.min.js'),
+    ['cars/c2/battery/capacity', 'cars/c2/battery-level', 'cars/c2/projected-range', 'cars/c2/parked'], true],
+  ['/settings/integrations', 'settings-integrations', (u) => u.pathname === '/api/v1/cars' && u.searchParams.get('sort') === 'name',
+    ['integrations/stream-deck']],
 ];
+
+// the router asks for pages/<id>.css beside pages/<id>.js, without knowing what the module says
+test('every page of the menu has its module and its style sheet, and says so', async () => {
+  const web = path.join(UI_DIR, 'packs', 'instrument', 'web');
+  const { PAGES: pages } = await import(pathToFileURL(path.join(web, 'core', 'pages.js')).href);
+  assert.ok(pages.length > 20);
+  for (const { id } of pages) {
+    assert.ok(fs.existsSync(path.join(web, 'pages', `${id}.css`)), `pages/${id}.css`);
+    assert.match(fs.readFileSync(path.join(web, 'pages', `${id}.js`), 'utf8'), /^export const css = true;/m, `pages/${id}.js`);
+  }
+});
 
 test('a page opened without a warmed link asks for its first reads side by side, each once', OPTS, async (t) => {
   const server = await devServer();
   const browser = await playwright.chromium.launch();
   try {
-    for (const [address, id, held, want] of PAGES) {
+    for (const [address, id, held, want, saves] of PAGES) {
       await t.test(id, async () => {
         const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });
         const page = await context.newPage();
@@ -65,6 +87,8 @@ test('a page opened without a warmed link asks for its first reads side by side,
         const gate = new Promise((r) => { letGo = r; });
         await page.route(held, async (route) => { await gate; await route.continue(); });
         page.on('request', (r) => { const u = new URL(r.url()); if (u.pathname.startsWith('/api/v1/')) asked.push(u.pathname.slice(8) + u.search); });
+        const saved = saves ? page.waitForResponse((r) => r.request().method() === 'PATCH' && new URL(r.url()).pathname === '/api/v1/me/preferences', { timeout: 30000 }) : null;
+        saved?.catch(() => {}); // (awaited below)
         await page.evaluate((to) => {
           delete document.documentElement.dataset.ready;
           history.pushState(null, '', to);
@@ -74,6 +98,7 @@ test('a page opened without a warmed link asks for its first reads side by side,
         const missing = () => want.filter((p) => !asked.some((u) => u.split('?')[0] === p));
         while (missing().length && Date.now() < until) await page.waitForTimeout(50);
         assert.deepEqual(missing(), [], 'asked for while the first read is still held back');
+        await saved;
         letGo();
         await readyAs(page, id);
         assert.deepEqual(twice(asked.filter((u) => want.includes(u.split('?')[0]))), [], 'no address twice');
@@ -81,6 +106,108 @@ test('a page opened without a warmed link asks for its first reads side by side,
         await context.close();
       });
     }
+
+    // the files of a page asked for so far (the dev server serves them at their own paths)
+    const filesOf = (page) => {
+      const got = [];
+      page.on('request', (r) => { const p = new URL(r.url()).pathname; if (!p.startsWith('/api/')) got.push(p); });
+      return got;
+    };
+    const waitFor = async (page, got, want) => {
+      const until = Date.now() + 15000;
+      const missing = () => want.filter((p) => !got.includes(p));
+      while (missing().length && Date.now() < until) await page.waitForTimeout(50);
+      assert.deepEqual(missing(), [], 'asked for while the answer before it is held back');
+    };
+    const hold = async (page, pathname) => {
+      let letGo;
+      const gate = new Promise((r) => { letGo = r; });
+      await page.route((u) => u.pathname === pathname, async (route) => { await gate; await route.continue(); });
+      return letGo;
+    };
+    const sheetOn = (page, id) => page.evaluate((x) => [...document.querySelectorAll('link[data-page-css]')].filter((l) => l.media === 'all').map((l) => l.dataset.pageCss).join() === x, id);
+    const EFFICIENCY = ['/pages/efficiency.js', '/pages/efficiency.css']; // (no main section: nothing loads it on idle)
+
+    await t.test('the first page’s files load while the session is checked', async () => {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });
+      const page = await context.newPage();
+      const errors = [], got = filesOf(page), api = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      page.on('request', (r) => { const p = new URL(r.url()).pathname; if (p.startsWith('/api/v1/cars/')) api.push(p); });
+      const letGo = await hold(page, '/api/v1/setup');
+      await page.goto(`${server.origin}/cars/c1/efficiency`, { waitUntil: 'commit' });
+      await waitFor(page, got, EFFICIENCY);
+      assert.deepEqual(api, [], 'nothing of a car is read by a browser that may be signed out');
+      letGo();
+      await readyAs(page, 'efficiency');
+      assert.equal(got.filter((p) => p === EFFICIENCY[0]).length, 1, 'the module once'); // (a sheet turned on may be named again from the cache)
+      assert.ok(await sheetOn(page, 'efficiency'), 'its style sheet alone is on');
+      assert.deepEqual(errors, []);
+      await context.close();
+    });
+
+    await t.test('a page’s files load while its car is read, and the page before keeps its style sheet meanwhile', async () => {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });
+      const page = await context.newPage();
+      const errors = [], got = filesOf(page);
+      page.on('pageerror', (e) => errors.push(e.message));
+      await page.goto(`${server.origin}/help`);
+      await readyAs(page, 'help');
+      // (past the seconds a kept answer of the car is taken for: the read goes out and is held)
+      await page.evaluate(async () => { (await import('/shared/api.js')).clearApiCache(); });
+      const letGo = await hold(page, '/api/v1/cars/c1');
+      const car = page.waitForRequest((r) => new URL(r.url()).pathname === '/api/v1/cars/c1', { timeout: 15000 });
+      await page.evaluate(() => {
+        delete document.documentElement.dataset.ready;
+        history.pushState(null, '', '/cars/c1/efficiency');
+        window.dispatchEvent(new PopStateEvent('popstate', { state: null }));
+      });
+      await car;
+      await waitFor(page, got, EFFICIENCY);
+      assert.ok(await sheetOn(page, 'help'), 'the new sheet is off until the page is mounted');
+      letGo();
+      await readyAs(page, 'efficiency');
+      assert.equal(got.filter((p) => p === EFFICIENCY[0]).length, 1, 'the module once'); // (a sheet turned on may be named again from the cache)
+      assert.ok(await sheetOn(page, 'efficiency'), 'its style sheet alone is on');
+      assert.deepEqual(errors, []);
+      await context.close();
+    });
+
+    await t.test('a style sheet that failed while the car was read is asked for again', async () => {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });
+      const page = await context.newPage();
+      await page.goto(`${server.origin}/help`);
+      await readyAs(page, 'help');
+      await page.evaluate(async () => { (await import('/shared/api.js')).clearApiCache(); });
+      const letGo = await hold(page, '/api/v1/cars/c1');
+      let asked = 0;
+      await page.route((u) => u.pathname === EFFICIENCY[1], (route) => (asked++ === 0 ? route.abort('failed') : route.continue()));
+      const failed = page.waitForEvent('requestfailed', { predicate: (r) => new URL(r.url()).pathname === EFFICIENCY[1], timeout: 15000 });
+      await page.evaluate(() => {
+        delete document.documentElement.dataset.ready;
+        history.pushState(null, '', '/cars/c1/efficiency');
+        window.dispatchEvent(new PopStateEvent('popstate', { state: null }));
+      });
+      await failed;
+      await page.waitForFunction(() => !document.querySelector('link[data-page-css="efficiency"]'), null, { timeout: 15000 });
+      letGo();
+      await readyAs(page, 'efficiency');
+      assert.ok(await sheetOn(page, 'efficiency'));
+      assert.ok(await page.evaluate(() => document.querySelector('link[data-page-css="efficiency"]').sheet?.cssRules.length > 0), 'the page has its style');
+      await context.close();
+    });
+
+    await t.test('Charges asks for the chart library with its first reads', async () => {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });
+      const page = await context.newPage();
+      const got = filesOf(page);
+      const letGo = await hold(page, '/api/v1/cars/c1/charging-stats');
+      await page.goto(`${server.origin}/cars/c1/charges`, { waitUntil: 'commit' });
+      await waitFor(page, got, ['/vendor/uplot/uPlot.iife.min.js']);
+      letGo();
+      await readyAs(page, 'charges');
+      await context.close();
+    });
 
     await t.test('the reads boot.js sends are the ones the page takes', async () => {
       const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, serviceWorkers: 'block' });

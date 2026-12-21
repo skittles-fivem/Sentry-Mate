@@ -78,6 +78,14 @@ What is measured (see the header of measure.js for detail)
            .page--loading, .lb-loading, .loading-grid, .loading-head, .skeleton*) ; the last responseEnd of any
            resource except /api/v1/events ). The run waits for that plus 500 ms with nothing in flight
            (Playwright's view of requests, workers included; SSE excluded). Counts are taken up to that point.
+           It counts what loads in the background after the view is ready too, so read it with:
+  view ready  (view_ready_ms) the view's part of it alone
+  page     (page_ms) the later of view ready and the last answer to anything asked for before it (the page's own work,
+           without the background loads; after_ready counts those)
+  --warm-pause 6000 lets the service worker finish installing and the background loads end before the warm load, as for
+           a person who comes back; without it a warm row can hold the rest of the cold load
+  --signed-in  the profile carries the note of a browser that was signed in at its last page (an emptied cache, not a
+           first visit): its session reads leave from boot.js
   long tasks  PerformanceObserver 'longtask' (buffered, injected by addInitScript): count, total ms, max
   dup GETs    identical API GET URLs (path+query) requested more than once during the load (SSE excluded): sum of n-1;
               a stale-ok read the service worker answers from its memory (X-Sentry-Mate-Stale) reaches no server

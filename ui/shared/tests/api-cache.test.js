@@ -113,6 +113,50 @@ test('a change that succeeds makes every kept answer be asked again; maxAgeMs an
   assert.equal(f.gets().length, 2, 'the 304 made it fresh again');
 });
 
+test('a change that says which one path it alters (only) leaves every other kept answer and read under way good', async () => {
+  let gate = null;
+  const f = server({
+    'me/preferences': (init, n) => ({ body: { n }, etag: `W/"p${n}"` }),
+    '*': (init, n) => ({ body: { n }, etag: 'W/"same"' }),
+  });
+  const slow = async (url, init) => { const r = await f(url, init); if (gate && init.method === 'GET') await gate.promise; return r; };
+  slow.gets = f.gets;
+  const api = createClient({ fetch: slow, localNow: () => 1000 });
+  const save = () => api.patch('me/preferences', { last_car: 'c2' }, { only: 'me/preferences' });
+  const capacity = await api.prefetch('cars/c1/battery/capacity', { x: 'time' });
+  await api.get('me/preferences', null, { maxAgeMs: 60000 });
+  await save();
+  assert.equal(await api.get('cars/c1/battery/capacity', { x: 'time' }), capacity, 'still warm: taken at once');
+  assert.equal(f.gets('cars/c1/battery/capacity').length, 1);
+  await api.get('me/preferences', null, { maxAgeMs: 60000 });
+  assert.equal(f.gets('me/preferences').length, 2, 'the changed one is asked again');
+
+  // the same for reads under way: another path's is joined and kept warm, the changed one's is neither
+  gate = deferred();
+  const level = api.prefetch('cars/c1/battery-level');
+  const prefs = api.get('me/preferences');
+  await settle();
+  await save();
+  const joined = api.get('cars/c1/battery-level');
+  const after = api.get('me/preferences', null, { maxAgeMs: 60000 });
+  await settle();
+  assert.equal(f.gets('cars/c1/battery-level').length, 1, 'joined');
+  assert.equal(f.gets('me/preferences').length, 4, 'not answered by the read from before the change');
+  gate.resolve();
+  gate = null;
+  assert.equal(await joined, await level);
+  await Promise.all([prefs, after]);
+  await api.get('cars/c1/battery-level');
+  assert.equal(f.gets('cars/c1/battery-level').length, 1, 'kept warm');
+  assert.deepEqual(await api.get('me/preferences', null, { maxAgeMs: 60000 }), await after, 'the newer answer is the one kept');
+  assert.equal(f.gets('me/preferences').length, 4);
+
+  // a change that says nothing of the kind outdates everything
+  await api.patch('me/preferences', { theme: 'dark' });
+  await api.get('cars/c1/battery-level');
+  assert.equal(f.gets('cars/c1/battery-level').length, 2);
+});
+
 test('signing out (DELETE session) and a 401 forget every kept answer', async () => {
   let signedIn = true;
   const f = server({

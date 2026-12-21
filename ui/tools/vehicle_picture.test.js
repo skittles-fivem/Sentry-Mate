@@ -295,7 +295,7 @@ test('the fit dialog turns a server picture twice when R is pressed twice in a r
     await s.page.keyboard.press('r');
     // let both turns finish; two quarter turns are a half turn, so the picture has its own sides again (when the second
     // turn started from the original and not from the first one's result, one quarter turn would be left: the sides swapped)
-    await s.page.waitForTimeout(1500);
+    await s.page.waitForFunction(([w, h]) => { const i = document.querySelector('dialog[open] .pic-fit-img'); return i?.src.startsWith('blob:') && i.naturalWidth === w && i.naturalHeight === h; }, [w0, h0], { timeout: 20000 }).catch(() => {}); // (said below)
     const after = await dlg.locator('.pic-fit-img').evaluate((i) => ({ src: i.src.slice(0, 5), size: [i.naturalWidth, i.naturalHeight] }));
     assert.equal(after.src, 'blob:', 'the picture was turned');
     assert.deepEqual(after.size, [w0, h0], 'two turns are a half turn');

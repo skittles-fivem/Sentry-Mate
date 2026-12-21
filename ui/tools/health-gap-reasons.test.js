@@ -3,7 +3,8 @@
 // (`unreadable`) and a log that names another car's VIN (`other_vin`) are not "the log failed its check" (that is
 // `failed_check`: a signature, hash or chain that did not hold), and no reason is shown as its code.
 // A day whose stored logs the server could not read is named under "Missing on the server", which then does not say
-// every log is here.
+// every log is here. A `health` event (the last 30 days) that comes in before the page's own read of a longer period is
+// neither drawn nor kept in place of it.
 // Run: node --test ui/tools/health-gap-reasons.test.js. Skipped when Playwright is not installed.
 'use strict';
 
@@ -112,6 +113,43 @@ for (const pack of BUILTIN_PACKS) {
         }
       }
       assert.deepEqual([...seen].sort(), Object.keys(WORDS).sort(), 'every reason was looked at');
+      assert.deepEqual(errors, []);
+      await context.close();
+    } finally {
+      await server.stop();
+      await browser.close();
+    }
+  });
+}
+
+for (const pack of BUILTIN_PACKS) {
+  test(`${pack}: Data health shows its period's unknown time, not a live event's 30 days that overtook the first read`, { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async () => {
+    const browser = await playwright.chromium.launch();
+    const server = await devServer(pack);
+    try {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      // the page's live stream, so that an event can be given to it at a chosen moment
+      await page.addInitScript(() => {
+        window.EventSource = class extends window.EventSource { constructor(...a) { super(...a); window.testStream = this; } };
+      });
+      const health = async (q) => (await context.request.get(`${server.origin}/api/v1/cars/c1/health${q}`)).json();
+      const month = await health(''), all = await health('?from_ms=0');
+      assert.ok(month.unknown_spans.length > 0 && all.unknown_spans.length > month.unknown_spans.length, 'more unknown time than in the last 30 days');
+      let letGo, asked;
+      const gate = new Promise((r) => { letGo = r; }), held = new Promise((r) => { asked = r; });
+      await page.route((u) => u.pathname === '/api/v1/cars/c1/health', async (route) => { asked(); await gate; await route.continue(); });
+      await page.goto(`${server.origin}/cars/c1/health?preset=all`, { waitUntil: 'commit' });
+      await held; // (the page follows the events from just before it reads)
+      const shown = () => page.evaluate(() => document.querySelectorAll('.hl-span-list li').length);
+      await page.evaluate((data) => { window.testStream.dispatchEvent(new MessageEvent('health', { data: JSON.stringify(data) })); }, { car: 'c1', health: month });
+      assert.equal(await shown(), 0, 'nothing of the 30 days is drawn as the whole period');
+      assert.notEqual(await page.evaluate(() => document.documentElement.dataset.ready), 'health');
+      letGo();
+      await page.waitForFunction(() => document.documentElement.dataset.ready === 'health', null, { timeout: 30000 });
+      assert.equal(await shown(), all.unknown_spans.length, 'the whole period');
       assert.deepEqual(errors, []);
       await context.close();
     } finally {

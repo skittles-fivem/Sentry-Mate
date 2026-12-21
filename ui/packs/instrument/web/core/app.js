@@ -73,6 +73,8 @@ setLazy(true);
 initFrame();
 watchTables();
 markScrolling(); // data-scrolling: app.css pauses the endless pulses while the page scrolls
+startRouter();
+// (after the router: the first page's module and style sheet are asked for before these 155 KB)
 // every face of the pack's fonts, loading from the start: a weight first used deep in a page (a bold figure, a
 // mono value) is in before that page says it is ready, so text never re-flows under the reader when it swaps in
 if (document.fonts?.load) {
@@ -80,7 +82,6 @@ if (document.fonts?.load) {
     '500 1em "SM Inter Display"', '600 1em "SM Inter Display"', '400 1em "SM JetBrains Mono"']) document.fonts.load(f).catch(() => {});
 }
 
-startRouter();
 // once the first page is ready (at most FIRST_PAGE_MS): the next load draws from what the service worker keeps.
 // Not before: on a first visit the worker fetches the files it keeps, and on a slow line that took the first page's
 // bandwidth

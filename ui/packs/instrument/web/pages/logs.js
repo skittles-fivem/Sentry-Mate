@@ -15,7 +15,7 @@ import { actionLabel } from '../shared/audit.js';
 import { icon } from '../core/icons.js';
 import { pageHead, panel, tag } from '../core/page.js';
 import { emptyState, statePanel, errorWords } from '../core/states.js';
-import { inMenu } from '../core/control-access.js';
+import { inMenu, refreshAccess } from '../core/control-access.js';
 import { pageInfo } from '../core/pages.js';
 import { flash } from '../core/flash.js';
 import { once } from '../core/form.js';
@@ -134,12 +134,14 @@ export async function mount(ctx) {
       if (e?.name !== 'AbortError') flash(askRefused(e) || `Could not ask: ${errorWords(e).text}`, { kind: 'error' });
     }
   }) }, icon('reset', 'ico--sm'), 'Get the logs now');
+  // (the commands sent to the car are no log of the Sentry USB: they stay in Controls)
+  const hasControls = () => inMenu(pageInfo('controls'), cid);
+  const commands = h('a', { class: 'btn', hidden: !hasControls(), href: state.buildUrl('controls', { car: cid }) }, icon('steer', 'ico--sm'), 'Commands sent to the car');
   const usb = log({
     key: 'usb', title: 'Sentry USB logs', ic: 'logs', what: 'the files with the newest lines',
     about: 'What the Sentry USB in the car writes down: saving the footage, its Bluetooth, its Wi-Fi and its restarts.',
     href: state.buildUrl('pi-logs', { car: cid }), open: 'Open the Sentry USB logs',
-    // (the commands sent to the car are no log of the Sentry USB: they stay in Controls)
-    extra: [askBtn, inMenu(pageInfo('controls'), cid) ? h('a', { class: 'btn', href: state.buildUrl('controls', { car: cid }) }, icon('steer', 'ico--sm'), 'Commands sent to the car') : null],
+    extra: [askBtn, commands],
     read: async (opts) => {
       const o = await readOverview(ctx.api, cid, opts);
       askBtn.hidden = !o.can_ask;
@@ -164,8 +166,11 @@ export async function mount(ctx) {
   });
 
   const logs = [app, can, usb, audit];
-  await Promise.all([...logs.map((l) => l.load()), loadLink()]);
+  // (a browser's first page is built before it is known whether the account has Controls for this car: the frame's read
+  // of that is waited for beside the logs, before anything is drawn. It never rejects)
+  await Promise.all([hasControls() ? null : refreshAccess(), ...logs.map((l) => l.load()), loadLink()]);
   if (!ctx.alive()) return;
+  commands.hidden = !hasControls();
   replace(ctx.view,
     pageHead({ eyebrow: ctx.car.name, title: ctx.info.title, purpose: ctx.info.purpose, sub: [`Times in ${tzName(tz)}`] }),
     h('div', { class: 'lg' }, logs.map((l) => l.el)));
