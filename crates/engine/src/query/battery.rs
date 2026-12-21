@@ -27,11 +27,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 const DAY: u64 = 86_400_000;
 const HOUR: u64 = 3_600_000;
 /// The key/value namespace of the pack readings kept per day.
 pub const PACK_NS: &str = "battery";
+/// The name the days' pack readings are kept under in memory.
+const DAY_PACKS: &str = "day-packs";
 /// A history that starts below this odometer reading counts as starting with the car new (its first 30 days give
 /// the "when new" values).
 const NEW_BELOW_KM: f64 = 5_000.0;
@@ -200,14 +203,28 @@ fn day_logs(rec: &records::DayRec) -> Option<(Vec<(&String, &records::LogEntry)>
 /// The pack reading of one UTC record day (days since 1970): from the kept one while the day's logs are the same,
 /// else from the logs' own readings (newest log first, until one has a full-pack value): kept from an earlier read of
 /// the log ([`super::pack_logs`]), else decoded now (unless the query may not decode); and kept. A log that did not
-/// read ends it with nothing kept for the day (the inner `Err`).
+/// read ends it with nothing kept for the day (the inner `Err`). A reading found kept stays in memory while neither
+/// the day's record nor the kept one is written: the Battery page looks at up to 150 days several times over, and a
+/// day's record is big.
 fn work_out_day(e: &Engine, c: &Car, d: u32) -> QResult<Worked> {
-    let rec = records::day_shared(e.db(), c.id, d)?;
-    let Some((logs, stamp)) = day_logs(&rec) else { return Ok(Ok(None)) };
     let key = day_key(c.id, d);
+    // (told before either is read: one written meanwhile has another number)
+    let at = records::day_stamp(e.db(), c.id, d)?.zip(e.db().kv().stamp(PACK_NS, &key)?);
+    let at = at.map(|at| crate::memo::key(&at));
+    if let Some(at) = at
+        && let Some(reading) = e.grouped::<Option<PackReading>>(c.id, DAY_PACKS, u64::from(d), at)
+    {
+        return Ok(Ok((*reading).clone()));
+    }
+    let rec = records::day_read(e.db(), c.id, d, at.is_some())?;
+    let Some((logs, stamp)) = day_logs(&rec) else { return Ok(Ok(None)) };
     if let Some(kept) = records::kept::<PackDay>(e.db(), PACK_NS, &key)?
         && kept.stamp == stamp
     {
+        if let Some(at) = at {
+            let bytes = std::mem::size_of::<PackReading>() + 64;
+            e.keep_grouped(c.id, DAY_PACKS, u64::from(d), at, Arc::new(kept.reading.clone()), bytes);
+        }
         return Ok(Ok(kept.reading));
     }
     let profile = profile_of(c);

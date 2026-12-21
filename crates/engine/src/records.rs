@@ -697,6 +697,23 @@ pub(crate) fn forget_kept_day(db: &Db, car: CarId, d: u32) {
     }
 }
 
+/// A number of what the day's record is stored as now, told without reading the record ([`db::Kv::stamp`]): what is
+/// worked out from the record can be kept with it. `None`: none can be told now (written a moment ago, no record, or
+/// held in memory: [`Hold`]).
+pub(crate) fn day_stamp(db: &Db, car: CarId, d: u32) -> Result<Option<u64>> {
+    let key = format!("car/{car}/day/{d}");
+    if held_get::<DayRec>(db, &key).is_some() {
+        return Ok(None);
+    }
+    Ok(db.kv().stamp(NS, &key)?)
+}
+
+/// The day's record to work out what is kept with a stamp taken before ([`day_stamp`], `stamped`): as written, never
+/// what a hold begun meanwhile keeps in memory (it may go unwritten). Without one, [`day_shared`].
+pub(crate) fn day_read(db: &Db, car: CarId, d: u32, stamped: bool) -> Result<std::sync::Arc<DayRec>> {
+    if stamped { day_written(db, car, d) } else { day_shared(db, car, d) }
+}
+
 /// A day's record of the car as stored ([`DayStored::read`] reads it as [`day_shared`] does).
 pub(crate) fn day_stored(db: &Db, car: CarId, d: u32) -> Result<DayStored> {
     let key = format!("car/{car}/day/{d}");
@@ -745,9 +762,14 @@ impl DayStored {
 }
 
 pub(crate) fn put_day(db: &Db, car: CarId, d: u32, rec: &DayRec) -> Result<()> {
+    put_day_shared(db, car, d, std::sync::Arc::new(rec.clone()))
+}
+
+/// [`put_day`] of a record that is the caller's to give (not copied again).
+fn put_day_shared(db: &Db, car: CarId, d: u32, rec: std::sync::Arc<DayRec>) -> Result<()> {
     let key = format!("car/{car}/day/{d}");
     let gone = rec.logs.is_empty() && rec.cuts.is_empty();
-    if held_put(db, &key, (!gone).then(|| std::sync::Arc::new(rec.clone()))) {
+    if held_put(db, &key, (!gone).then(|| rec.clone())) {
         return Ok(());
     }
     write_day(db, &key, rec)
@@ -761,7 +783,7 @@ pub(crate) fn edit_day(db: &Db, car: CarId, d: u32, f: impl FnOnce(&mut DayRec))
     let Some(slot) = held_take::<DayRec>(db, &key) else {
         let mut rec = day(db, car, d)?;
         f(&mut rec);
-        return put_day(db, car, d, &rec);
+        return put_day_shared(db, car, d, std::sync::Arc::new(rec));
     };
     let mut rec = match slot {
         Slot::Is(mut r) => std::mem::take(std::sync::Arc::make_mut(&mut r)),
@@ -776,23 +798,22 @@ pub(crate) fn edit_day(db: &Db, car: CarId, d: u32, f: impl FnOnce(&mut DayRec))
 }
 
 /// A day's record written (removed when it holds nothing), and kept as written for the next read.
-fn write_day(db: &Db, key: &str, rec: &DayRec) -> Result<()> {
+fn write_day(db: &Db, key: &str, rec: std::sync::Arc<DayRec>) -> Result<()> {
     let key = key.to_string();
     if rec.logs.is_empty() && rec.cuts.is_empty() {
         db.kv().delete(NS, &key)?;
         return Ok(());
     }
-    let bytes = serde_json::to_vec(rec).map_err(|e| crate::Error::Damaged(format!("{key}: {e}")))?;
+    let bytes = serde_json::to_vec(&*rec).map_err(|e| crate::Error::Damaged(format!("{key}: {e}")))?;
     // (the lists' digest keeps the day's newest judged log, worked out here rather than read back)
     if db.kv().observed() {
-        let note = crate::digest::Note::Day(crate::query::fleet::judged_of(rec));
+        let note = crate::digest::Note::Day(crate::query::fleet::judged_of(&rec));
         db.kv().put_noted(NS, &key, &bytes, &note)?;
     } else {
         db.kv().put(NS, &key, &bytes)?;
     }
     // the record as written is what reading these bytes gives (`a_day_record_reads_back_as_it_was_written`): kept,
     // so the next read of the day (the log's window, the next log) does not read it into a DayRec again
-    let rec = std::sync::Arc::new(rec.clone());
     let gone = DAY_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keep(kv_of(db), key, bytes, rec);
     drop(gone);
     Ok(())
@@ -852,7 +873,7 @@ impl Holdable for Dirty {
 impl Holdable for DayRec {
     const RANK: u8 = 2;
     fn write(db: &Db, key: &str, v: Option<&Self>) -> Result<()> {
-        write_day(db, key, v.unwrap_or(&DayRec::default()))
+        write_day(db, key, std::sync::Arc::new(v.cloned().unwrap_or_default()))
     }
 }
 

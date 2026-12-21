@@ -66,10 +66,15 @@ fn the_script_keeps_to_its_rules() {
         "const other = serverBuild !== null && keptBuild !== null && keptBuild !== serverBuild;",
         "if (fresh || other) {",
         "if (!was || was === serverBuild) return;",
-        "await keepShell(page, gen, kept);",
+        "await keepShell(page, gen);",
         "if (lasting(res)) event.waitUntil(keepFile(key, res.clone(), gen));",
         "if (lasting(res)) await keepFile(key, res, gen);",
         "return keepable(res) && /\\bimmutable\\b/i.test(res.headers.get('cache-control') || '');",
+        // a file kept of an older version is used again only when the server says (304) its bytes are the new file's
+        "headers: { 'If-None-Match': tag }",
+        "if (res.status !== 304) return res;",
+        "return new Response(old.body, { status: 200, headers });",
+        "if (own && whole && !warming.size && gen === generation) await prune(version);",
         // the API: the live stream as it is, answers in memory only
         "if (path === '/api/v1/events' || path.startsWith('/api/v1/events/')) return;",
         "const memory = new Map();",
@@ -79,6 +84,7 @@ fn the_script_keeps_to_its_rules() {
         "const MEMORY_AGE_MS = 10 * 60 * 1000;",
         "const STALE_OK = 'X-Sentry-Mate-Stale-Ok';",
         "const STALE = 'X-Sentry-Mate-Stale';",
+        "const STALE_FOR = 'X-Sentry-Mate-Stale-For';",
         // a kept answer tells the server's time now, as a fresh one does
         "const NOW = 'X-Sentry-Mate-Now-Ms';",
         "if (e.server !== null) headers[NOW] = String(e.server + age);",

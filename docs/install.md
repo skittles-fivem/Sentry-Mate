@@ -324,6 +324,10 @@ container reaches its limit, so it doesn't need room of its own. Sentry Mate als
 a cache of its own of up to a quarter of the memory left under the limit (at most 4 GB): with a limit, it keeps
 less.
 
+The published image uses mimalloc for its memory: it works through the car's logs in about half the time, and keeps
+about 200 MB more memory at hand for it (150 to 300 MB in use, about 350 MB while it is busy). To do without it, build
+the image yourself with `--build-arg MIMALLOC=0`.
+
 The published image does not do the following: its binary is static, built with musl, and `/system/health` says
 `"allocator": "other"` with no figures (`malloc`). A server built for Linux with glibc (a development build, or one you
 build yourself) caps glibc's malloc at 4 arenas and gives freed memory back to the system every 30 s when much is

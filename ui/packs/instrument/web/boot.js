@@ -21,6 +21,9 @@
 //   the standard size, with no Auto and no account size on top. Absent (Automatic, the default), the account's
 //   values above apply. The theme copy works the same way. core/display.js owns these values
 // after start-up (window.uiRoot is its only link to this file).
+//
+// It also sends the first reads of a browser that was signed in at its last page, before the modules are in (at the
+// end of this file).
 (function () {
   var root = document.documentElement;
   var KEY = 'sentrymate.interface';
@@ -126,4 +129,26 @@
     effectiveTheme: effectiveTheme, applyTheme: applyTheme,
     saved: function () { return saved; },
   };
+})();
+
+// The reads every first page waits for: who is signed in, the notices, and the car of the address with its map
+// settings. The modules would ask for them only once they are all loaded and run; sent here they are on their way
+// meanwhile. shared/api.js takes each of them once, in place of a request of its own (window.smEarly), so nothing is
+// shown sooner than the session check allows. Only with the note of a browser that was signed in (shared/prefetch.js
+// SIGNED_IN_KEY): a signed-out one asks nothing here.
+(function () {
+  try {
+    if (localStorage.getItem('sentrymate.signed-in') !== '1' || !window.fetch || !window.AbortController) return;
+    var paths = ['setup', 'me', 'me/preferences', 'notices'];
+    var car = /^\/cars\/([^/]+)/.exec(location.pathname);
+    if (car) paths.push('cars/' + encodeURIComponent(decodeURIComponent(car[1])), 'maps/config');
+    var early = {};
+    paths.forEach(function (p) {
+      var stop = new AbortController();
+      var res = fetch('/api/v1/' + p, { headers: { Accept: 'application/json' }, credentials: 'same-origin', cache: 'no-cache', signal: stop.signal });
+      var e = early['/api/v1/' + p] = { at: Date.now(), got: 0, res: res, stop: stop };
+      res.then(function () { e.got = Date.now(); }, function () { /* the read that takes it says so */ });
+    });
+    window.smEarly = early;
+  } catch (e) { /* the modules ask themselves */ }
 })();

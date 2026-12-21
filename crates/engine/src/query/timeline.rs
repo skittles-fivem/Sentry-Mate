@@ -1356,27 +1356,10 @@ pub(crate) fn pending_why(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec
 /// read, or never stored), pauses in recording and lost frames of decoded logs, gaps in each key's chain, and logs
 /// that arrived and are not worked on yet.
 pub(crate) fn why_unknown(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Vec<Why>> {
-    use crate::records::{self, Outcome};
-    let db = e.db();
-    let meta = records::meta(db, car)?;
+    let meta = crate::records::meta(e.db(), car)?;
     let mut out = pending_why(e, car, a, b)?;
-    for (_, en) in records::entries_between(db, car, &meta, a, b)? {
-        match &en.outcome {
-            Outcome::Hole { from_ms, to_ms, reason } => {
-                let (reason, cause) = hole_why(reason);
-                out.push(Why { from_ms: *from_ms, to_ms: *to_ms, reason, cause });
-            }
-            Outcome::Decoded { facts, .. } => {
-                for n in &facts.not_recorded {
-                    let from = n.paused_ms.map_or(n.at_ms.saturating_sub(1), |p| n.at_ms.saturating_sub(p));
-                    out.push(Why { from_ms: from, to_ms: n.at_ms, reason: "not_recorded", cause: "not_recorded" });
-                }
-                if facts.dropped > 0 {
-                    let (x, y) = facts.span();
-                    out.push(Why { from_ms: x, to_ms: y, reason: "dropped_frames", cause: "unknown" });
-                }
-            }
-        }
+    for day in super::day_marks::over(e, car, &meta, a, b)? {
+        out.extend(day.whys(a, b).cloned());
     }
     for (x, y) in chain_gaps(e, car)? {
         if y > a && x < b {

@@ -378,6 +378,31 @@ desktop 1 run, in ms:
 - Checks: `jumps.test.js` (Instrument) clean 3 times in a row, `check.js --pixel` and `--stable` on the drive page
   pass, and the full checks before the hand-off.
 
+#### Return visits, page changes and the first load after an update (2026-12-21)
+
+Measured in one cloud run beside the build before it (time to usable, ms, the mean of all pages): phone warm 1442 → 1149
+(without Battery, whose loads vary by seconds: about 1217 → 1113), desktop warm 358 → 323, desktop nav 129 → 113, phone
+cold 8895 → 8810, phone nav 829 → 828. The harness does not see 1, 4 and 6 (below).
+
+1. **After an update, files that did not change are not sent again.** One changed line gives every file a new address, so
+   the first load fetched all of them (fonts 282 KB, MapLibre 365 KB, every chunk). The worker now asks for a file it
+   holds of the older version with that copy's tag, and a `304` puts it under the new address. The older version goes
+   once a page of the new one has drawn. A tab open across the update has the new files fetched 5 s later. Browsers
+   without the worker gain nothing.
+2. **The session's reads leave from `boot.js`** (`/setup`, `/me`, preferences, notices, the car, the map settings), before
+   the modules are loaded and run; `api.js` takes each once. Only in a browser that was signed in at its last page.
+3. **The 100 ms given to a fresh answer count once per page**, not once per step of its chain of reads.
+4. **A page is not built twice for a period that merely ends a few seconds later** (up to a minute), nor for a car
+   record that differs only in its `now`.
+5. **After a reload the worker's kept answers match a period that ends now** (statistics, series, activity, lists), as the
+   tab's own already did.
+6. **Statistics, Charges and Drives send their first reads side by side** on Back, Forward and another period too, and
+   with several cars; Statistics asks for its rows, mileage and longest drives at once.
+
+`measure.js` shows 2, 3 and 5 in the warm rows (view ready, and the start of the first `/api/` request in a trace), and
+no more: its `nav` rows hover a link first and open each page once. For 1 it needs a load on one build and the next on
+another in the same profile, for 3, 4 and 6 a second visit to each page, Back and a change of period.
+
 # Plan: page speed with a long history
 
 Status (2026-11-23): done. On the owner-sized made-up history every page's calls answer within the target warm and
@@ -714,6 +739,12 @@ cores, four at most. One car's logs are worked on one after the other by design,
 with several cars catching up at once and nothing else; left as it is.
 
 ## CAN logs through the engine, and a car rebuilt whole
+
+**2026-12-21: mimalloc is on in the image.** Two cloud runs of the image's kind of build (musl, 6 made-up days, 766 logs),
+seconds for the logs found at the start: musl's malloc 11.0 and 8.4, mimalloc 4.9 and 5.4; the car rebuilt whole 9.1 and
+8.4, then 3.9 and 5.0. Memory after it 41 MB, then 150 to 300 MB; at most 144 MB, then about 360 MB. Thin link-time
+optimisation with one codegen unit on top gave nothing clear and builds far longer: left out. Without mimalloc, the kept
+value reads and drive figures of the same day took the logs found at the start from about 11.1 to 9.5 s.
 
 **How it is measured.** `PERF_DAYS=30 cargo test --release -p sentry-mate measure_engine -- --ignored --nocapture`
 (`crates/sentry-mate/src/perf_engine.rs`): 30 made-up days of SMO logs (2,341 one-minute logs, a frame a second per

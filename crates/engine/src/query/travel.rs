@@ -13,6 +13,7 @@
 //! and never taken for the city. With no town list loaded (or no town near) a stop's town, region and country are
 //! null, and grouping by them puts those stops under one unknown key (`-`).
 
+use super::dayparts::DriveStamps;
 use super::drives::{Best, each, page_of};
 use super::reports::{LONGEST_DRIVE_MS, drive_from, still_unknown, unknown_spans};
 use super::system::Shown;
@@ -28,6 +29,7 @@ use model::{Car, CarId, Charge, Drive};
 use serde::Serialize;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 const DAY: u64 = 86_400_000;
 
@@ -975,30 +977,87 @@ pub fn visit_days(e: &Engine, cars: &[CarId], q: &VisitsQuery, paging: &Paging) 
 /// Days of points each of them keeps decoded (its drives follow one another, so their days are read again).
 const TRACK_KEPT_DAYS: usize = 12;
 
-/// The points of each drive's track (`(car, drive id, ..)`, in their order; none for a drive gone meanwhile): read
-/// in the process's few places ([`super::workers`]), a run of drives that follow one another at a time, each keeping
-/// the days it read decoded. A cancelled query ends at its next drive.
-fn drive_tracks(
+/// A point of a drive's track, as the map is sent it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MapPoint {
+    t_ms: u64,
+    lat: f64,
+    lon: f64,
+    accuracy_m: Option<f64>,
+}
+
+/// The name the drives' tracks are kept under in memory.
+const TRACKS: &str = "map-tracks";
+
+/// The most an answer's tracks may take in memory to be kept (a point a second: some 460 hours of driving, more than a
+/// year of most cars): a longer period's are read each time.
+const TRACKS_KEPT_BYTES: u64 = 64 << 20;
+
+/// The whole track of a drive (none for one gone meanwhile), kept in memory with a stamp of what it is read from
+/// (`stamps`, and the key of the car's gap filling beside it), so that a map opened again reads nothing: finished
+/// drives do not change.
+fn map_track(
     e: &Engine,
-    drives: &[(CarId, u64, u64, u64, model::Source)],
-) -> QResult<Vec<Vec<super::drives::TrackPoint>>> {
-    let run = |part: &[(CarId, u64, u64, u64, model::Source)]| {
+    car: CarId,
+    id: u64,
+    gaps: Option<(&super::gapfill::Gaps<'_>, u64)>,
+    stamps: Option<&DriveStamps>,
+) -> QResult<Arc<Vec<MapPoint>>> {
+    let c = match car_of(e, car) {
+        Ok(c) => c,
+        Err(QueryError::NotFound(_)) => return Ok(Arc::default()),
+        Err(x) => return Err(x),
+    };
+    let Some(d) = e.db().get::<Drive>(car, id)? else { return Ok(Arc::default()) };
+    let stamp = stamps.zip(gaps).map(|(s, (_, key))| s.stamp(&d, key));
+    if let Some(st) = stamp
+        && let Some(t) = e.grouped::<Vec<MapPoint>>(car, TRACKS, id, st)
+    {
+        return Ok(t);
+    }
+    let track = super::drives::track_of(e, &c, &d, gaps.map(|(g, _)| g))?;
+    let mut points: Vec<MapPoint> = Vec::with_capacity(track.stretches.iter().map(Vec::len).sum());
+    for p in track.stretches.iter().flatten() {
+        points.push(MapPoint { t_ms: p.t_ms, lat: p.lat, lon: p.lon, accuracy_m: p.accuracy_m });
+    }
+    let points = Arc::new(points);
+    if let Some(st) = stamp
+        && stamps.is_some_and(|s| s.holds(e, car))
+    {
+        e.keep_grouped(car, TRACKS, id, st, points.clone(), std::mem::size_of_val(points.as_slice()) + 64);
+    }
+    Ok(points)
+}
+
+/// The points of each drive's track (`(car, drive id, start, end, ..)`, in their order; none for a drive gone
+/// meanwhile): read in the process's few places ([`super::workers`]), a run of drives that follow one another at a
+/// time, each keeping the days it read decoded. A cancelled query ends at its next drive.
+fn drive_tracks(e: &Engine, drives: &[(CarId, u64, u64, u64, model::Source)]) -> QResult<Vec<Arc<Vec<MapPoint>>>> {
+    let mut stamps: Vec<(CarId, Option<DriveStamps>)> = Vec::new();
+    let seconds: u64 = drives.iter().map(|d| d.3.saturating_sub(d.2) / 1000 + 1).sum();
+    if seconds.saturating_mul(std::mem::size_of::<MapPoint>() as u64) <= TRACKS_KEPT_BYTES {
+        for &(car, ..) in drives {
+            if !stamps.iter().any(|(c, _)| *c == car) {
+                stamps.push((car, DriveStamps::of(e, car)));
+            }
+        }
+    }
+    let run = |part: &[(CarId, u64, u64, u64, model::Source)]| -> QResult<Vec<Arc<Vec<MapPoint>>>> {
         db::keeping_days(TRACK_KEPT_DAYS, || {
-            // each car's import gap filling, for all its tracks (it keeps the import's days it read)
-            let mut gaps: Vec<(CarId, super::gapfill::Gaps<'_>)> = Vec::new();
+            // each car's import gap filling and its key, for all its tracks (it keeps the import's days it read)
+            let mut gaps: Vec<(CarId, super::gapfill::Gaps<'_>, u64)> = Vec::new();
             let mut out = Vec::with_capacity(part.len());
             for &(car, id, ..) in part {
                 super::dayparts::held(e);
                 super::decoding::go_on()?;
-                if !gaps.iter().any(|(c, _)| *c == car) {
-                    gaps.push((car, super::gapfill::Gaps::new(e, car, None)?));
+                if !gaps.iter().any(|(c, ..)| *c == car) {
+                    let g = super::gapfill::Gaps::new(e, car, None)?;
+                    let key = g.key();
+                    gaps.push((car, g, key));
                 }
-                let g = gaps.iter().find(|(c, _)| *c == car).map(|(_, g)| g);
-                out.push(match super::drives::track_with(e, car, id, g) {
-                    Ok(t) => t.stretches.into_iter().flatten().collect(),
-                    Err(QueryError::NotFound(_)) => Vec::new(),
-                    Err(x) => return Err(x),
-                });
+                let g = gaps.iter().find(|(c, ..)| *c == car).map(|(_, g, key)| (g, *key));
+                let s = stamps.iter().find(|(c, _)| *c == car).and_then(|(_, s)| s.as_ref());
+                out.push(map_track(e, car, id, g, s)?);
             }
             Ok(out)
         })
@@ -1082,7 +1141,7 @@ pub fn tracks(e: &Engine, cars: &[CarId], period: &Period, max_points: Option<u6
         let dur = (to - start).max(1000);
         let share = (spare as f64 * dur as f64 / total_ms as f64).floor() as u64;
         let want = (2 + share).min(dur / 1000 + 1).max(2) as usize;
-        let picked: Vec<&super::drives::TrackPoint> = if pts.len() <= want {
+        let picked: Vec<&MapPoint> = if pts.len() <= want {
             pts.iter().collect()
         } else {
             // evenly by index, the first and the last kept

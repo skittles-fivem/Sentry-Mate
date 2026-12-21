@@ -39,6 +39,8 @@ import { effWords, gridSummary } from './charge-efficiency.js';
 
 export const id = 'charges';
 export const css = true;
+// mount asks for the cars, then the list, then what the statistics need: the router sends prefetch()'s reads as it mounts
+export const readsAhead = true;
 
 const enc = encodeURIComponent;
 const KIND = { ac: 'AC', dc: 'DC', unknown: 'Unknown' };
@@ -129,26 +131,32 @@ const curveRead = (ctx, cid, f, span) => ctx.api.get(`cars/${enc(cid)}/charging-
   : { places: f.places || null, mark_from_ms: ctx.params.from_ms, mark_to_ms: ctx.params.to_ms });
 // the car picker's all-time DC counts: asked at most this many cars at once
 const DC_COUNTS_AT_ONCE = 4;
-// one car's charges (without a car, the cars the fleet has decide the queries)
-export function prefetch(ctx) {
+// one car's charges, or, once the fleet is in, those of the address's cars (none there: nothing is asked)
+export async function prefetch(ctx) {
   const reads = [placesRead(ctx), fleetRead(ctx)];
-  if (ctx.car) {
-    const cid = ctx.car.id, f = filtersOf(ctx.query), sp = statsQuery(ctx, f, null);
-    const listPath = `cars/${enc(cid)}/charges`;
-    reads.push(
-      ctx.api.pager(listPath, { ...listQuery(ctx, f, null), sort: 'start', dir: 'desc' }, { limit: 25 }).more(), // the table, newest first
-      ctx.api.pager(listPath, { ...baseQuery(ctx, null), flags: 'gap,in_progress' }, { limit: 20 }).more(),
-      ctx.api.get(`cars/${enc(cid)}/charging-stats`, sp), ctx.api.list(listPath, sp, { limit: 500 }).all(),
-      ctx.api.get(`cars/${enc(cid)}/settings`));
-    // the places tables (no sort of their own), the places map, and the curve
-    const pp = placesQuery(sp, cid);
-    reads.push(
-      ctx.api.pager('charging-stats/places', { ...pp, sort: 'energy' }, { limit: 10 }).more(),
-      ctx.api.pager('charging-stats/places', { ...pp, sort: 'cost' }, { limit: 10 }).more(),
-      ctx.api.page('charging-stats/places', { ...pp, sort: 'energy' }, { limit: 200 }),
-      curveRead(ctx, cid, f, curveSpanOf(ctx.query)));
+  const cid = ctx.car ? ctx.car.id : null;
+  let carsParam = null;
+  if (!cid) {
+    const fleet = ((await reads[1])?.items || []).map((c) => c.id), all = !ctx.query.cars || ctx.query.cars === 'all';
+    const ids = all ? fleet : ctx.query.cars.split(',').filter((c) => fleet.includes(c));
+    if (!ids.length) return;
+    carsParam = all ? 'all' : ids.join(',');
   }
-  return Promise.all(reads);
+  const f = filtersOf(ctx.query), sp = statsQuery(ctx, f, carsParam);
+  const listPath = cid ? `cars/${enc(cid)}/charges` : 'charges';
+  reads.push(
+    ctx.api.pager(listPath, { ...listQuery(ctx, f, carsParam), sort: 'start', dir: 'desc' }, { limit: 25 }).more(), // the table, newest first
+    ctx.api.pager(listPath, { ...baseQuery(ctx, carsParam), flags: 'gap,in_progress' }, { limit: 20 }).more(),
+    ctx.api.get(cid ? `cars/${enc(cid)}/charging-stats` : 'charging-stats', sp), ctx.api.list(listPath, sp, { limit: 500 }).all());
+  // the places tables (no sort of their own), the places map, and one car's settings and curve (with several cars the
+  // charges decide whose curve it is)
+  const pp = placesQuery(sp, cid || carsParam);
+  reads.push(
+    ctx.api.pager('charging-stats/places', { ...pp, sort: 'energy' }, { limit: 10 }).more(),
+    ctx.api.pager('charging-stats/places', { ...pp, sort: 'cost' }, { limit: 10 }).more(),
+    ctx.api.page('charging-stats/places', { ...pp, sort: 'energy' }, { limit: 200 }));
+  if (cid) reads.push(ctx.api.get(`cars/${enc(cid)}/settings`), curveRead(ctx, cid, f, curveSpanOf(ctx.query)));
+  await Promise.all(reads);
 }
 
 export async function mount(ctx) {

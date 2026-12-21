@@ -3157,7 +3157,7 @@ mod tests {
         assert!((0..n).all(|i| e.grouped::<Vec<DcPoint>>(car, DC_POINTS, 100 + i, i).is_some()));
         assert!(e.grouped::<Vec<DcPoint>>(car, DC_POINTS, 100, n).is_none(), "kept with another stamp");
 
-        // past 256 cars' groups the one used longest ago goes (the other car's: the car's was just used)
+        // past the groups there may be the one used longest ago goes (the other car's: the car's was just used)
         for c in 0..(crate::memo::MAX_GROUPS as CarId - 1) {
             e.keep_grouped(10_000 + c, DC_POINTS, 1, 1, Arc::new(points.clone()), bytes);
         }

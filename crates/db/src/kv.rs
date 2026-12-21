@@ -64,6 +64,16 @@ pub const BUNDLE_TARGET: u64 = 2 << 20;
 const MAX_SPLIT: u32 = 6;
 /// Unpacked bundles kept in memory at most.
 const CACHED_BUNDLES: u64 = 64 << 20;
+/// Values of records' own files kept in memory at most, in all ([`Values`]), and the biggest one kept.
+const CACHED_VALUES: usize = 32 << 20;
+const CACHED_VALUE: usize = 4 << 20;
+/// About what a value kept costs besides its bytes.
+const VALUE_COST: usize = 256;
+/// A file written longer ago than this has rested: a write of it from now on gives it another time of change (most
+/// disks tell it to a few milliseconds), so its stamp stands for what it holds.
+const RESTED_NS: i128 = 50_000_000;
+/// [`RESTED_NS`] of a file whose time of change is a whole second: some disks keep no finer one (some two seconds).
+const RESTED_COARSE_NS: i128 = 2_050_000_000;
 const META: &str = "bundles";
 const VALUE: u8 = 0;
 const DELETED: u8 = 1;
@@ -129,6 +139,69 @@ struct Bundles {
     tick: u64,
 }
 
+/// A value kept: what its file was, the value, and when it was last used.
+type ValueKept = (Stamp, Arc<Zeroizing<Vec<u8>>>, u64);
+
+/// The values of records' own files read or written last, opened and unpacked: a log's work and a page's answers read
+/// the same few records again and again (a car's meta record, its settings, a day of logs). By the hash that names
+/// the record's file, each with what the file was: a file written since, by whoever, is read again. A value read is
+/// kept only once its file has rested ([`rested`]); a value written here takes the place of the one before under the
+/// key's write lock. The least recently used go first past [`CACHED_VALUES`].
+#[derive(Default)]
+struct Values {
+    kept: HashMap<String, ValueKept>,
+    /// The hashes by when each was last used.
+    used: BTreeMap<u64, String>,
+    bytes: usize,
+    tick: u64,
+}
+
+impl Values {
+    fn get(&mut self, hash: &str, st: Stamp) -> Option<Arc<Zeroizing<Vec<u8>>>> {
+        let (was, v, used) = self.kept.get_mut(hash)?;
+        if *was != st {
+            return None;
+        }
+        self.tick += 1;
+        if let Some(h) = self.used.remove(&*used) {
+            self.used.insert(self.tick, h);
+        }
+        *used = self.tick;
+        Some(v.clone())
+    }
+
+    fn put(&mut self, hash: &str, st: Stamp, value: &[u8]) {
+        self.forget(hash);
+        if value.len() > CACHED_VALUE {
+            return;
+        }
+        self.tick += 1;
+        self.bytes += value.len() + VALUE_COST;
+        self.used.insert(self.tick, hash.to_string());
+        self.kept.insert(hash.to_string(), (st, Arc::new(Zeroizing::new(value.to_vec())), self.tick));
+        while self.bytes > CACHED_VALUES {
+            let Some((_, oldest)) = self.used.pop_first() else { break };
+            if let Some((_, v, _)) = self.kept.remove(&oldest) {
+                self.bytes -= v.len() + VALUE_COST;
+            }
+        }
+    }
+
+    fn forget(&mut self, hash: &str) {
+        if let Some((_, v, used)) = self.kept.remove(hash) {
+            self.used.remove(&used);
+            self.bytes -= v.len() + VALUE_COST;
+        }
+    }
+}
+
+/// Whether a file with this stamp has rested ([`RESTED_NS`], [`RESTED_COARSE_NS`]).
+fn rested(st: Stamp) -> bool {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128);
+    let rest = if st.mtime_ns() % 1_000_000_000 == 0 { RESTED_COARSE_NS } else { RESTED_NS };
+    now - st.mtime_ns() > rest
+}
+
 /// What a write of a key did, as told to the store's observers ([`Kv::observe`]).
 pub enum Wrote<'a> {
     /// The value is on disk (synced and renamed into place); `Some`: the note its writer gave ([`Kv::put_noted`]).
@@ -180,6 +253,9 @@ pub struct Kv {
     /// One compaction at a time.
     compacting: Mutex<()>,
     bundles: Mutex<Bundles>,
+    values: Mutex<Values>,
+    /// The split of each namespace's folder as last read ([`Kv::split`]), with what its note's file was.
+    splits: Mutex<HashMap<PathBuf, (Stamp, u32)>>,
     /// Reads of a key so far ([`Kv::reads`]).
     reads: std::sync::atomic::AtomicU64,
     /// Who is told of each write ([`Kv::observe`]), and whether anyone is (so writers make no notes for no one).
@@ -254,6 +330,8 @@ impl Kv {
             gate: RwLock::new(()),
             compacting: Mutex::new(()),
             bundles: Mutex::default(),
+            values: Mutex::default(),
+            splits: Mutex::default(),
             reads: std::sync::atomic::AtomicU64::new(0),
             watch: RwLock::default(),
             watched: std::sync::atomic::AtomicBool::new(false),
@@ -416,8 +494,74 @@ impl Kv {
         Ok(Some(what))
     }
 
-    /// The split a namespace's bundles are in. `None`: it has no bundles.
+    fn values(&self) -> std::sync::MutexGuard<'_, Values> {
+        self.values.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// [`Kv::loose`], a value from memory while its file is the same ([`Values`]).
+    fn own(&self, file: &Path, hash: &str, ns: &str, key: &str) -> Result<Option<Loose>> {
+        let Some(st) = stamp(file)? else { return Ok(None) };
+        let kept = self.values().get(hash, st);
+        if let Some(v) = kept {
+            return Ok(Some(Loose::Value(v.to_vec())));
+        }
+        let own = self.loose(file, ns, key)?;
+        // kept only when the file read is the one looked at
+        if let Some(Loose::Value(v)) = &own
+            && rested(st)
+            && stamp(file)? == Some(st)
+        {
+            self.values().put(hash, st, v);
+        }
+        Ok(own)
+    }
+
+    /// A number of what `key` is stored as now, told without reading its value: while it is the same the value is,
+    /// so what was worked out from the value can be kept with it (taken before the value is read: a write meanwhile
+    /// gives another number, for good). It may change without the value changing (a compaction). `None`: there is no
+    /// such key, or its file was written too short a moment ago to be told from one written next.
+    pub fn stamp(&self, ns: &str, key: &str) -> Result<Option<u64>> {
+        use std::hash::{Hash, Hasher};
+        let (file, hash, _) = self.file(ns, key)?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        if let Some(st) = stamp(&file)? {
+            // (a file that says the key is gone has a number too: it reads as none while it is there)
+            (0u8, st).hash(&mut h);
+            return Ok(rested(st).then(|| h.finish()));
+        }
+        let dir = file.parent().unwrap_or(&self.dir);
+        let Some(l) = self.split(dir)? else { return Ok(None) };
+        let bundle = dir.join(bundle_name(l, &hash));
+        let Some(st) = stamp(&bundle)?.filter(|&st| rested(st)) else { return Ok(None) };
+        // (none for a key the bundle does not have: written and removed again, the bundle would be the same)
+        if self.bundle(&bundle, ns)?.is_none_or(|b| b.get(key).is_none()) {
+            return Ok(None);
+        }
+        (1u8, l, st).hash(&mut h);
+        Ok(Some(h.finish()))
+    }
+
+    /// The split a namespace's bundles are in (from memory while its note's file is the same). `None`: it has no
+    /// bundles.
     fn split(&self, dir: &Path) -> Result<Option<u32>> {
+        let Some(st) = stamp(&dir.join(META))? else { return Ok(None) };
+        let splits = || self.splits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kept = splits().get(dir).filter(|(was, _)| *was == st).map(|(_, l)| *l);
+        if kept.is_some() {
+            return Ok(kept);
+        }
+        let l = self.read_split(dir)?;
+        if let Some(l) = l
+            && rested(st)
+            && stamp(&dir.join(META))? == Some(st)
+        {
+            splits().insert(dir.to_path_buf(), (st, l));
+        }
+        Ok(l)
+    }
+
+    /// [`Kv::split`] read from its file.
+    fn read_split(&self, dir: &Path) -> Result<Option<u32>> {
         let file = dir.join(META);
         let Some(b) = self.ctx.read(&file)? else { return Ok(None) };
         let label = self.ctx.label(&file);
@@ -516,7 +660,7 @@ impl Kv {
     pub fn get(&self, ns: &str, key: &str) -> Result<Option<Vec<u8>>> {
         self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (file, hash, _) = self.file(ns, key)?;
-        match self.loose(&file, ns, key)? {
+        match self.own(&file, &hash, ns, key)? {
             Some(Loose::Value(v)) => Ok(Some(v)),
             Some(Loose::Deleted) => Ok(None),
             None => self.bundled(file.parent().unwrap_or(&self.dir), &hash, ns, key),
@@ -562,7 +706,7 @@ impl Kv {
         if value.len() > MAX_VALUE {
             return Err(Error::invalid(format!("a value can be at most {MAX_VALUE} bytes")));
         }
-        let (file, _, stripe) = self.file(ns, key)?;
+        let (file, hash, stripe) = self.file(ns, key)?;
         let mut b = Kv::record(ns, key);
         b.push(VALUE);
         let mut packed = codec::compress(value, self.ctx.level(Which::Hot))?;
@@ -573,6 +717,12 @@ impl Kv {
         let _one = self.stripes[stripe].lock().map_err(|_| Error::invalid("kv lock"))?;
         let waited = t.elapsed();
         let r = self.ctx.write_atomic(&file, &b);
+        // (what is read next is mostly what was just written; the key's write lock is held, so the value kept is the
+        // last one written)
+        match stamp(&file) {
+            Ok(Some(st)) if r.is_ok() => self.values().put(&hash, st, value),
+            _ => self.values().forget(&hash),
+        }
         // (a failure may come after the rename: what the key reads as is not known)
         self.tell(ns, key, if r.is_ok() { Wrote::Put(note) } else { Wrote::Unsure });
         r?;
@@ -600,7 +750,7 @@ impl Kv {
     /// Writes a record the way it was written before values were compressed (for tests of old data).
     #[doc(hidden)]
     pub fn put_format1(&self, ns: &str, key: &str, value: &[u8]) -> Result<()> {
-        let (file, _, stripe) = self.file(ns, key)?;
+        let (file, hash, stripe) = self.file(ns, key)?;
         let mut b = Zeroizing::new(header(Kind::Kv));
         put_text(&mut b, ns);
         put_text(&mut b, key);
@@ -608,6 +758,7 @@ impl Kv {
         let _shared = self.gate.read().map_err(|_| Error::invalid("kv lock"))?;
         let _one = self.stripes[stripe].lock().map_err(|_| Error::invalid("kv lock"))?;
         let r = self.ctx.write_atomic(&file, &b);
+        self.values().forget(&hash);
         self.tell(ns, key, Wrote::Unsure);
         r
     }
@@ -625,6 +776,7 @@ impl Kv {
         let _one = self.stripes[stripe].lock().map_err(|_| Error::invalid("kv lock"))?;
         let waited = t.elapsed();
         let r = self.delete_locked(&file, &hash, ns, key);
+        self.values().forget(&hash);
         self.tell(ns, key, if r.is_ok() { Wrote::Deleted } else { Wrote::Unsure });
         Ok((r?, waited))
     }
@@ -1006,6 +1158,9 @@ impl Kv {
         self.ctx.crash_point(crate::Crash::BeforeLooseRemoved)?;
         for file in &taken {
             remove_if_exists(file)?;
+            if let Some(hash) = file.file_stem().and_then(|s| s.to_str()) {
+                self.values().forget(hash);
+            }
         }
         sync_dir(dir);
         out.records += taken.len() as u64;

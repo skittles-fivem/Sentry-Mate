@@ -482,19 +482,10 @@ fn stat_rows(e: &Engine, c: &Car, slots: &[Slot]) -> QResult<Vec<StatRow>> {
     // logs that lost frames, one day's records at a time (a log is kept under the day it starts; a day either side
     // covers what spills over)
     let meta = crate::records::meta(e.db(), car)?;
-    let (d0, d1) = (crate::records::day_of(wa).saturating_sub(1), crate::records::day_of(wb.saturating_sub(1).max(wa)));
-    for &d in meta.days.range(d0..=d1) {
-        for en in crate::records::day_shared(e.db(), car, d)?.logs.values() {
-            if let crate::records::Outcome::Decoded { facts, .. } = &en.outcome
-                && facts.dropped > 0
-            {
-                let (x, y) = en.span();
-                if y >= wa
-                    && x < wb
-                    && let Some(i) = slot_of(slots, facts.span().0.max(wa))
-                {
-                    acc[i].dropped += 1;
-                }
+    for day in super::day_marks::over(e, car, &meta, wa, wb)? {
+        for w in day.whys(wa, wb).filter(|w| w.reason == super::day_marks::DROPPED) {
+            if let Some(i) = slot_of(slots, w.from_ms.max(wa)) {
+                acc[i].dropped += 1;
             }
         }
     }
@@ -957,27 +948,11 @@ pub struct GapRow {
 /// once per answer).
 fn reasons(e: &Engine, car: CarId, a: u64, b: u64, chain: &[(u64, u64)]) -> QResult<Vec<super::timeline::Why>> {
     use super::timeline::Why;
-    use crate::records::{self, Outcome};
-    let meta = records::meta(e.db(), car)?;
+    let meta = crate::records::meta(e.db(), car)?;
     // (logs that arrived and are not worked on yet: on their way, not missing)
     let mut out = super::timeline::pending_why(e, car, a, b)?;
-    for (_, en) in records::entries_between(e.db(), car, &meta, a, b)? {
-        match &en.outcome {
-            Outcome::Hole { from_ms, to_ms, reason } => {
-                let (reason, cause) = super::timeline::hole_why(reason);
-                out.push(Why { from_ms: *from_ms, to_ms: *to_ms, reason, cause });
-            }
-            Outcome::Decoded { facts, .. } => {
-                for n in &facts.not_recorded {
-                    let from = n.paused_ms.map_or(n.at_ms.saturating_sub(1), |p| n.at_ms.saturating_sub(p));
-                    out.push(Why { from_ms: from, to_ms: n.at_ms, reason: "not_recorded", cause: "not_recorded" });
-                }
-                if facts.dropped > 0 {
-                    let (x, y) = facts.span();
-                    out.push(Why { from_ms: x, to_ms: y, reason: "dropped_frames", cause: "unknown" });
-                }
-            }
-        }
+    for day in super::day_marks::over(e, car, &meta, a, b)? {
+        out.extend(day.whys(a, b).cloned());
     }
     for &(x, y) in chain {
         if y > a && x < b {

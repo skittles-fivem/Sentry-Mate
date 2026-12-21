@@ -1,0 +1,157 @@
+#![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
+//! The drives' tracks (`/tracks`) and speed bands (`/drive-stats`) kept in memory: read again from memory while nothing
+//! changed, and worked out anew once the samples they were read from, the drive, or the order its inputs win in
+//! changes. Every answer is held against the one worked out with nothing kept. Made-up rows on the open sea.
+
+use engine::query::{self, Period, drives::DriveStats, travel::Tracks};
+use engine::{Engine, Options};
+use model::{Car, CarId, Drive, Input, Inputs, Sample, Source, Stream};
+use std::sync::Arc;
+
+const DAY: u64 = 86_400_000;
+const DAY0: u64 = 1_780_000_000_000 / DAY * DAY;
+const H: u64 = 3_600_000;
+
+fn drive(car: CarId, day: u64, inputs: Inputs) -> Drive {
+    let start_ms = DAY0 + day * DAY + 8 * H;
+    Drive {
+        id: timeline::drive_id(car, start_ms),
+        car,
+        start_ms,
+        end_ms: start_ms + 600_000,
+        start: None,
+        end: None,
+        start_place: None,
+        end_place: None,
+        start_address: None,
+        end_address: None,
+        start_odometer_km: None,
+        end_odometer_km: None,
+        distance_km: Some(5.0),
+        speed_max_kmh: Some(60.0),
+        power_max_kw: None,
+        power_min_kw: None,
+        energy_used_kwh: Some(1.0),
+        start_soc: None,
+        end_soc: None,
+        start_range_km: None,
+        end_range_km: None,
+        outside_temp_avg_c: None,
+        inside_temp_avg_c: None,
+        ascent_m: None,
+        descent_m: None,
+        source: Source::Live,
+        inputs,
+        rules_version: timeline::RULES_VERSION,
+    }
+}
+
+/// A sample every `step_s` over the ten minutes of the day's drive, at this speed.
+fn samples(day: u64, step_s: u64, kmh: f64) -> Vec<Sample> {
+    let start = DAY0 + day * DAY + 8 * H;
+    (0..=600 / step_s)
+        .map(|i| {
+            let s = i * step_s;
+            let lat = Some(40.0 + s as f64 * kmh / 3600.0 / 111.0);
+            Sample { t_ms: start + s * 1000, lat, lon: Some(-20.0), speed_kmh: Some(kmh), ..Sample::default() }
+        })
+        .collect()
+}
+
+struct Kit {
+    _dir: tempfile::TempDir,
+    e: Engine,
+    car: CarId,
+}
+
+impl Kit {
+    fn new() -> Kit {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let (v, _) = vault::Vault::create(&data, &dir.path().join("keys"), vault::Kdf::FAST_FOR_TESTS).unwrap();
+        let v = Arc::new(v);
+        let db = db::Db::open(&data, v.clone(), db::Options::default()).unwrap();
+        let car = db
+            .create_car(Car {
+                id: 0,
+                name: "Made-up".into(),
+                vehicle_keys: Vec::new(),
+                preferred_key: None,
+                vin: None,
+                profile_setting: None,
+                time_zone: "UTC".into(),
+                time_zone_typed: Some(true),
+                efficiency_wh_km: None,
+                created_ms: DAY0 - 10 * DAY,
+                inputs: Default::default(),
+            })
+            .unwrap()
+            .id;
+        // (never started: only its answers are looked at, and nothing of it works on the made-up rows)
+        let e = Engine::new(db, ingest::Store::new(data.join("can"), v), Options::default());
+        Kit { _dir: dir, e, car }
+    }
+
+    fn write(&self, stream: impl Into<Stream>, day: u64, pts: &[Sample]) {
+        let from = DAY0 + day * DAY;
+        self.e.db().write_points(self.car, stream, from, from + DAY, pts).unwrap();
+    }
+
+    fn asked(&self) -> (Tracks, DriveStats) {
+        let period = Period::new(Some(DAY0), Some(DAY0 + 30 * DAY));
+        let tracks = query::travel::tracks(&self.e, &[self.car], &period, None).unwrap();
+        let stats = query::drives::drive_stats(&self.e, self.car, &period, None, DAY0 + 30 * DAY).unwrap();
+        (tracks, stats.body)
+    }
+
+    /// The answers with what is kept, the same as with nothing kept.
+    fn answers(&self) -> (Tracks, DriveStats) {
+        let kept = self.asked();
+        assert_eq!(self.asked(), kept);
+        self.e.forget_stamped_for_tests();
+        assert_eq!(self.asked(), kept, "what was kept is what is worked out anew");
+        for name in ["map-tracks", "drive-bands"] {
+            assert_eq!(self.e.grouped_kept_for_tests(self.car, name), kept.0.drives.len(), "{name}");
+        }
+        kept
+    }
+}
+
+#[test]
+fn tracks_and_speed_bands_kept_are_made_again_once_what_they_rest_on_changes() {
+    let k = Kit::new();
+    k.write(Source::Live, 0, &samples(0, 1, 45.0));
+    k.write(Source::Live, 1, &samples(1, 1, 55.0));
+    k.e.db().upsert(k.car, &[drive(k.car, 0, Inputs::SMO), drive(k.car, 1, Inputs::BOTH)]).unwrap();
+    let first = k.answers();
+    assert_eq!(first.0.drives.len(), 2);
+    assert!(first.0.drives.iter().all(|d| d.t_ms.len() > 100), "{:?}", first.0.drives);
+    let bands = |s: &DriveStats| s.speed_bands.iter().map(|b| (b.from_kph as u64, b.seconds)).collect::<Vec<_>>();
+    assert_eq!(bands(&first.1), [(40, 600), (50, 600)]);
+
+    // the first drive's samples written again (a log read again): its track and bands follow, the other's stay
+    k.write(Source::Live, 0, &samples(0, 1, 35.0));
+    let second = k.answers();
+    assert_eq!(bands(&second.1), [(30, 600), (50, 600)]);
+    assert_ne!(second.0.drives[0], first.0.drives[0]);
+    assert_eq!(second.0.drives[1], first.0.drives[1]);
+
+    // another input's samples of the second drive's day
+    k.write(Input::TeslaApi, 1, &samples(1, 10, 75.0));
+    k.answers();
+    // the order the inputs win in
+    let version = query::fleet::car_settings(&k.e, k.car).unwrap().body.version;
+    let order = ["tesla_api", "smo", "teslafi_api", "teslamate_local"];
+    let body = serde_json::json!({ "version": version, "source_order": order });
+    query::fleet::patch_settings(&k.e, k.car, body.as_object().unwrap()).unwrap();
+    let api_first = k.answers();
+    assert_ne!(bands(&api_first.1), bands(&second.1), "the API's speeds win now");
+
+    // the drive itself, shorter now
+    let mut short = drive(k.car, 0, Inputs::SMO);
+    short.end_ms -= 300_000;
+    k.e.db().upsert(k.car, &[short]).unwrap();
+    let last = k.answers();
+    assert!(last.0.drives[0].t_ms.last() < api_first.0.drives[0].t_ms.last());
+}

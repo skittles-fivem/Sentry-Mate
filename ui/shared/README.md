@@ -26,7 +26,7 @@ node --test ui/shared/tests/
 |---|---|
 | [`api.js`](api.js) | The one client for `/api/v1`: reads, cursor paging, changes with the CSRF header, errors, sign-in prompts, live events, cancelling, the server's clock, the answers kept in the tab (below) |
 | [`build.js`](build.js) | Which build of the interface the server runs (`X-Sentry-Mate-Build` on every answer; api.js hands each one over, `watchBuild()` asks `/health` when the tab comes back into view and every 5 min) and which build the page is (`<meta name="sentry-mate-build">` in index.html, `BUILD_META`): a page drawn from a copy of an older build loads itself in full once while it starts (before `firstPageDrawn()`, which the router calls, or anything clicked or typed; once per two builds a minute, `sessionStorage`), and `loadPage(load)`, which every router loads a page's module and style sheet with: once the build changed the tab loads the next address in full instead of importing into the old page, a file that fails is tried once more with a full load past the cache (`?_fresh=`, taken off the address again at once), and only then `pageFailedError()`: code `page_failed`, `PAGE_FAILED`'s words ("Sentry Mate was updated or a file could not load") with a Reload button (`reloadPage()`), never "No answer from the server". A file that fails while the server gives no answer at all (`/health` is asked, 4 s) is `serverAwayError()` (status 0, code `network`) with no full load: the app stays, and the page's Try again opens it once the server is back |
-| [`prefetch.js`](prefetch.js) | Page changes without waiting: `watchLinks(warm)` (a link under the pointer for 50 ms, touched or focused: the router warms its page), `warmModules(loaders)` (the main sections' modules while the browser is idle, not with Save-Data), `prefetchApi(api)` (the `ctx.api` a page's `prefetch(ctx)` gets: the same calls, only warming), `pageSheet(id, href)` / `pageSheetsOff(keep)` (a page's style sheet kept switched off once loaded), `setStale(on)` (`<html data-stale>`) |
+| [`prefetch.js`](prefetch.js) | Page changes without waiting: `watchLinks(warm)` (a link under the pointer for 50 ms, touched or focused: the router warms its page), `warmModules(loaders)` (the main sections' modules while the browser is idle, not with Save-Data), `prefetchApi(api, more)` (the `ctx.api` a page's `prefetch(ctx)` gets: the same calls, only warming; `more`: a `signal` and `priority` for all of them, when the page is being opened now), `pageSheet(id, href)` / `pageSheetsOff(keep)` (a page's style sheet kept switched off once loaded), `setStale(on)` (`<html data-stale>`) |
 | [`units.js`](units.js) | The person's units applied to the API's metric values; every number with its unit |
 | [`time.js`](time.js) | Dates and times in the car's time zone, ISO weeks, buckets, the period presets |
 | [`state.js`](state.js) | Page, car and period in the URL; the shared store; links that carry the car and period; the person's car when the URL names none (`setCarPrefs(prefs)`, `preferredCar(cars)`: main car, else last car not sold, else first pinned, else first not sold; `rememberCar(id, { sold, explicit })` saves `last_car`, debounced) |
@@ -67,7 +67,7 @@ started), `on('unauthorized' | 'network' | 'events', fn)`, `now()` (the server's
 `clearApiCache()`, `cacheSize()`, `ApiError`, `isAbort`, `createClient(options)` (for tests and special
 pages; options: `base`, `fetch`, `EventSource`, `setTimeout` / `clearTimeout`, `random`, `window` and
 `document` (where `online`, `pageshow` and `visibilitychange` come from; none in Node), `localNow`,
-`timeoutMs`, `retry429Ms`, `heavyMax`).
+`timeoutMs`, `retry429Ms`, `heavyMax`, `early`: the reads `boot.js` sent, `window.smEarly`).
 
 - Every call takes `{ signal }`. The same GET asked for twice while the first is under way is sent once; a
   caller that leaves only stops waiting, and the request is cancelled when every caller has left.
@@ -85,7 +85,11 @@ pages; options: `base`, `fetch`, `EventSource`, `setTimeout` / `clearTimeout`, `
   time; the tracker says when the first stale answer went out and when all have their fresh one (changed or not).
   With `worker: true` (the first page after a reload, nothing kept yet) the read asks the service worker with
   `X-Sentry-Mate-Stale-Ok: 1`; an answer marked `X-Sentry-Mate-Stale: <age ms>` is the worker's kept one, and the
-  fresh read follows. The routers use it for a page's first reads (not the settings forms).
+  fresh read follows; one that stands in for a period that ended a moment later names the address it was for in
+  `X-Sentry-Mate-Stale-For`. The routers use it for a page's first reads (not the settings forms). The fresh answer is
+  given 100 ms first, once per page: when none of its reads came in that time, the next ones take what is kept at
+  once. Answers that differ only in when their period ends (by up to a minute), or in the fields named in
+  `opts.except`, are no change.
 - `opts.maxAgeMs` reuses a result that young (for `me`, `me/preferences`); any change asks for kept results again.
   `opts.keep` keeps an answer for later `maxAgeMs` callers without reusing an older one itself: the frame reads
   `notices` with it, and a page loaded at the same moment asks with a short `maxAgeMs` instead of sending it again.

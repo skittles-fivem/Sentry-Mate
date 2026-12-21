@@ -136,8 +136,8 @@ function fakeCaches() {
 }
 
 // `caches`: those of a worker before this one (the browser stopped it and starts it again); `wait`: how long the
-// worker's timers really wait, from the time it asks for
-function worker({ caches = fakeCaches(), wait = (ms) => ms } = {}) {
+// worker's timers really wait, from the time it asks for (its wait after an update, FILL_AFTER_MS, is none here)
+function worker({ caches = fakeCaches(), wait = (ms) => (ms === 5000 ? 0 : ms) } = {}) {
   const listeners = {};
   const asked = [];
   // how many times the worker unregistered itself
@@ -148,10 +148,10 @@ function worker({ caches = fakeCaches(), wait = (ms) => ms } = {}) {
   const navigated = [];
   const posted = [];
   let answer = () => { throw new TypeError('offline'); };
-  const fetch = async (req) => {
+  const fetch = async (req, init) => {
     const url = typeof req === 'string' ? new URL(req, ORIGIN).href : req.url;
     asked.push(url);
-    return basic(await answer(url, req));
+    return basic(await answer(url, req, new Headers(init?.headers).get('If-None-Match')));
   };
   const self = {
     location: new URL(`${ORIGIN}/sw.js`),
@@ -164,7 +164,7 @@ function worker({ caches = fakeCaches(), wait = (ms) => ms } = {}) {
     },
   };
   const timers = { setTimeout: (f, ms) => setTimeout(f, wait(ms)), clearTimeout };
-  vm.runInNewContext(SCRIPT, { self, caches, fetch, Response, Headers, URL, Date, Promise, Map, Set, String, Number, Math, console, ...timers });
+  vm.runInNewContext(SCRIPT, { self, caches, fetch, Response, Headers, URL, TextDecoder, Date, Promise, Map, Set, String, Number, Math, console, ...timers });
   const dispatch = async (type, init) => {
     const waits = [];
     let responded = null;
@@ -216,7 +216,7 @@ test('the page: the network the first time, then the kept copy at once while the
   assert.equal(w.caches.store.has('sm-shell-v2'), false, '/original drops the kept page');
 });
 
-test('files under /_v/: cache first; a new version drops the old ones', async () => {
+test('files under /_v/: cache first; a page of a new version, once drawn, drops the old ones', async () => {
   const w = worker();
   w.answer = (url) => (url.includes('/_v/') ? ownFile(`file ${url}`) : html('aaa'));
   await w.go('/', nav);
@@ -225,20 +225,117 @@ test('files under /_v/: cache first; a new version drops the old ones', async ()
   w.asked.length = 0;
   assert.equal(await (await w.go('/_v/aaa/core/app.js')).text(), `file ${ORIGIN}/_v/aaa/core/app.js`);
   assert.deepEqual(w.asked, [], 'no network for a kept file');
-  // the server moves on: the old page answers this load (its files stay), the next load drops them
+  // the server moves on: the old page answers this load, and its files stay until a page of the new version has drawn
   w.answer = (url) => (url.includes('/_v/') ? ownFile(`file ${url}`) : html('bbb'));
   await w.go('/', nav);
   assert.ok(w.caches.store.get('sm-assets-v2').has(`${ORIGIN}/_v/aaa/core/app.js`));
   await w.go('/', nav);
-  assert.ok(!w.caches.store.get('sm-assets-v2').has(`${ORIGIN}/_v/aaa/core/app.js`));
+  await w.message({ type: 'sentry-mate:warm', files: ['/_v/aaa/core/app.js'] });
+  assert.ok(w.caches.store.get('sm-assets-v2').has(`${ORIGIN}/_v/aaa/core/app.js`), 'a tab still on the old version keeps its files');
   // warm: the page's files, fetched and kept
-  await w.message({ type: 'sentry-mate:warm' });
+  await w.message({ type: 'sentry-mate:warm', files: ['/_v/bbb/core/app.js'] });
   assert.ok(w.caches.store.get('sm-assets-v2').has(`${ORIGIN}/_v/bbb/core/x.js`));
+  assert.ok(!w.caches.store.get('sm-assets-v2').has(`${ORIGIN}/_v/aaa/core/app.js`));
   // and the files the page says it loaded: this version's only
   await w.message({ type: 'sentry-mate:warm', files: ['/_v/bbb/pages/car.js', '/_v/aaa/pages/old.js', '/_v/bbb/../x.js', 7, '/favicon.svg'] });
   const kept = [...w.caches.store.get('sm-assets-v2').keys()];
   assert.ok(kept.includes(`${ORIGIN}/_v/bbb/pages/car.js`));
   assert.ok(!kept.some((k) => /old\.js|favicon|\.\./.test(k)), kept.join(' '));
+});
+
+// A server whose files are `bytes` (path under the version -> text), each tagged by its bytes: a request with the tag
+// of the same bytes gets a 304, as the real one does (crates/web/src/packs/mod.rs serve_file). `sent`: the paths sent whole.
+function filesOf(version, build, bytes, sent) {
+  return (url, req, tag) => {
+    const m = /\/_v\/([^/]+)\/(.+)$/.exec(url);
+    if (!m) return built(version, build);
+    const body = bytes[m[2]];
+    if (body === undefined) return new Response('Not found', { status: 404, headers: { 'Cache-Control': 'no-cache' } });
+    const headers = { 'Content-Type': 'text/javascript', ETag: `"p-${body}"`, 'Cache-Control': m[1] === version ? 'public, max-age=31536000, immutable' : 'no-cache' };
+    if (tag === headers.ETag) return new Response(null, { status: 304, headers });
+    sent.push(m[2]);
+    return new Response(body, { headers });
+  };
+}
+const keptFiles = (w) => [...(w.caches.store.get('sm-assets-v2')?.keys() || [])].map((k) => k.slice(ORIGIN.length)).sort();
+
+test('after an update a file whose bytes did not change is taken over from the older version, a changed one is fetched', async () => {
+  const w = worker();
+  const sent = [];
+  w.answer = filesOf('aaa', 'b1', { 'core/app.js': 'app 1', 'fonts/a.woff2': 'font', 'pages/car.js': 'car 1', 'pages/gone.js': 'gone', 'pages/drives.js': 'drives' }, sent);
+  await w.go('/', nav);
+  await w.message({ type: 'sentry-mate:warm', files: ['core/app.js', 'fonts/a.woff2', 'pages/car.js', 'pages/gone.js', 'pages/drives.js'].map((f) => `/_v/aaa/${f}`) });
+  assert.equal(keptFiles(w).length, 5);
+  // the update: app.js and car.js changed, one page went
+  sent.length = 0;
+  w.answer = filesOf('bbb', 'b2', { 'core/app.js': 'app 2', 'fonts/a.woff2': 'font', 'pages/car.js': 'car 2', 'pages/drives.js': 'drives' }, sent);
+  await w.go('/?_fresh=k1', nav);
+  assert.ok(keptFiles(w).includes('/_v/aaa/fonts/a.woff2'), 'the older files are still there for the new page');
+  assert.equal(await (await w.go('/_v/bbb/core/app.js')).text(), 'app 2');
+  const font = await w.go('/_v/bbb/fonts/a.woff2');
+  assert.equal(font.status, 200);
+  assert.equal(await font.text(), 'font');
+  assert.match(font.headers.get('Cache-Control'), /immutable/);
+  assert.deepEqual(sent, ['core/app.js'], 'the font came without its body');
+  // offline, both answer under their new address
+  const online = filesOf('bbb', 'b2', { 'core/app.js': 'app 2', 'fonts/a.woff2': 'font', 'pages/car.js': 'car 2', 'pages/drives.js': 'drives' }, sent);
+  w.answer = () => { throw new TypeError('offline'); };
+  assert.equal(await (await w.go('/_v/bbb/fonts/a.woff2')).text(), 'font');
+  // a warm-up cut off keeps the older files for the next one
+  await w.message({ type: 'sentry-mate:warm', files: ['/_v/bbb/core/app.js'] });
+  assert.ok(keptFiles(w).includes('/_v/aaa/pages/drives.js'));
+  // the page has drawn: the rest is taken over, and the older version goes
+  sent.length = 0;
+  w.answer = online;
+  await w.message({ type: 'sentry-mate:warm', files: ['/_v/bbb/core/app.js'] });
+  assert.deepEqual(sent, ['pages/car.js'], 'only what changed is sent');
+  assert.deepEqual(keptFiles(w), ['/_v/bbb/core/app.js', '/_v/bbb/fonts/a.woff2', '/_v/bbb/pages/car.js', '/_v/bbb/pages/drives.js']);
+});
+
+test('a tab open across an update: the new build\'s files are kept before the next page asks for them', async () => {
+  const w = worker();
+  const sent = [];
+  w.answer = filesOf('aaa', 'b1', { 'core/app.js': 'app 1', 'pages/car.js': 'car' }, sent);
+  await w.go('/', nav);
+  await w.message({ type: 'sentry-mate:warm', files: ['/_v/aaa/core/app.js', '/_v/aaa/pages/car.js'] });
+  const next = filesOf('bbb', 'b2', { 'core/app.js': 'app 2', 'pages/car.js': 'car' }, sent);
+  w.answer = (url, req, tag) => (url.includes('/api/') ? json({ ok: 1 }, { 'X-Sentry-Mate-Build': 'b2' }) : next(url, req, tag));
+  sent.length = 0;
+  await w.go('/api/v1/cars');
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(sent, ['core/app.js']);
+  assert.deepEqual(keptFiles(w), ['/_v/aaa/core/app.js', '/_v/aaa/pages/car.js', '/_v/bbb/core/app.js', '/_v/bbb/pages/car.js'], 'the open tab\'s own files stay');
+  // the next page is a full load of the new build: no file is asked for
+  await w.go('/?_fresh=k1', nav);
+  w.asked.length = 0;
+  assert.equal(await (await w.go('/_v/bbb/core/app.js')).text(), 'app 2');
+  assert.equal(await (await w.go('/_v/bbb/pages/car.js')).text(), 'car');
+  assert.deepEqual(w.asked, []);
+});
+
+test('a file taken over under an address the server does not call lasting answers once and is not kept', async () => {
+  const w = worker();
+  const sent = [];
+  w.answer = filesOf('aaa', 'b1', { 'core/app.js': 'app' }, sent);
+  await w.go('/', nav);
+  await w.message({ type: 'sentry-mate:warm', files: ['/_v/aaa/core/app.js'] });
+  // an address of neither version: the server's 304 says no-cache
+  assert.equal(await (await w.go('/_v/zzz/core/app.js')).text(), 'app');
+  await settle();
+  assert.deepEqual(keptFiles(w), ['/_v/aaa/core/app.js']);
+});
+
+test('signing out leaves no file to take over', async () => {
+  const w = worker();
+  const sent = [];
+  w.answer = filesOf('aaa', 'b1', { 'core/app.js': 'app' }, sent);
+  await w.go('/', nav);
+  await w.message({ type: 'sentry-mate:warm', files: ['/_v/aaa/core/app.js'] });
+  await w.message({ type: 'sentry-mate:clear' });
+  sent.length = 0;
+  w.answer = filesOf('bbb', 'b2', { 'core/app.js': 'app' }, sent);
+  await w.go('/_v/bbb/core/app.js');
+  assert.deepEqual(sent, ['core/app.js']);
 });
 
 test('an older version\'s address answered with the current file is never kept under it', async () => {
@@ -418,6 +515,43 @@ test('API reads: the network first, the last answer in memory for a stale-ok rea
   await assert.rejects(w.go('/api/v1/me', stale));
   // nothing on disk
   assert.ok([...w.caches.store.values()].every((m) => [...m.keys()].every((k) => !k.includes('/api/'))));
+});
+
+test('a stale-ok read of a period that ends now gets the last answer of the same read, with the address it was for', async () => {
+  const w = worker();
+  const stale = { headers: { 'X-Sentry-Mate-Stale-Ok': '1' } };
+  const now = Date.now();
+  const at = (from, to, more = '') => `/api/v1/cars/c1/activity?from_ms=${from}&to_ms=${to}${more}`;
+  let n = 0, next = null;
+  w.answer = () => json({ n: ++n, next });
+  await w.go(at(now - 3600e3, now - 1000));
+  // the same start, and the same length, a moment later
+  for (const path of [at(now - 3600e3, now), at(now - 3600e3 + 1000, now)]) {
+    const res = await w.go(path, stale);
+    assert.equal(res.headers.get('X-Sentry-Mate-Stale-For'), at(now - 3600e3, now - 1000));
+    assert.deepEqual(await res.json(), { n: 1, next: null });
+  }
+  // an answer of its own address names no other
+  assert.equal((await w.go(at(now - 3600e3, now - 1000), stale)).headers.has('X-Sentry-Mate-Stale-For'), false);
+  // another period, another filter, and a period that ended long ago are other reads
+  let asks = n;
+  for (const path of [at(now - 7200e3, now), at(now - 3600e3, now, '&full=1'), at(now - 7200e3, now - 3600e3)]) {
+    assert.equal((await w.go(path, stale)).headers.has('X-Sentry-Mate-Stale'), false, path);
+    assert.equal(n, ++asks);
+  }
+  // offline a plain read never gets another period's answer
+  w.answer = () => { throw new TypeError('offline'); };
+  await assert.rejects(w.go(at(now - 3600e3, now)), TypeError);
+  // a page of a list with more to come never stands in: its cursor is for its own period's end
+  next = 'c1';
+  w.answer = () => json({ n: ++n, next });
+  await w.go(at(now - 60e3, now - 1000));
+  assert.equal((await w.go(at(now - 60e3, now), stale)).headers.has('X-Sentry-Mate-Stale'), false);
+  // and nothing is left after a sign-out
+  next = null;
+  await w.go(at(now - 90e3, now - 1000));
+  await w.message({ type: 'sentry-mate:clear' });
+  assert.equal((await w.go(at(now - 90e3, now), stale)).headers.has('X-Sentry-Mate-Stale'), false);
 });
 
 test('the account time zone changed on another device: the kept answers of the old zone go before the page reads it', async () => {

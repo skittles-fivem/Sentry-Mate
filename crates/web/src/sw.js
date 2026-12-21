@@ -17,15 +17,22 @@
 //   itself in full, a drawn or touched one loads its next page in full).
 // - Files under /_v/<version>/: the kept copy first; they never change. Only an answer the server says is that
 //   version's own file (`immutable`) is kept: an older version's address gives the current file, `no-cache`, which
-//   is never kept under the old address. Once a new page names another version,
-//   the files of older versions go. After the first page is drawn, the files the page names, and those it loaded
+//   is never kept under the old address. After the first page is drawn, the files the page names, and those it loaded
 //   before this worker answered it (its page module, that module's parts, the fonts it drew with), are kept.
+// - After an update every file has a new address, though most are the same bytes. A file not kept under the new
+//   version but kept under an older one is asked for with the kept one's tag (a hash of its bytes, from the server):
+//   a 304 says the bytes are the same, and the kept ones answer under the new address; anything else is the new file
+//   (carried()). Once a page of the new version has drawn, the other files kept of older versions are taken over the
+//   same way, and the older versions go (warm()). When an answer names a new build while a tab is open, its files are
+//   taken over FILL_AFTER_MS later, so the next page, a full load, finds them kept; the open tab's own files stay.
 // - Other files of the site: the network; the kept copy only when the network fails.
 // - API reads: the network first. The last JSON answer of each address is kept in this worker's memory only
 //   (never on disk), at most MEMORY_ENTRIES answers and MEMORY_BYTES, each for MEMORY_AGE_MS; never one that says
 //   `no-store`. A read with `X-Sentry-Mate-Stale-Ok: 1` gets the kept answer at once, with
 //   `X-Sentry-Mate-Stale: <age in ms>`; so does any read while the network fails. A stale-ok read with no kept
-//   answer joins the read of the same address under way (one sent without a tag), instead of asking again. The live
+//   answer joins the read of the same address under way (one sent without a tag), instead of asking again. A period
+//   that ends now is another address each time: a stale-ok read of one gets the last answer of the same read whose
+//   period ended a moment before (similar()), with the address it was for in `X-Sentry-Mate-Stale-For`. The live
 //   stream and every change go as they are.
 // - Who is signed in and which pack they see: signing in or out, a change of preferences or packs, and any 401 on
 //   a read drop the kept answers and the kept page; signing out drops the files too, and so does the message
@@ -74,6 +81,12 @@ const MEMORY_BYTES = 4 << 20;
 const MEMORY_AGE_MS = 10 * 60 * 1000;
 const STALE_OK = 'X-Sentry-Mate-Stale-Ok';
 const STALE = 'X-Sentry-Mate-Stale';
+const STALE_FOR = 'X-Sentry-Mate-Stale-For';
+// a period that ends at most this far from now ends now (ui/shared/api.js similar())
+const PERIOD_NOW_MS = 2 * 60 * 1000;
+// after an update noticed while a tab is open: how long until the new build's files are fetched (a tab still
+// starting loads itself again at once, and that load goes first)
+const FILL_AFTER_MS = 5000;
 // the server's clock on every answer of the API (crates/web/src/policy.rs NOW_HEADER)
 const NOW = 'X-Sentry-Mate-Now-Ms';
 const VERSIONED = /^\/_v\/([^/]+)\//;
@@ -87,9 +100,11 @@ const UPDATED = 'sentry-mate:updated';
 // the build the server was last seen to run (null: no answer from the network yet since this worker started)
 let serverBuild = null;
 
-// url -> { body: ArrayBuffer, status, type, at, server }, `server` the server's time at `at` (null: not told); in the order they were kept (the oldest first)
+// url -> { body: ArrayBuffer, status, type, at, server, period }, `server` the server's time at `at` (null: not told), `period` periodOf() of the address; in the order they were kept (the oldest first)
 const memory = new Map();
 let memoryBytes = 0;
+// periodOf().rest -> the url of the last answer kept of that read
+const byPeriod = new Map();
 // one more on every clear: work started before a clear keeps nothing
 let generation = 0;
 // the account's time zone the kept answers were read in (/me/preferences time_zone; null: Automatic), undefined
@@ -204,8 +219,7 @@ async function check() {
 // the network as if the site were never opened here, and the page registers a worker again once it is drawn.
 async function letGo() {
   generation += 1;
-  memory.clear();
-  memoryBytes = 0;
+  forgetAll();
   try {
     for (const name of await caches.keys()) if (name.startsWith('sm-')) await caches.delete(name);
   } catch { /* nothing kept */ }
@@ -251,9 +265,9 @@ async function shell(event, req) {
   // the refresh of the kept page is this worker's own request, so it carries the session cookie
   const network = fetch(req.url, { credentials: 'same-origin', cache: 'no-cache', redirect: 'manual' });
   // (the build is noted once the refresh is kept: the kept page it drops is never the one just kept)
-  const refresh = (served) => network.then(async (res) => { await keepShell(res, gen, served); noteBuild(event, res); }, () => {});
+  const refresh = () => network.then(async (res) => { await keepShell(res, gen); noteBuild(event, res); }, () => {});
   if (fresh || other) {
-    event.waitUntil(refresh(null).catch(() => {}));
+    event.waitUntil(refresh().catch(() => {}));
     let res;
     try {
       res = await within(fetch(req), NETWORK_MS);
@@ -265,7 +279,7 @@ async function shell(event, req) {
     // the server failing: the kept page, as offline
     return res.status >= 500 ? kept : res;
   }
-  event.waitUntil(refresh(kept.clone()).catch(() => {}));
+  event.waitUntil(refresh().catch(() => {}));
   return kept;
 }
 
@@ -293,25 +307,24 @@ function noteBuild(event, res) {
     let page = null;
     try { page = await fetch('/', { credentials: 'same-origin', cache: 'no-cache', redirect: 'manual' }); } catch { return; }
     // (the old page's files stay: the tab it drew still loads them)
-    await keepShell(page, gen, kept);
+    await keepShell(page, gen);
+    // the next page of an open tab is a full load of the new build: its files are here by then
+    await new Promise((resolve) => { setTimeout(resolve, FILL_AFTER_MS); });
+    if (gen !== generation) return;
+    const now = await cache.match(SHELL_KEY);
+    if (now && now.headers.get(BUILD) === serverBuild) await fill(await now.text(), [], gen, true);
   })().catch(() => {});
   try { event.waitUntil(swap); } catch { /* the event is over: the work still runs while the worker does */ }
 }
 
-// Keeps a page answer for the next load, then drops the files of versions the pages no longer name (the one the
-// page just answered from the cache still loads its files from there).
-async function keepShell(res, gen, served) {
+// Keeps a page answer for the next load. The files of older versions stay until a page of the new one has drawn and
+// taken over what did not change (warm()).
+async function keepShell(res, gen) {
   if (res.status !== 200 || res.redirected || res.type !== 'basic') return;
   if (!(res.headers.get('content-type') || '').startsWith('text/html')) return;
   if (/no-store/i.test(res.headers.get('cache-control') || '')) return;
-  const text = await res.clone().text();
   if (gen !== generation) return;
   await (await caches.open(SHELL)).put(SHELL_KEY, res);
-  const version = versionOf(text);
-  if (!version) return;
-  const keep = [version];
-  if (served) keep.push(versionOf(await served.text()));
-  await prune(keep);
 }
 
 function versionOf(html) {
@@ -319,11 +332,12 @@ function versionOf(html) {
   return m ? m[1] : null;
 }
 
-async function prune(keep) {
+// drops the files of every version but `version`
+async function prune(version) {
   const cache = await caches.open(ASSETS);
   for (const r of await cache.keys()) {
     const m = VERSIONED.exec(new URL(r.url).pathname);
-    if (m && !keep.includes(m[1])) await cache.delete(r);
+    if (m && m[1] !== version) await cache.delete(r);
   }
 }
 
@@ -338,9 +352,44 @@ async function asset(event, req, url) {
   const gen = generation;
   // (the browser's own cache may answer an immutable file, and that answer names the build it
   // was first fetched from, not the one the server runs now)
-  const res = await fetch(req);
+  const res = await carried(key, () => fetch(req));
   if (lasting(res)) event.waitUntil(keepFile(key, res.clone(), gen));
   return res;
+}
+
+// The file of `key` (an address under /_v/ with no copy kept): `ask()`, or, when another version's copy of the same
+// path is kept, a request with that copy's tag. On a 304 the server has compared the bytes: the kept body answers as
+// a new answer of this address (never the old answer itself: its address is the old version's, and what the file
+// loads by relative addresses would come from there), with the 304's own headers, so it lasts (lasting()) only when
+// the server says this version's file does.
+async function carried(key, ask) {
+  const old = await olderCopy(key);
+  const tag = old && old.headers.get('etag');
+  if (!tag) return ask();
+  const res = await fetch(key, { credentials: 'same-origin', headers: { 'If-None-Match': tag } });
+  if (res.status !== 304) return res;
+  const headers = new Headers(old.headers);
+  for (const [k, v] of res.headers) headers.set(k, v);
+  // (a kept body is unpacked)
+  headers.delete('content-encoding');
+  headers.delete('content-length');
+  return new Response(old.body, { status: 200, headers });
+}
+
+// a file's path under its version -> the address of the copy kept last (a promise, listed once per run of this
+// worker; an address that went meanwhile only finds nothing)
+let copies = null;
+const underVersion = (key) => new URL(key).pathname.replace(VERSIONED, '');
+async function olderCopy(key) {
+  try {
+    const cache = await caches.open(ASSETS);
+    copies ??= cache.keys().then((list) => new Map(list.filter((r) => VERSIONED.test(new URL(r.url).pathname)).map((r) => [underVersion(r.url), r.url])));
+    const was = (await copies).get(underVersion(key));
+    return was && was !== key ? (await cache.match(was)) || null : null;
+  } catch {
+    copies = null;
+    return null;
+  }
 }
 
 async function file(event, req, url) {
@@ -358,8 +407,9 @@ async function file(event, req, url) {
   }
 }
 
+// (`default`: an answer this worker made of a kept body, carried())
 function keepable(res) {
-  return res.status === 200 && res.type === 'basic' && !/no-store/i.test(res.headers.get('cache-control') || '');
+  return res.status === 200 && (res.type === 'basic' || res.type === 'default') && !/no-store/i.test(res.headers.get('cache-control') || '');
 }
 
 // a file under /_v/<version>/ that is that version's own (the server says it never changes): an older version's
@@ -371,14 +421,18 @@ function lasting(res) {
 async function keepFile(key, res, gen) {
   try {
     const cache = await caches.open(ASSETS);
-    if (gen === generation) await cache.put(key, res);
+    if (gen !== generation) return;
+    await cache.put(key, res);
+    if (copies && VERSIONED.test(new URL(key).pathname)) (await copies).set(underVersion(key), key);
   } catch { /* full: the network next time */ }
 }
 
 // The page and the files it names, fetched and kept once the page has drawn (the first visit loads them before
 // this worker answers anything), and the files of this version the page says it loaded before (`files`: paths;
 // they never change, so the browser's own cache answers these fetches): without them the next visit's page module
-// and fonts came from the network.
+// and fonts came from the network. When the page that asks runs the kept page's version, the files kept of older
+// versions are taken over too, and then the older versions go; a tab still on an older version (its files are that
+// one's) takes nothing away from itself.
 const WARM_FILES = 200;
 const WARM_AT_ONCE = 6;
 const warming = new Set(); // the files a warm-up is fetching now
@@ -387,23 +441,41 @@ async function warm(files) {
   let page = await (await caches.open(SHELL)).match(SHELL_KEY);
   if (!page) {
     const res = await fetch('/', { credentials: 'same-origin' });
-    await keepShell(res.clone(), gen, null);
+    await keepShell(res.clone(), gen);
     page = res;
   }
   const html = await page.text();
   const version = versionOf(html);
   if (!version) return;
+  const told = Array.isArray(files) ? files : [];
+  const own = !told.length || told.some((f) => typeof f === 'string' && f.startsWith(`/_v/${version}/`));
+  const whole = await fill(html, told, gen, own);
+  if (own && whole && !warming.size && gen === generation) await prune(version);
+}
+
+// Fetches and keeps the files of the version `html` names: those it names, `files` (paths), and, with `older`, those
+// kept of other versions (not when the person asked to save data). Resolves to false when one could not be fetched.
+async function fill(html, files, gen, older) {
+  const version = versionOf(html);
+  if (!version) return false;
   const cache = await caches.open(ASSETS);
   const want = new Set();
   for (const m of html.matchAll(/(?:href|src)="(\/_v\/[^"]+)"/g)) {
     if (m[1].startsWith(`/_v/${version}/`)) want.add(m[1]);
   }
-  for (const f of Array.isArray(files) ? files.slice(0, WARM_FILES) : []) {
+  for (const f of files.slice(0, WARM_FILES)) {
     if (typeof f === 'string' && f.startsWith(`/_v/${version}/`) && !/[?#]|\.\./.test(f)) want.add(f);
+  }
+  if (older && !self.navigator?.connection?.saveData) {
+    for (const r of await cache.keys()) {
+      const m = VERSIONED.exec(new URL(r.url).pathname);
+      if (m && m[1] !== version) want.add(`/_v/${version}/${underVersion(r.url)}`);
+    }
   }
   // a few at a time (one after another, each a round trip, the next visit came before the last were kept), and
   // never a file another warm-up is fetching already (the page tells this worker its files in batches)
   const list = [...want];
+  let whole = true;
   const one = async () => {
     for (let path = list.shift(); path !== undefined; path = list.shift()) {
       const key = self.location.origin + path;
@@ -411,12 +483,14 @@ async function warm(files) {
       if (warming.has(key) || (await cache.match(key))) continue;
       warming.add(key);
       try {
-        const res = await fetch(key, { credentials: 'same-origin' });
+        const res = await carried(key, () => fetch(key, { credentials: 'same-origin' }));
         if (lasting(res)) await keepFile(key, res, gen);
-      } catch { /* offline: next time */ } finally { warming.delete(key); }
+        else if (res.status >= 500) whole = false;
+      } catch { whole = false; /* offline: next time */ } finally { warming.delete(key); }
     }
   };
   await Promise.all(Array.from({ length: WARM_AT_ONCE }, one));
+  return whole;
 }
 
 /* ------------------------------------------------------------------ the API */
@@ -455,8 +529,7 @@ async function noteZone(res) {
   if (zone === answersZone) return;
   answersZone = zone;
   answersGen += 1;
-  memory.clear();
-  memoryBytes = 0;
+  forgetAll();
 }
 
 // the network reads under way that a stale-ok read may join: url -> { joiners: [{ resolve, reject }] }. Only reads
@@ -467,6 +540,8 @@ async function read(event, req, key, path) {
   if (req.headers.get(STALE_OK) === '1') {
     const e = recall(key);
     if (e) return stale(e);
+    const near = similar(key);
+    if (near) return stale(near.e, near.key);
     // nothing kept: the read of the same address under way answers this one too (the page asks with stale-ok when
     // its own read is slow; a second request to the server would only make both slower)
     const w = underway.get(key);
@@ -508,7 +583,9 @@ async function remember(key, res, gen, zgen) {
   const body = await res.arrayBuffer();
   if (gen !== generation || zgen !== answersGen || body.byteLength > MEMORY_BYTES) return;
   forget(key);
-  memory.set(key, { body, status: res.status, type, at, server });
+  const period = periodOf(key);
+  memory.set(key, { body, status: res.status, type, at, server, period });
+  if (period) byPeriod.set(period.rest, key);
   memoryBytes += body.byteLength;
   const now = Date.now();
   for (const [k, e] of memory) {
@@ -532,12 +609,51 @@ function forget(key) {
   if (!e) return;
   memoryBytes -= e.body.byteLength;
   memory.delete(key);
+  if (e.period && byPeriod.get(e.period.rest) === key) byPeriod.delete(e.period.rest);
 }
 
-function stale(e) {
+function forgetAll() {
+  memory.clear();
+  byPeriod.clear();
+  memoryBytes = 0;
+}
+
+// { rest: the address without from_ms and to_ms, from, to } of a read with a to_ms, else null
+function periodOf(key) {
+  const u = new URL(key);
+  const q = u.searchParams;
+  if (!q.has('to_ms')) return null;
+  const from = q.has('from_ms') ? Number(q.get('from_ms')) : null;
+  const to = Number(q.get('to_ms'));
+  q.delete('from_ms');
+  q.delete('to_ms');
+  return { rest: u.href, from, to };
+}
+
+// The kept answer that may stand in for a read of a period that ends now, as ui/shared/api.js similar() finds it in
+// the page's own memory: the same read, ended earlier, with the same start or the same length, and no page of a list
+// with more to come (its cursor is for its own period's end). { e, key } or null.
+function similar(key) {
+  const a = periodOf(key);
+  const k = a && byPeriod.get(a.rest);
+  const e = k && recall(k);
+  if (!e) return null;
+  const now = e.server === null ? Date.now() : e.server + (Date.now() - e.at);
+  const b = e.period;
+  if (!(Math.abs(now - a.to) <= PERIOD_NOW_MS) || !(b.to <= a.to)) return null;
+  if (!(b.from === a.from || (a.from !== null && b.from !== null && a.to - a.from === b.to - b.from))) return null;
+  try {
+    if (JSON.parse(new TextDecoder().decode(e.body))?.next != null) return null;
+  } catch { return null; }
+  return { e, key: k };
+}
+
+// a kept answer as an answer; `from`: the address it was for, when it stands in for another (similar())
+function stale(e, from = null) {
   const headers = { 'Content-Type': e.type, 'Cache-Control': 'no-store' };
   const age = Math.max(0, Date.now() - e.at);
   headers[STALE] = String(age);
+  if (from !== null) { const u = new URL(from); headers[STALE_FOR] = u.pathname + u.search; }
   // the server's time now: a page whose first answers are all kept ones goes by it, not by this computer's clock
   if (e.server !== null) headers[NOW] = String(e.server + age);
   return new Response(e.body.slice(0), { status: e.status, headers });
@@ -547,8 +663,7 @@ function stale(e) {
 
 async function clear({ files }) {
   generation += 1;
-  memory.clear();
-  memoryBytes = 0;
+  forgetAll();
   underway.clear(); // a read begun for the last account answers nobody who asks after this
   try {
     await caches.delete(SHELL);

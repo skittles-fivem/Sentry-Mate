@@ -122,14 +122,16 @@ export function pageSheetsOff(keep = null) {
 /**
  * The client a page's prefetch(ctx) gets: the same calls as ctx.api, so a page warms exactly the reads its
  * mount() makes. get, page, list (its first page) and pager (its first more()) only warm and resolve to the
- * answer, or null when it failed.
+ * answer, or null when it failed. more: options for every one of them (signal, priority), for a page that is being
+ * opened now, whose reads are wanted at once and stop when it is left.
  */
-export function prefetchApi(api) {
+export function prefetchApi(api, more = null) {
+  const warm = (path, params, opts) => api.prefetch(path, params, more ? { ...opts, ...more } : opts);
   const page = (path, params = {}, opts = {}) => {
     const q = { ...params };
     if (opts.after !== undefined) q.after = opts.after;
     if (opts.limit !== undefined) q.limit = opts.limit;
-    return api.prefetch(path, q, opts);
+    return warm(path, q, opts);
   };
   const list = (path, params = {}, opts = {}) => {
     const first = () => page(path, params, { ...opts, after: params.after ?? null, limit: opts.limit ?? params.limit });
@@ -141,8 +143,7 @@ export function prefetchApi(api) {
   };
   const pager = (path, params = {}, opts = {}) => ({ more: () => page(path, params, { ...opts, after: undefined, limit: opts.limit }) });
   return {
-    get: (path, params, opts) => api.prefetch(path, params, opts),
-    page, list, pager,
+    get: warm, page, list, pager,
     prefetch: api.prefetch, url: api.url, csvUrl: api.csvUrl, now: api.now,
     aborted: false, signal: null,
   };

@@ -339,3 +339,75 @@ fn keys_listed_while_a_compaction_splits_the_namespace_are_all_there() {
     assert_eq!(t.db.kv().keys("big").unwrap(), want);
     assert!(kv_files(&t, "kvb") > 1, "the namespace was split");
 }
+
+/// Values kept in memory never outlive a write: this store's own (however soon after the last, of the same length), one
+/// by another store open on the same folder, a file changed in place, a delete, and a compaction.
+#[test]
+fn a_value_kept_in_memory_is_read_again_once_it_was_written() {
+    let t = test_db(Options::default());
+    let kv = t.db.kv();
+    let value = |k: &str| kv.get("ns", k).unwrap();
+    let rest = || std::thread::sleep(std::time::Duration::from_millis(80));
+    for i in 0..200u32 {
+        let v = format!("{i:08}").into_bytes();
+        kv.put("ns", "k", &v).unwrap();
+        assert_eq!(value("k"), Some(v), "{i}");
+    }
+    // read, rested and read again, then written by another store
+    rest();
+    assert_eq!(value("k").as_deref(), Some(&b"00000199"[..]));
+    let other = t.try_reopen(Options::default()).unwrap();
+    other.kv().put("ns", "k", b"another!").unwrap();
+    assert_eq!(value("k").as_deref(), Some(&b"another!"[..]));
+    rest();
+    assert_eq!(value("k").as_deref(), Some(&b"another!"[..]));
+    // damaged in place: said, not covered up by the value kept
+    let file = all_files(&t.data.join("db/kv")).into_iter().find(|f| f.extension().is_some_and(|x| x == "kv")).unwrap();
+    let good = std::fs::read(&file).unwrap();
+    let mut bad = good.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    std::fs::write(&file, &bad).unwrap();
+    assert!(matches!(kv.get("ns", "k"), Err(Error::Damaged { .. })));
+    std::fs::write(&file, &good).unwrap();
+    assert_eq!(value("k").as_deref(), Some(&b"another!"[..]));
+    // taken into a bundle, written over, taken in again, and gone
+    kv.compact(&|| false).unwrap();
+    assert_eq!(value("k").as_deref(), Some(&b"another!"[..]));
+    kv.put("ns", "k", b"later on").unwrap();
+    assert_eq!(value("k").as_deref(), Some(&b"later on"[..]));
+    kv.compact(&|| false).unwrap();
+    assert_eq!(value("k").as_deref(), Some(&b"later on"[..]));
+    assert!(kv.delete("ns", "k").unwrap());
+    assert_eq!(value("k"), None);
+    kv.compact(&|| false).unwrap();
+    assert_eq!(value("k"), None);
+}
+
+/// The number of what a key is stored as: the same while the key is not written (also after a restart), another after
+/// every write, and none for a key that is not there or was written just now.
+#[test]
+fn a_keys_stamp_changes_with_every_write() {
+    let t = test_db(Options::default());
+    let kv = t.db.kv();
+    let rest = || std::thread::sleep(std::time::Duration::from_millis(80));
+    assert_eq!(kv.stamp("ns", "k").unwrap(), None);
+    let mut seen = Vec::new();
+    for v in [&b"one"[..], b"two", b"two"] {
+        kv.put("ns", "k", v).unwrap();
+        rest();
+        let st = kv.stamp("ns", "k").unwrap().expect("a rested file has a number");
+        assert_eq!(kv.stamp("ns", "k").unwrap(), Some(st));
+        assert!(!seen.contains(&st), "{v:?}");
+        seen.push(st);
+    }
+    // in a bundle, with a key beside it that is not there
+    kv.compact(&|| false).unwrap();
+    rest();
+    let st = kv.stamp("ns", "k").unwrap().expect("a bundled key has a number");
+    assert!(!seen.contains(&st));
+    assert_eq!(kv.stamp("ns", "other").unwrap(), None);
+    assert_eq!(t.try_reopen(Options::default()).unwrap().kv().stamp("ns", "k").unwrap(), Some(st));
+    kv.delete("ns", "k").unwrap();
+    rest();
+    assert_ne!(kv.stamp("ns", "k").unwrap(), Some(st));
+}

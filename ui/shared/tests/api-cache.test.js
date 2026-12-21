@@ -6,8 +6,10 @@
 // never handed over under another.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
 import { createClient, NOW_HEADER, STALE_OK_HEADER, STALE_HEADER } from '../api.js';
-import { linkState, prefetchApi } from '../prefetch.js';
+import { linkState, prefetchApi, SIGNED_IN_KEY } from '../prefetch.js';
 import { setAccountZone } from '../time.js';
 
 const tick = () => new Promise((r) => setImmediate(r));
@@ -333,6 +335,156 @@ test('the first page after a reload: the network first; the service worker\u2019
   slow3.resolve();
   await settle();
   assert.deepEqual(seen3, ['stale', { changed: false, failed: false }]);
+});
+
+test('a slow network is waited for once per page: the reads after the first take what is kept at once', async () => {
+  let gate = deferred(), quick = false;
+  const f = server({ '*': (init, n, u) => ({ body: { p: u.pathname }, etag: `W/"${u.pathname}"` }) });
+  let local = 1_000_000;
+  const fetch = async (url, init) => { if (!(quick && url.endsWith('/a'))) await gate.promise; return f(url, init); };
+  const api = createClient({ fetch, localNow: () => local });
+  gate.resolve();
+  for (const p of ['a', 'b', 'c', 'd']) await api.get(p);
+  local += 60000;
+  gate = deferred();
+  const took = async (tr, p) => { const t = performance.now(); await api.get(p, null, { stale: tr }); return performance.now() - t; };
+  let tr = api.staleTracker();
+  assert.ok(await took(tr, 'a') >= 90, 'the first waits for the fresh answer');
+  const rest = await took(tr, 'b') + await took(tr, 'c') + await took(tr, 'd');
+  assert.ok(rest < 90, `the others do not: ${rest} ms`);
+  gate.resolve();
+  await settle();
+  // a network that answered one of the page's reads in time is fast: a slow answer after it is waited for as before
+  local += 60000;
+  quick = true;
+  gate = deferred();
+  tr = api.staleTracker();
+  await took(tr, 'a');
+  assert.ok(await took(tr, 'b') >= 90);
+  assert.ok(await took(tr, 'c') >= 90);
+  gate.resolve();
+  await settle();
+});
+
+test('a kept answer that differs from the fresh one only in when its period ends is no change', async () => {
+  const T = 1_800_000_000_000;
+  let local = T, body = null, gate = deferred();
+  gate.resolve();
+  const f = server({ '*': (init, n, u) => ({ body: body(+u.searchParams.get('from_ms'), +u.searchParams.get('to_ms')), etag: `W/"${n}"` }) });
+  const api = createClient({ fetch: async (url, init) => { await gate.promise; return f(url, init); }, localNow: () => local });
+  api.clock.set(T);
+  // keeps the read of the last hour, then asks again `later` ms later with `change` made: is it a change?
+  const changed = async (first, change, later, opts = {}) => {
+    api.clearApiCache();
+    body = first;
+    const read = (o) => api.get('cars/c1/activity', { from_ms: local - 3600e3, to_ms: local }, { ...opts, ...o });
+    await read();
+    local += later;
+    body = change;
+    gate = deferred();
+    let news = null;
+    await read({ stale: api.staleTracker({ onFresh: (r) => { news = r; } }) });
+    gate.resolve();
+    await settle();
+    assert.equal(news.failed, false);
+    return news.changed;
+  };
+  const activity = (from_ms, to_ms) => ({ from_ms, to_ms, items: [{ kind: 'asleep', start_ms: from_ms, end_ms: to_ms }] });
+  assert.equal(await changed(activity, activity, 20000), false, 'the same segment, ending now');
+  assert.equal(await changed(activity, activity, 90000), true, 'more than a minute shows');
+  assert.equal(await changed(activity, (a, b) => ({ ...activity(a, b), items: [{ kind: 'driving', start_ms: a, end_ms: b }] }), 20000), true);
+  // rows cut by the period, in an answer that does not name it
+  const rows = (from, to) => ({ items: [{ period_end_ms: to, drives: 3 }] });
+  assert.equal(await changed(rows, rows, 20000), false);
+  assert.equal(await changed(rows, (a, b) => ({ items: [{ period_end_ms: b, drives: 4 }] }), 20000), true);
+  assert.equal(await changed(rows, (a, b) => ({ items: [...rows(a, b).items, { period_end_ms: b, drives: 0 }] }), 20000), true);
+  // a field the page does not take from the answer
+  const car = (soc, name = 'Comet') => () => ({ name, now: { soc } });
+  assert.equal(await changed(car(50), car(51), 20000), true);
+  assert.equal(await changed(car(50), car(51), 20000, { except: ['now'] }), false);
+  assert.equal(await changed(car(50), car(51, 'Maple'), 20000, { except: ['now'] }), true);
+});
+
+test('the reads boot.js sent ahead: each is taken once, never by a read asked for now, after a change or a sign-out', async () => {
+  let local = 1_000_000;
+  const f = server({ '*': () => ({ body: { from: 'client' } }) });
+  const made = (early = {}) => ({ api: createClient({ fetch: f, localNow: () => local, early }), early });
+  const sent = (path) => ({ [`/api/v1/${path}`]: { at: local, res: Promise.resolve(new Response('{"from":"boot"}', { headers: { 'Content-Type': 'application/json' } })), stop: new AbortController() } });
+  let { api } = made(sent('me'));
+  assert.deepEqual(await api.get('me'), { from: 'boot' });
+  assert.equal(f.calls.length, 0, 'no request of its own');
+  assert.deepEqual(await api.get('me'), { from: 'client' }, 'once');
+  ({ api } = made(sent('me')));
+  assert.deepEqual(await api.get('me', null, { fresh: true }), { from: 'client' });
+  ({ api } = made(sent('me')));
+  await api.patch('me/preferences', {});
+  assert.deepEqual(await api.get('me'), { from: 'client' }, 'a change may have changed it');
+  ({ api } = made(sent('me')));
+  api.clearApiCache();
+  assert.deepEqual(await api.get('me'), { from: 'client' });
+  ({ api } = made(sent('me')));
+  local += 11000;
+  assert.deepEqual(await api.get('me'), { from: 'client' }, 'too old');
+  // one that failed is a failed read
+  const lost = Promise.reject(new TypeError('offline'));
+  lost.catch(() => {});
+  ({ api } = made({ '/api/v1/me': { at: local, res: lost, stop: new AbortController() } }));
+  await assert.rejects(api.get('me'), (e) => e.status === 0 && e.code === 'network');
+  // a caller that leaves cancels it
+  const stop = new AbortController(), leave = new AbortController();
+  const held = new Promise((resolve, reject) => { stop.signal.addEventListener('abort', () => reject(stop.signal.reason)); });
+  ({ api } = made({ '/api/v1/me': { at: local, res: held, stop } }));
+  const read = api.get('me', null, { signal: leave.signal });
+  leave.abort();
+  await assert.rejects(read, (e) => e.name === 'AbortError');
+  await settle();
+  assert.equal(stop.signal.aborted, true);
+});
+
+test('an answer boot.js got before the modules were in tells the server\'s time as of when it came in', async () => {
+  const answer = new Response('{}', { headers: { 'Content-Type': 'application/json', [NOW_HEADER]: '5000100' } });
+  const early = { '/api/v1/me': { at: 1_000_000, got: 1_000_200, res: Promise.resolve(answer), stop: new AbortController() } };
+  const api = createClient({ fetch: server({ '*': () => ({ body: {} }) }), localNow: () => 1_003_000, early });
+  await api.get('me');
+  assert.ok(Math.abs(api.clock.offset - 4_000_000) <= 1, `${api.clock.offset}`); // (not half of the 3 s it lay there)
+});
+
+test('the reads of a page being opened are asked for at the usual priority and stop when it is left', async () => {
+  const asked = [];
+  const fetch = (url, init) => new Promise((resolve, reject) => {
+    asked.push(init);
+    init.signal.addEventListener('abort', () => reject(init.signal.reason));
+  });
+  const api = createClient({ fetch, localNow: () => 1_000_000 });
+  const scope = api.scope();
+  const ahead = prefetchApi(api, { signal: scope.signal, priority: 'auto' });
+  const reads = [ahead.get('cars/c1/drive-stats'), ahead.page('places', {}, { limit: 200 }), ahead.pager('cars/c1/drives', {}, { limit: 25 }).more()];
+  const own = scope.get('cars/c1/drive-stats').catch((e) => e.name);
+  await tick();
+  assert.deepEqual(asked.map((i) => i.priority), ['auto', 'auto', 'auto'], 'the page\'s own read joins');
+  scope.abort();
+  assert.deepEqual(await Promise.all(reads), [null, null, null]);
+  assert.equal(await own, 'AbortError');
+  assert.ok(asked.every((i) => i.signal.aborted));
+});
+
+test('Instrument\'s boot.js sends the session\'s and the car\'s reads only for a browser that was signed in', () => {
+  const src = readFileSync(new URL('../../packs/instrument/web/boot.js', import.meta.url), 'utf8');
+  const run = (pathname, signedIn) => {
+    const asked = [];
+    const root = { style: { setProperty() {}, getPropertyValue: () => '' }, setAttribute() {}, removeAttribute() {}, getAttribute: () => null, clientWidth: 0 };
+    const window = { addEventListener() {}, dispatchEvent() {}, innerWidth: 390, innerHeight: 844, matchMedia: () => ({ matches: false }), AbortController, fetch: () => {} };
+    vm.runInNewContext(src, {
+      window, AbortController, CustomEvent: class {}, document: { documentElement: root }, navigator: { userAgent: '' }, screen: { width: 390, height: 844 }, location: { pathname },
+      localStorage: { getItem: (k) => (k === SIGNED_IN_KEY && signedIn ? '1' : null) },
+      fetch: async (u, o) => { asked.push(u); assert.equal(o.headers.Accept, 'application/json'); return null; },
+    });
+    assert.deepEqual(Object.keys(window.smEarly || {}).sort(), [...asked].sort());
+    return asked.map((u) => u.replace('/api/v1/', ''));
+  };
+  assert.deepEqual(run('/cars/c1/drives', false), []);
+  assert.deepEqual(run('/settings/display', true), ['setup', 'me', 'me/preferences', 'notices']);
+  assert.deepEqual(run('/cars/c1/drives', true), ['setup', 'me', 'me/preferences', 'notices', 'cars/c1', 'maps/config']);
 });
 
 test('prefetchApi makes the same requests as the page calls it stands for', async () => {

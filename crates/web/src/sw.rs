@@ -9,7 +9,8 @@
 //! answer said the server runs, `X-Sentry-Mate-Build`; such a kept page is replaced by the page the server sends
 //! now); the files under
 //! `/_v/<version>/` in `sm-assets-v2`, cache first (they never change; only answers the server sends `immutable`
-//! are kept, never an older version's address answered with the current file); the last JSON answer of
+//! are kept, never an older version's address answered with the current file; after an update a file kept of the
+//! older version is used again only when the server answers its tag with `304`); the last JSON answer of
 //! each API `GET` in the worker's memory only, for a page that asks for it (`X-Sentry-Mate-Stale-Ok: 1`) or when
 //! offline. Signing out or in, a change of preferences or packs, and any `401` clear what it keeps.
 //!

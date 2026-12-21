@@ -169,7 +169,11 @@ fn the_image_takes_its_binary_from_one_stage_the_workflow_replaces() {
     let copies: Vec<&str> = last.lines().filter(|l| l.trim_start().starts_with("COPY")).collect();
     assert!(!copies.is_empty() && copies.iter().all(|l| l.contains("--from=binary ")), "{copies:?}");
     let script = std::fs::read_to_string(repo().join(".github/build-binary.sh")).unwrap();
-    assert!(script.contains("cargo build --release --locked -p sentry-mate"), "build-binary.sh builds otherwise");
+    assert!(
+        script.contains("cargo build --release --locked -p sentry-mate --features mimalloc --timings")
+            && docker.contains("\nARG MIMALLOC=1\n"),
+        "build-binary.sh and the Dockerfile build with different features"
+    );
     let flow = std::fs::read_to_string(repo().join(".github/workflows/image.yml")).unwrap();
     assert!(flow.contains(".github/build-binary.sh"), "image.yml does not build the binary with build-binary.sh");
     let builds = flow.matches("uses: docker/build-push-action@").count();

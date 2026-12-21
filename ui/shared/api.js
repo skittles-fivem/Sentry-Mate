@@ -16,7 +16,9 @@
 // asks again with the kept answer's tag (If-None-Match); 304 hands the kept answer over without reading it
 // again. prefetch() warms it (a link under the pointer); a page about to be shown reads the warm answer at
 // once. staleTracker() lets a page's first reads take a kept answer at once and says when the fresh one is in
-// (changed or not). Any change that succeeds marks every kept answer as to be asked again; signing out
+// (changed or not; the moment a period that ends now was asked for is no change, see sameShown()). The reads
+// boot.js sent before the modules were in (window.smEarly) are taken by the first read of each address. Any change
+// that succeeds marks every kept answer as to be asked again; signing out
 // (DELETE session) and a 401 forget them all (clearApiCache()). The key holds the account's own time zone
 // (time.js getAccountZone()): the server's days follow it, so another zone's kept answer is never used.
 
@@ -33,6 +35,8 @@ export const EVENT_TYPES = Object.freeze(['now', 'nows', 'thermal', 'fleet', 'ro
 // marks that answer with STALE_HEADER (its age in ms). Without it (or without a worker) the read is fresh.
 export const STALE_OK_HEADER = 'X-Sentry-Mate-Stale-Ok';
 export const STALE_HEADER = 'X-Sentry-Mate-Stale';
+// the address a kept answer of the worker was for, when it stands in for a period that ended a moment later
+export const STALE_FOR_HEADER = 'X-Sentry-Mate-Stale-For';
 // a 304 to a read sent with a kept answer's tag
 const NOT_MODIFIED = Symbol('not modified');
 // how long a prefetched (or just checked) answer is taken at once by the page it was for
@@ -40,12 +44,37 @@ const WARM_MS = 10000;
 // A first read that may take a kept answer waits this long for the fresh one first: on a fast network the page
 // is drawn once, with fresh data; on a slow one the kept answer shows at once after it, the fresh one later.
 const STALE_GRACE_MS = 100;
+// A period that ends now ends a little later each time it is asked for: up to this much later is no change to see
+const SAME_END_MS = 60000;
+// how long a read boot.js sent is still taken for a page's own
+const EARLY_MS = 10000;
 
 /** A short sum of an answer's text: two answers with the same sum are taken as the same. */
 function textSum(t) {
   let a = 0x811c9dc5, b = 0;
   for (let i = 0; i < t.length; i++) { a = Math.imul(a ^ t.charCodeAt(i), 0x01000193); b = (b * 31 + t.charCodeAt(i)) | 0; }
   return `${t.length}:${(a >>> 0).toString(36)}:${(b >>> 0).toString(36)}`;
+}
+
+/**
+ * Whether a page drawn from the answer `a` shows what `b`, the fresh one, says: everything is equal but the ends of
+ * the period (each answer's own from_ms, to_ms and as_of_ms, and those asked for: `was` and `asked`, { from, to }),
+ * which may lie up to SAME_END_MS apart, wherever they stand (a last segment ends with its period). `except`: names
+ * of fields the page does not take from the answer (a car's `now`, say).
+ */
+function sameShown(a, b, was, asked, except = null) {
+  const times = (v, p) => [p?.from, p?.to, v?.from_ms, v?.to_ms, v?.as_of_ms];
+  const y = times(b, asked);
+  // (times only: a from_ms of 0 is no moment)
+  const ends = times(a, was).map((t, i) => [t, y[i]]).filter(([p, q]) => p > 1e11 && q > 1e11 && Math.abs(p - q) <= SAME_END_MS);
+  const alike = (p, q) => {
+    if (p === q) return true;
+    if (typeof p === 'number' && typeof q === 'number') return ends.some(([r, s]) => r === p && s === q);
+    if (!p || !q || typeof p !== 'object' || typeof q !== 'object' || Array.isArray(p) !== Array.isArray(q)) return false;
+    const keys = Object.keys(p);
+    return keys.length === Object.keys(q).length && keys.every((k) => k in q && (except?.includes(k) || alike(p[k], q[k])));
+  };
+  return alike(a, b);
 }
 
 const DEFAULT_MESSAGES = {
@@ -201,6 +230,17 @@ export function createClient(options = {}) {
   const readTimeoutMs = options.timeoutMs ?? 30000;
   const retry429Ms = options.retry429Ms ?? 10000;
   const clock = createServerClock(localNow);
+  // The reads a pack's boot.js sent before the modules were in: address -> { at, got (when its answer came in), res (a
+  // promise), stop (its AbortController) }. Each is taken once, by the first plain read of its address; a change or a
+  // sign-out drops them.
+  const early = options.early ?? (options.fetch ? null : globalThis.smEarly) ?? {};
+  function takeEarly(href, headers) {
+    const e = early[href];
+    if (!e) return null;
+    delete early[href];
+    return localNow() - e.at <= EARLY_MS && Object.keys(headers).length === 1 && headers.Accept === 'application/json' ? e : null;
+  }
+  function dropEarly() { for (const k of Object.keys(early)) delete early[k]; }
   // Reads that decode stored logs take turns on the server: at most 4 per account running or waiting, one
   // more is 429 at once (docs/ui-api.md, "Answers that decode stored logs take turns"). A page that asks for
   // several at once (a chart per car) sends at most heavyMax of them, so two open pages fit.
@@ -291,9 +331,10 @@ export function createClient(options = {}) {
     try { return await exchangeNow(method, path, opts); } finally { heavyDone(); }
   }
   // meta (reads only) gets what the kept answers need: etag, noStore, staleMs (the worker's age of a stale
-  // answer), sum. etag sends If-None-Match: a 304 resolves to NOT_MODIFIED. retry429 false hands a read's 429
-  // straight to the caller instead of waiting out a short Retry-After here.
-  async function exchangeNow(method, path, { params, body, headers = {}, signal, accept = 'json', timeoutMs, etag = null, staleOk = false, priority = null, meta = null, retry429 = true }) {
+  // answer), staleFor (the address that one was for, when it is another), sum. etag sends If-None-Match: a 304
+  // resolves to NOT_MODIFIED. retry429 false hands a read's 429 straight to the caller instead of waiting out a short
+  // Retry-After here. mayEarly: a read boot.js sent will do.
+  async function exchangeNow(method, path, { params, body, headers = {}, signal, accept = 'json', timeoutMs, etag = null, staleOk = false, priority = null, meta = null, retry429 = true, mayEarly = false }) {
     const href = url(path, params);
     const h = { ...headers };
     if (etag) h['If-None-Match'] = etag;
@@ -317,14 +358,16 @@ export function createClient(options = {}) {
 
     // a read is always asked again, but with the tag of the answer the browser kept: an unchanged answer comes
     // back as 304 with no body (the browser hands the kept one over); a change is never kept
+    const began = mayEarly && method === 'GET' ? takeEarly(href, h) : null;
+    if (began) ctl.signal.addEventListener('abort', () => began.stop.abort(), { once: true });
     for (let attempt = 0; ; attempt++) {
-      const sent = localNow();
+      const sent = began && attempt === 0 ? began.at : localNow();
       let res;
       try {
         // (with our own tag the browser's cache stays out of it, so the 304 reaches this code)
         const init = { method, headers: h, body: payload, signal: ctl.signal, credentials: 'same-origin', cache: method === 'GET' && !etag ? 'no-cache' : 'no-store' };
         if (priority) init.priority = priority;
-        res = await doFetch(href, init);
+        res = await (began && attempt === 0 ? began.res : doFetch(href, init));
       } catch (err) {
         clearT(timer);
         signal?.removeEventListener('abort', onAbort);
@@ -334,7 +377,8 @@ export function createClient(options = {}) {
         throw new ApiError({ status: 0, code: 'network', method, path });
       }
       // (a kept answer of the service worker tells the server's time too, a little less exactly: only for the first)
-      if (!clock.known || res.headers?.get?.(STALE_HEADER) == null) clock.observeHeaders(res.headers, sent, localNow());
+      // (an answer that waited for the modules came in when boot.js got it, not now)
+      if (!clock.known || res.headers?.get?.(STALE_HEADER) == null) clock.observeHeaders(res.headers, sent, (began && attempt === 0 && began.got) || localNow());
       observeBuild(res.headers?.get?.(BUILD_HEADER));
       markNet(true);
       if (res.status === 429 && method === 'GET' && attempt === 0 && retry429) {
@@ -373,6 +417,7 @@ export function createClient(options = {}) {
           meta.noStore = /\bno-store\b/i.test(hd('Cache-Control') || '');
           const age = hd(STALE_HEADER);
           meta.staleMs = age != null && /^\d+$/.test(age.trim()) ? +age : null;
+          meta.staleFor = hd(STALE_FOR_HEADER);
         }
         if (res.status === 204 || method === 'HEAD') return null;
         if (accept === 'json') {
@@ -442,6 +487,7 @@ export function createClient(options = {}) {
     byPeriod.clear();
     memBytes = 0;
     inflight.clear();
+    dropEarly();
     epoch++;
   }
   function markAllDirty() { for (const e of mem.values()) { e.dirty = true; e.warmAt = 0; } }
@@ -517,7 +563,7 @@ export function createClient(options = {}) {
     if (entry && extra.own) { entry.superseded = true; entry = null; }
     if (entry) { if (extra.warm) entry.warm = true; return entry; }
     const controller = new AbortController();
-    entry = { controller, refs: 0, settled: false, promise: null, warm: !!extra.warm, info: null, stale: false };
+    entry = { controller, refs: 0, settled: false, promise: null, warm: !!extra.warm, info: null, stale: false, staleFor: null };
     const e = entry, w = writes, ep = epoch;
     const accept = opts.accept || 'json';
     // the answer whose tag goes with the read: this read's kept one, or a similar one (extra.base)
@@ -526,6 +572,7 @@ export function createClient(options = {}) {
     e.promise = exchange('GET', path, {
       params, signal: controller.signal, headers: opts.headers, accept, timeoutMs: opts.timeoutMs ?? readTimeoutMs,
       etag: kept?.etag || null, staleOk: !!extra.staleOk, priority: extra.priority || null, meta,
+      mayEarly: !kept?.etag && !extra.staleOk && !extra.own,
     }).then((value) => {
       if (e.superseded) {
         // a read of its own began after this one: only that one's answer is kept (this older one never over it)
@@ -553,6 +600,7 @@ export function createClient(options = {}) {
       if (meta) {
         e.info = { etag: meta.etag || null, sum: meta.sum || null };
         e.stale = meta.staleMs != null;
+        e.staleFor = meta.staleFor || null;
         if (meta.noStore) {
           // a no-store answer (the session's /me) is kept only for a caller that asked to keep it, and only for
           // reads with maxAgeMs: never revalidated, warmed or shown stale
@@ -561,7 +609,8 @@ export function createClient(options = {}) {
             memPut(key, { value, etag: null, sum: null, bytes: meta.bytes || 0, at: t, keep: true, dirty: false, warmAt: 0, noStore: true });
           }
         }
-        else if (ep === epoch && value != null) {
+        // (a stale answer never goes over a newer one that came in meanwhile)
+        else if (ep === epoch && value != null && !(e.stale && (mem.get(key.replace(/ stale-ok$/, ''))?.at ?? -Infinity) > t - meta.staleMs)) {
           const dirty = w !== writes;
           memPut(key.replace(/ stale-ok$/, ''), {
             value, etag: e.info.etag, sum: e.info.sum, bytes: meta.bytes || 0,
@@ -584,15 +633,17 @@ export function createClient(options = {}) {
   // the answer a page showed (stale) against the fresh one: true when they are the same
   const same = (a, b) => !!a && !!b && (a.etag && b.etag ? a.etag === b.etag : !!a.sum && a.sum === b.sum);
 
-  // check a stale answer in the background (no caller's signal: it is kept either way), for the tracker
-  // { v } when p resolves within STALE_GRACE_MS, else (or when it fails) null
-  function grace(p) {
-    return Promise.race([p.then((v) => ({ v }), () => null), new Promise((r) => setTimeout(r, STALE_GRACE_MS, null))]);
-  }
-
-  function check(tracker, key, path, params, opts, shown, base = null) {
-    const e = shared(key, path, params, opts, { warm: true, base });
-    tracker.watch(join(e, null, key).then(() => same(shown, e.info)));
+  // { v } when p resolves within STALE_GRACE_MS, else (or when it fails) null. The wait tells a fast network from a slow
+  // one, so a page waits it out once: when it ran out before any of the page's reads was answered in time, the page's
+  // next reads take what is kept at once (each step of a chain of reads would wait again for nothing).
+  async function grace(p, tracker) {
+    p.catch(() => {}); // (its failure is the business of whoever watches it)
+    if (tracker.slow) return null;
+    let late = false;
+    const r = await Promise.race([p.then((v) => ({ v }), () => null), new Promise((done) => setTimeout(() => { late = true; done(null); }, STALE_GRACE_MS))]);
+    if (r) tracker.quick = true;
+    else if (late && !tracker.quick) tracker.slow = true;
+    return r;
   }
 
   /**
@@ -602,8 +653,9 @@ export function createClient(options = {}) {
    * opts: signal, maxAgeMs (reuse a kept result this young), keep (keep this answer for callers that pass
    * maxAgeMs, without reusing an older one: the frame's own reads, which a page loaded at the same time asks
    * for again), timeoutMs, headers, stale (a staleTracker(): a kept answer comes at once while the fresh one
-   * is asked for; see staleTracker), fresh (asked now: no kept answer is taken, not even a warm one, and no read
-   * under way that began earlier is joined; its answer is kept as any other).
+   * is asked for; see staleTracker), except (with stale: names of fields the page does not take from this answer; a
+   * fresh answer that differs in nothing else is no change), fresh (asked now: no kept answer is taken, not even a
+   * warm one, and no read under way that began earlier is joined; its answer is kept as any other).
    */
   function get(path, params, opts = {}) {
     const href = url(path, params);
@@ -630,10 +682,11 @@ export function createClient(options = {}) {
         memUse(near ? near.key : key);
         const e = shared(key, path, params, opts, { warm: true, base: near?.entry });
         const fresh = join(e, null, key);
-        return grace(fresh).then((r) => {
+        const was = kept.value;
+        return grace(fresh, tracker).then((r) => {
           if (r) return r.v;
-          tracker.watch(fresh.then(() => same(kept, e.info)));
-          return kept.value;
+          tracker.watch(fresh.then((v) => same(kept, e.info) || sameShown(was, v, periodKey(near ? near.key : key), periodKey(key), opts.except)));
+          return was;
         });
       }
     }
@@ -644,12 +697,16 @@ export function createClient(options = {}) {
       // the page built again because it differs from the worker's takes it at once, not with another request
       const e = shared(key, path, params, opts, { warm: true });
       const fresh = join(e, opts.signal, key);
-      return grace(fresh).then((r) => {
+      return grace(fresh, tracker).then((r) => {
         if (r) return r.v;
         if (!tracker.open) return fresh;
         const w = shared(key + ' stale-ok', path, params, opts, { staleOk: true });
         return join(w, opts.signal, key + ' stale-ok').then((value) => {
-          if (w.stale) tracker.watch(fresh.then(() => same(w.info, e.info)));
+          if (w.stale) {
+            const asked = periodKey(key);
+            const was = w.staleFor ? periodKey(`GET ${w.staleFor} json`) : asked;
+            tracker.watch(fresh.then((v) => same(w.info, e.info) || sameShown(value, v, was, asked, opts.except)));
+          }
           return value;
         }, () => fresh);
       });
@@ -661,7 +718,8 @@ export function createClient(options = {}) {
    * Warm the kept answer of a read a page is about to make (the same path, params and opts it will use), at a
    * low priority; joins the same read under way. Resolves to the answer, or null when it failed. The page then
    * takes it at once (for 10 s; a change or a 'rows' event ends that). A read the page makes with maxAgeMs is not
-   * asked for while its kept answer is that young.
+   * asked for while its kept answer is that young. opts also: signal (a caller that leaves cancels the read, as get()'s
+   * does), priority (instead of the low one).
    */
   function prefetch(path, params, opts = {}) {
     const key = keyOf(url(path, params), opts);
@@ -669,7 +727,7 @@ export function createClient(options = {}) {
     const kept = mem.get(key) || near?.entry;
     const t = localNow();
     if (kept && !kept.dirty && ((kept.warmAt && t - kept.warmAt <= WARM_MS) || (!near && opts.maxAgeMs > 0 && kept.keep && t - kept.at <= opts.maxAgeMs))) return Promise.resolve(kept.value);
-    return join(shared(key, path, params, { ...opts, accept: 'json' }, { warm: true, priority: 'low', base: near?.entry }), null, key).catch(() => null);
+    return join(shared(key, path, params, { ...opts, accept: 'json' }, { warm: true, priority: opts.priority || 'low', base: near?.entry }), opts.signal, key).catch(() => null);
   }
 
   /**
@@ -684,10 +742,12 @@ export function createClient(options = {}) {
     const call = (f, a) => { try { f?.(a); } catch (e) { console.error(e); } };
     return {
       worker,
+      // what grace() found of the network: an answer came in time, or none did
+      quick: false, slow: false,
       get open() { return open && !done; },
       get stale() { return pending > 0; },
       watch(p) {
-        if (done) return;
+        if (done) { p.catch(() => {}); return; }
         if (pending++ === 0) call(onStale);
         p.then((s) => { if (!s) changed = true; }, (e) => { if (!isAbort(e)) failed = true; }).finally(() => {
           if (--pending > 0 || done) return;
@@ -718,6 +778,7 @@ export function createClient(options = {}) {
     if (m === 'GET') return get(path, opts.params, opts);
     // a GET started before this change must not answer a caller who asks after it
     inflight.clear();
+    dropEarly();
     writes++;
     markAllDirty();
     try {
@@ -851,8 +912,11 @@ export function createClient(options = {}) {
     try { data = ev.data ? JSON.parse(ev.data) : null; } catch { data = ev.data; }
     const t = type === 'message' && data && typeof data.type === 'string' ? data.type : type;
     const msg = { type: t, data, id: ev.lastEventId || null };
-    // a drive or charge changed: a prefetched answer is asked for again
-    if (t === 'rows') for (const e of mem.values()) e.warmAt = 0;
+    // a drive or charge changed: a prefetched answer is asked for again, one still on its way too
+    if (t === 'rows') {
+      for (const e of mem.values()) e.warmAt = 0;
+      for (const e of inflight.values()) e.warm = false;
+    }
     for (const s of [...hub.subs]) {
       if (s.types && !s.types.includes(t)) continue;
       try { s.onEvent(msg); } catch (e) { console.error(e); }

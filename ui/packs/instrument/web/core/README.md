@@ -23,7 +23,9 @@ server's versioned prefix (`/_v/<version>/...`) that `index.html` is rewritten t
 ```
 index.html          shell markup only: the icon sprite, #sidebar, #notices, #topbar, #view, #footer, #flash
 boot.js             runs in <head> before the first paint: Interface size (this device's own size from
-                    sentrymate.device-size when set, else the account's) and theme from this browser's copy
+                    sentrymate.device-size when set, else the account's) and theme from this browser's copy; and,
+                    in a browser that was signed in at its last page, sends the session's and the car's first
+                    reads (window.smEarly, taken by shared/api.js)
 app.css             tokens, light theme, root size, base, frame, shared components, tiers
 manifest.webmanifest, icons/   the app can be installed (home screen, standalone window)
 core/               the frame and the helpers (this folder)
@@ -79,7 +81,9 @@ Fast page changes: a page may export `prefetch(ctx)`. The router calls it when a
 pointer for 50 ms, touched or focused, with the `ctx` that `mount` will get (car, period, params, query, state,
 me; `ctx.prefetching` is true), but its `ctx.api` only warms answers (`prefetchApi` in `shared/prefetch.js`). It must
 make the same calls as the page's first reads, so build them in one function both use (`firstReads(ctx)` in
-`pages/battery.js`): a call with other parameters warms an answer nobody asks for. The router also loads the page's
+`pages/battery.js`): a call with other parameters warms an answer nobody asks for. A page whose `mount` asks for one
+answer after another also exports `readsAhead = true`: the router then calls `prefetch` as it mounts the page too, so
+Back, Forward and another period send its first reads side by side as well (they stop when the page is left). The router also loads the page's
 module and style sheet then, and once the first page is drawn the main sections' modules load while the browser
 is idle. A page (not the settings forms) takes kept answers at once for the reads it makes before `ready()`; each is
 checked at the same time, `<html data-stale>` dims the page while one is on screen, and a page whose answers

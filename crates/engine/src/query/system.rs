@@ -1476,36 +1476,13 @@ pub fn health(e: &Engine, car: CarId, period: &Period) -> QResult<Scoped<Health>
     }
     // the day records of the period, one at a time (a log's data spills a day either side of its start's day)
     let mut dropped = Newest::new();
-    let (lo, hi) = (records::day_of(a).saturating_sub(1), records::day_of(b.saturating_sub(1).max(a)));
-    for &d in meta.days.range(lo..=hi) {
-        let mut day: Vec<(u64, String, records::LogEntry)> = records::day(db, car, d)?
-            .logs
-            .into_iter()
-            .filter_map(|(n, en)| {
-                let (x, y) = en.span();
-                (y >= a && x < b).then_some((x, n, en))
-            })
-            .collect();
-        day.sort_by(|p, q| (p.0, &p.1).cmp(&(q.0, &q.1)));
-        for (_, _, en) in day {
-            match &en.outcome {
-                Outcome::Hole { from_ms, to_ms, reason } => {
-                    let (reason, cause) = super::timeline::hole_why(reason);
-                    why.push(Why { from_ms: *from_ms, to_ms: *to_ms, reason, cause });
-                }
-                Outcome::Decoded { facts, .. } => {
-                    for n in &facts.not_recorded {
-                        let from = n.paused_ms.map_or(n.at_ms.saturating_sub(1), |p| n.at_ms.saturating_sub(p));
-                        why.push(Why { from_ms: from, to_ms: n.at_ms, reason: "not_recorded", cause: "not_recorded" });
-                    }
-                    if facts.dropped > 0 {
-                        let (x, y) = facts.span();
-                        dropped.push(Span { start_ms: x, end_ms: Some(y) });
-                        why.push(Why { from_ms: x, to_ms: y, reason: "dropped_frames", cause: "unknown" });
-                    }
-                }
+    for day in super::day_marks::over(e, car, &meta, a, b)? {
+        for w in day.whys(a, b) {
+            if w.reason == super::day_marks::DROPPED {
+                dropped.push(Span { start_ms: w.from_ms, end_ms: Some(w.to_ms) });
             }
             // (a log that failed earlier shows as unknown time; only the newest judged log raises trust_failed)
+            why.push(w.clone());
         }
     }
     let mut unknown = Newest::new();

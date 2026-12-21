@@ -57,8 +57,8 @@ struct Answers {
 /// Stamped parts kept at most; past it the oldest half goes.
 const MAX_STAMPED: usize = 8192;
 
-/// Cars' groups of parts kept at most (one per car and name: enough for 256 cars).
-pub(crate) const MAX_GROUPS: usize = 256;
+/// Cars' groups of parts kept at most (one per car and name: room for eight names of 256 cars).
+pub(crate) const MAX_GROUPS: usize = 2048;
 
 /// Bytes the groups of parts may hold in all (about 1 MiB a car for 256 cars: some 400 DC sessions each, or 100,000
 /// sessions over a few cars); past it the groups used longest ago go first, the one just used last.
@@ -162,6 +162,13 @@ impl Engine {
     pub fn stamped_kept_for_tests(&self, car: CarId, name: &str) -> usize {
         let map = self.inner.memo.stamped.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         map.keys().filter(|(c, n, _)| *c == car && *n == name).count()
+    }
+
+    /// How many parts are kept for `car` in the group `name` ([`Self::keep_grouped`]; tests).
+    #[doc(hidden)]
+    pub fn grouped_kept_for_tests(&self, car: CarId, name: &'static str) -> usize {
+        let g = self.inner.memo.grouped.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.groups.get(&(car, name)).map_or(0, |x| x.parts.len())
     }
 
     /// [`Self::forget_stamped`] (tests outside the engine: as a restart would).

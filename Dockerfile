@@ -36,10 +36,11 @@ FROM rust:1.100.1-alpine@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2
 RUN apk info -e musl-dev >/dev/null || apk add --no-cache musl-dev
 WORKDIR /src
 COPY --from=manifests /src ./
-# MIMALLOC=1: the server built with the `mimalloc` feature (an experiment: mimalloc in
-# place of musl's malloc). Off by default, and the Image workflow's binary
-# (.github/build-binary.sh) is built without it.
-ARG MIMALLOC=0
+# MIMALLOC=1: the server built with the `mimalloc` feature (mimalloc in place of musl's
+# malloc: the car's logs are worked on in about half the time, for about 200 MB more
+# memory). The Image workflow's binary (.github/build-binary.sh) is built with it too;
+# `--build-arg MIMALLOC=0` builds without.
+ARG MIMALLOC=1
 RUN if [ "$MIMALLOC" = 1 ]; then f="--features mimalloc"; else f=""; fi \
  && cargo build --release --locked -p sentry-mate $f
 COPY . .

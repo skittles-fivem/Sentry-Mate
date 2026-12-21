@@ -720,6 +720,8 @@ mod tests {
         let (p, mut b) = files().into_iter().find(|(p, b)| kv(p) && before.get(p) != Some(b)).unwrap();
         let mid = b.len() / 2;
         b[mid] ^= 0xff;
+        // (a change in the very tick of the write, as no other program makes, could not be told from it)
+        std::thread::sleep(std::time::Duration::from_millis(30));
         std::fs::write(p, b).unwrap();
     }
 

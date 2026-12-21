@@ -10,6 +10,7 @@ use crate::pipeline::all_rows;
 use model::{Car, CarId, Drive, Sample, Source};
 use serde::Serialize;
 use std::collections::BinaryHeap;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct DriveFlags {
@@ -392,32 +393,18 @@ fn meets(v: &[(u64, u64)], a: u64, b: u64) -> bool {
 impl Cover {
     /// The records of `car` for `[a, b)`.
     pub(crate) fn read(e: &Engine, car: CarId, a: u64, b: u64) -> QResult<Cover> {
-        use crate::records::{self, Outcome};
         let mut c = Cover { data: Vec::new(), holes: Vec::new(), dropped: Vec::new() };
         if a >= b {
             return Ok(c);
         }
-        let db = e.db();
-        let meta = records::meta(db, car)?;
-        let (lo, hi) = (records::day_of(a).saturating_sub(1), records::day_of(b.saturating_sub(1)));
-        for &day in meta.days.range(lo..=hi.max(lo)) {
-            for en in records::day(db, car, day)?.logs.into_values() {
-                let (x, y) = en.span();
-                if y < a || x >= b {
-                    continue;
-                }
-                match &en.outcome {
-                    Outcome::Hole { from_ms, to_ms, .. } => c.holes.push((*from_ms, *to_ms)),
-                    Outcome::Decoded { facts, .. } => {
-                        c.data.push((x, y.max(x + 1)));
-                        for n in &facts.not_recorded {
-                            let from = n.paused_ms.map_or(n.at_ms.saturating_sub(1), |p| n.at_ms.saturating_sub(p));
-                            c.holes.push((from, n.at_ms));
-                        }
-                        if facts.dropped > 0 {
-                            c.dropped.push((x, y.max(x + 1)));
-                        }
-                    }
+        let meta = crate::records::meta(e.db(), car)?;
+        for day in super::day_marks::over(e, car, &meta, a, b)? {
+            c.data.extend(day.data(a, b).map(|(x, y)| (x, y.max(x + 1))));
+            for w in day.whys(a, b) {
+                if w.reason == super::day_marks::DROPPED {
+                    c.dropped.push((w.from_ms, w.to_ms.max(w.from_ms + 1)));
+                } else {
+                    c.holes.push((w.from_ms, w.to_ms));
                 }
             }
             // keep what is held small however long the stretch
@@ -1000,6 +987,54 @@ fn band_step(bands: &mut Bands, width: f64, speed: Option<f64>, dt: u64, limit: 
     }
 }
 
+/// The time a drive spent in each of `/drive-stats`' speed bands ([`Bands`]), as the drive's own page counts it.
+fn stat_bands(e: &Engine, car: CarId, d: &Drive) -> QResult<Vec<(u64, u64)>> {
+    let mut bands = Bands::new();
+    if d.source == Source::Live && !d.inputs.without_smo().is_empty() {
+        // an API read the car too, or alone: the speeds of the seconds the drive was built from
+        let crate::tesla_in::LiveFused { samples: s, marks } = speeds_marked(e, car, d)?;
+        for w in s.windows(2) {
+            let limit = gap_limit(e, api_second(&marks, w[0].t_ms) || api_second(&marks, w[1].t_ms));
+            let dt = w[1].t_ms.saturating_sub(w[0].t_ms);
+            band_step(&mut bands, STAT_BAND_KPH, w[0].speed_kmh, dt, limit);
+        }
+        return Ok(bands.into_iter().collect());
+    }
+    // SMO's or an import's alone: the speed column is all it takes
+    let f = e.db().read_fields::<Sample>(car, d.source, d.start_ms, d.end_ms.max(d.start_ms) + 1, &["speed_kmh"])?;
+    if let Some((_, col)) = f.values.first() {
+        let limit = gap_limit(e, false);
+        for i in 1..f.t_ms.len() {
+            let dt = f.t_ms[i].saturating_sub(f.t_ms[i - 1]);
+            band_step(&mut bands, STAT_BAND_KPH, col[i - 1], dt, limit);
+        }
+    }
+    Ok(bands.into_iter().collect())
+}
+
+/// The name the drives' [`stat_bands`] are kept under in memory.
+const STAT_BANDS: &str = "drive-bands";
+
+/// [`stat_bands`], kept in memory while what they are read from stays the same: a year has thousands of drives, and
+/// each reads its whole day of every input.
+fn stat_bands_kept(
+    e: &Engine,
+    car: CarId,
+    d: &Drive,
+    stamps: Option<&super::dayparts::DriveStamps>,
+) -> QResult<Arc<Vec<(u64, u64)>>> {
+    let Some(stamps) = stamps else { return Ok(Arc::new(stat_bands(e, car, d)?)) };
+    let stamp = stamps.stamp(d, 0);
+    if let Some(b) = e.grouped::<Vec<(u64, u64)>>(car, STAT_BANDS, d.id, stamp) {
+        return Ok(b);
+    }
+    let b = Arc::new(stat_bands(e, car, d)?);
+    if stamps.holds(e, car) {
+        e.keep_grouped(car, STAT_BANDS, d.id, stamp, b.clone(), std::mem::size_of_val(b.as_slice()) + 64);
+    }
+    Ok(b)
+}
+
 /// `/cars/{car}/drives/{drive}`; `speed_band_kph` is 1 to 100 (default 10).
 pub fn drive(e: &Engine, car: CarId, id: u64, speed_band_kph: Option<f64>) -> QResult<DriveDetail> {
     let c = car_of(e, car)?;
@@ -1125,16 +1160,18 @@ pub struct Track {
 }
 
 pub fn track(e: &Engine, car: CarId, id: u64) -> QResult<Track> {
-    track_with(e, car, id, None)
-}
-
-/// [`track`], with the car's import gap filling at hand (one for many tracks keeps the import's days read).
-pub(crate) fn track_with(e: &Engine, car: CarId, id: u64, gaps: Option<&super::gapfill::Gaps<'_>>) -> QResult<Track> {
     let c = car_of(e, car)?;
     let d: Drive = e.db().get(car, id)?.ok_or(QueryError::NotFound("no_such_drive"))?;
+    track_of(e, &c, &d, None)
+}
+
+/// [`track`] of a drive read already, with the car's import gap filling at hand (one for many tracks keeps the
+/// import's days read).
+pub(crate) fn track_of(e: &Engine, c: &Car, d: &Drive, gaps: Option<&super::gapfill::Gaps<'_>>) -> QResult<Track> {
+    let car = c.id;
     let mut stretches: Vec<Vec<TrackPoint>> = Vec::new();
     let mut last_t: Option<u64> = None;
-    let crate::tesla_in::LiveFused { samples: own, marks } = samples_marked(e, car, &d)?;
+    let crate::tesla_in::LiveFused { samples: own, marks } = samples_marked(e, car, d)?;
     // a live drive's track with what the chosen import fills: values it lacks, and the import's points where the
     // drive's own data has a gap
     let mut given = if d.source == Source::Live {
@@ -1464,6 +1501,8 @@ pub fn drive_stats(
     let mut best: Option<MaxSpeed> = None;
     let mut dest: std::collections::BTreeMap<String, Destination> = Default::default();
     let mut bands = Bands::new();
+    // (looked at once there is a drive to count)
+    let stamps = std::cell::OnceCell::new();
     each::<Drive>(e, car, a, b, None, &shown, false, |d| {
         // (a drive at a time: a cancelled query ends here)
         super::decoding::go_on()?;
@@ -1492,25 +1531,9 @@ pub fn drive_stats(
             }
         }
         // the time spent in each band, as the drive's own page counts it
-        if d.source == Source::Live && !d.inputs.without_smo().is_empty() {
-            // an API read the car too, or alone: the speeds of the seconds the drive was built from
-            let crate::tesla_in::LiveFused { samples: s, marks } = speeds_marked(e, car, &d)?;
-            for w in s.windows(2) {
-                let limit = gap_limit(e, api_second(&marks, w[0].t_ms) || api_second(&marks, w[1].t_ms));
-                let dt = w[1].t_ms.saturating_sub(w[0].t_ms);
-                band_step(&mut bands, STAT_BAND_KPH, w[0].speed_kmh, dt, limit);
-            }
-            return Ok(true);
-        }
-        // SMO's or an import's alone: the speed column is all it takes
-        let f =
-            e.db().read_fields::<Sample>(car, d.source, d.start_ms, d.end_ms.max(d.start_ms) + 1, &["speed_kmh"])?;
-        if let Some((_, col)) = f.values.first() {
-            let limit = gap_limit(e, false);
-            for i in 1..f.t_ms.len() {
-                let dt = f.t_ms[i].saturating_sub(f.t_ms[i - 1]);
-                band_step(&mut bands, STAT_BAND_KPH, col[i - 1], dt, limit);
-            }
+        let stamps = stamps.get_or_init(|| super::dayparts::DriveStamps::of(e, car)).as_ref();
+        for &(band, ms) in stat_bands_kept(e, car, &d, stamps)?.iter() {
+            *bands.entry(band).or_default() += ms;
         }
         Ok(true)
     })?;

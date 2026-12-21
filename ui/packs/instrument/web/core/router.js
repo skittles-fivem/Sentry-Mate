@@ -95,18 +95,21 @@ export const defaultZone = () => fallbackZone;
 
 // The period a warm and the mount after it share: a warm's period is taken by the next mount of the same address
 // within PERIOD_KEEP_MS, so the page asks for the very reads that were warmed (a "now" taken 40 ms later is another
-// address, read a second time); any other mount (a live refresh, a reload) resolves its own
+// address, read a second time); any other mount resolves its own, and so does every live refresh (a drive that began
+// since would be missing). A warm that comes after the mount (the page's car came from a kept answer, the warm waited
+// for the network's) takes the mount's the same way
 const PERIOD_KEEP_MS = 10000;
 let warmedPeriod = null; // { key, at, period }
-function periodOf(s, info, tz, { warming = false } = {}) {
+let mountPeriod = null;  // the same, of the last mount
+function periodOf(s, info, tz, { warming = false, live = false } = {}) {
   if (!info.period) return null;
   const key = JSON.stringify([s.page, s.car, s.period ?? null, info.period, tz]);
-  const kept = warmedPeriod && warmedPeriod.key === key && Date.now() - warmedPeriod.at < PERIOD_KEEP_MS ? warmedPeriod : null;
-  if (!warming) warmedPeriod = null;
-  if (kept) return kept.period;
-  const period = resolvePeriod(s.period ?? { preset: info.period }, { now: api.now(), tz, fallback: info.period });
-  if (warming) warmedPeriod = { key, at: Date.now(), period };
-  return period;
+  const recent = (p) => (p && p.key === key && Date.now() - p.at < PERIOD_KEEP_MS ? p : null);
+  const kept = live ? null : recent(warmedPeriod) || (warming ? recent(mountPeriod) : null);
+  const made = kept || { key, at: Date.now(), period: resolvePeriod(s.period ?? { preset: info.period }, { now: api.now(), tz, fallback: info.period }) };
+  if (warming) warmedPeriod = made;
+  else { warmedPeriod = null; mountPeriod = made; }
+  return made.period;
 }
 
 // A page whose period ends now ("Last 30 days") and that stays open into another day is built again for the new days,
@@ -533,7 +536,9 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
   if (s.car) {
     try {
       // (a kept record may be from before the last change: what the live stream said since goes over it)
-      car = frame.withHeard(await scope.get(api.apiPath`cars/${s.car}`, null, { maxAgeMs: 15000 }));
+      // (its `now` moves with every contact and no page shows it from here: one that shows the state asks /now itself,
+      // and the side bar follows the stream; a record that differs in nothing else does not build the page again)
+      car = frame.withHeard(await scope.get(api.apiPath`cars/${s.car}`, null, { maxAgeMs: 15000, except: ['now'] }));
     } catch (err) {
       if (api.isAbort(err) || !alive()) return;
       // not found, or not for this account (a 403 that is not the two-step set-up): the id is not kept in this browser
@@ -560,7 +565,7 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
     if (!alive()) return;
   }
   const tz = shownZone(car?.time_zone || fallbackZone); // the account's own zone when it chose one
-  const period = periodOf(s, info, tz);
+  const period = periodOf(s, info, tz, { live });
 
   frame.update({ s, info, car, period, tz });
 
@@ -715,6 +720,15 @@ async function mount(s, { keepScroll = false, live = false, wall = false } = {})
   docTitle(typeof mod.title === 'function' ? mod.title(ctx) : info.title, car?.name);
   // (a live refresh keeps the trail on screen: the page sets its own again, so it never flips to the usual one)
   if (!live) frame.setCrumbs(frame.defaultCrumbs(s, info, car));
+
+  // a page that asks for its data one answer after another (`readsAhead`): its first reads go out side by side now, and
+  // its mount joins them or takes them warm. A link under the pointer did that already (warm() above; nothing is sent
+  // twice then); Back, Forward and another period come without one. They stop when the page is left, as its own reads
+  // do. Not a live refresh: nobody waits for that one
+  if (!live && mod.readsAhead) {
+    const ahead = prefetchApi(api, { signal: scope.signal, priority: 'auto' });
+    try { Promise.resolve(mod.prefetch({ ...ctx, api: ahead, prefetching: true })).catch(() => {}); } catch { /* mount asks itself */ }
+  }
 
   try {
     fieldIdsFromStart();

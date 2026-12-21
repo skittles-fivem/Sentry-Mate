@@ -8,7 +8,7 @@
 use super::QResult;
 use super::workers::Ended;
 use crate::{Engine, lock};
-use model::{CarId, Sample, Stream};
+use model::{CarId, Drive, Sample, SourceOrder, Stream};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
@@ -57,6 +57,47 @@ impl Stamps {
             }
         }
         h.finish()
+    }
+}
+
+/// Stamps of what a car's drives are read from (the seconds of a drive as [`Engine::live_fused`] makes them, or an
+/// import's own, and what an import fills in them), taken once per answer before any drive is read.
+pub(crate) struct DriveStamps {
+    stamps: Stamps,
+    order: SourceOrder,
+    /// How far around a drive samples are read.
+    near: u64,
+    ctx: u64,
+}
+
+impl DriveStamps {
+    /// `None` when the files can't all be looked at (a damaged pack of days no drive asked for is in, say): nothing is
+    /// kept then, and each drive is read, or fails, as its own days do.
+    pub(crate) fn of(e: &Engine, car: CarId) -> Option<DriveStamps> {
+        let order = e.source_order(car);
+        let fuse = &e.inner.opts.fuse;
+        let margin = fuse.lower_margin_ms().max(fuse.margin_ms());
+        Some(DriveStamps {
+            stamps: Stamps::of(e, car).ok()?,
+            order,
+            near: margin.saturating_add(crate::tesla_in::TESLAMATE_LOOK_BACK_MS),
+            ctx: key_of(&[&order, fuse]),
+        })
+    }
+
+    /// The stamp of what is read of `d`: every stream's files of its days and those around them, its bounds and
+    /// inputs, how the inputs are joined, and `also` (a key of what else the part made of it rests on).
+    pub(crate) fn stamp(&self, d: &Drive, also: u64) -> u64 {
+        let (a, b) = (d.start_ms, d.end_ms.max(d.start_ms));
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.ctx, d.source, d.inputs, a, b, also).hash(&mut h);
+        self.stamps.of_days(a.saturating_sub(self.near) / DAY * DAY, b.saturating_add(self.near), h.finish())
+    }
+
+    /// Whether the car's inputs are still joined in the order they were when the stamps were taken: a part made
+    /// while that changed is not kept.
+    pub(crate) fn holds(&self, e: &Engine, car: CarId) -> bool {
+        e.source_order(car) == self.order
     }
 }
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the binary the image takes, the way the Dockerfile's `build` stage
 # does (the same Rust image, read from the Dockerfile with its digest; the
-# same `cargo build --release --locked -p sentry-mate`), but with a build
+# same `cargo build --release --locked -p sentry-mate --features mimalloc`), but with a build
 # folder kept between runs, so a push builds again only the crates it
 # changed. The Image workflow runs it, then builds the image with
 # build-contexts: binary=OUT, in place of the Dockerfile's two build stages.
@@ -102,7 +102,7 @@ docker run --rm \
   -e SENTRY_MATE_UI_BUNDLE=/cache/ui-bundle \
   -e SENTRY_MATE_BUILD="${BUILD_NUMBER:-}" -e SENTRY_MATE_COMMIT="${GIT_SHA:-}" -e SENTRY_MATE_DATE="${BUILD_DATE:-}" \
   "$image" \
-  sh -c 'apk info -e musl-dev >/dev/null && cargo build --release --locked -p sentry-mate --timings'
+  sh -c 'apk info -e musl-dev >/dev/null && cargo build --release --locked -p sentry-mate --features mimalloc --timings'
 prune_incremental "$cache/target"
 # the slowest units of this build (the report itself is not kept)
 python3 - "$cache"/target/cargo-timings/cargo-timing.html <<'PY' || true

@@ -29,6 +29,8 @@ import { srcTitle, sourceOptions, filterWord, FILTER_WORDS } from '../core/sourc
 
 export const id = 'drives';
 export const css = true;
+// mount asks for the places before the lists: the router sends prefetch()'s reads as it mounts
+export const readsAhead = true;
 
 const placeLabel = (p) => p?.place?.name || p?.label || p?.address?.short || spotText(p) || '—';
 const placeHref = (p) => (p?.place?.id ? state.buildUrl('places', { query: { place: p.place.id } })

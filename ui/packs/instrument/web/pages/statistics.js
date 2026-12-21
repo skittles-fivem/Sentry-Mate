@@ -27,6 +27,8 @@ import { rpx } from '../core/display.js';
 
 export const id = 'statistics';
 export const css = true;
+// mount asks for the cars first, then for what depends on them: the router sends prefetch()'s reads as it mounts
+export const readsAhead = true;
 
 const enc = encodeURIComponent;
 const GROUPS = [
@@ -104,18 +106,28 @@ function partOf(row, group, tz) {
 
 // The page's reads; prefetch() warms the first ones with the same calls when a link here is under the pointer.
 const groupOf = (q, period) => (GROUPS.some(([g]) => g === q.group) ? q.group : defaultGroup(period));
-const fleetRead = (ctx) => ctx.api.page('cars', { sort: 'name' }, { limit: 200 });
+// (names, zones and which are sold: not the cars' `now`, which moves all the time)
+const fleetRead = (ctx) => ctx.api.page('cars', { sort: 'name' }, { limit: 200, except: ['now'] });
 const statsList = (ctx, path, group, carsParam) => ctx.api.list(path, { ...ctx.params, period: group, cars: carsParam }, { limit: 500 });
 const mileageList = (ctx, cid, group) => ctx.api.list(`cars/${enc(cid)}/mileage`, { ...ctx.params, group: group === 'all' ? 'month' : group }, { limit: 500 });
 const longestRead = (ctx, cid) => ctx.api.page(`cars/${enc(cid)}/drives`, { ...ctx.params, sort: 'distance', dir: 'desc' }, { limit: 1 });
-// one car's statistics (without a car, the cars the fleet has decide the queries)
-export function prefetch(ctx) {
-  const reads = [fleetRead(ctx)];
+// how many cars are asked for their mileage and longest drive at once (eachCar)
+const CARS_AT_ONCE = 6;
+// one car's statistics, or, once the fleet is in, those of the address's cars (none there: nothing is asked)
+export async function prefetch(ctx) {
+  const group = groupOf(ctx.query, ctx.period);
+  const perCar = (cid) => [mileageList(ctx, cid, group).all(), longestRead(ctx, cid)];
+  const fleetP = fleetRead(ctx);
   if (ctx.car) {
-    const cid = ctx.car.id, group = groupOf(ctx.query, ctx.period);
-    reads.push(statsList(ctx, `cars/${enc(cid)}/statistics`, group, null).all(), mileageList(ctx, cid, group).all(), longestRead(ctx, cid));
+    const cid = ctx.car.id;
+    await Promise.all([fleetP, statsList(ctx, `cars/${enc(cid)}/statistics`, group, null).all(), ...perCar(cid)]);
+    return;
   }
-  return Promise.all(reads);
+  const fleet = ((await fleetP)?.items || []).map((c) => c.id);
+  const all = !ctx.query.cars || ctx.query.cars === 'all';
+  const ids = all ? fleet : ctx.query.cars.split(',').filter((c) => fleet.includes(c));
+  if (!ids.length) return;
+  await Promise.all([statsList(ctx, 'statistics', group, all ? 'all' : ids.join(',')).all(), ...ids.slice(0, CARS_AT_ONCE).flatMap(perCar)]);
 }
 
 export async function mount(ctx) {
@@ -354,6 +366,8 @@ export async function mount(ctx) {
     const my = ++gen;
     subGroup.textContent = `one row per ${GROUP_NAME[group]}`;
     replace(totalsSlot, panel({ title: 'Totals for the period', icon: 'stats' }, h('div', { class: 'st-totals' }, Array.from({ length: 8 }, () => h('div', { class: 'metric' }, skel('text'), skel('num'))))));
+    // (the three reads need nothing of each other: side by side; the last two never fail, see eachCar)
+    const mileageP = loadMileage(), longestP = loadLongest();
     let rows;
     try {
       rows = await statsList(ctx, statsPath, group, carsParam).all({ max: 20000 });
@@ -374,11 +388,11 @@ export async function mount(ctx) {
     paintTable(rows);
     replace(mileSlot, panel({ title: 'Odometer and mileage', icon: 'odo' }, h('div', { class: 'st-chart-skel' }, skel('block'))));
     replace(milestonesSlot);
-    const mileage = await loadMileage(my);
+    const mileage = await mileageP;
     if (my !== gen || !ctx.alive()) return;
     await paintMileage(mileage, my);
     if (my !== gen || !ctx.alive()) return;
-    const longest = await loadLongest(my);
+    const longest = await longestP;
     if (my !== gen || !ctx.alive()) return;
     paintMilestones(rows, mileage, longest);
     // ready once the odometer and the milestones are in too: nothing grows under the reader after that
@@ -391,7 +405,7 @@ export async function mount(ctx) {
     const out = new Map();
     const ids = [...viewCars];
     const work = async () => { while (ids.length) { const cid = ids.shift(); try { out.set(cid, await fn(cid)); } catch { out.set(cid, null); } } };
-    await Promise.all(Array.from({ length: Math.min(6, ids.length) }, work));
+    await Promise.all(Array.from({ length: Math.min(CARS_AT_ONCE, ids.length) }, work));
     return out;
   }
   const mileGroup = () => (group === 'all' ? 'month' : group);
