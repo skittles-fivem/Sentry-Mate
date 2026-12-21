@@ -10,6 +10,7 @@
 //   storage      the /system/storage body plus `compaction` (admins)
 //   feed         { seqs: { connection: seq } }: each connection's newest item of what came in (admins)
 //   app_log      { car }: lines of the car's SMO app log were stored or deleted (admins)
+//   link         { car }: readings of how good the car's SMO app's connection is came in (whoever sees the car)
 //   pi_log       { car }: logs of the car's Sentry USB were stored or deleted (admins)
 //   rows         { car, kinds, from_ms, to_ms }: lists, totals and statistics of the car changed
 //

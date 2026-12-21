@@ -197,6 +197,8 @@ pub fn rule(path: &str) -> Rule {
         ["audit", _] => Rule::Keep,
         // (the SMO app's own log: the app leaves tokens, keys, passwords, the VIN and positions out of it)
         ["app-logs", _, _] => Rule::Keep,
+        // (its connection readings: signal, times and counts)
+        ["link", _, _] => Rule::Keep,
         // (the Sentry USB's logs: the Pi leaves the VIN, keys, tokens, passwords and exact positions out of them)
         ["pi-logs", _, _, _] => Rule::Keep,
         ["tls", ..] => Rule::Leave(Out::Tls),
@@ -1219,6 +1221,8 @@ mod tests {
         assert_eq!(rule("db/places.snap"), Rule::Keep);
         assert_eq!(rule("app-logs/k1/2026-12-16.0001.log"), Rule::Keep);
         assert_eq!(label_of("app-logs/k1/2026-12-16.0001.log"), "app-logs/k1/2026-12-16.0001.log");
+        let link = "link/k1/2026-12-16.0001.log";
+        assert_eq!((rule(link), label_of(link).as_str()), (Rule::Keep, link));
         for f in ["2026-12-19.0001.archiveloop.log.part", "state.sealed"] {
             let path = format!("pi-logs/c1/0123456789abcdef/{f}");
             assert_eq!((rule(&path), label_of(&path)), (Rule::Keep, path.clone()));

@@ -18,6 +18,7 @@ pub mod full_rebuild;
 pub mod geonames;
 pub mod imports;
 pub mod invoices;
+pub mod link;
 pub mod live_link;
 pub mod logs;
 pub mod mqtt;
@@ -61,6 +62,7 @@ pub fn routes() -> Router<AppState> {
         .merge(places::routes())
         .merge(logs::routes())
         .merge(app_logs::routes())
+        .merge(link::routes())
         .merge(pi_logs::routes())
         .merge(settings::routes())
         .merge(mqtt::routes())

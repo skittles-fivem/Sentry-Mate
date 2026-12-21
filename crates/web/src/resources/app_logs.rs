@@ -55,7 +55,7 @@ fn filter_of(p: &Params) -> ApiResult<Filter> {
 }
 
 /// The car's CAN keys: its lines are kept by them.
-async fn keys_of(app: &AppState, car: CarId) -> ApiResult<Vec<String>> {
+pub(super) async fn keys_of(app: &AppState, car: CarId) -> ApiResult<Vec<String>> {
     let e = app.service::<Engine>()?;
     app.blocking_reads(move |_| {
         let c = e.db().car(car).map_err(ApiError::server)?.ok_or_else(ApiError::no_such_car)?;
@@ -186,10 +186,13 @@ async fn remove(State(app): State<AppState>, Admin(v): Admin, CarParam(car): Car
     Ok(Json(json!({ "deleted": deleted })))
 }
 
-/// The cars of this server as the upload port's app log route knows them. It holds the web side's state weakly, as the
+/// The cars of this server as the upload port's app log route knows them, and that of the app's connection readings
+/// ([`super::link`]): `event` tells their pages. It holds the web side's state weakly, as the
 /// live streams' sink does ([`super::live_link::sink`]): the uploads outlive the start it is of.
-struct Here {
-    app: crate::WeakAppState,
+pub(super) struct Here {
+    pub(super) app: crate::WeakAppState,
+    pub(super) event: &'static str,
+    pub(super) admins_only: bool,
 }
 
 impl Here {
@@ -216,12 +219,13 @@ impl Cars for Here {
     fn changed(&self, key: &str) {
         let Some((app, car)) = self.car_of(key) else { return };
         let data = Arc::new(json!({ "car": ids::car(car) }));
-        app.events.publish(Event::Live { name: "app_log", car: Some(car), admins_only: true, every_car: false, data });
+        let (name, admins_only) = (self.event, self.admins_only);
+        app.events.publish(Event::Live { name, car: Some(car), admins_only, every_car: false, data });
     }
 }
 
 /// What the app logs ask of the server's cars ([`AppLogs::set_cars`]): whether a CAN key has one, and whose pages to
 /// tell of new lines.
 pub fn cars(app: &AppState) -> Arc<dyn Cars> {
-    Arc::new(Here { app: app.downgrade() })
+    Arc::new(Here { app: app.downgrade(), event: "app_log", admins_only: true })
 }

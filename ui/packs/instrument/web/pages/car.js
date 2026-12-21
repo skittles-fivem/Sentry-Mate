@@ -40,7 +40,11 @@ import { bannerWords } from './health-test-words.js';
 import { historyRows, trailDriveId } from './provisional.js';
 import { liveStatus, liveNote, liveRate, isLive, liveOverdue, livePollMs, panelsFor, changedKeys, behindWords, logLagS, LIVE_FAST_MS } from './live-now.js';
 import { follow } from '../shared/live.js';
+import { linkNote, lastWords } from './link-words.js';
 import { packVolts, packAmps, lvVolts, lvCell, lvState as lvStateOf } from './pack-now.js';
+
+// a service mode read longer ago than this (ms) says its age
+const SERVICE_OLD_MS = 5 * 60_000;
 
 export const id = 'car';
 export const css = true;
@@ -133,6 +137,32 @@ function aged(pair, content, newest) {
   if (t == null) return content;
   const old = newest != null && newest - t > 10 * 60000;
   return h('span', { class: 'aged', title: `Recorded ${ago(t)}${pair.sources?.[0]?.label ? `; ${pair.sources[0].label}` : ''}` }, content, old ? h('span', { class: 'aged-note' }, ` · ${ago(t)}`) : null);
+}
+
+/* ------------------------------------------------------------------ the lights, the parking brake, the turn signals */
+
+/** The car's telltales under its status: left turn signal, lights, parking brake, right turn signal, each lit while it
+ * is on; what is on in words while the car stands (left on?), and how old the word is once it is old. `null` for a car
+ * that sent none of them. */
+function telltales(n) {
+  const f = n.flags || {}, on = (p) => val(p) === true;
+  const both = on(f.turn_left) && on(f.turn_right);
+  const lamp = (key, ic, pair, name) => (val(pair) == null ? null : h('span', {
+    class: ['telltale', `telltale--${key}`, on(pair) && 'is-on'], role: 'img',
+    'aria-label': `${name}: ${on(pair) ? 'on' : 'off'}`, title: `${name}: ${on(pair) ? 'on' : 'off'} · ${ago(at(pair))}`,
+  }, icon(ic)));
+  const lamps = [
+    lamp('turn', 'turn-left', f.turn_left, both ? 'Hazard lights' : 'Left turn signal'),
+    lamp('lights', 'lights', f.lights, 'Lights'),
+    lamp('brake', 'parkbrake', f.parking_brake, 'Parking brake'),
+    lamp('turn', 'turn-right', f.turn_right, both ? 'Hazard lights' : 'Right turn signal'),
+  ].filter(Boolean);
+  if (!lamps.length) return null;
+  const words = n.state === 'driving' ? [] : [on(f.lights) && 'Lights on', both ? 'Hazard lights on' : on(f.turn_left) ? 'Left turn signal on' : on(f.turn_right) ? 'Right turn signal on' : null].filter(Boolean);
+  const seen = Math.max(...[f.lights, f.turn_left, f.turn_right, f.parking_brake].map((p) => at(p) ?? 0));
+  const old = n.at_ms != null && n.at_ms - seen > 10 * 60000;
+  return h('div', { class: ['telltales', old && 'is-old'] }, h('div', { class: 'telltale-row' }, lamps),
+    words.length || old ? h('span', { class: 'telltale-words' }, words.length ? h('b', null, words.join(' · ')) : null, old ? `${words.length ? ' · ' : ''}${ago(seen)}` : null) : null);
 }
 
 /* ------------------------------------------------------------------ the gauge */
@@ -268,6 +298,15 @@ export async function mount(ctx) {
   // The parts below are drawn again as live values come in (at once, then at most once a second). redraw() leaves every node that looks
   // the same on the page, so the control that has the keyboard focus (Switch car, Timeline, Change order, Full
   // screen, a link in a panel) is still there after an update. Their listeners read `now` when they run.
+  // a car left in service mode: a tag that blinks beside its state. Read on the CAN bus only, so it can be old: then it says how old
+  function serviceTag(n) {
+    const at = n.flags?.service_mode?.at_ms;
+    if (val(n.flags?.service_mode) !== true) return null;
+    const old = at != null && ctx.api.now() - at > SERVICE_OLD_MS;
+    return [' ', h('span', { class: 'pill pill--lg pill--service', title: `The car is in service mode${old ? ': the last word from the car, which may have left it since' : ''}. It is turned off on the car's screen.` },
+      h('span', { class: 'dot', 'aria-hidden': 'true' }), 'Service mode', old ? h('span', { class: 'pill-age' }, `· ${ago(at)}`) : null)];
+  }
+
   function paintHead() {
     const n = now;
     const vin = car.vin_prefix;
@@ -279,7 +318,7 @@ export async function mount(ctx) {
       title: h('span', { cover: 'summary.header.name' }, car.name || `Unnamed ${car.model || 'car'}`),
       titleExtra: sold
         ? h('span', { cover: 'summary.stat.status' }, h('span', { class: 'tag tag--plain' }, car.sold_date ? `Sold on ${car.sold_date}` : 'Sold'))
-        : h('span', { cover: 'summary.stat.status' }, statePill(n.state, { lg: true, stale: n.stale })),
+        : [h('span', { cover: 'summary.stat.status' }, statePill(n.state, { lg: true, stale: n.stale })), serviceTag(n)],
       sub: [
         h('span', { cover: 'summary.header.model', title: 'Model and year come from the VIN prefix.' }, [car.model, car.year].filter(Boolean).join(' · ') || 'Model not known yet'),
         trim?.value ? h('span', { cover: 'summary.header.trim', title: `Trim: ${trim.value}, from ${trim.source === 'can' ? "the car's own configuration message" : trim.source === 'owner' ? 'the owner' : trim.source === 'vin' ? 'the VIN prefix' : trim.source === 'tesla_api' ? 'the Tesla API' : 'the TeslaMate import'}` }, trim.value, h('span', { class: 'trim-src' }, { can: 'from SMO', vin: 'from the VIN', owner: 'typed by the owner', teslamate: 'imported from TeslaMate', tesla_api: 'from the Tesla API' }[trim.source] || 'source not known')) : h('span', { cover: 'summary.header.trim' }, 'Trim not known yet'),
@@ -303,6 +342,24 @@ export async function mount(ctx) {
     return [lp.text.slice(0, i), steady(h('span', { class: 'now-live-age' }, lp.age), [lp.age, shape]), lp.text.slice(i + lp.age.length)];
   }
 
+  // how good the SMO app's own connection is (GET /cars/{car}/link): quiet words while it is good, a tag while it is not;
+  // nothing for a car whose app never said
+  let link = null;
+  function linkPart() {
+    const t = ctx.api.now(), note = linkNote(link, t);
+    if (!note) return null;
+    const good = note.tone === 'live';
+    return h('span', { class: ['now-link', good && 'faint'], title: [note.title, lastWords(link, t)].filter(Boolean).join(' ') }, good ? `SMO: ${note.text}` : pill(`SMO: ${note.text}`, { tone: note.tone }));
+  }
+  async function loadLink() {
+    try {
+      const v = await ctx.api.get(`cars/${encodeURIComponent(cid)}/link`, null, { fresh: true });
+      if (!ctx.alive()) return;
+      link = v;
+      if (now) paintInputs();
+    } catch { /* an older server, or no answer: the last word stays and goes on by the clock */ }
+  }
+
   function paintInputs() {
     const ins = now.inputs || [];
     // the key goes by the values shown, not the inputs listed: the Tesla API's last values stay on show (and in the
@@ -321,6 +378,7 @@ export async function mount(ctx) {
       h('span', { class: 'now-live', dataset: { state: lp.state }, title: lp.title }, pill(h('span', null, statusWords(lp)), { tone: lp.tone }),
         // (the stream sends but this Overview does not show it: where an admin turns it on)
         lp.state === 'hidden' && ctx.admin ? panelLink(`${state.buildUrl('settings-cars', { car: cid })}#live-overview`, 'Show it here', { class: 'panel-link now-live-where', title: 'Settings: Cars, the car\'s Live stream: Show on the Overview' }) : null),
+      linkPart(),
       ins.length ? inputsLine(ins, ago, ctx.api.now()) : h('span', { class: 'src-inputs' }, h('span', { class: 'src-inputs-label' }, 'Live inputs'), h('span', { class: 'faint' }, 'none: no SMO log, and no API input set up for this car has sent data')),
       ctx.admin ? panelLink(`${state.buildUrl('settings-cars', { car: cid })}#data-sources`, 'Change order', { class: 'panel-link now-inputs-order', title: 'Which input wins when two cover the same time: Settings: Cars, Data sources' }) : null,
       api ? h('span', { class: 'now-inputs-key' }, 'A value marked ', h('span', { class: 'src-via' }, h('i', { class: 'src-m src-m--tesla_api' }), h('span', null, 'API')), ' came from the Tesla API; the rest from SMO.') : null,
@@ -434,7 +492,7 @@ export async function mount(ctx) {
           socOld ? h('div', { class: 'gauge-caption', title: `Recorded ${ago(socAt)}${socFrom.sources?.[0]?.label ? `; ${socFrom.sources[0].label}` : ''}` }, `as of ${ago(socAt)}`) : null,
           h('div', { class: 'gauge-range', cover: ['summary.stat.range_preferred', 'overview.stat.range', 'nr.dash.ideal-range'] }, snow, aged(rangePair, format(val(rangePair), 'range'), n.at_ms)),
           h('div', { class: 'gauge-caption' }, `${ideal ? 'ideal range' : 'range as the car shows'}${n.stale ? ', last known' : ''}`))),
-        h('div', { class: 'gauge-status' }, pills)),
+        h('div', { class: 'gauge-status' }, pills), telltales(n)),
       h('div', { class: 'gauge-stats' },
         metric('Charge limit', limit == null ? null : withVia(c.limit_pct, quantity(limit, 'percent')), null, { size: 'sm', cover: ['summary.stat.charge_limit', 'nr.dash.charge-limit'], why: val(c.plugged) === false ? 'Not plugged in' : 'Not sent yet' }),
         metric('In the pack', val(n.energy_remaining_kwh), 'energy', { size: 'sm', explain: 'energy remaining' }),
@@ -1364,6 +1422,11 @@ export async function mount(ctx) {
     settleRead: () => now.state === 'charging' || !!val(now.charge?.plugged),
     onValue: (v, how) => { if (how === 'load' && v && ctx.alive()) takeNow(() => merge(now, copy(v))); },
   });
+  if (!state.isSold(car)) {
+    loadLink();
+    follow(ctx.api, { type: 'link', match: (d) => d?.car === cid, onValue: loadLink });
+    ctx.every(60_000, () => { if (!document.hidden) loadLink(); });
+  }
   // the Wall Connector's block is in /now only, so nothing on the stream ever changes it: it is read by itself while the
   // car is plugged in or charging and the page is in view (wallReadMs), at once when that begins or the page is looked
   // at again, and only that block is taken from the answer (the stream's values are the newer ones). One whose reading

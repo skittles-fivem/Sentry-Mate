@@ -493,6 +493,7 @@ The data folder (contents sealed unless said):
 | `.export/` | An export's snapshot while it is written. Removed after. |
 | `db/` | Each car's history (drives, charges, states, time series), made from the logs: rebuilt from them if lost. |
 | `app-logs/<car key>/` | The SMO app's own log, a file per day or half a megabyte. |
+| `link/<car key>/` | How good the SMO app's connection was ([smo-link.md](smo-link.md)): 7 days or 5 MB a car, a file per day or a quarter of a megabyte. |
 | `pi-logs/<car>/<kid>/` | The Sentry USB's logs, by the key of its Pi: for each of its files a part per day or 2 MiB, kept 90 days and up to 500 MB a car (over that, old versions of its small state files go first, then the oldest logs), and `state.sealed`, the number of the last upload and how far each file was received (it stays when the logs are deleted, so they are not sent again). |
 | `accounts/`, `audit/` | The web UI's accounts, sessions and their audit log. |
 | `web/` | The web UI's own files: uploaded UI packs, the pack chosen, preferences. |

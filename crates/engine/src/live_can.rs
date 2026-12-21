@@ -58,7 +58,10 @@ pub const MOMENTARY: [&str; 2] = ["VCFRONT_hornOn", "VCFRONT_hazardLightRequest"
 
 /// A car's live values are let go this long after its last frame (ms).
 pub const IDLE_MS: u64 = 10 * 60_000;
-/// Cars idle for [`IDLE_MS`] are let go at most this often (ms), not at each batch of frames.
+/// The last word of a stream that stopped is kept this long after its last frame (ms), for the Overview alone
+/// ([`Engine::live_can_last`]): a log uploaded late must not put older values back over it.
+pub const KEEP_MS: u64 = 24 * 3_600_000;
+/// Cars idle for [`KEEP_MS`] are let go at most this often (ms), not at each batch of frames.
 const SWEEP_MS: u64 = 60_000;
 /// A car's profile is looked up again after this (ms): a changed setting follows.
 const OPEN_TTL_MS: u64 = 60_000;
@@ -223,11 +226,11 @@ impl CarLive {
     }
 }
 
-/// Lets go the cars idle for [`IDLE_MS`] at `now`, but not one being read or about to be (held elsewhere: a batch of
+/// Lets go the cars idle for [`KEEP_MS`] at `now`, but not one being read or about to be (held elsewhere: a batch of
 /// its frames took it and will lock it next), whose frames would go into a view no longer in the map.
 fn sweep(cars: &mut HashMap<CarId, Arc<Mutex<CarLive>>>, now: u64) {
     cars.retain(|_, c| {
-        Arc::strong_count(c) > 1 || c.try_lock().map_or(true, |c| now.saturating_sub(c.arrived_ms) <= IDLE_MS)
+        Arc::strong_count(c) > 1 || c.try_lock().map_or(true, |c| now.saturating_sub(c.arrived_ms) <= KEEP_MS)
     });
 }
 
@@ -297,6 +300,13 @@ impl Engine {
             }
             let named = st.named.contains(&car);
             let watch: &[&str] = if st.watched.contains(&car) { st.watch } else { &[] };
+            // (a stream that comes again after [`IDLE_MS`] begins a new view: the last word kept is for the Overview)
+            let over = |c: &Arc<Mutex<CarLive>>| {
+                Arc::strong_count(c) == 1 && c.try_lock().is_ok_and(|c| now.saturating_sub(c.arrived_ms) > IDLE_MS)
+            };
+            if st.cars.get(&car).is_some_and(over) {
+                st.cars.remove(&car);
+            }
             let live = st.cars.entry(car).or_insert_with(|| Arc::new(Mutex::new(CarLive::new(profile, now)))).clone();
             (live, named, watch)
         };
@@ -432,6 +442,16 @@ impl Engine {
 
     /// A car's live values as they stand, while frames came in the last [`IDLE_MS`].
     pub fn live_can_now(&self, car: CarId) -> Option<LiveCanNow> {
+        self.live_can_within(car, IDLE_MS)
+    }
+
+    /// The last word of a car's live stream, however long ago it stopped (up to [`KEEP_MS`]): each value is shown with
+    /// its own age, where nothing newer came since ([`crate::query::now::last_live_over`]).
+    pub(crate) fn live_can_last(&self, car: CarId) -> Option<LiveCanNow> {
+        self.live_can_within(car, KEEP_MS)
+    }
+
+    fn live_can_within(&self, car: CarId, max_age_ms: u64) -> Option<LiveCanNow> {
         let car_live = lock(&self.inner.live_can.state).cars.get(&car)?.clone();
         let c = lock(&car_live);
         let sample = c.now.clone()?;
@@ -440,7 +460,7 @@ impl Engine {
         // second, so within RESUME_GAP_MS of them the gear or the charge's word may only just have come)
         let from_us = c.began_us.saturating_add(RESUME_GAP_MS.saturating_mul(1000));
         let changed = c.doing.is_some_and(|(_, since)| since.saturating_mul(1000) >= from_us);
-        (age_ms <= IDLE_MS).then_some(LiveCanNow {
+        (age_ms <= max_age_ms).then_some(LiveCanNow {
             sample,
             arrived_ms: c.arrived_ms,
             age_ms,
@@ -875,11 +895,11 @@ pub(crate) mod tests {
         let p = dbc::Profile::Tesla3Y;
         let held = Arc::new(Mutex::new(CarLive::new(p, 0)));
         let mut cars = HashMap::from([(1, held.clone()), (2, Arc::new(Mutex::new(CarLive::new(p, 0))))]);
-        sweep(&mut cars, IDLE_MS + 1);
+        sweep(&mut cars, KEEP_MS + 1);
         assert!(cars.contains_key(&1), "a batch of its frames took it and has not locked it yet");
         assert!(!cars.contains_key(&2));
         drop(held);
-        sweep(&mut cars, IDLE_MS + 1);
+        sweep(&mut cars, KEEP_MS + 1);
         assert!(cars.is_empty());
     }
 }

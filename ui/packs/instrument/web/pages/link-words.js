@@ -1,0 +1,87 @@
+// The words for how good the SMO app's connection is (GET /cars/{car}/link, docs/smo-link.md): the Logs page's line,
+// its last spells offline, and the note beside the Overview's live pill. Words only: no page, no reading.
+
+import { formatRelative, formatDuration } from '../shared/time.js';
+
+/** Nothing heard for longer than this: the app is quiet (as the server judges it). */
+export const QUIET_MS = 3 * 60_000;
+const RESTARTED_MS = 2 * 60_000;
+// states of an app that is heard: one that stops being heard is lost, which no event tells
+const HEARD = new Set(['ok', 'weak', 'no_internet', 'uploads_stuck', 'can_quiet', 'restarted']);
+const NETS = { wifi: 'Wi-Fi', cellular: 'mobile', ethernet: 'wired', other: 'other network', none: 'no network' };
+const ERRORS = { timeout: 'timed out', dns: 'server name not found', unreachable: 'server not reached', refused: 'connection refused',
+  tls: 'secure connection failed', cut: 'connection cut off' };
+const WHY = {
+  signal: 'No network. The app kept running.',
+  no_internet: 'On a network without internet. The app kept running.',
+  server: 'It had internet but could not reach this server. The app kept running.',
+  app: 'The SMO app stopped and started again.',
+  unit: 'The unit itself restarted or lost its power.',
+  paused: 'The unit held the app still: it took no reading.',
+};
+const of = (words, k) => (typeof k === 'string' && Object.hasOwn(words, k) ? words[k] : null);
+
+/** A signal: "-86 dBm Wi-Fi", or the network alone; null when nothing is known of it. */
+export function signalWords(r) {
+  const net = of(NETS, r?.net);
+  if (!Number.isFinite(r?.rssi_dbm)) return net;
+  return `${r.rssi_dbm} dBm${net ? ` ${net}` : ''}`;
+}
+
+/** The state at the server clock's `now` and since when: the answer's own, gone on by the clock since it was read. */
+export function linkState(link, now) {
+  if (!link?.last) return { state: 'none', since: null };
+  const heard = link.heard_ms ?? link.last.received_ms;
+  if (HEARD.has(link.state) && now - heard > QUIET_MS) return { state: 'lost', since: heard };
+  if (link.state === 'restarted' && now - link.state_since_ms > RESTARTED_MS) return { state: link.reasons?.[0] || 'ok', since: null };
+  return { state: link.state, since: link.state_since_ms };
+}
+
+/** Why an upload failed: "timed out", "server said 503". */
+const errorWords = (e) => of(ERRORS, e) ?? (/^http_\d{3}$/.test(e || '') ? `server said ${e.slice(5)}` : null);
+
+/**
+ * The connection in a few words at the server clock's `now`: { text, title, tone: 'live' | 'plain' | 'warm' | 'danger' },
+ * or null for a car whose app never sent a reading (or a state this page has no words for).
+ */
+export function linkNote(link, now) {
+  const { state, since } = linkState(link, now);
+  if (state === 'none') return null;
+  const last = link.last, signal = signalWords(last), ago = since == null ? '' : ` ${formatRelative(since, now)}`;
+  const and = (text, more) => (more ? `${text} · ${more}` : text);
+  switch (state) {
+    case 'ok': return { tone: 'live', text: and('Connected', signal), title: 'The SMO app is connected to this server.' };
+    case 'weak': return { tone: 'warm', text: and('Weak signal', signal), title: 'The SMO app is connected over a weak signal: uploads and live values can stall.' };
+    case 'no_internet': return { tone: 'warm', text: and('No internet', signal), title: 'The SMO app’s network has no internet, as Android says. On a phone’s hotspot the phone may have no service.' };
+    case 'uploads_stuck': {
+      const n = last.logs_waiting;
+      return { tone: 'warm', text: and('Uploads stuck', [n ? `${n} ${n === 1 ? 'log' : 'logs'} waiting` : null, errorWords(last.upload_error)].filter(Boolean).join(', ')),
+        title: 'The SMO app is connected, but its CAN logs do not go up. They stay on the unit until they do.' };
+    }
+    case 'can_quiet': return { tone: 'plain', text: and('Connected', since == null ? 'no CAN data' : `no CAN data for ${formatDuration(now - since)}`), title: 'The SMO app is connected, and the car sends it nothing: its CAN is asleep, or the adapter is not plugged in.' };
+    case 'restarted': return link.rebooted
+      ? { tone: 'warm', text: `Unit restarted${ago}`, title: 'The unit the SMO app runs on started again, and the app with it.' }
+      : { tone: 'warm', text: `SMO app restarted${ago}`, title: 'The SMO app started again; the unit it runs on stayed on.' };
+    case 'lost': return { tone: 'danger', text: and(`Signal lost${ago}`, signal ? `last ${signal}` : null), title: 'The SMO app stopped sending without saying that it goes to sleep or off. Why is known once it is back.' };
+    case 'asleep': return { tone: 'plain', text: `Unit went to sleep${ago}`, title: 'The SMO app said that its unit goes to sleep.' };
+    case 'off': return { tone: 'plain', text: `Unit switched off${ago}`, title: 'The SMO app said that its unit shuts down.' };
+    default: return null;
+  }
+}
+
+/** The newest reading: "Last reading 2 min ago: -71 dBm Wi-Fi, internet, answer in 84 ms, 3 logs waiting"; null: none. */
+export function lastWords(link, now) {
+  const r = link?.last;
+  if (!r) return null;
+  const n = r.logs_waiting;
+  const facts = [signalWords(r), r.internet == null || r.net === 'none' ? null : r.internet ? 'internet' : 'no internet',
+    r.rtt_ms == null ? null : `answer in ${r.rtt_ms} ms`, n ? `${n} ${n === 1 ? 'log' : 'logs'} waiting` : null].filter(Boolean);
+  return `Last reading ${formatRelative(link.heard_ms ?? r.received_ms, now)}${facts.length ? `: ${facts.join(', ')}` : ''}`;
+}
+
+/** A spell offline: { text: "Offline for 12 min", why }. */
+export function outageWords(o) {
+  const signal = signalWords(o);
+  return { text: `Offline for ${formatDuration(o.end_ms - o.start_ms)}`,
+    why: [of(WHY, o.why), signal ? `Before it: ${signal}.` : null].filter(Boolean).join(' ') };
+}

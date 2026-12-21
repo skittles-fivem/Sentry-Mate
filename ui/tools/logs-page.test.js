@@ -2,7 +2,8 @@
 // lines of the SMO app's log, the CAN logs and the audit log and the newest files of the Sentry USB, each button opens the
 // whole log, a new app line and a new file of the Sentry USB come in by themselves, "Get the logs now" asks a Sentry USB
 // that is connected, a car with none says so and leads to Car control, a log that can't be read says so while the others
-// show, a watch account has neither the menu entry nor the page, and a phone scrolls only up and down.
+// show, how good the SMO app's connection is stands on top of its log, a watch account has neither the menu entry nor the
+// page, and a phone scrolls only up and down.
 // Run: node --test ui/tools/logs-page.test.js. Skipped without Playwright.
 'use strict';
 
@@ -89,6 +90,25 @@ test('a log that can not be read says so, and the others show', OPTS, async () =
     await open(page, origin);
     assert.match(await page.locator('.lg-log--can .lg-sum').textContent(), /could not be read/);
     assert.ok(await page.locator('.lg-log--app .lg-row').count() > 0);
+  });
+});
+
+test('how good the connection of the SMO app is, and when it was offline', OPTS, async () => {
+  await withPage(['--link', 'lost'], DESKTOP, async ({ page, context, origin }) => {
+    await open(page, origin);
+    const app = page.locator('.lg-log--app');
+    assert.match(await app.locator('.lg-link').textContent(), /^Signal lost 4.min ago · last -86 dBm Wi-Fi.*Last reading 4.min ago: -86 dBm Wi-Fi, internet/);
+    const spells = await app.locator('.lg-outages .lg-row').allTextContents();
+    assert.equal(spells.length, 3);
+    assert.match(spells[0], /Offline for 12.min.*No network\. The app kept running/);
+    assert.match(spells[1], /The unit itself restarted/);
+    // it is back: the line follows by itself
+    assert.equal((await context.request.post(`${origin}/__dev/link`, { data: { car: 'c1', scene: 'ok' } })).status(), 200);
+    await app.locator('.lg-link', { hasText: 'Connected · -61 dBm Wi-Fi' }).waitFor({ timeout: 20000 });
+    // a car whose app never sent a reading: nothing of it
+    await open(page, origin, 'c2');
+    assert.equal(await app.locator('.lg-link').isVisible(), false);
+    assert.equal(await app.locator('.lg-outages').isVisible(), false);
   });
 });
 

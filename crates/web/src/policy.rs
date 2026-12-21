@@ -586,6 +586,7 @@ mod tests {
             assert_eq!(access(&g, &format!("/api/v1/cars/{{car}}{p}")), Admin, "{p}");
         }
         assert_eq!(access(&Method::DELETE, "/api/v1/cars/{car}/app-logs"), Admin);
+        assert_eq!(access(&g, "/api/v1/cars/{car}/link"), Signed, "signal and times: for whoever sees the car");
         assert_eq!(access(&Method::DELETE, "/api/v1/cars/{car}/pi-logs"), Admin);
         assert_eq!(access(&post, "/api/v1/cars/{car}/pi-logs/ask"), Admin);
         // what a Sentry USB sends is signed; no other method of it, and nothing under it, is open

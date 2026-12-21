@@ -12,11 +12,8 @@
 //!
 //! # On the disk
 //!
-//! Parts `<YYYY-MM-DD>.<nnnn>.log` (the day the server received their lines; the number goes on from part to part and
-//! gives their order, so a server clock set back or ahead mixes nothing up), sealed ([`vault::Records`]), labelled
-//! with their path under the data folder; a record holds whole lines ([`Line`] as JSON, one a line). A part grows to
-//! about [`Limits::part_bytes`], then the next begins. Nothing is rewritten: the oldest parts are deleted whole, once
-//! the car has more than [`MAX_BYTES`] or a part's day is more than [`KEEP_DAYS`] days past.
+//! Sealed parts that hold whole lines ([`Line`] as JSON, one a line), the oldest deleted whole once the car has more
+//! than [`MAX_BYTES`] or a part's day is more than [`KEEP_DAYS`] days past (`parts.rs`).
 //!
 //! What a car's parts hold of each run (for telling a line sent again), its tags and its error counts are in memory
 //! for the cars used lately, read from the parts when not.
@@ -24,12 +21,13 @@
 use crate::api::{Conn, TokenShown, Uploads};
 use crate::cache::{KeyLocks, Lru};
 use crate::error::ApiError;
+use crate::parts::{DAY, Part, Parts, pack};
 use axum::Json;
 use axum::extract::{Request, State};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use vault::Vault;
 
@@ -59,8 +57,6 @@ const MAX_TAG: usize = 32;
 const MAX_T: u64 = 8_640_000_000_000_000;
 /// The highest `seq` and `build` (whole numbers a browser reads exactly).
 const MAX_INT: u64 = (1 << 53) - 1;
-/// Lines are packed into records up to this big (a sealed record holds 64 KiB; the longest line is well under it).
-const RECORD: usize = 56 * 1024;
 /// A silence between two lines longer than this is shown: what a freeze of the app looks like.
 pub const GAP_MS: u64 = 10 * 60 * 1000;
 /// Cars whose [`CarState`] is kept in memory.
@@ -263,6 +259,8 @@ pub struct Saved {
 pub enum Failed {
     /// The disk has too little room.
     Full,
+    /// The body is not what the route takes (none of this log's is: a line that can't be read is only counted).
+    Unread(&'static str),
     Io(io::Error),
 }
 
@@ -272,7 +270,7 @@ impl From<io::Error> for Failed {
     }
 }
 
-/// The cars of the app logs (set by the server; none in a test: every tied car key has a car).
+/// The cars of the app's own words (set by the server; none in a test: every tied car key has a car).
 pub trait Cars: Send + Sync {
     /// Whether the car key belongs to a car here. Off the async threads.
     fn has_car(&self, key: &str) -> bool;
@@ -317,15 +315,20 @@ struct RunState {
 impl RunState {
     /// Notes `seq`: false when it is held already.
     fn add(&mut self, seq: u64) -> bool {
-        let before = self.held.range(..=seq).next_back().map(|(a, b)| (*a, *b));
-        if before.is_some_and(|(_, last)| last >= seq) {
-            return false;
-        }
-        let last = self.held.remove(&(seq + 1)).unwrap_or(seq);
-        let first = before.filter(|(_, last)| last + 1 == seq).map_or(seq, |(first, _)| first);
-        self.held.insert(first, last);
-        true
+        hold(&mut self.held, seq)
     }
+}
+
+/// Notes `seq` in the ranges (first -> last) of the numbers held: false when it is held already.
+pub(crate) fn hold(held: &mut BTreeMap<u64, u64>, seq: u64) -> bool {
+    let before = held.range(..=seq).next_back().map(|(a, b)| (*a, *b));
+    if before.is_some_and(|(_, last)| last >= seq) {
+        return false;
+    }
+    let last = held.remove(&(seq + 1)).unwrap_or(seq);
+    let first = before.filter(|(_, last)| last + 1 == seq).map_or(seq, |(first, _)| first);
+    held.insert(first, last);
+    true
 }
 
 #[derive(Debug, Clone, Default)]
@@ -344,7 +347,6 @@ struct CarState {
 }
 
 const MINUTE: u64 = 60_000;
-const DAY: u64 = 24 * 60 * MINUTE;
 
 impl CarState {
     /// Notes a line: false when its run and number are held already.
@@ -409,63 +411,19 @@ impl CarState {
     }
 }
 
-/// A part's file.
-#[derive(Debug, Clone)]
-struct Part {
-    day: String,
-    n: u32,
-    path: PathBuf,
-    bytes: u64,
-}
-
-/// `<YYYY-MM-DD>.<nnnn>.log`.
-fn part_of(name: &str) -> Option<(String, u32)> {
-    let (day, n) = name.strip_suffix(".log")?.split_once('.')?;
-    let b = day.as_bytes();
-    let ok = b.len() == 10
-        && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() });
-    (ok && n.len() >= 4 && n.bytes().all(|c| c.is_ascii_digit())).then(|| Some((day.to_string(), n.parse().ok()?)))?
-}
-
-/// The UTC day of `ms`.
-fn day_of(ms: u64) -> String {
-    // (civil from days: Howard Hinnant's algorithm, days from 1970 on)
-    let z = ms / DAY + 719_468;
-    let era = z / 146_097;
-    let doe = z % 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + u64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}")
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn io_err(e: vault::Error) -> io::Error {
-    match e {
-        vault::Error::Io(e) => e,
-        e => io::Error::other(e),
-    }
 }
 
 /// The cars' app logs. Every method that reads or writes files blocks.
 pub struct AppLogs {
-    dir: PathBuf,
-    vault: Arc<Vault>,
+    parts: Parts,
     /// The data folder's write gate: whoever calls [`AppLogs::store`], [`AppLogs::clean`] or [`AppLogs::remove`] goes
     /// through it first ([`crate::api::enter_gate`]).
     pub gate: gate::Gate,
-    limits: Limits,
     locks: KeyLocks<Mutex<()>>,
     cars: Mutex<Lru<CarState>>,
-    /// The car keys with a request being answered ([`Busy`]).
-    busy: Mutex<std::collections::HashSet<String>>,
-    owner: RwLock<Option<Arc<dyn Cars>>>,
+    door: Arc<Door>,
 }
 
 impl AppLogs {
@@ -476,77 +434,24 @@ impl AppLogs {
 
     pub fn with_limits(data: &Path, vault: Arc<Vault>, gate: gate::Gate, limits: Limits) -> Arc<AppLogs> {
         Arc::new(AppLogs {
-            dir: data.join(DIR),
-            vault,
+            parts: Parts::new(data, DIR, "an SMO app log", vault, limits),
             gate,
-            limits,
             locks: KeyLocks::new(),
             cars: Mutex::new(Lru::new(CACHED)),
-            busy: Mutex::new(std::collections::HashSet::new()),
-            owner: RwLock::new(None),
+            door: Door::new("app log", MAX_BODY, Uploads::app_log_request),
         })
     }
 
     /// The server's cars, from now on.
     pub fn set_cars(&self, cars: Arc<dyn Cars>) {
-        *self.owner.write().unwrap_or_else(PoisonError::into_inner) = Some(cars);
+        self.door.set_cars(cars);
     }
 
-    fn owner(&self) -> Option<Arc<dyn Cars>> {
-        self.owner.read().unwrap_or_else(PoisonError::into_inner).clone()
-    }
-
-    fn folder(&self, key: &str) -> PathBuf {
-        self.dir.join(key)
-    }
-
-    fn label(key: &str, p: &Part) -> String {
-        format!("{DIR}/{key}/{}.{:04}.log", p.day, p.n)
-    }
-
-    /// The car key's parts, oldest first.
-    fn parts(&self, key: &str) -> io::Result<Vec<Part>> {
-        if !crate::ledger::valid_key(key) {
-            return Ok(Vec::new());
-        }
-        let rd = match std::fs::read_dir(self.folder(key)) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            r => r?,
-        };
-        let mut out = Vec::new();
-        for f in rd {
-            let f = f?;
-            let Some((day, n)) = f.file_name().to_str().and_then(part_of) else { continue };
-            let bytes = match f.metadata() {
-                // (deleted meanwhile)
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                m => m?.len(),
-            };
-            out.push(Part { day, n, path: f.path(), bytes });
-        }
-        out.sort_by(|a, b| (a.n, &a.day).cmp(&(b.n, &b.day)));
-        Ok(out)
-    }
-
-    /// Calls `each` with a part's lines in order. Damaged records are left out (the rest is still shown), a part
-    /// deleted meanwhile is empty.
     fn read_part(&self, key: &str, p: &Part, mut each: impl FnMut(Line)) -> io::Result<()> {
-        let mut r = match self.vault.records_read(&p.path, &AppLogs::label(key, p)) {
-            Ok(r) => r,
-            Err(vault::Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(vault::Error::Io(e)) => return Err(e),
-            Err(e) => {
-                tracing::warn!("an SMO app log's file can't be opened, its lines are left out: {e}");
-                return Ok(());
+        self.parts.read(key, p, |l| {
+            if let Ok(l) = serde_json::from_slice(l) {
+                each(l);
             }
-        };
-        r.read_lenient(|record| {
-            for l in record.unwrap_or_default().split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-                if let Ok(l) = serde_json::from_slice(l) {
-                    each(l);
-                }
-            }
-            Ok(())
         })
     }
 
@@ -556,7 +461,7 @@ impl AppLogs {
             return Ok(s);
         }
         let mut s = CarState::default();
-        for p in self.parts(key)? {
+        for p in self.parts.list(key)? {
             self.read_part(key, &p, |l| {
                 s.add(&l);
             })?;
@@ -566,16 +471,6 @@ impl AppLogs {
 
     fn keep(&self, key: &str, s: CarState) {
         lock(&self.cars).put(key.to_string(), s);
-    }
-
-    /// The car's newest part and its folder on the disk for certain (a write a crash or a failed sync cut short may
-    /// have left lines only the system's memory holds: they read back, and a power cut would still lose them).
-    fn sync(&self, key: &str) -> io::Result<()> {
-        if let Some(p) = self.parts(key)?.last() {
-            vault::disk::sync_file(&p.path)?;
-            vault::disk::sync_dir(&self.folder(key))?;
-        }
-        Ok(())
     }
 
     /// Stores the lines of a request's `body`, received at `now` (Unix ms), for the car key `key`: on the disk when it
@@ -588,7 +483,7 @@ impl AppLogs {
         let held = lock(&held);
         let mut state = self.state(key)?;
         if !state.synced {
-            self.sync(key)?;
+            self.parts.sync(key)?;
             state.synced = true;
         }
         let mut out = Saved::default();
@@ -603,25 +498,19 @@ impl AppLogs {
                 continue;
             }
             let json = serde_json::to_vec(&l).map_err(io::Error::other)?;
-            match records.last_mut() {
-                Some(r) if r.len() + json.len() < RECORD => {
-                    r.push(b'\n');
-                    r.extend_from_slice(&json);
-                }
-                _ => records.push(json),
-            }
+            pack(&mut records, json);
             out.saved += 1;
         }
         if out.saved > 0 {
             // (a write that fails: the state, which counts its lines, is let go and read again from the disk)
-            if (self.limits.free_space)(&self.dir) < self.limits.min_free {
+            if !self.parts.room() {
                 return Err(Failed::Full);
             }
-            self.append(key, &records, now)?;
+            self.parts.append(key, &records, now)?;
         }
         // (the oldest parts over the limits go, and the state with them: what it held of them is no longer there)
         let dropped = out.saved > 0
-            && self.prune(key, now).unwrap_or_else(|e| {
+            && self.parts.prune(key, now).unwrap_or_else(|e| {
                 tracing::warn!("an SMO app log's old lines could not be deleted: {e}");
                 true
             });
@@ -629,103 +518,19 @@ impl AppLogs {
             self.keep(key, state);
         }
         drop(held);
-        if out.saved > 0
-            && let Some(o) = self.owner()
-        {
-            o.changed(key);
+        if out.saved > 0 {
+            self.door.changed(key);
         }
         Ok(out)
     }
 
-    /// Adds the records to the newest part, or a new one.
-    fn append(&self, key: &str, records: &[Vec<u8>], now: u64) -> io::Result<()> {
-        let dir = self.folder(key);
-        vault::disk::make_dirs(&dir)?;
-        let day = day_of(now);
-        let (mut n, mut fresh) = match self.parts(key)?.last() {
-            Some(p) if p.day == day && p.bytes < self.limits.part_bytes => (p.n, false),
-            Some(p) => (p.n + 1, true),
-            None => (1, true),
-        };
-        loop {
-            let name = format!("{day}.{n:04}.log");
-            let p = Part { day: day.clone(), n, path: dir.join(&name), bytes: 0 };
-            if fresh {
-                new_file(&p.path)?;
-            }
-            let mut f = match self.vault.records(&p.path, &AppLogs::label(key, &p)) {
-                Ok(f) => f,
-                // a damaged part is left as it is, the lines go to the next
-                Err(e) if !fresh && !matches!(e, vault::Error::Io(_)) => {
-                    (n, fresh) = (n + 1, true);
-                    continue;
-                }
-                Err(e) => return Err(io_err(e)),
-            };
-            let before = std::fs::metadata(&p.path)?.len();
-            if let Err(e) = f.append_each(records) {
-                // nothing of a write that failed stays: its lines are sent again, and then they must not look held
-                drop(f);
-                if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&p.path) {
-                    let _ = f.set_len(before).and_then(|()| f.sync_all());
-                }
-                return Err(e);
-            }
-            if fresh {
-                vault::disk::sync_dir(&dir)?;
-            }
-            return Ok(());
-        }
-    }
-
-    /// Deletes the car key's oldest parts over the limits; whether any went. The caller holds the car's lock.
-    fn prune(&self, key: &str, now: u64) -> io::Result<bool> {
-        let mut parts = self.parts(key)?;
-        // (a part made while the server's clock was ahead is no newer than the parts after it, nor than today)
-        let mut latest = day_of(now);
-        for p in parts.iter_mut().rev() {
-            if p.day > latest {
-                p.day.clone_from(&latest);
-            }
-            latest.clone_from(&p.day);
-        }
-        let oldest = day_of(now.saturating_sub(self.limits.keep_days * DAY));
-        let mut bytes: u64 = parts.iter().map(|p| p.bytes).sum();
-        let mut gone = 0;
-        for p in &parts {
-            // (the part being written stays, whatever its size)
-            let over = bytes > self.limits.max_bytes && gone + 1 < parts.len();
-            if p.day >= oldest && !over {
-                break;
-            }
-            vault::disk::remove_file(&p.path)?;
-            bytes -= p.bytes;
-            gone += 1;
-        }
-        if gone > 0 {
-            vault::disk::sync_dir(&self.folder(key))?;
-        }
-        if gone > 0 && gone == parts.len() {
-            // (an empty folder: nothing is left to keep it for)
-            let _ = std::fs::remove_dir(self.folder(key));
-        }
-        Ok(gone > 0)
-    }
-
     /// Deletes every car's lines past their days; how many cars had some. Called now and then, through the gate.
     pub fn clean(&self, now: u64) -> io::Result<usize> {
-        let rd = match std::fs::read_dir(&self.dir) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-            r => r?,
-        };
         let mut cars = 0;
-        for f in rd.flatten() {
-            let Some(key) = f.file_name().to_str().filter(|k| crate::ledger::valid_key(k)).map(str::to_string) else {
-                continue;
-            };
+        for key in self.parts.keys()? {
             let held = self.locks.get(&key);
             let _held = lock(&held);
-            match self.prune(&key, now) {
+            match self.parts.prune(&key, now) {
                 Ok(false) => {}
                 Ok(true) => {
                     lock(&self.cars).remove(&key);
@@ -747,20 +552,11 @@ impl AppLogs {
             let held = self.locks.get(key);
             let held = lock(&held);
             let state = self.state(key)?;
-            let parts = self.parts(key)?;
-            for p in &parts {
-                vault::disk::remove_file(&p.path)?;
-            }
-            if !parts.is_empty() {
-                vault::disk::sync_dir(&self.folder(key))?;
-                let _ = std::fs::remove_dir(self.folder(key));
-            }
+            let some = self.parts.remove(key)?;
             lines += state.lines;
             drop(held);
-            if !parts.is_empty()
-                && let Some(o) = self.owner()
-            {
-                o.changed(key);
+            if some {
+                self.door.changed(key);
             }
         }
         Ok(lines)
@@ -774,7 +570,7 @@ impl AppLogs {
             let held = self.locks.get(key);
             let _held = lock(&held);
             let s = self.state(key)?;
-            out.bytes += self.parts(key)?.iter().map(|p| p.bytes).sum::<u64>();
+            out.bytes += self.parts.list(key)?.iter().map(|p| p.bytes).sum::<u64>();
             out.lines += s.lines;
             if s.last_received > out.last_received_ms {
                 (out.last_received_ms, out.build) = (s.last_received, s.build);
@@ -874,7 +670,7 @@ impl AppLogs {
     pub fn each(&self, keys: &[String], filter: &Filter, mut each: impl FnMut(&Line) -> bool) -> io::Result<()> {
         let filter = filter.lowered();
         for key in keys {
-            for p in self.parts(key)? {
+            for p in self.parts.list(key)? {
                 let mut on = true;
                 self.read_part(key, &p, |l| {
                     if on && filter.shows(&l) {
@@ -888,15 +684,6 @@ impl AppLogs {
         }
         Ok(())
     }
-}
-
-/// An empty file only its owner can read (the sealed file's header is written as it is opened).
-fn new_file(path: &Path) -> io::Result<()> {
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    o.open(path).map(drop)
 }
 
 /// A walk back through a car key's lines, a part in memory at a time.
@@ -916,7 +703,7 @@ impl<'a> Walk<'a> {
     /// From the newest line on, or from where a page ended (`Some(None)`: a page ended and knew nothing of this key,
     /// whose lines all came since).
     fn start(logs: &'a AppLogs, key: &'a str, after: Option<Option<&(u32, usize)>>) -> io::Result<Walk<'a>> {
-        let mut w = Walk { logs, key, parts: logs.parts(key)?, part: None, lines: Vec::new(), head: None };
+        let mut w = Walk { logs, key, parts: logs.parts.list(key)?, part: None, lines: Vec::new(), head: None };
         match after {
             None => {}
             Some(None) => w.parts.clear(),
@@ -970,9 +757,47 @@ impl<'a> Walk<'a> {
     }
 }
 
+/// What the routes of the app's own words (this log, and its connection readings: [`crate::link`]) share: which cars
+/// are here, and one request of a car at a time.
+pub(crate) struct Door {
+    /// What they take, for the refusals' words: `app log`.
+    what: &'static str,
+    max_body: usize,
+    /// Counts a request of a token in the route's own window.
+    count: fn(&Uploads, &str) -> Result<(), ApiError>,
+    /// The car keys with a request being answered ([`Busy`]).
+    busy: Mutex<std::collections::HashSet<String>>,
+    owner: RwLock<Option<Arc<dyn Cars>>>,
+}
+
+impl Door {
+    pub(crate) fn new(
+        what: &'static str,
+        max_body: usize,
+        count: fn(&Uploads, &str) -> Result<(), ApiError>,
+    ) -> Arc<Door> {
+        Arc::new(Door { what, max_body, count, busy: Mutex::default(), owner: RwLock::new(None) })
+    }
+
+    pub(crate) fn set_cars(&self, cars: Arc<dyn Cars>) {
+        *self.owner.write().unwrap_or_else(PoisonError::into_inner) = Some(cars);
+    }
+
+    fn owner(&self) -> Option<Arc<dyn Cars>> {
+        self.owner.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// What is kept of the car key changed: its open pages hear of it.
+    pub(crate) fn changed(&self, key: &str) {
+        if let Some(o) = self.owner() {
+            o.changed(key);
+        }
+    }
+}
+
 /// A car's request being answered: it takes one at a time, so a slow one never holds more than one of the threads the
 /// uploads write on too.
-struct Busy(Arc<AppLogs>, String);
+struct Busy(Arc<Door>, String);
 
 impl Drop for Busy {
     fn drop(&mut self) {
@@ -981,31 +806,48 @@ impl Drop for Busy {
 }
 
 /// Whether a request of a valid token is taken: its car's key.
-async fn admit(up: &Uploads, token: crate::tokens::Token, conn: Conn) -> Result<(String, Busy), ApiError> {
-    up.app_log_request(&token.id)?;
+async fn admit(
+    up: &Uploads,
+    door: &Arc<Door>,
+    token: crate::tokens::Token,
+    conn: Conn,
+) -> Result<(String, Busy), ApiError> {
+    (door.count)(up, &token.id)?;
     crate::api::open_for_uploads(up, &token, conn)?;
     let no_car = || ApiError::new(409, "no_car", "This token's car is gone, or it has none yet.");
     let key = token.vehicle_key.ok_or_else(no_car)?;
-    if let Some(cars) = up.app_logs.owner() {
+    if let Some(cars) = door.owner() {
         let k = key.clone();
         if !tokio::task::spawn_blocking(move || cars.has_car(&k)).await.map_err(ApiError::server)? {
             return Err(no_car());
         }
     }
-    if !lock(&up.app_logs.busy).insert(key.clone()) {
-        return Err(
-            ApiError::new(429, "slow_down", "Another app log request of this car is being answered.").retry_after(5)
-        );
+    if !lock(&door.busy).insert(key.clone()) {
+        let words = format!("Another {} request of this car is being answered.", door.what);
+        return Err(ApiError::new(429, "slow_down", words).retry_after(5));
     }
-    let busy = Busy(up.app_logs.clone(), key.clone());
+    let busy = Busy(door.clone(), key.clone());
     Ok((key, busy))
 }
 
 /// `POST /api/can/app-logs`.
 pub(crate) async fn receive(State(up): State<Arc<Uploads>>, req: Request) -> Result<Json<serde_json::Value>, ApiError> {
+    let logs = up.app_logs.clone();
+    let door = logs.door.clone();
+    take(up, door, req, move |key, body| logs.store(key, body, crate::store::now_ms())).await
+}
+
+/// Answers a request at `door`: its body goes to `store` with its car's key, off the async threads and through the
+/// write gate.
+pub(crate) async fn take(
+    up: Arc<Uploads>,
+    door: Arc<Door>,
+    req: Request,
+    store: impl FnOnce(&str, &[u8]) -> Result<Saved, Failed> + Send + 'static,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let conn = crate::api::conn_of(req.extensions().get::<Conn>())?;
     let shown = req.extensions().get::<TokenShown>().cloned();
-    // (no contact of the bridge and no request of its uploads: the app's log counts apart)
+    // (no contact of the bridge and no request of its uploads: the app's own words count apart)
     let token = match crate::api::given_token(req.headers()) {
         Some(t) => up.tokens.find(&t).await,
         None => None,
@@ -1017,11 +859,12 @@ pub(crate) async fn receive(State(up): State<Arc<Uploads>>, req: Request) -> Res
     if let Some(TokenShown(shown)) = shown {
         shown();
     }
-    let too_large = || ApiError::new(413, "too_large", format!("Send at most {MAX_BODY} bytes at a time."));
+    let (what, max_body) = (door.what, door.max_body);
+    let too_large = || ApiError::new(413, "too_large", format!("Send at most {max_body} bytes at a time."));
     let declared = crate::api::header_u64(req.headers(), "content-length");
     let body = req.into_body();
-    let admitted = match admit(&up, token, conn).await {
-        Ok(_) if declared.is_some_and(|n| n > MAX_BODY as u64) => Err(too_large()),
+    let admitted = match admit(&up, &door, token, conn).await {
+        Ok(_) if declared.is_some_and(|n| n > max_body as u64) => Err(too_large()),
         r => r,
     };
     let (key, busy) = match admitted {
@@ -1031,8 +874,7 @@ pub(crate) async fn receive(State(up): State<Arc<Uploads>>, req: Request) -> Res
             return Err(e);
         }
     };
-    let logs = up.app_logs.clone();
-    let body = match axum::body::to_bytes(body, MAX_BODY).await {
+    let body = match axum::body::to_bytes(body, max_body).await {
         Ok(b) => b,
         // (a body whose length fits and that did not all come was cut on its way)
         Err(_) if declared.is_some() => {
@@ -1040,24 +882,23 @@ pub(crate) async fn receive(State(up): State<Arc<Uploads>>, req: Request) -> Res
         }
         Err(_) => return Err(too_large()),
     };
-    // the lines are here: only now the gate, as for an upload, in a task that keeps the pass to its end
+    // all of it is here: only now the gate, as for an upload, in a task that keeps the pass to its end
     let pass = crate::api::enter_gate(&up.gate, up.gate_wait()).await?;
     let saved = tokio::task::spawn_blocking(move || {
         let (_pass, _busy) = (pass, busy);
-        logs.store(&key, &body, crate::store::now_ms())
+        store(&key, &body)
     })
     .await
     .map_err(ApiError::server)?
     .map_err(|e| match e {
-        Failed::Full => ApiError::new(
-            503,
-            "no_space",
-            "This server's disk is nearly full: the app's log is not stored until there is room.",
-        )
-        .retry_after(600),
+        Failed::Full => {
+            let words = format!("This server's disk is nearly full: no {what} is stored until there is room.");
+            ApiError::new(503, "no_space", words).retry_after(600)
+        }
+        Failed::Unread(why) => ApiError::new(400, "bad_request", why),
         Failed::Io(e) => {
-            tracing::error!("an SMO app log could not be stored: {e}");
-            ApiError::new(503, "not_stored", "The lines could not be stored; send them again later.").retry_after(60)
+            tracing::error!("an SMO {what} could not be stored: {e}");
+            ApiError::new(503, "not_stored", "This could not be stored; send it again later.").retry_after(60)
         }
     })?;
     Ok(Json(serde_json::json!({
@@ -1101,18 +942,6 @@ mod tests {
 
     fn seqs(v: &[Shown]) -> Vec<u64> {
         v.iter().map(|s| s.line.seq).collect()
-    }
-
-    #[test]
-    fn days_and_part_names() {
-        assert_eq!(day_of(0), "1970-01-01");
-        assert_eq!(day_of(951_782_400_000), "2000-02-29");
-        assert_eq!(day_of(1_798_761_599_999), "2026-12-31");
-        assert_eq!(day_of(1_798_761_600_000), "2027-01-01");
-        assert_eq!(part_of("2026-12-31.0002.log"), Some(("2026-12-31".into(), 2)));
-        for no in ["2026-12-31.log", "2026-12-31.2.log", "2026_12_31.0002.log", "x.0001.log", "2026-12-31.0001.tmp"] {
-            assert_eq!(part_of(no), None, "{no}");
-        }
     }
 
     #[test]
@@ -1193,7 +1022,7 @@ mod tests {
         assert_eq!(l.data.as_ref().unwrap()["tooLarge"], MAX_DATA + 8);
         let full = serde_json::json!({ "x": "y".repeat(MAX_DATA - 8) });
         let l = Line { data: full.as_object().cloned(), ..l };
-        assert!(serde_json::to_vec(&l).unwrap().len() < RECORD);
+        assert!(serde_json::to_vec(&l).unwrap().len() < crate::parts::RECORD);
     }
 
     #[test]
@@ -1246,7 +1075,7 @@ mod tests {
         for (i, l) in body.iter().enumerate() {
             a.store(KEY, l.as_bytes(), T0 + 800 * min + i as u64).unwrap();
         }
-        assert!(a.parts(KEY).unwrap().len() > 1, "in several parts");
+        assert!(a.parts.list(KEY).unwrap().len() > 1, "in several parts");
         let all = Filter::default();
         let Page { items: p, next, newer } = a.page(&keys(), &all, None, 50).unwrap();
         assert!(next.is_none() && newer == Marks::default());

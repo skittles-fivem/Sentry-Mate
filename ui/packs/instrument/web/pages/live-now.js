@@ -57,7 +57,7 @@ export function livePill(live, nowMs, inputs) {
   const a = agoWords(age);
   return { tone: 'warm', state: 'stopped', text: `Live stream stopped ${a} · showing ${showing}`, age: a,
     spoken: 'Live stream stopped',
-    title: `No frame from the car's live stream for over ${LIVE_FRESH_MS / 1000} s: each value comes from the next input again, with its own age.` };
+    title: `No frame from the car's live stream for over ${LIVE_FRESH_MS / 1000} s: each value is the newest any input sent, the stream's last ones too, with its own age.` };
 }
 
 // what the Overview shows in place of the stream: the car's other inputs from /now `inputs` ("Tesla API / SMO")

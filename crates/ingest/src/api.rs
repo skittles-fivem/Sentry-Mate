@@ -10,6 +10,7 @@
 //!   failed its check (or its sidecar) sent again replaces the stored copy; a wanted name with another SHA-256 than
 //!   it was stored with is refused (`409 wanted_mismatch`)
 //! - `POST /api/can/app-logs`     the app's own log, kept apart from all of the above (see [`crate::app_logs`])
+//! - `POST /api/can/link`         how good the app's connection is, kept apart the same way (see [`crate::link`])
 //!
 //! HTTPS only (`403 https_only` otherwise), `Authorization: Bearer <token>`, every answer JSON, anything else 404.
 
@@ -181,6 +182,8 @@ pub struct Uploads {
     pub judge: Judge,
     /// The app's own log (no CAN log: none of the parts above hears of it).
     pub app_logs: Arc<crate::AppLogs>,
+    /// How good the app's connection is (the same).
+    pub link: Arc<crate::Links>,
     /// The data folder's write gate: every upload holds it while it writes (see the `gate` crate).
     pub gate: gate::Gate,
     /// How long an upload waits at the gate during a pause before it is answered `503 moving`.
@@ -189,6 +192,8 @@ pub struct Uploads {
     per_token: Mutex<Window>,
     /// The app log's requests per token, apart from the uploads'.
     app_log_requests: Mutex<Window>,
+    /// The connection readings' requests per token, apart from both.
+    link_requests: Mutex<Window>,
     refused: Mutex<Option<RefusedCall>>,
     /// Where the live streams' frames go ([`crate::live`]); none: no live stream.
     live: Mutex<Option<Arc<dyn crate::live::LiveSink>>>,
@@ -258,6 +263,14 @@ fn lock_window(m: &Mutex<Window>) -> std::sync::MutexGuard<'_, Window> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Counts a request of the token `id` in a window of the app's own words.
+fn own_request(window: &Mutex<Window>, id: &str) -> Result<(), ApiError> {
+    lock_window(window).take(id, Instant::now()).map_err(|wait| {
+        ApiError::new(429, "slow_down", "Too many of these requests with this token; wait a few minutes.")
+            .retry_after(wait.as_secs() + 1)
+    })
+}
+
 impl Uploads {
     /// With a gate of this process only (tests; a server uses [`Uploads::with_gate`]).
     pub fn new(store: Store, tokens: Tokens, judge: Judge) -> Arc<Uploads> {
@@ -281,16 +294,33 @@ impl Uploads {
         wait: Duration,
         app_logs: Arc<crate::AppLogs>,
     ) -> Arc<Uploads> {
+        let data = store.dir().parent().unwrap_or(store.dir()).to_path_buf();
+        let link = crate::Links::new(&data, store.vault().clone(), gate.clone());
+        Uploads::with_link(store, tokens, judge, gate, wait, app_logs, link)
+    }
+
+    /// [`Uploads::with_app_logs`] with these connection readings too (tests: with limits of their own).
+    pub fn with_link(
+        store: Store,
+        tokens: Tokens,
+        judge: Judge,
+        gate: gate::Gate,
+        wait: Duration,
+        app_logs: Arc<crate::AppLogs>,
+        link: Arc<crate::Links>,
+    ) -> Arc<Uploads> {
         Arc::new(Uploads {
             store,
             tokens,
             judge,
             app_logs,
+            link,
             gate,
             gate_wait: wait,
             bad_tokens: Mutex::new(Window::new(MAX_BAD_TOKENS, MAX_TRACKED)),
             per_token: Mutex::new(Window::new(MAX_REQUESTS_PER_TOKEN, MAX_TRACKED)),
             app_log_requests: Mutex::new(Window::new(crate::app_logs::MAX_REQUESTS, MAX_TRACKED)),
+            link_requests: Mutex::new(Window::new(crate::link::MAX_REQUESTS, MAX_TRACKED)),
             refused: Mutex::new(None),
             live: Mutex::new(None),
             live_streams: Mutex::new((HashMap::new(), 0)),
@@ -336,10 +366,12 @@ impl Uploads {
 
     /// A request of the app's log with the token `id`: `429` with how long to wait past its requests in the window.
     pub(crate) fn app_log_request(&self, id: &str) -> Result<(), ApiError> {
-        lock_window(&self.app_log_requests).take(id, Instant::now()).map_err(|wait| {
-            ApiError::new(429, "slow_down", "Too many app log requests with this token; wait a few minutes.")
-                .retry_after(wait.as_secs() + 1)
-        })
+        own_request(&self.app_log_requests, id)
+    }
+
+    /// The same for the connection readings, in their own window.
+    pub(crate) fn link_request(&self, id: &str) -> Result<(), ApiError> {
+        own_request(&self.link_requests, id)
     }
 
     pub(crate) fn gate_wait(&self) -> Duration {
@@ -496,6 +528,7 @@ async fn ping(AxState(up): St, req: Request) -> Result<Json<serde_json::Value>, 
         "formats": logfmt::FORMATS,
         "wanted": wanted,
         "appLogs": { "version": crate::app_logs::VERSION, "maxBody": crate::app_logs::MAX_BODY },
+        "link": { "version": crate::link::VERSION, "maxBody": crate::link::MAX_BODY },
     })))
 }
 
@@ -728,6 +761,7 @@ pub fn router(up: Arc<Uploads>) -> Router {
         .route("/api/can/logs/status", post(status))
         .route("/api/can/logs/{name}", post(upload))
         .route(crate::app_logs::PATH, post(crate::app_logs::receive))
+        .route(crate::link::PATH, post(crate::link::receive))
         .route(crate::live::PATH, get(crate::live::what).post(crate::live::stream))
         .fallback(not_found)
         .with_state(up)

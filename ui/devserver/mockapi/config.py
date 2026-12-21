@@ -30,6 +30,8 @@ FULL_REBUILD = ("none", "running", "failed", "offered", "planned", "paused", "sw
 # --schedules: what car c1's Schedules tab shows (resources/schedules.py)
 SCHEDULES = ("none", "ready", "empty", "older", "trouble", "offline", "no-ble", "asleep", "driving", "clock", "control-off",
              "pi-off", "sharing-off", "no-zone", "waiting")
+# --link: how good the connection of car c1's SMO app is (resources/link.py)
+LINK = ("ok", "weak", "no-internet", "lost", "asleep", "off", "restarted", "rebooted", "can-quiet", "uploads-stuck", "none")
 HEALTH_TEST = ("none", "done", "ongoing")
 GPS_FIT = ("none", "disagree", "running", "done", "history")
 CAN_IMPORT = ("none", "running")
@@ -84,6 +86,7 @@ class Config:
     car_pictures: str = "some"
     live_now: str = "none"
     can_import: str = "none"
+    link: str = "ok"
     allocator: str = "glibc"
 
     def __post_init__(self):
@@ -187,6 +190,11 @@ def parse_args(argv=None) -> Config:
     ap.add_argument("--live-now", choices=("none", "live", "stopped"), default="none",
                     help="car c1's live stream on, shown on its Overview: frames coming now, the newest under 250 ms old "
                          "(live), or the newest 70 s before the start (stopped); none: every stream off at the start")
+    ap.add_argument("--link", choices=LINK, default="ok",
+                    help="how good the connection of car c1's SMO app is, as its readings say (the Logs page): ok, over a "
+                         "weak signal, on a network without internet, quiet for 4 minutes without a goodbye (lost), after one "
+                         "(asleep, off), started again a minute ago (restarted: the app; rebooted: the unit), connected with "
+                         "the car's CAN quiet or its uploads stuck, or none: it never sent a reading")
     ap.add_argument("--provisional", action="store_true",
                     help="the history is behind: a drive or charge under way is served as the server serves one it has "
                          "no row of yet (flags.provisional, only its start, time and odometer distance; the Now's "
@@ -229,7 +237,7 @@ def parse_args(argv=None) -> Config:
                   release_check=a.release_check, teslamate_trouble=a.teslamate_trouble,
                   full_rebuild=a.full_rebuild, drives=a.drives, health_test=a.health_test,
                   now_scene=a.now_scene, pack_bricks=a.pack_bricks, provisional=a.provisional,
-                  car_pictures=a.car_pictures, live_now=a.live_now, can_import=a.can_import,
+                  car_pictures=a.car_pictures, live_now=a.live_now, can_import=a.can_import, link=a.link,
                   allocator=a.allocator)
 
 

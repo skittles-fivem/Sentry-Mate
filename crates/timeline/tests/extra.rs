@@ -364,6 +364,44 @@ fn display_accessory_power_and_parking_brake() {
     assert_eq!((x.display_on, x.parking_brake), (Some(false), Some(false)));
 }
 
+/// The outside lights (0x3E2 `VCLEFT_tailLightStatus`, bits 2-3) and the turn signals (0x3F5, bits 0-1 left and 2-3
+/// right) from made-up raw frames. The other bits set say nothing: the lamp states of 0x3F5 are not read.
+#[test]
+fn the_lights_and_turn_signals_from_the_raw_bytes_of_0x3e2_and_0x3f5() {
+    let mut b = Bench::new();
+    raw(&mut b, 0.5, 0, 0x332, [0; 8]);
+    for s in 1..9u32 {
+        let t = f64::from(s) + 0.5;
+        // off with every other bit set, on, a fault, SNA
+        let tail = match s {
+            1 | 2 => 0xF3,
+            3..=5 => 0x04,
+            6 => 0x08,
+            _ => 0x0C,
+        };
+        raw(&mut b, t, 0, 0x3E2, [tail, 0, 0, 0, 0, 0, 0, 0]);
+        // off, left (its two halves of a blink), right, both
+        let turn = match s {
+            1 | 2 => 0x00,
+            3 => 0x01,
+            4 => 0x02,
+            5 => 0x08,
+            _ => 0x15,
+        };
+        raw(&mut b, t, 0, 0x3F5, [turn, 0, 0, 0x08, 0x84, 0x04, 0, 0]);
+    }
+    let s = b.finish();
+    let got = |k: u32| {
+        let x = &s[&u64::from(k)].extra;
+        (x.lights_on, x.turn_left, x.turn_right)
+    };
+    assert_eq!(got(2), (Some(false), Some(false), Some(false)));
+    assert_eq!(got(3), (Some(true), Some(true), Some(false)));
+    assert_eq!(got(4), (Some(true), Some(true), Some(false)), "on through the blink");
+    assert_eq!(got(5), (Some(true), Some(false), Some(true)));
+    assert_eq!((got(8).1, got(8).2), (Some(true), Some(true)), "the hazard lights");
+}
+
 /// Tow mode (0x293 `UI_trailerMode`, bit 12) and a trailer's wiring (0x3E2 `VCLEFT_trailerDetected`, bits 46-47)
 /// from made-up raw frames: off and not connected, then a trailer plugged in, a fault, and SNA.
 #[test]

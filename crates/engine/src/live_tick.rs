@@ -490,7 +490,10 @@ impl Engine {
             crate::query::now::hidden_over(self, car, &mut n);
             return Ok((n, stored_nows));
         }
-        let Some(view) = self.live_can_now(car) else { return Ok((n, stored_nows)) };
+        let Some(view) = self.live_can_now(car) else {
+            crate::query::now::kept_live_over(self, car, &mut n, now);
+            return Ok((n, stored_nows));
+        };
         let o = &self.inner.opts;
         // (the charge's history only while the car charges: its figures are worked out again from the live values)
         let fresh = view.age_ms <= o.live_now_fresh_ms;

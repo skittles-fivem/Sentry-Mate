@@ -278,6 +278,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 except ApiError as e:
                     return self.send_error_obj(e)
                 return self.send(200, json_bytes(out), "application/json; charset=utf-8", api=True)
+            if path == "/__dev/link":  # the dev server only: how good the connection of a car's SMO app is from now on
+                if method != "POST":
+                    return self.send(405, b"", None, {"Allow": "POST"}, api=True)
+                try:
+                    out = resources.link.dev(self.app, self.read_body())
+                except ApiError as e:
+                    return self.send_error_obj(e)
+                return self.send(200, json_bytes(out), "application/json; charset=utf-8", api=True)
             if path == "/__dev/pi-log":  # the dev server only: a car's Sentry USB sends a line of one of its logs
                 if method != "POST":
                     return self.send(405, b"", None, {"Allow": "POST"}, api=True)

@@ -1802,11 +1802,11 @@ pub fn server_storage(e: &Engine, now_ms: u64) -> QResult<ServerStorage> {
     // the uploaded TeslaMate backups an import keeps (sealed, up to 64 GB each): their own kind, not the server's
     let backups = data.map_or(0, |d| tree_bytes(&d.join("web").join("imports"), 3));
     // the server's own: the fleet list, places, settings, the key/value store, accounts, the audit log, the SMO app
-    // logs, the Sentry USB's logs, the web side
+    // logs and connection readings, the Sentry USB's logs, the web side
     let own = data.map_or(0, |d| {
         files_bytes(&d.join("db"))
             + tree_bytes(&d.join("db").join("kv"), 4)
-            + ["accounts", "audit", "web", ingest::app_logs::DIR, ingest::pi_logs::DIR]
+            + ["accounts", "audit", "web", ingest::app_logs::DIR, ingest::link::DIR, ingest::pi_logs::DIR]
                 .iter()
                 .map(|x| tree_bytes(&d.join(x), 4))
                 .sum::<u64>()

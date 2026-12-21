@@ -200,8 +200,10 @@ one gets `401 bad_token` and has to use the car's upload token.)
   changes no value sends nothing new; the Now goes again 2 s after the last). Each value is ranked against the stored
   one as on the Stream Deck: the newer wins, by the frames' own time, whatever the source order (an API reading newer
   than the newest frame shows until a newer frame), and is labelled `smo_live` ("Live stream"). Fifteen seconds after
-  the last frame (the Stream Deck's window too: the two never disagree) the Overview shows the stored values again,
-  each with its own source and age (`live.state` `stopped`), and live again with the next frame. With the switch off
+  the last frame (the Stream Deck's window too: the two never disagree) the stream has stopped
+  (`live.state` `stopped`): each value is the newest any input sent, the stream's last word too (kept in memory for
+  24 hours after its last frame, over a stored value that is older, never over a newer one), with its own source and
+  age; what the car does is the stored Now's. Live again with the next frame. With the switch off
   while the stream sends, the Overview says "Live stream not shown here" (`live.state` `hidden`, none of its values,
   sent again every 5 s while frames come).
   MQTT keeps publishing the stored Now only.
@@ -354,6 +356,21 @@ logs, the upload counts, the last contact, the timeline or a rebuild.
   go along in an export, a restore and a move, as the car's other data does.
 - The app leaves tokens, keys, passwords, the VIN and positions out of it. The server copies none of its text into its
   own log.
+
+## How good the SMO's connection is
+
+When the SMO goes quiet, the page says why: the signal was lost, the app or the unit restarted, the unit sleeps or is off,
+or it is connected and the car's CAN is quiet or its logs do not go up. SMO sends short readings for that from a newer
+build on, by itself, over the same address, certificate pin and upload token: every 15 seconds while the live stream runs,
+else every minute. It keeps taking them without a connection and sends them once it is back, so the server knows that the
+app ran all the while. **Logs** shows it on top of the SMO app log, with the last times the app was offline.
+
+- `GET /api/can/logs/ping` answers `"link": {"version": 1, "maxBody": 65536}`; the readings come to `POST /api/can/link`.
+  The whole contract, and how each state is worked out: [smo-link.md](smo-link.md).
+- It is no CAN log, no contact of the bridge and not in the app's own log. Its requests have a limit of their own (120 per
+  token in 10 minutes), and like the app's log it stops storing before an upload would lack room.
+- **Kept** sealed in `data/link/<car key>/`, 7 days or 5 MB per car key, the oldest deleted first. The network's name,
+  addresses, numbers and positions are never in a reading, so everyone who sees the car may see them.
 
 ## Running next to TeslaMate and Sentry Six Manager
 

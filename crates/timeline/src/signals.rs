@@ -136,6 +136,9 @@ pub(crate) enum Field {
     TireVolt3,
     TowMode,
     Trailer,
+    TailLights,
+    TurnLeft,
+    TurnRight,
     DistanceMiles,
 }
 
@@ -195,6 +198,11 @@ pub(crate) enum Names {
     /// The car's power state (`VEHICLE_POWER_STATE_*`): `OFF` 0, `CONDITIONING` 1, `ACCESSORY` 2, `DRIVE` 3, as
     /// [`POWER_STATE`].
     PowerState,
+    /// A lamp (`LIGHT_*`): `OFF` 0, `ON` 1; `FAULT` and `SNA` not available.
+    Lamp,
+    /// A turn signal asked for (`TURN_SIGNAL_*`): `OFF` 0; `ACTIVE_LOW` and `ACTIVE_HIGH`, which take turns as it
+    /// blinks, 1.
+    Blinker,
     /// A trailer's wiring (`TRAILER_LIGHT_DETECTION_*`): `NOT_DETECTED` 0, `DETECTED` 1, `FAULT` 2, as [`TRAILER`].
     Trailer,
 }
@@ -347,6 +355,14 @@ pub(crate) const WANTED: &[(Field, &str, Kind)] = &[
     (F::TowMode, "UI_trailerMode", Flag),
     // a trailer's wiring plugged in: 0x3E2 VCLEFT_lightStatus, 3 NOT_DETECTED, 2 DETECTED, 1 FAULT, 0 SNA
     (F::Trailer, "VCLEFT_trailerDetected", Named(Names::Trailer)),
+    // the lights on: the tail lights' own state in the same message (the right side's 0x3E3 says the same). Not used:
+    // 0x3F5's low beam, high beam, fog and daytime light states, which do not fit this layout on a 2022 Model Y (a fog
+    // light always on, one side of a pair only)
+    (F::TailLights, "VCLEFT_tailLightStatus", Named(Names::Lamp)),
+    // the turn signals: 0x3F5 VCFRONT_lighting. The request, which holds between the blinks (the lamps' own states go
+    // off with each); both at once are the hazard lights, or the blink of a lock or an unlock
+    (F::TurnLeft, "VCFRONT_indicatorLeftRequest", Named(Names::Blinker)),
+    (F::TurnRight, "VCFRONT_indicatorRightRequest", Named(Names::Blinker)),
     // 0x321 VCFRONT_sensors (vehicle bus, 1 s): the coolant at the battery's inlet; 1023 is SNA
     (F::BattInletTemp, "VCFRONT_tempCoolantBatInlet", Number(Q::Temperature, -40.0, 85.0)),
     // the coolant at the powertrain's inlet, the same message; 2047 is SNA
@@ -714,6 +730,16 @@ fn named_code(rule: Names, name: &str) -> Option<f64> {
             "CONDITIONING" => 1,
             "ACCESSORY" => 2,
             "DRIVE" => 3,
+            _ => return None,
+        },
+        Names::Lamp => match n.as_str() {
+            "LIGHT_OFF" => 0,
+            "LIGHT_ON" => 1,
+            _ => return None,
+        },
+        Names::Blinker => match n.as_str() {
+            "TURN_SIGNAL_OFF" => 0,
+            "TURN_SIGNAL_ACTIVE_LOW" | "TURN_SIGNAL_ACTIVE_HIGH" => 1,
             _ => return None,
         },
         Names::Trailer => match n.strip_prefix("TRAILER_LIGHT_DETECTION_").unwrap_or(&n) {

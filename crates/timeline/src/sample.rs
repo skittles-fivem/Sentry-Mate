@@ -664,6 +664,9 @@ impl SampleBuilder {
             parking_brake: flag(Field::ParkBrake),
             tow_mode: flag(Field::TowMode),
             trailer: word(Field::Trailer, &TRAILER),
+            lights_on: flag(Field::TailLights),
+            turn_left: flag(Field::TurnLeft),
+            turn_right: flag(Field::TurnRight),
             battery_inlet_c: reading("battery_inlet_c"),
             powertrain_inlet_c: reading("powertrain_inlet_c"),
             rear_motor_kw: motor("rear_motor_kw"),
@@ -1100,6 +1103,9 @@ const LIVE_FIELDS: &[Field] = &[
     Field::ParkBrake,
     Field::TowMode,
     Field::Trailer,
+    Field::TailLights,
+    Field::TurnLeft,
+    Field::TurnRight,
 ];
 /// The bridge is asked for at most this many messages ([`live_message_ids`]): it sends each one at least once a
 /// second (and as its bytes change, at most every 100 ms), so the stream's load grows with their number.

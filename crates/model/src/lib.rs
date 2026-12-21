@@ -845,6 +845,15 @@ pub struct SampleExtra {
     /// A trailer's wiring: `connected`, `not_connected` or `fault` (0x3E2 `VCLEFT_trailerDetected`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trailer: Option<String>,
+    /// The outside lights on: the tail lights lit (0x3E2 `VCLEFT_tailLightStatus`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lights_on: Option<bool>,
+    /// The left and the right turn signal blinking (0x3F5 `VCFRONT_indicatorLeftRequest`, `...RightRequest`); both:
+    /// the hazard lights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_left: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_right: Option<bool>,
     /// The coolant's temperature at the battery's inlet, °C (0x321 `VCFRONT_tempCoolantBatInlet`, vehicle bus).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub battery_inlet_c: Option<f64>,
