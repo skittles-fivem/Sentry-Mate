@@ -11,6 +11,8 @@
 //! - **Imported rows that change**: a place's cost of an imported charge whose end or energy changed since is worked
 //!   out again (with no price for it any more it keeps the one it has), and one whose row is gone is taken off (not
 //!   while an import reads the row's stretch again: it comes back, [`crate::importer::reading_again`]).
+//! - **Imported charges whose energy was another's**: one whose row holds the counter of the charge before it (or none)
+//!   is priced over the energy worked out for it ([`crate::query::charge_mend`]), once.
 //! - **Logged charges that changed**: a place's cost kept of a charge that has grown since, or that a late log split
 //!   in two, is worked out again ([`crate::costs::stale`]; a rebuild does so itself, this mends what a server before
 //!   left). A cost, and a drive's purpose, kept by another month than the charge or drive starts in now, or under an
@@ -325,7 +327,7 @@ impl CarJob<'_> {
                 // (a logged charge that grew or was split is priced again as it is rebuilt, [`costs::settle`]: one
                 // found here was left so by a server before, or priced here while it was still going)
                 Some(k) if ch.source == Source::Live => costs::stale(e, car, k, &ch)?,
-                Some(k) => costs::outdated(k, &ch),
+                Some(k) => costs::outdated(e, k, &ch),
             };
             if wanted && e.invoice_cost(car, &ch)?.is_none() && costs::free_now(e, &ch, car_tz).is_none() {
                 out.push(Todo { ch, had, free });

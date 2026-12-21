@@ -168,14 +168,17 @@ export async function mount(ctx) {
   // it out, never the fast charger's grid side
   const IMPORTED_USED = 'as imported: the car’s own reading at the inlet, not the charger’s grid side';
   const drawn = invoiced != null ? metric('From the grid', invoiced, 'energy', { cover: 'cd.stat.energy_used', explain: c.dc_inlet_kwh != null ? `${BILLED}; ${format(c.dc_inlet_kwh, 'energy')} at the inlet` : BILLED })
-    : ac ? metric('Energy drawn', gridKwh, 'energy', { cover: 'cd.stat.energy_used', explain: est ? estWord : 'from the supply, AC line volts × amps', why: imported || apiAlone ? notIn : why })
+    : ac && worked == null ? metric('Energy drawn', gridKwh, 'energy', { cover: 'cd.stat.energy_used', explain: est ? estWord : 'from the supply, AC line volts × amps', why: imported || apiAlone ? notIn : why })
+    : worked != null && !dc ? metric('Energy drawn', worked, 'energy', { cover: 'cd.stat.energy_used', explain: 'estimated from the volts and amps the car reported' })
     : worked != null ? metric('Energy used', worked, 'energy', { cover: 'cd.stat.energy_used', explain: 'estimated from the charging power the car reported; not the charger’s grid side' })
     : dc && gridKwh != null ? metric('Energy used', gridKwh, 'energy', { cover: 'cd.stat.energy_used', explain: IMPORTED_USED })
     : dc ? metric('Delivered by the charger', c.dc_inlet_kwh, 'energy', { cover: 'cd.stat.energy_used', explain: c.fast_charger?.billed_kwh != null ? `at the inlet; the charger billed ${format(c.fast_charger.billed_kwh, 'energy')}` : "at the inlet (the charger's volts × amps); the grid side is not sent", why })
       : metric('Energy drawn', null, 'energy', { cover: 'cd.stat.energy_used', why: 'Unknown whether AC or DC' });
+  const lost = c.losses_kwh != null ? `${format(c.losses_kwh, 'energy')} lost` : '';
+  const over = effBasis(c)?.explain || (lost ? 'on the way' : '');
   const eff = metric('Efficiency', c.efficiency_pct, 'percent', {
     cover: 'cd.stat.efficiency', digits: 1,
-    explain: c.efficiency_pct != null ? `${format(c.losses_kwh, 'energy')} lost${effBasis(c) ? `; ${effBasis(c).explain}` : ' on the way'}${est ? ' (estimated)' : ''}${c.efficiency_pct > 100 ? '; above 100 % means a bad reading' : ''}` : null,
+    explain: c.efficiency_pct != null ? `${lost}${lost && effBasis(c) ? '; ' : lost ? ' ' : ''}${over}${est && !effBasis(c) ? ' (estimated)' : ''}${c.efficiency_pct > 100 ? '; above 100 % means a bad reading' : ''}` : null,
     why: c.efficiency_note || (dc || invoiced != null ? effWords(c).title : why),
   });
   const avgTemp = metric('Outside', c.outside_avg_c, 'temperature', { cover: 'cd.stat.avg_temp', explain: c.battery_avg_c != null ? `average; battery ${format(c.battery_avg_c, 'temperature')}` : 'average of the session', why });
@@ -185,7 +188,7 @@ export async function mount(ctx) {
   const stats = panel({ title: 'Figures', icon: 'stats', cls: 'charge-figures-panel', side: live ? h('span', { class: 'pill pill--warm' }, icon('bolt'), 'so far') : null },
     h('div', { class: 'charge-figures' },
       metric('Charging time', c.charging_ms, 'duration', { cover: 'cd.stat.duration', explain: c.plugged_ms != null ? `plugged in for ${formatDuration(c.plugged_ms)}` : 'first to last charging second' }),
-      metric('Energy added', c.energy_added_kwh, 'energy', { cover: 'cd.stat.energy_added', explain: est ? estWord : "into the pack, the pack's volts × amps", why: c.energy_note || why }),
+      metric('Energy added', c.energy_added_kwh, 'energy', { cover: 'cd.stat.energy_added', explain: c.energy_added_kwh != null && c.energy_note ? 'worked out from the range added' : est ? estWord : "into the pack, the pack's volts × amps", why: c.energy_note || why }),
       drawn, eff,
       metric('Average power', c.power_avg_kw, 'power', { cover: 'cd.stat.avg_power', explain: c.power_max_kw != null ? `peak ${format(c.power_max_kw, 'power')}, into the pack` : 'into the pack', why: c.power_avg_note || why }),
       avgTemp,

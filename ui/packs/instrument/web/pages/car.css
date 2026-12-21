@@ -121,9 +121,9 @@
 /* the list scrolls inside the panel; the panel takes the hero's height, it never sets it */
 .today-tl-body { position: relative; flex: 1; min-height: round(12rem, var(--e)); }
 .today-tl-list { position: absolute; inset: 0; overflow-y: auto; scrollbar-color: rgba(150, 182, 240, 0.25) transparent; }
-/* (the first width is fixed, not minmax(0, ...): Firefox works each row's columns out on its own and could leave one row's
-   a pixel short, so its dot and line stood beside the others') */
-.today-tl .tl-item { grid-template-columns: round(6.5rem, var(--e)) round(1.125rem, var(--e)) minmax(0, 1fr) auto round(1rem, var(--e)); column-gap: round(0.75rem, var(--e)); min-height: round(3.25rem, var(--e)); padding: 0 round(1.375rem, var(--e)); }
+/* (every width is the same in every row, none of them its own text's: a browser works each row's columns out on its
+   own, and a row with a longer duration could have its dot and line a pixel beside the others') */
+.today-tl .tl-item { grid-template-columns: round(6.5rem, var(--e)) round(1.125rem, var(--e)) minmax(0, 1fr) round(4.75rem, var(--e)) round(1rem, var(--e)); column-gap: round(0.75rem, var(--e)); min-height: round(3.25rem, var(--e)); padding: 0 round(1.375rem, var(--e)); }
 .today-tl .tl-time { font-size: max(0.75rem, var(--fs-floor)); white-space: normal; --LH: round(calc(1.3 * 1em), 2px); }
 .tl-time > span { white-space: nowrap; }
 .today-tl .tl-body { padding: round(0.5rem, var(--e)) 0; }

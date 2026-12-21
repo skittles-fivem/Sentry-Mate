@@ -807,7 +807,7 @@ pub fn visits_summary(e: &Engine, cars: &[CarId], q: &VisitsQuery) -> QResult<Vi
             added += v.energy_added_kwh.unwrap_or(0.0);
             grid += v.energy_grid_kwh.unwrap_or(0.0);
             // the efficiency: over the charges whose two energies may be compared (as each charge's own)
-            if let Some((a, g)) = super::charges::compared_energies(&ch) {
+            if let Some((a, g)) = super::charges::compared_energies(&super::charge_mend::mended(e, car, &ch)?.0) {
                 added_g += a;
                 grid_g += g;
                 counted += 1;

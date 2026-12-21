@@ -1,5 +1,5 @@
-// Live figures in Chromium on the dev API server: with a full rebuild under way (--full-rebuild running), Data
-// health's progress panel moves on by itself in every pack, from the live stream's `job` events: the logs decoded and
+// Live figures in Chromium on the dev API server: with a full rebuild under way (--full-rebuild running), the
+// progress panel of Settings: Server and access moves on by itself in every pack, from the live stream's `job` events: the logs decoded and
 // the data go up, the days are filled in, the bar's percent follows the logs, and the page is never loaded again, no
 // Reload is pressed and the status endpoint is not polled while the stream is open.
 // Run: node --test ui/tools/live-figures.test.js. Skipped when Playwright is not installed.
@@ -55,7 +55,7 @@ function figures() {
 }
 
 for (const pack of PACKS) {
-  test(`${pack}: Data health's full rebuild figures move without a reload`, { skip: !playwright && 'Playwright is not installed', timeout: 120000 }, async () => {
+  test(`${pack}: the full rebuild's figures (Settings: Server and access) move without a reload`, { skip: !playwright && 'Playwright is not installed', timeout: 120000 }, async () => {
     const browser = await playwright.chromium.launch();
     const server = await devServer(pack, ['--full-rebuild', 'running']);
     try {
@@ -71,7 +71,7 @@ for (const pack of PACKS) {
         if (r.resourceType() === 'document') documents++;
       });
 
-      await page.goto(`${server.origin}/cars/c1/health`);
+      await page.goto(`${server.origin}/settings/server`);
       await page.waitForFunction(() => !!document.documentElement.dataset.ready, null, { timeout: 30000 });
       await page.waitForFunction(() => /Logs decoded:?\s*[\d,]+ of/i.test(document.body.innerText), null, { timeout: 20000 });
       await page.evaluate(() => { window.__liveMarker = 'kept'; });

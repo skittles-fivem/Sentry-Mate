@@ -9,7 +9,7 @@
 // API: GET cars/{car}/health, cars/{car}/gaps, cars/{car}/totals?source=, cars/{car}/updates (summary),
 // cars/{car}/storage, cars/{car}/signals/latest, cars/{car}/signals; POST cars/{car}/rebuild (admin),
 // PATCH can-keys/{key} (admin: a key's name, can-key-name.js); GET, POST cars/{car}/full-rebuild and
-// DELETE system/full-rebuild (admin, "Rebuild all data": pages/full-rebuild.js); GET cars/{car}/logs/unsigned, POST
+// DELETE system/full-rebuild (admin, the "Rebuild all data" button: pages/full-rebuild.js); GET cars/{car}/logs/unsigned, POST
 // and DELETE cars/{car}/logs/use-unsigned (admin: the logs without a signature, pages/unsigned-logs.js); GET, POST
 // cars/{car}/gps-layout/fit and PUT cars/{car}/gps-layout (admin, "Find GPS layout"), GET cars/{car}/gps-layout
 // (the GPS layout line, everyone): shared/gpsfit.js;
@@ -48,7 +48,7 @@ import { gpsLayoutSection, hasCanData } from '../shared/gpsfit.js';
 import { confirmDialog } from '../core/dialog.js';
 import { follow, carOf, onRows, FALLBACK_POLL_MS } from '../shared/live.js';
 import { morph, morphChildren, keepEl } from '../core/morph.js';
-import { rowText as frRowText, held as frHeld, cancelling as frCancelling, speedLine } from '../shared/fullrebuild.js';
+import { rowText as frRowText, held as frHeld, cancelling as frCancelling, percent as frPercent, staleText as frStale, speedLine } from '../shared/fullrebuild.js';
 import { unsignedLogs } from './unsigned-logs.js';
 
 // every log of the car as the CAN Bridge app is told it now (`sentry-mate log-checks --car` prints the same)
@@ -298,15 +298,14 @@ async function mountCar(ctx) {
   const healthPanel = panel({ title: 'Is data arriving?', icon: 'pulse', cls: 'hl-health', cover: 'faq.stopped-recording',
     side: panelLink(state.buildUrl('settings-cars', { car: cid }), 'Settings: Cars') }, healthSlot);
 
-  // Rebuild all data (admin): everything worked out for this car made again from the stored data, at the
-  // bottom of this card; built once and moved along when the card is painted again
+  // Rebuild all data (admin): everything worked out for this car made again from the stored data. The button (and,
+  // while one runs, Cancel, Start now, Tonight and Pause) stands in the row that says how far it is; built once and
+  // kept when the card is painted again. The steps, the problems and the recent runs are on Settings: Server and access
   const names = new Map([[cid, car.name]]);
-  const full = admin ? fullRebuild(ctx, { car, label: 'Rebuild all data', carName: (id) => names.get(id) || id, onStatus: () => paintRebuildRow(), onEnded: () => reloadAll(false) }) : null;
+  const full = admin ? fullRebuild(ctx, { car, label: 'Rebuild all data', bare: true, carName: (id) => names.get(id) || id, onStatus: () => paintRebuildRow(), onEnded: () => reloadAll(false) }) : null;
   // the other cars' names, for the step line of a run over every car
   if (admin) ctx.api.list('cars', { limit: 500 }).all({ max: 5000 }).then((cs) => { for (const c of cs) names.set(c.id, c.name); if (ctx.alive()) full.repaint(); }).catch(() => {});
-  // the full rebuild's block, built once and kept in place under the figures painted again
-  const rebuildEl = full ? h('div', { class: 'hl-rebuild hl-full', id: 'full-rebuild' }, h('h3', { class: 'hl-sub' }, 'Rebuild all data'), full.el)
-    : h('p', { class: 'note hl-rebuild' }, 'An admin can rebuild all of this car’s data from the stored logs.');
+  if (full) full.el.id = 'full-rebuild';
   // GPS layout: the layout this car's Screenmate GPS frames are read with, always shown for a car with SMO data,
   // with Find GPS layout and Reset to standard for admins (read-only for others); built once and kept in place
   // when the card is drawn again (the fit opens under its line once used)
@@ -321,7 +320,7 @@ async function mountCar(ctx) {
   // the logs without a signature, with Use unsigned logs and Stop using (admins only: the answers are admin reads);
   // built once and kept in place, read again with the health figures
   const unsigned = admin ? unsignedLogs(ctx, { car, when, onChanged: () => { refreshHealth(); loadTotals().catch(() => {}); } }) : null;
-  // the Rebuild row: the full rebuild's step while one runs for this car, else the period rebuild's state
+  // the row's words: the full rebuild's step while one runs for this car, else the period rebuild's state
   const rebuildVal = h('span');
   // and the Rebuild speed row while one runs: logs a second now and the stage that takes most of the time (the full
   // rebuild's `speed` for admins, else the car health's `rebuild_speed`); hidden while none runs
@@ -335,13 +334,16 @@ async function mountCar(ctx) {
     const r = fs?.this_car ? frRowText(fs, ctx.api.now(), (id) => names.get(id) || id) : null;
     if (r) {
       rebuildVal.className = r.tone;
-      rebuildVal.textContent = r.text;
+      const pct = frHeld(fs) || frCancelling(fs) ? null : frPercent(fs);
+      rebuildVal.textContent = pct == null ? r.text : `${r.text} · ${pct} %`;
       // (a paused, waiting or cancelling run has no speed: the row is hidden then)
       runs = fs.phase === 'decoding' && !frHeld(fs) && !frCancelling(fs);
       speed = fs.speed;
     } else {
-      rebuildVal.className = lastPending ? 'warn' : '';
-      rebuildVal.textContent = lastPending ? 'Running' : 'Nothing pending';
+      const stale = !lastPending && !!fs?.car_stale;
+      rebuildVal.className = lastPending || stale ? 'warn' : '';
+      rebuildVal.textContent = lastPending ? 'Running' : stale ? 'Made by an older version' : 'Nothing pending';
+      rebuildVal.title = stale ? frStale(fs) : '';
       speed = lastSpeed;
     }
     // (none for an account that does not see every car: the speed is the server's whole decoding, never sent to it)
@@ -440,8 +442,8 @@ async function mountCar(ctx) {
 
     const flags = kv([
       kvRow('Uploads', hl.uploads_enabled ? h('span', { class: 'ok' }, 'Accepted') : h('span', { class: 'warn' }, 'Turned off for this car'), 'upload'),
-      kvRow('Rebuild', keepEl(rebuildVal, 'rebuild-row'), 'reset'),
-      kvRow('Rebuild speed', keepEl(speedVal, 'rebuild-speed'), 'gauge', { title: 'While a rebuild runs: the logs it works on a second now (the last half minute), and the part of a log’s work that takes the most of that time.' }),
+      full ? kvRow(keepEl(full.el, 'rebuild'), keepEl(rebuildVal, 'rebuild-row'), null) : kvRow('History', keepEl(rebuildVal, 'rebuild-row'), 'reset'),
+      kvRow('Speed', keepEl(speedVal, 'rebuild-speed'), 'gauge', { title: 'While a rebuild runs: the logs it works on a second now (the last half minute), and the part of a log’s work that takes the most of that time.' }),
     ]);
 
     // keys of this car
@@ -478,8 +480,8 @@ async function mountCar(ctx) {
     lastPending = !!hl.rebuild_pending;
     lastSpeed = hl.rebuild_speed || null;
 
-    // only the texts that changed are written; the full rebuild's panel stays as it is
-    morphChildren(healthSlot, [status, fixes, figs, h('div', { class: 'hl-health-cols' }, h('div', null, keyList, flags, teslaBlock()), h('div', null, spanList, missingBlock(hl.missing_logs || {}), unsigned ? keepEl(unsigned.el, 'unsigned') : null)), hasCanData(car, hl) ? keepEl(gpsLayout.el, 'gps-layout') : null, keepEl(rebuildEl, 'rebuild')]);
+    // only the texts that changed are written; the full rebuild's buttons stay as they are
+    morphChildren(healthSlot, [status, fixes, figs, h('div', { class: 'hl-health-cols' }, h('div', null, keyList, flags, teslaBlock()), h('div', null, spanList, missingBlock(hl.missing_logs || {}), unsigned ? keepEl(unsigned.el, 'unsigned') : null)), hasCanData(car, hl) ? keepEl(gpsLayout.el, 'gps-layout') : null]);
     // (after the rows are in place: the speed row is shown or hidden on the one in the page)
     paintRebuildRow();
   }

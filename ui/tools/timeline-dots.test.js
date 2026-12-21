@@ -81,6 +81,10 @@ test('instrument: the Timeline\'s dots and line share one middle at every Interf
           assert.ok(Math.abs(g.line - got[0].line) < 0.1, `${at}: the line is straight`);
           assert.ok(Math.abs(g.off) < 0.1, `${at}: the dot is in the middle of its row`);
         }
+        // (a width a row's own text decides, its duration's, can put that row's line a pixel beside the others';
+        // on a phone the line comes first in the row)
+        const cols = await page.evaluate((within) => [...new Set([...document.querySelectorAll(`${within} .tl-item`)].filter((r) => r.offsetWidth).map((r) => getComputedStyle(r).gridTemplateColumns))], within);
+        if (viewport.width > 800) assert.equal(cols.length, 1, `${at}: every row has the same columns: ${cols.join(' | ')}`);
         const heading = await page.evaluate(() => [...document.querySelectorAll('.car-marker-heading')].filter((h) => h.parentElement.offsetWidth).map((h) => {
           const a = h.getBoundingClientRect(), m = h.parentElement.getBoundingClientRect();
           return [a.left + a.width / 2 - m.left - m.width / 2, a.top + a.height / 2 - m.top - m.height / 2];

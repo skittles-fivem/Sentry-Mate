@@ -420,6 +420,8 @@ pub(crate) fn price_with(
     car_tz: &str,
     cycles: &mut Cycles,
 ) -> Option<CostEntry> {
+    let mended = priced_as(e, ch);
+    let ch = mended.as_ref();
     let pos = ch.position.as_ref()?;
     let place = places.place_at(pos.lat, pos.lon)?;
     let extra = places.extra(place.id);
@@ -655,7 +657,8 @@ impl Cycles {
                 let shown = crate::query::system::Shown::new(e, car, None)?;
                 crate::query::drives::each::<Charge>(e, car, start, end, None, &shown, false, |o| {
                     let here = o.position.as_ref().and_then(|p| places.place_at(p.lat, p.lon)).map(|p| p.id);
-                    let kwh = grid_of(&o).or(o.energy_added_kwh).filter(|k| k.is_finite() && *k > 0.0);
+                    let kwh = grid_of(&o).or_else(|| priced_as(e, &o).energy_added_kwh);
+                    let kwh = kwh.filter(|k| k.is_finite() && *k > 0.0);
                     if let (true, Some(kwh)) = (here == Some(place), kwh) {
                         all.push(((o.start_ms, o.car, o.id), kwh));
                     }
@@ -731,14 +734,26 @@ pub(crate) fn imports_own(ch: &Charge, k: &CostEntry) -> bool {
     ch.source.site().is_some_and(|s| k.source == s.word())
 }
 
-/// Whether a place's cost was worked out from the charge as it was before it changed (its end or energy).
-pub(crate) fn outdated(k: &CostEntry, ch: &Charge) -> bool {
-    let now = priced_of(ch);
+/// A charge with the energy it is priced over: an imported one's put right where its row holds another charge's, or none
+/// ([`crate::query::charge_mend::mended`]).
+pub(crate) fn priced_as<'a>(e: &Engine, ch: &'a Charge) -> std::borrow::Cow<'a, Charge> {
+    if ch.source == Source::Live {
+        return std::borrow::Cow::Borrowed(ch);
+    }
+    crate::query::charge_mend::mended(e, ch.car, ch).map_or(std::borrow::Cow::Borrowed(ch), |m| m.0)
+}
+
+/// Whether a place's cost was worked out from the charge as it was before it changed (its end or energy). An energy
+/// worked out may differ a little as more charges tell the car's figures: that alone is no change.
+pub(crate) fn outdated(e: &Engine, k: &CostEntry, ch: &Charge) -> bool {
+    let as_priced = priced_as(e, ch);
+    let now = priced_of(&as_priced);
+    let worked = matches!(as_priced, std::borrow::Cow::Owned(_));
     k.source == "tariff"
         && k.of.is_some_and(|of| {
             of.end_ms != now.end_ms
                 || match (of.kwh, now.kwh) {
-                    (Some(a), Some(b)) => (a - b).abs() > 0.01,
+                    (Some(a), Some(b)) => (a - b).abs() > if worked { 0.05 + b * 0.05 } else { 0.01 },
                     (a, b) => a.is_some() != b.is_some(),
                 }
         })

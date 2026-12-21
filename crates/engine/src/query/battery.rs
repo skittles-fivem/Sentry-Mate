@@ -1259,7 +1259,7 @@ pub fn battery(e: &Engine, car: CarId) -> QResult<Scoped<Battery>> {
                 charges_basis = Some(b);
             }
         }
-        let k = super::charges::energy_added_of(&ch).0.unwrap_or(0.0);
+        let k = super::charges::energy_added_of(&super::charge_mend::mended(e, car, &ch)?.0).0.unwrap_or(0.0);
         match super::charges::kind_of(&ch, &places).kind {
             Some(ChargeKind::Ac) => ac += k,
             Some(ChargeKind::Dc) => dc += k,

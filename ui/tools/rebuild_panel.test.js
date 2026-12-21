@@ -1,7 +1,7 @@
-// Data health's Rebuild row and "Rebuild all data" panel, and the GPS layout fit, in Chromium on the dev API server.
-//  - A full rebuild that is paused (after an earlier one was cancelled, --full-rebuild paused) is said the same way by
-//    the Rebuild row, the State line and the buttons: paused, with no step named, no speed and no time left; "Start
-//    now" makes the row and the panel say it runs, together.
+// Data health's "Rebuild all data" button and its row, and the GPS layout fit, in Chromium on the dev API server.
+//  - The full rebuild is a button in the list of "Is data arriving?", with how far it is beside it: no panel of its own;
+//    paused (--full-rebuild paused) it says so, "Start now" names the step and the percent, and an older event never
+//    brings back the state before.
 //  - The fit's progress is weighed by the work (--gps-fit running: 272 of 22,402 logs read is 1 %, not 30 %) and shows
 //    a time left from the measured speed.
 //  - Past fits (--gps-fit history): the list newest first with the best layout and its errors in metres, good or weak
@@ -50,7 +50,6 @@ async function openHealth(page, origin) {
 }
 
 const rowText = (page) => page.locator('[data-keep="rebuild-row"]').innerText();
-const line = (page, key) => page.locator(`#full-rebuild .fr-line[data-key="${key}"] dd`).innerText();
 
 async function withPage(extra, fn, viewport = { width: 1440, height: 900 }) {
   const browser = await playwright.chromium.launch();
@@ -76,56 +75,44 @@ async function withPage(extra, fn, viewport = { width: 1440, height: 900 }) {
   }
 }
 
-test('a paused full rebuild is one state in the Rebuild row, the panel and the buttons', { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async () => {
+test('Data health has the full rebuild as a button in the row that says how far it is', { skip: !playwright && 'Playwright is not installed', timeout: 180000 }, async () => {
+  const acts = (page) => page.locator('#full-rebuild button:visible').allInnerTexts().then((x) => x.map((t) => t.trim()));
+  await withPage([], async (page) => {
+    // none runs: the one button where the row's name was, no panel and no heading of its own
+    assert.deepEqual(await acts(page), ['Rebuild all data']);
+    assert.equal(await page.locator('.hl-health .kv-row dt #full-rebuild').count(), 1, 'in the list of Is data arriving?');
+    assert.equal(await page.locator('.fr-panel').count(), 0, 'no panel');
+    assert.equal(await page.locator('h3', { hasText: 'Rebuild all data' }).count(), 0, 'no section');
+    // it asks for the password first
+    await page.locator('#full-rebuild button', { hasText: 'Rebuild all data' }).click();
+    await page.locator('dialog[open] input[name="password"]').waitFor();
+    await page.keyboard.press('Escape');
+    // a phone: nothing wider than the window
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(300);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), 'no wider than the phone');
+  });
   await withPage(['--full-rebuild', 'paused'], async (page) => {
-    await page.waitForSelector('#full-rebuild .fr-line[data-key="state"]');
-    await page.waitForFunction(() => /Paused/.test(document.querySelector('#full-rebuild .fr-line[data-key="state"] dd')?.textContent || ''));
-    // the panel: paused, nothing of a step under way, no speed, no time left
-    assert.match(await line(page, 'state'), /^Paused: starts when you start it$/);
-    assert.equal(await line(page, 'phase'), '');
-    assert.equal(await line(page, 'rate'), '');
-    // the row beside the CAN Bridge key says the same, not "Running: Decoding the stored logs"
+    await page.waitForFunction(() => /paused/i.test(document.querySelector('[data-keep="rebuild-row"]')?.textContent || ''));
     const row = await rowText(page);
     assert.match(row, /^Full rebuild paused: starts when you start it$/, row);
-    assert.ok(!/Decoding|Running/.test(row), row);
-    // the earlier full rebuild is in the list as cancelled, the paused one is a different run
-    const hist = await page.locator('#full-rebuild .fr-history li').first().innerText();
-    assert.match(hist, /Full rebuild of every car/);
-    assert.match(hist, /cancelled/);
-    // buttons: Cancel, Start now and Tonight, no Pause
-    const buttons = (await page.locator('#full-rebuild .fr-acts button:visible').allInnerTexts()).map((t) => t.trim());
-    assert.deepEqual(buttons, ['Cancel full rebuild', 'Start now', 'Tonight']);
-
-    // Start now: both say it runs, in the same step
-    await page.locator('#full-rebuild .fr-acts button', { hasText: 'Start now' }).click();
-    await page.waitForFunction(() => /^Running/.test(document.querySelector('#full-rebuild .fr-line[data-key="state"] dd')?.textContent || ''));
-    const step = await line(page, 'phase');
-    assert.match(step, /^(Copying|Decoding|Working|Waiting|Switching)/i, step);
-    await page.waitForFunction((s) => document.querySelector('[data-keep="rebuild-row"]')?.textContent === `Running: ${s}`, step);
-    assert.equal(await rowText(page), `Running: ${step}`);
-    assert.ok(!/Paused/.test(await line(page, 'state')));
+    assert.deepEqual(await acts(page), ['Cancel full rebuild', 'Start now', 'Tonight']);
+    // Start now: the step and how far it is
+    await page.locator('#full-rebuild button', { hasText: 'Start now' }).click();
+    await page.waitForFunction(() => /^Running: (Copying|Decoding|Working|Waiting|Switching).* · \d+ %$/i.test(document.querySelector('[data-keep="rebuild-row"]')?.textContent || ''));
     // (the buttons are off until the answer to Start now is in: a press before that does nothing)
-    await page.locator('#full-rebuild .fr-acts button:enabled:visible', { hasText: 'Pause' }).waitFor();
-    // Pause again: the row and the panel change together (both read at one moment), and an event the server had read
-    // before the Pause and sent after it does not bring back the state before
+    await page.locator('#full-rebuild button:enabled:visible', { hasText: 'Pause' }).waitFor();
+    // Pause again: an event the server had read before the Pause and sent after it does not bring back the state before
     const [paused, after] = await page.evaluate(async () => {
-      const text = (sel) => document.querySelector(sel)?.textContent || '';
-      const shown = () => ({ row: text('[data-keep="rebuild-row"]'), state: text('#full-rebuild .fr-line[data-key="state"] dd'), phase: text('#full-rebuild .fr-line[data-key="phase"] dd') });
+      const shown = () => document.querySelector('[data-keep="rebuild-row"]')?.textContent || '';
       const status = await (await fetch('/api/v1/system/full-rebuild')).json();
-      [...document.querySelectorAll('#full-rebuild .fr-acts button')].find((b) => b.textContent.trim() === 'Pause').click();
-      let first = shown();
-      while (!/paused/i.test(first.row + first.state)) {
-        await new Promise((r) => { requestAnimationFrame(r); });
-        first = shown();
-      }
+      [...document.querySelectorAll('#full-rebuild button')].find((b) => b.textContent.trim() === 'Pause').click();
+      while (!/paused/i.test(shown())) await new Promise((r) => { requestAnimationFrame(r); });
+      const first = shown();
       window.__stream.dispatchEvent(new MessageEvent('job', { data: JSON.stringify({ kind: 'full_rebuild', id: '', status }) }));
       return [first, shown()];
     });
-    for (const x of [paused, after]) {
-      assert.match(x.row, /^Full rebuild paused/);
-      assert.match(x.state, /^Paused/);
-      assert.equal(x.phase, '');
-    }
+    for (const x of [paused, after]) assert.match(x, /^Full rebuild paused/);
   });
 });
 
@@ -242,8 +229,7 @@ test('an admin of some cars is offered none of the every-car actions of a run', 
     const errors = [];
     page.on('pageerror', (e) => errors.push(e.message));
     await openHealth(page, server.origin);
-    await page.waitForSelector('#full-rebuild .fr-line[data-key="state"]');
-    await page.waitForFunction(() => /Paused/.test(document.querySelector('#full-rebuild .fr-line[data-key="state"] dd')?.textContent || ''));
+    await page.waitForFunction(() => /paused/i.test(document.querySelector('[data-keep="rebuild-row"]')?.textContent || ''));
     const shown = await page.$$eval('#full-rebuild .fr-acts button', (bs) => bs.filter((b) => !b.hidden && b.offsetParent).map((b) => b.textContent.trim()));
     assert.deepEqual(shown, [], `no button of the run: ${shown}`);
     assert.ok(await page.locator('#full-rebuild .fr-limited').isVisible(), 'says why');

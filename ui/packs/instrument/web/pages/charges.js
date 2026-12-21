@@ -52,7 +52,8 @@ const importedGrid = (c) => h('span', { class: 'cell-text cell-num', title: IMPO
 const ENTERED_GRID = 'Billed kWh, as entered with the cost (the car did not measure the grid side)';
 // a TeslaFi fast charge with no invoice: worked out from the charging power the car reported
 const WORKED_GRID = 'Estimated from the charging power the car reported each minute; not the fast charger’s grid side';
-const workedGrid = (c) => h('span', { class: 'cell-text cell-num', title: WORKED_GRID }, h('span', { class: 'main' }, format(c.energy_grid_kwh, 'energy')), h('span', { class: 'sub' }, 'estimated'));
+const WORKED_AC = 'Estimated from the volts and amps the car reported each minute';
+const workedGrid = (c) => h('span', { class: 'cell-text cell-num', title: c.kind === 'dc' ? WORKED_GRID : WORKED_AC }, h('span', { class: 'main' }, format(c.energy_grid_kwh, 'energy')), h('span', { class: 'sub' }, 'estimated'));
 const enteredGrid = (c) => h('span', { class: 'cell-text cell-num', title: ENTERED_GRID }, h('span', { class: 'main' }, format(c.energy_grid_kwh, 'energy')), h('span', { class: 'sub' }, 'entered'));
 const gridValue = (c) => (c.energy_grid_source === 'invoice' ? invoiceGrid(c) : c.energy_grid_source === 'typed' ? enteredGrid(c) : c.energy_grid_source === 'estimated' ? workedGrid(c) : c.energy_grid_source === 'imported' ? importedGrid(c) : null);
 const KIND_HELP = {
@@ -378,7 +379,7 @@ export async function mount(ctx) {
     if (w.pct != null) {
       const bar = h('span', { class: 'eff-bar' }, h('i'));
       setVars(bar, { '--w': `${Math.max(4, Math.min(100, w.pct)).toFixed(1)}%` });
-      return h('span', { class: 'eff', title: `${w.title}. Lost: ${format(c.losses_kwh, 'energy')}` }, bar,
+      return h('span', { class: 'eff', title: `${w.title}. ${c.losses_kwh != null ? `Lost: ${format(c.losses_kwh, 'energy')}` : ''}` }, bar,
         h('span', { class: 'eff-val' }, pct(w.pct), w.word ? h('small', { class: 'faint' }, ` ${w.word}`) : null));
     }
     return h('span', { class: 'faint nowrap', title: w.title }, w.text);

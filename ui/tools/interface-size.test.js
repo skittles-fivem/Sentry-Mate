@@ -189,7 +189,7 @@ for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
 for (const pack of packs(...BUILT_ON_INSTRUMENT)) {
   test(`${pack}: on a phone at Interface size 80 the first-start panel's labels, the charge level labels and the overview's units are whole`, { skip: SKIP, timeout: 240000 }, async () => {
     await withPack(pack, async ({ origin, browser }) => {
-      let o = await openAt(browser, origin, '/cars/c1/health', 'health', PHONE, 80);
+      let o = await openAt(browser, origin, '/settings/server', 'settings-server', PHONE, 80);
       await o.page.locator('.fr-line dt').first().waitFor({ timeout: 15000 });
       // (a label is one line, cut with an ellipsis when too long: only its height is checked)
       const cut = await o.page.evaluate(() => [...document.querySelectorAll('.fr-line dt')].filter((e) => e.scrollHeight > e.clientHeight + 0.5).map((e) => `${e.textContent}: ${e.scrollHeight} px of text in ${e.clientHeight} px`));

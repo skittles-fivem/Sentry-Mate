@@ -5,6 +5,7 @@
 //! period's rows to sort them. What the imports fill into a live charge is worked out once and kept, in memory and
 //! across restarts, while what it was made from stays the same ([`FillDone`]).
 
+use super::charge_mend;
 use super::now::kind_word;
 use super::system::Shown;
 use super::{
@@ -123,7 +124,9 @@ pub struct ChargeView {
     /// What `efficiency_pct` compares the energy added with: `car` (an AC charge's grid energy, measured by the car),
     /// `imported` (a DC charge's imported energy used, `energy_grid_source` `imported`) or `billed` (the kWh a fast
     /// charge's Supercharger invoices billed: [`grid_from_invoice`]) or `typed` (the kWh billed as typed with the cost:
-    /// [`grid_typed`]) or `estimated` ([`grid_estimated`]); null when there is no efficiency.
+    /// [`grid_typed`]) or `estimated` ([`grid_estimated`], or an AC charge one of whose energies was worked out:
+    /// [`charge_mend`]) or `typical` (the car's usual one, where this charge's is not known); `too_short` without an
+    /// efficiency, else null when there is none.
     pub efficiency_basis: Option<&'static str>,
     /// Why `efficiency_pct` and `losses_kwh` are null although both energies are known (they were measured over
     /// different parts of the charge, or a DC charge's two do not fit: [`dc_compared`]), as a sentence to show with
@@ -264,10 +267,24 @@ fn cost_live(e: &Engine, c: &Car, ch: &Charge, live: bool) -> QResult<Option<Cos
 
 pub(crate) fn view(e: &Engine, c: &Car, ch: &Charge, x: &Ctx) -> QResult<ChargeView> {
     let kept = cost_live(e, c, ch, x.live == Some(ch.id))?;
-    let mut v = view_with(c, ch, x, kept.as_ref());
+    read_view(e, c, ch, x, kept.as_ref())
+}
+
+/// [`view`] at the cost given: the energies put right where the row's own are not the charge's ([`charge_mend`]), then the
+/// grid side and the efficiency.
+fn read_view(e: &Engine, c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> QResult<ChargeView> {
+    // (one still going is shown as it comes in)
+    let (ch, worked) =
+        if x.live == Some(ch.id) { (std::borrow::Cow::Borrowed(ch), false) } else { charge_mend::mended(e, c.id, ch)? };
+    let ch = ch.as_ref();
+    let mut v = view_with(c, ch, x, kept);
+    if worked {
+        charge_mend::say_worked(&mut v);
+    }
     name_unnamed(e, c, ch, x, &mut v)?;
     charger_type(e, c.id, ch, x, &mut v)?;
-    grid_side(e, c, ch, kept.as_ref(), &mut v)?;
+    grid_side(e, c, ch, kept, &mut v)?;
+    charge_mend::finish(e, c.id, ch, &mut v)?;
     Ok(v)
 }
 
@@ -725,10 +742,7 @@ fn filled_with(
 ) -> QResult<ChargeView> {
     let f = filled_charge(e, c.id, ch, fill)?;
     let (filled, got) = (&f.0, &f.1);
-    let mut v = view_with(c, filled, x, kept);
-    name_unnamed(e, c, filled, x, &mut v)?;
-    charger_type(e, c.id, ch, x, &mut v)?;
-    grid_side(e, c, filled, kept, &mut v)?;
+    let mut v = read_view(e, c, filled, x, kept)?;
     if !got.is_empty() {
         v.value_sources = got.value_sources();
         v.from = got.sources(&v.from);
@@ -747,12 +761,16 @@ fn filled_with(
 /// The kind is the stored one, else the one its phases, charger voltage, power and length tell ([`inferred_kind`] with no place): never AC
 /// where [`kind_of`] is not (a saved place only adds AC at home or work and DC at a charger, never undoes it).
 pub(crate) fn compared_energies(ch: &Charge) -> Option<(f64, f64)> {
-    let ac = ch.kind.or_else(|| inferred_kind(ch, None).map(|(k, _)| k)) == Some(ChargeKind::Ac);
-    if !ac || !ch.energies_comparable() {
+    if !is_ac(ch) || !ch.energies_comparable() {
         return None;
     }
     let (added, grid) = (ch.energy_added_kwh?, ch.energy_used_kwh?);
     (added.is_finite() && grid.is_finite() && added > 0.0 && grid > 0.0 && added <= grid).then_some((added, grid))
+}
+
+/// Whether a charge was on AC, as far as it says itself (no place asked).
+pub(crate) fn is_ac(ch: &Charge) -> bool {
+    ch.kind.or_else(|| inferred_kind(ch, None).map(|(k, _)| k)) == Some(ChargeKind::Ac)
 }
 
 /// A charge's kind as shown and counted: the one an input said, else the one its power, place and length tell
@@ -843,6 +861,12 @@ pub(crate) fn power_avg_of(ch: &Charge) -> (Option<f64>, Option<&'static str>) {
         return (None, Some("The energy added over the charging time is more than the charge's power allows."));
     }
     (Some(avg), None)
+}
+
+/// The energy a charge added as its page shows it: the row's own, else worked out ([`charge_mend::mended`]).
+pub fn energy_into_pack(e: &Engine, ch: &Charge) -> Option<f64> {
+    let m = charge_mend::mended(e, ch.car, ch).map_or_else(|_| ch.clone(), |m| m.0.into_owned());
+    energy_added_of(&m).0
 }
 
 fn view_with(c: &Car, ch: &Charge, x: &Ctx, kept: Option<&CostEntry>) -> ChargeView {
@@ -2634,11 +2658,11 @@ thread_local! {
 /// The day stamps of each source's charge curves ([`db::Db::day_stamps`]), read once per answer and only for the
 /// sources a session needs.
 #[derive(Default)]
-struct CurveStamps(Vec<(Source, BTreeMap<u64, u64>)>);
+pub(crate) struct CurveStamps(Vec<(Source, BTreeMap<u64, u64>)>);
 
 impl CurveStamps {
     /// A stamp of a charge's points: its span and the files of the days it meets.
-    fn of(&mut self, e: &Engine, car: CarId, ch: &Charge) -> QResult<u64> {
+    pub(crate) fn of(&mut self, e: &Engine, car: CarId, ch: &Charge) -> QResult<u64> {
         use std::hash::{Hash, Hasher};
         let i = match self.0.iter().position(|(s, _)| *s == ch.source) {
             Some(i) => i,

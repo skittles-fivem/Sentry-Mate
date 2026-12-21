@@ -12,15 +12,20 @@ const BASIS = {
   billed: { word: 'billed', explain: 'billed by the invoice', title: 'Energy into the pack over the kWh the Supercharger invoice billed' },
   estimated: { word: 'estimated', explain: 'over the energy worked out from the charging power the car reported (not the charger’s grid side)', title: 'Energy into the pack over the energy worked out from the charging power the car reported each minute (the fast charger’s grid side is not known)' },
   typed: { word: 'entered', explain: 'over the kWh billed, as entered with the cost', title: 'Energy into the pack over the kWh the charger billed, as entered with the cost' },
+  typical: { word: 'typical', explain: 'this car’s usual figure; this charge’s own could not be measured', title: 'This car’s usual charging efficiency: one of this charge’s own two energies was not recorded' },
 };
+// an AC charge one of whose two energies was worked out (the range gained, or the volts times the amps)
+const AC_WORKED = { word: 'estimated', explain: 'worked out from the range added, or the volts and amps the car reported', title: 'Energy into the pack over energy from the grid, one of them worked out: from the range the charge added, or the volts and amps the car reported' };
+const TOO_SHORT = 'Too short, or too little energy, to work out an efficiency.';
 const PLAIN = 'Energy into the pack over energy from the grid';
 export const DC_UNKNOWN = 'From grid not known (a fast charger’s grid side is not measured, and no invoice or entered cost gives the kWh billed), so the efficiency is unknown.';
 const ADDED_UNKNOWN = 'Energy added not known for this charge, so the efficiency is unknown.';
 const NOT_COMPARED = 'Energy added and from grid cannot be compared for this charge, so the efficiency is unknown.';
 
-/** What a DC charge's efficiency is over (`{ word, explain, title }`), or null (AC, or no efficiency). */
+/** What an efficiency is over where that needs saying (`{ word, explain, title }`), or null (measured on AC, or none). */
 export function effBasis(c) {
-  return (c?.efficiency_pct != null && BASIS[c.efficiency_basis]) || null;
+  if (c?.efficiency_pct == null) return null;
+  return (c.efficiency_basis === 'estimated' && c.kind !== 'dc' ? AC_WORKED : BASIS[c.efficiency_basis]) || null;
 }
 
 /**
@@ -32,7 +37,7 @@ export function isFast(c) {
 }
 
 /**
- * The Charges list's efficiency cell: `{ pct, word, title }` with an efficiency (`word` the DC basis's label, else
+ * The Charges list's efficiency cell: `{ pct, word, title }` with an efficiency (`word` the basis's label, else
  * null), else `{ pct: null, text, title }`: "unknown (DC)" for a DC charge, "unknown" for another fast one, "—"
  * otherwise, with the server's `efficiency_note` as the title where it gives one.
  */
@@ -41,6 +46,7 @@ export function effWords(c) {
     const b = effBasis(c);
     return { pct: c.efficiency_pct, word: b ? b.word : null, title: b ? b.title : PLAIN };
   }
+  if (c.efficiency_basis === 'too_short') return { pct: null, text: 'too short', title: c.efficiency_note || TOO_SHORT };
   const fast = isFast(c);
   const text = c.kind === 'dc' ? 'unknown (DC)' : fast ? 'unknown' : '—';
   const title = c.efficiency_note
@@ -62,7 +68,7 @@ export function gridSummary(t, n, sess, num = String) {
     imported ? `${num(imported)} DC as imported (the car’s inlet reading)` : null,
     invoiced ? `${num(invoiced)} billed by Supercharger invoices` : null,
     typed ? `${num(typed)} billed, as entered` : null,
-    worked ? `${num(worked)} DC estimated from the charging power` : null,
+    worked ? `${num(worked)} estimated from the car’s charging readings` : null,
   ].filter(Boolean);
   return `${sess(known)} of ${num(n)}${parts.length ? `: ${parts.join(', ')}` : ''}`;
 }

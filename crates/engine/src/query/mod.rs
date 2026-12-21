@@ -18,6 +18,7 @@ pub mod battery;
 pub mod can_import;
 pub mod can_window;
 pub mod charge_eta;
+pub(crate) mod charge_mend;
 pub mod charges;
 pub(crate) mod dayparts;
 pub mod decoding;

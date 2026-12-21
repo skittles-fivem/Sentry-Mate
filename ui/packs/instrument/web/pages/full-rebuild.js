@@ -1,5 +1,6 @@
-// The full rebuild block (admin only; used by pages/health.js for one car and by pages/settings-server.js for
-// every car): what it does and does not touch, the button (Full rebuild, or Cancel while one runs) and a progress
+// The full rebuild block (admin only; used by pages/settings-server.js for every car, and by pages/health.js for one
+// car as its buttons alone, `bare`): what it does and does not touch, the button
+// (Full rebuild, or Cancel while one runs) and a progress
 // panel of fixed size: the bar, the eight lines of shared/fullrebuild.js (the last says why it runs, with a link to
 // the change while release-notes links are allowed), three lines for problems and the recent rebuilds; beside the
 // button, Start now, Tonight and Pause while one runs (Start again when its worker is gone). Built once and changed in place on every value (only the
@@ -33,15 +34,16 @@ const TONE_BAR = { warn: 'bar--warm', error: 'bar--low', off: 'bar--muted' };
  * onStatus(status) after every read; onEnded(status) once when a run seen running has ended.
  * brief: the explanation in one line with its two paragraphs behind an "i" (a page short of room), and the problems
  * and recent rebuilds a line each, an empty one taking no room (fr--brief).
+ * bare: the buttons alone (the page says how far a run is in a line of its own).
  */
-export function fullRebuild(ctx, { car = null, carName = (id) => id, label = null, onStatus = null, onEnded = null, brief = false } = {}) {
+export function fullRebuild(ctx, { car = null, carName = (id) => id, label = null, onStatus = null, onEnded = null, brief = false, bare = false } = {}) {
   const start = label || (car ? fr.BUTTON : fr.BUTTON_ALL);
   const path = car ? `cars/${enc(car.id)}/full-rebuild` : 'system/full-rebuild';
   const every = ctx.me?.cars === 'all';
   let S = null;
 
   // the button: its words and icon change in place
-  const btn = h('button', { class: 'btn', type: 'button', onclick: () => press() });
+  const btn = h('button', { class: bare ? 'btn btn--sm' : 'btn', type: 'button', onclick: () => press() });
   const stale = h('p', { class: 'fr-stale', hidden: true });
   const limited = h('p', { class: 'fr-limited faint', hidden: true }, icon('lock', 'ico--sm'), ' ', fr.EVERY_CAR_ONLY);
 
@@ -70,7 +72,7 @@ export function fullRebuild(ctx, { car = null, carName = (id) => id, label = nul
       h('p', { class: 'fr-errors-head' }, fr.HISTORY_TITLE),
       h('ul', { class: 'fr-history' }, hist)));
 
-  const el = h('div', { class: ['fr', brief && 'fr--brief'] },
+  const el = bare ? h('div', { class: 'row fr-acts fr-acts--bare' }, btn, whenBtns, limited) : h('div', { class: ['fr', brief && 'fr--brief'] },
     h('div', { class: 'fr-about' },
       brief ? h('p', { class: 'fr-explain' }, fr.EXPLAIN_BRIEF, tip(fr.EXPLAIN.join(' '), 'the full rebuild'))
         : fr.EXPLAIN.map((t) => h('p', { class: 'fr-explain' }, t)),
@@ -90,7 +92,7 @@ export function fullRebuild(ctx, { car = null, carName = (id) => id, label = nul
       replace(btn, icon(on ? 'x' : 'reset', 'ico--sm'), stopping ? 'Cancelling…' : on ? fr.CANCEL : start);
       btn.disabled = stopping;
       btn.classList.toggle('btn--danger', on);
-      setAttr(btn, 'title', on ? 'Stop the full rebuild: cars not switched yet keep their old history' : null);
+      setAttr(btn, 'title', on ? 'Stop the full rebuild: cars not switched yet keep their old history' : bare ? fr.EXPLAIN.join(' ') : null);
     }
     // cancelling the run (or any rebuild of every car) is every car's: an admin of some cars starts their car's alone
     const mayAct = every || (!!car && !on);

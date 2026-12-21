@@ -82,3 +82,16 @@ test('the From the grid card counts measured, imported and billed figures apart'
   // an older server without the counts: all measured
   assert.equal(gridSummary({ energy_grid_known: 2 }, 5, sess), '2 sessions of 5: 2 measured');
 });
+
+test('an efficiency worked out or typical says so, and one too short to tell says that', async () => {
+  const { effWords, effBasis } = await load();
+  const worked = { kind: 'ac', energy_added_kwh: 9, energy_grid_kwh: 10, energy_grid_source: 'estimated', efficiency_pct: 90, efficiency_basis: 'estimated', losses_kwh: 1 };
+  assert.equal(effWords(worked).word, 'estimated');
+  assert.match(effWords(worked).title, /volts and amps/);
+  assert.doesNotMatch(effWords(worked).title, /fast charger/);
+  assert.match(effBasis({ ...worked, kind: 'dc' }).title, /fast charger/);
+  const typical = { kind: 'dc', energy_added_kwh: 9, energy_grid_kwh: null, efficiency_pct: 95, efficiency_basis: 'typical', losses_kwh: null };
+  assert.deepEqual([effWords(typical).pct, effWords(typical).word], [95, 'typical']);
+  const short = effWords({ kind: 'ac', energy_added_kwh: 0, energy_grid_kwh: 0.01, efficiency_pct: null, efficiency_basis: 'too_short', efficiency_note: null });
+  assert.deepEqual([short.pct, short.text], [null, 'too short']);
+});

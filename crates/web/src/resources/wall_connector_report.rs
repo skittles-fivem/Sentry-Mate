@@ -1019,7 +1019,7 @@ fn build(
             .filter_map(|c| {
                 let mine = s.overlap_ms(c.start_ms, c.end_ms).max(1) as f64;
                 let all = shared.get(&(c.car, c.id)).copied().unwrap_or(0).max(1) as f64;
-                c.energy_added_kwh.map(|k| k * (mine / all).min(1.0))
+                engine::query::charges::energy_into_pack(e, c).map(|k| k * (mine / all).min(1.0))
             })
             .reduce(|x, y| x + y);
         let c = cost(e, a, &around, kwh);

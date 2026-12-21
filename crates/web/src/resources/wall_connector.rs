@@ -699,8 +699,9 @@ pub fn wall_of_charge(app: &AppState, e: &Engine, ch: &model::Charge) -> Value {
     let Some((mut w, kwh)) = best else { return Value::Null };
     w.energy_kwh = kwh;
     let round = |x: f64, places: i32| (x * 10f64.powi(places)).round() / 10f64.powi(places);
-    let efficiency = w.efficiency(ch.energy_added_kwh);
-    let losses = efficiency.and(ch.energy_added_kwh).map(|a| round((w.energy_kwh - a).max(0.0), 3));
+    let pack = engine::query::charges::energy_into_pack(e, ch);
+    let efficiency = w.efficiency(pack);
+    let losses = efficiency.and(pack).map(|a| round((w.energy_kwh - a).max(0.0), 3));
     let efficiency = efficiency.map(|e| round(e, 4));
     // the place's price over the wall's kWh, as the report gives it to this charge's sessions there
     let cost = super::wall_connector_report::cost_within(e, ch, &rows, |a| a.connector.id == w.connector);

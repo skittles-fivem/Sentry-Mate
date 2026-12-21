@@ -263,7 +263,7 @@ fn charging_efficiency_is_never_over_100_percent() {
         .unwrap()
         .items;
         let twin = tf.iter().find(|c| c.energy_added_kwh == Some(22.0)).unwrap();
-        assert_eq!(twin.efficiency_pct, None, "{twin:#?}");
+        assert_eq!((twin.efficiency_basis, twin.losses_kwh), (Some("typical"), None), "{twin:#?}");
     });
 }
 

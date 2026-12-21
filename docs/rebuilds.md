@@ -71,7 +71,7 @@ thing that does that, how far each one reaches, and the server updates that chan
   `a_full_rebuild_gives_the_car_the_now_of_its_new_history`;
   [docs/plans/performance.md](plans/performance.md#a-full-rebuild-gives-the-history-built-as-the-data-came)).
 - **Said why.** Every rebuild carries its causes: the full rebuild's status and its notice name them (for a server
-  update with a link to the change below), and Data health shows the last rebuilds with their cause and how long
+  update with a link to the change below), and Settings: Server and access shows the last rebuilds with their cause and how long
   they took.
 - **Put off when you choose.** A new version's full rebuild starts after its grace by itself, unless an admin starts
   it now, puts it off until tonight (02:00, the server's time zone) or pauses it (its progress kept); any full

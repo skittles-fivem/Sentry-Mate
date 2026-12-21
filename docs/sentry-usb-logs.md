@@ -1,6 +1,7 @@
 # The Sentry USB's logs: the Sentry Mate / Sentry USB contract
 
-- **Version:** v1.0, 2026-12-19. Contract string in the vectors: `docs/sentry-usb-logs.md v1.0 2026-12-19`.
+- **Version:** v1.0.1, 2026-12-20: the answers to the Pi side's questions Q127 to Q132 (section 9). Nothing in the
+  messages and no vector changed. Contract string in the vectors: `docs/sentry-usb-logs.md v1.0 2026-12-19`.
 - **What it is:** the Sentry USB (the Pi in the car) sends every log it writes to the Sentry Mate it is paired with, by
   itself, whenever it can reach it. Sentry Mate keeps them, and shows them to admins under **Logs**.
 - **Builds on** `docs/car-control.md`: its pairing (B.2), its keys (B.1), its signed envelope (D.1) and its strict JSON.
@@ -21,9 +22,10 @@
 
 ## 2. The request
 
-`POST https://<host>:<web port>/api/v1/sentry-usb/logs`
+`POST https://<host>:<port>/api/v1/sentry-usb/logs`
 
-- **Host and port** are the ones of the broker URL the Pi was paired with. **TLS** is checked as for that link: the
+- **Host and port** are the ones of the broker URL the Pi was paired with (SM serves its web pages, the broker and
+  these uploads on that one port). **TLS** is checked as for that link: the
   pinned SPKI when the Pi has a pin, else the public certificate rules. Never plain HTTP, never a redirect followed.
 - **Headers:** `Content-Type: application/x-sentry-usb-logs`, `Content-Length` (required), `X-Sentry-Mate: 1`
   (required). No cookie, no token: the signature says who it is.
@@ -122,7 +124,11 @@ A connection that breaks before the answer: the Pi knows nothing, and sends the 
 (a higher `n`). They come back as `duplicate` when the first one had arrived.
 
 **Waiting between tries:** 5 s, doubled each time up to 10 min, with a random part of up to a fifth. A success, a new
-network, or `log-push-now` starts it again at once; `Retry-After` is always kept to.
+network, or `log-push-now` starts it again at once; `Retry-After` is always
+kept to, up to 1 hour: a longer one counts as 1 hour. A new network ends it.
+
+**The longer waits** (the 1 hour and the 6 hours of the table): `log-push-now` ends each of them at once, for one try; the
+same answer again starts the wait anew. `log-push-now` never ends a `Retry-After`.
 
 **Rate:** SM takes 600 uploads per 10 minutes from a Pi, and one at a time: a second one while another of the same Pi is
 under way gets `503 busy` with `Retry-After: 2`.
@@ -140,7 +146,9 @@ arrives.
 ## 4. Files and generations
 
 - A **log** grows at its end. `gen` starts at 1 and goes up by 1 each time the file begins anew: it was rotated,
-  truncated or deleted, or it is kept anew per boot (`kernel.log`, the journal). Offsets count from the start of the
+  truncated or deleted, or a new boot begins in it (`kernel.log`, the journal): also where the
+  Pi keeps one file over the boots, the generation ends at the line the new boot begins with. A file the Pi rewrites with
+  its last lines is a new generation from 0; SM then has those lines twice, and none is missing. Offsets count from the start of the
   generation, not of the file on the disk.
 - The Pi **finishes the old generation first** while it still has its bytes (the rotated file). What it no longer has
   is skipped: the part with the next bytes it does have says `lost: true`, and SM shows "some lines are missing here".
@@ -196,8 +204,9 @@ arrives.
 **Times.** SM reads the time at the start of each line: ISO 8601 (`2026-12-19T18:29:04.123456-0600`, `…Z`, a space in
 place of the `T`), `date`'s own (`Sat Dec 19 18:29:04 CST 2026`, `Sat 19 Dec 18:29:04 CST 2026`), and syslog's
 (`Dec 19 18:29:04`). A line whose time names no zone, or one by letters other than `UTC`/`GMT`/`Z`, is read with
-`tz_min`. A line without a time has the one of the line before it. **The Pi writes ISO 8601 with a zone in every log it
-controls**; nothing else is needed for the time filter to work.
+`tz_min`. A line without a time has the one of the line before it. **The Pi writes ISO 8601 with a zone in the
+logs it begins anew**; one that has always had `date`'s own format (`archiveloop.log`) keeps it. Only lines written
+around a change to or from summer time can then be an hour off.
 
 ## 5. Numbers and replays
 
@@ -243,7 +252,9 @@ Rules of the Pi alone:
   archive runs (a stalled archive is one of the things the logs are for). `log-push-now` ends the pause at once.
 - **Batches** of about 1 MiB packed. An upload that takes longer than 60 s is given up. After that, a `408`, a `413` or a
   broken connection, the next batch is half as large, down to 32 KiB; after three successes in a row it doubles again, up
-  to 1 MiB or `max_body`. A state version that can't be sent three times in a row is skipped until its content changes.
+  to 1 MiB or `max_body`. A state version that can't be sent three times in a row is skipped until its content changes; only answers about that
+  version count: a `bad_part` for it, and `400 bad_upload`, `408` or `413` when it was sent alone. A broken connection,
+  `401`, `403`, `404`, `405`, `409`, `415`, `429`, `503` and `400 bad_input` never count.
 - A failure is one line in `sentryusb-manager-link.log`, at most one a minute, and never an error anywhere else. A
   successful upload writes nothing into any file or journal that is sent. Lines about uploading never start an upload by
   themselves: they go along with the next one that has something else, or with `log-push-now`.
@@ -269,3 +280,9 @@ It is always on once paired, and has no switch (the owner's wish).
 | Keep SSIDs and LAN addresses? | Yes, section 4. |
 | How long? | 90 days or 500 MB a car, whichever comes first. |
 | Batches of 1 to 4 MB? | At most 2 MiB packed; about 1 MiB is best. |
+| Q127: does `log-push-now` end the 1-hour and 6-hour waits? | Yes, all of them, for one try; never a `Retry-After` (section 3). |
+| Q128: a limit for `Retry-After`? | 1 hour, and a new network ends it (section 3). |
+| Q129: is each boot in `kernel.log` a generation? | Yes, as the Pi does it, the rewrite too (section 4). |
+| Q130: may `archiveloop.log` keep `date`'s format? | Yes (section 4). |
+| Q131: which failures count toward skipping a state file? | The Pi's list (section 7). |
+| Q132: which port? | The broker URL's; it is SM's one web port (section 2). |

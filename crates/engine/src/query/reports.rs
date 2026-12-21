@@ -871,6 +871,7 @@ pub fn totals(e: &Engine, car: CarId, source: Option<&str>) -> QResult<Scoped<To
     let places = e.places();
     each::<Charge>(e, car, 0, u64::MAX, src, &shown, false, |ch| {
         charges += 1;
+        let ch = super::charge_mend::mended(e, car, &ch)?.0;
         // (as the charges list shows them: a counter's stale energy left out, the kind told where no input said)
         let kwh = super::charges::energy_added_of(&ch).0.unwrap_or(0.0);
         added += kwh;
