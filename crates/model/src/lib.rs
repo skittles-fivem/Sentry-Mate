@@ -1747,7 +1747,7 @@ mod tests {
             vin(Some('3'), Some(2018), 0x405),
             vin(Some('S'), Some(2022), 0x405),
             vin(Some('X'), None, 0x508),
-            VinInfo::from_vin("5YJSA1E57MF000001", 0x405).unwrap(),
+            VinInfo { vin_prefix: "5YJSA1E57MF".into(), ..vin(Some('S'), Some(2021), 0x405) },
         ] {
             assert!(sure.profile_sure(), "{sure:?}");
         }

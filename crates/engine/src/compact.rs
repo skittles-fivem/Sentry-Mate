@@ -779,8 +779,9 @@ mod tests {
         let mut records = Vec::new();
         for ns in ["engine", "day-parts"] {
             for k in db.kv().keys(ns).unwrap() {
-                // the pass's own note of how it went is not what it packs
-                if k != KEY {
+                // the pass's own note of how it went is not what it packs, and that the car's stored records were
+                // looked at is noted beside it whenever that is done
+                if k != KEY && !k.ends_with("/stream_checked") {
                     records.push((format!("{ns} {k}"), db.kv().get(ns, &k).unwrap()));
                 }
             }
