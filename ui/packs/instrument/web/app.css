@@ -942,14 +942,37 @@ ul { margin: 0; padding: 0; list-style: none; }
 .tl-item[data-state="charging"]:hover { background: linear-gradient(90deg, rgba(245, 181, 74, 0.1), rgba(146, 176, 236, 0.05) 55%); }
 .tl-time { font-size: max(0.8125rem, var(--fs-floor)); color: var(--text-2); white-space: nowrap; }
 .tl-rail { position: relative; align-self: stretch; }
-.tl-rail::before { content: ""; position: absolute; inset: 0; width: round(0.125rem, var(--e)); margin-inline: auto; background: var(--line-2); }
-.tl-item:first-child .tl-rail::before { top: 50%; }
-.tl-item:last-child .tl-rail::before { bottom: 50%; }
-.tl-rail i { position: absolute; inset: 0; width: round(0.75rem, var(--e)); height: round(0.75rem, var(--e)); margin: auto; border-radius: 50%; background: var(--dot, var(--text-3)); box-shadow: 0 0 0 round(0.1875rem, var(--e)) var(--panel-solid); }
-.tl-item[data-state="driving"] .tl-rail i, .tl-item[data-state="charging"] .tl-rail i { width: round(0.875rem, var(--e)); height: round(0.875rem, var(--e)); box-shadow: 0 0 0 round(0.1875rem, var(--e)) var(--panel-solid), 0 0 round(0.625rem, var(--e)) var(--dot); }
-.tl-item[data-state="asleep"] .tl-rail i { background: var(--panel-solid); border: round(0.125rem, var(--e)) solid var(--st-asleep); }
-.tl-item[data-state="unknown"] .tl-rail i { background: var(--panel-solid); border: round(0.125rem, var(--e)) dashed var(--st-unknown); }
-.tl-item[data-state="pending"] .tl-rail i { background: var(--panel-solid); border: round(0.125rem, var(--e)) dashed var(--live-line); }
+/* The line and the dot are one drawing with one middle: as boxes of their own a browser puts each on whole pixels of
+   the screen by itself, and where the page's pixels are not the screen's (a zoom, a 110 percent screen) the dot came
+   out 13 wide on a line of 2, half a pixel beside it. The edges fade over a pixel, so the middle holds between two pixels too. The box is wider than the rail for the glow; every row's is as wide.
+   --r the dot's radius, --g the bare ring around it, --l half the line. */
+.tl-rail i {
+  --r: calc(round(0.75rem, var(--e)) / 2); --g: round(0.1875rem, var(--e)); --l: calc(round(0.125rem, var(--e)) / 2); --b: round(0.125rem, var(--e));
+  --mark: var(--dot, var(--text-3)); --edge: transparent; --glow: transparent;
+  --ring: var(--panel-solid) calc(var(--r) + 0.5px) calc(var(--r) + var(--g) - 0.5px);
+  --disc: radial-gradient(circle, var(--mark) calc(var(--r) - 0.5px), var(--ring), transparent calc(var(--r) + var(--g) + 0.5px));
+  position: absolute; inset: 0 round(-0.625rem, var(--e)); pointer-events: none;
+  background:
+    var(--disc),
+    radial-gradient(circle, var(--edge) calc(var(--r) + var(--g) * 5 / 3 - 0.5px), transparent calc(var(--r) + var(--g) * 5 / 3 + 0.5px)),
+    radial-gradient(circle, color-mix(in srgb, var(--glow) 22%, transparent) calc(var(--r) + var(--g)), color-mix(in srgb, var(--glow) 8%, transparent) calc(var(--r) + var(--g) * 2), transparent calc(var(--r) + var(--g) * 3.5)),
+    linear-gradient(90deg, transparent calc(50% - var(--l) - 0.5px), var(--line-2) calc(50% - var(--l) + 0.5px) calc(50% + var(--l) - 0.5px), transparent calc(50% + var(--l) + 0.5px)) 0 var(--from, 0) / 100% var(--long, 100%) no-repeat;
+}
+.tl-item:first-child .tl-rail i { --from: 100%; --long: 50%; }
+.tl-item:last-child .tl-rail i { --long: 50%; }
+.tl-item:only-child .tl-rail i { --long: 0; }
+.tl-item[data-state="driving"] .tl-rail i, .tl-item[data-state="charging"] .tl-rail i { --r: calc(round(0.875rem, var(--e)) / 2); --glow: var(--dot); }
+/* (a ring: solid asleep, dashed for no data and not worked out yet) */
+.tl-item[data-state="asleep"] .tl-rail i, .tl-item[data-state="unknown"] .tl-rail i, .tl-item[data-state="pending"] .tl-rail i {
+  --mark: var(--st-asleep);
+  --disc: radial-gradient(circle, var(--panel-solid) calc(var(--r) - var(--b) - 0.5px), var(--mark) calc(var(--r) - var(--b) + 0.5px) calc(var(--r) - 0.5px), var(--ring), transparent calc(var(--r) + var(--g) + 0.5px));
+}
+.tl-item[data-state="unknown"] .tl-rail i, .tl-item[data-state="pending"] .tl-rail i {
+  --mark: var(--st-unknown);
+  --disc: radial-gradient(circle, var(--panel-solid) calc(var(--r) - var(--b) - 0.5px), transparent calc(var(--r) - var(--b) + 0.5px) calc(var(--r) - 0.5px), var(--ring), transparent calc(var(--r) + var(--g) + 0.5px)),
+    repeating-conic-gradient(from -11.25deg, var(--mark) 0 22.5deg, var(--panel-solid) 0 45deg) 50% 50% / calc(var(--r) * 2) calc(var(--r) * 2) no-repeat;
+}
+.tl-item[data-state="pending"] .tl-rail i { --mark: var(--live-line); }
 .tl-body { display: flex; flex-direction: column; min-width: 0; padding: round(0.625rem, var(--e)) 0; --LH: round(calc(1.35 * 1em), 2px); }
 .tl-body .title { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tl-place { font-weight: 400; color: var(--text-3); }
@@ -971,8 +994,8 @@ a.tl-kind:hover { color: var(--live-ink); }
 .tl-place-link:hover { color: var(--live-ink); text-decoration-color: var(--live-line); }
 .tl-arrow { color: var(--text-3); }
 .tl-awake { color: var(--warm-ink); }
-.tl-item.is-imported .tl-rail i { box-shadow: 0 0 0 round(0.1875rem, var(--e)) var(--panel-solid), 0 0 0 round(0.3125rem, var(--e)) var(--line-2); }
-.tl-item[data-state="updating"] .tl-rail i { background: var(--c-soc); }
+.tl-item.is-imported .tl-rail i { --edge: var(--line-2); }
+.tl-item[data-state="updating"] .tl-rail i { --mark: var(--c-soc); }
 .tl-item .row-chev { color: var(--text-3); border-radius: round(0.375rem, var(--e)); }
 .tl-item .row-chev:hover { color: var(--live-ink); }
 
